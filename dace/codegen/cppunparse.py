@@ -690,8 +690,16 @@ class CPPUnparser:
             self.write(")")
 
     def _Assign(self, t):
-        self.fill()
+        # A chained assignment (``a = b = value``) assigns the value to the last target, then each target to the
+        # one before it. A target therefore passes on what it holds after its assignment, which is the old value
+        # for a write-conflict resolution (an atomic read-modify-write).
+        if len(t.targets) > 1:
+            self._Assign(ast.copy_location(ast.Assign(targets=[t.targets[-1]], value=t.value), t))
+            for target, source in zip(reversed(t.targets[:-1]), reversed(t.targets[1:])):
+                self._Assign(ast.copy_location(ast.Assign(targets=[target], value=source), t))
+            return
 
+        self.fill()
         conditional_write = self._conditional_write_parts(t)
         if conditional_write is not None:
             target, cond, value = conditional_write
@@ -704,51 +712,47 @@ class CPPUnparser:
             self.write("; }")
             return
 
-        # Handle the case of a tuple output
-        if len(t.targets) > 1:
-            self.dispatch_lhs_tuple(t.targets)
-        else:
-            target = t.targets[0]
-            if isinstance(target, ast.Tuple):
-                if len(target.elts) > 1:
-                    self.dispatch_lhs_tuple(target.elts)
-                    target = None
+        target = t.targets[0]
+        if isinstance(target, ast.Tuple):
+            if len(target.elts) > 1:
+                self.dispatch_lhs_tuple(target.elts)
+                target = None
+            else:
+                target = target.elts[0]
+
+        if (
+            target
+            and not isinstance(target, (ast.Subscript, ast.Attribute))
+            and not self.locals.is_defined(target.id, self._indent)
+        ):
+            # if the target is already defined, do not redefine it
+            if self.defined_symbols is None or target.id not in self.defined_symbols:
+                # we should try to infer the type
+                if self.type_inference is True:
+                    # Perform type inference
+                    # Build dictionary with symbols
+                    def_symbols = {}
+                    def_symbols.update(self.locals.get_name_type_associations())
+                    def_symbols.update(self.defined_symbols)
+                    inferred_symbols = type_inference.infer_types(t, def_symbols)
+                    inferred_type = inferred_symbols[target.id]
+                    if inferred_type is None:
+                        raise RuntimeError(f'Failed to infer type of "{target.id}".')
+
+                    self.locals.define(target.id, t.lineno, self._indent, inferred_type)
+                    self.write(dace.dtypes._CTYPES[inferred_type.type] + " ")
                 else:
-                    target = target.elts[0]
-
-            if (
-                target
-                and not isinstance(target, (ast.Subscript, ast.Attribute))
-                and not self.locals.is_defined(target.id, self._indent)
-            ):
-                # if the target is already defined, do not redefine it
-                if self.defined_symbols is None or target.id not in self.defined_symbols:
-                    # we should try to infer the type
-                    if self.type_inference is True:
-                        # Perform type inference
-                        # Build dictionary with symbols
-                        def_symbols = {}
-                        def_symbols.update(self.locals.get_name_type_associations())
-                        def_symbols.update(self.defined_symbols)
-                        inferred_symbols = type_inference.infer_types(t, def_symbols)
-                        inferred_type = inferred_symbols[target.id]
-                        if inferred_type is None:
-                            raise RuntimeError(f'Failed to infer type of "{target.id}".')
-
-                        self.locals.define(target.id, t.lineno, self._indent, inferred_type)
-                        self.write(dace.dtypes._CTYPES[inferred_type.type] + " ")
+                    # The type is still recorded where it is known, for expressions that depend on it (e.g., the
+                    # real part of a complex number)
+                    self.locals.define(target.id, t.lineno, self._indent, self._expr_type(t.value))
+                    if cpf_lowering.standalone():
+                        self.write(self.standalone_local_ctype(target.id, t.value) + " ")
                     else:
-                        # The type is still recorded where it is known, for expressions that depend on it (e.g., the
-                        # real part of a complex number)
-                        self.locals.define(target.id, t.lineno, self._indent, self._expr_type(t.value))
-                        if cpf_lowering.standalone():
-                            self.write(self.standalone_local_ctype(target.id, t.value) + " ")
-                        else:
-                            self.write("auto ")
+                        self.write("auto ")
 
-            # dispatch target
-            if target:
-                self.dispatch(target)
+        # dispatch target
+        if target:
+            self.dispatch(target)
 
         self.write(" = ")
         self.dispatch(t.value)

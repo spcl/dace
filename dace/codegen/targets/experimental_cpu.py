@@ -265,6 +265,14 @@ def omp_reduction_writes(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry
         op_str = REDUCTION_TO_OMP_OP.get(redtype)
         if op_str is None:
             continue
+        # A tasklet that reads the old value of its update needs the shared atomic, not a private partial
+        producer = state.memlet_path(iedge)[0]
+        if (
+            isinstance(producer.src, nodes.Tasklet)
+            and producer.src.code.language == dtypes.Language.Python
+            and cpp.wcr_old_value_reads(producer.src.code.code, [producer.src_conn])
+        ):
+            continue
         # A privatized accumulator must be write-only: reads would see its identity instead of shared data.
         viewed = sdutils.get_last_view_node(state, oedge.dst) if isinstance(desc, dt.View) else None
         accumulator_names = {oedge.dst.data} | ({viewed.data} if viewed is not None else set())
@@ -875,8 +883,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         in_team = sdfg_scope.is_in_scope(sdfg, state, node, [dtypes.ScheduleType.CPU_Persistent])
         return self.one_trip_in_team(node, in_team, self.collect_omp_reductions(sdfg, state, node))
 
-    def make_keyword_remover(self, sdfg, memlets, defined_symbols):
-        return ReadableKeywordRemover(sdfg, memlets, sdfg.constants, self, defined_symbols)
+    def make_keyword_remover(self, sdfg, memlets, defined_symbols, old_value_reads=None):
+        return ReadableKeywordRemover(sdfg, memlets, sdfg.constants, self, defined_symbols, old_value_reads)
 
     def connector_needs_copy(self, node: nodes.CodeNode, conn: str) -> bool:
         # NestedSDFGs and other code nodes keep their connectors as function arguments.
@@ -2181,6 +2189,14 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 )
                 return
 
+            # The count of a non-blocking pop is written by the pop itself (see ``_stream_try_pop``)
+            if (
+                isinstance(src_node, nodes.AccessNode)
+                and isinstance(src_nodedesc, dt.Stream)
+                and uconn == dt.Stream.NUM_POPPED_CONNECTOR
+            ):
+                return
+
             # Writing from/to a stream
             if isinstance(sdfg.arrays[memlet.data], dt.Stream) or (
                 isinstance(src_node, nodes.AccessNode) and isinstance(src_nodedesc, dt.Stream)
@@ -2205,6 +2221,16 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                     stream_expr = cpp.cpp_offset_expr(src_nodedesc, stream_subset)
                     array_expr = cpp.cpp_offset_expr(dst_nodedesc, array_subset)
                     assert functools.reduce(lambda a, b: a * b, src_nodedesc.shape, 1) == 1
+                    if memlet.dynamic:
+                        stream.write(
+                            self._stream_try_pop(
+                                sdfg, dfg, src_node, src_nodedesc, dst_node, dst_nodedesc, array_subset
+                            ),
+                            cfg,
+                            state_id,
+                            [src_node, dst_node],
+                        )
+                        return
                     stream.write(
                         f"{self.ptr(src_node.data, src_nodedesc, sdfg)}.pop(&{self.ptr(dst_node.data, dst_nodedesc, sdfg)}[{array_expr}], {cpp.sym2cpp(array_subset.num_elements())});",
                         cfg,
@@ -2392,9 +2418,22 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 instr.on_copy_end(sdfg, cfg, state_dfg, src_node, dst_node, edge, stream, None)
 
     def write_and_resolve_expr(
-        self, sdfg: SDFG, memlet: mmlt.Memlet, nc: bool, outname: str, inname: str, indices=None, dtype=None
+        self,
+        sdfg: SDFG,
+        memlet: mmlt.Memlet,
+        nc: bool,
+        outname: str,
+        inname: str,
+        indices=None,
+        dtype=None,
+        acq_rel: bool = False,
     ):
-        """Emit a conflict resolution call from a memlet."""
+        """
+        Emit a conflict resolution call from a memlet.
+
+        :param acq_rel: Whether the program reads the old value that the update returns, which makes the atomic
+                        update acquire-release (see ``dace::wcr_acq_rel``). Otherwise, it is relaxed.
+        """
 
         redtype = operations.detect_reduction_type(memlet.wcr)
         # Enclosing GPU block fold accumulates into a register partial drained once per block.
@@ -2465,7 +2504,14 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if isinstance(dtype, dtypes.pointer):
             dtype = dtype.base_type
 
+        # An atomic update whose old value is read is acquire-release
+        acq_rel = acq_rel and bool(atomic)
         if cpf_lowering.standalone():
+            if acq_rel:
+                raise NotImplementedError(
+                    f"CPF cannot render the acquire-release update of {memlet.data} whose old value the tasklet "
+                    "reads: its atomics are relaxed."
+                )
             return self.standalone_wcr(sdfg, memlet, redtype, ptr, inname, dtype, bool(atomic))
 
         # Vector-to-vector WCR casts; otherwise vector-to-scalar uses horizontal reduction.
@@ -2481,15 +2527,23 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 dtype = dtype.base_type
         func = f"{vec_prefix}reduce{atomic}{vec_suffix}"
 
+        if acq_rel:
+            block = sdfg.arrays[memlet.data].storage == dtypes.StorageType.GPU_Shared
+            ordered = f"dace::wcr_acq_rel<{'true' if block else 'false'}>"
+
         # Special call for detected reduction types
         if redtype != dtypes.ReductionType.Custom:
             credtype = "dace::ReductionType::" + str(redtype)[str(redtype).find(".") + 1 :]
-            return f"dace::wcr_fixed<{credtype}, {dtype.ctype}>::{func}({ptr}, {inname})"
+            if acq_rel and not vec_prefix:
+                return f"{ordered}::fixed<{credtype}, {dtype.ctype}>({ptr}, {inname})"
+            update = f"dace::wcr_fixed<{credtype}, {dtype.ctype}>::{func}({ptr}, {inname})"
+            return f"{ordered}::fenced([&] {{ return {update}; }})" if acq_rel else update
 
         # General reduction
         custom_reduction = cpp.unparse_cr(sdfg, memlet.wcr, dtype)
         # The lambda is an argument, not a named local: two custom reductions in one scope must not redefine a name
-        return f"dace::wcr_custom<{dtype.ctype}>::{func}({custom_reduction}, {ptr}, {inname})"
+        update = f"dace::wcr_custom<{dtype.ctype}>::{func}({custom_reduction}, {ptr}, {inname})"
+        return f"{ordered}::fenced([&] {{ return {update}; }})" if acq_rel else update
 
     #: WCR operators ``omp atomic update`` accepts on the ``x = x op expr`` form. ``min``/``max`` take
     #: ``atomic compare`` (``cpf_atomic_max`` / ``cpf_atomic_min``), ``&&``/``||`` an ``atomic write``,
@@ -3061,7 +3115,18 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         callsite_stream: CodeIOStream,
     ) -> None:
         cdtype = src_node.out_connectors[edge.src_conn]
-        if isinstance(sdfg.arrays[edge.data.data], dt.Stream) or is_gpu_stream_access(dst_node, state_dfg):
+        if isinstance(sdfg.arrays[edge.data.data], dt.Stream):
+            # A dynamic memlet hands the connector the stream object. Python tasklets do not need it,
+            # since their writes become pushes on the stream itself.
+            if (
+                edge.data.dynamic
+                and isinstance(src_node, nodes.Tasklet)
+                and src_node.language != dtypes.Language.Python
+            ):
+                callsite_stream.write(
+                    f"auto &{edge.src_conn} = {self.memlet_stream_ctor(sdfg, edge.data)};", cfg, state_id, src_node
+                )
+        elif is_gpu_stream_access(dst_node, state_dfg):
             pass
         elif isinstance(cdtype, dtypes.pointer):  # If pointer, also point to output
             desc = sdfg.arrays[edge.data.data]
@@ -4081,8 +4146,8 @@ class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
     """The classic keyword remover that also lowers direct array accesses (``A[i, j]`` for ``A`` in
     ``sdfg.arrays``, left by InlineTaskletConnectors) to ``A[A_idx(i, j, ...)]``."""
 
-    def __init__(self, sdfg, memlets, constants, codegen, defined_symbols=None):
-        super().__init__(sdfg, memlets, constants, codegen, defined_symbols)
+    def __init__(self, sdfg, memlets, constants, codegen, defined_symbols=None, old_value_reads=None):
+        super().__init__(sdfg, memlets, constants, codegen, defined_symbols, old_value_reads)
         #: Operand text -> dtype for the statements rendered here, so the C++ printer can type a bare
         #: literal against a ``dace::float16`` operand. Inlined connectors are keyed by their access text.
         self.operand_dtypes: dict[str, dtypes.typeclass] = {
@@ -4116,6 +4181,9 @@ class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
         return format_index_access(info, indices)
 
     def visit_Assign(self, node: ast.Assign) -> ast.AST:
+        # A chained assignment (``old = conn = value``) passes the last target on: the others, inlined data
+        # accesses included, are plain stores
+        node.targets[:-1] = [self.visit(t) if self._is_bare_data(rname(t)) else t for t in node.targets[:-1]]
         target_node = node.targets[-1]
         target = rname(target_node)
         if not self._is_bare_data(target):

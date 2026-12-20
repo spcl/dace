@@ -12,7 +12,7 @@ import math
 import numbers
 import re
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from io import StringIO
 from typing import IO, TYPE_CHECKING, Optional
 
@@ -1351,6 +1351,9 @@ def unparse_tasklet(
         for n in ast.walk(stmt)
     ):
         struct_initializer = StructInitializer(sdfg, structs)
+    # The outputs with a write-conflict resolution that the tasklet reads: their old value (see DaCeKeywordRemover)
+    wcr_outputs = {conn for conn, (_, _, wcr, _) in memlets.items() if conn is not None and wcr is not None}
+    old_value_reads = wcr_old_value_reads(body, wcr_outputs)
     for stmt in body:
         # The visitors rewrite in place; the tasklet keeps its own AST.
         stmt = astutils.copy_tree(stmt)
@@ -1358,9 +1361,9 @@ def unparse_tasklet(
         local_types = {name: dtype for name, dtype in locals.get_name_type_associations().items() if dtype is not None}
         scope_symbols = {**defined_symbols, **local_types}
         remover = (
-            codegen.make_keyword_remover(sdfg, memlets, scope_symbols)
+            codegen.make_keyword_remover(sdfg, memlets, scope_symbols, old_value_reads)
             if readable
-            else DaCeKeywordRemover(sdfg, memlets, sdfg.constants, codegen, scope_symbols)
+            else DaCeKeywordRemover(sdfg, memlets, sdfg.constants, codegen, scope_symbols, old_value_reads)
         )
         if isinstance(stmt, ast.Expr):
             rk = remover.visit_TopLevelExpr(stmt)
@@ -1485,6 +1488,28 @@ def is_lowered_target_code(node: ast.AST) -> bool:
     return any(isinstance(n, ast.Name) and not n.id.isidentifier() for n in ast.walk(node))
 
 
+def wcr_old_value_reads(body: Sequence[ast.AST], wcr_outputs: Iterable[str]) -> set[str]:
+    """
+    The outputs with a write-conflict resolution whose old value a Python tasklet ``body`` reads: a load of the
+    connector (not as the array of an indexed store), or a chained assignment through it (``old = conn = value``).
+    """
+    wcr_outputs = set(wcr_outputs)
+    indexed_stores = {
+        node.value
+        for stmt in body
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store)
+    }
+    reads = set()
+    for stmt in body:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node not in indexed_stores:
+                reads.add(node.id)
+            elif isinstance(node, ast.Assign) and len(node.targets) > 1:
+                reads.update(t.id for t in node.targets if isinstance(t, ast.Name))
+    return reads & wcr_outputs
+
+
 class DaCeKeywordRemover(ExtNodeTransformer):
     """Removes memlets and other DaCe keywords from a Python AST, and
     converts array accesses to C++ methods that can be generated.
@@ -1496,16 +1521,33 @@ class DaCeKeywordRemover(ExtNodeTransformer):
            Python frontend).
     """
 
-    def __init__(self, sdfg, memlets, constants, codegen, defined_symbols: dict[str, dtypes.typeclass] | None = None):
+    def __init__(
+        self,
+        sdfg,
+        memlets,
+        constants,
+        codegen,
+        defined_symbols: dict[str, dtypes.typeclass] | None = None,
+        old_value_reads: set[str] | None = None,
+    ):
+        """
+        :param old_value_reads: The connectors of dynamic write-conflict resolution outputs that the tasklet reads.
+                                Assigning such a connector updates the data atomically and stores the old value in
+                                the connector, so reading it (or ``old = conn = value``) observes the update, which
+                                is then acquire-release.
+        """
         self.sdfg = sdfg
         self.memlets = memlets
         self.constants = constants
         self.codegen = codegen
+        self.old_value_reads = old_value_reads or set()
         self.allow_casts = True
         #: Name -> dtype of the symbols and connectors in scope, for a statement a subclass prints itself.
         self.defined_symbols: dict[str, dtypes.typeclass] = dict(defined_symbols or {})
         #: Operand text -> dtype for each access this remover inlines; empty unless a subclass inlines.
         self.operand_dtypes: dict[str, dtypes.typeclass] = {}
+        self._slice_depth = 0
+        self._nested_subscripts: dict[str, str] = {}
 
     def visit_TopLevelExpr(self, node):
         # This is a DaCe shift, omit it
@@ -1524,12 +1566,28 @@ class DaCeKeywordRemover(ExtNodeTransformer):
 
         raise SyntaxError("Augmented assignments (e.g. +=) not allowed on " + "array memlets")
 
-    def _replace_assignment(self, newnode: ast.AST, node: ast.Assign) -> ast.AST:
+    def _replace_assignment(self, newnode: ast.Name, node: ast.Assign) -> ast.AST | list[ast.AST]:
         locfix = ast.copy_location(newnode, node.value)
         if len(node.targets) == 1:
             return locfix
-        # More than one target, i.e., x = y = z
-        return ast.copy_location(ast.Assign(targets=node.targets[:-1], value=locfix), node)
+        # More than one target, i.e., x = y = z: the other targets receive the value of the last assignment (the
+        # old value for a write-conflict resolution)
+        declarations, _, expression = newnode.id.rstrip(";").rpartition("\n")
+        assign = ast.copy_location(ast.Assign(targets=node.targets[:-1], value=ast.Name(id=expression)), node)
+        # The other targets may be connectors too (e.g., ``out[i, j] = conn[k] = value``)
+        rest = self.visit(assign)
+        rest = rest if isinstance(rest, list) else [rest]
+        if not declarations:
+            return rest if len(rest) > 1 else rest[0]
+        return [ast.copy_location(ast.Expr(value=ast.Name(id=declarations.rstrip(";"))), node)] + rest
+
+    @staticmethod
+    def _after_declarations(declarations: str, stmt: ast.AST) -> ast.AST | list[ast.AST]:
+        """Places the declarations that a write-conflict resolution needs (the lambda of a custom reduction)
+        before the statement that uses it."""
+        if not declarations:
+            return stmt
+        return [ast.copy_location(ast.Expr(value=ast.Name(id=declarations.rstrip(";"))), stmt), stmt]
 
     def index_offset(
         self, elts: Sequence[ast.AST], strides: Sequence[symbolic.SymbolicType]
@@ -1549,7 +1607,11 @@ class DaCeKeywordRemover(ExtNodeTransformer):
         return " + ".join(terms)
 
     def _subscript_expr(self, slicenode: ast.AST, target: str) -> symbolic.SymbolicType | str:
-        visited_slice = self.visit(slicenode)
+        self._slice_depth += 1
+        try:
+            visited_slice = self.visit(slicenode)
+        finally:
+            self._slice_depth -= 1
 
         if isinstance(visited_slice, ast.Index):
             visited_slice = visited_slice.value
@@ -1622,18 +1684,19 @@ class DaCeKeywordRemover(ExtNodeTransformer):
                 if memlet and memlet.data and (memlet.dynamic or isinstance(desc, data.Stream)):
                     ptrname = ptr(memlet.data, desc, self.sdfg, self.codegen._frame)
                     if wcr is not None:
-                        newnode = ast.Name(
-                            id=self.codegen.write_and_resolve_expr(
-                                self.sdfg,
-                                memlet,
-                                nc,
-                                target,
-                                cppunparse.cppunparse(value, expr_semicolon=False),
-                                dtype=dtype,
-                            )
+                        code = self.codegen.write_and_resolve_expr(
+                            self.sdfg,
+                            memlet,
+                            nc,
+                            target,
+                            cppunparse.cppunparse(value, expr_semicolon=False),
+                            dtype=dtype,
+                            acq_rel=len(node.targets) > 1 or target in self.old_value_reads,
                         )
-                        node.value = ast.copy_location(newnode, node.value)
-                        return node
+                        # The connector receives the old value (and passes it on in ``old = conn = value``)
+                        declarations, _, expression = code.rpartition("\n")
+                        node.value = ast.copy_location(ast.Name(id=expression), node.value)
+                        return self._after_declarations(declarations, node)
                     elif isinstance(desc, data.Stream):
                         if desc.is_stream_array():
                             index = cpp_offset_expr(desc, memlet.subset)
@@ -1673,13 +1736,16 @@ class DaCeKeywordRemover(ExtNodeTransformer):
                     nc,
                     target,
                     cppunparse.cppunparse(value, expr_semicolon=False),
-                    indices=sym2cpp(subscript),
+                    indices=self._expand_nested(sym2cpp(subscript)),
                     dtype=dtype,
+                    acq_rel=len(node.targets) > 1 or target in self.old_value_reads,
                 )
                 + ";"
             )
         else:
-            newnode = ast.Name(id=cppunparse.cpp_assignment(f"{target}[{sym2cpp(subscript)}]", value))
+            newnode = ast.Name(
+                id=cppunparse.cpp_assignment(f"{target}[{self._expand_nested(sym2cpp(subscript))}]", value)
+            )
 
         return self._replace_assignment(newnode, node)
 
@@ -1694,9 +1760,22 @@ class DaCeKeywordRemover(ExtNodeTransformer):
         # subscript), as otherwise the visitor will recursively descend into
         # the new expression and modify it erroneously.
         defined = set(self.memlets.keys()) | set(self.constants.keys())
-        newnode = ast.Name(id=f"{target}[{sym2cpp(subscript, defined)}]")
+        text = f"{target}[{self._expand_nested(sym2cpp(subscript, defined))}]"
+        if self._slice_depth > 0:
+            # Nested in another subscript's index: the text is already C++ (e.g., ``/`` is integer division), so hide
+            # it behind an opaque symbol that the enclosing index expression will not re-parse as Python
+            placeholder = f"__dace_nested_subscript_{len(self._nested_subscripts)}"
+            self._nested_subscripts[placeholder] = text
+            text = placeholder
+        newnode = ast.Name(id=text)
 
         return ast.copy_location(newnode, node)
+
+    def _expand_nested(self, cpp_text: str) -> str:
+        """Replaces opaque placeholders of nested subscripts with their generated C++ text."""
+        if not self._nested_subscripts:
+            return cpp_text
+        return re.sub(r"__dace_nested_subscript_\d+", lambda m: self._nested_subscripts[m.group(0)], cpp_text)
 
     def visit_Call(self, node: ast.Call):
         # A callback is a symbol, so only a bare name can be one; ``(a * b).real()`` calls a method of an expression

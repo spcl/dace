@@ -23,6 +23,16 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 
 
+def _top_level_state_id(sdfg: SDFG, tcfg: ControlFlowRegion, match: xf.PatternTransformation) -> int | None:
+    """
+    The block ID of the state ``match`` applied to, for an ``InvalidSDFGError`` on ``sdfg``. The ID counts the blocks
+    of ``tcfg``, so it only names a block of ``sdfg`` there; a multi-state transformation has no state (-1).
+    """
+    if tcfg is sdfg and match.state_id >= 0:
+        return match.state_id
+    return None
+
+
 # Identity equality and hash: the only dataclass field is ``CATEGORY``, so field-wise equality would make
 # every instance equal, and a ``Pipeline`` needs hashable passes.
 @dataclass(init=False, eq=False)
@@ -279,7 +289,9 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
             except InvalidSDFGError as err:
                 # ``match.state_id`` indexes ``tcfg``, not the SDFG.
                 raise InvalidSDFGError(
-                    f"Validation failed after applying {match_name}. {type(err).__name__}: {err}", tcfg, match.state_id
+                    f"Validation failed after applying {match_name}. {type(err).__name__}: {err}",
+                    sdfg,
+                    _top_level_state_id(sdfg, tcfg, match),
                 ) from err
 
     def _apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any], apply_once: bool) -> dict[str, list[Any]]:
@@ -384,7 +396,9 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
                 # matched, so it is named rather than printed, and its state id no longer locates anything.
                 tcfg = sdfg.cfg_list[match.cfg_id]
                 raise InvalidSDFGError(
-                    f"Validation failed after applying {type(match).__name__} in {tcfg.label}.", sdfg, None
+                    f"Validation failed after applying {type(match).__name__} in {tcfg.label}. {type(err).__name__}: {err}",
+                    sdfg,
+                    None,
                 ) from err
 
         return applied_transformations

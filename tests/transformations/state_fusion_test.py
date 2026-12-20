@@ -834,6 +834,39 @@ def test_an_ordering_edge_into_a_read_does_not_block_moving_assignments():
     assert a_val[0] == 1.0 and b_val[0] == 2.0 and c_val[2] == 5.0
 
 
+def test_side_effects_are_not_fused():
+    """A tasklet that declares side effects (e.g., an atomic update that publishes what was written before it) stays
+    in its own state, so that it runs after the previous state rather than concurrently with it."""
+    sdfg = dace.SDFG("side_effects_not_fused")
+    sdfg.add_array("data", [4], dace.float64)
+    sdfg.add_array("counter", [1], dace.int32)
+    first = sdfg.add_state("first", is_start_block=True)
+    second = sdfg.add_state_after(first, "second")
+    t1 = first.add_tasklet("write", {}, {"o"}, "o = 1")
+    first.add_edge(t1, "o", first.add_write("data"), None, dace.Memlet("data[0]"))
+    t2 = second.add_tasklet("publish", {}, {"o"}, "o = 1", side_effects=True)
+    second.add_edge(t2, "o", second.add_write("counter"), None, dace.Memlet("counter[0]"))
+    assert sdfg.apply_transformations(StateFusion) == 0
+    t2.side_effects = None  # Without the declaration, the independent states fuse
+    assert sdfg.apply_transformations(StateFusion) == 1
+
+
+@dace.program
+def publishes(data: dace.float64[4], counter: dace.int32[1]):
+    data[:] = 1
+    left = dace.atomic.add(counter, 0, -1)
+    S = dace.define_stream(dace.int32, 4)
+    S.append(left)
+
+
+def test_atomics_and_pushes_declare_side_effects():
+    sdfg = publishes.to_sdfg(simplify=True)
+    tasklets = {n.label: n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)}
+    # ``S`` is a reserved name, so the stream (and its push) may be renamed
+    (push,) = (t for label, t in tasklets.items() if label.endswith("_append"))
+    assert tasklets["atomic_add"].side_effects and push.side_effects
+
+
 def test_a_read_through_an_output_node_orders_a_later_overwrite():
     """The first state writes A[0] and reads A[1] through the same (output) access node; the second state
     overwrites A[1]. Fusing must keep the read before the overwrite."""
@@ -895,4 +928,6 @@ if __name__ == "__main__":
     test_a_read_kept_apart_by_an_ordering_edge_stays_behind_the_writer_it_would_have_merged_with()
     test_a_read_of_a_written_node_is_not_overwritten_out_of_order()
     test_an_ordering_edge_into_a_read_does_not_block_moving_assignments()
+    test_side_effects_are_not_fused()
+    test_atomics_and_pushes_declare_side_effects()
     test_a_read_through_an_output_node_orders_a_later_overwrite()

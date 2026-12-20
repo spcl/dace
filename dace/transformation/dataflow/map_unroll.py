@@ -6,7 +6,7 @@ from dace import SDFG, dtypes, symbolic
 from dace import data as dt
 from dace.sdfg import InterstateEdge, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import SDFGState
+from dace.sdfg.state import SDFGState, StateSubgraphView
 from dace.transformation import transformation
 from dace.transformation.dataflow.trivial_map_elimination import inline_freed_nested_sdfgs
 
@@ -45,7 +45,14 @@ class MapUnroll(transformation.SingleStateTransformation):
 
         map_entry = self.map_entry
 
-        subgraph = sdutil.weakly_connected_component(state, map_entry)
+        # Each copy repeats the map, what it feeds, and the inputs of those. A computation that only shares an input
+        # with the map is not part of it: repeated, it would run once per copy.
+        downstream = sdutil.find_downstream_nodes(map_entry, state)
+        downstream.add(map_entry)
+        repeated = set(downstream)
+        for node in downstream:
+            repeated |= sdutil.find_upstream_nodes(node, state)
+        subgraph = StateSubgraphView(state, [n for n in state.nodes() if n in repeated])
 
         # Local memories to replicate. Views included: one binding is emitted per allocation
         # scope, so copies sharing a descriptor all read the same row.

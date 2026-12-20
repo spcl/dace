@@ -1420,6 +1420,32 @@ def test_a_copy_adds_no_argument_for_a_global_the_producer_reads():
     run_scaled(sdfg, (0, 1), lut=np.random.rand(8))
 
 
+def test_no_fusion_into_consume_scope():
+    """A map that pushes into a stream is not fused into the consume scope that pops from it."""
+
+    @dace.program
+    def map_then_consume(A: dace.int32[10], B: dace.int32[10]):
+        S = dace.define_stream(dace.int32, 10)
+        for i in dace.map[0:10]:
+            with dace.tasklet:
+                a << A[i]
+                s >> S
+                s = a
+
+        @dace.consume(S, 2)
+        def process(v, p):
+            out >> B(-1)[:]
+            out[v] = v + 1
+
+    sdfg = map_then_consume.to_sdfg(simplify=True)
+    assert sdfg.apply_transformations(OTFMapFusion) == 0
+
+    A = np.arange(10, dtype=np.int32)
+    B = np.zeros(10, dtype=np.int32)
+    sdfg(A=A, B=B)
+    assert np.array_equal(B, A + 1)
+
+
 if __name__ == "__main__":
     test_a_producer_ranging_over_a_value_it_reads_is_not_fused()
     # Solver
@@ -1474,3 +1500,6 @@ if __name__ == "__main__":
     test_a_copy_reads_a_transient_the_producer_only_reads_under_its_own_name()
     test_a_copy_adds_no_argument_for_a_global_the_producer_reads()
     test_an_empty_memlet_into_the_producer_exit_fuses()
+
+    # Non-map scopes
+    test_no_fusion_into_consume_scope()

@@ -199,6 +199,32 @@ def result_type(
     *,
     symbols: Mapping[str, dtypes.typeclass],
 ) -> tuple[list[dtypes.typeclass] | dtypes.typeclass | str, ...]:
+    """The type of the result of ``operator`` on ``arguments``, and the casts of the arguments to it. A Python integer
+    adopts the type of the other operands (as in NumPy), unless it does not fit it: it is then a 64-bit operand (as a
+    C++ literal), rather than a value cast to a narrower type.
+
+    :param symbols: The type of every symbol name a symbolic argument may read (``ProgramVisitor.symbol_types``).
+    """
+    restype, casting = _result_type(arguments, operator, symbols=symbols)
+    if isinstance(restype, dtypes.typeclass) and np.issubdtype(restype.type, np.integer):
+        limits = np.iinfo(restype.type)
+        widened = [
+            np.int64(arg)
+            if isinstance(arg, int) and not isinstance(arg, bool) and not limits.min <= arg <= limits.max
+            else arg
+            for arg in arguments
+        ]
+        if any(w is not a for w, a in zip(widened, arguments)):
+            return _result_type(widened, operator, symbols=symbols)
+    return restype, casting
+
+
+def _result_type(
+    arguments: Sequence[str | Number | symbolic.symbol | sp.Basic],
+    operator: str = None,
+    *,
+    symbols: Mapping[str, dtypes.typeclass],
+) -> tuple[list[dtypes.typeclass] | dtypes.typeclass | str, ...]:
     """:param symbols: The type of every symbol name a symbolic argument may read (``ProgramVisitor.symbol_types``)."""
 
     datatypes = []
@@ -547,6 +573,16 @@ def _array_array_binop(
     return mark_python_value(visitor, out_operand, left_operand, right_operand)
 
 
+def _constant_code(value) -> str:
+    """
+    The code of a constant operand in a tasklet. A NumPy floating-point scalar narrower than double precision keeps its
+    type: a bare literal is a double in C++, which would compute the operation in double precision.
+    """
+    if isinstance(value, (np.float16, np.float32)) and np.isfinite(value):
+        return f"dace.{np.dtype(type(value)).name}({float(value)!r})"
+    return str(value)
+
+
 def _array_const_binop(
     visitor: ProgramVisitor,
     sdfg: SDFG,
@@ -569,7 +605,7 @@ def _array_const_binop(
         right_type = dtypes.dtype_to_typeclass(type(right_operand))
         right_shape = [1]
         arguments = [left_arr, right_operand]
-        tasklet_args = ["__in1", f"({str(right_operand)})"]
+        tasklet_args = ["__in1", f"({_constant_code(right_operand)})"]
     else:
         left_arr = None
         left_type = dtypes.dtype_to_typeclass(type(left_operand))
@@ -579,7 +615,7 @@ def _array_const_binop(
         right_shape = right_arr.shape
         storage = right_arr.storage
         arguments = [left_operand, right_arr]
-        tasklet_args = [f"({str(left_operand)})", "__in2"]
+        tasklet_args = [f"({_constant_code(left_operand)})", "__in2"]
 
     restype, casting = result_type(arguments, operator, symbols=visitor.symbol_types())
     left_cast = casting[0]
@@ -781,7 +817,7 @@ def _scalar_const_binop(
     """
     Operands are a Scalar and a Constant
     """
-    return _scalar_value_binop(visitor, sdfg, state, left_operand, right_operand, operator, opcode, str)
+    return _scalar_value_binop(visitor, sdfg, state, left_operand, right_operand, operator, opcode, _constant_code)
 
 
 def _scalar_sym_binop(

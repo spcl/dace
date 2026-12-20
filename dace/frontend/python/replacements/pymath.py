@@ -20,7 +20,7 @@ COMPLEX_TYPES = (dtypes.complex64, dtypes.complex128)
 
 
 #: The C math functions a call maps onto one-to-one, by the names that reach them.
-TRANSCENDENTALS = ("exp", "sin", "cos", "sqrt", "log", "log10")
+TRANSCENDENTALS = ("exp", "sin", "cos", "tanh", "sqrt", "log", "log10")
 
 
 def transcendental(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, input: Any, func: str, python: bool) -> Any:

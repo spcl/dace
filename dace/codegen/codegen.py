@@ -39,6 +39,7 @@ from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletCo
 from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
+from dace.transformation.passes.lower_consume import LowerConsumeScopes
 from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
 from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering
 from dace.transformation.passes.mark_simd_maps import MarkSIMDMaps
@@ -175,21 +176,12 @@ def _get_codegen_targets(sdfg: SDFG, frame: framecode.DaCeCodeGenerator):
         # Instrumentation-related query
         if isinstance(node, SDFGState):
             disp.instrumentation[node.symbol_instrument] = provider_mapping[node.symbol_instrument]
-        # MapEntry and ConsumeEntry forward ``instrument`` to their Map/Consume object
+        # MapEntry forwards ``instrument`` to its Map
         if isinstance(
             node,
-            (
-                SDFGState,
-                dace.nodes.AccessNode,
-                dace.nodes.Tasklet,
-                dace.nodes.NestedSDFG,
-                dace.nodes.MapEntry,
-                dace.nodes.ConsumeEntry,
-            ),
+            (SDFGState, dace.nodes.AccessNode, dace.nodes.Tasklet, dace.nodes.NestedSDFG, dace.nodes.MapEntry),
         ):
             disp.instrumentation[node.instrument] = provider_mapping[node.instrument]
-        elif isinstance(node, dace.nodes.ConsumeExit):
-            disp.instrumentation[node.consume.instrument] = provider_mapping[node.consume.instrument]
         elif isinstance(node, dace.nodes.MapExit):
             disp.instrumentation[node.map.instrument] = provider_mapping[node.map.instrument]
 
@@ -448,6 +440,9 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         # TODO: move earlier / into modular codegen; kept here for now to preserve legacy-test semantics.
         FixedPointPipeline([ControlFlowRaising()]).apply_pass(sdfg, {})
 
+    # Consume scopes become maps over their processing elements, so they follow map code generation on
+    # every target. Before type inference (the lowering adds tasklets) and before explicit copies.
+    LowerConsumeScopes().apply_pass(sdfg, {})
     # Data sized by a symbol that a region's incoming edge assigns can only be allocated once the region is entered.
     # A transient each branch of a conditional allocates with its own size gets a copy per branch, allocated there
     SplitLocalTransients().apply_pass(sdfg, {})
