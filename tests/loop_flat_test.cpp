@@ -21,22 +21,21 @@ int main(int argc, char **argv) {
     std::cout << "int_range test (no int range)" << std::endl;
     int sum_regression = 0, sum;
 
-    #pragma omp parallel for
+#pragma omp parallel for
     for (auto i0 = 3; i0 < 4; i0++)
         for (auto i1 = -4; i1 < 18; i1 += 2)
             for (auto i2 = 0; i2 < 10; i2 += 3) {
-                std::cout << "Thread " << omp_get_thread_num() << ": i0 = " << i0
-                    << ", i1 = " << i1 << " and i2 = " << i2 << std::endl;
+                std::cout << "Thread " << omp_get_thread_num() << ": i0 = " << i0 << ", i1 = " << i1
+                          << " and i2 = " << i2 << std::endl;
                 sum_regression += i0 * 10000 + i1 * 100 + i2;
             }
 
     std::cout << "int_range test" << std::endl;
 
-    auto range = make_range(std::make_tuple(runtime_size, 4, 1),
-                            std::make_tuple(-4, 18, 2),
+    auto range = make_range(std::make_tuple(runtime_size, 4, 1), std::make_tuple(-4, 18, 2),
                             std::make_tuple(0, 10, runtime_size));
     sum = 0;
-    #pragma omp parallel for reduction(+:sum)
+#pragma omp parallel for reduction(+ : sum)
     for (auto i = 0; i < range.size(); ++i) {
         auto i0 = range.index_value(i, 0);
         auto i1 = range.index_value(i, 1);
@@ -44,14 +43,13 @@ int main(int argc, char **argv) {
 
         sum += i0 * 10000 + i1 * 100 + i2;
 
-        #pragma omp critical
-        std::cout << "Thread " << omp_get_thread_num() << ": i0 = " << i0
-            << ", i1 = " << i1 << " and i2 = " << i2 << std::endl;
+#pragma omp critical
+        std::cout << "Thread " << omp_get_thread_num() << ": i0 = " << i0 << ", i1 = " << i1 << " and i2 = " << i2
+                  << std::endl;
     }
 
     if (sum != sum_regression) {
-        std::cout << "int_range regression failed (" << sum
-            << " != " << sum_regression << ")" << std::endl;
+        std::cout << "int_range regression failed (" << sum << " != " << sum_regression << ")" << std::endl;
         return 1;
     }
 
@@ -60,7 +58,7 @@ int main(int argc, char **argv) {
     sum = 0;
 
     typedef const_int_range<3, 4, 1, -4, 18, 2, 0, 10, 3> myrange;
-    #pragma omp parallel for reduction(+:sum)
+#pragma omp parallel for reduction(+ : sum)
     for (auto i = 0; i < myrange::size; ++i) {
         auto i0 = myrange::index_value(i, 0);
         auto i1 = myrange::index_value(i, 1);
@@ -68,15 +66,12 @@ int main(int argc, char **argv) {
 
         sum += i0 * 10000 + i1 * 100 + i2;
 
-        #pragma omp critical
-        printf("Thread %d: i0 = %d, i1 = %d, i2 = %d\n", omp_get_thread_num(), i0,
-               i1, i2);
+#pragma omp critical
+        printf("Thread %d: i0 = %d, i1 = %d, i2 = %d\n", omp_get_thread_num(), i0, i1, i2);
     }
 
-
     if (sum != sum_regression) {
-        std::cout << "const_int_range regression failed (" << sum
-            << " != " << sum_regression << ")" << std::endl;
+        std::cout << "const_int_range regression failed (" << sum << " != " << sum_regression << ")" << std::endl;
         return 2;
     }
 
@@ -86,11 +81,7 @@ int main(int argc, char **argv) {
         for (auto i1 = -4; i1 < 18; i1 += 2)
             for (auto i2 = 0; i2 < 10; i2 += 3)
                 valid_range.emplace_back(i0, i1, i2);
-    auto test_range = make_range(
-        std::make_tuple(3, 4, 1),
-        std::make_tuple(-4, 18, 2),
-        std::make_tuple(0, 10, 3)
-    );
+    auto test_range = make_range(std::make_tuple(3, 4, 1), std::make_tuple(-4, 18, 2), std::make_tuple(0, 10, 3));
     assert((int)valid_range.size() == test_range.size());
     assert(valid_range.size() == myrange::size);
     for (auto i = 0; i < test_range.size(); ++i) {
