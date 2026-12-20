@@ -452,6 +452,13 @@ def first_lift() -> ParallelizeLoops:
     return lift
 
 
+def reducing_lift() -> ParallelizeLoops:
+    """LoopToMap on every loop it accepts, and on every loop it accepts once the loop's in-place updates are WCR."""
+    lift = ParallelizeLoops(propagate=False, hold_sibling_chains=True)
+    lift.reduce_updates = True
+    return lift
+
+
 def statement_round(target: str = "cpu", peel_limit: int = 4) -> list[ppl.Pass]:
     """One round of statement normalization: IV substitution, split, privatize, invariant motion, WCR normalization,
     dead dataflow."""
@@ -689,7 +696,7 @@ def derive_parallelism(
     # Accumulators become reduction loops, then derive again.
     s += [
         (label, CollapseAccumulatorChains()),
-        (label, ParallelizeLoops(propagate=False, hold_sibling_chains=True)),
+        (label, reducing_lift()),
         (label, PrivatizeScalarsAndArrays()),
     ]
     # Inlined bodies expose in-place accumulations.
@@ -704,7 +711,7 @@ def derive_parallelism(
                     (NormalizeWCR(), False),
                 ],
                 [
-                    ParallelizeLoops(propagate=False, hold_sibling_chains=True),
+                    reducing_lift(),
                     PrivatizeScalarsAndArrays(),
                 ],
             ),
