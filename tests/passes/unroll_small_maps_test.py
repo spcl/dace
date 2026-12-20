@@ -34,7 +34,8 @@ def test_a_species_map_around_plane_work_unrolls_into_plane_maps():
     canonicalize(sdfg)
     assert UnrollSmallMaps().apply_pass(sdfg, {})
     sdfg.validate()
-    assert all(len(m.map.params) == 2 for m in top_level_maps(sdfg))
+    # Every map left is plane work; the ``jn`` sum is a reduction axis of its plane map (the owner's "always lift").
+    assert all({"NB", "KL"} <= set(map(str, m.map.range.free_symbols)) for m in top_level_maps(sdfg))
 
     rng = np.random.default_rng(0)
     qx, sol = rng.random((3, 5, 7)), rng.random((3, 5, 5, 7))
