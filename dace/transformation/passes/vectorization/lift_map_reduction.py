@@ -470,7 +470,7 @@ def lift_batched_pure_wcr(state: dace.SDFGState, info: BatchedPureWCRInfo) -> No
     buf, _ = sdfg.add_transient(f"_batched_red_buf_{acc}", bufshape, dtype, find_new_name=True)
     buf_an = state.add_access(buf)
     init_idx = ",".join(f"__b{i}" for i in range(len(bufshape)))
-    _, init_exit, _ = state.add_mapped_tasklet(
+    _, _, init_exit = state.add_mapped_tasklet(
         f"_batched_red_zero_{acc}",
         {f"__b{i}": f"0:{s}" for i, s in enumerate(bufshape)},
         {},
