@@ -43,8 +43,6 @@ UNTILED_KERNELS = frozenset(
         "bicg",
         "doitgen",
         "k3mm",
-        "syr2k",
-        "syrk",
         "trisolv",
     }
 )
