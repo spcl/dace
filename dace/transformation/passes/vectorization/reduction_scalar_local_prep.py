@@ -8,12 +8,13 @@ it enables widening: multi-element slot, associative op, loop-invariant slot.
 
 from typing import Any
 
-from dace import SDFG, data
+from dace import SDFG, data, subsets, symbolic
 from dace.dtypes import ReductionType
 from dace.frontend.operations import detect_reduction_type
 from dace.memlet import Memlet
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.state import SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
@@ -115,10 +116,12 @@ class PrepareReductionForWidening(ppl.Pass):
         map_param_set = set(map_entry.map.params)
         if any(s in map_param_set for s in (str(x) for x in write_subset.free_symbols)):
             return False
-        # A read of the accumulator inside the map scope would make this a cross-iteration
-        # recurrence, not a pure reduction -- refuse (the WCR shape normally precludes it, but guard
-        # explicitly so an aliased read is never mis-rewritten).
-        map_entry = state.entry_node(map_exit)
-        if any(e.data is not None and e.data.data == arr_node.data for e in state.out_edges(map_entry)):
-            return False
-        return True
+        # A read of the slot inside the map scope would make this a cross-iteration recurrence, not a pure
+        # reduction. A read of other elements (s118's ``a[i - j - 1]`` beside ``a[i + 1]``) is not one.
+        facts = SymbolResolver().facts_at(state, map_entry)
+        return not any(
+            e.data is not None
+            and e.data.data == arr_node.data
+            and subsets.intersects(e.data.subset, write_subset, facts) is not symbolic.Truth.FALSE
+            for e in state.in_edges(map_entry)
+        )

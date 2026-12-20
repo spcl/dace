@@ -529,6 +529,8 @@ def lift_batched_pure_wcr(state: dace.SDFGState, info: BatchedPureWCRInfo) -> No
         f"__out = {wcr_augassign_body(wcr)}",
         {"__out": Memlet(f"{acc}[{inner_slot}]")},
         external_edges=True,
+        # The fold reads the partials the Reduce wrote: a fresh read node would leave it unordered behind the Reduce.
+        input_nodes={partial: partial_an},
         output_nodes={acc: acc_node},
     )
     for mx, conn, is_in in chain_conns:
