@@ -2,7 +2,6 @@
 """SDFG canonicalization pipeline."""
 
 import contextlib
-import os
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
@@ -326,12 +325,10 @@ class _ThenIfChanged(ppl.Pass):
 CPU_DEFAULTS: dict[str, Any] = {
     "interchange_carry_with_map": True,
     "scatter_to_guarded_maps": True,
-    "normalize_loop_and_map_origin": True,
 }
 GPU_DEFAULTS: dict[str, Any] = {
     "interchange_carry_with_map": False,
     "scatter_to_guarded_maps": True,
-    "normalize_loop_and_map_origin": True,
 }
 TARGET_DEFAULTS: dict[str, dict[str, Any]] = {"cpu": CPU_DEFAULTS, "gpu": GPU_DEFAULTS}
 
@@ -527,7 +524,6 @@ def ingest(target: str) -> Stages:
 def normalize_statements(
     unroll_limit: int,
     target: str,
-    normalize_loop_and_map_origin: bool,
     peel_limit: int = 4,
 ) -> Stages:
     """Lower maps to loops, reroll/untile/unroll, statement fixpoint, perfect nesting, then SimplifyPass."""
@@ -582,8 +578,7 @@ def normalize_statements(
     s += [(label, DistributeLoops(target=target, peel_limit=peel_limit))]
     s += [(label, PatternApplyOnceEverywhere([TrivialLoopElimination()]))]
     s += [(label, MinimizeAccessStrides())]
-    if normalize_loop_and_map_origin:
-        s += [(label, NormalizeIterationDomains())]
+    s += [(label, NormalizeIterationDomains())]
     # The special cleanup after normalization.
     s += [(label, StructuralCleanup())]
     return s
@@ -869,7 +864,6 @@ def build_stages(
     peel_limit: int = DEFAULT_PEEL_LIMIT,
     interchange_carry_with_map: bool = True,
     scatter_to_guarded_maps: bool = True,
-    normalize_loop_and_map_origin: bool = True,
     assume_parallel_guards: bool = False,
     target: str = "cpu",
     lift: bool = True,
@@ -881,7 +875,7 @@ def build_stages(
     """Build the canonicalization recipe: the paper's phases in order (see the section comment above)."""
     lift, lift_copy = semantic_lifting and lift, semantic_lifting and lift_copy
     s = ingest(target)
-    s += normalize_statements(unroll_limit, target, normalize_loop_and_map_origin, peel_limit)
+    s += normalize_statements(unroll_limit, target, peel_limit)
     s += lift_semantics(lift, lift_copy, interchange_carry_with_map, target)
     s += rail()
     s += derive_parallelism(
@@ -1011,13 +1005,6 @@ class CanonicalizationPipeline(ppl.Pass):
         "it watches. Turn it on to bisect a stage that produced "
         "an invalid SDFG; the end-of-pipeline ``validate`` still catches the break either way.",
     )
-    dump_dir = properties.Property(
-        dtype=str,
-        default=None,
-        allow_none=True,
-        desc="Directory to save the SDFG into after every stage, for bisecting which stage broke it. "
-        "None (default) disables dumping entirely.",
-    )
     unroll_limit = properties.Property(
         dtype=int,
         default=0,
@@ -1038,13 +1025,6 @@ class CanonicalizationPipeline(ppl.Pass):
         dtype=bool,
         default=True,
         desc="Run ScatterToGuardedMaps in derive_parallelism to lift scatter loops with a sort-based guard.",
-    )
-    normalize_loop_and_map_origin = properties.Property(
-        dtype=bool,
-        default=True,
-        desc="Run NormalizeIterationDomains at the end of normalize_statements, rebasing every Map range / "
-        "LoopRegion counter to a 0-based begin while keeping the stride, so every later phase sees 0-based "
-        "loops (a Fortran 1:n loop as 0:n-1). On by default on both targets (see CPU_DEFAULTS).",
     )
     wavefront = properties.Property(
         dtype=bool,
@@ -1094,13 +1074,11 @@ class CanonicalizationPipeline(ppl.Pass):
         target: str = "cpu",
         interchange_carry_with_map: bool | None = None,
         scatter_to_guarded_maps: bool | None = None,
-        normalize_loop_and_map_origin: bool | None = None,
         assume_parallel_guards: bool = False,
         specialize_constants: dict[str, int] | None = None,
         lift: bool = True,
         lift_copy: bool = False,
         semantic_lifting: bool = True,
-        dump_dir: str | None = None,
         stages: Sequence[str] | None = None,
         wavefront: bool = True,
     ) -> None:
@@ -1108,7 +1086,6 @@ class CanonicalizationPipeline(ppl.Pass):
             raise ValueError(f"target must be one of {sorted(TARGET_DEFAULTS)}; got {target!r}")
         self.validate = validate
         self.validate_all = validate_all
-        self.dump_dir = dump_dir
         self.unroll_limit = unroll_limit
         self.target = target
         # Per-target knobs: ``None`` -> preset; explicit value overrides preset.
@@ -1118,9 +1095,6 @@ class CanonicalizationPipeline(ppl.Pass):
         )
         self.scatter_to_guarded_maps = _resolve_target_default(
             target, "scatter_to_guarded_maps", scatter_to_guarded_maps, fallback=True
-        )
-        self.normalize_loop_and_map_origin = _resolve_target_default(
-            target, "normalize_loop_and_map_origin", normalize_loop_and_map_origin, fallback=True
         )
         self.assume_parallel_guards = assume_parallel_guards
         self.lift = lift
@@ -1146,7 +1120,6 @@ class CanonicalizationPipeline(ppl.Pass):
             peel_limit=self.peel_limit,
             interchange_carry_with_map=self.interchange_carry_with_map,
             scatter_to_guarded_maps=self.scatter_to_guarded_maps,
-            normalize_loop_and_map_origin=self.normalize_loop_and_map_origin,
             assume_parallel_guards=self.assume_parallel_guards,
             target=self.target,
             lift=self.lift,
@@ -1177,9 +1150,6 @@ class CanonicalizationPipeline(ppl.Pass):
                 raise ValueError(f"unknown canonicalization stage label(s): {unknown}")
             wanted = OrderedSet(self.stages)
             stages = [(label, unit) for label, unit in stages if label in wanted]
-        if self.dump_dir:
-            os.makedirs(self.dump_dir, exist_ok=True)
-            sdfg.save(os.path.join(self.dump_dir, "000_input.sdfgz"), compress=True)
         # Settled units skip until a unit touches the graph again.
         settled = Settled()
         recorder = canon_stats.of(sdfg)
@@ -1212,11 +1182,6 @@ class CanonicalizationPipeline(ppl.Pass):
             # apply_pass returns non-None iff it modified the SDFG, so an unchanged SDFG needs no re-validation
             if self.validate_all and result is not None and not is_pipeline:
                 sdfg.validate()
-            # Dump every stage: no-change stages can still have rewritten the graph.
-            if self.dump_dir:
-                sdfg.save(
-                    os.path.join(self.dump_dir, f"{index:03d}_{label}_{type(unit).__name__}.sdfgz"), compress=True
-                )
         disable_openmp_sections(sdfg)
         equalize(sdfg)
         FloatToDiscreteFlow().apply_pass(sdfg, {})
@@ -1240,13 +1205,11 @@ def canonicalize(
     target: str = "cpu",
     interchange_carry_with_map: bool | None = None,
     scatter_to_guarded_maps: bool | None = None,
-    normalize_loop_and_map_origin: bool | None = None,
     assume_parallel_guards: bool = False,
     specialize_constants: dict[str, int] | None = None,
     lift: bool = True,
     lift_copy: bool = False,
     semantic_lifting: bool = True,
-    dump_dir: str | None = None,
     stages: Sequence[str] | None = None,
     nonnegative_symbols: Iterable[str] | None = None,
     stats: dict | str | None = None,
@@ -1267,13 +1230,11 @@ def canonicalize(
         target,
         interchange_carry_with_map,
         scatter_to_guarded_maps,
-        normalize_loop_and_map_origin,
         assume_parallel_guards,
         specialize_constants,
         lift,
         lift_copy,
         semantic_lifting,
-        dump_dir,
         stages,
         wavefront,
     )
@@ -1306,13 +1267,11 @@ def canonicalize_under_authority(
     target: str,
     interchange_carry_with_map: bool | None,
     scatter_to_guarded_maps: bool | None,
-    normalize_loop_and_map_origin: bool | None,
     assume_parallel_guards: bool,
     specialize_constants: dict[str, int] | None,
     lift: bool,
     lift_copy: bool,
     semantic_lifting: bool,
-    dump_dir: str | None,
     stages: Sequence[str] | None = None,
     wavefront: bool = True,
 ) -> SDFG:
@@ -1326,13 +1285,11 @@ def canonicalize_under_authority(
             target=target,
             interchange_carry_with_map=interchange_carry_with_map,
             scatter_to_guarded_maps=scatter_to_guarded_maps,
-            normalize_loop_and_map_origin=normalize_loop_and_map_origin,
             assume_parallel_guards=assume_parallel_guards,
             specialize_constants=specialize_constants,
             lift=lift,
             lift_copy=lift_copy,
             semantic_lifting=semantic_lifting,
-            dump_dir=dump_dir,
             stages=stages,
             wavefront=wavefront,
         ).apply_pass(sdfg, {})

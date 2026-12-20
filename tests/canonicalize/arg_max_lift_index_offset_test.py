@@ -53,11 +53,10 @@ def loops(sdfg: dace.SDFG) -> int:
 
 
 # Reproducer: LiftReductions took only idx := i, so after NormalizeLoopAndMapOrigin (idx := _loop_it_0 + 1, a[_loop_it_0 + 1]) the TSVC argmax loops stayed sequential (s315/s318, induction_variable_corpus s318, CI 5b74516f70)
-@pytest.mark.parametrize("origin", [False, True])
 @pytest.mark.parametrize("program", [argmax_from_one, abs_argmax_from_one])
-def test_an_argmax_from_one_lifts_with_either_origin(program, origin: bool):
+def test_an_argmax_from_one_lifts_with_its_origin_normalized(program):
     sdfg = program.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, normalize_loop_and_map_origin=origin)
+    canonicalize(sdfg, validate=True)
     assert loops(sdfg) == 0 and any(isinstance(n, ArgReduce) for n, owner in sdfg.all_nodes_recursive())
     a = np.random.default_rng(7).standard_normal(37)
     value, index = np.zeros(1), np.zeros(1, dtype=np.int64)
@@ -66,10 +65,9 @@ def test_an_argmax_from_one_lifts_with_either_origin(program, origin: bool):
     assert index[0] == int(np.argmax(keys)) and value[0] == keys.max()
 
 
-@pytest.mark.parametrize("origin", [False, True])
-def test_a_last_position_from_two_lifts_with_either_origin(origin: bool):
+def test_a_last_position_from_two_lifts_with_its_origin_normalized():
     sdfg = last_negative_from_two.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, normalize_loop_and_map_origin=origin)
+    canonicalize(sdfg, validate=True)
     assert loops(sdfg) == 0
     for a in (np.random.default_rng(3).standard_normal(29), np.abs(np.random.default_rng(4).standard_normal(29))):
         b = np.zeros(1, dtype=np.int64)
@@ -90,7 +88,6 @@ def test_a_flag_is_no_index_offset(rhs: str) -> None:
 if __name__ == "__main__":
     test_a_flag_is_no_index_offset("not done")
     test_a_flag_is_no_index_offset("i > 3")
-    for origin in (False, True):
-        test_an_argmax_from_one_lifts_with_either_origin(argmax_from_one, origin)
-        test_an_argmax_from_one_lifts_with_either_origin(abs_argmax_from_one, origin)
-        test_a_last_position_from_two_lifts_with_either_origin(origin)
+    test_an_argmax_from_one_lifts_with_its_origin_normalized(argmax_from_one)
+    test_an_argmax_from_one_lifts_with_its_origin_normalized(abs_argmax_from_one)
+    test_a_last_position_from_two_lifts_with_its_origin_normalized()
