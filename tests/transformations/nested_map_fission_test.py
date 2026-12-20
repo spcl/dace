@@ -521,6 +521,43 @@ def test_library_node_beside_the_children_refuses():
     assert not NestedMapFission.can_be_applied_to(sdfg, parent_entry=entry)
 
 
+def test_a_map_local_transient_beside_the_nested_sdfg_refuses():
+    """A transient the parent map's iterations keep to themselves reaches the NestedSDFG through access nodes
+    inside the scope, ordered after the entry and before the exit by empty memlets. Those are no entry or exit
+    plumbing: a copy of the parent map could not wire them (CloudSC's ``zdtdp`` left copies with unreachable
+    exits)."""
+    inner = SDFG("inner")
+    inner.add_array("x", [3], dace.float64)
+    inner.add_array("y", [3], dace.float64)
+    inner.add_array("t", [1], dace.float64)
+    state = inner.add_state("body", is_start_block=True)
+    for out, subset in (("t", "0"), ("y", "j")):
+        state.add_mapped_tasklet(
+            "child",
+            {"j": "0:1" if out == "t" else "0:3"},
+            {"a": mm.Memlet("x[j]")},
+            "b = a",
+            {"b": mm.Memlet(f"{out}[{subset}]")},
+            external_edges=True,
+        )
+
+    sdfg = SDFG("map_local_transient")
+    sdfg.add_array("x", [3, 3], dace.float64)
+    sdfg.add_array("y", [3, 3], dace.float64)
+    sdfg.add_array("t", [1], dace.float64, transient=True)
+    outer = sdfg.add_state("outer", is_start_block=True)
+    entry, exit_ = outer.add_map("parent", {"i": "0:3"})
+    nested = outer.add_nested_sdfg(inner, {"x": None, "t": None}, {"y": None, "t": None})
+    outer.add_memlet_path(outer.add_read("x"), entry, nested, dst_conn="x", memlet=mm.Memlet("x[i, 0:3]"))
+    outer.add_memlet_path(nested, exit_, outer.add_write("y"), src_conn="y", memlet=mm.Memlet("y[i, 0:3]"))
+    local_in, local_out = outer.add_access("t"), outer.add_access("t")
+    outer.add_nedge(entry, local_in, mm.Memlet())
+    outer.add_edge(local_in, None, nested, "t", mm.Memlet("t[0]"))
+    outer.add_edge(nested, "t", local_out, None, mm.Memlet("t[0]"))
+    outer.add_nedge(local_out, exit_, mm.Memlet())
+    assert not NestedMapFission.can_be_applied_to(sdfg, parent_entry=entry)
+
+
 def _copied_out_children(chained: bool):
     """``for j in map: b[j] = 2 * a[j]; d[j] = 3 * (b if chained else c)[j]``, each statement a bare
     tasklet whose result reaches its container through a transient and a copy -- the frontend shape
@@ -641,6 +678,7 @@ if __name__ == "__main__":
     test_velocity_for_it_35_pattern_fissions_into_two_parents()
     test_pln_on_parent_inside_nested_sdfg_must_use_owning_sdfg()
     test_library_node_beside_the_children_refuses()
+    test_a_map_local_transient_beside_the_nested_sdfg_refuses()
     test_a_result_written_through_a_copy_survives_the_fission()
     test_a_container_written_through_a_copy_orders_its_reader_after_it()
     test_a_copy_beside_the_children_survives()

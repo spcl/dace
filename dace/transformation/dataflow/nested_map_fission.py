@@ -255,11 +255,12 @@ def _direct_io_access_nodes(graph: SDFGState, pe: nodes.MapEntry, px: nodes.MapE
     :returns: The set of directly-wired ``AccessNode`` s.
     """
     direct: set[nodes.Node] = set()
+    # An empty memlet only orders a map-local access node after the entry or before the exit: no plumbing
     for e in graph.out_edges(pe):
-        if isinstance(e.dst, nodes.AccessNode):
+        if isinstance(e.dst, nodes.AccessNode) and not e.data.is_empty():
             direct.add(e.dst)
     for e in graph.in_edges(px):
-        if isinstance(e.src, nodes.AccessNode):
+        if isinstance(e.src, nodes.AccessNode) and not e.data.is_empty():
             direct.add(e.src)
     return direct
 
