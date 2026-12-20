@@ -74,6 +74,21 @@ def _map_body_has_data_dependent_wcr(graph: SDFGState, map_entry: nodes.MapEntry
     return False
 
 
+def proven_beyond_loops(state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Whether ``entry``'s parallelism is a proof LoopToMap cannot redo on the lowered loop: a proof named by its hint
+    (a wavefront front or tile column, the skew's proof), a range read from data, a reduction scattered through a
+    computed index, or a reduction the program declares at the map's exit."""
+    return (
+        (entry.specialization_hint or "").startswith(EXTERNAL_PROOFS)
+        # The loop's bounds would be no integers fixed before it, which no proof analyzes
+        or any(not conn.startswith("IN_") for conn in entry.in_connectors)
+        # A computed index (``np.add.at``) has no affine accumulator to re-prove
+        or _map_body_has_data_dependent_wcr(state, entry)
+        # The boundary form a lift would make
+        or any(e.data.wcr is not None for e in state.out_edges(state.exit_node(entry)))
+    )
+
+
 @properties.make_properties
 class MapToForLoop(transformation.SingleStateTransformation):
     """Implements the Map to for-loop transformation.
@@ -104,7 +119,7 @@ class MapToForLoop(transformation.SingleStateTransformation):
         default=False,
         desc="Refuse a map whose parallelism LoopToMap cannot prove again on the lowered loop: one lifted on a "
         "proof named by its hint (a wavefront front or tile column, the skew's proof), one whose range reads data, "
-        "and one whose body scatters a reduction through a data-dependent index.",
+        "one whose body scatters a reduction through a data-dependent index, and one that reduces at its exit.",
     )
 
     inline_freed = properties.Property(
@@ -127,15 +142,7 @@ class MapToForLoop(transformation.SingleStateTransformation):
         if len(self.map_entry.map.params) > 1:
             return False
 
-        if self.keep_external_proofs and (self.map_entry.specialization_hint or "").startswith(EXTERNAL_PROOFS):
-            return False
-
-        if self.keep_external_proofs and (
-            # A range read from data: the loop's bounds are no integers fixed before it, which no proof analyzes
-            any(not conn.startswith("IN_") for conn in self.map_entry.in_connectors)
-            # A reduction scattered through a computed index (``np.add.at``) has no affine accumulator to re-prove
-            or _map_body_has_data_dependent_wcr(graph, self.map_entry)
-        ):
+        if self.keep_external_proofs and proven_beyond_loops(graph, self.map_entry):
             return False
 
         return True

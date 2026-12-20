@@ -7,7 +7,7 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, data, properties, symbolic
+from dace import SDFG, data, nodes, properties, symbolic
 from dace.libraries.fft.hermitian import MarkHermitianInputs
 from dace.sdfg.state import ControlFlowRegion
 from dace.sdfg.utils import specialize_scalars, specialize_symbols
@@ -15,7 +15,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_expansion import MapExpansion
-from dace.transformation.dataflow.map_for_loop import MapToForLoop
+from dace.transformation.dataflow.map_for_loop import MapToForLoop, proven_beyond_loops
 from dace.transformation.dataflow.mapreduce import MapReduceFusion, MapWCRFusion
 from dace.transformation.dataflow.redundant_array import RedundantArray, RedundantMapReadCopy
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
@@ -233,6 +233,32 @@ class DeadStateEliminationEverywhere(ppl.Pass):
 
 @properties.make_properties
 @transformation.explicit_cf_compatible
+class ExpandLoweredMaps(ppl.Pass):
+    """One map per dimension for every map the lowering takes, so each dimension lowers to its own loop; a map whose
+    proof no loop redoes (:func:`proven_beyond_loops`) stays whole."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Scopes | ppl.Modifies.Nodes | ppl.Modifies.Memlets
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return bool(modified & ppl.Modifies.Scopes)
+
+    def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
+        return []
+
+    def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
+        expanded = 0
+        for sd in sdfg.all_sdfgs_recursive():
+            for state in sd.states():
+                for entry in [n for n in state.nodes() if isinstance(n, nodes.MapEntry) and len(n.map.params) > 1]:
+                    if not proven_beyond_loops(state, entry):
+                        MapExpansion.apply_to(sd, map_entry=entry, verify=False)
+                        expanded += 1
+        return expanded or None
+
+
 class StructuralCleanup(ppl.Pass):
     """The between-phase structural cleanup, as ONE unit: tidy symbols, then the state machine; never
     ``SimplifyPass`` mid-pipeline."""
@@ -542,7 +568,7 @@ def normalize_statements(
     s += [(label, ForwardValues())]
     s += [
         # One map per dimension, so every dimension lowers to its own loop.
-        (label, PatternApplyOnceEverywhere([MapExpansion()], state_local=True)),
+        (label, ExpandLoweredMaps()),
         (label, PatternApplyOnceEverywhere([lower_maps], state_local=True)),
         (label, PruneAndInlineNestedSDFGs(multistate=True)),
         # Maps are loops now: every update is plain, and ParallelizeLoops makes the WCR again where a map needs it.
@@ -706,6 +732,8 @@ def derive_parallelism(
                 [
                     *[(unit, isinstance(unit, PruneAndInlineNestedSDFGs)) for _, unit in _inline_single_state(label)],
                     (StructuralCleanup(), False),
+                    # A map the program declares reducing keeps its WCR: it moves to the map boundary, as a lift's does.
+                    (NormalizeWCR(), False),
                 ],
                 [
                     reducing_lift(),
