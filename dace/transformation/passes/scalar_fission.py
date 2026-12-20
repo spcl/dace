@@ -692,9 +692,16 @@ class ScalarFission(ppl.Pass):
         :return: A dictionary mapping the original name to a set of all new names created for each data container.
         """
         results: dict[str, set[str]] = defaultdict(lambda: set())
+        scopes: dict[int, ap.WriteScopeDict] = pipeline_results[self.shadow_analysis().__name__]
+        # The analysis spans the SDFG tree. Children first: a child renames only its own transients, and a parent's
+        # rename reaches a child only through connectors, whose inner containers are not transient.
+        for nested in reversed(list(sdfg.all_sdfgs_recursive())):
+            if nested.cfg_id in scopes:
+                self.fission_sdfg(nested, scopes[nested.cfg_id], results)
+        return results
 
-        shadow_scope_dict: ap.WriteScopeDict = pipeline_results[self.shadow_analysis().__name__][sdfg.cfg_id]
-
+    def fission_sdfg(self, sdfg: SDFG, shadow_scope_dict: ap.WriteScopeDict, results: dict[str, set[str]]) -> None:
+        """Version the containers of one SDFG of the tree, recording new names in ``results``."""
         # A loop header (init, condition, update) READS every data container it names, at points
         # the write-shadow analysis does not model, so fission would rename the writer and orphan
         # the header's reference. Leave such scalars untouched. A branch condition is modelled: it
@@ -803,7 +810,6 @@ class ScalarFission(ppl.Pass):
                     # arrays catalog, inner accesses + memlets, symbol_mapping.
                     rename_into_nested_sdfgs(affected_states, name, newname)
                     results[name].add(newname)
-        return results
 
     def report(self, pass_retval: Any) -> str | None:
         return f"Renamed {len(pass_retval)} scalars: {pass_retval}."

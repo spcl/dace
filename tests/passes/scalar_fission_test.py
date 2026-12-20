@@ -5,10 +5,11 @@ import numpy as np
 import pytest
 
 import dace
+from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.scalar_fission import ScalarFission, rename_access
+from dace.transformation.passes.scalar_fission import PrivatizeScalars, ScalarFission, rename_access
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.passes.simplification.prune_empty_conditional_branches import PruneEmptyConditionalBranches
 
@@ -1044,6 +1045,50 @@ def test_scalar_written_in_every_branch_is_private_to_each_loop():
     assert np.array_equal(C, np.where(A > 0.25, 3.0, A))
 
 
+def test_a_scalar_private_to_each_branch_of_a_nested_sdfg_is_versioned():
+    """The fission covers every SDFG of the tree: a nested SDFG whose two branches each write ``s`` before reading it
+    in a map gets one version per branch (CloudSC's ``zdtdp``, which a later nesting of each branch's map could not
+    keep local while both branches shared the name)."""
+    inner = dace.SDFG("inner")
+    inner.add_array("out", [8], dace.float64)
+    inner.add_scalar("c", dace.int32)
+    inner.add_scalar("s", dace.float64, transient=True)
+    guard = ConditionalBlock("guard")
+    inner.add_node(guard, is_start_block=True)
+    for k, cond in enumerate(("c > 0", None)):
+        branch = ControlFlowRegion(f"branch_{k}")
+        guard.add_branch(CodeBlock(cond) if cond else None, branch)
+        state = branch.add_state("body", is_start_block=True)
+        entry, exit_ = state.add_map("m", {"i": "0:8"})
+        produce = state.add_tasklet("produce", {}, {"o"}, f"o = {k}.0 + i")
+        consume = state.add_tasklet("consume", {"a"}, {"o"}, "o = a * 2")
+        value = state.add_access("s")
+        state.add_nedge(entry, produce, dace.Memlet())
+        state.add_edge(produce, "o", value, None, dace.Memlet("s[0]"))
+        state.add_edge(value, None, consume, "a", dace.Memlet("s[0]"))
+        state.add_memlet_path(consume, exit_, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[i]"))
+
+    sdfg = dace.SDFG("nested_branch_scalars")
+    sdfg.add_array("out", [8], dace.float64)
+    sdfg.add_scalar("c", dace.int32)
+    outer = sdfg.add_state("outer", is_start_block=True)
+    nested = outer.add_nested_sdfg(inner, {"c": None}, {"out": None})
+    outer.add_edge(outer.add_read("c"), None, nested, "c", dace.Memlet("c[0]"))
+    outer.add_edge(nested, "out", outer.add_write("out"), None, dace.Memlet("out[0:8]"))
+    sdfg.validate()
+
+    PrivatizeScalars().apply_pass(sdfg, {})
+    names = [node.data for state in inner.states() for node in state.data_nodes() if node.data.startswith("s")]
+    assert len(names) == 2 and len(set(names)) == 2, names
+    sdfg.validate()
+
+    out = np.zeros(8)
+    sdfg(out=out, c=np.int32(1))
+    assert np.allclose(out, 2 * np.arange(8))
+    sdfg(out=out, c=np.int32(0))
+    assert np.allclose(out, 2 * (1.0 + np.arange(8)))
+
+
 if __name__ == "__main__":
     test_scalar_written_in_every_branch_is_private_to_each_loop()
     test_scalar_fission(False)
@@ -1057,3 +1102,4 @@ if __name__ == "__main__":
     test_rename_access_follows_an_earlier_version()
     test_scalar_read_by_a_branch_condition_is_private_to_each_loop()
     test_an_access_in_two_write_scopes_leaves_the_scalar_whole()
+    test_a_scalar_private_to_each_branch_of_a_nested_sdfg_is_versioned()
