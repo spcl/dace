@@ -926,14 +926,14 @@ def seidel_reference(A, nsteps, n):
 
 def test_seidel_2d_ij_wavefront_skews_with_rebased_origins():
     """seidel_2d's ``(i, j)`` nest -- the slice-vectorized row update (maps) beside the in-row scan (a loop) --
-    skews as the statement chain it is, with ``normalize_loop_and_map_origin`` rebasing every range to 0 first.
+    skews as the statement chain it is, with every range rebased to 0 first.
     Run against the sequential reference: a structural count alone is also met by an unsound rewrite."""
     n, steps = 12, 4
     rng = np.random.default_rng(2026)
     a0 = rng.standard_normal((n, n))
 
     on = seidel_2d_npbench.to_sdfg(simplify=True)
-    canonicalize(on, validate=False, normalize_loop_and_map_origin=True, **CPU_PARAMS)
+    canonicalize(on, validate=False, **CPU_PARAMS)
     assert_tiled_seidel_wavefront(on, "cpu")
 
     finalized = finalize_for_target(on, "cpu")
