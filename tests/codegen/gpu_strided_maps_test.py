@@ -7,6 +7,8 @@ import pytest
 import dace
 
 N = dace.symbol("N")
+ENTRIES = dace.symbol("ENTRIES")
+SCRATCH = dace.symbol("SCRATCH", positive=True)
 TB = dace.ScheduleType.GPU_ThreadBlock
 WIDTH = 1000  # Wider than any thread block, and not a multiple of one
 
@@ -94,6 +96,39 @@ def test_block_strided_dynamic_range():
     for r in range(rows):
         expected[r, :32] = -1
         expected[r, : counts[r]] = A[r, : counts[r]] * 2
+    assert np.allclose(cp.asnumpy(out), expected)
+
+
+@dace.program
+def rows_with_scratch(offsets: dace.int32[N + 1], out: dace.float64[ENTRIES]):
+    for i in dace.map[0:N]:
+        for j in dace.map[offsets[i] : offsets[i + 1]] @ TB:  # A range that depends on data
+            scratch = dace.ndarray([SCRATCH], dtype=dace.float64, storage=dace.StorageType.Register)
+            for k in range(SCRATCH):
+                scratch[k] = j + k
+            total = 0.0
+            for k in range(SCRATCH):
+                total += scratch[k]
+            out[j] = total
+
+
+@pytest.mark.gpu
+def test_block_strided_moves_arrays_per_thread():
+    """An array that moves out of the kernel gets one slice per thread of a strided map, not one per iteration, whose
+    number is unknown when the kernel is launched."""
+    sdfg = rows_with_scratch.to_sdfg(simplify=True)
+    _to_gpu(sdfg, ["i"], [64, 1, 1])
+    _mark_strided(sdfg, ["j"])
+    assert "aligned_new_array" not in _code(sdfg)  # Not allocated on the heap by every iteration
+
+    import cupy as cp  # Only GPU tests use CuPy
+
+    scratch_size = 20
+    offsets = np.cumsum([0, 3, 200, 0, 65, 500, 64]).astype(np.int32)
+    entries = int(offsets[-1])
+    out = cp.zeros(entries)
+    sdfg(offsets=cp.asarray(offsets), out=out, N=len(offsets) - 1, ENTRIES=entries, SCRATCH=scratch_size)
+    expected = np.arange(entries) * scratch_size + scratch_size * (scratch_size - 1) / 2
     assert np.allclose(cp.asnumpy(out), expected)
 
 
@@ -193,6 +228,7 @@ def test_strided_map_outside_gpu_raises():
 if __name__ == "__main__":
     test_block_strided_maps()
     test_block_strided_dynamic_range()
+    test_block_strided_moves_arrays_per_thread()
     test_block_strided_accumulates_per_thread()
     test_block_strided_moving_updates()
     test_grid_strided_map()
