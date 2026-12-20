@@ -1215,12 +1215,10 @@ def canonicalize(
     stats: dict | str | None = None,
     wavefront: bool = True,
     guards: bool = True,
-    smt: bool = True,
 ) -> SDFG:
     """Canonicalize ``sdfg`` in place and return it.
 
     :param guards: Version a loop behind a runtime entry guard when a premise is not declared but can be checked.
-    :param smt: Ask z3 (when installed) to decide dependences the symbolic tests leave open.
     """
     arguments = (
         validate,
@@ -1240,7 +1238,7 @@ def canonicalize(
     )
     recorder = canon_stats.CanonStats(sdfg.name) if stats is not None else None
     recording = recorder.recording(sdfg) if recorder is not None else contextlib.nullcontext()
-    with recording, options.canonicalize_options(guards=guards, smt=smt):
+    with recording, options.canonicalize_options(guards=guards):
         if nonnegative_symbols is not None:
             declare_nonnegative_symbols(sdfg, nonnegative_symbols)
         InferPremises().apply_pass(sdfg, {})
