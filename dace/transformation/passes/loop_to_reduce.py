@@ -55,6 +55,7 @@ from dace.transformation.passes.analysis.recurrence import extreme_wcr, guarded_
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.loop_fission import LoopFission, single_compute_state
+from dace.transformation.passes.parallelization.facts import SolverFacts
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, rescuing_wcr
 
 #: The WCR of each update operator a ``Reduce`` folds: ``AugAssignToWCR.increment``'s, except subtraction, which is no
@@ -458,19 +459,38 @@ def only_read_modify_written(loop: ControlFlowRegion, name: str) -> bool:
         return False
     states = list(loop.states())
     writes, reads, names = rmw_edges(states, frozenset({name}))
-    if name not in names:
-        return False
     accesses = [(state, node) for state in states for node in state.data_nodes() if node.data == name]
-    if any(id(e) not in writes and e.data.wcr is None for state, node in accesses for e in data_in_edges(state, node)):
+    # An update in the body of a map lifted before: a nest that reads and writes ``name`` only to update it
+    nested = {id(e) for state, node in accesses for e in data_in_edges(state, node) if nested_update(state, e)}
+    if name not in names and not nested:
+        return False
+    if any(
+        id(e) not in writes and id(e) not in nested and e.data.wcr is None
+        for state, node in accesses
+        for e in data_in_edges(state, node)
+    ):
         return False
     stored = [e.data.get_dst_subset(e, state) for state, node in accesses for e in data_in_edges(state, node)]
     for state, node in accesses:
         for read in data_out_edges(state, node):
-            if id(read) in reads and read_by_its_update(state, read, name):
+            into_nests = all(isinstance(leaf.dst, nodes.NestedSDFG) for leaf in state.memlet_tree(read).leaves())
+            if (id(read) in reads or into_nests) and read_by_its_update(state, read, name):
                 continue
             if not apart_across_iterations(loop, read.data.get_src_subset(read, state), stored):
                 return False
     return True
+
+
+def nested_update(state: SDFGState, write: gr.MultiConnectorEdge[mm.Memlet]) -> bool:
+    """Whether ``write`` comes from a nested SDFG that reads the container under the same connector and only updates
+    it there."""
+    first = state.memlet_path(write)[0]
+    nest, conn = first.src, first.src_conn
+    return (
+        isinstance(nest, nodes.NestedSDFG)
+        and conn in nest.in_connectors
+        and (only_read_modify_written(nest.sdfg, conn) or updates_apart_from_the_rest(nest, conn))
+    )
 
 
 def apart_across_iterations(loop: ControlFlowRegion, read: subsets.Subset, stored: list[subsets.Subset]) -> bool:
@@ -485,7 +505,11 @@ def apart_across_iterations(loop: ControlFlowRegion, read: subsets.Subset, store
     if start is None or end is None or step is None:
         return False
     itersym, varying = symbolic.pystr_to_symbolic(loop.loop_variable), loop_varying_symbols(loop)
-    return all(smt_proves_disjoint_boxes(read, store, itersym, start, end, step, varying) for store in stored)
+    # The enclosing loops' ranges bound the indices the iterations share (``A[k, j]`` meets ``A[i, j]`` only if k = i).
+    facts = SolverFacts(loop, SymbolResolver().facts_at(loop), varying)
+    return all(
+        smt_proves_disjoint_boxes(read, store, itersym, start, end, step, varying, facts=facts) for store in stored
+    )
 
 
 def read_by_its_update(state: SDFGState, read: gr.MultiConnectorEdge[mm.Memlet], name: str) -> bool:
@@ -1151,7 +1175,6 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
 def _lift(parent: ControlFlowRegion, loop: LoopRegion, info: _Reduction):
     """Replace ``loop`` with a ``Reduce`` into its data accumulator or a seeded symbol temporary."""
     root = _owner_sdfg(parent)
-    facts = root.facts()
     fsyms = set(root.free_symbols)
 
     was_start = parent.start_block is loop

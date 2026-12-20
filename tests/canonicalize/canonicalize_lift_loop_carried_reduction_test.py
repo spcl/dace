@@ -253,16 +253,16 @@ def test_contour_pattern_product_reduction():
     assert np.allclose(P, ref)
 
 
-def test_refuses_symbolic_sizes():
-    """The lift's payoff depends on the inner-map size vs the machine -- undecidable for a
-    SYMBOLIC extent, where lifting usually regresses (measured 3-4x slower past the crossover;
-    see ``bounds_are_concrete``). With symbolic
-    ``KK/NR/NM`` the reduction axis must stay SEQUENTIAL (parallel inner map only). The concrete
-    counterpart ``test_contour_pattern_sum_reduction`` -- same kernel, sizes substituted --
-    confirms it fully parallelizes once the sizes are known, so the residual loop here is the
-    size guard, not a matching failure."""
-    sym = canon_full(contour_sum)  # KK, NR, NM left symbolic -- no substitution
-    assert residual_loops(sym) >= 1, "symbolic-size reduction axis must stay sequential (lift refused)"
+def test_symbolic_sizes_lift_the_reduction_axis():
+    """With symbolic ``KK/NR/NM`` the reduction axis lifts as it does with the sizes known: the lift carries no cost
+    rule, so the outer loop becomes a map whose update is a WCR at its boundary, and the sum stays exact."""
+    sdfg = canon_full(contour_sum)  # KK, NR, NM left symbolic -- no substitution
+    assert residual_loops(sdfg) == 0
+    kk, nr, nm = 5, 3, 4
+    B = np.random.default_rng(4).standard_normal((kk, nr, nm))
+    P = np.zeros((nr, nm))
+    sdfg(B=B.copy(), P=P, KK=kk, NR=nr, NM=nm)
+    assert np.allclose(P, (B * B).sum(axis=0))
 
 
 def restore_omp_threads(previous: str | None) -> None:

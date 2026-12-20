@@ -486,10 +486,13 @@ def zeros_then_recurrence_short_of_the_end(a: dace.float64[N, N], out: dace.floa
 
 
 def fill_map_rows(sdfg: dace.SDFG) -> list[str]:
+    """The subsets the ``np.zeros`` fill maps write, found by their ``_numpy_full_`` tasklet: a map lowered to a loop
+    and lifted again keeps its body, not its label."""
     return [
         str(state.out_edges(state.exit_node(n))[0].data.subset)
         for n, state in sdfg.all_nodes_recursive()
-        if isinstance(n, dace.nodes.MapEntry) and "full" in n.label
+        if isinstance(n, dace.nodes.MapEntry)
+        and any(isinstance(c, dace.nodes.Tasklet) and "full" in c.label for c in state.scope_children()[n])
     ]
 
 

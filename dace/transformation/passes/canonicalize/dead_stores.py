@@ -285,6 +285,11 @@ def folds_onto(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
     return isinstance(writer, Reduce) and writer.identity is None
 
 
+def reads_into_scope(state: SDFGState, entry: nodes.MapEntry, name: str) -> bool:
+    """Whether the scope of ``entry`` reads ``name``."""
+    return any(not edge.data.is_empty() and edge.data.data == name for edge in state.in_edges(entry))
+
+
 def covers_every_element(
     state: SDFGState,
     written: nodes.AccessNode,
@@ -311,7 +316,8 @@ def covers_every_element(
     if len(inner) != 1 or inner[0].data.dynamic or analysis.resolved_at_leaf(inner[0]) or inner[0].data.subset is None:
         return False
     # A dynamic or nested write covers only when the nest stores on every execution.
-    nest_reads = reads if cross_state else None
+    # In the fill's own state only a nest that does not read the container: one that does may read the fill.
+    nest_reads = reads if cross_state or not reads_into_scope(state, entry, written.data) else None
     if any(not nested_leaf_covers(e, desc, nest_reads, written.data) for e in state.memlet_tree(inner[0]).leaves()):
         return False
     ranges = dict(zip(entry.map.params, entry.map.range.ranges))

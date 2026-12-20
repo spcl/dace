@@ -46,7 +46,7 @@ def layout(sdfg: dace.SDFG) -> list:
 def lowering(state_local: bool) -> PatternApplyOnceEverywhere:
     """The canonicalization ``lower`` stage, with or without ``state_local``."""
     xform = MapToForLoop()
-    xform.keep_reductions_parallel = True
+    xform.keep_external_proofs = True
     return PatternApplyOnceEverywhere([xform], validate=False, state_local=state_local)
 
 

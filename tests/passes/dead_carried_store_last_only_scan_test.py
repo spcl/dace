@@ -200,8 +200,13 @@ def test_independent_row_scans_keep_only_each_rows_last_store():
     reference = row_scans_read_at_last.to_sdfg(simplify=True)
     reference.name = f"{reference.name}_reference"
     sdfg = row_scans_read_at_last.to_sdfg(simplify=True)
-    assert _apply(sdfg) == 1
+    # The last store of each row sinks, then the zero fill goes: the sunk stores overwrite every element read.
+    assert _apply(sdfg) == 2
     assert count_scan_stores_in_loops(sdfg) == 0
+    writers = sum(
+        state.in_degree(node) for state in sdfg.states() for node in state.data_nodes() if node.data == "scan"
+    )
+    assert writers == 1
     sdfg.validate()
     a = np.random.default_rng(42).random((7, 5))
     out, expected = np.zeros(7), np.zeros(7)

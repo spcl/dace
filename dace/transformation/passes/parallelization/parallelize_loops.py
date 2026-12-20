@@ -2,9 +2,8 @@
 """Lift every parallelizable loop of an SDFG to a Map, outermost-first."""
 
 import contextlib
-import copy
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -40,6 +39,7 @@ from dace.transformation.interstate.loop_to_map import (
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.canonicalize.guarded_fusion import plan_guarded_fusion
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 
 
 class Verdict(NamedTuple):
@@ -562,6 +562,7 @@ def lift(
     facts: list[array_facts.Fact] = []
     vouched: list[str] = []
     expanded: list[str] | None = None
+    reduced = False
     if not proven and not probe(xform, loop, facts, vouched, permissive):
         expanded = rescuing_buffers(xform, loop, facts, permissive) if expand_buffers else None
         reduced = reduce_updates and expanded is None and reduce_accumulations(xform, loop, facts, vouched, permissive)
@@ -602,7 +603,6 @@ def lift(
     if resolver is not None:
         resolver.forget_within(sd)
     node, state = xform.lifted_entry, xform.lifted_state
-    reduce_at_boundary(state, node)
     rb, re_, rs = node.map.range[0]
     if last is not None and last != end and re_ == end:
         # LoopToMap ends the map at the loop bound; a strided map ends at its last iterate, or the memlets
@@ -614,8 +614,11 @@ def lift(
     # LoopToMap connects the body's nested SDFG through whole arrays; its per-iteration accesses
     # (``T[k]``) are what lets a later fusion see one element per iteration. Only this state, so the
     # cost stays independent of ``propagate``; in a sweep, once it ends.
-    if unpropagated is None:
+    # Updates converted to WCR move onto the map boundary, which reads the propagated memlets: this state now.
+    if unpropagated is None or reduced:
         propagate_memlets_state(sd, state, resolver)
+        if reduced:
+            reduce_at_boundary(state, node)
     else:
         unpropagated.append(state)
     return True
@@ -660,12 +663,12 @@ def reduce_accumulations(
         return False
     if not any(updates_of(state, refusal.container) for state in loop.states()):
         return False
-    # A container the loop's control reads is no reduction; every other access the probe of the converted loop judges
-    control = loop_analysis.control_reads(loop)
-    names = rescuing_wcr(loop, lambda r: r.container not in control)
+    names = rescuing_reductions(loop)
     if not names or not all_convertible(loop, names):
         return False
-    converted = [edge for name in sorted(names) for edge in convert_updates(loop, name)]
+    before = wcr_writes(loop)
+    for name in sorted(names):
+        convert_updates(loop, name)
     if xform.lift_context is not None:
         for owner in [loop, *enclosing_loops(loop)]:
             xform.lift_context.loop_facts.pop(owner, None)
@@ -674,64 +677,37 @@ def reduce_accumulations(
         xform.symbol_resolver.forget_within(loop.sdfg)
     if probe(xform, loop, facts, vouched, permissive):
         return True
-    revert_updates(loop, converted)
+    revert_updates(loop, before)
     return False
 
 
+def rescuing_reductions(loop: LoopRegion, session: ProbeSession | None = None) -> frozenset[str] | None:
+    """The containers whose updates, as reductions, make ``loop`` a map: each one only read by its own update
+    (:func:`rescuing_wcr`)."""
+    # avoid an import cycle: loop_to_reduce imports this module
+    from dace.transformation.passes.loop_to_reduce import only_read_modify_written
+
+    return rescuing_wcr(loop, lambda r: only_read_modify_written(loop, r.container), session)
+
+
 def reduce_at_boundary(state: SDFGState, entry: nodes.MapEntry) -> int:
-    """Move the reductions of the lifted map ``entry`` onto its boundary: a body that writes an element once per
-    iteration, with WCR, writes a scalar private to the iteration instead, and only that scalar's edge to the map exit
-    carries the WCR (``body -> t -> exit -(wcr)-> X[s]``). Any other body (several writes, a write in a branch or a
-    loop, an element only the body can index) keeps the WCR at its write. :returns: how many moved."""
-    moved = 0
+    """Move the reductions of the lifted map ``entry`` onto its boundary: each body writes a private accumulator, seeded
+    to the operator's identity, and only the accumulator's edge to the map exit carries the WCR
+    (``body -> t -> exit -(wcr)-> X[s]``). A data-dependent scatter keeps its WCR at the write. :returns: how many
+    moved."""
+    boundary = NormalizeWCR()
+    boundary.validate = False
     sdfg = state.sdfg
-    exit_node = state.exit_node(entry)
-    for nsdfg in [n for n in state.scope_children()[entry] if isinstance(n, nodes.NestedSDFG)]:
-        body = nsdfg.sdfg
-        if len(body.nodes()) != 1 or not isinstance(body.start_block, SDFGState):
-            continue
-        inner = body.start_block
-        for outer in [e for e in state.out_edges(nsdfg) if e.dst is exit_node and not e.data.is_empty()]:
-            name = outer.src_conn
-            accesses = [n for n in inner.data_nodes() if n.data == name]
-            writes = [e for n in accesses for e in inner.in_edges(n) if not e.data.is_empty()]
-            reads = [e for n in accesses for e in inner.out_edges(n) if not e.data.is_empty()]
-            if name in nsdfg.in_connectors or len(writes) != 1 or reads or writes[0].data.wcr is None:
-                continue
-            write = writes[0]
-            subset = write.data.subset
-            if subset is None or subset.num_elements() != 1 or write.data.dynamic:
-                continue
-            # The element, in the map's terms: the body's own symbols cannot index it outside
-            if not {str(sym) for sym in subset.free_symbols} <= set(nsdfg.symbol_mapping):
-                continue
-            if any(name in edge.data.free_symbols for edge in body.all_interstate_edges()):
-                continue
-            element = copy.deepcopy(subset)
-            element.replace({sym: value for sym, value in nsdfg.symbol_mapping.items() if str(sym) != str(value)})
-            private, part = sdfg.add_scalar(f"{name}_part", body.arrays[name].dtype, transient=True, find_new_name=True)
-            body.add_datadesc(private, copy.deepcopy(part))
-            body.arrays[private].transient = False
-            target = inner.add_write(private)
-            inner.add_edge(write.src, write.src_conn, target, None, Memlet(data=private, subset="0"))
-            inner.remove_edge(write)
-            for node in accesses:
-                inner.remove_node(node)
-            # The body's one state held every access of ``name``
-            body.remove_data(name, validate=False)
-            nsdfg.remove_out_connector(name)
-            nsdfg.add_out_connector(private)
-            scalar = state.add_access(private)
-            state.add_edge(nsdfg, private, scalar, None, Memlet(data=private, subset="0"))
-            state.add_edge(
-                scalar,
-                None,
-                exit_node,
-                outer.dst_conn,
-                Memlet(data=outer.data.data, subset=element, other_subset="0", wcr=write.data.wcr),
-            )
-            state.remove_edge(outer)
-            moved += 1
+    moved = sum(
+        boundary.normalize_nested_node(state, nsdfg)
+        for nsdfg in [n for n in state.scope_children()[entry] if isinstance(n, nodes.NestedSDFG)]
+    )
+    requests: dict[str, list] = {}
+    moved += boundary.rewrite_wcr_sources(sdfg, state, requests)
+    plain = boundary.plain_written(sdfg)
+    for name, (wcr, write_once, states) in requests.items():
+        if write_once and boundary.seedable_accumulator(sdfg, name, plain):
+            boundary.seed_accumulator(sdfg, name, wcr, states)
     return moved
 
 
@@ -821,11 +797,34 @@ def convert_updates(loop: LoopRegion, name: str) -> list[tuple[SDFGState, nodes.
             return converted
 
 
-def revert_updates(loop: LoopRegion, converted: list[tuple[SDFGState, nodes.Tasklet]]) -> None:
-    """Turn the WCR writes :func:`convert_updates` made back into updates: ``loop`` stays a loop, which runs them in
-    order. A WCR that reduces over a map in the body stays: it is that map's reduction, correct in any loop."""
-    for state, tasklet in converted:
-        for edge in [e for e in state.out_edges(tasklet) if e.data.wcr is not None]:
+def states_within(region: ControlFlowRegion) -> Iterator[SDFGState]:
+    """Every state of ``region``, and of the nested SDFGs in them, at any depth."""
+    for state in region.states():
+        yield state
+        for node in state.nodes():
+            if isinstance(node, nodes.NestedSDFG):
+                yield from states_within(node.sdfg)
+
+
+def wcr_writes(loop: LoopRegion) -> set[int]:
+    """The identities of the WCR edges a tasklet in ``loop`` writes."""
+    return {
+        id(edge)
+        for state in states_within(loop)
+        for edge in state.edges()
+        if isinstance(edge.src, nodes.Tasklet) and edge.data.wcr is not None
+    }
+
+
+def revert_updates(loop: LoopRegion, before: set[int]) -> None:
+    """Turn the WCR writes :func:`convert_updates` made in ``loop`` (those not among ``before``) back into updates:
+    ``loop`` stays a loop, which runs them in order. A WCR that reduces over a map in the body stays: it is that
+    map's reduction, correct in any loop."""
+    for state in list(states_within(loop)):
+        for edge in [e for e in state.edges() if isinstance(e.src, nodes.Tasklet) and e.data.wcr is not None]:
+            if id(edge) in before or edge not in state.edges():
+                continue
+            tasklet = edge.src
             dst = state.memlet_path(edge)[-1].dst
             match = {WCRToAugAssign.tasklet: tasklet, WCRToAugAssign.output: dst}
             expr = 0

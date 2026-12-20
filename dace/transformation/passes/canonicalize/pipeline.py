@@ -14,6 +14,7 @@ from dace.sdfg.utils import specialize_scalars, specialize_symbols
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_collapse import MapCollapse
+from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.dataflow.mapreduce import MapReduceFusion, MapWCRFusion
 from dace.transformation.dataflow.redundant_array import RedundantArray, RedundantMapReadCopy
@@ -536,13 +537,16 @@ def normalize_statements(
         (label, RevertNonReductionWCR()),
     ]
     lower_maps = MapToForLoop()
-    lower_maps.keep_reductions_parallel = True
     lower_maps.keep_external_proofs = True
     # While updates are still maps, so lowering cannot strand add and copy-back in different states.
     s += [(label, ForwardValues())]
     s += [
+        # One map per dimension, so every dimension lowers to its own loop.
+        (label, PatternApplyOnceEverywhere([MapExpansion()], state_local=True)),
         (label, PatternApplyOnceEverywhere([lower_maps], state_local=True)),
         (label, PruneAndInlineNestedSDFGs(multistate=True)),
+        # Maps are loops now: every update is plain, and ParallelizeLoops makes the WCR again where a map needs it.
+        (label, RevertNonReductionWCR()),
     ]
     s += [(label, NormalizeIterationDomains(normalize_origin=False)), (label, EliminateTrivialTasklets())]
     s += [
@@ -702,8 +706,6 @@ def derive_parallelism(
                 [
                     *[(unit, isinstance(unit, PruneAndInlineNestedSDFGs)) for _, unit in _inline_single_state(label)],
                     (StructuralCleanup(), False),
-                    # Reductions surface onto the map boundary for lifts and fusion; WCR from access nodes.
-                    (NormalizeWCR(), False),
                 ],
                 [
                     reducing_lift(),

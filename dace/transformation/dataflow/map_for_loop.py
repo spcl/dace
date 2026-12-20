@@ -87,9 +87,8 @@ class MapToForLoop(transformation.SingleStateTransformation):
     in another map scope cannot hold a LoopRegion) the wrapper stays.
 
     Sequentializing a map is always LEGAL, reductions included, so by default the
-    only refusal is the structural one (a single map parameter). Canonicalization
-    additionally does not *want* a surviving reduction serialized; it opts into that
-    preference with ``keep_reductions_parallel``.
+    only refusal is the structural one (a single map parameter). Canonicalization keeps
+    the maps whose parallelism it cannot prove again on the loop, with ``keep_external_proofs``.
     """
 
     map_entry = transformation.PatternNode(nodes.MapEntry)
@@ -100,21 +99,12 @@ class MapToForLoop(transformation.SingleStateTransformation):
     #: the wrapper is inlined that is a fresh successor of the state passed in, not the state itself.
     target_state: SDFGState | None = None
 
-    keep_reductions_parallel = properties.Property(
-        dtype=bool,
-        default=False,
-        desc="Refuse a map whose surviving WCR output is a genuine parallel reduction, so it stays a "
-        "map and codegens to an OpenMP reduction instead of a sequential loop. A canonicalization "
-        "PREFERENCE, not a legality condition: off by default so that consumers which mechanically "
-        "need the map->loop rewrite (DoubleBuffering, StencilTiling) are not silently refused.",
-    )
-
     keep_external_proofs = properties.Property(
         dtype=bool,
         default=False,
-        desc="Refuse a map lifted on a proof LoopToMap cannot redo on the lowered loop, named by its hint: a "
-        "wavefront front or tile column (the skew's proof). A canonicalization PREFERENCE, like "
-        "keep_reductions_parallel.",
+        desc="Refuse a map whose parallelism LoopToMap cannot prove again on the lowered loop: one lifted on a "
+        "proof named by its hint (a wavefront front or tile column, the skew's proof), one whose range reads data, "
+        "and one whose body scatters a reduction through a data-dependent index.",
     )
 
     inline_freed = properties.Property(
@@ -140,32 +130,13 @@ class MapToForLoop(transformation.SingleStateTransformation):
         if self.keep_external_proofs and (self.map_entry.specialization_hint or "").startswith(EXTERNAL_PROOFS):
             return False
 
-        # Everything below is the canonicalization PREFERENCE, not legality -- see
-        # ``keep_reductions_parallel``.
-        if self.keep_reductions_parallel:
-            # Refuse a map that still has a WCR (reduction) output. By this point
-            # WCRToAugAssign has rewritten every conflict-free (injective) WCR into an
-            # explicit RMW, so a surviving WCR output is a genuine parallel reduction.
-            # Lowering it to a sequential loop serializes the reduction AND severs an
-            # in-state-consumed accumulator; keep it a parallel map so it codegens to an
-            # OpenMP reduction and the producer->consumer edge is preserved.
-            map_exit = graph.exit_node(self.map_entry)
-            for e in graph.out_edges(map_exit):
-                if e.data is not None and e.data.wcr is not None:
-                    return False
-
-            # Refuse a map whose body carries a DATA-DEPENDENT (indirect) scatter reduction,
-            # i.e. a surviving WCR write ``A[bin] (wcr)= ...`` whose index ``bin`` is computed
-            # from input data (a histogram / bincount ``np.add.at`` shape). The reduction WCR
-            # here is buried inside the body (a nested SDFG), so the map-exit scan above misses
-            # it. Such a scatter is a genuine parallel reduction that codegens soundly as an
-            # atomic-WCR parallel map, but -- unlike an affine/structured reduction (covariance,
-            # gemm) -- canon CANNOT re-parallelize it once serialized to a loop: LoopToReduce
-            # needs a scalar/affine accumulator and ScatterToGuardedMaps needs a precomputed
-            # index ARRAY, neither of which matches a computed index. Lowering it would strand
-            # the loop as sequential; keep it the parallel scatter map instead.
-            if _map_body_has_data_dependent_wcr(graph, self.map_entry):
-                return False
+        if self.keep_external_proofs and (
+            # A range read from data: the loop's bounds are no integers fixed before it, which no proof analyzes
+            any(not conn.startswith("IN_") for conn in self.map_entry.in_connectors)
+            # A reduction scattered through a computed index (``np.add.at``) has no affine accumulator to re-prove
+            or _map_body_has_data_dependent_wcr(graph, self.map_entry)
+        ):
+            return False
 
         return True
 

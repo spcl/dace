@@ -954,6 +954,12 @@ def expansion_candidates(
     transients = {name for name in shared & accumulated if sdfg.arrays[name].transient}
     if not transients or session.verdict(loop).accepted:
         return None
+    # avoid an import cycle
+    from dace.transformation.passes.parallelization.parallelize_loops import rescuing_reductions
+
+    # A loop that is a map once its updates are reductions keeps its statements together: the lift reduces them.
+    if rescuing_reductions(loop, session):
+        return None
     # A buffer a nested loop writes carries that loop's iterations. Giving it one slot per OUTER iteration hides the
     # carry from the nested loop's own lifting: its writes become growing prefixes, which no parallel proof accepts.
     return iteration_private_buffers(sdfg, loop, shared - nested_loop_carried_buffers(loop, transients))

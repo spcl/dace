@@ -79,7 +79,7 @@ def unfold_small_maps(loop: LoopRegion, axis: tuple | None, facts: symbolic.Fact
         sdfg = state.sdfg
         if len(entry.map.params) > 1:
             MapExpansion.apply_to(sdfg, map_entry=entry, verify=False)
-        MapToForLoop.apply_to(sdfg, options={"keep_reductions_parallel": False}, map_entry=entry, verify=False)
+        MapToForLoop.apply_to(sdfg, map_entry=entry, verify=False)
         # The loop's own nest is inlined already; a nest that was the map's body comes out here, widened to whole
         # arrays where it reads one row (graupel's species nests read ``sx2x[iqx, 0:6, ivstart:nvec]``)
         for inner in list(loop.states()):
