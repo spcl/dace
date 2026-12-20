@@ -410,6 +410,8 @@ class Access(NamedTuple):
     array: str
     write: bool
     index: tuple[sympy.Expr, ...]
+    #: A write that accumulates (WCR): it conflicts with reads and plain writes, not with another accumulation.
+    accumulates: bool = False
 
 
 class Body(NamedTuple):
@@ -450,7 +452,10 @@ def edge_accesses(
     """The element reads and writes ``edge`` makes: into or out of a tasklet, or an array copy."""
     memlet = edge.data
     # A dynamic memlet may not happen, like an access under a branch: it proves no dependence.
-    if memlet.is_empty() or memlet.wcr is not None or memlet.dynamic:
+    if memlet.is_empty() or memlet.dynamic:
+        return []
+    # An accumulation is a write at the tasklet that makes it; the edges beyond carry the same element.
+    if memlet.wcr is not None and not isinstance(edge.src, nodes.Tasklet):
         return []
     if isinstance(edge.src, nodes.AccessNode) and isinstance(edge.dst, nodes.AccessNode):
         sides = [
@@ -475,7 +480,7 @@ def edge_accesses(
         outer, offset = arrays[name]
         index = point_index(subset, mapping, offset)
         if index is not None:
-            found.append(Access(outer, write, index))
+            found.append(Access(outer, write, index, memlet.wcr is not None))
     return found
 
 
@@ -982,7 +987,13 @@ def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = 
     blocker, expired = None, False
     # One budget for every query of this loop: a loop of hard pairs stops at the first that exhausts it
     end = smt_dependence.spent_units() + smt_dependence.WITNESS_RLIMIT
-    pairs = [(w, o) for w in sites if w.access.write for o in sites if o.access.array == w.access.array]
+    pairs = [
+        (w, o)
+        for w in sites
+        if w.access.write
+        for o in sites
+        if o.access.array == w.access.array and not (w.access.accumulates and o.access.accumulates)
+    ]
     # Reads first, the write's own elements first among them (the iterators' names differ between sites), then by the
     # elements: the witness must not follow the order a pass left the edges in
     pairs.sort(key=lambda pair: (pair[1].access.write, site_text(pair[1]) != site_text(pair[0]), site_text(pair[1])))
