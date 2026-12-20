@@ -64,7 +64,7 @@ def test_a_grid_stride_reduction_kernel_says_reduction_and_grid_stride():
     """Finding 1: the dot kernel said ``independent iterations, one GPU thread each``."""
     device = render_gpu(dot, "cpf_review2_dot", "cuda").device_code
     (kernel,) = comment_above(device, "__global__")
-    assert kernel.startswith("// parallel -- reduction: + into priv_r"), kernel
+    assert kernel.startswith("// parallel -- reduction: + into r;"), kernel
     assert "kernel: grid-stride" in kernel and "(gpucub::BlockReduce) and adds them with one atomic" in kernel, kernel
     assert "independent iterations" not in device and "one GPU thread each" not in device, device
     assert "each thread runs these iterations in order" not in device, device

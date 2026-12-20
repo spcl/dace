@@ -81,6 +81,7 @@ Order within the stage, and why:
 from dace import SDFG, dtypes
 from dace.sdfg import infer_types
 from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
+from dace.transformation.passes.canonicalize.privatize_reduction_accumulator import privatize_slot_reductions
 from dace.transformation.passes.cpu_specialization.choose_omp_schedule import ChooseOmpSchedule
 from dace.transformation.passes.cpu_specialization.chunk_anti_dependence import ChunkAntiDependence
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
@@ -140,6 +141,8 @@ def cpu_specialize(sdfg: SDFG) -> SDFG:
     FoldSymbolClamps().apply_pass(sdfg, {})
     # The array folds fold into a copy per thread: a ScatterReduce, expanded at once
     privatize_cpu_scatters(sdfg)
+    # A reduction into one element accumulates in a scalar the OpenMP clause reduces, not by one atomic per iteration
+    privatize_slot_reductions(sdfg)
     SpecializeSmallGemms(dtypes.DeviceType.CPU).apply_pass(sdfg, {})
     ChooseOmpSchedule().apply_pass(sdfg, {})
     return sdfg

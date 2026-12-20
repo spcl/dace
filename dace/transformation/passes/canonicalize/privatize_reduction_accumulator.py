@@ -58,6 +58,9 @@ def reduction_slot(
     inner = [e for e in state.memlet_path(wcr_edge) if e is not oedge]
     if any(e.data.data != arr_node.data or e.data.subset != write_subset for e in inner):
         return None
+    # A nested body's connector keeps its own descriptor: renaming the edge to a scalar would not rename it.
+    if any(isinstance(e.src, nodes.NestedSDFG) for e in inner):
+        return None
     # A map nested in another scope may reduce into a slot that scope's parameters pick, and the seed would bypass
     # that scope's entry.
     if state.entry_node(map_entry) is not None:
@@ -139,7 +142,11 @@ def privatize_reduction_accumulator(
         )
     new_scalar_an = state.add_write(scalar_name)
     state.add_edge(
-        map_exit, oedge.src_conn, new_scalar_an, None, mm.Memlet(data=scalar_name, subset=subsets.Range([(0, 0, 1)]))
+        map_exit,
+        oedge.src_conn,
+        new_scalar_an,
+        None,
+        mm.Memlet(data=scalar_name, subset=subsets.Range([(0, 0, 1)]), wcr=oedge.data.wcr),
     )
     state.remove_edge(oedge)
     if in_state_init_an is not None or writeback_here:
@@ -151,6 +158,18 @@ def privatize_reduction_accumulator(
     wb_state = state.parent_graph.add_state_after(state, label=f"priv_wb_{scalar_name}")
     wb_state.add_edge(wb_state.add_read(scalar_name), None, wb_state.add_write(arr_node.data), None, slot_memlet())
     return True
+
+
+def privatize_slot_reductions(sdfg: SDFG) -> int:
+    """Privatize every reduction of a parallel top-level map into one array element (:func:`privatize_reduction_accumulator`):
+    OpenMP reduces a scalar by a clause, an array element only by one atomic per iteration. :returns: how many."""
+    count = 0
+    for state in [s for sd in sdfg.all_sdfgs_recursive() for s in sd.states()]:
+        for map_exit in [n for n in state.nodes() if isinstance(n, nodes.MapExit)]:
+            if map_exit.map.schedule == dtypes.ScheduleType.Sequential:
+                continue
+            count += sum(privatize_reduction_accumulator(state, map_exit, e) for e in list(state.in_edges(map_exit)))
+    return count
 
 
 def single_element(desc: data.Data) -> bool:
