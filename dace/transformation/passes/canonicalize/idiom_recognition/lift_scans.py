@@ -81,15 +81,15 @@ from dace.transformation.passes.canonicalize.idiom_recognition.candidates import
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     Carried,
     ScanRow,
-    all_convertible,
     classify_scan,
-    convert_updates,
 )
 from dace.transformation.passes.canonicalize.idiom_recognition.find_first import linear_chain, names_in, written_data
 from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import demote_symbol_to_scalar
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.passes.loop_to_reduce import only_read_modify_written
 from dace.transformation.passes.parallelization.parallelize_loops import (
+    all_convertible,
+    convert_updates,
     loop_parallelizes,
     parallelize_loop,
     rescuing_buffers,

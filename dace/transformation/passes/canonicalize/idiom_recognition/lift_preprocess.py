@@ -27,7 +27,6 @@ from dace.transformation.interstate.state_fusion_with_happens_before import Stat
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import index_loops
 from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import NormalizeNegativeStride
-from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import RevertNonReductionWCR
 from dace.transformation.passes.symbol_propagation import SymbolPropagation
 
 
@@ -53,9 +52,6 @@ class LiftPreprocess(ppl.Pass):
                   left untouched.
         """
         count = 0
-        # Reductions written as WCR edges -> in-body augmented assignment, so the matchers
-        # see one uniform tasklet shape (no-op if already augassign); avoids the matcher's per-call VF2.
-        count += RevertNonReductionWCR().apply_pass(sdfg, {}) or 0
         # Strip frontend ``__out = __inp`` copy tasklets so the matcher sees the bare
         # ``out[i+1] = out[i] + delta[i]`` shape instead of an ``assign_NN`` copy node.
         count += EliminateTrivialTasklets().apply_pass(sdfg, {}) or 0

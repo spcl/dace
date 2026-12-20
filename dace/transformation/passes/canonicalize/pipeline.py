@@ -40,8 +40,7 @@ from dace.transformation.passes.canonicalize.forward_to_element import ForwardTo
 from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
-    AccumulatorCopiesToWcr,
-    CarriedAccumulationToWcr,
+    CollapseAccumulatorChains,
     FoldCombines,
 )
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
@@ -689,7 +688,7 @@ def derive_parallelism(
         s += guarded_scatters
     # Accumulators become reduction loops, then derive again.
     s += [
-        (label, AccumulatorCopiesToWcr()),
+        (label, CollapseAccumulatorChains()),
         (label, ParallelizeLoops(propagate=False, hold_sibling_chains=True)),
         (label, PrivatizeScalarsAndArrays()),
     ]
@@ -703,7 +702,6 @@ def derive_parallelism(
                     (StructuralCleanup(), False),
                     # Reductions surface onto the map boundary for lifts and fusion; WCR from access nodes.
                     (NormalizeWCR(), False),
-                    (CarriedAccumulationToWcr(), True),
                 ],
                 [
                     ParallelizeLoops(propagate=False, hold_sibling_chains=True),
@@ -722,7 +720,7 @@ def derive_parallelism(
     # Level-scheduled rows lift on a declared schedule, else behind an entry check.
     s += [(label, _ThenIfChanged([(VersionUnderLevelPremises(), True)], symbol_phase()))]
     # Wavefront: map what now maps, then skew the nests left sequential on a carried dependence.
-    s += [(label, RevertNonReductionWCR()), *_inline_single_state(label)]
+    s += [*_inline_single_state(label)]
     s += [(label, EliminateTrivialTasklets())]
     s += [(label, ppl.Pipeline([FuseScopes(perform_map_fusion=False)]))]
     s += [(label, Parallelize(target=target, hold_sibling_chains=False, wavefront=wavefront))]

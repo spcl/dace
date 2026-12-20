@@ -220,23 +220,15 @@ def distribute_accumulator_loops(sdfg: SDFG) -> int:
     return count
 
 
-def accumulator_copies_to_wcr(sdfg: SDFG) -> int | None:
-    """Collapse accumulator copy chains, then privatize WCR writes; returns rewrite count or ``None``."""
-    count = collapse_accumulator_chains(sdfg) + (retarget_wcr_accumulators(sdfg) or 0)
-    # After the chain matchers, which read the staging scalars this folds
-    if forward_element_stores(sdfg):
-        count += 1 + _augassign_to_wcr_per_state(sdfg) + (retarget_wcr_accumulators(sdfg) or 0)
-    return count or None
-
-
 def collapse_accumulator_chains(sdfg: SDFG) -> int:
-    """Fold trivial accumulator copy tasklets so ``AugAssignToWCR`` can rewrite them to WCR."""
+    """Fold accumulator copy chains into one in-place update per accumulator, the shape ``ParallelizeLoops`` turns into
+    a WCR write when that maps its loop; returns the rewrite count."""
     count = EliminateTrivialTasklets().apply_pass(sdfg, {}) or 0
     # Demoted scalar accumulator copies (including indexed ones) must fold before matching.
     count += ForwardValues(scopes=False).apply_pass(sdfg, {}) or 0
     count += reassociate_accumulator_chains(sdfg)
-    count += _augassign_to_wcr_per_state(sdfg)
-    return count
+    # After the chain matchers, which read the staging scalars this folds
+    return count + forward_element_stores(sdfg)
 
 
 def retarget_wcr_accumulators(sdfg: SDFG) -> int | None:

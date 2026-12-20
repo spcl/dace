@@ -10,13 +10,16 @@ from typing import Any, NamedTuple
 from ordered_set import OrderedSet
 
 from dace import properties, subsets, symbolic
+from dace.memlet import Memlet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.analysis import cfg as cfg_analysis
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state
 from dace.sdfg.sdfg import forget_facts, memoize_facts
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, WCRToAugAssign
 from dace.transformation.interstate.loop_to_map import (
     UNCOMPUTED,
     LiftContext,
@@ -437,7 +440,8 @@ class ParallelizeLoops(ppl.Pass):
             # thing it touches outside is the ``symbol_mapping`` of the node nesting ``sd``, which only the parent's
             # free symbols read. The lifted SDFG's context is patched in place when its region's block order allows
             # it; every enclosing SDFG's context loses the iterator from the loops it counts.
-            if added is None or not patch_context(ctx, sd, loop, graph, site, added):
+            # A rescue that turned updates into WCR rewrote the body under ``ctx`` and dropped it from ``xform``
+            if xform.lift_context is not ctx or added is None or not patch_context(ctx, sd, loop, graph, site, added):
                 del contexts[sd]
                 fresh_free_symbols = ctx.post_lift_free_symbols
             if mapping_keys is not None and mapping_keys != tuple(pnode.symbol_mapping.keys()):
@@ -550,7 +554,7 @@ def lift(
     expanded: list[str] | None = None
     if not proven and not probe(xform, loop, facts, vouched, permissive):
         expanded = rescuing_buffers(xform, loop, facts, permissive) if expand_buffers else None
-        if expanded is None:
+        if expanded is None and not reduce_accumulations(xform, loop, facts, vouched, permissive):
             return False
     if not proven and hold_sibling_chains and held_sibling(loop, permissive, xform):
         return False
@@ -628,6 +632,122 @@ def rescuing_buffers(
                 return buffers
     finally:
         xform.assume_private = assumed
+
+
+def reduce_accumulations(
+    xform: LoopLift, loop: LoopRegion, facts: list[array_facts.Fact], vouched: list[str], permissive: bool = False
+) -> bool:
+    """Whether ``loop``, refused only on read-modify-write updates, lifts once those updates are WCR writes: the one
+    place an update becomes a reduction, and only when that makes its loop a map. Converts the updates and probes
+    again; a loop that still does not lift gets its updates back, unchanged.
+
+    :param xform: the refused probe of ``loop``, whose context the conversion drops (the body changed under it).
+    """
+    refusal = xform.last_refusal
+    if refusal is None or refusal.container is None or refusal.container not in updated_containers(loop):
+        return False
+    # avoid an import cycle: loop_to_reduce imports this module
+    from dace.transformation.passes.loop_to_reduce import only_read_modify_written
+
+    names = rescuing_wcr(loop, lambda r: only_read_modify_written(loop, r.container))
+    if not names or not all_convertible(loop, names):
+        return False
+    converted = [edge for name in sorted(names) for edge in convert_updates(loop, name)]
+    if xform.lift_context is not None:
+        for owner in [loop, *enclosing_loops(loop)]:
+            xform.lift_context.loop_facts.pop(owner, None)
+        xform.lift_context = None
+    if xform.symbol_resolver is not None:
+        xform.symbol_resolver.forget_within(loop.sdfg)
+    if probe(xform, loop, facts, vouched, permissive):
+        return True
+    revert_updates(loop, converted)
+    return False
+
+
+def updated_containers(loop: LoopRegion) -> set[str]:
+    """Containers a tasklet in ``loop`` both reads and writes: the candidates for an in-place update."""
+    names: set[str] = set()
+    for state in loop.states():
+        for tasklet in [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]:
+            reads = {e.data.data for e in state.in_edges(tasklet) if not e.data.is_empty()}
+            names |= reads & {e.data.data for e in state.out_edges(tasklet) if not e.data.is_empty()}
+    return names
+
+
+def updates_of(state: SDFGState, name: str) -> list[tuple[nodes.Tasklet, AugAssignToWCR | None]]:
+    """Each tasklet in ``state`` reading and writing ``name``, with its WCR-matching update or ``None``."""
+    found: list[tuple[nodes.Tasklet, AugAssignToWCR | None]] = []
+    for tasklet in [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]:
+        ins = [e for e in state.in_edges(tasklet) if not e.data.is_empty() and e.data.data == name]
+        outs = [e for e in state.out_edges(tasklet) if not e.data.is_empty() and e.data.data == name]
+        if not ins or not outs:
+            continue
+        found.append((tasklet, update_match(state, tasklet, ins, outs)))
+    return found
+
+
+def update_match(
+    state: SDFGState,
+    tasklet: nodes.Tasklet,
+    ins: list[MultiConnectorEdge[Memlet]],
+    outs: list[MultiConnectorEdge[Memlet]],
+) -> AugAssignToWCR | None:
+    """The update of a free tasklet (``f[j] = f[j] - d`` inside a pair loop) or one in a top-level map."""
+    entry = state.entry_node(tasklet)
+    if entry is not None and state.entry_node(entry) is not None:
+        return None
+    if len(ins) != 1 or len(outs) != 1:
+        return None
+    source = state.memlet_path(ins[0])[0].src
+    target = state.memlet_path(outs[0])[-1].dst
+    if not (isinstance(source, nodes.AccessNode) and isinstance(target, nodes.AccessNode)):
+        return None
+    match = {AugAssignToWCR.input: source, AugAssignToWCR.tasklet: tasklet, AugAssignToWCR.output: target}
+    expr = 0
+    if entry is not None:
+        match[AugAssignToWCR.map_entry] = entry
+        match[AugAssignToWCR.map_exit] = state.exit_node(entry)
+        expr = 1
+    xform = AugAssignToWCR()
+    xform.setup_match(state.sdfg, state.parent_graph.cfg_id, state.block_id, match, expr, override=True)
+    return xform if xform.can_be_applied(state, expr, state.sdfg, permissive=True) else None
+
+
+def all_convertible(loop: LoopRegion, names: set[str]) -> bool:
+    """Whether every update of every container in ``names`` becomes WCR: the loop maps only with all of them."""
+    return all(xform is not None for name in names for st in loop.states() for _, xform in updates_of(st, name))
+
+
+def convert_updates(loop: LoopRegion, name: str) -> list[tuple[SDFGState, nodes.Tasklet]]:
+    """Turn every update of ``name`` in ``loop`` into WCR; :returns: the ``(state, tasklet)`` of each."""
+    converted: list[tuple[SDFGState, nodes.Tasklet]] = []
+    while True:
+        for state in loop.states():
+            found = next(((t, x) for t, x in updates_of(state, name) if x is not None), None)
+            if found is not None:
+                found[1].apply(state, state.sdfg)
+                converted.append((state, found[0]))
+                break
+        else:
+            return converted
+
+
+def revert_updates(loop: LoopRegion, converted: list[tuple[SDFGState, nodes.Tasklet]]) -> None:
+    """Turn the WCR writes :func:`convert_updates` made back into updates: ``loop`` stays a loop, which runs them in
+    order. A WCR that reduces over a map in the body stays: it is that map's reduction, correct in any loop."""
+    for state, tasklet in converted:
+        for edge in [e for e in state.out_edges(tasklet) if e.data.wcr is not None]:
+            dst = state.memlet_path(edge)[-1].dst
+            match = {WCRToAugAssign.tasklet: tasklet, WCRToAugAssign.output: dst}
+            expr = 0
+            if isinstance(edge.dst, nodes.MapExit):
+                match[WCRToAugAssign.map_exit] = edge.dst
+                expr = 1
+            revert = WCRToAugAssign()
+            revert.setup_match(state.sdfg, state.parent_graph.cfg_id, state.block_id, match, expr, override=True)
+            if revert.can_be_applied(state, expr, state.sdfg):
+                revert.apply(state, state.sdfg)
 
 
 def rescuing_wcr(
