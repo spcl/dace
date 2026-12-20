@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+import cProfile
 import os
 import tempfile
-from unittest import mock
 
 import numpy as np
 
@@ -21,9 +21,10 @@ def test_integrate_without_connector_views_skips_view_scan() -> None:
     inner_state.add_edge(tasklet, "out", inner_state.add_write("tmp"), None, Memlet("tmp[0]"))
     outer_state.add_nested_sdfg(inner, {}, {})
 
-    with mock.patch.object(inner_state, "data_nodes", wraps=inner_state.data_nodes) as data_nodes:
+    # Profile the actual integration so the test detects the extra traversal without a timing threshold.
+    with cProfile.Profile() as profiler:
         dealias.integrate_nested_sdfg(inner)
-        data_nodes.assert_not_called()
+    assert all(entry.code != type(inner_state).data_nodes.__code__ for entry in profiler.getstats())
     outer.validate()
 
 
