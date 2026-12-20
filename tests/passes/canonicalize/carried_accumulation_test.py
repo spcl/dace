@@ -8,7 +8,7 @@ import dace
 from dace import memlet as mm
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, rescuing_wcr
 
 NB, P, Q, NT = dace.symbol("NB"), dace.symbol("P"), dace.symbol("Q"), dace.symbol("NT")
 
@@ -110,8 +110,38 @@ def test_a_loop_rescued_only_by_an_update_that_stays_plain_converts_nothing():
     assert not [e for st in sdfg.states() for e in st.edges() if e.data.wcr]
 
 
+def two_updates(second_op: str) -> tuple[dace.SDFG, LoopRegion]:
+    """``out[b // 2] = out[b // 2] + v[b]`` and ``out[b // 2] = out[b // 2] <second_op> v[b]`` over ``b``."""
+    sdfg = dace.SDFG("two_updates")
+    sdfg.add_array("out", [4], dace.float64)
+    sdfg.add_array("v", [8], dace.float64)
+    loop = LoopRegion("over_b", "b < 8", "b", "b = 0", "b = b + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("update", is_start_block=True)
+    for k, op in enumerate(["+", second_op]):
+        tasklet = state.add_tasklet(
+            f"t{k}", {"__in1": None, "__in2": None}, {"__out": None}, f"__out = __in1 {op} __in2"
+        )
+        state.add_edge(state.add_read("out"), None, tasklet, "__in1", mm.Memlet("out[b // 2]"))
+        state.add_edge(state.add_read("v"), None, tasklet, "__in2", mm.Memlet("v[b]"))
+        state.add_edge(tasklet, "__out", state.add_write("out"), None, mm.Memlet("out[b // 2]"))
+    sdfg.reset_cfg_list()
+    return sdfg, loop
+
+
+# Reproducer: the probe took every update as ``+``, so a sum and a product of one element passed as one reduction
+def test_updates_under_two_operators_are_no_reduction():
+    sdfg, loop = two_updates("+")
+    assert rescuing_wcr(loop, lambda refusal: True) == {"out"}
+    sdfg, loop = two_updates("*")
+    assert rescuing_wcr(loop, lambda refusal: True) is None
+    assert ParallelizeLoops().apply_pass(sdfg, {}) is None
+    assert not [e for st in sdfg.states() for e in st.edges() if e.data.wcr]
+
+
 if __name__ == "__main__":
     test_a_box_loop_accumulating_at_data_offsets_maps_and_matches()
     test_a_scatter_of_one_element_per_iteration_maps_and_matches()
     test_an_update_of_a_loop_a_recurrence_keeps_sequential_stays_plain()
     test_a_loop_rescued_only_by_an_update_that_stays_plain_converts_nothing()
+    test_updates_under_two_operators_are_no_reduction()

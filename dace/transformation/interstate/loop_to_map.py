@@ -50,7 +50,7 @@ from dace.sdfg.utils import data_in_edges
 from dace.symbolic import Facts, as_basic, provably_nonnegative, simplify
 from dace.transformation import helpers
 from dace.transformation import transformation as xf
-from dace.transformation.dataflow.wcr_conversion import wcr_operator
+from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, wcr_lambda, wcr_operator
 from dace.transformation.passes.analysis import array_facts, canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.parallelization.facts import SolverFacts
@@ -1049,6 +1049,21 @@ def write_refusal(
             if lift is not None:
                 lift.used_solver = True
     return None
+
+
+def update_wcr(state: SDFGState, write: gr.MultiConnectorEdge[memlet.Memlet]) -> str:
+    """The WCR the read-modify-write ``write`` becomes: its tasklet's operator, so updates of one container under two
+    operators stay apart. An update no operator spells keeps ``+``: it is no reduction, and the conversion that would
+    act on this verdict refuses it."""
+    inner = state.memlet_path(write)[0]
+    tasklet = inner.src
+    if isinstance(tasklet, nodes.Tasklet):
+        for read in state.in_edges(tasklet):
+            if read.dst_conn and read.data.data == inner.data.data and read.data.subset == inner.data.subset:
+                found = AugAssignToWCR.name_increment(tasklet, inner.src_conn, read.dst_conn)
+                if found is not None:
+                    return wcr_lambda(found[0])
+    return "lambda a, b: a + b"
 
 
 def rmw_edges(states: Iterable[SDFGState], names: frozenset[str] | None = None) -> tuple[set[int], set[int], set[str]]:
@@ -2975,7 +2990,7 @@ class LoopLift:
                             continue
                         if id(e) in rmw_writes:
                             accumulated = copy.copy(destination_memlet(e, state, dn, closed_forms))
-                            accumulated.wcr = "lambda a, b: a + b"
+                            accumulated.wcr = update_wcr(state, e)
                             write_memlets[dn.data].append(accumulated)
                             continue
                         # Nested-SDFG bounding box accesses are checked alone.
