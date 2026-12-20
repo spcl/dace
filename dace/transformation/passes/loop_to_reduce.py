@@ -20,7 +20,6 @@ from collections.abc import Iterator
 from typing import Any, NamedTuple, Optional
 
 import sympy
-from ordered_set import OrderedSet
 
 import dace
 from dace import SDFG, SDFGState, data, dtypes, nodes, properties, subsets, symbolic
@@ -29,7 +28,7 @@ from dace.codegen.targets.framecode import written_before_read
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import graph as gr
 from dace.sdfg.analysis.injectivity import write_subset_is_injective
-from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_subset
+from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.sdfg import forget_all_facts, memoize_facts
 from dace.sdfg.state import (
     BreakBlock,
@@ -51,7 +50,7 @@ from dace.transformation.interstate.loop_to_map import (
     smt_proves_disjoint_boxes,
 )
 from dace.transformation.passes.analysis import array_facts, loop_analysis
-from dace.transformation.passes.analysis.loop_analysis import enclosing_loops, innermost_loop
+from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.analysis.recurrence import extreme_wcr, guarded_update, reduction_fold
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
@@ -231,33 +230,6 @@ def collapse_accumulator_chains(sdfg: SDFG) -> int:
     return count + forward_element_stores(sdfg)
 
 
-def retarget_wcr_accumulators(sdfg: SDFG) -> int | None:
-    """Privatize multi-state in-body WCR accumulator writes into transient scalars for downstream mapping."""
-    count = 0
-    # Pinned loops stay sequential without retargeting.
-    for node, parent in list(sdfg.all_nodes_recursive()):
-        if not isinstance(node, LoopRegion) or node.pinned_by:
-            continue
-        wcr_info = _extract_wcr_body(node, _owner_sdfg(parent))
-        if wcr_info is None:
-            continue
-        _lift_wcr_scalar_retarget(parent, node, *wcr_info)
-        count += 1
-
-    # Extracted chains per loop, one at a time (unrolled sums may carry several lane accumulators).
-    for node, parent in list(sdfg.all_nodes_recursive()):
-        if not isinstance(node, LoopRegion) or node.pinned_by:
-            continue
-        owner = _owner_sdfg(parent)
-        while (chain_info := _extract_multi_state_chain(node, owner)) is not None:
-            _lift_multi_state_chain(parent, node, chain_info)
-            count += 1
-
-    if count > 0:
-        propagate_memlets_sdfg(sdfg)
-    return count or None
-
-
 def forward_element_stores(sdfg: SDFG) -> int:
     """Forward transient scalar stores from their computing tasklet to the destination element; returns count."""
     forwarded = 0
@@ -402,66 +374,6 @@ def staging_successor(state: SDFGState, node: nodes.Node) -> list[nodes.AccessNo
         for e in data_out_edges(state, node)
         if isinstance(e.dst, nodes.AccessNode) and state.in_degree(e.dst) == 1 and state.out_degree(e.dst) == 1
     ]
-
-
-def staging_predecessor(state: SDFGState, node: nodes.Node) -> list[nodes.AccessNode]:
-    """Private 1-in/1-out staging AccessNode predecessors of ``node``."""
-    return [
-        e.src
-        for e in data_in_edges(state, node)
-        if isinstance(e.src, nodes.AccessNode) and state.in_degree(e.src) == 1 and state.out_degree(e.src) == 1
-    ]
-
-
-def free_tasklet_augassign_candidates(
-    state: SDFGState, tasklet: nodes.Tasklet
-) -> Iterator[tuple[int, AugAssignBinding]]:
-    """Local ``AugAssignToWCR`` candidates 0/2/3 anchored on a free combining tasklet."""
-    aug = AugAssignToWCR
-    inputs = [e.src for e in data_in_edges(state, tasklet) if isinstance(e.src, nodes.AccessNode)]
-    outputs = [e.dst for e in data_out_edges(state, tasklet) if isinstance(e.dst, nodes.AccessNode)]
-
-    for inp in inputs:
-        for out in outputs:
-            yield 0, {aug.input: inp, aug.tasklet: tasklet, aug.output: out}
-
-    for copy_in in staging_predecessor(state, tasklet):
-        (pred,) = state.in_edges(copy_in)
-        if not isinstance(pred.src, nodes.AccessNode):
-            continue
-        for copy_out in staging_successor(state, tasklet):
-            (succ,) = state.out_edges(copy_out)
-            if not isinstance(succ.dst, nodes.AccessNode):
-                continue
-            yield (
-                2,
-                {
-                    aug.input: pred.src,
-                    aug.copy_in: copy_in,
-                    aug.tasklet: tasklet,
-                    aug.copy_out: copy_out,
-                    aug.output: succ.dst,
-                },
-            )
-
-    for inp in inputs:
-        for combine_out in staging_successor(state, tasklet):
-            (mid,) = state.out_edges(combine_out)
-            copyback = mid.dst
-            if not isinstance(copyback, nodes.Tasklet):
-                continue
-            for out_edge in data_out_edges(state, copyback):
-                if isinstance(out_edge.dst, nodes.AccessNode):
-                    yield (
-                        3,
-                        {
-                            aug.input: inp,
-                            aug.tasklet: tasklet,
-                            aug.combine_out: combine_out,
-                            aug.copyback: copyback,
-                            aug.output: out_edge.dst,
-                        },
-                    )
 
 
 def map_tasklet_augassign_candidates(
@@ -650,36 +562,6 @@ def updates_apart_from_the_rest(nsdfg: nodes.NestedSDFG, conn: str) -> bool:
     )
 
 
-def names_across_nesting(state: SDFGState, name: str) -> dict[SDFG, set[str]]:
-    """The containers a write of ``name`` in ``state`` reaches in each SDFG around it, through the nested SDFGs'
-    output connectors."""
-    names = {state.sdfg: {name}}
-    sdfg = state.sdfg
-    while sdfg.parent_nsdfg_node is not None and sdfg.parent is not None:
-        nsdfg, outer = sdfg.parent_nsdfg_node, sdfg.parent
-        reached = {e.data.data for e in outer.out_edges(nsdfg) if e.src_conn in names[sdfg] and not e.data.is_empty()}
-        if not reached:
-            break
-        sdfg = outer.sdfg
-        names[sdfg] = reached
-    return names
-
-
-def enclosing_loops_across_nesting(state: SDFGState) -> list[LoopRegion]:
-    """The loops around ``state``, through the nested SDFGs it sits in."""
-    loops: list[LoopRegion] = []
-    block = state
-    while block is not None:
-        parent = block.parent_graph
-        if isinstance(parent, LoopRegion):
-            loops.append(parent)
-        if isinstance(parent, SDFG):
-            block = parent.parent
-            continue
-        block = parent
-    return loops
-
-
 def map_scope_conflict_free(state: SDFGState, entry: nodes.MapEntry, edges: list, names: set[str]) -> bool:
     """Whether the writes ``edges`` hand to ``names`` through the map ``entry`` are disjoint across iterations."""
     writes: dict[str, list[tuple[subsets.Subset, Any]]] = {name: [] for name in names}
@@ -784,83 +666,6 @@ def private_to_scope(state: SDFGState, entry: nodes.MapEntry, names: set[str]) -
             if node.data in names and (st is not state or node not in inside):
                 return False
     return True
-
-
-def augassign_to_wcr_candidates(
-    state: SDFGState, cache: WcrRescues | None = None
-) -> Iterator[tuple[int, AugAssignBinding]]:
-    """Yield ``(expr_index, binding)`` local ``AugAssignToWCR`` candidates for tasklets in ``state``."""
-    cache = WcrRescues() if cache is None else cache
-    for node in state.nodes():
-        if not isinstance(node, nodes.Tasklet):
-            continue
-        entry = state.entry_node(node)
-        if entry is None:
-            if accumulates(state, node, cache):
-                yield from free_tasklet_augassign_candidates(state, node)
-        elif isinstance(entry, nodes.MapEntry):
-            yield from map_tasklet_augassign_candidates(state, entry, node)
-
-
-def augassign_to_wcr_in_state(
-    xform: AugAssignToWCR, sdfg: SDFG, state: SDFGState, cache: WcrRescues | None = None
-) -> int:
-    """Apply ``AugAssignToWCR`` to fixpoint in ``state`` using ``state.sdfg`` and a reused transform."""
-    cache = WcrRescues() if cache is None else cache
-    cfg_id = state.parent_graph.cfg_id
-    state_id = state.block_id
-    applied = 0
-    changed = True
-    while changed:
-        changed = False
-        for expr_index, binding in augassign_to_wcr_candidates(state, cache):
-            xform.setup_match(sdfg, cfg_id, state_id, binding, expr_index, override=True)
-            if not xform.can_be_applied(state, expr_index, sdfg, permissive=False):
-                continue
-            names = names_across_nesting(state, binding[AugAssignToWCR.output].data)
-            xform.apply(state, sdfg)
-            cache.rewritten(sdfg)
-            for loop in enclosing_loops_across_nesting(state):
-                # Keep cached rescues the rewrite made WCR.
-                if not names.get(loop.sdfg, set()) & set(cache.rescued.get(loop) or ()):
-                    cache.rescued.pop(loop, None)
-            applied += 1
-            changed = True
-            break
-    return applied
-
-
-def _augassign_to_wcr_per_state(sdfg: SDFG) -> int:
-    """Drive state-local ``AugAssignToWCR`` directly without repeated SDFG isomorphism scans.
-
-    Re-read region nodes because rewrites may split off new states; non-permissive mode is required
-    so scan recurrences are not rewritten as reductions.
-    """
-    xform = AugAssignToWCR()
-    cache = WcrRescues()
-    count = 0
-    for cfr in sdfg.all_control_flow_regions(recursive=True):
-        # Re-read nodes per step; apply may append a fission state.
-        visited = OrderedSet()
-        while True:
-            block = next((b for b in cfr.nodes() if isinstance(b, SDFGState) and b not in visited), None)
-            if block is None:
-                break
-            visited.add(block)
-            # Use block.sdfg so nested SDFG descriptors resolve.
-            count += augassign_to_wcr_in_state(xform, block.sdfg, block, cache)
-
-    changed = True
-    while changed:
-        changed = False
-        for cfr in sdfg.all_control_flow_regions(recursive=True):
-            for block in list(cfr.nodes()):
-                if not isinstance(block, SDFGState):
-                    continue
-                found = augassign_to_wcr_in_state(xform, block.sdfg, block, cache)
-                count += found
-                changed = changed or found > 0
-    return count
 
 
 def loop_iteration_assigned_symbols(loop: LoopRegion) -> set[str]:
@@ -1506,93 +1311,6 @@ def _lift_wcr_scalar(parent: ControlFlowRegion, loop: LoopRegion, info: _Reducti
         expose_as_input(root, info.accum)
 
 
-def _extract_wcr_body(loop: LoopRegion, sdfg: SDFG):
-    """Locate exactly one WCR write to a loop-invariant single-element non-transient slot."""
-    facts = sdfg.facts()
-    if not loop.loop_variable:
-        return None
-    loop_var_sym = symbolic.pystr_to_symbolic(loop.loop_variable)
-    loop_iedge_assignees = loop_iteration_assigned_symbols(loop)
-    candidates = []
-    for state in loop.states():
-        # A WCR write inside a nested loop is the nested loop's reduction, not ours.
-        if enclosing_loops(state, loop):
-            continue
-        for e in state.edges():
-            if e.data is None or e.data.wcr is None:
-                continue
-            if not isinstance(e.dst, nodes.AccessNode):
-                continue
-            desc = sdfg.arrays.get(e.dst.data)
-            if desc is None or desc.transient:
-                continue
-            if e.data.subset is None or subset_uses_symbol(e.data.subset, loop_var_sym):
-                continue
-            if constant_element_count(e.data.subset, facts) != 1:
-                continue
-            if any(str(s) in loop_iedge_assignees for s in e.data.subset.free_symbols):
-                continue
-            # Constant tasklet increments are induction variables, not array folds.
-            if isinstance(e.src, nodes.Tasklet) and not e.src.in_connectors:
-                continue
-            candidates.append((state, e, e.dst.data, copy.deepcopy(e.data.subset)))
-    if len(candidates) != 1:
-        return None
-    # Loop-invariant updates are induction variables, not parallel reductions.
-    if not reads_loop_varying(candidates[0][0], loop_var_sym):
-        return None
-    wcr_edge, accum_name, accum_subset = candidates[0][1], candidates[0][2], candidates[0][3]
-    if slot_accessed_besides(loop, {wcr_edge}, accum_name, accum_subset, sdfg.arrays[accum_name]):
-        return None
-    return candidates[0]
-
-
-def reads_loop_varying(state: SDFGState, loop_var: symbolic.symbol) -> bool:
-    """Whether ``state`` reads a memlet subset or runs a tasklet that names ``loop_var``."""
-    name = str(loop_var)
-    for edge in state.edges():
-        if not edge.data.is_empty() and edge.data.subset is not None and subset_uses_symbol(edge.data.subset, loop_var):
-            return True
-    return any(isinstance(node, nodes.Tasklet) and name in node.free_symbols for node in state.nodes())
-
-
-def slot_accessed_besides(
-    loop: LoopRegion,
-    own_edges: set[gr.MultiConnectorEdge[mm.Memlet]],
-    accum_name: str,
-    accum_subset: subsets.Subset,
-    accum_desc: data.Data,
-) -> bool:
-    """Whether any non-``own_edges`` access or control read touches the privatized slot over ``loop``."""
-    facts = SymbolResolver().facts_at(loop)
-    # Propagate each access over all loop iterations before comparing with the slot.
-    start, end, stride = (
-        loop_analysis.get_init_assignment(loop),
-        loop_analysis.get_loop_end(loop),
-        loop_analysis.get_loop_stride(loop),
-    )
-    iterations = None if None in (start, end, stride) else subsets.Range([(start, end, stride)])
-    for state in loop.states():
-        for node in state.data_nodes():
-            if node.data != accum_name:
-                continue
-            touched = [(e, e.data.get_dst_subset(e, state)) for e in state.in_edges(node)]
-            touched += [(e, e.data.get_src_subset(e, state)) for e in state.out_edges(node)]
-            for edge, subset in touched:
-                if edge in own_edges or edge.data.is_empty():
-                    continue
-                # Missing subset refuses conservatively; a wrong retarget would drop terms.
-                if subset is None:
-                    return True
-                if iterations is not None:
-                    subset = propagate_subset(
-                        [mm.Memlet(data=accum_name, subset=subset)], accum_desc, [loop.loop_variable], iterations, facts
-                    ).subset
-                if subsets.intersects(subset, accum_subset, facts) is not symbolic.Truth.FALSE:
-                    return True
-    return accum_name in loop_analysis.control_reads(loop)
-
-
 def staged_elsewhere(sdfg: SDFG, loop: LoopRegion, staged: list[nodes.AccessNode]) -> bool:
     """Whether staging-copy containers are used outside their chain, where a fold would change them."""
     names = {node.data for node in staged}
@@ -1603,248 +1321,6 @@ def staged_elsewhere(sdfg: SDFG, loop: LoopRegion, staged: list[nodes.AccessNode
     if any(n.data in names and n not in staged for st in loop.states() for n in st.data_nodes()):
         return True
     return loop_analysis.read_outside(sdfg, loop, names, names)
-
-
-def wrap_private_accumulator(
-    parent: ControlFlowRegion, loop: LoopRegion, accum_name: str, accum_subset: subsets.Subset, priv_name: str
-) -> None:
-    """Wrap one privatized loop in its seed and write-back states, preserving external edges in place."""
-    was_start = parent.start_block is loop
-    in_edges = list(parent.in_edges(loop))
-    out_edges = list(parent.out_edges(loop))
-
-    init_state = parent.add_state(loop.label + "_priv_init", is_start_block=was_start)
-    init_state.add_edge(
-        init_state.add_read(accum_name),
-        None,
-        init_state.add_write(priv_name),
-        None,
-        mm.Memlet(data=accum_name, subset=copy.deepcopy(accum_subset)),
-    )
-    wb_state = parent.add_state(loop.label + "_priv_wb")
-    wb_state.add_edge(
-        wb_state.add_read(priv_name),
-        None,
-        wb_state.add_write(accum_name),
-        None,
-        mm.Memlet(data=accum_name, subset=copy.deepcopy(accum_subset)),
-    )
-
-    for e in in_edges:
-        parent.remove_edge(e)
-        parent.add_edge(e.src, init_state, e.data)
-    parent.add_edge(init_state, loop, dace.InterstateEdge())
-    parent.add_edge(loop, wb_state, dace.InterstateEdge())
-    for e in out_edges:
-        parent.remove_edge(e)
-        parent.add_edge(wb_state, e.dst, e.data)
-    expose_as_input(_owner_sdfg(parent), accum_name)
-
-
-def _lift_wcr_scalar_retarget(
-    parent: ControlFlowRegion,
-    loop: LoopRegion,
-    wcr_state: SDFGState,
-    wcr_edge,
-    accum_name: str,
-    accum_subset: subsets.Subset,
-):
-    """Wrap ``loop`` with seed/writeback and retarget its in-body WCR to a transient scalar."""
-
-    root = _owner_sdfg(parent)
-
-    desc = root.arrays[accum_name]
-    priv_name, _ = root.add_scalar(f"_priv_{accum_name}", dtype=desc.dtype, transient=True, find_new_name=True)
-
-    accum_sink = wcr_edge.dst
-    wcr_state.remove_edge(wcr_edge)
-    priv_an = wcr_state.add_write(priv_name)
-    wcr_state.add_edge(
-        wcr_edge.src,
-        wcr_edge.src_conn,
-        priv_an,
-        None,
-        mm.Memlet(data=priv_name, subset=subsets.Range([(0, 0, 1)]), wcr=wcr_edge.data.wcr),
-    )
-    if wcr_state.degree(accum_sink) == 0:
-        wcr_state.remove_node(accum_sink)
-
-    wrap_private_accumulator(parent, loop, accum_name, accum_subset, priv_name)
-
-
-def _extract_multi_state_chain(loop: LoopRegion, sdfg: SDFG):
-    """Find an accumulator carry/update/passthrough chain longer than ``AugAssignToWCR``'s 5-node pattern."""
-    facts = sdfg.facts()
-    if not loop.loop_variable:
-        return None
-    loop_var_sym = symbolic.pystr_to_symbolic(loop.loop_variable)
-    # Slot-index symbols assigned on body iedges can move a scatter target without naming the iterator.
-    loop_iedge_assignees = loop_iteration_assigned_symbols(loop)
-    for state in loop.states():
-        # Inner-loop reduction chains belong to the inner loop; wrapping the outer would lose per-outer reset.
-        if enclosing_loops(state, loop):
-            continue
-        by_data: dict[str, list[nodes.AccessNode]] = {}
-        for n in state.nodes():
-            if isinstance(n, nodes.AccessNode):
-                by_data.setdefault(n.data, []).append(n)
-        for data_name, ans in by_data.items():
-            sources = [n for n in ans if state.in_degree(n) == 0 and state.out_degree(n) >= 1]
-            sinks = [n for n in ans if state.in_degree(n) >= 1 and state.out_degree(n) == 0]
-            if len(sources) != 1 or len(sinks) != 1:
-                continue
-            src_an, sink_an = sources[0], sinks[0]
-
-            # Carry source's single edge must feed a tasklet.
-            src_out = list(state.out_edges(src_an))
-            if len(src_out) != 1:
-                continue
-            carry_in_edge = src_out[0]
-            if not isinstance(carry_in_edge.dst, nodes.Tasklet):
-                continue
-            final_tasklet = carry_in_edge.dst
-
-            # Walk back through transient passthroughs to the same final tasklet.
-            sink_in = list(state.in_edges(sink_an))
-            if len(sink_in) != 1:
-                continue
-            last_write_edge = sink_in[0]
-            # Already a reduction write (a chain this pass retargeted): nothing left to collapse.
-            if last_write_edge.data is not None and last_write_edge.data.wcr is not None:
-                continue
-            cur_edge = last_write_edge
-            cur_src = cur_edge.src
-            staged: list[nodes.AccessNode] = []
-            while isinstance(cur_src, nodes.AccessNode):
-                desc = sdfg.arrays.get(cur_src.data)
-                if (
-                    desc is None
-                    or not desc.transient
-                    or state.in_degree(cur_src) != 1
-                    or state.out_degree(cur_src) != 1
-                ):
-                    break
-                staged.append(cur_src)
-                prev = list(state.in_edges(cur_src))[0]
-                cur_edge = prev
-                cur_src = cur_edge.src
-            if cur_src is not final_tasklet:
-                continue
-            first_write_edge = cur_edge
-
-            # Carry read and final write must name the same constant invariant slot.
-            carry_subset = carry_in_edge.data.subset if carry_in_edge.data is not None else None
-            write_subset = last_write_edge.data.subset if last_write_edge.data is not None else None
-            if carry_subset is None or write_subset is None:
-                continue
-            if constant_element_count(carry_subset, facts) != 1 or constant_element_count(write_subset, facts) != 1:
-                continue
-            if subset_uses_symbol(carry_subset, loop_var_sym) or subset_uses_symbol(write_subset, loop_var_sym):
-                continue
-            if any(
-                str(sym) in loop_iedge_assignees
-                for subset in (carry_subset, write_subset)
-                for sym in subset.free_symbols
-            ):
-                continue
-            if str(carry_subset) != str(write_subset):
-                continue
-
-            # Tasklet: exactly 2 data inputs (carry + value), 1 data output.
-            data_in = [e for e in state.in_edges(final_tasklet) if e.data is not None and not e.data.is_empty()]
-            data_out = [e for e in state.out_edges(final_tasklet) if e.data is not None and not e.data.is_empty()]
-            if len(data_in) != 2 or len(data_out) != 1:
-                continue
-            if carry_in_edge not in data_in:
-                continue
-            # Only a direct carry operator update is an accumulation.
-            assign = AugAssignToWCR.assignment(final_tasklet, data_out[0].src_conn)
-            update = None if assign is None else AugAssignToWCR.increment(assign.value, carry_in_edge.dst_conn)
-            if update is None:
-                continue
-
-            # The chain must carry the tasklet result, not merely be ordered by an empty memlet.
-            if first_write_edge is not data_out[0]:
-                continue
-
-            # Last body-wide check: other reads/writes of the slot would alias the seeded original.
-            if slot_accessed_besides(
-                loop, {carry_in_edge, last_write_edge}, data_name, carry_subset, sdfg.arrays[data_name]
-            ):
-                continue
-
-            # The staging copies then hold the increment, not the running value.
-            if staged_elsewhere(sdfg, loop, staged):
-                continue
-
-            return (
-                state,
-                final_tasklet,
-                carry_in_edge,
-                first_write_edge,
-                last_write_edge,
-                src_an,
-                sink_an,
-                update,
-                data_name,
-                copy.deepcopy(carry_subset),
-            )
-    return None
-
-
-def _lift_multi_state_chain(parent: ControlFlowRegion, loop: LoopRegion, info):
-    """Drop the chain's carry input, make its final write a WCR, and seed/write back a private scalar."""
-
-    (
-        state,
-        final_tasklet,
-        carry_in_edge,
-        first_write_edge,
-        last_write_edge,
-        src_an,
-        sink_an,
-        update,
-        accum_name,
-        accum_subset,
-    ) = info
-
-    root = _owner_sdfg(parent)
-
-    desc = root.arrays[accum_name]
-    # Scalars are already private; wrapper copies would make an enclosing loop sequential.
-    privatize = not isinstance(desc, data.Scalar)
-    priv_name = accum_name
-    if privatize:
-        priv_name, _ = root.add_scalar(f"_priv_{accum_name}", dtype=desc.dtype, transient=True, find_new_name=True)
-
-    AugAssignToWCR.write_increment(final_tasklet, first_write_edge.src_conn, *update)
-    wcr = _REDUCE_WCR["+" if update[0] == "-" else update[0]]
-    carry_conn = carry_in_edge.dst_conn
-
-    state.remove_edge(carry_in_edge)
-    if carry_conn in final_tasklet.in_connectors:
-        final_tasklet.remove_in_connector(carry_conn)
-    if state.degree(src_an) == 0:
-        state.remove_node(src_an)
-
-    # Retarget final write to private scalar with WCR.
-    last_src = last_write_edge.src
-    last_src_conn = last_write_edge.src_conn
-    state.remove_edge(last_write_edge)
-    priv_sink_an = state.add_write(priv_name)
-    state.add_edge(
-        last_src,
-        last_src_conn,
-        priv_sink_an,
-        None,
-        mm.Memlet(data=priv_name, subset=subsets.Range([(0, 0, 1)]), wcr=wcr),
-    )
-    if state.degree(sink_an) == 0:
-        state.remove_node(sink_an)
-    if not privatize:
-        return
-
-    wrap_private_accumulator(parent, loop, accum_name, accum_subset, priv_name)
 
 
 @properties.make_properties
