@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""mimalloc as the allocator of CPU heap arrays (``compiler.cpu.heap_allocator``)."""
+"""mimalloc as the allocator of CPU heap arrays, whenever it is installed."""
 
 import ctypes.util
 import os

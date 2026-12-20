@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``compiler.cpu.heap_allocator``: CPU heap arrays from mimalloc, or from aligned ``operator new``."""
+"""CPU heap arrays come from mimalloc when it is installed, else from aligned ``operator new``."""
 
 import ctypes.util
 import os
