@@ -5,13 +5,13 @@ import warnings
 from io import StringIO
 from typing import TYPE_CHECKING
 
-import networkx as nx
 import sympy
 from ordered_set import OrderedSet
 
 import dace
 from dace import Memlet, dtypes, registry, subsets, symbolic
 from dace import data as dt
+from dace import graphlib as nx
 from dace.codegen import common, compiler_family, cppunparse
 from dace.codegen.codeobject import CodeObject
 from dace.codegen.common import update_persistent_desc
@@ -1371,7 +1371,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                         "callback and use it (e.g. cupy ExternalStream).",
                         UserWarning,
                     )
-                    for n in nx.node_connected_component(state.nx.to_undirected(as_view=True), node):
+                    for n in nx.weakly_connected_component(state.nx, node):
                         n._cuda_stream = "nullptr"
 
     def _emit_copy(
