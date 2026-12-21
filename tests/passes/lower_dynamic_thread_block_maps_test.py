@@ -45,6 +45,7 @@ def maps_of(sdfg: dace.SDFG, schedule: dace.ScheduleType) -> list[nodes.MapEntry
 
 
 def test_the_kernel_gets_a_thread_block_map_and_the_dynamic_map_a_queue():
+    """The kernel's threads reach the queue through an explicit thread-block map, and the dynamic map becomes rounds."""
     sdfg = spmv_sdfg("lower_dynamic_spmv")
     with dace.config.set_temporary("compiler", "cuda", "dynamic_map_block_size", value="128,1,1"):
         assert LowerDynamicThreadBlockMaps().apply_pass(sdfg, {}) == 1

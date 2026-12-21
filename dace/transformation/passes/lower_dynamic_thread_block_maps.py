@@ -2,11 +2,12 @@
 """Lowering of dynamic thread-block maps into thread-block maps that drive the ``dace::DynamicMap`` work queue."""
 
 import copy
+from typing import Any
 
 from ordered_set import OrderedSet
 
 import dace
-from dace import SDFG, config, dtypes, properties, symbolic
+from dace import SDFG, config, dtypes, symbolic
 from dace.codegen import common
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.memlet import Memlet
@@ -118,10 +119,20 @@ def forward_symbols(state: SDFGState, node: nodes.NestedSDFG, names: list[str]) 
         node.symbol_mapping[name] = name
 
 
-@properties.make_properties
 @transformation.explicit_cf_compatible
 class LowerDynamicThreadBlockMaps(ppl.Pass):
-    """Lower ``GPU_ThreadBlock_Dynamic`` maps into thread-block maps that share their iterations through a work queue.
+    """Lowers ``GPU_ThreadBlock_Dynamic`` maps into thread-block maps that share their iterations through a work queue.
+
+    ``map i (GPU_Device) { map j in [lo(i):hi(i)] (GPU_ThreadBlock_Dynamic) { body(i, j) } }`` becomes::
+
+        map i (GPU_Device):
+            map t (GPU_ThreadBlock):                          # compiler.cuda.dynamic_map_block_size threads
+                nested SDFG:
+                    cursor = DynamicMap::open(lo(i), hi(i))   # an empty range out of bounds
+                    block, warp and thread rounds:            # Sync between the steps of the queue
+                        first, count, owner = the next batch of the queue
+                        map j in [first:first + count] (Sequential):
+                            body(owner, j)
 
     The kernel that contains dynamic maps gets an explicit ``GPU_ThreadBlock`` map of
     ``compiler.cuda.dynamic_map_block_size`` threads, one per iteration of the kernel's last parameter, so that every
@@ -143,7 +154,7 @@ class LowerDynamicThreadBlockMaps(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, object]) -> int | None:
+    def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         """Lowers the dynamic maps of every GPU kernel; returns how many, or ``None`` if there were none.
 
         :raises NotImplementedError: A dynamic map or its kernel has a shape the lowering does not support.
@@ -377,7 +388,7 @@ class KernelLowering:
         for node in sdutil.dfs_topological_sort(state):
             after[node] = max((after[p] + (p in collective) for p in state.predecessors(node)), default=0)
         layer = {n: 2 * after[n] + (n in collective) for n in top_level}
-        layers = sorted(set(layer.values()))
+        layers = sorted(OrderedSet(layer.values()))
         parts: list[tuple[SDFGState, bool]] = []
         for current in layers[:-1]:
             first = [
@@ -483,7 +494,7 @@ class KernelLowering:
         lowered.add_datadesc(QUEUE_STATE, desc)
         return moved
 
-    def add_opening(self, program: "QueueProgram", dynamic_inputs: list, map_range: tuple) -> None:
+    def add_opening(self, program: QueueProgram, dynamic_inputs: list, map_range: tuple) -> None:
         """The states in which a thread computes its range of (normalized) iterations and opens it on the queue."""
         lowered = program.sdfg
         begin, end, step = map_range
@@ -525,7 +536,7 @@ class KernelLowering:
         opening.add_edge(tasklet, "__cursor", opening.add_write(NAMES["cursor"]), None, register("cursor"))
         program.chain(add_sync(lowered, "begin_sync", SyncScope.BLOCK))
 
-    def add_block_rounds(self, program: "QueueProgram") -> None:
+    def add_block_rounds(self, program: QueueProgram) -> None:
         """Block rounds: the threads with a range of a block elect one, which publishes it to the block."""
         lowered = program.sdfg
         loop = program.add_loop("block_rounds")
@@ -562,7 +573,7 @@ class KernelLowering:
             # The lists of the warps overlap the range of the block rounds
             program.chain(add_sync(lowered, "block_rounds_sync", SyncScope.BLOCK))
 
-    def add_warp_and_thread_rounds(self, program: "QueueProgram") -> None:
+    def add_warp_and_thread_rounds(self, program: QueueProgram) -> None:
         """Warp rounds, then the remaining iterations, in thread rounds."""
         rounds = (
             ("warp", f"__more = {self.queue}::warp_round({self.shared}, __cursor, __src, __first, __count, __stride);"),
@@ -644,7 +655,7 @@ class KernelLowering:
     def move_scope(state: SDFGState, entry: nodes.MapEntry, exit_: nodes.MapExit, target: SDFGState) -> None:
         """Moves the map scope into ``target``, where its data is read and written through access nodes of its own."""
         scope = state.scope_subgraph(entry).nodes()
-        inside = set(scope)
+        inside = OrderedSet(scope)
         edges = [e for e in state.edges() if e.src in inside or e.dst in inside]
         reads: dict[str, nodes.AccessNode] = {}
         writes: dict[str, nodes.AccessNode] = {}
