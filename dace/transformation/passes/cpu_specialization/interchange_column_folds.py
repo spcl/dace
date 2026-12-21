@@ -447,12 +447,12 @@ def interchange(m: Match) -> list[SDFGState]:
             else:
                 nsdfg.remove_out_connector(conn)
     drop_unused(nsdfg.sdfg, fold_used | set(m.carried))
-    # A value the init sets and the fold only reads (a loaded guard operand) leaves the fold by no edge
-    updated = {n.data for s in loop_states(m.loop) for n in s.data_nodes() if s.in_degree(n) > 0}
+    fold_written = {n.data for st in loop_states(m.loop) for n in st.data_nodes() if st.in_degree(n) > 0}
     for name in m.carried:
         nsdfg.add_in_connector(name)
         carry_in(state, nsdfg, entry, name)
-        if name in updated:
+        # A carried value the fold only reads (a guard's operand the init loaded) is not written back
+        if name in fold_written:
             nsdfg.add_out_connector(name, force=True)
             carry_out(state, nsdfg, exit_node, name)
 
