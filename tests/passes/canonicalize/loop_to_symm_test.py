@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LiftContractions``' symmetric-operand row lifts the hand-written polybench ``symm`` nest to a ``Symm`` BLAS node
 and is a strict no-op on every other kernel.
 

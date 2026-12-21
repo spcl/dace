@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LiftContractions``' rank-k row lifts the hand-written polybench ``syrk`` / ``syr2k`` nests to ``Syrk`` / ``Syr2k``
 BLAS nodes and is a strict no-op on every other shape.
 
