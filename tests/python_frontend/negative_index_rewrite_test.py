@@ -1,0 +1,194 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The frontend rewrites Python's negative subscripts into explicit ones; the SDFG has no wraparound."""
+
+import numpy as np
+import pytest
+
+import dace
+from dace.frontend.python.common import DaceSyntaxError
+
+N = dace.symbol("N", dace.int64)
+K = dace.symbol("K", dace.int64)
+
+
+def subsets_of(sdfg: dace.SDFG, name: str) -> list[str]:
+    return [
+        str(edge.data.subset)
+        for edge, parent in sdfg.all_edges_recursive()
+        if isinstance(edge.data, dace.Memlet) and edge.data.data == name
+    ]
+
+
+@dace.program
+def read_and_write_index(a: dace.float64[N], b: dace.float64[N]):
+    b[-1] = a[-2]
+    b[-2] = a[0]
+
+
+def test_index_read_and_write_counts_from_the_end():
+    sdfg = read_and_write_index.to_sdfg(simplify=False)
+    assert "N - 2" in subsets_of(sdfg, "a")
+    assert "N - 1" in subsets_of(sdfg, "b")
+    a, b = np.random.rand(7), np.zeros(7)
+    ref = b.copy()
+    ref[-1], ref[-2] = a[-2], a[0]
+    read_and_write_index(a, b)
+    assert np.array_equal(b, ref)
+
+
+@dace.program
+def slices_at_both_ends(a: dace.float64[N], b: dace.float64[N]):
+    b[1:] = a[:-1]
+    b[:1] = a[-3:-2]
+
+
+def test_slices_at_both_ends():
+    a, b = np.random.rand(9), np.zeros(9)
+    ref = b.copy()
+    ref[1:] = a[:-1]
+    ref[:1] = a[-3:-2]
+    slices_at_both_ends(a, b)
+    assert np.array_equal(b, ref)
+
+
+@dace.program
+def two_dims(a: dace.float64[N, K], b: dace.float64[N, K]):
+    b[-1, :-2] = a[1:-1, -1][-2]
+    b[:-1, -3:] = a[1:, -3:] * 2.0
+
+
+def test_two_dims():
+    a, b = np.random.rand(5, 6), np.zeros((5, 6))
+    ref = b.copy()
+    ref[-1, :-2] = a[1:-1, -1][-2]
+    ref[:-1, -3:] = a[1:, -3:] * 2.0
+    two_dims(a, b)
+    assert np.array_equal(b, ref)
+
+
+@dace.program
+def augmented(a: dace.float64[N], b: dace.float64[N, N]):
+    a[-1] += 3.0
+    a[:-2] *= 2.0
+    b[-2:, -1] -= a[-3:-1]
+
+
+def test_augmented_assignment():
+    a, b = np.random.rand(6), np.random.rand(6, 6)
+    ra, rb = a.copy(), b.copy()
+    ra[-1] += 3.0
+    ra[:-2] *= 2.0
+    rb[-2:, -1] -= ra[-3:-1]
+    augmented(a, b)
+    assert np.array_equal(a, ra)
+    assert np.array_equal(b, rb)
+
+
+@dace.program
+def in_map_and_loop(a: dace.float64[N, N], b: dace.float64[N, N]):
+    for i in dace.map[0:N]:
+        b[i, -1] = a[i, -2] + a[-1, i]
+    for j in range(1, N):
+        b[-j, 0] = a[-1, :-1][j - 1]
+
+
+def test_inside_map_and_loop():
+    a, b = np.random.rand(6, 6), np.zeros((6, 6))
+    ref = b.copy()
+    for i in range(6):
+        ref[i, -1] = a[i, -2] + a[-1, i]
+    for j in range(1, 6):
+        ref[-j, 0] = a[-1, :-1][j - 1]
+    in_map_and_loop(a, b)
+    assert np.array_equal(b, ref)
+
+
+@dace.program
+def through_view(a: dace.float64[N], b: dace.float64[N]):
+    tail = a[-4:]
+    tail[-1] = 5.0
+    b[:4] = tail
+
+
+def test_view_of_a_negative_slice():
+    a, b = np.random.rand(8), np.zeros(8)
+    ra, rb = a.copy(), b.copy()
+    rtail = ra[-4:]
+    rtail[-1] = 5.0
+    rb[:4] = rtail
+    through_view(a, b)
+    assert np.array_equal(a, ra)
+    assert np.array_equal(b, rb)
+
+
+@dace.program
+def stop_zero(b: dace.float64[N]):
+    b[:0] = 1.0
+
+
+def test_a_stop_of_zero_is_empty():
+    # Reproducer: ``b[:0]`` read its stop as ``-1`` and wrapped it to ``N - 1``, filling the whole array.
+    b = np.zeros(5)
+    stop_zero(b)
+    assert np.array_equal(b, np.zeros(5))
+
+
+@dace.program
+def index_list(a: dace.float64[5], b: dace.float64[3]):
+    b[:] = a[[-1, 0, -3]]
+
+
+def test_negative_entries_of_an_index_list():
+    # Reproducer: the constant index list reached the run time as ``-1``, an out-of-bounds read.
+    a, b = np.random.rand(5), np.zeros(3)
+    index_list(a, b)
+    assert np.array_equal(b, a[[-1, 0, -3]])
+
+
+@dace.program
+def slice_beyond_the_start(a: dace.float64[5], b: dace.float64[5]):
+    b[:] = a[-100:]
+    b[:0] = a[:-100]
+
+
+def test_a_slice_bound_beyond_the_start_clamps():
+    # Reproducer: ``a[-100:]`` became ``a[-95:5]`` and failed to broadcast; Python clamps the start to 0.
+    a, b = np.random.rand(5), np.zeros(5)
+    slice_beyond_the_start(a, b)
+    assert np.array_equal(b, a[-100:])
+
+
+@dace.program
+def index_beyond_the_start(a: dace.float64[5], b: dace.float64[5]):
+    b[0] = a[-6]
+
+
+def test_an_index_beyond_the_start_is_rejected():
+    # Reproducer: ``a[-6]`` became ``a[-1]``, an out-of-bounds read at run time instead of numpy's IndexError.
+    with pytest.raises(DaceSyntaxError, match="out of bounds"):
+        index_beyond_the_start.to_sdfg(simplify=False)
+
+
+@dace.program
+def unknown_sign(a: dace.float64[N], b: dace.float64[N], k: dace.int64):
+    b[0] = a[-k]
+
+
+def test_an_index_of_unknown_sign_never_wraps():
+    sdfg = unknown_sign.to_sdfg(simplify=False)
+    assert not [s for s in subsets_of(sdfg, "a") if "N" in s]
+
+
+if __name__ == "__main__":
+    test_index_read_and_write_counts_from_the_end()
+    test_slices_at_both_ends()
+    test_two_dims()
+    test_augmented_assignment()
+    test_inside_map_and_loop()
+    test_view_of_a_negative_slice()
+    test_a_stop_of_zero_is_empty()
+    test_negative_entries_of_an_index_list()
+    test_a_slice_bound_beyond_the_start_clamps()
+    test_an_index_beyond_the_start_is_rejected()
+    test_an_index_of_unknown_sign_never_wraps()
