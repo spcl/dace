@@ -148,6 +148,21 @@ This visitor will catch such cases and raise :class:`~dace.frontend.python.commo
 :func:`~dace.frontend.python.newast.ProgramVisitor.visit_For`
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+.. _python-frontend-explicit-control-flow:
+
+.. note::
+
+    The frontend represents control flow with control flow regions: a :class:`~dace.sdfg.state.LoopRegion` for each
+    loop, a :class:`~dace.sdfg.state.ConditionalBlock` for each branch, and a :class:`~dace.sdfg.state.BreakBlock`,
+    :class:`~dace.sdfg.state.ContinueBlock` or :class:`~dace.sdfg.state.ReturnBlock` for each non-local exit.
+
+    For debugging, ``@dace.program(use_explicit_cf=False)`` (the ``use_explicit_cf`` attribute of
+    :class:`~dace.frontend.python.parser.DaceProgram`) inlines every control flow region into a plain state machine
+    right after parsing: states connected by interstate edges, whose conditions and assignments encode the loops and
+    branches. Simplification raises such state machines back into control flow regions, and so does code generation
+    while the ``optimizer.detect_control_flow`` configuration entry is set (the default). To inspect the state machine,
+    generate the SDFG with ``to_sdfg(simplify=False)``. The control flow figures below show this state-machine form.
+
 Parses `for <https://docs.python.org/3/library/ast.html#ast.For>`_ statements using one of the following iterators:
 
 - `range <https://docs.python.org/3/library/stdtypes.html#range>`_: Results in a (sequential) for-loop.
@@ -169,8 +184,9 @@ Example:
     :alt: Generated SDFG for-loop for the above Data-Centric Python program
 
 
-If the :class:`~dace.frontend.python.parser.DaceProgram` :attr:`~dace.frontend.python.parser.DaceProgram.use_explicit_control_flow` attribute is set to true, this will utilize
-:class:`~dace.sdfg.state.LoopRegion` s instead of the explicit state machine depicted above.
+By default, the loop is a single :class:`~dace.sdfg.state.LoopRegion` that contains its body. The figure shows the
+explicit state machine that ``use_explicit_cf=False`` produces instead (see the
+:ref:`note above <python-frontend-explicit-control-flow>`).
 
 :func:`~dace.frontend.python.newast.ProgramVisitor.visit_While`
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -190,7 +206,9 @@ Parses `while <https://docs.python.org/3/library/ast.html#ast.While>`_ statement
     :align: center
     :alt: Generated SDFG while-loop for the above Data-Centric Python program
 
-If the :class:`~dace.frontend.python.parser.DaceProgram` :attr:`~dace.frontend.python.parser.DaceProgram.use_explicit_control_flow` attribute is set to true, this will utilize :class:`~dace.sdfg.state.LoopRegion` s instead of the explicit state machine depicted above.
+By default, the loop is a single :class:`~dace.sdfg.state.LoopRegion` that contains its body. The figure shows the
+explicit state machine that ``use_explicit_cf=False`` produces instead (see the
+:ref:`note above <python-frontend-explicit-control-flow>`).
 
 :func:`~dace.frontend.python.newast.ProgramVisitor.visit_Break`
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -211,10 +229,9 @@ behaves as an if-else statement. This is also evident from the generated dataflo
     :align: center
     :alt: Generated SDFG for-loop with a break statement for the above Data-Centric Python program
 
-If the :class:`~dace.frontend.python.parser.DaceProgram`'s
-:attr:`~dace.frontend.python.parser.DaceProgram.use_explicit_control_flow` attribute is set to true, loops are
-represented with :class:`~dace.sdfg.state.LoopRegion`s, and a break is represented with a special
-:class:`~dace.sdfg.state.LoopRegion.BreakState`.
+By default, the loop is a :class:`~dace.sdfg.state.LoopRegion` and the break is a
+:class:`~dace.sdfg.state.BreakBlock` inside it. The figure shows the explicit state machine that
+``use_explicit_cf=False`` produces instead (see the :ref:`note above <python-frontend-explicit-control-flow>`).
 
 :func:`~dace.frontend.python.newast.ProgramVisitor.visit_Continue`
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -235,10 +252,9 @@ of `continue` makes the ``A[i] = i`` statement unreachable. This is also evident
     :align: center
     :alt: Generated SDFG for-loop with a continue statement for the above Data-Centric Python program
 
-If the :class:`~dace.frontend.python.parser.DaceProgram`'s
-:attr:`~dace.frontend.python.parser.DaceProgram.use_explicit_control_flow` attribute is set to true, loops are
-represented with :class:`~dace.sdfg.state.LoopRegion`s, and a continue is represented with a special
-:class:`~dace.sdfg.state.LoopRegion.ContinueState`.
+By default, the loop is a :class:`~dace.sdfg.state.LoopRegion` and the continue is a
+:class:`~dace.sdfg.state.ContinueBlock` inside it. The figure shows the explicit state machine that
+``use_explicit_cf=False`` produces instead (see the :ref:`note above <python-frontend-explicit-control-flow>`).
 
 :func:`~dace.frontend.python.newast.ProgramVisitor.visit_If`
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -80,7 +80,10 @@ def program(
                                not depend on internal variables are constant.
                                This will hardcode their return values into the
                                resulting program.
-    :param use_explicit_cf: If True, makes use of explicit control flow constructs.
+    :param use_explicit_cf: If True (the default), control flow is represented with control flow regions (such as
+                            ``LoopRegion`` and ``ConditionalBlock``). False is a debugging mode that inlines every
+                            region into a plain state machine of states and interstate edges right after parsing;
+                            simplification raises it back into regions, so inspect it with ``to_sdfg(simplify=False)``.
     :note: If arguments are defined with type hints, the program can be compiled
            ahead-of-time with ``.compile()``.
     """
