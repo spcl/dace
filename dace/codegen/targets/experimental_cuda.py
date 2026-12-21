@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Experimental CUDA code generator: emits kernels, streams, and host glue for GPU SDFGs."""
 
 import functools
@@ -19,7 +20,7 @@ from dace.codegen.target import TargetCodeGenerator
 from dace.codegen.targets import cpp
 from dace.codegen.targets.cpp import mangle_dace_state_struct_name, ptr, sym2cpp
 from dace.codegen.targets.cpu import CPUCodeGen
-from dace.codegen.targets.cuda import _DYNAMIC_SHARED_MEMORY_SYMBOL, STATIC_SHARED_MEMORY_ALIGNMENT, is_grid_constant
+from dace.codegen.targets.cuda import _DYNAMIC_SHARED_MEMORY_SYMBOL, is_grid_constant
 from dace.codegen.targets.experimental_cpu import ExperimentalCPUCodeGen, format_index_access, hands_on_unchanged
 from dace.codegen.targets.experimental_cuda_helpers.gpu_utils import (
     assigned_stream_expr,
@@ -71,7 +72,8 @@ from dace.subsets import as_range
 from dace.transformation.passes import gpu_shared_memory
 from dace.transformation.passes.gpu_specialization.bind_default_stream import BindDefaultStream, DropExitStreamSync
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUCodegenPreprocessPipeline
-from dace.transformation.passes.shared_memory_synchronization import DefaultSharedMemorySync
+from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
+from dace.transformation.passes.shared_memory_synchronization import DefaultSharedMemorySync, is_barrier
 from dace.transformation.passes.workspace_carving import CarveTransientsFromWorkspace, DemotePersistentTransients
 
 if TYPE_CHECKING:
@@ -196,12 +198,23 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
                 and node.map.schedule not in EXPERIMENTAL_GPU_SCHEDULES
             ):
                 raise NotImplementedError(f"GPU code generation does not implement {node.map.schedule} maps yet")
+            if (
+                isinstance(node, nodes.MapEntry)
+                and node.map.gpu_grid_strided
+                and node.map.schedule == dtypes.ScheduleType.GPU_Device
+            ):
+                raise NotImplementedError(
+                    f'Device map "{node.map.label}" sets gpu_grid_strided, which lowers to a GPU_Persistent kernel that '
+                    "only the legacy GPU code generator emits: set compiler.cuda.implementation to legacy"
+                )
         # Without boilerplate every stream is the default one, ``nullptr``, so there is no context to reach it through.
         if not cpf_lowering.no_boilerplate():
             context_type = "cpf_gpu_context" if cpf_lowering.device() else "dace::cuda::Context"
             self._frame.statestruct.append(f"{context_type} *gpu_context;")
         self._dispatcher._used_targets.add(self)
 
+        # Before the pipeline moves arrays out of kernels, so that they get a slice per thread, not one per iteration
+        LowerStridedGPUMaps().apply_pass(sdfg, {})
         pipeline_results: dict[str, Any] = {}
         GPUCodegenPreprocessPipeline().apply_pass(sdfg, pipeline_results)
         if cpf_lowering.no_boilerplate():
@@ -877,8 +890,25 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             self._cpu_codegen.generate_node(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
 
     def generate_nsdfg_header(self, sdfg, cfg, state, state_id, node, memlet_references, sdfg_label):
+        # A function of a kernel whose threads wait for each other may read global memory another thread wrote before
+        # the barrier, which ``__restrict__`` rules out (see ``KernelSpec.threads_communicate``)
+        may_alias = ()
+        if self._in_device_code and self._current_kernel_spec.threads_communicate:
+            may_alias = {
+                name
+                for name, desc in node.sdfg.arrays.items()
+                if desc.storage not in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register)
+            }
         return "DACE_DFI " + self._cpu_codegen.generate_nsdfg_header(
-            sdfg, cfg, state, state_id, node, memlet_references, sdfg_label, state_struct=False
+            sdfg,
+            cfg,
+            state,
+            state_id,
+            node,
+            memlet_references,
+            sdfg_label,
+            state_struct=False,
+            may_alias=may_alias,
         )
 
     def generate_nsdfg_call(self, sdfg, cfg, state, node, memlet_references, sdfg_label):
@@ -1249,7 +1279,8 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         array_ctype = f"{nodedesc.dtype.ctype} *"
 
         declaration_stream.write(
-            f"__shared__ __align__({STATIC_SHARED_MEMORY_ALIGNMENT}) {nodedesc.dtype.ctype} {dataname}[{sym2cpp(arrsize)}];\n",
+            f"__shared__ __align__({gpu_shared_memory.STATIC_SHARED_MEMORY_ALIGNMENT}) {nodedesc.dtype.ctype} "
+            f"{dataname}[{sym2cpp(arrsize)}];\n",
             cfg,
             state_id,
             node,
@@ -1427,6 +1458,19 @@ class KernelSpec:
         }
         self.kernel_constants: set[str] = (kernel_const_data | kernel_const_symbols) - written_pointers
 
+        #: Whether threads of the kernel wait for each other, and so may read data another thread wrote. ``__restrict__``
+        #: promises that nothing else modifies the data, which would let the compiler read it before the barrier.
+        self.threads_communicate: bool = kernel_map_entry in cudaCodeGen.cooperative_kernels or any(
+            is_barrier(node)
+            for node, _ in kernel_parent_state.scope_subgraph(kernel_map_entry).all_nodes_recursive()
+            if isinstance(node, nodes.CodeNode)
+        )
+
+        def typed_argument(name: str, data: dt.Data, arg_name: str) -> str:
+            if name not in self.kernel_constants and self.threads_communicate and isinstance(data, dt.Array):
+                return f"{data.dtype.ctype} * {arg_name}"
+            return data.as_arg(name=arg_name)
+
         restore_in_device_code = cudaCodeGen._in_device_code
 
         # Device-side pointer names: ptr() resolves persistent arrays into __state in device code
@@ -1443,10 +1487,10 @@ class KernelSpec:
             else:
                 arg_name = name
             const = "const " if name in self.kernel_constants else ""
-            args_typed.append(const + data.as_arg(name=arg_name))
+            args_typed.append(const + typed_argument(name, data, arg_name))
             # Only the ``__global__`` prototype may carry ``__grid_constant__``, not the host launcher
             grid_constant = "const __grid_constant__ " if is_grid_constant(data) else const
-            kernel_args_typed.append(grid_constant + data.as_arg(name=arg_name))
+            kernel_args_typed.append(grid_constant + typed_argument(name, data, arg_name))
         self.args_typed: list[str] = args_typed
         self.kernel_args_typed: list[str] = kernel_args_typed
 
