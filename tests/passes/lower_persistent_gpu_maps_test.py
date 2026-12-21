@@ -175,7 +175,6 @@ def test_the_thread_index_is_linear_over_a_multidimensional_block():
     assert "blockDim.x * blockDim.y * blockDim.z" in code
 
 
-
 def test_a_persistent_kernel_is_sized_on_the_host_before_its_state():
     """A ComputePersistentKernelRange before the kernel's state sets the symbol the kernel ranges its blocks over."""
     sdfg = persistent_kernel(tiled=False)
@@ -208,7 +207,11 @@ def test_two_persistent_kernels_with_one_label_get_their_own_handle_and_symbol()
     entry, exit_ = second.add_map("kernel", {"ignore": "0:1"}, schedule=GPU_PERSISTENT)
     second.add_nedge(entry, exit_, dace.Memlet())
     lower(sdfg)
-    kernels = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == GPU_PERSISTENT]
+    kernels = [
+        n
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == GPU_PERSISTENT
+    ]
     assert sorted(k.map.label for k in kernels) == ["kernel", "kernel_0"]
     assert sorted(str(k.map.range[0][1] + 1) for k in kernels) == ["__dace_blocks_kernel", "__dace_blocks_kernel_0"]
 

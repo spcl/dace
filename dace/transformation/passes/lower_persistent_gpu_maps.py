@@ -6,11 +6,11 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import dtypes, nodes, subsets, symbolic
+from dace.libraries.standard.nodes.compute_persistent_kernel_range import NBLK_CONNECTOR, ComputePersistentKernelRange
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, propagation
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import StateSubgraphView
-from dace.libraries.standard.nodes.compute_persistent_kernel_range import NBLK_CONNECTOR, ComputePersistentKernelRange
 from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.lower_nested_gpu_device_maps import has_map, is_gpu_device_map

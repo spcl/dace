@@ -2073,7 +2073,9 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
 
                     if write_scope == "grid":
                         callsite_stream.write(
-                            "if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {  // sub-graph begin", cfg, state.block_id
+                            "if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {  // sub-graph begin",
+                            cfg,
+                            state.block_id,
                         )
                     elif write_scope == "block":
                         callsite_stream.write(
