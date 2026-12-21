@@ -80,3 +80,4 @@ if __name__ == "__main__":
     for interface in ("ctypes", "nanobind"):
         with set_temporary("compiler", "interface", value=interface):
             test_vector_return_exotic_strides(interface)
+            test_is_initialized_lifecycle(interface)

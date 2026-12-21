@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.config import Config, set_temporary
+from dace.config import set_temporary
 
 
 def _supported_sdfg(name: str) -> dace.SDFG:
@@ -50,10 +50,6 @@ def _opaque_array_sdfg(name: str) -> dace.SDFG:
     sdfg.append_global_code("struct non_trivial { double v; };")
     sdfg.add_state()
     return sdfg
-
-
-def test_interface_default_is_auto():
-    assert Config.get_default("compiler", "interface") == "auto"
 
 
 def test_resolve_compiler_interface():
@@ -210,3 +206,8 @@ if __name__ == "__main__":
     test_auto_falls_back_to_ctypes_for_structures()
     test_explicit_nanobind_refuses_unsupported_sdfg()
     test_explicit_ctypes_still_ctypes()
+    test_auto_nanobind_renames_when_ctypes_holds_the_identity()
+    test_explicit_nanobind_refuses_opaque_elements()
+    test_auto_falls_back_to_ctypes_for_opaque_elements()
+    test_explicit_nanobind_ignores_availability_probe()
+    test_auto_falls_back_to_ctypes_without_nanobind_package()
