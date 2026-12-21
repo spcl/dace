@@ -186,6 +186,44 @@ def test_persistent_gpu_transpose_regression():
     assert np.allclose(np.transpose(A), result)
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("lifetime", ("SDFG", "Persistent", "Global"))
+def test_pinned_host_memory(lifetime: dace.AllocationLifetime) -> None:
+    """A kernel reads pinned host memory, which the state struct declares as ``__restrict__`` if it outlives a call."""
+    sdfg = dace.SDFG(f"pinned_host_memory_{lifetime.lower()}")
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_array("B", [20], dace.float64)
+    sdfg.add_transient(
+        "pinned",
+        [20],
+        dace.float64,
+        storage=dace.StorageType.CPU_Pinned,
+        lifetime=dace.AllocationLifetime[lifetime],
+    )
+    sdfg.add_transient("device", [20], dace.float64, storage=dace.StorageType.GPU_Global)
+    copy_in = sdfg.add_state("copy_in", is_start_block=True)
+    copy_in.add_nedge(copy_in.add_read("A"), copy_in.add_write("pinned"), dace.Memlet("A[0:20]"))
+    compute = sdfg.add_state_after(copy_in, "compute")
+    compute.add_mapped_tasklet(
+        "add_one",
+        {"i": "0:20"},
+        {"a": dace.Memlet("pinned[i]")},
+        "b = a + 1",
+        {"b": dace.Memlet("device[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    copy_out = sdfg.add_state_after(compute, "copy_out")
+    copy_out.add_nedge(copy_out.add_read("device"), copy_out.add_write("B"), dace.Memlet("device[0:20]"))
+
+    csdfg = sdfg.compile()
+    for _ in range(2):
+        A = np.random.rand(20)
+        B = np.zeros(20)
+        csdfg(A=A, B=B)
+        assert np.allclose(B, A + 1)
+
+
 def test_alloc_persistent_register():
     """Tries to allocate persistent register array. Should fail."""
 
@@ -857,6 +895,9 @@ if __name__ == "__main__":
     test_determine_alloc_global()
     test_persistent_gpu_copy_regression()
     test_persistent_gpu_transpose_regression()
+    test_pinned_host_memory("SDFG")
+    test_pinned_host_memory("Persistent")
+    test_pinned_host_memory("Global")
     test_alloc_persistent_register()
     test_alloc_persistent()
     test_alloc_persistent_threadlocal()
