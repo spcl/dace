@@ -60,8 +60,7 @@ NANOBIND_STATIC_GLOB = "libnanobind*.a"
 
 #: A PREDICTION of CMake's ``CMAKE_CXX_FLAGS_<CONFIG>`` defaults, only ever used to build the
 #: precompiled header with the same flags the translation unit will get; nothing here reaches the
-#: real build. A wrong entry costs the PCH speedup, never correctness. NVHPC needs its own row --
-#: it differs from GNU in every config. Verified against CMake, not documentation.
+#: real build. NVHPC needs its own row -- it differs from GNU in every config.
 BUILD_TYPE_FLAGS_BY_FAMILY = {
     "gnu": {
         "Debug": ["-g"],
