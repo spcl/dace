@@ -479,7 +479,7 @@ def nest_state_subgraph(
     nested_inputs = dict.fromkeys(sorted(set(input_names.values()) | input_arrays))
     nested_outputs = dict.fromkeys(sorted(set(output_names.values()) | output_arrays.keys()))
     nested_sdfg = state.add_nested_sdfg(nsdfg, nested_inputs, nested_outputs)
-    required_symbols = set(nsdfg.used_symbols(False))
+    required_symbols = OrderedSet(nsdfg.used_symbols(False))
     for name in nested_inputs.keys() | nested_outputs.keys():
         required_symbols.update(str(symbol) for symbol in nsdfg.arrays[name].free_symbols)
     nested_sdfg.symbol_mapping = {
