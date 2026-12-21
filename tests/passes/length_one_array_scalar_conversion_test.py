@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for the length-1-array <-> scalar conversion passes.
 
 ``ConvertLengthOneArraysToScalars`` rewrites every TRANSIENT length-1 ``Array`` (shape ``(1,)``) to a
@@ -911,6 +912,20 @@ def test_a_kernel_local_buffer_tied_to_its_map_by_empty_memlets_becomes_a_scalar
     assert isinstance(sdfg.arrays["tmp"], dd.Scalar), sdfg.arrays["tmp"]
 
 
+@pytest.mark.parametrize("may_alias", [False, True])
+def test_a_device_array_that_may_alias_stays_an_array(may_alias: bool):
+    """A device Scalar reaches a kernel as a restrict-qualified pointer: the conversion dropped ``may_alias``."""
+    sdfg = dace.SDFG("device_cell")
+    sdfg.add_transient("cell", [1], dace.int32, storage=dace.StorageType.GPU_Global, may_alias=may_alias)
+    state = sdfg.add_state()
+    tasklet = state.add_tasklet("one", {}, {"o"}, "o = 1")
+    state.add_edge(tasklet, "o", state.add_write("cell"), None, dace.Memlet("cell[0]"))
+
+    ConvertLengthOneArraysToScalars().apply_pass(sdfg, {})
+
+    assert isinstance(sdfg.arrays["cell"], dd.Array) == may_alias
+
+
 if __name__ == "__main__":
     test_default_scalarizes_transient_length_one_array()
     test_default_skips_signature_arrays()
@@ -959,3 +974,5 @@ if __name__ == "__main__":
     test_a_kernel_local_buffer_tied_to_its_map_by_empty_memlets_becomes_a_scalar()
     test_conditional_write_keeps_the_value_on_the_path_that_does_not_write()
     test_arrayized_conditional_write_keeps_the_value_on_the_path_that_does_not_write()
+    for may_alias in (False, True):
+        test_a_device_array_that_may_alias_stays_an_array(may_alias)

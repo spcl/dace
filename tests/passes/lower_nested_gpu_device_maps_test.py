@@ -646,10 +646,13 @@ def test_a_thread_block_map_with_a_dynamic_range_runs_in_each_thread_of_a_thread
     assert not tblock_maps
 
 
-def persistent_kernel_with_flag() -> dace.SDFG:
+def persistent_kernel_with_flag(scalar: bool = False) -> dace.SDFG:
     """A persistent kernel that doubles ``A`` in a device map and raises a global flag outside it."""
     sdfg = persistent_kernel(tiled=False)
-    sdfg.add_array("flag", [1], dace.int32, storage=GPU_GLOBAL)
+    if scalar:
+        sdfg.add_scalar("flag", dace.int32, storage=GPU_GLOBAL)
+    else:
+        sdfg.add_array("flag", [1], dace.int32, storage=GPU_GLOBAL)
     state = sdfg.start_state
     kernel = kernel_of(sdfg)
     exit_ = state.exit_node(kernel)
@@ -683,6 +686,16 @@ def test_a_lowered_persistent_kernel_waits_for_the_grid_only_at_its_sync_nodes()
     lower(sdfg)
     sync_nodes = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Sync)]
     assert code.count(syncs) == len(sync_nodes) > 0, code
+
+
+@pytest.mark.old_gpu_codegen_only  # GPU_Persistent kernels: not supported by the experimental CUDA codegen
+@pytest.mark.parametrize("scalar", [False, True])
+def test_a_persistent_kernel_promises_no_exclusive_access_to_what_it_writes(scalar: bool):
+    """The threads of the kernel read the flag another thread raised: under ``__restrict__`` nvcc kept the value from
+    before the barrier, and a loop over the flag never ended."""
+    code = "\n".join(c.clean_code for c in persistent_kernel_with_flag(scalar).generate_code() if c.language == "cu")
+    assert re.search(r"int\s*\*\s*flag\b", code), code
+    assert not re.search(r"__restrict__\s*flag\b", code), code
 
 
 @pytest.mark.old_gpu_codegen_only  # GPU_Persistent kernels: not supported by the experimental CUDA codegen
@@ -735,4 +748,6 @@ if __name__ == "__main__":
     test_a_lowered_persistent_kernel_is_not_lowered_again()
     test_a_persistent_kernel_writes_global_memory_outside_its_maps_from_one_thread()
     test_a_lowered_persistent_kernel_waits_for_the_grid_only_at_its_sync_nodes()
+    for scalar in (False, True):
+        test_a_persistent_kernel_promises_no_exclusive_access_to_what_it_writes(scalar)
     test_a_thread_block_map_with_a_dynamic_range_runs_in_each_thread_of_a_thread_strided_loop()
