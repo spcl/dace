@@ -162,16 +162,16 @@ def test_a_two_dimensional_literal_table_becomes_a_constant_of_its_shape():
     assert np.array_equal(out, expected)
 
 
-def melt_species_loop(named_by_destination: bool, as_tasklet: bool = False) -> dace.SDFG:
+def melt_species_loop(named_by_destination: bool, as_tasklet: bool = False, compared: bool = False) -> dace.SDFG:
     """CloudSC's melt loop: ``for jm in range(5): if iphase[jm] == 2: q[imelt[jm]] += 1``, the guard read through a
     copy into a scalar, its memlet naming the table or the scalar; ``imelt`` names vapour's partner ``-99``, which only
-    a dead branch reads."""
+    a dead branch reads. ``compared`` computes the guard in a tasklet, ``phase = iphase[jm] == 2``."""
     sdfg = dace.SDFG("melt_species")
     sdfg.add_array("q", [5], dace.float64)
     for name, values in (("iphase", TABLE), ("imelt", (1, 2, 3, 2, -99))):
         sdfg.add_array(name, [5], dace.int32, transient=True)
         sdfg.add_constant(name, np.array(values, dtype=np.int32), sdfg.arrays[name])
-    sdfg.add_scalar("phase", dace.int32, transient=True)
+    sdfg.add_scalar("phase", dace.bool_ if compared else dace.int32, transient=True)
     sdfg.add_symbol("jmelt", dace.int32)
     loop = LoopRegion("species", "jm < 5", "jm", "jm = 0", "jm = jm + 1")
     sdfg.add_node(loop, is_start_block=True)
@@ -179,8 +179,10 @@ def melt_species_loop(named_by_destination: bool, as_tasklet: bool = False) -> d
     copy = (
         dace.Memlet(data="phase", subset="0", other_subset="jm") if named_by_destination else dace.Memlet("iphase[jm]")
     )
-    if as_tasklet:
-        load = read.add_tasklet("copy_iphase", {"__in"}, {"__out"}, "__out = __in")
+    if as_tasklet or compared:
+        load = read.add_tasklet(
+            "copy_iphase", {"__in"}, {"__out"}, "__out = (__in == 2)" if compared else "__out = __in"
+        )
         read.add_edge(read.add_read("iphase"), None, load, "__in", dace.Memlet("iphase[jm]"))
         read.add_edge(load, "__out", read.add_write("phase"), None, dace.Memlet("phase[0]"))
     else:
@@ -189,7 +191,7 @@ def melt_species_loop(named_by_destination: bool, as_tasklet: bool = False) -> d
     loop.add_node(melts)
     loop.add_edge(read, melts, dace.InterstateEdge())
     body = ControlFlowRegion("melt_body", sdfg=sdfg)
-    melts.add_branch(CodeBlock("phase == 2"), body)
+    melts.add_branch(CodeBlock("phase" if compared else "phase == 2"), body)
     pick = body.add_state("pick", is_start_block=True)
     add = body.add_state("add")
     body.add_edge(pick, add, dace.InterstateEdge(assignments={"jmelt": "imelt[jm]"}))
@@ -218,6 +220,18 @@ def test_an_unrolled_copy_whose_table_guard_is_false_goes_with_its_out_of_bounds
 def test_a_table_guard_read_through_a_copy_tasklet_folds():
     sdfg = melt_species_loop(False, as_tasklet=True)
     unroll_short_loops(sdfg)
+    run_structural_cleanup(sdfg)
+    sdfg.validate()
+    q = np.zeros(5)
+    sdfg(q=q)
+    assert np.array_equal(q, [0.0, 0.0, 2.0, 0.0, 0.0])
+
+
+# Reproducer: data guards are scalars, so the guard ``iphase[4] == 2`` is a tasklet ``__out = (0 == 2)`` once the table
+# read folds, and nothing read it: the dead copy of vapour kept ``imelt[4] = -99`` and the SDFG did not validate
+def test_a_table_guard_compared_in_a_tasklet_folds():
+    sdfg = melt_species_loop(False, compared=True)
+    ConstantTables().apply_pass(sdfg, {})
     run_structural_cleanup(sdfg)
     sdfg.validate()
     q = np.zeros(5)
@@ -417,6 +431,7 @@ if __name__ == "__main__":
     test_an_unrolled_copy_whose_table_guard_is_false_goes_with_its_out_of_bounds_index(True)
     test_a_nested_copy_whose_guard_folds_false_is_pruned_with_its_out_of_bounds_index()
     test_a_table_guard_read_through_a_copy_tasklet_folds()
+    test_a_table_guard_compared_in_a_tasklet_folds()
     test_a_table_filled_once_with_literals_becomes_a_constant()
     for options in UNFOLDED_OPTIONS:
         test_a_table_not_filled_once_with_literals_is_left_alone(options)

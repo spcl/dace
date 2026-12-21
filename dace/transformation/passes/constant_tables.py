@@ -225,15 +225,48 @@ def read_constant_table_memlets(sdfg: SDFG) -> int:
     return rewritten
 
 
+CONSTANT_EXPRESSION = (
+    ast.Constant,
+    ast.Compare,
+    ast.BoolOp,
+    ast.UnaryOp,
+    ast.BinOp,
+    ast.cmpop,
+    ast.boolop,
+    ast.unaryop,
+    ast.operator,
+)
+
+
+def constant_assignment(code: str) -> Any | None:
+    """The value of a tasklet ``__out = <expression of literals>`` (``__out = (0 == 2)``), ``None`` for any other code."""
+    try:
+        (statement,) = ast.parse(code.strip()).body
+    except (SyntaxError, ValueError):
+        return None
+    if not isinstance(statement, ast.Assign) or not all(
+        isinstance(n, CONSTANT_EXPRESSION) for n in ast.walk(statement.value)
+    ):
+        return None
+    return eval(compile(ast.Expression(statement.value), "<constant>", "eval"), {"__builtins__": {}})
+
+
 def copied_table_element(state: SDFGState, name: str, tables: OrderedSet[str]) -> tuple[bool, Any | None]:
-    """Whether ``state`` writes the scalar ``name``, and the element it copies there when that one write is a copy of a
-    1-D integer constant at a literal index (``iphase[4] -> iphase_index_3``)."""
+    """Whether ``state`` writes the scalar ``name``, and the value it holds there when that one write is a copy of a
+    1-D integer constant at a literal index (``iphase[4] -> iphase_index_3``) or an input-less tasklet of literals
+    (``__out = (0 == 2)``, a comparison of a table element the reads above folded)."""
     writes = [edge for node in state.data_nodes() if node.data == name for edge in state.in_edges(node)]
     if not writes:
         return False, None
     edge = writes[0]
     if len(writes) != 1:
         return True, None
+    if (
+        isinstance(edge.src, nodes.Tasklet)
+        and not state.in_degree(edge.src)
+        and edge.src.language == dtypes.Language.Python
+    ):
+        return True, constant_assignment(edge.src.code.as_string)
     # The canonical form spells a one-element copy as a ``__out = __in`` tasklet
     if isinstance(edge.src, nodes.Tasklet) and edge.src.code.as_string.strip() == "__out = __in":
         feeds = state.in_edges(edge.src)
