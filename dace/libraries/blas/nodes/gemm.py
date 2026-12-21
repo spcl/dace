@@ -759,6 +759,21 @@ class ExpandGemmPureRowWise(ExpandTransformation):
         return ExpandGemmPure.make_sdfg(node, state, sdfg, rowwise=True)
 
 
+def in_place_c_connectors(node: "Gemm", state: SDFGState) -> tuple[dict, dict]:
+    """Tasklet connector maps for ``node``, renaming an in-place C read to ``_c_in``."""
+    inputs = dict(node.in_connectors)
+    outputs = dict(node.out_connectors)
+    if "_c" in inputs and "_c" in outputs:
+        # A tasklet cannot carry one connector name as both input and output. Keep the write as
+        # ``_c`` and rename the read; the emitted code still addresses C through ``_c`` because an
+        # in-place update reads and writes the same memory.
+        inputs["_c_in"] = inputs.pop("_c")
+        for edge in state.in_edges(node):
+            if edge.dst_conn == "_c":
+                edge.dst_conn = "_c_in"
+    return inputs, outputs
+
+
 @dace.library.expansion
 class ExpandGemmOpenBLAS(ExpandTransformation):
     environments = [environments.openblas.OpenBLAS]
@@ -824,11 +839,12 @@ class ExpandGemmOpenBLAS(ExpandTransformation):
             code += ExpandGemmOpenBLAS.team_call(opt, dtype.bytes if is_complex else None)
 
         # Pointers even for one element, whose memlet would bind a value; a wired scale stays a value
+        read_connectors, write_connectors = in_place_c_connectors(node, state)
         inputs = {
             connector: ctype if connector in blas_helpers.SCALE_CONNECTORS else dtypes.pointer(dtype)
-            for connector, ctype in node.in_connectors.items()
+            for connector, ctype in read_connectors.items()
         }
-        outputs = {connector: dtypes.pointer(dtype) for connector in node.out_connectors}
+        outputs = {connector: dtypes.pointer(dtype) for connector in write_connectors}
         tasklet = dace.sdfg.nodes.Tasklet(node.name, inputs, outputs, code, language=dace.dtypes.Language.CPP)
         return tasklet
 
@@ -1003,8 +1019,9 @@ if (!__gram && __slices < 2) {{
     free(__partial);
 }}
 """
+        read_connectors, write_connectors = in_place_c_connectors(node, state)
         return dace.sdfg.nodes.Tasklet(
-            node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
+            node.name, read_connectors, write_connectors, code, language=dace.dtypes.Language.CPP
         )
 
 
@@ -1057,8 +1074,9 @@ class ExpandGemmLIBXSMM(ExpandTransformation):
                 "dace::blas::SmallGemm<{dtype}>('{ta}', '{tb}', {M}, {N}, {K}, {lda}, {ldb}, {ldc}, __alpha, __beta)"
                 "({x}, {y}, _c);"
             ).format_map(opt)
+        read_connectors, write_connectors = in_place_c_connectors(node, state)
         return dace.sdfg.nodes.Tasklet(
-            node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
+            node.name, read_connectors, write_connectors, code, language=dace.dtypes.Language.CPP
         )
 
 

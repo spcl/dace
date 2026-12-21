@@ -8,13 +8,15 @@ import pytest
 
 import dace
 from dace.libraries.blas import nodes as blas
-from dace.libraries.blas.environments import openblas
+from dace.libraries.blas.environments import intel_mkl, openblas
 from dace.libraries.blas.nodes import axpy as axpy_nodes
 from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import (
     DemoteNonStructuralSymbols,
 )
 
 IMPLEMENTATIONS = ["pure"] + (["OpenBLAS"] if openblas.OpenBLAS.is_installed() else [])
+# An in-place C (nonzero beta) lowers through the vendor expansion for these too, not just the pure one.
+GEMM_BETA_IMPLEMENTATIONS = IMPLEMENTATIONS + (["MKL"] if intel_mkl.IntelMKL.is_installed() else [])
 S, T = dace.symbol("s"), dace.symbol("t")
 M, K, N = 4, 3, 5
 RNG = np.random.default_rng(0)
@@ -99,9 +101,9 @@ def test_gemm_runtime_alpha_becomes_connector(implementation: str):
     assert np.allclose(c, 3.0 * a @ b)
 
 
-# OpenBLAS Gemm with an in-place C (any nonzero beta) is invalid on this branch before this change: not covered here
-def test_gemm_runtime_beta_becomes_connector():
-    sdfg, state, unused = gemm_program({"t": "xs[1]"}, 1, T, "pure")
+@pytest.mark.parametrize("implementation", GEMM_BETA_IMPLEMENTATIONS)
+def test_gemm_runtime_beta_becomes_connector(implementation: str):
+    sdfg, state, unused = gemm_program({"t": "xs[1]"}, 1, T, implementation)
     demote(sdfg)
     node = library_node(state)
     assert "t" not in sdfg.symbols and node.beta == 1 and node.beta_input
@@ -232,7 +234,8 @@ if __name__ == "__main__":
         test_gemv_runtime_beta_becomes_connector(implementation)
         test_axpy_runtime_alpha_becomes_connector(implementation)
         test_syr2k_runtime_coefficients_become_connectors(implementation)
-    test_gemm_runtime_beta_becomes_connector()
+    for implementation in GEMM_BETA_IMPLEMENTATIONS:
+        test_gemm_runtime_beta_becomes_connector(implementation)
     test_gemm_wired_alpha_composes_with_symbolic_property()
     test_gemv_alpha_expression_is_computed_by_a_tasklet()
     for implementation in IMPLEMENTATIONS:
