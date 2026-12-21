@@ -1,10 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Vectorization prep passes rewriting Python tasklet bodies: power expansion, cast removal,
+"""Vectorization prep passes rewriting Python tasklet bodies: power expansion,
 math-prefix stripping, modulo renaming."""
 
 import ast
 import math
-import re
 from collections.abc import Callable
 from typing import Any
 
@@ -105,43 +104,6 @@ class PowerOperatorExpander(ast.NodeTransformer):
         return node
 
 
-class DaceCastRemover(ast.NodeTransformer):
-    """Strips ``dace.floatNN(...)`` / ``dace.intNN(...)`` casts, keeping the cast value."""
-
-    def __init__(self, call_name: str) -> None:
-        self.call_name = call_name
-        # Exact match only: a bare startswith would also catch int_floor/int_ceil and strip
-        # them to their first argument, silently dropping the divisor (TSVC s276).
-        self._is_cast_name = re.compile(rf"{re.escape(call_name)}\d*$").fullmatch
-
-    def visit_Call(self, node: ast.Call) -> ast.expr:
-        """Drop a matching dace cast call, returning its first argument.
-
-        :param node: the call node.
-        :returns: the cast value, ``0.0`` for an empty cast, or the original node.
-        """
-        self.generic_visit(node)
-        if isinstance(node.func, ast.Attribute):
-            if (
-                isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "dace"
-                and self._is_cast_name(node.func.attr)
-            ):
-                if node.args:
-                    return node.args[0]
-                else:
-                    return ast.Constant(value=0.0)
-
-        elif isinstance(node.func, ast.Name):
-            if self._is_cast_name(node.func.id):
-                if node.args:
-                    return node.args[0]
-                else:
-                    return ast.Constant(value=0.0)
-
-        return node
-
-
 #: math-module numeric constants (attribute access, not a call, so the prefix-strip below can't
 #: reach them). Emitted as fp64 literals: matches numpy's float64 promotion for math.pi et al.
 _MATH_CONSTANTS: dict[str, float] = {"pi": math.pi, "e": math.e, "tau": math.tau}
@@ -184,81 +146,10 @@ def expand_pow(src: str) -> str:
     return ast.unparse(tree)
 
 
-def remove_dace_float_casts(src: str) -> str:
-    # Remove ``dace.floatNN(...)`` casts from Python source.
-    tree = ast.parse(src)
-    tree = DaceCastRemover(call_name="float").visit(tree)
-    ast.fix_missing_locations(tree)
-    return ast.unparse(tree)
-
-
-def remove_dace_int_casts(src: str) -> str:
-    # Remove ``dace.intNN(...)`` casts from Python source.
-    tree = ast.parse(src)
-    tree = DaceCastRemover(call_name="int").visit(tree)
-    ast.fix_missing_locations(tree)
-    return ast.unparse(tree)
-
-
 def _remove_math_prefix_from_source(source: str) -> str:
     # Rewrite ``math.xxx`` to ``xxx`` in Python source.
     tree = ast.parse(source)
     tree = RemoveMathPrefix().visit(tree)
-    ast.fix_missing_locations(tree)
-    return ast.unparse(tree)
-
-
-class PowerExponentCastStripper(ast.NodeTransformer):
-    """Strip a redundant float dtype-cast wrapping a power exponent.
-
-    The frontend renders ``base ** e`` as ``base ** dace.float64(e)``; the cast is a value
-    no-op but hides an integer exponent from
-    :class:`~dace.transformation.passes.relax_integer_powers.RelaxIntegerPowers`. Stripping it
-    (``base ** float64(N)`` -> ``base ** N``) exposes the integer. Covers ``pow``/``ipow``/
-    ``math.pow`` too.
-    """
-
-    _is_float_cast = staticmethod(re.compile(r"float\d*$").fullmatch)
-
-    def _unwrap_float_cast(self, node: ast.AST) -> ast.AST:
-        # Inner argument of a single-arg [dace.]floatNN(x) cast call, else node unchanged.
-        if not (isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords):
-            return node
-        func = node.func
-        if (
-            isinstance(func, ast.Attribute)
-            and isinstance(func.value, ast.Name)
-            and func.value.id == "dace"
-            and self._is_float_cast(func.attr)
-        ):
-            return node.args[0]
-        if isinstance(func, ast.Name) and self._is_float_cast(func.id):
-            return node.args[0]
-        return node
-
-    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
-        self.generic_visit(node)  # strip nested casts first
-        if isinstance(node.op, ast.Pow):
-            node.right = self._unwrap_float_cast(node.right)
-        return node
-
-    def visit_Call(self, node: ast.Call) -> ast.AST:
-        self.generic_visit(node)
-        func = node.func
-        is_pow = (isinstance(func, ast.Name) and func.id in ("pow", "ipow")) or (
-            isinstance(func, ast.Attribute) and func.attr == "pow"
-        )
-        if is_pow and len(node.args) == 2:
-            node.args[1] = self._unwrap_float_cast(node.args[1])
-        return node
-
-
-def _strip_power_exponent_cast(src: str) -> str:
-    # Strip a redundant float cast on a power exponent in Python source.
-    if "**" not in src and "pow(" not in src:  # fast path: no power to touch
-        return src
-    tree = ast.parse(src)
-    tree = PowerExponentCastStripper().visit(tree)
     ast.fix_missing_locations(tree)
     return ast.unparse(tree)
 
@@ -378,17 +269,6 @@ class _BodyRewritePass(ppl.Pass):
         """
         rewritten = _rewrite_python_tasklet_bodies(sdfg, self._rewrite)
         return rewritten or None
-
-
-@properties.make_properties
-@transformation.explicit_cf_compatible
-class StripPowerExponentCast(_BodyRewritePass):
-    """Removes a redundant float cast on a power exponent (``base ** float64(e)`` -> ``base **
-    e``) in every Python tasklet body. Value-preserving; exposes integer exponents to
-    :class:`~dace.transformation.passes.relax_integer_powers.RelaxIntegerPowers`."""
-
-    def _rewrite(self, src: str) -> str:
-        return _strip_power_exponent_cast(src)
 
 
 @properties.make_properties

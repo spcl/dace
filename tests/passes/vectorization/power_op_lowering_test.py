@@ -13,7 +13,7 @@ each power per operand at emission time:
 A float base always stays ``std::pow`` -- NumPy raises a float base with libm ``pow``, so
 ``ipow`` there would not be bit-exact (it diverges in the low bits, badly for a large
 exponent). These tests pin that boundary and the two supporting pieces (the redundant
-float-cast strip on the exponent, and the nonnegativity assumption that lets the proof fire).
+nonnegativity assumption that lets the proof fire).
 """
 
 import os
@@ -30,7 +30,6 @@ import dace
 from dace.transformation.passes.relax_integer_powers import exponent_relaxes_to_ipow
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, RemainderStrategy
-from dace.transformation.passes.vectorization.tasklet_preprocessing_passes import StripPowerExponentCast
 from tests.passes.vectorization.helpers.harness import run_vectorization_test
 
 S = dace.symbol("S")
@@ -90,24 +89,6 @@ def test_float_power_emits_stdpow():
     code = sdfg.generate_code()[0].clean_code
     assert "std::pow" in code, "float base ** must lower to std::pow"
     assert "dace::math::ipow" not in code, "float base ** must NOT lower to ipow (not bit-exact with numpy)"
-
-
-def test_strip_power_exponent_cast():
-    """``StripPowerExponentCast`` rewrites ``base ** float64(e)`` -> ``base ** e`` (keeping the
-    ``**``), exposing the integer exponent while leaving the value unchanged."""
-    sdfg = dace.SDFG("strip_cast")
-    sdfg.add_array("A", [S], dace.float64)
-    sdfg.add_array("B", [S], dace.float64)
-    state = sdfg.add_state()
-    a = state.add_access("A")
-    b = state.add_access("B")
-    tasklet = state.add_tasklet("p", {"__in1"}, {"__out"}, "__out = (__in1 ** dace.float64(S))")
-    state.add_edge(a, None, tasklet, "__in1", dace.Memlet("A[0]"))
-    state.add_edge(tasklet, "__out", b, None, dace.Memlet("B[0]"))
-
-    StripPowerExponentCast().apply_pass(sdfg, {})
-    body = tasklet.code.as_string.strip()
-    assert body in ("__out = __in1 ** S", "__out = (__in1 ** S)"), body
 
 
 def test_exponent_classifier_reuses_relax_proof():

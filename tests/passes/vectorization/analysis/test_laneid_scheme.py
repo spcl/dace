@@ -4,12 +4,6 @@
 from dace.transformation.passes.vectorization.utils.name_schemes import LaneIdScheme
 
 
-def test_make_dim_emits_canonical_chunk():
-    assert LaneIdScheme.make_dim("a", 0, 3) == "a_lane0id_3"
-    assert LaneIdScheme.make_dim("a", 1, 5) == "a_lane1id_5"
-    assert LaneIdScheme.make_dim("foo_bar", 2, 7) == "foo_bar_lane2id_7"
-
-
 def test_make_multi_chains_chunks():
     assert LaneIdScheme.make_multi("a", []) == "a"
     assert LaneIdScheme.make_multi("a", [(0, 3)]) == "a_lane0id_3"
@@ -52,23 +46,6 @@ def test_base_of_strips_every_chunk():
     assert LaneIdScheme.base_of("foo_lane0id_3_lane1id_5_lane2id_7") == "foo"
 
 
-def test_peel_dim_removes_only_that_dim():
-    assert LaneIdScheme.peel_dim("a", 0) is None
-    assert LaneIdScheme.peel_dim("a_lane0id_3", 0) == "a"
-    assert LaneIdScheme.peel_dim("a_lane0id_3", 1) is None
-    assert LaneIdScheme.peel_dim("a_lane0id_3_lane1id_5", 0) == "a_lane1id_5"
-    assert LaneIdScheme.peel_dim("a_lane0id_3_lane1id_5", 1) == "a_lane0id_3"
-
-
-def test_varies_with_dim():
-    assert LaneIdScheme.varies_with_dim("a", 0) is False
-    assert LaneIdScheme.varies_with_dim("a_lane0id_3", 0) is True
-    assert LaneIdScheme.varies_with_dim("a_lane0id_3", 1) is False
-    assert LaneIdScheme.varies_with_dim("a_lane0id_3_lane1id_5", 0) is True
-    assert LaneIdScheme.varies_with_dim("a_lane0id_3_lane1id_5", 1) is True
-    assert LaneIdScheme.varies_with_dim("a_lane0id_3_lane1id_5", 2) is False
-
-
 def test_round_trip_make_multi_parse_chunks():
     chunks = ((0, 3), (1, 5), (2, 7))
     name = LaneIdScheme.make_multi("foo", chunks)
@@ -76,12 +53,9 @@ def test_round_trip_make_multi_parse_chunks():
 
 
 if __name__ == "__main__":
-    test_make_dim_emits_canonical_chunk()
     test_make_multi_chains_chunks()
     test_parse_peels_only_the_trailing_chunk()
     test_parse_chunks_decomposes_full_chain()
     test_is_lane_fanned_matches_parse()
     test_base_of_strips_every_chunk()
-    test_peel_dim_removes_only_that_dim()
-    test_varies_with_dim()
     test_round_trip_make_multi_parse_chunks()

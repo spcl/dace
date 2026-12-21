@@ -35,7 +35,7 @@ def rmw_map(seed: str, slot: str, accs: tuple[str, ...] = ("x",)) -> dace.SDFG:
 
 def test_elementwise_in_place_update_is_not_lifted() -> None:
     sdfg = rmw_map(seed="0", slot="k")
-    assert LiftMapReductionToReduce(rmw_only=True).apply_pass(sdfg, {}) is None
+    assert LiftMapReductionToReduce().apply_pass(sdfg, {}) is None
     a, x = np.arange(16.0), np.ones(16)
     sdfg(a=a, x=x)
     assert np.allclose(x, np.r_[0.0, np.ones(15)] + a)
@@ -43,7 +43,7 @@ def test_elementwise_in_place_update_is_not_lifted() -> None:
 
 def test_reduction_into_element_3_is_written_back_to_element_3() -> None:
     sdfg = rmw_map(seed="3", slot="3")
-    assert LiftMapReductionToReduce(rmw_only=True).apply_pass(sdfg, {}) == 1
+    assert LiftMapReductionToReduce().apply_pass(sdfg, {}) == 1
     a, x = np.arange(16.0), np.ones(16)
     sdfg(a=a, x=x)
     assert np.allclose(x, np.r_[1.0, 1.0, 1.0, 120.0, np.ones(12)])
@@ -51,7 +51,7 @@ def test_reduction_into_element_3_is_written_back_to_element_3() -> None:
 
 def test_reduction_seeded_at_another_element_is_not_lifted() -> None:
     sdfg = rmw_map(seed="0", slot="3")
-    assert LiftMapReductionToReduce(rmw_only=True).apply_pass(sdfg, {}) is None
+    assert LiftMapReductionToReduce().apply_pass(sdfg, {}) is None
     # Not lifted, the update stays a plain read-modify-write of x[3]: run in parallel it races
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry):

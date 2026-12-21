@@ -593,7 +593,6 @@ class LiftMapReductionToReduce(ppl.Pass):
         self,
         vectorized: bool = True,
         pure_wcr_only: bool = False,
-        rmw_only: bool = False,
         nested_only: bool = False,
         wcr_free_output: bool = False,
         lift_batched: bool = False,
@@ -604,9 +603,6 @@ class LiftMapReductionToReduce(ppl.Pass):
         #: early pipeline call before ``WCRToAugAssign`` rewrites the WCR away; the
         #: RMW shape is lifted later, after ``LoopToMap`` produces the map.
         self._pure_wcr_only = pure_wcr_only
-        #: Lift only the loop-carried RMW; leave pure-WCR ``acc = sum(A)`` as a map-exit WCR for codegen
-        #: (OpenMP reduction / GPU block reduce). Mutually exclusive with ``pure_wcr_only``.
-        self._rmw_only = rmw_only
         #: Lift only reductions whose map is inside a nested SDFG: those cannot keep a boundary WCR (no WCR
         #: inside NSDFGs), so they become buffer + ``Reduce``. Used together with ``wcr_free_output``.
         self._nested_only = nested_only
@@ -649,7 +645,7 @@ class LiftMapReductionToReduce(ppl.Pass):
             # A reduction map inside a top-level map body is lifted only for the tile emitter (``wcr_free_output``).
             in_map_body = self._wcr_free_output and state.entry_node(me) is not None
             if self._nested_only and state.sdfg.parent_nsdfg_node is None and not in_map_body:
-                if self._lift_batched and not self._rmw_only:
+                if self._lift_batched:
                     batched = recognize_batched_pure_wcr(state, me)
                     if batched is not None:
                         lift_batched_pure_wcr(state, batched)
@@ -657,7 +653,7 @@ class LiftMapReductionToReduce(ppl.Pass):
                 continue
             # Pure-WCR boundary reductions (``acc(CR:op)`` at MapExit, no carry-in); several independent
             # accumulators (azimint ``s += a[j]; cnt += 1``) lift in place. Tried before the RMW recognizer.
-            pures = [] if self._rmw_only else _recognize_pure_wcr_reductions(state, me)
+            pures = _recognize_pure_wcr_reductions(state, me)
             if pures:
                 lifted = 0
                 for pure in pures:
@@ -666,7 +662,7 @@ class LiftMapReductionToReduce(ppl.Pass):
                 if lifted:
                     count += 1
                     continue
-            batched = None if self._rmw_only else recognize_batched_pure_wcr(state, me)
+            batched = recognize_batched_pure_wcr(state, me)
             if batched is not None:
                 lift_batched_pure_wcr(state, batched)
                 count += 1

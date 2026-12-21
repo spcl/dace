@@ -19,7 +19,7 @@ from dace.sdfg.nodes import CodeBlock
 
 # The name is owned by the unparser that gives it meaning, so the producer here and the C++
 # lowering can never drift apart.
-from dace.sdfg.tasklet_utils import single_assignment, tasklet_assignment
+from dace.sdfg.tasklet_utils import single_assignment
 from dace.transformation import pass_pipeline as ppl
 
 
@@ -200,53 +200,4 @@ class NormalizeMaskedWriteTasklets(ppl.Pass):
             else:  # intermediate local: compute unconditionally (defined for every lane)
                 new_lines.append("%s = %s" % (lhs, rhs))
         tasklet.code = CodeBlock("\n".join(new_lines), language=dace.dtypes.Language.Python)
-        return True
-
-
-class IfExpToITE(ast.NodeTransformer):
-    """Rewrite every ``ast.IfExp`` (``t if cond else e``) to an ``ITE(cond, t, e)`` call,
-    innermost first, so a nested ternary composes into a nested ``ITE`` call."""
-
-    def visit_IfExp(self, node: ast.IfExp) -> ast.Call:
-        self.generic_visit(node)  # nested IfExp arms first -- ITE(c, ITE(...), ...) composes
-        return ast.Call(func=ast.Name(id="ITE", ctx=ast.Load()), args=[node.test, node.body, node.orelse], keywords=[])
-
-
-class NormalizeTernaryTasklets(ppl.Pass):
-    """Rewrite a tasklet-body ternary to ``out = ITE(cond, t, e)``."""
-
-    CATEGORY: str = "Vectorization Preparation"
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Tasklets
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
-        return []
-
-    def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
-        count = 0
-        for state in sdfg.states():
-            for tasklet in list(state.nodes()):
-                if not isinstance(tasklet, nd.Tasklet):
-                    continue
-                if tasklet.code.language != dace.dtypes.Language.Python:
-                    continue
-                if self._normalize_ternary(tasklet):
-                    count += 1
-        return count or None
-
-    def _normalize_ternary(self, tasklet: nd.Tasklet) -> bool:
-        # Rewrite one tasklet's sole assignment in place if its RHS is a ternary.
-        assign = tasklet_assignment(tasklet)
-        if assign is None or not isinstance(assign.targets[0], ast.Name):
-            return False
-        if assign.targets[0].id not in tasklet.out_connectors:
-            return False
-        if not isinstance(assign.value, ast.IfExp):
-            return False
-        assign.value = IfExpToITE().visit(assign.value)
-        tasklet.code = CodeBlock(ast.unparse(assign), language=dace.dtypes.Language.Python)
         return True
