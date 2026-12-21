@@ -728,13 +728,16 @@ class GatheredOperand(NamedTuple):
 
 
 class Product(NamedTuple):
-    """One guarded gathered matrix product of a nest: its loop, work state, operands and guard bindings."""
+    """One guarded gathered matrix product of a nest: its loop, work state, operands, wired coefficient and guard
+    bindings."""
 
     nest: LoopRegion
     branch: ControlFlowRegion
     state: SDFGState
     node: nodes.LibraryNode
     operands: dict[str, GatheredOperand]
+    # The memlet of the scalar wired to ``_alpha``: one factor for every product of the nest.
+    alpha: Memlet | None
     result: nodes.AccessNode
     # Guard bindings inlined before cloning, fully resolved: later scalar demotion cannot rewrite the guard.
     bindings: dict[str, str]
@@ -753,6 +756,13 @@ def gathered_operand(state: SDFGState, node: nodes.LibraryNode, conn: str) -> Ga
     if len(ranges) == 3 and all(full[1:]) and ranges[0][0] == ranges[0][1]:
         return GatheredOperand(edge.data.data, ranges[0][0])
     return None
+
+
+def same_in_every_iteration(expression: Any, nest: LoopRegion) -> bool:
+    """Whether ``expression`` reads no symbol ``nest`` binds."""
+    bound = {name for edge in nest.all_interstate_edges() for name in edge.data.assignments}
+    bound |= {r.loop_variable for r in nest.all_control_flow_regions() if isinstance(r, LoopRegion)}
+    return bound.isdisjoint(symbolic.free_symbols_and_functions(expression))
 
 
 def bindings_only(blocks: Sequence[ControlFlowBlock]) -> bool:
@@ -971,6 +981,19 @@ def match_gathered_product(nest: LoopRegion) -> Product | None:
     operands = {conn: gathered_operand(state, node, conn) for conn in ("_a", "_b")}
     if any(op is None for op in operands.values()) or all(op.index is None for op in operands.values()):
         return None
+    # One batched node takes one coefficient: it must hold the same value in every iteration.
+    wired = {edge.dst_conn: edge for edge in state.in_edges(node)}
+    if wired.keys() - {"_a", "_b", "_alpha"}:
+        return None
+    alpha = wired["_alpha"].data if "_alpha" in wired else None
+    if alpha is not None:
+        source = wired["_alpha"].src
+        if not isinstance(source, nodes.AccessNode) or alpha.data != source.data or alpha.data in written_in(nest):
+            return None
+        if any(not same_in_every_iteration(begin, nest) for begin, _, _ in alpha.subset.ranges):
+            return None
+    if isinstance(node, Gemm) and not same_in_every_iteration(node.alpha, nest):
+        return None
     (out,) = state.out_edges(node)
     result = out.dst
     sdfg = state.sdfg
@@ -1006,7 +1029,7 @@ def match_gathered_product(nest: LoopRegion) -> Product | None:
     inside = set(branch.states())
     if any(n.data == result.data for st in sdfg.states() if st not in inside for n in st.data_nodes()):
         return None
-    return Product(nest, branch, state, node, operands, result, bindings)
+    return Product(nest, branch, state, node, operands, alpha, result, bindings)
 
 
 def append_into(branch: ControlFlowRegion, state: SDFGState, cursor: str) -> None:
@@ -1152,6 +1175,10 @@ def rewrite_gathered_product(product: Product) -> None:
                 BATCH_INDEX[conn],
                 Memlet.from_array(indices[conn], sdfg.arrays[indices[conn]]),
             )
+    if product.alpha is not None:
+        batched.add_coefficient_connector("_alpha")
+        alpha = copy.deepcopy(product.alpha)
+        batched_state.add_edge(batched_state.add_read(alpha.data), None, batched, "_alpha", alpha)
     batched_state.add_edge(
         batched, "_c", batched_state.add_write(products), None, Memlet.from_array(products, sdfg.arrays[products])
     )
@@ -1165,8 +1192,9 @@ def rewrite_gathered_product(product: Product) -> None:
     state.remove_node(node)
     if state.degree(result) == 0:
         state.remove_node(result)
-    read_from(product.branch, result.data, products, names["use"])
-    sdfg.remove_data(result.data, validate=False)
+    single = result.data  # read_from renames the node when the work state reads its product itself
+    read_from(product.branch, single, products, names["use"])
+    sdfg.remove_data(single, validate=False)
     append_into(product.branch, state, names["use"])
 
     # count -> fill -> batched product -> use, where the nest was
