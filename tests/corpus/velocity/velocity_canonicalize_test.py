@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ICON velocity tendencies through CPF canonicalization and the GPU offload, checked by structure only: nothing is
 compiled or run.
 
@@ -29,7 +30,7 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.config_propagation import specialize_variant
 from dace.transformation.passes.cpu_specialization.demote_level_maps import SMALL_DIMENSION_HINT
 from dace.transformation.passes.finalize.finalize import offload_to_gpu
-from dace.transformation.passes.offloading.host_maps import only_launches
+from dace.transformation.passes.offloading.taskloop import is_computation, sdfg_only_launches
 from tests.corpus.velocity.velocity_pipeline_test import config, velocity_sdfg
 
 pytestmark = [pytest.mark.long, pytest.mark.llvm22]
@@ -137,6 +138,21 @@ def writes(state: dace.SDFGState, entry: nodes.MapEntry) -> tuple[str, ...]:
 
 def all_maps(sdfg: dace.SDFG) -> list[tuple[nodes.MapEntry, dace.SDFGState]]:
     return [(node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)]
+
+
+def only_launches(state: dace.SDFGState, entry: nodes.MapEntry, scope_children: dict) -> bool:
+    """``entry``'s scope launches work rather than doing any itself."""
+    launches = False
+    for node in scope_children.get(entry, ()):
+        if is_computation(node):
+            return False
+        if isinstance(node, nodes.MapEntry):
+            launches = True
+        elif isinstance(node, nodes.NestedSDFG):
+            if not sdfg_only_launches(node.sdfg):
+                return False
+            launches = True
+    return launches
 
 
 def holds_kernel(state: dace.SDFGState, entry: nodes.MapEntry) -> bool:

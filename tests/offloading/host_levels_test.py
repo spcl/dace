@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Host levels below the top: a map kept on the host launches the kernels in it, and a nested SDFG at a host
 level places its own data."""
 
@@ -199,17 +200,17 @@ def rows_scaled_by_a_device_element() -> dace.SDFG:
     return sdfg
 
 
-def test_a_device_element_bound_through_a_taskloop_is_staged_once_outside_it():
+def test_a_device_element_bound_through_a_host_map_is_staged_once_outside_it():
     """Staging used to read a fresh access node outside the map with the map's ``OUT_t`` as its connector
     and drop the map's own edge, leaving ``OUT_t`` dangling ("Dangling out-connector", cp2k_grid_integrate).
     The element is now copied to the host once, at the access node the binding starts from, and the host
     copy -- not the device scalar -- enters the host map."""
     sdfg = rows_scaled_by_a_device_element()
-    ppl.Pipeline([OffloadToAccelerator(taskloop_overrides={"rows": True})]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToAccelerator(host_maps=["rows"])]).apply_pass(sdfg, {})
     sdfg.validate()
     state = next(state for state in sdfg.states() if state.label == "rows")
     entry = next(node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry))
-    assert entry.map.schedule == dtypes.ScheduleType.Sequential, "the taskloop stays on the host"
+    assert entry.map.schedule == dtypes.ScheduleType.Sequential, "the host map stays on the host"
     call = next(node for node in state.nodes() if isinstance(node, dace.nodes.NestedSDFG))
     (binding,) = [edge for edge in state.in_edges(call) if edge.dst_conn == "s"]
     staged = binding.data.data
@@ -221,11 +222,11 @@ def test_a_device_element_bound_through_a_taskloop_is_staged_once_outside_it():
 
 
 @pytest.mark.gpu
-def test_a_device_element_bound_through_a_taskloop_computes_what_numpy_computes():
+def test_a_device_element_bound_through_a_host_map_computes_what_numpy_computes():
     import cupy  # GPU-only dependency; a CPU collection of this file must not need it
 
     sdfg = rows_scaled_by_a_device_element()
-    ppl.Pipeline([OffloadToAccelerator(taskloop_overrides={"rows": True})]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToAccelerator(host_maps=["rows"])]).apply_pass(sdfg, {})
     A = cupy.asarray(np.arange(1, 5, dtype=np.float64))
     out = cupy.ones((4, 8))
     sdfg(A=A, out=out)
@@ -278,6 +279,7 @@ if __name__ == "__main__":
     test_a_map_around_an_in_kernel_reduce_is_the_kernel()
     test_a_nested_sdfg_at_the_top_level_is_a_host_level_of_its_own()
     test_a_device_element_a_body_reads_on_the_host_is_staged_on_the_host()
-    test_a_device_element_bound_through_a_taskloop_is_staged_once_outside_it()
+    test_a_device_element_bound_through_a_host_map_is_staged_once_outside_it()
+    test_a_device_element_bound_through_a_host_map_computes_what_numpy_computes()
     test_a_view_bound_to_a_nested_body_places_the_array_it_aliases()
     test_a_view_bound_to_a_nested_body_runs_on_the_device()

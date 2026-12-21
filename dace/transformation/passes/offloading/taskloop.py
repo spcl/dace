@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Maps that only LAUNCH work stay on the host; their bodies become the kernels.
 ICON's shape: an ``nblks`` map over one nested SDFG of ``nproma``/``nlev`` maps."""
 
@@ -170,30 +171,18 @@ def sdfg_only_launches(sdfg: SDFG) -> bool:
     return found_map
 
 
-def is_taskloop_map(
-    state: SDFGState,
-    entry: nodes.MapEntry,
-    scope_children: dict,
-    overrides: dict[str, bool] | None = None,
-) -> bool:
-    """``entry`` launches work rather than doing it, so it belongs on the host.
-
-    ``overrides`` is the caller's answer for a map, by label, and it is final in BOTH directions: a
-    name mapped to ``True`` is a taskloop whatever the rule below says, and one mapped to ``False``
-    never is. Otherwise a map is a taskloop when it encloses a device-wide library node: a cuBLAS call
-    is issued by host code.
-    """
-    if overrides and entry.map.label in overrides:
-        return bool(overrides[entry.map.label])
+def is_taskloop_map(state: SDFGState, entry: nodes.MapEntry, scope_children: dict) -> bool:
+    """``entry`` launches work rather than doing it, so it belongs on the host: it encloses a device-wide library
+    node, and a cuBLAS call is issued by host code."""
     return encloses_device_wide_libnode(state, entry, scope_children)
 
 
-def taskloop_maps(sdfg: SDFG, overrides: dict[str, bool] | None = None) -> OrderedSet:
+def taskloop_maps(sdfg: SDFG) -> OrderedSet:
     found = OrderedSet()
     for nested in sdfg.all_sdfgs_recursive():
         for state in nested.states():
             scope_children = state.scope_children()
             for node in state.nodes():
-                if isinstance(node, nodes.MapEntry) and is_taskloop_map(state, node, scope_children, overrides):
+                if isinstance(node, nodes.MapEntry) and is_taskloop_map(state, node, scope_children):
                     found.add(node)
     return found

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Decide accelerator placement, propagate wanted CPU/GPU locations, then insert copies where they change."""
 
 from collections import deque
@@ -153,6 +154,9 @@ def few_trips(loop: LoopRegion, facts: symbolic.Facts) -> bool:
     return len(names) == 2 and all(names) and all(data_derived(loop.sdfg, used) for used in names)
 
 
+#: Copy-analysis rounds :meth:`OffloadToAccelerator.place_and_copy` runs before it refuses the SDFG.
+PLACEMENT_ROUNDS = 3
+
 #: Storage of a container that lives in the scope that allocates it, a register or a thread block's shared memory.
 SCOPE_LOCAL_STORAGE = (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register)
 
@@ -165,17 +169,7 @@ class OffloadToAccelerator(ppl.Pass):
 
     CATEGORY: str = "Offload To Accelerator"
 
-    taskloop_overrides = properties.DictProperty(
-        key_type=str,
-        value_type=bool,
-        default={},
-        desc="Map label -> whether that map is a taskloop, deciding it outright. Final in both "
-        "directions and consulted before any heuristic: a caller naming a map has looked at the "
-        "kernel, and the rules have not. Maps left unnamed are classified as usual.",
-    )
-
-    def __init__(self, taskloop_overrides: dict[str, bool] | None = None, host_maps: HostMapSpec = None):
-        self.taskloop_overrides = dict(taskloop_overrides) if taskloop_overrides else {}
+    def __init__(self, host_maps: HostMapSpec = None):
         self._host_maps = host_maps
         self._host_map_entries: OrderedSet[nodes.MapEntry] = OrderedSet()
         self._host_pinned: OrderedSet[nodes.MapEntry] = OrderedSet()
@@ -716,9 +710,9 @@ class OffloadToAccelerator(ppl.Pass):
             self.cache_scopes(sdfg)
         self.initialize_device_tables_on_the_device(sdfg)
 
-        # A round converts a new name (``attempted`` only grows) or wraps host work into kernels, exposing
-        # device-written containers; bound rounds by two changes per container, not a constant.
-        for _ in range(2 * len(sdfg.arrays) + 1):
+        # At most three rounds: the first wraps hybrid host work into kernels and converts the scalars it finds,
+        # the second converts what the new kernels write, the third must change nothing.
+        for _ in range(PLACEMENT_ROUNDS):
             # step 2: copy analysis -> IR stores analysis results
             self._hybrid_states: OrderedSet[SDFGState] = OrderedSet()
             sdfgIR = self.sdfg_to_IR(sdfg)
@@ -794,9 +788,8 @@ class OffloadToAccelerator(ppl.Pass):
 
         else:
             raise RuntimeError(
-                "Offloading did not settle: the copy analysis, the hybrid-state "
-                "resolution and the scalar/len-1 assignment kept changing the graph "
-                "for more rounds than there are containers to move."
+                f"Offloading did not settle in {PLACEMENT_ROUNDS} rounds: the hybrid-state resolution and the "
+                "scalar/len-1 assignment still changed the graph"
             )
 
         def assert_no_scalars(node: OffloadingIRNode):
@@ -807,7 +800,7 @@ class OffloadToAccelerator(ppl.Pass):
 
         traverse_IR(sdfgIR, assert_no_scalars)
 
-        # step 4: insert copies based on IR
+        # step 5: insert copies based on IR
         self.eval_IR(sdfg, sdfgIR)
         self.drop_copies_of_unchanged_data(sdfg)
         remove_empty_return_entries(entries)
@@ -942,7 +935,7 @@ class OffloadToAccelerator(ppl.Pass):
             for node in self.host_level_nested_sdfgs(state, None):
                 self.stage_device_scalar_bindings(sdfg, state, node)
                 self.inherit_binding_storage(sdfg, state, node)
-                body = type(self)(self.taskloop_overrides, self._host_maps)
+                body = type(self)()
                 # Found tree-wide by ``find_taskloops``: a host map or pinned map of the body is one of these.
                 body._taskloops = self._taskloops
                 body._host_map_entries = self._host_map_entries
@@ -1054,7 +1047,7 @@ class OffloadToAccelerator(ppl.Pass):
     # STEP 1
     def find_taskloops(self, sdfg: SDFG) -> None:
         """Record maps belonging on the host (e.g. one enclosing a device-wide library node issued by host code)."""
-        self._taskloops = taskloop_maps(sdfg, overrides=self.taskloop_overrides)
+        self._taskloops = taskloop_maps(sdfg)
         # Keep host maps apart from taskloops: they do not become kernels and skip taskloop-specific handling.
         self._host_map_entries = host_maps(sdfg, self._host_maps)
         # A host map launches the kernels under it; a pinned map keeps its whole subtree host code.
@@ -1065,24 +1058,22 @@ class OffloadToAccelerator(ppl.Pass):
             for state, children in self._cached_scope_children.items()
             for entry in children
             if entry in self._taskloops
-            and entry.map.label not in self.taskloop_overrides
             and encloses_device_wide_libnode(state, entry, children, is_fixed_size_host_call)
         )
         self._taskloops -= host_calls
         self._host_pinned |= host_calls
         # The experimental device code generator has no streams: a map pushing to or popping from one stays host code.
-        streams_on_device = Config.get("compiler", "cuda", "implementation") != "experimental"
-        self._host_pinned |= OrderedSet(
-            entry
-            for state, children in self._cached_scope_children.items()
-            for entry in children
-            if not streams_on_device
-            and isinstance(entry, nodes.MapEntry)
-            and any(
-                edge.data.data is not None and isinstance(state.sdfg.arrays[edge.data.data], data.Stream)
-                for edge in state.scope_subgraph(entry).edges()
+        if Config.get("compiler", "cuda", "implementation") == "experimental":
+            self._host_pinned |= OrderedSet(
+                entry
+                for state, children in self._cached_scope_children.items()
+                for entry in children
+                if isinstance(entry, nodes.MapEntry)
+                and any(
+                    edge.data.data is not None and isinstance(state.sdfg.arrays[edge.data.data], data.Stream)
+                    for edge in state.scope_subgraph(entry).edges()
+                )
             )
-        )
 
     def is_kernel(self, node: nodes.MapEntry, host_level: bool) -> bool:
         """Whether the map ``node``, at a host level or not, is a kernel: see :meth:`assign_schedules`."""
@@ -1420,8 +1411,10 @@ class OffloadToAccelerator(ppl.Pass):
     def assign_schedules(self, sdfg: SDFG, host_level: bool = True) -> None:
         """``GPU_Device`` at a host level, ``Sequential`` below one; a taskloop keeps its body host-level.
 
-        Host maps that launch nothing follow the CPU sequential rule, with inner maps in its one parallel
-        region; without taskloops top-level maps are the kernels.
+        A map already ``GPU_Device`` keeps its interior, thread-block maps included, so a kernel can hold more than
+        one parallel map; the device specialization later gives a kernel's inner loops to threads as well. Host maps
+        that launch nothing follow the CPU sequential rule, with inner maps in its one parallel region; without
+        taskloops top-level maps are the kernels.
         """
 
         def walk(state: SDFGState, entry, host_level: bool) -> None:
@@ -1525,12 +1518,6 @@ class OffloadToAccelerator(ppl.Pass):
                 f"schedule before pass. Node {node} has schedule type {get_schedule(node)}"
             )
         node.schedule = schedule
-
-    # generic HELPERS
-
-    # STEP 2: copy analysis
-
-    # Helpers to get the set of arrays accessed by specific nodes or edges
 
     def get_arrays_used_by_edge(self, sdfg: SDFG, state: SDFGState, edge, is_out_edge: bool):
         if edge.data and not edge.data.is_empty():
@@ -3232,10 +3219,6 @@ class OffloadToAccelerator(ppl.Pass):
                 self._forward_input_only_map_data(state, map_entry, map_exit)
 
         return new_maps
-
-    ## Fix Point Iteration Over Lattice
-    # GPU-scheduled writes need a len-1 array, not a by-value scalar that loses the write; GPU-written
-    # tasklet outputs propagate, so take the fixpoint and convert mismatched scalars/len-1 arrays.
 
 
 def host_connector_data(state: SDFGState) -> OrderedSet[str]:
