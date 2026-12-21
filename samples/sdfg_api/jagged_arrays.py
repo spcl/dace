@@ -9,8 +9,8 @@ import dace
 sdfg = dace.SDFG("jagged")
 
 # Symbols:
-num_arrays = dace.symbol("num_arrays")  # Number of arrays
-L = dace.symbol("L")  # Total length
+num_arrays = dace.symbol("num_arrays", positive=True)  # Number of arrays
+L = dace.symbol("L", positive=True)  # Total length
 
 # Create a 1D version of the jagged array, as well as a number of offsets
 sdfg.add_array("JaggedArray", [L], dace.float32)

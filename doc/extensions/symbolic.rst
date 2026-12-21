@@ -54,11 +54,16 @@ Integer arithmetic caveats
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 SymPy's default rational arithmetic does not match the C/C++ semantics
-that the code generators eventually emit. DaCe ships two SymPy functions,
-:class:`~dace.symbolic.int_floor` and ``int_ceil``, that correspond to
-``a // b`` and ``ceil(a / b)`` for positive integers respectively. Use
-them whenever you need to keep the symbolic result in ``int`` arithmetic;
-the simplifier and the code generator both know about them.
+that the code generators eventually emit. DaCe provides SymPy functions
+for integer division and remainder: :class:`~dace.symbolic.int_floor`
+(C's truncating ``/``), :class:`~dace.symbolic.py_floor` (Python's
+floored ``//``), :class:`~dace.symbolic.int_ceil` (fast ``(a + b - 1) / b``
+for nonnegative ``a`` and positive ``b``), and :class:`~dace.symbolic.CMod`
+(C's truncating ``%``). Use them whenever you need to keep the symbolic
+result in integer arithmetic with explicit rounding semantics; the
+simplifier and code generator both know about them. See
+:ref:`division-modulo` for the full breakdown across the IR, SymPy, and
+frontends.
 
 Analysis
 --------
