@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Push a loop-invariant guarding conditional into the loop body.
 
 ``if c: { prep; for i: body }`` becomes ``for i: { if c: { prep; body } }``
@@ -56,6 +57,7 @@ from dace.transformation.interstate.block_fusion import splice_empty_state
 from dace.transformation.interstate.state_fusion import keep_start_block
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import upward_exposed_reads
+from dace.transformation.passes.canonicalize.guards import scalar_loads
 from dace.transformation.passes.loop_fission import linear_blocks
 
 
@@ -427,7 +429,7 @@ def match_imperfect(
     that loop -- never a top-level ``ConditionalBlock``; the wrapper is spliced out later by
     ``TrivialLoopElimination``).
     The condition must be invariant w.r.t. every sibling loop and unclobbered by any sibling bare state. A region
-    carrying an interstate-edge assignment is a no-op (the assignment cannot be moved under the per-sibling guards, so
+    carrying an interstate-edge assignment or a state loading a transient scalar is a no-op (the assignment cannot be moved under the per-sibling guards, so
     it would run unconditionally) and a loud warning is emitted.
 
     :param cb: The conditional block to match.
@@ -454,13 +456,16 @@ def match_imperfect(
     # fast path entirely to match_guard (it places prep *inside* that loop).
     if len(loops) == 1 and order[-1] is loops[0] and all(isinstance(b, SDFGState) for b in order[:-1]):
         return None
-    if any(e.data.assignments for e in region.edges()):
+    # A state that only loads a transient scalar is a symbol binding in disguise (data guards are scalars)
+    if any(e.data.assignments for e in region.edges()) or any(
+        st.number_of_nodes() and scalar_loads(st, cb.sdfg) is not None for st in states
+    ):
         warnings.warn(
             "\n" + "!" * 78 + "\n"
             "MoveIfIntoLoop: refusing to distribute guard "
             f"{cond.as_string!r} over an imperfect nest in "
             f"{cb.label!r}: the branch carries an interstate-edge "
-            "assignment that cannot be moved under the per-sibling "
+            "assignment or a scalar load that cannot be moved under the per-sibling "
             "guards and would execute UNCONDITIONALLY. Left unchanged.\n" + "!" * 78,
             stacklevel=2,
         )
