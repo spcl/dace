@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LASTPRIVATE of a slot at a loop-invariant symbolic index: ``PromoteConstantIndexAccess(last_write=True)`` expands
 ``a[i]`` of a ``j`` loop per iteration, copies the last iteration's value back, and ``LoopToMap`` maps the loop."""
 
@@ -100,7 +101,31 @@ def test_conditional_store_not_covering_every_iteration_stays_sequential():
     assert np.allclose(a, ref[0]) and np.allclose(aa, ref[1])
 
 
+@dace.program
+def store_under_invariant_guard(a: dace.float64[4], b: dace.float64[M], c: dace.float64[M]):
+    for j in range(M):
+        if N > 3:
+            a[1] = b[j] * 2.0
+        if N > 3:
+            c[j] = a[1] + 1.0
+
+
+# Reproducer: canonicalizing CloudSC stopped here, on the loop body's blocks that are not conditionals
+def test_slot_stored_in_an_invariant_branch_beside_plain_states():
+    sdfg = store_under_invariant_guard.to_sdfg(simplify=True)
+    (loop,) = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
+    loop.add_state_before(loop.start_block, "plain", is_start_block=True)
+    promote_and_lift(sdfg)
+    b = np.random.default_rng(2).random(6)
+    for n in (5, 2):
+        a, c = np.full(4, 7.0), np.zeros(6)
+        sdfg(a=a, b=b, c=c, N=n, M=6)
+        assert a.tolist() == ([7.0, b[-1] * 2.0, 7.0, 7.0] if n > 3 else [7.0] * 4)
+        np.testing.assert_array_equal(c, b * 2.0 + 1.0 if n > 3 else np.zeros(6))
+
+
 if __name__ == "__main__":
     test_invariant_slot_read_in_iteration_and_live_after_loop_maps()
     test_zero_trip_loop_keeps_slot_unchanged()
     test_conditional_store_not_covering_every_iteration_stays_sequential()
+    test_slot_stored_in_an_invariant_branch_beside_plain_states()

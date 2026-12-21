@@ -209,8 +209,7 @@ class TakenBranches(MustDefinition):
         self.taken = taken
 
     def gen(self, block: ControlFlowBlock) -> dict[Any, Any]:
-        assert isinstance(block, ConditionalBlock)
-        branch = self.taken.get(block)
+        branch = self.taken.get(block) if isinstance(block, ConditionalBlock) else None
         return super().gen(block) if branch is None else self.analyze(branch, {})[0]
 
 
