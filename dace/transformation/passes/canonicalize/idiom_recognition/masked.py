@@ -31,6 +31,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegio
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
+from dace.transformation.passes.canonicalize.guard_values import guard_source
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 
 #: The symbols standing for the coefficient element and for the element a store rewrites.
@@ -398,26 +399,9 @@ def mask_guards(sdfg: SDFG) -> int:
     return len(regions)
 
 
-def element_value(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> sympy.Basic | None:
-    """What ``edge`` carries, as an array element (``Subscript``), a scalar's name or a tasklet's expression."""
-    source = edge.src
-    if isinstance(source, nodes.AccessNode):
-        if isinstance(state.sdfg.arrays[source.data], data.Scalar):
-            return sympy.Symbol(source.data)
-        subset = edge.data.get_src_subset(edge, state)
-        if subset is None or subset.num_elements() != 1:
-            return None
-        return symbolic.pystr_to_symbolic(f"{source.data}[{', '.join(str(begin) for begin, end, step in subset)}]")
-    if not isinstance(source, nodes.Tasklet):
-        return None
-    expr = tasklet_value(source)
-    inputs = {}
-    for in_edge in state.in_edges(source):
-        if not in_edge.data.is_empty():
-            inputs[in_edge.dst_conn] = element_value(state, in_edge)
-    if expr is None or None in inputs.values():
-        return None
-    return expr.xreplace({free: inputs[str(free)] for free in expr.free_symbols if str(free) in inputs})
+def spelled(source: str) -> sympy.Basic:
+    """The Python ``source`` of a guard value, in the spelling sympy reads."""
+    return symbolic.pystr_to_symbolic(astutils.unparse(SympyCalls().visit(ast.parse(source, mode="eval").body)))
 
 
 def guard_predicate(sdfg: SDFG, cond: ConditionalBlock) -> tuple[sympy.Basic, list[tuple[Any, str]], list[str]] | None:
@@ -432,11 +416,6 @@ def guard_predicate(sdfg: SDFG, cond: ConditionalBlock) -> tuple[sympy.Basic, li
     for edge in sdfg.all_interstate_edges():
         for name in edge.data.assignments:
             assignments.setdefault(name, []).append(edge)
-    writers: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
-    for state in sdfg.states():
-        for node in state.data_nodes():
-            if state.in_degree(node) and isinstance(sdfg.arrays[node.data], data.Scalar):
-                writers.setdefault(node.data, []).append((state, node))
     dominators: dict[ControlFlowBlock, set[ControlFlowBlock]] = {}
     sdutil.get_control_flow_block_dominators(sdfg, all_dom=dominators)
     preceding = dominators[cond]
@@ -448,10 +427,8 @@ def guard_predicate(sdfg: SDFG, cond: ConditionalBlock) -> tuple[sympy.Basic, li
             name = str(free)
             defining = assignments.get(name, [])
             if name in sdfg.arrays and isinstance(sdfg.arrays[name], data.Scalar) and sdfg.arrays[name].transient:
-                found = writers.get(name, [])
-                if len(found) != 1 or found[0][0] not in preceding or found[0][0].in_degree(found[0][1]) != 1:
-                    return None
-                value = element_value(found[0][0], found[0][0].in_edges(found[0][1])[0])
+                source = guard_source(sdfg, name, cond)
+                value = None if source is None else spelled(source)
             elif (
                 len(defining) == 1
                 and defining[0].src in preceding

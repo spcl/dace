@@ -52,7 +52,7 @@ from dace.transformation.interstate.condition_fusion import ConditionFusion
 from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import innermost_loop
-from dace.transformation.passes.canonicalize.guard_values import scalar_values
+from dace.transformation.passes.canonicalize.guard_values import guard_source
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
 from dace.transformation.passes.loop_specialization import (
     SPECIALIZATION_FALLBACK_PIN,
@@ -700,7 +700,6 @@ class SegmentLoop:
 
     def __init__(self, sdfg: SDFG, loop: LoopRegion):
         self.sdfg, self.loop, self.var = sdfg, loop, loop.loop_variable
-        self.scalars = scalar_values([loop])
         self.assignments: dict[str, list[str]] = {}
         self.assigned_in: dict[str, list[ControlFlowRegion]] = {}
         for edge in loop.all_interstate_edges():
@@ -998,7 +997,10 @@ class SegmentLoop:
             return None
         try:
             expr = ast.parse(condition.as_string, mode="eval").body
-            expr = ast.parse(ast.unparse(RenameNames(self.scalars).visit(expr)), mode="eval").body
+            scalars = {n.id: guard_source(self.sdfg, n.id, block) for n in ast.walk(expr) if isinstance(n, ast.Name)}
+            expr = ast.parse(
+                ast.unparse(RenameNames({k: v for k, v in scalars.items() if v}).visit(expr)), mode="eval"
+            ).body
         except SyntaxError:
             return None
         if not isinstance(expr, ast.Compare) or not isinstance(expr.ops[0], ast.Eq):

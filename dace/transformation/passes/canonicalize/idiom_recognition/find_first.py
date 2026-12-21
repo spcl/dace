@@ -37,8 +37,7 @@ from dace.transformation.passes.analysis.loop_analysis import (
     symbol_used_outside,
 )
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import EARLY_EXIT
-from dace.transformation.passes.canonicalize.guard_values import scalar_values
-from dace.transformation.passes.parallelization.contracts.guarded_scatter import resolve_staged_scalar_source
+from dace.transformation.passes.canonicalize.guard_values import guard_source
 
 #: Recorded on every lifted node: the alternative the lift did not take.
 #: What the chunk loop of a lifted early exit adds to its class line: how its iterations run.
@@ -270,14 +269,11 @@ class PredicateBuilder(ast.NodeTransformer):
         bindings: dict[str, ast.expr],
         match: Match,
         index: ast.expr | None = None,
-        scalars: dict[str, str] | None = None,
     ) -> None:
         self.sdfg = sdfg
         self.counter = counter
         self.bindings = bindings
         self.match = match
-        #: The scalars the blocks before the test fill, as the source of their value.
-        self.scalars = scalars or {}
         #: What the counter becomes: the search index, or for a last-match the index counted from the end.
         self.index = ast.Name(INDEX_NAME, ast.Load()) if index is None else index
 
@@ -289,8 +285,10 @@ class PredicateBuilder(ast.NodeTransformer):
             return copy.deepcopy(self.bindings[node.id])
         if node.id == self.counter:
             return copy.deepcopy(self.index)
-        if node.id in self.scalars:
-            return self.visit(ast.parse(self.scalars[node.id], mode="eval").body)
+        desc = self.sdfg.arrays.get(node.id)
+        source = guard_source(self.sdfg, node.id, self.match.test) if isinstance(desc, data.Scalar) else None
+        if source is not None:
+            return self.visit(ast.parse(source, mode="eval").body)
         if node.id in self.sdfg.arrays:
             desc = self.sdfg.arrays[node.id]
             if not isinstance(desc, data.Scalar):
@@ -534,11 +532,10 @@ class FindFirstLift:
                 f"({symbolic.symstr(get_init_assignment(match.loop))}) + ({symbolic.symstr(get_loop_end(match.loop))})"
             )
             index = ast.parse(f"({bounds} - {INDEX_NAME})", mode="eval").body
-        builder = PredicateBuilder(sdfg, counter, bindings, match, index, scalar_values(match.pre))
+        builder = PredicateBuilder(sdfg, counter, bindings, match, index)
         loop_written = written_data(match.pre + match.post)
         try:
             condition = ast.parse(match.test.branches[0][0].as_string if test is None else test, mode="eval").body
-            self.bind_staged_guards(sdfg, match, builder, bindings, condition)
             for block in match.pre:
                 for name, rhs in match.loop.out_edges(block)[0].data.assignments.items():
                     bindings[name] = builder.visit(ast.parse(rhs, mode="eval").body)
@@ -557,29 +554,6 @@ class FindFirstLift:
             match.symbols.update(str(f) for bound in bounds for f in sympy.sympify(bound).free_symbols)
         match.predicate = ast.unparse(predicate)
         return INDEX_NAME in match.predicate
-
-    def bind_staged_guards(
-        self, sdfg: SDFG, match: Match, builder: PredicateBuilder, bindings: dict[str, ast.expr], condition: ast.expr
-    ) -> None:
-        """Bind each transient scalar the test reads and the blocks before it fill from ``arr[f(i)]`` to that element."""
-        filled_below = written_data([*match.post, match.effect])
-        filled_above = written_data(match.pre)
-        for name in sorted({node.id for node in ast.walk(condition) if isinstance(node, ast.Name)}):
-            desc = sdfg.arrays.get(name)
-            if (
-                not (isinstance(desc, data.Scalar) and desc.transient)
-                or name in filled_below
-                or name not in filled_above
-            ):
-                continue
-            source = resolve_staged_scalar_source(name, match.loop, sdfg)
-            if source is None:
-                continue
-            array, dims = source
-            index = dims[0] if len(dims) == 1 else ast.Tuple(elts=dims, ctx=ast.Load())
-            bindings[name] = builder.visit(
-                ast.Subscript(value=ast.Name(array, ast.Load()), slice=index, ctx=ast.Load())
-            )
 
     def private_to_loop(self, sdfg: SDFG, match: Match) -> bool:
         """Whether the counter and every symbol an iteration assigns stay inside the loop."""
