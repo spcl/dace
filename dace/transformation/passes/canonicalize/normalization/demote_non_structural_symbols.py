@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Demote loop-carried non-structural symbols to scalars."""
 
 import ast
@@ -393,8 +394,57 @@ def loop_domain_symbols(loop: LoopRegion) -> set[str]:
 
 
 def nested_mapping_symbols(node: nodes.NestedSDFG) -> set[str]:
-    """The symbols ``node`` passes into its nested SDFG, which reads them as symbols."""
-    return {str(s) for value in node.symbol_mapping.values() for s in symbolic.pystr_to_symbolic(value).free_symbols}
+    """The symbols ``node`` passes into its nested SDFG under a name that is structural inside it, at any depth.
+
+    A value mapped to a name the nested SDFG only reads as data reaches it as a scalar connector instead."""
+    structural = structural_symbols(node.sdfg)
+    return {
+        str(s)
+        for inner, value in node.symbol_mapping.items()
+        if inner in structural
+        for s in symbolic.pystr_to_symbolic(value).free_symbols
+    }
+
+
+def pass_mapped_symbol_as_dataflow(state: SDFGState, node: nodes.NestedSDFG, symbol_str: str, scalar: str) -> None:
+    """Rewrite every ``inner: <expr of symbol_str>`` of ``node``'s mapping, which ``symbol_str`` no longer is a symbol
+    for, into a scalar in-connector ``inner`` that reads the parent's scalar ``scalar``.
+
+    A bare ``inner: symbol_str`` reads the scalar directly. A compound value (``symbol_str + 1``) is computed by a
+    tasklet into a fresh parent scalar first, since a connector carries a container, not an expression."""
+    sdict = state.scope_dict()
+    for inner, value in list(node.symbol_mapping.items()):
+        expr = symbolic.pystr_to_symbolic(value)
+        if symbol_str not in {str(s) for s in expr.free_symbols}:
+            continue
+        if inner in structural_symbols(node.sdfg):
+            raise NotImplementedError(
+                f"Cannot demote {symbol_str}: nested SDFG {node.label} uses {inner} (mapped from {value}) in a "
+                f"shape, iteration space or data access, so it must stay a symbol."
+            )
+        dtype = node.sdfg.symbols[inner]
+        demote_symbol_to_scalar(node.sdfg, inner, dtype, in_scalar_name=inner)
+        node.sdfg.add_scalar(inner, dtype, transient=False)
+        source = state.add_access(scalar)
+        if sdict[node] is not None:
+            state.add_edge(sdict[node], None, source, None, Memlet())
+        if str(expr) == symbol_str:
+            carrier, carrier_conn = source, None
+            memlet = Memlet(expr=f"{scalar}[0]")
+        else:
+            sdfg = state.sdfg
+            fresh = sdfg.add_scalar(f"{inner}_arg", dtype, transient=True, find_new_name=True)[0]
+            conn = f"_in_{symbol_str}"
+            code = symbolic.symstr(
+                expr.xreplace({sym: symbolic.symbol(conn) for sym in expr.free_symbols if str(sym) == symbol_str})
+            )
+            task = state.add_tasklet(f"{inner}_arg", {conn}, {"__out"}, f"__out = {code}")
+            state.add_edge(source, None, task, conn, Memlet(expr=f"{scalar}[0]"))
+            carrier = state.add_access(fresh)
+            state.add_edge(task, "__out", carrier, None, Memlet(expr=f"{fresh}[0]"))
+            carrier_conn, memlet = None, Memlet(expr=f"{fresh}[0]")
+        node.add_in_connector(inner)
+        state.add_edge(carrier, carrier_conn, node, inner, memlet)
 
 
 def symbol_carries_graph_structure(sdfg: SDFG, symbol_str: str, structural: set[str] | None = None) -> bool:
@@ -493,6 +543,8 @@ def demote_symbol_to_scalar(
                     # If parent scope is not None add a dependency edge to it
                     if sdict[n] is not None:
                         g.add_edge(sdict[n], None, access, None, Memlet())
+            elif isinstance(n, nodes.NestedSDFG):
+                pass_mapped_symbol_as_dataflow(g, n, symbol_str, scalar_name)
 
     # 2
     # Snapshot, since the writes add edges. Each write goes on its OWN edge: ``add_state_before`` moves every
