@@ -15,7 +15,14 @@ from dace import data as dt
 from dace import dtypes, symbolic
 from dace.dtypes import validate_name
 from dace.sdfg import nodes
-from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import (
+    AbstractControlFlowRegion,
+    ConditionalBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SDFGState,
+    numeric_expression,
+)
 from dace.sdfg.validation import InvalidSDFGError
 from dace.symbolic_facts import (
     Facts,
@@ -440,9 +447,12 @@ class SymbolRepo:
         parameter's expression that are not declared yet, nor ``reserved`` (data and scope-bound names), are declared
         with its dtype."""
         self.runtime_assumptions = OrderedSet(relation.replaced(replacements) for relation in self.runtime_assumptions)
-        # A parameter replaced by an expression has the scale of the expression
+        # A parameter replaced by an expression loses its scale; one merged into a declared parameter is that one
+        staying = self.params.types.keys() - names.keys()
         self.small = OrderedSet(
-            names.get(name, name) for name in self.small if name not in names or validate_name(names[name])
+            names.get(name, name)
+            for name in self.small
+            if name not in names or (validate_name(names[name]) and names[name] not in staying)
         )
         self.shape_declared = OrderedSet(
             names.get(name, name) for name in self.shape_declared if name not in names or validate_name(names[name])
@@ -545,6 +555,20 @@ class SymbolRepo:
         )
 
 
+def mapped_scales(node: nodes.NestedSDFG, outer: Facts) -> dict[str, Scale]:
+    """The scale (:func:`~dace.symbolic_facts.scale_of`) of each symbol ``node`` maps to a value whose symbols are all
+    ``outer.parameters``, under ``outer``, the facts at ``node``. A symbol mapped to anything else has no scale."""
+    scales = {}
+    for name, value in node.symbol_mapping.items():
+        expression = numeric_expression(value)
+        if expression is None or not {str(free) for free in expression.free_symbols} <= outer.parameters:
+            continue
+        scale = symbolic.scale_of(expression, outer.small)
+        if scale is not None:
+            scales[name] = scale
+    return scales
+
+
 def reached_on_every_call(state: SDFGState, sdfg: "SDFG") -> bool:
     """Whether ``state`` is reached on every call: no enclosing ConditionalBlock or maybe-zero-trip LoopRegion."""
     from dace.transformation.passes.analysis import loop_analysis  # Avoid import loop
@@ -588,13 +612,12 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
 
 
 def runtime_assumptions(sdfg: "SDFG") -> list[Relation]:
-    """The runtime assumptions stated of ``sdfg`` and of the nested SDFGs reached on every call, over the declared
-    parameters of ``sdfg``."""
+    """The runtime assumptions stated of ``sdfg`` and of every nested SDFG, over the declared parameters of ``sdfg``.
+    A nested one is checked even where the call may skip the nest: a proof there relied on it, and it follows from the
+    declared scales of the parameters its symbols are mapped to (``mapped_scales``)."""
     declared_params = sdfg.symbol_repo.params.types.keys()
     assumptions = OrderedSet(sdfg.symbol_repo.runtime_assumptions)
-    for state, node in nested_sdfg_entries(sdfg):
-        if not reached_on_every_call(state, sdfg):
-            continue
+    for node in nested_sdfg_nodes(sdfg):
         mapped = {name: symbolic.pystr_to_symbolic(value) for name, value in node.symbol_mapping.items()}
         for relation in (relation.replaced(mapped) for relation in runtime_assumptions(node.sdfg)):
             undeclared = relation_names(relation) - declared_params

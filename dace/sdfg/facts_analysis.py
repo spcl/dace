@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The facts analysis on top of the core ``SymbolResolver``: see :class:`FactsAnalysis`."""
 
 import dataclasses
@@ -88,9 +89,7 @@ class FactsAnalysis(SymbolResolver):
         self._data_facts: dict[tuple[ControlFlowBlock, str], tuple[symbolic.Premise, ...]] = {}
         #: Per SDFG, the scope resolved last and the symbols every node directly inside it sees.
         self._per_scope: dict[SDFG, tuple[SDFGState, nd.EntryNode, dict[str, dtypes.typeclass]]] = {}
-        self._sdfg_facts: dict[
-            SDFG, tuple[symbolic.Facts, tuple[list[symbolic.Relation], set[str], set[str], frozenset[str]]]
-        ] = {}
+        self._sdfg_facts: dict[SDFG, tuple[symbolic.Facts, tuple[list[symbolic.Relation], set[str]]]] = {}
         #: Per block, the relations interstate assignments establish on entry to it (``assignment_facts``).
         self._assignment_facts: dict[ControlFlowBlock, tuple[AssignmentFact, ...]] = {}
         #: Per block, the names it assigns and the containers it writes (``changes``).
@@ -105,21 +104,6 @@ class FactsAnalysis(SymbolResolver):
         last = self._per_scope.get(state.sdfg)
         if last is not None and last[1] is entry:
             del self._per_scope[state.sdfg]
-
-    def sdfg_small(self, sdfg: "SDFG") -> frozenset[str]:
-        """A superset of the ``small`` of every ``facts_at`` inside ``sdfg``: its own ``SMALL`` names and each name its
-        nested SDFG node maps to an expression over the enclosing SDFG's ones, without deriving any facts (a library
-        expansion asks with a fresh resolver, and the outer facts cost a walk of every enclosing scope)."""
-        names = set(sdfg.symbol_repo.small)
-        node = sdfg.parent_nsdfg_node
-        if node is not None and sdfg.parent_sdfg is not None:
-            outer = self.sdfg_small(sdfg.parent_sdfg)
-            # A parameter the parent binds only from its own small symbols is small here too
-            for name, value in node.symbol_mapping.items():
-                free = {str(x) for x in symbolic.pystr_to_symbolic(value).free_symbols}
-                if free and free <= outer:
-                    names.add(name)
-        return frozenset(names)
 
     def facts_at(self, block: "ControlFlowBlock", node: nd.Node | None = None) -> symbolic.Facts:
         """The facts that hold inside ``block`` (inside the body, for a loop), or at ``node`` of the state ``block``: the
@@ -138,7 +122,8 @@ class FactsAnalysis(SymbolResolver):
                 facts.integers,
                 facts.small,
                 facts.parameters,
-                tuple(facts.assumed or ()),
+                # Scopes of two SDFGs that state the same record into their own SDFG's assumptions
+                id(facts.assumed),
                 facts.fallback,
             )
             self._facts[key] = self._interned.setdefault(content, facts)
@@ -153,11 +138,10 @@ class FactsAnalysis(SymbolResolver):
         # What holds in every block of the SDFG is derived once
         if sdfg not in self._sdfg_facts:
             self._sdfg_facts[sdfg] = (sdfg.facts(), self.outer_facts(sdfg))
-        own, (outer_relations, outer_integers, outer_small, unreadable) = self._sdfg_facts[sdfg]
+        own, (outer_relations, outer_integers) = self._sdfg_facts[sdfg]
         relations = [*outer_relations, *own.relations]
         integers = outer_integers | own.integers
-        small = outer_small | own.small
-        parameters = own.parameters - unreadable
+        small, parameters = own.small, own.parameters
         scopes: list[tuple[Any, dict[str, dtypes.typeclass], list[tuple[str, Any, Any, Any]]]] = []
         from dace.sdfg.sdfg import interstate_bound_names  # Avoid import loop
 
@@ -465,14 +449,13 @@ class FactsAnalysis(SymbolResolver):
         conjuncts = condition.args if isinstance(condition, sympy.And) else (condition,)
         return [relation for relation in map(symbolic.comparison_relation, conjuncts) if relation is not None]
 
-    def outer_facts(self, sdfg: "SDFG") -> tuple[list[symbolic.Relation], set[str], set[str], frozenset[str]]:
+    def outer_facts(self, sdfg: "SDFG") -> tuple[list[symbolic.Relation], set[str]]:
         """The facts at the node nesting ``sdfg``, over renamed outer symbols, with each mapped symbol equal to its
-        renamed expression; and the mapped symbols that are ``SMALL`` there, and those a check at program entry cannot
-        read (their values come from more than the outer parameters)."""
+        renamed expression, and the renamed outer integers. The scales of the mapped symbols are ``sdfg.facts()``'s."""
         nsdfg = sdfg.parent_nsdfg_node
         # A detached copy (no parent state) has no outer facts, as an unnested SDFG
         if nsdfg is None or sdfg.parent is None:
-            return [], set(), set(), frozenset()
+            return [], set()
         outer = self.facts_at(sdfg.parent, nsdfg)
         from dace.sdfg.sdfg import interstate_bound_names  # Avoid import loop
 
@@ -490,10 +473,6 @@ class FactsAnalysis(SymbolResolver):
             for name, value in mapped.items()
             if isinstance(value, sympy.Expr) and not value.atoms(symbolic.UndefinedSymbol)
         }
-        small = {name for name, value in mapped.items() if symbolic.is_small(value, outer)}
-        unreadable = frozenset(
-            name for name, value in mapped.items() if not {str(f) for f in value.free_symbols} <= outer.parameters
-        )
         known = outer.known()
         names = {name for relation in known for name in symbolic.relation_names(relation)}
         names |= {str(free) for value in mapped.values() for free in value.free_symbols}
@@ -504,7 +483,7 @@ class FactsAnalysis(SymbolResolver):
             symbolic.Relation(symbolic.RelationKind.EQ, symbolic.symbol(name), symbolic.replace_symbols(value, renamed))
             for name, value in mapped.items()
         ]
-        return relations, {f"outer:{name}" for name in outer.integers}, small, unreadable
+        return relations, {f"outer:{name}" for name in outer.integers}
 
     def data_facts_at(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.Premise, ...]:
         """The facts assumed of container ``name`` on entry to ``block``: those declared on entry to its SDFG, while

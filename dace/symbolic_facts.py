@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Facts about symbols (sign predicates and relations), facts about the contents of data containers, and the prover
 that answers questions under the symbol facts."""
 
@@ -7,6 +8,7 @@ import dataclasses
 import enum
 import functools
 from collections.abc import Callable, Iterable
+from collections.abc import Set as AbstractSet
 from typing import Generic, NamedTuple, TypeVar, cast
 
 import sympy
@@ -975,10 +977,43 @@ def _main_expr(expr: sympy.Expr) -> sympy.Expr:
     return expr.expr if isinstance(expr, symbolic.SymExpr) else expr
 
 
+#: Functions whose value is SMALL when every argument is SMALL or a literal
+SMALL_PRESERVING = (sympy.Min, sympy.Max, sympy.Abs, sympy.floor, sympy.ceiling)
+
+
+def scale_of(expr: sympy.Expr, small: AbstractSet[str]) -> Scale | None:
+    """The scale of ``expr``, the symbols ``small`` names being ``SMALL`` and the others ``DEFAULT``, in the restricted
+    algebra: ``SMALL`` for a sum of literals and literal multiples of ``SMALL`` terms (a ``SMALL`` symbol, or a
+    ``Min``, ``Max``, ``Abs`` or rounding of ``SMALL`` terms and literals), with at least one symbol. ``DEFAULT`` for
+    such a sum plus positive literal multiples of ``DEFAULT`` symbols, at least one. None otherwise: literals only, a
+    product of symbols, a negative multiple of a ``DEFAULT`` symbol, any other function."""
+    expr = sympy.expand(sympy.sympify(_main_expr(expr)))
+    if expr.is_number:
+        return None
+    scale = Scale.SMALL
+    for term in sympy.Add.make_args(expr):
+        if term.is_number:
+            continue
+        coefficient, rest = term.as_coeff_Mul()
+        if small_term(rest, small):
+            continue
+        if not (isinstance(rest, sympy.Symbol) and coefficient.is_positive):
+            return None
+        scale = Scale.DEFAULT
+    return scale
+
+
+def small_term(term: sympy.Expr, small: AbstractSet[str]) -> bool:
+    if isinstance(term, sympy.Symbol):
+        return term.name in small
+    if not isinstance(term, (*SMALL_PRESERVING, symbolic.int_floor, symbolic.int_ceil)):
+        return False
+    return all(arg.is_number or scale_of(arg, small) is Scale.SMALL for arg in term.args)
+
+
 def is_small(expr: sympy.Expr, facts: Facts) -> bool:
-    """Whether every symbol of ``expr`` is ``SMALL``; an expression of literals only has the default scale."""
-    names = {str(free) for free in sympy.sympify(_main_expr(expr)).free_symbols}
-    return bool(names) and names <= facts.small
+    """Whether ``expr`` is ``SMALL`` (:func:`scale_of`); an expression of literals only has no scale."""
+    return scale_of(expr, facts.small) is Scale.SMALL
 
 
 #: A literal extent below this is as small as a ``SMALL`` symbol for a schedule: too few iterations to share out.
@@ -994,56 +1029,37 @@ def is_small_extent(expr: sympy.Expr, facts: Facts) -> bool:
     return is_small(expr, facts)
 
 
-def is_linear_small(expr: sympy.Expr, facts: Facts) -> bool:
-    """Whether ``expr`` is a linear combination of ``SMALL`` parameter symbols (plus optional constants)."""
-    expr = sympy.expand(sympy.sympify(_main_expr(expr)))
-    names = {str(free) for free in expr.free_symbols}
-    if not names or not names <= (facts.small & facts.parameters):
-        return False
-    for term in sympy.Add.make_args(expr):
-        if term.is_number:
-            continue
-        _, rest = term.as_coeff_Mul()
-        if not isinstance(rest, sympy.Symbol):
-            return False
-    return True
-
-
-def is_large(expr: sympy.Expr, facts: Facts) -> bool:
-    """Whether ``expr`` grows linearly with a ``DEFAULT`` parameter: every term naming a ``DEFAULT`` parameter is a
-    positive constant multiple of that symbol, and all symbols are declared parameters."""
-    expr = sympy.expand(sympy.sympify(_main_expr(expr)))
-    names = {str(free) for free in expr.free_symbols}
-    large = names - facts.small
-    if not large or not names <= facts.parameters:
-        return False
-    for term in sympy.Add.make_args(expr):
-        term_names = {str(free) for free in term.free_symbols}
-        if term_names & large:
-            coeff, rest = term.as_coeff_Mul()
-            if not (coeff.is_positive is True and isinstance(rest, sympy.Symbol)):
-                return False
-    return True
-
-
 def much_less(lhs: sympy.Expr, rhs: sympy.Expr, facts: Facts) -> bool:
-    """Whether ``lhs << rhs`` follows from the scales: ``lhs`` is linear in ``SMALL`` parameters and ``rhs`` grows
-    linearly in ``DEFAULT`` parameters."""
-    return facts.assumed is not None and is_linear_small(lhs, facts) and is_large(rhs, facts)
+    """Whether ``lhs << rhs`` follows from the scales (:func:`scale_of`): ``lhs`` is ``SMALL``, ``rhs`` is ``DEFAULT``,
+    and the facts record into runtime assumptions that can read both sides."""
+    if facts.assumed is None:
+        return False
+    names = {str(free) for side in (lhs, rhs) for free in sympy.sympify(_main_expr(side)).free_symbols}
+    return (
+        names <= facts.parameters
+        and scale_of(lhs, facts.small) is Scale.SMALL
+        and scale_of(rhs, facts.small) is Scale.DEFAULT
+    )
 
 
 def ask(query: Relation, facts: Facts) -> Truth:
     """Whether the query holds under the facts. An order proven only from scales (``lhs << rhs``) is TRUE, and is
     recorded in ``facts.assumed``, so that the program checks it before it runs."""
     if query.kind is RelationKind.MUCH_LT:
-        if query in facts.relations:
-            return Truth.TRUE
         if prove(Relation(RelationKind.LE, query.rhs, query.lhs), facts) is Truth.TRUE:
             return Truth.FALSE
-        return assume(Relation(RelationKind.LT, query.lhs, query.rhs), facts)
-    answer = prove(query, facts)
-    if answer is not Truth.UNKNOWN or query.kind not in (RelationKind.LT, RelationKind.LE):
-        return answer
+        # A declared ``a << b`` with ``lhs <= a`` and ``b <= rhs``
+        if any(
+            kind is RelationKind.MUCH_LT
+            and prove(Relation(RelationKind.LE, query.lhs, lhs), facts) is Truth.TRUE
+            and prove(Relation(RelationKind.LE, rhs, query.rhs), facts) is Truth.TRUE
+            for kind, lhs, rhs in facts.known()
+        ):
+            return Truth.TRUE
+    else:
+        answer = prove(query, facts)
+        if answer is not Truth.UNKNOWN or query.kind not in (RelationKind.LT, RelationKind.LE):
+            return answer
     if (truth := assume(Relation(RelationKind.LT, query.lhs, query.rhs), facts)) is Truth.TRUE:
         return truth
     if assume(Relation(RelationKind.LT, query.rhs, query.lhs), facts) is Truth.TRUE:

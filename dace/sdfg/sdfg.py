@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import collections
 import contextlib
@@ -68,6 +69,7 @@ from dace.sdfg.symbol_repo import (
     SymbolRepo,
     integer_names,
     interstate_bound_names,
+    mapped_scales,
     scope_bound_names,
     scope_from_json,
 )
@@ -1292,25 +1294,30 @@ class SDFG(ControlFlowRegion):
         stype=None,
         find_new_name: bool = False,
         predicates: frozenset[symbolic.Predicate] = frozenset(),
-        scale: symbolic.Scale = symbolic.Scale.DEFAULT,
+        scale: symbolic.Scale | None = None,
     ):
-        """Adds a symbol to the SDFG. Adding a symbol again with the same type and predicates does nothing.
+        """Adds a symbol to the SDFG. Adding a symbol again with the same type, predicates and scale does nothing.
 
         :param name: Symbol name, or a symbol object whose declaration is used.
         :param stype: Symbol type.
         :param find_new_name: Find a new name.
         :param predicates: Sign predicates assumed for the symbol.
         :param scale: ``Scale.SMALL`` makes the symbol much smaller than every default one; see ``set_symbol_scale``.
+                      None keeps the scale of an existing symbol, and is ``Scale.DEFAULT`` for a new one.
         :raise NameCollisionError: If the name is used by a data descriptor.
-        :raise InconsistentAssumptionsError: If the symbol exists with another type or other predicates, or the
-                                             predicates contradict the SDFG's facts.
+        :raise InconsistentAssumptionsError: If the symbol exists with another type, other predicates or another
+                                             scale, or the predicates contradict the SDFG's facts.
+        :raise ValueError: If ``name`` is a symbol object and ``scale`` is not its declared one.
         """
         if isinstance(name, symbolic.symbol):
+            if scale not in (None, name.declaration.scale):
+                raise ValueError(f'Symbol "{name}" is declared {name.declaration.scale}, not added with scale {scale}')
+            # A symbol object not declared SMALL states no scale: one made SMALL by ``set_symbol_scale`` stays so
             name, stype, predicates, scale = (
                 name.name,
                 name.declaration.dtype,
                 name.declaration.predicates,
-                name.declaration.scale,
+                name.declaration.scale if name.declaration.scale is symbolic.Scale.SMALL else None,
             )
         dtype = stype if isinstance(stype, dtypes.typeclass) else dtypes.dtype_to_typeclass(stype)
         if not isinstance(dtype, dtypes.typeclass):
@@ -1320,9 +1327,14 @@ class SDFG(ControlFlowRegion):
         elif name in self.arrays:
             # Data constants are not checked, as they are linked to the data descriptors.
             raise NameCollisionError(f'Cannot create symbol "{name}", the name is used by a data descriptor.')
+        existing = name in self._symbol_repo.params.types
         self._symbol_repo.add(name, dtype, predicates)
-        if scale is symbolic.Scale.SMALL:
-            self._symbol_repo.set_scale(name, scale)
+        if scale is None:
+            return name
+        declared = symbolic.Scale.SMALL if name in self._symbol_repo.small else symbolic.Scale.DEFAULT
+        if existing and scale is not declared:
+            raise symbolic.InconsistentAssumptionsError(name, [f"declared {declared}", f"re-added as {scale}"])
+        self._symbol_repo.set_scale(name, scale)
         return name
 
     def set_symbol_type(self, name: str, dtype: dtypes.typeclass) -> None:
@@ -1453,12 +1465,19 @@ class SDFG(ControlFlowRegion):
         own = self._symbol_repo.facts()
         if assigned is None:
             assigned = interstate_bound_names(self)
-        if assigned:
+        small, parameters = own.small, own.parameters
+        node = self.parent_nsdfg_node
+        if node is not None and self.parent is not None:
+            # A nested SDFG's symbols have the scales of the values they are mapped to, whatever it declares
+            scales = mapped_scales(node, self.parent_sdfg.facts())
+            small = frozenset(name for name, scale in scales.items() if scale is symbolic.Scale.SMALL)
+            parameters = frozenset(scales)
+        if assigned or (small, parameters) != (own.small, own.parameters):
             own = symbolic.Facts(
                 [relation for relation in own.relations if not symbolic.relation_names(relation) & assigned],
                 own.integers,
-                own.small - assigned,
-                own.parameters - assigned,
+                small - assigned,
+                parameters - assigned,
                 own.assumed,
             )
         declared = self._symbol_repo.params.types

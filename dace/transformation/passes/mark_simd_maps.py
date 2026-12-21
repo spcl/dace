@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Marks the maps whose innermost loop can carry an OpenMP ``simd`` clause."""
 
 from dataclasses import dataclass
@@ -53,7 +54,7 @@ def few_lanes(state: SDFGState, map_entry: nodes.MapEntry, resolver: SymbolResol
     if not symbolic.issymbolic(trips):
         return False
     # Only a count over SMALL names needs the facts at the map, which cost a scope walk
-    if not {str(free) for free in symbolic.pystr_to_symbolic(trips).free_symbols} <= resolver.sdfg_small(state.sdfg):
+    if not {str(free) for free in symbolic.pystr_to_symbolic(trips).free_symbols} <= state.sdfg.facts().small:
         return False
     return symbolic.is_small_extent(trips, resolver.facts_at(state, map_entry))
 

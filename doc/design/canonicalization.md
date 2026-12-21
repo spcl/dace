@@ -61,6 +61,13 @@ not. Both ask one predicate (`structural_symbols`, and `structural_scalars` for 
 `normalization/demote_non_structural_symbols.py`), so a name never moves back and forth between the two forms. A
 recognizer matches the form its subject has.
 
+A symbol has a scale, `SMALL` or `DEFAULT` (KLEV against NPROMA). A proof may take every `SMALL` expression to be
+much smaller (`<<`) than every `DEFAULT` one. Each order it takes is recorded as a runtime assumption, and the
+compiled program checks it on every call. One function, `scale_of`, gives the scale of an expression: a linear sum of
+`SMALL` symbols is `SMALL`, the same plus positive multiples of `DEFAULT` symbols is `DEFAULT`, and anything else (a
+product of symbols) has no scale. A nested SDFG's symbol has the scale of the value it is mapped to, and the orders
+its proofs take are checked on entry wherever the nest sits. Schedules also count a literal extent below 64 as small.
+
 ## 3. Write-conflict resolution (WCR)
 
 - Normalization turns every `+=` and every WCR memlet into a plain read-modify-write update, because every map is a

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """SMALL symbols: much smaller than every default symbol (``<<``, which implies ``<``), with each order a proof takes
 from the scales checked when the program is called."""
 
@@ -8,8 +9,11 @@ import sympy
 
 import dace
 from dace import symbolic
+from dace.sdfg import symbol_repo
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SymbolResolver
 from dace.symbolic import Relation, RelationKind, Scale, Truth
 from dace.transformation.interstate import LoopToMap
+from dace.transformation.passes.megakernel.grid_stride import is_small as grid_small
 
 n1, n2, N = (symbolic.symbol(name) for name in ("n1", "n2", "N"))
 
@@ -148,19 +152,6 @@ def test_a_scale_disproof_is_not_recorded_by_a_true_only_query():
     assert list(sdfg.symbol_repo.runtime_assumptions) == [Relation(RelationKind.LT, n1, N)]
 
 
-if __name__ == "__main__":
-    test_small_symbols_are_much_less_than_default_ones()
-    test_scales_prove_nothing_without_a_place_to_record()
-    test_scales_and_assumptions_survive_serialization()
-    test_a_symbol_declared_small_in_the_program()
-    test_loop_over_small_symbols_stays_sequential()
-    test_loop_over_a_default_symbol_becomes_a_map()
-    test_call_checks_the_assumed_orders()
-    test_init_refuses_values_that_break_an_assumed_order()
-    test_a_cached_proof_records_its_assumption_in_every_sdfg()
-    test_a_scale_disproof_is_not_recorded_by_a_true_only_query()
-
-
 def declared_program(name: str) -> dace.SDFG:
     """Copies ``A[0:M]`` to ``B`` and zeroes the rest of it, the caller having declared ``N`` positive and
     ``M <= N``."""
@@ -193,3 +184,157 @@ def test_call_checks_the_declared_assumptions():
         csdfg(A=A, B=B, M=9, N=8)
     with pytest.raises(ValueError, match=r"0 < N"):
         csdfg(A=np.zeros(0), B=np.zeros(0), M=0, N=0)
+
+
+def test_only_linear_sums_of_small_symbols_are_small():
+    # Reproducer: a product of SMALL symbols counts as SMALL (``is_small``) and a nonlinear SMALL rest beside a
+    # DEFAULT term is taken as much smaller, so ``n1 < N - n1**2`` is assumed and rejects KLEV = 137, NPROMA = 10000.
+    sdfg = scaled_sdfg("scale_algebra")
+    facts = sdfg.facts()
+    assert symbolic.is_small(2 * n1 + n2 - 3, facts)
+    assert symbolic.is_small(sympy.Min(n1, 5), facts)
+    assert not symbolic.is_small(n1 * n2, facts)
+    assert not symbolic.is_small(n1**2, facts)
+    assert not symbolic.is_small(sympy.Integer(3), facts)
+    assert not grid_small(n1 * n2, {"n1", "n2"})
+    assert symbolic.ask(Relation(RelationKind.LT, n1, N - n1**2), facts) is Truth.UNKNOWN
+    assert symbolic.ask(Relation(RelationKind.LT, n1, N - n2), facts) is Truth.TRUE
+    assert list(sdfg.symbol_repo.runtime_assumptions) == [Relation(RelationKind.LT, n1, N - n2)]
+
+
+def test_much_less_by_scales_and_by_declared_orders():
+    # Reproducer: ``N << n1`` is not refuted by the scales, and ``a << b`` with ``b <= c`` does not give ``a << c``.
+    sdfg = scaled_sdfg("scale_much_less")
+    assert symbolic.ask(Relation(RelationKind.MUCH_LT, N, n1), sdfg.facts()) is Truth.FALSE
+    assert list(sdfg.symbol_repo.runtime_assumptions) == [Relation(RelationKind.LT, n1, N)]
+    a, b, c = (symbolic.symbol(name) for name in "abc")
+    declared = symbolic.Facts([Relation(RelationKind.MUCH_LT, a, b), Relation(RelationKind.LE, b, c)], frozenset("abc"))
+    assert symbolic.ask(Relation(RelationKind.MUCH_LT, a, c), declared) is Truth.TRUE
+    assert symbolic.ask(Relation(RelationKind.MUCH_LT, a, c + 1), declared) is Truth.TRUE
+    assert symbolic.ask(Relation(RelationKind.MUCH_LT, a, c - 1), declared) is Truth.UNKNOWN
+
+
+def test_a_small_symbol_merged_into_a_default_one_leaves_it_default():
+    # Reproducer: renaming ``n1`` to the declared ``N`` makes ``N`` SMALL.
+    sdfg = scaled_sdfg("scale_merge")
+    sdfg.replace_dict({"n1": "N"})
+    assert list(sdfg.symbol_repo.small) == ["n2"]
+
+
+def test_adding_a_symbol_again_with_another_scale_raises():
+    # Reproducer: re-adding ``n1`` as DEFAULT keeps it SMALL, re-adding ``N`` as SMALL makes it SMALL, and a symbol
+    # object drops an explicit scale, all silently.
+    sdfg = scaled_sdfg("scale_readd")
+    sdfg.add_symbol("n1", dace.int64)
+    sdfg.add_symbol("n1", dace.int64, scale=Scale.SMALL)
+    with pytest.raises(symbolic.InconsistentAssumptionsError):
+        sdfg.add_symbol("n1", dace.int64, scale=Scale.DEFAULT)
+    with pytest.raises(symbolic.InconsistentAssumptionsError):
+        sdfg.add_symbol("N", dace.int64, scale=Scale.SMALL)
+    with pytest.raises(ValueError, match="scale"):
+        sdfg.add_symbol(symbolic.symbol("k", dace.int64), scale=Scale.SMALL)
+    assert list(sdfg.symbol_repo.small) == ["n1", "n2"]
+
+
+s, n = symbolic.symbol("s"), symbolic.symbol("n")
+
+
+def nested_host(name: str, mapping: dict[str, str], copies: int = 1, guarded: bool = False):
+    """``N`` DEFAULT, ``n1``, ``n2`` SMALL, calling ``copies`` empty nested SDFGs over ``s``, ``n`` through ``mapping``,
+    under ``if N > 3`` when ``guarded``."""
+    host = scaled_sdfg(name)
+    if guarded:
+        block = ConditionalBlock("guard")
+        host.add_node(block, is_start_block=True)
+        branch = ControlFlowRegion("branch", sdfg=host)
+        block.add_branch(dace.properties.CodeBlock("N > 3"), branch)
+        state = branch.add_state("call", is_start_block=True)
+    else:
+        state = host.add_state("call", is_start_block=True)
+    nests = []
+    for index in range(copies):
+        inner = dace.SDFG(f"{name}_inner{index}")
+        inner.add_symbol("s", dace.int64)
+        inner.add_symbol("n", dace.int64)
+        inner.add_state(is_start_block=True)
+        nests.append(state.add_nested_sdfg(inner, {}, {}, symbol_mapping=mapping).sdfg)
+    return host, nests
+
+
+def test_a_nested_symbol_has_the_scale_of_its_mapped_value():
+    # Reproducer: ``s`` mapped to ``n1 * n1`` is SMALL inside, so ``n1**2 < N`` is assumed.
+    host, (inner,) = nested_host("scale_nested_product", {"s": "n1 * n1", "n": "N"})
+    assert symbolic.ask(Relation(RelationKind.LT, s, n), SymbolResolver().facts_at(inner.start_block)) is Truth.UNKNOWN
+    assert symbolic.ask(Relation(RelationKind.LT, s, n), inner.facts()) is Truth.UNKNOWN
+    host, (inner,) = nested_host("scale_nested_sum", {"s": "n1 + n2", "n": "2 * N"})
+    for facts in (SymbolResolver().facts_at(inner.start_block), inner.facts()):
+        assert symbolic.ask(Relation(RelationKind.LT, s, n), facts) is Truth.TRUE
+    assert symbol_repo.program_assumptions(host) == [Relation(RelationKind.LT, n1 + n2, 2 * N)]
+
+
+def test_a_nested_small_declaration_yields_to_the_mapped_scale():
+    # Reproducer: ``s`` declared SMALL inside but mapped to the DEFAULT ``N`` is taken much smaller than ``n``,
+    # mapped to ``N - 1``, so ``N < N - 1`` is assumed and every call is refused.
+    host, (inner,) = nested_host("scale_nested_declared", {"s": "N", "n": "N - 1"})
+    inner.set_symbol_scale("s", Scale.SMALL)
+    assert symbolic.ask(Relation(RelationKind.LT, s, n), inner.facts()) is Truth.UNKNOWN
+    assert symbol_repo.program_assumptions(host) == []
+
+
+def test_a_nested_symbol_mapped_to_an_iterator_takes_no_scale_order():
+    # Reproducer: the nested SDFG's own facts take ``s < n`` with ``n`` an outer map iterator, which no entry check
+    # can read, and code generation fails.
+    host = scaled_sdfg("scale_nested_iterator")
+    state = host.add_state(is_start_block=True)
+    entry, exit_ = state.add_map("over", {"i": "0:N"})
+    inner = dace.SDFG("scale_nested_iterator_inner")
+    inner.add_symbol("s", dace.int64, scale=Scale.SMALL)
+    inner.add_symbol("n", dace.int64)
+    inner.add_state(is_start_block=True)
+    node = state.add_nested_sdfg(inner, {}, {}, symbol_mapping={"s": "n1", "n": "i"})
+    state.add_nedge(entry, node, dace.Memlet())
+    state.add_nedge(node, exit_, dace.Memlet())
+    assert symbolic.ask(Relation(RelationKind.LT, s, n), inner.facts()) is Truth.UNKNOWN
+    assert symbol_repo.program_assumptions(host) == []
+
+
+def test_sibling_nested_sdfgs_record_their_own_orders():
+    # Reproducer: two nests with equal facts share one interned ``Facts``, so the second one's order is recorded in
+    # the first one's assumptions, and is lost with it.
+    host, (first, second) = nested_host("scale_siblings", {"s": "n1", "n": "N"}, copies=2)
+    resolver = SymbolResolver()
+    resolver.facts_at(first.start_block)
+    assert symbolic.ask(Relation(RelationKind.LT, s, n), resolver.facts_at(second.start_block)) is Truth.TRUE
+    assert list(first.symbol_repo.runtime_assumptions) == []
+    assert list(second.symbol_repo.runtime_assumptions) == [Relation(RelationKind.LT, s, n)]
+
+
+def test_an_order_taken_in_a_guarded_nest_is_checked_on_entry():
+    # Reproducer: a nest under a condition is not reached on every call, so the order its proof took is dropped and
+    # never checked.
+    host, (inner,) = nested_host("scale_guarded", {"s": "n1", "n": "N"}, guarded=True)
+    assert symbolic.ask(Relation(RelationKind.LT, s, n), SymbolResolver().facts_at(inner.start_block)) is Truth.TRUE
+    assert symbol_repo.program_assumptions(host) == [Relation(RelationKind.LT, n1, N)]
+
+
+if __name__ == "__main__":
+    test_small_symbols_are_much_less_than_default_ones()
+    test_scales_prove_nothing_without_a_place_to_record()
+    test_scales_and_assumptions_survive_serialization()
+    test_a_symbol_declared_small_in_the_program()
+    test_loop_over_small_symbols_maps_unless_asked_to_stay_sequential()
+    test_loop_over_a_default_symbol_becomes_a_map()
+    test_call_checks_the_assumed_orders()
+    test_init_refuses_values_that_break_an_assumed_order()
+    test_a_cached_proof_records_its_assumption_in_every_sdfg()
+    test_a_scale_disproof_is_not_recorded_by_a_true_only_query()
+    test_call_checks_the_declared_assumptions()
+    test_only_linear_sums_of_small_symbols_are_small()
+    test_much_less_by_scales_and_by_declared_orders()
+    test_a_small_symbol_merged_into_a_default_one_leaves_it_default()
+    test_adding_a_symbol_again_with_another_scale_raises()
+    test_a_nested_symbol_has_the_scale_of_its_mapped_value()
+    test_a_nested_small_declaration_yields_to_the_mapped_scale()
+    test_a_nested_symbol_mapped_to_an_iterator_takes_no_scale_order()
+    test_sibling_nested_sdfgs_record_their_own_orders()
+    test_an_order_taken_in_a_guarded_nest_is_checked_on_entry()

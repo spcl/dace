@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Transformation helper API."""
 
 import ast
@@ -1743,7 +1744,7 @@ def small_map_axes(state: SDFGState, map_entry: nodes.MapEntry, resolver: Symbol
     # A range bound may be a SymExpr; its main expression is the extent
     extents = [symbolic.sympy.sympify(as_expr(end - begin + 1)) for begin, end, step in map_entry.map.range.ranges]
     # Only SMALL extents need map facts (one scope walk per map).
-    small = resolver.sdfg_small(state.sdfg)
+    small = state.sdfg.facts().small
     if not any(not extent.is_number and {str(free) for free in extent.free_symbols} <= small for extent in extents):
         axes = [bool(extent.is_number and extent < SMALL_CONSTANT_EXTENT) for extent in extents]
     else:
@@ -1775,9 +1776,10 @@ def small_dimension_params(state: SDFGState, map_entry: nodes.MapEntry, small: A
             if read[param] in (begin - read[param]).free_symbols:
                 continue
             size = symbolic.sympy.sympify(as_expr(size))
-            names = {str(free) for free in size.free_symbols}
-            if (size.is_number and size < SMALL_CONSTANT_EXTENT) or (names and names <= small):
-                found.setdefault(param, set()).update(names)
+            if (size.is_number and size < SMALL_CONSTANT_EXTENT) or symbolic.scale_of(
+                size, small
+            ) is symbolic.Scale.SMALL:
+                found.setdefault(param, set()).update(str(free) for free in size.free_symbols)
     return found
 
 
