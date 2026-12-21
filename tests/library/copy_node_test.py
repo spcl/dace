@@ -802,6 +802,19 @@ def test_pinned_memcpy_cpu_rejects_dtype_change():
     assert "implementation 'Cast'" in str(err.value)
 
 
+@pytest.mark.parametrize("dst_dtype", [dace.float64, dace.bool_])
+def test_complex_to_real_copy_is_refused(dst_dtype):
+    """A complex value has no single real or boolean conversion, so the copy refuses instead of emitting bad C++."""
+    sdfg, _ = _make_copy_sdfg(
+        _ArraySpec(shape=[10], storage=dace.dtypes.StorageType.CPU_Heap, dtype=dace.complex128, name="A"),
+        _ArraySpec(shape=[10], storage=dace.dtypes.StorageType.CPU_Heap, dtype=dst_dtype, name="B"),
+        name=f"complex_to_{dst_dtype.to_string()}",
+        libnode_name="cp_complex",
+    )
+    with pytest.raises(dace.sdfg.InvalidSDFGError, match="cannot convert dace::complex128"):
+        sdfg.validate()
+
+
 def tasklet_codes(sdfg: dace.SDFG) -> list[str]:
     """The code of every tasklet in ``sdfg`` and its nested SDFGs."""
     return [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.sdfg.nodes.Tasklet)]

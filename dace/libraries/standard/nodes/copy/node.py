@@ -121,6 +121,12 @@ class CopyLibraryNode(nodes.LibraryNode):
                 f"Input and output data types must match for implementation '{implementation}' "
                 f"(got {inp.dtype} vs {out.dtype}); a converting copy uses implementation 'Cast'."
             )
+        complex_types = (dtypes.complex64, dtypes.complex128)
+        if inp.dtype in complex_types and out.dtype not in complex_types:
+            raise ValueError(
+                f"Copy '{self.label}' cannot convert {inp.dtype} to {out.dtype}: a complex value has no single "
+                "real or boolean conversion; take its real part or magnitude explicitly."
+            )
 
         # Two host storages differ only in the allocator, so a plain memcpy between them is correct;
         # only a CPU/GPU (or other target-specific) pairing genuinely needs a different expansion.
