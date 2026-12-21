@@ -11,13 +11,20 @@ Runs as a script: no pytest fixtures.
 
 import dace
 from dace.transformation.passes.canonicalize.dependences import Statement, expansion_candidates
-from dace.transformation.passes.parallelization.parallelize_loops import Verdict
+from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, Verdict
 
 
-class RefusingSession:
+class RefusingSession(ProbeSession):
     """A probe session that reports the loop as refused, so expansion is considered."""
 
-    def verdict(self, loop: dace.sdfg.state.LoopRegion) -> Verdict:
+    def verdict(
+        self,
+        loop: dace.sdfg.state.LoopRegion,
+        arrays: frozenset[str] = frozenset(),
+        reads: frozenset[str] = frozenset(),
+        private: frozenset[str] = frozenset(),
+        ignore_pin: bool = False,
+    ) -> Verdict:
         return Verdict(False, None)
 
 
