@@ -1485,9 +1485,12 @@ static inline cpf_lowp_{name}_t<A...> cpf_lowp_{name}(const A &...a) {{
 TTRANSPOSE_HEADER = os.path.join(os.path.dirname(__file__), "runtime", "include", "dace", "ttranspose.h")
 with open(TTRANSPOSE_HEADER) as header:
     TTRANSPOSE_TEXT = header.read()
-INLINE_DEFINITIONS["ttranspose"] = "#ifdef _OPENMP\n#include <omp.h>\n#endif\n" + re.sub(
-    r"(?m)^    ", "", TTRANSPOSE_TEXT.partition("namespace dace {\n")[2].partition("}  // namespace dace")[0]
-).strip()
+INLINE_DEFINITIONS["ttranspose"] = (
+    "#ifdef _OPENMP\n#include <omp.h>\n#endif\n"
+    + re.sub(
+        r"(?m)^    ", "", TTRANSPOSE_TEXT.partition("namespace dace {\n")[2].partition("}  // namespace dace")[0]
+    ).strip()
+)
 #: The most axes the kernel takes (``TTRANSPOSE_MAX_RANK`` in the header); a higher rank keeps the pure map.
 TTRANSPOSE_MAX_RANK = 32
 
