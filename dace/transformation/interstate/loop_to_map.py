@@ -10,7 +10,8 @@ import enum
 import itertools
 import warnings
 from collections import ChainMap, Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Set
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from functools import lru_cache
 from math import inf
@@ -1373,7 +1374,7 @@ def read_before_written(
         )
 
     def implied_stores(
-        guarded: dict[str, tuple[OrderedSet[str], OrderedSet[Store]]], known: Set[str]
+        guarded: dict[str, tuple[OrderedSet[str], OrderedSet[Store]]], known: AbstractSet[str]
     ) -> OrderedSet[Store]:
         """Stores made under every recorded guard whose terms are all in ``known``."""
         stores: OrderedSet[Store] = OrderedSet()
