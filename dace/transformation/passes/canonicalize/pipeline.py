@@ -413,19 +413,14 @@ def dead_dataflow_units() -> list[ppl.Pass]:
     ]
 
 
-def first_lift() -> ParallelizeLoops:
-    """LoopToMap on every loop it accepts, sibling chains held for ``WavefrontSkew``."""
-    lift = ParallelizeLoops(propagate=False, hold_sibling_chains=True)
-    # A loop refused on a scratch buffer only lifts with the buffer expanded per iteration
-    lift.expand_buffers = True
-    return lift
-
-
-def reducing_lift() -> ParallelizeLoops:
-    """LoopToMap on every loop it accepts, and on every loop it accepts once the loop's in-place updates are WCR."""
-    lift = ParallelizeLoops(propagate=False, hold_sibling_chains=True)
-    lift.reduce_updates = True
-    return lift
+def parallelize_lift() -> ParallelizeLoops:
+    """The one ParallelizeLoops configuration: LoopToMap on every loop it accepts, sibling chains held for
+    ``WavefrontSkew``; a loop refused on a scratch buffer lifts with the buffer expanded per iteration, and one refused
+    only on in-place updates lifts with the updates as WCR at the map boundary."""
+    parallelize = ParallelizeLoops(propagate=False, hold_sibling_chains=True)
+    parallelize.expand_buffers = True
+    parallelize.reduce_updates = True
+    return parallelize
 
 
 def statement_round(target: str = "cpu", peel_limit: int = 4) -> list[ppl.Pass]:
@@ -594,7 +589,7 @@ def derive_parallelism(
     # Symbol units tidy what a split, rotation or peel left; on an untouched graph they leave it as it is.
     if peel_limit > 0:
         s += [(label, ModuloBandSplit(peel_limit, segments=segments, validate=validate))]
-    s += [(label, first_lift())]
+    s += [(label, parallelize_lift())]
     if peel_limit > 0:
         s += [(label, BestEffortLoopPeeling(peel_limit, segments=segments, validate=validate))]
     s += [(label, unit) for unit in dead_dataflow_units()]
@@ -629,7 +624,7 @@ def derive_parallelism(
     # Accumulators become reduction loops, then derive again.
     s += [
         (label, CollapseAccumulatorChains()),
-        (label, reducing_lift()),
+        (label, parallelize_lift()),
         (label, PrivatizeScalarsAndArrays()),
     ]
     # Inlined bodies expose in-place accumulations.
@@ -637,7 +632,7 @@ def derive_parallelism(
     s += [(label, StructuralCleanup())]
     # A map the program declares reducing keeps its WCR: it moves to the map boundary, as a lift's does.
     s += [(label, NormalizeWCR())]
-    s += [(label, reducing_lift()), (label, PrivatizeScalarsAndArrays())]
+    s += [(label, parallelize_lift()), (label, PrivatizeScalarsAndArrays())]
     if target != "cpu":
         s += guarded_scatters
     # Segment loops lift behind the guard checking their confinement facts.
