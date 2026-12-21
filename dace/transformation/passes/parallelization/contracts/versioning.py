@@ -2561,7 +2561,7 @@ def adjacency_scatter(state: SDFGState, count: int) -> AdjacencyScatter | None:
     write = outs[0]
     target = write.dst.data
     desc = sdfg.arrays[target]
-    if desc.transient or not isinstance(desc, data.Array) or accumulation(tasklet, state, write.data) != "a sum":
+    if desc.transient or not isinstance(desc, data.Array) or accumulation(tasklet, state, write) != "a sum":
         return None
     reads = [e for e in state.in_edges(tasklet) if e.data.data == target]
     others = [e for e in state.in_edges(tasklet) if e.data.data != target]

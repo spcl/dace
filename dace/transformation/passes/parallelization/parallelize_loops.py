@@ -19,7 +19,7 @@ from dace.sdfg.sdfg import forget_facts, memoize_facts
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, WCRToAugAssign, reads_written_element
+from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, WCRToAugAssign
 from dace.transformation.interstate.loop_to_map import (
     UNCOMPUTED,
     LiftContext,
@@ -758,10 +758,10 @@ def update_match(
     if len(outs) != 1:
         return None
     # The accumulator is the read of the element written; other reads of the container are operands (``table[i, k]``)
-    accumulator = [e for e in ins if reads_written_element(e, outs[0])]
-    if len(accumulator) != 1:
+    found = AugAssignToWCR.update(tasklet, ins, outs[0])
+    if found is None:
         return None
-    source = state.memlet_path(accumulator[0])[0].src
+    source = state.memlet_path(found[1])[0].src
     target = state.memlet_path(outs[0])[-1].dst
     if not (isinstance(source, nodes.AccessNode) and isinstance(target, nodes.AccessNode)):
         return None

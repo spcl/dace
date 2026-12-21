@@ -13,7 +13,6 @@ in place (lift to Map, split into affine segments, ...): specialization owns the
 control-flow surgery, the callback owns what "parallel" means.
 """
 
-import ast
 import copy
 import dataclasses
 from collections.abc import Callable, Sequence
@@ -25,7 +24,9 @@ from dace.cpf_lowering import LoopClass, Reason
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, nodes
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
 from dace.transformation.passes.unique_loop_iterators import (
     LOOP_ITERATOR_PREFIX,
@@ -150,7 +151,7 @@ def test_frequency(region: ControlFlowRegion) -> str:
     return "one test per call"
 
 
-ACCUMULATIONS = {ast.Add: "a sum", ast.Sub: "a difference", ast.Mult: "a product"}
+ACCUMULATIONS = {"+": "a sum", "-": "a difference", "*": "a product"}
 #: The reduction clause operator of each accumulation.
 ACCUMULATION_OPERATORS = {"a sum": "+", "a difference": "-", "a product": "*"}
 
@@ -204,7 +205,7 @@ def fallback_effect(loop: LoopRegion, negated: str) -> tuple[str, str, str | Non
                     for name, value in body_assignments(loop).items()
                 }
             )
-            kind = accumulation(node, state, target)
+            kind = accumulation(node, state, written[0])
             if not kind:
                 return f" (the loop then writes {target.data}[{where}])", "", None
             point = where.num_elements() == 1 and loop.loop_variable not in {str(s) for s in where.free_symbols}
@@ -223,14 +224,10 @@ def body_assignments(loop: LoopRegion) -> dict[str, str]:
     return {name: values[0] for name, values in found.items() if len(set(values)) == 1}
 
 
-def accumulation(node: nodes.Tasklet, state: SDFGState, target: Memlet) -> str:
-    """``a sum`` (or product, difference) if ``node`` adds to the element ``target`` names something else, else ``""``:
-    one of its inputs reads that element and its one statement applies the operator to it."""
-    reads = [e for e in state.in_edges(node) if e.data.data == target.data and str(e.data.subset) == str(target.subset)]
-    body = node.code.code
-    if not reads or len(body) != 1 or not isinstance(body[0], ast.Assign) or not isinstance(body[0].value, ast.BinOp):
-        return ""
-    return ACCUMULATIONS.get(type(body[0].value.op), "")
+def accumulation(node: nodes.Tasklet, state: SDFGState, write: MultiConnectorEdge[Memlet]) -> str:
+    """``a sum`` (or product, difference) if ``node`` adds something else to the element ``write`` stores, else ``""``."""
+    found = AugAssignToWCR.update(node, [e for e in state.in_edges(node) if e.dst_conn], write)
+    return ACCUMULATIONS.get(found[0], "") if found is not None else ""
 
 
 def _owner_sdfg(loop: LoopRegion) -> SDFG:
