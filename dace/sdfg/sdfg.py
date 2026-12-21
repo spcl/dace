@@ -633,10 +633,7 @@ class InterstateEdge:
         Returns a mapping between symbols defined by this edge (i.e.,
         assignments) to their type.
         """
-        # An edge that assigns nothing defines nothing, and the type environment below is only ever
-        # read to infer an assignment's type. Building it first costs a dict over every array in the
-        # SDFG -- 4782 of them on CloudSC -- for a result that is empty by construction, and 45% of
-        # that graph's interstate edges are assignment-free.
+
         if not self.assignments:
             return {}
 
@@ -866,7 +863,6 @@ class SDFG(ControlFlowRegion):
         self._canon_stats = None
         #: SDFG of this tree -> its ``facts()``, while :func:`memoize_facts` is active on this root; ``None`` otherwise
         self._facts_memo: dict[SDFG, symbolic.Facts] | None = None
-        # Symbols ``add_datadesc`` declared because a shape names them; a scope that binds one later takes it over
         self._parent_sdfg = None
         self._parent_nsdfg_node = None
         self._arrays = NestedDict()  # type: Dict[str, dt.Array]
@@ -1090,8 +1086,6 @@ class SDFG(ControlFlowRegion):
             ret, json_obj, context=context, ignore_properties={"constants_prop", "name", "hash"}
         )
 
-        # The blocks parse their expressions under the symbols ``to_json`` wrote them under: ``s / 2`` of a
-        # float ``s`` read as an integer one is a floor division. The repository needs the blocks, so it follows.
         nodelist = []
         with symbolic.serialization_symbol_dtypes(scope_from_json(repo_json["params"], context).types):
             for n in nodes:
@@ -2056,11 +2050,9 @@ class SDFG(ControlFlowRegion):
             with_contents=with_contents,
             partially_defined=partially_defined,
         )
-        # A used array needs its stride/shape/offset symbols in the free set, but a
-        # merely-declared one must not leak its shape symbol into the signature
-        # (issue #2382). ``read_and_write_sets`` already reports exactly the arrays
-        # that are used -- read or written, including those referenced only by a
-        # code-block guard/condition -- so expand the extent symbols of those alone.
+        # A used array needs its stride/shape/offset symbols in the free set; a merely-declared one
+        # must not leak its shape symbol into the signature (issue #2382). ``read_and_write_sets``
+        # counts an array referenced only by a code-block guard as used.
         res_free, res_defined, res_before = result
         if with_contents:
             # Gate: the used arrays' extents are a subset of every array's, so when none of the
