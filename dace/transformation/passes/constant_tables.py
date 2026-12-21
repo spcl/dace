@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Constant lookup tables: fold each table filled once with literals into an SDFG constant, then read every constant
 table as the values it holds.
 

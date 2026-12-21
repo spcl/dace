@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for MoveIfIntoLoop: push a loop-invariant guarding conditional into
 the loop body (`if c: for i: body` -> `for i: if c: body`). Conservative:
 single branch, no else, branch region is exactly one LoopRegion, and the

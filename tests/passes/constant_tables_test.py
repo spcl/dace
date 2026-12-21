@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ConstantTables``: a table filled once with literals becomes an SDFG constant (any other write keeps it a container),
 and a constant lookup table reads as its values, so no index is read from data."""
 
