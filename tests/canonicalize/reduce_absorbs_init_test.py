@@ -3,6 +3,7 @@
 """A zero stored by one map ahead of a map whose per-iteration Reduce folds onto it becomes that Reduce's identity."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace.libraries.standard.nodes.reduce import Reduce
@@ -79,6 +80,23 @@ def tasklet_then_sum(fill: float = 0.0, read_between: bool = False) -> dace.SDFG
     return sdfg
 
 
+def tasklet_then_int_min(fill: int) -> dace.SDFG:
+    """``s = fill`` in one tasklet, then ``s = min(s, min(a))`` as an int64 Reduce without identity."""
+    sdfg = dace.SDFG(f"reduce_absorbs_int_min_{fill}")
+    sdfg.add_array("a", [M], dace.int64)
+    sdfg.add_array("s", [1], dace.int64)
+    state = sdfg.add_state()
+    seed = state.add_tasklet("seed", {}, {"o": None}, f"o = {fill}")
+    stored = state.add_access("s")
+    state.add_edge(seed, "o", stored, None, dace.Memlet("s[0]"))
+    reduce = state.add_reduce("lambda x, y: min(x, y)", None, None)
+    state.add_edge(state.add_read("a"), None, reduce, "_in", dace.Memlet("a[0:M]"))
+    state.add_edge(reduce, "_out", state.add_access("s"), None, dace.Memlet("s[0]"))
+    state.add_nedge(stored, reduce, dace.Memlet())
+    sdfg.validate()
+    return sdfg
+
+
 def test_zero_store_becomes_reduce_identity():
     sdfg = zero_then_row_sums()
     assert sdfg.apply_transformations_repeated(ReduceAbsorbsInit) == 1
@@ -120,6 +138,16 @@ def test_tasklet_store_read_before_the_reduce_is_kept():
     assert sdfg.apply_transformations_repeated(ReduceAbsorbsInit) == 0
 
 
+# Reproducer: the seed was compared to the identity in float, so int64 2**63 - 2 passed for the identity 2**63 - 1
+@pytest.mark.parametrize("fill, absorbed", [(2**63 - 1, True), (2**63 - 2, False)])
+def test_an_int_store_is_the_identity_only_when_exactly_equal(fill, absorbed):
+    sdfg = tasklet_then_int_min(fill)
+    assert sdfg.apply_transformations_repeated(ReduceAbsorbsInit) == int(absorbed)
+    s = np.array([0], np.int64)
+    sdfg(a=np.full(4, 2**63 - 1, np.int64), s=s, M=4)
+    assert s[0] == fill
+
+
 if __name__ == "__main__":
     test_zero_store_becomes_reduce_identity()
     test_non_identity_store_is_kept()
@@ -127,3 +155,5 @@ if __name__ == "__main__":
     test_tasklet_zero_store_becomes_reduce_identity()
     test_tasklet_non_identity_store_is_kept()
     test_tasklet_store_read_before_the_reduce_is_kept()
+    test_an_int_store_is_the_identity_only_when_exactly_equal(2**63 - 1, True)
+    test_an_int_store_is_the_identity_only_when_exactly_equal(2**63 - 2, False)

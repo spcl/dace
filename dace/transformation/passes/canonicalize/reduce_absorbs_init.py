@@ -25,8 +25,8 @@ class Seed(NamedTuple):
     nodes: tuple[nodes.Node, ...]
 
 
-def stored_constant(tasklet: nodes.Tasklet) -> float | None:
-    """The number an ``o = <constant>`` Python tasklet stores, or ``None``."""
+def stored_constant(tasklet: nodes.Tasklet) -> int | float | bool | None:
+    """The value an ``o = <constant>`` Python tasklet stores, or ``None``."""
     assign = tasklet_assignment(tasklet)
     if assign is None:
         return None
@@ -34,7 +34,7 @@ def stored_constant(tasklet: nodes.Tasklet) -> float | None:
         value = ast.literal_eval(assign.value)
     except ValueError:
         return None
-    return float(value) if isinstance(value, (int, float, bool)) else None
+    return value if isinstance(value, (int, float, bool)) else None
 
 
 def seed_premise(
@@ -50,7 +50,8 @@ def seed_premise(
     """Whether ``seed`` stores the reduction's constant identity into the folded element, ordered before it with no
     read between."""
     value = stored_constant(tasklet)
-    if value is None or value != float(identity):
+    # Exact: a float comparison equates 2**63 - 2 with the int64 identity 2**63 - 1
+    if value is None or value != identity:
         return False
     if tasklet.in_connectors or any(not e.data.is_empty() for e in state.in_edges(tasklet)):
         return False
