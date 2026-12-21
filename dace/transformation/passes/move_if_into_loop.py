@@ -42,7 +42,7 @@ from typing import Any
 from ordered_set import OrderedSet
 
 import dace.symbolic
-from dace import SDFG, Memlet, properties, subsets
+from dace import SDFG, Memlet, data, properties, subsets
 from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg import nodes, propagation
@@ -465,6 +465,16 @@ def match_imperfect(
             stacklevel=2,
         )
         return None  # conservative: no inter-block interstate assignments
+    # A scalar a bare state writes for a later sibling to read (a guard ``if_cond = ...``) keeps both under one guard:
+    # guarded apart, the write no longer dominates the read, so the scalar cannot be private to an enclosing iteration.
+    arrays = cb.sdfg.arrays
+    for position, block in enumerate(order):
+        if isinstance(block, SDFGState):
+            carried = {
+                n for n in block.read_and_write_sets()[1] if arrays[n].transient and isinstance(arrays[n], data.Scalar)
+            }
+            if any(carried & later.read_and_write_sets()[0] for later in order[position + 1 :]):
+                return None
     cfree = {str(s) for s in cond.get_free_symbols()}
     # The guard's truth must be the same for every sibling: it must not
     # depend on any sibling loop's variable / written data, nor on data a
