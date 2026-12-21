@@ -2255,5 +2255,34 @@ def test_a_nest_with_a_literal_seed_keeps_its_seed():
     assert out.tolist() == [100.0, -1.0, -1.0]
 
 
+def test_all_scalar_carriers_lift_to_one_argreduce():
+    """Scalar value and index carriers reach the same ArgReduce as the symbol form."""
+    from dace.libraries.standard.nodes import ArgReduce
+
+    @dace.program
+    def all_scalar_argmax(a: dace.float64[N], out: dace.float64[1], idx: dace.int64[1]):
+        maxv = a[0]
+        index = 0
+        for i in range(1, N):
+            if a[i] > maxv:
+                maxv = a[i]
+                index = i
+        out[0] = maxv
+        idx[0] = index
+
+    sdfg = all_scalar_argmax.to_sdfg(simplify=True)
+    canonicalize(sdfg, stages=["ingest", "normalize_statements"])
+    assert "maxv" in sdfg.arrays and "index" in sdfg.arrays
+    assert "maxv" not in sdfg.symbols and "index" not in sdfg.symbols
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
+    sdfg.validate()
+    assert _num_loops(sdfg) == 0
+    assert sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ArgReduce)) == 1
+    a = np.random.default_rng(315).standard_normal(37)
+    out, idx = np.zeros(1), np.zeros(1, dtype=np.int64)
+    sdfg(a=a, out=out, idx=idx, N=a.size)
+    assert out[0] == a.max() and int(idx[0]) == int(np.argmax(a))
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
