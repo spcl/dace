@@ -192,6 +192,38 @@ def test_auto_invalid_sdfg_raises_validation_error():
             sdfg.compile()
 
 
+def test_auto_selects_nanobind_for_unexpanded_library_node_placeholders():
+    """Regression: ``auto`` decides the interface before the library nodes are expanded. ``Ger``
+    has the placeholder symbols ``n`` and ``m``, which are free symbols of the SDFG until the
+    expansion but have no type in ``sdfg.symbols``. They must not make the inspection fail (it
+    used to raise a ``KeyError``) and must not push the SDFG to ctypes."""
+    from dace.codegen.compiler import resolve_compiler_interface
+    from dace.codegen.nanobind_compiled_sdfg import NanobindCompiledSDFG, NanobindInterfaceSpec
+    from dace.libraries.blas.nodes import Ger
+
+    sdfg = dace.SDFG("auto_ger_placeholder_prog")
+    sdfg.add_array("A", [4, 3], dace.float64)
+    sdfg.add_array("x", [4], dace.float64)
+    sdfg.add_array("y", [3], dace.float64)
+    sdfg.add_array("res", [4, 3], dace.float64)
+    state = sdfg.add_state()
+    ger = Ger("ger", alpha=2.0)
+    ger.implementation = "pure"
+    for conn, name in (("_A", "A"), ("_x", "x"), ("_y", "y")):
+        state.add_edge(state.add_read(name), None, ger, conn, dace.Memlet.from_array(name, sdfg.arrays[name]))
+    state.add_edge(ger, "_res", state.add_write("res"), None, dace.Memlet.from_array("res", sdfg.arrays["res"]))
+    assert {"n", "m"} <= sdfg.free_symbols and not sdfg.symbols
+
+    with set_temporary("compiler", "interface", value="auto"):
+        assert isinstance(resolve_compiler_interface(sdfg), NanobindInterfaceSpec)
+        csdfg = sdfg.compile()
+    assert isinstance(csdfg, NanobindCompiledSDFG)
+    a, x, y = np.random.rand(4, 3), np.random.rand(4), np.random.rand(3)
+    res = np.zeros((4, 3))
+    csdfg(A=a, x=x, y=y, res=res)
+    assert np.allclose(res, a + 2.0 * np.outer(x, y))
+
+
 def test_auto_nanobind_renames_when_ctypes_holds_the_identity():
     """An identity resident as a loaded ctypes DLL must drive the rename loop
     for a nanobind compile of the same identity: dlopen short-circuits on the
@@ -222,6 +254,7 @@ if __name__ == "__main__":
     test_explicit_nanobind_refuses_unsupported_sdfg()
     test_explicit_ctypes_still_ctypes()
     test_auto_invalid_sdfg_raises_validation_error()
+    test_auto_selects_nanobind_for_unexpanded_library_node_placeholders()
     test_auto_nanobind_renames_when_ctypes_holds_the_identity()
     test_explicit_nanobind_refuses_opaque_elements()
     test_auto_falls_back_to_ctypes_for_opaque_elements()

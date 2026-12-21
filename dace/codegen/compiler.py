@@ -294,7 +294,8 @@ def resolve_compiler_interface(sdfg=None) -> BindingInterfaceSpec:
       warning) and it supports every argument and return value of ``sdfg``
       (``nanobind_bindings.unsupported_reason``), else the ctypes interface.
       If inspecting ``sdfg`` raises (e.g. because it is invalid), the ctypes
-      interface is selected, so that validation reports the error.
+      interface is selected, so that validation reports the error. This is a
+      safety net, the inspection should not raise for a valid SDFG.
 
     :param sdfg: The SDFG about to be compiled, or ``None`` when there is no
                  SDFG (raw code objects); ``auto`` then resolves to ``ctypes``,

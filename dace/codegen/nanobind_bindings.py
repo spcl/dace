@@ -101,8 +101,13 @@ def unsupported_reason(sdfg) -> str | None:
 
     Walks :func:`argument_unsupported` over the full ``sdfg.arglist()``,
     return values included.
+
+    The function is called before the library nodes are expanded. Thus free symbols without a type
+    in ``sdfg.symbols`` are ignored: they are either placeholders of library nodes (e.g. the default
+    ``n`` and ``m`` of ``Ger``) that disappear during expansion, or errors that are reported later.
     """
-    for name, desc in sdfg.arglist().items():
+    free_symbols = sdfg.used_symbols(all_symbols=False) & sdfg.symbols.keys()
+    for name, desc in sdfg.arglist(free_symbols=free_symbols).items():
         reason = argument_unsupported(name, desc)
         if reason is not None:
             return reason
