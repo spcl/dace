@@ -886,17 +886,21 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
                 continue
 
             # The lifted node is an INDEPENDENT library node with no map ordering. Another writer of the
-            # destination array is safe only when the state graph orders it against this write; an unordered
-            # same-array writer (e.g. bicg's WCR accumulate the original map ordered by node tiebreak) would
-            # be free to move across the lifted memset/memcpy.
+            # destination array is safe only when the ordering the lift keeps places it before this write:
+            # through the kept destination access node (this write first), or through an ordering edge into
+            # the map entry -- or the copy's kept source access node -- that the lift carries to the library
+            # node. Any other same-array writer (e.g. bicg's WCR accumulate the original map ordered by node
+            # tiebreak, or an edge into the map exit or destination access node the lift drops) would be
+            # free to move across the lifted memset/memcpy.
+            incoming = [e.src for e in state.in_edges(node) if e.data.is_empty()]
+            if not is_memset and src_access_node is not None:
+                incoming.append(src_access_node)
             if any(
                 other.data == dst_access_node.data
                 and other is not dst_access_node
                 and is_written(state, other)
-                and not (
-                    graphlib.has_path(state.nx, dst_access_node, other)
-                    or graphlib.has_path(state.nx, other, dst_access_node)
-                )
+                and not graphlib.has_path(state.nx, dst_access_node, other)
+                and not any(other is pred or graphlib.has_path(state.nx, other, pred) for pred in incoming)
                 for other in state.data_nodes()
             ):
                 if verbose:

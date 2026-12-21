@@ -12,6 +12,7 @@ import numpy
 import pytest
 
 import dace
+from dace import graphlib
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.properties import CodeBlock
@@ -1516,6 +1517,111 @@ def test_an_intermediate_wcr_keeps_the_whole_nested_transfer():
     sdfg(**arrays)
     for name, array in arrays.items():
         numpy.testing.assert_array_equal(array, expected[name])
+
+
+def ordered_writer_sdfg(kind: str) -> dace.SDFG:
+    n = 8
+    sdfg = dace.SDFG(f"ordered_writer_{kind}")
+    sdfg.add_array("s", [n], dace.float64, transient=False)
+    sdfg.add_array("x", [n], dace.float64, transient=False)
+    state = sdfg.add_state("body", is_start_block=True)
+
+    def add_fill(label):
+        entry, exit_node = state.add_map(label, {"i": f"0:{n}"})
+        tasklet = state.add_tasklet(f"{label}_tasklet", {}, {"out"}, "out = 0.0")
+        dest = state.add_access("s")
+        state.add_edge(entry, None, tasklet, None, dace.Memlet(None))
+        exit_node.add_in_connector("IN_s")
+        exit_node.add_out_connector("OUT_s")
+        state.add_edge(tasklet, "out", exit_node, "IN_s", dace.Memlet("s[i]"))
+        state.add_edge(exit_node, "OUT_s", dest, None, dace.Memlet(f"s[0:{n}]"))
+        return entry, exit_node, dest
+
+    def add_wcr(label):
+        entry, exit_node = state.add_map(label, {"i": f"0:{n}"})
+        tasklet = state.add_tasklet(f"{label}_tasklet", {"inp"}, {"out"}, "out = inp")
+        src = state.add_access("x")
+        dest = state.add_access("s")
+        state.add_edge(src, None, entry, "IN_x", dace.Memlet(f"x[0:{n}]"))
+        entry.add_in_connector("IN_x")
+        entry.add_out_connector("OUT_x")
+        state.add_edge(entry, "OUT_x", tasklet, "inp", dace.Memlet("x[i]"))
+        state.add_edge(entry, None, tasklet, None, dace.Memlet(None))
+        exit_node.add_in_connector("IN_s")
+        exit_node.add_out_connector("OUT_s")
+        state.add_edge(tasklet, "out", exit_node, "IN_s", dace.Memlet("s[i]", wcr="lambda old, new: old + new"))
+        state.add_edge(exit_node, "OUT_s", dest, None, dace.Memlet(f"s[0:{n}]", wcr="lambda old, new: old + new"))
+        return entry, exit_node, dest
+
+    if kind == "fill_then_wcr":
+        _, _, fill_dest = add_fill("fill")
+        wcr_entry, _, _ = add_wcr("acc")
+        state.add_nedge(fill_dest, wcr_entry, dace.Memlet())
+    elif kind == "wcr_then_fill":
+        _, _, wcr_dest = add_wcr("acc")
+        fill_entry, _, _ = add_fill("fill")
+        state.add_nedge(wcr_dest, fill_entry, dace.Memlet())
+    elif kind == "unordered":
+        add_fill("fill")
+        add_wcr("acc")
+    elif kind == "order_into_exit":
+        _, fill_exit, _ = add_fill("fill")
+        _, _, wcr_dest = add_wcr("acc")
+        state.add_nedge(wcr_dest, fill_exit, dace.Memlet())
+    elif kind == "order_direct_dst":
+        _, _, fill_dest = add_fill("fill")
+        _, _, wcr_dest = add_wcr("acc")
+        state.add_nedge(wcr_dest, fill_dest, dace.Memlet())
+    else:
+        raise ValueError(kind)
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("kind", ["fill_then_wcr", "wcr_then_fill"])
+def test_an_ordered_wcr_writer_still_lifts_and_keeps_its_order(kind):
+    """A same-array WCR writer that the state graph orders against the fill lets it lift, in that order."""
+    sdfg = ordered_writer_sdfg(kind)
+    state = next(iter(sdfg.states()))
+    AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    fills = [n for n in state.nodes() if isinstance(n, FillLibraryNode)]
+    assert len(fills) == 1, f"the ordered fill must lift, got {len(fills)} FillLibraryNodes"
+    libnode = fills[0]
+    fill_dest = next(e.dst for e in state.out_edges(libnode) if not e.data.is_empty())
+    wcr_dest = next(
+        n
+        for n in state.nodes()
+        if isinstance(n, dace.nodes.AccessNode)
+        and n.data == "s"
+        and n is not fill_dest
+        and any(e.data.wcr is not None for e in state.in_edges(n))
+    )
+    if kind == "fill_then_wcr":
+        assert graphlib.has_path(state.nx, libnode, wcr_dest)
+    else:
+        assert graphlib.has_path(state.nx, wcr_dest, libnode)
+
+    x = numpy.arange(8, dtype=numpy.float64) + 1.0
+    s = numpy.full(8, 100.0)
+    sdfg(s=s, x=x)
+    expected = x if kind == "fill_then_wcr" else numpy.zeros(8)
+    numpy.testing.assert_allclose(s, expected)
+
+
+@pytest.mark.parametrize("kind", ["unordered", "order_into_exit", "order_direct_dst"])
+def test_a_same_array_writer_the_lift_cannot_order_blocks_it(kind):
+    """An unordered writer, or one ordered only through an edge the lift drops, keeps the fill a map."""
+    sdfg = ordered_writer_sdfg(kind)
+    AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
+    assert _get_num_memset_library_nodes(sdfg) == 0
+    sdfg.validate()
+    if kind != "unordered":
+        s = numpy.full(8, 100.0)
+        x = numpy.arange(8, dtype=numpy.float64) + 1.0
+        sdfg(s=s, x=x)
+        numpy.testing.assert_allclose(s, x)
 
 
 if __name__ == "__main__":
