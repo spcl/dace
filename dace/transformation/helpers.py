@@ -476,9 +476,15 @@ def nest_state_subgraph(
             edge.data.data = new_edge.data.data
 
     # Add nested SDFG node to the input state
-    nested_sdfg = state.add_nested_sdfg(
-        nsdfg, set(input_names.values()) | input_arrays, set(output_names.values()) | output_arrays.keys()
-    )
+    nested_inputs = dict.fromkeys(sorted(set(input_names.values()) | input_arrays))
+    nested_outputs = dict.fromkeys(sorted(set(output_names.values()) | output_arrays.keys()))
+    nested_sdfg = state.add_nested_sdfg(nsdfg, nested_inputs, nested_outputs)
+    required_symbols = set(nsdfg.used_symbols(False))
+    for name in nested_inputs.keys() | nested_outputs.keys():
+        required_symbols.update(str(symbol) for symbol in nsdfg.arrays[name].free_symbols)
+    nested_sdfg.symbol_mapping = {
+        name: value for name, value in nested_sdfg.symbol_mapping.items() if name in required_symbols
+    }
 
     # Reconnect memlets to nested SDFG
     reconnected_in = set()
@@ -700,8 +706,13 @@ def state_fission(
     # This map maps the nodes from the old/original state to the corresponding node in the first/new
     #  state. The pure nodes are the exact same objects, but the we copy the boundary nodes, since
     #  they have also to be present inside the second state.
-    first_nodes_map: dict[nodes.Node, nodes.Node] = {node: node for node in pure_first_nodes}
-    first_nodes_map.update({old_bnode: copy.deepcopy(old_bnode) for old_bnode in boundary_nodes})
+    # NOTE: The map is built in the node order of `state`, not by iterating over the sets above,
+    #   in order to ensure deterministic code generation.
+    first_nodes_map: dict[nodes.Node, nodes.Node] = {
+        node: (node if node in pure_first_nodes else copy.deepcopy(node))
+        for node in state.nodes()
+        if node in first_nodes
+    }
 
     # Save the edges that we have to copy.
     subgraph_to_copy = graph.SubgraphView(second_state, first_nodes)

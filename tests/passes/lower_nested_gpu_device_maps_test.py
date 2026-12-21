@@ -9,7 +9,7 @@ import pytest
 import dace
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, StateSubgraphView
 from dace.transformation import helpers
-from dace.transformation.passes.codegen.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering
+from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering
 
 GPU_DEVICE = dace.dtypes.ScheduleType.GPU_Device
 GPU_GLOBAL = dace.dtypes.StorageType.GPU_Global

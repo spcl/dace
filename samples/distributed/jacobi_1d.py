@@ -11,10 +11,11 @@ from mpi4py import MPI
 import dace as dc
 from dace.sdfg.utils import load_precompiled_sdfg
 
-N = dc.symbol("N", dtype=dc.int64)
-lN = dc.symbol("lN", dtype=dc.int64)
-rank = dc.symbol("rank", dtype=dc.int32)
-size = dc.symbol("size", dtype=dc.int32)
+# Declare size symbols as positive (and rank as nonnegative) so symbolic analysis can simplify bounds better
+N = dc.symbol("N", dtype=dc.int64, positive=True)
+lN = dc.symbol("lN", dtype=dc.int64, positive=True)
+rank = dc.symbol("rank", dtype=dc.int32, nonnegative=True)
+size = dc.symbol("size", dtype=dc.int32, positive=True)
 
 
 def relerr(ref, val):

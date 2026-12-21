@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import numpy as np
 import pytest
@@ -29,11 +29,7 @@ def spmv(
                 out = a * in_x
 
 
-@pytest.mark.gpu
-def test_persistent_dynamic_map():
-    sdfg = spmv.to_sdfg()
-    sdfg.apply_gpu_transformations()
-
+def use_persistent_dynamic_schedules(sdfg: dace.SDFG) -> None:
     for state in sdfg:
         for scope in state.nodes():
             if not isinstance(scope, nodes.EntryNode):
@@ -45,7 +41,32 @@ def test_persistent_dynamic_map():
             else:
                 scope.map.schedule = ScheduleType.GPU_ThreadBlock_Dynamic
 
+
+@pytest.mark.gpu
+def test_persistent_dynamic_map():
+    sdfg = spmv.to_sdfg()
+    sdfg.apply_gpu_transformations()
+    use_persistent_dynamic_schedules(sdfg)
     verify(sdfg)
+
+
+@pytest.mark.gpu
+def test_persistent_dynamic_map_with_step():
+    @dace.program
+    def stepped(a: dace.float32[H, W]):
+        for block in dace.map[0:1]:
+            for i in dace.map[0:H:2]:
+                for j in dace.map[0:W]:
+                    a[i, j] += 1
+
+    sdfg = stepped.to_sdfg()
+    sdfg.apply_gpu_transformations()
+    use_persistent_dynamic_schedules(sdfg)
+    a = np.zeros((100000, 10), dtype=np.float32)
+    sdfg(a=a, H=a.shape[0], W=a.shape[1])
+    expected = np.zeros_like(a)
+    expected[::2] = 1
+    np.testing.assert_array_equal(a, expected)
 
 
 @pytest.mark.gpu
@@ -95,4 +116,5 @@ def verify(sdfg):
 
 if __name__ == "__main__":
     test_persistent_dynamic_map()
+    test_persistent_dynamic_map_with_step()
     test_persistent_default()

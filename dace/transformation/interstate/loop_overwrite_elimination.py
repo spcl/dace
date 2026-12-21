@@ -40,9 +40,8 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
         iterate), so the guard validated an index the body was never pinned to and a genuinely
         loop-carried-dependent loop was eliminated. Deriving it once here is what keeps them in step.
 
-        ``int_floor``, never ``//``: on sympy operands ``//`` builds ``sympy.floor``, which the code
-        generator lowers to C ``/`` -- truncation toward zero, not floor -- so the emitted index
-        disagreed with the analyzed one for a symbolic bound.
+        ``int_floor`` (C ``/``), not ``//``: on sympy operands ``//`` builds ``sympy.floor``, which prints as
+        the slower ``py_floor``; the analyzed and the emitted index must be the same expression.
         """
         start = loop_analysis.get_init_assignment(self.loop)
         end = loop_analysis.get_loop_end(self.loop)
