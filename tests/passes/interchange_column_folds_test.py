@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A map folding each column down its rows becomes a loop over rows around a map over the columns."""
 
 import copy
@@ -86,7 +87,37 @@ def test_a_row_fold_keeps_its_rows_inside_the_map():
     assert run(row_argmax, 1) is None
 
 
+@dace.program
+def guarded_column_sweep(aa: dace.float64[N, N], bb: dace.float64[N, N]):
+    for i in range(N):
+        if aa[0, i] > 0.0:
+            for j in range(1, N):
+                aa[j, i] = aa[j - 1, i] + bb[j, i]
+
+
+def test_a_guard_operand_the_fold_only_reads_is_not_an_output_of_it():
+    """The column copy of ``aa[0, i]`` left the fold through an output nothing wrote, and the loop comment blamed
+    writes to it."""
+    sdfg = guarded_column_sweep.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    finalize_for_target(sdfg, "cpu")
+    for node, _ in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.nodes.NestedSDFG):
+            written = {n.data for s in node.sdfg.states() for n in s.data_nodes() if s.in_degree(n) > 0}
+            assert set(node.out_connectors) <= written
+
+    rng = np.random.default_rng(7)
+    aa, bb = rng.random((20, 20)) - 0.5, rng.random((20, 20))
+    want = aa.copy()
+    for i in np.flatnonzero(want[0] > 0.0):
+        for j in range(1, 20):
+            want[j, i] = want[j - 1, i] + bb[j, i]
+    sdfg(aa=aa, bb=bb, N=20)
+    np.testing.assert_allclose(aa, want)
+
+
 if __name__ == "__main__":
     test_a_column_fold_moves_its_rows_outside_the_map()
     test_a_row_fold_keeps_its_rows_inside_the_map()
     test_a_column_max_takes_the_maximum_the_fold_carries()
+    test_a_guard_operand_the_fold_only_reads_is_not_an_output_of_it()

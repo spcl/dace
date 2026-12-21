@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Turn a map over columns that folds each column down its rows into a loop over rows around a map over columns.
 
 ``map j: { init(j); for r: fold(j, A[r, j]) }`` walks ``A`` down one column per iteration of ``j``: consecutive loads
@@ -403,7 +404,8 @@ def interchange(m: Match) -> list[SDFGState]:
     drop_unused(init_body, init_used | set(m.carried))
     init_state = state.parent_graph.add_state_before(state, f"{state.label}_init")
     ins = {c: None for c in nsdfg.in_connectors if c in init_used}
-    outs = {c: None for c in nsdfg.out_connectors if c in init_used}
+    init_written = {n.data for n in m.init.data_nodes() if m.init.in_degree(n) > 0}
+    outs = {c: None for c in nsdfg.out_connectors if c in init_written}
     outs.update(dict.fromkeys(m.carried))
     init_node = init_state.add_nested_sdfg(init_body, ins, outs, symbol_mapping=dict(nsdfg.symbol_mapping))
     init_map = nodes.Map(f"{entry.map.label}_init", [param], copy.deepcopy(entry.map.range))
@@ -445,11 +447,14 @@ def interchange(m: Match) -> list[SDFGState]:
             else:
                 nsdfg.remove_out_connector(conn)
     drop_unused(nsdfg.sdfg, fold_used | set(m.carried))
+    # A value the init sets and the fold only reads (a loaded guard operand) leaves the fold by no edge
+    updated = {n.data for s in loop_states(m.loop) for n in s.data_nodes() if s.in_degree(n) > 0}
     for name in m.carried:
         nsdfg.add_in_connector(name)
-        nsdfg.add_out_connector(name, force=True)
         carry_in(state, nsdfg, entry, name)
-        carry_out(state, nsdfg, exit_node, name)
+        if name in updated:
+            nsdfg.add_out_connector(name, force=True)
+            carry_out(state, nsdfg, exit_node, name)
 
     # Each carried value is now an element of its column array: restate the scalar connectors as the arrays.
     dealias.widen_windowed_connectors(init_body)
