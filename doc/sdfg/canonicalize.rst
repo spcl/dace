@@ -55,8 +55,9 @@ The arguments most callers set are:
      - ``'cpu'`` (default) or ``'gpu'``. Picks the target's defaults, for example whether a carried loop is interchanged
        with an enclosing map (on for CPU, off for GPU).
    * - ``lift``, ``lift_copy``, ``semantic_lifting``
-     - Recognize contractions, element-wise copies and fills, and the other library operators. All on by default;
-       ``semantic_lifting=False`` keeps every loop nest as plain maps (the vectorizer uses it).
+     - Recognize contractions, element-wise copies and fills, and the other library operators. ``lift`` and
+       ``semantic_lifting`` default on, while ``lift_copy`` defaults off (copies and fills stay maps and fuse with
+       their neighbours); ``semantic_lifting=False`` keeps every loop nest as plain maps (the vectorizer uses it).
    * - ``nonnegative_symbols``
      - The symbols the caller knows are never negative. Every proof can use them, and the program checks them at
        entry. Any other symbol has an unknown sign.
@@ -92,8 +93,9 @@ inside the pipeline must preserve them.
    contractions, transposes, symmetric products, rank-k updates, unpivoted LU factorizations, copies, and fills become
    library nodes. Their ``implementation`` stays unset: ``finalize_for_target`` picks the fast implementation per
    target, and code generation expands each node once.
-4. **One reduction shape.** A write-conflict resolution (WCR) appears only where a tasklet writes through a chain of
-   map exits into an access node. A WCR that is not a reduction is reverted to a plain write.
+4. **One reduction shape.** A write-conflict resolution (WCR) appears at a map boundary (a tasklet writes a private
+   scalar and the map-exit edge carries the WCR) or at the write of a data-dependent scatter. A WCR that is not a
+   reduction is reverted to a plain write.
 5. **Guarded parallelism is explicit.** A loop that is parallel only under a runtime fact (no index conflicts in a
    scatter, a bound on a symbol) becomes a conditional block: the parallel map when the condition holds, the original
    loop otherwise. Facts the caller declared (``nonnegative_symbols``) are checked once at program entry.
@@ -119,13 +121,13 @@ labels in order:
    * - Label
      - What the stage does
    * - ``ingest``
-     - Raise structured control flow, simplify the parsed program, settle one spelling (no views, no trivial tasklets
-       or casts, unique loop iterators, ``while`` loops with a counter as ``for`` loops), and lift a loop that breaks
-       on its first hit into a chunked find-first search.
+     - Raise structured control flow, simplify the parsed program, settle one spelling (integer division, no views,
+       no trivial tasklets, ``while`` loops with a counter as ``for`` loops), lift carried counters, and symmetrize.
    * - ``normalize_statements``
-     - Lower every map to a loop, reroll unrolled loops, undo tiling, and run a fixpoint of induction-variable
-       substitution, statement fission, privatization, and invariant motion. Distribute loops into perfect nests and
-       permute them so the innermost loop walks the contiguous stride.
+     - Lower every map to a loop, reroll unrolled loops, undo tiling, settle one symbol spelling (unique loop
+       iterators, SSA, closed forms, structural demotion), and run a fixpoint of induction-variable substitution,
+       statement fission, privatization, and invariant motion. Distribute loops into perfect nests and permute them
+       so the innermost loop walks the contiguous stride.
    * - ``lift_semantics``
      - Recognize library operators on the normalized nests (see property 3). Some lifts need a shape that a later
        stage creates; they run there and keep this label.
@@ -197,5 +199,5 @@ record appended as one JSON line. Without ``stats``, the pipeline does the same 
 
 To find the stage that broke a program, pass ``validate_all=True`` to
 :class:`~dace.transformation.passes.canonicalize.pipeline.CanonicalizationPipeline`: it validates after every stage
-that reported a modification and so pinpoints the stage that produced an invalid SDFG. ``dump_dir=...`` saves the
-SDFG after every stage for inspection, and ``validate=True`` validates the final result.
+that reported a modification and so pinpoints the stage that produced an invalid SDFG, and ``validate=True``
+validates the final result.

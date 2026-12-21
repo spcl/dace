@@ -276,29 +276,6 @@ def test_refuses_when_outer_stride_is_compound_symbolic_expr():
     assert res is None
 
 
-def test_can_untile_answers_without_changing_the_sdfg():
-    @dace.program
-    def can_untile_tiled(a: dace.float64[N], b: dace.float64[N]):
-        for i in range(0, N, 4):
-            for ii in range(4):
-                a[i + ii] = b[i + ii]
-
-    @dace.program
-    def can_untile_plain(a: dace.float64[N]):
-        for i in range(0, N):
-            a[i] = 1.0
-
-    tiled = can_untile_tiled.to_sdfg(simplify=True)
-    before = tiled.hash_sdfg()
-    outer = _loops(tiled)[0]
-    assert UntileLoops().can_untile(outer)
-    assert tiled.hash_sdfg() == before
-    assert UntileLoops().untile_loop(outer, tiled)
-    assert not UntileLoops().can_untile(outer)
-    plain = can_untile_plain.to_sdfg(simplify=True)
-    assert not any(UntileLoops().can_untile(loop) for loop in _loops(plain))
-
-
 def test_refuses_when_outer_stride_is_one():
     """``for i in range(0, N, 1)`` is already untiled; the pass declines so it
     doesn't endlessly rename loops that are already in canonical form."""
@@ -1345,7 +1322,6 @@ def test_case_a_through_nested_sdfg_formal_named_like_outer():
 
 
 if __name__ == "__main__":
-    test_can_untile_answers_without_changing_the_sdfg()
     test_fresh_iterator_never_reuses_an_unrolled_loops_name()
     for program in NOT_UNTILABLE:
         test_what_depends_on_the_tile_keeps_the_nest(program)

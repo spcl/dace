@@ -18,13 +18,29 @@ from dace.transformation.passes.canonicalize.dependences import (
     DepKind,
     Statement,
     components,
-    dependences,
+    compute_statements,
     nested_loop_carried_buffers,
     pair_distance,
+    region_setup,
+    statement_dependences,
+    statement_scope_params,
     subsets_may_overlap,
 )
 
 N = dace.symbol("N")
+
+
+def dependences(body, axes):
+    if isinstance(body, SDFGState):
+        statements = compute_statements(body)
+        scope_params = statement_scope_params(body, statements)
+        smt = None
+        state_params = {name for params in scope_params for name in params}
+        bound = set(axes) | state_params
+        params_of = [set(params) for params in scope_params]
+    else:
+        statements, params_of, bound, smt = region_setup(body, axes)
+    return statements, statement_dependences(statements, axes, params_of, bound, smt)
 
 
 def written_names(statement: Statement) -> set[str]:

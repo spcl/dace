@@ -557,12 +557,11 @@ __all__ = [
 class GuardedFusionPlan:
     """Sibling loops that fuse into one guarded loop over the union of their ranges."""
 
-    __slots__ = ("loops", "loop_vars", "var", "lo", "hi", "bounds", "guards")
+    __slots__ = ("loops", "var", "lo", "hi", "bounds", "guards")
 
     def __init__(
         self,
         loops: list[LoopRegion],
-        loop_vars: list[str],
         var: str,
         lo: symbolic.SymbolicType,
         hi: symbolic.SymbolicType,
@@ -570,7 +569,6 @@ class GuardedFusionPlan:
         guards: list[list[symbolic.SymbolicType]],
     ) -> None:
         self.loops = loops
-        self.loop_vars = loop_vars
         self.var = var
         self.lo = lo
         self.hi = hi
@@ -630,7 +628,6 @@ def plan_guarded_fusion(region: ControlFlowRegion) -> GuardedFusionPlan | None:
         return None
 
     var = chain[0].loop_variable
-    loop_vars = [l.loop_variable for l in chain]
     # Renaming a later sibling onto ``var`` must not capture: refuse if ``var`` already means
     # something inside that sibling.
     if any(var in l.free_symbols for l in chain[1:]):
@@ -648,4 +645,4 @@ def plan_guarded_fusion(region: ControlFlowRegion) -> GuardedFusionPlan | None:
 
     v = symbolic.pystr_to_symbolic(var)
     guards = [[symbolic.simplify(v - lo), symbolic.simplify(hi - v)] for (lo, hi) in bounds]
-    return GuardedFusionPlan(chain, loop_vars, var, bounds[0][0], bounds[-1][1], bounds, guards)
+    return GuardedFusionPlan(chain, var, bounds[0][0], bounds[-1][1], bounds, guards)

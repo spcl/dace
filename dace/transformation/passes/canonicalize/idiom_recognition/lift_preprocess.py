@@ -4,16 +4,15 @@
 :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans` and
 :class:`~dace.transformation.passes.loop_to_reduce.LoopToReduce` are pure matchers: they
 rewrite only what they recognise and report ``None`` -- "did not modify the SDFG" -- when
-they recognise nothing. Their matchers nevertheless need a canonical body: WCR edges
-spelled as in-body augmented assignment, no frontend ``__out = __inp`` copy tasklet
-between an accumulator and its update, forward iteration, and one content state per loop
-body. This pass performs exactly that normalization, so the lifters themselves stay
-side-effect free on a no-match.
+they recognise nothing. Their matchers nevertheless need a canonical body: no frontend
+``__out = __inp`` copy tasklet between an accumulator and its update, forward iteration, and
+one content state per loop body. This pass performs exactly that normalization, so the lifters
+themselves stay side-effect free on a no-match.
 
-The canonicalization pipeline wires it in after the first scalar-reduction round and before the
-scan-family lifts. ``LiftReductions`` also runs it directly before retrying a refused scalar
-reduction. A direct caller that builds an SDFG straight from the Python frontend and wants the
-lifts must run it first.
+:class:`~dace.transformation.passes.canonicalize.idiom_recognition.recognize.IdiomRecognition`
+wires it in before the scan and reduction recognizers. ``LiftReductions`` also runs it directly
+before retrying a refused scalar reduction. A direct caller that builds an SDFG straight from
+the Python frontend and wants the lifts must run it first.
 """
 
 from typing import Any, cast

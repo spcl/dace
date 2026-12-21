@@ -842,23 +842,6 @@ def statement_dependences(
     return found
 
 
-def dependences(body: SDFGState | ControlFlowRegion, axes: tuple[str, ...]) -> tuple[list[Statement], list[Dependence]]:
-    """Statements of a body and their flow, anti and output dependences with per-axis distances."""
-    if isinstance(body, SDFGState):
-        statements = compute_statements(body)
-        scope_params = statement_scope_params(body, statements)
-        smt: tuple[object, object, object, set[str], str] | None = None
-        state_params = {name for params in scope_params for name in params}
-        bound = set(axes) | state_params
-        params_of = [set(params) for params in scope_params]
-    elif isinstance(body, ControlFlowRegion):
-        statements, params_of, bound, smt = region_setup(body, axes)
-    else:
-        raise TypeError(f"dependences needs an SDFGState or ControlFlowRegion, got {type(body)}")
-
-    return statements, statement_dependences(statements, axes, params_of, bound, smt)
-
-
 def splits_cleanly(kind: DepKind, distance: tuple[sp.Basic, ...] | None) -> bool:
     """Whether a dependence orders its statements across loops; unknown never splits."""
     if distance is None:

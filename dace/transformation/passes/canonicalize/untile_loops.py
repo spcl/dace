@@ -832,10 +832,6 @@ class UntileLoops(ppl.Pass):
             )
         return None
 
-    def can_untile(self, outer: LoopRegion) -> bool:
-        """Whether :meth:`untile_loop` would collapse ``outer``; changes nothing."""
-        return self.match_tile_pair(outer) is not None
-
     def untile_loop(self, outer: LoopRegion, sdfg: SDFG) -> bool:
         """Collapse ``outer``, a loop over tiles, with the loop over one tile's points inside it; ``False``, with ``sdfg`` untouched, when ``outer`` is no such pair."""
         pair = self.match_tile_pair(outer)
