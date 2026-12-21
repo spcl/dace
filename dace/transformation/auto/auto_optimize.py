@@ -615,6 +615,7 @@ def auto_optimize(
         * Collapse all maps to parallelize across all dimensions
         * Set all library nodes to expand to ``fast`` expansion, which calls
           the fastest library on the target device
+        * Simplify and fuse maps exposed by library expansion
 
     :param sdfg: The SDFG to optimize.
     :param device: the device to optimize for.
@@ -687,6 +688,8 @@ def auto_optimize(
     infer_types.infer_connector_types(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
     sdfg.expand_library_nodes()
+    sdfg.reset_cfg_list()
+    greedy_fuse(sdfg, device=device, validate_all=validate_all)
 
     # TODO(later): Safe vectorization
 
