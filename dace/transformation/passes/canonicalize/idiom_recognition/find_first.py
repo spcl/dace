@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lift an early-exit loop to a parallel find-first, the body below the hit and the exit effect once; and a loop that
 records the first or the last index where a test holds, without an exit, to the same search (from the end for the
 last), the record made once at the found index."""
@@ -36,6 +37,7 @@ from dace.transformation.passes.analysis.loop_analysis import (
     symbol_used_outside,
 )
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import EARLY_EXIT
+from dace.transformation.passes.parallelization.contracts.guarded_scatter import resolve_staged_scalar_source
 
 #: Recorded on every lifted node: the alternative the lift did not take.
 #: What the chunk loop of a lifted early exit adds to its class line: how its iterations run.
@@ -524,10 +526,11 @@ class FindFirstLift:
         builder = PredicateBuilder(sdfg, counter, bindings, match, index)
         loop_written = written_data(match.pre + match.post)
         try:
+            condition = ast.parse(match.test.branches[0][0].as_string if test is None else test, mode="eval").body
+            self.bind_staged_guards(sdfg, match, builder, bindings, condition)
             for block in match.pre:
                 for name, rhs in match.loop.out_edges(block)[0].data.assignments.items():
                     bindings[name] = builder.visit(ast.parse(rhs, mode="eval").body)
-            condition = ast.parse(match.test.branches[0][0].as_string if test is None else test, mode="eval").body
             predicate = builder.visit(condition)
         except (ValueError, SyntaxError):
             return False
@@ -543,6 +546,29 @@ class FindFirstLift:
             match.symbols.update(str(f) for bound in bounds for f in sympy.sympify(bound).free_symbols)
         match.predicate = ast.unparse(predicate)
         return INDEX_NAME in match.predicate
+
+    def bind_staged_guards(
+        self, sdfg: SDFG, match: Match, builder: PredicateBuilder, bindings: dict[str, ast.expr], condition: ast.expr
+    ) -> None:
+        """Bind each transient scalar the test reads and the blocks before it fill from ``arr[f(i)]`` to that element."""
+        filled_below = written_data([*match.post, match.effect])
+        filled_above = written_data(match.pre)
+        for name in sorted({node.id for node in ast.walk(condition) if isinstance(node, ast.Name)}):
+            desc = sdfg.arrays.get(name)
+            if (
+                not (isinstance(desc, data.Scalar) and desc.transient)
+                or name in filled_below
+                or name not in filled_above
+            ):
+                continue
+            source = resolve_staged_scalar_source(name, match.loop, sdfg)
+            if source is None:
+                continue
+            array, dims = source
+            index = dims[0] if len(dims) == 1 else ast.Tuple(elts=dims, ctx=ast.Load())
+            bindings[name] = builder.visit(
+                ast.Subscript(value=ast.Name(array, ast.Load()), slice=index, ctx=ast.Load())
+            )
 
     def private_to_loop(self, sdfg: SDFG, match: Match) -> bool:
         """Whether the counter and every symbol an iteration assigns stay inside the loop."""
