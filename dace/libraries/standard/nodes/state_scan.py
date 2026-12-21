@@ -170,8 +170,9 @@ def stay_in_range(
     edge.data.assignments["__pos"] = f"{node.iterate} + 1"
     base, end = text(node.base), text(node.base + node.count)
     loop.init_statement = CodeBlock(f"{node.iterate} = __pos")
+    # One unsigned comparison: a state below the base wraps past every count
     loop.loop_condition = CodeBlock(
-        f"{node.iterate} < {high} and {node.state} >= ({base}) and {node.state} < ({end}){going}"
+        f"{node.iterate} < {high} and dace.uint64({node.state} - ({base})) < {text(node.count)}{going}"
     )
     resume = LoopRegion(f"{loop.label}_resume", f"__pos < {high}{going}")
     left = ConditionalBlock(f"{loop.label}_left_range")
