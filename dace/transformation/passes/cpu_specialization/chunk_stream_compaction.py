@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Chunk a lifted stream compaction: count per block, offsets, write per block.
 
 :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans` leaves the

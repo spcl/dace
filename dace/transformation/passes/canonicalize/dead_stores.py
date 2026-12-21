@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """No write to a transient survives that no read observes.
 
 :func:`element_liveness` computes the observable part of every write; :class:`EliminateDeadStores`
