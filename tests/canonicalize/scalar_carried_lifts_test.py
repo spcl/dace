@@ -4,9 +4,12 @@
 import numpy as np
 
 import dace
+from dace import SDFG, SDFGState, dtypes
 from dace.libraries.standard.nodes.state_scan import StateScan, StateScanKind
 from dace.properties import CodeBlock
+from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.transformation.passes.canonicalize import induction_variable_substitution
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import lift_masked
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
@@ -103,6 +106,53 @@ def test_a_scalar_gf2_state_lifts_to_a_state_scan():
 
 
 @dace.program
+def scalar_gf2_nonlinear_state(data: dace.uint8[N], out: dace.int64[1], polynomial: dace.int64):
+    c = 0x5A
+    for i in range(N):
+        if (c & 1) ^ (data[i] & 1):
+            c = (c >> 1) ^ polynomial
+        else:
+            c = c >> 1
+        c = c ^ ((c * c * c * c) if polynomial == 3 else 0)
+    out[0] = c
+
+
+def test_a_symbolic_parameter_does_not_bypass_the_affine_proof():
+    sdfg = scalar_gf2_nonlinear_state.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True)
+    assert not any(
+        isinstance(node, StateScan) and node.kind is StateScanKind.GF2_AFFINE for node, _ in sdfg.all_nodes_recursive()
+    )
+    data = np.array([0x12], dtype=np.uint8)
+    out = np.zeros(1, dtype=np.int64)
+    sdfg(data=data, out=out, N=len(data), polynomial=3)
+    c = 0x5A
+    for byte in data:
+        if (c & 1) ^ (int(byte) & 1):
+            c = (c >> 1) ^ 3
+        else:
+            c = c >> 1
+        c = c ^ (c * c * c * c)
+    assert out[0] == c
+
+
+def test_a_late_ssa_intermediate_use_is_not_collapsed():
+    sdfg = SDFG("late_ssa_use")
+    for name in ("N", "i", "k", "k0", "t"):
+        sdfg.add_symbol(name, dtypes.int64)
+    loop = LoopRegion("lp", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    blocks = [SDFGState(label, sdfg=sdfg) for label in ("A", "B", "C", "D")]
+    for position, block in enumerate(blocks):
+        loop.add_node(block, is_start_block=position == 0)
+    loop.add_edge(blocks[0], blocks[1], InterstateEdge(assignments={"k0": "k + 1"}))
+    loop.add_edge(blocks[1], blocks[2], InterstateEdge(assignments={"k": "k0 + 2 * i"}))
+    loop.add_edge(blocks[2], blocks[3], InterstateEdge(assignments={"t": "k0"}))
+    assert not induction_variable_substitution.merge_ssa_increments(sdfg, loop, sdfg, set())
+    assert loop.out_edges(blocks[1])[0].data.assignments == {"k": "k0 + 2 * i"}
+
+
+@dace.program
 def scalar_multi_bump(a: dace.float64[N], out: dace.int64[1]):
     k = 0
     for i in range(N):
@@ -136,4 +186,6 @@ if __name__ == "__main__":
     test_a_scalar_logical_carrier_becomes_a_logical_wcr()
     test_a_scalar_guard_is_wired_into_the_masked_lift()
     test_a_scalar_gf2_state_lifts_to_a_state_scan()
+    test_a_symbolic_parameter_does_not_bypass_the_affine_proof()
+    test_a_late_ssa_intermediate_use_is_not_collapsed()
     test_a_scalar_multi_bumped_counter_closes()

@@ -249,11 +249,22 @@ def merge_ssa_increments(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG
         total = symbolic.simplify(sympy.Add(*deltas))
         base_position, base_edge, _ = single[base]
         after = order[base_position + 1 :]
-        if any(str(name) in {str(sym) for sym in block.free_symbols} for name in chronological[:-1] for block in after):
+        intermediates = chronological[:-1]
+        if any(str(name) in {str(sym) for sym in block.free_symbols} for name in intermediates for block in after):
+            continue
+        cycle = set(chronological)
+        stray = [
+            str(rhs)
+            for edge in loop.all_interstate_edges()
+            for lhs, rhs in (edge.data.assignments or {}).items()
+            if lhs.strip() not in cycle
+        ] + [str(edge.data.condition.as_string) for edge in loop.all_interstate_edges()]
+        stray_names = {node.id for text in stray for node in ast.walk(ast.parse(text)) if isinstance(node, ast.Name)}
+        if any(name in stray_names for name in intermediates):
             continue
         if any(
             name in {node.id for node in ast.walk(ast.parse(code.as_string)) if isinstance(node, ast.Name)}
-            for name in chronological[:-1]
+            for name in intermediates
             for region in loop.all_control_flow_regions(recursive=True)
             for code in region.get_meta_codeblocks()
         ):
