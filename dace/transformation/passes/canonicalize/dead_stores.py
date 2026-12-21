@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """No write to a transient survives that no read observes.
 
 :func:`element_liveness` computes the observable part of every write; :class:`EliminateDeadStores`
@@ -18,6 +19,7 @@ from dace import SDFG, data, graphlib, properties, subsets, symbolic
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
+from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
@@ -498,10 +500,24 @@ def dead_part_of_fill_map(
         if dead is None and not others:
             left = recurrence_leaves(state, zeroed.data, desc)
             dead = None if left is None else (zeroed, left)
-        if dead is None or (len(out_edges) > 1 and dead[1][0] != -1):
+        if dead is None:
+            return None
+        if dead[1][0] != -1 and (len(out_edges) > 1 or fill_index(state, entry, dead[1][0]) is None):
             return None
         result = dead
     return result
+
+
+def fill_index(state: SDFGState, entry: nodes.MapEntry, axis: int) -> tuple[str, symbolic.SymbolicType] | None:
+    """The parameter of ``entry`` whose value plus an offset is the one row the fill writes along ``axis``, with that
+    offset; ``None`` when the map's body writes the axis some other way, as a nested body writing it whole does."""
+    begin, end, _ = next(iter(state.in_edges(state.exit_node(entry)))).data.subset.ranges[axis]
+    index = symbolic.pystr_to_symbolic(begin)
+    params = [sym for sym in index.free_symbols if str(sym) in entry.map.params]
+    if begin != end or len(params) != 1:
+        return None
+    offset = symbolic.simplify(index - params[0])
+    return None if params[0] in offset.free_symbols else (str(params[0]), offset)
 
 
 def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.AccessNode, left: Kept) -> None:
@@ -517,13 +533,9 @@ def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.Acces
         state.remove_nodes_from([*scope, *outputs])
         state.remove_nodes_from([n for n in sources if isinstance(n, nodes.AccessNode) and state.degree(n) == 0])
         return
-    exit_node = state.exit_node(entry)
-    inner = next(iter(state.in_edges(exit_node)))
-    index = symbolic.pystr_to_symbolic(inner.data.subset.ranges[axis][0])
-    param = next(s for s in index.free_symbols if str(s) in entry.map.params)
-    offset = symbolic.simplify(index - param)
-    entry.map.range[entry.map.params.index(str(param))] = (kept[0] - offset, kept[1] - offset, 1)
-    outer = state.out_edges(exit_node)[0]
+    param, offset = required(fill_index(state, entry, axis))
+    entry.map.range[entry.map.params.index(param)] = (kept[0] - offset, kept[1] - offset, 1)
+    outer = state.out_edges(state.exit_node(entry))[0]
     outer.data.subset[axis] = kept
     outer.data.volume = outer.data.subset.num_elements()
 
