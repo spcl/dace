@@ -1,5 +1,4 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains functions related to pattern matching in transformations."""
 
 import collections
@@ -278,11 +277,13 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
             try:
                 self.validate_after_match(match, graph, sdfg)
             except InvalidSDFGError as err:
-                # ``match.state_id`` indexes ``tcfg``, not the SDFG.
+                # ``match.state_id`` indexes ``tcfg``. A match inside a nested region is owned by
+                # that region, so report the error against it -- using the root SDFG here would
+                # name an unrelated top-level block at the same index.
                 raise InvalidSDFGError(
                     f"Validation failed after applying {match_name}. {type(err).__name__}: {err}",
                     tcfg,
-                    match.state_id,
+                    match.state_id if match.state_id >= 0 else None,
                 ) from err
 
     def _apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any], apply_once: bool) -> dict[str, list[Any]]:
