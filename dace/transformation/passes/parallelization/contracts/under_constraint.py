@@ -44,6 +44,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, SDFG
 from dace.symbolic import as_expr
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
 from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
 
 
@@ -471,7 +472,7 @@ def nondecreasing_check(sdfg: SDFG, before: LoopRegion, pointer: str, low: str, 
     scan.add_memlet_path(source, entry, step, dst_conn="__lo", memlet=Memlet(f"{pointer}[{index}]"))
     scan.add_memlet_path(source, entry, step, dst_conn="__hi", memlet=Memlet(f"{pointer}[{index} + 1]"))
     scan.add_memlet_path(
-        step, exit_, scan.add_write(total), src_conn="__out", memlet=Memlet(f"{total}[0]", wcr="lambda a, b: a + b")
+        step, exit_, scan.add_write(total), src_conn="__out", memlet=with_wcr(Memlet(f"{total}[0]"), "+")
     )
     return count
 

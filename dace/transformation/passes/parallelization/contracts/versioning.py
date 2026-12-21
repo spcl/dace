@@ -52,6 +52,7 @@ from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.canonicalize import options
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
 from dace.transformation.passes.loop_specialization import (
     SPECIALIZATION_FALLBACK_PIN,
     accumulation,
@@ -195,7 +196,7 @@ def add_segment_check(sdfg: SDFG, host: ControlFlowBlock, table: str, fact: symb
     scan.add_memlet_path(source, entry, step, dst_conn="__lo", memlet=Memlet(f"{table}[{index}]"))
     scan.add_memlet_path(source, entry, step, dst_conn="__hi", memlet=Memlet(f"{table}[{index} + 1]"))
     scan.add_memlet_path(
-        step, exit_, scan.add_write(total), src_conn="__out", memlet=Memlet(f"{total}[0]", wcr="lambda a, b: a + b")
+        step, exit_, scan.add_write(total), src_conn="__out", memlet=with_wcr(Memlet(f"{total}[0]"), "+")
     )
     return f"({count} == 0) and (({fact.width}) >= 0)"
 
@@ -458,7 +459,7 @@ def increasing_columns_check(sdfg: SDFG, before: ControlFlowBlock, idx: str) -> 
     scan.add_memlet_path(source, entry, step, dst_conn="__lo", memlet=Memlet(f"{idx}[{row}, {col}]"))
     scan.add_memlet_path(source, entry, step, dst_conn="__hi", memlet=Memlet(f"{idx}[{row} + 1, {col}]"))
     scan.add_memlet_path(
-        step, exit_, scan.add_write(total), src_conn="__out", memlet=Memlet(f"{total}[0]", wcr="lambda a, b: a + b")
+        step, exit_, scan.add_write(total), src_conn="__out", memlet=with_wcr(Memlet(f"{total}[0]"), "+")
     )
     return count
 
@@ -1867,7 +1868,7 @@ def zero_tail_check(sdfg: SDFG, before: LoopRegion, array: str, rows: str, exten
     scan.add_memlet_path(source, entry, step, dst_conn="__lo", memlet=Memlet(f"{array}[{rows}{index}]"))
     scan.add_memlet_path(source, entry, step, dst_conn="__hi", memlet=Memlet(f"{array}[{rows}{index} + 1]"))
     scan.add_memlet_path(
-        step, exit_, scan.add_write(total), src_conn="__out", memlet=Memlet(f"{total}[0]", wcr="lambda a, b: a + b")
+        step, exit_, scan.add_write(total), src_conn="__out", memlet=with_wcr(Memlet(f"{total}[0]"), "+")
     )
     return count
 
@@ -2206,7 +2207,9 @@ def add_level_check(
         for connector, element in reads.items():
             state.add_edge(state.add_read(element.split("[", 1)[0]), None, tasklet, connector, Memlet(element))
         for connector, element in writes.items():
-            memlet = Memlet(element, wcr="lambda a, b: a + b" if connector in sums else None, dynamic=dynamic)
+            memlet = Memlet(element, dynamic=dynamic)
+            if connector in sums:
+                with_wcr(memlet, "+")
             state.add_edge(tasklet, connector, state.add_write(element.split("[", 1)[0]), None, memlet)
 
     def count_if(state: SDFGState, label: str, total: str, condition: str, reads: dict[str, str]) -> None:

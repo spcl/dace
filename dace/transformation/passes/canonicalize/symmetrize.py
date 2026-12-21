@@ -35,6 +35,7 @@ from dace.transformation.passes.canonicalize import options
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.contraction import match_copy_chain
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest, unit_stride
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -976,7 +977,7 @@ def add_symmetry_check(sdfg: SDFG, table: str) -> str:
     scan.add_memlet_path(source, entry, step, dst_conn="__a", memlet=Memlet(f"{table}[{', '.join(params)}]"))
     scan.add_memlet_path(source, entry, step, dst_conn="__b", memlet=Memlet(f"{table}[{', '.join(mirror)}]"))
     scan.add_memlet_path(
-        step, exit_, scan.add_write(total), src_conn="__out", memlet=Memlet(f"{total}[0]", wcr="lambda a, b: a + b")
+        step, exit_, scan.add_write(total), src_conn="__out", memlet=with_wcr(Memlet(f"{total}[0]"), "+")
     )
     return condition
 
