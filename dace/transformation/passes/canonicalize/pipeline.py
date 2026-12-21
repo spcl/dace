@@ -413,13 +413,13 @@ def dead_dataflow_units() -> list[ppl.Pass]:
     ]
 
 
-def parallelize_lift() -> ParallelizeLoops:
+def parallelize_lift(reduce_updates: bool = True) -> ParallelizeLoops:
     """The one ParallelizeLoops configuration: LoopToMap on every loop it accepts, sibling chains held for
-    ``WavefrontSkew``; a loop refused on a scratch buffer lifts with the buffer expanded per iteration, and one refused
-    only on in-place updates lifts with the updates as WCR at the map boundary."""
+    ``WavefrontSkew``; a loop refused on a scratch buffer lifts with the buffer expanded per iteration, and with
+    ``reduce_updates`` one refused only on in-place updates lifts with the updates as WCR at the map boundary."""
     parallelize = ParallelizeLoops(propagate=False, hold_sibling_chains=True)
     parallelize.expand_buffers = True
-    parallelize.reduce_updates = True
+    parallelize.reduce_updates = reduce_updates
     return parallelize
 
 
@@ -589,7 +589,8 @@ def derive_parallelism(
     # Symbol units tidy what a split, rotation or peel left; on an untouched graph they leave it as it is.
     if peel_limit > 0:
         s += [(label, ModuloBandSplit(peel_limit, segments=segments, validate=validate))]
-    s += [(label, parallelize_lift())]
+    # The updates of a loop a split exposes stay in place: the segment lift below makes them a Reduce.
+    s += [(label, parallelize_lift(reduce_updates=False))]
     if peel_limit > 0:
         s += [(label, LoopPeelingPass(peel_limit, segments=segments, validate=validate))]
     s += [(label, unit) for unit in dead_dataflow_units()]
