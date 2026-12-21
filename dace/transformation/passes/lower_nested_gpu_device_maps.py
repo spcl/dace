@@ -5,11 +5,12 @@ import copy
 import typing
 import warnings
 from collections.abc import Iterator
+from typing import Any
 
 from ordered_set import OrderedSet
 
 import dace
-from dace import SDFG, dtypes, properties, subsets, symbolic
+from dace import SDFG, dtypes, subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
@@ -23,11 +24,12 @@ InnerMap = tuple[SDFGState, nodes.MapEntry]
 
 
 class Access(typing.NamedTuple):
-    """One innermost access of a map to a container."""
+    """One innermost access of a map to a container; ``owned``: whether the subset names every param of the map."""
 
     subset: subsets.Subset
     write: bool
     wcr: str | None
+    owned: bool
 
 
 def is_gpu_device_map(node: nodes.Node) -> typing.TypeGuard[nodes.MapEntry]:
@@ -69,6 +71,7 @@ def has_map(nodes_: typing.Iterable[nodes.Node], schedules: tuple[dtypes.Schedul
 
 def inner_accesses(state: SDFGState, entry: nodes.MapEntry) -> dict[str, list[Access]]:
     """The innermost accesses of the map ``entry`` to each container it reads or writes."""
+    params = OrderedSet(entry.map.params)
     accesses: dict[str, list[Access]] = {}
     for outer, write in [(e, False) for e in state.in_edges(entry)] + [
         (e, True) for e in state.out_edges(state.exit_node(entry))
@@ -76,27 +79,29 @@ def inner_accesses(state: SDFGState, entry: nodes.MapEntry) -> dict[str, list[Ac
         if outer.data.is_empty():
             continue
         for leaf in state.memlet_tree(outer).leaves():
-            accesses.setdefault(outer.data.data, []).append(Access(leaf.data.subset, write, leaf.data.wcr))
+            owned = params <= OrderedSet(str(s) for s in leaf.data.subset.free_symbols)
+            accesses.setdefault(outer.data.data, []).append(Access(leaf.data.subset, write, leaf.data.wcr, owned))
     return accesses
 
 
 def same_iteration(inner_maps: list[InnerMap]) -> bool:
-    """Whether the maps only share containers element by element: every access of a container that one of them
-    writes has the same subset, so that each iteration of the merged kernel touches only its own elements (or all
-    of them only accumulate). Maps in different SDFGs that share a container cannot be compared."""
-    accesses = [(map_state.sdfg, inner_accesses(map_state, entry)) for map_state, entry in inner_maps]
-    for index, (sdfg, mine) in enumerate(accesses):
-        for other_sdfg, theirs in accesses[index + 1 :]:
-            for name in mine.keys() & theirs.keys():
-                both = mine[name] + theirs[name]
-                if not any(a.write for a in both):
-                    continue
-                if other_sdfg is not sdfg:
-                    return False
-                if all(a.write and a.wcr is not None for a in both):
-                    continue
-                if any(a.subset != both[0].subset or a.wcr is not None for a in both):
-                    return False
+    """Whether each iteration of the merged kernel touches only its own elements of what the maps write: every access
+    of a written container, by any of the maps or within one, has one subset that names all the params of its map, or
+    every access of it only accumulates. Maps in different SDFGs that share a container cannot be compared."""
+    by_container: dict[str, list[tuple[SDFG, Access]]] = {}
+    for map_state, entry in inner_maps:
+        for name, accesses in inner_accesses(map_state, entry).items():
+            by_container.setdefault(name, []).extend((map_state.sdfg, a) for a in accesses)
+    for found in by_container.values():
+        accesses = [a for _, a in found]
+        if not any(a.write for a in accesses):
+            continue
+        if any(sdfg is not found[0][0] for sdfg, _ in found):
+            return False
+        if all(a.write and a.wcr is not None for a in accesses):
+            continue
+        if any(a.subset != accesses[0].subset or a.wcr is not None or not a.owned for a in accesses):
+            return False
     return True
 
 
@@ -127,7 +132,6 @@ def bound_check(map_entry: nodes.MapEntry) -> str:
     return " and ".join(terms)
 
 
-@properties.make_properties
 @transformation.explicit_cf_compatible
 class LowerNestedGPUDeviceMaps(ppl.Pass):
     """Lowers ``GPU_Device`` maps nested in a ``GPU_Device`` kernel, directly or behind NestedSDFGs, into one kernel.
@@ -149,160 +153,19 @@ class LowerNestedGPUDeviceMaps(ppl.Pass):
     CATEGORY: str = "Code Generation"
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Nodes | ppl.Modifies.Edges
+        return (
+            ppl.Modifies.Scopes
+            | ppl.Modifies.Nodes
+            | ppl.Modifies.Edges
+            | ppl.Modifies.Descriptors
+            | ppl.Modifies.Symbols
+            | ppl.Modifies.NestedSDFGs
+        )
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return bool(modified & ppl.Modifies.Nodes)
+        return bool(modified & (ppl.Modifies.Scopes | ppl.Modifies.Nodes))
 
-    def move_map_to_if(self, state: SDFGState, map_entry: nodes.MapEntry, defined: dict[str, dtypes.typeclass]) -> None:
-        """Replace a map scope with a bound-checked nested SDFG holding its body; ``defined``: the symbols the map
-        sees, resolved before any map of its kernel was moved."""
-        map_exit = typing.cast(nodes.MapExit, state.exit_node(map_entry))
-        before = [edge for edge in state.in_edges(map_entry) if edge.data.is_empty()]
-        after = [edge for edge in state.out_edges(map_exit) if edge.data.is_empty()]
-        nsdfg_node = helpers.nest_state_subgraph(
-            state.sdfg,
-            state,
-            StateSubgraphView(state, list(state.all_nodes_between(map_entry, map_exit))),
-            name=f"if_of_nested_{map_entry.map.label}",
-        )
-        inner = nsdfg_node.sdfg
-        body_state = inner.start_block
-        guard_block(inner, body_state, bound_check(map_entry))
-
-        for sym in sorted(inner.free_symbols & defined.keys()):
-            if sym not in inner.symbols:
-                inner.add_symbol(sym, defined[sym])
-            nsdfg_node.symbol_mapping.setdefault(sym, sym)
-
-        self.dissolve_map_scope(state, map_entry, map_exit)
-        # The old scope's ordering edges also constrain the guarded body that replaces it.
-        for edge in before:
-            if not any(e.data.is_empty() for e in state.edges_between(edge.src, nsdfg_node)):
-                state.add_edge(edge.src, edge.src_conn, nsdfg_node, None, dace.Memlet())
-        for edge in after:
-            if not any(e.data.is_empty() for e in state.edges_between(nsdfg_node, edge.dst)):
-                state.add_edge(nsdfg_node, None, edge.dst, edge.dst_conn, dace.Memlet())
-
-    def dissolve_map_scope(self, state: SDFGState, map_entry: nodes.MapEntry, map_exit: nodes.MapExit) -> None:
-        """Remove a map scope, reconnecting its contents to the scope's outer neighbors."""
-        enclosing = state.entry_node(map_entry)
-        for edge in state.out_edges(map_entry):
-            if edge.data.is_empty():
-                # An ordering edge has no memlet path.
-                if enclosing is not None:
-                    state.add_edge(enclosing, None, edge.dst, None, dace.Memlet())
-                continue
-            path = state.memlet_path(edge)
-            outer = path[path.index(edge) - 1]
-            state.add_edge(outer.src, outer.src_conn, edge.dst, edge.dst_conn, edge.data)
-        for edge in state.in_edges(map_exit):
-            path = state.memlet_path(edge)
-            index = path.index(edge)
-            if len(path) > index + 1:
-                state.add_edge(edge.src, edge.src_conn, path[index + 1].dst, path[index + 1].dst_conn, edge.data)
-        state.remove_nodes_from([map_entry, map_exit])
-
-    def hoisted_ranges(
-        self, state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]
-    ) -> list[subsets.Range]:
-        """Each inner map's range in the kernel SDFG's symbols; refuses a bound the host cannot evaluate."""
-        host_symbols = OrderedSet(state.symbols_defined_at_state()).union(state.sdfg.constants.keys())
-        hoisted = []
-        for map_state, inner_map in inner_maps:
-            rng = copy.deepcopy(inner_map.map.range)
-            for sdfg in nested_sdfg_chain(map_state.sdfg, state.sdfg):
-                symbolic.safe_replace(sdfg.parent_nsdfg_node.symbol_mapping, rng.replace)
-            unavailable = sorted(s for s in rng.free_symbols if s not in host_symbols)
-            if unavailable:
-                raise NotImplementedError(
-                    f"Cannot absorb {inner_map.map.label} into {kernel.map.label}: its "
-                    f"range {rng} names {unavailable}, undefined where the grid is sized"
-                )
-            hoisted.append(rng)
-        return hoisted
-
-    def fresh_param_names(self, state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> dict[str, str]:
-        """New names for inner params clashing with a kernel param or a symbol on the way down; siblings share."""
-        scope_sdfgs = OrderedSet(sdfg for s, _ in inner_maps for sdfg in nested_sdfg_chain(s.sdfg, state.sdfg))
-        scope_sdfgs.add(state.sdfg)
-        inner_params = OrderedSet(p for _, m in inner_maps for p in m.map.params)
-        clashing = OrderedSet(kernel.map.params).union(*(sdfg.symbols.keys() for sdfg in scope_sdfgs))
-        taken = clashing.union(inner_params, *(sdfg.arrays.keys() for sdfg in scope_sdfgs))
-        fresh: dict[str, str] = {}
-        for param in inner_params & clashing:
-            fresh[param] = dace.utils.find_new_name(param, taken)
-            taken.add(fresh[param])
-        return fresh
-
-    def rename_params(self, inner_maps: list[InnerMap], fresh: dict[str, str]) -> None:
-        for map_state, inner_map in inner_maps:
-            repl = {p: fresh[p] for p in inner_map.map.params if p in fresh}
-            if not repl:
-                continue
-            # The range is evaluated outside the scope, where the old names keep their meaning.
-            outer_range = copy.deepcopy(inner_map.map.range)
-            symbolic.safe_replace(repl, map_state.scope_subgraph(inner_map).replace_dict)
-            inner_map.map.params = [fresh.get(p, p) for p in inner_map.map.params]
-            inner_map.map.range = outer_range
-
-    def split(self, state: SDFGState, kernel: nodes.MapEntry) -> None:
-        """Splits ``kernel`` into one kernel per part, or leaves it whole with a warning if the parts depend on each
-        other across iterations."""
-        children = [n for n in state.scope_children()[kernel] if n is not state.exit_node(kernel)]
-        matched = {"map_entry": kernel}
-        if len(children) == 1 and isinstance(children[0], nodes.NestedSDFG):
-            # Fission splits a nested SDFG at its states
-            matched["nested_sdfg"] = children[0]
-            separate_device_maps(children[0].sdfg)
-        try:
-            MapFission.apply_to(state.sdfg, expr_index=len(matched) - 1, verify=True, **matched)
-        except ValueError:
-            warnings.warn(
-                f"The device maps nested in {kernel.map.label} depend on each other across iterations and the "
-                "kernel cannot be split; they stay nested, and code generation synchronizes the grid between them"
-            )
-
-    def absorb(self, state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> int:
-        """Absorbs independent ``inner_maps`` into ``kernel``; returns how many."""
-        hoisted = self.hoisted_ranges(state, kernel, inner_maps)
-        self.rename_params(inner_maps, self.fresh_param_names(state, kernel, inner_maps))
-
-        # Siblings sharing a param get a bounding box; each guard drops what its body does not own.
-        ranges: dict[str, subsets.Range] = {}
-        param_types: dict[str, dtypes.typeclass] = {}
-        for (map_state, inner_map), rng in zip(inner_maps, hoisted, strict=True):
-            param_types.update(inner_map.new_symbols(map_state.sdfg, map_state, {}))
-            for dim, param in enumerate(inner_map.map.params):
-                one = subsets.Range([rng[dim]])
-                merged = one if param not in ranges else subsets.union(ranges[param], one)
-                if not isinstance(merged, subsets.Range):
-                    raise NotImplementedError(f"Cannot bound the union of the ranges of {param}")
-                ranges[param] = merged
-
-        kernel.map.params.extend(ranges)
-        kernel.map.range = subsets.Range(list(kernel.map.range) + [merged[0] for merged in ranges.values()])
-
-        # Every NestedSDFG on the way down binds the absorbed params.
-        for map_state, _ in inner_maps:
-            for sdfg in nested_sdfg_chain(map_state.sdfg, state.sdfg):
-                for param in ranges:
-                    if param not in sdfg.symbols:
-                        sdfg.add_symbol(param, param_types[param])
-                    sdfg.parent_nsdfg_node.symbol_mapping.setdefault(param, param)
-
-        # Resolved before the first move rewrites the scopes; each map's own params are defined by the map itself.
-        resolver = SymbolResolver()
-        defined = []
-        for map_state, inner_map in inner_maps:
-            symbols = resolver.defined_at(map_state, inner_map)
-            symbols.update(inner_map.new_symbols(map_state.sdfg, map_state, symbols))
-            defined.append(symbols)
-        for (map_state, inner_map), symbols in zip(inner_maps, defined, strict=True):
-            self.move_map_to_if(map_state, inner_map, symbols)
-        return len(inner_maps)
-
-    def apply_pass(self, sdfg: SDFG, _: dict[str, object]) -> int | None:
+    def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         """Lower every nested ``GPU_Device`` map; returns how many, or ``None`` if there were none.
 
         :raises NotImplementedError: A bound cannot be evaluated at the kernel launch.
@@ -310,26 +173,181 @@ class LowerNestedGPUDeviceMaps(ppl.Pass):
         lowered = 0
         for nsdfg in list(sdfg.all_sdfgs_recursive()):
             for state in nsdfg.states():
-                lowered += self.lower_state(state)
+                lowered += lower_state(state)
         return lowered or None
 
-    def lower_state(self, state: SDFGState) -> int:
-        """Lowers the kernels of ``state``, including the ones a split leaves; returns how many maps were absorbed."""
-        lowered = 0
-        done: OrderedSet[nodes.MapEntry] = OrderedSet()
-        while True:
-            pending = [n for n in state.scope_children()[None] if is_gpu_device_map(n) and n not in done]
-            if not pending:
-                return lowered
-            done.add(pending[0])
-            lowered += self.lower_kernel(state, pending[0])
 
-    def lower_kernel(self, state: SDFGState, kernel: nodes.MapEntry) -> int:
-        """Absorbs the device maps below ``kernel`` one layer at a time; a layer that cannot share it splits it."""
-        lowered = 0
-        while inner_maps := list(gpu_maps_below(state, kernel)):
-            if not same_iteration(inner_maps):
-                self.split(state, kernel)
-                return lowered
-            lowered += self.absorb(state, kernel, inner_maps)
-        return lowered
+def move_map_to_if(state: SDFGState, map_entry: nodes.MapEntry, defined: dict[str, dtypes.typeclass]) -> None:
+    """Replace a map scope with a bound-checked nested SDFG holding its body; ``defined``: the symbols the map
+    sees, resolved before any map of its kernel was moved."""
+    map_exit = typing.cast(nodes.MapExit, state.exit_node(map_entry))
+    before = [edge for edge in state.in_edges(map_entry) if edge.data.is_empty()]
+    after = [edge for edge in state.out_edges(map_exit) if edge.data.is_empty()]
+    nsdfg_node = helpers.nest_state_subgraph(
+        state.sdfg,
+        state,
+        StateSubgraphView(state, list(state.all_nodes_between(map_entry, map_exit))),
+        name=f"if_of_nested_{map_entry.map.label}",
+    )
+    inner = nsdfg_node.sdfg
+    body_state = inner.start_block
+    guard_block(inner, body_state, bound_check(map_entry))
+
+    for sym in sorted(inner.free_symbols & defined.keys()):
+        if sym not in inner.symbols:
+            inner.add_symbol(sym, defined[sym])
+        nsdfg_node.symbol_mapping.setdefault(sym, sym)
+
+    dissolve_map_scope(state, map_entry, map_exit)
+    # The old scope's ordering edges also constrain the guarded body that replaces it.
+    for edge in before:
+        if not any(e.data.is_empty() for e in state.edges_between(edge.src, nsdfg_node)):
+            state.add_edge(edge.src, edge.src_conn, nsdfg_node, None, dace.Memlet())
+    for edge in after:
+        if not any(e.data.is_empty() for e in state.edges_between(nsdfg_node, edge.dst)):
+            state.add_edge(nsdfg_node, None, edge.dst, edge.dst_conn, dace.Memlet())
+
+
+def dissolve_map_scope(state: SDFGState, map_entry: nodes.MapEntry, map_exit: nodes.MapExit) -> None:
+    """Remove a map scope, reconnecting its contents to the scope's outer neighbors."""
+    enclosing = state.entry_node(map_entry)
+    for edge in state.out_edges(map_entry):
+        if edge.data.is_empty():
+            # An ordering edge has no memlet path.
+            if enclosing is not None:
+                state.add_edge(enclosing, None, edge.dst, None, dace.Memlet())
+            continue
+        path = state.memlet_path(edge)
+        outer = path[path.index(edge) - 1]
+        state.add_edge(outer.src, outer.src_conn, edge.dst, edge.dst_conn, edge.data)
+    for edge in state.in_edges(map_exit):
+        path = state.memlet_path(edge)
+        index = path.index(edge)
+        if len(path) > index + 1:
+            state.add_edge(edge.src, edge.src_conn, path[index + 1].dst, path[index + 1].dst_conn, edge.data)
+    state.remove_nodes_from([map_entry, map_exit])
+
+
+def hoisted_ranges(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> list[subsets.Range]:
+    """Each inner map's range in the kernel SDFG's symbols; refuses a bound the host cannot evaluate."""
+    host_symbols = OrderedSet(state.symbols_defined_at_state()).union(state.sdfg.constants.keys())
+    hoisted = []
+    for map_state, inner_map in inner_maps:
+        rng = copy.deepcopy(inner_map.map.range)
+        for sdfg in nested_sdfg_chain(map_state.sdfg, state.sdfg):
+            symbolic.safe_replace(sdfg.parent_nsdfg_node.symbol_mapping, rng.replace)
+        unavailable = sorted(s for s in rng.free_symbols if s not in host_symbols)
+        if unavailable:
+            raise NotImplementedError(
+                f"Cannot absorb {inner_map.map.label} into {kernel.map.label}: its "
+                f"range {rng} names {unavailable}, undefined where the grid is sized"
+            )
+        hoisted.append(rng)
+    return hoisted
+
+
+def fresh_param_names(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> dict[str, str]:
+    """New names for inner params clashing with a kernel param or a symbol on the way down; siblings share."""
+    scope_sdfgs = OrderedSet(sdfg for s, _ in inner_maps for sdfg in nested_sdfg_chain(s.sdfg, state.sdfg))
+    scope_sdfgs.add(state.sdfg)
+    inner_params = OrderedSet(p for _, m in inner_maps for p in m.map.params)
+    clashing = OrderedSet(kernel.map.params).union(*(sdfg.symbols.keys() for sdfg in scope_sdfgs))
+    taken = clashing.union(inner_params, *(sdfg.arrays.keys() for sdfg in scope_sdfgs))
+    fresh: dict[str, str] = {}
+    for param in inner_params & clashing:
+        fresh[param] = dace.utils.find_new_name(param, taken)
+        taken.add(fresh[param])
+    return fresh
+
+
+def rename_params(inner_maps: list[InnerMap], fresh: dict[str, str]) -> None:
+    for map_state, inner_map in inner_maps:
+        repl = {p: fresh[p] for p in inner_map.map.params if p in fresh}
+        if not repl:
+            continue
+        # The range is evaluated outside the scope, where the old names keep their meaning.
+        outer_range = copy.deepcopy(inner_map.map.range)
+        symbolic.safe_replace(repl, map_state.scope_subgraph(inner_map).replace_dict)
+        inner_map.map.params = [fresh.get(p, p) for p in inner_map.map.params]
+        inner_map.map.range = outer_range
+
+
+def split(state: SDFGState, kernel: nodes.MapEntry) -> None:
+    """Splits ``kernel`` into one kernel per part, or leaves it whole with a warning if the parts depend on each
+    other across iterations."""
+    children = [n for n in state.scope_children()[kernel] if n is not state.exit_node(kernel)]
+    matched = {"map_entry": kernel}
+    if len(children) == 1 and isinstance(children[0], nodes.NestedSDFG):
+        # Fission splits a nested SDFG at its states
+        matched["nested_sdfg"] = children[0]
+        separate_device_maps(children[0].sdfg)
+    try:
+        MapFission.apply_to(state.sdfg, expr_index=len(matched) - 1, verify=True, **matched)
+    except ValueError:
+        warnings.warn(
+            f"The device maps nested in {kernel.map.label} depend on each other across iterations and the "
+            "kernel cannot be split; they stay nested, and code generation synchronizes the grid between them"
+        )
+
+
+def absorb(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> int:
+    """Absorbs independent ``inner_maps`` into ``kernel``; returns how many."""
+    hoisted = hoisted_ranges(state, kernel, inner_maps)
+    rename_params(inner_maps, fresh_param_names(state, kernel, inner_maps))
+
+    # Siblings sharing a param get a bounding box; each guard drops what its body does not own.
+    ranges: dict[str, subsets.Range] = {}
+    param_types: dict[str, dtypes.typeclass] = {}
+    for (map_state, inner_map), rng in zip(inner_maps, hoisted, strict=True):
+        param_types.update(inner_map.new_symbols(map_state.sdfg, map_state, {}))
+        for dim, param in enumerate(inner_map.map.params):
+            one = subsets.Range([rng[dim]])
+            merged = one if param not in ranges else subsets.union(ranges[param], one)
+            if not isinstance(merged, subsets.Range):
+                raise NotImplementedError(f"Cannot bound the union of the ranges of {param}")
+            ranges[param] = merged
+
+    kernel.map.params.extend(ranges)
+    kernel.map.range = subsets.Range(list(kernel.map.range) + [merged[0] for merged in ranges.values()])
+
+    # Every NestedSDFG on the way down binds the absorbed params.
+    for map_state, _ in inner_maps:
+        for sdfg in nested_sdfg_chain(map_state.sdfg, state.sdfg):
+            for param in ranges:
+                if param not in sdfg.symbols:
+                    sdfg.add_symbol(param, param_types[param])
+                sdfg.parent_nsdfg_node.symbol_mapping.setdefault(param, param)
+
+    # Resolved before the first move rewrites the scopes; each map's own params are defined by the map it
+    resolver = SymbolResolver()
+    defined = []
+    for map_state, inner_map in inner_maps:
+        symbols = resolver.defined_at(map_state, inner_map)
+        symbols.update(inner_map.new_symbols(map_state.sdfg, map_state, symbols))
+        defined.append(symbols)
+    for (map_state, inner_map), symbols in zip(inner_maps, defined, strict=True):
+        move_map_to_if(map_state, inner_map, symbols)
+    return len(inner_maps)
+
+
+def lower_state(state: SDFGState) -> int:
+    """Lowers the kernels of ``state``, including the ones a split leaves; returns how many maps were absorbed."""
+    lowered = 0
+    done: OrderedSet[nodes.MapEntry] = OrderedSet()
+    while True:
+        pending = [n for n in state.scope_children()[None] if is_gpu_device_map(n) and n not in done]
+        if not pending:
+            return lowered
+        done.add(pending[0])
+        lowered += lower_kernel(state, pending[0])
+
+
+def lower_kernel(state: SDFGState, kernel: nodes.MapEntry) -> int:
+    """Absorbs the device maps below ``kernel`` one layer at a time; a layer that cannot share it splits it."""
+    lowered = 0
+    while inner_maps := list(gpu_maps_below(state, kernel)):
+        if not same_iteration(inner_maps):
+            split(state, kernel)
+            return lowered
+        lowered += absorb(state, kernel, inner_maps)
+    return lowered
