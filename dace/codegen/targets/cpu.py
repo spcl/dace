@@ -1232,7 +1232,7 @@ class CPUCodeGen(TargetCodeGenerator):
         whole_warps = (
             isinstance(node, nodes.CodeNode)
             and isinstance(scope, nodes.MapEntry)
-            and scope.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+            and dtypes.is_static_thread_block(scope.map.schedule)
             and self._dispatcher.get_scope_dispatcher(scope.map.schedule).runs_on_whole_warps(scope)
         )
         warp_updates: list[tuple[str, str, str, str]] = []

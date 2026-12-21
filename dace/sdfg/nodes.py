@@ -1270,6 +1270,7 @@ _DEPRECATED_SCHEDULE_ATTRIBUTES: dict[str, _DeprecatedScheduleAttribute] = {
     "allow_chiplet_threadblock_distribution": _DeprecatedScheduleAttribute(
         {"GPU_Device": "chiplet_distribution"}, True
     ),
+    "gpu_force_syncthreads": _DeprecatedScheduleAttribute({"GPU_ThreadBlock": "force_syncthreads"}, False),
 }
 
 
@@ -1360,10 +1361,6 @@ class Map:
         category="Instrumentation",
         desc="Measure execution statistics with given method",
         default=dtypes.InstrumentationType.No_Instrumentation,
-    )
-
-    gpu_force_syncthreads = Property(
-        dtype=bool, category="Scheduling", desc="Force a call to the __syncthreads for the map", default=False
     )
 
     def __init__(

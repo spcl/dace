@@ -103,7 +103,7 @@ def _block_size(kernel: nodes.MapEntry, kernel_state: SDFGState) -> list:
     for node, _ in kernel_state.scope_subgraph(kernel).all_nodes_recursive():
         if (
             isinstance(node, nodes.MapEntry)
-            and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+            and dtypes.is_static_thread_block(node.map.schedule)
             and not node.map.schedule.strided
         ):
             sizes = list(node.map.range.size()[::-1]) + [1] * 3

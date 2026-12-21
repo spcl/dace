@@ -1449,7 +1449,7 @@ def gpu_map_has_explicit_threadblocks(state: SDFGState, entry: nodes.EntryNode) 
     rstree = scope_tree_recursive(state, entry)
     internal_maps = get_internal_scopes(state, entry, recursive_scope_tree=rstree)
     if any(
-        m.schedule in (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_ThreadBlock_Dynamic)
+        m.schedule == dtypes.ScheduleType.GPU_ThreadBlock  # Static or dynamic
         for _, m in internal_maps
     ):
         return True
@@ -1466,7 +1466,7 @@ def gpu_map_has_explicit_dyn_threadblocks(state: SDFGState, entry: nodes.EntryNo
     Returns True if GPU_Device map has explicit thread-block maps nested within.
     """
     internal_maps = get_internal_scopes(state, entry)
-    if any(m.schedule == dtypes.ScheduleType.GPU_ThreadBlock_Dynamic for _, m in internal_maps):
+    if any(dtypes.is_dynamic_thread_block(m.schedule) for _, m in internal_maps):
         return True
 
     return False

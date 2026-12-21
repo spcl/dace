@@ -2119,7 +2119,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         # condition or assignments of a transition, may read what other threads wrote, also in global memory (e.g., one
         # thread updates a counter after all threads wrote their part, or all threads read a flag one thread set)
         if self._toplevel_schedule == dtypes.ScheduleType.GPU_Device and any(
-            isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+            isinstance(node, nodes.MapEntry) and dtypes.is_static_thread_block(node.map.schedule)
             for node in state.nodes()
         ):
             callsite_stream.write("__syncthreads();", cfg, state.block_id)
@@ -2155,7 +2155,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         for node, graph in dfg_scope.all_nodes_recursive():
             if isinstance(node, nodes.MapEntry):
                 smap = node.map
-                if smap.schedule == dtypes.ScheduleType.GPU_ThreadBlock and has_dynamic_map_inputs(graph, node):
+                if dtypes.is_static_thread_block(smap.schedule) and has_dynamic_map_inputs(graph, node):
                     warnings.warn(
                         "Thread-block map cannot be used with "
                         f'dynamic ranges, switching map "{smap.label}" to '
@@ -2776,7 +2776,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                     "Use `block_size` only if you do not need access to individual "
                     "thread-block threads, or explicit block-level synchronization (e.g., "
                     "`__syncthreads`). Otherwise, use internal maps with the `GPU_Threadblock` or "
-                    "`GPU_ThreadBlock_Dynamic` schedules. For more information, see "
+                    "`GPU_ThreadBlock(dynamic=True)` schedules. For more information, see "
                     "https://spcldace.readthedocs.io/en/latest/optimization/gpu.html"
                 )
 
@@ -2790,7 +2790,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
         # both thread-block map and dynamic thread-block map exist at the same time
         if dims.has_tbmap and has_dtbmap:
             raise NotImplementedError(
-                "GPU_ThreadBlock and GPU_ThreadBlock_Dynamic are currently not supported in the same scope"
+                "Static and dynamic GPU_ThreadBlock maps are currently not supported in the same scope"
             )
 
         if is_persistent:
@@ -3100,7 +3100,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
         # generator)
         callsite_stream.write("{", cfg, state_id, scope_entry)
 
-        if scope_map.schedule == dtypes.ScheduleType.GPU_ThreadBlock_Dynamic:
+        if dtypes.is_dynamic_thread_block(scope_map.schedule):
             if self.backend == "hip":
                 raise NotImplementedError("Dynamic thread-block maps on HIP are currently unsupported")
             if len(scope_map.params) > 1:
@@ -3127,7 +3127,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
             dynmap_state_desc = sdfg.arrays[dynmap_state]
             index_type = dynmap_state_desc.dtype
             is_wide = index_type.bytes > 4
-            template_args = f"{'true' if Config.get_bool('compiler', 'cuda', 'dynamic_map_fine_grained') else 'false'}"
+            template_args = f"{'true' if scope_map.schedule.fine_grained else 'false'}"
             template_args += f", {total_block_size}"
             # The warp size and the index type default to 32 and 32 bits (see ``dynmap.cuh``)
             warp_size = common.gpu_warp_size()
@@ -3460,7 +3460,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                 callsite_stream.write("{", cfg, state_id, scope_entry)
 
         # Generate all index arguments for block
-        if scope_map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+        if dtypes.is_static_thread_block(scope_map.schedule):
             if self._scope_has_collaborative_copy:
                 # Emit post-copy synchronization
                 callsite_stream.write("__syncthreads();", cfg, state_id, scope_entry)
@@ -3552,16 +3552,17 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
             (
                 isinstance(node, dace.nodes.MapEntry)
                 and node != scope_entry
-                and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock_Dynamic
+                and dtypes.is_dynamic_thread_block(node.map.schedule)
             )
             for node in dfg_scope.nodes()
         ):
             subgraphs = dace.sdfg.concurrent_subgraphs(dfg_scope)
             for subdfg in subgraphs:
+                # Static and dynamic thread-block maps do not share a kernel, so these thread-block maps are dynamic
                 components = dace.sdfg.utils.separate_maps(
                     cfg.state(state_id),
                     subdfg,
-                    dtypes.ScheduleType.GPU_ThreadBlock_Dynamic,
+                    dtypes.ScheduleType.GPU_ThreadBlock,
                 )
 
                 for c in components:
@@ -3594,7 +3595,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
         # synchronize the thread-block / grid
         if self._emits_grid_barrier(dfg, scope_entry):
             # Thread-block synchronization
-            if scope_entry.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+            if dtypes.is_static_thread_block(scope_entry.map.schedule):
                 callsite_stream.write("__syncthreads();", cfg, state_id, scope_entry)
             # Grid synchronization (kernel fusion)
             elif (
@@ -3724,7 +3725,12 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
-        if isinstance(node, nodes.MapExit) and node.map.gpu_force_syncthreads:
+        schedule = node.map.schedule
+        if (
+            isinstance(node, nodes.MapExit)
+            and schedule == dtypes.ScheduleType.GPU_ThreadBlock
+            and schedule.force_syncthreads
+        ):
             callsite_stream.write("__syncthreads();", cfg, state_id)
 
         if node.map.schedule == dtypes.ScheduleType.GPU_Device:
@@ -3733,17 +3739,17 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                 if self._kernel_grid_conditions:
                     self._kernel_grid_conditions.pop()
 
-        elif node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
-            # Close block invocation conditions
-            for i in range(len(node.map.params) + len(self._unmapped_block_dims(node.map))):
-                callsite_stream.write("}", cfg, state_id, node)
-
-        elif node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock_Dynamic:
+        elif dtypes.is_dynamic_thread_block(node.map.schedule):
             # Close lambda function
             callsite_stream.write("});", cfg, state_id, node)
             # Close block invocation
             callsite_stream.write("}", cfg, state_id, node)
             return
+
+        elif node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+            # Close block invocation conditions
+            for i in range(len(node.map.params) + len(self._unmapped_block_dims(node.map))):
+                callsite_stream.write("}", cfg, state_id, node)
 
         self._cpu_codegen._generate_MapExit(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
 

@@ -13,11 +13,12 @@ The passes run in this order: ``PrivatizeKernelSharedMemory``, ``LowerDynamicMap
 """
 
 import copy
+import math
 import warnings
 from dataclasses import dataclass, field
 
-from dace import config, dtypes, properties, subsets, symbolic
 from dace import data as dt
+from dace import dtypes, properties, subsets, symbolic
 from dace.codegen import common
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
@@ -143,13 +144,18 @@ class LowerDynamicMapState(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results) -> dict[str, int] | None:
-        fine_grained = config.Config.get_bool("compiler", "cuda", "dynamic_map_fine_grained")
-        elements = dynamic_map_state_elements(fine_grained, gpu_helpers.dynamic_map_block_size())
         added = {}
         for kernel_sdfg, kernel_state, kernel_entry in gpu_helpers.gpu_kernels(sdfg):
-            dynamic_maps = self._dynamic_maps(kernel_sdfg, kernel_state, kernel_state.scope_subgraph(kernel_entry))
+            kernel_scope = kernel_state.scope_subgraph(kernel_entry)
+            dynamic_maps = self._dynamic_maps(kernel_sdfg, kernel_state, kernel_scope)
             if not dynamic_maps:
                 continue
+            # Sized for the thread block of the kernel, and for the fine-grained schedule if a dynamic map uses it
+            block_size = math.prod(
+                int(size) for size in gpu_helpers.kernel_dimensions(kernel_entry, kernel_scope).block_size
+            )
+            fine_grained = any(entry.map.schedule.fine_grained for _, _, entry in dynamic_maps)
+            elements = dynamic_map_state_elements(fine_grained, block_size)
             index_type = common.gpu_dynamic_map_index_type(kernel_sdfg, kernel_state, kernel_entry)
             state_names: dict[SDFG, str] = {}
             for map_sdfg, map_state, map_entry in dynamic_maps:
@@ -178,7 +184,7 @@ class LowerDynamicMapState(ppl.Pass):
     def _dynamic_maps(sdfg: SDFG, state: SDFGState, graph) -> list[tuple[SDFG, SDFGState, nodes.MapEntry]]:
         result = []
         for node in graph.nodes():
-            if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock_Dynamic:
+            if isinstance(node, nodes.MapEntry) and dtypes.is_dynamic_thread_block(node.map.schedule):
                 result.append((sdfg, state, node))
             elif isinstance(node, nodes.NestedSDFG):
                 for nstate in node.sdfg.states():

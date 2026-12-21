@@ -81,8 +81,9 @@ def _one_dimensional(size: dace.symbol) -> dace.SDFG:
     return _gpu(one_dimensional.to_sdfg(simplify=True))
 
 
-def _spmv(step: int = 1) -> dace.SDFG:
-    """A CSR sparse matrix-vector product with 64-bit row pointers, whose inner map is a dynamic thread-block map."""
+def _spmv(step: int = 1, block_size: int = 128, fine_grained: bool = True) -> dace.SDFG:
+    """A CSR sparse matrix-vector product with 64-bit row pointers, whose inner map is a dynamic thread-block map (of
+    the given thread-block size and scheduling)."""
 
     @dace.program
     def spmv(
@@ -100,7 +101,9 @@ def _spmv(step: int = 1) -> dace.SDFG:
     sdfg.apply_gpu_transformations()
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.Sequential:
-            node.map.schedule = dace.ScheduleType.GPU_ThreadBlock_Dynamic
+            node.map.schedule = dace.ScheduleType.GPU_ThreadBlock(
+                dynamic=True, dynamic_block_size=(block_size, 1, 1), fine_grained=fine_grained
+            )
     return sdfg
 
 
@@ -215,7 +218,7 @@ def test_persistent_map():
 
 @pytest.mark.parametrize("step", [1, 2])
 def test_dynamic_map(step: int):
-    code = _cuda_code(_spmv(step), dynamic_map_block_size="64,1,1")
+    code = _cuda_code(_spmv(step, block_size=64))
     # The scheduling state (two arrays of 32 * 32 indices per warp) fits in static shared memory
     assert "__shared__ __align__(16) int64_t __dace_dynmap_state[4096];" in code
     assert "int64_t __dace_dynmap_begin = 0, __dace_dynmap_end = 0;" in code
@@ -238,7 +241,7 @@ def test_dynamic_map_default_types():
     sdfg.apply_gpu_transformations()
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.Sequential:
-            node.map.schedule = dace.ScheduleType.GPU_ThreadBlock_Dynamic
+            node.map.schedule = dace.ScheduleType.GPU_ThreadBlock(dynamic=True)
     code = _cuda_code(sdfg)
     assert "__shared__ __align__(16) int __dace_dynmap_state[8192];" in code
     assert "unsigned int __dace_dynmap_begin = 0, __dace_dynmap_end = 0;" in code
@@ -315,11 +318,8 @@ def test_dynamic_map_with_64bit_row_pointers(fine_grained: bool, block_size: int
     x = rng.random(width, dtype=np.float32)
     b = np.zeros(height, dtype=np.float32)
 
-    with dace.config.temporary_config():
-        dace.config.Config.set("compiler", "cuda", "dynamic_map_fine_grained", value=fine_grained)
-        dace.config.Config.set("compiler", "cuda", "dynamic_map_block_size", value=f"{block_size},1,1")
-        sdfg = _spmv()
-        sdfg(A_row=A_row, A_col=A_col, A_val=A_val, x=x, b=b, H=height, W=width, nnz=A_row[-1])
+    sdfg = _spmv(block_size=block_size, fine_grained=fine_grained)
+    sdfg(A_row=A_row, A_col=A_col, A_val=A_val, x=x, b=b, H=height, W=width, nnz=A_row[-1])
 
     expected = np.array([A_val[A_row[r] : A_row[r + 1]] @ x[A_col[A_row[r] : A_row[r + 1]]] for r in range(height)])
     assert np.allclose(b, expected, rtol=1e-5)

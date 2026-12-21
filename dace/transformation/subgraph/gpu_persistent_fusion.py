@@ -348,8 +348,7 @@ class GPUPersistentKernel(SubgraphTransformation):
             ScheduleType.Default,
             ScheduleType.Sequential,
             ScheduleType.GPU_Device,
-            ScheduleType.GPU_ThreadBlock,
-            ScheduleType.GPU_ThreadBlock_Dynamic,
+            ScheduleType.GPU_ThreadBlock,  # Static or dynamic
         ]
 
         for schedule in [n.map.schedule for n in state.nodes() if isinstance(n, nodes.MapEntry)]:

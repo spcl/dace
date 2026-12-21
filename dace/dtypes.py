@@ -170,15 +170,32 @@ class ScheduleType(ExtensibleAttributeEnum):
         Thread-block code.
 
         ``ScheduleType.GPU_ThreadBlock`` is a template that compares equal to every instance, so it can be used as
-        before; instantiate it to configure the map, e.g., ``ScheduleType.GPU_ThreadBlock(strided=True)``.
+        before; instantiate it to configure the map, e.g., ``ScheduleType.GPU_ThreadBlock(strided=True)``. Since the
+        template also equals a dynamic map, use :func:`is_static_thread_block` and :func:`is_dynamic_thread_block` to
+        tell the two apart.
         """
 
         #: Run the map in strides of the thread block: each thread loops over the iterations ``thread, thread + block
         #: size, ...``, so that the range is independent of the block size (it may be larger, or depend on data).
         #: Lowered before code generation (see ``LowerStridedGPUMaps``).
         strided: bool = False
+        #: Schedule the iterations dynamically, load-balanced among the threads of the block (e.g., for a varying amount
+        #: of work per iteration, as in graph traversal and sparse computation). One-dimensional maps only.
+        dynamic: bool = False
+        #: Thread-block size ``(x, y, z)`` of a kernel whose thread-block maps are all dynamic, unless the kernel
+        #: schedule gives one.
+        dynamic_block_size: tuple[int, ...] = (128, 1, 1)
+        #: Redistribute the combined work of the threads of a warp equally across the warp (fine-grained), rather than
+        #: each warp working only on its own iterations (which may be imbalanced). Dynamic maps only.
+        fine_grained: bool = True
+        #: Synchronize the threads of the block (``__syncthreads()``) after the map.
+        force_syncthreads: bool = False
 
-    GPU_ThreadBlock_Dynamic = auto()  #: Allows rescheduling work within a block
+        def __post_init__(self):
+            # A frozen dataclass sets its fields through ``object.__setattr__``. JSON stores a tuple as a list.
+            object.__setattr__(self, "dynamic_block_size", tuple(int(size) for size in self.dynamic_block_size))
+            if self.strided and self.dynamic:
+                raise ValueError("A thread-block map cannot be both strided and dynamic")
 
     @dataclass(frozen=True)
     class GPU_Persistent(GPUKernelAttributes):
@@ -205,6 +222,12 @@ class ScheduleType(ExtensibleAttributeEnum):
     GPU_Warp = auto()
 
 
+ScheduleType.deprecate_member(
+    "GPU_ThreadBlock_Dynamic",
+    lambda: ScheduleType.GPU_ThreadBlock(dynamic=True),
+    "ScheduleType.GPU_ThreadBlock(dynamic=True)",
+)
+
 GPU_KERNEL_SCHEDULES = [
     ScheduleType.GPU_Device,
     ScheduleType.GPU_Persistent,
@@ -230,9 +253,19 @@ def kernel_attributes(schedule: ScheduleType) -> dict[str, Any]:
 GPU_THREAD_SCHEDULES = [
     ScheduleType.GPU_ThreadBlockCluster,
     ScheduleType.GPU_ThreadBlock,
-    ScheduleType.GPU_ThreadBlock_Dynamic,
     ScheduleType.GPU_Warp,
 ]
+
+
+def is_dynamic_thread_block(schedule: ScheduleType | None) -> bool:
+    """Whether ``schedule`` is a dynamically scheduled thread-block map (``GPU_ThreadBlock(dynamic=True)``)."""
+    return schedule == ScheduleType.GPU_ThreadBlock and schedule.dynamic
+
+
+def is_static_thread_block(schedule: ScheduleType | None) -> bool:
+    """Whether ``schedule`` is a thread-block map that is not dynamically scheduled, whose iterations map to threads."""
+    return schedule == ScheduleType.GPU_ThreadBlock and not schedule.dynamic
+
 
 GPU_SCHEDULES_WITHOUT_CODEGEN = [
     ScheduleType.GPU_Chiplet,
@@ -350,7 +383,6 @@ SCOPEDEFAULT_STORAGE = {
     ScheduleType.GPU_Chiplet: StorageType.GPU_Global,
     ScheduleType.GPU_ThreadBlockCluster: StorageType.GPU_Shared,
     ScheduleType.GPU_ThreadBlock: StorageType.Register,
-    ScheduleType.GPU_ThreadBlock_Dynamic: StorageType.Register,
     ScheduleType.GPU_Warp: StorageType.Register,
     ScheduleType.SVE_Map: StorageType.CPU_Heap,
     ScheduleType.Snitch: StorageType.Snitch_TCDM,
@@ -367,7 +399,6 @@ SCOPEDEFAULT_SCHEDULE = {
     ScheduleType.GPU_Persistent: ScheduleType.GPU_Device,
     ScheduleType.GPU_Device: ScheduleType.GPU_ThreadBlock,
     ScheduleType.GPU_ThreadBlock: ScheduleType.Sequential,
-    ScheduleType.GPU_ThreadBlock_Dynamic: ScheduleType.Sequential,
     ScheduleType.GPU_Chiplet: ScheduleType.GPU_ThreadBlock,
     ScheduleType.GPU_ThreadBlockCluster: ScheduleType.GPU_ThreadBlock,
     ScheduleType.GPU_Warp: ScheduleType.Sequential,
@@ -1805,7 +1836,6 @@ def can_allocate(storage: StorageType, schedule: ScheduleType):
         return schedule in GPU_KERNEL_SCHEDULES + [
             ScheduleType.GPU_ThreadBlockCluster,
             ScheduleType.GPU_ThreadBlock,
-            ScheduleType.GPU_ThreadBlock_Dynamic,
         ]
 
     # The rest (Registers) can be allocated everywhere

@@ -131,12 +131,12 @@ def block_level_pes(state: SDFGState, entry: nodes.ConsumeEntry) -> bool:
     """Whether each PE of a consume scope is a GPU thread block rather than a thread.
 
     That is the case for a device-level consume whose body maps work to the threads of a block
-    (``GPU_ThreadBlock`` or ``GPU_ThreadBlock_Dynamic`` maps): the block pops a chunk together and
+    (static or dynamic ``GPU_ThreadBlock`` maps): the block pops a chunk together and
     its threads share the task.
     """
     if entry.consume.schedule != dtypes.ScheduleType.GPU_Device:
         return False
-    thread_block = (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_ThreadBlock_Dynamic)
+    thread_block = (dtypes.ScheduleType.GPU_ThreadBlock,)  # Static or dynamic
     for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes():
         inner = [node] if not isinstance(node, nodes.NestedSDFG) else [n for n, _ in node.sdfg.all_nodes_recursive()]
         if any(isinstance(n, nodes.MapEntry) and n.map.schedule in thread_block for n in inner):

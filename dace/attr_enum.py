@@ -1,5 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import dataclasses
+import warnings
+from collections.abc import Callable
 from dataclasses import is_dataclass
 from enum import Enum, EnumMeta
 from typing import Any
@@ -43,6 +45,20 @@ class _ExtensibleAttributeEnumMeta(EnumMeta):
             type.__setattr__(cls, member_name, obj)
 
         return cls
+
+    def __getattr__(cls, name: str):
+        # Only called when the name is not found otherwise: a deprecated member resolves to its replacement
+        deprecated = cls.__dict__.get("_deprecated_members")
+        if deprecated is not None and name in deprecated:
+            factory, spelling = deprecated[name]
+            warnings.warn(
+                f"``{cls.__name__}.{name}`` is deprecated; use ``{spelling}`` instead", DeprecationWarning, stacklevel=2
+            )
+            return factory()
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            raise AttributeError(f"type object '{cls.__name__}' has no attribute '{name}'") from None
 
 
 class ExtensibleAttributeEnum(Enum, metaclass=_ExtensibleAttributeEnumMeta):
@@ -307,6 +323,25 @@ class ExtensibleAttributeEnum(Enum, metaclass=_ExtensibleAttributeEnumMeta):
         type.__setattr__(cls, name, obj)
 
         return obj
+
+    @classmethod
+    def deprecate_member(cls, name: str, factory: Callable[[], "ExtensibleAttributeEnum"], spelling: str) -> None:
+        """
+        Keeps a former member name as a deprecated alias, which warns and resolves to another member when accessed as a
+        class attribute (e.g., an instance of a template that replaced it).
+
+        :param name: The former member name.
+        :param factory: Returns the member the name resolves to.
+        :param spelling: How to write the replacement, for the deprecation warning.
+        :raises ValueError: If a member with the given name exists.
+        """
+        if name in cls._member_map_:
+            raise ValueError(f"Member '{name}' exists and cannot be deprecated as an alias")
+        deprecated = cls.__dict__.get("_deprecated_members")
+        if deprecated is None:
+            deprecated = {}
+            type.__setattr__(cls, "_deprecated_members", deprecated)
+        deprecated[name] = (factory, spelling)
 
     @classmethod
     def register_template(cls, name: str, dataclass_type: type):

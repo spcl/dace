@@ -294,16 +294,14 @@ def devicelevel_block_size(
         sdict = state.scope_dict()
         scope = sdict[node]
         while scope is not None:
-            if scope.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+            if dtypes.is_dynamic_thread_block(scope.schedule):
+                # Dynamic thread-block map, use its configured value
+                return scope.schedule.dynamic_block_size
+            elif scope.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
                 return tuple(scope.map.range.size())
             elif scope.schedule == dtypes.ScheduleType.GPU_Device:
                 # No thread-block map, use config default
                 return tuple(int(s) for s in Config.get("compiler", "cuda", "default_block_size").split(","))
-            elif scope.schedule == dtypes.ScheduleType.GPU_ThreadBlock_Dynamic:
-                # Dynamic thread-block map, use configured value
-                from dace.transformation import gpu_helpers  # Avoid import cycle (transformations import the SDFG)
-
-                return gpu_helpers.dynamic_map_block_dims()
 
             scope = sdict[scope]
         # Traverse up nested SDFGs (which may be in states of control flow regions, e.g., branches)

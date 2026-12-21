@@ -47,6 +47,7 @@ ALIASES = [
     ("gpu_grid_strided", True, S.GPU_Device, "grid_strided"),
     ("gpu_grid_strided", True, S.GPU_ThreadBlock, "strided"),
     ("allow_chiplet_threadblock_distribution", False, S.GPU_Device, "chiplet_distribution"),
+    ("gpu_force_syncthreads", True, S.GPU_ThreadBlock, "force_syncthreads"),
 ]
 
 #: Each deprecated map property, with the value it reads as on other schedules and the schedule its error names
@@ -61,6 +62,7 @@ DEFAULTS = [
     ("gpu_maxnreg", 0, "GPU_Device"),
     ("gpu_grid_strided", False, "GPU_Device"),
     ("allow_chiplet_threadblock_distribution", True, "GPU_Device"),
+    ("gpu_force_syncthreads", False, "GPU_ThreadBlock"),
 ]
 
 
@@ -99,6 +101,20 @@ def test_kernel_attributes_carry_over():
     assert persistent != device
     with pytest.raises(ValueError):
         dtypes.kernel_attributes(S.GPU_ThreadBlock)
+
+
+def test_dynamic_thread_block():
+    """The deprecated ``GPU_ThreadBlock_Dynamic`` member warns and resolves to a dynamic thread-block schedule, which the
+    bare ``GPU_ThreadBlock`` template equals: the predicates tell static and dynamic thread-block maps apart."""
+    with pytest.warns(DeprecationWarning):
+        dynamic = S.GPU_ThreadBlock_Dynamic
+    assert dynamic is S.GPU_ThreadBlock(dynamic=True)
+    assert dynamic == S.GPU_ThreadBlock
+    assert dtypes.is_dynamic_thread_block(dynamic) and not dtypes.is_static_thread_block(dynamic)
+    assert dtypes.is_static_thread_block(S.GPU_ThreadBlock) and not dtypes.is_dynamic_thread_block(S.GPU_ThreadBlock)
+    assert not dtypes.is_static_thread_block(S.GPU_Device) and not dtypes.is_dynamic_thread_block(None)
+    with pytest.raises(ValueError, match="both strided and dynamic"):
+        S.GPU_ThreadBlock(strided=True, dynamic=True)
 
 
 @dace.program
@@ -171,6 +187,7 @@ if __name__ == "__main__":
     for default in DEFAULTS:
         test_deprecated_alias_on_other_schedule(*default)
     test_kernel_attributes_carry_over()
+    test_dynamic_thread_block()
     test_persistent_grid_attributes(3)
     test_persistent_grid_attributes(None)
     test_deprecated_collapse_argument()

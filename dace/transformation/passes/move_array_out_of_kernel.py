@@ -107,7 +107,13 @@ def enclosing_entries(
 
 def slicing(entries: list[nodes.EntryNode]) -> list[nodes.MapEntry]:
     """The maps of ``entries`` that give each iteration a slice, outermost first."""
-    return [e for e in reversed(entries) if isinstance(e, nodes.MapEntry) and e.map.schedule in SLICE_SCHEDULES]
+    return [
+        e
+        for e in reversed(entries)
+        if isinstance(e, nodes.MapEntry)
+        and e.map.schedule in SLICE_SCHEDULES
+        and not dtypes.is_dynamic_thread_block(e.map.schedule)
+    ]
 
 
 def make_levels(sdfg: SDFG, state: SDFGState, entries: list[nodes.MapEntry]) -> list[Level]:
