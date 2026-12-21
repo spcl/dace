@@ -269,8 +269,11 @@ def stored(state: SDFGState, edge: Any, reads: bool = False) -> tuple[Any, str |
     return None, sources[0].data.data
 
 
-def nested_store(node: nodes.NestedSDFG, conn: str) -> tuple[Any, Any, bool] | None:
-    """``(index, value, once)`` of the one store ``node``'s body performs into ``conn``, in the caller's names."""
+def nested_store(
+    outer: SDFGState, node: nodes.NestedSDFG, conn: str, reads: bool = False
+) -> tuple[Any, Any, bool] | None:
+    """``(index, value, once)`` of the one store ``node``'s body performs into ``conn``, in the caller's names;
+    ``reads`` as :func:`stored` takes it, each read an element of the container ``outer`` binds to its connector."""
     edges = write_edges(node.sdfg, conn)
     if len(edges) != 1:
         return None
@@ -279,15 +282,54 @@ def nested_store(node: nodes.NestedSDFG, conn: str) -> tuple[Any, Any, bool] | N
         return None
     if enclosing_loops(state, node.sdfg):
         return None
-    what = stored(state, edge)
+    what = stored(state, edge, reads)
     if what is None or what[0] is None:
         return None
     mapping = {symbolic.symbol(k): symbolic.pystr_to_symbolic(str(v)) for k, v in node.symbol_mapping.items()}
     index = symbolic.pystr_to_symbolic(str(edge.data.subset[0][0]))
     value = what[0]
-    if any(str(s) not in node.symbol_mapping for s in set(index.free_symbols) | set(value.free_symbols)):
+    loads = value.atoms(symbolic.Subscript)
+    names = {str(s) for s in index.free_symbols | value.free_symbols} - {str(load.args[0]) for load in loads}
+    if any(name not in node.symbol_mapping for name in names):
         return None
-    return index.subs(mapping), value.subs(mapping), runs_once(state, node.sdfg)
+    bound = {load: outer_element(outer, node, load, mapping) for load in loads}
+    if None in bound.values():
+        return None
+    # The loads leave before the symbols are renamed: an outer element is in the caller's names already
+    held = {load: symbolic.symbol(f"__load_{position}") for position, load in enumerate(bound)}
+    value = value.xreplace(held).subs(mapping).xreplace({held[load]: element for load, element in bound.items()})
+    return index.subs(mapping), value, runs_once(state, node.sdfg)
+
+
+def outer_element(outer: SDFGState, node: nodes.NestedSDFG, load: Any, mapping: dict[Any, Any]) -> Any | None:
+    """The element of the caller's container that ``load``, a read of a connector of ``node``, reads."""
+    conn = str(load.args[0])
+    edges = [e for e in outer.in_edges(node) if e.dst_conn == conn]
+    if len(edges) != 1 or edges[0].data.is_empty() or any(writes(state, conn) for state in node.sdfg.states()):
+        return None
+    memlet = edges[0].data
+    inner, desc = node.sdfg.arrays[conn], outer.sdfg.arrays[memlet.data]
+    begins = [r[0] for r in memlet.subset.ndrange()]
+    strides = [symbolic.pystr_to_symbolic(str(stride)).subs(mapping) for stride in inner.strides]
+    if len(begins) != len(load.args) - 1 or len(strides) != len(desc.strides):
+        return None
+    if any(symbolic.simplify(a - b) != 0 for a, b in zip(strides, desc.strides, strict=True)):
+        return None
+    index = [symbolic.simplify(b + i.subs(mapping)) for b, i in zip(begins, load.args[1:], strict=True)]
+    return symbolic.pystr_to_symbolic(f"{memlet.data}[{', '.join(str(i) for i in index)}]")
+
+
+def constant_element(chain: list[ControlFlowBlock], state: SDFGState, name: str) -> Any | None:
+    """The integer the single-element transient ``name`` holds once ``state`` runs: its one store in the SDFG writes
+    that constant, in ``state`` or in a state of ``chain``, which runs before it on every path."""
+    desc = state.sdfg.arrays.get(name)
+    if desc is None or not desc.transient or desc.total_size != 1:
+        return None
+    edges = write_edges(state.sdfg, name)
+    if len(edges) != 1 or edges[0][1].data.wcr is not None or edges[0][0] not in (state, *chain):
+        return None
+    what = stored(*edges[0])
+    return what[0] if what is not None and what[0] is not None and what[0].is_Integer else None
 
 
 def iteration_store(block: ControlFlowBlock, name: str, reads: bool = False) -> Store | None:
@@ -321,7 +363,7 @@ def iteration_store(block: ControlFlowBlock, name: str, reads: bool = False) -> 
     param = entry.map.params[0]
     bounds = entry.map.range[0]
     if isinstance(node, nodes.NestedSDFG):
-        found = nested_store(node, inner.src_conn)
+        found = nested_store(state, node, inner.src_conn, reads)
         if found is None:
             return None
         index, value, once = found
@@ -774,6 +816,13 @@ def scan_segments(
         if value is None:
             return None
         store = store._replace(value=value)
+    # A step an iteration starts from may be one constant hoisted out of the loop
+    constants = {
+        load: constant
+        for load in store.value.atoms(symbolic.Subscript)
+        if (constant := constant_element(chain, state, str(load.args[0]))) is not None
+    }
+    store = store._replace(value=store.value.xreplace(constants))
     # A width reads only containers nothing in the SDFG writes, so it means the same wherever the fact is used
     loads = {str(load.args[0]) for load in store.value.atoms(symbolic.Subscript)}
     sdfg = state.sdfg
@@ -1428,7 +1477,7 @@ def stored_value(state: SDFGState, edge: Any, clamps: bool = False) -> Any | Non
         constant = integer_constant(repr(node.value))
         return None if node.value_edge(state) is not None or constant is None else sympy.Integer(constant)
     if isinstance(node, nodes.NestedSDFG):
-        nested = nested_store(node, inner.src_conn)
+        nested = nested_store(state, node, inner.src_conn)
         value = None if nested is None else nested[1]
     else:
         text = assignment_value(node) if isinstance(node, nodes.Tasklet) and not node.in_connectors else None
