@@ -3420,6 +3420,7 @@ class SDFG(ControlFlowRegion):
                 states.append(state)  # Nodes have changed. Check state again
 
     def load_external_nsdfgs(self) -> "SDFG":
+        """Ensure external nested SDFGs are loaded."""
         for _ in self.all_sdfgs_recursive(load_ext=True):
             pass
         return self
