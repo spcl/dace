@@ -150,7 +150,7 @@ def nested_store_covers(nested: nodes.NestedSDFG) -> bool:
     return True
 
 
-def store_guard_exprs(state: SDFGState) -> list[Any] | None:
+def store_guard_exprs(state: SDFGState) -> list[symbolic.SymbolicType] | None:
     """Expressions that must be ``>= 0`` for ``state`` to execute: its single incoming edge's ``>=`` condition.
 
     ``None`` for several predecessors, a conditional ancestor or an unparsable condition; a start block has none.
@@ -178,7 +178,7 @@ def store_guard_exprs(state: SDFGState) -> list[Any] | None:
     return [symbolic.simplify(parsed.lhs - parsed.rhs)]
 
 
-def nested_covers_reads(leaf: Any, desc: data.Array, reads: Reads, container: str) -> bool:
+def nested_covers_reads(leaf: MultiConnectorEdge[Memlet], desc: data.Array, reads: Reads, container: str) -> bool:
     """Whether the nest behind ``leaf`` stores every read of ``container`` under read-implied guards."""
     nested = leaf.src
     child = nested.sdfg
@@ -207,7 +207,7 @@ def nested_covers_reads(leaf: Any, desc: data.Array, reads: Reads, container: st
         return False
     facts = child.facts()
     mapped = set(nested.symbol_mapping)
-    stores: list[tuple[subsets.Range, list[Any], set[int]]] = []
+    stores: list[tuple[subsets.Range, list[symbolic.SymbolicType], set[int]]] = []
     for state in child.states():
         region = state.parent_graph
         in_loop = False
@@ -263,7 +263,7 @@ def nested_covers_reads(leaf: Any, desc: data.Array, reads: Reads, container: st
     return True
 
 
-def nested_leaf_covers(leaf: Any, desc: data.Array, reads: Reads | None, container: str) -> bool:
+def nested_leaf_covers(leaf: MultiConnectorEdge[Memlet], desc: data.Array, reads: Reads | None, container: str) -> bool:
     """Whether the writer ending in ``leaf`` stores what it routes: a straight-line nest always, a looped nest only
     for the reads its stores cover under read-implied guards."""
     if leaf.data.dynamic:
@@ -691,7 +691,7 @@ def recurrence_leaves(state: SDFGState, name: str, desc: data.Array) -> Kept | N
     return None
 
 
-def read_before(subset: Range, axis: int, index: Any, offset: Any) -> bool:
+def read_before(subset: Range, axis: int, index: symbolic.SymbolicType, offset: symbolic.SymbolicType) -> bool:
     """Whether ``subset`` reads ``axis`` at one row ``index + d`` with ``d`` a number below ``offset``."""
     begin, end = subset.ranges[axis][0], subset.ranges[axis][1]
     if begin != end:
@@ -891,7 +891,7 @@ def drop_writer(state: SDFGState, writer: nodes.Node) -> None:
     state.remove_nodes_from([node for node in found if node in state.nodes()])
 
 
-def same(a: Any, b: Any) -> bool:
+def same(a: symbolic.SymbolicType, b: symbolic.SymbolicType) -> bool:
     """Whether two index expressions are provably one value (no sign assumptions: an index may be 0)."""
     return symbolic.equal(a, b, is_length=False) is True
 
@@ -911,7 +911,7 @@ def enclosing_loops(state: SDFGState, loop: LoopRegion) -> list[LoopRegion] | No
 
 def swept_interval(
     begin: symbolic.SymbolicType, end: symbolic.SymbolicType, loops: list[LoopRegion]
-) -> tuple[Any, Any] | None:
+) -> tuple[symbolic.SymbolicType, symbolic.SymbolicType] | None:
     """The interval ``[begin, end]`` of one axis covers over the unit-stride ``loops``: a ``c + v`` index sweeps
     ``[c + start, c + last]``, a ``c - v`` one ``[c - last, c - start]``; an axis naming no loop variable is itself.
     Anything else is ``None``."""
@@ -937,7 +937,7 @@ def swept_interval(
 def tiles_every_iteration(loop: LoopRegion, name: str, desc: data.Data) -> bool:
     """Whether the unconditional writes of ``name`` in one iteration of ``loop`` cover all of it: every axis whole but
     one, along which some of the swept intervals chain from 0 to its extent."""
-    intervals: dict[int, list[tuple[Any, Any]]] = {}
+    intervals: dict[int, list[tuple[symbolic.SymbolicType, symbolic.SymbolicType]]] = {}
     for state in [block for block in loop.all_control_flow_blocks() if isinstance(block, SDFGState)]:
         accesses = [n for n in state.data_nodes() if n.data == name]
         if not accesses:
