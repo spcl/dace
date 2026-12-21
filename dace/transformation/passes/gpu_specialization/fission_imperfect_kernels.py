@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Split a map whose body is per-iteration work beside an inner map into one kernel per part.
 
 The canonical form fuses ``for i: s[i] = f(y[i]); for j: c[i, j] = g(a[i, j])`` into one ``i`` map around the work
@@ -22,6 +23,7 @@ from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow import MapCollapse, MapFission
+from dace.transformation.passes.gpu_specialization.block_tile_kernels import coalesced_by_the_kernel
 from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import (
     rewire_forwarded,
     sink_node,
@@ -41,8 +43,21 @@ def imperfect(state: SDFGState, entry: nodes.MapEntry) -> bool:
         return False
     exit_node = state.exit_node(entry)
     members = set(children)
+    # A zero fill stays with the inner map folding into it when one block per row keeps the sum on chip (a row
+    # kernel) or each thread walks a one-axis fold itself (the kernel's threads coalesce it, GEMM's ``k``). A fold over
+    # several axes splits off as a kernel of its own that takes the lanes.
+    inner_entries = [n for n in children if isinstance(n, nodes.MapEntry)]
+    keeps_fold = len(entry.map.params) == 1 or all(
+        len(inner.map.params) == 1 and coalesced_by_the_kernel(state, entry, inner) for inner in inner_entries
+    )
+    folded = (
+        {e.data.data for x in inner_exits for e in state.out_edges(x) if not e.data.is_empty()} if keeps_fold else set()
+    )
     leaving = [
-        n for n in children if isinstance(n, nodes.Tasklet) and any(e.dst is exit_node for e in state.out_edges(n))
+        n
+        for n in children
+        if isinstance(n, nodes.Tasklet)
+        and any(e.dst is exit_node and e.data.data not in folded for e in state.out_edges(n))
     ]
     return bool(leaving) and not any(reaches(state, x, n, members) for x in inner_exits for n in leaving)
 

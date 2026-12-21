@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CoarsenKernelThreads gives every thread of a kernel several consecutive elements of one axis.
 
 The structural checks need no GPU; the numeric one runs on the device, at sizes the factor does not divide.
@@ -34,18 +35,29 @@ def canonical_gpu(name: str) -> dace.SDFG:
     return sdfg
 
 
+def kernel_axes(sdfg: dace.SDFG) -> list[str]:
+    """The parameters of the one kernel, outermost first: canonicalization names them, so the tests read them."""
+    (kernel,) = [
+        n
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dtypes.ScheduleType.GPU_Device
+    ]
+    return kernel.map.params
+
+
 def test_the_outer_axis_becomes_a_serial_loop_of_each_thread():
     """By default the outermost parameter (not threadIdx.x) is tiled; the grid keeps the launch properties and the
     tile is a Sequential map."""
     sdfg = canonical_gpu("coarsen_default")
     (kernel,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    outer, inner = kernel_axes(sdfg)
     kernel.map.instrument = dtypes.InstrumentationType.GPU_Events
     block = list(kernel.map.gpu_block_size or [])
-    assert CoarsenKernelThreads(factor=4).apply_pass(sdfg, {}) == {kernel.map.label: {"i": 4}}
+    assert CoarsenKernelThreads(factor=4).apply_pass(sdfg, {}) == {kernel.map.label: {outer: 4}}
     entries = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
     grid = next(e for e in entries if e.map.schedule == dtypes.ScheduleType.GPU_Device)
-    tile = next(e for e in entries if e.map.params == ["i"])
-    assert grid.map.params == ["c_i", "j"] and str(grid.map.range[0][2]) == "4"
+    tile = next(e for e in entries if e.map.params == [outer])
+    assert grid.map.params == [f"c_{outer}", inner] and str(grid.map.range[0][2]) == "4"
     assert tile.map.schedule == dtypes.ScheduleType.Sequential
     assert list(grid.map.gpu_block_size or []) == block
     assert grid.map.instrument == dtypes.InstrumentationType.GPU_Events
@@ -55,10 +67,11 @@ def test_the_outer_axis_becomes_a_serial_loop_of_each_thread():
 
 def test_a_named_parameter_is_coarsened_and_factor_one_changes_nothing():
     sdfg = canonical_gpu("coarsen_named")
+    inner = kernel_axes(sdfg)[-1]
     assert CoarsenKernelThreads(factor=1).apply_pass(sdfg, {}) is None
     with pytest.raises(ValueError, match=r"coarsened no kernel along \['x'\]"):
         CoarsenKernelThreads(factor=4, parameter="x").apply_pass(sdfg, {})
-    assert list(CoarsenKernelThreads(factor=4, parameter="j").apply_pass(sdfg, {}).values()) == [{"j": 4}]
+    assert list(CoarsenKernelThreads(factor=4, parameter=inner).apply_pass(sdfg, {}).values()) == [{inner: 4}]
 
 
 def test_named_factors_on_a_kernel_finalize_tiled_into_thread_blocks_raise():
@@ -89,11 +102,12 @@ def test_named_factors_on_a_vectorized_kernel_raise():
 
 def test_two_parameters_are_coarsened_into_a_tile_per_thread():
     sdfg = canonical_gpu("coarsen_2d")
-    assert list(CoarsenKernelThreads(factors={"i": 3, "j": 2}).apply_pass(sdfg, {}).values()) == [{"i": 3, "j": 2}]
+    i, j = kernel_axes(sdfg)
+    assert list(CoarsenKernelThreads(factors={i: 3, j: 2}).apply_pass(sdfg, {}).values()) == [{i: 3, j: 2}]
     entries = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
     grid = next(e for e in entries if e.map.schedule == dtypes.ScheduleType.GPU_Device)
     tile = next(e for e in entries if e.map.schedule == dtypes.ScheduleType.Sequential)
-    assert grid.map.params == ["c_i", "c_j"] and tile.map.params == ["i", "j"]
+    assert grid.map.params == [f"c_{i}", f"c_{j}"] and tile.map.params == [i, j]
     sdfg.validate()
 
 
@@ -109,20 +123,22 @@ def test_a_factor_past_a_constant_extent_stays_in_bounds():
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
     finalize_for_target(sdfg, "gpu", gpu=GPUSpecializationOptions(auto_specialize=False, coarsen_factor=1))
+    species = kernel_axes(sdfg)[0]
     applied = CoarsenKernelThreads(factor=64).apply_pass(sdfg, {})
     propagate_memlets_sdfg(sdfg)
     sdfg.validate()
-    assert list(applied.values()) == [{"s": 5}]
+    assert list(applied.values()) == [{species: 5}]
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("factors", [{"i": 6}, {"j": 6}, {"i": 6, "j": 2}])
-def test_coarsened_kernels_compute_what_numpy_does(factors):
+@pytest.mark.parametrize("axis_factors", [{0: 6}, {1: 6}, {0: 6, 1: 2}])
+def test_coarsened_kernels_compute_what_numpy_does(axis_factors):
     import cupy as cp
 
     m, n = 37, 1013
-    sdfg = canonical_gpu("coarsen_numeric_" + "_".join(f"{p}{f}" for p, f in factors.items()))
-    CoarsenKernelThreads(factors=factors).apply_pass(sdfg, {})
+    sdfg = canonical_gpu("coarsen_numeric_" + "_".join(f"{a}{f}" for a, f in axis_factors.items()))
+    axes = kernel_axes(sdfg)
+    CoarsenKernelThreads(factors={axes[a]: f for a, f in axis_factors.items()}).apply_pass(sdfg, {})
     rng = np.random.default_rng(0)
     w, a = rng.random(n), rng.random((m, n))
     b = cp.zeros((m, n))

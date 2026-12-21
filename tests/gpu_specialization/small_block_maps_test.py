@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A block map over a small extent (a literal, or symbols declared ``SMALL``), or one the caller made sequential, stays
 a host map around the kernels of its body; a block map over a symbolic count stays the grid."""
 
@@ -76,13 +77,15 @@ def test_a_block_dimension_of_a_map_without_inner_maps_stays_in_the_one_kernel()
     assert not hosts, "a host map around the kernel"
     assert len(kernels(sdfg)) == 1
     (kernel,) = kernels(sdfg)
-    assert kernel.map.params == ["jk"]
+    assert kernel.map.range.size() == [K]
     inner = [
         entry
         for entry, state in sdfg.all_nodes_recursive()
         if isinstance(entry, dace.nodes.MapEntry) and is_devicelevel_gpu(state.sdfg, state, entry)
     ]
-    assert [(entry.map.params, entry.map.schedule) for entry in inner] == [(["jb"], dtypes.ScheduleType.Sequential)]
+    (block_map,) = inner
+    assert block_map.map.schedule == dtypes.ScheduleType.Sequential
+    assert {str(free) for free in block_map.map.range.free_symbols} == {"lo", "hi"}
 
 
 def test_a_block_dimension_of_undeclared_scale_stays_in_the_grid():

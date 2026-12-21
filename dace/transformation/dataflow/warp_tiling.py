@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 import numpy as np
@@ -51,6 +52,12 @@ def accumulator_source(state: SDFGState, inner_map: nodes.MapEntry, data: str) -
     if len(last) == 1:
         return last[0]
     return state.add_read(data)
+
+
+def owns_element(kernel: nodes.MapEntry, memlet: Memlet) -> bool:
+    """Whether every parameter of ``kernel`` is a whole index of one dimension of ``memlet`` (one element each)."""
+    indices = {str(begin) for begin, end, step in memlet.subset.ranges if begin == end}
+    return memlet.subset.num_elements() == 1 and all(param in indices for param in kernel.map.params)
 
 
 @properties.make_properties
@@ -156,12 +163,18 @@ class WarpTiling(xf.SingleStateTransformation):
 
             # If has WCR, add warp-collaborative reduction on outputs
             for out_edge in nstate.out_edges(inner_map_exit):
-                dst = nstate.memlet_path(out_edge)[-1].dst
-                # Skip edges going out of the map, and ordering edges into a tasklet: no data to reduce
-                if not isinstance(dst, nodes.AccessNode) or not xfh.contained_in(nstate, dst, new_me):
+                path = nstate.memlet_path(out_edge)
+                dst = path[-1].dst
+                # Skip ordering edges into a tasklet: no data to reduce
+                if not isinstance(dst, nodes.AccessNode):
                     continue
-                if dst.desc(nsdfg).storage == dtypes.StorageType.GPU_Global:
+                leaves = not xfh.contained_in(nstate, dst, new_me)
+                if not leaves and dst.desc(nsdfg).storage == dtypes.StorageType.GPU_Global:
                     # Skip shared memory
+                    continue
+                # An element only this kernel iteration writes may leave the kernel: the block folds it, and the
+                # plain write below races with no other block
+                if leaves and (nstate is not graph or not owns_element(me, out_edge.data)):
                     continue
                 if out_edge.data.wcr is not None:
                     ctype = nsdfg.arrays[out_edge.data.data].dtype.ctype
@@ -194,13 +207,13 @@ class WarpTiling(xf.SingleStateTransformation):
 
                         functor = block_redop(redtype, ctype)
                         if self.warp_size == 32 and not self.block_collective:
-                            code = f"__out = {functor}(__acc, dace::warpReduce<{credtype}, {ctype}>::reduce(__a));"
+                            code = f"{ctype} __start = __acc;\n__out = {functor}(__start, dace::warpReduce<{credtype}, {ctype}>::reduce(__a));"
                         else:
                             total = f"__lanes_{name}"
                             code = (
-                                f"{ctype} {total};\n"
+                                f"{ctype} __start = __acc;\n{ctype} {total};\n"
                                 + block_allreduce_code(name, ctype, self.warp_size, "__a", functor, total)
-                                + f"\n__out = {functor}(__acc, {total});"
+                                + f"\n__out = {functor}(__start, {total});"
                             )
                         wrt = nstate.add_tasklet(
                             "lanereduce", {"__a": None, "__acc": None}, {"__out"}, code, dtypes.Language.CPP
@@ -208,14 +221,27 @@ class WarpTiling(xf.SingleStateTransformation):
                         nstate.add_edge(newnode, None, wrt, "__a", Memlet(name))
                         acc_memlet = copy.deepcopy(out_edge.data)
                         acc_memlet.wcr = None
-                        nstate.add_edge(
-                            accumulator_source(nstate, nmap, out_edge.data.data), None, wrt, "__acc", acc_memlet
-                        )
+                        if leaves:
+                            # The value the kernel's earlier code (a zero fill) left, read through both scopes
+                            nstate.add_memlet_path(
+                                nstate.add_read(out_edge.data.data),
+                                me,
+                                new_me,
+                                wrt,
+                                dst_conn="__acc",
+                                memlet=acc_memlet,
+                            )
+                        else:
+                            nstate.add_edge(
+                                accumulator_source(nstate, nmap, out_edge.data.data), None, wrt, "__acc", acc_memlet
+                            )
                         # Every lane writes its fold once: a plain element write, a value connector even into a
                         # length-1 array (a dynamic one would infer a pointer)
                         out_edge.data.wcr = None
                         out_edge.data.dynamic = False
-                        nstate.add_edge(wrt, "__out", out_edge.dst, None, out_edge.data)
+                        for outer in path[1:]:
+                            outer.data.wcr = None
+                        nstate.add_edge(wrt, "__out", out_edge.dst, out_edge.dst_conn, out_edge.data)
                     else:  # More than one element: mapped tasklet
                         # Could be a parallel summation
                         # TODO(later): Check if reduction
