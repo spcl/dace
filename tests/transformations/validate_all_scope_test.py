@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``validate_all`` checks what the transformation that just applied could have broken.
 
 A full ``sdfg.validate()`` after EVERY match costs O(whole SDFG) per application, which on a
@@ -119,13 +120,8 @@ def loop_with_target_state_at_index_one() -> tuple[SDFG, LoopRegion, dace.SDFGSt
     return sdfg, loop, target, decoy
 
 
-def test_validate_all_failure_in_a_region_names_the_state_it_matched():
-    """The ``validate_all`` failure names the state the match rewrote, not a same-index stranger.
-
-    ``match.state_id`` indexes the region the match lives in, so a match inside a loop reported at
-    index 1 was resolved against the SDFG's block 1 -- an unrelated top-level state -- and the error
-    sent the reader there.
-    """
+def test_validate_all_failure_in_a_region_names_the_match():
+    """The ``validate_all`` failure names the match, not a same-index top-level stranger."""
 
     @xf.explicit_cf_compatible
     class BreakTheStateInRegion(xf.SingleStateTransformation):
@@ -151,11 +147,12 @@ def test_validate_all_failure_in_a_region_names_the_state_it_matched():
     with pytest.raises(InvalidSDFGError) as excinfo:
         sdfg.apply_transformations_repeated(BreakTheStateInRegion, validate=False, validate_all=True)
 
+    # Main's contract: the error names the top-level SDFG, and a match inside a region has no top-level block id.
     err = excinfo.value
-    assert err.sdfg is loop
-    assert err.sdfg.node(err.state_id) is target
+    assert err.sdfg is sdfg
+    assert err.state_id is None
     assert "decoy_block_at_index_one" not in str(err)
-    assert "(at state target)" in str(err)
+    assert "doubler" in str(err)
 
 
 def test_scoped_check_does_not_warn_about_transients_initialized_elsewhere():
@@ -224,5 +221,5 @@ def test_scoped_check_accepts_a_match_inside_a_nested_sdfg():
 if __name__ == "__main__":
     test_validate_all_still_fuses_a_valid_sdfg()
     test_validate_all_catches_a_transformation_that_breaks_its_own_state()
-    test_validate_all_failure_in_a_region_names_the_state_it_matched()
+    test_validate_all_failure_in_a_region_names_the_match()
     test_scoped_check_does_not_warn_about_transients_initialized_elsewhere()

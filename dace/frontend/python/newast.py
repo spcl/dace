@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import collections.abc
 import contextvars
@@ -3167,8 +3168,13 @@ class ProgramVisitor(ExtNodeVisitor):
             # ``None`` is represented by a placeholder symbol in symbolic expressions (e.g., ``B is None``)
             if astr == "NoneSymbol":
                 continue
-            # Check for undefined variables
-            if astr not in self.defined and not ("." in astr and astr in self.sdfg.arrays):
+            # Check for undefined variables. A declared SDFG symbol counts as defined: scalar-to-symbol promotion
+            # declares ``__sym_<scalar>`` without touching the visitor's scope.
+            if (
+                astr not in self.defined
+                and astr not in self.sdfg.symbols
+                and not ("." in astr and astr in self.sdfg.arrays)
+            ):
                 raise DaceSyntaxError(self, node, f'Undefined variable "{atom}"')
             # Add to global SDFG symbols if not a scalar
             if astr not in self.sdfg.symbols and astr not in self.variables and astr not in self.sdfg.arrays:

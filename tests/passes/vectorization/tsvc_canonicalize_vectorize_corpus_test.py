@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Full TSVC corpus: canonicalize -> vectorize, value-preserving.
 
 For every TSVC kernel the test:
@@ -59,7 +60,6 @@ UNTILED_KERNELS = frozenset(
         "s176_d_single",
         "s2111_d_single",
         "s232_d_single",
-        "s258_d_single",
         "s3110_d_single",
         "s3112_d_single",
         "s311_d_single",

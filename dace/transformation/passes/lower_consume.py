@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lowers consume scopes to maps over processing elements whose bodies loop popping chunks."""
 
 import copy
@@ -294,7 +295,25 @@ def lower_consume(sdfg: SDFG, state: SDFGState, entry: nodes.ConsumeEntry) -> no
             _connect_condition_input(sdfg, state, map_entry, nsdfg_node, name)
 
     _build_pe_loop(nsdfg, consume, inner_stream, chunk, chunk_desc, block_pes)
+    if not stream_desc.transient:
+        write_stream_through_parents(sdfg, stream_name)
     return map_entry
+
+
+def write_stream_through_parents(sdfg: SDFG, name: str) -> None:
+    """Gives every nested SDFG node enclosing ``sdfg`` an output connector for the stream ``sdfg`` now pops from."""
+    nsdfg_node = sdfg.parent_nsdfg_node
+    if nsdfg_node is None or name in nsdfg_node.out_connectors:
+        return
+    state = sdfg.parent
+    in_edge = next(e for e in state.in_edges(nsdfg_node) if e.dst_conn == name)
+    path = state.memlet_path(in_edge)
+    outer_name = path[0].data.data
+    memlet = Memlet(data=outer_name, subset=copy.deepcopy(path[0].data.subset), dynamic=True)
+    exits = [state.exit_node(e.dst) for e in reversed(path) if isinstance(e.dst, nodes.EntryNode)]
+    nsdfg_node.add_out_connector(name, force=True)
+    state.add_memlet_path(nsdfg_node, *exits, state.add_write(outer_name), src_conn=name, memlet=memlet)
+    write_stream_through_parents(state.sdfg, outer_name)
 
 
 def _connect_condition_input(
