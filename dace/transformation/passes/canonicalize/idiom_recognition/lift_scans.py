@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """One scan lift over a carried value: every loop prefix a later iteration reads becomes a scan.
 
 A loop whose carried value is read inside the loop (each iteration needs the prefix) becomes ONE of: a `Scan` node
@@ -288,7 +289,7 @@ def scan_node(loop: LoopRegion) -> tuple[StateScan, StepSlice] | None:
     chain = straight_chain(loop)
     if chain is None:
         return None
-    carried = list(dict.fromkeys([*carried_symbols(loop, chain), *carried_scalars(loop, chain)]))
+    carried = list(dict.fromkeys([*carried_symbols(loop, chain), *carried_scalars(loop)]))
     reductions = {name for name in carried if is_reduction(loop, name)}
     steps = [
         step
