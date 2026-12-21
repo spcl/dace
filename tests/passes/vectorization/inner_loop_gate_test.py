@@ -175,12 +175,13 @@ def test_conditional_over_the_tiled_param_is_refused_by_the_branch_gate():
 #: remainder map each.
 REAL_KERNEL_SHAPES = {
     # The shift composites (adi's and deriche's multi-output recurrence tasklets) now decompose into tile ops, so
-    # every sweep map tiles with a remainder map and its loop is replicated per map.
+    # every sweep map tiles with a remainder map and its loop is replicated per map. Normalization lowers every map to
+    # loops and ParallelizeLoops raises them again, so the maps carry the raised loops' labels.
     "adi": (
         [
-            ("_numpy_full__map", "CPU_Multicore", 8, True),
-            ("_numpy_full__map__tile_main", "CPU_Multicore", 8, True),
             ("single_state_body_0_map", "CPU_Multicore", 8, True),
+            ("single_state_body_0_map", "CPU_Multicore", 8, True),
+            ("single_state_body_0_map__tile_main", "CPU_Multicore", 8, True),
             ("single_state_body_0_map__tile_main", "CPU_Multicore", 8, True),
             ("single_state_body_1_map", "CPU_Multicore", 8, True),
             ("single_state_body_1_map__tile_main", "CPU_Multicore", 8, True),
@@ -203,14 +204,14 @@ REAL_KERNEL_SHAPES = {
     ),
     "deriche": (
         [
-            ("comp_iout", "CPU_Multicore", 8, True),
-            ("comp_iout2", "CPU_Multicore", 8, True),
-            ("comp_iout2__tile_main", "CPU_Multicore", 8, True),
-            ("comp_iout__tile_main", "CPU_Multicore", 8, True),
             ("single_state_body_0_map", "CPU_Multicore", 8, True),
             ("single_state_body_0_map__tile_main", "CPU_Multicore", 8, True),
             ("single_state_body_1_map", "CPU_Multicore", 8, True),
             ("single_state_body_1_map__tile_main", "CPU_Multicore", 8, True),
+            ("single_state_body_3_map", "CPU_Multicore", 8, True),
+            ("single_state_body_3_map__tile_main", "CPU_Multicore", 8, True),
+            ("single_state_body_4_map", "CPU_Multicore", 8, True),
+            ("single_state_body_4_map__tile_main", "CPU_Multicore", 8, True),
         ],
         [
             "_loop_it_1",
