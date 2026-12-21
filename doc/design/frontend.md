@@ -63,15 +63,15 @@ The Python frontend preprocessing pipeline in `preprocessing.py` includes:
 
 ### 1.4 Negative Subscripts
 
-Python's negative indexing exists only in the Python frontend. When the memlet parser reads a subscript, it rewrites
-every index or slice bound it can prove negative into an explicit one against that dimension's extent: `a[-2]` becomes
-`a[N-2]`, `a[:-1]` becomes `a[0:N-1]`, `a[-3:]` becomes `a[N-3:N]`. Reads, assignments, augmented assignments, views and
-constant index lists all go through this rewrite. As in Python, a slice bound below `-N` clamps to the start, and an
-index below `-N` is an `IndexError` at parse time. Negative steps keep their reading.
+Python's negative indexing exists only in the Python frontend, and only for constants. When the memlet parser reads a
+subscript, it rewrites each negative constant index or slice bound into an explicit one against that dimension's
+extent: `a[-2]` becomes `a[N-2]`, `a[:-1]` becomes `a[0:N-1]`, `a[-3:]` becomes `a[N-3:N]`. Reads, assignments,
+augmented assignments, views and constant index lists all go through this rewrite. As in Python, a slice bound below
+`-N` clamps to the start, and an index below `-N` is an `IndexError` at parse time. Negative steps keep their reading.
 
-The SDFG has no wraparound. An index whose sign the frontend cannot prove keeps its spelling, and a negative value at
-run time is out of bounds. Passes and code generation never emulate Python indexing. A `%` the program wrote is
-ordinary arithmetic.
+The SDFG has no wraparound. An index with a symbol in it (`a[-k]`, `a[i-1]`) keeps its spelling whatever its sign,
+and a negative value at run time is out of bounds. Validation rejects a subset bound that the facts prove negative.
+Passes and code generation never emulate Python indexing. A `%` the program wrote is ordinary arithmetic.
 
 ## 2. Proposed Architecture
 

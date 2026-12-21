@@ -90,7 +90,7 @@ def in_map_and_loop(a: dace.float64[N, N], b: dace.float64[N, N]):
     for i in dace.map[0:N]:
         b[i, -1] = a[i, -2] + a[-1, i]
     for j in range(1, N):
-        b[-j, 0] = a[-1, :-1][j - 1]
+        b[j, 0] = a[-1, :-1][j - 1] + a[-j - 1 + N, -1]
 
 
 def test_inside_map_and_loop():
@@ -99,7 +99,7 @@ def test_inside_map_and_loop():
     for i in range(6):
         ref[i, -1] = a[i, -2] + a[-1, i]
     for j in range(1, 6):
-        ref[-j, 0] = a[-1, :-1][j - 1]
+        ref[j, 0] = a[-1, :-1][j - 1] + a[-j - 1, -1]
     in_map_and_loop(a, b)
     assert np.array_equal(b, ref)
 
