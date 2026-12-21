@@ -134,7 +134,10 @@ def run_sdfg(
         keep = leave.add_tasklet("keep", {}, {"out": None}, f"out = {node.state}")
         leave.add_edge(keep, "out", leave.add_write(sink), None, Memlet(f"{sink}[{index}]"))
     chain(inner, [entry, loop, leave])
-    inner.out_edges(entry)[0].data.assignments[node.state] = seed
+    if node.state in step.arrays:
+        entry.add_tasklet("seed_state", {}, {}, f"{node.state} = {seed}")
+    else:
+        inner.out_edges(entry)[0].data.assignments[node.state] = seed
     inner.reset_cfg_list()
     return inner
 

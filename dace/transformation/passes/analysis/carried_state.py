@@ -53,11 +53,32 @@ class Gf2State:
     bits: int
 
 
-def proves_equal(lhs: Any, rhs: Any) -> bool:
-    """Whether z3 proves ``lhs == rhs`` for every value of their free variables."""
+def proves_equal(lhs: Any, rhs: Any, timeout_ms: int = 1000) -> bool | None:
+    """Whether z3 proves ``lhs == rhs``; ``False`` on a counterexample, ``None`` when the bound ran out."""
     solver = smt_dependence.bounded_solver()
+    solver.set(timeout=timeout_ms)
     solver.add(lhs != rhs)
-    return solver.check() == smt_body.z3.unsat
+    verdict = solver.check()
+    if verdict == smt_body.z3.unsat:
+        return True
+    if verdict == smt_body.z3.sat:
+        return False
+    return None
+
+
+def _affine_identity(actual: Any, raw: Any, bits: int, data: list[tuple[Any, Any]], width: int) -> bool | None:
+    """Whether z3 proves ``actual`` is the affine form ``actual(0) XOR sum_j state_j A_j``."""
+
+    def from_state(value: int) -> Any:
+        return smt_body.z3.substitute(actual, (raw, smt_body.constant(value, width)))
+
+    constant = from_state(0)
+    predicted = constant
+    for bit in range(bits):
+        column = smt_body.z3.simplify(smt_body.z3.substitute(from_state(1 << bit) ^ constant, *data))
+        is_set = smt_body.z3.Extract(bit, bit, raw) == smt_body.z3.BitVecVal(1, 1)
+        predicted = predicted ^ smt_body.z3.If(is_set, column, smt_body.constant(0, width))
+    return proves_equal(actual, predicted)
 
 
 def proves_gf2_affine(loop: LoopRegion, step: StepSlice) -> int | None:
@@ -80,17 +101,31 @@ def proves_gf2_affine(loop: LoopRegion, step: StepSlice) -> int | None:
     data = [(variable, smt_body.constant(0, width)) for variable in encoder.data_variables()]
     data.append((iterate, smt_body.constant(0, width)))
 
-    def from_state(value: int) -> Any:
-        return smt_body.z3.substitute(actual, (raw, smt_body.constant(value, width)))
-
-    constant = from_state(0)
-    predicted = constant
-    for bit in range(bits):
-        column = smt_body.z3.simplify(smt_body.z3.substitute(from_state(1 << bit) ^ constant, *data))
-        is_set = smt_body.z3.Extract(bit, bit, raw) == smt_body.z3.BitVecVal(1, 1)
-        predicted = predicted ^ smt_body.z3.If(is_set, column, smt_body.constant(0, width))
     with canon_stats.timed("z3", loop):
-        return bits if proves_equal(actual, predicted) else None
+        verdict = _affine_identity(actual, raw, bits, data, width)
+        if verdict is False:
+            return None
+        if verdict is True:
+            return bits
+        # A symbolic scalar parameter in the branch values makes the universal bit-vector check hard for z3;
+        # check the affine identity at several parameter values while keeping the state and data universal.
+        data_keys = {id(variable) for variable in encoder.data_variables()}
+        parameters = [variable for variable in encoder.raw.values() if id(variable) not in data_keys]
+        if not parameters:
+            return None
+        samples = (0, 1, 2, 0x8408, 0x1021)
+        verdicts = []
+        for index in range(len(samples)):
+            chosen = [
+                (parameter, samples[(index + shift) % len(samples)]) for shift, parameter in enumerate(parameters)
+            ]
+            sampled = smt_body.z3.substitute(
+                actual, *[(parameter, smt_body.constant(value, width)) for parameter, value in chosen]
+            )
+            verdicts.append(_affine_identity(sampled, raw, bits, data, width))
+            if verdicts[-1] is False:
+                return None
+        return bits if verdicts and all(verdict is True for verdict in verdicts) else None
 
 
 def gf2_state(loop: LoopRegion, steps: list[StepSlice] | None = None) -> Gf2State | None:

@@ -267,13 +267,159 @@ def logical_scatters(stores: list[tuple[Any, bool | None]], moving: set[str]) ->
     return False
 
 
+def identifiers(text: str) -> set[str]:
+    """Every name an expression mentions, or empty when it does not parse."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return set()
+    return {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+
+
+class RenameLogicalNames(ast.NodeTransformer):
+    """Rename the accumulator aliases of one tasklet to its temporary carry connector."""
+
+    def __init__(self, names: set[str], replacement: str) -> None:
+        self.names = names
+        self.replacement = replacement
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        if node.id in self.names:
+            return ast.copy_location(ast.Name(id=self.replacement, ctx=node.ctx), node)
+        return node
+
+
+def convert_logical_updates(loop: LoopRegion) -> int:
+    """Turn a scalar carrier's ``flag = flag or x`` / ``and`` update into its logical WCR; how many converted."""
+    sdfg = loop.sdfg
+    aliases: dict[str, set[str]] = {}
+    assignments: list[tuple[Any, str, str, str]] = []
+    for edge in loop.all_interstate_edges():
+        for lhs, rhs in (edge.data.assignments or {}).items():
+            aliases.setdefault(rhs.strip(), set()).add(lhs.strip())
+            assignments.append((edge, lhs, lhs.strip(), rhs.strip()))
+    converted = 0
+    for state in loop.states():
+        for tasklet in [node for node in state.nodes() if isinstance(node, nodes.Tasklet)]:
+            if tasklet.code.language is not dtypes.Language.Python:
+                continue
+            outs = [
+                edge
+                for edge in state.out_edges(tasklet)
+                if not edge.data.is_empty() and edge.data.wcr is None and isinstance(edge.dst, nodes.AccessNode)
+            ]
+            if len(outs) != 1:
+                continue
+            write = outs[0]
+            name = write.dst.data
+            desc = sdfg.arrays.get(name)
+            if desc is None or not scalar_like(desc):
+                continue
+            writes = [
+                edge
+                for other in loop.states()
+                for node in other.data_nodes()
+                if node.data == name
+                for edge in other.in_edges(node)
+                if not edge.data.is_empty()
+            ]
+            if writes != [write]:
+                continue
+            reads = [
+                edge
+                for other in loop.states()
+                for node in other.data_nodes()
+                if node.data == name
+                for edge in other.out_edges(node)
+                if not edge.data.is_empty()
+            ]
+            if any(edge.dst is not tasklet for edge in reads):
+                continue
+            if any(
+                name in identifiers(code.as_string)
+                for region in loop.all_control_flow_regions(recursive=True)
+                for code in region.get_meta_codeblocks()
+            ):
+                continue
+            code = tasklet.code.as_string
+            used_aliases = {alias for alias in aliases.get(name, set()) if alias in identifiers(code)}
+            alias_assigns = [
+                (edge, lhs) for edge, lhs, lhs_name, rhs in assignments if lhs_name in used_aliases and rhs == name
+            ]
+            if any(
+                other is not tasklet
+                and isinstance(other, nodes.Tasklet)
+                and used_aliases & identifiers(other.code.as_string)
+                for other_state in loop.states()
+                for other in other_state.nodes()
+            ):
+                continue
+            stale = False
+            for edge, lhs, lhs_name, rhs in assignments:
+                if lhs_name in used_aliases and (edge, lhs) in alias_assigns:
+                    continue
+                if used_aliases & identifiers(lhs) or used_aliases & identifiers(rhs):
+                    stale = True
+                    break
+            if stale or any(
+                used_aliases & identifiers(str(edge.data.condition.as_string)) for edge in loop.all_interstate_edges()
+            ):
+                continue
+            if any(name in identifiers(str(edge.data.condition.as_string)) for edge in loop.all_interstate_edges()):
+                continue
+            original_code = copy.deepcopy(tasklet.code)
+            temp_edge = None
+            read_node = None
+            temp_conn = None
+            if used_aliases:
+                temp_conn = "__logical_carry"
+                while temp_conn in tasklet.in_connectors or temp_conn in tasklet.out_connectors:
+                    temp_conn += "_"
+                tasklet.add_in_connector(temp_conn)
+                read_node = state.add_read(name)
+                temp_edge = state.add_edge(read_node, None, tasklet, temp_conn, copy.deepcopy(write.data))
+                renamed = [
+                    RenameLogicalNames(used_aliases, temp_conn).visit(copy.deepcopy(statement))
+                    for statement in tasklet.code.code
+                ]
+                ast.fix_missing_locations(ast.Module(body=renamed, type_ignores=[]))
+                tasklet.code.code = renamed
+            try:
+                found = AugAssignToWCR.update(tasklet, value_edges(state.in_edges(tasklet)), write)
+            except Exception:
+                found = None
+            if found is None or found[0] not in ("or", "and") or found[1].data.data != name:
+                tasklet.code = original_code
+                if temp_edge is not None:
+                    state.remove_edge(temp_edge)
+                    state.remove_node(read_node)
+                if temp_conn is not None and temp_conn in tasklet.in_connectors:
+                    tasklet.remove_in_connector(temp_conn)
+                continue
+            op, carry_edge, increment = found
+            AugAssignToWCR.write_increment(tasklet, write.src_conn, op, increment)
+            with_wcr(write.data, op)
+            state.remove_edge(carry_edge)
+            if isinstance(carry_edge.src, nodes.AccessNode) and state.degree(carry_edge.src) == 0:
+                state.remove_node(carry_edge.src)
+            if carry_edge.dst_conn in tasklet.in_connectors and not any(
+                edge.dst_conn == carry_edge.dst_conn for edge in state.in_edges(tasklet)
+            ):
+                tasklet.remove_in_connector(carry_edge.dst_conn)
+            for edge, lhs in alias_assigns:
+                (edge.data.assignments or {}).pop(lhs, None)
+            converted += 1
+    return converted
+
+
 def convert_logical(loop: LoopRegion) -> int:
     """Turn the truth-constant stores ``loop``'s counter does not index into logical reductions; how many converted.
 
     Each store writes the same value, so iteration order does not matter, and an iteration whose guard fails writes
     nothing: as the write-conflict resolution the store means the same in a sequential loop, and the loop lift reads
-    it as a reduction instead of a conflict.
+    it as a reduction instead of a conflict. A scalar carrier's direct ``flag = flag or x`` update is the same fold.
     """
+    converted = convert_logical_updates(loop)
     read = {
         node.data
         for state in loop.states()
@@ -803,6 +949,7 @@ def resolve_guard_cond(match: MaskedMatch, sdfg: SDFG, guard_inputs: dict[str, t
     # A read that is neither the addend nor a wireable ``__guardN`` input lands in ``unwireable``: a refusal.
     unwireable: list[ast.AST] = []
     resolving: dict[str, None] = {}
+    written = {n.data for n in match.true_state.data_nodes() if match.true_state.in_degree(n) > 0}
 
     class GuardSubst(ast.NodeTransformer):
         """Inline interstate bindings, remap the addend's element, and wire other guard reads as mask inputs."""
@@ -820,8 +967,14 @@ def resolve_guard_cond(match: MaskedMatch, sdfg: SDFG, guard_inputs: dict[str, t
                     return self.visit(sub)
                 finally:
                     del resolving[node.id]
-            # A container read by name (a scalar guard, the running sum itself) would reach the mask unwired.
+            # A read of a bare scalar carrier (a data guard) is wired as a mask input; the accumulator
+            # itself and anything the hoisted branch writes are refused below.
             if node.id in sdfg.arrays:
+                desc = sdfg.arrays[node.id]
+                if isinstance(desc, data.Scalar) and node.id != match.acc_name and node.id not in written:
+                    conn = f"__guard{len(guard_inputs)}"
+                    guard_inputs[conn] = (node.id, "0")
+                    return ast.copy_location(ast.Name(id=conn, ctx=ast.Load()), node)
                 unwireable.append(node)
             return node
 
@@ -861,15 +1014,14 @@ def guard_read_is_wireable(match: MaskedMatch, sdfg: SDFG, arr_name: str, idx: a
     desc = sdfg.arrays.get(arr_name)
     if desc is None:
         return False
+    if arr_name in {n.data for n in match.true_state.data_nodes() if match.true_state.in_degree(n) > 0}:
+        return False
     available = available_symbols(match, sdfg)
     for sub in ast.walk(idx):
         if isinstance(sub, (ast.Subscript, ast.Call)):
             return False  # data-dependent (indirect) index -- not a static memlet subset
         if isinstance(sub, ast.Name) and sub.id not in available:
             return False  # not a symbol we can put in a subset
-    written = (n.data for n in match.true_state.data_nodes() if match.true_state.in_degree(n) > 0)
-    if arr_name in written:
-        return False
     # The mask reads it on every iteration, where the source's ``and`` / ``if`` may have skipped it.
     bounds = iterator_bounds(match.loop)
     try:

@@ -227,6 +227,7 @@ from dace.transformation.passes.analysis.carried_state import gf2_state
 from dace.transformation.passes.analysis.finite_state import (
     StepSlice,
     assignments_in,
+    carried_scalars,
     carried_symbols,
     finite_state,
     names,
@@ -236,10 +237,35 @@ from dace.transformation.passes.analysis.finite_state import (
 )
 
 
+def scalar_reduction(loop: LoopRegion, name: str) -> bool:
+    """Whether the scalar container ``name`` has one update in ``loop`` that is a sum or product fold."""
+    if name not in loop.sdfg.arrays:
+        return False
+    writes = [
+        (state, edge)
+        for region in loop.all_control_flow_regions(recursive=True)
+        for state in (block for block in region.nodes() if isinstance(block, SDFGState))
+        for node in state.data_nodes()
+        if node.data == name
+        for edge in state.in_edges(node)
+        if not edge.data.is_empty()
+    ]
+    if len(writes) != 1:
+        return False
+    state, write = writes[0]
+    if not isinstance(write.src, nodes.Tasklet):
+        return False
+    ins = [edge for edge in state.in_edges(write.src) if not edge.data.is_empty()]
+    found = AugAssignToWCR.update(write.src, ins, write)
+    return found is not None and found[0] in ("+", "*")
+
+
 def is_reduction(loop: LoopRegion, symbol: str) -> bool:
     """Whether ``symbol``'s only assignment in ``loop`` is a sum or product fold ``symbol = symbol + e`` or
     ``symbol * e``, either way round, with ``e`` free of ``symbol`` (:func:`~recurrence.carried_fold`)."""
     rhs = [value for lhs, value in assignments_in(loop) if lhs == symbol]
+    if not rhs:
+        return scalar_reduction(loop, symbol)
     if len(rhs) != 1:
         return False
     fold = carried_fold(symbolic.pystr_to_symbolic(rhs[0]), symbol)
@@ -262,7 +288,7 @@ def scan_node(loop: LoopRegion) -> tuple[StateScan, StepSlice] | None:
     chain = straight_chain(loop)
     if chain is None:
         return None
-    carried = carried_symbols(loop, chain)
+    carried = list(dict.fromkeys([*carried_symbols(loop, chain), *carried_scalars(loop, chain)]))
     reductions = {name for name in carried if is_reduction(loop, name)}
     steps = [
         step
@@ -322,7 +348,10 @@ def lift_state_scan(loop: LoopRegion, node: StateScan, found: StepSlice, target:
     parent: ControlFlowRegion = loop.parent_graph
     begin = loop_analysis.get_init_assignment(loop)
     end = loop_analysis.get_loop_end(loop) + 1
-    dtype = sdfg.symbols.get(found.symbol, dtypes.int64)
+    dtype = (
+        sdfg.arrays[found.symbol].dtype if found.symbol in sdfg.arrays else sdfg.symbols.get(found.symbol, dtypes.int64)
+    )
+    scalar_state = found.symbol in sdfg.arrays and scalar_like(sdfg.arrays[found.symbol])
     sequence = sdfg.add_array(f"{found.symbol}_states", [end - begin + 1], dtype, transient=True, find_new_name=True)[0]
     seed = sdfg.add_scalar(f"{found.symbol}_start", dtype, transient=True, find_new_name=True)[0]
     scan_state = parent.add_state_before(loop, f"{loop.label}_state_scan", is_start_block=parent.start_block is loop)
@@ -335,7 +364,12 @@ def lift_state_scan(loop: LoopRegion, node: StateScan, found: StepSlice, target:
     scan_state.add_node(node)
     # the program may have an array named like the connector, which validation refuses
     conn = sdfg.find_new_symbol("out")
-    take = scan_state.add_tasklet("start_state", {}, {conn: None}, f"{conn} = {found.symbol}")
+    if scalar_state:
+        read = scan_state.add_read(found.symbol)
+        take = scan_state.add_tasklet("start_state", {"__in": None}, {conn: None}, f"{conn} = __in")
+        scan_state.add_edge(read, None, take, "__in", Memlet(data=found.symbol, subset="0"))
+    else:
+        take = scan_state.add_tasklet("start_state", {}, {conn: None}, f"{conn} = {found.symbol}")
     start = scan_state.add_access(seed)
     scan_state.add_edge(take, conn, start, None, Memlet(f"{seed}[0]"))
     scan_state.add_edge(start, None, node, INIT_CONNECTOR, Memlet(f"{seed}[0]"))
@@ -347,11 +381,15 @@ def lift_state_scan(loop: LoopRegion, node: StateScan, found: StepSlice, target:
     first = symbolic.symstr(begin, cpp_mode=False)
     body_start = loop.start_block
     head = loop.add_state(f"{loop.label}_start_state", is_start_block=True)
-    loop.add_edge(
-        head,
-        body_start,
-        dace.InterstateEdge(assignments={found.symbol: f"{sequence}[{loop.loop_variable} - ({first})]"}),
-    )
+    index = f"{sequence}[{loop.loop_variable} - ({first})]"
+    if scalar_state:
+        carry = head.add_tasklet("scan_carry", {"__in": None}, {"__out": None}, "__out = __in")
+        index_memlet = Memlet(data=sequence, subset=f"{loop.loop_variable} - ({first})")
+        head.add_edge(head.add_read(sequence), None, carry, "__in", index_memlet)
+        head.add_edge(carry, "__out", head.add_write(found.symbol), None, Memlet(data=found.symbol, subset="0"))
+        loop.add_edge(head, body_start, dace.InterstateEdge())
+    else:
+        loop.add_edge(head, body_start, dace.InterstateEdge(assignments={found.symbol: index}))
     last = symbolic.symstr(end - begin, cpp_mode=False)
     # Feed the final state directly to complete direct-state continuations so state fusion and GPU inlining
     # still apply; otherwise keep the interstate write-back.
@@ -427,7 +465,17 @@ def lift_state_scan(loop: LoopRegion, node: StateScan, found: StepSlice, target:
                 reader.add_in_connector(found.symbol, dtype)
                 state.add_edge(access, None, reader, found.symbol, Memlet(f"{sequence}[{last}]"))
     else:
-        parent.add_state_after(loop, f"{loop.label}_end_state", assignments={found.symbol: f"{sequence}[{last}]"})
+        if scalar_state:
+            end_state = parent.add_state_after(loop, f"{loop.label}_end_state")
+            carry = end_state.add_tasklet("scan_exit", {"__in": None}, {"__out": None}, "__out = __in")
+            end_state.add_edge(
+                end_state.add_read(sequence), None, carry, "__in", Memlet(data=sequence, subset=str(last))
+            )
+            end_state.add_edge(
+                carry, "__out", end_state.add_write(found.symbol), None, Memlet(data=found.symbol, subset="0")
+            )
+        else:
+            parent.add_state_after(loop, f"{loop.label}_end_state", assignments={found.symbol: f"{sequence}[{last}]"})
     sdfg.reset_cfg_list()
 
 

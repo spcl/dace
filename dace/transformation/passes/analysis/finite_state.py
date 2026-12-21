@@ -314,8 +314,82 @@ def index_bound(
     return None
 
 
+def state_io(state: SDFGState) -> tuple[set[str], set[str]]:
+    """``(reads from outside, writes)`` of the containers ``state`` touches, ignoring internal value passing."""
+    reads: set[str] = set()
+    writes: set[str] = set()
+    for node in state.data_nodes():
+        incoming = any(not edge.data.is_empty() for edge in state.in_edges(node))
+        outgoing = any(not edge.data.is_empty() for edge in state.out_edges(node))
+        if incoming:
+            writes.add(node.data)
+        if outgoing and not incoming:
+            reads.add(node.data)
+    arrays = state.sdfg.arrays
+    for node in state.nodes():
+        if not isinstance(node, nodes.Tasklet) or node.code.language is not dtypes.Language.Python:
+            continue
+        conns = set(node.in_connectors) | set(node.out_connectors)
+        for name in names(node.code.as_string):
+            if name not in conns and name in arrays and scalar_like(arrays[name]):
+                reads.add(name)
+    return reads, writes
+
+
+def block_io(block: ControlFlowBlock) -> tuple[set[str], set[str]]:
+    """``(reads from outside, definitely written)`` scalar containers of one control-flow block."""
+    if isinstance(block, SDFGState):
+        return state_io(block)
+    if isinstance(block, ConditionalBlock):
+        reads: set[str] = set()
+        arrays = block.sdfg.arrays
+        branches: list[tuple[set[str], set[str]]] = []
+        for condition, branch in block.branches:
+            if condition is not None:
+                reads.update(
+                    name for name in names(condition.as_string) if name in arrays and scalar_like(arrays[name])
+                )
+            branches.append(chain_io(list(branch.nodes())))
+        branch_reads = set().union(*(found[0] for found in branches)) if branches else set()
+        if any(condition is None for condition, _ in block.branches):
+            definite = set.intersection(*(found[1] for found in branches)) if branches else set()
+        else:
+            definite = set()
+        return reads | branch_reads, definite
+    if isinstance(block, LoopRegion):
+        chain = straight_chain(block)
+        if chain is None:
+            return set(), set()
+        return chain_io(chain)
+    if isinstance(block, ControlFlowRegion):
+        return chain_io(list(block.nodes()))
+    return set(), set()
+
+
+def chain_io(blocks: list[ControlFlowBlock]) -> tuple[set[str], set[str]]:
+    """``(reads from outside, definitely written)`` of a sequence of blocks in execution order."""
+    defined: set[str] = set()
+    exposed: set[str] = set()
+    written: set[str] = set()
+    for block in blocks:
+        reads, writes = block_io(block)
+        exposed |= reads - defined
+        written |= writes
+        defined |= writes
+    return exposed, written
+
+
+def carried_scalars(loop: LoopRegion, chain: list[ControlFlowBlock]) -> list[str]:
+    """The scalar containers the body reads from an earlier iteration and writes itself, in name order."""
+    exposed, _ = chain_io(chain)
+    written = {lhs for lhs, _ in definitions(loop)}
+    return sorted(
+        name for name in exposed & written if name in loop.sdfg.arrays and scalar_like(loop.sdfg.arrays[name])
+    )
+
+
 def step_slices(loop: LoopRegion) -> list[StepSlice]:
-    """Every carried symbol of ``loop`` whose step reads no other carried symbol, with that step.
+    """Every carried symbol or scalar of ``loop`` whose step reads no other carried value, with that step.
 
     Empty when the body is not a straight chain of blocks or the loop does not step by one.
     """
@@ -324,7 +398,7 @@ def step_slices(loop: LoopRegion) -> list[StepSlice]:
     chain = straight_chain(loop)
     if chain is None:
         return []
-    carried = carried_symbols(loop, chain)
+    carried = list(dict.fromkeys([*carried_symbols(loop, chain), *carried_scalars(loop, chain)]))
     found = []
     for symbol in carried:
         sliced = step_slice(loop, symbol)

@@ -99,6 +99,7 @@ class ClosedFormSubstitution(ppl.Pass):
                     _try_substitute(region, node, owner, owner_free_symbols)
                     or try_substitute_use_site_iv(region, node, owner, owner_free_symbols)
                     or merge_split_increments(region, node, owner, owner_free_symbols)
+                    or merge_ssa_increments(region, node, owner, owner_free_symbols)
                     or _try_substitute_iedge_iv(region, node, owner, owner_free_symbols)
                     or _try_substitute_derived_symbol(region, node, owner, owner_free_symbols)
                     or _hoist_branch_uniform_iv(region, node, owner, owner_free_symbols)
@@ -177,6 +178,104 @@ def move_update_to_bottom(
         block.replace_dict({name: bumped})
     bottom = loop.add_state(f"{loop.label}_iv_bottom")
     loop.add_edge(order[-1], bottom, InterstateEdge(assignments={name: bumped}))
+
+
+def merge_ssa_increments(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> bool:
+    """Collapse a cycle of SSA-versioned increments into one counter update on the carried base name."""
+    if not loop.loop_variable:
+        return False
+    order = linear_blocks(loop, allow_assignments=True)
+    if order is None or len(order) < 2:
+        return False
+    edges: list[Edge[InterstateEdge]] = []
+    for block in order[:-1]:
+        outs = loop.out_edges(block)
+        if len(outs) != 1:
+            return False
+        edges.append(outs[0])
+    occurrences: dict[str, list[tuple[int, Edge[InterstateEdge], str]]] = {}
+    for position, edge in enumerate(edges):
+        for lhs, rhs in (edge.data.assignments or {}).items():
+            occurrences.setdefault(lhs.strip(), []).append((position, edge, rhs.strip()))
+    assigned = set(occurrences)
+    single = {
+        name: found[0]
+        for name, found in occurrences.items()
+        if len(found) == 1
+        and name in sdfg.symbols
+        and name != loop.loop_variable
+        and name not in loop_analysis.loop_header_names(loop)
+    }
+    if len(single) < 2:
+        return False
+    predecessor: dict[str, tuple[str, sympy.Basic]] = {}
+    for name, (position, edge, rhs) in single.items():
+        try:
+            expr = symbolic.pystr_to_symbolic(rhs)
+        except Exception:
+            continue
+        if not isinstance(expr, sympy.Expr):
+            continue
+        matches = []
+        for other in single:
+            if other == name:
+                continue
+            delta = symbolic.simplify(expr - symbolic.pystr_to_symbolic(other))
+            if not isinstance(delta, sympy.Expr) or any(str(sym) in assigned for sym in as_basic(delta).free_symbols):
+                continue
+            matches.append((other, delta))
+        if len(matches) == 1:
+            predecessor[name] = matches[0]
+    for start in sorted(single, key=lambda name: single[name][0]):
+        cycle: list[str] = []
+        current = start
+        seen: set[str] = set()
+        while current in predecessor and current not in seen:
+            seen.add(current)
+            cycle.append(current)
+            current = predecessor[current][0]
+        if current != start or len(cycle) < 2:
+            continue
+        chronological = sorted(cycle, key=lambda name: single[name][0])
+        if len({single[name][0] for name in chronological}) != len(chronological):
+            continue
+        base = chronological[-1]
+        if any(
+            predecessor[name][0] != (chronological[index - 1] if index else base)
+            for index, name in enumerate(chronological)
+        ):
+            continue
+        deltas = [predecessor[name][1] for name in chronological]
+        total = symbolic.simplify(sympy.Add(*deltas))
+        base_position, base_edge, _ = single[base]
+        after = order[base_position + 1 :]
+        if any(str(name) in {str(sym) for sym in block.free_symbols} for name in chronological[:-1] for block in after):
+            continue
+        if any(
+            name in {node.id for node in ast.walk(ast.parse(code.as_string)) if isinstance(node, ast.Name)}
+            for name in chronological[:-1]
+            for region in loop.all_control_flow_regions(recursive=True)
+            for code in region.get_meta_codeblocks()
+        ):
+            continue
+        step_names = {str(sym) for sym in as_basic(total).free_symbols} - {loop.loop_variable}
+        if step_names and not step_is_loop_invariant(step_names, loop, sdfg, sdfg_free_symbols):
+            continue
+        if edge_step(base, f"{base} + ({symbolic.symstr(total)})", base_edge, loop, sdfg, sdfg_free_symbols) is None:
+            continue
+        running: sympy.Basic = sympy.Integer(0)
+        repl: dict[str, str] = {}
+        for name, delta in zip(chronological[:-1], deltas):
+            running = symbolic.simplify(running + delta)
+            repl[name] = f"({symbolic.symstr(symbolic.simplify(symbolic.pystr_to_symbolic(base) + running))})"
+        for name in chronological:
+            _, edge, _ = single[name]
+            (edge.data.assignments or {}).pop(name, None)
+        if repl:
+            loop.replace_dict(repl)
+        base_edge.data.assignments[base] = f"{base} + ({symbolic.symstr(total)})"
+        return True
+    return False
 
 
 def merge_split_increments(

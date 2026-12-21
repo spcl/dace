@@ -138,17 +138,18 @@ class RegionEncoder:
                 return None
         return env
 
-    def read(self, state: SDFGState, edge, env: dict[str, Any]) -> Any | None:
-        """The value an edge into a tasklet carries."""
-        name = edge.data.data
+    def read(self, state: SDFGState, edge, env: dict[str, Any], name: str | None = None) -> Any | None:
+        """The value an edge into a tasklet or copy carries."""
+        name = edge.data.data if name is None else name
         desc = self.arrays.get(name)
         if desc is None or edge.data.is_empty():
             return None
         if scalar_like(desc):
             return env[name] if name in env else self.variable(name, name)
-        if not self.is_input_index(str(edge.data.subset), env):
+        subset = edge.data.get_src_subset(edge, state) if name != edge.data.data else edge.data.subset
+        if not self.is_input_index(str(subset), env):
             return None
-        return self.variable(f"{name}[{edge.data.subset}]", name)
+        return self.variable(f"{name}[{subset}]", name)
 
     def state(self, state: SDFGState, env: dict[str, Any]) -> dict[str, Any] | None:
         """``env`` after the tasklets and scalar copies of the slice of ``state``, in topological order."""
@@ -161,7 +162,7 @@ class RegionEncoder:
                     return None
                 for edge in state.in_edges(node):
                     if isinstance(edge.src, nodes.AccessNode):
-                        value = self.read(state, edge, env)
+                        value = self.read(state, edge, env, name=edge.src.data)
                         env = None if value is None else self.assign(env, node.data, value)
                         if env is None:
                             return None
