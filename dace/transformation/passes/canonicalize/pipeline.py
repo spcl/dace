@@ -67,6 +67,7 @@ from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints 
     declare_nonnegative_symbols,
 )
 from dace.transformation.passes.canonicalize.prune_and_inline_nested_sdfgs import PruneAndInlineNestedSDFGs
+from dace.transformation.passes.canonicalize.reduce_absorbs_init import ReduceAbsorbsInit
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import RedundantOrderingEdgeElimination
 from dace.transformation.passes.canonicalize.require_structured_control_flow import RequireStructuredControlFlow
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
@@ -724,7 +725,7 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             # Free tasklets blocking fusion distribute first.
             ppl.Pipeline([FuseScopes(partial_reduce_fusion=True)]),
             # Expanded-reduce WCR nests MapCollapse refuses.
-            PatternApplyOnceEverywhere([MapReduceFusion(), MapWCRFusion()]),
+            PatternApplyOnceEverywhere([MapReduceFusion(), MapWCRFusion(), ReduceAbsorbsInit()]),
             *(unit for stage_label, unit in _inline_single_state(RECOMPOSE)),
             StructuralCleanup(),
         ]
