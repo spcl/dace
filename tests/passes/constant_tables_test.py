@@ -17,6 +17,7 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize, run_s
 from dace.transformation.passes.constant_tables import (
     ConstantTables,
     affine_table,
+    constant_assignment,
     read_constant_tables,
 )
 from dace.transformation.passes.finalize.finalize import unroll_short_loops
@@ -244,6 +245,19 @@ def test_a_table_guard_compared_in_a_tasklet_folds():
     assert np.array_equal(q, [0.0, 0.0, 2.0, 0.0, 0.0])
 
 
+@pytest.mark.parametrize(
+    "code, dtype, value",
+    [
+        ("__out = (0 == 2)", dace.bool_, False),
+        ("__out = 5 / 2", dace.int32, 2),
+        ("__out = 1 // 0", dace.int32, None),
+        ("__out = x == 2", dace.bool_, None),
+    ],
+)
+def test_a_tasklet_of_literals_folds_to_the_value_its_scalar_holds(code, dtype, value):
+    assert constant_assignment(code, dtype) == value
+
+
 @dace.program
 def nested_melt(q: dace.float64[5, N]):
     iphase = np.empty((5,), dtype=np.int32)
@@ -441,9 +455,6 @@ if __name__ == "__main__":
     test_a_tasklet_of_literals_folds_to_the_value_its_scalar_holds("__out = 5 / 2", dace.int32, 2)
     test_a_tasklet_of_literals_folds_to_the_value_its_scalar_holds("__out = 1 // 0", dace.int32, None)
     test_a_tasklet_of_literals_folds_to_the_value_its_scalar_holds("__out = x == 2", dace.bool_, None)
-    test_a_table_filled_once_with_literals_becomes_a_constant()
-    for options in UNFOLDED_OPTIONS:
-        test_a_table_not_filled_once_with_literals_is_left_alone(options)
     test_a_face_scatter_through_a_corner_table_is_one_element_map()
     test_an_affine_table_reads_as_its_index_and_the_loop_stays_rolled()
     test_a_table_longer_than_the_unroll_limit_stays_read()
