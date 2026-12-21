@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Match and rewrite argmax/argmin loops for ``LiftReductions``' arg-reduction row."""
 
 import ast
@@ -29,6 +30,7 @@ from dace.sdfg.state import (
     SDFGState,
     is_written,
 )
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.subsets import as_range
 from dace.symbolic import as_expr, simplified
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
@@ -223,6 +225,36 @@ class GuardReadWiring(ast.NodeTransformer):
 IDENTITY_RHS: tuple[tuple[type[ast.operator], int], ...] = ((ast.Add, 0), (ast.Sub, 0), (ast.Mult, 1), (ast.Div, 1))
 #: ... and the mirrored form, for the commutative ops only.
 IDENTITY_LHS: tuple[tuple[type[ast.operator], int], ...] = ((ast.Add, 0), (ast.Mult, 1))
+
+
+def scalar_assignments(state: SDFGState, sdfg: SDFG) -> dict[str, str] | None:
+    """``{array: rhs}`` when ``state`` holds only input-free tasklets ``array = rhs`` into scalar-like arrays."""
+    writes: dict[str, str] = {}
+    tasklets = [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]
+    if not tasklets or state.number_of_nodes() != 2 * len(tasklets):
+        return None
+    for task in tasklets:
+        stmt = tasklet_assignment(task)
+        if stmt is None or state.in_degree(task) > 0 or state.out_degree(task) != 1:
+            return None
+        edge = state.out_edges(task)[0]
+        if (
+            not isinstance(edge.dst, nodes.AccessNode)
+            or edge.dst.data in writes
+            or not scalar_like(sdfg.arrays[edge.dst.data])
+            or not (isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == edge.src_conn)
+        ):
+            return None
+        writes[edge.dst.data] = ast.unparse(stmt.value)
+    return writes
+
+
+def write_index_arrays(state: SDFGState, idx_buf: nodes.AccessNode, rhs_of: dict[str, str]) -> None:
+    """Add one tasklet per ``array: rhs`` that writes ``rhs`` (over the connector ``__idx`` of ``idx_buf``) into it."""
+    for array, rhs in rhs_of.items():
+        task = state.add_tasklet(f"write_{array}", {"__idx"}, {"__out"}, f"__out = {rhs}")
+        state.add_edge(idx_buf, None, task, "__idx", mm.Memlet(data=idx_buf.data, subset="0"))
+        state.add_edge(task, "__out", state.add_write(array), None, mm.Memlet(data=array, subset="0"))
 
 
 def strip_identity(expr: ast.AST) -> ast.AST:
@@ -457,11 +489,12 @@ class ArgReductionLift:
                 gather_base,
                 gather_coeff,
                 transform=transform,
+                sdfg=sdfg,
             )
             if not ok:
                 return None
-            # Index carrier must be a symbol bound by an edge.
-            if idx_carrier_name is not None and idx_carrier_name not in sdfg.symbols:
+            # Index carrier must be a symbol bound by an edge or a scalar written by the true branch.
+            if idx_carrier_name is not None and self._classify_carrier(idx_carrier_name, sdfg)[0] is None:
                 return None
             # A strided gather is lowered only by the transform+index path, whose ArgReduce reads the stride.
             has_transform_and_index = transform is not None and idx_carrier_name is not None
@@ -755,14 +788,21 @@ class ArgReductionLift:
                 else:
                     return None
         for n in true_branch.nodes():
-            if isinstance(n, SDFGState) and len(n.nodes()) > 0:
-                return None
             if not isinstance(n, SDFGState):
                 return None  # nested control flow unsupported
+            if len(n.nodes()) == 0:
+                continue
+            writes = scalar_assignments(n, sdfg)  # scalar index carriers are written by tasklets
+            if writes is None:
+                return None
+            for array, rhs in writes.items():
+                if rhs not in loop_vars or rhs in idx:
+                    return None
+                idx[rhs] = array
         if not carrier_seen or len(idx) != len(loop_vars):
             return None
         names = [idx[var] for var in loop_vars]
-        if len(set(names)) != len(names) or any(name not in sdfg.symbols for name in names):
+        if len(set(names)) != len(names) or any(self._classify_carrier(name, sdfg)[0] is None for name in names):
             return None
         return names
 
@@ -780,14 +820,24 @@ class ArgReductionLift:
         argmax_state = m.parent.add_state(outer_loop.label + "_argreduce2d")
 
         assignments = {m.carrier_name: val_buf}
+        array_writes: dict[str, str] = {}
         for t, (name, dim) in enumerate(zip(m.idx_names, m.shape, strict=True)):
             inside = m.shape[t + 1 :]
             stride = symbolic.symstr(symbolic.simplify(functools.reduce(operator.mul, inside))) if inside else None
+            if name in sdfg.arrays:
+                position = f"__idx // ({stride})" if stride is not None else "__idx"
+                array_writes[name] = position if t == 0 else f"({position}) % ({symbolic.symstr(dim)})"
+                continue
             position = f"py_floor({idx_buf}, {stride})" if stride is not None else idx_buf
             assignments[name] = position if t == 0 else f"py_mod({position}, {symbolic.symstr(dim)})"
         # Drop pre-loop carrier seeds; bind state rebinds them.
         replace_loop(
-            m.parent, outer_loop, argmax_state, argmax_state, drop=(m.carrier_name, *m.idx_names), bind=assignments
+            m.parent,
+            outer_loop,
+            argmax_state,
+            argmax_state,
+            drop=(m.carrier_name, *(n for n in m.idx_names if n not in array_writes)),
+            bind=assignments,
         )
 
         wv = argmax_state.add_write(val_buf)
@@ -801,6 +851,7 @@ class ArgReductionLift:
         argmax_state.add_edge(read, None, node, "_in", in_memlet)
         argmax_state.add_edge(node, "_out_val", wv, None, mm.Memlet(data=val_buf, subset=subsets.Range([(0, 0, 1)])))
         argmax_state.add_edge(node, "_out_idx", wi, None, mm.Memlet(data=idx_buf, subset=subsets.Range([(0, 0, 1)])))
+        write_index_arrays(argmax_state, wi, array_writes)
 
     def _branch_has_content(self, branch: ControlFlowBlock) -> bool:
         if not isinstance(branch, ControlFlowRegion):
@@ -1097,8 +1148,9 @@ class ArgReductionLift:
         gather_base: symbolic.SymbolicType,
         gather_coeff: symbolic.SymbolicType,
         transform: str | None = None,
+        sdfg: SDFG | None = None,
     ) -> tuple[bool, str | None, Any]:
-        """Verify symbol-carrier writes (value and optional index offset) and empty states in the true branch."""
+        """Verify symbol-carrier writes (value and optional index offset) and the index write of the true branch."""
         if not isinstance(true_branch, ControlFlowRegion):
             return False, None, 0
         loop_var = loop.loop_variable
@@ -1120,12 +1172,17 @@ class ArgReductionLift:
                     idx_carrier, idx_offset = lhs, offset
                 else:
                     return False, None, 0  # unexpected extra write refused
-        # True-branch states must be empty; node work is a side effect.
+        # True-branch states are empty, except one scalar index write ``idx = loop_var + offset``.
         for n in true_branch.nodes():
-            if isinstance(n, SDFGState) and len(n.nodes()) > 0:
-                return False, None, 0
             if not isinstance(n, SDFGState):
                 return False, None, 0  # nested control flow unsupported
+            if len(n.nodes()) == 0:
+                continue
+            writes = scalar_assignments(n, required(sdfg))
+            offset = None if writes is None or len(writes) != 1 else self.loop_var_offset(*writes.values(), loop)
+            if idx_carrier is not None or offset is None:
+                return False, None, 0  # node work is a side effect
+            idx_carrier, idx_offset = next(iter(required(writes))), offset
         return carrier_write_seen, idx_carrier, idx_offset
 
     @staticmethod
@@ -1171,6 +1228,10 @@ class ArgReductionLift:
             if e.src in seen or not isinstance(e.src, (SDFGState, ControlFlowRegion)):
                 break
             seen.add(e.src)
+            if isinstance(e.src, SDFGState):
+                for array, rhs in (scalar_assignments(e.src, sdfg) or {}).items():
+                    if array not in preloop and array not in overwritten:
+                        preloop[array] = rhs  # a scalar written by an input-free tasklet binds like an assignment
             overwritten.update(e.src.read_and_write_sets()[1])
             if isinstance(e.src, ControlFlowRegion):
                 overwritten.update(k for edge in e.src.all_interstate_edges() for k in edge.data.assignments)
@@ -1371,15 +1432,19 @@ class ArgReductionLift:
 
         # ArgReduce subsumes both pre-loop binds; the bind state rebinds them.
         index_lo = symbolic.simplify(iter_lo + m.idx_offset)
-        idx_rhs = idx_buf if index_lo == 0 else f"({symbolic.symstr(index_lo)} + {idx_buf})"
         idx_carrier = required(m.idx_carrier_name)
+        shifted = (lambda ref: ref) if index_lo == 0 else (lambda ref: f"({symbolic.symstr(index_lo)} + {ref})")
+        # A scalar index carrier is written by a tasklet in the reduce state, a symbol one is rebound.
+        index_is_array = idx_carrier in sdfg.arrays
         replace_loop(
             m.parent,
             m.loop,
             argmax_state,
             argmax_state,
-            drop=(m.carrier_name, idx_carrier),
-            bind={m.carrier_name: val_buf, idx_carrier: idx_rhs},
+            drop=(m.carrier_name,) if index_is_array else (m.carrier_name, idx_carrier),
+            bind={m.carrier_name: val_buf}
+            if index_is_array
+            else {m.carrier_name: val_buf, idx_carrier: shifted(idx_buf)},
         )
 
         node = ArgReduce(
@@ -1396,7 +1461,10 @@ class ArgReductionLift:
         argmax_state.add_edge(argmax_state.add_read(m.input_array), None, node, "_in", in_memlet)
         for conn, buf in (("_out_val", val_buf), ("_out_idx", idx_buf)):
             out_memlet = mm.Memlet(data=buf, subset=subsets.Range([(0, 0, 1)]))
-            argmax_state.add_edge(node, conn, argmax_state.add_write(buf), None, out_memlet)
+            write = argmax_state.add_write(buf)
+            argmax_state.add_edge(node, conn, write, None, out_memlet)
+            if index_is_array and buf == idx_buf:
+                write_index_arrays(argmax_state, write, {idx_carrier: shifted("__idx")})
 
     def _rewrite_with_transform(self, m: _Match, sdfg: SDFG) -> None:
         """Materialize a transformed contiguous buffer, then Reduce over it."""
