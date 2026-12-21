@@ -150,7 +150,7 @@ def test_a_negative_truncating_modulo_is_peeled_even_when_the_loop_maps():
     sdfg, loop = cmod_loop_sdfg("cmod_peel", "CMod(i + N - 1, N)")
     assert loop_parallelizes(loop)
     peel = ModuloBandSplit(peel_limit=4)
-    assert peel._has_negative_truncating_wrap(loop)
+    assert peel.has_negative_truncating_wrap(loop)
     assert peel._best_modulo_peel_for(loop, sdfg)[:2] == (1, "front")
     assert peel.apply_pass(sdfg, {}) == 1
     sdfg.validate()
