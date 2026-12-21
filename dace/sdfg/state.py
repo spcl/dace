@@ -1348,6 +1348,14 @@ class ControlGraphView(BlockGraphView, abc.ABC):
                 symbolic.symbol(k): symbolic.pystr_to_symbolic(v) if isinstance(k, str) else v for k, v in repl.items()
             }
 
+        # What a run-time check states inside this region names the same symbols and containers as its blocks
+        if self.sdfg is not None:
+            self.sdfg.premise_repo.replace_at(
+                self,
+                {str(k): v for k, v in symrepl.items()},
+                {k: str(v) for k, v in repl.items() if dtypes.validate_name(str(v))},
+            )
+
         if replace_in_graph:
             # Replace in inter-state edges
             for edge in self.edges():
