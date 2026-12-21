@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The production scalar-spec and library-contraction recognizers on their canonical input shapes.
 
 Scalar (tasklet) bodies use ``scalar_specs`` on ``to_sdfg(simplify=True)``; nests around a contraction library node

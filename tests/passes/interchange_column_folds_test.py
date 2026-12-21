@@ -126,6 +126,7 @@ def test_a_guard_operand_the_fold_only_reads_is_not_an_output_of_it():
 def guarded_loop(into: dict[str, str], after: dict[str, str]) -> tuple[ConditionalBlock, LoopRegion]:
     """A loop ``before -> guard(t) -> body`` with the given assignments on the edge into the guard and after it."""
     loop = LoopRegion("rows", "i < 4", "i", "i = 0", "i = i + 1")
+    dace.SDFG("guarded_rows").add_node(loop, is_start_block=True)
     before, body = SDFGState("before"), SDFGState("body")
     guard = ConditionalBlock("guard")
     guard.add_branch(CodeBlock("t"), dace.sdfg.state.ControlFlowRegion("then"))

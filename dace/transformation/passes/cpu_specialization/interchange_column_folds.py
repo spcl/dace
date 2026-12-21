@@ -44,6 +44,7 @@ from dace.transformation.interstate import map_loop_interchange as mli
 from dace.transformation.interstate.loop_peeling import propagate_memlets_of_states
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import upward_exposed_reads
+from dace.transformation.passes.canonicalize.guard_values import guard_source
 
 
 def loop_states(loop: LoopRegion) -> list[SDFGState]:
@@ -132,8 +133,9 @@ class UnresolvedGuard(Exception):
 
 
 def guard_expression(condition: Any, guard: ConditionalBlock, loop: LoopRegion) -> ast.AST | None:
-    """``condition`` with the names assigned on the edges into ``guard`` resolved, or ``None`` when a name it reads is
-    assigned more than once in ``loop`` or off those edges (the value at the guard is then not that assignment)."""
+    """``condition`` with its guard scalars and the names assigned on the edges into ``guard`` resolved, or ``None``
+    when a name it reads is assigned more than once in ``loop`` or off those edges (the value at the guard is then not
+    that assignment)."""
     assigned: dict[str, list[tuple[str, bool]]] = {}
     into = loop.in_edges(guard)
     for edge in loop.all_interstate_edges():
@@ -145,6 +147,10 @@ def guard_expression(condition: Any, guard: ConditionalBlock, loop: LoopRegion) 
             if len(assigned[node.id]) != 1 or not assigned[node.id][0][1]:
                 raise UnresolvedGuard(node.id)
             return expand(ast.parse(assigned[node.id][0][0], mode="eval").body, seen | {node.id})
+        if isinstance(node, ast.Name) and node.id not in seen:
+            source = guard_source(loop.sdfg, node.id, guard)
+            if source is not None:
+                return expand(ast.parse(source, mode="eval").body, seen | {node.id})
         for field, value in ast.iter_fields(node):
             if isinstance(value, list):
                 setattr(node, field, [expand(v, seen) if isinstance(v, ast.AST) else v for v in value])
@@ -215,21 +221,21 @@ def column_maximum(body: SDFG, init: SDFGState, loop: LoopRegion, carrier: str, 
     condition = guard.branches[0][0]
     if condition is None:
         return None
-    read = [b for b in loop.nodes() if isinstance(b, SDFGState) and b is not guard]
-    for candidate in read:
-        for name, desc in body.arrays.items():
-            if not desc.transient or not isinstance(desc, data.Scalar):
-                continue
-            copied = copies_into(candidate, name)
-            if len(copied) != 1 or copied[0][0] != source or copied[0][1] is None:
-                continue
-            if not all(symbolic.provably_equal(a, b) for a, b in zip(copied[0][1], [row, col])):
-                continue
-            resolved = guard_expression(condition, guard, loop)
-            spelled = ast.dump(resolved) if resolved is not None else None
-            if any(spelled == ast.dump(ast.parse(g.format(x=name, c=carrier), mode="eval").body) for g in MAX_GUARDS):
-                return source
-    return None
+    resolved = guard_expression(condition, guard, loop)
+    if resolved is None:
+        return None
+    tested = {ast.unparse(read) for read in ast.walk(resolved) if isinstance(read, ast.Subscript)}
+    if len(tested) != 1:
+        return None
+    (element_read,) = tested
+    read = symbolic.pystr_to_symbolic(element_read)
+    if str(read.args[0]) != source or not all(
+        symbolic.provably_equal(a, b) for a, b in zip(read.args[1:], [row, col], strict=True)
+    ):
+        return None
+    spelled = ast.dump(resolved)
+    guards = (ast.parse(g.format(x=element_read, c=carrier), mode="eval").body for g in MAX_GUARDS)
+    return source if any(spelled == ast.dump(g) for g in guards) else None
 
 
 def outer_name(state: SDFGState, entry: nodes.MapEntry, nsdfg: nodes.NestedSDFG, connector: str) -> str | None:

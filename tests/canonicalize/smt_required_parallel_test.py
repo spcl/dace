@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loops that ARE parallel but that affine / polyhedral analysis cannot prove.
 
 Each kernel here is genuinely parallelizable, and each is out of reach of the dependence

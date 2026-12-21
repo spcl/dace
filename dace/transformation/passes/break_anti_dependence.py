@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Break loop-carried write-after-read anti-dependences by snapshotting the read array.
 
 Only sound for pure WAR with no RAW: read-behind true recurrences must stay sequential. The pass
@@ -16,19 +17,18 @@ import sympy
 from ordered_set import OrderedSet
 
 from dace import Memlet, data, properties, subsets, symbolic
-from dace.frontend.python import astutils
 from dace.sdfg import SDFG, nodes, propagation
 from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.replace import replace_dict
-from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver, is_written
+from dace.sdfg.state import LoopRegion, SymbolResolver, is_written
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
+from dace.transformation.passes.canonicalize.guard_values import loop_guard_values
 from dace.transformation.passes.canonicalize.guards import attached
 from dace.transformation.passes.loop_fission import single_compute_state
 from dace.transformation.passes.loop_specialization import specialize_loop_under_relations
-from dace.transformation.passes.parallelization.contracts.guarded_scatter import resolve_staged_scalar_source
 from dace.transformation.passes.parallelization.facts import SolverFacts
 from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
 
@@ -124,44 +124,10 @@ def array_sourced_symbols(sdfg: SDFG) -> set[str]:
     return sourced
 
 
-def unconditional_entry_state(loop: LoopRegion, state: SDFGState) -> bool:
-    """Whether ``state`` lies on the only unconditional chain from ``loop``'s start block."""
-    block = loop.start_block
-    seen: set[int] = set()
-    while block is not state:
-        if id(block) in seen or not isinstance(block, SDFGState):
-            return False
-        seen.add(id(block))
-        out = loop.out_edges(block)
-        if len(out) != 1 or not out[0].data.is_unconditional():
-            return False
-        block = out[0].dst
-    return True
-
-
 def loop_bindings(sdfg: SDFG, loop: LoopRegion) -> dict[str, str | None]:
-    """The interstate bindings of ``sdfg`` plus each scalar ``loop`` fills once, from ``arr[f(loop_var)]``: a guard
-    reads that scalar where the frontend's symbol read the same element, so both resolve to the read."""
-    bindings = consistent_bindings(sdfg)
-    writes: dict[str, list[tuple[SDFGState, Any]]] = {}
-    for state in loop.states():
-        for node in state.data_nodes():
-            if not isinstance(sdfg.arrays.get(node.data), data.Scalar):
-                continue
-            for edge in state.in_edges(node):
-                if edge.data is not None and not edge.data.is_empty():
-                    writes.setdefault(node.data, []).append((state, edge))
-    for name, entries in writes.items():
-        if len(entries) != 1:
-            continue
-        state, edge = entries[0]
-        if edge.data.wcr is not None or not unconditional_entry_state(loop, state):
-            continue
-        source = resolve_staged_scalar_source(name, loop, sdfg)
-        if source is not None:
-            array, dims = source
-            bindings[name] = f"{array}[{', '.join(astutils.unparse(dim) for dim in dims)}]"
-    return bindings
+    """The interstate bindings of ``sdfg`` plus the value of each guard scalar ``loop`` fills: a guard reads that
+    scalar where the frontend's symbol read the same element, so both resolve to the read."""
+    return {**consistent_bindings(sdfg), **loop_guard_values(sdfg, loop)}
 
 
 def written_data(loop: LoopRegion) -> set[str]:

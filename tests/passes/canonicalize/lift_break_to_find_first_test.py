@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The find-first row: an early-exit loop becomes FindFirst, a loop below the hit and the effect once."""
 
 import numpy as np
