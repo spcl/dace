@@ -31,7 +31,6 @@ from dace.symbolic import as_basic, as_expr
 from dace.symbolic_facts import PremiseKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts, loop_analysis
-from dace.transformation.passes.canonicalize import options
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.contraction import match_copy_chain
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest, unit_stride
@@ -1021,7 +1020,6 @@ def outermost_loop(block: ControlFlowBlock) -> LoopRegion:
 
 def fold_pair_sums(sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
     """Fold pair sums read through symmetric tables onto ``j >= i`` (module docstring)."""
-    guards = options.GUARDS.get()
     found = [
         fold
         for entry in candidate_loops(sdfg, pipeline_results)
@@ -1037,7 +1035,7 @@ def fold_pair_sums(sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         facts = SymbolResolver().data_facts_at(host, fold.table)
         if any(f.kind is PremiseKind.SYMMETRIC_LAST_TWO_AXES for f in facts):
             rewrite(fold, "declared")
-        elif guards:
+        else:
 
             def fold_clone(
                 par: LoopRegion, region: ControlFlowRegion, top: SDFG, label: str = fold.outer.label
@@ -1050,8 +1048,6 @@ def fold_pair_sums(sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
             # The check runs once at entry, so the version is of the whole loop nest: each arm stays one nest
             condition = add_symmetry_check(host.sdfg, fold.table)
             specialize_loop_under_condition(outermost_loop(host), condition, fold_clone, pin=False)
-        else:
-            continue
         folded += 1
     return folded or None
 

@@ -57,9 +57,6 @@ The arguments most callers set are:
    * - ``lift``, ``lift_copy``, ``semantic_lifting``
      - Recognize contractions, element-wise copies and fills, and the other library operators. All on by default;
        ``semantic_lifting=False`` keeps every loop nest as plain maps (the vectorizer uses it).
-   * - ``assume_parallel_guards``
-     - Off by default. When on, a loop that is parallel only under a runtime condition becomes the parallel map alone,
-       with no sequential fallback. This is unsound if the condition fails at run time.
    * - ``nonnegative_symbols``
      - The symbols the caller knows are never negative. Every proof can use them, and the program checks them at
        entry. Any other symbol has an unknown sign.

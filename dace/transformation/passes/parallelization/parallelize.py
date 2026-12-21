@@ -25,7 +25,6 @@ class Parallelize(ppl.Pipeline):
     :param hold_sibling_chains: Leave a sibling-loop chain with a refused sibling whole, for the wavefront skew.
     :param constraints: Version loops parallel under a constraint (:class:`VersionUnderConstraintPremises`).
     :param scatters: Guard scatters by a conflict check (:class:`ScatterToGuardedMaps`).
-    :param assume_guards: Assume every constraint and scatter check holds: emit the parallel map only.
     :param wavefront: Rescue loops refused on a carried dependence by the wavefront skew. Off, they stay sequential
                       loops, and no sibling chain is held back, since nothing would rescue it.
     """
@@ -38,7 +37,6 @@ class Parallelize(ppl.Pipeline):
         hold_sibling_chains: bool = True,
         constraints: bool = False,
         scatters: bool = False,
-        assume_guards: bool = False,
         wavefront: bool = True,
     ):
         lift = ParallelizeLoops(propagate=False, hold_sibling_chains=hold_sibling_chains and wavefront)
@@ -46,9 +44,9 @@ class Parallelize(ppl.Pipeline):
         lift.expand_buffers = True
         passes: list[ppl.Pass] = [lift, WavefrontSkew(target=target)] if wavefront else [lift]
         if constraints:
-            passes.append(VersionUnderConstraintPremises(assume_constraints=assume_guards))
+            passes.append(VersionUnderConstraintPremises())
         if scatters:
-            passes.append(ScatterToGuardedMaps(emit_unparallelized_else_branch=True, assume_no_conflicts=assume_guards))
+            passes.append(ScatterToGuardedMaps(emit_unparallelized_else_branch=True))
         super().__init__(passes)
 
     def apply_pass(self, sdfg, pipeline_results):

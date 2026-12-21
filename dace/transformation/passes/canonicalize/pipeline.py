@@ -29,7 +29,6 @@ from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy 
     AssignmentAndCopyKernelToMemsetAndMemcpy,
 )
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
-from dace.transformation.passes.canonicalize import options
 from dace.transformation.passes.canonicalize.common_subexpressions import EliminateCommonSubexpressions
 from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
@@ -94,9 +93,6 @@ from dace.transformation.passes.minimize_access_strides import MinimizeAccessStr
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from dace.transformation.passes.parallelization.contracts.versioning import (
-    LiftDeclaredColumns,
-    LiftDeclaredSymmetric,
-    LiftDeclaredTails,
     PremisePass,
     VersionUnderColumnPremises,
     VersionUnderConstraintPremises,
@@ -517,11 +513,8 @@ def ingest(target: str) -> Stages:
         # Counter still a symbol bumped on an edge; later it becomes dataflow scalar.
         (INGEST, LiftScans(lift_compaction=False, lift_finite=False, lift_scan=False)),
         # Weight trailing zeros make later iterations no-ops: stop the loop there.
-        *(
-            [(INGEST, VersionUnderTailPremises()), (INGEST, VersionUnderSymmetricPremises())]
-            if options.GUARDS.get()
-            else [(INGEST, LiftDeclaredTails()), (INGEST, LiftDeclaredSymmetric())]
-        ),
+        (INGEST, VersionUnderTailPremises()),
+        (INGEST, VersionUnderSymmetricPremises()),
     ]
     s += [(INGEST, StructuralCleanup()), (INGEST, MarkHermitianInputs())]
     return s + [(INGEST, LiftSymmetrize(pairs=True))]
@@ -600,7 +593,6 @@ def lift_semantics(lift: bool, lift_copy: bool, interchange_carry_with_map: bool
 
 def derive_parallelism(
     peel_limit: int,
-    assume_parallel_guards: bool,
     lift_copy: bool,
     interchange_carry_with_map: bool,
     target: str,
@@ -613,8 +605,7 @@ def derive_parallelism(
     s: Stages = []
     # CPU scatters become gathers before judging; GPU keeps scatters (atomics cheaper than indirect loads).
     if target == "cpu":
-        scatter_guards = options.GUARDS.get()
-        s += [(label, VersionUnderSymmetricPremises() if scatter_guards else LiftDeclaredSymmetric())]
+        s += [(label, VersionUnderSymmetricPremises())]
     # SSA leaves one definition per name, which is when propagation can substitute it (``j = j_0 + 1`` into ``b[j]``);
     # the lifts above (a compaction's ``j = total``) write fresh definitions the ingest SSA never saw.
     s += [(label, SymbolSSA())]
@@ -664,34 +655,23 @@ def derive_parallelism(
         s += [(LIFT_SEMANTICS, AssignmentAndCopyKernelToMemsetAndMemcpy())]
     # First lift nests scratch scalars as symbols so dependence tests read table lookups.
     s += [(label, PropagateAndPrune())]
-    # ``guards`` off drops versioning behind an entry guard.
-    guards = options.GUARDS.get()
     # Per-column injective scatter: short corner loop outside, element loops map without atomics.
-    s += [(label, VersionUnderColumnPremises() if guards else LiftDeclaredColumns())]
-    if guards:
-        s += [
-            (
-                label,
-                VersionUnderConstraintPremises(assume_constraints=assume_parallel_guards, lift_reductions=lift),
-            )
-        ]
-        # Segment updates versioned on a disjointness check.
-        s += [(label, VersionUnderDisjointPremises())]
+    s += [(label, VersionUnderColumnPremises())]
+    s += [(label, VersionUnderConstraintPremises(lift_reductions=lift))]
+    # Segment updates versioned on a disjointness check.
+    s += [(label, VersionUnderDisjointPremises())]
     # CPU: scatter updates versioned on distinct slots before reductions; GPU: reductions first, guard the rest.
-    guarded_scatters: Stages = []
-    if guards:
-        guarded_scatters = [
-            (label, PropagateSymbols()),
-            (
-                label,
-                ScatterToGuardedMaps(
-                    emit_unparallelized_else_branch=True,
-                    assume_no_conflicts=assume_parallel_guards,
-                    check_key_rows=True,
-                    version_updates=target == "cpu",
-                ),
+    guarded_scatters: Stages = [
+        (label, PropagateSymbols()),
+        (
+            label,
+            ScatterToGuardedMaps(
+                emit_unparallelized_else_branch=True,
+                check_key_rows=True,
+                version_updates=target == "cpu",
             ),
-        ]
+        ),
+    ]
     if target == "cpu":
         s += guarded_scatters
     # Accumulators become reduction loops, then derive again.
@@ -721,10 +701,9 @@ def derive_parallelism(
     if target != "cpu":
         s += guarded_scatters
     # Segment loops lift behind the guard checking their confinement facts.
-    if guards:
-        # Read/write-disjoint nests version on an O(1) disjointness check.
-        s += [(label, VersionUnderDisjointPremises())]
-        s += [(label, _ThenIfChanged([(VersionUnderSegmentPremises(), True)], symbol_phase()))]
+    # Read/write-disjoint nests version on an O(1) disjointness check.
+    s += [(label, VersionUnderDisjointPremises())]
+    s += [(label, _ThenIfChanged([(VersionUnderSegmentPremises(), True)], symbol_phase()))]
     # Level-scheduled rows lift on a declared schedule, else behind an entry check.
     s += [(label, _ThenIfChanged([(VersionUnderLevelPremises(), True)], symbol_phase()))]
     # Wavefront: map what now maps, then skew the nests left sequential on a carried dependence.
@@ -872,7 +851,6 @@ def build_stages(
     unroll_limit: int = 0,
     peel_limit: int = DEFAULT_PEEL_LIMIT,
     interchange_carry_with_map: bool = True,
-    assume_parallel_guards: bool = False,
     target: str = "cpu",
     lift: bool = True,
     lift_copy: bool = False,
@@ -888,7 +866,6 @@ def build_stages(
     s += rail()
     s += derive_parallelism(
         peel_limit,
-        assume_parallel_guards,
         lift_copy,
         interchange_carry_with_map,
         target,
@@ -1035,13 +1012,6 @@ class CanonicalizationPipeline(ppl.Pass):
         "loops, for a caller that applies the skew itself. On by default.",
     )
 
-    assume_parallel_guards = properties.Property(
-        dtype=bool,
-        default=False,
-        desc="Assume every parallel-guard condition holds: VersionUnderConstraintPremises + "
-        "ScatterToGuardedMaps emit only the parallel Map (no if-else fallback, no sort/trap). "
-        "Unsound if a condition is violated at runtime; default keeps the sound guards.",
-    )
     lift = properties.Property(
         dtype=bool,
         default=True,
@@ -1075,7 +1045,6 @@ class CanonicalizationPipeline(ppl.Pass):
         peel_limit: int | None = None,
         target: str = "cpu",
         interchange_carry_with_map: bool | None = None,
-        assume_parallel_guards: bool = False,
         specialize_constants: dict[str, int] | None = None,
         lift: bool = True,
         lift_copy: bool = False,
@@ -1094,7 +1063,6 @@ class CanonicalizationPipeline(ppl.Pass):
         self.interchange_carry_with_map = (
             target == "cpu" if interchange_carry_with_map is None else interchange_carry_with_map
         )
-        self.assume_parallel_guards = assume_parallel_guards
         self.lift = lift
         self.lift_copy = lift_copy
         self.semantic_lifting = semantic_lifting
@@ -1117,7 +1085,6 @@ class CanonicalizationPipeline(ppl.Pass):
             unroll_limit=self.unroll_limit,
             peel_limit=self.peel_limit,
             interchange_carry_with_map=self.interchange_carry_with_map,
-            assume_parallel_guards=self.assume_parallel_guards,
             target=self.target,
             lift=self.lift,
             lift_copy=self.lift_copy,
@@ -1201,7 +1168,6 @@ def canonicalize(
     peel_limit: int | None = None,
     target: str = "cpu",
     interchange_carry_with_map: bool | None = None,
-    assume_parallel_guards: bool = False,
     specialize_constants: dict[str, int] | None = None,
     lift: bool = True,
     lift_copy: bool = False,
@@ -1210,12 +1176,8 @@ def canonicalize(
     nonnegative_symbols: Iterable[str] | None = None,
     stats: dict | str | None = None,
     wavefront: bool = True,
-    guards: bool = True,
 ) -> SDFG:
-    """Canonicalize ``sdfg`` in place and return it.
-
-    :param guards: Version a loop behind a runtime entry guard when a premise is not declared but can be checked.
-    """
+    """Canonicalize ``sdfg`` in place and return it."""
     arguments = (
         validate,
         validate_all,
@@ -1223,7 +1185,6 @@ def canonicalize(
         peel_limit,
         target,
         interchange_carry_with_map,
-        assume_parallel_guards,
         specialize_constants,
         lift,
         lift_copy,
@@ -1233,7 +1194,7 @@ def canonicalize(
     )
     recorder = canon_stats.CanonStats(sdfg.name) if stats is not None else None
     recording = recorder.recording(sdfg) if recorder is not None else contextlib.nullcontext()
-    with recording, options.canonicalize_options(guards=guards):
+    with recording:
         if nonnegative_symbols is not None:
             declare_nonnegative_symbols(sdfg, nonnegative_symbols)
         InferPremises().apply_pass(sdfg, {})
@@ -1259,7 +1220,6 @@ def canonicalize_under_authority(
     peel_limit: int | None,
     target: str,
     interchange_carry_with_map: bool | None,
-    assume_parallel_guards: bool,
     specialize_constants: dict[str, int] | None,
     lift: bool,
     lift_copy: bool,
@@ -1276,7 +1236,6 @@ def canonicalize_under_authority(
             peel_limit=peel_limit,
             target=target,
             interchange_carry_with_map=interchange_carry_with_map,
-            assume_parallel_guards=assume_parallel_guards,
             specialize_constants=specialize_constants,
             lift=lift,
             lift_copy=lift_copy,

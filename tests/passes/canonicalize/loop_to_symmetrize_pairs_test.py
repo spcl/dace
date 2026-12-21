@@ -10,7 +10,6 @@ import dace
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.symbolic import InconsistentAssumptionsError, Premise, PremiseKind
 from dace.transformation.passes.canonicalize import pipeline
-from dace.transformation.passes.canonicalize.options import canonicalize_options
 
 N = dace.symbol("N")
 G = dace.symbol("G")
@@ -85,11 +84,10 @@ def packed(n: int, symmetric: bool = True) -> np.ndarray:
     return table
 
 
-def ingested(function, facts: dict, guards: bool) -> dace.SDFG:
+def ingested(function, facts: dict) -> dace.SDFG:
     sdfg = dace.program(facts=facts)(function).to_sdfg(simplify=True)
-    with canonicalize_options(guards=guards):
-        for stage in pipeline.ingest("cpu"):
-            stage[1].apply_pass(sdfg, {})
+    for stage in pipeline.ingest("cpu"):
+        stage[1].apply_pass(sdfg, {})
     sdfg.validate()
     return sdfg
 
@@ -127,7 +125,7 @@ def test_a_symmetric_fact_needs_two_equal_last_axes_and_serializes():
 
 
 def test_a_declared_symmetric_table_folds_the_bilinear_pair_sum():
-    sdfg = ingested(bilinear, {"T": [SYMMETRIC]}, guards=False)
+    sdfg = ingested(bilinear, {"T": [SYMMETRIC]})
     assert folded_loops(sdfg)
     assert not any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks())
     values = data()
@@ -137,7 +135,7 @@ def test_a_declared_symmetric_table_folds_the_bilinear_pair_sum():
 
 
 def test_a_declared_symmetric_table_folds_the_contraction_over_g():
-    sdfg = ingested(contraction, {"T": [SYMMETRIC]}, guards=False)
+    sdfg = ingested(contraction, {"T": [SYMMETRIC]})
     assert folded_loops(sdfg)
     # The pairs stay a rectangle masked to j >= i, so CPU specialization can collapse both axes
     assert any(isinstance(b, ConditionalBlock) and b.label.endswith("_mask") for b in sdfg.all_control_flow_blocks())
@@ -148,18 +146,13 @@ def test_a_declared_symmetric_table_folds_the_contraction_over_g():
     assert np.allclose(out, expected, rtol=1e-12)
 
 
-def test_without_facts_or_guards_nothing_folds():
-    sdfg = ingested(bilinear, {}, guards=False)
-    assert not folded_loops(sdfg)
-
-
 def test_a_factor_varying_with_g_does_not_fold():
-    sdfg = ingested(varying, {"T": [SYMMETRIC]}, guards=False)
+    sdfg = ingested(varying, {"T": [SYMMETRIC]})
     assert not folded_loops(sdfg)
 
 
 def test_an_undeclared_table_is_checked_once_and_a_nonsymmetric_one_takes_the_original_loops():
-    sdfg = ingested(bilinear, {}, guards=True)
+    sdfg = ingested(bilinear, {})
     assert "__symmetric_bad_T" in sdfg.symbols
     assert folded_loops(sdfg)
     versions = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
@@ -177,6 +170,5 @@ if __name__ == "__main__":
     test_a_symmetric_fact_needs_two_equal_last_axes_and_serializes()
     test_a_declared_symmetric_table_folds_the_bilinear_pair_sum()
     test_a_declared_symmetric_table_folds_the_contraction_over_g()
-    test_without_facts_or_guards_nothing_folds()
     test_a_factor_varying_with_g_does_not_fold()
     test_an_undeclared_table_is_checked_once_and_a_nonsymmetric_one_takes_the_original_loops()

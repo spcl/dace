@@ -242,30 +242,6 @@ def test_value_preserving_symbolic_stride_store():
     assert np.allclose(dst, exp), "value mismatch on the symbolic-stride store"
 
 
-def test_assume_constraint_emits_only_map():
-    """``canonicalize(assume_parallel_guards=True)``: the s171 symbolic-stride loop is
-    parallelized UNCONDITIONALLY -- no ``if cond: par else: seq`` ConditionalBlock and
-    no pinned sequential fallback, just the Map. Sound only when the caller guarantees
-    the stride is nonzero (the assume contract)."""
-    sdfg = affine_stride_rmw.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, assume_parallel_guards=True)
-
-    cbs = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ConditionalBlock)]
-    assert not cbs, f"assume mode must emit no specialization ConditionalBlock; got {len(cbs)}"
-    assert has_map(sdfg), "the loop must be lifted to a Map"
-    assert not [l for l in sequential_loops(sdfg) if l.pinned_by], (
-        "assume mode must leave no pinned sequential fallback"
-    )
-
-    # Value-preserving at inc=1 (the realistic nonzero stride the caller asserts).
-    n, inc = 64, 1
-    rng = np.random.default_rng(0)
-    a0, b = rng.standard_normal(n), rng.standard_normal(n)
-    got = a0.copy()
-    sdfg(a=got, b=b, inc=inc, N=n)
-    assert np.allclose(got, a0 + b), "value mismatch at inc=1 under assume mode"
-
-
 def test_guarded_region_counts_as_parallel():
     """The DEFAULT ``if cond: par else: seq`` guard pins a non-reducible fallback (plain store) and lifts a
     reducible ``inc == 0`` fallback to ``Reduce``, so neither leaves any residual sequential loop."""
@@ -280,24 +256,6 @@ def test_guarded_region_counts_as_parallel():
     canonicalize(rmw_sdfg, validate=True)
     assert not sequential_loops(rmw_sdfg), "s171 lifts both arms (Map and Reduce), leaving no sequential loop"
     assert has_map(rmw_sdfg), "the parallel-branch Map must be present"
-
-
-def test_guards_off_keeps_symbolic_stride_store_sequential():
-    """``canonicalize(guards=False)`` (the assumption ablation): no entry guard is emitted, so
-    the ``S != 0`` store stays one sequential loop and still computes the strided store."""
-    sdfg = symbolic_stride_store.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, guards=False)
-    conditionals = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
-    assert not conditionals, f"guards off must emit no guard conditional: {conditionals}"
-    assert not has_map(sdfg), "without the S != 0 guard the store must not become a Map"
-    assert sequential_loops(sdfg), "the store loop must stay sequential"
-    n, s = 16, 2
-    src = np.arange(n, dtype=np.float64)
-    dst = np.zeros(s * n)
-    sdfg(src=src, dst=dst, scale=2.0, N=n, S=s)
-    exp = np.zeros(s * n)
-    exp[::s] = src * 2.0
-    assert np.allclose(dst, exp), "value mismatch on the unguarded symbolic-stride store"
 
 
 def test_nondecreasing_check_tolerates_kernel_arrays_named_like_connectors():
@@ -338,7 +296,5 @@ if __name__ == "__main__":
     test_constraint_answers_only_for_its_strided_write()
     test_symbolic_stride_store_specializes_if_par_else_seq()
     test_value_preserving_symbolic_stride_store()
-    test_assume_constraint_emits_only_map()
     test_guarded_region_counts_as_parallel()
-    test_guards_off_keeps_symbolic_stride_store_sequential()
     test_nondecreasing_check_tolerates_kernel_arrays_named_like_connectors()

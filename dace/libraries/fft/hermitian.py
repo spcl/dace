@@ -42,7 +42,6 @@ from dace.sdfg import nodes
 from dace.sdfg.state import ControlFlowRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.canonicalize import options
 
 #: Calls a real or conjugate-symmetric operand passes through unchanged in kind.
 KEEPING_CALLS = frozenset({"conj", "complex64", "complex128", "float32", "float64", "int32", "int64"})
@@ -69,10 +68,9 @@ class Scatter(NamedTuple):
 class Lattice:
     """The greatest fixpoint of ``R`` and ``H`` over the containers of one SDFG."""
 
-    def __init__(self, sdfg: SDFG, declared: list[Premise], speculate: bool) -> None:
+    def __init__(self, sdfg: SDFG, declared: list[Premise]) -> None:
         self.sdfg = sdfg
         self.declared = declared
-        self.speculate = speculate
         self.used: dict[Premise, str] = {}
         self.writes: dict[str, list[tuple[SDFGState, Any]]] = {}
         self.written: set[str] = set()
@@ -209,7 +207,7 @@ class Lattice:
                 if values is None or premise.values == values:
                     return premise
         inputs = [plus.index, minus.index] + ([values] if values else [])
-        if not self.speculate or any(self.sdfg.arrays[n].transient or n in self.written for n in inputs):
+        if any(self.sdfg.arrays[n].transient or n in self.written for n in inputs):
             return None
         return Premise(values, plus.index, minus.index, tuple(grid))
 
@@ -523,10 +521,9 @@ def mark_hermitian_inputs(sdfg: SDFG) -> int | None:
         if shape is not None and not any(same_shape(shape, g) for g in grids):
             grids.append(shape)
     declared = declared_premises(sdfg)
-    speculate = options.GUARDS.get()
-    if not grids or not (declared or speculate):
+    if not grids:
         return None
-    lattice = Lattice(sdfg, declared, speculate)
+    lattice = Lattice(sdfg, declared)
     lattice.solve(grids)
     guarded = [p for p, provenance in lattice.used.items() if provenance == "Guarded"]
     marked = mark(lattice, premise_text(lattice.used))

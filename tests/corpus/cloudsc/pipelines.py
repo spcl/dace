@@ -314,7 +314,7 @@ CANON_RECOMPOSE = "recompose"
 CANON_FINISH = "finish"
 
 
-def _canon_coarse_phases(target: str, assume_parallel_guards: bool) -> list[Phase]:
+def _canon_coarse_phases(target: str) -> list[Phase]:
     """The canonicalization recipe grouped into the four :data:`_CANON_ORDER` super-phases, one per recipe phase.
 
     The recipe puts a structural cleanup (label :data:`_CANON_RAIL`) between lifting and derivation,
@@ -326,7 +326,7 @@ def _canon_coarse_phases(target: str, assume_parallel_guards: bool) -> list[Phas
     index = 0
     previous = None
     in_a_phase = False
-    for label, unit in build_stages(target=target, peel_limit=4, assume_parallel_guards=assume_parallel_guards):
+    for label, unit in build_stages(target=target, peel_limit=4):
         ends_cleanup = previous == _CANON_RAIL and label != _CANON_RAIL
         if (ends_cleanup and in_a_phase) or (label in (CANON_RECOMPOSE, CANON_FINISH) and previous != label):
             index = min(index + 1, len(_CANON_ORDER) - 1)
@@ -345,7 +345,6 @@ def _canon_coarse_phases(target: str, assume_parallel_guards: bool) -> list[Phas
 def variant_phases(
     variant: str,
     constants: dict[str, int] | None = None,
-    assume_parallel_guards: bool = False,
     offload: bool = False,
 ) -> list[Phase]:
     """The full ordered phase list for ``variant``.
@@ -357,10 +356,10 @@ def variant_phases(
     earlier phase is byte-identical to the ``offload=False`` plan."""
     if variant == "canon_cpu":
         phases: list[Phase] = [("start", specialize_stage(constants) + pretreat_stages())]
-        phases += _canon_coarse_phases("cpu", assume_parallel_guards)
+        phases += _canon_coarse_phases("cpu")
     elif variant == "canon_gpu":
         phases = [("start", specialize_stage(constants) + pretreat_stages())]
-        phases += _canon_coarse_phases("gpu", assume_parallel_guards)
+        phases += _canon_coarse_phases("gpu")
     else:
         raise ValueError(f"unknown variant {variant!r}; expected one of {VARIANTS}")
     if offload and variant in OFFLOAD_VARIANTS:
@@ -516,7 +515,6 @@ def run_pipeline(
     constants: dict[str, int] | None = None,
     tag: str | None = None,
     numeric_check: Callable[[dace.SDFG, str], None] | None = None,
-    assume_parallel_guards: bool = False,
     resume: bool = True,
     offload: bool = False,
 ) -> dace.SDFG:
@@ -539,7 +537,7 @@ def run_pipeline(
     """
     tag = tag or f"{variant}_{sdfg.name}"
     dump_dir.mkdir(parents=True, exist_ok=True)
-    phases = variant_phases(variant, constants, assume_parallel_guards=assume_parallel_guards, offload=offload)
+    phases = variant_phases(variant, constants, offload=offload)
     sig = _plan_signature(phases, constants)
 
     start = 0
@@ -616,7 +614,6 @@ def _main() -> int:
     ap.add_argument("--numeric", action="store_true", help="wire per-phase numeric check vs the un-transformed ref")
     ap.add_argument("--regime", choices=list(_REGIME_NAMES), default="ieee", help="numeric-check build regime")
     ap.add_argument("--no-resume", dest="resume", action="store_false", help="ignore saved checkpoints")
-    ap.add_argument("--assume-parallel-guards", action="store_true", help="drop runtime guards (unsound, max maps)")
     ap.add_argument(
         "--offload",
         action="store_true",
@@ -646,7 +643,6 @@ def _main() -> int:
         constants=constants,
         tag=f"{args.variant}_python",
         numeric_check=numeric,
-        assume_parallel_guards=args.assume_parallel_guards,
         resume=args.resume,
         offload=args.offload,
     )

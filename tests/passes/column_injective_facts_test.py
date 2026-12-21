@@ -63,10 +63,10 @@ def loops(sdfg: dace.SDFG) -> list[LoopRegion]:
     return [r for sd in sdfg.all_sdfgs_recursive() for r in sd.all_control_flow_regions() if isinstance(r, LoopRegion)]
 
 
-def derived(facts: dict, guards: bool, program=corner_scatter) -> dace.SDFG:
+def derived(facts: dict, program=corner_scatter) -> dace.SDFG:
     """The scatter through canonicalization's parallelism derivation, where :class:`InjectiveColumnScatters` runs."""
     sdfg = dace.program(facts=facts)(program).to_sdfg(simplify=True)
-    canonicalize(sdfg, target="cpu", validate=True, validate_all=False, stages=STAGES, guards=guards)
+    canonicalize(sdfg, target="cpu", validate=True, validate_all=False, stages=STAGES)
     return sdfg
 
 
@@ -86,10 +86,8 @@ def test_a_column_injective_fact_holds_of_a_two_dimensional_table_and_serializes
 
 
 def test_the_declared_fact_runs_the_corner_loop_outside_and_maps_each_corner():
-    """Without the fact or a guard nothing is pinned (one element-and-corner map with atomics); with the fact the
-    corner loop runs outside, pinned, around a map over the elements."""
-    assert not [r for r in loops(derived({}, guards=False)) if r.pinned_by]
-    sdfg = derived({"nodelist": COLUMN}, guards=False)
+    """With the fact the corner loop runs outside, pinned, around a map over the elements."""
+    sdfg = derived({"nodelist": COLUMN})
     (corner,) = loops(sdfg)
     assert corner.pinned_by and "InjectiveColumnScatters" in corner.pinned_by
     (entry,) = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
@@ -101,7 +99,7 @@ def test_the_declared_fact_runs_the_corner_loop_outside_and_maps_each_corner():
 
 
 def test_the_guard_checks_the_columns_once_and_falls_back_on_a_repeat():
-    sdfg = derived({}, guards=True)
+    sdfg = derived({})
     (dispatch,) = [b for b in sdfg.all_control_flow_regions() if isinstance(b, ConditionalBlock)]
     assert dispatch.branches[0][0].as_string == "(nodelist_column_repeats == 0)"
     (check,) = [s for s in sdfg.states() if s.label == "nodelist_column_repeats_check"]
@@ -120,7 +118,7 @@ def test_the_guard_checks_the_columns_once_and_falls_back_on_a_repeat():
 def test_one_check_versions_consecutive_scatters_together():
     """The ``fx`` and ``fy`` nests of a time step share one conditional, so their corner loops fuse (LULESH: one
     conditional per scatter split ``fx``, ``fy``, ``fz`` into 48 corner maps in place of 16)."""
-    sdfg = derived({}, guards=True, program=two_scatters)
+    sdfg = derived({}, program=two_scatters)
     (dispatch,) = [b for b in sdfg.all_control_flow_regions(recursive=True) if isinstance(b, ConditionalBlock)]
     parallel, fallback = (body for cond, body in dispatch.branches)
     (corner,) = [r for r in parallel.nodes() if isinstance(r, LoopRegion) and r.pinned_by]
@@ -140,7 +138,7 @@ def test_one_check_versions_consecutive_scatters_together():
 def test_the_guarded_scatter_runs_on_the_gpu_with_more_rows_than_a_grid_spans_in_y():
     """69k rows: the check as a 2-D map launched a grid of 68920 in y, which CUDA refuses ("invalid argument")."""
     sdfg = dace.program(corner_scatter).to_sdfg(simplify=True)
-    canonicalize(sdfg, target="gpu", validate=True, validate_all=False, guards=True)
+    canonicalize(sdfg, target="gpu", validate=True, validate_all=False)
     offload_to_gpu(sdfg)
     finalize_for_target(sdfg, "gpu")
     import cupy  # only the GPU leg needs it
@@ -171,7 +169,7 @@ def test_canonicalize_keeps_each_corner_a_plain_store_map_inside_the_pinned_corn
 
 def test_a_corner_loop_does_not_move_into_a_map_storing_through_its_column():
     """The element map stores through ``nodelist[e, c]`` conflict-free for one ``c`` only."""
-    sdfg = derived({"nodelist": COLUMN}, guards=False)
+    sdfg = derived({"nodelist": COLUMN})
     (corner,) = loops(sdfg)
     corner.pinned_by = ""
     assert not MoveLoopIntoMap.can_be_applied_to(corner.sdfg, loop=corner)
@@ -182,7 +180,7 @@ def test_the_shared_probes_after_a_declared_lift_answer_as_fresh_ones():
     # so it kept answering from the sweep's record: a pinned corner loop still refused on its scatter, and the time
     # loop on a store the lift had turned into a map.
     sdfg = dace.program(facts={"nodelist": COLUMN})(two_scatters).to_sdfg(simplify=True)
-    canonicalize(sdfg, target="cpu", validate=True, validate_all=False, stages=STAGES[:-1], guards=False)
+    canonicalize(sdfg, target="cpu", validate=True, validate_all=False, stages=STAGES[:-1])
     results: dict = {}
     ParallelizeLoops().apply_pass(sdfg, results)
     session = probes_of(results)

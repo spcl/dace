@@ -81,9 +81,9 @@ def reference(args: dict[str, np.ndarray]) -> np.ndarray:
     return np.linalg.solve(dense, args["b"])
 
 
-def canonical(facts: dict, guards: bool = True) -> dace.SDFG:
+def canonical(facts: dict) -> dace.SDFG:
     sdfg = dace.program(facts=facts)(sptrsv_level).to_sdfg(simplify=False)
-    canonicalize(sdfg, target="cpu", guards=guards)
+    canonicalize(sdfg, target="cpu")
     return sdfg
 
 
@@ -243,11 +243,6 @@ def test_the_row_doall_runs_only_for_a_nonempty_level():
     assert level_maps(sdfg)[0] in inside
 
 
-# Reproducer: level-schedule premise kind (scifix-levels)
-def test_without_guards_or_facts_the_row_loop_stays_sequential():
-    assert level_maps(canonical({}, guards=False)) == []
-
-
 if __name__ == "__main__":
     test_a_declared_level_schedule_is_two_facts_on_the_order_and_the_pattern()
     test_a_declared_level_schedule_versions_the_row_loop_on_the_cutoff_alone()
@@ -257,4 +252,3 @@ if __name__ == "__main__":
     test_the_doall_runs_only_when_the_levels_average_the_cutoff_rows()
     test_the_validity_check_runs_only_when_the_cutoff_admits_the_doall()
     test_the_row_doall_runs_only_for_a_nonempty_level()
-    test_without_guards_or_facts_the_row_loop_stays_sequential()

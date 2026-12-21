@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Real and conjugate-symmetric FFT inputs, read from the HERMITIAN premise by the FFT lowering (QE gamma-point
-storage: ``psi`` through ``nl`` at G and its conjugate through ``nlm`` at -G). Declared facts mark them, guards
-version the loop under an entry check, and without either they stay complex; the expansion reads the premise itself,
+storage: ``psi`` through ``nl`` at G and its conjugate through ``nlm`` at -G). Declared facts mark them, and
+undeclared ones are versioned under an entry check; the expansion reads the premise itself,
 so an SDFG that skips canonicalize still expands to the real transforms."""
 
 import numpy as np
@@ -10,7 +10,7 @@ import pytest
 import dace
 import dace.libraries.fft as fftlib
 from dace.libraries.fft.nodes import FFT, IFFT
-from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 B, NPW, NR, N1, N2, N3 = (dace.symbol(name) for name in ("B", "NPW", "NR", "N1", "N2", "N3"))
@@ -80,18 +80,14 @@ def gamma_data(rng: np.random.Generator) -> dict[str, np.ndarray]:
     return {"psi": psi, "nl": nl, "nlm": nlm, "phi": phi, "fac": rng.uniform(0.5, 2.0, nl.size)}
 
 
-def ingested(declared: bool, guards: bool, stages: tuple[str, ...] | None = ("ingest",)) -> dace.SDFG:
+def ingested(declared: bool, stages: tuple[str, ...] | None = ("ingest",)) -> dace.SDFG:
     sdfg = gamma_exchange.to_sdfg(simplify=False)
     if declared:
         grid = tuple(dace.symbolic.pystr_to_symbolic(n) for n in ("N3", "N2", "N1"))
         fact = dace.symbolic.Premise(dace.symbolic.PremiseKind.HERMITIAN, partners=("nl", "nlm"), grid=grid)
         sdfg.add_data_assumption("psi", fact)
-    canonicalize(sdfg, target="cpu", validate=True, stages=stages, guards=guards)
+    canonicalize(sdfg, target="cpu", validate=True, stages=stages)
     return sdfg
-
-
-def loop_count(sdfg: dace.SDFG) -> int:
-    return sum(isinstance(region, LoopRegion) for region in sdfg.all_control_flow_regions(recursive=True))
 
 
 def transforms(sdfg: dace.SDFG) -> list[tuple[str, bool]]:
@@ -134,25 +130,19 @@ def test_hermitian_fact_validates_and_round_trips():
 
 
 def test_a_declared_premise_runs_every_transform_real():
-    sdfg = ingested(declared=True, guards=False)
+    sdfg = ingested(declared=True)
     assert transforms(sdfg) == [("IFFT", True), ("FFT", True), ("IFFT", True), ("FFT", True)]
     assert not any(isinstance(block, ConditionalBlock) for block in sdfg.nodes())
-
-
-def test_without_facts_or_guards_every_transform_stays_complex():
-    sdfg = ingested(declared=False, guards=False)
-    assert [flag for kind, flag in transforms(sdfg)] == [False] * 4
 
 
 def test_a_guarded_premise_checks_at_entry_and_versions_each_call():
     """Reproducer (qe_vexx_gamma at L, GH200): versioning the band loop on the check kept the loop sequential in both
     copies, 2x slower than no premise; the version now sits at each FFT call and the loops stay as they are."""
-    sdfg = ingested(declared=False, guards=True)
+    sdfg = ingested(declared=False)
     assert sdfg.start_block.label == "hermitian_check"
     assumed = [e.data.assignments for e in sdfg.edges() if "hermitian_violations" in e.data.assignments]
     assert assumed == [{"hermitian_violations": "hermitian_violations_count"}]
     assert not any(isinstance(block, ConditionalBlock) for block in sdfg.nodes())
-    assert loop_count(sdfg) == loop_count(ingested(declared=False, guards=False))
     assert transforms(sdfg) == [("IFFT", True), ("FFT", True), ("IFFT", True), ("FFT", True)]
     guards = [node.premise_guard for node, parent in sdfg.all_nodes_recursive() if isinstance(node, (FFT, IFFT))]
     assert guards == ["hermitian_violations"] * 4
@@ -171,14 +161,14 @@ def expanded(sdfg: dace.SDFG) -> dace.SDFG:
 
 
 def test_the_expansion_runs_real_transforms_from_ingest_marks():
-    labels = [nested.label for nested in expanded(ingested(declared=True, guards=False)).all_sdfgs_recursive()]
+    labels = [nested.label for nested in expanded(ingested(declared=True)).all_sdfgs_recursive()]
     assert any("r2c" in label for label in labels)
     assert any("c2r" in label for label in labels)
     assert not any("checked" in label for label in labels)
 
 
 def test_the_expansion_versions_guarded_calls_from_ingest_marks():
-    sdfg = expanded(ingested(declared=False, guards=True))
+    sdfg = expanded(ingested(declared=False))
     assert any("checked" in nested.label for nested in sdfg.all_sdfgs_recursive())
 
 
@@ -186,7 +176,7 @@ def test_the_expansion_versions_guarded_calls_from_ingest_marks():
 @pytest.mark.parametrize("declared", [True, False])
 def test_the_real_transforms_match_numpy(declared: bool):
     data = gamma_data(np.random.default_rng(3))
-    got = run(ingested(declared=declared, guards=not declared, stages=None), data)
+    got = run(ingested(declared=declared, stages=None), data)
     np.testing.assert_allclose(got, reference(**data), atol=1e-11)
 
 
@@ -198,7 +188,7 @@ def test_the_entry_check_counts_violations_after_canonicalize(bad: bool):
     data = gamma_data(np.random.default_rng(4))
     if bad:
         data["nl"][2], data["nlm"][2] = data["nlm"][1], data["nl"][1]
-    sdfg = ingested(declared=False, guards=True, stages=None)
+    sdfg = ingested(declared=False, stages=None)
     sdfg.add_array("count", [1], dace.int64)
     (last,) = [block for block in sdfg.nodes() if sdfg.out_degree(block) == 0]
     probe = sdfg.add_state_after(last, "probe")
@@ -217,14 +207,13 @@ def test_the_guarded_fallback_runs_data_the_check_rejects(violation: str):
         data["psi"][:, 0] += 0.5j  # G = 0 is its own negation: psi there must be real
     else:
         data["nl"][2], data["nlm"][2] = data["nlm"][1], data["nl"][1]  # G of index 2 is -G of index 1
-    got = run(ingested(declared=False, guards=True, stages=None), data)
+    got = run(ingested(declared=False, stages=None), data)
     np.testing.assert_allclose(got, reference(**data), atol=1e-11)
 
 
 if __name__ == "__main__":
     test_hermitian_fact_validates_and_round_trips()
     test_a_declared_premise_runs_every_transform_real()
-    test_without_facts_or_guards_every_transform_stays_complex()
     test_a_guarded_premise_checks_at_entry_and_versions_each_call()
     test_the_expansion_runs_real_transforms_from_ingest_marks()
     test_the_expansion_versions_guarded_calls_from_ingest_marks()

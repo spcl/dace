@@ -102,7 +102,7 @@ def test_a_scatter_a_later_scatter_only_bounds_stays():
     """Reproducer (qe_vexx_gamma's facb): the store through ``nlm`` takes ``facb[0:N]`` with volume 1, which was taken
     for what it writes, so the store through ``nl`` looked overwritten and went."""
     sdfg = two_scatters.to_sdfg()
-    canonicalize(sdfg, guards=False)
+    canonicalize(sdfg)
     fac = np.array([1.0, 2.0, 3.0])
     nl = np.array([0, 1, 2], dtype=np.int32)
     nlm = np.array([0, 5, 4], dtype=np.int32)

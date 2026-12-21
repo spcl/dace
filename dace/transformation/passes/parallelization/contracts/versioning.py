@@ -51,7 +51,6 @@ from dace.transformation.interstate.condition_fusion import ConditionFusion
 from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import innermost_loop
-from dace.transformation.passes.canonicalize import options
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
 from dace.transformation.passes.loop_specialization import (
     SPECIALIZATION_FALLBACK_PIN,
@@ -2374,8 +2373,6 @@ def level_case(loop: LoopRegion, context: ContractContext) -> tuple[Schedule, bo
     if not context.session.verdict(loop, frozenset({target}), frozenset({target})).accepted:
         return None
     validity = not level_declared(loop, schedule, context.session.resolver)
-    if validity and not options.GUARDS.get():
-        return None
     return schedule, validity
 
 
@@ -3482,7 +3479,6 @@ class LiftDeclaredTails(LiftDeclaredNests):
         return tail_declared(loop)
 
 
-# Kept because it is the guards=False path in ingest and derive_parallelism.
 @explicit_cf_compatible
 class LiftDeclaredSymmetric(LiftDeclaredNests):
     """Gather the scatters through declared symmetric tables, with no check."""
