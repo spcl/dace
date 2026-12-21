@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """What one iteration of a normalized loop nest computes, as a closed-form expression."""
 
 from collections.abc import Callable, Iterable
@@ -47,6 +48,9 @@ def plain(value: object) -> sympy.Expr:
 
 
 def same(a: sympy.Expr, b: sympy.Expr) -> bool:
+    # A comparison value (a bool store) has no difference to expand: it is the same only structurally
+    if isinstance(a, sympy.core.relational.Relational) or isinstance(b, sympy.core.relational.Relational):
+        return a == b
     return sympy.expand(a - b) == 0
 
 
