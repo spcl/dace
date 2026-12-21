@@ -111,7 +111,7 @@ def test_the_recorded_error_is_the_first_one():
     query. That later one is what a caller is handed if recording overwrites.
     """
     source = cudacommon_source()
-    recorder = re.search(r"void record_error\(gpuError_t err\)(?:.|\n)*?\n  \}", source)
+    recorder = re.search(r"^([ \t]*)void record_error\(gpuError_t err\)(?:.|\n)*?\n\1\}", source, re.MULTILINE)
     assert recorder, "the GPU context no longer records errors through record_error"
     assert "lasterror == (gpuError_t)0" in recorder.group(0), (
         "record_error records unconditionally, so a later error about a consequence replaces the first one"
