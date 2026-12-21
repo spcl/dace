@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Name every loop in the canonical form, so the standalone rendering says what each one is."""
 
 import copy
@@ -9,6 +10,8 @@ from typing import Any, NamedTuple
 import numpy as np
 import sympy
 from ordered_set import OrderedSet
+from sympy.core.relational import Relational
+from sympy.logic.boolalg import BooleanFunction
 
 from dace import SDFG, data, dtypes, symbolic, symbolic_facts
 from dace.cpf_lowering import LoopClass, Reason
@@ -833,6 +836,9 @@ def in_loop_terms(text: str, arrays: ArrayBindings, mapping: dict[str, sympy.Exp
     if not isinstance(expr, sympy.Basic):
         return sympy.sympify(expr)
     names = {s: mapping[s.name] for s in expr.free_symbols if s.name in mapping}
+    truths = {s for s, value in names.items() if isinstance(value, (Relational, BooleanFunction))}
+    if any(truths.intersection(node.args) for node in expr.atoms(sympy.Add, sympy.Mul, sympy.Pow)):
+        return None  # a truth value counted as a number has no term
     elements = {}
     for element in expr.atoms(symbolic.Subscript):
         name = str(element.args[0])
