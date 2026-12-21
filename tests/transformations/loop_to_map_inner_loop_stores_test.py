@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A store inside an inner loop, at an index the inner iterator does not name, is one box for the outer loop.
 
 CloudSC's species loop (``jm``) stores ``zvqx[ncldqi - 1]`` inside its column loop under ``jm == ncldqi``, and reads
@@ -73,6 +74,28 @@ def test_a_store_in_an_inner_loop_that_every_other_iteration_reads_stays_a_loop(
     assert outer_loops(parallelized(stage_the_row_every_iteration_reads)) == 1
 
 
+@dace.program
+def read_the_row_above_shifted(a: dace.float64[M, 2 * M]):
+    for jm in range(1, M):
+        for jl in range(M):
+            a[jm, jl] = a[jm, jl + 1] + a[jm - 1, jl + jm]
+
+
+# Reproducer: the overlap test compared ``a[jm - 1, jl + jm]`` with ``a[jm, jl]`` at one ``jl`` for both iterations
+def test_a_read_of_the_previous_row_at_another_inner_counter_keeps_the_outer_loop():
+    sdfg = parallelized(read_the_row_above_shifted)
+    assert outer_loops(sdfg) == 1
+    m = 9
+    a = np.random.default_rng(0).random((m, 2 * m))
+    expected = a.copy()
+    for jm in range(1, m):
+        for jl in range(m):
+            expected[jm, jl] = expected[jm, jl + 1] + expected[jm - 1, jl + jm]
+    sdfg(a=a, M=m)
+    assert np.array_equal(a, expected)
+
+
 if __name__ == "__main__":
     test_a_store_in_an_inner_loop_that_no_other_iteration_reads_is_a_map_and_computes_the_same()
     test_a_store_in_an_inner_loop_that_every_other_iteration_reads_stays_a_loop()
+    test_a_read_of_the_previous_row_at_another_inner_counter_keeps_the_outer_loop()
