@@ -628,11 +628,7 @@ def derive_parallelism(
     if target == "cpu":
         s += guarded_scatters
     # Accumulators become reduction loops, then derive again.
-    s += [
-        (label, CollapseAccumulatorChains()),
-        (label, parallelize_lift()),
-        (label, PrivatizeScalarsAndArrays()),
-    ]
+    s += [(label, CollapseAccumulatorChains()), (label, parallelize_lift())]
     # Inlined bodies expose in-place accumulations.
     s += [*_inline_single_state(label)]
     s += [(label, StructuralCleanup())]
