@@ -19,7 +19,7 @@ from dace.symbolic import symbol
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.dataflow.wcr_conversion import wcr_lambda, wcr_operator
+from dace.transformation.dataflow.wcr_conversion import wcr_operator
 from dace.transformation.passes.analysis import scopes
 from dace.transformation.passes.analysis.array_facts import scalar_like
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
@@ -39,7 +39,7 @@ def with_wcr(memlet: Memlet, op: str) -> Memlet:
     """Make ``memlet`` a write-conflict-resolving write folding by ``op`` (``+ * min max or and``): the one place a canonicalization pass creates a WCR."""
     if op not in WCR_OP or op == "-":
         raise ValueError(f"no canonical WCR for operator {op!r}")
-    memlet.wcr = wcr_lambda(op)
+    memlet.wcr = f"lambda a, b: {op}(a, b)" if op in ("min", "max") else f"lambda a, b: a {op} b"
     return memlet
 
 

@@ -100,6 +100,7 @@ from dace.transformation.passes.canonicalize.loop_iteration_value import (
     transients_dead_outside,
     unit_stride,
 )
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
 from dace.transformation.passes.canonicalize.zero_prior import fold_zero_beta, fold_zero_store, zero_before_scope
 from dace.transformation.transformation import explicit_cf_compatible
 from dace.utils import find_new_name
@@ -1653,7 +1654,7 @@ class LiftContractions(ppl.Pass):
                 v: Memlet(f"{vec_name}[{offset_expr(vec_subset, vec_params)}]"),
             },
             f"{o} = {m} * {v}",
-            {o: Memlet(f"{out_name}[{offset_expr(out_subset, out_params)}]", wcr="lambda x, y: x + y")},
+            {o: with_wcr(Memlet(f"{out_name}[{offset_expr(out_subset, out_params)}]"), "+")},
             external_edges=True,
             input_nodes={mat_name: mat_node, vec_name: vec_node},
             output_nodes={out_name: out_node},
