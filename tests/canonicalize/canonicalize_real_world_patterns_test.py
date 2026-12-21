@@ -39,9 +39,7 @@ Refusal-contract shapes (cascade-up MUST be a no-op):
 Each test pins the value-preservation contract (against a numpy
 oracle) that canonicalize must deliver today; structural assertions
 are added where they reflect a contract the pipeline is known to
-honour. Real-world patterns this pipeline does not yet handle
-cleanly are documented as ``strict=True`` xfails with precise
-reasons.
+honour.
 """
 
 import copy

@@ -438,7 +438,7 @@ def test_two_independent_reductions_through_nest_body_and_expand():
 # NormalizeWCR only handles WRITE-ONLY connectors, so the interior WCR is left in the body;
 # the tiler's "no WCR inside the body NSDFG" invariant then trips (TSVC s212). A naive
 # drop-to-plain of the interior WCR mis-scopes the boundary index in codegen, so the fix is
-# deferred -- this test pins the current behavior so a future fix flips the xfail.
+# deferred -- this test pins the current behavior until a fix lands.
 def _build_readwrite_redundant_interior_wcr() -> dace.SDFG:
     """``b[i] += data[i]`` as a WCR-map: ``b`` is BOTH an in and out connector of the body
     NestedSDFG, the interior writes the addend into ``b`` via a scalar ``+`` WCR (write-only

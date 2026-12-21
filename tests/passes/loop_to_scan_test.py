@@ -1232,9 +1232,8 @@ def test_cloudsc_for_1133_interchange_survives_symbol_mapping_alias():
 
 
 # Refusal-mode probes for the cloudsc pfsqXf shapes. Each exercises ONE failure gate
-# in ``LoopToScan._match_all`` that the cloudsc-actual bodies trip. Marked
-# ``xfail(strict=True)`` -> when the matcher is extended the test XPASSes and forces
-# removing the marker, locking in the extension.
+# in ``LoopToScan._match_all`` that the cloudsc-actual bodies trip; extending the matcher
+# turns its probe into a plain assertion.
 
 
 def test_outer_body_with_extra_content_state_alongside_inner_loop():

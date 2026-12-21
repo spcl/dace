@@ -1,8 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Shape/value fidelity matrix for slice and index idioms through the DaCe Python frontend.
 Guards against the length-1-slice squeeze bug: e.g. A[:, 1:2] used to drop to (N,) instead of
-numpy's (N, 1). Numpy is the bit-exact oracle; BROKEN_TODAY (empty) holds any idiom that
-regresses, marked xfail(strict=True) so a fix shows up as XPASS.
+numpy's (N, 1). Numpy is the bit-exact oracle.
 """
 
 from typing import Any, NamedTuple
@@ -131,8 +130,6 @@ WORKS_TODAY = [
     Case("A[:, :, 1:2]", take_depth_slice_3d, lambda a: a[:, :, 1:2], make_3d, None),
 ]
 
-BROKEN_TODAY = []
-
 
 def run_case(case):
     """Compile + run the idiom and assert both shape and bit-exact values vs numpy."""
@@ -151,17 +148,8 @@ def works_params():
     return [pytest.param(c, id=c.id) for c in WORKS_TODAY]
 
 
-def broken_params():
-    return [pytest.param(c, id=c.id, marks=pytest.mark.xfail(strict=True, reason=c.reason)) for c in BROKEN_TODAY]
-
-
 @pytest.mark.parametrize("case", works_params())
 def test_slice_shape_works_today(case):
-    run_case(case)
-
-
-@pytest.mark.parametrize("case", broken_params())
-def test_slice_shape_broken_today(case):
     run_case(case)
 
 
@@ -186,13 +174,6 @@ if __name__ == "__main__":
     for works_case in WORKS_TODAY:
         run_case(works_case)
         print(f"WORKS_TODAY  pass : {works_case.id}")
-    for broken_case in BROKEN_TODAY:
-        try:
-            run_case(broken_case)
-        except AssertionError as err:
-            print(f"BROKEN_TODAY xfail: {broken_case.id}  <- {err}")
-        else:
-            raise SystemExit(f"XPASS: {broken_case.id} unexpectedly matches numpy now -- promote it into WORKS_TODAY")
     test_transpose_minus_self_square_int()
     print("regression   pass : x.T - x")
     print("all idioms behaved as classified")

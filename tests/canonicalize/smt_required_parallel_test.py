@@ -11,14 +11,11 @@ Every case is asserted twice:
 * **numerics** -- unconditionally. Canonicalize is value-preserving, so whatever it decides,
   the kernel must still compute the reference. These assertions guard against the far worse
   outcome than "left sequential": wrongly parallelizing one of these shapes.
-* **parallelism** -- ``xfail(strict=True)`` while the analysis still refuses, which is the SOUND
-  answer without a solver. When the oracle reaches a case it XPASSes and fails the suite, forcing
-  the author to flip the case to a plain assertion rather than letting the new capability land
-  unnoticed. The quadratic scatter is flipped: the oracle proves it, and ``z3-solver`` is a hard
-  project dependency, so the case runs unconditionally.
+* **parallelism** -- a plain assertion: the oracle reaches every case, and ``z3-solver`` is a
+  hard project dependency, so each case runs unconditionally.
 
-The negative case must stay refused forever; it is marked as a normal (non-xfail) assertion
-because no solver should ever certify it.
+The negative case must stay refused forever; it is a plain assertion because no solver should
+ever certify it.
 
 Sources: cases 1-4 are the SMT-required shapes from the parallelization paper (guarded
 polynomial indirection, asserted unique scatter, hybrid sparse partitioning, and the CLOUDSC
@@ -401,7 +398,7 @@ def test_quadratic_scatter_parallelizes():
 # Negative -- must stay sequential forever.                                    #
 # #
 # ``A[min(i, N-1-i)]`` is NOT injective: ``i`` and ``N-1-i`` collide. A solver asked the same
-# question returns SAT, so this must never be parallelized. Deliberately NOT xfail -- the day
+# question returns SAT, so this must never be parallelized. A plain assertion: the day
 # this starts passing in parallel form, something is unsound.
 
 

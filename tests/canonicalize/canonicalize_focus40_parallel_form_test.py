@@ -26,11 +26,8 @@ Every kernel is asserted twice, as separate cases:
   value-preserving whatever it decides about parallelism, and wrongly parallelizing a recurrence is a
   far worse outcome than leaving one sequential.
 * **form** -- against :data:`EXPECTED`, which states what each kernel's canonical shape SHOULD be and
-  why. Where the recipe does not reach that shape the case is ``xfail(strict=True)`` naming the
-  refusing matcher, so the day it does reach it the suite FAILS and this table has to be corrected
-  rather than the new capability landing unnoticed. Kernels that are correctly sequential -- a real
-  loop-carried dependence no analysis should ever break -- carry plain assertions and are
-  deliberately NOT xfail, the same contract as
+  why. Kernels that are correctly sequential -- a real loop-carried dependence no analysis should
+  ever break -- carry plain assertions, the same contract as
   ``smt_required_parallel_test.test_colliding_scatter_stays_sequential``.
 
 Both corpora are this repo's own: the TSVC ``_d_single`` kernels in :mod:`tests.corpus.tsvc` and the
@@ -95,7 +92,7 @@ def shape(form: Form) -> tuple:
 
 
 #: What each kernel's canonicalized form SHOULD be. Entries are claims about the kernel's dependence
-#: structure; the ones today's recipe does not reach are listed in :data:`XFAIL`.
+#: structure.
 EXPECTED: dict[str, Form] = {
     "s115_d_single": Form(
         1,
@@ -448,10 +445,6 @@ EXPECTED: dict[str, Form] = {
     ),
 }
 
-#: Kernels whose :data:`EXPECTED` entry is the right answer but not today's answer, mapped to the
-#: matcher that refuses them. ``strict=True``: a fix XPASSes and forces this table to be corrected.
-XFAIL: dict[str, str] = {}
-
 
 def ext_program(name: str) -> DaceProgram:
     """The TSVC-2.5 corpus kernel called ``name``."""
@@ -559,15 +552,7 @@ def reference_and_inputs(name: str, symbols: tuple[str, ...]) -> tuple[dict, dic
     return arrays, {**scalars, **bindings}, {n: pool[n] for n in arrays}
 
 
-def form_cases() -> list:
-    """One param per kernel, xfailed where :data:`XFAIL` names the matcher that still refuses it."""
-    return [
-        pytest.param(name, marks=pytest.mark.xfail(strict=True, reason=XFAIL[name])) if name in XFAIL else name
-        for name in EXPECTED
-    ]
-
-
-@pytest.mark.parametrize("name", form_cases())
+@pytest.mark.parametrize("name", list(EXPECTED))
 def test_canonical_parallel_form(name: str):
     """The kernel reaches exactly the map / loop / library-node shape :data:`EXPECTED` claims for it."""
     want = EXPECTED[name]
@@ -577,7 +562,7 @@ def test_canonical_parallel_form(name: str):
 
 @pytest.mark.parametrize("name", sorted(EXPECTED))
 def test_matches_numpy_reference(name: str):
-    """The canonicalized kernel reproduces its numpy oracle -- asserted for every kernel, xfail or not.
+    """The canonicalized kernel reproduces its numpy oracle -- asserted for every kernel.
 
     A structural check alone passes on a fast wrong answer, so parallelism is never pinned without
     this one beside it; and the kernels this file expects to stay sequential need it most, because

@@ -34,12 +34,6 @@ invariant:
 * **Irrelevant clutter** -- additional SDFG-declared symbols that play
   no role in the loop must not interfere with canonicalize.
 * **Reductions / boundary accesses** -- common cloudsc-style shape.
-
-Several scenarios are *known not yet supported* under the current pipeline
-(notably reductions whose inner accumulator triggers a ``j`` leak through
-NSDFG boundaries); they are documented here with a precise xfail reason
-linking to the ``HoistInterstateAssignments`` design
-work that targets them.
 """
 
 import re

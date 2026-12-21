@@ -19,14 +19,10 @@ branchy polybench kernels are concentrated in:
   q[:, k] = a[:, k] / nrm``.
 
 Each test pins a value-preservation contract against a pure-numpy oracle.
-A few also lock structural expectations that canonicalize is known to
-deliver today (e.g. the inner-``j``-loop-invariant guard in the nussinov
-boundary shape must be hoisted above the inner map / be the guard around
-a single fused map, never replicated per j-iteration). When a structural
-expectation depends on an unimplemented pass (e.g. the deferred
-``HoistInterstateAssignments`` for outer-loop iedge assignments),
-the test is marked ``strict=True`` xfail with a precise reason linking to
-the design doc.
+A few also lock structural expectations that canonicalize delivers today
+(e.g. the inner-``j``-loop-invariant guard in the nussinov boundary shape
+must be hoisted above the inner map / be the guard around a single fused
+map, never replicated per j-iteration).
 """
 
 import copy

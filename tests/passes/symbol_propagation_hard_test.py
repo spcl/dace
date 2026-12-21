@@ -17,8 +17,7 @@ big real-world SDFGs:
 
 Every test builds a small deterministic SDFG, computes the reference result *before*
 the pass, applies :meth:`SymbolPropagation.apply_pass`, asserts the SDFG is still valid,
-re-runs it, and checks the results match. A test that exposes a genuine pass limitation
-is marked :func:`pytest.mark.xfail` with a precise reason.
+re-runs it, and checks the results match.
 """
 
 import numpy as np
