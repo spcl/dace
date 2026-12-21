@@ -67,8 +67,7 @@ def staged_cast(node: CopyLibraryNode, parent_state: dace.SDFGState) -> dace.SDF
     inner = dace.SDFG(f"{ctx.sdfg.name}_cast")
     inner.add_datadesc("src", copy.deepcopy(ctx.sdfg.arrays[ctx.inp_name]))
     inner.add_datadesc("dst", copy.deepcopy(ctx.sdfg.arrays[ctx.out_name]))
-    _, stage = inner.add_transient("stage", shape, host.dtype, dtypes.StorageType.GPU_Global)
-    stage.pool = True
+    inner.add_transient("stage", shape, host.dtype, dtypes.StorageType.GPU_Global(pool=True))
     state = inner.add_state(is_start_block=True)
     src, mid, dst = state.add_read("src"), state.add_access("stage"), state.add_write("dst")
     # Auto lowers the leg that keeps the dtype to a memcpy and sends the converting one back to Cast.
