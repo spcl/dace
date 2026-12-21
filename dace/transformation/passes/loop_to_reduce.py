@@ -1255,6 +1255,22 @@ def scalar_conditional_reduction(
     if len(set(candidates)) != 1:
         return None
     accum = candidates[0]
+    if any(
+        node.data == accum and block.in_degree(node) > 0
+        for block in blocks
+        if block is not cb
+        for node in block.data_nodes()
+    ):
+        return None
+    written = {
+        node.data
+        for block in loop.all_control_flow_blocks()
+        if isinstance(block, SDFGState)
+        for node in block.data_nodes()
+        if block.in_degree(node) > 0 and node.data in sdfg.arrays
+    }
+    if loop_analysis.read_outside(sdfg, loop, set(), written - {accum}):
+        return None
     rhs = branch_value_expression(branch, sdfg, accum, loop)
     if rhs is None:
         return None
@@ -1267,6 +1283,8 @@ def scalar_conditional_reduction(
     array = str(arr_call.args[0])
     if array not in sdfg.arrays or len(sdfg.arrays[array].shape) != 1:
         return None
+    if dtypes.result_type_of(sdfg.arrays[accum].dtype, sdfg.arrays[array].dtype) != sdfg.arrays[accum].dtype:
+        return None
     producers = loop_scalar_producers(loop, sdfg, skip={accum})
     bindings = loop_interstate_bindings(loop)
     try:
@@ -1276,9 +1294,14 @@ def scalar_conditional_reduction(
     resolved = resolve_scalar_expression(cond_ast, loop, sdfg, accum, producers, bindings=bindings)
     if resolved is None:
         return None
-    wcr = _cmp_to_wcr(properties.CodeBlock(ast.unparse(resolved)), accum, array)
-    if wcr is None:
+    found = guarded_update(
+        resolved,
+        lambda node: ast.dump(node) == ast.dump(rhs),
+        lambda node: isinstance(node, ast.Name) and node.id == accum,
+    )
+    if found is None:
         return None
+    wcr = extreme_wcr(found.op)
     index = arr_call.args[1]
     ivar = next((s for s in index.free_symbols if str(s) == str(loop_var_sym)), None)
     if ivar is None:

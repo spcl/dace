@@ -4617,8 +4617,15 @@ class LiftScans(ppl.Pass):
         return [n.id for n in ast.walk(ast.parse(code, mode="exec")) if isinstance(n, ast.Name)]
 
     def scalar_guard_names(self, code: str, sdfg: SDFG) -> list[str] | None:
-        """The scalar containers ``code`` reads, in first-use order, or ``None`` when it reads a non-scalar container."""
-        names = [name for name in self.expression_names(code) if name in sdfg.arrays]
+        """The scalar containers ``code`` reads, in first-use order, or ``None`` when it reads a container element
+        or a non-scalar container."""
+        tree = ast.parse(code, mode="exec")
+        if any(
+            isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in sdfg.arrays
+            for node in ast.walk(tree)
+        ):
+            return None
+        names = [node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id in sdfg.arrays]
         if any(not scalar_like(sdfg.arrays[name]) for name in names):
             return None
         return list(dict.fromkeys(names))
