@@ -1313,10 +1313,7 @@ def _set_map_schedule(map: "Map", schedule: dtypes.ScheduleType) -> None:
     Any other value, including an instance with default attributes, replaces the schedule."""
     if not isinstance(schedule, dtypes.ScheduleType):
         raise TypeError(f'Invalid type "{type(schedule).__name__}" for property schedule: expected ScheduleType')
-    current = map.__dict__.get("_schedule")
-    if schedule.is_template and current is not None and current.name == schedule.name:
-        return
-    map._schedule = schedule
+    map._schedule = schedule.assigned_over(map.__dict__.get("_schedule"))
 
 
 @make_properties

@@ -87,7 +87,7 @@ def is_move_candidate(desc: dt.Data, register_limit: int) -> bool:
     # A view or reference names other memory, set by its connector, rather than owning any
     if not isinstance(desc, dt.Array) or isinstance(desc, (dt.View, dt.Reference)) or not desc.transient:
         return False
-    if desc.storage is dtypes.StorageType.GPU_Global:
+    if desc.storage == dtypes.StorageType.GPU_Global:
         return True
     return desc.storage is dtypes.StorageType.Register and not fits_registers(desc, register_limit)
 
@@ -520,7 +520,7 @@ def copies_global_transient_in_kernel(sdfg: SDFG, state: SDFGState, edge: MultiC
     if any(isinstance(desc, dt.View) for desc in descs):
         return False
     return (
-        all(desc.storage is dtypes.StorageType.GPU_Global for desc in descs)
+        all(desc.storage == dtypes.StorageType.GPU_Global for desc in descs)
         and any(desc.transient for desc in descs)
         and (is_devicelevel_gpu(sdfg, state, edge.src) or is_devicelevel_gpu(sdfg, state, edge.dst))
     )

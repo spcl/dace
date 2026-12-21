@@ -227,6 +227,20 @@ class ExtensibleAttributeEnum(Enum, metaclass=_ExtensibleAttributeEnumMeta):
             return self(**changes)
         return self._instance_of(dataclasses.replace(self._value_, **changes))
 
+    def assigned_over(self, current: "ExtensibleAttributeEnum | None") -> "ExtensibleAttributeEnum":
+        """
+        The value that assigning this member over ``current`` results in. A bare template of the kind ``current``
+        already has keeps the attributes of ``current`` (e.g., assigning ``ScheduleType.GPU_Device`` keeps the block
+        size of a kernel), as when the attributes were separate properties. Any other member, including an instance
+        with default attributes, replaces ``current``.
+
+        :param current: The value assigned so far, or None.
+        :return: ``current`` if this member is a template of its kind, this member otherwise.
+        """
+        if self._is_template and current is not None and current._name_ == self._name_:
+            return current
+        return self
+
     def _instance_of(self, data: Any) -> "ExtensibleAttributeEnum":
         """The registered instance of this member's template that holds the dataclass value ``data``."""
         cls = self.__class__

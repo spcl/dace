@@ -180,6 +180,33 @@ def test_attributes_serialize():
     assert any(s.is_template for s in schedules)
 
 
+def test_memory_pool_storage_attribute():
+    """The deprecated ``pool`` property forwards to the attribute of ``GPU_Global`` storage, which a bare template of
+    the same kind keeps and which round-trips through JSON."""
+    sdfg = dace.SDFG("memory_pool_storage_attribute")
+    _, desc = sdfg.add_transient("t", [16], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    with pytest.warns(DeprecationWarning):
+        desc.pool = True
+    assert desc.storage == dtypes.StorageType.GPU_Global and desc.storage.pool
+    desc.storage = dtypes.StorageType.GPU_Global
+    with pytest.warns(DeprecationWarning):
+        assert desc.pool
+    assert desc.clone().storage.pool
+    assert dace.SDFG.from_json(sdfg.to_json()).arrays["t"].storage.pool
+
+    # Another storage replaces the attribute, and has no pool to set
+    desc.storage = dtypes.StorageType.CPU_Heap
+    with pytest.warns(DeprecationWarning), pytest.raises(ValueError, match="GPU_Global"):
+        desc.pool = True
+    with pytest.warns(DeprecationWarning):
+        assert not desc.pool
+
+    # The constructor argument goes through the storage too
+    with pytest.warns(DeprecationWarning):
+        array = dace.data.Array(dace.float64, [4], storage=dtypes.StorageType.GPU_Global, pool=True)
+    assert array.storage.pool
+
+
 if __name__ == "__main__":
     test_same_kind_template_keeps_attributes()
     for alias in ALIASES:
@@ -192,3 +219,4 @@ if __name__ == "__main__":
     test_persistent_grid_attributes(None)
     test_deprecated_collapse_argument()
     test_attributes_serialize()
+    test_memory_pool_storage_attribute()

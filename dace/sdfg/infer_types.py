@@ -33,7 +33,7 @@ def infer_out_connector_type(sdfg: SDFG, state: SDFGState, node: nodes.CodeNode,
         and (not e.data.dynamic or (e.data.dynamic and e.data.wcr is not None))
     )
     if e.data.data is not None:
-        allocated_as_scalar = sdfg.arrays[e.data.data].storage is not dtypes.StorageType.GPU_Global
+        allocated_as_scalar = sdfg.arrays[e.data.data].storage != dtypes.StorageType.GPU_Global
     else:
         allocated_as_scalar = True
 
@@ -68,7 +68,7 @@ def infer_in_connector_type(sdfg: SDFG, state: SDFGState, node: nodes.Node, cnam
     e = next(state.in_edges_by_connector(node, cname))
     scalar = bool(e.data.subset) and e.data.subset.num_elements() == 1
     if e.data.data is not None:
-        allocated_as_scalar = sdfg.arrays[e.data.data].storage is not dtypes.StorageType.GPU_Global
+        allocated_as_scalar = sdfg.arrays[e.data.data].storage != dtypes.StorageType.GPU_Global
     else:
         allocated_as_scalar = True
 

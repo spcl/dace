@@ -405,7 +405,10 @@ class CUDACodeGen(TargetCodeGenerator):
             pooled = {
                 aname
                 for aname, arr in sdfg.arrays.items()
-                if isinstance(arr, (dt.Array, dt.Scalar, dt.Structure)) and arr.pool is True and arr.transient
+                if isinstance(arr, (dt.Array, dt.Scalar, dt.Structure))
+                and arr.storage == dtypes.StorageType.GPU_Global
+                and arr.storage.pool
+                and arr.transient
             }
             if not pooled:
                 continue
@@ -900,7 +903,7 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
                 result_decl.write(f"{ctypedef} {dataname};\n")
             self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, ctypedef)
 
-            if nodedesc.pool:
+            if nodedesc.storage.pool:
                 cudastream = common.gpu_stream_expr(getattr(node, "_cuda_stream", "nullptr"))
                 result_alloc.write(
                     f"DACE_GPU_CHECK({self.backend}MallocAsync((void**)&{dataname}, {arrsize_malloc}, {cudastream}));\n"
@@ -1162,7 +1165,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
             return
 
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
-            if nodedesc.pool:
+            if nodedesc.storage.pool:
                 if (sdfg, dataname) not in self.pool_release:  # If pooled, will be freed somewhere else
                     cudastream = common.gpu_stream_expr(getattr(node, "_cuda_stream", "nullptr"))
                     callsite_stream.write(

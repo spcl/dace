@@ -51,7 +51,19 @@ class StorageType(ExtensibleAttributeEnum):
     CPU_Pinned = auto()  #: Host memory that can be DMA-accessed from accelerators
     CPU_Heap = auto()  #: Host memory allocated on heap
     CPU_ThreadLocal = auto()  #: Thread-local host memory
-    GPU_Global = auto()  #: GPU global memory
+
+    @dataclass(frozen=True)
+    class GPU_Global:
+        """
+        GPU global memory.
+
+        ``StorageType.GPU_Global`` is a template that compares equal to every instance, so it can be used as before;
+        instantiate it to choose how the memory is allocated, e.g., ``StorageType.GPU_Global(pool=True)``.
+        """
+
+        #: Allocate transient data asynchronously from the memory pool of the device, and release it to the pool as soon
+        #: as it is no longer used, instead of keeping it allocated for its whole lifetime.
+        pool: bool = False
 
     @dataclass(frozen=True)
     class GPU_Shared:
@@ -1823,7 +1835,7 @@ def can_allocate(storage: StorageType, schedule: ScheduleType):
         ]
 
     # GPU-global memory
-    if storage is StorageType.GPU_Global:
+    if storage == StorageType.GPU_Global:
         return schedule in [
             ScheduleType.CPU_Multicore,
             ScheduleType.CPU_Persistent,
