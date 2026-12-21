@@ -1,0 +1,611 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Tests for the MapFlattening transformation and its planner."""
+
+import copy
+
+import numpy as np
+import pytest
+
+import dace
+from dace import data, dtypes, symbolic
+from dace.sdfg import nodes
+from dace.transformation.dataflow import MapFlattening, Vectorization
+from dace.transformation.passes.analysis.map_flattening_plan import plan_map_flattening
+
+M, N, K = (dace.symbol(s) for s in "MNK")
+
+
+def _elementwise_sdfg(name, map_ranges, inputs, outputs, code, schedule=dtypes.ScheduleType.Default, **tasklet_args):
+    """An SDFG with one map around a tasklet. ``inputs`` and ``outputs`` map connectors to (descriptor, memlet)."""
+    sdfg = dace.SDFG(name)
+    state = sdfg.add_state()
+    memlets = []
+    for args in (inputs, outputs):
+        memlets.append({})
+        for connector, (desc, memlet) in args.items():
+            memlets[-1][connector] = memlet if isinstance(memlet, dace.Memlet) else dace.Memlet(memlet)
+            container = memlets[-1][connector].data
+            if container not in sdfg.arrays:
+                sdfg.add_datadesc(container, copy.deepcopy(desc))
+                for symbol in desc.free_symbols:
+                    if str(symbol) not in sdfg.symbols:
+                        sdfg.add_symbol(str(symbol), symbolic.DEFAULT_SYMBOL_TYPE)
+    state.add_mapped_tasklet(
+        "compute", map_ranges, memlets[0], code, memlets[1], schedule=schedule, external_edges=True, **tasklet_args
+    )
+    return sdfg
+
+
+def _map_entry(sdfg):
+    return next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+
+
+def _plan(sdfg):
+    state = sdfg.start_state
+    return plan_map_flattening(sdfg, state, _map_entry(sdfg))
+
+
+def _views(sdfg):
+    return {name: desc for name, desc in sdfg.arrays.items() if isinstance(desc, data.View)}
+
+
+def _check(sdfg, expected_params, arguments, outputs, expected_views=None):
+    """Flattens the map of an SDFG, and checks its dimensions, its views, and that the results do not change."""
+    reference = copy.deepcopy(sdfg)
+    reference.name = f"{sdfg.name}_reference"
+    assert sdfg.apply_transformations(MapFlattening) == 1
+    sdfg.validate()
+    assert _map_entry(sdfg).map.params == expected_params
+    if expected_views is not None:
+        assert len(_views(sdfg)) == expected_views
+    assert sdfg.apply_transformations(MapFlattening) == 0
+
+    results = []
+    for current in (reference, sdfg):
+        current_arguments = copy.deepcopy(arguments)
+        current(**current_arguments)
+        results.append({name: current_arguments[name] for name in outputs})
+    for name in outputs:
+        assert np.array_equal(results[0][name], results[1][name]), name
+        assert not np.array_equal(results[0][name], arguments[name]), f"{name} was not computed"
+
+
+def test_flatten_all():
+    array = data.Array(dace.float64, [M, N, K])
+    sdfg = _elementwise_sdfg(
+        "flatten_all",
+        dict(i="0:M", j="0:N", k="0:K"),
+        {"a": (array, "A[i, j, k]")},
+        {"b": (array, "B[i, j, k]")},
+        "b = a + 1",
+    )
+    _check(sdfg, ["i_j_k"], dict(A=np.random.rand(4, 5, 6), B=np.zeros([4, 5, 6]), M=4, N=5, K=6), ["B"], 2)
+    assert _map_entry(sdfg).map.range.size() == [M * N * K]
+    assert all(v.shape == (M * N * K,) and v.strides == (1,) for v in _views(sdfg).values())
+
+
+def _six_dimensional_arguments(sizes):
+    return dict(zip("abcdef", (f"0:{s}" for s in sizes)))
+
+
+def test_6d_padded_strides():
+    """Contiguous in the first three dimensions, a separate dimension, and contiguous in the last two."""
+    a, b, c, d, e, f = sizes = (2, 3, 4, 5, 6, 7)
+    # Padding after every (d, e, f) block and after every (e, f) block
+    ef = e * f + 3
+    abc = d * ef + 5
+    strides = [b * c * abc, c * abc, abc, ef, f, 1]
+    array = data.Array(dace.float64, sizes, strides=strides, total_size=a * b * c * abc)
+    sdfg = _elementwise_sdfg(
+        "flatten_6d_padded",
+        _six_dimensional_arguments(sizes),
+        {"x": (array, "A[a, b, c, d, e, f]")},
+        {"y": (array, "B[a, b, c, d, e, f]")},
+        "y = 2 * x + 1",
+    )
+
+    def allocate(initialize):
+        buffer = np.zeros(a * b * c * abc)
+        if initialize:
+            buffer[:] = np.random.rand(buffer.size)
+        return buffer
+
+    # Compared as entire buffers, so that writes to the padding would be found
+    reference, A, B = copy.deepcopy(sdfg), allocate(True), allocate(False)
+    assert sdfg.apply_transformations(MapFlattening) == 1
+    assert _map_entry(sdfg).map.params == ["a_b_c", "d", "e_f"]
+    for view in _views(sdfg).values():
+        assert view.shape == (a * b * c, d, e * f)
+        assert view.strides == (abc, ef, 1)
+
+    def as_strided(buffer):
+        return np.lib.stride_tricks.as_strided(buffer, sizes, [s * buffer.itemsize for s in strides])
+
+    expected = B.copy()
+    as_strided(expected)[:] = 2 * as_strided(A) + 1
+    reference.name += "_reference"
+    for current in (reference, sdfg):
+        result = B.copy()
+        with dace.config.set_temporary("compiler", "allow_view_arguments", value=True):
+            current(A=as_strided(A), B=as_strided(result))
+        assert np.array_equal(result, expected)
+
+
+def test_6d_permuted_output():
+    """All dimensions of the input are contiguous, but the output only agrees on two sets of them."""
+    a, b, c, d, e, f = sizes = (2, 3, 4, 5, 6, 7)
+    sdfg = _elementwise_sdfg(
+        "flatten_6d_permuted",
+        _six_dimensional_arguments(sizes),
+        {"x": (data.Array(dace.float64, sizes), "A[a, b, c, d, e, f]")},
+        {"y": (data.Array(dace.float64, [d, a, b, c, e, f]), "B[d, a, b, c, e, f]")},
+        "y = x + 1",
+    )
+    _check(sdfg, ["a_b_c", "d", "e_f"], dict(A=np.random.rand(*sizes), B=np.zeros([d, a, b, c, e, f])), ["B"], 2)
+
+
+def test_mixed_ranks():
+    """Scalars, invariant arrays and arrays that are indexed by one merged dimension need no view."""
+    sdfg = _elementwise_sdfg(
+        "flatten_mixed_ranks",
+        dict(i="0:M", j="0:N", k="0:K"),
+        {
+            "a": (data.Array(dace.float64, [M, N, K]), "A[i, j, k]"),
+            "c": (data.Array(dace.float64, [K]), "C[k]"),
+            "d": (data.Array(dace.float64, [M, N]), "D[i, j]"),
+            "t": (data.Scalar(dace.float64), "s[0]"),
+        },
+        {"b": (data.Array(dace.float64, [M, N, K]), "B[i, j, k]")},
+        "b = a * c + d + t",
+    )
+    arguments = dict(
+        A=np.random.rand(4, 5, 6),
+        C=np.random.rand(6),
+        D=np.random.rand(4, 5),
+        B=np.zeros([4, 5, 6]),
+        s=2.0,
+        M=4,
+        N=5,
+        K=6,
+    )
+    _check(sdfg, ["i_j", "k"], arguments, ["B"], 3)
+    assert {len(v.shape) for v in _views(sdfg).values()} == {1, 2}
+
+
+def test_already_linear():
+    """An index that is already linearized is contiguous without a view."""
+    sdfg = _elementwise_sdfg(
+        "flatten_linear",
+        dict(i="0:M", j="0:N"),
+        {"a": (data.Array(dace.float64, [M * N]), "A[i*N + j]")},
+        {"b": (data.Array(dace.float64, [M, N]), "B[i, j]")},
+        "b = a + 1",
+    )
+    _check(sdfg, ["i_j"], dict(A=np.random.rand(20), B=np.zeros([4, 5]), M=4, N=5), ["B"], 1)
+
+
+def test_broadcast_refused():
+    array = data.Array(dace.float64, [M, N])
+    sdfg = _elementwise_sdfg(
+        "flatten_broadcast",
+        dict(i="0:M", j="0:N"),
+        {"a": (array, "A[i, j]"), "c": (data.Array(dace.float64, [N]), "C[j]")},
+        {"b": (array, "B[i, j]")},
+        "b = a + c",
+    )
+    plan = _plan(sdfg)
+    assert not plan.applicable
+    assert "only one" in plan.refusals[("i", "j")]
+    assert sdfg.apply_transformations(MapFlattening) == 0
+
+
+def test_outer_offset():
+    """An offset in the outer dimension keeps the accesses contiguous; the view still begins at the first element."""
+    sdfg = _elementwise_sdfg(
+        "flatten_outer_offset",
+        dict(i="1:M - 1", j="0:N"),
+        {
+            "a": (data.Array(dace.float64, [M, N]), "A[i + 1, j]"),
+            "c": (data.Array(dace.float64, [M, N]), "A[i - 1, j]"),
+        },
+        {"b": (data.Array(dace.float64, [M, N]), "B[i, j]")},
+        "b = a - c",
+    )
+    _check(sdfg, ["i_j"], dict(A=np.random.rand(7, 5), B=np.zeros([7, 5]), M=7, N=5), ["B"])
+    state = sdfg.start_state
+    for node in state.data_nodes():
+        if isinstance(node.desc(sdfg), data.View):
+            edge = dace.sdfg.utils.get_view_edge(state, node)
+            assert [r[0] for r in edge.data.subset.ranges] == [0, 0]
+
+
+def test_inner_halo_refused():
+    array = data.Array(dace.float64, [M, N])
+    sdfg = _elementwise_sdfg(
+        "flatten_inner_halo",
+        dict(i="0:M", j="1:N - 1"),
+        {"a": (array, "A[i, j]")},
+        {"b": (array, "B[i, j]")},
+        "b = a",
+    )
+    assert "not contiguous" in _plan(sdfg).refusals[("i", "j")]
+    assert sdfg.apply_transformations(MapFlattening) == 0
+
+
+def test_partial_halo():
+    """Only the dimensions inside of the halo are merged."""
+    array = data.Array(dace.float64, [M, N, K])
+    sdfg = _elementwise_sdfg(
+        "flatten_partial_halo",
+        dict(i="1:M - 1", j="1:N - 1", k="0:K"),
+        {"a": (array, "A[i, j + 1, k]")},
+        {"b": (array, "B[i, j, k]")},
+        "b = a",
+    )
+    _check(sdfg, ["i", "j_k"], dict(A=np.random.rand(5, 6, 7), B=np.zeros([5, 6, 7]), M=5, N=6, K=7), ["B"], 2)
+
+
+def test_fortran_order():
+    """The accesses are contiguous after changing the order of the map dimensions."""
+    array = data.Array(dace.float64, [M, N, K], strides=[1, M, M * N])
+    sdfg = _elementwise_sdfg(
+        "flatten_fortran",
+        dict(i="0:M", j="0:N", k="0:K"),
+        {"a": (array, "A[i, j, k]")},
+        {"b": (array, "B[i, j, k]")},
+        "b = a + 1",
+    )
+    A, B = np.asfortranarray(np.random.rand(4, 5, 6)), np.zeros([4, 5, 6], order="F")
+    _check(sdfg, ["k_j_i"], dict(A=A, B=B, M=4, N=5, K=6), ["B"], 2)
+
+
+def test_strided_runs():
+    """The last dimension is fixed, so that contiguous iterations are a constant distance apart."""
+    sdfg = _elementwise_sdfg(
+        "flatten_strided",
+        dict(i="0:M", j="0:N"),
+        {"a": (data.Array(dace.float64, [M, N, K]), "A[i, j, 2]")},
+        {"b": (data.Array(dace.float64, [M, N]), "B[i, j]")},
+        "b = a + 1",
+    )
+    _check(sdfg, ["i_j"], dict(A=np.random.rand(4, 5, 6), B=np.zeros([4, 5]), M=4, N=5, K=6), ["B"], 2)
+
+
+def test_map_step():
+    array = data.Array(dace.float64, [M, 8])
+    sdfg = _elementwise_sdfg(
+        "flatten_step", dict(i="0:M", j="1:8:2"), {"a": (array, "A[i, j]")}, {"b": (array, "B[i, j]")}, "b = a + 1"
+    )
+    _check(sdfg, ["i_j"], dict(A=np.random.rand(4, 8), B=np.zeros([4, 8]), M=4), ["B"], 2)
+    assert _map_entry(sdfg).map.range.size() == [4 * M]
+
+
+def test_negative_direction():
+    array = data.Array(dace.float64, [M, N])
+    sdfg = _elementwise_sdfg(
+        "flatten_reversed",
+        dict(i="0:M", j="0:N"),
+        {"a": (array, "A[M - 1 - i, N - 1 - j]")},
+        {"b": (array, "B[i, j]")},
+        "b = a",
+    )
+    _check(sdfg, ["i_j"], dict(A=np.random.rand(4, 5), B=np.zeros([4, 5]), M=4, N=5), ["B"], 2)
+
+
+def test_transposed_refused():
+    sdfg = _elementwise_sdfg(
+        "flatten_transposed",
+        dict(i="0:M", j="0:N"),
+        {"a": (data.Array(dace.float64, [N, M]), "A[j, i]")},
+        {"b": (data.Array(dace.float64, [M, N]), "B[i, j]")},
+        "b = a",
+    )
+    assert sdfg.apply_transformations(MapFlattening) == 0
+
+
+def test_triangular_refused():
+    array = data.Array(dace.float64, [N, N])
+    sdfg = _elementwise_sdfg(
+        "flatten_triangular", dict(i="0:N", j="0:i + 1"), {"a": (array, "A[i, j]")}, {"b": (array, "B[i, j]")}, "b = a"
+    )
+    assert "range" in _plan(sdfg).refusals[("i",)]
+    assert sdfg.apply_transformations(MapFlattening) == 0
+
+
+@pytest.mark.parametrize("language", (dtypes.Language.Python, dtypes.Language.CPP))
+def test_parameter_in_tasklet_refused(language):
+    array = data.Array(dace.float64, [M, N])
+    sdfg = _elementwise_sdfg(
+        "flatten_parameter_in_tasklet",
+        dict(i="0:M", j="0:N"),
+        {"a": (array, "A[i, j]")},
+        {"b": (array, "B[i, j]")},
+        "b = a + i" if language == dtypes.Language.Python else "b = a + i;",
+        language=language,
+    )
+    assert "tasklet" in _plan(sdfg).refusals[("i",)]
+    assert sdfg.apply_transformations(MapFlattening) == 0
+
+
+def test_opaque_strides_refused():
+    """Contiguity has to be provable."""
+    array = data.Array(dace.float64, [M, N], strides=[dace.symbol("S"), 1], total_size=dace.symbol("S") * M)
+    sdfg = _elementwise_sdfg(
+        "flatten_opaque_strides", dict(i="0:M", j="0:N"), {"a": (array, "A[i, j]")}, {"b": (array, "B[i, j]")}, "b = a"
+    )
+    assert sdfg.apply_transformations(MapFlattening) == 0
+
+
+def test_pointer_connector():
+    """A tasklet that uses a connector as a pointer receives the same address."""
+    sdfg = _elementwise_sdfg(
+        "flatten_pointer",
+        dict(i="0:M", j="0:N"),
+        {"a": (data.Array(dace.float64, [M, N, K]), "A[i, j, 0:K]")},
+        {"b": (data.Array(dace.float64, [M, N]), "B[i, j]")},
+        "b = 0; for (int k = 0; k < K; ++k) b += a[k];",
+        language=dtypes.Language.CPP,
+    )
+    A = np.random.rand(4, 5, 6)
+    _check(sdfg, ["i_j"], dict(A=A, B=np.zeros([4, 5]), M=4, N=5, K=6), ["B"], 2)
+
+
+def test_pointer_range_refused():
+    """A memlet moves a range of a dimension that would be merged, whose stride the tasklet may rely on."""
+    sdfg = _elementwise_sdfg(
+        "flatten_pointer_range",
+        dict(i="0:M", j="0:N"),
+        {
+            "a": (data.Array(dace.float64, [M, N]), "A[i, j]"),
+            "c": (data.Array(dace.float64, [M, N]), "A[0:M, 0]"),
+        },
+        {"b": (data.Array(dace.float64, [M, N]), "B[i, j]")},
+        "b = a + c[N];",
+        language=dtypes.Language.CPP,
+    )
+    plan = _plan(sdfg)
+    assert not plan.applicable
+    assert "range" in plan.refusals[("i", "j")]
+    assert sdfg.apply_transformations(MapFlattening) == 0
+
+
+def test_array_offset_refused():
+    array = data.Array(dace.float64, [M, N], offset=[1, 0], total_size=(M + 1) * N)
+    sdfg = _elementwise_sdfg(
+        "flatten_offset", dict(i="0:M", j="0:N"), {"a": (array, "A[i, j]")}, {"b": (array, "B[i, j]")}, "b = a"
+    )
+    assert "offset" in _plan(sdfg).refusals[("i", "j")]
+    assert sdfg.apply_transformations(MapFlattening) == 0
+
+
+def test_no_benefit_refused():
+    """No access depends on the dimensions, so merging them could only overflow the index."""
+    sdfg = _elementwise_sdfg(
+        "flatten_no_benefit",
+        dict(i="0:M", j="0:N"),
+        {},
+        {"b": (data.Array(dace.float64, [1]), dace.Memlet("B[0]", wcr="lambda x, y: x + y"))},
+        "b = 1",
+    )
+    assert sdfg.apply_transformations(MapFlattening) == 0
+
+
+def test_wcr():
+    sdfg = _elementwise_sdfg(
+        "flatten_wcr",
+        dict(i="0:M", j="0:N", k="0:K"),
+        {"a": (data.Array(dace.int64, [M, N, K]), "A[i, j, k]")},
+        {"b": (data.Array(dace.int64, [M, N]), dace.Memlet("B[i, j]", wcr="lambda x, y: x + y"))},
+        "b = a",
+    )
+    A = np.random.randint(1, 100, [4, 5, 6])
+    _check(sdfg, ["i_j", "k"], dict(A=A, B=np.zeros([4, 5], np.int64), M=4, N=5, K=6), ["B"], 2)
+
+
+def test_same_container_input_and_output():
+    array = data.Array(dace.float64, [M, N])
+    sdfg = _elementwise_sdfg(
+        "flatten_in_out", dict(i="0:M", j="0:N"), {"a": (array, "A[i, j]")}, {"b": (array, "A[i, j]")}, "b = a + 1"
+    )
+    _check(sdfg, ["i_j"], dict(A=np.random.rand(4, 5), M=4, N=5), ["A"], 1)
+
+
+def test_view_input():
+    """Views of views have the same semantics."""
+    sdfg = dace.SDFG("flatten_view_input")
+    state = sdfg.add_state()
+    sdfg.add_array("A", [120], dace.float64)
+    sdfg.add_array("B", [4, 30], dace.float64)
+    sdfg.add_view("V", [4, 30], dace.float64)
+    view = state.add_access("V")
+    state.add_edge(state.add_read("A"), None, view, "views", dace.Memlet("A[0:120]"))
+    view.add_in_connector("views")
+    state.add_mapped_tasklet(
+        "compute",
+        dict(i="0:4", j="0:30"),
+        {"a": dace.Memlet("V[i, j]")},
+        "b = a + 1",
+        {"b": dace.Memlet("B[i, j]")},
+        input_nodes={"V": view},
+        external_edges=True,
+    )
+    _check(sdfg, ["i_j"], dict(A=np.random.rand(120), B=np.zeros([4, 30])), ["B"], 3)
+
+
+def test_copy_within_scope():
+    """The memlets into the scope name the inner container, and index the outer one with their other subset."""
+    sdfg = dace.SDFG("flatten_copy_within_scope")
+    sdfg.add_array("A", [4, 5], dace.float64)
+    sdfg.add_array("B", [4, 5], dace.float64)
+    sdfg.add_transient("tmp", [1], dace.float64)
+    state = sdfg.add_state()
+    entry, map_exit = state.add_map("copy", dict(i="0:4", j="0:5"))
+    tmp = state.add_access("tmp")
+    entry.add_scope_connectors("A")
+    map_exit.add_scope_connectors("B")
+    state.add_edge(state.add_read("A"), None, entry, "IN_A", dace.Memlet("A[0:4, 0:5]"))
+    state.add_edge(entry, "OUT_A", tmp, None, dace.Memlet(data="tmp", subset="0", other_subset="i, j"))
+    state.add_edge(tmp, None, map_exit, "IN_B", dace.Memlet(data="tmp", subset="0", other_subset="i, j"))
+    state.add_edge(map_exit, "OUT_B", state.add_write("B"), None, dace.Memlet("B[0:4, 0:5]"))
+    _check(sdfg, ["i_j"], dict(A=np.random.rand(4, 5), B=np.zeros([4, 5])), ["B"], 2)
+
+
+def test_nested_maps():
+    """Both the outer and the inner map are flattened, and memlets between them remain correct."""
+
+    @dace.program
+    def flatten_nested_maps(A: dace.float64[4, 5, 6, 7], B: dace.float64[4, 5, 6, 7]):
+        for i, j in dace.map[0:4, 0:5]:
+            for k, l in dace.map[0:6, 0:7]:
+                B[i, j, k, l] = A[i, j, k, l] + 1
+
+    sdfg = flatten_nested_maps.to_sdfg(simplify=True)
+    assert sdfg.apply_transformations_repeated(MapFlattening) == 2
+    sdfg.validate()
+    assert all(len(n.map.params) == 1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+    A, B = np.random.rand(4, 5, 6, 7), np.zeros([4, 5, 6, 7])
+    sdfg(A=A, B=B)
+    assert np.array_equal(B, A + 1)
+
+
+def test_collapse():
+    array = data.Array(dace.float64, [M, N])
+    sdfg = _elementwise_sdfg(
+        "flatten_omp_loops",
+        dict(i="0:M", j="0:N"),
+        {"a": (array, "A[i, j]")},
+        {"b": (array, "B[i, j]")},
+        "b = a + 1",
+        dtypes.ScheduleType.CPU_Multicore,
+    )
+    _map_entry(sdfg).map.collapse = 2
+    _check(sdfg, ["i_j"], dict(A=np.random.rand(4, 5), B=np.zeros([4, 5]), M=4, N=5), ["B"])
+    assert " collapse(" not in sdfg.generate_code()[0].clean_code
+
+
+@pytest.mark.parametrize(
+    "params, block_size, merged, expected",
+    [
+        ("ij", [32, 4, 1], ["ij"], [128, 1, 1]),
+        ("ij", [32], ["ij"], [32, 1, 1]),
+        ("ijk", [32, 4, 2], ["i", "jk"], [128, 2, 1]),
+        ("ijk", [32, 4, 2], ["ij", "k"], [32, 8, 1]),
+        ("abcdef", [32, 4, 2], ["abc", "d", "ef"], [128, 2, 1]),
+        ("abcdef", [32, 4, 2], ["a", "b", "c", "d", "ef"], [128, 2, 1]),
+    ],
+)
+def test_gpu_block_size(params, block_size, merged, expected):
+    """The number of threads per block does not change."""
+    # Every set of dimensions is contiguous in an array of its own
+    inputs = {
+        f"x{k}": (data.Array(dace.float64, [8] * len(group)), f"A{k}[{', '.join(group)}]")
+        for k, group in enumerate(merged)
+    }
+    sdfg = _elementwise_sdfg(
+        "flatten_block_size",
+        dict.fromkeys(params, "0:8"),
+        inputs,
+        {"y": (data.Array(dace.float64, [1]), dace.Memlet("B[0]", wcr="lambda x, y: x + y"))},
+        f"y = {' + '.join(inputs)}",
+        dtypes.ScheduleType.GPU_Device,
+    )
+    _map_entry(sdfg).map.gpu_block_size = block_size
+    assert sdfg.apply_transformations(MapFlattening) == 1
+    assert _map_entry(sdfg).map.params == ["_".join(group) for group in merged]
+    assert _map_entry(sdfg).map.gpu_block_size == expected
+
+
+def _thread_block_sdfg(block_size=None):
+    """A kernel over ``i, j`` with a thread-block map over ``k, l``."""
+    array = data.Array(dace.float64, [4, 5, 8, 4], storage=dtypes.StorageType.GPU_Global)
+    sdfg = dace.SDFG("flatten_thread_block")
+    sdfg.add_datadesc("A", array)
+    sdfg.add_datadesc("B", copy.deepcopy(array))
+    state = sdfg.add_state()
+    kernel, kernel_exit = state.add_map("kernel", dict(i="0:4", j="0:5"), dtypes.ScheduleType.GPU_Device)
+    block, block_exit = state.add_map("block", dict(k="0:8", l="0:4"), dtypes.ScheduleType.GPU_ThreadBlock)
+    tasklet = state.add_tasklet("compute", {"a"}, {"b"}, "b = a + 1")
+    state.add_memlet_path(
+        state.add_read("A"), kernel, block, tasklet, dst_conn="a", memlet=dace.Memlet("A[i, j, k, l]")
+    )
+    state.add_memlet_path(
+        tasklet, block_exit, kernel_exit, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i, j, k, l]")
+    )
+    kernel.map.gpu_block_size = block_size
+    return sdfg, state, kernel, block
+
+
+def test_gpu_block_size_of_thread_block_maps():
+    """The block size of a kernel with thread-block maps refers to those maps, not to the kernel's own dimensions."""
+    sdfg, state, kernel, block = _thread_block_sdfg([4, 8, 1])
+    with pytest.raises(ValueError):
+        MapFlattening.apply_to(sdfg, map_entry=block)
+    MapFlattening.apply_to(sdfg, map_entry=kernel)
+    assert kernel.map.params == ["i_j"]
+    assert kernel.map.gpu_block_size == [4, 8, 1]
+    sdfg.validate()
+
+
+def test_gpu_thread_block_map():
+    sdfg, state, kernel, block = _thread_block_sdfg()
+    assert sdfg.apply_transformations_repeated(MapFlattening) == 2
+    assert kernel.map.params == ["i_j"] and block.map.params == ["k_l"]
+    sdfg.validate()
+
+
+def test_vectorization():
+    """The innermost dimension is shorter than the vector length until the map is flattened."""
+    array = data.Array(dace.float64, [N, M, 3])
+    sdfg = _elementwise_sdfg(
+        "flatten_vectorize",
+        dict(i="0:N", j="0:M", c="0:3"),
+        {"a": (array, "A[i, j, c]")},
+        {"b": (array, "B[i, j, c]")},
+        "b = a * 2",
+    )
+    assert sdfg.apply_transformations(MapFlattening) == 1
+    assert sdfg.apply_transformations(Vectorization, options={"vector_len": 8}) == 1
+    assert "vec<double, 8>" in sdfg.generate_code()[0].code
+    # Vector types are only accessed at aligned addresses, which NumPy does not guarantee
+    buffer = np.zeros(2 * 5 * 7 * 3 + 32)
+    start = -(buffer.ctypes.data // 8) % 8
+    A, B = buffer[start : start + 105].reshape(5, 7, 3), buffer[start + 112 : start + 217].reshape(5, 7, 3)
+    A[:] = np.random.rand(5, 7, 3)
+    with dace.config.set_temporary("compiler", "allow_view_arguments", value=True):
+        sdfg(A=A, B=B, N=5, M=7)
+    assert np.array_equal(B, A * 2)
+
+
+if __name__ == "__main__":
+    test_flatten_all()
+    test_6d_padded_strides()
+    test_6d_permuted_output()
+    test_mixed_ranks()
+    test_already_linear()
+    test_broadcast_refused()
+    test_outer_offset()
+    test_inner_halo_refused()
+    test_partial_halo()
+    test_fortran_order()
+    test_strided_runs()
+    test_map_step()
+    test_negative_direction()
+    test_transposed_refused()
+    test_triangular_refused()
+    test_parameter_in_tasklet_refused(dtypes.Language.Python)
+    test_parameter_in_tasklet_refused(dtypes.Language.CPP)
+    test_opaque_strides_refused()
+    test_pointer_connector()
+    test_pointer_range_refused()
+    test_array_offset_refused()
+    test_no_benefit_refused()
+    test_wcr()
+    test_same_container_input_and_output()
+    test_view_input()
+    test_copy_within_scope()
+    test_nested_maps()
+    test_collapse()
+    test_gpu_block_size("ij", [32, 4, 1], ["ij"], [128, 1, 1])
+    test_gpu_block_size_of_thread_block_maps()
+    test_gpu_thread_block_map()
+    test_vectorization()
