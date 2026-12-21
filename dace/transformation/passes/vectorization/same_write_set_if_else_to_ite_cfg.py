@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Rewrite same-write-set ``if/else`` -> compute-then/compute-else/apply-ITE CFGs.
 
 Arms -> sequential states producing ``_then_<arr>``/``_else_<arr>`` temps; final state
@@ -32,6 +33,7 @@ from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.fuse_identical_connectors import fuse_identical_connectors_around_branches
+from dace.transformation.dataflow.wcr_conversion import outer_maps_vary_index
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.passes.vectorization.utils.queries import collect_element_write_subsets
 
@@ -248,6 +250,26 @@ def arm_accesses_are_in_range_unguarded(cb: ConditionalBlock, reads_only: bool =
                             if not symbolic.provably_nonnegative(at if low else bound - at, facts):
                                 return False
     return True
+
+
+def accumulates_across_iterations(cb: ConditionalBlock) -> bool:
+    """Whether an arm accumulates into an element that several iterations of the enclosing maps update: only its WCR
+    resolves that conflict, a read-modify-write of the element loses updates.
+
+    The lanes of the innermost map conflict whatever its schedule, the iterations of an outer sequential map do not.
+    """
+    scopes = get_parent_map_and_loop_scopes(root_sdfg=cb.sdfg, node=cb, parent_state=None)
+    maps = [scope.map for scope in scopes if isinstance(scope, dace.nodes.MapEntry)]
+    params = {p for m in maps if m is maps[0] or m.schedule != dace.ScheduleType.Sequential for p in m.params}
+    return any(
+        edge.data.wcr is not None
+        and not state.sdfg.arrays[node.data].transient
+        and not outer_maps_vary_index(state.sdfg, edge.data.get_dst_subset(edge, state), node.data, params)
+        for _, arm in cb.branches
+        for state in arm.states()
+        for node in state.data_nodes()
+        for edge in state.in_edges(node)
+    )
 
 
 def condition_guards_iteration_symbol(cb: ConditionalBlock) -> bool:
@@ -485,6 +507,9 @@ class SameWriteSetIfElseToITECFG(ppl.Pass):
         # data-dependent one (``c[i] < 0``) both hide out-of-bounds reads the excluded lanes must
         # not perform.
         if not arm_accesses_are_in_range_unguarded(cb):
+            return False
+        # BranchNormalization keeps the WCR and gates it with the identity
+        if accumulates_across_iterations(cb):
             return False
         if len(cb.branches) == 2:
             (cond0, body0), (cond1, body1) = cb.branches
