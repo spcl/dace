@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPF: rendering an SDFG as self-contained source.
 
 ``cpf(sdfg)`` returns C++ (or C with ``language='c'``) that a bare host compiler accepts, with no
@@ -241,7 +242,7 @@ QUALIFIED_DESCRIPTIONS: dict[str, str] = {
 }
 
 #: Library-node implementations CPF selects, best first: pure SDFG expansions or C++ standard-library calls.
-RENDERABLE_IMPLEMENTATIONS = ("pure", "pure-seq", "MappedTasklet", "rowwise")
+RENDERABLE_IMPLEMENTATIONS = ("pure", "pure-seq", "MappedTasklet", "Cast", "rowwise")
 
 #: Per-node-type implementations tried ahead of the global list when they expand to standalone code.
 RENDERABLE_BY_NODE: dict[str, tuple[str, ...]] = {
