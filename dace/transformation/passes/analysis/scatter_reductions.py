@@ -183,11 +183,3 @@ def is_data_dependent_scatter_sink(nsdfg: nodes.NestedSDFG, oc: str) -> bool:
     """Whether ``oc`` is a data-dependent multi-element scatter WCR sink of ``nsdfg``, for any operator: the refuse
     predicate of the WCR normalizations (:func:`data_dependent_scatter_wcr_edge`)."""
     return data_dependent_scatter_wcr_edge(nsdfg, oc) is not None
-
-
-def map_is_parallel(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
-    """Whether ``map_entry`` runs on several threads: a map no other map encloses (an inner map runs on one thread per
-    outer iteration) whose schedule is not ``Sequential``. Only then do threads contend for a scatter target."""
-    if state.entry_node(map_entry) is not None:
-        return False
-    return map_entry.map.schedule != dtypes.ScheduleType.Sequential

@@ -32,14 +32,6 @@ if TYPE_CHECKING:
     from dace.properties import CodeBlock
 
 
-def body_local_symbols(loop: LoopRegion) -> set[str]:
-    """The symbols ``loop``'s body defines: interstate assignments and the iterators of the loops inside it."""
-    local = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
-    local |= {block.loop_variable for block in loop.all_control_flow_regions() if isinstance(block, LoopRegion)}
-    local.discard(loop.loop_variable)
-    return local
-
-
 def symbol_use_sites(sdfg: "SDFG") -> tuple[dict[str, set[int]], set[str]]:
     """One walk of ``sdfg`` indexing where each symbol is used: name -> ``id()`` of every block and
     inter-state edge that references it, plus the set of names any data descriptor's shape or strides
