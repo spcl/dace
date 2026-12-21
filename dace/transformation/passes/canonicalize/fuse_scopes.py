@@ -5,7 +5,8 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, SDFGState, properties, subsets
+from dace import SDFG, SDFGState, dtypes, properties, subsets
+from dace.frontend.operations import detect_reduction_type
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import forget_all_facts
@@ -133,9 +134,29 @@ def shared_axes_candidates(
                 # The consumer keeps its loop order: the shared axes are its outermost ones.
                 elif split_axes is not None and set(split_axes) == set(oe.dst.map.params[: len(split_axes)]):
                     found.append((producer, node, oe.dst, split_axes, True))
+                # Partial fusion: axes the consumer only sums over move innermost, under the shared ones.
+                elif split_axes is not None and only_summed_over(state, oe.dst, split_axes):
+                    found.append((producer, node, oe.dst, split_axes, True))
                 elif split_axes is not None and inner_axis is not None:
                     inner_axis.append((producer, node, oe.dst, split_axes))
     return sorted(found, key=lambda candidate: candidate[4])
+
+
+def only_summed_over(state: SDFGState, entry: nodes.MapEntry, shared: list[str]) -> bool:
+    """Whether every axis of ``entry`` outside ``shared`` is one its exit sums over: no write it makes is indexed
+    by such an axis, and every write is a sum WCR, so the axis can run innermost in any order."""
+    rest = {p for p in entry.map.params if p not in shared}
+    writes = [e for e in state.in_edges(state.exit_node(entry)) if not e.data.is_empty()]
+    return (
+        bool(rest)
+        and bool(writes)
+        and all(
+            e.data.wcr is not None
+            and detect_reduction_type(e.data.wcr) == dtypes.ReductionType.Sum
+            and rest.isdisjoint(str(s) for s in e.data.subset.free_symbols)
+            for e in writes
+        )
+    )
 
 
 def note_inner_axis_pair(

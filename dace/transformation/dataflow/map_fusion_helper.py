@@ -1113,12 +1113,13 @@ def _outer_data_of_boundary_edge(
     if connector is None or not connector.startswith(("IN_", "OUT_")):
         return None
     scope_node = edge.dst if isinstance(edge.dst, nodes.MapExit) else edge.src
+    # Inside an enclosing map the scope node's outer edge reaches that map's scope node: follow the path out.
     if isinstance(scope_node, nodes.MapExit):
         outer_edges = list(state.out_edges_by_connector(scope_node, "OUT_" + connector[3:]))
-        endpoints = [e.dst for e in outer_edges]
+        endpoints = [state.memlet_path(e)[-1].dst for e in outer_edges]
     else:
         outer_edges = list(state.in_edges_by_connector(scope_node, "IN_" + connector[4:]))
-        endpoints = [e.src for e in outer_edges]
+        endpoints = [state.memlet_path(e)[0].src for e in outer_edges]
     if len(endpoints) != 1 or not isinstance(endpoints[0], nodes.AccessNode):
         return None
     return _dealias(state, endpoints[0])
