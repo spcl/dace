@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The CUB workspace protocol in the ``CUDA (device)`` reduction expansion.
 
 CUB reads a null ``d_temp_storage`` as "only report the size and do nothing". An unchecked size
@@ -112,7 +113,7 @@ def test_the_scratch_pool_floors_zero_byte_requests_and_reports_allocation_failu
     assert floor, "get_scratch no longer floors a zero-byte request to 1 byte"
     failure = re.search(r"if \(err != gpuSuccess\) \{(?:.|\n)*?return nullptr;\n\s*\}", source)
     assert failure, "get_scratch does not handle a failed allocation"
-    assert "if (status) *status = err;" in failure.group(0), (
+    assert re.search(r"if \(status\)\s*\*status = err;", failure.group(0)), (
         "a failed allocation does not report its error through status"
     )
 
