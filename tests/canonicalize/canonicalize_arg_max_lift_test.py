@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the arg-reduction phase of :class:`~dace.transformation.passes.canonicalize.idiom_recognition.carried.LiftReductions`.
 
 Covers TSVC s314 (max), s316 (min), and refusals on the v1 out-of-scope shapes
@@ -2308,6 +2309,30 @@ def test_a_live_prep_scalar_keeps_the_loop():
     out, idx, tmp = np.zeros(1), np.zeros(1, dtype=np.int64), np.zeros(1)
     sdfg(a=a, out=out, idx=idx, tmp_out=tmp, N=a.size)
     assert out[0] == 7.0 and idx[0] == 3 and tmp[0] == 10.0
+
+
+# Reproducer: ArgMaxLift dropped a pre-guard state writing a caller-visible length-1 array (97ab6cdd1b)
+def test_a_pre_guard_write_to_an_argument_keeps_the_loop():
+    @dace.program
+    def argmax_with_last(a: dace.float64[N], out: dace.float64[1], idx: dace.int64[1], last: dace.float64[1]):
+        maxv = a[0]
+        index = 0
+        for i in range(1, N):
+            last[0] = a[i]
+            if a[i] > maxv:
+                maxv = a[i]
+                index = i
+        out[0] = maxv
+        idx[0] = index
+
+    for simplify in (True, False):
+        sdfg = argmax_with_last.to_sdfg(simplify=simplify)
+        sdfg.name += f"_{simplify}"
+        canonicalize(sdfg, target="cpu", validate=True)
+        a = np.array([1.0, 5.0, 2.0, 7.0, 3.0])
+        out, idx, last = np.zeros(1), np.zeros(1, dtype=np.int64), np.full(1, -9.0)
+        sdfg(a=a, out=out, idx=idx, last=last, N=a.size)
+        assert out[0] == a.max() and idx[0] == np.argmax(a) and last[0] == a[-1]
 
 
 if __name__ == "__main__":
