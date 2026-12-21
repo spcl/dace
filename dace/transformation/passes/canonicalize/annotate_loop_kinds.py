@@ -413,8 +413,9 @@ class Access(NamedTuple):
     array: str
     write: bool
     index: tuple[sympy.Expr, ...]
-    #: A write that accumulates (WCR): it conflicts with reads and plain writes, not with another accumulation.
-    accumulates: bool = False
+    #: The operator of a write that accumulates (WCR): it conflicts with every access but an accumulation by the same
+    #: operator, since ``a += x`` and ``a *= y`` do not commute.
+    accumulates: dtypes.ReductionType | None = None
 
 
 class Body(NamedTuple):
@@ -477,6 +478,7 @@ def edge_accesses(
         sides = [(memlet.data, memlet.subset, True)]
     else:
         return []
+    operator = detect_reduction_type(memlet.wcr) if memlet.wcr is not None else None
     found = []
     for name, subset, write in sides:
         if name not in arrays:
@@ -484,7 +486,7 @@ def edge_accesses(
         outer, offset = arrays[name]
         index = point_index(subset, mapping, offset)
         if index is not None:
-            found.append(Access(outer, write, index, memlet.wcr is not None))
+            found.append(Access(outer, write, index, operator))
     return found
 
 
@@ -999,7 +1001,8 @@ def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = 
         for w in sites
         if w.access.write
         for o in sites
-        if o.access.array == w.access.array and not (w.access.accumulates and o.access.accumulates)
+        if o.access.array == w.access.array
+        and (w.access.accumulates is None or w.access.accumulates != o.access.accumulates)
     ]
     # Reads first, the write's own elements first among them (the iterators' names differ between sites), then by the
     # elements: the witness must not follow the order a pass left the edges in

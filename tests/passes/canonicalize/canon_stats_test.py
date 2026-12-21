@@ -1,9 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``canonicalize(sdfg, stats=...)``: which stage settled each loop, and the time spent in total and in the solvers."""
 
 import json
 
+import pytest
+
 import dace
+from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.canonicalize.annotate_loop_kinds import witness_search
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N, K, NNZ = (dace.symbol(name) for name in ("N", "K", "NNZ"))
@@ -58,6 +63,31 @@ def test_a_loop_left_sequential_names_its_proof():
     assert stats["z3_seconds"] > 0, stats
 
 
+def mixed_accumulations(first: str, second: str) -> LoopRegion:
+    """``for i: a[0] = a[0] <first> x[i]; a[0] = a[0] <second> x[i]``, both as WCR writes."""
+    sdfg = dace.SDFG("mixed_accumulations")
+    sdfg.add_array("a", [1], dace.float64)
+    sdfg.add_array("x", [20], dace.float64)
+    loop = LoopRegion("loop", "i < 20", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("first", is_start_block=True)
+    for operator in (first, second):
+        tasklet = state.add_tasklet("fold", {"value"}, {"out"}, "out = value")
+        state.add_edge(state.add_read("x"), None, tasklet, "value", dace.Memlet("x[i]"))
+        state.add_edge(
+            tasklet, "out", state.add_write("a"), None, dace.Memlet("a[0]", wcr=f"lambda p, q: p {operator} q")
+        )
+        state = loop.add_state_after(state, "second")
+    sdfg.validate()
+    return loop
+
+
+@pytest.mark.parametrize("second, ordered", [("+", False), ("*", True)])
+def test_accumulations_of_two_operators_into_one_element_are_a_conflict(second, ordered):
+    """``a += x`` commutes with itself, not with ``a *= x``: the loop of both has an order to name."""
+    assert (witness_search(mixed_accumulations("+", second)).label is not None) == ordered
+
+
 def test_a_skewed_nest_is_level_two_and_times_isl():
     stats = {}
     canonicalize(wavefront.to_sdfg(simplify=True), stats=stats)
@@ -85,6 +115,8 @@ if __name__ == "__main__":
 
     test_stats_name_the_stage_of_every_loop()
     test_a_loop_left_sequential_names_its_proof()
+    test_accumulations_of_two_operators_into_one_element_are_a_conflict("+", False)
+    test_accumulations_of_two_operators_into_one_element_are_a_conflict("*", True)
     test_a_skewed_nest_is_level_two_and_times_isl()
     with tempfile.TemporaryDirectory() as directory:
         test_stats_append_one_json_line_and_change_nothing(pathlib.Path(directory))
