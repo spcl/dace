@@ -56,9 +56,9 @@ class FuseConvolutionBatchNormalization(xf.SingleStateTransformation):
             or graph.in_degree(access) != 1 or graph.out_degree(access) != 1
         ):
             return False
-        uses = sum(
-            1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.AccessNode) and n.data == access.data
-        )
+        # Names are local to each SDFG. The degree checks above also exclude nested consumers,
+        # whose input connectors may use another name.
+        uses = sum(1 for state in sdfg.states() for n in state.data_nodes() if n.data == access.data)
         if uses != 1:
             return False
         _, input_conn, output_conn, parameters = types

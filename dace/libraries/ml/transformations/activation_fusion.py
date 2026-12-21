@@ -44,10 +44,10 @@ class FuseConvolutionActivation(xf.SingleStateTransformation):
         # The pre-activation result is a transient that only the map reads
         if not desc.transient or graph.in_degree(access) != 1 or graph.out_degree(access) != 1:
             return False
-        if (
-            sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.AccessNode) and n.data == access.data)
-            > 1
-        ):
+        # Names are local to each SDFG. The degree checks above also exclude nested consumers,
+        # whose input connectors may use another name.
+        uses = sum(1 for state in sdfg.states() for n in state.data_nodes() if n.data == access.data)
+        if uses != 1:
             return False
         conv_edge = graph.in_edges(access)[0]
         if conv_edge.data.wcr is not None or not _covers(conv_edge.data.subset, desc.shape):
