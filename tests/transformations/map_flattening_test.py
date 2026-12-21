@@ -3,6 +3,7 @@ import pytest
 
 import dace
 from dace.codegen.common import get_gpu_backend
+from dace.transformation.auto.auto_optimize import auto_optimize
 from dace.transformation.dataflow import MapFlattening
 
 
@@ -125,3 +126,44 @@ def test_explicit_gpu_block_layout_is_preserved():
 
     assert sdfg.apply_transformations(MapFlattening) == 0
     assert entry.map.range.size() == [8, 8]
+
+
+@pytest.mark.parametrize(
+    "backend, block_config, block_size", [("hip", None, 32), ("cuda", None, 32), ("hip", "64,1,1", 64)]
+)
+def test_gpu_auto_optimize_flattens_implicit_kernel(backend, block_config, block_size):
+    sdfg = dace.SDFG("flat_gpu_kernel")
+    state = sdfg.add_state()
+    shape = [1, 3, 17, 2]
+    sdfg.add_array("source", shape, dace.float32, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("result", shape, dace.float32, storage=dace.StorageType.GPU_Global)
+    state.add_mapped_tasklet(
+        "pointwise",
+        {"batch": "0:1", "channel": "0:3", "row": "0:17", "col": "0:2"},
+        {"value": dace.Memlet("source[batch, channel, row, col]")},
+        "out = value + 1",
+        {"out": dace.Memlet("result[batch, channel, row, col]")},
+        external_edges=True,
+    )
+
+    if block_config is None:
+        block_config = dace.Config.get_default("compiler", "cuda", "default_block_size")
+    with (
+        dace.config.set_temporary("compiler", "cuda", "backend", value=backend),
+        dace.config.set_temporary("compiler", "cuda", "default_block_size", value=block_config),
+        dace.config.set_temporary("compiler", "cuda", "chiplet_number", value=1),
+    ):
+        get_gpu_backend.cache_clear()
+        try:
+            auto_optimize(sdfg, dace.DeviceType.GPU)
+            maps = [node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry)]
+            assert len(maps) == 1 and maps[0].map.range.size() == [102]
+            code = next(obj.code for obj in sdfg.generate_code() if obj.target.target_name == "cuda")
+        finally:
+            get_gpu_backend.cache_clear()
+
+    assert f"__launch_bounds__({block_size})" in code
+    assert f"dim3({(102 + block_size - 1) // block_size}, 1, 1), dim3({block_size}, 1, 1)" in code
+    assert "source_flat[__flat_idx]" in code
+    assert "result_flat[__flat_idx]" in code
+    assert "blockIdx.y" not in code and "blockIdx.z" not in code

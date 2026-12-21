@@ -41,6 +41,11 @@ which uses modulo operations. For example, the Map scope ``for i, j, k, l in dac
 mapping to ``l``, ``threadIdx.y`` to ``k``, and ``threadIdx.z``'s range will span ``N * M`` and map ``threadIdx.z % M`` to ``j`` and
 ``threadIdx.z / M`` to ``i``.
 
+GPU auto-optimization applies :class:`~dace.transformation.dataflow.map_flattening.MapFlattening` to eligible rectangular
+kernel maps without explicit thread-block layouts. Flattening packs iterations across short dimensions into the same block.
+Contiguous accesses use zero-copy one-dimensional views and need no coordinate reconstruction; other accesses retain their
+original layout and recover the coordinates they need from the linear index.
+
 Some examples of Example of an SDFG **without** a GPU thread-block map and its generated code:
 
 .. raw:: html

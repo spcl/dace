@@ -19,7 +19,7 @@ from dace.sdfg.scope import is_devicelevel_gpu_kernel
 from dace.sdfg.state import ControlFlowRegion, SDFGState
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.dataflow import MapCollapse, ReduceExpansion, TrivialMapElimination
+from dace.transformation.dataflow import MapCollapse, MapFlattening, ReduceExpansion, TrivialMapElimination
 
 # Enumerator
 from dace.transformation.estimator.enumeration import GreedyEnumerator
@@ -616,6 +616,7 @@ def auto_optimize(
         * Set all library nodes to expand to ``fast`` expansion, which calls
           the fastest library on the target device
         * Simplify and fuse maps exposed by library expansion
+        * Flatten eligible GPU kernel maps with implicit thread-block layouts
 
     :param sdfg: The SDFG to optimize.
     :param device: the device to optimize for.
@@ -719,6 +720,11 @@ def auto_optimize(
         if debugprint and len(known_symbols) > 0:
             print("Specializing the SDFG for symbols", known_symbols)
         sdfg.specialize(known_symbols)
+
+    if device == dtypes.DeviceType.GPU:
+        sdfg.apply_transformations_once_everywhere(
+            MapFlattening, options={"gpu_only": True}, validate=False, validate_all=validate_all
+        )
 
     sdfg.reset_cfg_list()
 
