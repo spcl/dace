@@ -345,6 +345,18 @@ def convert_logical_updates(loop: LoopRegion) -> int:
                 continue
             code = tasklet.code.as_string
             used_aliases = {alias for alias in aliases.get(name, set()) if alias in identifiers(code)}
+            # Every alias of the carrier must be this tasklet's: another alias is an observer of the carrier's value.
+            if aliases.get(name, set()) != used_aliases:
+                continue
+            # A branch condition reading an alias observes the carrier too.
+            if any(
+                used_aliases & identifiers(condition.as_string)
+                for region in loop.all_control_flow_regions(recursive=True)
+                if isinstance(region, ConditionalBlock)
+                for condition, _ in region.branches
+                if condition is not None
+            ):
+                continue
             alias_assigns = [
                 (edge, lhs) for edge, lhs, lhs_name, rhs in assignments if lhs_name in used_aliases and rhs == name
             ]
