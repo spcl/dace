@@ -239,6 +239,19 @@ def test_an_elementwise_intermediate_read_by_elements_is_not_stored():
     assert not run(viterbi_steps), "the intermediate is still materialized"
 
 
+def test_viterbi_max_propagates_nan_like_numpy():
+    sdfg = viterbi_steps.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    finalize_for_target(sdfg, "cpu")
+    rng = np.random.default_rng(7)
+    V, log_trans, log_emit = rng.random(30), rng.random((30, 30)), rng.random((30, 4))
+    log_trans[5, 3] = np.nan
+    obs = rng.integers(0, 4, 6).astype(np.int64)
+    back = np.zeros((6, 30), np.int64)
+    sdfg(V=V.copy(), log_trans=log_trans, log_emit=log_emit, obs=obs, back=back, T=6, K=30, M=4)
+    np.testing.assert_array_equal(back, reference(V, log_trans, log_emit, obs))
+
+
 def test_an_intermediate_read_in_a_later_nested_sdfg_is_recomputed_there():
     assert run_first_row(overwrite=False) == 1
 
@@ -253,5 +266,6 @@ if __name__ == "__main__":
     test_a_product_read_outside_the_pinned_fold_stays_materialized()
     test_recomputation_does_not_read_an_overwritten_input()
     test_an_elementwise_intermediate_read_by_elements_is_not_stored()
+    test_viterbi_max_propagates_nan_like_numpy()
     test_an_intermediate_read_in_a_later_nested_sdfg_is_recomputed_there()
     test_an_intermediate_whose_input_changes_before_its_read_is_stored()

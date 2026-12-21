@@ -126,6 +126,27 @@ def split_body(body: SDFG) -> tuple[SDFGState, LoopRegion] | None:
 MAX_GUARDS = ("{x} > {c}", "({x} != {x}) or ({x} > {c})", "({c} == {c}) and (({x} != {x}) or ({x} > {c}))")
 
 
+def guard_expression(condition: Any, loop: LoopRegion) -> ast.AST:
+    """``condition`` with the loop's interstate guard assignments resolved."""
+    definitions = {
+        lhs: ast.parse(rhs, mode="eval").body
+        for edge in loop.all_interstate_edges()
+        for lhs, rhs in edge.data.assignments.items()
+    }
+
+    def expand(node: ast.AST, seen: frozenset[str]) -> ast.AST:
+        if isinstance(node, ast.Name) and node.id in definitions and node.id not in seen:
+            return expand(copy.deepcopy(definitions[node.id]), seen | {node.id})
+        for field, value in ast.iter_fields(node):
+            if isinstance(value, list):
+                setattr(node, field, [expand(v, seen) if isinstance(v, ast.AST) else v for v in value])
+            elif isinstance(value, ast.AST):
+                setattr(node, field, expand(value, seen))
+        return node
+
+    return expand(ast.parse(condition.as_string, mode="eval").body, frozenset())
+
+
 def element(subset: subsets.Range | None) -> list | None:
     """The indices of a one-element subset, or ``None``."""
     if subset is None or any(size != 1 for size in subset.size()):
@@ -193,8 +214,8 @@ def column_maximum(body: SDFG, init: SDFGState, loop: LoopRegion, carrier: str, 
                 continue
             if not all(symbolic.provably_equal(a, b) for a, b in zip(copied[0][1], [row, col])):
                 continue
-            spelled = ast.dump(ast.parse(condition.as_string).body[0])
-            if any(spelled == ast.dump(ast.parse(g.format(x=name, c=carrier)).body[0]) for g in MAX_GUARDS):
+            spelled = ast.dump(guard_expression(condition, loop))
+            if any(spelled == ast.dump(ast.parse(g.format(x=name, c=carrier), mode="eval").body) for g in MAX_GUARDS):
                 return source
     return None
 
