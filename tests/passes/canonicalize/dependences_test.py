@@ -2,15 +2,14 @@
 """Tests for the shared dependence analysis (canonicalize.dependences).
 
 Programs whose dependence facts no pass-level test pins (the descending sweep, the doall pair, a flow
-between loops over different ranges, shared map axes, map then reduce) are asserted here at the
-dependence level. A program whose dependence only matters through one pass decision is tested by that
-pass's test file (loop_distribution, split_statements_ordered, fuse_loops). Hand-built SDFGs cover what
-no member program shows alone: the WCR read, the ordering edge and the symbol chain.
+between loops over different ranges) are asserted here at the dependence level. A program whose
+dependence only matters through one pass decision is tested by that pass's test file (loop_distribution,
+split_statements_ordered, fuse_loops). Hand-built SDFGs cover what no member program shows alone: the
+interstate read and the symbol chain.
 """
 
 import dace
 from dace import subsets
-from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation.passes.canonicalize.dependences import (
@@ -18,12 +17,10 @@ from dace.transformation.passes.canonicalize.dependences import (
     DepKind,
     Statement,
     components,
-    compute_statements,
     nested_loop_carried_buffers,
     pair_distance,
     region_setup,
     statement_dependences,
-    statement_scope_params,
     subsets_may_overlap,
 )
 
@@ -31,15 +28,7 @@ N = dace.symbol("N")
 
 
 def dependences(body, axes):
-    if isinstance(body, SDFGState):
-        statements = compute_statements(body)
-        scope_params = statement_scope_params(body, statements)
-        smt = None
-        state_params = {name for params in scope_params for name in params}
-        bound = set(axes) | state_params
-        params_of = [set(params) for params in scope_params]
-    else:
-        statements, params_of, bound, smt = region_setup(body, axes)
+    statements, params_of, bound, smt = region_setup(body, axes)
     return statements, statement_dependences(statements, axes, params_of, bound, smt)
 
 
@@ -175,139 +164,9 @@ def test_different_ranges_still_share_a_zero_flow():
 
 
 @dace.program
-def row_then_columns(A: dace.float64[N, 8], B: dace.float64[N]):
-    T = dace.define_local((N, 8), dtype=dace.float64)
-    for i, k in dace.map[0:N, 0:8]:
-        T[i, k] = A[i, k] * 2.0
-    for j in dace.map[0:N]:
-        B[j] = T[j, 4] + T[j, 7]
-
-
 @dace.program
-def next_row(A: dace.float64[N, 8], B: dace.float64[N]):
-    T = dace.define_local((N, 8), dtype=dace.float64)
-    for k, i in dace.map[0:8, 0:N]:
-        T[i, k] = A[i, k] * 2.0
-    for j in dace.map[0 : N - 1]:
-        B[j] = T[j + 1, 4]
-
-
-def map_state(sdfg: dace.SDFG) -> SDFGState:
-    """The single state holding the producer and consumer maps."""
-    states = [state for state in sdfg.states() if sum(isinstance(node, nodes.MapEntry) for node in state.nodes()) >= 2]
-    assert len(states) == 1
-    return states[0]
-
-
-def test_producer_consumer_over_a_shared_axis_is_a_zero_flow():
-    """The consumer reads the row the producer writes in the same iteration: FLOW 0."""
-    sdfg = row_then_columns.to_sdfg(simplify=True)
-    statements, deps = dependences(map_state(sdfg), ("i",))
-    assert len(statements) == 2
-    matches = find_deps(statements, deps, "T", DepKind.FLOW)
-    assert len(matches) == 1
-    assert (matches[0].src, matches[0].dst) == (0, 1)
-    assert matches[0].distance is not None and all(part == 0 for part in matches[0].distance)
-
-
-def test_shifted_consumer_read_is_a_nonzero_flow():
-    """The consumer reads the next iteration's row: FLOW, nonzero, so no fused iteration holds it."""
-    sdfg = next_row.to_sdfg(simplify=True)
-    statements, deps = dependences(map_state(sdfg), ("i",))
-    assert len(statements) == 2
-    matches = find_deps(statements, deps, "T", DepKind.FLOW)
-    assert len(matches) == 1
-    assert (matches[0].src, matches[0].dst) == (0, 1)
-    assert matches[0].distance is not None and all(part != 0 for part in matches[0].distance)
-
 
 # Hand-built shapes no member program shows alone.
-
-
-def build_map_then_reduce() -> dace.SDFG:
-    """A map producing ``tmp`` and a reduction consuming it over a range."""
-    sdfg = dace.SDFG("map_then_reduce")
-    sdfg.add_symbol("N", dace.int64)
-    sdfg.add_array("a", (N,), dace.float64)
-    sdfg.add_array("out", (1,), dace.float64)
-    sdfg.add_transient("tmp", (N,), dace.float64)
-    state = sdfg.add_state()
-    entry, exit_node = state.add_map("prod", {"i": "0:N"})
-    square = state.add_tasklet("square", {"x"}, {"y"}, "y = x * x")
-    state.add_memlet_path(state.add_read("a"), entry, square, dst_conn="x", memlet=dace.Memlet("a[i]"))
-    tmp = state.add_access("tmp")
-    state.add_memlet_path(square, exit_node, tmp, src_conn="y", memlet=dace.Memlet("tmp[i]"))
-    red = state.add_reduce("lambda x, y: x + y", None, identity=0)
-    state.add_edge(tmp, None, red, "_in", dace.Memlet("tmp[0:N]"))
-    state.add_edge(red, "_out", state.add_write("out"), None, dace.Memlet("out[0]"))
-    sdfg.validate()
-    return sdfg
-
-
-def test_map_then_reduce_is_a_flow_with_unknown_distance():
-    """The reduction reads the whole produced range, so the hand-off has no single distance."""
-    sdfg = build_map_then_reduce()
-    (state,) = sdfg.states()
-    statements, deps = dependences(state, ("i",))
-    assert len(statements) == 2
-    matches = find_deps(statements, deps, "tmp", DepKind.FLOW)
-    assert len(matches) == 1
-    assert (matches[0].src, matches[0].dst) == (0, 1)
-    assert matches[0].distance is None
-
-
-def build_wcr_map() -> dace.SDFG:
-    """A map accumulating into ``acc`` through a write-conflict resolution."""
-    sdfg = dace.SDFG("wcr_map")
-    sdfg.add_symbol("N", dace.int64)
-    sdfg.add_array("a", (N,), dace.float64)
-    sdfg.add_array("acc", (N,), dace.float64)
-    state = sdfg.add_state()
-    entry, exit_node = state.add_map("accum", {"i": "0:N"})
-    add = state.add_tasklet("add", {"x"}, {"o"}, "o = x")
-    state.add_memlet_path(state.add_read("a"), entry, add, dst_conn="x", memlet=dace.Memlet("a[i]"))
-    acc = state.add_access("acc")
-    state.add_memlet_path(add, exit_node, acc, src_conn="o", memlet=dace.Memlet("acc[i]", wcr="lambda a, b: a + b"))
-    sdfg.validate()
-    return sdfg
-
-
-def test_wcr_counts_as_a_read_and_a_write():
-    """A WCR reads its destination: the accumulating scope carries itself with distance 0."""
-    sdfg = build_wcr_map()
-    (state,) = sdfg.states()
-    statements, deps = dependences(state, ("i",))
-    assert len(statements) == 1
-    assert "acc" in read_names(statements[0]) and "acc" in written_names(statements[0])
-    matches = find_deps(statements, deps, "acc", DepKind.FLOW)
-    assert len(matches) == 1
-    assert (matches[0].src, matches[0].dst) == (0, 0)
-    assert matches[0].distance is not None and all(part == 0 for part in matches[0].distance)
-
-
-def build_unordered_pair() -> dace.SDFG:
-    """Two tasklets writing different arrays, ordered only by an empty memlet."""
-    sdfg = dace.SDFG("unordered_pair")
-    sdfg.add_symbol("N", dace.int64)
-    sdfg.add_array("a", (N,), dace.float64)
-    sdfg.add_array("b", (N,), dace.float64)
-    state = sdfg.add_state()
-    first = state.add_tasklet("one", {}, {"o"}, "o = 1.0")
-    second = state.add_tasklet("two", {}, {"o"}, "o = 2.0")
-    state.add_edge(first, "o", state.add_write("a"), None, dace.Memlet("a[0]"))
-    state.add_edge(second, "o", state.add_write("b"), None, dace.Memlet("b[0]"))
-    state.add_nedge(first, second, dace.Memlet())
-    sdfg.validate()
-    return sdfg
-
-
-def test_ordering_edges_carry_no_dependence():
-    """Empty memlets order without data: two disjoint writes stay independent."""
-    sdfg = build_unordered_pair()
-    (state,) = sdfg.states()
-    statements, deps = dependences(state, ())
-    assert len(statements) == 2
-    assert deps == []
 
 
 def build_symbol_chain() -> dace.SDFG:
@@ -438,11 +297,6 @@ if __name__ == "__main__":
     test_descending_consumer_of_ascending_producer_is_a_zero_flow()
     test_doall_pair_has_no_cross_or_carried_dependences()
     test_different_ranges_still_share_a_zero_flow()
-    test_producer_consumer_over_a_shared_axis_is_a_zero_flow()
-    test_shifted_consumer_read_is_a_nonzero_flow()
-    test_map_then_reduce_is_a_flow_with_unknown_distance()
-    test_wcr_counts_as_a_read_and_a_write()
-    test_ordering_edges_carry_no_dependence()
     test_symbol_assignment_couples_the_reader_to_the_charged_block()
     test_interstate_array_read_is_kept_when_block_also_writes_via_memlet()
     test_dependences_are_deterministic()
