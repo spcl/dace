@@ -380,7 +380,14 @@ class CUDACodeGen(TargetCodeGenerator):
             if isinstance(node, nodes.MapEntry) and node.map.schedule in dtypes.GPU_KERNEL_SCHEDULES:
                 if state.parent not in shared_transients:
                     shared_transients[state.parent] = state.parent.shared_transients()
-                self._arglists[node] = state.scope_subgraph(node).arglist(defined_syms, shared_transients[state.parent])
+                arglist = state.scope_subgraph(node).arglist(defined_syms, shared_transients[state.parent])
+                if node.map.schedule == dtypes.ScheduleType.GPU_Persistent:
+                    # The launcher sizes the grid from the map range, whose ``__dace`` block-count symbol
+                    # ``arglist`` skips as internal.
+                    for symbol in map(str, node.map.range.free_symbols):
+                        if symbol not in state.sdfg.constants:
+                            arglist.setdefault(symbol, dt.Scalar(defined_syms[symbol]))
+                self._arglists[node] = arglist
 
     def _compute_pool_release(self, top_sdfg: SDFG):
         """

@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for :class:`LowerPersistentGPUMaps`: the device maps of a persistent kernel become grid-stride loops."""
 
+import re
+
 import numpy as np
 import pytest
 
@@ -200,6 +202,17 @@ def test_the_persistent_grid_is_the_occupancy_share_of_the_device():
     assert "dace_number_blocks" not in code
 
 
+def test_the_launcher_receives_the_block_count_symbol():
+    """The block count is defined on an interstate edge, yet the kernel launcher must take it as an argument."""
+    sdfg = persistent_kernel(tiled=False)
+    lower(sdfg)
+    code = "".join(obj.clean_code for obj in sdfg.generate_code())
+    signature = re.search(r"void __dace_runkernel_kernel\w*\(([^)]*)\)", code).group(1)
+    call = re.search(r"__dace_runkernel_kernel\w*\((__state[^;]*)\);", code).group(1)
+    assert "int __dace_blocks_kernel" in signature
+    assert "__dace_blocks_kernel" in call
+
+
 def test_two_persistent_kernels_with_one_label_get_their_own_handle_and_symbol():
     """Labels need not be unique, but a kernel's handle and its block-count symbol are."""
     sdfg = persistent_kernel(tiled=False)
@@ -227,4 +240,5 @@ if __name__ == "__main__":
     test_the_thread_index_is_linear_over_a_multidimensional_block()
     test_a_persistent_kernel_is_sized_on_the_host_before_its_state()
     test_the_persistent_grid_is_the_occupancy_share_of_the_device()
+    test_the_launcher_receives_the_block_count_symbol()
     test_two_persistent_kernels_with_one_label_get_their_own_handle_and_symbol()
