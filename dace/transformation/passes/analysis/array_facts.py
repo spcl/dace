@@ -118,10 +118,11 @@ def assigns(block: ControlFlowBlock, name: str) -> bool:
     return not isinstance(block, SDFGState) and name in assigned_in(block)
 
 
-def preceding_chain(block: ControlFlowBlock) -> tuple[list[ControlFlowBlock], bool]:
+def preceding_chain(block: ControlFlowBlock, stop: LoopRegion | None = None) -> tuple[list[ControlFlowBlock], bool]:
     """The blocks that run before ``block`` on every path to it, nearest first, and whether the walk reached the
     SDFG's entry. It stops at a merge and at the start of an enclosing loop's body: what ran before either is not
-    known at ``block``."""
+    known at ``block``. With ``stop``, a loop inside ``stop`` does not stop the walk: what runs before such a loop in
+    an iteration of ``stop`` runs before each of its iterations too."""
     chain: list[ControlFlowBlock] = []
     current = block
     while True:
@@ -136,7 +137,13 @@ def preceding_chain(block: ControlFlowBlock) -> tuple[list[ControlFlowBlock], bo
         if isinstance(region, SDFG):
             return chain, True
         if isinstance(region, LoopRegion):
-            return chain, False
+            inside = region.parent_graph
+            while inside is not None and inside is not stop and not isinstance(inside, SDFG):
+                inside = inside.parent_graph
+            if stop is None or region is stop or inside is not stop:
+                return chain, False
+            current = region
+            continue
         owner = region.parent_graph
         current = owner if isinstance(owner, ConditionalBlock) else region
 
@@ -1901,7 +1908,7 @@ def conflict_free_under_facts(
     stores, reductions = [], []
     for state, edge in edges:
         # A branch on a copied element reads that element, when the copy runs before the store in every iteration
-        before, _ = preceding_chain(state)
+        before, _ = preceding_chain(state, stop=loop)
         copied = {name: load for name, (writer, load) in copies.items() if writer in before and name not in bindings}
         guard_bindings = {**bindings, **copied}
         guard_assigned = assigned + Counter(dict.fromkeys(copied, 1))
