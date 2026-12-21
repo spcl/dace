@@ -63,6 +63,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.candidates import
 )
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.idiom_recognition.masked import mask_guards
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.loop_to_reduce import (
     chase_forward_to_accum,
@@ -216,7 +217,7 @@ def is_truth_store(update: sympy.Basic) -> bool:
 
 
 #: The write-conflict resolution of a store of each truth value.
-LOGICAL_WCR = {True: "lambda a, b: a or b", False: "lambda a, b: a and b"}
+LOGICAL_OP = {True: "or", False: "and"}
 
 
 def stored_truth(tasklet: nodes.Tasklet) -> bool | None:
@@ -287,7 +288,7 @@ def convert_logical(loop: LoopRegion) -> int:
         if truth is None or logical_scatters(stores, moving):
             continue
         for edge, stored_truth_value in stores:
-            edge.data.wcr = LOGICAL_WCR[truth]
+            with_wcr(edge.data, LOGICAL_OP[truth])
         converted += 1
     return converted
 
