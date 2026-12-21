@@ -1,0 +1,91 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Scalar accumulators match the reduction and counter recognizers like their symbol form."""
+
+import numpy as np
+
+import dace
+from dace import memlet as mm
+from dace.libraries.standard.nodes.reduce import Reduce
+from dace.libraries.standard.nodes.scan import Scan
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.loop_to_reduce import LoopToReduce
+
+N = dace.symbol("N", dtype=dace.int64)
+
+
+def scalar_tasklet_max_sdfg(accum_kind: str) -> dace.SDFG:
+    sdfg = dace.SDFG(f"scalar_tasklet_max_{accum_kind}")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [N], dace.float64)
+    if accum_kind == "scalar":
+        sdfg.add_scalar("m", dace.float64, transient=True)
+        subset = "m[0]"
+    else:
+        sdfg.add_array("m", [1], dace.float64, transient=True)
+        subset = "m[0]"
+    pre = sdfg.add_state("pre", is_start_block=True)
+    seed = pre.add_tasklet("seed", {}, {"o"}, "o = -1.0e300")
+    pre.add_edge(seed, "o", pre.add_write("m"), None, mm.Memlet(subset))
+    loop = LoopRegion("loop", condition_expr="i < N", loop_var="i", initialize_expr="i = 0", update_expr="i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(pre, loop, dace.InterstateEdge())
+    cb = ConditionalBlock("guard")
+    loop.add_node(cb, is_start_block=True)
+    branch = ControlFlowRegion("branch", sdfg=sdfg)
+    cb.add_branch(CodeBlock("A[i] > m"), branch)
+    body = branch.add_state("body", is_start_block=True)
+    read = body.add_read("A")
+    update = body.add_tasklet("take", {"v"}, {"o"}, "o = v")
+    body.add_edge(read, None, update, "v", mm.Memlet("A[i]"))
+    body.add_edge(update, "o", body.add_write("m"), None, mm.Memlet(subset))
+    post = sdfg.add_state("post")
+    sdfg.add_edge(loop, post, dace.InterstateEdge())
+    sdfg.validate()
+    return sdfg
+
+
+@dace.program
+def guarded_cell_counter(m: dace.float64[N], start: dace.int64[N], cnt: dace.int64[1]):
+    n = 0
+    for i in range(N):
+        start[i] = n
+        if m[i] > 0.0:
+            n = n + 1
+    cnt[0] = n
+
+
+def test_loop_to_reduce_lifts_a_guarded_scalar_tasklet_accumulator():
+    """A transient Scalar or shape-[1] accumulator set by a tasklet under a guard becomes a max Reduce."""
+    for kind in ("scalar", "array1"):
+        sdfg = scalar_tasklet_max_sdfg(kind)
+        assert LoopToReduce().apply_pass(sdfg, {}) == 1
+        sdfg.validate()
+        reduces = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Reduce)]
+        assert len(reduces) == 1
+        assert reduces[0].wcr == "lambda a, b: max(a, b)" and reduces[0].identity is None
+        assert not any(isinstance(node, LoopRegion) for node, _ in sdfg.all_nodes_recursive())
+
+
+def test_lift_scans_lifts_a_guarded_scalar_counter_accumulator():
+    """A scalar counter (never an index) under a data guard becomes an exclusive scan of its increments."""
+    sdfg = guarded_cell_counter.to_sdfg(simplify=False)
+    assert "n" not in sdfg.symbols and isinstance(sdfg.arrays["n"], dace.data.Scalar)
+    canonicalize(sdfg, validate=True, peel_limit=4)
+    scans = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Scan)]
+    loops = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, LoopRegion) and not node.pinned_by]
+    assert len(scans) == 1 and not loops
+
+    size = 37
+    m = np.random.default_rng(0).uniform(-1.0, 1.0, size)
+    start, cnt = np.zeros(size, np.int64), np.zeros(1, np.int64)
+    sdfg(m=m, start=start, cnt=cnt, N=size)
+    taken = m > 0.0
+    assert np.array_equal(start, np.concatenate([[0], np.cumsum(taken)[:-1]]))
+    assert cnt[0] == int(taken.sum())
+
+
+if __name__ == "__main__":
+    test_loop_to_reduce_lifts_a_guarded_scalar_tasklet_accumulator()
+    test_lift_scans_lifts_a_guarded_scalar_counter_accumulator()

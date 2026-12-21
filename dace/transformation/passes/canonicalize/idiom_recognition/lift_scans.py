@@ -10,6 +10,7 @@ increments.
 import ast
 import copy
 from collections.abc import Sequence
+from types import SimpleNamespace
 from typing import Any, NamedTuple
 
 import sympy
@@ -57,9 +58,10 @@ from dace.sdfg.utils import data_out_edges
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.interstate.loop_to_map import LoopLift, Refusal
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, scopes
-from dace.transformation.passes.analysis.array_facts import preceding_chain, scan_segments
+from dace.transformation.passes.analysis.array_facts import preceding_chain, scalar_like, scan_segments
 from dace.transformation.passes.analysis.loop_analysis import get_init_assignment, get_loop_end, get_loop_stride
 from dace.transformation.passes.analysis.recurrence import (
     Leaf,
@@ -155,6 +157,13 @@ class CounterMatch(NamedTuple):
     kept: frozenset[str] = frozenset()
     #: Several bump sites (TSVC s123): an iteration's increment is the sum of the bumps it runs, each its own step.
     multi: bool = False
+    #: Scalar counter: the tasklet that updates the scalar, its accumulator connector, increment AST and staging chain.
+    update_tasklet: nodes.Tasklet | None = None
+    update_state_label: str = ""
+    acc_conn: str | None = None
+    inc: Any = None
+    out_conn: str | None = None
+    staging: tuple[str, ...] = ()
 
 
 class NestLevel(NamedTuple):
@@ -3175,6 +3184,138 @@ class LiftScans(ppl.Pass):
         ]
         return located, edges, recurrent
 
+    def uses_as_index(self, loop: LoopRegion, name: str) -> bool:
+        """Whether ``name`` indexes a memlet or tasklet subscript in ``loop``."""
+        for state in loop.states():
+            for edge in state.edges():
+                if edge.data is None:
+                    continue
+                for sub in (edge.data.subset, edge.data.other_subset):
+                    if sub is not None and name in {str(s) for s in sub.free_symbols}:
+                        return True
+            for node in state.nodes():
+                if not isinstance(node, nodes.Tasklet) or node.code.language != dtypes.Language.Python:
+                    continue
+                try:
+                    tree = ast.parse(node.code.as_string)
+                except SyntaxError:
+                    continue
+                for sub in ast.walk(tree):
+                    if isinstance(sub, ast.Subscript) and any(
+                        isinstance(part, ast.Name) and part.id == name for part in ast.walk(sub.slice)
+                    ):
+                        return True
+        return False
+
+    def scalar_write_target(self, state: SDFGState, sdfg: SDFG, start: nodes.AccessNode):
+        """Chase a transient single-element staging chain ignoring empty ordering edges to its final destination."""
+        current, subset = start, copy.deepcopy(state.in_edges(start)[0].data.subset) if state.in_edges(start) else None
+        chain: list[nodes.AccessNode] = [current]
+        seen = {id(current)}
+        while True:
+            desc = sdfg.arrays.get(current.data)
+            if desc is None or not desc.transient:
+                return current.data, subset, chain
+            ins = [e for e in state.in_edges(current) if not e.data.is_empty()]
+            outs = [e for e in state.out_edges(current) if not e.data.is_empty()]
+            if len(ins) != 1 or len(outs) != 1 or not isinstance(outs[0].dst, nodes.AccessNode):
+                return current.data, subset, chain
+            edge = outs[0]
+            dest = edge.dst
+            if id(dest) in seen:
+                return current.data, subset, chain
+            seen.add(id(dest))
+            subset = copy.deepcopy(edge.data.get_dst_subset(edge, state) or edge.data.subset or subset)
+            current = dest
+            chain.append(current)
+
+    def scalar_update(self, sdfg: SDFG, loop: LoopRegion, counter: str):
+        """The update tasklet writing scalar ``counter`` in ``loop``, classified by ``AugAssignToWCR.update``."""
+        found = []
+        for state in loop.states():
+            for tasklet in [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]:
+                if tasklet.code.language != dtypes.Language.Python:
+                    continue
+                outs = [e for e in state.out_edges(tasklet) if not e.data.is_empty()]
+                if len(outs) != 1 or not isinstance(outs[0].dst, nodes.AccessNode):
+                    continue
+                out = outs[0]
+                final, final_subset, chain = self.scalar_write_target(state, sdfg, out.dst)
+                if final != counter or not scalar_like(sdfg.arrays.get(final)):
+                    continue
+                data = out.data if out.dst.data == counter else mm.Memlet(data=counter, subset=final_subset)
+                view = SimpleNamespace(src_conn=out.src_conn, data=data)
+                ins = [e for e in state.in_edges(tasklet) if not e.data.is_empty()]
+                update = AugAssignToWCR.update(tasklet, ins, view)
+                if update is None:
+                    continue
+                found.append((tasklet, state, update[1], out, update[0], update[2], chain))
+        return found[0] if len(found) == 1 else None
+
+    def scalar_counter_match(self, sdfg: SDFG, loop: LoopRegion) -> CounterMatch | None:
+        """The counter match for a scalar accumulator tasklet-updated in ``loop``, else ``None``."""
+        from dace.transformation.passes.canonicalize.idiom_recognition.carried import carried_values
+
+        for value in carried_values(loop):
+            counter = value.container
+            desc = sdfg.arrays.get(counter)
+            if not scalar_like(desc) or not desc.transient or desc.dtype not in dtypes.INTEGER_TYPES:
+                continue
+            if not value.read_in_body or not isinstance(value.update, sympy.Basic):
+                continue
+            if classify_scan(value) not in (ScanRow.COUNTER, ScanRow.AFFINE):
+                continue
+            if self.uses_as_index(loop, counter) or counter in loop_analysis.control_reads(loop):
+                continue
+            found = self.scalar_update(sdfg, loop, counter)
+            if found is None:
+                continue
+            tasklet, state, acc_edge, out_edge, op, inc_ast, chain = found
+            if op != "+":
+                continue
+            region = state.parent_graph
+            nested = False
+            while region is not loop:
+                if region is None or isinstance(region, LoopRegion):
+                    nested = True
+                    break
+                region = region.parent_graph
+            if nested:
+                continue
+            kept = {
+                name for name in self.conditions_read(loop) if name in sdfg.arrays and scalar_like(sdfg.arrays[name])
+            }
+            for edge in state.in_edges(tasklet):
+                if edge is acc_edge or edge.data is None or edge.data.is_empty():
+                    continue
+                if edge.data.data in sdfg.arrays and scalar_like(sdfg.arrays[edge.data.data]):
+                    kept.add(edge.data.data)
+            staging = tuple(
+                n.data for n in chain if isinstance(n, nodes.AccessNode) and n.data != counter and n.data in sdfg.arrays
+            )
+            every_iteration = state.parent_graph is loop and linear_chain(loop) is not None
+            return CounterMatch(
+                loop,
+                counter,
+                ast.unparse(inc_ast),
+                None,
+                frozenset(),
+                every_iteration,
+                frozenset(),
+                True,
+                None,
+                False,
+                frozenset(kept),
+                False,
+                update_tasklet=tasklet,
+                update_state_label=state.label,
+                acc_conn=acc_edge.dst_conn,
+                inc=inc_ast,
+                out_conn=out_edge.src_conn,
+                staging=staging,
+            )
+        return None
+
     def match(self, sdfg: SDFG, loop: LoopRegion) -> CounterMatch | None:
         """The match for ``loop``, or ``None`` when it is not the pattern or the lift is not sound."""
         found = self.counter_loop_recurrences(loop)
@@ -3186,7 +3327,7 @@ class LiftScans(ppl.Pass):
             recurrent = self.copied_recurrence(located)
             temp = recurrent[0][4] if len(recurrent) == 1 else None
         if len(recurrent) != 1:
-            return None  # no carried symbol, or several: no single scan
+            return self.scalar_counter_match(sdfg, loop)  # no single carried symbol: try a scalar accumulator
         region, bump, counter, rhs = recurrent[0][:4]
         step = step_of(counter, rhs)
         if step is None or counter == loop.loop_variable or not bump.data.is_unconditional():
@@ -3655,6 +3796,9 @@ class LiftScans(ppl.Pass):
     def lift(self, sdfg: SDFG, match: CounterMatch) -> None:
         """Rewrite ``match.loop`` into the increments loop, the scan and the loop with the counter bound per iteration."""
         loop, counter = match.loop, match.counter
+        if counter in sdfg.arrays:
+            self.lift_scalar_counter(sdfg, match)
+            return
         parent = loop.parent_graph
         dtype = sdfg.symbols[counter]
         begin = get_init_assignment(loop)
@@ -3713,8 +3857,174 @@ class LiftScans(ppl.Pass):
             premise=None if segments is None else (rank, segments),
         )
 
+    def lift_scalar_counter(self, sdfg: SDFG, match: CounterMatch) -> None:
+        """Lift a tasklet-updated scalar counter into the same increments/scan/rebound phase-3 loop."""
+        loop, counter = match.loop, match.counter
+        parent = loop.parent_graph
+        dtype = sdfg.arrays[counter].dtype
+        begin = get_init_assignment(loop)
+        trip = symbolic.simplify(get_loop_end(loop) - begin + 1)
+        facts = SymbolResolver().facts_at(parent)
+        shape = [trip if symbolic.provably_nonnegative(trip, facts) else sympy.Max(0, trip)]
+        increments = sdfg.add_array(INCREMENT_PREFIX + loop.label, shape, dtype, transient=True, find_new_name=True)[0]
+        rank = sdfg.add_array(RANK_PREFIX + loop.label, shape, dtype, transient=True, find_new_name=True)[0]
+        total = sdfg.add_scalar(COUNTER_TOTAL_PREFIX + loop.label, dtype, transient=True, find_new_name=True)[0]
+        base_scalar = sdfg.add_scalar(COUNTER_BASE_PREFIX + loop.label, dtype, transient=True, find_new_name=True)[0]
+        iter_scalar = sdfg.add_scalar(f"{counter}_iteration", dtype, transient=True, find_new_name=True)[0]
+        position = f"{loop.loop_variable} - ({symbolic.symstr(begin)})"
+
+        entry = parent.add_state(f"{loop.label}_counter_entry", is_start_block=parent.start_block is loop)
+        for edge in list(parent.in_edges(loop)):
+            parent.add_edge(edge.src, entry, edge.data)
+            parent.remove_edge(edge)
+        seed_read = entry.add_read(counter)
+        seed_write = entry.add_write(base_scalar)
+        seed = entry.add_tasklet(f"{loop.label}_seed", {"_in"}, {"_out"}, "_out = _in")
+        zero = subsets.Range([(0, 0, 1)])
+        entry.add_edge(seed_read, None, seed, "_in", mm.Memlet(data=counter, subset=copy.deepcopy(zero)))
+        entry.add_edge(seed, "_out", seed_write, None, mm.Memlet(data=base_scalar, subset=copy.deepcopy(zero)))
+
+        exit_state = parent.add_state(f"{loop.label}_counter_exit")
+        for edge in list(parent.out_edges(loop)):
+            parent.add_edge(exit_state, edge.dst, edge.data)
+            parent.remove_edge(edge)
+        base_read = exit_state.add_read(base_scalar)
+        total_read = exit_state.add_read(total)
+        counter_write = exit_state.add_write(counter)
+        finalize = exit_state.add_tasklet(
+            f"{loop.label}_counter_total", {"_base", "_total"}, {"_out"}, "_out = _base + _total"
+        )
+        exit_state.add_edge(base_read, None, finalize, "_base", mm.Memlet(data=base_scalar, subset=copy.deepcopy(zero)))
+        exit_state.add_edge(total_read, None, finalize, "_total", mm.Memlet(data=total, subset=copy.deepcopy(zero)))
+        exit_state.add_edge(finalize, "_out", counter_write, None, mm.Memlet(data=counter, subset=copy.deepcopy(zero)))
+
+        increments_loop = self.scalar_increments_loop(sdfg, match, increments, position)
+        scan = parent.add_state(f"{loop.label}_counter_scan")
+        self.emit_scan_and_count(scan, increments, rank, total, shape)
+        parent.add_edge(entry, increments_loop, InterstateEdge())
+        parent.add_edge(increments_loop, scan, InterstateEdge())
+        parent.add_edge(scan, loop, InterstateEdge())
+        parent.add_edge(loop, exit_state, InterstateEdge())
+
+        self.strip_scalar_update(loop, match)
+        for state in loop.states():
+            for node in list(state.data_nodes()):
+                if node.data == counter:
+                    rename_access(state, node, {counter}, iter_scalar)
+
+        start = loop.start_block
+        bind = loop.add_state(f"{loop.label}_counter_bind", is_start_block=True)
+        loop.add_edge(bind, start, InterstateEdge())
+        base_an = bind.add_read(base_scalar)
+        rank_an = bind.add_read(rank)
+        iter_w = bind.add_write(iter_scalar)
+        bind_tasklet = bind.add_tasklet(
+            f"{loop.label}_counter_iter", {"_base", "_rank"}, {"_out"}, "_out = _base + _rank"
+        )
+        idx = symbolic.pystr_to_symbolic(position)
+        bind.add_edge(base_an, None, bind_tasklet, "_base", mm.Memlet(data=base_scalar, subset=copy.deepcopy(zero)))
+        bind.add_edge(rank_an, None, bind_tasklet, "_rank", mm.Memlet(data=rank, subset=subsets.Range([(idx, idx, 1)])))
+        bind.add_edge(bind_tasklet, "_out", iter_w, None, mm.Memlet(data=iter_scalar, subset=copy.deepcopy(zero)))
+
+    def strip_scalar_update(self, loop: LoopRegion, match: CounterMatch) -> None:
+        """Remove the scalar counter's update tasklet and staging chain from ``loop``."""
+        for state in loop.states():
+            if match.update_tasklet in state.nodes():
+                state.remove_node(match.update_tasklet)
+            for node in list(state.data_nodes()):
+                if node.data in match.staging and node.data != match.counter:
+                    state.remove_node(node)
+        for state in loop.states():
+            for node in list(state.data_nodes()):
+                if node.data == match.counter and state.in_degree(node) == 0 and state.out_degree(node) == 0:
+                    state.remove_node(node)
+
+    def scalar_increments_loop(self, sdfg: SDFG, match: CounterMatch, increments: str, position: str) -> LoopRegion:
+        """Phase 1 for a scalar counter: keep the guard and increment producers, store each iteration's step."""
+        loop = match.loop
+        copied = copy.deepcopy(loop)
+        copied.label = f"{loop.label}_increments"
+        loop.parent_graph.add_node(copied, ensure_unique_name=True)
+
+        def signature(tasklet: nodes.Tasklet) -> tuple:
+            return (
+                tasklet.label,
+                tasklet.code.as_string,
+                tuple(tasklet.in_connectors.keys()),
+                tuple(tasklet.out_connectors.keys()),
+            )
+
+        wanted = signature(match.update_tasklet)
+        state = next((st for st in copied.states() if st.label == match.update_state_label), None)
+        update = None
+        matches = []
+        if state is not None:
+            matches = [
+                tasklet
+                for tasklet in state.nodes()
+                if isinstance(tasklet, nodes.Tasklet) and signature(tasklet) == wanted
+            ]
+        if len(matches) != 1:
+            raise RuntimeError(f"scalar counter update tasklet {match.update_tasklet.label!r} not unique in copy")
+        update = matches[0]
+        inputs = [
+            (e.src, e.src_conn, e.dst_conn, copy.deepcopy(e.data))
+            for e in state.in_edges(update)
+            if not e.data.is_empty() and e.dst_conn != match.acc_conn
+        ]
+        keep_update = {update}
+        for src, *_ in inputs:
+            frontier = [src]
+            while frontier:
+                node = frontier.pop()
+                if node in keep_update:
+                    continue
+                keep_update.add(node)
+                frontier.extend(
+                    edge.src
+                    for edge in state.in_edges(node)
+                    if not edge.data.is_empty() and edge.src not in keep_update
+                )
+        for st in copied.states():
+            keep = writers(st, match.kept)
+            if st is state:
+                keep = keep | keep_update
+            st.remove_nodes_from([node for node in list(st.nodes()) if node not in keep])
+        state.remove_node(update)
+        for st in copied.states():
+            for node in list(st.data_nodes()):
+                if node.data in match.staging and node.data != match.counter:
+                    st.remove_node(node)
+        old_inputs = {
+            conn: dtype for conn, dtype in match.update_tasklet.in_connectors.items() if conn != match.acc_conn
+        }
+        out_conn = match.out_conn
+        old_outputs = {out_conn: match.update_tasklet.out_connectors[out_conn]}
+        tasklet = state.add_tasklet(
+            f"{match.update_tasklet.label}_inc", old_inputs, old_outputs, f"{out_conn} = {ast.unparse(match.inc)}"
+        )
+        for src, src_conn, dst_conn, memlet in inputs:
+            if src in state.nodes():
+                state.add_edge(src, src_conn, tasklet, dst_conn, memlet)
+        idx = symbolic.pystr_to_symbolic(position)
+        state.add_edge(
+            tasklet,
+            out_conn,
+            state.add_write(increments),
+            None,
+            mm.Memlet(data=increments, subset=subsets.Range([(idx, idx, 1)])),
+        )
+        if not match.every_iteration:
+            start = copied.start_block
+            zero = copied.add_state(f"{copied.label}_zero", is_start_block=True)
+            self.store(zero, increments, "0", position)
+            copied.add_edge(zero, start, InterstateEdge())
+        return copied
+
     def increments_loop(self, sdfg: SDFG, match: CounterMatch, increments: str, step: str, position: str) -> LoopRegion:
         """Phase 1: a copy of the loop without its dataflow and the counter, storing each iteration's increment."""
+        if match.update_tasklet is not None:
+            return self.scalar_increments_loop(sdfg, match, increments, position)
         loop = match.loop
         copied = copy.deepcopy(loop)
         copied.label = f"{loop.label}_increments"
@@ -3824,7 +4134,7 @@ class LiftScans(ppl.Pass):
         if not self.cursor_is_isolated(levels, cursor_name, cond_str):
             return None  # the cursor reaches the bounds / preamble / guard -> mask is not computable
 
-        if self.expression_reads_containers(cond_str, sdfg):
+        if self.scalar_guard_names(cond_str, sdfg) is None:
             return None  # the mask tasklet emits the guard as symbol-only code
 
         for level in levels:
@@ -4306,8 +4616,27 @@ class LiftScans(ppl.Pass):
             return []
         return [n.id for n in ast.walk(ast.parse(code, mode="exec")) if isinstance(n, ast.Name)]
 
-    def expression_reads_containers(self, code: str, sdfg: SDFG) -> bool:
-        return any(name in sdfg.arrays for name in self.expression_names(code))
+    def scalar_guard_names(self, code: str, sdfg: SDFG) -> list[str] | None:
+        """The scalar containers ``code`` reads, in first-use order, or ``None`` when it reads a non-scalar container."""
+        names = [name for name in self.expression_names(code) if name in sdfg.arrays]
+        if any(not scalar_like(sdfg.arrays[name]) for name in names):
+            return None
+        return list(dict.fromkeys(names))
+
+    def guard_code(self, code: str, names: list[str]) -> str:
+        """``code`` spelling each scalar container name as its tasklet input connector."""
+        if not names:
+            return code
+        mapping = {name: f"_in_{name}" for name in names}
+
+        class Rename(ast.NodeTransformer):
+            def visit_Name(self, node: ast.Name) -> ast.AST:
+                if isinstance(node.ctx, ast.Load) and node.id in mapping:
+                    return ast.copy_location(ast.Name(id=mapping[node.id], ctx=ast.Load()), node)
+                return node
+
+        tree = ast.fix_missing_locations(Rename().visit(ast.parse(code, mode="eval").body))
+        return ast.unparse(tree)
 
     def writes_nontransient(self, state: SDFGState, sdfg: SDFG) -> bool:
         for node in state.data_nodes():
@@ -4442,8 +4771,22 @@ class LiftScans(ppl.Pass):
         for block in [b for b in inner.nodes() if b is not store and self.reaches(inner, guard, b)]:
             inner.remove_node(block)
         index = self.nest_index(m.levels, loops, iterator_dtypes)
+        guard_names = self.scalar_guard_names(cond_str, m.sdfg) or []
+        resolved_cond = self.guard_code(cond_str, guard_names)
+        guard_inputs = {f"_in_{name}": None for name in guard_names}
+
+        def wire_guards(tasklet: nodes.Tasklet) -> None:
+            for name in guard_names:
+                read = store.add_read(name)
+                store.add_edge(
+                    read, None, tasklet, f"_in_{name}", mm.Memlet(data=name, subset=subsets.Range([(0, 0, 1)]))
+                )
+
         if len(loops) == 1:
-            tasklet = store.add_tasklet(root.label + "_mask", {}, {"__out"}, f"__out = ({cond_str})")
+            tasklet = store.add_tasklet(
+                root.label + "_mask", dict(guard_inputs), {"__out"}, f"__out = ({resolved_cond})"
+            )
+            wire_guards(tasklet)
             write = store.add_write(mask_name)
             store.add_edge(tasklet, "__out", write, None, mm.Memlet(data=mask_name, subset=self.point_subset(index)))
             return
@@ -4455,10 +4798,16 @@ class LiftScans(ppl.Pass):
         zero.add_edge(
             init, "__out", zero.add_write(mask_name), None, mm.Memlet(data=mask_name, subset=copy.deepcopy(point))
         )
-        tasklet = store.add_tasklet(root.label + "_mask", {"__in"}, {"__out"}, f"__out = __in + ({cond_str})")
+        tasklet = store.add_tasklet(
+            root.label + "_mask",
+            {"__in": None, **guard_inputs},
+            {"__out"},
+            f"__out = __in + ({resolved_cond})",
+        )
         store.add_edge(
             store.add_read(mask_name), None, tasklet, "__in", mm.Memlet(data=mask_name, subset=copy.deepcopy(point))
         )
+        wire_guards(tasklet)
         store.add_edge(tasklet, "__out", store.add_write(mask_name), None, mm.Memlet(data=mask_name, subset=point))
 
     def build_scatter_loop(

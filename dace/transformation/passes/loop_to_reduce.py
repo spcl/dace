@@ -924,6 +924,379 @@ def _extract_reduce_nest(
     return _Reduction(red.wcr, dst.data, copy.deepcopy(accum_subset), src.data, subsets.Range(ranges))
 
 
+def ast_subscript_for_access(state: SDFGState, node: nodes.AccessNode, subset, sdfg: SDFG):
+    """AST ``node.data[index]`` for a single-element memlet read of an array."""
+    if not isinstance(subset, subsets.Range):
+        return None
+    parts = []
+    for lo, hi, _ in subset.ranges:
+        if symbolic.simplify(lo - hi) != 0:
+            return None
+        try:
+            parts.append(ast.parse(symbolic.symstr(lo), mode="eval").body)
+        except SyntaxError:
+            return None
+    if not parts:
+        return None
+    index = parts[0] if len(parts) == 1 else ast.Tuple(elts=parts, ctx=ast.Load())
+    return ast.Subscript(value=ast.Name(id=node.data, ctx=ast.Load()), slice=index, ctx=ast.Load())
+
+
+def tasklet_expr_ast(tasklet: nodes.Tasklet, out_conn: str):
+    """The assignment value AST a tasklet writes to connector ``out_conn`` (``AugAssignToWCR``'s assignment parse)."""
+    assign = AugAssignToWCR.assignment(tasklet, out_conn)
+    return None if assign is None else copy.deepcopy(assign.value)
+
+
+def substitute_ast_names(expr: ast.AST, repl: dict[str, ast.AST]):
+    """Copy ``expr`` with every Load Name in ``repl`` replaced by its expression."""
+    failed: list[bool] = []
+
+    class Replace(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            if isinstance(node.ctx, ast.Load) and node.id in repl:
+                value = repl[node.id]
+                if value is None:
+                    failed.append(True)
+                    return node
+                return ast.copy_location(copy.deepcopy(value), node)
+            return node
+
+    out = Replace().visit(copy.deepcopy(expr))
+    if failed:
+        return None
+    return ast.fix_missing_locations(out)
+
+
+def loop_scalar_producers(loop: LoopRegion, sdfg: SDFG, skip: set[str]):
+    """Map each scalar container to its unique writer (tasklet output or direct array copy) in ``loop``."""
+    producers: dict[str, tuple[SDFGState, tuple]] = {}
+    duplicates: set[str] = set()
+    for state in loop.states():
+        for node in state.data_nodes():
+            name = node.data
+            if (
+                node in skip
+                or name in skip
+                or name not in sdfg.arrays
+                or not array_facts.scalar_like(sdfg.arrays[name])
+                or not sdfg.arrays[name].transient
+                or state.in_degree(node) == 0
+            ):
+                continue
+            ins = [e for e in state.in_edges(node) if not e.data.is_empty()]
+            if len(ins) != 1:
+                continue
+            edge = ins[0]
+            if isinstance(edge.src, nodes.Tasklet):
+                kind = ("tasklet", edge.src, edge.src_conn)
+            elif isinstance(edge.src, nodes.AccessNode):
+                kind = ("copy", edge.src, edge)
+            else:
+                continue
+            if name in producers:
+                duplicates.add(name)
+            else:
+                producers[name] = (state, kind)
+    for name in duplicates:
+        producers.pop(name, None)
+    return producers
+
+
+def loop_interstate_bindings(loop: LoopRegion) -> dict[str, str]:
+    """Interstate symbol assignments in ``loop`` whose name has one right-hand side there."""
+    found: dict[str, list[str]] = {}
+    for edge in loop.all_interstate_edges():
+        for name, rhs in (edge.data.assignments or {}).items():
+            found.setdefault(name, []).append(rhs)
+    return {name: rhs[0] for name, rhs in found.items() if len(rhs) == 1}
+
+
+def resolve_scalar_expression(
+    expr: ast.AST,
+    loop: LoopRegion,
+    sdfg: SDFG,
+    accum: str,
+    producers: dict[str, tuple[SDFGState, nodes.Tasklet, str]],
+    active: frozenset[str] = frozenset(),
+    depth: int = 0,
+    bindings: dict[str, str] | None = None,
+):
+    """Resolve scalar container names in ``expr`` through their loop tasklet producers and array reads."""
+    if depth > 8:
+        return None
+
+    bindings = bindings or {}
+
+    def resolve_name(name: str):
+        if name == accum:
+            return ast.Name(id=name, ctx=ast.Load())
+        if name in bindings:
+            if name in active:
+                return None
+            try:
+                rhs_ast = ast.parse(bindings[name], mode="eval").body
+            except SyntaxError:
+                return None
+            return resolve_scalar_expression(
+                rhs_ast, loop, sdfg, accum, producers, active | {name}, depth + 1, bindings
+            )
+        desc = sdfg.arrays.get(name)
+        if desc is None:
+            return ast.Name(id=name, ctx=ast.Load())
+        if not array_facts.scalar_like(desc):
+            return None
+        if name in active:
+            return None
+        if name not in producers:
+            return ast.Name(id=name, ctx=ast.Load())
+        state, producer = producers[name]
+        if producer[0] == "copy":
+            _, src, source_edge = producer
+            src_desc = sdfg.arrays.get(src.data)
+            if src_desc is None:
+                return None
+            if array_facts.scalar_like(src_desc):
+                sub = resolve_name(src.data)
+            else:
+                subset = source_edge.data.get_src_subset(source_edge, state) or source_edge.data.subset
+                sub = ast_subscript_for_access(state, src, subset, sdfg)
+            if sub is None:
+                return None
+            return resolve_scalar_expression(sub, loop, sdfg, accum, producers, active | {name}, depth + 1, bindings)
+        _, tasklet, out_conn = producer
+        value = tasklet_expr_ast(tasklet, out_conn)
+        if value is None:
+            return None
+        repl = {}
+        for edge in state.in_edges(tasklet):
+            if edge.dst_conn is None or edge.data.is_empty():
+                continue
+            src = edge.src
+            if not isinstance(src, nodes.AccessNode):
+                return None
+            src_desc = sdfg.arrays.get(src.data)
+            if src_desc is None:
+                return None
+            if array_facts.scalar_like(src_desc):
+                sub = resolve_name(src.data)
+            else:
+                subset = edge.data.get_src_subset(edge, state) or edge.data.subset
+                sub = ast_subscript_for_access(state, src, subset, sdfg)
+            if sub is None:
+                return None
+            repl[edge.dst_conn] = sub
+        substituted = substitute_ast_names(value, repl)
+        if substituted is None:
+            return None
+        return resolve_scalar_expression(
+            substituted, loop, sdfg, accum, producers, active | {name}, depth + 1, bindings
+        )
+
+    failed: list[bool] = []
+
+    class Resolve(ast.NodeTransformer):
+        def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
+            if isinstance(node.value, ast.Name) and node.value.id in sdfg.arrays:
+                desc = sdfg.arrays[node.value.id]
+                if array_facts.scalar_like(desc):
+                    resolved = resolve_name(node.value.id)
+                    if resolved is None:
+                        failed.append(True)
+                        return node
+                    return ast.copy_location(resolved, node)
+            node.slice = self.visit(node.slice)
+            return node
+
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            if isinstance(node.ctx, ast.Load) and (node.id in sdfg.arrays or node.id in bindings):
+                if node.id in bindings or array_facts.scalar_like(sdfg.arrays[node.id]):
+                    resolved = resolve_name(node.id)
+                    if resolved is None:
+                        failed.append(True)
+                        return node
+                    return ast.copy_location(resolved, node)
+            return node
+
+    out = Resolve().visit(copy.deepcopy(expr))
+    if failed:
+        return None
+    return ast.fix_missing_locations(out)
+
+
+def branch_value_expression(branch: ControlFlowRegion, sdfg: SDFG, accum: str, loop: LoopRegion):
+    """The value a guarded branch assigns to scalar ``accum``: its right-hand-side AST, or ``None``."""
+    bindings = loop_interstate_bindings(loop)
+    states = [b for b in branch.nodes() if isinstance(b, SDFGState)]
+    if len(states) != len([b for b in branch.nodes() if not (isinstance(b, SDFGState) and not b.nodes())]):
+        return None
+    nonempty = [s for s in states if s.nodes()]
+    if len(nonempty) != 1:
+        return None
+    state = nonempty[0]
+    if any(isinstance(n, (nodes.MapEntry, nodes.MapExit, nodes.NestedSDFG, nodes.LibraryNode)) for n in state.nodes()):
+        return None
+    writes = [n for n in state.data_nodes() if n.data == accum and state.in_degree(n) > 0]
+    if len(writes) != 1:
+        return None
+    writers = {n.data for n in state.data_nodes() if n.data != accum and state.in_degree(n) > 0}
+    if any(not sdfg.arrays[name].transient for name in writers):
+        return None
+    producers = loop_scalar_producers(loop, sdfg, skip={accum})
+    node = writes[0]
+    seen = {id(node)}
+    while True:
+        ins = [e for e in state.in_edges(node) if not e.data.is_empty()]
+        if len(ins) != 1:
+            return None
+        edge = ins[0]
+        src = edge.src
+        if isinstance(src, nodes.AccessNode):
+            desc = sdfg.arrays.get(src.data)
+            if desc is None:
+                return None
+            if desc.transient and src.data != accum and state.in_degree(src) > 0:
+                if id(src) in seen:
+                    return None
+                seen.add(id(src))
+                node = src
+                continue
+            subset = edge.data.get_src_subset(edge, state) or edge.data.subset
+            expr = ast_subscript_for_access(state, src, subset, sdfg)
+            if expr is None:
+                return None
+            return resolve_scalar_expression(expr, loop, sdfg, accum, producers, bindings=bindings)
+        if isinstance(src, nodes.Tasklet):
+            value = tasklet_expr_ast(src, edge.src_conn)
+            if value is None:
+                return None
+            repl = {}
+            for in_edge in state.in_edges(src):
+                if in_edge.dst_conn is None or in_edge.data.is_empty():
+                    continue
+                in_src = in_edge.src
+                if not isinstance(in_src, nodes.AccessNode):
+                    return None
+                in_desc = sdfg.arrays.get(in_src.data)
+                if in_desc is None:
+                    return None
+                if array_facts.scalar_like(in_desc):
+                    sub = (
+                        ast.Name(id=accum, ctx=ast.Load())
+                        if in_src.data == accum
+                        else resolve_scalar_expression(
+                            ast.Name(id=in_src.data, ctx=ast.Load()),
+                            loop,
+                            sdfg,
+                            accum,
+                            producers,
+                            bindings=bindings,
+                        )
+                    )
+                else:
+                    subset = in_edge.data.get_src_subset(in_edge, state) or in_edge.data.subset
+                    sub = ast_subscript_for_access(state, in_src, subset, sdfg)
+                if sub is None:
+                    return None
+                repl[in_edge.dst_conn] = sub
+            substituted = substitute_ast_names(value, repl)
+            if substituted is None:
+                return None
+            return resolve_scalar_expression(substituted, loop, sdfg, accum, producers, bindings=bindings)
+        return None
+
+
+def scalar_conditional_reduction(
+    loop: LoopRegion,
+    sdfg: SDFG,
+    loop_var_sym,
+    start,
+    end,
+    stride,
+    facts: symbolic.Facts,
+):
+    """A guarded scalar max/min reduction loop with a preamble computing its condition, or ``None``."""
+    blocks = loop.nodes()
+    conditionals = [b for b in blocks if isinstance(b, ConditionalBlock)]
+    if len(conditionals) != 1:
+        return None
+    for block in blocks:
+        if block is conditionals[0]:
+            continue
+        if not isinstance(block, SDFGState):
+            return None
+        for node in block.nodes():
+            if isinstance(node, nodes.Tasklet):
+                if node.has_side_effects(sdfg):
+                    return None
+            elif not isinstance(node, nodes.AccessNode):
+                return None
+        for node in block.data_nodes():
+            if block.in_degree(node) > 0 and not sdfg.arrays[node.data].transient:
+                return None
+    cb = conditionals[0]
+    branches = [(cond, branch) for cond, branch in cb.branches if cond is not None]
+    if len(branches) != 1:
+        return None
+    if any(branch.nodes() for cond, branch in cb.branches if cond is None):
+        return None
+    cond, branch = branches[0]
+    # The branch's accumulator is the one scalar-like container it writes.
+    candidates = [
+        node.data
+        for state in branch.nodes()
+        if isinstance(state, SDFGState)
+        for node in state.data_nodes()
+        if state.in_degree(node) > 0
+        and node.data in sdfg.arrays
+        and sdfg.arrays[node.data].transient
+        and array_facts.scalar_like(sdfg.arrays[node.data])
+    ]
+    if len(set(candidates)) != 1:
+        return None
+    accum = candidates[0]
+    rhs = branch_value_expression(branch, sdfg, accum, loop)
+    if rhs is None:
+        return None
+    try:
+        arr_call = symbolic.pystr_to_symbolic(ast.unparse(rhs))
+    except Exception:
+        return None
+    if not (isinstance(arr_call, Subscript) and len(arr_call.args) == 2):
+        return None
+    array = str(arr_call.args[0])
+    if array not in sdfg.arrays or len(sdfg.arrays[array].shape) != 1:
+        return None
+    producers = loop_scalar_producers(loop, sdfg, skip={accum})
+    bindings = loop_interstate_bindings(loop)
+    try:
+        cond_ast = ast.parse(cond.as_string.strip(), mode="eval").body
+    except SyntaxError:
+        return None
+    resolved = resolve_scalar_expression(cond_ast, loop, sdfg, accum, producers, bindings=bindings)
+    if resolved is None:
+        return None
+    wcr = _cmp_to_wcr(properties.CodeBlock(ast.unparse(resolved)), accum, array)
+    if wcr is None:
+        return None
+    index = arr_call.args[1]
+    ivar = next((s for s in index.free_symbols if str(s) == str(loop_var_sym)), None)
+    if ivar is None:
+        return None
+    offset = symbolic.simplify(index - ivar, facts)
+    if offset.has(ivar):
+        return None
+    return _Reduction(
+        wcr=wcr,
+        accum=accum,
+        accum_subset=subsets.Range([(0, 0, 1)]),
+        array=array,
+        array_subset=subsets.Range(
+            [(symbolic.simplify(start + offset, facts), symbolic.simplify(end + offset, facts), stride)]
+        ),
+    )
+
+
 def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reduction | None:
     if not loop.loop_variable:
         return None
@@ -1119,8 +1492,10 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
         if len(assignments) != 1:
             return None
         ((target, expr_str),) = assignments.items()
-        # Interstate-edge assignment targets are always DaCe symbols.
-        if target not in sdfg.symbols:
+        # Interstate-edge targets are DaCe symbols or a scalar accumulator descriptor.
+        if target not in sdfg.symbols and not (
+            target in sdfg.arrays and sdfg.arrays[target].transient and array_facts.scalar_like(sdfg.arrays[target])
+        ):
             return None
 
         try:
@@ -1170,7 +1545,7 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
             ),
         )
 
-    return None
+    return scalar_conditional_reduction(loop, sdfg, loop_var_sym, start, end, stride, facts)
 
 
 def _lift(parent: ControlFlowRegion, loop: LoopRegion, info: _Reduction):

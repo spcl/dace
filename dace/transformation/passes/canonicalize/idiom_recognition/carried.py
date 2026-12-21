@@ -1039,9 +1039,9 @@ class ScanRow(enum.Enum):
     """One case of the scan family: the rewrite a carried value's shape selects.
 
     A value the body never reads is a reduction; every row here needs the
-    previous value observed inside the loop. The counter and compaction cursors live as symbols,
-    so those rows key on the dataflow shape that observes them: the guarded bump with an in-body
-    read (counter) and the guarded fresh scatter at a carried subset (compaction).
+    previous value observed inside the loop. A counter is carried either as a symbol or as a scalar
+    accumulator tasklet-updated in the body, so the COUNTER row keys on the guarded sum fold with
+    an in-body read; COMPACTION keys on the guarded fresh scatter at a carried cursor subset.
     """
 
     AFFINE = "affine"
