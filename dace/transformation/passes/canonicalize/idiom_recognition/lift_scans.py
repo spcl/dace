@@ -291,6 +291,8 @@ def scan_node(loop: LoopRegion) -> tuple[StateScan, StepSlice] | None:
         return None
     carried = list(dict.fromkeys([*carried_symbols(loop, chain), *carried_scalars(loop)]))
     reductions = {name for name in carried if is_reduction(loop, name)}
+    if len(set(carried) - reductions) > 1:
+        return None  # no step can own two states; slicing each one walks the whole body per value
     steps = [
         step
         for step in step_slices(loop)
