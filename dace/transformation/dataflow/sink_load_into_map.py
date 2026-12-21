@@ -57,7 +57,11 @@ class SinkLoadIntoMap(transformation.SingleStateTransformation):
             node.data == scalar.data for state in sdfg.states() for node in state.data_nodes() if node is not scalar
         ) or scalar.data in loop_analysis.control_reads(sdfg):
             return False
-        return not any(e.data.data == root.data for e in graph.in_edges(graph.exit_node(inner)))
+        return not any(
+            e.data.data == root.data
+            for exit_node in (graph.exit_node(inner), graph.exit_node(outer))
+            for e in graph.in_edges(exit_node)
+        )
 
     def apply(self, graph: SDFGState, sdfg: SDFG) -> None:
         outer, scalar, inner = self.outer_entry, self.scalar, self.inner_entry
