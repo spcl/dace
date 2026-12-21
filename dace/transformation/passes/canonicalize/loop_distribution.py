@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loop distribution and statement fission over one shared dependence analysis."""
 
 import copy
@@ -525,9 +526,16 @@ def local_transient_index(sdfg: SDFG) -> LocalTransientIndex:
     in_conditions: Counter[str] = Counter()
     for cfr in sdfg.all_control_flow_regions(recursive=True):
         if isinstance(cfr, ConditionalBlock):
-            for cond, _ in cfr.branches:
-                if cond is not None:
-                    always.update(dict.fromkeys(s for s in cond.get_free_symbols() if s in sdfg.arrays))
+            # A branch test reads its containers where it sits, as a state does
+            names = {
+                s: None
+                for cond, branch in cfr.branches
+                if cond is not None
+                for s in cond.get_free_symbols()
+                if s in sdfg.arrays
+            }
+            state_names[id(cfr)] = names
+            in_states.update(names.keys())
         elif isinstance(cfr, LoopRegion):
             names = dict.fromkeys(s for s in cfr.loop_condition.get_free_symbols() if s in sdfg.arrays)
             cond_names[id(cfr)] = names
@@ -542,8 +550,8 @@ def loop_local_transients(loop: LoopRegion, sdfg: SDFG, index: LocalTransientInd
     """``sdfg``'s transients that nothing outside ``loop`` observes -- the loop's own temporaries."""
     state_names, in_states, _, cond_names, in_conditions, position, unnamed = index or local_transient_index(sdfg)
     inner: Counter[str] = Counter()
-    for state in loop.states():
-        names = state_names.get(id(state))
+    for block in loop.all_control_flow_blocks():
+        names = state_names.get(id(block))
         if names is not None:
             inner.update(names.keys())
     own_cond = cond_names.get(id(loop), {})
@@ -885,13 +893,22 @@ def suppress_writes(body: SDFG, name: str) -> None:
                 state.remove_node(node)
 
 
+def control_reads(body: SDFG) -> set[str]:
+    """The containers ``body``'s control flow reads: branch and loop conditions, loop meta code, interstate edges."""
+    names = {name for e in body.all_interstate_edges() for name in e.data.used_arrays(body.arrays)}
+    for region in body.all_control_flow_regions():
+        for code in region.get_meta_codeblocks():
+            names |= {str(s) for s in code.get_free_symbols()} & body.arrays.keys()
+    return names
+
+
 def drop_dataless_access_nodes(body: SDFG) -> None:
     """Splice out what the pruning left with no live value traffic, keeping the order it carried."""
     while True:
         removed = False
         read_for_value = {
             n.data for state in body.states() for n in state.data_nodes() if value_edges(state.out_edges(n))
-        }
+        } | control_reads(body)
         for state in body.states():
             for node in [n for n in state.data_nodes() if not value_edges(state.out_edges(n))]:
                 if value_edges(state.in_edges(node)) and not (
@@ -1323,10 +1340,16 @@ def guarded_body(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> Guarded
                 )
                 body.cone_reads.setdefault(node.data, []).extend(reads)
             continue
-        reads = site_reads(site, sdfg.arrays)
-        if any(m.data in local for m in reads):
-            return None
-        accesses = [Access(position, m.data, m.subset) for m in reads]
+        accesses: list[Access] = []
+        for m in site_reads(site, sdfg.arrays):
+            if m.data not in local:
+                accesses.append(Access(position, m.data, m.subset))
+                continue
+            # A guard scalar a state wrote this iteration: clones recompute it from the reads that fed it
+            written = temporaries.get(m.data)
+            if not isinstance(site, ConditionalBlock) or written is None or not within(region, written[0]):
+                return None
+            accesses.extend(written[1])
         body.control_reads.extend(accesses)
         if isinstance(site, ConditionalBlock):
             tested |= read_names

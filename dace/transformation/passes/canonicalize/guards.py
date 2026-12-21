@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared guard analysis and conditionals-family guard normalization.
 
 ``NormalizeGuards`` applies its rows to a fixpoint: constant fold, hoist, sink, merge, select
@@ -431,8 +432,8 @@ def innermost_loop(sdfg: SDFG, block: ConditionalBlock) -> LoopRegion | None:
     return None
 
 
-def fresh_before_conditional(loop: LoopRegion, block: ConditionalBlock, name: str) -> bool:
-    """Whether one state writes ``name`` before ``block`` each iteration."""
+def fresh_before_conditional(loop: ControlFlowRegion, block: ConditionalBlock, name: str) -> bool:
+    """Whether one state writes ``name`` before ``block`` each iteration of ``loop`` (a loop or a map body)."""
     writers = [s for s in loop.all_control_flow_blocks() if isinstance(s, SDFGState) and block_writes(s, name)]
     if len(writers) != 1:
         return False
@@ -448,9 +449,20 @@ def fresh_before_conditional(loop: LoopRegion, block: ConditionalBlock, name: st
     return writers[0] in seen
 
 
+def iteration_region(sdfg: SDFG, block: ConditionalBlock) -> ControlFlowRegion | None:
+    """The region one iteration around ``block`` runs: the innermost loop, else ``sdfg`` when it is a map body."""
+    loop = innermost_loop(sdfg, block)
+    if loop is not None:
+        return loop
+    node, state = sdfg.parent_nsdfg_node, sdfg.parent
+    if node is not None and isinstance(state, SDFGState) and isinstance(state.entry_node(node), nodes.MapEntry):
+        return sdfg
+    return None
+
+
 def demoted_guards(sdfg: SDFG, block: ConditionalBlock, tested: set[str]) -> dict[str, str]:
     """The demoted guard scalars among ``tested``, each with the select's connector its test reads."""
-    loop = innermost_loop(sdfg, block)
+    loop = iteration_region(sdfg, block)
     if loop is None:
         return {}
     return {
