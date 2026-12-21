@@ -142,7 +142,7 @@ class _SymbolDTypeContext(threading.local):
         scalars = {name: dtype for name, dtype in declared.items() if self._is_scalar_symbol_dtype(dtype)}
         self.ctx_stack[-1], self.key_stack[-1] = self.prepare_inherited(scalars)
 
-    def get(self) -> types.MappingProxyType:
+    def get(self) -> Mapping[str, "dtypes.typeclass"]:
         """Get the current active set of authoritative dtype."""
         if len(self.ctx_stack) == 0:
             raise IndexError("Symbol type stack is empty.")
@@ -1051,7 +1051,14 @@ def align(value: SymbolicType | int, alignment: SymbolicType | int) -> SymbolicT
 
 
 def is_multiple(value: SymbolicType | int, alignment: SymbolicType | int) -> bool:
-    """Whether ``value`` is provably a multiple of ``alignment`` (unproven counts as ``False``)."""
+    """
+    Returns whether a value is provably a multiple of an alignment.
+
+    :param value: The (possibly symbolic) value to check.
+    :param alignment: The (possibly symbolic) positive alignment.
+    :return: True if ``value`` is a multiple of ``alignment`` for every value of its symbols, False otherwise
+             (including if it cannot be proven). For a ``SymExpr``, its exact expression is checked.
+    """
     if isinstance(value, SymExpr):
         value = value.expr
     if isinstance(alignment, SymExpr):
@@ -2050,7 +2057,14 @@ class IfExpr(DaceFunction):
 
     @classmethod
     def eval(cls, x, y, z):
-        """Evaluate a ternary expression when its predicate is a literal."""
+        """
+        Evaluates a ternary operator.
+
+        :param x: Predicate.
+        :param y: If true return this.
+        :param z: If false return this.
+        :return: Return value (literal or symbolic).
+        """
         # Only a literal predicate picks an arm: a symbolic one is truthy, so ``(a if not p else b)`` was ``a``
         if isinstance(x, sympy.logic.boolalg.BooleanAtom):
             return y if x else z
@@ -2177,8 +2191,7 @@ class bitwise_and(PythonOperatorHead):
 
     @classmethod
     def eval(cls, x, y):
-        """Evaluate a bitwise AND on concrete integers."""
-        # Fold concrete integers so unparsing to Python does not leave unknown ``bitwise_and`` calls.
+        """Evaluates ``x & y`` if both operands are integer literals (else stays symbolic)."""
         if x.is_Integer and y.is_Integer:
             return sympy.Integer(int(x) & int(y))
 
@@ -2192,7 +2205,7 @@ class bitwise_or(PythonOperatorHead):
 
     @classmethod
     def eval(cls, x, y):
-        """Evaluate a bitwise OR on concrete integers."""
+        """Evaluates ``x | y`` if both operands are integer literals (else stays symbolic)."""
         if x.is_Integer and y.is_Integer:
             return sympy.Integer(int(x) | int(y))
 
@@ -2206,7 +2219,7 @@ class bitwise_xor(PythonOperatorHead):
 
     @classmethod
     def eval(cls, x, y):
-        """Evaluate a bitwise XOR on concrete integers."""
+        """Evaluates ``x ^ y`` if both operands are integer literals (else stays symbolic)."""
         if x.is_Integer and y.is_Integer:
             return sympy.Integer(int(x) ^ int(y))
 
@@ -2220,7 +2233,7 @@ class bitwise_invert(PythonOperatorHead):
 
     @classmethod
     def eval(cls, x):
-        """Evaluate a bitwise NOT on a concrete integer."""
+        """Evaluates ``~x`` if the operand is an integer literal (else stays symbolic)."""
         if x.is_Integer:
             return sympy.Integer(~int(x))
 
@@ -2404,26 +2417,6 @@ class Subscript(DaceFunction):
             return printer._print_Function(self)
         indices = ", ".join(printer._print(a) for a in self.args[1:])
         return f"{printer._print(self.args[0])}[{indices}]"
-
-
-def recombined_fraction(arg):
-    """``arg`` as ``(numerator, integer denominator)`` when sums of fractions share a denominator, else ``None``."""
-    try:
-        num, den = arg.together().as_numer_denom()
-    except AttributeError:
-        return None
-    try:
-        den_int = int(den)
-    except (TypeError, ValueError):
-        # Recombine split rationals before matching so each term does not truncate separately in C++.
-        has_split_rational = any(node.is_Rational and not node.is_Integer for node in sympy.preorder_traversal(arg))
-        if has_split_rational and integral_quotient(num) and integral_quotient(den):
-            return num, den
-        return None
-    # 1 means nothing was recombined; 0 would be a division by zero downstream.
-    if den_int in (0, 1):
-        return None
-    return num, den_int
 
 
 def sympy_intdiv_fix(expr):
@@ -3553,8 +3546,15 @@ def symbol_replacements(
     return result or None
 
 
-def replace_symbols(expr: Any, replacements: Mapping[str, Any] | None) -> Any:
-    """Replace the named symbols of ``expr`` simultaneously; non-symbolic values pass through."""
+def replace_symbols(expr: Any, replacements: dict[str, sympy.Basic] | None) -> Any:
+    """
+    Replaces the symbols of an expression named in ``replacements`` (see ``symbol_replacements``), all at once and
+    whatever their types.
+
+    :param expr: The expression, or a non-symbolic value, which is returned as is.
+    :param replacements: Expressions to replace the symbols with, by symbol name, or None.
+    :return: The expression with the symbols replaced.
+    """
     if not replacements or not isinstance(expr, sympy.Basic):
         return expr
     found = {
