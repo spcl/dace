@@ -58,13 +58,7 @@ from dace.sdfg.graph import (
 )
 from dace.sdfg.premise_repo import PremiseRepo
 from dace.sdfg.replace import replace_properties_dict, symbolic_replacements
-from dace.sdfg.state import (
-    ConditionalBlock,
-    ControlFlowBlock,
-    ControlFlowRegion,
-    LoopRegion,
-    SDFGState,
-)
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.symbol_repo import (
     SymbolRepo,
     integer_names,

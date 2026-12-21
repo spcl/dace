@@ -147,7 +147,7 @@ class Data:
         for s in self.shape:
             if isinstance(s, Integral):
                 continue
-            if not isinstance(s, (symbolic.SymExpr, symbolic.symbol, symbolic.SymbolicBasic)):
+            if not isinstance(s, (symbolic.SymExpr, symbolic.symbol, symbolic.sympy.Basic)):
                 raise TypeError("Shape must be a list or tuple of integer values or symbols")
             extent = s.expr if isinstance(s, symbolic.SymExpr) else s
             if not symbolic.integral_index_expression(extent, rational_is_integer_division=True):
@@ -225,7 +225,7 @@ class Data:
         result = set()
         if (self.transient and not isinstance(self, (View, Reference))) or all_symbols:
             for s in self.shape:
-                if isinstance(s, symbolic.SymbolicBasic):
+                if isinstance(s, sp.Basic):
                     result |= set(s.free_symbols)
         return result
 
@@ -863,12 +863,11 @@ class Array(Data):
             raise TypeError("Offset must be the same size as shape")
 
         if any(
-            not isinstance(s, (Integral, symbolic.SymExpr, symbolic.symbol, symbolic.SymbolicBasic))
-            for s in self.strides
+            not isinstance(s, (Integral, symbolic.SymExpr, symbolic.symbol, symbolic.sympy.Basic)) for s in self.strides
         ):
             raise TypeError("Strides must be a list or tuple of integer values or symbols")
         if any(
-            not isinstance(off, (Integral, symbolic.SymExpr, symbolic.symbol, symbolic.SymbolicBasic))
+            not isinstance(off, (Integral, symbolic.SymExpr, symbolic.symbol, symbolic.sympy.Basic))
             for off in self.offset
         ):
             raise TypeError("Offset must be a list or tuple of integer values or symbols")
@@ -970,13 +969,13 @@ class Array(Data):
     def used_symbols(self, all_symbols: bool) -> set[symbolic.SymbolicType]:
         result = super().used_symbols(all_symbols)
         for s in self.strides:
-            if isinstance(s, symbolic.SymbolicExpr):
+            if isinstance(s, sp.Expr):
                 result |= set(s.free_symbols)
         for o in self.offset:
-            if isinstance(o, symbolic.SymbolicExpr):
+            if isinstance(o, sp.Expr):
                 result |= set(o.free_symbols)
         if (self.transient and not isinstance(self, (View, Reference))) or all_symbols:
-            if isinstance(self.total_size, symbolic.SymbolicExpr):
+            if isinstance(self.total_size, sp.Expr):
                 result |= set(self.total_size.free_symbols)
         return result
 
@@ -1323,10 +1322,10 @@ class Stream(Data):
 
     def used_symbols(self, all_symbols: bool) -> set[symbolic.SymbolicType]:
         result = super().used_symbols(all_symbols)
-        if (self.transient or all_symbols) and isinstance(self.buffer_size, symbolic.SymbolicExpr):
+        if (self.transient or all_symbols) and isinstance(self.buffer_size, sp.Expr):
             result |= set(self.buffer_size.free_symbols)
         for o in self.offset:
-            if isinstance(o, symbolic.SymbolicExpr):
+            if isinstance(o, sp.Expr):
                 result |= set(o.free_symbols)
 
         return result
@@ -1378,7 +1377,7 @@ class Structure(Data):
                 fields_and_types[k] = v.dtype
             elif isinstance(v, dtypes.typeclass):
                 fields_and_types[k] = v
-            elif isinstance(v, (symbolic.SymbolicBasic, symbolic.SymExpr)):
+            elif isinstance(v, (sp.Basic, symbolic.SymExpr)):
                 symbols |= v.free_symbols
                 # Types a symbol object by its declaration
                 fields_and_types[k] = v.declaration.dtype if isinstance(v, symbolic.symbol) else symbolic.symtype(v, {})
