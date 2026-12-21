@@ -1,11 +1,15 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the tasklet-body-to-SMT encoder.
 
 Every value test runs the SAME source through Python and through the encoder and compares. The
-encoder's whole job is to agree with Python's semantics on the fragment it accepts, so an oracle
-derived any other way would be testing the derivation.
+encoder agrees with Python on ``uint64`` operands modulo ``2**64``, so an oracle derived any other way
+would be testing the derivation. The C++ types Python lacks are checked against numpy.
 """
 
+import itertools
+
+import numpy as np
 import pytest
 
 from dace.transformation.passes.analysis import smt_body
@@ -15,13 +19,17 @@ pytestmark = pytest.mark.skipif(not smt_body.has_z3(), reason="needs z3")
 WIDTH = 64
 
 
+def uint64(term) -> smt_body.CInt:
+    return smt_body.CInt(term, 64, False)
+
+
 def evaluate(code: str, name: str, **inputs: int):
     """Encode ``code`` with concrete inputs and read ``name`` back as a Python int."""
-    env = {k: smt_body.constant(v, WIDTH) for k, v in inputs.items()}
+    env = {k: uint64(smt_body.constant(v, WIDTH)) for k, v in inputs.items()}
     after = smt_body.encode_body(code, env, WIDTH)
     if after is None or name not in after:
         return None
-    folded = smt_body.z3.simplify(after[name])
+    folded = smt_body.z3.simplify(after[name].term)
     assert smt_body.z3.is_bv_value(folded), f"{name} did not fold to a value: {folded}"
     return folded.as_long()
 
@@ -107,7 +115,7 @@ def test_conditional_expression_agrees_with_python():
 def test_unsupported_constructs_are_refused():
     """Refusing is a correct answer for an oracle; guessing is not. A loop, a call, a subscript and
     a tuple target each leave the fragment."""
-    env = {"s": smt_body.bitvec("s", WIDTH), "d": smt_body.bitvec("d", WIDTH)}
+    env = {"s": uint64(smt_body.bitvec("s", WIDTH)), "d": uint64(smt_body.bitvec("d", WIDTH))}
     for code in (
         "for k in range(4):\n    s = s ^ 1\n",
         "while s:\n    s = s - 1\n",
@@ -122,13 +130,45 @@ def test_unsupported_constructs_are_refused():
 
 def test_reading_a_name_absent_from_the_environment_is_refused():
     """A body reading something the caller did not bind is unsupported, not implicitly zero."""
-    assert smt_body.encode_body("s = s ^ unbound\n", {"s": smt_body.bitvec("s", WIDTH)}, WIDTH) is None
+    assert smt_body.encode_body("s = s ^ unbound\n", {"s": uint64(smt_body.bitvec("s", WIDTH))}, WIDTH) is None
 
 
 def test_syntax_error_is_refused_rather_than_raised():
-    assert smt_body.encode_body("s = = 1\n", {"s": smt_body.bitvec("s", WIDTH)}, WIDTH) is None
+    assert smt_body.encode_body("s = = 1\n", {"s": uint64(smt_body.bitvec("s", WIDTH))}, WIDTH) is None
 
 
 def test_indented_body_is_accepted():
     """Tasklet sources arrive indented; the encoder strips the outer indentation."""
     assert evaluate("    z = x ^ y\n", "z", x=0xF0, y=0x0F) == 0xFF
+
+
+@pytest.mark.parametrize("dtype", [np.int8, np.uint8, np.int16, np.uint16, np.int32, np.uint32, np.int64, np.uint64])
+@pytest.mark.parametrize(
+    "expr",
+    ["(x << 7) >> 7", "~x >> 1", "-x >> 3", "x >> 31", "(x ^ y) > 0", "x < y", "(x < y) + x", "x * y", "x - y"],
+)
+def test_an_expression_wraps_and_shifts_at_the_type_cpp_gives_it(dtype, expr):
+    """The operands of every type at its edges, against numpy at the promoted type."""
+    promoted = np.int32 if np.dtype(dtype).itemsize < 4 else dtype
+    kind = (np.dtype(dtype).itemsize * 8, np.issubdtype(dtype, np.signedinteger))
+    edges = (0, 1, 0x5A, np.iinfo(dtype).max, np.iinfo(dtype).min)
+    for x, y in itertools.product(edges, edges):
+        env = {name: smt_body.CInt(smt_body.constant(int(v), WIDTH), *kind) for name, v in (("x", x), ("y", y))}
+        after = smt_body.encode_body(f"z = {expr}\n", env, WIDTH, {"z": (64, True)})
+        assert after is not None
+        with np.errstate(over="ignore"):
+            expected = np.asarray(eval(expr, {}, {"x": promoted(x), "y": promoted(y)})).astype(np.int64)
+        assert smt_body.z3.simplify(after["z"].term).as_signed_long() == expected, (x, y)
+
+
+def test_a_shift_by_an_unknown_or_too_large_count_is_refused():
+    x = smt_body.CInt(smt_body.bitvec("x", WIDTH), 32, False)
+    for code in ("z = x << x\n", "z = x >> 32\n", "z = x << (0 - 1)\n"):
+        assert smt_body.encode_body(code, {"x": x}, WIDTH) is None, code
+    assert smt_body.encode_body("z = x << (2 * 3)\n", {"x": x}, WIDTH) is not None
+
+
+def test_a_name_only_one_branch_assigns_has_no_value_after_it():
+    env = {"d": uint64(smt_body.bitvec("d", WIDTH))}
+    after = smt_body.encode_body("if d:\n    t = d\n", env, WIDTH)
+    assert after is not None and "t" not in after

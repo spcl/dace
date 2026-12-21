@@ -8,9 +8,9 @@ edges, branches as :class:`~dace.sdfg.state.ConditionalBlock` and short constant
 step slice of such a region in program order, with C semantics on the containers' own types, and returns the value
 of every scalar and symbol the slice assigns.
 
-Every value is a ``width``-bit term holding the two's-complement extension of the container's type, and every
-write converts to the type written (:func:`~dace.transformation.passes.analysis.smt_body.fit`), as the generated
-code does. Three kinds of input stand in the term:
+Every value is a :class:`~dace.transformation.passes.analysis.smt_body.CInt` of the container's type, every operation
+runs at the type C++ gives it, and every write converts to the type written, as the generated code does. Three kinds
+of input stand in the term:
 
 - names in the caller's environment, such as a carried state;
 - a read of an array element, one variable per distinct subset (``data[_loop_it_0]``), which is how a step's
@@ -80,14 +80,17 @@ class RegionEncoder:
         self.inputs: dict[str, Any] = {}
         self.raw: dict[str, Any] = {}
 
-    def variable(self, key: str, name: str) -> Any | None:
-        """The input variable for ``key``, of the type of container or symbol ``name``."""
+    def variable(self, key: str, name: str) -> smt_body.CInt | None:
+        """The input variable for ``key``, of the type of container or symbol ``name``. A value of the step has none:
+        reading one before it is assigned reads what an earlier iteration or branch left."""
+        if name in self.values:
+            return None
         kind = value_type(self.arrays, self.symbols, name)
         if kind is None:
             return None
         if key not in self.inputs:
             self.raw[key] = smt_body.bitvec(key, self.width)
-            self.inputs[key] = smt_body.fit(self.raw[key], kind[0], kind[1], self.width)
+            self.inputs[key] = smt_body.CInt(smt_body.fit(self.raw[key], *kind, self.width), *kind)
         return self.inputs[key]
 
     def data_variables(self) -> list[Any]:
@@ -119,23 +122,26 @@ class RegionEncoder:
                     return None
                 env[key] = term
             elif isinstance(node, ast.Name) and node.id not in env and self.is_value(node.id):
-                env[node.id] = self.variable(node.id, node.id)
+                term = self.variable(node.id, node.id)
+                if term is None:
+                    return None
+                env[node.id] = term
         return env
 
     def expression(self, text: str, env: dict[str, Any]) -> Any | None:
-        """The term of the Python expression ``text``; subscripted reads become input variables."""
+        """The typed value of the Python expression ``text``; subscripted reads become input variables."""
         tree = ast.parse(text, mode="eval")
         bound = self.bind_names(tree, env)
         if bound is None:
             return None
         flat = SubscriptsToNames().visit(tree)
-        return smt_body.encode_expr(flat.body, bound, self.width, signed=True)
+        return smt_body.encode_expr(flat.body, bound, self.width)
 
     def assign(self, env: dict[str, Any], name: str, term: Any) -> dict[str, Any] | None:
         kind = value_type(self.arrays, self.symbols, name)
         if kind is None:
             return None
-        return {**env, name: smt_body.fit(term, kind[0], kind[1], self.width)}
+        return {**env, name: smt_body.convert(term, *kind, self.width)}
 
     def edge(self, env: dict[str, Any], edge: InterstateEdge) -> dict[str, Any] | None:
         """``env`` after the slice's assignments on ``edge``, run in order as the generated code runs them."""
@@ -163,7 +169,7 @@ class RegionEncoder:
             return None
         if scalar_like(desc):
             return env[name] if name in env else self.variable(name, name)
-        subset = edge.data.get_src_subset(edge, state.graph)  # type: ignore[arg-type]  # the graph of a state view is its state if name != edge.data.data else edge.data.subset
+        subset = edge.data.get_src_subset(edge, state.graph)  # type: ignore[arg-type]  # the graph of a state view is its state
         if not self.is_input_index(str(subset), env):
             return None
         return self.variable(f"{name}[{subset}]", name)
@@ -193,20 +199,37 @@ class RegionEncoder:
             env = after_tasklet
         return env
 
+    def connector_type(self, dtype: dtypes.typeclass | None, name: str) -> tuple[int, bool] | None:
+        """The integer type of a connector: its own ``dtype``, or that of the container ``name`` behind it."""
+        if dtype is None or dtype.type is None:
+            return value_type(self.arrays, self.symbols, name)
+        return value_type({}, {name: dtype}, name)
+
     def tasklet(self, state: StateSubgraphView, tasklet: nodes.Tasklet, env: dict[str, Any]) -> dict[str, Any] | None:
         inner: dict[str, Any] = {}
         in_edges: list[MultiConnectorEdge[Memlet]] = state.in_edges(tasklet)  # type: ignore[assignment]  # views keep connectors
         for edge in in_edges:
+            if edge.dst_conn is None:
+                continue  # an ordering edge
             value = self.read(state, edge, env)
-            if value is None:
+            kind = self.connector_type(tasklet.in_connectors[edge.dst_conn], edge.data.data)
+            if value is None or kind is None:
                 return None
-            inner[edge.dst_conn] = value
+            inner[edge.dst_conn] = smt_body.convert(value, *kind, self.width)
+        out_edges: list[MultiConnectorEdge[Memlet]] = state.out_edges(tasklet)  # type: ignore[assignment]  # views keep connectors
+        types: dict[str, tuple[int, bool]] = {}
+        for edge in out_edges:
+            kind = self.connector_type(tasklet.out_connectors[edge.src_conn], edge.data.data)
+            if kind is None:
+                return None
+            types[edge.src_conn] = kind
         code = tasklet.code.as_string
-        bound = self.bind_names(ast.parse(code), inner)
-        after = None if bound is None else smt_body.encode_body(code, bound, self.width, signed=True)
+        # A symbol of the step holds its current value; the parameters and element reads are inputs
+        symbols = {name: env[name] for name in tasklet.free_symbols if name in env}
+        bound = self.bind_names(ast.parse(code), {**symbols, **inner})
+        after = None if bound is None else smt_body.encode_body(code, bound, self.width, types)
         if after is None:
             return None
-        out_edges: list[MultiConnectorEdge[Memlet]] = state.out_edges(tasklet)  # type: ignore[assignment]  # views keep connectors
         for edge in out_edges:
             if edge.src_conn not in after:
                 return None
@@ -238,7 +261,10 @@ class RegionEncoder:
             branches.append((None, env))
         merged = branches[-1][1]
         for test, after in reversed(branches[:-1]):
-            merged = smt_body.merge_branches(smt_body.truth(test), after, merged)
+            both = smt_body.merge_branches(smt_body.truth(test), after, merged)
+            if both is None:
+                return None
+            merged = both
         return merged
 
     def unrolled(self, loop: LoopRegion, env: dict[str, Any]) -> dict[str, Any] | None:
@@ -256,7 +282,8 @@ class RegionEncoder:
             return None
         for value in trips:
             # a loop variable is a scope symbol: the SDFG declares no type for it
-            after_iteration = self.region(loop, {**env, loop.loop_variable: smt_body.constant(value, self.width)})
+            iterate = smt_body.CInt(smt_body.constant(value, self.width), 64, True)
+            after_iteration = self.region(loop, {**env, loop.loop_variable: iterate})
             if after_iteration is None:
                 return None
             env = after_iteration

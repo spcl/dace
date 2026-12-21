@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans` (FINITE_STATE row) and the finite-state analysis."""
 
 import numpy as np
@@ -120,6 +121,23 @@ def unbounded(values: dace.int64[N], out: dace.int64[1]):
     state = 0
     for i in range(N):
         state = state + values[i]
+    out[0] = state
+
+
+@dace.program
+def anded_state_bits(values: dace.int64[N], out: dace.int64[1]):
+    state = 0x5A
+    for i in range(N):
+        state = (state & (state >> 1)) ^ values[i]
+    out[0] = state
+
+
+@dace.program
+def gated_and_of_state_bits(values: dace.int64[N], out: dace.int64[1], polynomial: dace.int64):
+    state = 0x5A
+    for i in range(N):
+        state = state ^ values[i]
+        state = (state & (state >> 1)) if polynomial == 3 else state
     out[0] = state
 
 
@@ -422,18 +440,22 @@ def test_a_dfa_scan_offloaded_to_the_gpu_counts_the_states_the_loop_counted():
 
 
 def test_a_crc_register_is_proven_gf2_affine_with_the_polynomial_as_a_parameter():
-    sdfg = before_lifting(crc16)
-    sut = gf2_state(top_loop(sdfg))
+    sut = gf2_state(top_loop(before_lifting(crc16)))
 
     assert sut is not None
     assert (sut.step.symbol, sut.bits) == ("c", 64)
-    # The read-only scalar argument is a symbol of the program: a parameter of the step, no value it carries
-    assert "polynomial" in sdfg.symbols and "polynomial" not in sut.step.values
+    # A read-only scalar argument names no shape, range or access, so it is data: an input of the step
+    assert "polynomial" in sut.step.tables and "polynomial" not in sut.step.values
 
 
 @pytest.mark.parametrize("program", [squared, unbounded, dfa])
 def test_a_step_squaring_adding_or_looking_up_its_state_is_not_gf2_affine(program):
     assert gf2_state(top_loop(before_lifting(program))) is None
+
+
+def test_a_step_anding_two_state_bits_is_not_gf2_affine():
+    assert gf2_state(top_loop(before_lifting(anded_state_bits))) is None
+    assert gf2_state(top_loop(before_lifting(gated_and_of_state_bits))) is None
 
 
 @pytest.mark.parametrize("length", [0, 1, 7, 1600, 5000])
@@ -514,8 +536,7 @@ def test_a_state_scan_survives_serialization_with_its_step():
 
     node = state_scans(sut)[0]
     assert (node.kind, node.bits, node.state) == (StateScanKind.GF2_AFFINE, 64, "c")
-    # The read-only scalar argument ``polynomial`` is a symbol of the program, so of the step too
-    assert node.step is not None and "polynomial" in node.step.symbols
+    assert node.step is not None and "polynomial" in node.step.arrays
     sut.validate()
 
 
