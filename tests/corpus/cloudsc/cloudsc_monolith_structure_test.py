@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CloudSC monolith from Fortran, canonicalized, rendered as CPF and offloaded: the structure the pipeline leaves,
 checked and pinned.
 
@@ -94,8 +95,8 @@ def header_loops(code: str, kind: str) -> dict[str, str]:
     return dict(re.findall(rf"^//   {kind}: ([^,\n]+), (.*)$", code, re.MULTILINE))
 
 
-def enclosing_loop_variables(loop: LoopRegion) -> list[str]:
-    """The iterators of the loops around ``loop``, across nested SDFGs."""
+def enclosing_iterators(loop: LoopRegion) -> list[str]:
+    """The iterators of the loops and the parameters of the maps around ``loop``, across nested SDFGs."""
     names = []
     current = loop.parent_graph
     while current is not None:
@@ -104,7 +105,14 @@ def enclosing_loop_variables(loop: LoopRegion) -> list[str]:
                 names.append(current.loop_variable)
             current = current.parent_graph
         elif isinstance(current, dace.SDFG):
-            current = current.parent if current.parent_nsdfg_node is not None else None
+            state, node = current.parent, current.parent_nsdfg_node
+            if node is None:
+                break
+            entry = state.entry_node(node)
+            while entry is not None:
+                names.extend(entry.map.params)
+                entry = state.entry_node(entry)
+            current = state
         else:
             current = getattr(current, "parent_graph", None)
     return names
@@ -112,11 +120,11 @@ def enclosing_loop_variables(loop: LoopRegion) -> list[str]:
 
 def loop_shape(loop: LoopRegion) -> tuple[str, str]:
     """``(Fortran loop variable, trip count)`` of ``loop``: the variable from dace-fortran's ``loop_<var>_<n>``
-    label, the trip count with every enclosing loop's variable spelled ``outer``."""
+    label, the trip count with every enclosing iterator spelled ``outer``."""
     match = re.match(r"loop_([a-z]+)_", loop.label)
     trips = symbolic.simplify(get_loop_end(loop) - get_init_assignment(loop) + 1)
     text = str(trips)
-    for name in sorted(enclosing_loop_variables(loop), key=len, reverse=True):
+    for name in enclosing_iterators(loop):
         text = re.sub(rf"\b{re.escape(name)}\b", "outer", text)
     return (match.group(1) if match else loop.label, text)
 

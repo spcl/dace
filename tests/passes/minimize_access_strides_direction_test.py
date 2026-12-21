@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A parallel Map must not walk memory backwards.
 
 ``normalize_negative_stride`` keeps a reversed loop's iteration ORDER, which a carried recurrence

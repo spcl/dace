@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The vectorizer tiles a map whose body loops only in step over the lanes.
 
 A sequential loop whose trip count and symbols are the same for every lane stays scalar control

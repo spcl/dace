@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Specialize a loop into ``if (condition) { parallel } else { sequential }``.
 
 A loop data-parallel only under a runtime predicate (symbolic stride nonzero, wrap

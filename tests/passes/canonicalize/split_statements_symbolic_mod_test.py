@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A loop-carried buffer indexed by a periodic subscript must never be split as if per-iteration.
 
 ``buf[j % 4]`` aliases every fourth iteration, so distributing the recurrence into a

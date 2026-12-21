@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """TileKernelsCoalesced: an explicit thread block whose lanes walk the coalesced axis, each thread several points of
 an outer axis. The structural checks need no GPU; the numeric one runs on the device at sizes nothing divides."""
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Corpus test for ``ClosedFormSubstitution`` over every loop-carried scalar the LLR
 track sweep classified, split into the three outcomes a counter can have:
 

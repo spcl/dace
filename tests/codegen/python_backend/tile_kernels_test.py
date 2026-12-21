@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A GPU map over BLOCK tile nodes runs as a kernel of a tile DSL: one program per map iteration, one DSL call per
 tile node. Every program runs in every dialect; the text each test asserts is the dialect's spelling of the node."""
 

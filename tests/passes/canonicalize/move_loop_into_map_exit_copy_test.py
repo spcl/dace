@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A loop whose body holds a map around the lane maps (jagged_softmax's ragged row map) does not move into the lane
 maps when a copy leaves that map through its exit: each lane would copy the whole lane axis, reading the elements
 the other lanes have not written yet."""

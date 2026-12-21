@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Strip-mining a carried loop nest into tiles outside the carry: one barrier for the nest instead of one per trip.
 
 The emitted text IS the product here, so the structural assertions read the generated C++ -- a
