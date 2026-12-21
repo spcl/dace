@@ -235,24 +235,29 @@ def segment_case(loop: LoopRegion, context: ContractContext) -> SegmentCase | No
     """``(container, index table, proven fact)`` for a disjoint segment write, else ``None``."""
     sdfg = loop.sdfg
     refusal = refusal_of(loop, context, WRITE_REFUSALS)
-    if refusal is None:
-        return None
-    name = refusal.container
-    contract = frozenset({name})
-    if not context.session.verdict(loop, contract, contract).accepted:
-        return None
-    hypotheses = array_facts.segment_hypotheses(sdfg, loop, name)
-    tabled = next(
-        (
-            (table, fact)
-            for table, fact in hypotheses
-            if array_facts.conflict_free_under_facts(sdfg, loop, name, assumed=[(table, fact)])
-        ),
-        None,
+    # A front end that already emits WCR for ``+=`` leaves no refusal: the loop maps with atomics, yet a
+    # segment fact still buys an owner-computes fast arm. The premise, not the refusal, is what versions.
+    names = (
+        [refusal.container]
+        if refusal is not None
+        else [name for name in sorted(loop.read_and_write_sets()[1]) if name in sdfg.arrays]
     )
-    if tabled is None:
-        return None
-    return SegmentCase(name, tabled[0], tabled[1])
+    for name in names:
+        contract = frozenset({name})
+        if not context.session.verdict(loop, contract, contract).accepted:
+            continue
+        hypotheses = array_facts.segment_hypotheses(sdfg, loop, name)
+        tabled = next(
+            (
+                (table, fact)
+                for table, fact in hypotheses
+                if array_facts.conflict_free_under_facts(sdfg, loop, name, assumed=[(table, fact)])
+            ),
+            None,
+        )
+        if tabled is not None:
+            return SegmentCase(name, tabled[0], tabled[1])
+    return None
 
 
 def refusal_of(loop: LoopRegion, context: ContractContext, kinds: tuple[Refusal, ...]) -> LoopRefusal | None:
