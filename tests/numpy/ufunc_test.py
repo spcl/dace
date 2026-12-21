@@ -3,6 +3,7 @@ import numpy as np
 from common import compare_numpy_output
 
 import dace
+from dace.autodiff import add_backward_pass
 
 
 @compare_numpy_output(check_dtype=True)
@@ -943,6 +944,16 @@ def test_ufunc_maximum_nan_ff() -> None:
     np.testing.assert_array_equal(maximum(a, b), np.maximum(a, b))
 
 
+def test_ufunc_maximum_autodiff() -> None:
+    @dace.program
+    def relu_sum(a: dace.float32[5]):
+        return np.sum(np.maximum(a, 0))
+
+    sdfg = relu_sum.to_sdfg()
+    add_backward_pass(sdfg, ["__return"], ["a"])
+    sdfg.validate()
+
+
 @compare_numpy_output(check_dtype=True)
 def test_ufunc_fmax_ff(A: dace.float32[10], B: dace.float32[10]):
     return np.fmax(A, B)
@@ -1440,6 +1451,7 @@ if __name__ == "__main__":
     test_ufunc_logical_xor_su()
     test_ufunc_maximum_ff()
     test_ufunc_maximum_nan_ff()
+    test_ufunc_maximum_autodiff()
     test_ufunc_fmax_ff()
     test_ufunc_fmax_nan_ff()
     test_ufunc_minimum_ff()

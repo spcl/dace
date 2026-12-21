@@ -649,6 +649,17 @@ static DACE_CONSTEXPR DACE_HDFI bool isnan(const T &a) {
     return std::isnan(a);
 }
 
+// NumPy maximum propagates NaNs. The generic max already selects a NaN on the right.
+template <typename T, typename U>
+static DACE_CONSTEXPR DACE_HDFI auto numpy_maximum(const T &a, const U &b) -> decltype(max(a, b)) {
+    using Float = std::conditional_t<std::is_floating_point_v<T>, T, float>;
+    if constexpr (!std::is_integral_v<T> && std::is_constructible_v<Float, T>) {
+        if (std::isnan(static_cast<Float>(a)))
+            return a;
+    }
+    return max(a, b);
+}
+
 // Determines if the given floating point number a is negative
 template <typename T>
 static DACE_CONSTEXPR DACE_HDFI bool signbit(const T &a) {

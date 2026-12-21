@@ -479,6 +479,7 @@ def symbolic_execution({}):
     from sympy import sign, floor, ceiling as ceil, Abs as abs, Abs as fabs
     from sympy import Max as max, Min as min
     from sympy import Max as fmax, Min as fmin
+    from sympy import Max as numpy_maximum
     from sympy import erf
     import sympy as sp
 {}
