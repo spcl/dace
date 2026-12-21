@@ -976,6 +976,37 @@ def test_a_transient_resized_after_its_first_use_is_refused():
         two_branches_sdfg("resized_allocation", resize=True).generate_code()
 
 
+# Reproducer: framecode must not shrink a transient's allocation past a WCR first-write (38ac0c1b93)
+def test_a_wcr_first_write_after_a_resize_refuses_to_shrink_the_allocation_lifetime():
+    """``t`` is first written by a WCR after its size changes and then read: reallocating would lose the old value."""
+    sdfg = dace.SDFG("wcr_resize_allocation")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_array("B", [1], dace.float64)
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_array("t", ["n"], dace.float64, transient=True)
+
+    init = sdfg.add_state("init", is_start_block=True)
+    seed = sdfg.add_state_after(init, "seed", assignments={"n": "0"})
+    seed_write = seed.add_tasklet("seed", {}, {"o"}, "o = 5.0")
+    seed.add_edge(seed_write, "o", seed.add_write("t"), None, dace.Memlet("t[0]"))
+
+    acc = sdfg.add_state_after(seed, "acc", assignments={"n": "2"})
+    add = acc.add_tasklet("acc", {"a"}, {"o"}, "o = a")
+    t_acc = acc.add_access("t")
+    acc.add_edge(acc.add_read("A"), None, add, "a", dace.Memlet("A[0]"))
+    acc.add_edge(add, "o", t_acc, None, dace.Memlet("t[0]", wcr="lambda a, b: a + b"))
+
+    read = sdfg.add_state_after(acc, "read")
+    reader = read.add_tasklet("read", {"a"}, {"o"}, "o = a")
+    read.add_edge(read.add_read("t"), None, reader, "a", dace.Memlet("t[0]"))
+    read.add_edge(reader, "o", read.add_write("B"), None, dace.Memlet("B[0]"))
+
+    # The WCR is not a sure write, so no plain write covers the read after the resize: framecode must refuse the split
+    # instead of ending the allocation before the read consumes the accumulated value.
+    with pytest.raises(NotImplementedError, match="would need a reallocation"):
+        sdfg.generate_code()
+
+
 def test_container_read_only_from_tasklet_code():
     """``t`` is read by the code of a tasklet in a later state, with no access node there."""
     sdfg = dace.SDFG("container_read_only_from_code")
@@ -1149,6 +1180,7 @@ if __name__ == "__main__":
     test_a_transient_first_used_in_a_call_region_is_allocated_after_its_assignments()
     test_a_transient_sized_in_one_branch_and_read_in_a_later_one_is_allocated_after_its_size()
     test_a_transient_resized_after_its_first_use_is_refused()
+    test_a_wcr_first_write_after_a_resize_refuses_to_shrink_the_allocation_lifetime()
     test_container_read_only_from_tasklet_code()
     test_view_first_read_by_an_interstate_edge()
     test_python_loop_varying_transient()
