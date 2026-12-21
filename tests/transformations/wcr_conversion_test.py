@@ -680,6 +680,59 @@ def test_aug_assign_fissions_an_access_node_delta_when_the_accumulator_is_writte
     assert acc[3] == 1.0 + 2.0 * b[3]
 
 
+def fission_wcr_copy_sdfg(name: str, boundary: bool) -> dace.SDFG:
+    """``X -wcr-> Y`` feeding an update whose accumulator is written by a seed; optionally make X and Y boundary."""
+    sdfg = dace.SDFG(name)
+    for arr in ("acc", "X", "Y"):
+        sdfg.add_array(arr, [1], dace.float64)
+    if boundary:
+        for arr in ("Z", "W"):
+            sdfg.add_array(arr, [1], dace.float64)
+    state = sdfg.add_state("main")
+    seed = state.add_tasklet("seed", {}, {"o"}, "o = 1.0")
+    acc_read = state.add_access("acc")
+    state.add_edge(seed, "o", acc_read, None, dace.Memlet("acc[0]"))
+    update = state.add_tasklet("update", {"a", "d", "e"}, {"o"}, "o = a + (d + e)")
+    state.add_edge(acc_read, None, update, "a", dace.Memlet("acc[0]"))
+    x = state.add_read("X")
+    y = state.add_access("Y")
+    state.add_edge(y, None, update, "d", dace.Memlet("Y[0]"))
+    state.add_edge(x, None, update, "e", dace.Memlet("X[0]"))
+    state.add_edge(update, "o", state.add_write("acc"), None, dace.Memlet("acc[0]"))
+    state.add_edge(x, None, y, None, dace.Memlet("[0] -> Y[0]", wcr="lambda a, b: a + b"))
+    if boundary:
+        other = state.add_tasklet("other", {"i"}, {"o"}, "o = 3.0 * i")
+        state.add_edge(x, None, other, "i", dace.Memlet("X[0]"))
+        state.add_edge(other, "o", state.add_write("Z"), None, dace.Memlet("Z[0]"))
+        other2 = state.add_tasklet("other2", {"i"}, {"o"}, "o = 2.0 * i")
+        state.add_edge(y, None, other2, "i", dace.Memlet("Y[0]"))
+        state.add_edge(other2, "o", state.add_write("W"), None, dace.Memlet("W[0]"))
+    return sdfg
+
+
+@pytest.mark.parametrize("boundary", [False, True])
+def test_aug_assign_fission_runs_a_moved_wcr_copy_once(boundary):
+    """A WCR copy between moved nodes runs once: in the new state when interior, in the old state when boundary."""
+    sdfg = fission_wcr_copy_sdfg(f"aug_assign_moved_wcr_copy_{int(boundary)}", boundary)
+    assert sdfg.apply_transformations_repeated(AugAssignToWCR, permissive=False) == 1
+    sdfg.validate()
+    wcr_copies = [
+        e
+        for st in sdfg.states()
+        for e in st.edges()
+        if e.data is not None and e.data.wcr is not None and e.data.data == "Y"
+    ]
+    assert len(wcr_copies) == 1, f"expected one WCR copy, got {len(wcr_copies)}"
+    acc, X, Y = np.array([1.0]), np.array([2.0]), np.array([5.0])
+    args = {"acc": acc, "X": X, "Y": Y}
+    if boundary:
+        args["Z"], args["W"] = np.zeros(1), np.zeros(1)
+    sdfg(**args)
+    assert np.allclose([acc[0], Y[0]], [10.0, 7.0])
+    if boundary:
+        assert np.allclose([args["Z"][0], args["W"][0]], [6.0, 14.0])
+
+
 def test_aug_assign_keeps_the_other_read_of_the_same_array():
     """``A[i] = A[i - 1] + A[i]``: both operands read A, and only the one reading the written slice is the
     accumulator. Taking the left operand instead dropped ``A[i - 1]`` from the sum."""
@@ -1042,6 +1095,8 @@ if __name__ == "__main__":
     test_aug_assign_state_fission_is_order_stable()
     test_aug_assign_matches_rmw_whose_delta_comes_from_a_tasklet()
     test_aug_assign_fissions_an_access_node_delta_when_the_accumulator_is_written()
+    test_aug_assign_fission_runs_a_moved_wcr_copy_once(False)
+    test_aug_assign_fission_runs_a_moved_wcr_copy_once(True)
     test_aug_assign_keeps_the_other_read_of_the_same_array()
     test_aug_assign_fission_keeps_the_binding_of_a_view_left_behind()
     test_isolating_an_accumulate_read_through_a_shared_view_keeps_the_views_source()

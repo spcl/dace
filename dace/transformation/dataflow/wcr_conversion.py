@@ -1153,12 +1153,6 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
                         nodes_to_move.add(e.src)
                         orig_edges.add(e)
 
-        # Edges between moved nodes travel with them; the traversals above miss an edge whose
-        # endpoints are both dependencies (e.g. a copy feeding a moved consumer from a moved source).
-        for edge in state.edges():
-            if edge.src in nodes_to_move and edge.dst in nodes_to_move:
-                orig_edges.add(edge)
-
         for node in nodes_to_move:
             if isinstance(node, nodes.AccessNode):
                 for iedge in state.in_edges(node):
@@ -1182,6 +1176,23 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
             if isinstance(node.desc(state.sdfg), data.View):
                 for edge in sdutil.get_all_view_edges(state, node):
                     boundary_nodes.update(n for n in (edge.src, edge.dst) if n in nodes_to_move)
+
+        # Edges between moved nodes travel with them; the traversals above miss an edge whose
+        # endpoints are both dependencies (a copy feeding a moved consumer from a moved source).
+        # A data edge between two boundary nodes is already duplicated into the old state and must
+        # not run twice (a WCR would apply twice); ordering and view-binding edges belong to both.
+        for edge in state.edges():
+            if edge.src in nodes_to_move and edge.dst in nodes_to_move:
+                if (
+                    edge.src in boundary_nodes
+                    and edge.dst in boundary_nodes
+                    and edge.data is not None
+                    and not edge.data.is_empty()
+                    and edge.src_conn != "views"
+                    and edge.dst_conn != "views"
+                ):
+                    continue
+                orig_edges.add(edge)
 
         new_nodes = {}
         for node in boundary_nodes:
