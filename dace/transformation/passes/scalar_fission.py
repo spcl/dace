@@ -799,10 +799,12 @@ class ScalarFission(ppl.Pass):
             # branch of a conditional and read after the merge (the cloudsc
             # zcor/zfac/zqe pattern). These are loop-local (no upward-exposed use),
             # so each enclosing loop gets its own copy -- scalar privatization.
-            if None in write_scope_dict and name not in branch_referenced:
+            undominated = write_scope_dict.get(None)
+            if undominated and name not in branch_referenced:
                 # The index is filled lazily, after any renames made before. A rename only rewrites the
                 # container being processed, so the entries of the rest stay exact.
-                self._privatize_loop_local_undominated(sdfg, name, write_scope_dict[None], results, index)
+                alone = len(write_scope_dict) == 1
+                self._privatize_loop_local_undominated(sdfg, name, undominated, results, index, alone)
 
             # A write-conflict-resolution write does not KILL the previous value, it reads it
             # (see :func:`has_wcr_write`), so it cannot start a new single-assignment version.
@@ -818,7 +820,7 @@ class ScalarFission(ppl.Pass):
             # initializer before a loop that rewrites the temporary every iteration keeps the loop's
             # accesses tied to the outer scope, and LoopToMap refuses them.
             dominated = [w for w in write_scope_dict if w is not None]
-            if len(dominated) == 0 or (len(dominated) == 1 and None not in write_scope_dict):
+            if len(dominated) == 0 or (len(dominated) == 1 and not undominated):
                 continue
 
             # Versioning gives each access ONE name, so an access in two scopes (a read after a
@@ -907,7 +909,13 @@ class ScalarFission(ppl.Pass):
     # #
 
     def _privatize_loop_local_undominated(
-        self, sdfg: SDFG, name: str, accesses: set[tuple], results, index: AccessIndex | None = None
+        self,
+        sdfg: SDFG,
+        name: str,
+        accesses: set[tuple],
+        results,
+        index: AccessIndex | None = None,
+        alone: bool = False,
     ):
         """Give a separate container to each loop's copy of a scalar whose reads are not dominated by a
         single write (the ``None`` write-scope), when it is provably loop-local: no upward-exposed use in
@@ -918,14 +926,16 @@ class ScalarFission(ppl.Pass):
         :param accesses: The ``None``-scope ``(block, node-or-edge)`` accesses.
         :param results: Accumulator mapping the original name to new names.
         :param index: Where each container is accessed, shared by a run of queries; ``None`` builds one.
+        :param alone: ``accesses`` are all there are, so the accesses of a single loop already own the container.
         """
-        index = index or AccessIndex(sdfg)
-        if not self._carrier_free(sdfg, name, index):
-            return
-
         by_loop: dict[LoopRegion, list[tuple]] = defaultdict(list)
         for block, node in accesses:
             by_loop[innermost_loop(block)].append((block, node))
+        if alone and len(by_loop) == 1:
+            return
+        index = index or AccessIndex(sdfg)
+        if not self._carrier_free(sdfg, name, index):
+            return
 
         for loop_accesses in by_loop.values():
             newname = sdfg.add_datadesc(name, sdfg.arrays[name].clone(), find_new_name=True)
