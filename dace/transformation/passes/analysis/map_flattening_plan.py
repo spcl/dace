@@ -20,12 +20,15 @@ index spans no more values than the offsets that the original program computed, 
 Nested SDFGs in the scope address the same containers, so their accesses (in memlets, interstate edges and conditions)
 take part in the analysis, restated in the symbols of the SDFG that contains the map (see :class:`SymbolFrame`).
 
+On the GPU, dimensions are not merged if that may increase the grid of a kernel beyond the limits of the hardware.
+
 Optionally, dimensions are also merged if only some of the accesses traverse them contiguously. The original indices are
 then *recovered* from the merged one for everything else, with an integer division and remainder.
 """
 
 import ast
 import copy
+import math
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -40,6 +43,9 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import LoopRegion
 from dace.utils import find_new_name
+
+#: The largest extent of the second and third dimensions of a GPU kernel's grid.
+MAX_KERNEL_GRID_SIZE = 65535
 
 
 class SymbolFrame:
@@ -612,6 +618,34 @@ def _merge_dimensions(
     return result, None
 
 
+def _is_kernel_map(sdfg: SDFG, map_entry: nodes.MapEntry, containers: dict[str, ContainerPlan]) -> bool:
+    """Whether the dimensions of a map define (or will define, for default schedules) the grid of a GPU kernel."""
+    if map_entry.map.schedule == dtypes.ScheduleType.Default:
+        return any(sdfg.arrays[name].storage == dtypes.StorageType.GPU_Global for name in containers)
+    return map_entry.map.schedule in dtypes.GPU_KERNEL_SCHEDULES
+
+
+def _exceeds_kernel_grid(params: list[str], groups: list[DimensionGroup]) -> tuple[DimensionGroup, str] | None:
+    """
+    Finds a group that may make a GPU kernel too large to launch.
+
+    The innermost dimension of a map becomes the first dimension of the grid, which is practically unlimited. The second
+    innermost becomes the second one, and all others are linearized into the third. Those two are limited in size.
+    Merging can only increase the second one: the third consists of a subset of the dimensions it had before.
+
+    :param params: The original map parameters.
+    :param groups: The groups to merge.
+    :return: The group and the reason not to merge it, or None if the kernel can be launched.
+    """
+    group = next((g for g in groups if params[-2] in g.params), None)
+    if group is None or params[-1] in group.params:
+        return None
+    size = sympy.sympify(_unified(math.prod(group.sizes)))
+    if size.is_Integer and size <= MAX_KERNEL_GRID_SIZE:
+        return None
+    return group, "the size of the GPU kernel grid may exceed the hardware limit"
+
+
 def plan_map_flattening(
     sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry, allow_index_recovery: bool = False
 ) -> MapFlatteningPlan:
@@ -727,6 +761,7 @@ def plan_map_flattening(
                 break
         return [c for c in result if len(c) > 1]
 
+    is_kernel = _is_kernel_map(sdfg, map_entry, scope.containers)
     forbidden: set[frozenset[str]] = set()
     while True:
         plan.groups = [
@@ -735,6 +770,10 @@ def plan_map_flattening(
             )
             for chain in chains(forbidden)
         ]
+        if is_kernel and (too_large := _exceeds_kernel_grid(params, plan.groups)) is not None:
+            plan.refusals[tuple(too_large[0].params)] = too_large[1]
+            forbidden.add(frozenset(too_large[0].params))
+            continue
         failure = None
         for name, container in scope.containers.items():
             container.recovering = [

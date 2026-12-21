@@ -811,6 +811,98 @@ def test_gpu_thread_block_map():
     sdfg.validate()
 
 
+def _masked_sdfg(name, height, width, channels, storage=dtypes.StorageType.GPU_Global):
+    """Multiplies all channels of an image with a mask."""
+    image = data.Array(dace.float32, [height, width, channels], storage=storage)
+    return _elementwise_sdfg(
+        name,
+        dict(i=f"0:{height}", j=f"0:{width}", c=f"0:{channels}"),
+        {"a": (image, "A[i, j, c]"), "m": (data.Array(dace.float32, [height, width], storage=storage), "K[i, j]")},
+        {"b": (image, "B[i, j, c]")},
+        "b = a * m",
+        dtypes.ScheduleType.GPU_Device if storage == dtypes.StorageType.GPU_Global else dtypes.ScheduleType.Default,
+    )
+
+
+@pytest.mark.parametrize("schedule", (dtypes.ScheduleType.GPU_Device, dtypes.ScheduleType.Default))
+def test_gpu_kernel_grid_limit(schedule):
+    """The second innermost dimension of a kernel cannot be larger than 65535, so it is not merged beyond that."""
+    for height, width, applicable in ((255, 257, True), (256, 256, False), (M, N, False)):
+        sdfg = _masked_sdfg("flatten_grid_limit", height, width, 3)
+        _map_entry(sdfg).map.schedule = schedule
+        assert _plan(sdfg).applicable == applicable
+    assert _plan(_masked_sdfg("flatten_grid_limit_cpu", M, N, 3, dtypes.StorageType.Default)).applicable
+
+
+def test_gpu_kernel_grid_limit_other_groups():
+    """Only the dimensions that would exceed the limit remain separate."""
+    storage = dtypes.StorageType.GPU_Global
+    sdfg = _elementwise_sdfg(
+        "flatten_grid_limit_groups",
+        dict(a="0:M", b="0:N", c="0:M", d="0:N", e="0:3"),
+        {"x": (data.Array(dace.float32, [M, N], storage=storage), "A[a, b]")},
+        {
+            "y": (
+                data.Array(dace.float32, [M, N, 3], storage=storage),
+                dace.Memlet("B[c, d, e]", wcr="lambda x, y: x + y"),
+            )
+        },
+        "y = x",
+        dtypes.ScheduleType.GPU_Device,
+    )
+    plan = _plan(sdfg)
+    assert [group.params for group in plan.groups] == [["c", "d", "e"], ["a", "b"]] or [
+        group.params for group in plan.groups
+    ] == [["a", "b"], ["c", "d", "e"]]
+
+    sdfg.arrays["A"].set_shape([M, N], strides=[N + 1, 1], total_size=M * (N + 1))
+    assert [group.params for group in _plan(sdfg).groups] == [["c", "d", "e"]]
+
+
+def _run_on_gpu(sdfg, expected_params, inputs, output, **symbols):
+    """Flattens and runs a program on GPU arrays."""
+    import cupy  # Only available with a GPU
+
+    assert sdfg.apply_transformations(MapFlattening) == 1
+    assert _map_entry(sdfg).map.params == expected_params
+    arrays = {name: cupy.asarray(array) for name, array in inputs.items()}
+    result = cupy.zeros_like(arrays["A"])
+    sdfg(**arrays, B=result, **symbols)
+    cupy.cuda.runtime.deviceSynchronize()
+    assert np.allclose(cupy.asnumpy(result), output)
+
+
+@pytest.mark.gpu
+def test_gpu_six_dimensions():
+    """Three sets of dimensions in a padded array, which become the three dimensions of the kernel."""
+    sizes = [4, 3, 5, 6, 7, 8]
+    strides = [15 * 400, 5 * 400, 400, 64, 8, 1]  # Rows of 7 * 8 and planes of 6 * 64 elements are padded
+    array = data.Array(
+        dace.float32, sizes, strides=strides, total_size=4 * strides[0], storage=dtypes.StorageType.GPU_Global
+    )
+    sdfg = _elementwise_sdfg(
+        "flatten_gpu_six_dimensions",
+        {param: f"0:{size}" for param, size in zip("abcdef", sizes)},
+        {"x": (array, "A[a, b, c, d, e, f]")},
+        {"y": (array, "B[a, b, c, d, e, f]")},
+        "y = x + 1",
+        dtypes.ScheduleType.GPU_Device,
+    )
+    A = np.zeros(4 * strides[0], np.float32)
+    logical = np.lib.stride_tricks.as_strided(A, sizes, [4 * s for s in strides])
+    logical[:] = np.random.rand(*sizes)
+    expected = np.zeros_like(A)
+    np.lib.stride_tricks.as_strided(expected, sizes, [4 * s for s in strides])[:] = logical + 1
+    _run_on_gpu(sdfg, ["a_b_c", "d", "e_f"], dict(A=A), expected)
+
+
+@pytest.mark.gpu
+def test_gpu_grid_within_limit():
+    A, K = np.random.rand(200, 300, 3).astype(np.float32), np.random.rand(200, 300).astype(np.float32)
+    sdfg = _masked_sdfg("flatten_gpu_grid", 200, 300, 3)
+    _run_on_gpu(sdfg, ["i_j", "c"], dict(A=A, K=K), A * K[:, :, None])
+
+
 def test_vectorization():
     """The innermost dimension is shorter than the vector length until the map is flattened."""
     array = data.Array(dace.float64, [N, M, 3])
@@ -878,4 +970,9 @@ if __name__ == "__main__":
     test_gpu_block_size("ij", [32, 4, 1], ["ij"], [128, 1, 1])
     test_gpu_block_size_of_thread_block_maps()
     test_gpu_thread_block_map()
+    test_gpu_kernel_grid_limit(dtypes.ScheduleType.GPU_Device)
+    test_gpu_kernel_grid_limit(dtypes.ScheduleType.Default)
+    test_gpu_kernel_grid_limit_other_groups()
+    test_gpu_six_dimensions()
+    test_gpu_grid_within_limit()
     test_vectorization()
