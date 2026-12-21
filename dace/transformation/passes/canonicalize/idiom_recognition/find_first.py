@@ -38,6 +38,7 @@ from dace.transformation.passes.analysis.loop_analysis import (
 )
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import EARLY_EXIT
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import resolve_staged_scalar_source
+from dace.transformation.passes.canonicalize.guard_values import scalar_values
 
 #: Recorded on every lifted node: the alternative the lift did not take.
 #: What the chunk loop of a lifted early exit adds to its class line: how its iterations run.
@@ -263,12 +264,20 @@ class PredicateBuilder(ast.NodeTransformer):
     """Rewrites the test over the loop's symbols into a Python predicate over FindFirst's connectors."""
 
     def __init__(
-        self, sdfg: SDFG, counter: str, bindings: dict[str, ast.expr], match: Match, index: ast.expr | None = None
+        self,
+        sdfg: SDFG,
+        counter: str,
+        bindings: dict[str, ast.expr],
+        match: Match,
+        index: ast.expr | None = None,
+        scalars: dict[str, str] | None = None,
     ) -> None:
         self.sdfg = sdfg
         self.counter = counter
         self.bindings = bindings
         self.match = match
+        #: The scalars the blocks before the test fill, as the source of their value.
+        self.scalars = scalars or {}
         #: What the counter becomes: the search index, or for a last-match the index counted from the end.
         self.index = ast.Name(INDEX_NAME, ast.Load()) if index is None else index
 
@@ -280,6 +289,8 @@ class PredicateBuilder(ast.NodeTransformer):
             return copy.deepcopy(self.bindings[node.id])
         if node.id == self.counter:
             return copy.deepcopy(self.index)
+        if node.id in self.scalars:
+            return self.visit(ast.parse(self.scalars[node.id], mode="eval").body)
         if node.id in self.sdfg.arrays:
             desc = self.sdfg.arrays[node.id]
             if not isinstance(desc, data.Scalar):
@@ -523,7 +534,7 @@ class FindFirstLift:
                 f"({symbolic.symstr(get_init_assignment(match.loop))}) + ({symbolic.symstr(get_loop_end(match.loop))})"
             )
             index = ast.parse(f"({bounds} - {INDEX_NAME})", mode="eval").body
-        builder = PredicateBuilder(sdfg, counter, bindings, match, index)
+        builder = PredicateBuilder(sdfg, counter, bindings, match, index, scalar_values(match.pre))
         loop_written = written_data(match.pre + match.post)
         try:
             condition = ast.parse(match.test.branches[0][0].as_string if test is None else test, mode="eval").body
