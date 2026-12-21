@@ -96,6 +96,11 @@ from dace.transformation.passes.simplification.control_flow_raising import Contr
 from dace.transformation.transformation import explicit_cf_compatible
 
 
+def holds_fallback_loop(region: ControlFlowRegion) -> bool:
+    """Whether a sequential fallback loop (:func:`is_fallback_loop`) sits at the top level of ``region``."""
+    return any(isinstance(block, LoopRegion) and is_fallback_loop(block) for block in region.nodes())
+
+
 def in_sequential_specialization_arm(block) -> bool:
     """Whether ``block`` is inside the sequential arm of a guarded specialization.
 
@@ -108,7 +113,7 @@ def in_sequential_specialization_arm(block) -> bool:
         if (
             isinstance(current, ControlFlowRegion)
             and isinstance(current.parent_graph, ConditionalBlock)
-            and any(isinstance(b, LoopRegion) and is_fallback_loop(b) for b in current.nodes())
+            and holds_fallback_loop(current)
         ):
             return True
         current = current.parent_graph
@@ -120,10 +125,7 @@ def is_own_fallback_arm(conditional: ControlFlowBlock | None, block: ControlFlow
     (not merely nested deeper inside that arm)."""
     if not isinstance(conditional, ConditionalBlock) or block is None:
         return False
-    return any(
-        block.parent_graph is branch and any(isinstance(b, LoopRegion) and is_fallback_loop(b) for b in branch.nodes())
-        for condition, branch in conditional.branches
-    )
+    return any(block.parent_graph is branch and holds_fallback_loop(branch) for _, branch in conditional.branches)
 
 
 def runs_on_every_path(block) -> bool:
@@ -1524,7 +1526,7 @@ class OffloadToAccelerator(ppl.Pass):
             data_name = edge.data.data
 
             if is_array(data_name, sdfg):  # array access on edge
-                return {data_name}
+                return OrderedSet([data_name])
 
             elif is_view(data_name, sdfg):  # view -> we need to find the corresponding view access node by iteration.
                 for n in state.data_nodes():
@@ -1873,7 +1875,7 @@ class OffloadToAccelerator(ppl.Pass):
         # add array accesses in branches
         sides = [(branch, *self.get_data_locations_of_cfregion(sdfg, branch)) for _, branch in block.branches]
         for branch, g, c in sides:
-            if any(isinstance(b, LoopRegion) and is_fallback_loop(b) for b in branch.nodes()):
+            if holds_fallback_loop(branch):
                 # A fallback arm copies inside itself, so data kept on device by other arms is device data here too,
                 # not a host round-trip for the rarely-taken arm.
                 device_elsewhere = OrderedSet(name for other, og, _oc in sides if other is not branch for name in og)
@@ -1916,8 +1918,8 @@ class OffloadToAccelerator(ppl.Pass):
         elif isinstance(block, ControlFlowRegion):
             return self.get_data_locations_of_cfregion(sdfg, block)
 
-        elif isinstance(block, (nodes.NestedSDFG, ReturnBlock, ContinueBlock, BreakBlock)):
-            return OrderedSet(), OrderedSet()  # do nothing
+        elif isinstance(block, (ReturnBlock, ContinueBlock, BreakBlock)):
+            return OrderedSet(), OrderedSet()
 
         raise RuntimeError(f"Unknown block type: {block} of type {block.__class__.__name__}")
 
@@ -2077,10 +2079,6 @@ class OffloadToAccelerator(ppl.Pass):
                     curr_node = self._parse_to_IR(sdfg, block, curr_node)
                     curr_node.append_node(required(outer_node.close))
 
-                elif isinstance(block, nodes.NestedSDFG):
-                    curr_node = self._parse_to_IR(block.sdfg, block.sdfg, curr_node)
-                    curr_node.append_node(required(outer_node.close))
-
                 else:
                     raise RuntimeError(f"Unknown block type: {block} of type {block.__class__.__name__}")
 
@@ -2137,11 +2135,6 @@ class OffloadToAccelerator(ppl.Pass):
         location_on_gpu = {}
 
         def gather_data(node: OffloadingIRNode):
-            if isinstance(
-                node.block, nodes.NestedSDFG
-            ):  # Nested SDFGs do not share namespace, array names should not leak to outer scope
-                return
-
             for array_name in node.gpu_set:
                 if array_name not in location_on_gpu:
                     location_on_gpu[array_name] = True
@@ -2167,7 +2160,6 @@ class OffloadToAccelerator(ppl.Pass):
                 if (
                     node is not IR
                     and node.type != OffloadingIRNode.CLOSE
-                    and not isinstance(node.block, nodes.NestedSDFG)
                     and not in_sequential_specialization_arm(node.block)
                 ):
                     found.update(dict.fromkeys(node.gpu_set, True))
@@ -2194,11 +2186,6 @@ class OffloadToAccelerator(ppl.Pass):
             location_on_gpu = {}
 
             def gather_data(node: OffloadingIRNode):
-                if isinstance(
-                    node.block, nodes.NestedSDFG
-                ):  # Nested SDFGs do not share namespace, array names should not leak to outer scope
-                    return
-
                 for array_name in node.gpu_set:
                     location_on_gpu[array_name] = True
 
@@ -2653,16 +2640,12 @@ class OffloadToAccelerator(ppl.Pass):
             )
 
     def _get_host_name(self, name: str) -> str:
-        """Host-side copy of ``name``; ``__return`` gets a buffer twin, not another return value."""
-        if name.startswith("__return"):
-            return f"buffer__return{name[8:]}_host"
-        return f"{name}_host"
+        """Host-side copy of ``name``."""
+        return twin_name(name, "host")
 
     def _get_gpu_name(self, name: str) -> str:
-        """Device-side copy of ``name``; see :meth:`_get_host_name` for ``__return``."""
-        if name.startswith("__return"):
-            return f"buffer__return{name[8:]}_gpu"
-        return f"{name}_gpu"
+        """Device-side copy of ``name``."""
+        return twin_name(name, "gpu")
 
     def twin_copies(self, sdfg: SDFG, state: SDFGState) -> list | None:
         """The edges of a state that only copies whole containers to or from their twins, each named once; else None."""
@@ -3219,6 +3202,13 @@ class OffloadToAccelerator(ppl.Pass):
                 self._forward_input_only_map_data(state, map_entry, map_exit)
 
         return new_maps
+
+
+def twin_name(name: str, side: str) -> str:
+    """The copy of ``name`` on ``side``; ``__return`` gets a buffer twin, not another return value."""
+    if name.startswith("__return"):
+        return f"buffer__return{name[len('__return') :]}_{side}"
+    return f"{name}_{side}"
 
 
 def host_connector_data(state: SDFGState) -> OrderedSet[str]:
