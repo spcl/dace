@@ -12,7 +12,7 @@ import pydoc
 import warnings
 from collections.abc import Iterable, KeysView
 from copy import deepcopy as dcpy
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import Any, Optional, Union
 
 import sympy as sp
 
@@ -132,11 +132,6 @@ class Node:
         "ignored everywhere else. Never a directive: nothing in the "
         "pipeline dispatches on it. None when nothing was recorded.",
     )
-
-    if TYPE_CHECKING:
-        # Type-only: every concrete node class defines a ``label``; the base does not.
-        @property
-        def label(self) -> str: ...
 
     def __init__(self, in_connectors=None, out_connectors=None):
         # Convert connectors to typed connectors with autodetect type. A plain set is sorted: its iteration order
@@ -992,15 +987,10 @@ class NestedSDFG(CodeNode):
                 # to the external data descriptor connected to the connector.
                 edge = next(iter(state.edges_by_connector(self, conn)))
                 if not inner_desc.is_equivalent(sdfg.arrays[edge.data.data], symbol_mapping=replacements):
-                    from dace.transformation.passes.cast_nested_sdfg_arguments import dtype_only_mismatch
-
-                    hint = "If a reinterpretation or a subset is needed, use a view."
-                    if dtype_only_mismatch(inner_desc, sdfg.arrays[edge.data.data], self.symbol_mapping):
-                        hint = "To convert the values, apply the CastNestedSDFGArguments pass."
                     raise ValueError(
                         f'Connector "{conn}" was given but the internal data descriptor ({self.sdfg.arrays[conn]}) '
                         f'is not equivalent to the data descriptor connected to it ("{edge.data.data}", '
-                        f"{sdfg.arrays[edge.data.data]}). {hint}"
+                        f"{sdfg.arrays[edge.data.data]}). If a reinterpretation or a subset is needed, use a view."
                     )
 
             for dname, desc in self.sdfg.arrays.items():
