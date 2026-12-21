@@ -6,12 +6,12 @@ from collections.abc import Collection
 from collections.abc import Set as AbstractSet
 from typing import Any
 
+import networkx as nx
 import numpy as np
 from ordered_set import OrderedSet
 
 import dace
 from dace import config, cpf_lowering, data, dtypes, symbolic, tile_functions
-from dace import graphlib as nx
 from dace.cli import progress
 from dace.codegen import control_flow as cflow
 from dace.codegen import dispatcher as disp
