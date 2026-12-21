@@ -15,11 +15,15 @@ these tests pin.
 
 import copy
 
-import pytest
-
 import dace
 import tests.corpus.parallelism as mp
-from dace.transformation.passes.vectorization.lift_map_reduction import trip_depends_on_enclosing_map
+from dace import nodes
+from dace.transformation.passes.vectorization.lift_map_reduction import (
+    lift_batched_pure_wcr,
+    recognize_batched_pure_wcr,
+    trip_depends_on_enclosing_map,
+)
+from tests.passes.vectorization.passes.batched_reduction_lift_test import make_batched_fixture
 
 M = 32
 
@@ -83,5 +87,24 @@ def test_trmm_has_no_map_param_in_its_signature():
         assert bool(checker(fin)), f"trmm must be correct under {config}"
 
 
+# Reproducer: The batched lift orders the loop after its zero map's exit (9c51ba7dec)
+def test_batched_lift_reducing_map_entry_is_ordered_after_zero_map_exit():
+    """The empty ordering edge into the reducing map starts at the zero map's EXIT, not its entry."""
+    sdfg = make_batched_fixture(rectangular=True, name="lift_scope_order")
+    state = list(sdfg.states())[0]
+    outer_me = next(n for n in state.nodes() if isinstance(n, nodes.MapEntry) and set(n.map.params) == {"k", "i"})
+    info = recognize_batched_pure_wcr(state, outer_me)
+    assert info is not None
+    lift_batched_pure_wcr(state, info)
+    empty_in_edges = [e for e in state.in_edges(info.outer_me) if e.data is not None and e.data.is_empty()]
+    assert empty_in_edges, "the lift must order the reducing map after the zero map"
+    assert all(isinstance(e.src, nodes.MapExit) for e in empty_in_edges), [
+        (type(e.src).__name__, getattr(e.src, "label", None)) for e in empty_in_edges
+    ]
+
+
 if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    test_trip_sized_by_an_outer_map_param_is_refused()
+    test_globally_sized_trip_is_allowed()
+    test_trmm_has_no_map_param_in_its_signature()
+    test_batched_lift_reducing_map_entry_is_ordered_after_zero_map_exit()
