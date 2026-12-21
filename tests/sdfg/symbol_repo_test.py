@@ -5,7 +5,6 @@ import json
 
 import numpy as np
 import pytest
-from ordered_set import OrderedSet
 
 import dace
 from dace import symbolic
@@ -246,7 +245,7 @@ def test_checked_scoped_data_fact_on_transient_validates_while_declared_refuses(
         source=PremiseSource.CHECKED,
         origin="guarded",
     )
-    sdfg.symbol_repo.scope(region).data.setdefault("idx", OrderedSet()).add(checked)
+    sdfg.premise_repo.add("idx", checked, at=region)
     sdfg.validate()
 
     declared = Premise(
@@ -256,7 +255,7 @@ def test_checked_scoped_data_fact_on_transient_validates_while_declared_refuses(
         width=sympy.Integer(3),
         source=PremiseSource.DECLARED,
     )
-    sdfg.symbol_repo.scope(region).data["idx"] = OrderedSet([declared])
+    sdfg.premise_repo.set("idx", [declared], at=region)
     with pytest.raises(InvalidSDFGError, match='Data facts name "idx"'):
         sdfg.validate()
 
@@ -273,7 +272,7 @@ def hermitian_sdfg() -> tuple[dace.SDFG, "symbolic.Premise"]:
     sdfg.add_array("minus", [8], dace.int64)
     sdfg.add_state("s", is_start_block=True)
     fact = Premise(PremiseKind.HERMITIAN, partners=("plus", "minus"), grid=(sympy.Integer(4), sympy.Integer(4)))
-    sdfg.symbol_repo.add_data_fact("psi", fact)
+    sdfg.premise_repo.add("psi", fact)
     return sdfg, fact
 
 
@@ -283,7 +282,7 @@ def test_removing_a_partner_container_drops_the_facts_naming_it():
     sdfg, _ = hermitian_sdfg()
     sdfg.validate()
     sdfg.remove_data("minus")
-    assert sdfg.symbol_repo.data_facts("psi") == ()
+    assert sdfg.premise_repo.get("psi") == ()
     sdfg.validate()
 
 
@@ -296,17 +295,17 @@ def test_a_fact_missing_a_field_its_kind_needs_is_refused():
     sdfg = dace.SDFG("missing_segments")
     sdfg.add_array("starts", [8], dace.int64)
     sdfg.add_state("s", is_start_block=True)
-    sdfg.symbol_repo.add_data_fact("starts", Premise(PremiseKind.DISTINCT, group=DistinctGroup.SEGMENT))
+    sdfg.premise_repo.add("starts", Premise(PremiseKind.DISTINCT, group=DistinctGroup.SEGMENT))
     with pytest.raises(InvalidSDFGError, match='DISTINCT of "starts" needs segments'):
         sdfg.validate()
-    sdfg.symbol_repo.set_data_facts("starts", [symbolic.disjoint_segments(0, 7, 3)])
+    sdfg.premise_repo.set("starts", [symbolic.disjoint_segments(0, 7, 3)])
     sdfg.validate()
 
 
 def test_every_fact_form_round_trips_and_an_unknown_kind_name_is_refused():
     import sympy
 
-    from dace.sdfg.symbol_repo import data_fact_from_json, data_fact_to_json
+    from dace.sdfg.premise_repo import premise_from_json, premise_to_json
     from dace.symbolic import DistinctGroup, Premise, PremiseKind
 
     zero, seven = sympy.Integer(0), sympy.Integer(7)
@@ -321,11 +320,11 @@ def test_every_fact_form_round_trips_and_an_unknown_kind_name_is_refused():
         *(Premise(PremiseKind.DISTINCT, group=group, segments="s") for group in DistinctGroup),
     ]
     for fact in facts:
-        assert data_fact_from_json(data_fact_to_json(fact)) == fact
+        assert premise_from_json(premise_to_json(fact)) == fact
     assert len(set(facts)) == len(facts)
     assert Premise(PremiseKind.ORDER).width == 0 and Premise(PremiseKind.DISTINCT).group is DistinctGroup.ALL
     with pytest.raises(KeyError):
-        data_fact_from_json({"kind": "NONNEGATIVE"})
+        premise_from_json({"kind": "NONNEGATIVE"})
 
 
 if __name__ == "__main__":

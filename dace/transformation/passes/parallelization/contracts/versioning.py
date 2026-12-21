@@ -1877,7 +1877,7 @@ def tail_case(loop: LoopRegion) -> Weight | None:
     """Weight whose declared zero tail cuts ``loop``, else ``None``."""
     owner: SDFG | None = loop.sdfg
     while owner is not None:
-        if any(fact.kind is FactKind.ZERO_TAIL for name in owner.arrays for fact in owner.symbol_repo.data_facts(name)):
+        if any(fact.kind is FactKind.ZERO_TAIL for name in owner.arrays for fact in owner.premise_repo.get(name)):
             break
         owner = owner.parent_sdfg
     else:

@@ -310,7 +310,7 @@ def specialize_loop_under_condition(
         if premise is not None:
             container, fact = premise
             checked = dataclasses.replace(fact, source=symbolic.PremiseSource.CHECKED)
-            loop.sdfg.symbol_repo.add_data_fact(container, checked, at=loop)
+            loop.sdfg.premise_repo.add(container, checked, at=loop)
         parallelize(loop, loop.parent_graph, owner_sdfg)
         return None
     if not isinstance(condition, CodeBlock):
@@ -343,7 +343,7 @@ def specialize_loop_under_condition(
     if premise is not None:
         container, fact = premise
         checked = dataclasses.replace(fact, source=symbolic.PremiseSource.CHECKED)
-        par_region.sdfg.symbol_repo.add_data_fact(container, checked, at=par_region)
+        par_region.sdfg.premise_repo.add(container, checked, at=par_region)
     privatize_clone_local_transients(owner_sdfg, par_loop, seq_loop)
     give_clone_its_own_iterators(owner_sdfg, conditional, seq_loop)
     parallelize(par_loop, par_region, owner_sdfg)

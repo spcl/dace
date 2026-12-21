@@ -236,7 +236,7 @@ def infer_sign_facts(sdfg: SDFG) -> int:
             if any(fact.origin == origin for fact in existing):
                 continue
             for fact in existing:
-                subsdfg.symbol_repo.data[name].discard(fact)
+                subsdfg.premise_repo.data[name].discard(fact)
             subsdfg.add_data_assumption(
                 name,
                 symbolic.Premise(
@@ -247,8 +247,8 @@ def infer_sign_facts(sdfg: SDFG) -> int:
                 ),
             )
             added += 1
-        for name in list(subsdfg.symbol_repo.data.keys()):
-            facts = subsdfg.symbol_repo.data[name]
+        for name in list(subsdfg.premise_repo.data.keys()):
+            facts = subsdfg.premise_repo.data[name]
             for fact in [fact for fact in facts if fact.source is symbolic.PremiseSource.INFERRED]:
                 if is_sign_premise(fact) and name not in proven:
                     facts.discard(fact)

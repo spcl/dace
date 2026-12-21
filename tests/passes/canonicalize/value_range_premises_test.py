@@ -7,7 +7,7 @@ import sympy
 
 import dace
 from dace.sdfg import nodes
-from dace.sdfg.symbol_repo import data_fact_from_json, data_fact_to_json
+from dace.sdfg.premise_repo import premise_from_json, premise_to_json
 from dace.symbolic import DistinctGroup, Premise, PremiseKind
 from dace.transformation.passes.cpu_specialization.narrow_index_arrays import NarrowIndexArrays
 
@@ -74,7 +74,7 @@ def test_positive_fact_is_elementwise_and_serializes() -> None:
     sdfg.add_state()
     sdfg.validate()
     (fact,) = sdfg.data_assumptions("A")
-    assert data_fact_from_json(data_fact_to_json(fact)) == fact
+    assert premise_from_json(premise_to_json(fact)) == fact
     assert fact.text("A") == "A positive"
 
 

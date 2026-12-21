@@ -643,7 +643,7 @@ def test_chunking_scope_local_products_does_not_orphan_their_data_facts():
     sdfg = canonicalize(_local_products.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
     assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
     sdfg.validate()
-    assert all(name in sdfg.arrays for name in sdfg.symbol_repo.data)
+    assert all(name in sdfg.arrays for name in sdfg.premise_repo.data)
 
     rng = np.random.default_rng(50)
     for n in (0, 1, 2, 40, 1001):

@@ -4,8 +4,9 @@ arrays are nonnegative."""
 
 import dace
 from dace.properties import CodeBlock
+from dace.sdfg.premise_repo import premise_from_json, premise_to_json
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, ReturnBlock
-from dace.sdfg.symbol_repo import data_fact_from_json, data_fact_to_json, program_assumptions
+from dace.sdfg.symbol_repo import program_assumptions
 from dace.transformation.passes.analysis.infer_premises import InferPremises, infer_in_bounds_extents
 from dace.transformation.passes.fusion_inline import InlineControlFlowRegions
 
@@ -144,8 +145,8 @@ def test_sign_facts_record_nonnegative_squares():
         (fact,) = sdfg.data_assumptions(name)
         assert (fact.kind, fact.lo, fact.hi, fact.strict) == (dace.symbolic.PremiseKind.BOUND, 0, None, False)
         assert fact.source is dace.symbolic.PremiseSource.INFERRED
-        assert data_fact_from_json(data_fact_to_json(fact)) == fact
-        assert data_fact_to_json(fact)["source"] == "INFERRED"
+        assert premise_from_json(premise_to_json(fact)) == fact
+        assert premise_to_json(fact)["source"] == "INFERRED"
     assert InferPremises().apply_pass(sdfg, {}) is None
 
 

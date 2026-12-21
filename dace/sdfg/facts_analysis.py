@@ -523,18 +523,16 @@ class FactsAnalysis(SymbolResolver):
         """The data premises the region scopes enclosing ``block`` record (``CHECKED`` claims a run-time test
         established for one arm only), innermost first."""
         sdfg = block.sdfg
-        repo = sdfg.symbol_repo
+        repo = sdfg.premise_repo
         if not repo.scopes:
             return []
         found: list[symbolic.Premise] = []
         current: ControlFlowBlock | None = block
         while current is not None:
             if isinstance(current, ControlFlowRegion):
-                scope = repo.scopes.get(current)
-                if scope is not None:
-                    for fact in scope.data.get(name, ()):
-                        if fact not in found:
-                            found.append(fact)
+                for fact in repo.get(name, at=current):
+                    if fact not in found:
+                        found.append(fact)
             parent = current.parent_graph
             if parent is None or parent is sdfg:
                 break

@@ -2047,7 +2047,7 @@ def _wrap_loop_in_dispatcher(
         ):
             continue
         checked = dataclasses.replace(fact, source=symbolic.PremiseSource.CHECKED)
-        par_branch.sdfg.symbol_repo.add_data_fact(container, checked, at=par_branch)
+        par_branch.sdfg.premise_repo.add(container, checked, at=par_branch)
     # ScatterToGuardedMaps propagates once
     parallelize_loop(root, loop, proven=True, contract_arrays=targets, propagate=False)
     # The parallel arm is the else branch, so it runs under the negated guard.
