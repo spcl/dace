@@ -3301,6 +3301,35 @@ class LiftScans(ppl.Pass):
                 found.append((tasklet, state, update[1], out, update[0], update[2], chain))
         return found[0] if len(found) == 1 else None
 
+    def read_after_update(self, loop: LoopRegion, state: SDFGState, tasklet: nodes.Tasklet, counter: str) -> bool:
+        """Whether an iteration reads ``counter`` after ``tasklet`` updates it: such a read sees the inclusive value,
+        while the lift binds every body access to the exclusive one."""
+
+        def reads(st: SDFGState, node: nodes.Node) -> bool:
+            return isinstance(node, nodes.AccessNode) and node.data == counter and bool(data_out_edges(st, node))
+
+        if any(reads(state, node) for node in state.bfs_nodes(tasklet)):
+            return True
+        block: ControlFlowBlock = state
+        while block is not loop:
+            region = block.parent_graph
+            if isinstance(region, ConditionalBlock):
+                block = region  # sibling branches are exclusive: only what follows the conditional runs later
+                continue
+            later = [b for b in region.nodes() if b is not block and self.reaches(region, block, b)]
+            if any(counter in e.data.free_symbols for b in [block, *later] for e in region.out_edges(b)):
+                return True
+            for blk in later:
+                states = [blk] if isinstance(blk, SDFGState) else list(blk.all_states())
+                if any(reads(st, n) for st in states for n in st.data_nodes()):
+                    return True
+                if not isinstance(blk, SDFGState) and any(
+                    counter in e.data.free_symbols for e in blk.all_interstate_edges()
+                ):
+                    return True
+            block = region
+        return False
+
     def scalar_counter_match(self, sdfg: SDFG, loop: LoopRegion) -> CounterMatch | None:
         """The counter match for a scalar accumulator tasklet-updated in ``loop``, else ``None``."""
         from dace.transformation.passes.canonicalize.idiom_recognition.carried import carried_values
@@ -3322,6 +3351,8 @@ class LiftScans(ppl.Pass):
             tasklet, state, acc_edge, out_edge, op, inc_ast, chain = found
             if op != "+":
                 continue
+            if self.read_after_update(loop, state, tasklet, counter):
+                continue  # the lift binds every body read to the exclusive value
             region = state.parent_graph
             nested = False
             while region is not loop:
