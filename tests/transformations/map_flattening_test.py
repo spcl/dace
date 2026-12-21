@@ -49,11 +49,11 @@ def _views(sdfg):
     return {name: desc for name, desc in sdfg.arrays.items() if isinstance(desc, data.View)}
 
 
-def _check(sdfg, expected_params, arguments, outputs, expected_views=None):
+def _check(sdfg, expected_params, arguments, outputs, expected_views=None, **options):
     """Flattens the map of an SDFG, and checks its dimensions, its views, and that the results do not change."""
     reference = copy.deepcopy(sdfg)
     reference.name = f"{sdfg.name}_reference"
-    assert sdfg.apply_transformations(MapFlattening) == 1
+    assert sdfg.apply_transformations(MapFlattening, options=options) == 1
     sdfg.validate()
     assert _map_entry(sdfg).map.params == expected_params
     if expected_views is not None:
@@ -468,6 +468,20 @@ def test_nested_maps():
     assert np.array_equal(B, A + 1)
 
 
+def test_return_value():
+    """The names of views do not clash with those reserved for return values."""
+
+    @dace.program
+    def flatten_return_value(A: dace.float64[4, 5]):
+        return A + 1, A * 2
+
+    sdfg = flatten_return_value.to_sdfg(simplify=True)
+    assert sdfg.apply_transformations_repeated(MapFlattening) > 0
+    A = np.random.rand(4, 5)
+    result = sdfg(A=A)
+    assert np.array_equal(result[0], A + 1) and np.array_equal(result[1], A * 2)
+
+
 def test_structure_member():
     """Members of structures are used through views, which can be viewed again."""
     struct = data.Structure(dict(x=dace.float64[M, N]), name="FlattenStructure")
@@ -673,6 +687,45 @@ def test_nested_sdfg_refused(use):
     assert sdfg.apply_transformations(MapFlattening) == 0
 
 
+@pytest.mark.parametrize("language", (dtypes.Language.Python, dtypes.Language.CPP))
+def test_index_recovery(language):
+    """Accesses that are not contiguous, and other uses of the parameters, recover the original indices."""
+    code = "b = a + c * 2 + h + i * 100 + j"
+    sdfg = _elementwise_sdfg(
+        f"flatten_recovery_{language.name}",
+        dict(i="0:M", j="1:N:2"),
+        {
+            "a": (data.Array(dace.float64, [M, 8]), "A[i, j]"),
+            "c": (data.Array(dace.float64, [8]), "C[j]"),
+            "h": (data.Array(dace.float64, [10, M]), "H[j + 1, i]"),
+        },
+        {"b": (data.Array(dace.float64, [M, 8]), "B[i, j]")},
+        code if language == dtypes.Language.Python else code + ";",
+        language=language,
+    )
+    sdfg.replace("N", 8)
+    assert not _plan(sdfg).applicable
+    arguments = dict(A=np.random.rand(5, 8), C=np.random.rand(8), H=np.random.rand(10, 5), B=np.zeros([5, 8]), M=5)
+    _check(sdfg, ["i_j"], arguments, ["B"], 2, allow_index_recovery=True)
+
+
+def test_index_recovery_nested_sdfg():
+    """A nested SDFG uses the merged index and one of the original indices."""
+
+    def fill(nsdfg):
+        first = nsdfg.add_state("first", is_start_block=True)
+        state = nsdfg.add_state("second")
+        nsdfg.add_edge(first, state, dace.InterstateEdge(assignments={"weight": "i + 2"}))
+        tasklet = state.add_tasklet("compute", {"a"}, {"b"}, "b = a * weight")
+        state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[i, j]"))
+        state.add_edge(tasklet, "b", state.add_write("B"), None, dace.Memlet("B[i, j]"))
+
+    array = data.Array(dace.float64, [M, N])
+    sdfg = _nested_sdfg("flatten_recovery_nested", ["A"], ["B"], {"i": "i", "j": "j"}, fill, {"A": array, "B": array})
+    arguments = dict(A=np.random.rand(4, 5), B=np.zeros([4, 5]), M=4, N=5, K=1)
+    _check(sdfg, ["i_j"], arguments, ["B"], 2, allow_index_recovery=True)
+
+
 def test_collapse():
     array = data.Array(dace.float64, [M, N])
     sdfg = _elementwise_sdfg(
@@ -809,6 +862,7 @@ if __name__ == "__main__":
     test_view_input()
     test_copy_within_scope()
     test_nested_maps()
+    test_return_value()
     test_structure_member()
     test_container_array()
     test_reference()
@@ -817,6 +871,9 @@ if __name__ == "__main__":
     test_two_levels_of_nested_sdfgs()
     for use in ("tasklet", "condition", "assignment", "indirection"):
         test_nested_sdfg_refused(use)
+    test_index_recovery(dtypes.Language.Python)
+    test_index_recovery(dtypes.Language.CPP)
+    test_index_recovery_nested_sdfg()
     test_collapse()
     test_gpu_block_size("ij", [32, 4, 1], ["ij"], [128, 1, 1])
     test_gpu_block_size_of_thread_block_maps()

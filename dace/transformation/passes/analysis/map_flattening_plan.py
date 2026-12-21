@@ -19,6 +19,9 @@ index spans no more values than the offsets that the original program computed, 
 
 Nested SDFGs in the scope address the same containers, so their accesses (in memlets, interstate edges and conditions)
 take part in the analysis, restated in the symbols of the SDFG that contains the map (see :class:`SymbolFrame`).
+
+Optionally, dimensions are also merged if only some of the accesses traverse them contiguously. The original indices are
+then *recovered* from the merged one for everything else, with an integer division and remainder.
 """
 
 import ast
@@ -124,9 +127,14 @@ class SymbolFrame:
         mapping[name] = outer
         return symbolic.symbol(name, dtype)
 
-    def remove_symbols(self, outer_params: set[str]):
-        """Stops passing in the symbols that depend on the given parameters of the outermost SDFG."""
-        for name in [n for n in self.node.symbol_mapping if self.outer_names(n) & outer_params]:
+    def remove_symbols(self, removed: set[str], recovered: set[str]):
+        """
+        Stops passing in the symbols that depend on removed parameters of the outermost SDFG.
+
+        :param recovered: Removed parameters whose values are still needed.
+        """
+        dependent = {name: self.outer_names(name) for name in self.node.symbol_mapping}
+        for name in [n for n, outer in dependent.items() if outer & removed and not outer & recovered]:
             if name in self.node.sdfg.symbols:
                 self.node.sdfg.remove_symbol(name)
             else:
@@ -218,7 +226,7 @@ class CodeAccess(ContainerAccess):
         self.commit()
 
 
-@dataclass
+@dataclass(eq=False)
 class DimensionGroup:
     """A set of map dimensions to merge into one, outermost first."""
 
@@ -255,6 +263,8 @@ class ContainerPlan:
     merged: list[MergedDimensions] = field(default_factory=list)
     #: Frames of the nested SDFGs that receive the container, and the name it has there.
     connectors: list[tuple[SymbolFrame, str]] = field(default_factory=list)
+    #: Groups whose merged index cannot address the container, so that its accesses recover the original indices.
+    recovering: list[DimensionGroup] = field(default_factory=list)
 
     @property
     def needs_view(self) -> bool:
@@ -269,6 +279,7 @@ class MapFlatteningPlan:
     containers: dict[str, ContainerPlan] = field(default_factory=dict)  #: Plans of the containers in the scope.
     refusals: dict[tuple[str, ...], str] = field(default_factory=dict)  #: Map parameters -> why they stay separate.
     frames: list[SymbolFrame] = field(default_factory=list)  #: Nested SDFGs in the scope, outermost first.
+    recovered: set[str] = field(default_factory=set)  #: Merged parameters whose values are still needed in the scope.
 
     @property
     def applicable(self) -> bool:
@@ -380,13 +391,15 @@ class _ScopeAnalysis:
     def __init__(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry):
         self.params = set(map_entry.map.params)
         self.containers: dict[str, ContainerPlan] = {}
-        self.pinned: dict[str, str] = {}  #: Map parameter -> why it has to remain a parameter.
+        self.required: dict[str, str] = {}  #: Map parameter -> why it cannot be merged at all.
+        self.pinned: dict[str, str] = {}  #: Map parameter -> what else needs its value.
         self.fixed: dict[str, str] = {}  #: Container -> why a view cannot replace it.
         self.frames: list[SymbolFrame] = []
 
         for bounds in map_entry.map.range.ranges:
             for bound in bounds:
-                self._pin(_names(bound), SymbolFrame(), "it defines the range of another dimension")
+                for param in _names(bound) & self.params:
+                    self.required.setdefault(param, "it defines the range of another dimension")
 
         trees = []
         boundary = [e for e in state.out_edges(map_entry) if e.src_conn]
@@ -460,6 +473,9 @@ class _ScopeAnalysis:
         if isinstance(node, nodes.AccessNode):
             symbols = {str(s) for s in node.desc(sdfg).used_symbols(all_symbols=True)}
             self._pin(symbols, frame, f'the size of "{node.data}" depends on it')
+            if frame.node is None:
+                for param in symbols & self.params:
+                    self.required.setdefault(param, f'the size of "{node.data}" depends on it')
         elif isinstance(node, nodes.Tasklet):
             if node.language == dtypes.Language.Python:
                 symbols = set(node.free_symbols)
@@ -596,7 +612,9 @@ def _merge_dimensions(
     return result, None
 
 
-def plan_map_flattening(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry) -> MapFlatteningPlan:
+def plan_map_flattening(
+    sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry, allow_index_recovery: bool = False
+) -> MapFlatteningPlan:
     """
     Finds the sets of dimensions of a map that can be merged because all accesses in its scope traverse them
     contiguously. Does not modify the SDFG. See the module documentation for the conditions.
@@ -604,6 +622,7 @@ def plan_map_flattening(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry)
     :param sdfg: The SDFG that contains the map.
     :param state: The state that contains the map.
     :param map_entry: The entry node of the map.
+    :param allow_index_recovery: Whether to merge dimensions that only some of the accesses traverse contiguously.
     :return: The plan, which has no groups if there is nothing to flatten.
     """
     plan = MapFlatteningPlan()
@@ -618,9 +637,10 @@ def plan_map_flattening(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry)
     scope = _ScopeAnalysis(sdfg, state, map_entry)
     plan.containers = scope.containers
     plan.frames = scope.frames
-    for param, reason in scope.pinned.items():
+    separate = dict(scope.required) if allow_index_recovery else {**scope.pinned, **scope.required}
+    for param, reason in separate.items():
         plan.refusals[(param,)] = reason
-    candidates = [p for p in params if p not in scope.pinned]
+    candidates = [p for p in params if p not in separate]
     bounds = dict(zip(params, map_range.ranges))
     sizes = dict(zip(params, map_range.size()))
     for param in list(candidates):
@@ -632,7 +652,7 @@ def plan_map_flattening(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry)
 
     # How far one iteration of each dimension moves each access
     all_params = set(params)
-    movements: list[tuple[str, dict[str, sympy.Basic]]] = []
+    movements: list[tuple[str, dict[str, sympy.Basic | None]]] = []
     for name, container in scope.containers.items():
         strides = sdfg.arrays[name].strides
         for access in container.accesses:
@@ -650,6 +670,8 @@ def plan_map_flattening(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry)
                 movement.update(dict.fromkeys(varying & used))
             for param in used:
                 if movement[param] is None:
+                    if allow_index_recovery:
+                        continue
                     reason = f'"{name}[{access}]" is not linear in it'
                     plan.refusals.setdefault((param,), reason)
                     if param in candidates:
@@ -658,19 +680,27 @@ def plan_map_flattening(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry)
                     movement[param] = movement[param] * _unified(bounds[param][2])
             movements.append((name, movement))
 
-    def refusal(outer: str, inner: str) -> str | None:
-        """Why the outer dimension cannot be merged onto the inner one."""
-        depends = False
-        for name, movement in movements:
-            outer_step, inner_step = movement.get(outer, 0), movement.get(inner, 0)
+    def discontiguity(name: str, movement: dict[str, sympy.Basic | None], outer: str, inner: str) -> str | None:
+        """Why an access does not traverse two dimensions contiguously (``None`` if it does or is invariant to them)."""
+        outer_step, inner_step = movement.get(outer, 0), movement.get(inner, 0)
+        if outer_step is not None and inner_step is not None:
             if outer_step == 0 and inner_step == 0:
-                continue
-            depends = True
+                return None
             if outer_step == 0 or inner_step == 0:
                 return f'"{name}" is indexed by only one of them'
-            if not _is_equal(outer_step, _unified(sizes[inner]) * inner_step):
-                return f'accesses to "{name}" are not contiguous'
-        return None if depends else "no access depends on them"
+            if _is_equal(outer_step, _unified(sizes[inner]) * inner_step):
+                return None
+        return f'accesses to "{name}" are not contiguous'
+
+    def refusal(outer: str, inner: str) -> str | None:
+        """Why the outer dimension cannot be merged onto the inner one."""
+        dependent = [(name, m) for name, m in movements if m.get(outer, 0) != 0 or m.get(inner, 0) != 0]
+        if not dependent:
+            return "no access depends on them"
+        reasons = [discontiguity(name, m, outer, inner) for name, m in dependent]
+        if allow_index_recovery and None in reasons:
+            return None
+        return next((reason for reason in reasons if reason is not None), None)
 
     def chains(forbidden: set[frozenset[str]]) -> list[list[str]]:
         """Maximal chains of dimensions that merge onto each other, outermost first."""
@@ -707,17 +737,37 @@ def plan_map_flattening(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry)
         ]
         failure = None
         for name, container in scope.containers.items():
-            container.merged, failure = _merge_dimensions(sdfg.arrays[name], container, plan.groups)
-            if failure is None and container.merged and name in scope.fixed:
-                touching = next(g for g in plan.groups if container.merged[0].group is g)
-                failure = touching, scope.fixed[name]
+            container.recovering = [
+                group
+                for group in plan.groups
+                if any(
+                    discontiguity(name, movement, outer, inner)
+                    for other, movement in movements
+                    if other == name
+                    for outer, inner in zip(group.params, group.params[1:])
+                )
+            ]
+            while True:
+                active = [g for g in plan.groups if g not in container.recovering]
+                container.merged, failure = _merge_dimensions(sdfg.arrays[name], container, active)
+                if failure is None and container.merged and name in scope.fixed:
+                    failure = container.merged[0].group, scope.fixed[name]
+                if failure is None or not allow_index_recovery:
+                    break
+                container.recovering.append(failure[0])
             if failure is not None:
                 break
         if failure is None:
-            return plan
+            break
         group, reason = failure
         plan.refusals[tuple(group.params)] = f'{reason} ("{name}")'
         forbidden.add(frozenset(group.params))
+
+    merged = {p for group in plan.groups for p in group.params}
+    plan.recovered = scope.pinned.keys() & merged
+    for container in scope.containers.values():
+        plan.recovered |= {p for group in container.recovering for p in group.params}
+    return plan
 
 
 # ---------------------------------------------------------------------------------------------------------------------
