@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Recompute a one-operation elementwise producer where nested SDFGs read its output one element at a time.
 
 ``X[i, j] = A[i] + B[i, j]`` materializes ``X`` although every reader takes single elements inside a nested SDFG:

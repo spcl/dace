@@ -252,7 +252,7 @@ def scalar_assignments(state: SDFGState, sdfg: SDFG) -> dict[str, str] | None:
 def write_index_arrays(state: SDFGState, idx_buf: nodes.AccessNode, rhs_of: dict[str, str]) -> None:
     """Add one tasklet per ``array: rhs`` that writes ``rhs`` (over the connector ``__idx`` of ``idx_buf``) into it."""
     for array, rhs in rhs_of.items():
-        task = state.add_tasklet(f"write_{array}", {"__idx"}, {"__out"}, f"__out = {rhs}")
+        task = state.add_tasklet(f"write_{array}", {"__idx": None}, {"__out": None}, f"__out = {rhs}")
         state.add_edge(idx_buf, None, task, "__idx", mm.Memlet(data=idx_buf.data, subset="0"))
         state.add_edge(task, "__out", state.add_write(array), None, mm.Memlet(data=array, subset="0"))
 

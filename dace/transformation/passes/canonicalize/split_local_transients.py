@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Give each loop, map scope, conditional branch or block in a row that owns a shared transient its own copy.
 
 A transient several loops or map scopes share by name is split per owner when each overwrites it before reading it.
