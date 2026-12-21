@@ -2716,6 +2716,43 @@ class LoopLift:
         """Lift :attr:`loop`, which :meth:`probe` accepted on the current graph."""
         self.lift_in(self.loop.parent_graph, self.loop.sdfg)
 
+    def swept_subset(
+        self,
+        state: SDFGState | None,
+        data: str,
+        subset: subsets.Subset | None,
+        facts: symbolic.Facts | None = None,
+    ) -> subsets.Subset | None:
+        """``subset`` widened over the inner loops of :attr:`loop` that enclose ``state``."""
+        if subset is None or state is None:
+            return subset
+        ranges: list[tuple[str, subsets.Range | None]] = []
+        region = state.parent_graph
+        while region is not None and region is not self.loop:
+            if isinstance(region, LoopRegion) and region.loop_variable:
+                if facts is None:
+                    facts = self.probe_resolver().facts_at(self.loop)
+                bounds = [f(region) for f in (loop_analysis.get_init_assignment, loop_analysis.get_loop_end)]
+                stride = loop_analysis.get_loop_stride(region)
+                known = None not in bounds and stride is not None and step_direction(stride, facts) == 1
+                ranges.append((region.loop_variable, subsets.Range([(*bounds, stride)]) if known else None))
+            region = region.parent_graph
+        if not ranges:
+            return subset
+        cur = subset
+        for _ in range(len(ranges)):
+            changed = False
+            for name, rng in ranges:
+                if rng is None or name not in {str(s) for s in cur.free_symbols}:
+                    continue
+                cur = propagate_subset(
+                    [memlet.Memlet(data=data, subset=cur)], self.loop.sdfg.arrays[data], [name], rng, facts
+                ).subset
+                changed = True
+            if not changed:
+                break
+        return cur
+
     def waives(self, name: str, permissive: bool) -> bool:
         """Whether dependence test waives conflicts for ``name`` under probe options."""
         return permissive or name in self.contract_arrays
@@ -2998,10 +3035,21 @@ class LoopLift:
                                 # A reduction combines any iterations; other writes are checked against it.
                                 write_memlets[dn.data].append(
                                     memlet.Memlet(
-                                        data=dn.data, subset=in_closed_form(exact, closed_forms), wcr=access.wcr
+                                        data=dn.data,
+                                        subset=self.swept_subset(
+                                            state,
+                                            dn.data,
+                                            in_closed_form(exact, closed_forms),
+                                            self.solver_facts.symbols,
+                                        ),
+                                        wcr=access.wcr,
                                     )
                                 )
                                 continue
+                            stored = in_closed_form(
+                                e.data.get_dst_subset(e, state) if exact is None else exact, closed_forms
+                            )
+                            stored = self.swept_subset(state, dn.data, stored, self.solver_facts.symbols)
                             reason = write_refusal(
                                 sdfg,
                                 state,
@@ -3019,10 +3067,7 @@ class LoopLift:
                                 self.solver_facts,
                                 closed_forms,
                                 self,
-                                exact,
-                            )
-                            stored = in_closed_form(
-                                e.data.get_dst_subset(e, state) if exact is None else exact, closed_forms
+                                stored,
                             )
                             if (
                                 reason is None
@@ -3049,17 +3094,12 @@ class LoopLift:
                             if reason is not None:
                                 if facts is not None:
                                     facts.refusal_witness = ("write", dn.data)
-                                return refuse(
-                                    *reason,
-                                    dn.data,
-                                    writes=[e.data.get_dst_subset(e, state) if exact is None else exact],
-                                )
+                                return refuse(*reason, dn.data, writes=[stored])
 
-                            written = (
-                                destination_memlet(e, state, dn, closed_forms)
-                                if exact is None
-                                else memlet.Memlet(data=dn.data, subset=in_closed_form(exact, closed_forms))
-                            )
+                            written = destination_memlet(e, state, dn, closed_forms)
+                            if stored is not None and written.dst_subset != stored:
+                                written = copy.copy(written)
+                                written.dst_subset = stored
                             write_memlets[dn.data].append(written)
                             write_guards[id(written)] = write_guard(state, self.loop, itersym, set())
 
@@ -3076,6 +3116,7 @@ class LoopLift:
                     for src_subset in read_subsets(state, e, closed_forms, self.probe_resolver()):
                         if src_subset is None:
                             continue
+                        src_subset = self.swept_subset(state, data, src_subset, self.solver_facts.symbols)
                         # Loop-invariant read (no itersym) -- safe, same input every iteration.
                         free = set()
                         for rb, re_, stride in src_subset.ndrange():
@@ -3176,6 +3217,7 @@ class LoopLift:
 
                         # Container read and written: only safe if locations cannot race.
                         for src_subset in read_subsets(state, e, closed_forms, self.probe_resolver()):
+                            src_subset = self.swept_subset(state, data, src_subset, self.solver_facts.symbols)
                             if data not in self.contract_reads and not self.test_read_memlet(
                                 sdfg,
                                 state,
@@ -3265,6 +3307,12 @@ class LoopLift:
             for w in st.in_edges(dn):
                 if not counted_write(sdfg, st, dn, w):
                     continue
+                stored = self.swept_subset(
+                    st,
+                    name,
+                    in_closed_form(w.data.get_dst_subset(w, st), self.closed_forms),
+                    self.solver_facts.symbols,
+                )
                 reason = write_refusal(
                     sdfg,
                     st,
@@ -3280,11 +3328,17 @@ class LoopLift:
                     self.waives(name, permissive),
                     ctx,
                     self.solver_facts,
+                    self.closed_forms,
                     lift=self,
+                    exact=stored,
                 )
                 if reason is not None:
                     return reason
-                writes.append(w.data)
+                written = destination_memlet(w, st, dn, self.closed_forms)
+                if stored is not None and written.dst_subset != stored:
+                    written = copy.copy(written)
+                    written.dst_subset = stored
+                writes.append(written)
         if kind == "write" or not writes:
             return None
         for st, dn in accesses:
@@ -3333,6 +3387,7 @@ class LoopLift:
         data = mmlt.data
         # Use loop facts, not facts holding only at the read site.
         facts = self.probe_resolver().facts_at(self.loop)
+        src_subset = self.swept_subset(state, data, src_subset, facts)
 
         if not _check_range(src_subset, a, itersym, b, step, memo=ranges):
             # An itersym read must move with the iteration (``a*i+b``); invariant reads conflict only on overlap.
@@ -3343,6 +3398,10 @@ class LoopLift:
         if state is not None and edge is not None:
             mmlt = memlet_in_closed_form(align_memlet(state, edge, dst=False), self.closed_forms)
             data = mmlt.data
+            swept = self.swept_subset(state, data, mmlt.subset, facts)
+            if swept is not None and swept is not mmlt.subset:
+                mmlt = copy.copy(mmlt)
+                mmlt.subset = swept
 
         # Propagated read over the whole loop, built lazily for last-resort overlap checks.
         pread = None
