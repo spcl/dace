@@ -24,6 +24,7 @@ from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, Control
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.canonicalize.zero_prior import store_nest
 from dace.transformation.passes.privatize_transients import surely_written_subsets
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -91,8 +92,11 @@ def overwrites_first(state: SDFGState, sdfg: SDFG, name: str) -> bool:
 
 
 def owning_loop(loop: LoopRegion, sdfg: SDFG, name: str) -> bool:
-    """Whether every iteration of ``loop`` starts by overwriting all of ``name`` (its first block does)."""
+    """Whether every iteration of ``loop`` starts by overwriting all of ``name``: its first block is a state that does,
+    or a loop nest that stores every element."""
     first = loop.start_block
+    if isinstance(first, LoopRegion):
+        return store_nest(first, name) is not None
     return isinstance(first, SDFGState) and overwrites_first(first, sdfg, name)
 
 

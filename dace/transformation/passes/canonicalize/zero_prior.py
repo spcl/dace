@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from dace import Memlet, dtypes, nodes, subsets, symbolic
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState
 from dace.sdfg.utils import data_in_edges
 from dace.transformation.passes.analysis import loop_analysis
@@ -65,26 +66,21 @@ class ZeroLoop:
         replace_loop_with_state(self.loop.parent_graph, self.loop, self.loop.label + "_dead_zeros")
 
 
-def zero_loop(loop: LoopRegion, name: str) -> ZeroLoop | None:
-    """The zero store ``loop`` is, when it is a perfect nest whose one tasklet stores ``0`` into ``name`` at the nest's
-    point, every loop running ``0 .. extent - 1`` of its dimension."""
+def store_nest(loop: LoopRegion, name: str) -> tuple[SDFGState, MultiConnectorEdge] | None:
+    """The state and write edge of ``loop`` when it is a perfect nest whose one write into ``name`` stores every element
+    at the nest's point, every loop running ``0 .. extent - 1`` of its dimension, and nothing in the state reads ``name``."""
     found = perfect_nest(loop)
     if found is None:
         return None
     loops, state = found
     params = [str(lp.loop_variable) for lp in loops]
-    tasklets = [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]
-    if len(tasklets) != 1 or state.number_of_nodes() != 2 or not is_zero_tasklet(tasklets[0]):
+    accesses = [n for n in state.data_nodes() if n.data == name]
+    if len(accesses) != 1 or state.out_degree(accesses[0]) or state.in_degree(accesses[0]) != 1:
         return None
-    writes = state.out_edges(tasklets[0])
-    if (
-        len(writes) != 1
-        or writes[0].data.data != name
-        or writes[0].data.wcr is not None
-        or state.in_degree(tasklets[0])
-    ):
+    (write,) = state.in_edges(accesses[0])
+    if write.data.data != name or write.data.wcr is not None or write.data.dynamic:
         return None
-    index = [str(b) for b, e, _ in writes[0].data.subset if b == e]
+    index = [str(b) for b, e, _ in write.data.subset if b == e]
     shape = loop.sdfg.arrays[name].shape
     if index != params or len(shape) != len(params):
         return None
@@ -97,7 +93,21 @@ def zero_loop(loop: LoopRegion, name: str) -> ZeroLoop | None:
             return None
         if not symbolic.equal_valued(0, symbolic.simplify(end - (extent - 1))):
             return None
-    return ZeroLoop(loop, subsets.Range([(0, n - 1, 1) for n in shape]))
+    return state, write
+
+
+def zero_loop(loop: LoopRegion, name: str) -> ZeroLoop | None:
+    """The zero store ``loop`` is: a :func:`store_nest` whose one tasklet stores ``0``."""
+    found = store_nest(loop, name)
+    if found is None:
+        return None
+    state, write = found
+    tasklet = write.src
+    if not isinstance(tasklet, nodes.Tasklet) or state.number_of_nodes() != 2 or not is_zero_tasklet(tasklet):
+        return None
+    if state.in_degree(tasklet):
+        return None
+    return ZeroLoop(loop, subsets.Range([(0, n - 1, 1) for n in loop.sdfg.arrays[name].shape]))
 
 
 def is_zero_tasklet(tasklet: nodes.Tasklet) -> bool:
