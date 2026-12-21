@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The block-private lowerings of a :class:`~dace.libraries.standard.nodes.scatter_reduce.ScatterReduce` body.
 
 The body is a GPU kernel whose map exit folds into a scatter target with a WCR::
@@ -324,6 +325,18 @@ def lower(shape: KernelShape, name: str, slices: int | None, per_warp: bool = Fa
     for edge in writes:
         if slices is None:
             state.add_edge(edge.src, edge.src_conn, committed, None, edge.data)
+        elif per_warp:
+            # The slice is picked by the lane's warp, so its view sits inside the thread-block map
+            for written in list(state.in_edges_by_connector(lanes_exit, "IN_" + edge.src_conn[len("OUT_") :])):
+                view = state.add_access(folded)
+                state.add_edge(written.src, written.src_conn, view, None, written.data)
+                slice_of = [(i, i, 1) for i in lead] + [(0, extent - 1, 1) for extent in desc.shape]
+                state.add_edge(
+                    view, None, lanes_exit, written.dst_conn, Memlet(data=buffer, subset=subsets.Range(slice_of))
+                )
+                state.remove_edge(written)
+            whole = subsets.Range.from_array(buffer_desc)
+            state.add_edge(edge.src, edge.src_conn, committed, None, Memlet(data=buffer, subset=whole))
         else:
             view = state.add_access(folded)
             state.add_edge(edge.src, edge.src_conn, view, None, edge.data)

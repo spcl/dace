@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A GPU kernel's scatter reduction folds into a private copy per thread block, which commits once per element.
 
 A ``ScatterReduce`` node lowers the copy to plain SDFG nodes before code generation: a copy of at most
@@ -173,7 +174,12 @@ def test_a_scatter_into_a_few_bins_gives_each_warp_its_own_shared_copy():
     _, code = kernel_code(scatter_add, "bps_warp_code", "warp")
     copy = re.search(r"__shared__ (?:__align__\(\d+\) )?double (\w+_warp_private)\[(\d+)\];", code)
     assert copy and int(copy.group(2)) > BINS and int(copy.group(2)) % BINS == 0, "one slice of the bins per warp"
-    assert f"{copy.group(1)}_slice" in kernel_bodies(code), "each lane folds into its warp's slice"
+    body, name = kernel_bodies(code), copy.group(1)
+    picked = re.search(rf"{name}_slice = &{name}\[(.*)\];", body)
+    assert picked, "each lane folds into its warp's slice"
+    # The slice is picked by the lane: every index in it is declared by then
+    for index in re.findall(r"[A-Za-z_]\w*", picked.group(1)):
+        assert re.search(rf"\bint(64_t)? {index} = ", body[: picked.start()]), index
 
 
 @pytest.mark.parametrize("backend", ["hip", "cuda"])
