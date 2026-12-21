@@ -55,6 +55,7 @@ from dace.sdfg.graph import (
     copy_node_index,
     generate_element_id,
 )
+from dace.sdfg.premise_repo import PremiseRepo
 from dace.sdfg.replace import replace_properties_dict, symbolic_replacements
 from dace.sdfg.state import (
     ConditionalBlock,
@@ -855,6 +856,7 @@ class SDFG(ControlFlowRegion):
         self._propagate = propagate
         self._parent = parent
         self._symbol_repo = SymbolRepo()
+        self._premise_repo = PremiseRepo()
         self._bound_names: tuple[frozenset[str], frozenset[str]] | None = None
         #: Per-state ``(len(symbols), defined_symbols())`` of one ``expand_library_nodes`` sweep; ``None`` outside it
         self._expansion_symbols: dict[SDFGState, tuple[int, dict[str, dt.Data]]] | None = None
@@ -905,6 +907,7 @@ class SDFG(ControlFlowRegion):
                 "_transformation_hist",
                 "guid",
                 "_symbol_repo",
+                "_premise_repo",
             ):
                 continue
             if k in ("_expansion_symbols", "_canon_stats", "_facts_memo"):
@@ -918,6 +921,7 @@ class SDFG(ControlFlowRegion):
         result._start_block = copy.deepcopy(self._start_block, memo)
         # After the graph, so that the repository is keyed by the copied scope owners, each copied in its own graph
         result._symbol_repo = copy.deepcopy(self._symbol_repo, memo)
+        result._premise_repo = copy.deepcopy(self._premise_repo, memo)
         result._cached_start_block = copy.deepcopy(self._cached_start_block, memo)
         # Copy parent attributes
         result._parent = memo.get(id(self._parent))
@@ -1021,6 +1025,7 @@ class SDFG(ControlFlowRegion):
         with symbolic.serialization_symbol_dtypes(self.symbols):
             tmp = super().to_json()
         tmp["attributes"]["symbol_repo"] = self._symbol_repo.to_json(self)
+        tmp["attributes"]["premise_repo"] = self._premise_repo.to_json(self)
         if is_root:
             tmp["source_files"] = source_files
 
@@ -1066,6 +1071,7 @@ class SDFG(ControlFlowRegion):
         attrs = dict(json_obj["attributes"])
         # Supports files with a plain ``symbols`` table
         repo_json = attrs.pop("symbol_repo", None) or {"params": {"types": attrs.get("symbols", {})}}
+        premise_json = attrs.pop("premise_repo", None) or {}
         json_obj = dict(json_obj)
         json_obj["attributes"] = attrs
         nodes = json_obj["nodes"]
@@ -1105,6 +1111,7 @@ class SDFG(ControlFlowRegion):
             ret._start_block = int(json_obj["start_block"])
 
         ret._symbol_repo = SymbolRepo.from_json(repo_json, ret, context)
+        ret._premise_repo = PremiseRepo.from_json(premise_json, ret)
         ret.reset_cfg_list()
 
         if "source_files" in json_obj:  # This will only happen on the root SDFG, once deserialization is complete
@@ -1257,6 +1264,9 @@ class SDFG(ControlFlowRegion):
                 {name: symrepl[symbolic.pystr_to_symbolic(name)] for name in repldict_filtered},
                 reserved,
             )
+            self._premise_repo.replace(
+                {name: symrepl[symbolic.pystr_to_symbolic(name)] for name in repldict_filtered}, renames
+            )
             renames = {name: new_name for name, new_name in repldict_filtered.items() if validate_name(str(new_name))}
             for d in (self._arrays, self.constants_prop, self.callback_mapping):
                 _replace_dict_keys(d, renames)
@@ -1354,7 +1364,7 @@ class SDFG(ControlFlowRegion):
         :raise InconsistentAssumptionsError: If the fact cannot hold for the container (see :meth:`check_data_fact`).
         """
         self.check_data_fact(name, fact)
-        self._symbol_repo.add_data_fact(name, fact)
+        self._premise_repo.add(name, fact)
 
     def set_data_assumptions(self, name: str, facts: Iterable[symbolic.Premise]) -> None:
         """Replaces the facts assumed of container ``name`` when the program is called.
@@ -1365,7 +1375,7 @@ class SDFG(ControlFlowRegion):
         facts = list(facts)
         for fact in facts:
             self.check_data_fact(name, fact)
-        self._symbol_repo.set_data_facts(name, facts)
+        self._premise_repo.set(name, facts)
 
     def check_data_fact(self, name: str, fact: symbolic.Premise) -> None:
         """Raises if ``fact`` cannot hold for container ``name``: a fact not stated for any rank (see
@@ -1421,7 +1431,7 @@ class SDFG(ControlFlowRegion):
 
     def data_assumptions(self, name: str) -> tuple[symbolic.Premise, ...]:
         """The facts assumed of the contents of container ``name`` when the program is called."""
-        return self._symbol_repo.data_facts(name)
+        return self._premise_repo.get(name)
 
     def facts(self, assigned: AbstractSet[str] | None = None) -> symbolic.Facts:
         """The facts assumed about this SDFG's symbols, and that a symbol a data descriptor's dimension is a positive
@@ -1480,6 +1490,11 @@ class SDFG(ControlFlowRegion):
     def symbol_repo(self) -> SymbolRepo:
         """The dtypes and facts of this SDFG's symbols and of the names its scopes open."""
         return self._symbol_repo
+
+    @property
+    def premise_repo(self) -> PremiseRepo:
+        """The premises about the contents of this SDFG's containers, on entry and inside region scopes."""
+        return self._premise_repo
 
     @property
     def symbols(self) -> Mapping[str, dtypes.typeclass]:
@@ -1843,7 +1858,7 @@ class SDFG(ControlFlowRegion):
                         )
 
         del self._arrays[name]
-        self._symbol_repo.remove_data(name)
+        self._premise_repo.remove(name)
 
     def reset_sdfg_list(self):
         """

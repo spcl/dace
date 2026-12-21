@@ -307,6 +307,7 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
             seen_names.update(obj_names)
 
         sdfg.symbol_repo.validate(sdfg)
+        sdfg.premise_repo.validate(sdfg)
         scoped = sorted(scope_bound_names(sdfg) & sdfg.symbols.keys())
         if scoped:
             raise InvalidSDFGError(
