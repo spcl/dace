@@ -11,7 +11,7 @@ interstate read and the symbol chain.
 import dace
 from dace import subsets
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import LoopRegion, SDFGState
+from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.dependences import (
     Dependence,
     DepKind,
@@ -72,13 +72,6 @@ def find_deps(statements: list[Statement], deps: list[Dependence], name: str, ki
 def nonzero(deps: list[Dependence]) -> list[Dependence]:
     """Dependences with a known nonzero distance: the ones that block reordering."""
     return [dep for dep in deps if dep.distance is not None and any(part != 0 for part in dep.distance)]
-
-
-def only_compute_state(loop: LoopRegion) -> SDFGState:
-    """The loop body's single non-empty state (all fixtures here have exactly one)."""
-    states = [block for block in loop.states() if block.nodes()]
-    assert len(states) == 1
-    return states[0]
 
 
 def top_loop(sdfg: dace.SDFG) -> LoopRegion:
@@ -159,12 +152,6 @@ def test_different_ranges_still_share_a_zero_flow():
     assert len(matches) == 1
     assert matches[0].distance is not None and all(part == 0 for part in matches[0].distance)
 
-
-# Shared axes, copied from tests/passes/canonicalize/fuse_maps_at_shared_axes_test.py.
-
-
-@dace.program
-@dace.program
 
 # Hand-built shapes no member program shows alone.
 
