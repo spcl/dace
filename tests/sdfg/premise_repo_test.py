@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
+import pytest
 import sympy
 
 import dace
@@ -46,7 +48,16 @@ def test_removing_a_container_drops_its_scoped_premises():
     assert sdfg.premise_repo.get("idx", at=region) == ()
 
 
+def test_premises_about_data_under_the_symbol_repo_refuse_to_load():
+    sdfg, _, _ = scoped_sdfg()
+    saved = sdfg.to_json()
+    saved["attributes"]["symbol_repo"]["data"] = {"idx": []}
+    with pytest.raises(ValueError, match="premise"):
+        dace.SDFG.from_json(saved)
+
+
 if __name__ == "__main__":
     test_scoped_premise_is_not_global_and_survives_copy_and_json()
     test_scope_of_a_removed_owner_is_dropped_by_serialization()
     test_removing_a_container_drops_its_scoped_premises()
+    test_premises_about_data_under_the_symbol_repo_refuse_to_load()

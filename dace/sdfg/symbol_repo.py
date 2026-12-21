@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The symbol repository of an SDFG: the dtypes and facts of its parameters and of the names its scopes open."""
 
 import enum
@@ -524,6 +525,9 @@ class SymbolRepo:
     @classmethod
     def from_json(cls, obj: dict[str, Any], sdfg: "SDFG", context: dict[str, Any] | None = None) -> "SymbolRepo":
         """Loads a repository whose scopes are keyed by the position of their owners in ``sdfg``."""
+        if "data" in obj or any("data" in scope for scope in obj.get("scopes", [])):
+            # Premises about data live in ``premise_repo``: loading them here would drop them unseen
+            raise ValueError(f'SDFG "{sdfg.name}" stores premises about data under symbol_repo; resave it')
         owners = dict(scope_owners(sdfg)) if obj.get("scopes") else {}
 
         def owner_at(key: dict[str, Any]) -> ScopeOwner:
