@@ -8,7 +8,7 @@ downstream and neither had a test.
 * It RESTARTS the region's edge scan after every fusion, so a chain of cloned bodies collapses
   within one call. Fusing a disjoint matching instead settles on a coarser partition -- state
   fusion is not confluent -- and on CloudSC that left the unrolled LU bodies sharing two extra
-  ``zqlhs_index`` copies, which ``PrivatizeScalars`` could then not privatize and ``LoopToMap``
+  ``zqlhs_index`` copies, which ``PrivatizeScalarsAndArrays`` could then not privatize and ``LoopToMap``
   refused 30 loops over: 314 lifted maps down to 282. That CloudSC divergence needs nested
   unrolled regions and does not reduce to a synthetic graph, so what is pinned here is the
   fixpoint the restart reaches, not the non-confluence itself.

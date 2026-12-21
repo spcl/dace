@@ -4,7 +4,7 @@
 A scalar reused as a per-iteration temporary across several loop bodies appears
 outside any single loop, so ``LoopToMap`` treats it as a cross-iteration value
 and refuses (its ``[0]`` write does not depend on the loop iterator). Privatizing
-it -- giving each loop its own container (``PrivatizeScalars`` / ``ScalarFission``)
+it -- giving each loop its own container (``PrivatizeScalarsAndArrays`` / ``ScalarFission``)
 -- makes it loop-local so the loop maps. This works when a write dominates the
 read, but a scalar written in *every branch* of a conditional and read *after the
 merge* has no single dominating write (a ``None`` write-scope), and is currently
@@ -17,7 +17,7 @@ import pytest
 import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate import LoopToMap
-from dace.transformation.passes import PrivatizeScalars
+from dace.transformation.passes import PrivatizeScalarsAndArrays
 
 N = dace.symbol("N")
 
@@ -82,7 +82,7 @@ def _privatize_then_map(prog):
     """Build, privatize thread-local scalars, then LoopToMap. Returns the number
     of LoopRegions left sequential (0 == every loop became a map)."""
     sdfg = prog.to_sdfg(simplify=True)
-    PrivatizeScalars().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
     sdfg.apply_transformations_repeated(LoopToMap)
     sdfg.validate()
     return sdfg, len(_remaining_loops(sdfg))
@@ -122,10 +122,10 @@ def test_shared_scalar_read_after_conditional_privatized_enables_loop_to_map():
 def test_carried_scalar_no_else_not_miscompiled():
     """A scalar written only in the if (no else) and read after is upward-exposed
     (loop-carried). Privatizing it would be unsound, so the result after
-    PrivatizeScalars must equal the un-transformed reference."""
+    PrivatizeScalarsAndArrays must equal the un-transformed reference."""
     ref = _shared_carried_no_else.to_sdfg(simplify=True)
     cand = _shared_carried_no_else.to_sdfg(simplify=True)
-    PrivatizeScalars().apply_pass(cand, {})
+    PrivatizeScalarsAndArrays().apply_pass(cand, {})
     cand.apply_transformations_repeated(LoopToMap)
     cand.validate()
 
@@ -158,7 +158,7 @@ def test_privatize_keeps_branch_condition_scalar():
     meta-code is not a dataflow edge), which orphans the reference into an undefined
     symbol at ``ScalarToSymbolPromotion`` (the crc16 canon failure). Such a scalar
     is condition-read -- not a dead per-iteration temporary -- so its writer must
-    survive ``PrivatizeScalars``.
+    survive ``PrivatizeScalarsAndArrays``.
     """
 
     @dace.program
@@ -174,7 +174,7 @@ def test_privatize_keeps_branch_condition_scalar():
     pre = _condition_referenced_scalars(sdfg)
     assert any(w > 0 for w in pre.values()), "setup: expected a written, condition-referenced scalar"
 
-    PrivatizeScalars().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
 
     post = _condition_referenced_scalars(sdfg)
     for nm, w0 in pre.items():
@@ -215,7 +215,7 @@ def test_privatize_keeps_loop_condition_scalar():
     assert loop_cond_names, "setup: expected a loop-condition-referenced scalar"
 
     pre = _condition_referenced_scalars(sdfg)
-    PrivatizeScalars().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
     post = _condition_referenced_scalars(sdfg)
     for nm in loop_cond_names:
         if pre.get(nm, 0) > 0:

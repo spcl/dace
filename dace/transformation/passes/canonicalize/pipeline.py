@@ -121,7 +121,7 @@ from dace.transformation.passes.promote_constant_index_access import PromoteCons
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 from dace.transformation.passes.rematerialize_derived_temporaries import RematerializeDerivedTemporaries
 from dace.transformation.passes.remove_views import RemoveViews
-from dace.transformation.passes.scalar_fission import PrivatizeScalars, PrivatizeScalarsAndArrays
+from dace.transformation.passes.scalar_fission import PrivatizeScalarsAndArrays
 from dace.transformation.passes.scalar_to_symbol import ScalarToSymbolPromotion
 from dace.transformation.passes.simplification.continue_to_condition import ContinueToCondition
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
@@ -577,7 +577,7 @@ def derive_parallelism(
     s += [(label, PropagateSymbols())]
     # Demoted guards read as opaque scalars to the anti-dependence proof; run both directions.
     s += [(label, BreakAntiDependence(forward_reads=True)), (label, BreakAntiDependence())]
-    s += [(label, PrivatizeScalars())]
+    s += [(label, PrivatizeScalarsAndArrays())]
     # Workspace whose pre-loop fill is unobserved becomes per-iteration private.
     s += [(label, EliminateDeadStores())]
     # Constant slot rewritten each iteration is private, copied out from the last writer.
@@ -867,7 +867,6 @@ SETTLED_UNITS: tuple[type[ppl.Pass], ...] = (
     PropagateAndPrune,
     SymbolDedup,
     HoistInterstateAssignments,
-    PrivatizeScalars,
     PrivatizeScalarsAndArrays,
 )
 

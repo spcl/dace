@@ -948,18 +948,17 @@ class ScalarFission(ppl.Pass):
 
 
 @transformation.explicit_cf_compatible
-class PrivatizeScalars(ppl.Pass):
-    """:class:`ScalarFission` with the analyses it depends on, as one self-contained pass.
+class PrivatizeScalarsAndArrays(ppl.Pass):
+    """:class:`ScalarFission` then :class:`ArrayFission` as one pipeline, which recomputes the analyses both
+    depend on only when the scalars' renames touched them.
 
-    Applicable on its own (``PrivatizeScalars().apply_pass(sdfg, {})``) or as a unit of a larger
-    pipeline: ``ScalarFission`` declares its analyses but cannot resolve them outside a pipeline.
-    Returns ``{"ScalarFission": renames}``, without the analyses' results.
+    Applicable on its own (``PrivatizeScalarsAndArrays().apply_pass(sdfg, {})``) or as a unit of a larger
+    pipeline: the fissions declare their analyses but cannot resolve them outside a pipeline.
+    Returns ``{"ScalarFission": renames, "ArrayFission": renames}`` for the fissions that renamed something,
+    without the analyses' results.
     """
 
     CATEGORY: str = "Optimization Preparation"
-
-    def fission(self) -> ScalarFission:
-        return ScalarFission()
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Descriptors | ppl.Modifies.AccessNodes
@@ -975,10 +974,10 @@ class PrivatizeScalars(ppl.Pass):
         # The analyses key their results by ``cfg_id``; a list left stale by an earlier inliner would let
         # the reachability analysis renumber it under the access-node analysis' cached result.
         sdfg.reset_cfg_list()
-        fission = self.fission()
-        result = ppl.Pipeline([fission]).apply_pass(sdfg, {})
-        name = type(fission).__name__
-        return {name: result[name]} if result and result.get(name) else None
+        fissions = [ScalarFission(), ArrayFission()]
+        result = ppl.Pipeline(fissions).apply_pass(sdfg, {}) or {}
+        renames = {type(f).__name__: result[type(f).__name__] for f in fissions if result.get(type(f).__name__)}
+        return renames or None
 
 
 @transformation.explicit_cf_compatible
@@ -1007,25 +1006,3 @@ class ArrayFission(ScalarFission):
 
     def report(self, pass_retval: Any) -> str | None:
         return f"Renamed {len(pass_retval)} arrays: {pass_retval}."
-
-
-@transformation.explicit_cf_compatible
-class PrivatizeArrays(PrivatizeScalars):
-    """:class:`ArrayFission` with the analyses it depends on, as one self-contained pass (see
-    :class:`PrivatizeScalars`). Only arrays every write provably overwrites in full are renamed."""
-
-    def fission(self) -> ScalarFission:
-        return ArrayFission()
-
-
-@transformation.explicit_cf_compatible
-class PrivatizeScalarsAndArrays(PrivatizeScalars):
-    """:class:`PrivatizeScalars` then :class:`PrivatizeArrays` as one pipeline, which recomputes the analyses both
-    depend on only when the scalars' renames touched them."""
-
-    def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
-        sdfg.reset_cfg_list()
-        fissions = [ScalarFission(), ArrayFission()]
-        result = ppl.Pipeline(fissions).apply_pass(sdfg, {}) or {}
-        renames = {type(f).__name__: result[type(f).__name__] for f in fissions if result.get(type(f).__name__)}
-        return renames or None

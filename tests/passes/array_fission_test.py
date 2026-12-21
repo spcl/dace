@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``ArrayFission`` / ``PrivatizeArrays`` may only version an array it can PROVE is fully overwritten.
+"""``ArrayFission`` / ``PrivatizeScalarsAndArrays`` may only version an array it can PROVE is fully overwritten.
 
 A transient array reused as a per-iteration scratch buffer is written before it is read on every
 iteration, so its iterations share only its *name*. Giving each dominating write its own container
@@ -30,7 +30,7 @@ from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes import ArrayFission, PrivatizeArrays, ScalarFission
+from dace.transformation.passes import ArrayFission, PrivatizeScalarsAndArrays, ScalarFission
 from dace.transformation.passes.analysis import ArrayWriteShadowScopes, fully_overwritten_arrays
 
 N = 16
@@ -150,7 +150,7 @@ def test_full_overwrite_is_privatized_and_parallelizes():
     # whole-array write is not indexed by the iteration variable, so LoopToMap refuses.
     assert sdfg.apply_transformations_repeated([LoopToMap]) == 0
 
-    renamed = (PrivatizeArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
+    renamed = (PrivatizeScalarsAndArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
     sdfg.validate()
     assert len(renamed["tmp"]) >= 2, f"expected one container per dominating write, got {dict(renamed)}"
 
@@ -167,7 +167,7 @@ def test_full_overwrite_value_preserving():
 
     sdfg = full_overwrite.to_sdfg(simplify=True)
     sdfg.name = "array_fission_full_value"
-    PrivatizeArrays().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
     sdfg.apply_transformations_repeated([LoopToMap])
     got1, got2 = np.zeros(N), np.zeros(N)
     sdfg.compile()(A=A, out1=got1, out2=got2)
@@ -195,7 +195,7 @@ def test_fanout_reads_rename_every_branch():
     ]
     assert fanned, "fixture no longer produces a fanned-out map connector"
 
-    renamed = (PrivatizeArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
+    renamed = (PrivatizeScalarsAndArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
     assert len(renamed["tmp"]) >= 2
     sdfg.validate()
 
@@ -211,7 +211,7 @@ def test_fanout_reads_value_preserving():
 
     sdfg = fanout_reads.to_sdfg(simplify=True)
     sdfg.name = "array_fission_fanout_value"
-    PrivatizeArrays().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
     got1, got2 = np.zeros((N, M)), np.zeros((N, M))
     sdfg.compile()(A=A, out1=got1, out2=got2)
     assert np.allclose(got1, want1, rtol=1e-12, atol=1e-12)
@@ -224,7 +224,7 @@ def test_partial_overwrite_is_refused():
     assert "tmp" not in fully_overwritten_arrays(sdfg)
 
     before = sdfg.to_json()
-    renamed = (PrivatizeArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
+    renamed = (PrivatizeScalarsAndArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
     assert not renamed, f"partially overwritten array was versioned: {dict(renamed)}"
     # A pass that does not apply must not mutate the SDFG.
     assert sdfg.to_json() == before
@@ -246,7 +246,7 @@ def test_partial_overwrite_value_preserving():
 
     sdfg = partial_overwrite.to_sdfg(simplify=True)
     sdfg.name = "array_fission_partial_value"
-    PrivatizeArrays().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
     got1, got2 = np.zeros(N), np.zeros(N)
     sdfg.compile()(A=A, out1=got1, out2=got2)
     assert np.allclose(got1, want1, rtol=1e-12, atol=1e-12)
@@ -261,7 +261,7 @@ def test_conditional_overwrite_is_refused():
     assert "tmp" in fully_overwritten_arrays(sdfg)
 
     before = sdfg.to_json()
-    renamed = (PrivatizeArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
+    renamed = (PrivatizeScalarsAndArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
     assert not renamed, f"conditionally written array was versioned: {dict(renamed)}"
     assert sdfg.to_json() == before
     assert loop_count(sdfg) == 1
@@ -280,7 +280,7 @@ def test_conditional_overwrite_value_preserving():
 
     sdfg = conditional_overwrite.to_sdfg(simplify=True)
     sdfg.name = "array_fission_conditional_value"
-    PrivatizeArrays().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
     got = np.zeros(N)
     sdfg.compile()(A=A, out1=got)
     assert np.allclose(got, want, rtol=1e-12, atol=1e-12)
@@ -324,7 +324,7 @@ def test_carried_between_loops_is_refused():
     assert all(isinstance(block, LoopRegion) for block in sdfg.nodes()), "fixture lost the vadv shape"
 
     before = sdfg.to_json()
-    renamed = (PrivatizeArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
+    renamed = (PrivatizeScalarsAndArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
     assert not renamed, f"a loop-carried array was versioned: {dict(renamed)}"
     # A pass that does not apply must not mutate the SDFG.
     assert sdfg.to_json() == before
@@ -337,7 +337,7 @@ def test_carried_between_loops_value_preserving():
 
     sdfg = carried_between_loops.to_sdfg(simplify=True)
     sdfg.name = "array_fission_carried_value"
-    PrivatizeArrays().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
     got = np.zeros((N, M))
     sdfg.compile()(A=A, out=got)
     assert np.allclose(got, want, rtol=1e-12, atol=1e-12)
@@ -357,7 +357,7 @@ def test_region_write_is_a_dominating_write():
     scopes = Pipeline([ArrayWriteShadowScopes()]).apply_pass(sdfg, {})["ArrayWriteShadowScopes"][0]["tmp"]
     assert len([w for w in scopes if w is not None]) == 2, f"expected one root per producer loop, got {scopes}"
 
-    renamed = (PrivatizeArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
+    renamed = (PrivatizeScalarsAndArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
     sdfg.validate()
     assert len(renamed["tmp"]) >= 2, f"expected one container per dominating write, got {dict(renamed)}"
 
@@ -370,7 +370,7 @@ def test_region_write_value_preserving():
 
     sdfg = region_write_then_consumers.to_sdfg(simplify=True)
     sdfg.name = "array_fission_region_write_value"
-    PrivatizeArrays().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
     got1, got2 = np.zeros(N), np.zeros(N)
     sdfg.compile()(A=A, out1=got1, out2=got2)
     assert np.allclose(got1, want1, rtol=1e-12, atol=1e-12)
@@ -396,7 +396,7 @@ def test_symbolic_trip_count_producer_is_refused():
     assert not isinstance(roots[0][0].parent_graph, LoopRegion), "a zero-trip loop was accepted as a must-def"
 
     before = sdfg.to_json()
-    renamed = (PrivatizeArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
+    renamed = (PrivatizeScalarsAndArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
     assert not renamed, f"an array behind a symbolic trip count was versioned: {dict(renamed)}"
     # A pass that does not apply must not mutate the SDFG.
     assert sdfg.to_json() == before
@@ -413,7 +413,7 @@ def test_symbolic_trip_count_producer_value_preserving(k):
 
     sdfg = symbolic_producer.to_sdfg(simplify=True)
     sdfg.name = f"array_fission_symbolic_producer_value_{k}"
-    PrivatizeArrays().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
     got = np.zeros(N)
     sdfg.compile()(A=A, out1=got, K=k)
     assert np.allclose(got, want, rtol=1e-12, atol=1e-12)
@@ -513,7 +513,7 @@ def test_beta_accumulate_libnode_is_refused():
     sdfg = _beta_libnode_sdfg(beta=1.0)
     assert "tmp" not in fully_overwritten_arrays(sdfg)
     before = sdfg.to_json()
-    renamed = (PrivatizeArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
+    renamed = (PrivatizeScalarsAndArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
     assert not renamed, f"a beta-accumulate libnode write was versioned: {dict(renamed)}"
     assert sdfg.to_json() == before
 
@@ -576,7 +576,7 @@ def test_interstate_read_blocks_per_loop_privatization():
     """
     sdfg = interstate_masked_read.to_sdfg(simplify=True)
     sdfg.reset_cfg_list()
-    renamed = (PrivatizeArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
+    renamed = (PrivatizeScalarsAndArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
     assert not renamed, f"an interstate-edge-read array was versioned per loop: {dict(renamed)}"
 
     read, written = tmp_family_reads_and_writes(sdfg, "tmp")
@@ -593,7 +593,7 @@ def test_interstate_masked_read_value_preserving():
     sdfg = interstate_masked_read.to_sdfg(simplify=True)
     sdfg.name = "array_fission_interstate_masked_value"
     sdfg.reset_cfg_list()
-    PrivatizeArrays().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
     got = np.zeros(M)
     sdfg.compile()(A=A, out=got, K=1)
     assert np.allclose(got, want, rtol=1e-12, atol=1e-12)
@@ -696,7 +696,7 @@ def test_an_unread_overwrite_outside_the_loop_does_not_block_privatization():
     want = np.zeros((4, N))
     sdfg.compile()(A=A, out=want, last=np.zeros(1))
     sdfg.reset_cfg_list()
-    renamed = (PrivatizeArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
+    renamed = (PrivatizeScalarsAndArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
     assert "tmp" in renamed, f"the inner loop's scratch kept the shared name: {dict(renamed)}"
     sdfg.name = "scratch_then_zeroed_privatized"
     got = np.zeros((4, N))
@@ -711,7 +711,7 @@ def test_an_overwrite_read_after_the_loops_keeps_its_reader():
     want, want_last = np.zeros((4, N)), np.full(1, 7.0)
     sdfg.compile()(A=A, out=want, last=want_last)
     sdfg.reset_cfg_list()
-    PrivatizeArrays().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
     sdfg.name = "scratch_then_zeroed_read_privatized"
     got, got_last = np.zeros((4, N)), np.full(1, 7.0)
     sdfg.compile()(A=A, out=got, last=got_last)

@@ -13,7 +13,7 @@ import numpy as np
 import dace
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate import LoopToMap
-from dace.transformation.passes import PrivatizeScalars
+from dace.transformation.passes import PrivatizeScalarsAndArrays
 
 M, N = 5, 33
 
@@ -150,7 +150,7 @@ def sibling_loops_branching_on_the_temporary() -> dace.SDFG:
 
 def privatize_and_map(sdfg: dace.SDFG) -> list:
     sdfg.validate()
-    PrivatizeScalars().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
     sdfg.apply_transformations_repeated(LoopToMap)
     sdfg.validate()
     return sorted(r.label for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion))
@@ -205,7 +205,7 @@ def test_sibling_loops_writing_the_temporary_in_both_arms_each_get_their_own_cop
 
 def test_sibling_loops_branching_on_the_temporary_each_get_their_own_copy():
     sdfg = sibling_loops_branching_on_the_temporary()
-    PrivatizeScalars().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
     sdfg.validate()
     containers = {node.data for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.AccessNode)} & {
         name for name in sdfg.arrays if name.startswith("z")
@@ -263,7 +263,7 @@ def test_a_read_on_the_edge_leaving_a_branch_does_not_tie_the_sibling_loops_toge
     results = ppl.Pipeline([ap.FissionableScalarWriteShadowScopes()]).apply_pass(sdfg, {})
     scopes = results["FissionableScalarWriteShadowScopes"][sdfg.cfg_id]["zqe"]
     assert {write[0].label for write in scopes if write is not None} == {"init", "body"}, scopes
-    PrivatizeScalars().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
     names = {n.data for n in body.data_nodes() if n.data.startswith("zqe")}
     assert names and "zqe" not in names, names
     sdfg.validate()

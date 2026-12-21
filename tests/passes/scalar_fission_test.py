@@ -9,7 +9,7 @@ from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.scalar_fission import PrivatizeScalars, ScalarFission, rename_access
+from dace.transformation.passes.scalar_fission import PrivatizeScalarsAndArrays, ScalarFission, rename_access
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.passes.simplification.prune_empty_conditional_branches import PruneEmptyConditionalBranches
 
@@ -373,7 +373,7 @@ def _build_outer_inner_scalar_sdfg():
 
 def test_scalar_fission_propagates_rename_into_nsdfg():
     """Pin the cross-SDFG-rename bug in ``ScalarFission`` /
-    ``PrivatizeScalars``: when the matcher renames a scalar that
+    ``PrivatizeScalarsAndArrays``: when the matcher renames a scalar that
     crosses a ``NestedSDFG`` boundary, it must update on EVERY side:
 
     * outer ``AccessNode.data``
@@ -409,15 +409,11 @@ def test_scalar_fission_propagates_rename_into_nsdfg():
     s_use.add_edge(set_one, "_out", x_w2, None, dace.Memlet("X[0]"))
     sdfg.validate()
 
-    PrivatizeScalars = __import__(
-        "dace.transformation.passes.scalar_fission", fromlist=["PrivatizeScalars"]
-    ).PrivatizeScalars
-
     pre_arrays_outer = set(sdfg.arrays.keys())
     nsdfg_node = next(n for n in s_use.nodes() if isinstance(n, dace.nodes.NestedSDFG))
     pre_arrays_inner = set(nsdfg_node.sdfg.arrays.keys())
 
-    PrivatizeScalars().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
 
     # ScalarFission must rename X under the dominating-write shape.
     post_arrays_outer = set(sdfg.arrays.keys())
@@ -1077,7 +1073,7 @@ def test_a_scalar_private_to_each_branch_of_a_nested_sdfg_is_versioned():
     outer.add_edge(nested, "out", outer.add_write("out"), None, dace.Memlet("out[0:8]"))
     sdfg.validate()
 
-    PrivatizeScalars().apply_pass(sdfg, {})
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
     names = [node.data for state in inner.states() for node in state.data_nodes() if node.data.startswith("s")]
     assert len(names) == 2 and len(set(names)) == 2, names
     sdfg.validate()
