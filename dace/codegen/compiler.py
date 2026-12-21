@@ -293,6 +293,8 @@ def resolve_compiler_interface(sdfg=None) -> BindingInterfaceSpec:
       is available (a missing package falls back to ctypes with a one-time
       warning) and it supports every argument and return value of ``sdfg``
       (``nanobind_bindings.unsupported_reason``), else the ctypes interface.
+      If inspecting ``sdfg`` raises (e.g. because it is invalid), the ctypes
+      interface is selected, so that validation reports the error.
 
     :param sdfg: The SDFG about to be compiled, or ``None`` when there is no
                  SDFG (raw code objects); ``auto`` then resolves to ``ctypes``,
@@ -311,7 +313,14 @@ def resolve_compiler_interface(sdfg=None) -> BindingInterfaceSpec:
         return CtypesInterfaceSpec()
     if sdfg is None:
         return CtypesInterfaceSpec()
-    return NanobindInterfaceSpec() if nanobind_bindings.unsupported_reason(sdfg) is None else CtypesInterfaceSpec()
+    try:
+        reason = nanobind_bindings.unsupported_reason(sdfg)
+    except Exception:
+        # The interface is decided before the SDFG is validated, thus an invalid SDFG (e.g. an
+        #  access node to an undefined container) can make the inspection fail. Fall back to
+        #  ctypes so that validation, which happens during code generation, reports the real error.
+        return CtypesInterfaceSpec()
+    return NanobindInterfaceSpec() if reason is None else CtypesInterfaceSpec()
 
 
 @cache

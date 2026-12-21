@@ -177,6 +177,21 @@ def test_explicit_ctypes_still_ctypes():
         assert isinstance(csdfg, CtypesCompiledSDFG)
 
 
+def test_auto_invalid_sdfg_raises_validation_error():
+    """Regression: ``auto`` decides the interface before the SDFG is validated. An invalid SDFG
+    must still raise the validation error, not an unrelated one from inspecting the arguments
+    (an access node to an undefined container used to raise a ``KeyError``)."""
+    from dace.codegen.compiler import resolve_compiler_interface
+    from dace.codegen.ctypes_compiled_sdfg import CtypesInterfaceSpec
+
+    sdfg = _supported_sdfg("auto_invalid_prog")
+    sdfg.start_state.add_access("undefined_container")
+    with set_temporary("compiler", "interface", value="auto"):
+        assert isinstance(resolve_compiler_interface(sdfg), CtypesInterfaceSpec)
+        with pytest.raises(dace.sdfg.InvalidSDFGError, match="undefined_container"):
+            sdfg.compile()
+
+
 def test_auto_nanobind_renames_when_ctypes_holds_the_identity():
     """An identity resident as a loaded ctypes DLL must drive the rename loop
     for a nanobind compile of the same identity: dlopen short-circuits on the
@@ -206,6 +221,7 @@ if __name__ == "__main__":
     test_auto_falls_back_to_ctypes_for_structures()
     test_explicit_nanobind_refuses_unsupported_sdfg()
     test_explicit_ctypes_still_ctypes()
+    test_auto_invalid_sdfg_raises_validation_error()
     test_auto_nanobind_renames_when_ctypes_holds_the_identity()
     test_explicit_nanobind_refuses_opaque_elements()
     test_auto_falls_back_to_ctypes_for_opaque_elements()
