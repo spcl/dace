@@ -57,7 +57,9 @@ def _check(spec: TaskletSpec, sdfg: dace.SDFG, state: dace.SDFGState, node: AINo
 
 def test_check_accepts_valid_code(tmp_path):
     sdfg, state, node = _sdfg_and_node()
-    result = _check(TaskletSpec(code=GOOD), sdfg, state, node, tmp_path)
+    # In production mode the build folder does not keep the generated sources.
+    with dace.config.set_temporary("compiler", "build_folder_mode", value="development"):
+        result = _check(TaskletSpec(code=GOOD), sdfg, state, node, tmp_path)
     assert result.ok and not result.skipped
     assert any(GOOD in source for source in result.sources.values())
 
