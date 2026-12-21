@@ -11,9 +11,9 @@
 // Device-callable on CUDA (which provides device-side ``operator new[]``),
 // host-only on HIP and other runtimes (which do not).
 #if defined(__CUDACC__)
-    #define DACE_ALLOC_ATTR DACE_HDFI
+#define DACE_ALLOC_ATTR DACE_HDFI
 #else
-    #define DACE_ALLOC_ATTR DACE_HFI
+#define DACE_ALLOC_ATTR DACE_HFI
 #endif
 
 #if defined(DACE_MIMALLOC)
@@ -21,22 +21,20 @@ extern "C" void *mi_malloc_aligned(std::size_t size, std::size_t alignment);
 extern "C" void mi_free(void *ptr);
 #endif
 
-namespace dace
-{
+namespace dace {
     // Aligned heap arrays. The aligned ``operator delete[]`` runs no destructors, so only trivially
     // destructible types are allocated aligned; all others use plain ``new[]`` / ``delete[]``.
 
     template <typename T>
-    DACE_ALLOC_ATTR T *aligned_new_array(std::size_t size, std::size_t alignment)
-    {
+    DACE_ALLOC_ATTR T *aligned_new_array(std::size_t size, std::size_t alignment) {
 #if defined(__cpp_aligned_new)
         // Compiler supports aligned new (C++17 feature)
         if constexpr (std::is_trivially_destructible<T>::value) {
-    #if defined(DACE_MIMALLOC) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#if defined(DACE_MIMALLOC) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
             return static_cast<T *>(mi_malloc_aligned(size * sizeof(T), alignment ? alignment : alignof(T)));
-    #else
+#else
             return new (std::align_val_t(alignment)) T[size];
-    #endif
+#endif
         } else {
             return new T[size];
         }
@@ -47,16 +45,15 @@ namespace dace
     }
 
     template <typename T>
-    DACE_ALLOC_ATTR void aligned_delete_array(T *ptr, std::size_t alignment)
-    {
+    DACE_ALLOC_ATTR void aligned_delete_array(T *ptr, std::size_t alignment) {
 #if defined(__cpp_aligned_new)
         // Compiler supports aligned new (C++17 feature)
         if constexpr (std::is_trivially_destructible<T>::value) {
-    #if defined(DACE_MIMALLOC) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#if defined(DACE_MIMALLOC) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
             mi_free(ptr);
-    #else
+#else
             ::operator delete[](ptr, std::align_val_t(alignment));
-    #endif
+#endif
         } else {
             delete[] ptr;
         }

@@ -128,6 +128,9 @@ class DaCeCodeGenerator:
             list[tuple[SDFG, SDFGState | None, nodes.AccessNode | None, bool, bool, bool]],
         ] = collections.defaultdict(list)
         self.where_allocated: dict[tuple[SDFG, str], SDFG] = {}
+        # The local constants that hold the pointers to persistent data in the program function while its states are
+        # generated (see ``cpp.ptr``)
+        self.function_pointers: dict[tuple[SDFG, str], str] = {}
         #: Forced register arrays of a split declaration at an allocation site no loop repeats: on the function's frame.
         self.frame_allocated: set[tuple[SDFG, str]] = set()
         #: Arrays a block frees on entry, ahead of allocating them anew at their new size, by that block.
@@ -909,6 +912,43 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
 
         return states_generated
 
+    def _hoist_persistent_pointers(self, sdfg: SDFG, callsite_stream: CodeIOStream) -> dict[tuple[SDFG, str], str]:
+        """
+        Declares local constants with the pointers to the persistent and external CPU arrays of the top-level SDFG
+        at the beginning of the program function. Their state struct members do not change during a call, but
+        compilers reload them after stores they cannot prove unrelated, which they give up on in large functions.
+
+        :param sdfg: The top-level SDFG.
+        :param callsite_stream: The stream of the program function.
+        :return: The local constant of each array, by SDFG and name.
+        """
+        from dace.codegen.targets import cpp  # Avoid import loop
+
+        if not config.Config.get_bool("compiler", "cpu", "hoist_persistent_pointers"):
+            return {}
+        pointers: dict[tuple[SDFG, str], str] = {}
+        for name, desc in sdfg.arrays.items():
+            if (
+                not desc.transient
+                or type(desc) is not data.Array
+                or desc.lifetime not in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External)
+                or desc.storage
+                not in (dtypes.StorageType.Default, dtypes.StorageType.CPU_Heap, dtypes.StorageType.CPU_Pinned)
+            ):
+                continue
+            member = cpp.ptr(name, desc, sdfg, self)
+            if not member.startswith("__state->"):
+                continue
+            try:
+                defined_type, ctype = self._dispatcher.defined_vars.get(member, is_global=True)
+            except KeyError:  # Not allocated by the CPU code generator
+                continue
+            local = "__p" + member[len("__state->") :]
+            callsite_stream.write(f"{ctype} const {local} = {member};", sdfg)
+            self._dispatcher.defined_vars.add_global(local, defined_type, ctype)
+            pointers[(sdfg, name)] = local
+        return pointers
+
     def _get_schedule(self, scope: nodes.EntryNode | SDFGState | SDFG) -> dtypes.ScheduleType:
         TOP_SCHEDULE = dtypes.ScheduleType.Sequential
         if scope is None:
@@ -1522,6 +1562,8 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         #######################################################################
         # Generate actual program body
 
+        if is_top_level:
+            self.function_pointers = self._hoist_persistent_pointers(sdfg, callsite_stream)
         # Printed expressions type each symbol by this SDFG's declaration, not by the object found in the expression. A
         # complex interstate scalar is no symbol (symbols are real), so it is left out.
         symbol_types = {
@@ -1529,6 +1571,9 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         }
         with symbolic.serialization_symbol_dtypes(symbol_types, inherit=True):
             states_generated = self.generate_states(sdfg, global_stream, callsite_stream)
+        if is_top_level:
+            # Code generated from here on (e.g., deallocation in the exit function) uses the state struct
+            self.function_pointers = {}
 
         #######################################################################
 

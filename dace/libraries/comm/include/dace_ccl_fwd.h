@@ -5,10 +5,10 @@
 // the translation units that only see the struct (the GPU code), which then need neither NCCL nor MPI.
 namespace dace {
 
-namespace comm {
+    namespace comm {
 
-class NcclContext;
+        class NcclContext;
 
-}  // namespace comm
+    }  // namespace comm
 
 }  // namespace dace

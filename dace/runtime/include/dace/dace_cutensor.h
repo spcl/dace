@@ -26,41 +26,42 @@
 #include <optional>
 
 namespace dace {
-namespace linalg {
+    namespace linalg {
 
-static void CheckCuTensorError(cutensorStatus_t const& status) {
-  if (status != CUTENSOR_STATUS_SUCCESS) {
-    throw std::runtime_error("cuTENSOR failed with error code: " +
-                             std::string(cutensorGetErrorString(status)));
-  }
-}
+        static void CheckCuTensorError(cutensorStatus_t const &status) {
+            if (status != CUTENSOR_STATUS_SUCCESS) {
+                throw std::runtime_error("cuTENSOR failed with error code: " +
+                                         std::string(cutensorGetErrorString(status)));
+            }
+        }
 
-static cutensorHandle_t CreateCuTensorHandle() {
-  cutensorHandle_t handle;
-  CheckCuTensorError(cutensorCreate(&handle));
-  return handle;
-}
+        static cutensorHandle_t CreateCuTensorHandle() {
+            cutensorHandle_t handle;
+            CheckCuTensorError(cutensorCreate(&handle));
+            return handle;
+        }
 
-class CuTensorHandle {
- public:
-  CuTensorHandle() = default;
-  CuTensorHandle(CuTensorHandle const&) = delete;
+        class CuTensorHandle {
+        public:
+            CuTensorHandle() = default;
+            CuTensorHandle(CuTensorHandle const &) = delete;
 
-  cutensorHandle_t& Get() {
-    if (!handle_) {
-      handle_ = CreateCuTensorHandle();
-    }
-    return *handle_;
-  }
+            cutensorHandle_t &Get() {
+                if (!handle_) {
+                    handle_ = CreateCuTensorHandle();
+                }
+                return *handle_;
+            }
 
-  ~CuTensorHandle() {
-    if (handle_) cutensorDestroy(*handle_);
-  }
+            ~CuTensorHandle() {
+                if (handle_)
+                    cutensorDestroy(*handle_);
+            }
 
-  CuTensorHandle& operator=(CuTensorHandle const&) = delete;
+            CuTensorHandle &operator=(CuTensorHandle const &) = delete;
 
-  std::optional<cutensorHandle_t> handle_;
-};
+            std::optional<cutensorHandle_t> handle_;
+        };
 
-}  // namespace linalg
+    }  // namespace linalg
 }  // namespace dace

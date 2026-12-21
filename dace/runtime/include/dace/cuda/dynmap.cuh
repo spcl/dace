@@ -14,13 +14,18 @@ namespace dace {
     namespace dynmap_warp {
 #if defined(__HIPCC__)
         __device__ __forceinline__ unsigned long long ballot(bool predicate) { return __ballot(predicate); }
-        template <typename T> __device__ __forceinline__ T shfl(T value, int lane) { return __shfl(value, lane); }
-        template <typename T> __device__ __forceinline__ T shfl_up(T value, unsigned int delta) {
+        template <typename T>
+        __device__ __forceinline__ T shfl(T value, int lane) {
+            return __shfl(value, lane);
+        }
+        template <typename T>
+        __device__ __forceinline__ T shfl_up(T value, unsigned int delta) {
             return __shfl_up(value, delta);
         }
         __device__ __forceinline__ int first_lane(unsigned long long mask) { return __ffsll(mask) - 1; }
         // A value the whole wavefront agrees on, in a scalar register: atomics to an address derived from it combine
-        template <typename T> __device__ __forceinline__ T uniform(T value) {
+        template <typename T>
+        __device__ __forceinline__ T uniform(T value) {
             if constexpr (sizeof(T) == 8) {
                 const unsigned long long bits = static_cast<unsigned long long>(value);
                 const unsigned int lo = __builtin_amdgcn_readfirstlane(static_cast<unsigned int>(bits));
@@ -32,19 +37,24 @@ namespace dace {
         }
 #else
         __device__ __forceinline__ unsigned int ballot(bool predicate) { return __ballot_sync(0xffffffffu, predicate); }
-        template <typename T> __device__ __forceinline__ T shfl(T value, int lane) {
+        template <typename T>
+        __device__ __forceinline__ T shfl(T value, int lane) {
             return __shfl_sync(0xffffffffu, value, lane);
         }
-        template <typename T> __device__ __forceinline__ T shfl_up(T value, unsigned int delta) {
+        template <typename T>
+        __device__ __forceinline__ T shfl_up(T value, unsigned int delta) {
             return __shfl_up_sync(0xffffffffu, value, delta);
         }
         __device__ __forceinline__ int first_lane(unsigned int mask) { return __ffs(mask) - 1; }
-        template <typename T> __device__ __forceinline__ T uniform(T value) { return value; }
+        template <typename T>
+        __device__ __forceinline__ T uniform(T value) {
+            return value;
+        }
 #endif
     }  // namespace dynmap_warp
 
     // The state types of a dynamic map: the same for every chunk and schedule, so the maps of a kernel share one state
-    template<bool FINE_GRAINED, int BLOCK_SIZE, int WARP_SIZE, typename INDEX_TYPE>
+    template <bool FINE_GRAINED, int BLOCK_SIZE, int WARP_SIZE, typename INDEX_TYPE>
     struct DynamicMapState {
 #if defined(__HIPCC__)
         static constexpr bool LISTED = false;
@@ -113,11 +123,12 @@ namespace dace {
      * owner by shuffles instead, as their lists would not fit in shared memory. Every thread of the block takes every
      * step, out-of-range threads with an empty range. A body may not synchronize.
      */
-    template<bool FINE_GRAINED, int BLOCK_SIZE, int WARP_SIZE = 32, typename INDEX_TYPE = int32_t, int CHUNK = 0,
-             bool GUIDED = false>
+    template <bool FINE_GRAINED, int BLOCK_SIZE, int WARP_SIZE = 32, typename INDEX_TYPE = int32_t, int CHUNK = 0,
+              bool GUIDED = false>
     struct DynamicMap {
         static_assert(CHUNK >= 0, "The chunk of a dynamic map is a number of round widths, at least 0");
-        static_assert(BLOCK_SIZE % WARP_SIZE == 0, "The block size of a dynamic map must be a multiple of the warp size");
+        static_assert(BLOCK_SIZE % WARP_SIZE == 0,
+                      "The block size of a dynamic map must be a multiple of the warp size");
 
         using state = DynamicMapState<FINE_GRAINED, BLOCK_SIZE, WARP_SIZE, INDEX_TYPE>;
         static constexpr bool LISTED = state::LISTED;
@@ -129,8 +140,9 @@ namespace dace {
             return cursor_type{start, end - start, src, 0, 0, 0, 0, false};
         }
 
-        /// Starts the block rounds with no owner (the highest thread id is ``BLOCK_SIZE - 1``); a block barrier follows.
-        __device__ static void reset(shared_type& s) {
+        /// Starts the block rounds with no owner (the highest thread id is ``BLOCK_SIZE - 1``); a block barrier
+        /// follows.
+        __device__ static void reset(shared_type &s) {
             if (threadIdx.x == 0) {
                 s.tb.owner = BLOCK_SIZE;
             }
@@ -138,7 +150,7 @@ namespace dace {
 
         /// Every thread with at least ``BLOCK_SIZE`` iterations left competes for the block round; a block barrier
         /// follows.
-        __device__ static void block_elect(shared_type& s, const cursor_type& c) {
+        __device__ static void block_elect(shared_type &s, const cursor_type &c) {
             if (c.local_size >= BLOCK_SIZE) {
                 s.tb.owner = threadIdx.x;
             }
@@ -146,7 +158,7 @@ namespace dace {
 
         /// Whether a thread won the block round (the same for the whole block); the winner publishes its range, which
         /// ``block_take`` reads after a block barrier.
-        __device__ static bool block_claim(shared_type& s, cursor_type& c) {
+        __device__ static bool block_claim(shared_type &s, cursor_type &c) {
             const INDEX_TYPE owner = s.tb.owner;
             c.won = owner == static_cast<INDEX_TYPE>(threadIdx.x);
             if (c.won) {
@@ -162,8 +174,8 @@ namespace dace {
 
         /// The batch of this thread of the published range; the winner resets the owner, which every thread read
         /// before the barrier. A block barrier follows, before the next election.
-        __device__ static void block_take(shared_type& s, cursor_type& c, INDEX_TYPE& src, INDEX_TYPE& first,
-                                          INDEX_TYPE& count, INDEX_TYPE& stride) {
+        __device__ static void block_take(shared_type &s, cursor_type &c, INDEX_TYPE &src, INDEX_TYPE &first,
+                                          INDEX_TYPE &count, INDEX_TYPE &stride) {
             src = dynmap_warp::uniform(s.tb.src);
             const INDEX_TYPE start = dynmap_warp::uniform(s.tb.start), size = dynmap_warp::uniform(s.tb.size);
             if (c.won) {
@@ -175,8 +187,8 @@ namespace dace {
         /// The batch of this thread of the next range of its warp of at least a warp of iterations, or false (for the
         /// whole warp) and an empty batch if none is left; then, fine-grained, the warp lists its remaining items,
         /// which a warp barrier publishes on CUDA.
-        __device__ static bool warp_round(shared_type& s, cursor_type& c, INDEX_TYPE& src, INDEX_TYPE& first,
-                                          INDEX_TYPE& count, INDEX_TYPE& stride) {
+        __device__ static bool warp_round(shared_type &s, cursor_type &c, INDEX_TYPE &src, INDEX_TYPE &first,
+                                          INDEX_TYPE &count, INDEX_TYPE &stride) {
             const INDEX_TYPE lane = threadIdx.x % WARP_SIZE;
             // find a thread that has at least a warp of jobs
             const auto mask = dynmap_warp::ballot(c.local_size >= WARP_SIZE);
@@ -201,8 +213,8 @@ namespace dace {
 
         /// The remaining iterations: fine-grained, one round of one iteration per thread of the warp, true while
         /// more follow (for the whole warp); otherwise the thread's own range, at once.
-        __device__ static bool thread_round(shared_type& s, cursor_type& c, INDEX_TYPE& src, INDEX_TYPE& first,
-                                            INDEX_TYPE& count) {
+        __device__ static bool thread_round(shared_type &s, cursor_type &c, INDEX_TYPE &src, INDEX_TYPE &first,
+                                            INDEX_TYPE &count) {
             if constexpr (LISTED) {
                 // The warp's remaining items, listed in shared memory by ``fine_grained_ranges``
                 const INDEX_TYPE item = c.next + threadIdx.x % WARP_SIZE;
@@ -254,14 +266,14 @@ namespace dace {
 
         // The iterations ``offset, offset + width, ...`` of a range of ``size`` iterations from ``start``
         __device__ static void batch(INDEX_TYPE start, INDEX_TYPE size, INDEX_TYPE offset, INDEX_TYPE width,
-                                     INDEX_TYPE& first, INDEX_TYPE& count, INDEX_TYPE& stride) {
+                                     INDEX_TYPE &first, INDEX_TYPE &count, INDEX_TYPE &stride) {
             first = start + offset;
             count = offset < size ? (size - offset + width - 1) / width : 0;
             stride = width;
         }
 
         // The prefix sum of the warp's remaining items, up to and including this thread's, and on CUDA their lists
-        __device__ static void fine_grained_ranges(shared_type& s, cursor_type& c, INDEX_TYPE lane) {
+        __device__ static void fine_grained_ranges(shared_type &s, cursor_type &c, INDEX_TYPE lane) {
             INDEX_TYPE prefix = c.local_size;
             for (int delta = 1; delta < WARP_SIZE; delta *= 2) {
                 const INDEX_TYPE tmp = dynmap_warp::shfl_up(prefix, delta);
@@ -283,6 +295,6 @@ namespace dace {
     };  // struct DynamicMap
 }  // namespace dace
 
-#endif // __CUDACC__ || __HIPCC__
+#endif  // __CUDACC__ || __HIPCC__
 
-#endif // __DACE_DYNMAP_CUH
+#endif  // __DACE_DYNMAP_CUH
