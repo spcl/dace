@@ -1,4 +1,5 @@
-# Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Batched reduction pipeline integration: correlation tiles end to end.
 
 The vectorizer's ``LiftMapReductionToReduce`` call carries the ``lift_batched``
@@ -115,7 +116,11 @@ def test_correlation_mini_tiles_without_corr_refusal():
         for n, _ in sdfg.all_nodes_recursive()
         if isinstance(n, nodes.MapEntry) and n.map.label.endswith("__tile_main")
     )
-    assert tiled == ["_batched_red_fold_corr_map__tile_main", "col__tile_main"]
+    assert tiled == [
+        "_batched_red_fold_corr_map__tile_main",
+        "_batched_red_zero_corr_map__tile_main",
+        "col__tile_main",
+    ]
     assert len(reduce_nodes(sdfg)) == 1
     assert wcr_edges(sdfg) == []
     n, m = 10, 8

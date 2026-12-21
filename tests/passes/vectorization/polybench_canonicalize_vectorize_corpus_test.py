@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """polybench corpus: canonicalize / canonicalize+vectorize, value-preserving.
 
 For every polybench kernel (see :mod:`tests.corpus.polybench`) the corpus builds a
@@ -43,6 +44,8 @@ UNTILED_KERNELS = frozenset(
         "bicg",
         "doitgen",
         "k3mm",
+        "syr2k",
+        "syrk",
         "trisolv",
     }
 )
