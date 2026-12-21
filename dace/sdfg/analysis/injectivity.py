@@ -159,21 +159,19 @@ def wrapped_write_is_injective(
     :param facts: what holds where the write runs.
     :returns: ``True`` only on a proof.
     """
-    begin, end, _step = lane_range
+    begin, end = lane_range[0], lane_range[1]
     if not isinstance(desc, dt.Array) or isinstance(desc, dt.View):
         return False
     extent = symbolic.simplify(end - begin + 1)
-    try:
-        for dim_begin, dim_end, _step in equalized_range(write_subset).ranges:
-            index = as_basic(dim_begin)
-            if dim_begin != dim_end or not isinstance(index, symbolic.py_mod) or index.atoms(symbolic.Subscript):
-                continue
-            argument, modulus = index.args
-            lane = next((sym for sym in index.free_symbols if str(sym) == lane_var), None)
-            if lane is None or lane in as_basic(modulus).free_symbols or sympy.diff(argument, lane) != 1:
-                continue
-            if symbolic.provably_le(extent, modulus, facts):
-                return True
-    except Exception:  # noqa: BLE001 -- a bound we cannot parse is not a bound we can prove
-        return False
+    for dim in equalized_range(write_subset).ranges:
+        dim_begin, dim_end = dim[0], dim[1]
+        index = as_basic(dim_begin)
+        if dim_begin != dim_end or not isinstance(index, symbolic.py_mod) or index.atoms(symbolic.Subscript):
+            continue
+        argument, modulus = index.args
+        lane = next((sym for sym in index.free_symbols if str(sym) == lane_var), None)
+        if lane is None or lane in as_basic(modulus).free_symbols or sympy.diff(argument, lane) != 1:
+            continue
+        if symbolic.provably_le(extent, modulus, facts):
+            return True
     return False
