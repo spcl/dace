@@ -3,7 +3,7 @@
 
 import math
 
-from dace import dtypes, subsets, symbolic
+from dace import data, dtypes, subsets, symbolic
 from dace.memlet import Memlet
 from dace.properties import make_properties
 from dace.sdfg import SDFG, SDFGState, nodes
@@ -94,19 +94,22 @@ class MapFlattening(transformation.SingleStateTransformation):
             desc = sdfg.arrays[name]
             view = None
             if container.needs_view:
-                desc = planner.flattened_descriptor(desc, container.merged)
+                desc = data.View.view(planner.flattened_descriptor(desc, container.merged))
                 view = sdfg.add_datadesc(f"{name.replace('.', '_')}_flat", desc, find_new_name=True)
                 for edge in _boundary_edges(graph, entry, name):
                     _add_view_node(graph, edge, name, view, container.merged, desc)
             for access in container.accesses:
-                access.subset = planner.flattened_subset(access, container.merged, plan.groups, flat_params, desc.shape)
-                if view is not None and not access.uses_other_subset:
-                    access.edge.data.data = view
-                merged_params = {p for group in plan.groups for p in group.params}
-                if merged_params & {str(s) for s in symbolic.pystr_to_symbolic(access.edge.data.volume).free_symbols}:
-                    access.edge.data.volume = access.subset.num_elements()
+                subset = planner.flattened_subset(access, container.merged, plan.groups, flat_params, desc.shape)
+                access.set_subset(subset, view or name)
+            if container.needs_view:
+                for frame, connector in container.connectors:
+                    arrays = frame.node.sdfg.arrays
+                    arrays[connector] = planner.flattened_descriptor(arrays[connector], container.merged, frame)
 
         _flatten_map(sdfg, graph, entry, plan.groups, flat_names)
+        merged_params = {p for group in plan.groups for p in group.params}
+        for frame in reversed(plan.frames):
+            frame.remove_symbols(merged_params)
         return entry
 
 
@@ -131,7 +134,7 @@ def _add_view_node(
     is_read = isinstance(edge.dst, nodes.MapEntry)
     memlet = edge.data
     # What the map as a whole accesses, in the dimensions of the view
-    access = planner.ContainerAccess(edge, uses_other_subset=memlet.data != name, is_leaf=False)
+    access = planner.MemletAccess(edge, memlet.data != name, planner.SymbolFrame(), is_leaf=False)
     subset = subsets.Range.from_array(view_desc)
     if isinstance(access.subset, subsets.Range):
         subset = planner.flattened_subset(access, merged, [], [], view_desc.shape)

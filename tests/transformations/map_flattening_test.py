@@ -468,6 +468,211 @@ def test_nested_maps():
     assert np.array_equal(B, A + 1)
 
 
+def test_structure_member():
+    """Members of structures are used through views, which can be viewed again."""
+    struct = data.Structure(dict(x=dace.float64[M, N]), name="FlattenStructure")
+    sdfg = dace.SDFG("flatten_structure")
+    sdfg.add_datadesc("S", struct)
+    sdfg.add_array("B", [M, N], dace.float64)
+    sdfg.add_view("vx", [M, N], dace.float64)
+    state = sdfg.add_state()
+    view = state.add_access("vx")
+    state.add_edge(state.add_read("S"), None, view, "views", dace.Memlet.from_array("S.x", struct.members["x"]))
+    state.add_mapped_tasklet(
+        "compute",
+        dict(i="0:M", j="0:N"),
+        {"a": dace.Memlet("vx[i, j]")},
+        "b = a + 1",
+        {"b": dace.Memlet("B[i, j]")},
+        input_nodes={"vx": view},
+        external_edges=True,
+    )
+    assert sdfg.apply_transformations(MapFlattening) == 1
+    assert _map_entry(sdfg).map.params == ["i_j"]
+    A, B = np.random.rand(4, 5), np.zeros([4, 5])
+    argument = struct.dtype._typeclass.as_ctypes()(x=A.__array_interface__["data"][0])
+    sdfg(S=argument, B=B, M=4, N=5)
+    assert np.array_equal(B, A + 1)
+
+
+def test_container_array():
+    """An array of pointers to arrays, whose own dimensions are merged."""
+    sdfg = dace.SDFG("flatten_container_array")
+    sdfg.add_datadesc("A", data.ContainerArray(data.Array(dace.float64, [K]), [M, N]))
+    sdfg.add_array("B", [M, N, K], dace.float64)
+    sdfg.add_view("va", [K], dace.float64)
+    state = sdfg.add_state()
+    entry, map_exit = state.add_map("containers", dict(i="0:M", j="0:N"))
+    inner_entry, inner_exit = state.add_map("elements", dict(k="0:K"))
+    tasklet = state.add_tasklet("compute", {"a"}, {"b"}, "b = a + 1")
+    view = state.add_access("va")
+    state.add_memlet_path(state.add_read("A"), entry, view, dst_conn="views", memlet=dace.Memlet("A[i, j]"))
+    state.add_memlet_path(view, inner_entry, tasklet, dst_conn="a", memlet=dace.Memlet("va[k]"))
+    state.add_memlet_path(
+        tasklet, inner_exit, map_exit, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i, j, k]")
+    )
+    MapFlattening.apply_to(sdfg, map_entry=entry)
+    sdfg.validate()
+    assert entry.map.params == ["i_j"]
+    A, B = np.random.rand(4, 5, 6), np.zeros([4, 5, 6])
+    pointers = np.array([[A[i, j].ctypes.data for j in range(5)] for i in range(4)], dtype=np.uintp)
+    sdfg(A=pointers, B=B, M=4, N=5, K=6)
+    assert np.array_equal(B, A + 1)
+
+
+def test_reference():
+    sdfg = dace.SDFG("flatten_reference")
+    sdfg.add_array("A", [M, N], dace.float64)
+    sdfg.add_array("B", [M, N], dace.float64)
+    sdfg.add_reference("ref", [M, N], dace.float64)
+    first = sdfg.add_state()
+    first.add_edge(first.add_read("A"), None, first.add_write("ref"), "set", dace.Memlet("A[0:M, 0:N]"))
+    state = sdfg.add_state_after(first)
+    state.add_mapped_tasklet(
+        "compute",
+        dict(i="0:M", j="0:N"),
+        {"a": dace.Memlet("ref[i, j]")},
+        "b = a + 1",
+        {"b": dace.Memlet("B[i, j]")},
+        external_edges=True,
+    )
+    _check(sdfg, ["i_j"], dict(A=np.random.rand(4, 5), B=np.zeros([4, 5]), M=4, N=5), ["B"], 2)
+
+
+def _nested_sdfg(name, inputs, outputs, symbol_mapping, fill, containers):
+    """An SDFG with a map over ``i, j`` around a nested SDFG that ``fill`` creates the contents of."""
+    sdfg = dace.SDFG(name)
+    state = sdfg.add_state()
+    nsdfg = dace.SDFG("nested")
+    for container, desc in containers.items():
+        sdfg.add_datadesc(container, copy.deepcopy(desc))
+        nsdfg.add_datadesc(container, copy.deepcopy(desc))
+    for symbol in {"M", "N", "K"} - sdfg.symbols.keys():
+        sdfg.add_symbol(symbol, dace.int32)
+    for symbol in ({"M", "N", "K"} | symbol_mapping.keys()) - nsdfg.symbols.keys():
+        nsdfg.add_symbol(symbol, dace.int32)
+    fill(nsdfg)
+    entry, map_exit = state.add_map("compute", dict(i="0:M", j="0:N"))
+    mapping = {s: s for s in ("M", "N", "K")}
+    node = state.add_nested_sdfg(nsdfg, set(inputs), set(outputs), {**mapping, **symbol_mapping})
+    for container in inputs:
+        memlet = dace.Memlet.from_array(container, containers[container])
+        state.add_memlet_path(state.add_read(container), entry, node, dst_conn=container, memlet=memlet)
+    for container in outputs:
+        memlet = dace.Memlet.from_array(container, containers[container])
+        state.add_memlet_path(node, map_exit, state.add_write(container), src_conn=container, memlet=memlet)
+    return sdfg
+
+
+def test_nested_sdfg_loop():
+    """Accesses in a nested SDFG use mapped and internal symbols."""
+
+    def fill(nsdfg):
+        # The row of the nested SDFG is offset from that of the map
+        loop = dace.sdfg.state.LoopRegion("loop", "k < K", "k", "k = 0", "k = k + 1")
+        nsdfg.add_node(loop, is_start_block=True)
+        state = loop.add_state("body", is_start_block=True)
+        tasklet = state.add_tasklet("compute", {"a", "c"}, {"b"}, "b = a + c")
+        state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[row - 1, j, k]"))
+        state.add_edge(state.add_read("C"), None, tasklet, "c", dace.Memlet("C[k]"))
+        state.add_edge(tasklet, "b", state.add_write("B"), None, dace.Memlet("B[row - 1, j, k]"))
+
+    array = data.Array(dace.float64, [M, N, K])
+    sdfg = _nested_sdfg(
+        "flatten_nested_loop",
+        ["A", "C"],
+        ["B"],
+        {"row": "i + 1", "j": "j"},
+        fill,
+        {"A": array, "B": array, "C": data.Array(dace.float64, [K])},
+    )
+    arguments = dict(A=np.random.rand(4, 5, 6), B=np.zeros([4, 5, 6]), C=np.random.rand(6), M=4, N=5, K=6)
+    _check(sdfg, ["i_j"], arguments, ["B"], 2)
+    node = next(n for n in sdfg.start_state.nodes() if isinstance(n, nodes.NestedSDFG))
+    assert not {"row", "i", "j"} & (node.symbol_mapping.keys() | node.sdfg.symbols.keys())
+
+
+def test_nested_sdfg_control_flow():
+    """Containers are read in interstate edges and conditions."""
+
+    def fill(nsdfg):
+        first = nsdfg.add_state("first", is_start_block=True)
+        conditional = dace.sdfg.state.ConditionalBlock("conditional")
+        nsdfg.add_node(conditional)
+        nsdfg.add_edge(first, conditional, dace.InterstateEdge(assignments={"mask": "I[i, j]"}))
+        branch = dace.sdfg.state.ControlFlowRegion("branch")
+        conditional.add_branch("mask > 0 and A[i, j, 1] > 0.25", branch)
+        state = branch.add_state("body", is_start_block=True)
+        tasklet = state.add_tasklet("compute", {"a"}, {"b"}, "b = a + 1")
+        state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[i, j, 0]"))
+        state.add_edge(tasklet, "b", state.add_write("B"), None, dace.Memlet("B[i, j]"))
+
+    sdfg = _nested_sdfg(
+        "flatten_nested_control_flow",
+        ["A", "I"],
+        ["B"],
+        {"i": "i", "j": "j"},
+        fill,
+        {
+            "A": data.Array(dace.float64, [M, N, K]),
+            "B": data.Array(dace.float64, [M, N]),
+            "I": data.Array(dace.int32, [M, N]),
+        },
+    )
+    rng = np.random.default_rng(0)
+    arguments = dict(A=rng.random([4, 5, 6]), B=np.zeros([4, 5]), I=rng.integers(0, 2, [4, 5], np.int32), M=4, N=5, K=6)
+    _check(sdfg, ["i_j"], arguments, ["B"], 3)
+
+
+def test_two_levels_of_nested_sdfgs():
+    """The accesses are two nested SDFGs away from the map."""
+    array = data.Array(dace.float64, [M, N])
+
+    def fill(nsdfg):
+        innermost = dace.SDFG("innermost")
+        for container in ("A", "B"):
+            innermost.add_datadesc(container, copy.deepcopy(array))
+        for symbol in {"M", "N", "p", "q"} - innermost.symbols.keys():
+            innermost.add_symbol(symbol, dace.int32)
+        inner_state = innermost.add_state()
+        tasklet = inner_state.add_tasklet("compute", {"a"}, {"b"}, "b = a + 1")
+        inner_state.add_edge(inner_state.add_read("A"), None, tasklet, "a", dace.Memlet("A[p, q]"))
+        inner_state.add_edge(tasklet, "b", inner_state.add_write("B"), None, dace.Memlet("B[p, q]"))
+        state = nsdfg.add_state()
+        node = state.add_nested_sdfg(innermost, {"A"}, {"B"}, {"M": "M", "N": "N", "p": "x", "q": "y"})
+        state.add_edge(state.add_read("A"), None, node, "A", dace.Memlet("A[0:M, 0:N]"))
+        state.add_edge(node, "B", state.add_write("B"), None, dace.Memlet("B[0:M, 0:N]"))
+
+    sdfg = _nested_sdfg("flatten_two_levels", ["A"], ["B"], {"x": "i", "y": "j"}, fill, {"A": array, "B": array})
+    _check(sdfg, ["i_j"], dict(A=np.random.rand(4, 5), B=np.zeros([4, 5]), M=4, N=5, K=1), ["B"], 2)
+
+
+@pytest.mark.parametrize("use", ("tasklet", "condition", "assignment", "indirection"))
+def test_nested_sdfg_refused(use):
+    """The nested SDFG uses the map parameters for more than indexing."""
+    array = data.Array(dace.float64, [M, N])
+
+    def fill(nsdfg):
+        first = nsdfg.add_state("first", is_start_block=True)
+        state = nsdfg.add_state("second")
+        edge = {
+            "tasklet": dace.InterstateEdge(),
+            "condition": dace.InterstateEdge("i > 1"),
+            "assignment": dace.InterstateEdge(assignments={"other": "j + 1"}),
+            "indirection": dace.InterstateEdge(assignments={"other": "A[I[i, j], j]"}),
+        }[use]
+        nsdfg.add_edge(first, state, edge)
+        tasklet = state.add_tasklet("compute", {"a"}, {"b"}, "b = a + i" if use == "tasklet" else "b = a")
+        state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[i, j]"))
+        state.add_edge(tasklet, "b", state.add_write("B"), None, dace.Memlet("B[i, j]"))
+
+    containers = {"A": array, "B": array, "I": data.Array(dace.int32, [M, N])}
+    sdfg = _nested_sdfg("flatten_nested_refused", ["A", "I"], ["B"], {"i": "i", "j": "j"}, fill, containers)
+    sdfg.validate()
+    assert not _plan(sdfg).applicable
+    assert sdfg.apply_transformations(MapFlattening) == 0
+
+
 def test_collapse():
     array = data.Array(dace.float64, [M, N])
     sdfg = _elementwise_sdfg(
@@ -604,6 +809,14 @@ if __name__ == "__main__":
     test_view_input()
     test_copy_within_scope()
     test_nested_maps()
+    test_structure_member()
+    test_container_array()
+    test_reference()
+    test_nested_sdfg_loop()
+    test_nested_sdfg_control_flow()
+    test_two_levels_of_nested_sdfgs()
+    for use in ("tasklet", "condition", "assignment", "indirection"):
+        test_nested_sdfg_refused(use)
     test_collapse()
     test_gpu_block_size("ij", [32, 4, 1], ["ij"], [128, 1, 1])
     test_gpu_block_size_of_thread_block_maps()

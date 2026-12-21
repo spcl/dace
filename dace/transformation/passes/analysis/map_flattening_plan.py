@@ -16,38 +16,206 @@ gaps (e.g., a map over the interior of an array).
 
 At least one access has to depend on a merged pair. Apart from being the reason to flatten, this means that the merged
 index spans no more values than the offsets that the original program computed, so it needs no wider integer type.
+
+Nested SDFGs in the scope address the same containers, so their accesses (in memlets, interstate edges and conditions)
+take part in the analysis, restated in the symbols of the SDFG that contains the map (see :class:`SymbolFrame`).
 """
 
+import ast
 import copy
 import re
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 import sympy
 
 from dace import data, dtypes, subsets, symbolic
+from dace.frontend.python import astutils
 from dace.memlet import Memlet
+from dace.properties import CodeBlock
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.state import LoopRegion
+from dace.utils import find_new_name
 
 
-@dataclass
+class SymbolFrame:
+    """
+    Restates expressions between the symbols of the SDFG that contains a map and those of an SDFG nested in its scope.
+
+    Symbols that are defined within a nested SDFG (e.g., loop variables) have no meaning outside of it. They become
+    placeholders in outer expressions, which turn back into the original symbols on the way in.
+    """
+
+    _PLACEHOLDER = "__nested"
+
+    def __init__(self, node: nodes.NestedSDFG | None = None, parent: "SymbolFrame | None" = None):
+        """
+        :param node: The nested SDFG node, or ``None`` for the SDFG that contains the map.
+        :param parent: The frame of the SDFG that contains the node.
+        """
+        self.node = node
+        self.parent = parent
+        self.depth: int = 0 if parent is None else parent.depth + 1
+        self.local: set[str] = set()  #: Names that the nested SDFG defines or changes itself.
+        self._placeholders: dict[str, sympy.Symbol] = {}
+        if node is None:
+            return
+        for edge in node.sdfg.all_interstate_edges():
+            self.local |= edge.data.assignments.keys()
+        for region in node.sdfg.all_control_flow_regions():
+            if isinstance(region, LoopRegion) and region.loop_variable:
+                self.local.add(region.loop_variable)
+        for state in node.sdfg.states():
+            for scope_node in state.nodes():
+                if isinstance(scope_node, nodes.EntryNode):
+                    self.local |= scope_node.new_symbol_names(node.sdfg, state)
+
+    def outer_names(self, name: str) -> set[str]:
+        """The symbols of the outermost SDFG that define the value of a symbol that this frame receives."""
+        if self.node is None:
+            return {name}
+        if name not in self.node.symbol_mapping:
+            return set()
+        value = symbolic.pystr_to_symbolic(self.node.symbol_mapping[name])
+        return {outer for n in _names(value) for outer in self.parent.outer_names(n)}
+
+    def to_outer(self, expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
+        """Restates an expression of this frame in the symbols of the outermost SDFG."""
+        if self.node is None:
+            return expr
+        replacements = {}
+        for s in expr.free_symbols:
+            name = str(s)
+            if name.startswith(self._PLACEHOLDER):
+                continue
+            if name in self.node.symbol_mapping and name not in self.local:
+                replacements[s] = symbolic.pystr_to_symbolic(self.node.symbol_mapping[name])
+            else:
+                placeholder = f"{self._PLACEHOLDER}{self.depth}_{name}"
+                self._placeholders[placeholder] = s
+                replacements[s] = symbolic.symbol(placeholder)
+        return self.parent.to_outer(expr.xreplace(replacements))
+
+    def to_inner(self, expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
+        """Restates an expression of the outermost SDFG in the symbols of this frame, passing in missing symbols."""
+        if self.node is None:
+            return expr
+        expr = self.parent.to_inner(expr)
+        replacements = {}
+        for s in expr.free_symbols:
+            if str(s) in self._placeholders:
+                replacements[s] = self._placeholders[str(s)]
+            elif not str(s).startswith(self._PLACEHOLDER):
+                replacements[s] = self._receive(s)
+        return expr.xreplace(replacements)
+
+    def _receive(self, outer: sympy.Symbol) -> sympy.Symbol:
+        """The symbol of this frame that has the value of a symbol of the parent, added if there is none."""
+        sdfg, mapping = self.node.sdfg, self.node.symbol_mapping
+        for name, value in mapping.items():
+            if name in sdfg.symbols and name not in self.local:
+                value = symbolic.pystr_to_symbolic(value)
+                if value.is_Symbol and str(value) == str(outer):
+                    return symbolic.symbol(name, sdfg.symbols[name])
+        name = find_new_name(str(outer), sdfg.arrays.keys() | sdfg.symbols.keys() | mapping.keys() | self.local)
+        dtype = outer.dtype if isinstance(outer, symbolic.symbol) else symbolic.DEFAULT_SYMBOL_TYPE
+        sdfg.add_symbol(name, dtype)
+        mapping[name] = outer
+        return symbolic.symbol(name, dtype)
+
+    def remove_symbols(self, outer_params: set[str]):
+        """Stops passing in the symbols that depend on the given parameters of the outermost SDFG."""
+        for name in [n for n in self.node.symbol_mapping if self.outer_names(n) & outer_params]:
+            if name in self.node.sdfg.symbols:
+                self.node.sdfg.remove_symbol(name)
+            else:
+                del self.node.symbol_mapping[name]
+
+
 class ContainerAccess:
-    """One use of a data container by a memlet in a map scope."""
+    """One use of a data container in a map scope."""
 
-    edge: MultiConnectorEdge[Memlet]
-    uses_other_subset: bool  #: Whether the container is indexed by ``other_subset`` rather than ``subset``.
-    is_leaf: bool  #: Whether the memlet produces an address, rather than leading to an inner scope.
+    def __init__(self, frame: SymbolFrame, is_leaf: bool):
+        """
+        :param frame: The frame of the SDFG that the access is in.
+        :param is_leaf: Whether the access produces an address, rather than leading to an inner scope or nested SDFG.
+        """
+        self.frame = frame
+        self.is_leaf = is_leaf
 
     @property
-    def subset(self) -> subsets.Subset:
+    def subset(self) -> subsets.Subset | None:
+        """The accessed part of the container, in the symbols of the SDFG that the access is in."""
+        raise NotImplementedError
+
+    def set_subset(self, subset: subsets.Range, container: str):
+        """Changes the accessed part, and the container if the access is in the same SDFG as the map."""
+        raise NotImplementedError
+
+    def outer_ranges(self) -> list[tuple[symbolic.SymbolicType, ...]] | None:
+        """The accessed ranges in the symbols of the SDFG that contains the map (``None`` if over-approximated)."""
+        ranges = [tuple(r) for r in self.subset.ndrange()]
+        if any(isinstance(b, symbolic.SymExpr) for r in ranges for b in r):
+            return None
+        return [tuple(self.frame.to_outer(symbolic.pystr_to_symbolic(b)) for b in r) for r in ranges]
+
+    def __str__(self) -> str:
+        return str(self.subset)
+
+
+class MemletAccess(ContainerAccess):
+    """An access by a memlet."""
+
+    def __init__(
+        self, edge: MultiConnectorEdge[Memlet], uses_other_subset: bool, frame: SymbolFrame, is_leaf: bool = True
+    ):
+        """
+        :param uses_other_subset: Whether ``other_subset`` indexes the container, rather than ``subset``.
+        """
+        super().__init__(frame, is_leaf)
+        self.edge = edge
+        self.uses_other_subset = uses_other_subset
+
+    @property
+    def subset(self) -> subsets.Subset | None:
         return self.edge.data.other_subset if self.uses_other_subset else self.edge.data.subset
 
-    @subset.setter
-    def subset(self, value: subsets.Subset):
+    def set_subset(self, subset: subsets.Range, container: str):
+        memlet = self.edge.data
+        removed = _names(self.subset) - _names(subset)
         if self.uses_other_subset:
-            self.edge.data.other_subset = value
+            memlet.other_subset = subset
         else:
-            self.edge.data.subset = value
+            memlet.subset = subset
+            if self.frame.node is None:
+                memlet.data = container
+        if _names(symbolic.pystr_to_symbolic(memlet.volume)) & removed:
+            memlet.volume = subset.num_elements()
+
+
+class CodeAccess(ContainerAccess):
+    """A read in the code of an interstate edge or control flow region, e.g., in a condition."""
+
+    def __init__(self, subscript: ast.Subscript, sdfg: SDFG, commit: Callable[[], None], frame: SymbolFrame):
+        """
+        :param commit: Stores the code that contains the subscript after changing it in place.
+        """
+        super().__init__(frame, is_leaf=True)
+        self.subscript = subscript
+        self.commit = commit
+        name, ranges = astutils.subscript_to_slice(subscript, sdfg.arrays)
+        self.name = name
+        self._subset = subsets.Range(ranges)
+
+    @property
+    def subset(self) -> subsets.Subset | None:
+        return self._subset
+
+    def set_subset(self, subset: subsets.Range, container: str):
+        self._subset = subset
+        self.subscript.slice = astutils.slice_to_subscript(self.name, subset).slice
+        self.commit()
 
 
 @dataclass
@@ -76,6 +244,7 @@ class MergedDimensions:
     #: Merged dimension -> the factor of its index in the index of the merged dimension.
     factors: dict[int, symbolic.SymbolicType]
     base: int  #: The dimension with the smallest stride, which the merged dimension replaces.
+    group: DimensionGroup  #: A group of map dimensions that requires it.
 
 
 @dataclass
@@ -84,6 +253,8 @@ class ContainerPlan:
 
     accesses: list[ContainerAccess] = field(default_factory=list)
     merged: list[MergedDimensions] = field(default_factory=list)
+    #: Frames of the nested SDFGs that receive the container, and the name it has there.
+    connectors: list[tuple[SymbolFrame, str]] = field(default_factory=list)
 
     @property
     def needs_view(self) -> bool:
@@ -97,6 +268,7 @@ class MapFlatteningPlan:
     groups: list[DimensionGroup] = field(default_factory=list)  #: Sets of at least two dimensions to merge.
     containers: dict[str, ContainerPlan] = field(default_factory=dict)  #: Plans of the containers in the scope.
     refusals: dict[tuple[str, ...], str] = field(default_factory=dict)  #: Map parameters -> why they stay separate.
+    frames: list[SymbolFrame] = field(default_factory=list)  #: Nested SDFGs in the scope, outermost first.
 
     @property
     def applicable(self) -> bool:
@@ -166,17 +338,29 @@ def _coefficient(expr: sympy.Basic, name: str, params: set[str]) -> sympy.Basic 
 # ---------------------------------------------------------------------------------------------------------------------
 # Accesses and other uses of map parameters
 # ---------------------------------------------------------------------------------------------------------------------
-def _scope_tree(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> list[tuple[MultiConnectorEdge[Memlet], bool]]:
-    """The edges that carry the data of ``edge`` from a map entry (or to a map exit) further into its scope, and whether
-    each of them is a leaf."""
+def _is_dynamic_input(edge: MultiConnectorEdge[Memlet]) -> bool:
+    """Whether an edge defines a dynamic map range."""
+    return isinstance(edge.dst, nodes.EntryNode) and bool(edge.dst_conn) and not edge.dst_conn.startswith("IN_")
+
+
+def _reads_into_scope(edge: MultiConnectorEdge[Memlet], name: str) -> bool:
+    """Whether the outermost edge of a memlet tree reads the container, rather than writing to it."""
+    if isinstance(edge.src, nodes.AccessNode):
+        return edge.src.data == name
+    return isinstance(edge.src, nodes.EntryNode)
+
+
+def _scope_tree(
+    state: SDFGState, edge: MultiConnectorEdge[Memlet], is_read: bool
+) -> list[tuple[MultiConnectorEdge[Memlet], bool]]:
+    """The edges that carry the data of ``edge`` further into inner scopes, and whether each of them is a leaf."""
     result, pending = [], [edge]
-    into_scope = isinstance(edge.src, nodes.EntryNode)
     while pending:
         e = pending.pop()
         children = []
-        if into_scope and isinstance(e.dst, nodes.EntryNode) and e.dst_conn and e.dst_conn.startswith("IN_"):
+        if is_read and isinstance(e.dst, nodes.EntryNode) and e.dst_conn and e.dst_conn.startswith("IN_"):
             children = list(state.out_edges_by_connector(e.dst, "OUT_" + e.dst_conn[3:]))
-        elif not into_scope and isinstance(e.src, nodes.ExitNode):
+        elif not is_read and isinstance(e.src, nodes.ExitNode) and e.src_conn:
             children = list(state.in_edges_by_connector(e.src, "IN_" + e.src_conn[4:]))
         result.append((e, not children))
         pending.extend(children)
@@ -194,79 +378,180 @@ class _ScopeAnalysis:
     """Collects the accesses in a map scope and the parameters that are used for anything but indexing."""
 
     def __init__(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry):
-        self.sdfg = sdfg
-        self.state = state
-        self.map_entry = map_entry
         self.params = set(map_entry.map.params)
         self.containers: dict[str, ContainerPlan] = {}
         self.pinned: dict[str, str] = {}  #: Map parameter -> why it has to remain a parameter.
         self.fixed: dict[str, str] = {}  #: Container -> why a view cannot replace it.
-        self._collect()
+        self.frames: list[SymbolFrame] = []
 
-    def _pin(self, names: set[str], reason: str):
-        for name in names & self.params:
-            self.pinned.setdefault(name, reason)
-
-    def _collect(self):
-        state, entry = self.state, self.map_entry
-        map_exit = state.exit_node(entry)
-        for bounds in entry.map.range.ranges:
+        for bounds in map_entry.map.range.ranges:
             for bound in bounds:
-                self._pin(_names(bound), "it defines the range of another dimension")
+                self._pin(_names(bound), SymbolFrame(), "it defines the range of another dimension")
 
-        tracked: set[tuple[int, bool]] = set()
-        boundary = [e for e in state.out_edges(entry) if e.src_conn and not e.data.is_empty()]
-        boundary += [e for e in state.in_edges(map_exit) if e.dst_conn and not e.data.is_empty()]
+        trees = []
+        boundary = [e for e in state.out_edges(map_entry) if e.src_conn]
+        boundary += [e for e in state.in_edges(state.exit_node(map_entry)) if e.dst_conn]
         for edge in boundary:
-            self._collect_tree(edge, tracked)
+            name = None if edge.data.is_empty() else outer_container(state, edge)
+            if name is not None and isinstance(sdfg.arrays[name], data.Array):
+                trees.append((edge, name, name))
+        scope = state.scope_subgraph(map_entry)
+        inner_nodes = [n for n in scope.nodes() if n is not map_entry and n is not state.exit_node(map_entry)]
+        self._collect_graph(sdfg, state, inner_nodes, scope.edges(), trees, SymbolFrame())
 
-        scope = state.scope_subgraph(entry, include_entry=False, include_exit=False)
-        for node in scope.nodes():
-            self._collect_node(node)
-        for edge in state.scope_subgraph(entry).edges():
+    def _pin(self, names: Iterable[str], frame: SymbolFrame, reason: str):
+        """Marks the map parameters that define the given symbols of a frame."""
+        for name in names:
+            for param in frame.outer_names(name) & self.params:
+                self.pinned.setdefault(param, reason)
+
+    def _collect_graph(
+        self,
+        sdfg: SDFG,
+        state: SDFGState,
+        graph_nodes: list[nodes.Node],
+        edges: list[MultiConnectorEdge[Memlet]],
+        trees: list[tuple[MultiConnectorEdge[Memlet], str, str]],
+        frame: SymbolFrame,
+    ):
+        """
+        Collects accesses and uses in a scope or in a state of a nested SDFG.
+
+        :param trees: Outermost edges of memlet trees that carry a container, with its name in this SDFG and in the SDFG
+                      that contains the map.
+        """
+        tracked: set[tuple[int, bool]] = set()
+        connectors: dict[nodes.NestedSDFG, dict[str, str]] = {}
+        for boundary_edge, name, outer_name in trees:
+            plan = self.containers.setdefault(outer_name, ContainerPlan())
+            is_read = _reads_into_scope(boundary_edge, name)
+            for edge, is_leaf in _scope_tree(state, boundary_edge, is_read):
+                access = MemletAccess(edge, edge.data.data != name, frame, is_leaf)
+                if access.subset is None:
+                    self.fixed.setdefault(outer_name, "a memlet does not specify which part of the container it moves")
+                    continue
+                node, connector = (edge.dst, edge.dst_conn) if is_read else (edge.src, edge.src_conn)
+                if isinstance(node, nodes.AccessNode) and node.data == name:
+                    self.fixed.setdefault(outer_name, "the scope copies the container to itself")
+                elif isinstance(node, (nodes.EntryNode, nodes.ExitNode)) and is_leaf and not _is_dynamic_input(edge):
+                    self.fixed.setdefault(outer_name, "the scope accesses the container from within a map")
+                elif isinstance(node, nodes.NestedSDFG):
+                    inner = node.sdfg.arrays[connector]
+                    if inner.is_equivalent(sdfg.arrays[name], symbol_mapping=node.symbol_mapping):
+                        access.is_leaf = False
+                        connectors.setdefault(node, {})[connector] = outer_name
+                    else:
+                        self.fixed.setdefault(outer_name, "a nested SDFG uses another descriptor for the container")
+                tracked.add((id(edge), access.uses_other_subset))
+                plan.accesses.append(access)
+
+        for node in graph_nodes:
+            if isinstance(node, nodes.NestedSDFG):
+                self._collect_nested(node, SymbolFrame(node, frame), connectors.get(node, {}))
+            else:
+                self._collect_node(sdfg, node, frame)
+        for edge in edges:
             memlet = edge.data
             for subset, is_other in ((memlet.subset, False), (memlet.other_subset, True)):
-                if subset is not None and (id(edge), is_other) not in tracked:
-                    self._pin(_names(subset), f'it indexes "{memlet.data}" within the scope')
+                if (id(edge), is_other) not in tracked:
+                    self._pin(_names(subset), frame, f'it indexes "{memlet.data}" within the scope')
 
-    def _collect_tree(self, boundary_edge: MultiConnectorEdge[Memlet], tracked: set[tuple[int, bool]]):
-        name = outer_container(self.state, boundary_edge)
-        desc = self.sdfg.arrays[name] if name is not None else None
-        if not isinstance(desc, data.Array):
-            return  # Nothing to view in scalars, streams and structures; parameters in their memlets are pinned
-        plan = self.containers.setdefault(name, ContainerPlan())
-        for edge, is_leaf in _scope_tree(self.state, boundary_edge):
-            uses_other_subset = edge.data.data != name
-            access = ContainerAccess(edge, uses_other_subset, is_leaf)
-            inner = edge.dst if isinstance(boundary_edge.src, nodes.EntryNode) else edge.src
-            if isinstance(inner, nodes.AccessNode) and inner.data == name:
-                self.fixed.setdefault(name, "the scope copies the container to itself")
-            elif isinstance(inner, nodes.NestedSDFG):
-                self.fixed.setdefault(name, "a nested SDFG uses the container")
-            if access.subset is None:
-                self.fixed.setdefault(name, "a memlet does not specify which part of the container it moves")
-                continue
-            tracked.add((id(edge), uses_other_subset))
-            plan.accesses.append(access)
-
-    def _collect_node(self, node: nodes.Node):
+    def _collect_node(self, sdfg: SDFG, node: nodes.Node, frame: SymbolFrame):
         if isinstance(node, nodes.AccessNode):
-            symbols = {str(s) for s in node.desc(self.sdfg).used_symbols(all_symbols=True)}
-            self._pin(symbols, f'the size of "{node.data}" depends on it')
+            symbols = {str(s) for s in node.desc(sdfg).used_symbols(all_symbols=True)}
+            self._pin(symbols, frame, f'the size of "{node.data}" depends on it')
         elif isinstance(node, nodes.Tasklet):
             if node.language == dtypes.Language.Python:
                 symbols = set(node.free_symbols)
             else:  # Free symbols are only available for Python code
                 symbols = set(re.findall(r"\b[A-Za-z_]\w*\b", node.code.as_string or ""))
                 symbols -= node.in_connectors.keys() | node.out_connectors.keys()
-            self._pin(symbols, f'tasklet "{node.label}" uses it')
-        elif isinstance(node, nodes.NestedSDFG):
-            symbols = {
-                name for value in node.symbol_mapping.values() for name in _names(symbolic.pystr_to_symbolic(value))
-            }
-            self._pin(symbols, f'nested SDFG "{node.label}" uses it')
+            self._pin(symbols, frame, f'tasklet "{node.label}" uses it')
         else:
-            self._pin({str(s) for s in node.free_symbols}, f'node "{node.label}" uses it')
+            self._pin({str(s) for s in node.free_symbols}, frame, f'node "{node.label}" uses it')
+
+    def _collect_nested(self, node: nodes.NestedSDFG, frame: SymbolFrame, connectors: dict[str, str]):
+        """
+        :param connectors: The containers that the nested SDFG receives, and their names in the SDFG with the map.
+        """
+        self.frames.append(frame)
+        nsdfg = node.sdfg
+        self._pin(frame.local & node.symbol_mapping.keys(), frame, f'nested SDFG "{node.label}" changes it')
+        for connector, outer_name in connectors.items():
+            self.containers[outer_name].connectors.append((frame, connector))
+        for name, desc in nsdfg.arrays.items():
+            if desc.transient:
+                symbols = {str(s) for s in desc.used_symbols(all_symbols=True)}
+                self._pin(symbols, frame, f'the size of "{name}" depends on it')
+
+        for block in nsdfg.all_control_flow_blocks():
+            for code in block.get_meta_codeblocks():
+                self._collect_codeblock(code, nsdfg, frame, connectors)
+        for edge in nsdfg.all_interstate_edges():
+            self._collect_interstate_edge(edge.data, nsdfg, frame, connectors)
+
+        for state in nsdfg.states():
+            trees = []
+            for access_node in state.data_nodes():
+                if access_node.data in connectors:
+                    outer_name = connectors[access_node.data]
+                    trees += [
+                        (e, access_node.data, outer_name) for e in state.all_edges(access_node) if not e.data.is_empty()
+                    ]
+            self._collect_graph(nsdfg, state, state.nodes(), state.edges(), trees, frame)
+
+    def _collect_codeblock(self, code: CodeBlock, sdfg: SDFG, frame: SymbolFrame, connectors: dict[str, str]):
+        if code.language != dtypes.Language.Python:
+            self._pin(set(re.findall(r"\b[A-Za-z_]\w*\b", code.as_string or "")), frame, "control flow depends on it")
+            return
+
+        def commit():
+            code.code = statements
+
+        statements = code.code if isinstance(code.code, list) else [code.code]
+        self._collect_code(statements, sdfg, frame, connectors, commit)
+
+    def _collect_interstate_edge(self, edge, sdfg: SDFG, frame: SymbolFrame, connectors: dict[str, str]):
+        def commit_condition():
+            edge.condition = CodeBlock(condition)
+
+        condition = list(edge.condition.code)
+        self._collect_code(condition, sdfg, frame, connectors, commit_condition)
+        for symbol, value in edge.assignments.items():
+            tree = ast.parse(value).body
+
+            def commit_assignment(symbol=symbol, tree=tree):
+                edge.assignments = {**edge.assignments, symbol: astutils.unparse(tree[0]).strip()}
+
+            self._collect_code(tree, sdfg, frame, connectors, commit_assignment)
+
+    def _collect_code(
+        self,
+        statements: list[ast.AST],
+        sdfg: SDFG,
+        frame: SymbolFrame,
+        connectors: dict[str, str],
+        commit: Callable[[], None],
+    ):
+        """Collects the accesses and uses in the Python code of an interstate edge or control flow region."""
+        indexed: set[int] = set()  # Names that only occur in accesses
+        for statement in statements:
+            for node in ast.walk(statement):
+                if not isinstance(node, ast.Subscript) or not isinstance(node.value, ast.Name):
+                    continue
+                if node.value.id not in connectors:
+                    continue
+                if any(isinstance(n, (ast.Subscript, ast.Call)) for n in ast.walk(node.slice)):
+                    continue  # Indirect accesses are left as other uses of the container and the symbols
+                access = CodeAccess(node, sdfg, commit, frame)
+                self.containers[connectors[node.value.id]].accesses.append(access)
+                indexed |= {id(n) for n in ast.walk(node)}
+        for statement in statements:
+            for node in ast.walk(statement):
+                if isinstance(node, ast.Name) and id(node) not in indexed:
+                    self._pin({node.id}, frame, "control flow depends on it")
+                    if node.id in connectors:
+                        self.fixed.setdefault(connectors[node.id], "control flow uses the container indirectly")
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -286,7 +571,7 @@ def _merge_dimensions(
         if not access.is_leaf:
             continue
         for group in groups:
-            touched = {d for d, bounds in enumerate(access.subset.ndrange()) if _names(bounds[0]) & set(group.params)}
+            touched = {d for d, bounds in enumerate(access.outer_ranges()) if _names(bounds[0]) & set(group.params)}
             if len(touched) < 2:
                 continue
             for other in [c for c in components if c[0] & touched]:
@@ -307,7 +592,7 @@ def _merge_dimensions(
         for access in plan.accesses:
             if access.is_leaf and any(not _is_equal(access.subset.size()[d], 1) for d in dims):
                 return [], (group, "a memlet moves a range of a dimension that would be merged")
-        result.append(MergedDimensions(factors, base))
+        result.append(MergedDimensions(factors, base, group))
     return result, None
 
 
@@ -332,6 +617,7 @@ def plan_map_flattening(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry)
 
     scope = _ScopeAnalysis(sdfg, state, map_entry)
     plan.containers = scope.containers
+    plan.frames = scope.frames
     for param, reason in scope.pinned.items():
         plan.refusals[(param,)] = reason
     candidates = [p for p in params if p not in scope.pinned]
@@ -352,22 +638,19 @@ def plan_map_flattening(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry)
         for access in container.accesses:
             if not access.is_leaf:
                 continue
-            used = _names(access.subset) & all_params
-            if not isinstance(access.subset, subsets.Range) or any(
-                isinstance(b, symbolic.SymExpr) for r in access.subset.ranges for b in r
-            ):
+            ranges = access.outer_ranges()
+            used = {p for n in _names(access.subset) for p in access.frame.outer_names(n)} & all_params
+            if ranges is None:
                 movement = dict.fromkeys(used)
             else:
-                offset = sum(
-                    (_unified(r[0]) * _unified(s) for r, s in zip(access.subset.ranges, strides)), sympy.Integer(0)
-                )
+                offset = sum((_unified(r[0]) * _unified(s) for r, s in zip(ranges, strides)), sympy.Integer(0))
                 movement = {p: _coefficient(offset, p, all_params) for p in used}
                 # The parameters may only move the memlet, not change its size
-                varying = {n for size in access.subset.size() for n in _names(size)}
+                varying = {n for r in ranges for bound in (r[1] - r[0], r[2]) for n in _names(sympy.expand(bound))}
                 movement.update(dict.fromkeys(varying & used))
             for param in used:
                 if movement[param] is None:
-                    reason = f'"{name}[{access.subset}]" is not linear in it'
+                    reason = f'"{name}[{access}]" is not linear in it'
                     plan.refusals.setdefault((param,), reason)
                     if param in candidates:
                         candidates.remove(param)
@@ -426,9 +709,7 @@ def plan_map_flattening(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry)
         for name, container in scope.containers.items():
             container.merged, failure = _merge_dimensions(sdfg.arrays[name], container, plan.groups)
             if failure is None and container.merged and name in scope.fixed:
-                touching = next(
-                    g for g in plan.groups if any(_names(a.subset) & set(g.params) for a in container.accesses)
-                )
+                touching = next(g for g in plan.groups if container.merged[0].group is g)
                 failure = touching, scope.fixed[name]
             if failure is not None:
                 break
@@ -457,9 +738,12 @@ def flattened_subset(
     :param groups: The groups of map dimensions.
     :param flat_params: The parameter that replaces each group.
     :param shape: The shape of the view, or of the container if there are no merged dimensions.
-    :return: The subset in the view (or in the container).
+    :return: The subset in the view (or in the container), in the symbols of the SDFG that the access is in.
     """
-    ranges = {d: tuple(r) for d, r in enumerate(access.subset.ndrange())}
+    outer_ranges = access.outer_ranges()
+    if outer_ranges is None:  # Only possible for memlets that lead to an inner scope
+        return subsets.Range([(0, size - 1, 1) for size in shape])
+    ranges = dict(enumerate(outer_ranges))
     for m in merged:
         begin = sum((factor * ranges[d][0] for d, factor in m.factors.items()), sympy.Integer(0))
         end = sum((factor * ranges[d][1] for d, factor in m.factors.items()), sympy.Integer(0))
@@ -476,7 +760,7 @@ def flattened_subset(
                 raise ValueError(f"Cannot restate {access.subset} in the parameters of the flattened map")
             # A memlet that leads to an inner scope only has to contain what the scope accesses
             flat_begin, flat_end, step = 0, size - 1, 1
-        result.append((flat_begin, flat_end, step))
+        result.append(tuple(access.frame.to_inner(symbolic.pystr_to_symbolic(b)) for b in (flat_begin, flat_end, step)))
     return subsets.Range(result)
 
 
@@ -506,24 +790,31 @@ def _flattened_index(
     return expr
 
 
-def flattened_descriptor(desc: data.Array, merged: list[MergedDimensions]) -> data.View:
+def flattened_descriptor(
+    desc: data.Array, merged: list[MergedDimensions], frame: SymbolFrame | None = None
+) -> data.Array:
     """
-    Creates the descriptor of a view that merges dimensions of a container. The view covers the entire container and
-    begins at its first element.
+    Creates the descriptor of a container with merged dimensions. It covers the entire container and begins at its first
+    element.
 
     :param desc: The descriptor of the container.
     :param merged: The dimensions to merge.
-    :return: The descriptor of the view.
+    :param frame: The frame of the SDFG that contains the descriptor, if it is nested in the scope of the map.
+    :return: The descriptor, of the same type as the original.
     """
+    frame = frame or SymbolFrame()
     shape = dict(enumerate(desc.shape))
     for m in merged:
-        extent = sum((factor * (shape[d] - 1) for d, factor in m.factors.items()), sympy.Integer(1))
+        extent = sum((frame.to_inner(factor) * (shape[d] - 1) for d, factor in m.factors.items()), sympy.Integer(1))
         for d in m.factors:
             del shape[d]
         shape[m.base] = sympy.expand(symbolic.equalize_symbol(sympy.sympify(extent)))
     kept = sorted(shape)
-    view = data.View.view(copy.deepcopy(desc))
-    view.shape = [shape[d] for d in kept]
-    view.strides = [desc.strides[d] for d in kept]
-    view.offset = [desc.offset[d] for d in kept]
-    return view
+    result = copy.deepcopy(desc)
+    result.set_shape(
+        [shape[d] for d in kept],
+        strides=[desc.strides[d] for d in kept],
+        total_size=desc.total_size,
+        offset=[desc.offset[d] for d in kept],
+    )
+    return result
