@@ -493,9 +493,12 @@ def wire_coefficients(state: SDFGState, node: nodes.LibraryNode, symbol_str: str
             if scope is not None:
                 state.add_edge(scope, None, access, None, Memlet())
             continue
-        scale, desc = state.sdfg.add_scalar(f"__scale{connector}", dtypes.float64, transient=True, find_new_name=True)
+        # The expansions multiply the coefficient with the operands: it has their element type
+        result = next(e for e in state.out_edges(node) if not e.data.is_empty())
+        dtype = state.sdfg.arrays[result.data.data].dtype.base_type
+        scale, desc = state.sdfg.add_scalar(f"__scale{connector}", dtype, transient=True, find_new_name=True)
         code = f"__out = {expr} * __w" if wired else f"__out = {expr}"
-        tasklet = state.add_tasklet(f"{attr}_value", {"__w"} if wired else set(), {"__out"}, code)
+        tasklet = state.add_tasklet(f"{attr}_value", {"__w": None} if wired else {}, {"__out": None}, code)
         if wired:
             state.remove_edge(wired)
             state.add_edge(wired.src, wired.src_conn, tasklet, "__w", wired.data)

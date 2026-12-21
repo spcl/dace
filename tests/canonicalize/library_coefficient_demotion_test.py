@@ -20,14 +20,14 @@ M, K, N = 4, 3, 5
 RNG = np.random.default_rng(0)
 
 
-def program(name: str, arrays: dict[str, tuple], coefficients: dict[str, str]):
+def program(name: str, arrays: dict[str, tuple], coefficients: dict[str, str], dtype=dace.float64):
     """An SDFG whose first edge assigns each symbol of ``coefficients`` from ``xs`` and whose second state is empty."""
     sdfg = dace.SDFG(name)
-    sdfg.add_array("xs", [2], dace.float64)
+    sdfg.add_array("xs", [2], dtype)
     for array, shape in arrays.items():
-        sdfg.add_array(array, list(shape), dace.float64)
+        sdfg.add_array(array, list(shape), dtype)
     for symbol in coefficients:
-        sdfg.add_symbol(symbol, dace.float64)
+        sdfg.add_symbol(symbol, dtype)
     first = sdfg.add_state("first")
     state = sdfg.add_state_after(first, "compute", assignments=coefficients)
     return sdfg, state
@@ -188,6 +188,24 @@ def test_gemv_alpha_expression_is_computed_by_a_tasklet():
     assert np.allclose(y, 7.0 * a @ x)
 
 
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
+@pytest.mark.parametrize("dtype", [np.float32, np.complex128])
+def test_axpy_alpha_expression_has_the_operand_type(implementation: str, dtype):
+    sdfg, state = program(
+        "axpy_typed", {"x": (N,), "y": (N,), "res": (N,)}, {"s": "xs[0]"}, dace.dtype_to_typeclass(dtype)
+    )
+    node = blas.Axpy("axpy", a=2 * S, n=N)
+    node.implementation = implementation
+    connect(state, node, {"x": "_x", "y": "_y"}, ("_res", "res"))
+    demote(sdfg)
+    scale = wired_source(sdfg, state, node, "_alpha")
+    assert sdfg.arrays[scale].dtype == dace.dtype_to_typeclass(dtype)
+    x, y, res = RNG.random(N).astype(dtype), RNG.random(N).astype(dtype), np.zeros(N, dtype)
+    xs = np.array([1.5, 0.0], dtype)
+    sdfg(x=x, y=y, res=res, xs=xs)
+    assert np.allclose(res, 3.0 * x + y, rtol=1e-5)
+
+
 def test_size_property_stays_symbolic():
     k = dace.symbol("k")
     sdfg, state = program("axpy_size", {"x": (N,), "y": (N,), "res": (N,)}, {"s": "xs[0]"})
@@ -217,5 +235,8 @@ if __name__ == "__main__":
     test_gemm_runtime_beta_becomes_connector()
     test_gemm_wired_alpha_composes_with_symbolic_property()
     test_gemv_alpha_expression_is_computed_by_a_tasklet()
+    for implementation in IMPLEMENTATIONS:
+        for dtype in (np.float32, np.complex128):
+            test_axpy_alpha_expression_has_the_operand_type(implementation, dtype)
     test_size_property_stays_symbolic()
     test_block_expansion_refuses_a_wired_coefficient()
