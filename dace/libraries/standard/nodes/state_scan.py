@@ -20,6 +20,9 @@ Every expansion is one SDFG, scheduled for the device: ``chunks`` blocks summari
 thread composes the summaries from ``_init`` into each block's start state, and the blocks run again from those
 states recording every state. A finite scan does ``(count + 1) * N`` steps against ``N`` for the loop; a GF(2) scan
 ``2 * N + bits + 1`` steps and ``bits^2 log N`` word operations.
+
+The ``CPU`` expansion picks its form at run time from the thread count: a form that does ``w * N`` steps beats one run
+of the step from ``_init`` only on more than ``w`` threads, so on fewer that one run is the scan.
 """
 
 import copy
@@ -166,7 +169,8 @@ def stay_in_range(
 
     A table may hold anything for a state the program never reaches (``-1`` for a missing transition), and the step
     would index with it. The program's own states are in range at every iteration, so its runs never leave early. An
-    exit costs a predicted branch, where clamping the state each step would lengthen the chain the steps form."""
+    exit costs a predicted branch, where clamping the state each step would lengthen the chain the steps form. Known
+    cost: the comparison made the table form 2.6 % slower on one thread (a counter modulo 16, EPYC 7742)."""
     if loop.in_degree(start) == 0:
         loop.add_edge(loop.add_state(f"{loop.label}_head", is_start_block=True), start, dace.InterstateEdge())
     (edge,) = loop.in_edges(start)
@@ -522,7 +526,7 @@ def fixup_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
 
 
 def any_moved_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
-    """One thread: ``__scan_flag[0]`` is 1 iff some chunk's end state moved."""
+    """One thread: ``__scan_flag[0]`` is the number of chunks whose end state moved."""
     inner = SDFG("any_moved")
     for name in ("__scan_moved", "__scan_flag"):
         inner.add_datadesc(name, argument(outer, name))
@@ -532,7 +536,7 @@ def any_moved_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
         tasklet_state(
             inner,
             "fold",
-            "f = a | m",
+            "f = a + m",
             {"a": Memlet("__scan_flag[0]"), "m": Memlet("__scan_moved[__c]")},
             {"f": Memlet("__scan_flag[0]")},
         ),
@@ -572,8 +576,8 @@ def speculate(
     storage: dtypes.StorageType,
     single: dtypes.ScheduleType,
 ) -> ControlFlowRegion:
-    """The work-optimal form of a FINITE scan, built into ``sdfg``; returns the region of the table form it falls
-    back on.
+    """The work-optimal form of a FINITE scan, built into ``sdfg``; returns the region the table form goes into, which
+    runs when the speculation fails.
 
     Every chunk runs once from a guess, ``_init`` for the first and ``base`` for the rest, recording its states.
     Then rounds of fix-ups: in parallel, each chunk reruns from the end state the chunk before it reached in the
@@ -582,6 +586,11 @@ def speculate(
     state depends on the last ``count - 1`` symbols only) meets the recorded run within a few iterations, so the scan
     does about ``N`` steps in two rounds instead of ``(count + 1) * N``. After ``count + 1`` rounds that still move
     states (a counter modulo ``count`` never meets), the table form runs instead.
+
+    On a CPU team the thread count decides more. One thread does not speculate. A round reruns the chunks behind an end
+    state that moved, so ``moved`` of them need up to ``moved * min(count + 1, moved)`` chunk runs more: the rounds
+    end once the team would take longer for those than one thread for all ``chunks``. The table form replaces a failed
+    speculation on more than ``count + 1`` threads, and one run from ``_init`` on fewer.
     """
     chunks = text(node.chunks)
     dtype = sdfg.arrays[OUT_CONNECTOR].dtype
@@ -594,6 +603,10 @@ def speculate(
         flag = "__scan_flag_host"
         sdfg.add_array(flag, [2], dtypes.int64, storage=dtypes.StorageType.CPU_Heap, transient=True)
     sdfg.add_symbol("__changed", dtypes.int64)
+    on_team = schedule == dtypes.ScheduleType.CPU_Multicore
+    going = "__changed != 0"
+    if on_team:
+        going += f" and __changed * min({text(node.count)} + 1, __changed) < ({chunks}) * {symbolic.NUM_THREADS_SYMBOL}"
     guess = dace.SDFGState("speculate", sdfg=sdfg)
     seed = f"{INIT_CONNECTOR}[0] + min(__c, 1) * (({text(node.base)}) - {INIT_CONNECTOR}[0])"
     nest(
@@ -608,7 +621,7 @@ def speculate(
         schedule,
     )
     rounds = LoopRegion(
-        "fixup_rounds", f"__r < ({text(node.count)}) + 1 and __changed != 0", "__r", "__r = 0", "__r = __r + 1"
+        "fixup_rounds", f"__r < ({text(node.count)}) + 1 and {going}", "__r", "__r = 0", "__r = __r + 1"
     )
     fix = dace.SDFGState("fixup", sdfg=sdfg)
     nest(
@@ -643,15 +656,63 @@ def speculate(
     chain(rounds, body)
     rounds.in_edges(body[-1])[0].data.assignments["__changed"] = f"{flag}[0]"
     decide = ConditionalBlock("speculation_failed")
-    fallback = ControlFlowRegion("table_scan", sdfg=sdfg)
-    decide.add_branch(CodeBlock("__changed != 0"), fallback)
     held = ControlFlowRegion("speculation_held", sdfg=sdfg)
     done = held.add_state("final", is_start_block=True)
     nest(done, sdfg, final_sdfg(node, sdfg), ["__scan_ends"], [OUT_CONNECTOR], {"__unit": "0:1"}, single)
-    decide.add_branch(None, held)
-    chain(sdfg, [guess, rounds, decide])
-    sdfg.out_edges(guess)[0].data.assignments["__changed"] = "1"
+    decide.add_branch(CodeBlock("__changed == 0"), held)
+    fallback = ControlFlowRegion("table_scan", sdfg=sdfg)
+    start = dace.SDFGState("speculation_entry", sdfg=sdfg)
+    if on_team:
+        decide.add_branch(CodeBlock(more_threads_than(f"{text(node.count)} + 1")), fallback)
+        one_run = ControlFlowRegion("one_run", sdfg=sdfg)
+        sequential_scan(node, sdfg, one_run, tables, single)
+        decide.add_branch(None, one_run)
+        team = ConditionalBlock("speculate_on_a_team")
+        attempt = ControlFlowRegion("speculation", sdfg=sdfg)
+        chain(attempt, [guess, rounds])
+        team.add_branch(CodeBlock(more_threads_than("1")), attempt)
+        chain(sdfg, [start, team, decide])
+    else:
+        decide.add_branch(None, fallback)
+        chain(sdfg, [start, guess, rounds, decide])
+    sdfg.out_edges(start)[0].data.assignments["__changed"] = "1"
     return fallback
+
+
+def more_threads_than(work: str) -> str:
+    """Whether the team is larger than ``work``, the steps a parallel form does per step of the loop."""
+    return f"{symbolic.NUM_THREADS_SYMBOL} > {work}"
+
+
+def declare_thread_count(sdfg: SDFG) -> None:
+    """Declare the reserved thread-count symbol, which the top level sets, in ``sdfg`` and every SDFG around it."""
+    name = symbolic.NUM_THREADS_SYMBOL
+    while True:
+        if name not in sdfg.symbols:
+            sdfg.add_symbol(name, dtypes.int64)
+        owner = sdfg.parent_nsdfg_node
+        if owner is None:
+            return
+        owner.symbol_mapping[name] = symbolic.pystr_to_symbolic(name)
+        sdfg = sdfg.parent_sdfg
+
+
+def sequential_scan(
+    node: "StateScan", sdfg: SDFG, region: ControlFlowRegion, tables: list[str], single: dtypes.ScheduleType
+) -> None:
+    """The loop itself, into ``region``: one run from ``_init``, its end state after the recorded ones."""
+    run = run_sdfg(
+        node,
+        "sequential_scan",
+        sdfg,
+        f"{INIT_CONNECTOR}[0]",
+        (text(node.begin), text(node.end)),
+        OUT_CONNECTOR,
+        text(node.end - node.begin),
+        record=True,
+    )
+    main = region.add_state("sequential_scan", is_start_block=True)
+    nest(main, sdfg, run, [*tables, INIT_CONNECTOR], [OUT_CONNECTOR], {"__unit": "0:1"}, single)
 
 
 def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: dtypes.ScheduleType) -> SDFG:
@@ -666,30 +727,21 @@ def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: d
     single = schedule if on_gpu else dtypes.ScheduleType.Sequential
     tables = sorted(edge.dst_conn for edge in state.in_edges(node) if edge.dst_conn != INIT_CONNECTOR)
     if symbolic.pystr_to_symbolic(node.chunks) == 1:
-        # one chunk: the plain sequential scan, its end state after the recorded ones
-        span = text(node.end - node.begin)
-        run = run_sdfg(
-            node,
-            "sequential_scan",
-            sdfg,
-            f"{INIT_CONNECTOR}[0]",
-            (text(node.begin), text(node.end)),
-            OUT_CONNECTOR,
-            span,
-            record=True,
-        )
-        main = sdfg.add_state("sequential_scan", is_start_block=True)
-        nest(main, sdfg, run, [*tables, INIT_CONNECTOR], [OUT_CONNECTOR], {"__unit": "0:1"}, single)
+        sequential_scan(node, sdfg, sdfg, tables, single)
         sdfg.reset_cfg_list()
         return sdfg
+    on_team = schedule == dtypes.ScheduleType.CPU_Multicore
+    if on_team:
+        declare_thread_count(outer)
+        sdfg.add_symbol(symbolic.NUM_THREADS_SYMBOL, dtypes.int64)
     dtype = sdfg.arrays[OUT_CONNECTOR].dtype
     # flat and one element longer than needed: a container of one element reaches a tasklet as a scalar, not an array
     sdfg.add_array("__scan_starts", [node.chunks + 1], dtype, storage=storage, transient=True)
     chunks = text(node.chunks)
     blocks = chunk_bounds(node)
+    region: ControlFlowRegion = sdfg
     if node.kind is StateScanKind.FINITE:
         sdfg.add_array("__scan_table", [node.chunks * node.count + 1], dtype, storage=storage, transient=True)
-        region: ControlFlowRegion = sdfg
         if schedule in SPECULATIVE_SCHEDULES:
             region = speculate(node, sdfg, tables, schedule, storage, single)
         first, second, third = phases(region, 3)
@@ -732,7 +784,16 @@ def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: d
         for name in GF2_SCRATCH:
             words = 1 if name == "__scan_word" else node.bits
             sdfg.add_array(name, [words], dtypes.uint64, storage=storage, transient=True)
-        basis, columns, summaries, second, third = phases(sdfg, 5)
+        if on_team:
+            # every iteration runs twice: once for its block's constant and once for its state
+            choice = ConditionalBlock("blocks_or_one_run")
+            region = ControlFlowRegion("blocks", sdfg=sdfg)
+            choice.add_branch(CodeBlock(more_threads_than("2")), region)
+            one_run = ControlFlowRegion("one_run", sdfg=sdfg)
+            sequential_scan(node, sdfg, one_run, tables, single)
+            choice.add_branch(None, one_run)
+            sdfg.add_node(choice, is_start_block=True)
+        basis, columns, summaries, second, third = phases(region, 5)
         nest(basis, sdfg, basis_sdfg(node, sdfg), [], ["__scan_seeds", "__scan_unit"], {"__unit": "0:1"}, single)
         once = (text(node.begin), f"min({text(node.begin)} + 1, {text(node.end)})")
         nest(
