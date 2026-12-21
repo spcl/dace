@@ -71,7 +71,7 @@ namespace dace {
      *     if (LISTED) warp;
      *     do { more = DynamicMap::thread_round(state, cursor, src, first, count); batch(src, first, count, 1); }
      *     while (more);
-     *     if (LISTED) block;
+     *     block;
      *
      * where ``batch`` runs the body for ``first + k * stride``, ``k < count``. Ranges of at least ``BLOCK_SIZE``
      * iterations are shared by the whole block, then ranges of at least a warp by their warp; the rest are either
@@ -121,9 +121,9 @@ namespace dace {
             bool won;                                       // whether the thread owns the range of the block round
         };
 
-        /// The cursor of a thread over its range ``[start, end)`` of the item ``src``.
+        /// The cursor of a thread over its range ``[start, end)`` of the item ``src``, empty if ``end <= start``.
         __device__ static cursor_type open(INDEX_TYPE start, INDEX_TYPE end, INDEX_TYPE src) {
-            return cursor_type{start, end - start, src, 0, 0, 0, 0, false};
+            return cursor_type{start, end > start ? end - start : INDEX_TYPE(0), src, 0, 0, 0, 0, false};
         }
 
         /// Starts the block rounds with no owner (the highest thread id is ``BLOCK_SIZE - 1``); a block barrier

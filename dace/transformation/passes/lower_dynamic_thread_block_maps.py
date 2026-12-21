@@ -579,7 +579,8 @@ class KernelLowering:
             ("warp", f"__more = {self.queue}::warp_round({self.shared}, __cursor, __src, __first, __count, __stride);"),
             (
                 "thread",
-                f"__more = {self.queue}::thread_round({self.shared}, __cursor, __src, __first, __count);\n__stride = 1;",
+                f"__more = {self.queue}::thread_round({self.shared}, __cursor, __src, __first, __count);\n"
+                "__stride = 1;",
             ),
         )
         for phase, call in rounds:
@@ -599,9 +600,9 @@ class KernelLowering:
             if self.listed and phase == "warp":
                 # The lists of the warp are written before the thread rounds read them
                 program.chain(add_sync(program.sdfg, "warp_rounds_sync", SyncScope.WARP))
-        if self.listed:
-            # The next dynamic map of the kernel resets the state, which the lists overlap
-            program.chain(add_sync(program.sdfg, "thread_rounds_sync", SyncScope.BLOCK))
+        # Code after the map reads what other threads wrote for its iterations, and the next dynamic map of the
+        # kernel resets the state, which the lists overlap
+        program.chain(add_sync(program.sdfg, "thread_rounds_sync", SyncScope.BLOCK))
 
     def replace_scope(
         self, state: SDFGState, lowered: SDFG, defined: dict[str, dtypes.typeclass], inputs: list, outputs: list
