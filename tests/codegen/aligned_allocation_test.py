@@ -117,3 +117,4 @@ if __name__ == "__main__":
     test_heap_allocation_plain_new_below_cpp17()
     test_heap_transient_end_to_end()
     test_heap_transient_with_destructor()
+    test_aligned_allocation_property()
