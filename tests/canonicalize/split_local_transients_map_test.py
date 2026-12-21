@@ -83,6 +83,50 @@ def test_a_scratch_a_scope_only_accumulates_into_is_kept():
     assert _scratch_names(sdfg) == {"t"}
 
 
+def wcr_scope_sdfg() -> dace.SDFG:
+    """Seed ``t`` in one map scope, then accumulate into it with a WCR, read it, and overwrite it in the next."""
+    sdfg = dace.SDFG("wcr_first_write_read_after")
+    for name in ("A", "B", "C"):
+        sdfg.add_array(name, [1], dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    seed_state = sdfg.add_state("seed", is_start_block=True)
+    entry, exit_ = seed_state.add_map("seed_map", {"i": "0:1"}, schedule=dtypes.ScheduleType.Sequential)
+    seed = seed_state.add_tasklet("seed_t", {}, {"y": None}, "y = 5.0")
+    t = seed_state.add_access("t")
+    seed_state.add_nedge(entry, seed, dace.Memlet())
+    seed_state.add_edge(seed, "y", t, None, dace.Memlet("t[0]"))
+    copy = seed_state.add_tasklet("copy_seed", {"x": None}, {"z": None}, "z = x")
+    seed_state.add_edge(t, None, copy, "x", dace.Memlet("t[0]"))
+    seed_state.add_memlet_path(copy, exit_, seed_state.add_write("C"), src_conn="z", memlet=dace.Memlet("C[i]"))
+    acc_state = sdfg.add_state_after(seed_state, "accumulate")
+    entry, exit_ = acc_state.add_map("acc_map", {"i": "0:1"}, schedule=dtypes.ScheduleType.Sequential)
+    acc = acc_state.add_tasklet("accumulate", {"x": None}, {"y": None}, "y = x")
+    t_acc = acc_state.add_access("t")
+    acc_state.add_memlet_path(acc_state.add_read("A"), entry, acc, dst_conn="x", memlet=dace.Memlet("A[i]"))
+    acc_state.add_edge(acc, "y", t_acc, None, dace.Memlet("t[0]", wcr="lambda a, b: a + b"))
+    read = acc_state.add_tasklet("read_t", {"x": None}, {"z": None}, "z = x + 1.0")
+    acc_state.add_edge(t_acc, None, read, "x", dace.Memlet("t[0]"))
+    acc_state.add_memlet_path(read, exit_, acc_state.add_write("B"), src_conn="z", memlet=dace.Memlet("B[i]"))
+    clear = acc_state.add_tasklet("clear", {}, {"y": None}, "y = 0.0")
+    t_clear = acc_state.add_access("t")
+    acc_state.add_nedge(read, clear, dace.Memlet())
+    acc_state.add_edge(clear, "y", t_clear, None, dace.Memlet("t[0]"))
+    acc_state.add_edge(t_clear, None, exit_, None, dace.Memlet())
+    return sdfg
+
+
+# Reproducer: written_before_read let the WCR write establish reachability to the read and the later plain write cover
+# it, so the accumulating map scope got a fresh uninitialized scratch: B[0] was 2 instead of 5 + 1 + 1.
+def test_a_wcr_read_before_a_later_plain_overwrite_keeps_the_shared_scratch():
+    sdfg = wcr_scope_sdfg()
+    split = SplitLocalTransients().apply_pass(sdfg, {})
+    B, C = np.zeros(1), np.zeros(1)
+    sdfg(A=np.ones(1), B=B, C=C)
+    assert np.allclose(C, [5.0]) and np.allclose(B, [7.0]), (B, C)
+    assert split is None
+    assert set(sdfg.arrays) == {"A", "B", "C", "t"}
+
+
 def test_a_scratch_read_beyond_what_its_scope_writes_is_kept():
     """The second map writes ``t[0]`` but reads ``t[i]``, which the first map left."""
     sdfg = dace.SDFG("shared_scratch_partial")
@@ -112,4 +156,5 @@ if __name__ == "__main__":
     test_shared_scratch_is_split_per_map_and_allocated_inside_it()
     test_a_scratch_read_before_its_write_in_a_scope_is_kept()
     test_a_scratch_a_scope_only_accumulates_into_is_kept()
+    test_a_wcr_read_before_a_later_plain_overwrite_keeps_the_shared_scratch()
     test_a_scratch_read_beyond_what_its_scope_writes_is_kept()

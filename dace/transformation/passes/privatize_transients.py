@@ -257,8 +257,8 @@ def reads_uncovered(
 
 
 def surely_written_subsets(state: SDFGState, node: nodes.AccessNode) -> list[subsets.Subset]:
-    """What the writes into ``node`` surely write. A WCR write reads the old value, a dynamic one may not happen, and
-    one whose subset is unknown may write anything, so none of them covers a read."""
+    """The one answer to what writes into ``node`` surely cover: a WCR write reads the old value, a dynamic one may
+    not happen, and one whose subset is unknown may write anything, so none of them covers a read."""
     return [
         subset
         for e in state.in_edges(node)

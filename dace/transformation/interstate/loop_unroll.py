@@ -15,22 +15,23 @@ from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowRegion, LoopRe
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.privatize_transients import surely_written_subsets
 
 
 def written_before_read(state: SDFGState, node: nodes.AccessNode) -> bool:
     """Whether ``node`` holds a value its own iteration wrote: every data edge out of it is covered by a plain
     (non-WCR) write into it, so no value of an earlier iteration can reach it."""
-    writes = data_in_edges(state, node)
-    if not writes or any(e.data.wcr is not None for e in writes):
+    if any(e.data.wcr is not None for e in data_in_edges(state, node)):
+        return False
+    written = surely_written_subsets(state, node)
+    if not written:
         return False
     desc = state.sdfg.arrays[node.data]
     facts = state.sdfg.facts()
-    written = [e.data.subset if e.data.data == node.data else e.data.other_subset for e in writes]
     for edge in (e for e in state.out_edges(node) if not e.data.is_empty()):
-        # A memlet naming the other container leaves its side of this one in ``other_subset``; none means all of it
-        read = edge.data.subset if edge.data.data == node.data else edge.data.other_subset
+        read = edge.data.get_src_subset(edge, state)
         read = read if read is not None else subsets.Range.from_array(desc)
-        if not any(w is not None and w.covers_precise(read, facts) for w in written):
+        if not any(w.covers_precise(read, facts) for w in written):
             return False
     return True
 

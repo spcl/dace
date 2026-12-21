@@ -220,7 +220,7 @@ class SplitLocalTransients(ppl.Pass):
                 any(b is s or loop_analysis.contains(b, s) or loop_analysis.precedes(b, s) for b in sized) for s in uses
             ):
                 return None
-            writes = [s for s in uses if any(s.in_degree(n) > 0 for n in s.data_nodes() if n.data == name)]
+            writes = [s for s in uses if any(surely_written_subsets(s, n) for n in s.data_nodes() if n.data == name)]
             reads = [s for s in uses if any(s.out_degree(n) > 0 for n in s.data_nodes() if n.data == name)]
             # Over the reads: each needs a write of this block ahead of it, else it reads the previous block's values
             if not all(any(loop_analysis.precedes(w, r) for w in writes) for r in reads):
@@ -287,8 +287,8 @@ KEEP_LIFETIMES = (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetim
 
 
 def written_before_read(state: SDFGState, group: list[nodes.AccessNode]) -> bool:
-    """Every read access node of ``group`` is the written node itself or reachable from a written one."""
-    writes = [n for n in group if any(not e.data.is_empty() for e in state.in_edges(n))]
+    """Every read of ``group`` is reachable from and covered by a write of the scope that surely writes it."""
+    writes = [n for n in group if surely_written_subsets(state, n)]
     if not writes:
         return False
     reached: set[nodes.Node] = set()
@@ -301,6 +301,12 @@ def written_before_read(state: SDFGState, group: list[nodes.AccessNode]) -> bool
     written = [subset for w in writes for subset in surely_written_subsets(state, w)]
     facts = state.sdfg.facts()
     reads = [e.data.get_src_subset(e, state) for n in group for e in state.out_edges(n) if not e.data.is_empty()]
+    reads += [
+        e.data.get_dst_subset(e, state)
+        for n in group
+        for e in state.in_edges(n)
+        if not e.data.is_empty() and e.data.wcr is not None
+    ]
     return all(r is not None and any(w.covers_precise(r, facts) for w in written) for r in reads)
 
 

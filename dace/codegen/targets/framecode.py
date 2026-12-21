@@ -37,6 +37,7 @@ from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.scopes import AccessInstances, AllocationScopes, CodegenAnalysisPipeline
 from dace.transformation.passes.cpu_specialization import supply_num_threads
 from dace.transformation.passes.persistent_transients import reassigned_symbols
+from dace.transformation.passes.privatize_transients import surely_written_subsets
 
 # Public re-exports: these control-flow helpers moved to loop_analysis, but callers may still import
 # them from framecode. Assigning them here keeps that import path working without an unused import.
@@ -1836,7 +1837,7 @@ def written_before_read(block: ControlFlowBlock, name: str, states: list[SDFGSta
     :meth:`~dace.transformation.passes.canonicalize.split_local_transients.SplitLocalTransients.sequential_blocks` asks of a
     split: the buffer ``block`` allocates anew carries no value from before. A read on a path that skips every write
     reads undefined values, as Fortran's does after ``ALLOCATE`` (QE matcalc's ``rmexx`` when ``calbec`` is skipped)."""
-    writes = [s for s in states if any(n.data == name and s.in_degree(n) > 0 for n in s.data_nodes())]
+    writes = [s for s in states if any(n.data == name and surely_written_subsets(s, n) for n in s.data_nodes())]
     reads = [
         s
         for s in states
