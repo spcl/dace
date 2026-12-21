@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Boolean predicates and defensive assertions on maps / SDFGs."""
 
 import ast
@@ -15,7 +16,7 @@ from dace import data as dt
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.tileops.nodes import TILE_NODES
 from dace.optionals import required
-from dace.sdfg.analysis.injectivity import scatter_write_is_injective
+from dace.sdfg.analysis.injectivity import scatter_write_is_injective, wrapped_write_is_injective
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
 from dace.symbolic import as_expr
 from dace.transformation.passes.analysis import map_scope
@@ -663,6 +664,14 @@ def map_body_is_tile_lowerable(
             names = {n for n, outer in write.lane_aliases.items() if outer == lane_param}
             lane_names = names & write.subset.free_symbols
             if len(lane_names) == 1 and scatter_write_is_injective(write.subset, next(iter(lane_names)), write.desc):
+                continue
+            if len(lane_names) == 1 and wrapped_write_is_injective(
+                write.subset,
+                next(iter(lane_names)),
+                map_entry.map.range.ranges[-1],
+                write.desc,
+                SymbolResolver().facts_at(state, map_entry),
+            ):
                 continue
         for d, kind in enumerate(rec.per_dim_kind):
             if kind is not PerDimKind.GATHER:

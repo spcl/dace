@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Injectivity of a per-iteration WRITE index over ONE enclosing parameter.
 
 Two consumers reduce to "distinct values of one parameter address distinct elements" and must
@@ -135,3 +136,44 @@ def scatter_write_is_injective(write_subset: subsets.Range, lane_var: str, desc:
         return write_subset_is_injective(equalized, [lane_var])
     except Exception:  # noqa: BLE001 -- a bound we cannot parse is not a bound we can prove
         return False
+
+
+def wrapped_write_is_injective(
+    write_subset: subsets.Range,
+    lane_var: str,
+    lane_range: tuple[sympy.Basic, sympy.Basic, sympy.Basic],
+    desc: dt.Data,
+    facts: symbolic.Facts,
+) -> bool:
+    """True when a write at ``py_mod(lane + off, M)`` provably hits a DISTINCT element per iteration of ``lane_range``.
+
+    Two iterations differ by less than ``M`` when the range has at most ``M`` iterations, so their residues differ.
+    A dim qualifies with a unit-slope argument, ``off`` and ``M`` free of ``lane_var`` and of array reads, and a
+    range whose span ``end - begin + 1`` is at most ``M``: a tiled range strides by the tile width, and its masked
+    lanes stay inside the span (an empty range writes nothing, so ``M`` needs no sign).
+
+    :param write_subset: the per-lane write subset.
+    :param lane_var: the widened map parameter, spelled as ``write_subset`` spells it.
+    :param lane_range: the ``(begin, end, step)`` the parameter, or its tile base, runs over.
+    :param desc: the destination data descriptor.
+    :param facts: what holds where the write runs.
+    :returns: ``True`` only on a proof.
+    """
+    begin, end, _step = lane_range
+    if not isinstance(desc, dt.Array) or isinstance(desc, dt.View):
+        return False
+    extent = symbolic.simplify(end - begin + 1)
+    try:
+        for dim_begin, dim_end, _step in equalized_range(write_subset).ranges:
+            index = as_basic(dim_begin)
+            if dim_begin != dim_end or not isinstance(index, symbolic.py_mod) or index.atoms(symbolic.Subscript):
+                continue
+            argument, modulus = index.args
+            lane = next((sym for sym in index.free_symbols if str(sym) == lane_var), None)
+            if lane is None or lane in as_basic(modulus).free_symbols or sympy.diff(argument, lane) != 1:
+                continue
+            if symbolic.provably_le(extent, modulus, facts):
+                return True
+    except Exception:  # noqa: BLE001 -- a bound we cannot parse is not a bound we can prove
+        return False
+    return False

@@ -65,8 +65,6 @@ UNTILED_KERNELS = frozenset(
         "tests_corpus_tsvc_2_5_tsvc_2_5_argmax_with_index",
         "tests_corpus_tsvc_2_5_tsvc_2_5_argmin_value",
         "tests_corpus_tsvc_2_5_tsvc_2_5_ext_break_capture",
-        # One map storing through ``py_mod``: a floored modulo already maps (390f8698a6), so no band split leaves an affine store.
-        "tests_corpus_tsvc_2_5_tsvc_2_5_ext_modular_wrap",
         "tests_corpus_tsvc_2_5_tsvc_2_5_iv_additive",
         "tests_corpus_tsvc_2_5_tsvc_2_5_iv_multiplicative",
         "tests_corpus_tsvc_2_5_tsvc_2_5_quasi_affine_reduce_even",

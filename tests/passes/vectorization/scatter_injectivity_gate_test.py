@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """What the tile-lowerability gate may admit as a scatter store, and what it must keep refusing.
 
 W tile lanes run concurrently, so two lanes computing the same address is a silent wrong answer
@@ -18,6 +19,7 @@ from dace import data as dt
 from dace import subsets
 from dace.sdfg.analysis.injectivity import (
     scatter_write_is_injective,
+    wrapped_write_is_injective,
     write_subset_is_injective,
 )
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -108,6 +110,37 @@ def test_a_write_over_several_map_params_is_injective_when_each_param_owns_a_dim
     assert write_subset_is_injective(subset, params) is injective
 
 
+@pytest.mark.parametrize(
+    "written,span,injective",
+    [
+        ("py_mod(K + i, N)", "N", True),
+        ("py_mod(K + i, N)", "N - 1", True),
+        ("py_mod(K + i, N)", "N + 1", False),
+        ("py_mod(K + 2*i, N)", "N", False),
+        ("py_mod(K + i*i, N)", "N", False),
+        ("py_mod(K + i, i + 1)", "N", False),
+        ("py_mod(K + i, idx[0])", "N", False),
+    ],
+)
+def test_a_wrapped_write_is_injective_when_the_range_spans_at_most_the_modulus(written, span, injective):
+    lane_range = (0, dace.symbolic.pystr_to_symbolic(span) - 1, 1)
+    facts = dace.symbolic.Facts.none()
+    assert (
+        wrapped_write_is_injective(subsets.Range.from_string(written), "i", lane_range, array_desc(), facts)
+        is injective
+    )
+
+
 if __name__ == "__main__":
     test_a_view_destination_is_refused_however_the_index_reads()
     test_the_diagonal_scatter_is_admitted_at_one_tile_dim_and_refused_above_it()
+    for case in (
+        ("py_mod(K + i, N)", "N", True),
+        ("py_mod(K + i, N)", "N - 1", True),
+        ("py_mod(K + i, N)", "N + 1", False),
+        ("py_mod(K + 2*i, N)", "N", False),
+        ("py_mod(K + i*i, N)", "N", False),
+        ("py_mod(K + i, i + 1)", "N", False),
+        ("py_mod(K + i, idx[0])", "N", False),
+    ):
+        test_a_wrapped_write_is_injective_when_the_range_spans_at_most_the_modulus(*case)
