@@ -127,17 +127,24 @@ def split_body(body: SDFG) -> tuple[SDFGState, LoopRegion] | None:
 MAX_GUARDS = ("{x} > {c}", "({x} != {x}) or ({x} > {c})", "({c} == {c}) and (({x} != {x}) or ({x} > {c}))")
 
 
-def guard_expression(condition: Any, loop: LoopRegion) -> ast.AST:
-    """``condition`` with the loop's interstate guard assignments resolved."""
-    definitions = {
-        lhs: ast.parse(rhs, mode="eval").body
-        for edge in loop.all_interstate_edges()
-        for lhs, rhs in edge.data.assignments.items()
-    }
+class UnresolvedGuard(Exception):
+    """A name of the guard condition has no single definition on the edge into the guard."""
+
+
+def guard_expression(condition: Any, guard: ConditionalBlock, loop: LoopRegion) -> ast.AST | None:
+    """``condition`` with the names assigned on the edges into ``guard`` resolved, or ``None`` when a name it reads is
+    assigned more than once in ``loop`` or off those edges (the value at the guard is then not that assignment)."""
+    assigned: dict[str, list[tuple[str, bool]]] = {}
+    into = loop.in_edges(guard)
+    for edge in loop.all_interstate_edges():
+        for lhs, rhs in edge.data.assignments.items():
+            assigned.setdefault(lhs, []).append((rhs, edge in into))
 
     def expand(node: ast.AST, seen: frozenset[str]) -> ast.AST:
-        if isinstance(node, ast.Name) and node.id in definitions and node.id not in seen:
-            return expand(copy.deepcopy(definitions[node.id]), seen | {node.id})
+        if isinstance(node, ast.Name) and node.id in assigned and node.id not in seen:
+            if len(assigned[node.id]) != 1 or not assigned[node.id][0][1]:
+                raise UnresolvedGuard(node.id)
+            return expand(ast.parse(assigned[node.id][0][0], mode="eval").body, seen | {node.id})
         for field, value in ast.iter_fields(node):
             if isinstance(value, list):
                 setattr(node, field, [expand(v, seen) if isinstance(v, ast.AST) else v for v in value])
@@ -145,7 +152,10 @@ def guard_expression(condition: Any, loop: LoopRegion) -> ast.AST:
                 setattr(node, field, expand(value, seen))
         return node
 
-    return expand(ast.parse(condition.as_string, mode="eval").body, frozenset())
+    try:
+        return expand(ast.parse(condition.as_string, mode="eval").body, frozenset())
+    except UnresolvedGuard:
+        return None
 
 
 def element(subset: subsets.Range | None) -> list | None:
@@ -215,7 +225,8 @@ def column_maximum(body: SDFG, init: SDFGState, loop: LoopRegion, carrier: str, 
                 continue
             if not all(symbolic.provably_equal(a, b) for a, b in zip(copied[0][1], [row, col])):
                 continue
-            spelled = ast.dump(guard_expression(condition, loop))
+            resolved = guard_expression(condition, guard, loop)
+            spelled = ast.dump(resolved) if resolved is not None else None
             if any(spelled == ast.dump(ast.parse(g.format(x=name, c=carrier), mode="eval").body) for g in MAX_GUARDS):
                 return source
     return None

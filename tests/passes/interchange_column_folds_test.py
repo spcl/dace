@@ -2,14 +2,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """A map folding each column down its rows becomes a loop over rows around a map over the columns."""
 
+import ast
 import copy
 
 import numpy as np
+import pytest
 
 import dace
 from dace.libraries.standard.nodes.reduce import Reduce
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.cpu_specialization.interchange_column_folds import InterchangeColumnFolds
+from dace.transformation.passes.cpu_specialization.interchange_column_folds import (
+    InterchangeColumnFolds,
+    guard_expression,
+)
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 N, K = (dace.symbol(name, dace.int64, positive=True) for name in ("N", "K"))
@@ -116,8 +123,44 @@ def test_a_guard_operand_the_fold_only_reads_is_not_an_output_of_it():
     np.testing.assert_allclose(aa, want)
 
 
+def guarded_loop(into: dict[str, str], after: dict[str, str]) -> tuple[ConditionalBlock, LoopRegion]:
+    """A loop ``before -> guard(t) -> body`` with the given assignments on the edge into the guard and after it."""
+    loop = LoopRegion("rows", "i < 4", "i", "i = 0", "i = i + 1")
+    before, body = SDFGState("before"), SDFGState("body")
+    guard = ConditionalBlock("guard")
+    guard.add_branch(CodeBlock("t"), dace.sdfg.state.ControlFlowRegion("then"))
+    loop.add_node(before, is_start_block=True)
+    loop.add_node(guard)
+    loop.add_node(body)
+    loop.add_edge(before, guard, dace.InterstateEdge(assignments=into))
+    loop.add_edge(guard, body, dace.InterstateEdge(assignments=after))
+    return guard, loop
+
+
+# Reproducer: guard_expression took the last assignment of a name anywhere in the loop, so a guard whose name was
+# reassigned after the condition was read as the later value (guard-only: no end-to-end miscompile was built)
+@pytest.mark.parametrize(
+    "into, after, resolved",
+    [
+        ({"t": "x > c"}, {}, "x > c"),
+        ({"t": "x > c"}, {"t": "x < c"}, None),
+        ({}, {"t": "x > c"}, None),
+    ],
+)
+def test_a_guard_name_is_resolved_only_from_its_single_assignment_into_the_guard(into, after, resolved):
+    guard, loop = guarded_loop(into, after)
+    expression = guard_expression(guard.branches[0][0], guard, loop)
+    if resolved is None:
+        assert expression is None
+    else:
+        assert ast.dump(expression) == ast.dump(ast.parse(resolved, mode="eval").body)
+
+
 if __name__ == "__main__":
     test_a_column_fold_moves_its_rows_outside_the_map()
     test_a_row_fold_keeps_its_rows_inside_the_map()
     test_a_column_max_takes_the_maximum_the_fold_carries()
     test_a_guard_operand_the_fold_only_reads_is_not_an_output_of_it()
+    test_a_guard_name_is_resolved_only_from_its_single_assignment_into_the_guard({"t": "x > c"}, {}, "x > c")
+    test_a_guard_name_is_resolved_only_from_its_single_assignment_into_the_guard({"t": "x > c"}, {"t": "x < c"}, None)
+    test_a_guard_name_is_resolved_only_from_its_single_assignment_into_the_guard({}, {"t": "x > c"}, None)
