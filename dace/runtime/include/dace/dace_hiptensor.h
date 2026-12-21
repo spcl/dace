@@ -15,40 +15,42 @@
 #include <optional>
 
 namespace dace {
-namespace linalg {
+    namespace linalg {
 
-static void CheckHipTensorError(hiptensorStatus_t const& status) {
-  if (status != HIPTENSOR_STATUS_SUCCESS) {
-    throw std::runtime_error("hipTensor failed with error code: " + std::string(hiptensorGetErrorString(status)));
-  }
-}
+        static void CheckHipTensorError(hiptensorStatus_t const &status) {
+            if (status != HIPTENSOR_STATUS_SUCCESS) {
+                throw std::runtime_error("hipTensor failed with error code: " +
+                                         std::string(hiptensorGetErrorString(status)));
+            }
+        }
 
-static hiptensorHandle_t CreateHipTensorHandle() {
-  hiptensorHandle_t handle;
-  CheckHipTensorError(hiptensorCreate(&handle));
-  return handle;
-}
+        static hiptensorHandle_t CreateHipTensorHandle() {
+            hiptensorHandle_t handle;
+            CheckHipTensorError(hiptensorCreate(&handle));
+            return handle;
+        }
 
-class HipTensorHandle {
- public:
-  HipTensorHandle() = default;
-  HipTensorHandle(HipTensorHandle const&) = delete;
+        class HipTensorHandle {
+        public:
+            HipTensorHandle() = default;
+            HipTensorHandle(HipTensorHandle const &) = delete;
 
-  hiptensorHandle_t& Get() {
-    if (!handle_) {
-      handle_ = CreateHipTensorHandle();
-    }
-    return *handle_;
-  }
+            hiptensorHandle_t &Get() {
+                if (!handle_) {
+                    handle_ = CreateHipTensorHandle();
+                }
+                return *handle_;
+            }
 
-  ~HipTensorHandle() {
-    if (handle_) hiptensorDestroy(*handle_);
-  }
+            ~HipTensorHandle() {
+                if (handle_)
+                    hiptensorDestroy(*handle_);
+            }
 
-  HipTensorHandle& operator=(HipTensorHandle const&) = delete;
+            HipTensorHandle &operator=(HipTensorHandle const &) = delete;
 
-  std::optional<hiptensorHandle_t> handle_;
-};
+            std::optional<hiptensorHandle_t> handle_;
+        };
 
-}  // namespace linalg
+    }  // namespace linalg
 }  // namespace dace

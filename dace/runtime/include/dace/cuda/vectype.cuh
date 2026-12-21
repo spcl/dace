@@ -325,17 +325,17 @@ DEFINE_ALL_EXT_TYPES(float64, double);
 // to reach global scope for the overloads, then reopen it for the code below.
 }  // namespace dace
 
-#define DACE_EXTTYPE_MINMAX(EXTTYPE, MAXEXPR, MINEXPR)                                 \
-  static DACE_HDFI dace::EXTTYPE max(const dace::EXTTYPE& a, const dace::EXTTYPE& b) { \
-    dace::EXTTYPE r;                                                                   \
-    MAXEXPR;                                                                           \
-    return r;                                                                          \
-  }                                                                                    \
-  static DACE_HDFI dace::EXTTYPE min(const dace::EXTTYPE& a, const dace::EXTTYPE& b) { \
-    dace::EXTTYPE r;                                                                   \
-    MINEXPR;                                                                           \
-    return r;                                                                          \
-  }
+#define DACE_EXTTYPE_MINMAX(EXTTYPE, MAXEXPR, MINEXPR)                                   \
+    static DACE_HDFI dace::EXTTYPE max(const dace::EXTTYPE &a, const dace::EXTTYPE &b) { \
+        dace::EXTTYPE r;                                                                 \
+        MAXEXPR;                                                                         \
+        return r;                                                                        \
+    }                                                                                    \
+    static DACE_HDFI dace::EXTTYPE min(const dace::EXTTYPE &a, const dace::EXTTYPE &b) { \
+        dace::EXTTYPE r;                                                                 \
+        MINEXPR;                                                                         \
+        return r;                                                                        \
+    }
 #define DACE_LANE_MAX(L) r.L = (a.L > b.L) ? a.L : b.L
 #define DACE_LANE_MIN(L) r.L = (a.L < b.L) ? a.L : b.L
 
@@ -358,7 +358,7 @@ DACE_EXTTYPE_MINMAX(exttype_float64_4, (DACE_LANE_MAX(x), DACE_LANE_MAX(y), DACE
 
 namespace dace {
 
-/////////////////////////////////////////////////////////////////////////////
+    /////////////////////////////////////////////////////////////////////////////
 
 #define DEFINE_VECTYPE(T, N)               \
     template <>                            \
@@ -373,46 +373,46 @@ namespace dace {
         typedef aligned unaligned; \
     };
 
-DEFINE_VECTYPE(int8, 2);
-DEFINE_VECTYPE(int8, 3);
-DEFINE_VECTYPE(int8, 4);
-DEFINE_VECTYPE(uint8, 2);
-DEFINE_VECTYPE(uint8, 3);
-DEFINE_VECTYPE(uint8, 4);
-DEFINE_VECTYPE(int16, 2);
-DEFINE_VECTYPE(int16, 3);
-DEFINE_VECTYPE(int16, 4);
-DEFINE_VECTYPE(uint16, 2);
-DEFINE_VECTYPE(uint16, 3);
-DEFINE_VECTYPE(uint16, 4);
-DEFINE_VECTYPE(int32, 2);
-DEFINE_VECTYPE(int32, 3);
-DEFINE_VECTYPE(int32, 4);
-DEFINE_ARRVECTYPE(int32, 8);
-DEFINE_VECTYPE(uint32, 2);
-DEFINE_VECTYPE(uint32, 3);
-DEFINE_VECTYPE(uint32, 4);
-DEFINE_ARRVECTYPE(uint32, 8);
-DEFINE_VECTYPE(int64, 2);
-DEFINE_VECTYPE(uint64, 2);
-DEFINE_VECTYPE(float32, 2);
-DEFINE_VECTYPE(float32, 3);
-DEFINE_VECTYPE(float32, 4);
-DEFINE_VECTYPE(float64, 2);
+    DEFINE_VECTYPE(int8, 2);
+    DEFINE_VECTYPE(int8, 3);
+    DEFINE_VECTYPE(int8, 4);
+    DEFINE_VECTYPE(uint8, 2);
+    DEFINE_VECTYPE(uint8, 3);
+    DEFINE_VECTYPE(uint8, 4);
+    DEFINE_VECTYPE(int16, 2);
+    DEFINE_VECTYPE(int16, 3);
+    DEFINE_VECTYPE(int16, 4);
+    DEFINE_VECTYPE(uint16, 2);
+    DEFINE_VECTYPE(uint16, 3);
+    DEFINE_VECTYPE(uint16, 4);
+    DEFINE_VECTYPE(int32, 2);
+    DEFINE_VECTYPE(int32, 3);
+    DEFINE_VECTYPE(int32, 4);
+    DEFINE_ARRVECTYPE(int32, 8);
+    DEFINE_VECTYPE(uint32, 2);
+    DEFINE_VECTYPE(uint32, 3);
+    DEFINE_VECTYPE(uint32, 4);
+    DEFINE_ARRVECTYPE(uint32, 8);
+    DEFINE_VECTYPE(int64, 2);
+    DEFINE_VECTYPE(uint64, 2);
+    DEFINE_VECTYPE(float32, 2);
+    DEFINE_VECTYPE(float32, 3);
+    DEFINE_VECTYPE(float32, 4);
+    DEFINE_VECTYPE(float64, 2);
 
-// Special case for half-precision
-template <>
-struct _vtype<half, 2> {
-    typedef half2 aligned;
-    typedef aligned unaligned;
-};
-template <>
-struct _vtype<half, 4> {
-    typedef half4 aligned;
-    typedef aligned unaligned;
-};
-template <>
-struct _vtype<half, 8> {
-    typedef half8 aligned;
-    typedef aligned unaligned;
-};
+    // Special case for half-precision
+    template <>
+    struct _vtype<half, 2> {
+        typedef half2 aligned;
+        typedef aligned unaligned;
+    };
+    template <>
+    struct _vtype<half, 4> {
+        typedef half4 aligned;
+        typedef aligned unaligned;
+    };
+    template <>
+    struct _vtype<half, 8> {
+        typedef half8 aligned;
+        typedef aligned unaligned;
+    };
