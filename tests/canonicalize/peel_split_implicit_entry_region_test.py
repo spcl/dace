@@ -1,8 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Index-set splitting a loop that sits in a region with an IMPLICIT entry block (CloudSC ``peel``).
 
 Most regions never pin an entry: a control-flow region with a single source block simply *is* entered
-there, and ``ControlFlowRegion.start_block`` derives it. :meth:`BestEffortLoopPeeling._split_loop_at`
+there, and ``ControlFlowRegion.start_block`` derives it. :meth:`LoopPeelingPass._split_loop_at`
 replaces a loop by a chain of range segments, and each segment joins the parent graph disconnected --
 so from the first clone on, the parent has SEVERAL source blocks and the derivation no longer works.
 Asking which block is the entry at that point raised ``ValueError: Ambiguous or undefined starting
@@ -18,7 +19,7 @@ import numpy as np
 
 import dace
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.parallelization_prep import BestEffortLoopPeeling
+from dace.transformation.passes.parallelization_prep import LoopPeelingPass
 
 M = dace.symbol("M", nonnegative=True)
 N = dace.symbol("N", nonnegative=True)
@@ -71,7 +72,7 @@ def test_split_at_keeps_the_region_entry_and_does_not_ask_an_ambiguous_question(
     loop = _inner_loop(sdfg)
     parent = loop.parent_graph
     entry_before = parent.start_block
-    peel = BestEffortLoopPeeling(peel_limit=4)
+    peel = LoopPeelingPass(peel_limit=4)
     found = peel._best_split_for(loop, sdfg)
     assert found is not None, "expected an index-set split point for the guarded inner loop"
     x, middle_singleton, _guarded = found
@@ -84,7 +85,7 @@ def test_apply_pass_splits_the_nested_loop():
     """End to end: the pass runs, the SDFG stays valid, and the inner loop became range segments."""
     sdfg = guarded_inner.to_sdfg(simplify=True)
     label = _inner_loop(sdfg).label
-    BestEffortLoopPeeling(peel_limit=4).apply_pass(sdfg, {})
+    LoopPeelingPass(peel_limit=4).apply_pass(sdfg, {})
     sdfg.validate()
     # Every segment but the last carries a fresh iterator; all carry the loop's label.
     inner = [loop for loop in _loops(sdfg) if loop.label.startswith(label)]
@@ -94,7 +95,7 @@ def test_apply_pass_splits_the_nested_loop():
 
 def test_split_form_is_bit_exact_against_the_sequential_reference():
     sdfg = guarded_inner.to_sdfg(simplify=True)
-    BestEffortLoopPeeling(peel_limit=4).apply_pass(sdfg, {})
+    LoopPeelingPass(peel_limit=4).apply_pass(sdfg, {})
     sdfg.validate()
 
     m, n = 5, 16

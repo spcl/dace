@@ -1,9 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Closing the guard on a near-boundary index-set split (tsvc_2_5 ``ext_peel_multi_back``).
 
 A back-conflict loop whose two tail iterations write conflicting elements is split at
 ``x = LEN_1D - 2`` (carving the last iterations into a disjoint-write remainder that maps).
-:meth:`BestEffortLoopPeeling._split_loop_at` regroups the loop's own iterations only while
+:meth:`LoopPeelingPass._split_loop_at` regroups the loop's own iterations only while
 ``start <= x <= end``; the end side ``x <= end`` is ``LEN_1D - 2 <= LEN_1D - 1`` (trivially true),
 and the start side ``start <= x`` is ``0 <= LEN_1D - 2``.
 
@@ -23,7 +24,7 @@ import dace
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.parallelization_prep import BestEffortLoopPeeling
+from dace.transformation.passes.parallelization_prep import LoopPeelingPass
 
 LEN_1D = dace.symbol("LEN_1D", nonnegative=True)
 
@@ -74,7 +75,7 @@ def test_the_near_end_split_clamps_its_unproven_side_and_emits_no_runtime_guard(
     loops = _loops(sdfg)
     assert len(loops) == 1
     loop = loops[0]
-    peel = BestEffortLoopPeeling(peel_limit=4)
+    peel = LoopPeelingPass(peel_limit=4)
     found = peel._best_split_for(loop, sdfg)
     assert found is not None, "expected an index-set split point for the back-conflict loop"
     x, middle_singleton, guarded = found
@@ -95,7 +96,7 @@ def test_back_peel_split_drops_the_pinned_sequential_fallback():
     remains (g: 1 -> 0) and a Map is present."""
     sdfg = back_peel_multi.to_sdfg(simplify=True)
     assert len(_loops(sdfg)) == 1
-    BestEffortLoopPeeling(peel_limit=4).apply_pass(sdfg, {})
+    LoopPeelingPass(peel_limit=4).apply_pass(sdfg, {})
     sdfg.validate()
     assert _guarded_fallback_loops(sdfg) == 0, "the pinned sequential fallback must be dropped"
     # No pinned-sequential loop should survive (the split has no fallback branch at all).
@@ -106,7 +107,7 @@ def test_back_peel_split_drops_the_pinned_sequential_fallback():
 def test_back_peel_split_is_bit_exact_against_the_sequential_reference():
     """The unconditionally-split form reproduces the sequential result exactly."""
     sdfg = back_peel_multi.to_sdfg(simplify=True)
-    BestEffortLoopPeeling(peel_limit=4).apply_pass(sdfg, {})
+    LoopPeelingPass(peel_limit=4).apply_pass(sdfg, {})
     sdfg.validate()
 
     n = 128

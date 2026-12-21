@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 import pytest
 
@@ -102,7 +103,7 @@ def test_peeling_end_no_loop_symbol_leak():
     loop = next(n for n in sdfg.nodes() if isinstance(n, dace.sdfg.state.LoopRegion))
     loop_var = loop.loop_variable
     # Symbolic-bound loops are rejected by LoopUnroll's constant-size gate, so peel
-    # directly with ``verify=False`` (the same path BestEffortLoopPeeling uses), and
+    # directly with ``verify=False`` (the same path LoopPeelingPass uses), and
     # keep the peeled iterations as distinct regions so the symbol-leak contract is
     # inspectable.
     LoopPeeling().apply_to(

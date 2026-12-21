@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Standalone parallelization-preparation passes: :class:`ShortLoopUnroll`, :class:`BestEffortLoopPeeling`, and
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Standalone parallelization-preparation passes: :class:`ShortLoopUnroll`, :class:`LoopPeelingPass`, and
 :class:`ModuloBandSplit` rewrite loops so ``LoopToMap`` can parallelize more of them.
 
 Transformations are imported lazily to avoid import cycles.
@@ -357,7 +358,7 @@ class ShortLoopUnroll(ppl.Pass):
 
 
 @properties.make_properties
-class BestEffortLoopPeeling(ppl.Pass):
+class LoopPeelingPass(ppl.Pass):
     """Index-set-split stuck loops at body-derived points to unblock parallelization.
 
     Candidates are probed on the loop itself; only the split enabling the most mappable segments is built.
@@ -1421,7 +1422,7 @@ class BestEffortLoopPeeling(ppl.Pass):
         return specialize_loop_under_condition(loop, condition, _parallelize, sdfg)
 
 
-class ModuloBandSplit(BestEffortLoopPeeling):
+class ModuloBandSplit(LoopPeelingPass):
     """Peel or band-split wrapping body modulos into floor-correct affine bands before lifting."""
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:

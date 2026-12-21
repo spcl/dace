@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Soundness of the ``BestEffortLoopPeeling`` index-set split: where it may cut, and what decides.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Soundness of the ``LoopPeelingPass`` index-set split: where it may cut, and what decides.
 
 Part 1 -- an OUT-OF-RANGE split point. ``_split_loop_at`` regroups ``loop`` into
 [start, x-1] + {x} + [x+1, end]. That is a pure regrouping of the same iterations only while
@@ -30,7 +31,7 @@ from dace import subsets, symbolic
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes import parallelization_prep
 from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
-from dace.transformation.passes.parallelization_prep import BestEffortLoopPeeling
+from dace.transformation.passes.parallelization_prep import LoopPeelingPass
 
 N = dace.symbol("N", nonnegative=True)
 K = dace.symbol("K", nonnegative=True)
@@ -74,7 +75,7 @@ def test_split_point_below_loop_start_does_not_invent_an_iteration():
     b = rng.random(n)
     ref = _reference(a0.copy(), b.copy(), n, k)
 
-    BestEffortLoopPeeling(peel_limit=4).apply_pass(sdfg, {})
+    LoopPeelingPass(peel_limit=4).apply_pass(sdfg, {})
     sdfg.validate()
 
     got = a0.copy()
@@ -93,7 +94,7 @@ def test_split_point_inside_the_range_is_still_value_preserving():
     b = rng.random(n)
     ref = _reference(a0.copy(), b.copy(), n, k)
 
-    BestEffortLoopPeeling(peel_limit=4).apply_pass(sdfg, {})
+    LoopPeelingPass(peel_limit=4).apply_pass(sdfg, {})
     sdfg.validate()
 
     got = a0.copy()
@@ -127,7 +128,7 @@ def test_crossover_candidates_are_the_floor_and_ceil_of_the_direction_flip():
     would not be the one just proven safe."""
     sdfg = reverse_read_same_write.to_sdfg(simplify=True)
     loop = _loops(sdfg)[0]
-    points = BestEffortLoopPeeling(peel_limit=4).direction_flip_split_points(loop)
+    points = LoopPeelingPass(peel_limit=4).direction_flip_split_points(loop)
     assert points == [
         symbolic.py_floor(symbolic.pystr_to_symbolic("LEN_1D") - 1, 2),
         symbolic.py_floor(symbolic.pystr_to_symbolic("LEN_1D"), 2),
@@ -139,7 +140,7 @@ def test_measurement_picks_the_bracket_that_unblocks_both_halves():
     that leaves both range segments provably conflict-free."""
     sdfg = reverse_read_same_write.to_sdfg(simplify=True)
     loop = _loops(sdfg)[0]
-    peel = BestEffortLoopPeeling(peel_limit=4)
+    peel = LoopPeelingPass(peel_limit=4)
     found = peel._best_split_for(loop, sdfg)
     assert found is not None
     x, middle_singleton, _guarded = found
@@ -158,7 +159,7 @@ def test_a_singleton_only_split_is_not_counted_as_a_win():
     provably runs at most once -- no dependence is proven about it. Counting that would score a cut
     that only ADDS residual sequential loops as an improvement, so such a segment must not count."""
     sdfg = reverse_read_same_write.to_sdfg(simplify=True)
-    peel = BestEffortLoopPeeling(peel_limit=4)
+    peel = LoopPeelingPass(peel_limit=4)
     loop = _loops(sdfg)[0]
     k = symbolic.pystr_to_symbolic("K")
     assert [singleton for _, _, singleton in peel._split_plan(sdfg, loop, k)] == [False, True, False]
@@ -171,7 +172,7 @@ def test_the_accepted_split_counts_both_range_segments():
     """Counterpart: the accepted cut scores 2. Each range segment is probed on the loop itself, under the segment's
     own bounds, so the scalar ``x`` stays local to the one loop it lives in and neither segment sees the other."""
     sdfg = reverse_read_same_write.to_sdfg(simplify=True)
-    peel = BestEffortLoopPeeling(peel_limit=4)
+    peel = LoopPeelingPass(peel_limit=4)
     loop = _loops(sdfg)[0]
     assert not loop_parallelizes(loop), "the unsplit loop parallelizes nothing"
     x = symbolic.py_floor(symbolic.pystr_to_symbolic("LEN_1D"), 2)
@@ -183,7 +184,7 @@ def test_no_crossover_means_the_pass_refuses_and_leaves_the_loop_alone():
     nothing and the pass must not touch it -- a pass that does not apply must not mutate."""
     sdfg = carried_recurrence.to_sdfg(simplify=True)
     loop = _loops(sdfg)[0]
-    peel = BestEffortLoopPeeling(peel_limit=4)
+    peel = LoopPeelingPass(peel_limit=4)
     assert peel.direction_flip_split_points(loop) == []
     assert peel._best_split_for(loop, sdfg) is None
     before = [(l.label, l.init_statement.as_string, l.loop_condition.as_string) for l in _loops(sdfg)]
@@ -200,7 +201,7 @@ def test_crossover_split_is_bit_exact_at_both_parities(n):
     crashing. Both arrays are checked: s281 writes ``a`` AND ``b``."""
     ref_sdfg = reverse_read_same_write.to_sdfg(simplify=True)
     split_sdfg = reverse_read_same_write.to_sdfg(simplify=True)
-    assert BestEffortLoopPeeling(peel_limit=4).apply_pass(split_sdfg, {}) == 1
+    assert LoopPeelingPass(peel_limit=4).apply_pass(split_sdfg, {}) == 1
     split_sdfg.validate()
     # ``x = py_floor(LEN_1D - 1, 2)`` is -1 at ``LEN_1D = 0``, outside the range, so the split sits behind a range
     #  guard whose else-branch keeps the original loop
@@ -228,7 +229,7 @@ def test_split_point_past_loop_end_does_not_run_past_the_end():
     b = rng.random(n)
     ref = _reference(a0.copy(), b.copy(), n, k)
 
-    BestEffortLoopPeeling(peel_limit=4).apply_pass(sdfg, {})
+    LoopPeelingPass(peel_limit=4).apply_pass(sdfg, {})
     sdfg.validate()
 
     got = a0.copy()
@@ -252,9 +253,9 @@ def test_split_point_provably_past_the_end_is_refused():
     sdfg.validate()
 
     x = symbolic.pystr_to_symbolic("K")  # end is K - 1: provably past the last iteration
-    assert not BestEffortLoopPeeling()._split_loop_at(sdfg, loop, x)
-    assert not BestEffortLoopPeeling()._split_loop_at(sdfg, loop, x, middle_singleton=False)
-    assert not BestEffortLoopPeeling()._split_loop_at(sdfg, loop, symbolic.pystr_to_symbolic("-1"))
+    assert not LoopPeelingPass()._split_loop_at(sdfg, loop, x)
+    assert not LoopPeelingPass()._split_loop_at(sdfg, loop, x, middle_singleton=False)
+    assert not LoopPeelingPass()._split_loop_at(sdfg, loop, symbolic.pystr_to_symbolic("-1"))
     sdfg.validate()
     assert _loops(sdfg) == [loop], "a refused split must leave the loop alone"
 
@@ -274,8 +275,8 @@ def test_split_point_past_the_end_by_the_sdfg_facts_is_refused():
     sdfg.validate()
 
     x = symbolic.pystr_to_symbolic("K + D - 1")
-    assert not BestEffortLoopPeeling()._split_loop_at(sdfg, loop, x)
-    assert not BestEffortLoopPeeling()._split_loop_at(sdfg, loop, symbolic.pystr_to_symbolic("-D"))
+    assert not LoopPeelingPass()._split_loop_at(sdfg, loop, x)
+    assert not LoopPeelingPass()._split_loop_at(sdfg, loop, symbolic.pystr_to_symbolic("-D"))
     assert _loops(sdfg) == [loop], "a refused split must leave the loop alone"
 
 
@@ -298,8 +299,8 @@ def _json_digest(sdfg) -> str:
 def _spy_on_probe_edits(monkeypatch) -> list[tuple[int, int]]:
     """Record, per segment probe, how many conditionals it resolved and how many subsets it folded."""
     edits: list[tuple[int, int]] = []
-    lift = BestEffortLoopPeeling._lift_trivial_ifs_virtually
-    fold = BestEffortLoopPeeling._rewrite_modulo_over_range
+    lift = LoopPeelingPass._lift_trivial_ifs_virtually
+    fold = LoopPeelingPass._rewrite_modulo_over_range
 
     def spy_lift(loop, saved):
         lift(loop, saved)
@@ -309,8 +310,8 @@ def _spy_on_probe_edits(monkeypatch) -> list[tuple[int, int]]:
         fold(self, region, collect, saved)
         edits[-1] = (edits[-1][0], len(saved))
 
-    monkeypatch.setattr(BestEffortLoopPeeling, "_lift_trivial_ifs_virtually", staticmethod(spy_lift))
-    monkeypatch.setattr(BestEffortLoopPeeling, "_rewrite_modulo_over_range", spy_fold)
+    monkeypatch.setattr(LoopPeelingPass, "_lift_trivial_ifs_virtually", staticmethod(spy_lift))
+    monkeypatch.setattr(LoopPeelingPass, "_rewrite_modulo_over_range", spy_fold)
     return edits
 
 
@@ -321,7 +322,7 @@ def test_a_search_that_rejects_every_candidate_leaves_the_graph_byte_identical(m
     loop = _loops(sdfg)[0]
     edits = _spy_on_probe_edits(monkeypatch)
     before = _json_digest(sdfg)
-    assert BestEffortLoopPeeling(peel_limit=4)._best_split_for(loop, sdfg) is None
+    assert LoopPeelingPass(peel_limit=4)._best_split_for(loop, sdfg) is None
     assert any(resolved and folded for resolved, folded in edits), f"no probe resolved a guard and folded: {edits}"
     assert _json_digest(sdfg) == before
     sdfg.validate()
@@ -358,7 +359,7 @@ def test_a_probe_that_raises_part_way_leaves_the_graph_byte_identical(monkeypatc
     if failing == "fold":
         monkeypatch.setattr(subsets.Range, "replace", rewrite_then_explode)
     with pytest.raises(RuntimeError):
-        BestEffortLoopPeeling(peel_limit=4)._best_split_for(loop, sdfg)
+        LoopPeelingPass(peel_limit=4)._best_split_for(loop, sdfg)
     monkeypatch.undo()
     if failing == "fold":
         assert rewritten and any(resolved for resolved, _ in edits), (

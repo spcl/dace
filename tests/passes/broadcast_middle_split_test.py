@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for the broadcast-read index-set split in ``BestEffortLoopPeeling``.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Tests for the broadcast-read index-set split in ``LoopPeelingPass``.
 
 A loop that reads a loop-invariant broadcast element ``A[c]`` while writing
 ``A[f(i)]`` has a single conflicting iteration ``x`` (where ``f(x) == c``): it is
@@ -21,7 +22,7 @@ from dace import symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.parallelization_prep import BestEffortLoopPeeling
+from dace.transformation.passes.parallelization_prep import LoopPeelingPass
 
 N = dace.symbol("N")
 
@@ -65,7 +66,7 @@ def _ref_s1113(a, b):
 def test_detector_finds_broadcast_conflict_point():
     sdfg = s1113.to_sdfg(simplify=True)
     loop = _loops(sdfg)[0]
-    points = BestEffortLoopPeeling(peel_limit=4)._broadcast_conflict_split_points(loop)
+    points = LoopPeelingPass(peel_limit=4)._broadcast_conflict_split_points(loop)
     assert _split_evaluates_to(points, 64, 32), f"expected split at N//2 (=32 for N=64), got {points}"
 
 
@@ -95,7 +96,7 @@ def broadcast_at_zero(a: dace.float64[N], b: dace.float64[N]):
 def test_boundary_broadcast_value_preserving():
     sdfg = broadcast_at_zero.to_sdfg(simplify=True)
     loop = _loops(sdfg)[0]
-    points = BestEffortLoopPeeling(peel_limit=4)._broadcast_conflict_split_points(loop)
+    points = LoopPeelingPass(peel_limit=4)._broadcast_conflict_split_points(loop)
     assert _split_evaluates_to(points, 48, 0), f"expected split at 0, got {points}"
 
     rng = np.random.default_rng(1)
@@ -122,7 +123,7 @@ def broadcast_other_array(a: dace.float64[N], b: dace.float64[N], c: dace.float6
 def test_no_conflict_when_broadcast_is_other_array():
     sdfg = broadcast_other_array.to_sdfg(simplify=True)
     loop = _loops(sdfg)[0]
-    points = BestEffortLoopPeeling(peel_limit=4)._broadcast_conflict_split_points(loop)
+    points = LoopPeelingPass(peel_limit=4)._broadcast_conflict_split_points(loop)
     assert points == [], f"a read of a different array is not a self-conflict, got {points}"
 
     rng = np.random.default_rng(2)
@@ -138,7 +139,7 @@ def test_no_conflict_when_broadcast_is_other_array():
 
 
 def test_broadcast_split_applied_directly_by_peeling():
-    """Applying ``BestEffortLoopPeeling`` DIRECTLY (not via full canonicalize)
+    """Applying ``LoopPeelingPass`` DIRECTLY (not via full canonicalize)
     carves the s1113 broadcast loop at the conflict iteration into range segments,
     value-preservingly."""
     sdfg = s1113.to_sdfg(simplify=True)
@@ -148,7 +149,7 @@ def test_broadcast_split_applied_directly_by_peeling():
     b = rng.random(48)
     ref = _ref_s1113(a0.copy(), b.copy())
 
-    BestEffortLoopPeeling(peel_limit=4).apply_pass(sdfg, {})
+    LoopPeelingPass(peel_limit=4).apply_pass(sdfg, {})
     sdfg.validate()
     after = len(_loops(sdfg))
     assert after > before, f"the broadcast split should carve the loop into segments (was {before}, now {after})"

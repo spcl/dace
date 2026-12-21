@@ -1,10 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Closing the guard on the mid-array broadcast index-set split (tsvc ``s1113_d_single``).
 
 ``a[i] = a[LEN_1D // 2] + b[i]`` broadcasts one element across the whole loop, so the read
-``a[N // 2]`` conflicts with the write ``a[i]`` at exactly one iteration. ``BestEffortLoopPeeling``
+``a[N // 2]`` conflicts with the write ``a[i]`` at exactly one iteration. ``LoopPeelingPass``
 index-set-splits the loop at ``x = py_floor(N, 2)`` to carve that iteration out, which needs
-:meth:`BestEffortLoopPeeling._split_loop_at`'s range-membership contract.
+:meth:`LoopPeelingPass._split_loop_at`'s range-membership contract.
 
 Historically both membership sides were left unproven -- ``_provably_nonneg`` only decides concrete
 numbers and the large-trip-count assumption only reaches points AFFINE in the trip count, which
@@ -17,7 +18,7 @@ Two things close it, both pinned here:
    an iteration ABOVE ``end`` (``x - 1 > end``). Its true safety bound is therefore ``x <= end + 1``,
    not the stricter ``x <= end`` -- at ``x == end + 1`` the ``before`` segment is exactly the whole
    loop and the clamped middle singleton and ``after`` are both empty.
-2. :meth:`BestEffortLoopPeeling.provably_nonneg_symbolic` discharges the resulting two sides,
+2. :meth:`LoopPeelingPass.provably_nonneg_symbolic` discharges the resulting two sides,
    ``0 <= py_floor(N, 2)`` and ``py_floor(N, 2) <= N``, from the canonicalization
    nonnegative-symbol contract plus the floor/ceil bounds. Both hold for EVERY ``N >= 0``.
 
@@ -39,7 +40,7 @@ from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes import contract_facts
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.parallelization_prep import BestEffortLoopPeeling
+from dace.transformation.passes.parallelization_prep import LoopPeelingPass
 
 LEN_1D = dace.symbol("LEN_1D", nonnegative=True)
 
@@ -80,7 +81,7 @@ def _guarded_fallback_loops(sdfg) -> int:
 # Reproducer: Fix five canonicalization miscompiles and close guarded-parallel fallbacks (ce6403bce4)
 def test_provably_nonneg_symbolic_discharges_the_floor_membership_sides():
     """Both sides of the ``x = py_floor(N, 2)`` membership hold for every ``N >= 0``."""
-    peel = BestEffortLoopPeeling(peel_limit=4)
+    peel = LoopPeelingPass(peel_limit=4)
     n = dace.symbolic.pystr_to_symbolic("LEN_1D")
     x = dace.symbolic.pystr_to_symbolic("py_floor(LEN_1D, 2)")
     # after side: start <= x, i.e. py_floor(N, 2) - 0 >= 0.
@@ -93,7 +94,7 @@ def test_provably_nonneg_symbolic_discharges_the_floor_membership_sides():
 # Reproducer: Fix five canonicalization miscompiles and close guarded-parallel fallbacks (ce6403bce4)
 def test_provably_nonneg_symbolic_rejects_the_over_strict_bound_and_false_claims():
     """Soundness: the prover must NOT prove things that are false for some nonnegative ``N``."""
-    peel = BestEffortLoopPeeling(peel_limit=4)
+    peel = LoopPeelingPass(peel_limit=4)
     n = dace.symbolic.pystr_to_symbolic("LEN_1D")
     x = dace.symbolic.pystr_to_symbolic("py_floor(LEN_1D, 2)")
     # The STRICTER (historical) bound ``x <= end`` is genuinely false at N == 0 (0 <= -1), so it
@@ -116,7 +117,7 @@ def test_split_range_relations_are_fully_discharged():
     loops = _loops(sdfg)
     assert len(loops) == 1
     loop = loops[0]
-    peel = BestEffortLoopPeeling(peel_limit=4)
+    peel = LoopPeelingPass(peel_limit=4)
     found = peel._best_split_for(loop, sdfg)
     assert found is not None, "expected an index-set split point for the broadcast-conflict loop"
     x, middle_singleton, _guarded = found
@@ -141,7 +142,7 @@ def test_broadcast_split_drops_the_pinned_sequential_fallback():
     """The loop is UNCONDITIONALLY parallelized: g goes 1 -> 0 and no pinned fallback survives."""
     sdfg = broadcast_half.to_sdfg(simplify=True)
     assert len(_loops(sdfg)) == 1
-    BestEffortLoopPeeling(peel_limit=4).apply_pass(sdfg, {})
+    LoopPeelingPass(peel_limit=4).apply_pass(sdfg, {})
     sdfg.validate()
     assert _guarded_fallback_loops(sdfg) == 0, "the pinned sequential fallback must be dropped"
     assert not any(r.pinned_by for r in _loops(sdfg)), "no pinned-sequential loop may survive"
@@ -158,7 +159,7 @@ def test_broadcast_split_is_bit_exact_including_the_edge_trip_counts(n):
     close -- any reassociation would be a real miscompile.
     """
     sdfg = broadcast_half.to_sdfg(simplify=True)
-    BestEffortLoopPeeling(peel_limit=4).apply_pass(sdfg, {})
+    LoopPeelingPass(peel_limit=4).apply_pass(sdfg, {})
     sdfg.validate()
 
     rng = np.random.default_rng(1234)

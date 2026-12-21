@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :mod:`~dace.transformation.passes.parallelization_prep` range recovery."""
 
 import hashlib
@@ -13,7 +14,7 @@ from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, loop_parallelizes
-from dace.transformation.passes.parallelization_prep import BestEffortLoopPeeling, ModuloBandSplit
+from dace.transformation.passes.parallelization_prep import LoopPeelingPass, ModuloBandSplit
 from tests.sdfg.cfg_list_checks import assert_cfg_list_as_after_a_reset, loop_over_nested_sdfg, record_tree_resets
 
 
@@ -24,7 +25,7 @@ def test_a_split_keeps_the_cfg_list_in_place(monkeypatch, multi_state, reuse_loo
     sdfg = loop_over_nested_sdfg(multi_state)
     loop = next(n for n in sdfg.nodes() if isinstance(n, LoopRegion))
     resets = record_tree_resets(monkeypatch, lambda root: root is sdfg)
-    assert BestEffortLoopPeeling()._split_loop_at(sdfg, loop, symbolic.pystr_to_symbolic("2"), reuse_loop=reuse_loop)
+    assert LoopPeelingPass()._split_loop_at(sdfg, loop, symbolic.pystr_to_symbolic("2"), reuse_loop=reuse_loop)
     assert resets == []
     assert [r.label for r in sdfg.nodes() if isinstance(r, LoopRegion)] == ["outer_p0", "outer_p1", "outer_p2"]
     assert_cfg_list_as_after_a_reset(sdfg)
@@ -36,7 +37,7 @@ def test_a_specialized_loop_keeps_the_cfg_list_in_place(monkeypatch, multi_state
     """Swapping a loop for ``if cond: split else: loop`` needs no reset, before or after the callback splits."""
     sdfg = loop_over_nested_sdfg(multi_state)
     loop = next(n for n in sdfg.nodes() if isinstance(n, LoopRegion))
-    peeling = BestEffortLoopPeeling()
+    peeling = LoopPeelingPass()
     seen = []
 
     def parallelize(par_loop, par_region, owner):
@@ -75,7 +76,7 @@ def test_a_split_that_only_copies_mappable_loops_is_not_taken():
     and maps nothing new: the copies are one loop, so the count does not rise and the nest is not duplicated."""
     sdfg = guarded_recurrence.to_sdfg(simplify=True)
     before = loop_labels(sdfg)
-    assert BestEffortLoopPeeling().apply_pass(sdfg, {}) is None
+    assert LoopPeelingPass().apply_pass(sdfg, {}) is None
     assert loop_labels(sdfg) == before
 
 
@@ -228,7 +229,7 @@ def reference_store_near_the_end(n: int) -> tuple[np.ndarray, np.ndarray]:
 def test_a_loop_whose_guarded_store_no_iteration_reads_maps_without_a_split():
     """``b[0]`` is stored by the one iteration ``N - 3`` and no iteration reads it: nothing for a split to unblock."""
     sdfg = store_near_the_end.to_sdfg(simplify=True)
-    assert not BestEffortLoopPeeling().apply_pass(sdfg, {})
+    assert not LoopPeelingPass().apply_pass(sdfg, {})
     ParallelizeLoops().apply_pass(sdfg, {})
     assert not [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     for n in (1, 2, 3, 5, 10):
@@ -252,7 +253,7 @@ def test_a_split_point_near_the_end_adds_no_iteration_to_a_short_loop():
     ``b[5]`` is stored by iteration ``N - 3`` and read by iteration 1, so the loop needs the split to map.
     """
     sdfg = store_read_by_an_earlier_iteration.to_sdfg(simplify=True)
-    assert BestEffortLoopPeeling().apply_pass(sdfg, {})
+    assert LoopPeelingPass().apply_pass(sdfg, {})
     for n in (1, 2, 3, 5, 10):
         a, b = np.zeros(n + 8), np.arange(n + 8.0) + 1.0
         expected_a, expected_b = a.copy(), b.copy()

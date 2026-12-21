@@ -108,7 +108,7 @@ from dace.transformation.passes.parallelization.parallelize import Parallelize
 from dace.transformation.passes.parallelization.parallelize_loops import PROBES, ParallelizeLoops
 from dace.transformation.passes.parallelization_prep import (
     DEFAULT_PEEL_LIMIT,
-    BestEffortLoopPeeling,
+    LoopPeelingPass,
     ModuloBandSplit,
     ShortLoopUnroll,
 )
@@ -591,7 +591,7 @@ def derive_parallelism(
         s += [(label, ModuloBandSplit(peel_limit, segments=segments, validate=validate))]
     s += [(label, parallelize_lift())]
     if peel_limit > 0:
-        s += [(label, BestEffortLoopPeeling(peel_limit, segments=segments, validate=validate))]
+        s += [(label, LoopPeelingPass(peel_limit, segments=segments, validate=validate))]
     s += [(label, unit) for unit in dead_dataflow_units()]
     s += [(label, PrivatizeScalarsAndArrays())]
     # Peeling copies a loop with the symbols its body assigns
@@ -930,7 +930,7 @@ class CanonicalizationPipeline(ppl.Pass):
         desc="Unroll constant-trip loops <= this many iterations (0, the default, leaves them to the specializations).",
     )
     peel_limit = properties.Property(
-        dtype=int, default=DEFAULT_PEEL_LIMIT, desc="Best-effort loop peeling before parallelize (0 disables)."
+        dtype=int, default=DEFAULT_PEEL_LIMIT, desc="Loop peeling before parallelize (0 disables)."
     )
     target = properties.Property(
         dtype=str, default="cpu", choices=["cpu", "gpu"], desc="Per-target knob preset selector ('cpu' or 'gpu')."
