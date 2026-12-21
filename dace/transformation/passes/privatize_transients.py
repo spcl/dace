@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Move a root transient into the nested SDFG that uses it, dropping the dims its enclosing maps index.
 
 Downstream users: tactics (privatize-transient move, ICON VT recipe).
@@ -19,10 +20,11 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, SDFGState, data, dtypes, subsets, symbolic
+from dace import SDFG, Memlet, SDFGState, data, dtypes, subsets, symbolic
 from dace import graphlib as nx
 from dace.sdfg import dealias, nodes
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes import lift_transients
 
@@ -36,7 +38,7 @@ class Privatization:
     state: SDFGState
     node: nodes.NestedSDFG
     connector: str
-    outer_edges: list[MultiConnectorEdge]
+    outer_edges: list[MultiConnectorEdge[Memlet]]
     slab: subsets.Range
     map_dims: list[int]
 
@@ -126,6 +128,7 @@ def plan_privatization(sdfg: SDFG, name: str) -> Privatization | str:
         return f"{name!r} is passed to {node.label!r} through different slabs {list(slabs)}"
 
     slab = copy.deepcopy(leaves[0][0].data.subset)
+    assert isinstance(slab, subsets.Range)
     map_dims = map_dims_of(state, node, slab, desc)
     if isinstance(map_dims, str):
         return map_dims
@@ -139,7 +142,7 @@ def plan_privatization(sdfg: SDFG, name: str) -> Privatization | str:
 
 #: The innermost edge of a memlet path from an access node, the edge at that access node, and the node and connector
 #: at the far end of the path.
-PathLeaf = tuple[MultiConnectorEdge, MultiConnectorEdge, nodes.Node, str | None]
+PathLeaf = tuple[MultiConnectorEdge[Memlet], MultiConnectorEdge[Memlet], nodes.Node, str | None]
 
 
 def path_leaves(state: SDFGState, name: str) -> list[PathLeaf] | str:
@@ -162,7 +165,11 @@ def path_leaves(state: SDFGState, name: str) -> list[PathLeaf] | str:
 def nest_connector(leaves: list[PathLeaf], name: str) -> tuple[nodes.NestedSDFG, str] | str:
     """The one nested SDFG connector all ``leaves`` end at, or the reason there is none."""
     node, connector = leaves[0][2], leaves[0][3]
-    if not isinstance(node, nodes.NestedSDFG) or any((far, conn) != (node, connector) for e, o, far, conn in leaves):
+    if (
+        not isinstance(node, nodes.NestedSDFG)
+        or connector is None
+        or any((far, conn) != (node, connector) for e, o, far, conn in leaves)
+    ):
         return f"{name!r} is not reached only through connector {connector!r} of one nested SDFG"
     return node, connector
 
@@ -211,8 +218,8 @@ def read_before_write(inner: SDFG, name: str) -> str | None:
     sit in the blocks of a straight chain: a write in a loop or branch may not run, so only reads in the same
     block see it."""
     blocks = list(inner.nodes())
-    for block in blocks:
-        if inner.out_degree(block) > 1 or inner.in_degree(block) > 1:
+    for member in blocks:
+        if inner.out_degree(member) > 1 or inner.in_degree(member) > 1:
             return f"control flow of {inner.label!r} is not a straight chain of blocks"
     reason = control_flow_read(inner, name)
     if reason is not None:
@@ -221,8 +228,9 @@ def read_before_write(inner: SDFG, name: str) -> str | None:
     facts = inner.facts()
     full = subsets.Range.from_array(inner.arrays[name])
     written: list[subsets.Subset] = []
-    block = inner.start_block
+    block: ControlFlowBlock | None = inner.start_block
     while block is not None:
+        assert isinstance(block, (SDFGState, AbstractControlFlowRegion))
         states = [block] if isinstance(block, SDFGState) else list(block.states())
         for state in states:
             reason = reads_uncovered(state, name, written, full, facts)
@@ -230,7 +238,7 @@ def read_before_write(inner: SDFG, name: str) -> str | None:
                 return reason
         if isinstance(block, SDFGState):
             written.extend(write_subsets(block, name))
-        successors = inner.successors(block)
+        successors = list(inner.successors(block))
         block = successors[0] if successors else None
     return None
 
@@ -277,7 +285,7 @@ def privatize_connector(
     state: SDFGState,
     nest: nodes.NestedSDFG,
     connector: str,
-    bound: list[MultiConnectorEdge],
+    bound: list[MultiConnectorEdge[Memlet]],
     restate: Callable[[], None],
 ) -> None:
     """Make ``connector`` of ``nest`` a transient the nested SDFG owns: ``restate`` rewrites it and its accesses,
@@ -307,7 +315,9 @@ def apply_privatization(sdfg: SDFG, plan: Privatization) -> None:
     inner_desc = inner.arrays[plan.connector]
     kept = [d for d in range(len(inner_desc.shape)) if d not in plan.map_dims]
     shape = [inner_desc.shape[d] for d in kept]
-    is_fortran = lift_transients.is_fortran_layout(sdfg.arrays[plan.name])
+    outer_desc = sdfg.arrays[plan.name]
+    assert isinstance(outer_desc, data.Array)
+    is_fortran = lift_transients.is_fortran_layout(outer_desc)
     private = copy.deepcopy(inner_desc)
     private.set_shape(
         shape,

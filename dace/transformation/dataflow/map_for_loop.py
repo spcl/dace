@@ -1,13 +1,15 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """This module contains classes that implement a map->for loop transformation."""
 
 import copy
 
 import dace
-from dace import dtypes, properties, symbolic
+from dace import dtypes, properties, subsets, symbolic
 from dace.data import Scalar, View
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion
 from dace.transformation import transformation
@@ -39,7 +41,7 @@ def dynamic_range_ref(sdfg: SDFG, memlet: Memlet) -> str:
     return cpp_array_expr(sdfg, memlet)
 
 
-def _wcr_index_is_data_dependent(subset, containing_sdfg: SDFG) -> bool:
+def _wcr_index_is_data_dependent(subset: subsets.Subset, containing_sdfg: SDFG) -> bool:
     """A WCR write whose index references a symbol that is DYNAMICALLY ASSIGNED from data
     within ``containing_sdfg`` (present in ``symbols`` but not ``free_symbols``, e.g. an
     interstate-edge ``bin = min(compute_bin_ret[0], bins - 1)``) is an INDIRECT scatter --
@@ -63,6 +65,7 @@ def _map_body_has_data_dependent_wcr(graph: SDFGState, map_entry: nodes.MapEntry
                 for e in state.edges():
                     m = e.data
                     if m is not None and m.data is not None and m.wcr is not None:
+                        assert m.subset is not None
                         if _wcr_index_is_data_dependent(m.subset, sub):
                             return True
     return False
@@ -103,6 +106,9 @@ class MapToForLoop(transformation.SingleStateTransformation):
 
     loop_region: LoopRegion | None = None
 
+    #: The nested SDFG wrapping the map body, set by ``apply`` and cleared when the wrapper is inlined.
+    nsdfg: SDFG | None = None
+
     #: State holding the dataflow that stayed outside the loop, set by ``apply``. When
     #: the wrapper is inlined that is a fresh successor of the state passed in, not the state itself.
     target_state: SDFGState | None = None
@@ -126,10 +132,12 @@ class MapToForLoop(transformation.SingleStateTransformation):
         return True
 
     @classmethod
-    def expressions(cls):
+    def expressions(cls) -> list[gr.OrderedDiGraph[nodes.Node, None]]:  # type: ignore[override]  # base returns SubgraphViews
         return [sdutil.node_path_graph(cls.map_entry)]
 
-    def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
+    def can_be_applied(  # type: ignore[override]  # narrows the graph type
+        self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False
+    ) -> bool:
         # Only uni-dimensional maps are accepted.
         if len(self.map_entry.map.params) > 1:
             return False
@@ -203,7 +211,7 @@ class MapToForLoop(transformation.SingleStateTransformation):
                 graph.add_edge(nsdfg_node, newname, viewed, None, bmem)
                 nsdfg_node.remove_out_connector(vname)
 
-    def apply(self, graph: SDFGState, sdfg: SDFG) -> tuple[nodes.NestedSDFG, SDFGState]:
+    def apply(self, graph: SDFGState, sdfg: SDFG) -> tuple[nodes.NestedSDFG, SDFGState]:  # type: ignore[override]  # narrows the graph type
         """Applies the transformation and returns a tuple with the new nested
         SDFG node and the main state in the for-loop."""
 
@@ -225,7 +233,8 @@ class MapToForLoop(transformation.SingleStateTransformation):
         node = nest_state_subgraph(sdfg, graph, graph.scope_subgraph(map_entry))
 
         nsdfg: SDFG = node.sdfg
-        nstate: SDFGState = nsdfg.nodes()[0]
+        nstate = nsdfg.nodes()[0]
+        assert isinstance(nstate, SDFGState)
 
         # A View that crossed the nesting boundary was copied in as a View descriptor with
         # no view edge -> a dangling view. Import its viewed node as the real boundary
@@ -233,7 +242,7 @@ class MapToForLoop(transformation.SingleStateTransformation):
         self._copy_boundary_views(graph, node, nsdfg, nstate)
 
         # If map range is dynamic, replace loop expressions with memlets
-        param_to_edge = {}
+        param_to_edge: dict[str, gr.MultiConnectorEdge[Memlet]] = {}
         for edge in nstate.in_edges(map_entry):
             if edge.dst_conn and not edge.dst_conn.startswith("IN_"):
                 param = "__DACE_P%d" % len(param_to_edge)
@@ -243,7 +252,7 @@ class MapToForLoop(transformation.SingleStateTransformation):
                 loop_to = loop_to.subs(repldict)
                 loop_step = loop_step.subs(repldict)
 
-        def replace_param(param):
+        def replace_param(param: symbolic.SymbolicType) -> str:
             param = symbolic.symstr(param, cpp_mode=False)
             for p, pval in param_to_edge.items():
                 param = param.replace(p, dynamic_range_ref(nsdfg, pval.data))

@@ -67,7 +67,7 @@ class ZeroLoop:
         replace_loop_with_state(self.loop.parent_graph, self.loop, self.loop.label + "_dead_zeros")
 
 
-def store_nest(loop: LoopRegion, name: str) -> tuple[SDFGState, MultiConnectorEdge] | None:
+def store_nest(loop: LoopRegion, name: str) -> tuple[SDFGState, MultiConnectorEdge[Memlet]] | None:
     """The state and write edge of ``loop`` when it is a perfect nest whose one write into ``name`` stores every element
     at the nest's point, every loop running ``0 .. extent - 1`` of its dimension, and nothing in the state reads ``name``."""
     found = perfect_nest(loop)
@@ -81,7 +81,8 @@ def store_nest(loop: LoopRegion, name: str) -> tuple[SDFGState, MultiConnectorEd
     (write,) = state.in_edges(accesses[0])
     if write.data.data != name or write.data.wcr is not None or write.data.dynamic:
         return None
-    index = [str(b) for b, e, _ in write.data.subset if b == e]
+    assert isinstance(write.data.subset, subsets.Range)
+    index = [str(b) for b, e, _ in write.data.subset.ranges if b == e]
     shape = loop.sdfg.arrays[name].shape
     if index != params or len(shape) != len(params):
         return None

@@ -1,5 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Privatize a WCR into an array element to a seeded scalar for OpenMP reduction."""
+
+from collections.abc import Iterable
 
 from dace import SDFG, data, dtypes, subsets
 from dace import memlet as mm
@@ -12,7 +15,7 @@ from dace.transformation.passes.mark_simd_maps import MarkSIMDMaps
 from dace.transformation.transformation import explicit_cf_compatible
 
 
-def order_after_writeback(state: SDFGState, arr_node: nodes.AccessNode, after_map) -> None:
+def order_after_writeback(state: SDFGState, arr_node: nodes.AccessNode, after_map: Iterable[nodes.Node]) -> None:
     """Order every access to ``arr_node``'s container that followed the map behind the in-state writeback into ``arr_node``: the map's WCR wrote the slot before it ended, the writeback copy only runs once the map has."""
     behind, scope = set(state.bfs_nodes(arr_node)), state.scope_dict()
     for n in after_map:
@@ -68,7 +71,9 @@ def reduction_slot(
     return oedge, inner
 
 
-def in_state_seed(state: SDFGState, arr_node: nodes.AccessNode, after_map: dict) -> nodes.AccessNode | None:
+def in_state_seed(
+    state: SDFGState, arr_node: nodes.AccessNode, after_map: dict[nodes.Node, None]
+) -> nodes.AccessNode | None:
     """The access node of a plain write of ``arr_node``'s container ahead of the map in ``state`` (the kernel's own ``acc[c] = init``), which seeds the scalar instead of the buffer's prior contents."""
     for n in state.nodes():
         if not isinstance(n, nodes.AccessNode) or n is arr_node or n.data != arr_node.data:
@@ -220,15 +225,15 @@ def privatized_slot(state: SDFGState, written: nodes.AccessNode) -> tuple[nodes.
         return None
     # Last, the costliest: a vector loop's ``simd`` clause takes the private scalar too.
 
-    if reduced.src.map.omp_simd or MarkSIMDMaps().map_takes_simd(
-        state, state.entry_node(reduced.src), SymbolResolver()
-    ):
+    reduced_entry = state.entry_node(reduced.src)
+    assert isinstance(reduced_entry, nodes.MapEntry)
+    if reduced.src.map.omp_simd or MarkSIMDMaps().map_takes_simd(state, reduced_entry, SymbolResolver()):
         return None
     return privates[0], writeback
 
 
 @explicit_cf_compatible
-class FoldSequentialPrivateAccumulators(ppl.Pass):
+class FoldSequentialPrivateAccumulators(ppl.Pass):  # type: ignore[type-var]  # decorator is typed for instances
     """Undo :func:`privatize_reduction_accumulator` where nothing takes the private scalar: a sequential map that no ``simd`` clause vectorizes reduces into the single-element container it was seeded from and written back to."""
 
     CATEGORY: str = "Code Generation Preparation"

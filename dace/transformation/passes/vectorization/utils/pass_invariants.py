@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Invariant checkers for K-dim vectorization passes.
 
 Each pass calls checkers directly from ``apply_pass``; see ``assert_invariant``.
@@ -18,6 +19,7 @@ from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.tileops import TileBinop, TileMaskGen
 from dace.libraries.tileops.alignment import TILE_MAIN_MARKER
 from dace.memlet import Memlet
+from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG
@@ -136,7 +138,7 @@ def no_duplicate_connector_edges(scope: SDFG | SDFGState) -> str | None:
         for node in state.nodes():
             if isinstance(node, (MapEntry, MapExit)):
                 continue
-            in_counts = {}
+            in_counts: dict[str, int] = {}
             for e in state.in_edges(node):
                 if e.dst_conn is None:
                     continue
@@ -148,7 +150,7 @@ def no_duplicate_connector_edges(scope: SDFG | SDFGState) -> str | None:
                         f"{sd.name}.{state.label}: {type(node).__name__} ``{node.label}``"
                         f"in-connector ``{conn}`` has {count} edges (max 1)"
                     )
-            out_counts = {}
+            out_counts: dict[str, int] = {}
             for e in state.out_edges(node):
                 if e.src_conn is None:
                     continue
@@ -322,7 +324,7 @@ def jointly_indexed_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[
     express (:func:`refuse_linearized_multi_var_dim` raises on the same shape once tiling has begun)."""
     for sd, state, edge, entry, iter_vars, defs in tile_body_accesses(sdfg, widths):
         memlet = edge.data
-        joint = jointly_indexed_dims(classify_tile_access(memlet.subset, iter_vars, sd, state, defs))
+        joint = jointly_indexed_dims(classify_tile_access(as_range(memlet.subset), iter_vars, sd, state, defs))
         if joint:
             yield (
                 (
@@ -340,8 +342,8 @@ def pair_gather_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tupl
     for sd, state, edge, entry, iter_vars, defs in tile_body_accesses(sdfg, widths):
         memlet = edge.data
         if PerDimKind.GATHER in classify_tile_access(
-            memlet.subset, iter_vars, sd, state, defs
-        ).per_dim_kind and pair_window(sd.arrays[memlet.data], memlet.subset):
+            as_range(memlet.subset), iter_vars, sd, state, defs
+        ).per_dim_kind and pair_window(sd.arrays[memlet.data], required(memlet.subset)):
             kind_of_access = "scatter" if isinstance(edge.dst, (AccessNode, MapExit)) else "gather"
             yield (
                 f"{sd.name}.{state.label}: a {kind_of_access} of the float pairs of {memlet.data}[{memlet.subset}]",
@@ -355,11 +357,11 @@ def nested_gather_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tu
     for sd, state, edge, entry, iter_vars, defs in tile_body_accesses(sdfg, widths):
         memlet = edge.data
         kind_of_index = "scatter" if isinstance(edge.dst, (AccessNode, MapExit)) else "gather"
-        record = classify_tile_access(memlet.subset, iter_vars, sd, state, defs)
+        record = classify_tile_access(as_range(memlet.subset), iter_vars, sd, state, defs)
         for d, kind in enumerate(record.per_dim_kind):
             if kind != PerDimKind.GATHER:
                 continue
-            parsed, reads = index_reads(sd, state, str(memlet.subset.ranges[d][0]))
+            parsed, reads = index_reads(sd, state, str(as_range(memlet.subset).ranges[d][0]))
             for read in (parsed,) if isinstance(parsed, symbolic.Subscript) else reads.values():
                 inner = subsets.Range([(e, e, 1) for e in read.args[1:]])
                 if PerDimKind.GATHER in classify_tile_access(inner, iter_vars, sd, state, defs).per_dim_kind:
@@ -470,7 +472,7 @@ def _is_lifted_reduction_wcr(sdfg: SDFG, state: SDFGState, edge: MultiConnectorE
     return isinstance(origin.src, Reduce) and _slot_indexed_by_every_param(map_entry, subset)
 
 
-def boundary_carries_same_wcr(sd: SDFG, edge) -> bool:
+def boundary_carries_same_wcr(sd: SDFG, edge: MultiConnectorEdge[Memlet]) -> bool:
     """Whether the parent writes the same container through a boundary edge with the same WCR."""
     node, parent = sd.parent_nsdfg_node, sd.parent
     if node is None or parent is None or not isinstance(edge.dst, AccessNode):

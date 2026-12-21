@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Premises the program itself implies, recorded as facts in the symbol repository.
 
 :class:`InferPremises` runs one small pass per fact source: :class:`InferInBoundsExtents` (lower bounds on extent
@@ -16,10 +17,11 @@ from typing import Any
 import sympy
 
 from dace import SDFG, symbolic
-from dace.sdfg import nodes
+from dace.sdfg import facts_analysis, nodes
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.state import BreakBlock, ContinueBlock, LoopRegion, ReturnBlock, SDFGState, SymbolResolver
+from dace.sdfg.state import BreakBlock, ContinueBlock, ControlFlowBlock, LoopRegion, ReturnBlock, SDFGState
 from dace.sdfg.symbol_repo import UNSIGNED_TYPES
+from dace.subsets import as_range
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import array_facts, loop_analysis
@@ -48,7 +50,7 @@ def scope_runs(state: SDFGState, entry: nodes.EntryNode) -> bool:
     return True
 
 
-def always_runs(block) -> bool:
+def always_runs(block: ControlFlowBlock) -> bool:
     """Whether ``block`` runs on every execution of the root SDFG: no conditional around it, only loops and maps that
     provably iterate, no conditional edge or early exit in what holds it, up through every nested SDFG."""
     region = block.parent_graph
@@ -65,6 +67,7 @@ def always_runs(block) -> bool:
             scopes = state.scope_dict()
             entry = scopes[node]
             while entry is not None:
+                assert isinstance(entry, nodes.EntryNode)
                 if not map_runs(entry, state.sdfg.facts()):
                     return False
                 entry = scopes[entry]
@@ -131,9 +134,12 @@ def infer_in_bounds_extents(sdfg: SDFG) -> dict[str, int]:
                             continue
                         subset = memlet.src_subset if edge.src is an else memlet.dst_subset
                         subset = subset if subset is not None else memlet.subset
-                        if subset is None or len(subset) != len(shape):
+                        if subset is None:
                             continue
-                        for (begin, end, _), extent in zip(subset.ndrange(), shape):
+                        window = as_range(subset)
+                        if len(window) != len(shape):
+                            continue
+                        for (begin, end, _), extent in zip(window.ndrange(), shape):
                             for slack in (begin, extent - 1 - end):
                                 found = single_symbol_bound(symbolic.pystr_to_symbolic(str(slack)), names)
                                 if found is not None and found[1] > bounds.get(found[0], -(1 << 62)):
@@ -191,7 +197,7 @@ def infer_sign_facts(sdfg: SDFG) -> int:
     re-derives the exact set and drops facts whose proof a later rewrite broke. The origin tells whether the proof
     reads a declared premise."""
     added = 0
-    resolver = SymbolResolver()
+    resolver = facts_analysis.FactsAnalysis()
     for subsdfg in sdfg.all_sdfgs_recursive():
         assumed = recorded_signs(subsdfg) - array_facts.written_containers(subsdfg)
         seeds = {name for name in recorded_signs(subsdfg) if proven_alone(subsdfg.data_assumptions(name))}
@@ -256,7 +262,7 @@ def infer_sign_facts(sdfg: SDFG) -> int:
 
 
 @transformation.explicit_cf_compatible
-class InferInBoundsExtents(ppl.Pass):
+class InferInBoundsExtents(ppl.Pass):  # type: ignore[type-var]  # decorator is typed for instances
     """:func:`infer_in_bounds_extents` as a recipe unit, for the accesses lifting and parallelization surface."""
 
     CATEGORY: str = "Canonicalization"
@@ -272,7 +278,7 @@ class InferInBoundsExtents(ppl.Pass):
 
 
 @transformation.explicit_cf_compatible
-class InferDtypeBounds(ppl.Pass):
+class InferDtypeBounds(ppl.Pass):  # type: ignore[type-var]  # decorator is typed for instances
     """:func:`infer_dtype_bounds` as a recipe unit: the value range a dtype fixes."""
 
     CATEGORY: str = "Canonicalization"
@@ -288,7 +294,7 @@ class InferDtypeBounds(ppl.Pass):
 
 
 @transformation.explicit_cf_compatible
-class InferSignFacts(ppl.Pass):
+class InferSignFacts(ppl.Pass):  # type: ignore[type-var]  # decorator is typed for instances
     """:func:`infer_sign_facts` as a recipe unit: the signs the program computes (clips at zero, squares)."""
 
     CATEGORY: str = "Canonicalization"

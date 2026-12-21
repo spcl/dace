@@ -3,7 +3,8 @@
 """The premise repository of an SDFG: the facts assumed of the contents of the containers it takes, on entry or inside
 one region scope."""
 
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Iterable, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -88,7 +89,9 @@ def replace_premises(
     }
 
 
-def validate_premise(sdfg: "SDFG", name: str, desc: Any, fact: Premise, visible: Collection[str] | None = None) -> None:
+def validate_premise(
+    sdfg: "SDFG", name: str, desc: Any, fact: Premise, visible: AbstractSet[str] | None = None
+) -> None:
     """Raises ``InvalidSDFGError`` if ``fact`` cannot hold for container ``name`` with descriptor ``desc``.
     ``visible`` are the names a scoped fact may use (a scope's relations' rule); the parameters by default."""
     if fact.kind is PremiseKind.SYMMETRIC_LAST_TWO_AXES:

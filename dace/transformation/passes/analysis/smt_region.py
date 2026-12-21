@@ -29,10 +29,19 @@ from typing import Any
 import numpy
 
 from dace import data, dtypes
+from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, StateSubgraphView
+from dace.sdfg.state import (
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SDFGState,
+    StateSubgraphView,
+)
 from dace.transformation.passes.analysis import loop_analysis, smt_body
 from dace.transformation.passes.analysis.array_facts import scalar_like
 from dace.transformation.passes.analysis.finite_state import StepSlice, step_dataflow
@@ -134,12 +143,19 @@ class RegionEncoder:
             if name not in self.values:
                 continue
             term = self.expression(rhs, env)
-            env = None if term is None else self.assign(env, name, term)
-            if env is None:
+            assigned = None if term is None else self.assign(env, name, term)
+            if assigned is None:
                 return None
+            env = assigned
         return env
 
-    def read(self, state: StateSubgraphView, edge, env: dict[str, Any], name: str | None = None) -> Any | None:
+    def read(
+        self,
+        state: StateSubgraphView,
+        edge: MultiConnectorEdge[Memlet],
+        env: dict[str, Any],
+        name: str | None = None,
+    ) -> Any | None:
         """The value an edge into a tasklet or copy carries."""
         name = edge.data.data if name is None else name
         desc = self.arrays.get(name)
@@ -147,7 +163,7 @@ class RegionEncoder:
             return None
         if scalar_like(desc):
             return env[name] if name in env else self.variable(name, name)
-        subset = edge.data.get_src_subset(edge, state.graph) if name != edge.data.data else edge.data.subset
+        subset = edge.data.get_src_subset(edge, state.graph)  # type: ignore[arg-type]  # the graph of a state view is its state if name != edge.data.data else edge.data.subset
         if not self.is_input_index(str(subset), env):
             return None
         return self.variable(f"{name}[{subset}]", name)
@@ -156,28 +172,31 @@ class RegionEncoder:
         """``env`` after the tasklets and scalar copies of the slice of ``state``, in topological order."""
         if state not in self.slices:
             self.slices[state] = StateSubgraphView(state, step_dataflow(state, self.values))
-        state = self.slices[state]
-        for node in sdutil.dfs_topological_sort(state):
+        view = self.slices[state]
+        for node in sdutil.dfs_topological_sort(view):
             if isinstance(node, nodes.AccessNode):
-                if not scalar_like(self.arrays[node.data]) and state.in_degree(node) > 0:
+                if not scalar_like(self.arrays[node.data]) and view.in_degree(node) > 0:
                     return None
-                for edge in state.in_edges(node):
+                for edge in view.in_edges(node):
                     if isinstance(edge.src, nodes.AccessNode):
-                        value = self.read(state, edge, env, name=edge.src.data)
-                        env = None if value is None else self.assign(env, node.data, value)
-                        if env is None:
+                        value = self.read(view, edge, env, name=edge.src.data)  # type: ignore[arg-type]  # views keep connectors
+                        assigned = None if value is None else self.assign(env, node.data, value)
+                        if assigned is None:
                             return None
+                        env = assigned
                 continue
             if not isinstance(node, nodes.Tasklet) or node.code.language is not dtypes.Language.Python:
                 return None
-            env = self.tasklet(state, node, env)
-            if env is None:
+            after_tasklet = self.tasklet(view, node, env)
+            if after_tasklet is None:
                 return None
+            env = after_tasklet
         return env
 
     def tasklet(self, state: StateSubgraphView, tasklet: nodes.Tasklet, env: dict[str, Any]) -> dict[str, Any] | None:
         inner: dict[str, Any] = {}
-        for edge in state.in_edges(tasklet):
+        in_edges: list[MultiConnectorEdge[Memlet]] = state.in_edges(tasklet)  # type: ignore[assignment]  # views keep connectors
+        for edge in in_edges:
             value = self.read(state, edge, env)
             if value is None:
                 return None
@@ -187,15 +206,17 @@ class RegionEncoder:
         after = None if bound is None else smt_body.encode_body(code, bound, self.width, signed=True)
         if after is None:
             return None
-        for edge in state.out_edges(tasklet):
+        out_edges: list[MultiConnectorEdge[Memlet]] = state.out_edges(tasklet)  # type: ignore[assignment]  # views keep connectors
+        for edge in out_edges:
             if edge.src_conn not in after:
                 return None
-            env = self.assign(env, edge.data.data, after[edge.src_conn])
-            if env is None:
+            assigned = self.assign(env, edge.data.data, after[edge.src_conn])
+            if assigned is None:
                 return None
+            env = assigned
         return env
 
-    def block(self, block, env: dict[str, Any]) -> dict[str, Any] | None:
+    def block(self, block: ControlFlowBlock, env: dict[str, Any]) -> dict[str, Any] | None:
         if isinstance(block, SDFGState):
             return self.state(block, env)
         if isinstance(block, ConditionalBlock):
@@ -227,7 +248,7 @@ class RegionEncoder:
         if start is None or end is None or stride is None:
             return None
         try:
-            first, last, step = int(start), int(end), int(stride)
+            first, last, step = int(start), int(end), int(stride)  # type: ignore[arg-type]  # TypeError for a symbolic bound is handled
         except TypeError:
             return None
         trips = range(first, last + 1, step) if step > 0 else range(first, last - 1, step)
@@ -235,26 +256,29 @@ class RegionEncoder:
             return None
         for value in trips:
             # a loop variable is a scope symbol: the SDFG declares no type for it
-            env = self.region(loop, {**env, loop.loop_variable: smt_body.constant(value, self.width)})
-            if env is None:
+            after_iteration = self.region(loop, {**env, loop.loop_variable: smt_body.constant(value, self.width)})
+            if after_iteration is None:
                 return None
+            env = after_iteration
         return env
 
     def region(self, region: ControlFlowRegion, env: dict[str, Any]) -> dict[str, Any] | None:
         """``env`` after ``region``, whose blocks must run one after the other on unconditional edges."""
         block = region.start_block
         while True:
-            env = self.block(block, env)
-            if env is None:
+            after_block = self.block(block, env)
+            if after_block is None:
                 return None
+            env = after_block
             edges = region.out_edges(block)
             if not edges:
                 return env
             if len(edges) != 1 or not edges[0].data.is_unconditional():
                 return None
-            env = self.edge(env, edges[0].data)
-            if env is None:
+            after_edge = self.edge(env, edges[0].data)
+            if after_edge is None:
                 return None
+            env = after_edge
             block = edges[0].dst
 
 

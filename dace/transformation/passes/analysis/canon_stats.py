@@ -20,6 +20,7 @@ import time
 from collections import Counter
 from typing import Any
 
+from dace.optionals import required
 from dace.sdfg import SDFG
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 
@@ -94,7 +95,7 @@ def timed(kind: str, anchor: Any):
     try:
         yield
     finally:
-        stats.seconds[kind] += time.perf_counter() - start
+        stats.seconds[kind] += time.perf_counter() - start  # type: ignore[assignment]  # seconds are float
         stats.depth[kind] -= 1
 
 
@@ -153,7 +154,7 @@ def remaining_outcome(loop: Any) -> str:
     kind = None if refusal is None else refusal.kind
     if kind is loop_to_map.Refusal.SMALL:
         return "small"
-    if kind is loop_to_map.Refusal.UNSUPPORTED_BODY and "StructureView" not in refusal.message:
+    if kind is loop_to_map.Refusal.UNSUPPORTED_BODY and "StructureView" not in required(refusal).message:
         return "early_exit"
     # An ordered side effect stays counted with the open loops, as before its hint named the order
     if hint.startswith("unknown") or kind is loop_to_map.Refusal.ORDERED_SIDE_EFFECT:
@@ -166,14 +167,14 @@ class CanonStats:
 
     def __init__(self, kernel: str):
         self.kernel = kernel
-        self.seconds: Counter = Counter()
+        self.seconds: Counter[str] = Counter()
         self.loops_in = 0
         #: ``(stage label, unit class, loop label, outcome)`` per settled loop, in order.
         self.settled: list[tuple[str, str, str, str]] = []
         self.remaining: list[tuple[str, str]] = []
         self.stage = ("", "")
         self.stage_started = 0.0
-        self.depth: Counter = Counter()
+        self.depth: Counter[str] = Counter()
         self.seen: set[int] = set()
         # Keeps every snapshot loop alive, so an ``id`` never names two loops.
         self.loops: dict[int, Any] = {}
@@ -194,7 +195,7 @@ class CanonStats:
         try:
             yield self
         finally:
-            self.seconds["total"] += time.perf_counter() - start
+            self.seconds["total"] += time.perf_counter() - start  # type: ignore[assignment]  # seconds are float
             sdfg._canon_stats = None
 
     def stage_start(self, label: str, unit: Any) -> None:
@@ -203,7 +204,7 @@ class CanonStats:
 
     def stage_done(self, sdfg: Any) -> None:
         """Attribute the loops gone since the last snapshot to the stage that just ran."""
-        self.seconds[f"stage:{self.stage[0]}"] += time.perf_counter() - self.stage_started
+        self.seconds[f"stage:{self.stage[0]}"] += time.perf_counter() - self.stage_started  # type: ignore[assignment]  # seconds are float
         now = loops_of(sdfg)
         unit = self.stage[1]
         for key, loop in self.loops.items():
@@ -227,7 +228,7 @@ class CanonStats:
     def as_dict(self) -> dict[str, Any]:
         outcomes = Counter(outcome for *_, outcome in self.settled)
         outcomes.update(outcome for _, outcome in self.remaining)
-        classes = Counter()
+        classes: Counter[str] = Counter()
         for outcome, count in outcomes.items():
             if outcome in OUTCOME_CLASS:
                 classes[OUTCOME_CLASS[outcome]] += count

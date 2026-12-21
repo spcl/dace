@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``UniqueLoopIterators``: give every ``LoopRegion`` iterator a name no other loop uses.
 
 Loops from independent sources can share an iterator name; merged into one SDFG, the shared name aliases them. Each
@@ -68,6 +69,8 @@ def rename_iterators(cfg: ControlFlowRegion, repl: dict[str, str]) -> None:
         scopes = cfg.sdfg.premise_repo.scopes
         mapping = {old: symbolic.pystr_to_symbolic(new) for old, new in repl.items()}
         for region in cfg.all_control_flow_regions():
+            if not isinstance(region, (LoopRegion, ControlFlowRegion)):
+                continue
             premises = scopes.get(region)
             if premises:
                 scopes[region] = {
@@ -157,7 +160,7 @@ def symbol_readers(sdfg: dace.SDFG, names: set[str]) -> dict[str, set[ControlFlo
 
 @dace.properties.make_properties
 @explicit_cf_compatible
-class UniqueLoopIterators(ppl.Pass):
+class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for instances, applied to classes
     """Rename the iterator of every ``LoopRegion`` in the SDFG tree to a unique ``_loop_it_<N>``.
 
     ``<N>`` counts from past every ``_loop_it_<N>`` already in the tree, so the pass is idempotent and deterministic.
@@ -206,7 +209,7 @@ class UniqueLoopIterators(ppl.Pass):
 
     def read_after(self, loop: LoopRegion, name: str) -> bool:
         """Whether a block outside ``loop`` that may run after it reads ``name``."""
-        inside = {loop}
+        inside: set[ControlFlowBlock] = {loop}
         for cfr in loop.all_control_flow_regions(recursive=True):
             inside.add(cfr)
             inside.update(cfr.nodes())
@@ -217,7 +220,9 @@ class UniqueLoopIterators(ppl.Pass):
             # Only on demand: the analysis resets the CFG list of the whole tree
             self.reach = ControlFlowBlockReachability().apply_pass(self.top, {})
         after = self.reach.get(loop.parent_graph.cfg_id, {}).get(loop)
-        return bool(after) and any(block in after for block in outside)
+        if not after:
+            return False
+        return any(block in after for block in outside)
 
     def rename_loops(self, sdfg: dace.SDFG) -> set[str]:
         renamed: set[str] = set()

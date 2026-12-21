@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Privatize a constant-index access on a shared array inside a sequential loop.
 
 A loop body that writes and reads a single fixed slot of a *non*-loop-local array, e.g.
@@ -87,7 +88,8 @@ import copy
 import enum
 import itertools
 import re
-from typing import Any
+from collections.abc import Collection
+from typing import Any, TypeGuard
 
 from ordered_set import OrderedSet
 
@@ -131,7 +133,7 @@ class _Reach:
         self.adj = adj
         self.known: dict[SDFGState, set[SDFGState]] = {}
 
-    def get(self, state: SDFGState, default=()) -> set[SDFGState]:
+    def get(self, state: SDFGState, default: Collection[SDFGState] = ()) -> Collection[SDFGState]:
         if state not in self.adj:
             return default
         seen = self.known.get(state)
@@ -145,6 +147,12 @@ class _Reach:
                         stack.append(nxt)
             self.known[state] = seen
         return seen
+
+
+def point_range(sub: subsets.Subset) -> subsets.Range:
+    if not isinstance(sub, subsets.Range):
+        raise NotImplementedError(f"constant-index promotion handles Range subsets, not {type(sub).__name__}")
+    return sub
 
 
 class CopyOut(enum.Enum):
@@ -175,7 +183,7 @@ class OverlapSlotAccesses(SlotAccesses):
         self.sdfg = sdfg
         self.facts: Any = None
 
-    def reads(self, state: SDFGState, node: nodes.AccessNode) -> list:
+    def reads(self, state: SDFGState, node: nodes.AccessNode) -> list[Any]:
         return [WHOLE] if any(self.may_read(e.data) for e in state.out_edges(node)) else []
 
     def may_read(self, memlet: Memlet) -> bool:
@@ -200,7 +208,8 @@ class TakenBranches(MustDefinition):
         super().__init__(accesses, index)
         self.taken = taken
 
-    def gen(self, block: ControlFlowBlock) -> dict:
+    def gen(self, block: ControlFlowBlock) -> dict[Any, Any]:
+        assert isinstance(block, ConditionalBlock)
         branch = self.taken.get(block)
         return super().gen(block) if branch is None else self.analyze(branch, {})[0]
 
@@ -328,6 +337,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
                     sub = edge.data.subset
                     if edge.data.is_empty() or edge.data.data != node.data or sub is None:
                         continue
+                    assert isinstance(sub, subsets.Range)
                     if not any(point_subsets_equal(sub, slot) for slot in slots[node.data]):
                         written_elsewhere.add(node.data)
                         break
@@ -395,6 +405,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
         # read (``x[k - 1]`` next to a written ``x[1]``) or makes the array mixed, as any symbolic read does
         facts = sdfg.facts() if invariant else None
         for name, accesses in invariant.items():
+            assert facts is not None
             stored = [sub for sub, is_write, picked in accesses if is_write]
             slots = [*per_arr.get(name, []), *stored]
             # Each access joins the slots, the picked reads or the mixed set, or is a read no slot can meet
@@ -473,7 +484,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
             and not e.data.dynamic
             and state.entry_node(e.dst) is None
         ]
-        return [p for p in points if any(point_subsets_equal(p, w) for w in written if w is not None)]
+        return [p for p in points if any(point_subsets_equal(p, point_range(w)) for w in written if w is not None)]
 
     @staticmethod
     def states_on_every_iteration(loop: LoopRegion) -> list[SDFGState]:
@@ -663,7 +674,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
                     e.data is not None
                     and e.data.data == name
                     and e.data.subset is not None
-                    and point_subsets_equal(e.data.subset, slot)
+                    and point_subsets_equal(point_range(e.data.subset), slot)
                     for e in state.out_edges(n)
                 ):
                     reads.append((state, n))
@@ -671,7 +682,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
                     e.data is not None
                     and e.data.data == name
                     and e.data.subset is not None
-                    and point_subsets_equal(e.data.subset, slot)
+                    and point_subsets_equal(point_range(e.data.subset), slot)
                     for e in state.in_edges(n)
                 ):
                     writes.append((state, n))
@@ -783,7 +794,9 @@ class PromoteConstantIndexAccess(ppl.Pass):
         return loop_varying_symbols(loop) | {loop.loop_variable}
 
     @staticmethod
-    def is_constant_point_subset(sub, moving: set[str] | None = None) -> bool:
+    def is_constant_point_subset(
+        sub: subsets.Subset | None, moving: set[str] | None = None
+    ) -> TypeGuard[subsets.Range]:
         """True if ``sub`` is a single point (size 1 on every axis) with no free symbols, or, given ``moving``,
         with no symbol of ``moving``: the same point on every iteration of the loop.
 
@@ -836,7 +849,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
             When ``None``, the legacy whole-array check applies.
         """
         loop_states = set(loop.states())
-        cur = loop
+        cur: ControlFlowRegion | LoopRegion = loop
         while True:
             parent = cur.parent_graph
             if parent is None:
@@ -852,7 +865,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
                     frontier.append(e.dst)
             if isinstance(parent, LoopRegion):
                 # The enclosing loop's back edge re-runs the whole region after ``cur``.
-                reachable.update(b for b in parent.nodes() if b is not cur)
+                reachable.update([b for b in parent.nodes() if b is not cur])
             for block in reachable:
                 for state in self._states_of(block):
                     if state in loop_states:
@@ -894,7 +907,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
         return False
 
     @staticmethod
-    def _states_of(block) -> list[SDFGState]:
+    def _states_of(block: ControlFlowBlock) -> list[SDFGState]:
         """Flatten ``block`` to a list of its constituent SDFG states."""
         if isinstance(block, SDFGState):
             return [block]
@@ -976,6 +989,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
                 memlet = edge.data
                 if memlet is None or memlet.data != arr_name:
                     continue
+                assert isinstance(memlet.subset, subsets.Range)
                 if not single_slot and not point_subsets_equal(memlet.subset, c_subset):
                     # Sibling slot; left for its own _promote call.
                     continue
@@ -1062,6 +1076,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
         itersym = symbolic.pystr_to_symbolic(loop.loop_variable)
         start = loop_analysis.get_init_assignment(loop)
         end = loop_analysis.get_loop_end(loop)
+        assert start is not None and end is not None
         parent = loop.parent_graph
         values = sdfg.add_transient(
             f"{scalar_name}_by_iteration", [end - start + 1], sdfg.arrays[arr_name].dtype, find_new_name=True

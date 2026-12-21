@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Matchers for loops that are data-parallel only under an algebraic constraint.
 
 Some loops are safe to map iff a symbolic quantity satisfies a side condition
@@ -32,20 +33,26 @@ Constraint types:
 
 from copy import deepcopy as dcpy
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import sympy
 from ordered_set import OrderedSet
 
-from dace import SDFG, Memlet, dtypes, subsets, symbolic
+from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
 from dace.optionals import required
 from dace.sdfg import nodes
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState
+from dace.subsets import as_range
 from dace.symbolic import as_expr
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
 from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
+
+if TYPE_CHECKING:
+    from dace.transformation.passes.parallelization.contracts.versioning import SegmentLoop
 
 
 def zero_stride_symbol(condition: str) -> str | None:
@@ -282,7 +289,9 @@ def guarded_by(loop: LoopRegion, condition: str) -> bool:
     return False
 
 
-def non_transient_accesses(loop: LoopRegion, per_access: bool = False) -> tuple[dict, dict]:
+def non_transient_accesses(
+    loop: LoopRegion, per_access: bool = False
+) -> tuple[dict[str, dict[str, subsets.Range]], dict[str, dict[str, subsets.Range]]]:
     """``(writes, reads)``: per non-transient array, its subsets in ``loop`` keyed by spelling.
 
     :param per_access: Take the accesses inside a map one by one, each propagated out of the map on its own, instead
@@ -311,21 +320,23 @@ def non_transient_accesses(loop: LoopRegion, per_access: bool = False) -> tuple[
     return writes, reads
 
 
-def access_subsets(state: SDFGState, edge, desc, write: bool) -> list[subsets.Range]:
+def access_subsets(
+    state: SDFGState, edge: MultiConnectorEdge[Memlet], desc: data.Data, write: bool
+) -> list[subsets.Range]:
     """The subsets of the accesses inside the map scope ``edge`` leaves or enters, each propagated out on its own."""
-    found = []
+    found: list[subsets.Range] = []
     name = edge.data.data
     for leaf in state.memlet_tree(edge).leaves():
         # A copy names the other container (``h_slice[0] -> h[i - 1, j]``): its subset of ``name`` is the other one
         subset = leaf.data.subset if leaf.data.data == name else leaf.data.other_subset
         if subset is None:
-            return [edge.data.subset]
+            return [as_range(edge.data.subset)]
         memlet = Memlet(data=name, subset=dcpy(subset))
         scope = state.entry_node(leaf.src if write else leaf.dst)
         while scope is not None:
             memlet = propagate_memlet(state, memlet, scope, False, arr=desc)
             scope = state.entry_node(scope)
-        found.append(memlet.subset)
+        found.append(as_range(memlet.subset))
     return found
 
 
@@ -350,16 +361,17 @@ def carried_distance(loop: LoopRegion) -> CarriedDistance | None:
     match."""
     first, last = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
     stride = loop_analysis.get_loop_stride(loop)
-    if first is None or last is None or stride is None or not (stride.is_number and stride > 0):
+    if first is None or last is None or stride is None or not (stride.is_number and stride > 0):  # type: ignore[union-attr]  # a loop stride is a sympy expression
         return None
     writes, reads = non_transient_accesses(loop, per_access=True)
-    pairs = []
+    pairs: list[tuple[str, subsets.Range, subsets.Range, str]] = []
     for array, written in writes.items():
         other = [subset for key, subset in reads.get(array, {}).items() if key not in written]
         if len(written) == 1 and len(other) == 1:
             pairs.append((array, next(iter(written.values())), other[0], "reads"))
         elif len(written) == 2 and not other:
-            pairs.append((array, *written.values(), "writes"))
+            first_written, second_written = written.values()
+            pairs.append((array, first_written, second_written, "writes"))
     if len(pairs) != 1:
         return None
     array, write, read, access = pairs[0]
@@ -385,9 +397,9 @@ def carried_distance(loop: LoopRegion) -> CarriedDistance | None:
         return None
     # Two iterations at most ``limit - 1`` apart in the index: a longer distance never reaches another iteration
     limit = symbolic.simplify(abs(affine[0]) * (last - first) + 1)
-    shown = -distance if distance.could_extract_minus_sign() else distance
+    shown = -distance if distance.could_extract_minus_sign() else distance  # type: ignore[union-attr,operator]  # a distance is a sympy expression
     step = symbolic.simplify(distance / affine[0])
-    source = f"n - {symbolic.symstr(-step)}" if step.could_extract_minus_sign() else f"n + {symbolic.symstr(step)}"
+    source = f"n - {symbolic.symstr(-step)}" if step.could_extract_minus_sign() else f"n + {symbolic.symstr(step)}"  # type: ignore[union-attr,operator]  # a step is a sympy expression
     return CarriedDistance(array, symbolic.symstr(shown), symbolic.symstr(limit), source, access)
 
 
@@ -408,18 +420,19 @@ def segment_write(loop: LoopRegion, sdfg: SDFG) -> tuple[str, OrderedSet[str]] |
     targets: OrderedSet[str] = OrderedSet()
     for array, written in writes.items():
         bounds = [segment_bounds(subset, analysis) for subset in written.values()]
-        if not any(bounds):
+        named = [bound for bound in bounds if bound]
+        if not named:
             continue
-        if not all(bounds) or set(reads.get(array, {})) - set(written):
+        if len(named) != len(bounds) or set(reads.get(array, {})) - set(written):
             return None
-        pointers.update(bounds)
+        pointers.update(named)
         targets.add(array)
     if len(pointers) != 1 or next(iter(pointers)) in writes:
         return None
     return next(iter(pointers)), targets
 
 
-def segment_bounds(subset: subsets.Range, analysis) -> str | None:
+def segment_bounds(subset: subsets.Range, analysis: "SegmentLoop") -> str | None:
     """The pointer ``P`` when a dimension of ``subset`` spans ``lo .. hi - 1`` with ``lo`` bound to ``P[n]`` and ``hi``
     to ``P[n + 1]`` for iteration ``n`` of ``analysis``'s loop."""
     for begin, end, step in subset.ndrange():
@@ -526,6 +539,7 @@ def invariant_branch_storing(loop: LoopRegion, container: str) -> tuple[int, str
             region = region.parent_graph
         if region is loop:
             return None
+        assert isinstance(region, ConditionalBlock)
         guards.add(region)
     if len(guards) != 1:
         return None
@@ -542,7 +556,7 @@ def invariant_branch_storing(loop: LoopRegion, container: str) -> tuple[int, str
     return blocks.index(guard), condition.as_string
 
 
-def drop_block(block) -> None:
+def drop_block(block: ControlFlowBlock) -> None:
     """Replace ``block`` with an empty state on the same edges."""
     graph = block.parent_graph
     state = graph.add_state(f"{block.label}_dropped", is_start_block=graph.start_block is block)

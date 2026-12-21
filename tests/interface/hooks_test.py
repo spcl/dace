@@ -1,4 +1,5 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Tests hooks that can be used to extend DaCe functionality.
 """
@@ -89,6 +90,33 @@ def test_profile():
     assert prof.times[1][0].name.endswith("test1")
 
 
+class RecordingContext:
+    """A context manager object, as a config-installed hook can be."""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+    def __enter__(self) -> None:
+        self.events.append("enter")
+
+    def __exit__(self, *exc_details: object) -> None:
+        self.events.append("exit")
+
+
+def test_context_manager_object_hook():
+    manager = RecordingContext()
+    sdfg = dace.SDFG("context_manager_object_hook")
+    hook_id = dace.hooks.register_sdfg_call_hook(context_manager=dace.hooks._as_context_manager(manager))
+    try:
+        with dace.hooks.invoke_sdfg_call_hooks(sdfg) as hooked:
+            assert hooked is sdfg
+            assert manager.events == ["enter"]
+    finally:
+        dace.hooks.unregister_sdfg_call_hook(hook_id)
+    assert manager.events == ["enter", "exit"]
+
+
 if __name__ == "__main__":
     test_hooks()
+    test_context_manager_object_hook()
     test_profile()

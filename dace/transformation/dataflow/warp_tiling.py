@@ -8,12 +8,13 @@ from dace import SDFG, Memlet, SDFGState, dtypes, nodes, properties, subsets, sy
 from dace import graphlib as nx
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.block_reduce import block_allreduce_code, block_redop
+from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.transformation import helpers as xfh
 from dace.transformation import transformation as xf
 
 
-def lane_identity_literal(dtype: dtypes.typeclass, identity) -> str:
+def lane_identity_literal(dtype: dtypes.typeclass, identity: int | float | np.number) -> str:
     """``identity`` as a DaCe Python literal of ``dtype``; integers stay integers (a 64-bit extreme through
     ``float`` rounds out of range)."""
     if np.issubdtype(dtype.type, np.integer):
@@ -56,8 +57,10 @@ def accumulator_source(state: SDFGState, inner_map: nodes.MapEntry, data: str) -
 
 def owns_element(kernel: nodes.MapEntry, memlet: Memlet) -> bool:
     """Whether every parameter of ``kernel`` is a whole index of one dimension of ``memlet`` (one element each)."""
-    indices = {str(begin) for begin, end, step in memlet.subset.ranges if begin == end}
-    return memlet.subset.num_elements() == 1 and all(param in indices for param in kernel.map.params)
+    subset = memlet.subset
+    assert isinstance(subset, subsets.Range)
+    indices = {str(begin) for begin, end, step in subset.ranges if begin == end}
+    return subset.num_elements() == 1 and all(param in indices for param in kernel.map.params)
 
 
 @properties.make_properties
@@ -88,19 +91,23 @@ class WarpTiling(xf.SingleStateTransformation):
     mapentry = xf.PatternNode(nodes.MapEntry)
 
     @classmethod
-    def expressions(cls):
+    def expressions(cls) -> list[gr.OrderedDiGraph[nodes.Node, None]]:  # type: ignore[override]  # base returns SubgraphViews
         return [sdutil.node_path_graph(cls.mapentry)]
 
-    def can_be_applied(self, graph: SDFGState, expr_index, sdfg: SDFG, permissive) -> bool:
+    def can_be_applied(  # type: ignore[override]  # narrows the graph type
+        self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool
+    ) -> bool:
         me = self.mapentry
 
         if len(xfh.get_internal_scopes(graph, me, immediate=True)) == 0:
             return False
 
         # GPU map that has no predefined thread-block maps
-        return me.schedule == dtypes.ScheduleType.GPU_Device and not xfh.gpu_map_has_explicit_threadblocks(graph, me)
+        return me.map.schedule == dtypes.ScheduleType.GPU_Device and not xfh.gpu_map_has_explicit_threadblocks(
+            graph, me
+        )
 
-    def apply(self, graph: SDFGState, sdfg: SDFG) -> nodes.MapEntry:
+    def apply(self, graph: SDFGState, sdfg: SDFG) -> nodes.MapEntry:  # type: ignore[override]  # narrows the graph type
         me = self.mapentry
 
         # Add new map within map
@@ -117,22 +124,23 @@ class WarpTiling(xf.SingleStateTransformation):
         # Stride and offset all internal maps
         maps_to_stride = xfh.get_internal_scopes(graph, new_me, immediate=True)
         for nstate, nmap in maps_to_stride:
+            assert isinstance(nmap, nodes.MapEntry)
             # Skip sequential maps
-            if nmap.schedule == dtypes.ScheduleType.Sequential:
+            if nmap.map.schedule == dtypes.ScheduleType.Sequential:
                 continue
 
             nsdfg = nstate.parent
             nsdfg_node = nsdfg.parent_nsdfg_node
 
             # Map cannot be partitioned across a warp
-            if (nmap.range.size()[-1] < self.warp_size) == True:
+            if (nmap.map.range.size()[-1] < self.warp_size) == True:
                 continue
 
             bind_lane_symbol(nsdfg, sdfg)
             # Lane ``__tid`` starts ``__tid`` steps in. Shifting the start, not the end, keeps an unsigned
             # bound from underflowing (``stop - start - __tid``).
-            begin, end, step = nmap.range[-1]
-            nmap.range[-1] = (begin + step * __tid, end, step * self.warp_size)
+            begin, end, step = nmap.map.range[-1]
+            nmap.map.range[-1] = (begin + step * __tid, end, step * self.warp_size)
             subgraph = nstate.scope_subgraph(nmap)
             inner_map_exit = nstate.exit_node(nmap)
             # If requested, replicate maps with multiple dependent maps
@@ -186,6 +194,7 @@ class WarpTiling(xf.SingleStateTransformation):
                     # One element: each lane folds its strided share into a private partial that
                     # starts at the op's IDENTITY (starting it at the accumulator's value would count
                     # that value once per lane), then every lane folds the lanes' total into its copy.
+                    assert out_edge.data.subset is not None
                     if out_edge.data.subset.num_elements() == 1:
                         acc_desc = nsdfg.arrays[out_edge.data.data]
                         identity = dtypes.reduction_identity(acc_desc.dtype, redtype)

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Transformations to convert subgraphs to write-conflict resolutions."""
 
 import ast
@@ -603,7 +604,7 @@ def stores_plainly(sdfg: SDFG, name: str) -> bool:
     )
 
 
-def one_edge_each(graph: SDFGState, *pairs: tuple[nodes.Node, nodes.Node]) -> list[MultiConnectorEdge] | None:
+def one_edge_each(graph: SDFGState, *pairs: tuple[nodes.Node, nodes.Node]) -> list[MultiConnectorEdge[Memlet]] | None:
     """The one edge between each ``(src, dst)`` pair, or ``None`` when a pair has none or several."""
     found = [graph.edges_between(src, dst) for src, dst in pairs]
     return [edges[0] for edges in found] if all(len(edges) == 1 for edges in found) else None
@@ -694,8 +695,8 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
 
     @staticmethod
     def update(
-        tasklet: nodes.Tasklet, inedges: Sequence[MultiConnectorEdge], outedge: MultiConnectorEdge
-    ) -> tuple[str, MultiConnectorEdge, ast.expr] | None:
+        tasklet: nodes.Tasklet, inedges: Sequence[MultiConnectorEdge[Memlet]], outedge: MultiConnectorEdge[Memlet]
+    ) -> tuple[str, MultiConnectorEdge[Memlet], ast.expr] | None:
         """``(op, inedge, inc)`` for ``out = in <op> inc`` where ``in`` reads ``out``'s element; ``None`` otherwise."""
         assign = AugAssignToWCR.assignment(tasklet, outedge.src_conn)
         if assign is None:
@@ -709,8 +710,8 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
 
     @staticmethod
     def python_update(
-        tasklet: nodes.Tasklet, inedges: Sequence[MultiConnectorEdge], outedge: MultiConnectorEdge
-    ) -> tuple[str, MultiConnectorEdge, ast.expr] | None:
+        tasklet: nodes.Tasklet, inedges: Sequence[MultiConnectorEdge[Memlet]], outedge: MultiConnectorEdge[Memlet]
+    ) -> tuple[str, MultiConnectorEdge[Memlet], ast.expr] | None:
         """``update`` for a Python tasklet, or ``None`` for another language."""
         if tasklet.language is not dtypes.Language.Python:
             return None
@@ -899,9 +900,9 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
         self,
         graph: SDFGState,
         sdfg: SDFG,
-        load: MultiConnectorEdge,
+        load: MultiConnectorEdge[Memlet],
         acc_conn: str,
-        store: MultiConnectorEdge,
+        store: MultiConnectorEdge[Memlet],
         acc_subset: subsets.Subset | None,
         out_conn: str,
         relays: Sequence[nodes.AccessNode],
@@ -927,7 +928,7 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
         dst: nodes.Node,
         dst_conn: str | None,
         acc_subset: subsets.Subset,
-        dropped_edges: Sequence[MultiConnectorEdge],
+        dropped_edges: Sequence[MultiConnectorEdge[Memlet]],
         dropped_nodes: Sequence[nodes.Node],
     ) -> None:
         """Make ``self.tasklet`` write only the increment to ``dst`` with the update's WCR, dropping old edges and unconnected nodes."""

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Exception classes and methods for validation of SDFGs."""
 
 import copy
@@ -26,23 +27,23 @@ if TYPE_CHECKING:
 # Validation
 
 
-def validate(graph: "dace.sdfg.graph.SubgraphView"):
+def validate(graph: "gr.SubgraphView[Any, Any]") -> None:
     from dace.sdfg import SDFG, SDFGState
     from dace.sdfg.graph import SubgraphView
 
-    gtype = graph.parent if isinstance(graph, SubgraphView) else graph
+    gtype = graph.parent if isinstance(graph, SubgraphView) else graph  # type: ignore[attr-defined]  # views carry their graph in parent
     if isinstance(gtype, SDFG):
-        validate_sdfg(graph)
+        validate_sdfg(graph)  # type: ignore[arg-type]  # a view is validated as the graph it views
     elif isinstance(gtype, SDFGState):
-        validate_state(graph)
+        validate_state(graph)  # type: ignore[arg-type]  # a view is validated as the graph it views
 
 
 def validate_control_flow_region(
     sdfg: "SDFG",
     region: "ControlFlowRegion",
     initialized_transients: set[str],
-    symbols: dict,
-    references: set[int] = None,
+    symbols: dict[str, Any],
+    references: set[int] | None = None,
     **context: bool,
 ):
     from dace.sdfg.scope import is_in_scope
@@ -60,6 +61,7 @@ def validate_control_flow_region(
     start_block = region.start_block
     visited = set()
     visited_edges = set()
+    references = references if references is not None else set()
     # Run through blocks via DFS, ensuring that only the defined symbols are available for validation
     for edge in region.dfs_edges(start_block):
         # Source -> inter-state definition -> Destination
@@ -249,7 +251,7 @@ def validate_control_flow_region(
     _no_writes_to_scalars_or_arrays_on_interstate_edges(region)
 
 
-def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context: bool):
+def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] | None = None, **context: bool):
     """Verifies the correctness of an SDFG by applying multiple tests.
 
     :param sdfg: The SDFG to verify.
@@ -421,9 +423,9 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
             if name is not None and not dtypes.validate_name(name):
                 raise InvalidSDFGError(f"Invalid array name {name}", sdfg, None)
             # Allocation lifetime checks
-            if isinstance(desc, (dt.View, dt.Reference)) and desc.lifetime != dtypes.AllocationLifetime.Scope:
+            if isinstance(desc, (dt.View, dt.Reference)) and desc.lifetime != dtypes.AllocationLifetime.Scope:  # type: ignore[union-attr]  # lifetime is a Data property
                 raise InvalidSDFGError(
-                    f'View or reference "{name}" has {desc.lifetime} allocation lifetime; views and references '
+                    f'View or reference "{name}" has {desc.lifetime} allocation lifetime; views and references '  # type: ignore[union-attr]  # see above
                     "only support Scope lifetime",
                     sdfg,
                     None,
@@ -440,11 +442,11 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
                 )
 
         # Check if SDFG is located within a GPU kernel
-        context["in_gpu"] = is_devicelevel_gpu(sdfg, None, None)
+        context["in_gpu"] = is_devicelevel_gpu(sdfg, None, None)  # type: ignore[arg-type]  # None means the whole SDFG
 
         initialized_transients = {"__pystate"}
         initialized_transients.update(sdfg.constants_prop.keys())
-        symbols = dict(sdfg.symbols)
+        symbols: dict[str, Any] = dict(sdfg.symbols)
         symbols.update(sdfg.arrays)
         symbols.update({k: v for k, (v, _) in sdfg.constants_prop.items()})
 
@@ -473,7 +475,7 @@ def _accessible(sdfg: "dace.sdfg.SDFG", container: str, context: dict[str, bool]
 
 
 @functools.lru_cache(maxsize=16384)
-def _is_negative_index(index, offset) -> bool:
+def _is_negative_index(index: symbolic.SymbolicType | int, offset: symbolic.SymbolicType | int) -> bool:
     """
     Returns True if an offset index is provably negative. Since the symbolic comparison is costly and the same
     expressions reappear in many memlets, results are cached (the comparison only depends on the expressions, which
@@ -487,7 +489,9 @@ def _is_negative_index(index, offset) -> bool:
 
 
 @functools.lru_cache(maxsize=16384)
-def _is_out_of_bounds_index(index, offset, size) -> bool:
+def _is_out_of_bounds_index(
+    index: symbolic.SymbolicType | int, offset: symbolic.SymbolicType | int, size: symbolic.SymbolicType | int
+) -> bool:
     """
     Returns True if an offset index is provably out of the upper bound of a data container dimension. Results are
     cached as in ``_is_negative_index``.
@@ -497,7 +501,7 @@ def _is_out_of_bounds_index(index, offset, size) -> bool:
     :param size: The (symbolic) size of the data container dimension.
     :return: True if ``index + offset >= size`` is provably true.
     """
-    return ((index + offset) >= size) == True
+    return ((index + offset) >= size) == True  # type: ignore[operator]  # SymExpr compares like sympy
 
 
 def _is_scalar(edge: "gr.MultiConnectorEdge[Memlet]", memlet_path: list["gr.MultiConnectorEdge[Memlet]"]):
@@ -593,6 +597,7 @@ def _validate_memlet_tree_roots(state: "dace.sdfg.SDFGState", state_id: int):
                     eid,
                 )
             continue
+        ends: tuple[nd.Node, ...]
         if isinstance(e.dst, nd.EntryNode) and not isinstance(e.src, nd.EntryNode):
             ends = (e.src,)
         elif isinstance(e.src, nd.ExitNode) and not isinstance(e.dst, nd.ExitNode):
@@ -638,11 +643,12 @@ def _consume_condition_scope_symbols(sdfg: "SDFG", state: "SDFGState", entry: "C
 
     symbols = entry.consume.condition.get_free_symbols()
     local = {entry.consume.pe_index} | {conn for conn in entry.in_connectors if not conn.startswith("IN_")}
-    node = entry
+    node: nd.Node = entry
     while symbols:
         scopes = state.scope_dict()
         scope = scopes[node]
         while scope is not None:
+            assert isinstance(scope, nd.EntryNode)
             if isinstance(scope, nd.MapEntry):
                 local.update(scope.map.params)
             elif isinstance(scope, nd.ConsumeEntry):
@@ -651,13 +657,14 @@ def _consume_condition_scope_symbols(sdfg: "SDFG", state: "SDFGState", entry: "C
             scope = scopes[scope]
         if varying := symbols & local:
             return varying
-        node = sdfg.parent_nsdfg_node
-        if node is None:
+        nsdfg_node = sdfg.parent_nsdfg_node
+        if nsdfg_node is None:
             break
+        node = nsdfg_node
         symbols = set().union(
             *(
-                symbolic.free_symbols_and_functions(node.symbol_mapping[name])
-                for name in symbols & node.symbol_mapping.keys()
+                symbolic.free_symbols_and_functions(nsdfg_node.symbol_mapping[name])
+                for name in symbols & nsdfg_node.symbol_mapping.keys()
             )
         )
         state, sdfg = sdfg.parent, sdfg.parent_sdfg
@@ -667,13 +674,13 @@ def _consume_condition_scope_symbols(sdfg: "SDFG", state: "SDFGState", entry: "C
 
 def validate_state(
     state: "dace.sdfg.SDFGState",
-    state_id: int = None,
-    sdfg: "dace.sdfg.SDFG" = None,
-    symbols: dict[str, dtypes.typeclass] = None,
-    initialized_transients: set[str] = None,
-    references: set[int] = None,
+    state_id: int | None = None,
+    sdfg: "dace.sdfg.SDFG | None" = None,
+    symbols: dict[str, Any] | None = None,
+    initialized_transients: set[str] | None = None,
+    references: set[int] | None = None,
     **context: bool,
-):
+) -> None:
     """Verifies the correctness of an SDFG state by applying multiple
     tests. Raises an InvalidSDFGError with the erroneous node on
     failure.
@@ -694,7 +701,7 @@ def validate_state(
     # Obtain whether we are already in an accelerator context. ``is_in_scope`` ignores the state
     # when the node is None, so the value validate_sdfg threaded down is the same one.
     if "in_gpu" not in context:
-        context["in_gpu"] = is_devicelevel_gpu(sdfg, state, None)
+        context["in_gpu"] = is_devicelevel_gpu(sdfg, state, None)  # type: ignore[arg-type]  # None means the whole state
 
     # Hoisted out of the per-edge loop below: the config cannot change mid-validation
     validate_undefs = Config.get_bool("experimental", "validate_undefs")
@@ -743,13 +750,13 @@ def validate_state(
     if isinstance(parent_region, LoopRegion):
         from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 
-        def collect_states(region):
-            result = []
+        def collect_states(region: "ControlFlowRegion | SDFGState") -> list["SDFGState"]:
+            result: list[SDFGState] = []
             if isinstance(region, SDFGState):
                 result.append(region)
             elif isinstance(region, (LoopRegion, ControlFlowRegion)):
                 for child in region.nodes():
-                    result.extend(collect_states(child))
+                    result.extend(collect_states(child))  # type: ignore[arg-type]  # blocks of a region are regions or states
             elif isinstance(region, ConditionalBlock):
                 for _, branch in region.branches:
                     if branch is not None:
@@ -822,8 +829,10 @@ def validate_state(
             # that identity (CPU codegen keys the map's brace on it). Nodes cloned against separate deepcopy memos
             # each get their own object, which otherwise first surfaces as unbalanced C++.
             if isinstance(node, nd.MapEntry):
+                assert isinstance(exit_node, nd.MapExit)
                 shared_scope = node.map is exit_node.map
             elif isinstance(node, nd.ConsumeEntry):
+                assert isinstance(exit_node, nd.ConsumeExit)
                 shared_scope = node.consume is exit_node.consume
             else:
                 shared_scope = True
@@ -1098,6 +1107,7 @@ def validate_state(
         if isinstance(e.src, nd.AccessNode) and isinstance(e.dst, nd.AccessNode):
             e_memlet: dace.Memlet = e.data
             if e_memlet.subset is not None:
+                assert isinstance(e_memlet.subset, subsets.Range)
                 if any((ss < 0) == True for ss in e_memlet.subset.size()):
                     raise InvalidSDFGEdgeError(
                         f"`subset` of an AccessNode to AccessNode Memlet contains a negative size; the size was {e_memlet.subset.size()}",
@@ -1106,6 +1116,7 @@ def validate_state(
                         eid,
                     )
             if e_memlet.other_subset is not None:
+                assert isinstance(e_memlet.other_subset, subsets.Range)
                 if any((ss < 0) == True for ss in e_memlet.other_subset.size()):
                     raise InvalidSDFGEdgeError(
                         f"`other_subset` of an AccessNode to AccessNode Memlet contains a negative size; the size was {e_memlet.other_subset.size()}",
@@ -1124,10 +1135,10 @@ def validate_state(
         for pe in path:
             for pn in (pe.src, pe.dst):
                 if isinstance(pn, (nd.EntryNode, nd.ExitNode)):
-                    if pn.schedule in dtypes.GPU_SCHEDULES:
+                    if pn.schedule in dtypes.GPU_SCHEDULES:  # type: ignore[union-attr]  # scope nodes forward schedule to their map or consume
                         memlet_context["in_gpu"] = True
                         break
-                    if pn.schedule == dtypes.ScheduleType.Default:
+                    if pn.schedule == dtypes.ScheduleType.Default:  # type: ignore[union-attr]  # see above
                         # Default schedule memlet accessibility validation is deferred
                         # to after schedule/storage inference
                         memlet_context["in_default"] = True
@@ -1201,6 +1212,7 @@ def validate_state(
 
             if isinstance(subset_node, nd.AccessNode):
                 arr = sdfg.arrays[e.data.data]
+                assert isinstance(e.data.subset, subsets.Range)
                 # Dimensionality
                 if e.data.subset.dims() != len(arr.shape):
                     raise InvalidSDFGEdgeError(
@@ -1212,7 +1224,7 @@ def validate_state(
                     )
 
                 # Bounds
-                if any(itertools.starmap(_is_negative_index, zip(e.data.subset.min_element(), arr.offset))):
+                if any(itertools.starmap(_is_negative_index, zip(e.data.subset.min_element(), arr.offset))):  # type: ignore[union-attr]  # Array offset
                     # In case of dynamic memlet, only output a warning
                     if e.data.dynamic:
                         warnings.warn(f"Potential negative out-of-bounds memlet subset: {e}")
@@ -1222,7 +1234,7 @@ def validate_state(
                         )
                 if any(
                     _is_out_of_bounds_index(maxel, off, s)
-                    for maxel, s, off in zip(e.data.subset.max_element(), arr.shape, arr.offset)
+                    for maxel, s, off in zip(e.data.subset.max_element(), arr.shape, arr.offset)  # type: ignore[union-attr]  # Array offset
                 ):
                     if e.data.dynamic:
                         warnings.warn(f"Potential out-of-bounds memlet subset: {e}")
@@ -1232,6 +1244,7 @@ def validate_state(
             # Test other_subset as well
             if e.data.other_subset is not None and isinstance(other_subset_node, nd.AccessNode):
                 arr = sdfg.arrays[other_subset_node.data]
+                assert isinstance(e.data.other_subset, subsets.Range)
                 # Dimensionality
                 if e.data.other_subset.dims() != len(arr.shape):
                     raise InvalidSDFGEdgeError(
@@ -1243,7 +1256,7 @@ def validate_state(
                     )
 
                 # Bounds
-                if any(itertools.starmap(_is_negative_index, zip(e.data.other_subset.min_element(), arr.offset))):
+                if any(itertools.starmap(_is_negative_index, zip(e.data.other_subset.min_element(), arr.offset))):  # type: ignore[union-attr]  # Array offset
                     if e.data.dynamic:
                         warnings.warn(f"Potential negative out-of-bounds memlet other_subset: {e}")
                     else:
@@ -1252,7 +1265,7 @@ def validate_state(
                         )
                 if any(
                     _is_out_of_bounds_index(maxel, off, s)
-                    for maxel, s, off in zip(e.data.other_subset.max_element(), arr.shape, arr.offset)
+                    for maxel, s, off in zip(e.data.other_subset.max_element(), arr.shape, arr.offset)  # type: ignore[union-attr]  # Array offset
                 ):
                     if e.data.dynamic:
                         warnings.warn(f"Potential out-of-bounds memlet other_subset: {e}")
@@ -1265,6 +1278,7 @@ def validate_state(
             if validate_undefs:
                 # TODO: Traverse by scopes and accumulate data
                 defined_symbols = state.symbols_defined_at(e.dst)
+                assert e.data.subset is not None
                 undefs = e.data.subset.free_symbols - set(defined_symbols.keys())
                 if len(undefs) > 0:
                     raise InvalidSDFGEdgeError(
@@ -1287,11 +1301,11 @@ def validate_state(
             pass
         # If scope(src) contains scope(dst), then src must be a data node,
         # unless the memlet is empty in order to connect to a scope
-        elif scope_contains_scope(scope, src_node, dst_node):
+        elif scope_contains_scope(scope, src_node, dst_node):  # type: ignore[arg-type]  # scope maps nodes to parents
             pass
         # If scope(dst) contains scope(src), then dst must be a data node,
         # unless the memlet is empty in order to connect to a scope
-        elif scope_contains_scope(scope, dst_node, src_node):
+        elif scope_contains_scope(scope, dst_node, src_node):  # type: ignore[arg-type]  # scope maps nodes to parents
             if not isinstance(dst_node, nd.AccessNode):
                 # It is also possible that edge leads to a tasklet that has no incoming or outgoing memlet
                 # since the check is to be performed for all edges leading to the dst_node, it is sufficient
@@ -1436,13 +1450,13 @@ def validate_declared_symbols(sdfg: "dace.sdfg.SDFG", used: set[str]) -> None:
 class InvalidSDFGError(Exception):
     """A class of exceptions thrown when SDFG validation fails."""
 
-    def __init__(self, message: str, sdfg: "SDFG", state_id: int | None):
+    def __init__(self, message: str, sdfg: "ControlFlowRegion", state_id: int | None):
         self.message = message
         self.sdfg = sdfg
         self.state_id = state_id
-        self.path = None
+        self.path: str | None = None
 
-    def _getlineinfo(self, obj) -> str:
+    def _getlineinfo(self, obj: Any) -> str:
         """
         Tries to retrieve the source line information of an entity, if exists.
 
@@ -1542,7 +1556,7 @@ class InvalidSDFGInterstateEdgeError(InvalidSDFGError):
 class InvalidSDFGNodeError(InvalidSDFGError):
     """Exceptions of invalid nodes in an SDFG state."""
 
-    def __init__(self, message: str, sdfg: "SDFG", state_id: int, node_id: int):
+    def __init__(self, message: str, sdfg: "ControlFlowRegion", state_id: int, node_id: int):
         self.message = message
         self.sdfg = sdfg
         self.state_id = state_id
@@ -1584,14 +1598,14 @@ class NodeNotExpandedError(InvalidSDFGNodeError):
     before code generation.
     """
 
-    def __init__(self, sdfg: "SDFG", state_id: int, node_id: int):
+    def __init__(self, sdfg: "ControlFlowRegion", state_id: int, node_id: int):
         super().__init__("Library node not expanded", sdfg, state_id, node_id)
 
 
 class InvalidSDFGEdgeError(InvalidSDFGError):
     """Exceptions of invalid edges in an SDFG state."""
 
-    def __init__(self, message: str, sdfg: "SDFG", state_id: int, edge_id: int):
+    def __init__(self, message: str, sdfg: "ControlFlowRegion", state_id: int, edge_id: int):
         self.message = message
         self.sdfg = sdfg
         self.state_id = state_id

@@ -15,8 +15,10 @@ from dace import SDFGState, subsets, symbolic, symbolic_facts
 from dace import data as dt
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.tileops.nodes import TILE_NODES
+from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg.analysis.injectivity import scatter_write_is_injective, wrapped_write_is_injective
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
 from dace.symbolic import as_expr
 from dace.transformation.passes.analysis import map_scope
@@ -243,7 +245,7 @@ def innermost_enclosing_map_label(sdfg: dace.SDFG) -> tuple[str, ...]:
     return ()
 
 
-def clamped_to_one_iteration(lb, ub) -> bool:
+def clamped_to_one_iteration(lb: sympy.Basic | int | str, ub: sympy.Basic | int | str) -> bool:
     """Whether a Max/Min clamp in a map bound leaves at most one iteration."""
     lb, ub = sympy.sympify(lb), sympy.sympify(ub)
     if not (lb.has(sympy.Max) or ub.has(sympy.Min)):
@@ -284,7 +286,7 @@ def data_assigned_symbols(sdfg: dace.SDFG) -> set[str]:
     return found
 
 
-def is_scatter_add(state: SDFGState, edge) -> bool:
+def is_scatter_add(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
     """Whether the WCR ``edge`` adds into elements named by a data-dependent index."""
     if edge.data.wcr is None or detect_reduction_type(edge.data.wcr) is not dace.dtypes.ReductionType.Sum:
         return False
@@ -303,7 +305,7 @@ def is_scatter_add(state: SDFGState, edge) -> bool:
     return False
 
 
-def reduction_index_symbols(edge) -> set[str]:
+def reduction_index_symbols(edge: MultiConnectorEdge[Memlet]) -> set[str]:
     """Symbols indexing the element a WCR ``edge`` into a map exit accumulates into."""
     if not isinstance(edge.src, dace.nodes.NestedSDFG) or edge.src_conn is None:
         return {str(s) for s in required(edge.data.subset).free_symbols}
@@ -757,14 +759,15 @@ def is_gpu_resident_map(state: SDFGState, map_entry: dace.nodes.MapEntry) -> boo
     if map_entry.map.schedule == gpu_device:
         return True
     # Walk scope tree up, crossing NestedSDFG boundaries; accept if any ancestor map is GPU_Device.
-    node = map_entry
+    node: dace.nodes.Node = map_entry
     cur_state = state
     while cur_state is not None:
         scope = cur_state.scope_dict()
-        parent = scope.get(node)
+        parent: dace.nodes.Node | SDFGState | None = scope.get(node)
         while parent is not None:
             if isinstance(parent, dace.nodes.MapEntry) and parent.map.schedule == gpu_device:
                 return True
+            assert isinstance(parent, dace.nodes.Node)
             parent = scope.get(parent)
         # Top scope of this state → ascend into enclosing NestedSDFG node (parent state) and
         # keep walking. ``parent_nsdfg_node`` is None at the top-level SDFG → terminates.

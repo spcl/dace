@@ -165,7 +165,7 @@ def loop_step(loop: LoopRegion) -> int:
         step = None
     if step not in (1, -1):
         raise Refused("not a unit-stride counted loop")
-    return int(step)
+    return 1 if step == 1 else -1
 
 
 def single_body_block(region: ControlFlowRegion) -> ControlFlowBlock | None:
@@ -178,8 +178,8 @@ def single_body_block(region: ControlFlowRegion) -> ControlFlowBlock | None:
 
 def perfect_nest(loop: LoopRegion) -> tuple[list[LoopRegion], SDFGState] | None:
     """The chain of loops from ``loop`` inwards and the one state in the innermost, when they nest perfectly."""
-    loops = []
-    block = loop
+    loops: list[LoopRegion] = []
+    block: ControlFlowBlock | None = loop
     while isinstance(block, LoopRegion):
         loops.append(block)
         block = single_body_block(block)
@@ -382,6 +382,7 @@ class IterationEvaluator:
         out: dict[str, tuple[sympy.Expr, sympy.Expr]] = {}
         entry = state.entry_node(node)
         while entry is not None:
+            assert isinstance(entry, nodes.MapEntry)
             for param, (begin, end, step) in zip(entry.map.params, entry.map.range):
                 if not same(plain(step), 1):
                     raise Refused("strided map")
@@ -592,7 +593,7 @@ class StateValues:
         product: sympy.Expr = sympy.S.One
         for edge in operands:
             # A vector is one moving axis of its container: all of a 1-D one, or a row or column of a larger one.
-            axes = list(edge.data.subset.ndrange()) if isinstance(edge.src, nodes.AccessNode) else []
+            axes = list(subsets.as_range(edge.data.subset).ndrange()) if isinstance(edge.src, nodes.AccessNode) else []
             moving = [a for a, (b, e, _) in enumerate(axes) if not same(plain(b), plain(e))]
             if len(moving) > 1 or (not moving and len(axes) != 1):
                 raise Refused("inner product of a non-vector")
@@ -614,6 +615,7 @@ class StateValues:
 
 def written_arrays(block: ControlFlowBlock) -> OrderedSet[str]:
     """Every container any state inside ``block`` writes."""
+    assert isinstance(block, (SDFGState, AbstractControlFlowRegion))
     states = [block] if isinstance(block, SDFGState) else block.states()
     return OrderedSet(n.data for st in states for n in st.data_nodes() if is_written(st, n))
 

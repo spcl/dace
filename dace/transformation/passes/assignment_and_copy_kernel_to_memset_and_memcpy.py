@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lift contiguous zero-assignments and element-wise copies out of maps into Memset / Copy library nodes."""
 
 import warnings
@@ -62,7 +63,7 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
 
     def _get_edges_from_path(
         self, state: dace.SDFGState, node_path: list[dace.nodes.Node]
-    ) -> list[graph.MultiConnectorEdge]:
+    ) -> list[graph.MultiConnectorEdge[Memlet]]:
         if len(node_path) == 1:
             return []
         edges = []
@@ -129,7 +130,7 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
 
     def _detect_contiguous_paths(
         self, state: dace.SDFGState, node: dace.nodes.MapEntry, is_memset: bool
-    ) -> list[list[graph.MultiConnectorEdge]]:
+    ) -> list[list[graph.MultiConnectorEdge[Memlet]]]:
         """Find ``MapEntry -> tasklet -> MapExit`` data-movement paths under a map.
 
         Matches a tasklet that is a pure element-wise copy (``is_memset=False``)
@@ -229,7 +230,7 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
 
     def _detect_contiguous_memcpy_paths(
         self, state: dace.SDFGState, node: dace.nodes.MapEntry
-    ) -> list[list[graph.MultiConnectorEdge]]:
+    ) -> list[list[graph.MultiConnectorEdge[Memlet]]]:
         """Element-wise-copy specialization of :meth:`_detect_contiguous_paths`.
 
         :param state: State containing the map.
@@ -240,7 +241,7 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
 
     def _detect_contiguous_memset_paths(
         self, state: dace.SDFGState, node: dace.nodes.MapEntry
-    ) -> list[list[graph.MultiConnectorEdge]]:
+    ) -> list[list[graph.MultiConnectorEdge[Memlet]]]:
         """Constant-zero-write specialization of :meth:`_detect_contiguous_paths`.
 
         :param state: State containing the map.

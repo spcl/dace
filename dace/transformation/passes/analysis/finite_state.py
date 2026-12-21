@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Is a loop-carried symbol the state of a finite-state machine?
 
 A loop that chains through one symbol is sequential by construction::
@@ -29,6 +30,7 @@ from the scan.
 import ast
 import copy
 from dataclasses import dataclass
+from typing import Any
 
 import sympy
 
@@ -223,10 +225,10 @@ def proves_range(
     if not smt_dependence.has_z3():
         return False
     z3 = smt_dependence.z3
-    cache: dict = {}
-    arrays: dict = {}
+    cache: dict[str, Any] = {}
+    arrays: dict[str, Any] = {}
 
-    def z3_of(text: str) -> object:
+    def z3_of(text: str) -> Any:  # z3 terms are untyped (optional dependency)
         return smt_dependence._sympy_to_z3(symbolic.pystr_to_symbolic(text), cache, arrays)
 
     term = z3_of(index)
@@ -234,7 +236,7 @@ def proves_range(
     low = smt_dependence._sympy_to_z3(sympy.sympify(base), cache, arrays)
     size = smt_dependence._sympy_to_z3(sympy.sympify(count), cache, arrays)
     state = z3_of(symbol)
-    if any(part is None for part in (term, bound, low, size, state)):
+    if term is None or bound is None or low is None or size is None or state is None:
         return False
     in_bounds = z3.And(0 <= term, term < bound)
     if guard is not None:
@@ -266,7 +268,9 @@ def short_circuit_guard(
     return condition.as_string if entered == symbolic.pystr_to_symbolic(condition.as_string) else None
 
 
-def table_reads(text: str, symbol: str, shapes: dict[str, tuple]) -> list[tuple[str, sympy.Basic, sympy.Basic]]:
+def table_reads(
+    text: str, symbol: str, shapes: dict[str, tuple[Any, ...]]
+) -> list[tuple[str, sympy.Basic, sympy.Basic]]:
     """Each index of a table read in ``text`` that is ``symbol`` plus an offset, with that offset and its extent."""
     found = []
     for read in subscripts(text):
@@ -281,7 +285,7 @@ def table_reads(text: str, symbol: str, shapes: dict[str, tuple]) -> list[tuple[
 
 
 def index_bound(
-    loop: LoopRegion, chain: list[ControlFlowBlock], symbol: str, shapes: dict[str, tuple]
+    loop: LoopRegion, chain: list[ControlFlowBlock], symbol: str, shapes: dict[str, tuple[Any, ...]]
 ) -> tuple[sympy.Basic, sympy.Basic] | None:
     """``(base, count)`` from the first read that indexes a table with ``symbol`` on the body's straight-line prefix,
     before anything assigns ``symbol``. A read under a short-circuit ``if`` counts with a read on the path where its
@@ -293,6 +297,7 @@ def index_bound(
         follower = chain[position + 1] if position + 1 < len(chain) else None
         found = short_circuit_guard(loop, block, follower) if guard is None else None
         if found is not None:
+            assert isinstance(block, ConditionalBlock)
             branch = block.branches[0][1]
             if assigns(branch, symbol):
                 return None
@@ -318,13 +323,13 @@ def state_io(state: SDFGState) -> tuple[set[str], set[str]]:
     """``(reads from outside, writes)`` of the containers ``state`` touches, ignoring internal value passing."""
     reads: set[str] = set()
     writes: set[str] = set()
-    for node in state.data_nodes():
-        incoming = any(not edge.data.is_empty() for edge in state.in_edges(node))
-        outgoing = any(not edge.data.is_empty() for edge in state.out_edges(node))
+    for data_node in state.data_nodes():
+        incoming = any(not edge.data.is_empty() for edge in state.in_edges(data_node))
+        outgoing = any(not edge.data.is_empty() for edge in state.out_edges(data_node))
         if incoming:
-            writes.add(node.data)
+            writes.add(data_node.data)
         if outgoing and not incoming:
-            reads.add(node.data)
+            reads.add(data_node.data)
     arrays = state.sdfg.arrays
     for node in state.nodes():
         if not isinstance(node, nodes.Tasklet) or node.code.language is not dtypes.Language.Python:
@@ -419,10 +424,10 @@ def finite_state(loop: LoopRegion, steps: list[StepSlice] | None = None) -> Fini
     return None
 
 
-def step_dataflow(state: SDFGState, values: frozenset[str]) -> set:
+def step_dataflow(state: SDFGState, values: frozenset[str]) -> set[nodes.Node]:
     """The nodes of ``state`` that compute one of ``values``: tasklets and copies writing it, and the access nodes
     they read and write."""
-    kept: set = set()
+    kept: set[nodes.Node] = set()
     for edge in state.edges():
         if edge.data.is_empty() or edge.data.data not in values or not isinstance(edge.dst, nodes.AccessNode):
             continue

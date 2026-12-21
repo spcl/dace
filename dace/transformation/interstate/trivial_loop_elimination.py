@@ -1,8 +1,10 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Eliminates trivial loop"""
 
 from dace import sdfg as sd
 from dace import symbolic
+from dace.sdfg import graph as gr
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.replace import replace_properties_dict
@@ -27,7 +29,7 @@ def binds_elsewhere(sdfg: sd.SDFG, name: str) -> bool:
 
 
 @transformation.explicit_cf_compatible
-class TrivialLoopElimination(transformation.MultiStateTransformation):
+class TrivialLoopElimination(transformation.MultiStateTransformation):  # type: ignore[type-var]  # typed for instances, applied to classes
     """
     Eliminates loops that provably run at most once: a single-iteration loop is spliced into its
     parent with the iterator substituted, a ZERO-trip loop is deleted outright (its body must never
@@ -38,7 +40,7 @@ class TrivialLoopElimination(transformation.MultiStateTransformation):
     loop = transformation.PatternNode(LoopRegion)
 
     @classmethod
-    def expressions(cls):
+    def expressions(cls) -> list[gr.OrderedDiGraph[nodes.Node, None]]:  # type: ignore[override]  # base returns SubgraphViews
         return [sdutil.node_path_graph(cls.loop)]
 
     def is_zero_trip(self) -> bool:
@@ -56,7 +58,9 @@ class TrivialLoopElimination(transformation.MultiStateTransformation):
         except Exception:
             return False
 
-    def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
+    def can_be_applied(  # type: ignore[override]  # narrows the graph type
+        self, graph: ControlFlowRegion, expr_index: int, sdfg: sd.SDFG, permissive: bool = False
+    ) -> bool:
         # Check if this is a for-loop with known range.
         start = loop_analysis.get_init_assignment(self.loop)
         end = loop_analysis.get_loop_end(self.loop)
@@ -87,7 +91,7 @@ class TrivialLoopElimination(transformation.MultiStateTransformation):
         # A spliced ``break`` or ``continue`` would be left without its loop.
         return self.is_zero_trip() or not loop_analysis.loop_jumps(self.loop)
 
-    def apply(self, graph: ControlFlowRegion, sdfg: sd.SDFG):
+    def apply(self, graph: ControlFlowRegion, sdfg: sd.SDFG) -> None:  # type: ignore[override]  # narrows the graph type
         # Bind ONCE: ``self.loop`` re-resolves via ``sdfg.cfg_list``; reparenting below renumbers it (warpx_boris_push).
         loop = self.loop
 

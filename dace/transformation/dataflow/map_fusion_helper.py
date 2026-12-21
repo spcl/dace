@@ -232,7 +232,7 @@ def bare_indices(edges: list, name: str, params: list[str]) -> dict[int, str]:
 
 
 def index_pairs(
-    state: dace.SDFGState, write: graph.MultiConnectorEdge, read: graph.MultiConnectorEdge
+    state: dace.SDFGState, write: graph.MultiConnectorEdge[dace.Memlet], read: graph.MultiConnectorEdge[dace.Memlet]
 ) -> dict[str, str]:
     """Producer parameter -> consumer parameter, per dimension of the intermediate a Map writes through ``write`` (its
     exit -> the node) and another Map reads through ``read`` (the node -> its entry) by one parameter alone."""
@@ -1419,7 +1419,7 @@ def has_thread_block_maps(state: dace.SDFGState, entry: nodes.MapEntry) -> bool:
 
 
 def dynamic_map_range_source(
-    state: dace.SDFGState, edge: graph.MultiConnectorEdge
+    state: dace.SDFGState, edge: graph.MultiConnectorEdge[dace.Memlet]
 ) -> tuple[nodes.AccessNode, nodes.AccessNode] | None:
     """
     The access node a dynamic map range binding reads, as ``(root, viewed)``: the root of the binding's Memlet path,

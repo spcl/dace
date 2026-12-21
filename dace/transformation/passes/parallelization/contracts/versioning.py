@@ -1485,7 +1485,7 @@ def bounded(subset: subsets.Subset) -> subsets.Subset:
     return subsets.Range(ranges)
 
 
-def is_sum(edge: MultiConnectorEdge) -> bool:
+def is_sum(edge: MultiConnectorEdge[Memlet]) -> bool:
     """Whether the memlet of ``edge`` is a sum WCR."""
     return edge.data.wcr is not None and detect_reduction_type(edge.data.wcr) == dtypes.ReductionType.Sum
 
@@ -1540,7 +1540,7 @@ class ZeroTailProof:
     def name_root(self, name: str) -> str:
         return self.root.get(name, name)
 
-    def read_value(self, state: SDFGState, path: list[MultiConnectorEdge]) -> Value:
+    def read_value(self, state: SDFGState, path: list[MultiConnectorEdge[Memlet]]) -> Value:
         """The value an access node delivers along ``path``."""
         last = path[-1]
         subset = last.data.get_src_subset(last, state) if isinstance(last.src, nodes.AccessNode) else last.data.subset
@@ -1552,7 +1552,7 @@ class ZeroTailProof:
             return OTHER if point is None else Value("same", root, point)
         return self.values.get(root, ZERO) if root in self.written else OTHER
 
-    def source_value(self, state: SDFGState, edge: MultiConnectorEdge) -> Value:
+    def source_value(self, state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> Value:
         """The value delivered along ``edge``, into a node of ``state``."""
         path = state.memlet_path(edge)
         src = path[0].src
@@ -1596,11 +1596,11 @@ class ZeroTailProof:
                         value = self.node_values(state, src).get(path[0].src_conn, OTHER)
                     yield state, dn, path, value
 
-    def written_subset(self, state: SDFGState, path: list[MultiConnectorEdge]) -> subsets.Subset | None:
+    def written_subset(self, state: SDFGState, path: list[MultiConnectorEdge[Memlet]]) -> subsets.Subset | None:
         first = path[0]
         return first.data.get_dst_subset(first, state) if isinstance(first.dst, nodes.AccessNode) else first.data.subset
 
-    def stored_value(self, state: SDFGState, path: list[MultiConnectorEdge], value: Value) -> Value:
+    def stored_value(self, state: SDFGState, path: list[MultiConnectorEdge[Memlet]], value: Value) -> Value:
         """The value a store leaves in a private container."""
         if is_sum(path[0]):
             return ZERO if value == ZERO else OTHER
@@ -1609,7 +1609,9 @@ class ZeroTailProof:
             return OTHER if point is None else Value("held", value.array, value.point, point)
         return value if value == ZERO else OTHER
 
-    def identity(self, state: SDFGState, dn: nodes.AccessNode, path: list[MultiConnectorEdge], value: Value) -> bool:
+    def identity(
+        self, state: SDFGState, dn: nodes.AccessNode, path: list[MultiConnectorEdge[Memlet]], value: Value
+    ) -> bool:
         """Whether the store leaves its element of the persistent container as it was."""
         root = self.name_root(dn.data)
         if is_sum(path[0]):
@@ -1622,7 +1624,7 @@ class ZeroTailProof:
             return element is not None and same_point(self.resolve(element), value.point)
         return False
 
-    def copied_element(self, state: SDFGState, path: list[MultiConnectorEdge], at: tuple[Any, ...]):
+    def copied_element(self, state: SDFGState, path: list[MultiConnectorEdge[Memlet]], at: tuple[Any, ...]):
         """Destination element of copy ``path`` from temporary element ``at``, else ``None``."""
         first = path[0]
         source = first.data.get_src_subset(first, state)

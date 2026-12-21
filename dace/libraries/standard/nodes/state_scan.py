@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``StateScan``: the sequence of states a loop-carried recurrence passes through, computed as a parallel scan.
 
 The recurrence is ``s[k+1] = f(s[k], k)`` for ``k`` in ``[begin, end)``, where ``f`` is the ``step`` SDFG: a region
@@ -24,9 +25,10 @@ states recording every state. A finite scan does ``(count + 1) * N`` steps again
 import copy
 import enum
 import re
+from typing import Any
 
 import dace
-from dace import SDFG, dtypes, library, symbolic
+from dace import SDFG, dtypes, library, subsets, symbolic
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, schedule_dispatch
 from dace.libraries.standard.helper import ALL_GPU_SCHEDULES, collapse_to_elements
@@ -57,7 +59,7 @@ class StateScanKind(enum.Enum):
     GF2_AFFINE = "gf2_affine"
 
 
-def text(expr) -> str:
+def text(expr: symbolic.SymbolicType | int | str) -> str:
     return symbolic.symstr(expr, cpp_mode=False)
 
 
@@ -81,7 +83,9 @@ def declare_operands(node: "StateScan", sdfg: SDFG, outer: SDFG, state: dace.SDF
         sdfg.add_datadesc(edge.dst_conn, argument(outer, edge.data.data))
     for edge in state.out_edges(node):
         desc = outer.arrays[edge.data.data]
-        shape, strides = collapse_to_elements(edge.data.subset, desc.strides)
+        subset = edge.data.subset
+        assert isinstance(subset, subsets.Range)
+        shape, strides = collapse_to_elements(subset, list(desc.strides))
         sdfg.add_array(edge.src_conn, shape, desc.dtype, desc.storage, strides=strides)
 
 
@@ -117,17 +121,17 @@ def run_sdfg(
     for edge in step.edges():
         loop.add_edge(edge.src, edge.dst, edge.data)
     if recording:
-        record = dace.SDFGState(f"{label}_record", sdfg=inner)
-        write = record.add_tasklet("record", {}, {"out": None}, f"out = {node.state}")
-        record.add_edge(
+        record_state = dace.SDFGState(f"{label}_record", sdfg=inner)
+        write = record_state.add_tasklet("record", {}, {"out": None}, f"out = {node.state}")
+        record_state.add_edge(
             write,
             "out",
-            record.add_write(OUT_CONNECTOR),
+            record_state.add_write(OUT_CONNECTOR),
             None,
             Memlet(f"{OUT_CONNECTOR}[{node.iterate} - ({text(node.begin)})]"),
         )
-        loop.add_node(record, is_start_block=True)
-        loop.add_edge(record, step.start_block, dace.InterstateEdge())
+        loop.add_node(record_state, is_start_block=True)
+        loop.add_edge(record_state, step.start_block, dace.InterstateEdge())
     entry = dace.SDFGState(f"{label}_entry", sdfg=inner)
     leave = dace.SDFGState(f"{label}_leave", sdfg=inner)
     if sink is not None:
@@ -358,7 +362,7 @@ def nest(
     inner: SDFG,
     reads: list[str],
     writes: list[str],
-    ranges: dict[str, str],
+    ranges: dict[str, str | subsets.Subset],
     schedule: dtypes.ScheduleType,
 ) -> None:
     """``inner`` under a map over ``ranges``, reading and writing whole containers of ``sdfg``."""
@@ -367,7 +371,13 @@ def nest(
         # one thread per map point; a single-point map gets one thread
         entry.map.gpu_block_size = [GPU_BLOCK_THREADS if ranges != {"__unit": "0:1"} else 1, 1, 1]
     mapping = {name: name for name in inner.free_symbols if name not in inner.arrays}
-    call = state.add_nested_sdfg(inner, dict.fromkeys(reads), dict.fromkeys(writes), symbol_mapping=mapping)
+    # add_nested_sdfg takes None-valued connector dicts but its annotation lacks them
+    call = state.add_nested_sdfg(
+        inner,
+        dict.fromkeys(reads),  # type: ignore[arg-type]
+        dict.fromkeys(writes),  # type: ignore[arg-type]
+        symbol_mapping=mapping,
+    )
     for name in reads:
         entry.add_in_connector(f"IN_{name}")
         entry.add_out_connector(f"OUT_{name}")
@@ -598,7 +608,7 @@ def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: d
     storage = dtypes.StorageType.GPU_Global if on_gpu else dtypes.StorageType.CPU_Heap
     if schedule == dtypes.ScheduleType.GPU_ThreadBlock:
         # one block runs the whole scan: its scratch is the block's
-        storage = dtypes.StorageType.GPU_Shared
+        storage = dtypes.StorageType.GPU_Shared  # type: ignore[assignment]  # a template class equal to every instance
     single = schedule if on_gpu else dtypes.ScheduleType.Sequential
     tables = sorted(edge.dst_conn for edge in state.in_edges(node) if edge.dst_conn != INIT_CONNECTOR)
     if symbolic.pystr_to_symbolic(node.chunks) == 1:
@@ -625,11 +635,11 @@ def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: d
     blocks = chunk_bounds(node)
     if node.kind is StateScanKind.FINITE:
         sdfg.add_array("__scan_table", [node.chunks * node.count + 1], dtype, storage=storage, transient=True)
-        region = sdfg
+        region: ControlFlowRegion = sdfg
         if schedule in SPECULATIVE_SCHEDULES:
             region = speculate(node, sdfg, tables, schedule, storage, single)
         first, second, third = phases(region, 3)
-        table_range = {"__c": f"0:{chunks}", "__j": f"0:{text(node.count)}"}
+        table_range: dict[str, str | subsets.Subset] = {"__c": f"0:{chunks}", "__j": f"0:{text(node.count)}"}
         if schedule == dtypes.ScheduleType.GPU_ThreadBlock:
             # a block's x lane takes the last parameter: chunks there, as in the last phase, keep the block at
             # chunks x count lanes instead of chunks x chunks
@@ -717,7 +727,7 @@ class ExpandCPU(ExpandTransformation):
     environments: list[type] = []
 
     @staticmethod
-    def expansion(node: "StateScan", state: dace.SDFGState, sdfg: SDFG) -> SDFG:
+    def expansion(node: "StateScan", state: dace.SDFGState, sdfg: SDFG) -> SDFG:  # type: ignore[override]  # narrows the node type
         return scan_sdfg(node, state, sdfg, dtypes.ScheduleType.CPU_Multicore)
 
 
@@ -728,7 +738,7 @@ class ExpandCUDA(ExpandTransformation):
     environments: list[type] = []
 
     @staticmethod
-    def expansion(node: "StateScan", state: dace.SDFGState, sdfg: SDFG) -> SDFG:
+    def expansion(node: "StateScan", state: dace.SDFGState, sdfg: SDFG) -> SDFG:  # type: ignore[override]  # narrows the node type
         return scan_sdfg(node, state, sdfg, dtypes.ScheduleType.GPU_Device)
 
 
@@ -751,7 +761,7 @@ class ExpandCUDABlock(ExpandTransformation):
     runs_inside_kernel = True
 
     @staticmethod
-    def expansion(node: "StateScan", state: dace.SDFGState, sdfg: SDFG) -> SDFG:
+    def expansion(node: "StateScan", state: dace.SDFGState, sdfg: SDFG) -> SDFG:  # type: ignore[override]  # narrows the node type
         chunks = block_chunks(node)
         if chunks is None:
             raise NotImplementedError(f"StateScan(CUDA (block)): {node.count} states do not fit one block")
@@ -768,7 +778,7 @@ class ExpandPure(ExpandTransformation):
     runs_inside_kernel = True
 
     @staticmethod
-    def expansion(node: "StateScan", state: dace.SDFGState, sdfg: SDFG) -> SDFG:
+    def expansion(node: "StateScan", state: dace.SDFGState, sdfg: SDFG) -> SDFG:  # type: ignore[override]  # narrows the node type
         return scan_sdfg(node, state, sdfg, dtypes.ScheduleType.Sequential)
 
 
@@ -780,7 +790,7 @@ class ExpandAuto(ExpandTransformation):
     runs_inside_kernel = True
 
     @staticmethod
-    def expansion(node: "StateScan", state: dace.SDFGState, sdfg: SDFG):
+    def expansion(node: "StateScan", state: dace.SDFGState, sdfg: SDFG) -> SDFG:  # type: ignore[override]  # narrows the node type
         return schedule_dispatch(node, state)
 
 
@@ -815,7 +825,7 @@ class StateScan(nodes.LibraryNode):
     }
     default_implementation = "Auto"
 
-    def __init__(self, name: str = "StateScan", tables: tuple[str, ...] = (), *args, **kwargs):
+    def __init__(self, name: str = "StateScan", tables: tuple[str, ...] = (), *args: Any, **kwargs: Any) -> None:
         super().__init__(
             name, *args, inputs=dict.fromkeys([*tables, INIT_CONNECTOR]), outputs={OUT_CONNECTOR: None}, **kwargs
         )
@@ -845,5 +855,5 @@ def state_scan_block_refusal(node: StateScan, state: dace.SDFGState, sdfg: SDFG)
     return None if block_chunks(node) is not None else "state count is not a literal of at most one block"
 
 
-block_reduce.BLOCK_REFUSALS[StateScan] = state_scan_block_refusal
+block_reduce.BLOCK_REFUSALS[StateScan] = state_scan_block_refusal  # type: ignore[assignment]  # narrows the node type
 block_reduce.LANE_MAP_NODES.append(StateScan)

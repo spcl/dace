@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A loop or map that folds values into an accumulator with an associative, commutative operator becomes ONE Reduce
 library node (or a WCR write when the accumulator is indexed by a parallel axis), with: the operator, its identity
 (no seed store before it), an optional mask (no guard around it), and the accumulator's prior value folded in when
@@ -173,8 +174,8 @@ class Carried:
     update: sympy.Basic
     guard: sympy.Basic | None
     read_in_body: bool
-    seed: MultiConnectorEdge | None
-    combine: MultiConnectorEdge | None
+    seed: MultiConnectorEdge[Memlet] | None
+    combine: MultiConnectorEdge[Memlet] | None
 
 
 def classify(c: Carried, siblings: set[str] | None = None) -> Row | None:
@@ -1417,7 +1418,7 @@ def join_guard(first: sympy.Basic | None, second: sympy.Basic | None) -> sympy.B
 def update_of(
     state: SDFGState,
     node: nodes.AccessNode,
-    edge: MultiConnectorEdge,
+    edge: MultiConnectorEdge[Memlet],
     guard: sympy.Basic | None,
     facts: Any,
     copies: dict[str, tuple[str, Any]],
@@ -1445,7 +1446,7 @@ def update_of(
 
 
 def walk_back_to_tasklet(
-    state: SDFGState, edge: MultiConnectorEdge, entries: list[tuple[SDFGState, sympy.Basic | None]]
+    state: SDFGState, edge: MultiConnectorEdge[Memlet], entries: list[tuple[SDFGState, sympy.Basic | None]]
 ) -> tuple[nodes.Tasklet, str] | None:
     """The computing tasklet behind a write edge, through transient copies, assign-copies and maps."""
     current = edge
@@ -1473,7 +1474,7 @@ def walk_back_to_tasklet(
 
 def step_through_assign_copy(
     state: SDFGState, tasklet: nodes.Tasklet, out_conn: str, entries: list[tuple[SDFGState, sympy.Basic | None]]
-) -> MultiConnectorEdge | None:
+) -> MultiConnectorEdge[Memlet] | None:
     """The input edge feeding a pure ``out = inp`` copy from a staging transient, else ``None``."""
     expr = tasklet_symbolic_output(tasklet, out_conn)
     if expr is None:
@@ -1496,7 +1497,7 @@ def step_through_assign_copy(
     return fed
 
 
-def single_input_edge(state: SDFGState, tasklet: nodes.Tasklet) -> MultiConnectorEdge | None:
+def single_input_edge(state: SDFGState, tasklet: nodes.Tasklet) -> MultiConnectorEdge[Memlet] | None:
     """The input edge of a one-in one-out tasklet, else ``None``."""
     ins = [edge for edge in state.in_edges(tasklet) if not edge.data.is_empty()]
     outs = [edge for edge in state.out_edges(tasklet) if not edge.data.is_empty()]
@@ -1506,7 +1507,7 @@ def single_input_edge(state: SDFGState, tasklet: nodes.Tasklet) -> MultiConnecto
 
 
 def computed_behind(
-    entries: list[tuple[SDFGState, sympy.Basic | None]], state: SDFGState, edge: MultiConnectorEdge
+    entries: list[tuple[SDFGState, sympy.Basic | None]], state: SDFGState, edge: MultiConnectorEdge[Memlet]
 ) -> bool:
     """Whether the value behind ``edge`` is computed by a tasklet, across the loop's body states."""
     current_state, current = state, edge
@@ -1539,9 +1540,9 @@ def computed_behind(
     return False
 
 
-def in_edges_of(state: SDFGState, name: str) -> list[MultiConnectorEdge]:
+def in_edges_of(state: SDFGState, name: str) -> list[MultiConnectorEdge[Memlet]]:
     """Every non-empty in-edge to an access node called ``name`` in ``state``."""
-    found: list[MultiConnectorEdge] = []
+    found: list[MultiConnectorEdge[Memlet]] = []
     for node in state.data_nodes():
         if node.data == name:
             found.extend([edge for edge in state.in_edges(node) if not edge.data.is_empty()])
@@ -1632,7 +1633,7 @@ def substitute_inputs(expr: sympy.Basic, state: SDFGState, tasklet: nodes.Taskle
     return expr.xreplace(repl)
 
 
-def source_in_acc(state: SDFGState, edge: MultiConnectorEdge, acc_names: set[str]) -> bool:
+def source_in_acc(state: SDFGState, edge: MultiConnectorEdge[Memlet], acc_names: set[str]) -> bool:
     """Whether a tasklet input reads the accumulator: directly, through staging, or through a map."""
     src = edge.src
     if isinstance(src, nodes.AccessNode) and src.data in acc_names:
@@ -1647,7 +1648,7 @@ def source_in_acc(state: SDFGState, edge: MultiConnectorEdge, acc_names: set[str
     return isinstance(outer, nodes.AccessNode) and outer.data in acc_names
 
 
-def outer_source(state: SDFGState, edge: MultiConnectorEdge) -> nodes.Node:
+def outer_source(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> nodes.Node:
     """The outermost node feeding an edge, through map scopes to the array outside."""
     path = state.memlet_path(edge)
     if not path:
@@ -1722,7 +1723,9 @@ def extra_read_in_body(
     return container in loop_analysis.control_reads(loop)
 
 
-def reaches_only_updates(state: SDFGState, edge: MultiConnectorEdge, updater_tasklets: set[nodes.Tasklet]) -> bool:
+def reaches_only_updates(
+    state: SDFGState, edge: MultiConnectorEdge[Memlet], updater_tasklets: set[nodes.Tasklet]
+) -> bool:
     """Whether everything a read reaches, through staging copies and maps, updates the container."""
     stack: list[Any] = [edge.dst]
     seen: OrderedSet[int] = OrderedSet()

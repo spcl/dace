@@ -38,7 +38,7 @@ def pending_name(consume: nodes.Consume) -> str:
 
 
 @transformation.explicit_cf_compatible
-class LowerConsumeScopes(ppl.Pass):
+class LowerConsumeScopes(ppl.Pass):  # type: ignore[type-var]  # typed for instances, applied to classes
     """Rewrites every consume scope into a map over processing elements (PEs).
 
     ``consume(S, num_pes, condition, chunksize) { body(p, chunk) }`` becomes::
@@ -74,7 +74,7 @@ class LowerConsumeScopes(ppl.Pass):
         )
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return modified & (ppl.Modifies.Scopes | ppl.Modifies.Nodes)
+        return bool(modified & (ppl.Modifies.Scopes | ppl.Modifies.Nodes))
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         lowered = 0
@@ -96,7 +96,7 @@ def _find_consume(sdfg: SDFG) -> tuple[SDFG, SDFGState, nodes.ConsumeEntry] | No
     return None
 
 
-def _subtree_edges(state: SDFGState, edge: MultiConnectorEdge) -> list[MultiConnectorEdge]:
+def _subtree_edges(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> list[MultiConnectorEdge[Memlet]]:
     """The edges of the memlet tree below (and excluding) ``edge``."""
     tree = state.memlet_tree(edge)
     root = next(t for t in tree.traverse_children(include_self=True) if t.edge is edge)
@@ -119,7 +119,7 @@ def _read_chunk_in_nested_sdfg(nsdfg_node: nodes.NestedSDFG, conn: str, chunk_de
     nsdfg.add_datadesc(conn, desc)
 
 
-def _unique_connector_pair(node: nodes.EntryNode, base: str) -> str:
+def _unique_connector_pair(node: nodes.EntryNode | nodes.ExitNode, base: str) -> str:
     name = base
     index = 0
     while f"IN_{name}" in node.in_connectors or f"OUT_{name}" in node.out_connectors:
@@ -159,6 +159,7 @@ def lower_consume(sdfg: SDFG, state: SDFGState, entry: nodes.ConsumeEntry) -> no
     if stream_edge is None:
         raise ValueError(f'Consume "{consume.label}" has no input stream connected to IN_stream')
     exit_node = state.exit_node(entry)
+    assert exit_node is not None
     stream_name = stream_edge.data.data
     stream_desc = sdfg.arrays[stream_name]
     if not isinstance(stream_desc, data.Stream):
@@ -176,6 +177,7 @@ def lower_consume(sdfg: SDFG, state: SDFGState, entry: nodes.ConsumeEntry) -> no
         for out_edge in state.out_edges_by_connector(entry, "OUT_stream")
         for e in state.memlet_tree(out_edge).leaves()
     )
+    chunk_desc: data.Data
     if consume.chunksize == 1 and not nested_reader:
         chunk, chunk_desc = sdfg.add_scalar(
             chunk_name(consume), stream_desc.dtype, transient=True, storage=chunk_storage, find_new_name=True

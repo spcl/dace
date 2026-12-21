@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loop unroll transformation"""
 
 import copy
@@ -9,6 +10,7 @@ from dace import data, dtypes, subsets, symbolic
 from dace import sdfg as sd
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, nodes
+from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.nodes import NestedSDFG
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowRegion, LoopRegion, SDFGState
@@ -36,7 +38,7 @@ def written_before_read(state: SDFGState, node: nodes.AccessNode) -> bool:
     return True
 
 
-def loop_local_names(loop: LoopRegion, sdfg: SDFG) -> OrderedSet:
+def loop_local_names(loop: LoopRegion, sdfg: SDFG) -> OrderedSet[str]:
     """Descriptors only ``loop`` binds, so each unrolled copy can own one.
 
     Codegen emits a View's binding once per allocation scope, so copies sharing a descriptor all use
@@ -51,8 +53,8 @@ def loop_local_names(loop: LoopRegion, sdfg: SDFG) -> OrderedSet:
     :returns: The descriptor names safe to uniquify per unrolled copy.
     """
     body = set(loop.states())
-    names = OrderedSet()
-    outside_map = set()
+    names: OrderedSet[str] = OrderedSet()
+    outside_map: set[str] = set()
     for state in body:
         for node in state.data_nodes():
             desc = sdfg.arrays[node.data]
@@ -71,13 +73,13 @@ def loop_local_names(loop: LoopRegion, sdfg: SDFG) -> OrderedSet:
     inside = set(loop.all_interstate_edges())
     for edge in sdfg.all_interstate_edges():
         if edge not in inside:
-            names.difference_update(str(sym) for sym in edge.data.free_symbols)
+            names.difference_update([str(sym) for sym in edge.data.free_symbols])
     return names
 
 
 @make_properties
 @xf.explicit_cf_compatible
-class LoopUnroll(xf.MultiStateTransformation):
+class LoopUnroll(xf.MultiStateTransformation):  # type: ignore[type-var]  # typed for instances, applied to classes
     """Unrolls a for-loop into multiple individual control flow regions"""
 
     loop = xf.PatternNode(LoopRegion)
@@ -97,10 +99,12 @@ class LoopUnroll(xf.MultiStateTransformation):
     )
 
     @classmethod
-    def expressions(cls):
+    def expressions(cls) -> list[gr.OrderedDiGraph[nodes.Node, None]]:  # type: ignore[override]  # base returns SubgraphViews
         return [sdutil.node_path_graph(cls.loop)]
 
-    def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
+    def can_be_applied(  # type: ignore[override]  # narrows the graph type
+        self, graph: ControlFlowRegion, expr_index: int, sdfg: SDFG, permissive: bool = False
+    ) -> bool:
         # If loop information cannot be determined, fail.
         start = loop_analysis.get_init_assignment(self.loop)
         end = loop_analysis.get_loop_end(self.loop)
@@ -123,7 +127,7 @@ class LoopUnroll(xf.MultiStateTransformation):
             return False
         return True
 
-    def apply(self, graph: ControlFlowRegion, sdfg):
+    def apply(self, graph: ControlFlowRegion, sdfg: SDFG) -> None:  # type: ignore[override]  # narrows the graph type
         # Loop must be fully unrollable for now.
         if self.count != 0:
             raise NotImplementedError  # TODO(later)
@@ -131,10 +135,11 @@ class LoopUnroll(xf.MultiStateTransformation):
         # Obtain loop information
         start = loop_analysis.get_init_assignment(self.loop)
         end = loop_analysis.get_loop_end(self.loop)
-        stride = loop_analysis.get_loop_stride(self.loop)
+        loop_stride = loop_analysis.get_loop_stride(self.loop)
+        assert start is not None and end is not None and loop_stride is not None
 
         try:
-            stride = symbolic.evaluate(stride, sdfg.constants)
+            stride = int(symbolic.evaluate(loop_stride, sdfg.constants))
             loop_diff = int(symbolic.evaluate(end - start, sdfg.constants))
         except TypeError:
             raise TypeError("Loop difference and strides cannot be symbolic.")
@@ -172,9 +177,9 @@ class LoopUnroll(xf.MultiStateTransformation):
             iteration_region = self.instantiate_loop_iteration(graph, self.loop, current_index, position)
             if position > 0 and local_names:
                 # Copy 0 keeps the originals; later copies need one binding each.
-                repl = {v: sdfg.add_datadesc(v, sdfg.arrays[v].clone(), find_new_name=True) for v in local_names}
+                repl = {v: sdfg.add_datadesc(v, sdfg.arrays[v].clone(), find_new_name=True) for v in local_names}  # type: ignore[attr-defined]  # every concrete Data defines clone, the base does not
                 iteration_region.replace_dict(repl)
-            iteration_region.replace_dict({self.loop.loop_variable: current_index}, replace_keys=True)
+            iteration_region.replace_dict({self.loop.loop_variable: current_index}, replace_keys=True)  # type: ignore[dict-item]  # replace_dict takes symbolic values, its annotation says str
             iteration_region.replace_meta_accesses({self.loop.loop_variable: symbolic.symstr(current_index)})
 
             # Connect iterations with unconditional edges
@@ -264,7 +269,7 @@ class LoopUnroll(xf.MultiStateTransformation):
                             nsdfg_node.sdfg.parent_sdfg = graph.sdfg
             assert block not in block_map
             block_map[block] = new_block
-            new_block.replace_dict({loop.loop_variable: value})
+            new_block.replace_dict({loop.loop_variable: value})  # type: ignore[dict-item]  # replace_dict takes symbolic values, its annotation says str
             iteration_region.add_node(new_block, is_start_block=(block is loop.start_block))
 
         # symstr, not str(): a raw str() prints e.g. ``>>`` as ``__right_shift``. Nested regions and nested-SDFG

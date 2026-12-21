@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Scalar-localize an array-slot reduction accumulator so the widener can widen it.
 
 Rewrites a map-exit WCR into one array element as a private scalar accumulator
@@ -12,6 +13,7 @@ from dace import SDFG, data, subsets, symbolic
 from dace.dtypes import ReductionType
 from dace.frontend.operations import detect_reduction_type
 from dace.memlet import Memlet
+from dace.optionals import required
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SymbolResolver
@@ -33,7 +35,7 @@ _FOLDABLE_OPS: tuple[ReductionType, ...] = (
 
 
 @xf.explicit_cf_compatible
-class PrepareReductionForWidening(ppl.Pass):
+class PrepareReductionForWidening(ppl.Pass):  # type: ignore[type-var]  # decorator is typed for instances
     """Scalar-localize array-slot WCR reductions that would otherwise block the tile widener.
 
     A gated front-end over :func:`privatize_reduction_accumulator`: it restricts the rewrite to the
@@ -80,10 +82,10 @@ class PrepareReductionForWidening(ppl.Pass):
             return False
         # Scope membership, not ``all_nodes_between``: an emptied walk holds no MapEntry, so an
         # OUTER map would read as innermost and be privatized as a widening candidate.
+        assert isinstance(map_entry, nodes.MapEntry)
         between = map_body_nodes(state, map_entry)
         if any(isinstance(n, nodes.MapEntry) for n in between):
             return False
-        assert isinstance(map_entry, nodes.MapEntry)
         return all(str(step) == "1" for _, _, step in map_entry.map.range)
 
     def _is_array_slot_reduction(
@@ -122,6 +124,6 @@ class PrepareReductionForWidening(ppl.Pass):
         return not any(
             e.data is not None
             and e.data.data == arr_node.data
-            and subsets.intersects(e.data.subset, write_subset, facts) is not symbolic.Truth.FALSE
+            and subsets.intersects(required(e.data.subset), write_subset, facts) is not symbolic.Truth.FALSE
             for e in state.in_edges(map_entry)
         )
