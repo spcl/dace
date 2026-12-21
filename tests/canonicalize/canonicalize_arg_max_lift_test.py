@@ -2335,5 +2335,38 @@ def test_a_pre_guard_write_to_an_argument_keeps_the_loop():
         assert out[0] == a.max() and idx[0] == np.argmax(a) and last[0] == a[-1]
 
 
+# Reproducer: ArgMaxLift seeded from a pre-loop scalar whose source array is overwritten before the loop (d4721af59c)
+def test_a_seed_read_from_an_array_overwritten_before_the_loop_is_refused():
+    @dace.program
+    def seed_overwritten(a: dace.float64[N], out: dace.float64[1], idx: dace.int64[1]):
+        maxv = a[0]
+        index = 0
+        for i in range(1, N):
+            if a[i] > maxv:
+                maxv = a[i]
+                index = i
+        out[0] = maxv
+        idx[0] = index
+
+    sdfg = seed_overwritten.to_sdfg(simplify=True)
+    canonicalize(sdfg, stages=["ingest", "normalize_statements"])
+    loop = next(b for b in sdfg.nodes() if isinstance(b, LoopRegion))
+    into = sdfg.in_edges(loop)[0]
+    clobber = sdfg.add_state("clobber")
+    sdfg.remove_edge(into)
+    sdfg.add_edge(into.src, clobber, dace.InterstateEdge(assignments=into.data.assignments))
+    sdfg.add_edge(clobber, loop, dace.InterstateEdge())
+    store = clobber.add_tasklet("clobber", {}, {"o"}, "o = 100.0")
+    clobber.add_edge(store, "o", clobber.add_write("a"), None, dace.Memlet("a[0]"))
+    sdfg.validate()
+    LiftReductions().apply_arg_reductions(sdfg, {})
+    # The seed reads a[0] before the clobber stores 100 there.
+    a = np.array([1.0, 5.0, 2.0, 7.0, 3.0])
+    want_value, want_index = a.max(), np.argmax(a)
+    out, idx = np.zeros(1), np.zeros(1, dtype=np.int64)
+    sdfg(a=a, out=out, idx=idx, N=a.size)
+    assert out[0] == want_value and idx[0] == want_index
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -1730,7 +1730,8 @@ class ArgReductionLift:
             seen.add(e.src)
             if isinstance(e.src, SDFGState):
                 for array, rhs in (state_scalar_writes(e.src, sdfg) or {}).items():
-                    if array not in preloop and array not in overwritten:
+                    live = array not in overwritten and overwritten.isdisjoint(re.findall(r"\w+", rhs))
+                    if array not in preloop and live:
                         preloop[array] = rhs  # a scalar written by a pure state binds like an assignment
             overwritten.update(e.src.read_and_write_sets()[1])
             if isinstance(e.src, ControlFlowRegion):
