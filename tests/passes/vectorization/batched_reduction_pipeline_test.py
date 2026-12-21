@@ -296,8 +296,37 @@ def test_corpus_vectorizer_messages():
     assert not any("entry/exit plumbing" in m for m in messages)
     leaving = [m for m in messages if "leaving map(s)" in m]
     assert len(leaving) == 1
-    assert "comp_mean_i" in leaving[0] and "comp_stddev_i" in leaving[0]
+    # The stddev sum is lifted to a Reduce on comp_stddev_i's exit: that boundary WCR is canonical and
+    # now tiles. comp_mean_i keeps its in-body WCR and stays scalar.
+    assert "comp_mean_i" in leaving[0]
+    assert "comp_stddev_i" not in leaving[0]
     assert "inside a map body" in leaving[0]
+
+
+def test_corpus_vectorized_stddev_tiles_and_matches_numpy():
+    kernel = polybench.collect(name="correlation")[0]
+    call_arrays, psize = polybench.make_inputs(kernel)
+    sdfg = polybench.fresh_sdfg(kernel)
+    canonicalize(sdfg, validate=True)
+    sdfg.name = "corr_stddev_tiled"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        VectorizeCPUMultiDim(vectorize_config()).apply_pass(sdfg, {})
+    messages = [str(w.message) for w in caught]
+    assert not any("comp_stddev_i" in m for m in messages), messages
+    tile = next(
+        (
+            n
+            for n, _ in sdfg.all_nodes_recursive()
+            if isinstance(n, nodes.MapEntry) and n.map.label == "comp_stddev_i_i__tile_main"
+        ),
+        None,
+    )
+    assert tile is not None, "the stddev reduction map was left untiled"
+    assert str(tile.map.range[-1][2]) == "8"
+    got = polybench.run(sdfg, call_arrays, psize)
+    ref = polybench.numpy_reference(kernel, call_arrays, psize)
+    assert polybench.outputs_match(ref, got)
 
 
 def test_corpus_correlation_structure_and_oracle():
@@ -338,4 +367,5 @@ if __name__ == "__main__":
     test_opt_in_preserves_refusals()
     test_second_lift_is_idempotent()
     test_corpus_vectorizer_messages()
+    test_corpus_vectorized_stddev_tiles_and_matches_numpy()
     test_corpus_correlation_structure_and_oracle()
