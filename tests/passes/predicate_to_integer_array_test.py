@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the pass that stores boolean arrays used as predicates in loops as integers."""
 
 import numpy as np
@@ -85,8 +86,10 @@ def test_select_mask_retyped_and_results_unchanged() -> None:
     sdfg = masked_select.to_sdfg(simplify=True)
     assert PredicateToIntegerArray().apply_pass(sdfg, {}) == {sdfg.label: {"mask"}}
     assert sdfg.arrays["mask"].dtype == dace.int32
-    # Elements are loaded and stored as integer values, not through pointer casts
-    code = sdfg.generate_code()[0].clean_code
+    # Elements are loaded and stored as integer values, not through pointer casts. The connector load is main's CPU
+    # generator's spelling; extended's default readable generator indexes arrays without connectors.
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value="legacy"):
+        code = sdfg.generate_code()[0].clean_code
     assert "(bool *)" not in code and "int m = mask[" in code
     a = np.random.rand(33).astype(np.float32)
     b = np.zeros(33, dtype=np.float32)

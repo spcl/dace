@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the schedule-tree loop range reduction pass."""
 
 from typing import Any
@@ -19,6 +20,20 @@ def _tree(sdfg: dace.SDFG) -> tn.ScheduleTreeRoot:
     stree = sdfg.as_schedule_tree()
     tn.validate_children_and_parents_align(stree, root=True)
     return stree
+
+
+def read_loop_variable_after_loop(stree: tn.ScheduleTreeRoot, var: str) -> None:
+    """Extended's frontend reads a loop variable after its loop through a copy ``<var>_last`` the body assigns (a scope
+    symbol never outlives its scope). Read ``var`` itself instead, as the tree of main's frontend does."""
+    copy = f"{var}_last"
+    removed = [n for n in stree.preorder_traversal() if isinstance(n, tn.AssignNode) and n.name == copy]
+    assert removed, f"the frontend no longer copies {var} into {copy}"
+    for node in removed:
+        node.parent.children.remove(node)
+    for node in stree.preorder_traversal():
+        if isinstance(node, tn.TaskletNode) and copy in node.node.code.as_string:
+            node.node.code = dace.properties.CodeBlock(node.node.code.as_string.replace(copy, var))
+    tn.validate_children_and_parents_align(stree, root=True)
 
 
 def _reduce(stree: tn.ScheduleTreeRoot) -> int:
@@ -251,7 +266,8 @@ def test_stree_contradiction_removes_scope() -> None:
             if i > 100:
                 B[i] = A[i] + 1.0
 
-    stree = _tree(prog.to_sdfg())
+    # Extended's simplification already drops a branch the map range contradicts: keep the guard for the pass
+    stree = _tree(prog.to_sdfg(simplify=False))
     assert _reduce(stree) == 1
     assert not _nodes(stree, tn.MapScope)
 
@@ -266,6 +282,7 @@ def test_stree_loop_variable_read_after_loop_untouched() -> None:
         out[0] = i
 
     stree = _tree(prog.to_sdfg())
+    read_loop_variable_after_loop(stree, "i")
     assert _nodes(stree, tn.IfScope)
     assert _reduce(stree) == 0
     assert _nodes(stree, tn.IfScope)
