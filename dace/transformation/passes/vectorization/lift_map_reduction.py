@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lift a scalar reduction carried across an innermost map to a ``Reduce`` libnode.
 
 Feed-identity lift, without touching the opaque body: seed the accumulator
@@ -124,8 +125,8 @@ class PureWCRReductionInfo:
 def pure_wcr_map_ok(
     state: "dace.SDFGState", map_entry: "dace.nodes.MapEntry"
 ) -> tuple[nodes.MapExit, list[nodes.Node], str] | None:
-    # Shared map-level guards for a pure-WCR reduction: single-param, unit-step, top-level (within its state) map whose
-    # body holds no nested map.
+    # Shared map-level guards for a pure-WCR reduction: single-param, unit-step map whose body holds no nested map, at
+    # the top of its state or directly inside a top-level map.
     if not isinstance(map_entry, dace.nodes.MapEntry):
         return None
     if len(map_entry.map.params) != 1:
@@ -133,9 +134,9 @@ def pure_wcr_map_ok(
     _, _, step = map_entry.map.range[-1]
     if (step != 1) and (str(step) != "1"):
         return None
-    # Top-level only: a nested reduction's trip is an enclosing map param, so the
-    # product buffer's symbolic shape would not be in scope after the re-nest.
-    if state.entry_node(map_entry) is not None:
+    # A trip sized by an enclosing map param is refused at lift time (the buffer shape would not be in scope).
+    outer = state.entry_node(map_entry)
+    if outer is not None and state.entry_node(outer) is not None:
         return None
     map_exit = state.exit_node(map_entry)
     # Scope membership, not ``all_nodes_between``: an emptied walk holds no MapEntry, so a map
@@ -144,6 +145,39 @@ def pure_wcr_map_ok(
     if any(isinstance(n, dace.nodes.MapEntry) for n in inner):
         return None
     return map_exit, inner, map_entry.map.params[0]
+
+
+def outer_scope_ok(
+    state: dace.SDFGState,
+    map_entry: nodes.MapEntry,
+    map_exit: nodes.MapExit,
+    inner: list[nodes.Node],
+    write_edge: MultiConnectorEdge[Memlet],
+) -> bool:
+    # A reduction map nested in a top-level map: the WCR leaves through the outer exit, the outer params index the
+    # destination injectively (each is a bare subset index), and nothing else in the outer scope touches it.
+    outer = state.entry_node(map_entry)
+    if outer is None:
+        return True
+    outer_exit = state.exit_node(outer)
+    acc = write_edge.data.data
+    outs = [e for e in state.out_edges(map_exit) if e.src_conn == "OUT_" + write_edge.dst_conn[len("IN_") :]]
+    if len(outs) != 1 or outs[0].dst is not outer_exit:
+        return False
+    indices = [str(lb).strip() for lb, _, _ in required(write_edge.data.subset)]
+    if not all(p in indices for p in outer.map.params):
+        return False
+    skip = {map_entry, map_exit, *inner}
+    if any(e.data is not None and e.data.data == acc for e in state.out_edges(outer)):
+        return False
+    if any(e is not outs[0] and e.data is not None and e.data.data == acc for e in state.in_edges(outer_exit)):
+        return False
+    for n in (x for x in map_body_nodes(state, outer) if x not in skip):
+        if isinstance(n, dace.nodes.AccessNode) and n.data == acc:
+            return False
+        if any(e.data is not None and e.data.data == acc for e in state.all_edges(n)):
+            return False
+    return True
 
 
 def _validate_pure_wcr_write(
@@ -162,6 +196,8 @@ def _validate_pure_wcr_write(
     # FIXED scalar accumulator: the write subset must not depend on the map param
     # (else it is an indexed scatter / recurrence, not a scalar fold).
     if param in {str(s) for s in required(write_edge.data.subset).free_symbols}:
+        return None
+    if not outer_scope_ok(state, map_entry, map_exit, inner, write_edge):
         return None
     desc = state.sdfg.arrays.get(acc)
     if desc is None or not isinstance(desc, (dace.data.Scalar, dace.data.Array)):
@@ -575,7 +611,8 @@ class LiftMapReductionToReduce(ppl.Pass):
         #: inside NSDFGs), so they become buffer + ``Reduce``. Used together with ``wcr_free_output``.
         self._nested_only = nested_only
         #: Emit the fold without a WCR: ``Reduce(buf) -> _partial`` then ``acc = acc <op> _partial``, since
-        #: an in-NSDFG WCR output edge would be dropped by the tile emitter. Value-preserving.
+        #: an in-NSDFG WCR output edge would be dropped by the tile emitter. Value-preserving. Also lifts a
+        #: reduction map nested in a top-level map, keeping its WCR on the outer map's exit.
         self._wcr_free_output = wcr_free_output
         #: Also lift top-level batched pure-WCR reductions (per-slot folds over outer
         #: params into inner-indexed slots) when ``nested_only`` would otherwise skip
@@ -606,10 +643,12 @@ class LiftMapReductionToReduce(ppl.Pass):
             if me not in state.nodes():
                 continue  # removed by an earlier lift in this sweep
             # ``nested_only``: skip a top-level reduction (kept as a map-exit WCR); only a
-            # reduction trapped inside a body NSDFG needs materialising to a buffer + Reduce.
+            # reduction trapped inside a body NSDFG or a map body needs materialising to a buffer + Reduce.
             # Explicit ``lift_batched`` opt-in still lifts top-level batched per-slot folds
             # (scalar top-level lifts stay gated).
-            if self._nested_only and state.sdfg.parent_nsdfg_node is None:
+            # A reduction map inside a top-level map body is lifted only for the tile emitter (``wcr_free_output``).
+            in_map_body = self._wcr_free_output and state.entry_node(me) is not None
+            if self._nested_only and state.sdfg.parent_nsdfg_node is None and not in_map_body:
                 if self._lift_batched and not self._rmw_only:
                     batched = recognize_batched_pure_wcr(state, me)
                     if batched is not None:
@@ -665,7 +704,9 @@ class LiftMapReductionToReduce(ppl.Pass):
             return False
         mx_out_edge = mx_out[0]
         acc_node = mx_out_edge.dst
-        if not (isinstance(acc_node, nodes.AccessNode) and acc_node.data == acc):
+        # Nested in a top-level map: the WCR stays on the outer map exit's boundary edge.
+        at_outer_exit = isinstance(acc_node, nodes.MapExit)
+        if not at_outer_exit and not (isinstance(acc_node, nodes.AccessNode) and acc_node.data == acc):
             return False
         # The accumulator slot actually written (``acc[i]`` / ``acc[0]``), preserved so the
         # fold writes the same element -- captured before the buffer redirect below.
@@ -683,7 +724,7 @@ class LiftMapReductionToReduce(ppl.Pass):
         if self._vectorized:
             red.implementation = "vectorized"
         state.add_edge(buf_node, None, red, "_in", dace.Memlet(f"{buf}[0:{trip}]"))
-        if self._wcr_free_output:
+        if self._wcr_free_output and not at_outer_exit:
             # Reduce(buf) -> _partial (plain), then acc = acc <op> _partial (plain RMW). No
             # WCR survives, so the reduction is legal inside a body NSDFG.
 
@@ -702,7 +743,7 @@ class LiftMapReductionToReduce(ppl.Pass):
         # Reduce(buf) -> acc, WCR-accumulated into the prior acc (top-level boundary form).
         out_mem = dace.Memlet(data=acc, subset=copy.deepcopy(acc_subset))
         out_mem.wcr = wcr
-        state.add_edge(red, "_out", acc_node, None, out_mem)
+        state.add_edge(red, "_out", acc_node, mx_out_edge.dst_conn, out_mem)
         return True
 
     @staticmethod
