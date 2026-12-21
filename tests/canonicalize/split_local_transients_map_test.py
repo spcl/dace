@@ -127,6 +127,17 @@ def test_a_wcr_read_before_a_later_plain_overwrite_keeps_the_shared_scratch():
     assert set(sdfg.arrays) == {"A", "B", "C", "t"}
 
 
+def test_a_dynamic_write_before_a_read_and_a_later_plain_overwrite_keeps_the_shared_scratch():
+    # Reproducer: written_before_read let a dynamic write establish reachability to the read and the later plain write
+    # cover it; a dynamic write may not happen, so the scope keeps the shared scratch.
+    sdfg = wcr_scope_sdfg()
+    write = next(e for st in sdfg.states() for e in st.edges() if e.data.wcr is not None)
+    write.data.wcr = None
+    write.data.dynamic = True
+    assert SplitLocalTransients().apply_pass(sdfg, {}) is None
+    assert _scratch_names(sdfg) == {"t"}
+
+
 def test_a_scratch_read_beyond_what_its_scope_writes_is_kept():
     """The second map writes ``t[0]`` but reads ``t[i]``, which the first map left."""
     sdfg = dace.SDFG("shared_scratch_partial")
@@ -157,4 +168,5 @@ if __name__ == "__main__":
     test_a_scratch_read_before_its_write_in_a_scope_is_kept()
     test_a_scratch_a_scope_only_accumulates_into_is_kept()
     test_a_wcr_read_before_a_later_plain_overwrite_keeps_the_shared_scratch()
+    test_a_dynamic_write_before_a_read_and_a_later_plain_overwrite_keeps_the_shared_scratch()
     test_a_scratch_read_beyond_what_its_scope_writes_is_kept()
