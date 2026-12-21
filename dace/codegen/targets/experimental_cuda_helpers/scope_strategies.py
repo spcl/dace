@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Scope-emission strategies (RAII bracket managers) for the experimental CUDA codegen."""
 
 from abc import ABC, abstractmethod
@@ -296,7 +297,10 @@ def masks_trailing_threads(scope_map: nodes.Map, block_dims: list) -> bool:
     :meth:`ThreadBlockScopeGenerator.generate` emits the guard."""
     map_range = subsets.Range(scope_map.range[::-1])
     bounds = zip(map_range.min_element(), map_range.max_element(), map_range, block_dims)
-    return len(map_range) > 3 or not all(exact_block_dim(lo, hi, rng[2], dim) for lo, hi, rng, dim in bounds)
+    unmapped = any(dim != 1 for dim in block_dims[len(map_range) :])
+    return (
+        len(map_range) > 3 or unmapped or not all(exact_block_dim(lo, hi, rng[2], dim) for lo, hi, rng, dim in bounds)
+    )
 
 
 def thread_block_hint(sdfg: SDFG, entry: nodes.MapEntry, block_dims: list) -> str:
@@ -528,6 +532,11 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
 
                 if len(condition) > 0:
                     scope_manager.open(condition=condition)
+
+            # A map with fewer dimensions than the thread block runs on its first threads in the others
+            for dim in range(len(scope_map.params), 3):
+                if kernel_block_dims[dim] != 1:
+                    scope_manager.open(condition=f"threadIdx.{_named_idx(dim)} == 0")
 
             self.dispatch_and_deallocate(sdfg, cfg, dfg_scope, state_id, node, function_stream, callsite_stream)
             scope_manager.close_to(unguarded)
