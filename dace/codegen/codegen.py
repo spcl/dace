@@ -240,8 +240,10 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         # them to decide pointer vs. value. Storage defaults above already hold.
         infer_types.infer_connector_types(sdfg)
 
-    # GPU device maps nested in a kernel become guarded parts of it, and those of a persistent kernel grid-stride loops
+    # GPU device maps nested in a kernel become guarded parts of it
     LowerNestedGPUDeviceMaps().apply_pass(sdfg, {})
+    # Persistent kernels get their occupancy-sized grid and grid-stride loops; after the nested lowering, which leaves
+    # them alone, and before library expansion, which expands their sizing nodes
     LowerPersistentGPUMaps().apply_pass(sdfg, {})
 
     # Lower memlet access policies (e.g. loop-carried address cursors) to ordinary SDFG constructs on this

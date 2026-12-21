@@ -6,6 +6,7 @@ from .copy import CopyLibraryNode
 from .cshift import CShift, ShiftDirection
 from .fill import FillLibraryNode
 from .gearbox import Gearbox
+from .compute_persistent_kernel_range import ComputePersistentKernelRange
 from .mask_reduction import AllNode, AnyNode, CountLibraryNode
 from .merge_node import MergeLibraryNode
 from .norm2 import Norm2

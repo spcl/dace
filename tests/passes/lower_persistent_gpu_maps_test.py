@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.libraries.standard.nodes import ComputePersistentKernelRange
 from dace.transformation.passes.lower_persistent_gpu_maps import LowerPersistentGPUMaps
 
 GPU_DEVICE = dace.dtypes.ScheduleType.GPU_Device
@@ -57,8 +58,9 @@ def strided_map(sdfg: dace.SDFG) -> dace.nodes.MapEntry:
 
 @pytest.mark.parametrize("tiled", [False, True])
 def test_a_device_map_of_a_persistent_kernel_becomes_a_grid_stride_loop(tiled: bool):
+    """The device map starts at the thread (or block) and strides over the whole grid."""
     sdfg = persistent_kernel(tiled)
-    assert lower(sdfg) == 1
+    assert lower(sdfg) == 2, "one kernel sized and one device map lowered"
     assert lower(sdfg) is None
     loop = strided_map(sdfg)
     assert loop.map.schedule == dace.dtypes.ScheduleType.Sequential
@@ -123,9 +125,10 @@ def test_a_persistent_kernel_writes_global_memory_outside_its_maps_from_one_thre
     state.add_nedge(kernel, tasklet, dace.Memlet())
     state.add_memlet_path(tasklet, exit_, state.add_write("flag"), src_conn="f", memlet=dace.Memlet("flag[0]"))
 
+    assert lower(sdfg) == 2
     code = next(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cu")
 
-    assert "if (blockIdx.x == 0 && threadIdx.x == 0)" in code
+    assert "if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)" in code
     assert "LaunchCooperativeKernel" in code
     assert "this_grid().sync();" in code
 
@@ -137,10 +140,77 @@ def test_the_lowered_persistent_kernel_computes_each_element_once(tiled: bool):
 
     sdfg = persistent_kernel(tiled)
     sdfg.name = f"persistent_numeric_{'tiled' if tiled else 'flat'}"
-    a = cupy.arange(1000, dtype=cupy.float64)
+    # Whole tiles: the tiled map's thread-block range is not clipped at N
+    a = cupy.arange(1024, dtype=cupy.float64)
     expected = 2 * cupy.asnumpy(a)
     sdfg(A=a, N=a.size)
     assert np.array_equal(cupy.asnumpy(a), expected)
+
+
+def test_a_device_map_mixing_static_and_dynamic_thread_block_maps_is_refused():
+    """A block-strided loop would run the dynamic thread-block map in every thread of the block."""
+    sdfg = persistent_kernel(tiled=True)
+    state = sdfg.start_state
+    device = strided_map(sdfg)
+    sdfg.add_array("R", [2], dace.int64, storage=GPU_GLOBAL)
+    dynamic, dynamic_exit = state.add_map("dyn", {"k": "lo:hi"}, schedule=dace.dtypes.ScheduleType.GPU_ThreadBlock)
+    dynamic.add_in_connector("lo")
+    dynamic.add_in_connector("hi")
+    reader = state.add_read("R")
+    state.add_memlet_path(reader, kernel_of(sdfg), device, dynamic, dst_conn="lo", memlet=dace.Memlet("R[0]"))
+    state.add_memlet_path(reader, kernel_of(sdfg), device, dynamic, dst_conn="hi", memlet=dace.Memlet("R[1]"))
+    state.add_nedge(dynamic, dynamic_exit, dace.Memlet())
+    state.add_nedge(dynamic_exit, state.exit_node(device), dace.Memlet())
+    with pytest.raises(NotImplementedError, match="static and dynamic"):
+        LowerPersistentGPUMaps().apply_pass(sdfg, {})
+
+
+def test_the_thread_index_is_linear_over_a_multidimensional_block():
+    """Every thread of a 2D or 3D block takes its own iterations, not only the threads of its first row."""
+    sdfg = persistent_kernel(tiled=False)
+    kernel_of(sdfg).map.gpu_block_size = [16, 4, 1]
+    lower(sdfg)
+    code = next(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cu")
+    assert "threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)" in code
+    assert "blockDim.x * blockDim.y * blockDim.z" in code
+
+
+
+def test_a_persistent_kernel_is_sized_on_the_host_before_its_state():
+    """A ComputePersistentKernelRange before the kernel's state sets the symbol the kernel ranges its blocks over."""
+    sdfg = persistent_kernel(tiled=False)
+    kernel_state = sdfg.start_state
+    lower(sdfg)
+    kernel = kernel_of(sdfg)
+    assert kernel.map.range == dace.subsets.Range([(0, dace.symbol("__dace_blocks_kernel") - 1, 1)])
+    (edge,) = sdfg.in_edges(kernel_state)
+    (sizing,) = [n for n in edge.src.nodes() if isinstance(n, ComputePersistentKernelRange)]
+    assert sizing.kernel_handle == "kernel"
+    assert edge.data.assignments == {"__dace_blocks_kernel": "__dace_blocks_kernel_value"}
+
+
+def test_the_persistent_grid_is_the_occupancy_share_of_the_device():
+    """Codegen launches the blocks of the kernel's range and defines the occupancy query the host sizing calls."""
+    sdfg = persistent_kernel(tiled=False)
+    lower(sdfg)
+    code = "".join(obj.clean_code for obj in sdfg.generate_code())
+    assert "int __dace_persistent_blocks_kernel(" in code
+    assert "OccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel_" in code
+    assert "resident_blocks = __dace_persistent_blocks_kernel(__state);" in code
+    assert "dim3(__dace_blocks_kernel, 1, 1)" in code
+    assert "dace_number_blocks" not in code
+
+
+def test_two_persistent_kernels_with_one_label_get_their_own_handle_and_symbol():
+    """Labels need not be unique, but a kernel's handle and its block-count symbol are."""
+    sdfg = persistent_kernel(tiled=False)
+    second = sdfg.add_state_after(sdfg.start_state)
+    entry, exit_ = second.add_map("kernel", {"ignore": "0:1"}, schedule=GPU_PERSISTENT)
+    second.add_nedge(entry, exit_, dace.Memlet())
+    lower(sdfg)
+    kernels = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == GPU_PERSISTENT]
+    assert sorted(k.map.label for k in kernels) == ["kernel", "kernel_0"]
+    assert sorted(str(k.map.range[0][1] + 1) for k in kernels) == ["__dace_blocks_kernel", "__dace_blocks_kernel_0"]
 
 
 if __name__ == "__main__":
@@ -150,3 +220,8 @@ if __name__ == "__main__":
     test_a_thread_block_map_with_a_dynamic_range_runs_in_each_thread_of_a_thread_strided_loop()
     for tiled in [False, True]:
         test_the_lowered_persistent_kernel_computes_each_element_once(tiled)
+    test_a_device_map_mixing_static_and_dynamic_thread_block_maps_is_refused()
+    test_the_thread_index_is_linear_over_a_multidimensional_block()
+    test_a_persistent_kernel_is_sized_on_the_host_before_its_state()
+    test_the_persistent_grid_is_the_occupancy_share_of_the_device()
+    test_two_persistent_kernels_with_one_label_get_their_own_handle_and_symbol()

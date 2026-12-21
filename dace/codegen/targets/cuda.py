@@ -15,6 +15,7 @@ from dace.codegen import common, compiler_family, cppunparse
 from dace.codegen.codeobject import CodeObject
 from dace.codegen.common import update_persistent_desc
 from dace.codegen.dispatcher import DefinedType
+from dace.codegen.exceptions import CodegenError
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import IllegalCopy, TargetCodeGenerator, make_absolute
 from dace.codegen.targets import cpp
@@ -29,6 +30,7 @@ from dace.codegen.targets.cpp import (
 )
 from dace.config import Config
 from dace.frontend import operations
+from dace.libraries.standard.nodes.compute_persistent_kernel_range import persistent_blocks_name
 from dace.libraries.standard.nodes.sync import SyncScope, sync_code
 from dace.sdfg import (
     SDFG,
@@ -2071,10 +2073,14 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
 
                     if write_scope == "grid":
                         callsite_stream.write(
-                            "if (blockIdx.x == 0 && threadIdx.x == 0) {  // sub-graph begin", cfg, state.block_id
+                            "if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {  // sub-graph begin", cfg, state.block_id
                         )
                     elif write_scope == "block":
-                        callsite_stream.write("if (threadIdx.x == 0) {  // sub-graph begin", cfg, state.block_id)
+                        callsite_stream.write(
+                            "if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {  // sub-graph begin",
+                            cfg,
+                            state.block_id,
+                        )
                     else:
                         callsite_stream.write("{  // subgraph begin", cfg, state.block_id)
                 else:
@@ -2381,27 +2387,6 @@ void __dace_runkernel_{fname}({fargs})
             node,
         )
 
-        if is_persistent:
-            # NOTE: The number of blocks assumes they are all resident at once, which a grid barrier requires. Static
-            #       or dynamic shared memory can lower how many blocks fit on a multiprocessor below the configured
-            #       occupancy, and the cooperative launch of a kernel with a grid barrier then fails.
-            self._localcode.write(
-                """
-int dace_number_SMs;
-DACE_GPU_CHECK({backend}DeviceGetAttribute(&dace_number_SMs, {sm_count}, 0));
-int dace_number_blocks = ((int) ceil({fraction} * dace_number_SMs)) * {occupancy};
-                """.format(
-                    fraction=Config.get("compiler", "cuda", "persistent_map_SM_fraction"),
-                    occupancy=Config.get("compiler", "cuda", "persistent_map_occupancy"),
-                    backend=self.backend,
-                    sm_count=(
-                        "hipDeviceAttributeMultiprocessorCount"
-                        if self.backend == "hip"
-                        else "cudaDevAttrMultiProcessorCount"
-                    ),
-                )
-            )
-
         # The bytes of dynamic shared memory the kernel uses (see ``gpu_shared_memory.PlanSharedMemory``)
         dynsmem_size = getattr(scope_entry, "_cuda_dynamic_shared_memory", 0)
 
@@ -2428,14 +2413,16 @@ int dace_number_blocks = ((int) ceil({fraction} * dace_number_SMs)) * {occupancy
                 scope_entry,
             )
 
-        gdims = "dace_number_blocks, 1, 1" if is_persistent else ", ".join(_topy(grid_dims))
+        # A persistent kernel's map ranges over its blocks (sized by ``ComputePersistentKernelRange``)
+        persistent_blocks = _topy(scope_entry.map.range.size()[0]) if is_persistent else None
+        gdims = f"{persistent_blocks}, 1, 1" if is_persistent else ", ".join(_topy(grid_dims))
         bdims = ", ".join(_topy(block_dims))
 
         # Ensure that an empty or negative sized iteration space does not causes an
         #  error. It is important that we check for `== 0` and `< 0`, this is for
         #  compatibility with the CPU backend, which considers these as a no-ops.
         if is_persistent:
-            dimcheck = "dace_number_blocks <= 0"
+            dimcheck = f"(({persistent_blocks}) <= 0)"
         else:
             # We only issue a check if we can known at code generation time, that
             #  the size is positive we omit the test.
@@ -2496,6 +2483,18 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
 
         # Close the runkernel function
         self._localcode.write("}")
+        if is_persistent:
+            self._localcode.write(
+                persistent_blocks_function(
+                    kernel_name, scope_entry, block_dims, dynsmem_size, self.backend, state_param[0]
+                )
+            )
+            function_stream.write(
+                f"DACE_EXPORTED int {persistent_blocks_name(scope_entry.map.label)}({state_param[0]});\n",
+                cfg,
+                state_id,
+                scope_entry,
+            )
         #######################
         # Add invocation to calling code (in another file)
         function_stream.write(
@@ -3035,138 +3034,11 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
             dfg_kernel = self._kernel_state.scope_subgraph(self._kernel_map)
             grid_dims, block_dims, has_tbmap, extra_gdim_offsets = self.get_kernel_dimensions(dfg_kernel)
 
-            if self._kernel_map.map == dtypes.ScheduleType.GPU_Persistent and len(scope_map.params) > 1:
-                raise ValueError(
-                    "Only one-dimensional device maps are currently supported for persistent kernel maps (got %d)"
-                )
-
             if self._kernel_map.schedule == dtypes.ScheduleType.GPU_Persistent:
-                is_persistent = True
-                block_dims = self._block_dims
-                node = dfg_scope.source_nodes()[0]
-
-                device_map_range = subsets.Range(scope_map.range[::-1])
-                device_map_dims = device_map_range.size()
-                dsym = [
-                    symbolic.symbol("__DAPB%d" % i, nonnegative=True, integer=True)
-                    for i in range(len(device_map_range))
-                ]
-                bidx = device_map_range.coord_at(dsym)
-
-                # handle dynamic map inputs
-                for e in dace.sdfg.dynamic_map_inputs(dfg, scope_entry):
-                    if e.data is not None and e.data.data == e.dst_conn:
-                        warnings.warn(
-                            f"Dynamic map input name {e.data.data} is same as the dst connector. Will result in a name clash, omitting of code for this assignment is skipped."
-                        )
-                        comment_out_str = "// Omitted name clash on dynamic map input\n//"
-                    else:
-                        comment_out_str = ""
-                    callsite_stream.write(
-                        comment_out_str
-                        + self._cpu_codegen.memlet_definition(
-                            sdfg, e.data, False, e.dst_conn, e.dst.in_connectors[e.dst_conn]
-                        ),
-                        cfg,
-                        state_id,
-                        scope_entry,
-                    )
-
-                # variables that need to be declared + the value they need to be initialized with
-                declarations = []
-
-                for i in range(min(len(device_map_range), 3)):
-                    varname = scope_map.params[-i - 1]
-
-                    # Delinearize third dimension if necessary
-                    if i == 2 and len(device_map_range) > 3:
-                        block_expr = "({} / ({}))".format(
-                            _widen_register("blockIdx.z", index_types[varname]),
-                            _topy(functools.reduce(sympy.Mul, device_map_dims[3:], 1)),
-                        )
-                    else:
-                        block_expr = _widen_register(f"blockIdx.{_named_idx(i)}", index_types[varname])
-                        # If we defaulted to 32 threads per block, offset by thread ID
-                        if not has_tbmap:
-                            block_expr = f"({block_expr} * {_topy(block_dims[i])} + threadIdx.{_named_idx(i)})"
-
-                    expr = _topy(bidx[i]).replace("__DAPB%d" % i, block_expr)
-
-                    declarations.append((varname, expr))
-
-                    self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_types[varname].ctype)
-
-                # Delinearize beyond the third dimension
-                if len(device_map_range) > 3:
-                    for i in range(3, len(device_map_range)):
-                        varname = scope_map.params[-i - 1]
-                        # true dim i = z / ('*'.join(kdims[i+1:])) % kdims[i]
-                        block_expr = "({} / ({})) % ({})".format(
-                            _widen_register("blockIdx.z", index_types[varname]),
-                            _topy(functools.reduce(sympy.Mul, device_map_dims[i + 1 :], 1)),
-                            _topy(device_map_dims[i]),
-                        )
-
-                        expr = _topy(bidx[i]).replace("__DAPB%d" % i, block_expr)
-
-                        declarations.append((varname, expr))
-
-                        self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_types[varname].ctype)
-
-                kmap_min = subsets.Range(self._kernel_map.range[::-1]).min_element()
-                kmap_max = subsets.Range(self._kernel_map.range[::-1]).max_element()
-
-                dsym_end = [d + bs - 1 for d, bs in zip(dsym, self._block_dims)]
-                minels = device_map_range.min_element()
-                maxels = device_map_range.max_element()
-                for i, (v, minel, maxel) in enumerate(zip(scope_map.params[::-1], minels, maxels)):
-                    condition = ""
-
-                    # Optimize conditions if they are always true
-                    if i >= 3 or (dsym[i] >= minel) != True:
-                        condition += f"{v} >= {_topy(minel)}"
-                    if (
-                        i >= 3
-                        or (
-                            (dsym_end[i] < maxel) != False
-                            and not symbolic.is_multiple(dsym_end[i], self._block_dims[i])
-                        )
-                        or (self._block_dims[i] > maxel) == True
-                    ):
-                        if len(condition) > 0:
-                            condition += " && "
-                        condition += f"{v} < {_topy(maxel + 1)}"
-
-                    if is_persistent and not has_tbmap:
-                        stride = "{} * {}".format(_widen_register("gridDim.x", index_types[v]), _topy(block_dims[i]))
-                    elif is_persistent and has_tbmap:
-                        stride = "{} * {}".format(
-                            _widen_register("gridDim.x", index_types[v]), _topy(device_map_range[i][2])
-                        )
-                    else:
-                        stride = self._grid_dims[i] if has_tbmap else (kmap_max[i] + 1 - kmap_min[i])
-
-                    if len(condition) > 0:
-                        varname, expr = declarations.pop(0)
-                        callsite_stream.write(
-                            f"for ({index_types[varname].ctype} {varname} = {expr}; {condition}; {varname} += {stride}) {{",
-                            cfg,
-                            state_id,
-                            node,
-                        )
-                    else:
-                        # will only be entered once
-                        varname, expr = declarations.pop(0)
-                        callsite_stream.write(
-                            f"{index_types[varname].ctype} {varname} = {expr};\n{{",
-                            cfg,
-                            state_id,
-                            node,
-                        )
-
-                # Emit internal array allocation here for GPU_ThreadBlock (deallocation handled at MapExit)
-                self._frame.allocate_arrays_in_scope(sdfg, cfg, scope_entry, function_stream, callsite_stream)
-
+                raise CodegenError(
+                    f'GPU_Device map "{scope_map.label}" is in the persistent kernel "{self._kernel_map.label}": '
+                    "LowerPersistentGPUMaps must lower it to a grid-stride loop before GPU code generation"
+                )
             else:  # Device map in Device map
                 brange = subsets.Range(scope_map.range[::-1])
                 kdims = brange.size()
@@ -3632,3 +3504,38 @@ def _get_const_params(dfg_scope):
     }
     dynamic_inputs = {e.data.data for e in dace.sdfg.dynamic_map_inputs(state, scope_entry)}
     return input_params - (output_params | toplevel_params | dynamic_inputs)
+
+
+def persistent_blocks_function(
+    kernel_name: str, kernel_entry: nodes.MapEntry, block_dims: list, dynsmem_size, backend: str, state_param: str
+) -> str:
+    """The host function :func:`persistent_blocks_name` names for a persistent kernel: the configured share of the
+    device (``persistent_map_SM_fraction`` x ``persistent_map_occupancy`` blocks), clamped to the blocks resident at
+    once, which a grid barrier needs. A kernel that does not fit even once is an error, never a one-block launch."""
+    threads = functools.reduce(lambda a, b: a * b, block_dims, 1)
+    if symbolic.issymbolic(threads):
+        raise CodegenError(f"Persistent kernel {kernel_name}: the block size {block_dims} must be a constant")
+    sm_attribute = "hipDeviceAttributeMultiprocessorCount" if backend == "hip" else "cudaDevAttrMultiProcessorCount"
+    fraction = Config.get("compiler", "cuda", "persistent_map_SM_fraction")
+    occupancy = Config.get("compiler", "cuda", "persistent_map_occupancy")
+    name = persistent_blocks_name(kernel_entry.map.label)
+    return f"""
+DACE_EXPORTED int {name}({state_param});
+int {name}({state_param})
+{{
+    int device;
+    DACE_GPU_CHECK({backend}GetDevice(&device));
+    int sms;
+    DACE_GPU_CHECK({backend}DeviceGetAttribute(&sms, {sm_attribute}, device));
+    int per_sm = 0;
+    gpuError_t query = {backend}OccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, {kernel_name}, {_topy(threads)}, {_topy(dynsmem_size)});
+    if (query != (gpuError_t)0) {{
+        throw std::runtime_error(std::string("Persistent kernel {kernel_name}: occupancy query failed: ") + gpuGetErrorString(query));
+    }}
+    if (per_sm <= 0) {{
+        throw std::runtime_error("Persistent kernel {kernel_name} does not fit a multiprocessor even once");
+    }}
+    int requested = ((int) ceil({fraction} * sms)) * {occupancy};
+    return std::min(std::max(1, requested), per_sm * sms);
+}}
+"""
