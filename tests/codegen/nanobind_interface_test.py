@@ -1264,13 +1264,13 @@ def test_nanobind_interface_bool_scalar_binds_via_caster():
     # the kernel call. The kernel's own extern-C declaration still takes
     # `bool flag` - that is correct - so this asserts the binding param
     # specifically, not the whole TU.
-    assert "dace::nanobind_detail::dace_bool flag" in code
+    assert "const dace::nanobind_detail::dace_bool &flag" in code
     assert "static_cast<bool>(flag.value)" in code
 
     # The call() signature itself must not take the parameter as a plain bool
     # (nanobind's bool caster would then reject numpy.bool_ again).
     call_signature = code.split("nb::object call(")[1].split(") {")[0]
-    assert "dace_bool flag" in call_signature
+    assert "dace_bool &flag" in call_signature
     assert " bool flag" not in call_signature
 
     # The caster itself is static, shared content in the helpers header (only
@@ -2488,6 +2488,97 @@ def test_nanobind_interface_unsupported_reason_predicate():
     assert "non-primitive" in unsupported_reason(opaque)
 
 
+def _many_bool_arguments_sdfg(name: str, n: int) -> dace.SDFG:
+    """An SDFG with ``n`` arrays ``A<i>`` and ``n`` bool scalars ``b<i>``, interleaved in the
+    binding order; every ``A<i>[0]`` is incremented iff ``b<i>`` is set."""
+    sdfg = dace.SDFG(name)
+    state = sdfg.add_state()
+    for i in range(n):
+        sdfg.add_array(f"A{i}", [2], dace.float64)
+        sdfg.add_scalar(f"b{i}", dace.bool_)
+        t = state.add_tasklet(f"t{i}", {"a", "c"}, {"o"}, "o = (a + 1) if c else a")
+        state.add_edge(state.add_read(f"A{i}"), None, t, "a", dace.Memlet(f"A{i}[0]"))
+        state.add_edge(state.add_read(f"b{i}"), None, t, "c", dace.Memlet(f"b{i}[0]"))
+        state.add_edge(t, "o", state.add_write(f"A{i}"), None, dace.Memlet(f"A{i}[0]"))
+    sdfg.arg_names = [f"{x}{i}" for i in range(n) for x in ("A", "b")]
+    return sdfg
+
+
+def test_nanobind_interface_struct_parameters_by_reference():
+    """The struct-typed scalar parameters (``dace_bool`` and the ``std::optional`` of an omittable
+    symbol) are taken by ``const &``, in ``call()`` and in ``initialize()``: by value they crash
+    GCC's IPA-SRA pass once they sit at a parameter index of 256 or more (see the note in
+    ``nanobind_bindings._argument_binding``)."""
+    import re
+
+    from dace.codegen.nanobind_bindings import generate_bindings_code
+
+    N = dace.symbol("N")
+    sdfg = dace.SDFG("struct_params_by_ref_probe")
+    sdfg.add_symbol("cond", dace.bool)
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_scalar("flag", dace.bool)
+    state = sdfg.add_state()
+    t = state.add_tasklet("t", {"a", "f"}, {"o"}, "o = a + f + cond + N")
+    state.add_edge(state.add_read("A"), None, t, "a", dace.Memlet("A[0]"))
+    state.add_edge(state.add_read("flag"), None, t, "f", dace.Memlet("flag[0]"))
+    state.add_edge(t, "o", state.add_write("A"), None, dace.Memlet("A[0]"))
+    sdfg.arg_names = ["A", "flag", "cond"]
+
+    code = generate_bindings_code(sdfg)
+    assert "const dace::nanobind_detail::dace_bool &flag" in code
+    assert "const dace::nanobind_detail::dace_bool &cond" in code
+    assert "const std::optional<int> &N__opt" in code
+    for method in ("nb::object call(", "void initialize("):
+        assert method in code, method
+        signature = code.split(method)[1].split(") {")[0]
+        # Every struct-typed parameter carries `const` and `&`, none is taken by value.
+        by_value = re.findall(r"(?<!const )(?:dace::nanobind_detail::dace_bool|std::optional<[\w ]+>) \w+", signature)
+        assert not by_value, (method, by_value)
+
+
+def test_nanobind_interface_many_struct_parameters_compile():
+    """Regression: with 256 or more parameters, a ``dace_bool`` taken by value crashed GCC 13 (the
+    CI compiler) with an internal compiler error in the IPA-SRA pass, and GCC 16.2 silently
+    passed ``false`` for the bools beyond index 255. 280 arguments put many of them beyond that
+    index, the check of the results catches the miscompilation."""
+    from dace.codegen.nanobind_compiled_sdfg import NanobindCompiledSDFG
+
+    n = 140
+    sdfg = _many_bool_arguments_sdfg("many_struct_parameters", n)
+    with set_temporary("compiler", "interface", value="nanobind"):
+        csdfg = sdfg.compile()
+    assert isinstance(csdfg, NanobindCompiledSDFG)
+    arrays = [np.zeros(2) for _ in range(n)]
+    kwargs = {f"A{i}": a for i, a in enumerate(arrays)}
+    kwargs.update({f"b{i}": (i % 2 == 0) for i in range(n)})
+    csdfg(**kwargs)
+    assert all(a[0] == (1.0 if i % 2 == 0 else 0.0) for i, a in enumerate(arrays))
+
+
+def test_nanobind_interface_too_many_arguments_rejected():
+    """Beyond ``_MAX_BOUND_ARGUMENTS`` the signature of the binding exceeds the ``constexpr``
+    evaluation depth of the compiler: ``auto`` selects ctypes and explicit nanobind is refused."""
+    from dace.codegen import nanobind_bindings
+    from dace.codegen.compiler import resolve_compiler_interface
+    from dace.codegen.ctypes_compiled_sdfg import CtypesInterfaceSpec
+
+    limit = nanobind_bindings._MAX_BOUND_ARGUMENTS
+    at_limit = dace.SDFG("arguments_at_limit_probe")
+    for i in range(limit):
+        at_limit.add_array(f"A{i}", [2], dace.float64)
+    assert nanobind_bindings.unsupported_reason(at_limit) is None
+
+    above_limit = dace.SDFG("arguments_above_limit_probe")
+    for i in range(limit + 1):
+        above_limit.add_array(f"A{i}", [2], dace.float64)
+    assert f"{limit + 1} arguments" in nanobind_bindings.unsupported_reason(above_limit)
+    with pytest.raises(NotImplementedError, match="ctypes"):
+        nanobind_bindings.generate_bindings_code(above_limit)
+    with set_temporary("compiler", "interface", value="auto"):
+        assert isinstance(resolve_compiler_interface(above_limit), CtypesInterfaceSpec)
+
+
 def test_nanobind_interface_array_like_wrapper_arguments(nanobind_interface):
     """The wrapper repairs a failed dispatch once by swapping array-like
     wrappers (NDSL Quantity, GT4Py storages) for zero-copy views, preserving
@@ -2641,3 +2732,6 @@ if __name__ == "__main__":
     test_nanobind_interface_lowp_rejected()
     test_nanobind_interface_non_primitive_elements_rejected()
     test_nanobind_interface_unsupported_reason_predicate()
+    test_nanobind_interface_struct_parameters_by_reference()
+    test_nanobind_interface_many_struct_parameters_compile()
+    test_nanobind_interface_too_many_arguments_rejected()

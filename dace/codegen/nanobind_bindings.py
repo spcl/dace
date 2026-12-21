@@ -26,6 +26,27 @@ from dace.config import Config
 # outside the interface's scope (see argument_unsupported).
 _NANOBIND_UNSUPPORTED_DTYPES = (dtypes.bfloat16, dtypes.float8_e4m3fn, dtypes.float8_e5m2)
 
+# The maximal number of arguments a bound function may have. nanobind builds the signature
+# string of a bound function at compile time, recursing once per parameter (`concat()` in
+# `nanobind/nb_descr.h`). The default `constexpr` evaluation depth of GCC and Clang is 512, thus
+# around that many parameters the module no longer compiles ("constexpr evaluation depth
+# exceeds maximum 512"). The limit leaves room for the parameters added by the binding itself.
+_MAX_BOUND_ARGUMENTS = 500
+
+
+def arglist_unsupported(arglist: dict[str, dt.Data]) -> str | None:
+    """The reason an SDFG with arguments ``arglist`` is outside the nanobind interface's scope
+    as a whole, or ``None``. Complements :func:`argument_unsupported`, which checks single
+    arguments; :func:`generate_bindings_code` raises exactly when it returns a reason.
+    """
+    if len(arglist) > _MAX_BOUND_ARGUMENTS:
+        return (
+            f"the SDFG has {len(arglist)} arguments, more than the {_MAX_BOUND_ARGUMENTS} nanobind can bind "
+            "(constexpr evaluation depth of the signature); use the ctypes interface (compiler.interface=ctypes, "
+            'or the default "auto").'
+        )
+    return None
+
 
 def _ndarray_inexpressible(dtype) -> bool:
     """True when ``nb::ndarray`` has no dtype for ``dtype``'s element type.
@@ -107,7 +128,11 @@ def unsupported_reason(sdfg) -> str | None:
     ``n`` and ``m`` of ``Ger``) that disappear during expansion, or errors that are reported later.
     """
     free_symbols = sdfg.used_symbols(all_symbols=False) & sdfg.symbols.keys()
-    for name, desc in sdfg.arglist(free_symbols=free_symbols).items():
+    arglist = sdfg.arglist(free_symbols=free_symbols)
+    reason = arglist_unsupported(arglist)
+    if reason is not None:
+        return reason
+    for name, desc in arglist.items():
         reason = argument_unsupported(name, desc)
         if reason is not None:
             return reason
@@ -278,6 +303,19 @@ def _argument_binding(
     must_pass_setup = []
     return_setup = []
 
+    # NOTE: Scalar parameters whose type is a small trivially copyable struct (`dace_bool` and
+    #  `std::optional<T>` of an omittable symbol) are taken by `const &` and not by value. This
+    #  works around a GCC bug in the IPA-SRA pass (`ipa-sra.cc`, GCC PR ipa/128106, fixed upstream
+    #  in October 2026): IPA-SRA stores the index of a parameter in an `unsigned char`, which
+    #  wraps once a function has 256 or more parameters. nanobind's method wrapper takes every
+    #  parameter by value and forwards them through a member function pointer, so a struct passed
+    #  by value at an index of 256 or more is mixed up with another parameter. Depending on the
+    #  GCC version this either crashes the compiler (an internal compiler error with the GCC 13 of
+    #  Ubuntu 24.04 used by the CI, e.g. for the ICON velocity tendencies SDFG) or, worse, is
+    #  silently miscompiled (observed with GCC 16.2: `dace_bool` arguments beyond index 255
+    #  arrived as `false`). Passing by reference forwards a pointer instead, which IPA-SRA does not
+    #  split. The other parameter types are either not trivially copyable (`nb::ndarray`,
+    #  `nb::object`, `std::optional<std::string>`) or plain scalars.
     for name, desc in arglist.items():
         reason = argument_unsupported(name, desc)
         if reason is not None:
@@ -452,8 +490,8 @@ def _argument_binding(
             # Omittable size symbol: when omitted, the value comes from an
             # array's shape via the codegen-time inverted expression. The
             # typed local under the real name keeps init_call and the program
-            # call unchanged.
-            params_by_name[name] = f"std::optional<{ctype}> {name}__opt"
+            # call unchanged. Taken by `const &`, see the note at the top of the loop.
+            params_by_name[name] = f"const std::optional<{ctype}> &{name}__opt"
             if name in symbol_fallbacks:
                 setup_stmts.append(
                     f"const {ctype} {name} = {name}__opt.has_value() ? *{name}__opt : {symbol_fallbacks[name]};"
@@ -471,8 +509,9 @@ def _argument_binding(
 
         elif isinstance(desc, dt.Scalar) and desc.dtype.base_type == dtypes.bool_:
             # Bound through the shared dace_bool caster (<dace/nanobind_helpers.h>): Python
-            # bool, numpy.bool_ and integer-like values.
-            params_by_name[name] = f"dace::nanobind_detail::dace_bool {name}"
+            # bool, numpy.bool_ and integer-like values. Taken by `const &`, see the note at the
+            # top of the loop.
+            params_by_name[name] = f"const dace::nanobind_detail::dace_bool &{name}"
             call_args.append(f"static_cast<{ctype}>({name}.value)")
             nb_args_by_name[name] = f'nb::arg("{name}")'
 
@@ -553,6 +592,9 @@ def generate_bindings_code(sdfg, statestruct=None, gpu_backend=None, source_hash
     name = sdfg.name
     state_t = mangle_dace_state_struct_name(name)
     arglist = sdfg.arglist()
+    reason = arglist_unsupported(arglist)
+    if reason is not None:
+        raise NotImplementedError(f"Nanobind interface: {reason}")
     # The generated types' C++ namespace carries the SDFG's content hash:
     # nanobind's process-wide type registry keys by type name, so same-named
     # but different SDFGs (loadable side by side under distinct folder-magic
