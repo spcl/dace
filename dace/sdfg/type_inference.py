@@ -16,7 +16,7 @@ import sympy
 
 import dace.frontend.python.astutils
 from dace import data, dtypes, symbolic
-from dace.symbolic import SymExpr, symbol, symstr
+from dace.symbolic import MODULO_FUNCTIONS, SymExpr, symbol, symstr
 
 # Additional function names that can be used to infer types
 KNOWN_FUNCTIONS: dict[str, Callable[[list[dtypes.typeclass]], dtypes.typeclass]] = {
@@ -25,11 +25,13 @@ KNOWN_FUNCTIONS: dict[str, Callable[[list[dtypes.typeclass]], dtypes.typeclass]]
     "min": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "max": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "round": lambda arg_types: dtypes.typeclass(int),
+    **{name: lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types) for name in MODULO_FUNCTIONS},
     # Symbolic functions (as they appear in subsets and range bounds), typed like their C++ runtime counterparts
     "Abs": lambda arg_types: arg_types[0],
     "Min": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "Max": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "int_floor": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
+    "py_floor": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "int_ceil": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
 }
 
@@ -103,7 +105,7 @@ def infer_expr_type(code, symbols=None):
     """
     Return inferred type of a given expression.
 
-    :param code: code string (an expression) or symbolic expression
+    :param code: code string (an expression), expression AST, or symbolic expression
     :param symbols: already defined symbols (if any) in a dictionary "symbol name" -> dytpes.typeclass:
     :return: inferred type
     """
@@ -117,6 +119,8 @@ def infer_expr_type(code, symbols=None):
         return code.dtype
     elif isinstance(code, symbolic.TypedConstant):
         return code.dtype
+    elif isinstance(code, ast.expr):
+        return _dispatch(code, symbols, inferred_symbols)
     elif isinstance(code, sympy.Basic):
         has_typed_constant = any(isinstance(node, symbolic.TypedConstant) for node in sympy.preorder_traversal(code))
         if has_typed_constant:
@@ -239,26 +243,29 @@ def _dispatch_lhs_tuple(targets, symbols, inferred_symbols):
 
 
 def _Assign(t, symbols, inferred_symbols):
-    # Handle the case of a tuple output
+    # A chained assignment (``a = b = value``) assigns the value to the last target, then each target to the one
+    # before it (as the C++ unparser emits it)
     if len(t.targets) > 1:
-        _dispatch_lhs_tuple(t.targets, symbols, inferred_symbols)
-    else:
-        target = t.targets[0]
-        if isinstance(target, ast.Tuple):
-            if len(target.elts) > 1:
-                _dispatch_lhs_tuple(target.elts, symbols, inferred_symbols)
-            target = target.elts[0]
+        _Assign(ast.Assign(targets=[t.targets[-1]], value=t.value), symbols, inferred_symbols)
+        for target, source in zip(reversed(t.targets[:-1]), reversed(t.targets[1:])):
+            _Assign(ast.Assign(targets=[target], value=source), symbols, inferred_symbols)
+        return
+    target = t.targets[0]
+    if isinstance(target, ast.Tuple):
+        if len(target.elts) > 1:
+            _dispatch_lhs_tuple(target.elts, symbols, inferred_symbols)
+        target = target.elts[0]
 
-        if (
-            not isinstance(target, (ast.Subscript, ast.Attribute))
-            and not target.id in symbols
-            and not target.id in inferred_symbols
-        ):
-            # the target is not already defined: we should try to infer the type looking at the value
-            inferred_type = _dispatch(t.value, symbols, inferred_symbols)
-            inferred_symbols[target.id] = inferred_type
+    if (
+        not isinstance(target, (ast.Subscript, ast.Attribute))
+        and not target.id in symbols
+        and not target.id in inferred_symbols
+    ):
+        # the target is not already defined: we should try to infer the type looking at the value
+        inferred_type = _dispatch(t.value, symbols, inferred_symbols)
+        inferred_symbols[target.id] = inferred_type
 
-        inferred_type = _dispatch(target, symbols, inferred_symbols)
+    inferred_type = _dispatch(target, symbols, inferred_symbols)
     _dispatch(t.value, symbols, inferred_symbols)
 
 
@@ -408,7 +415,11 @@ def _Name(t, symbols, inferred_symbols):
 
         # if this is a statement generated from a tasklet with a dynamic memlet, it could have a leading * (pointer)
         t_id = t.id.removeprefix("*")
-        if t_id.strip("()") in _py2c_typeconversion:
+        # Code generation also replaces subscripts of connectors with names of the form "a[i]"
+        subscripted = t_id.endswith("]") and t_id.split("[", 1)[0] in symbols
+        if subscripted:
+            t_id = t_id.split("[", 1)[0]
+        if t_id.strip("()") in _py2c_typeconversion and not subscripted:
             inferred_type = _py2c_typeconversion[t_id.strip("()")]
         elif t_id in symbols:
             # defined symbols could have dtypes, in case convert it to typeclass
@@ -419,6 +430,8 @@ def _Name(t, symbols, inferred_symbols):
                 inferred_type = inferred_type.dtype
             elif isinstance(inferred_type, data.Data):
                 inferred_type = inferred_type.dtype
+            if subscripted and isinstance(inferred_type, dtypes.pointer):
+                inferred_type = inferred_type.base_type
         elif t_id in inferred_symbols:
             inferred_type = inferred_symbols[t_id]
         return inferred_type
@@ -523,10 +536,8 @@ def _BoolOp(t, symbols, inferred_symbols):
 
 def _infer_dtype(t: ast.Name | ast.Attribute):
     name = dace.frontend.python.astutils.rname(t)
-    if "." in name:
-        dtype_str = name[name.rfind(".") + 1 :]
-    else:
-        dtype_str = name
+    # Python (``dace.float64``) or, in code that is already translated to C++, C++ (``dace::float64``) qualified names
+    dtype_str = name.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
 
     dtype = getattr(dtypes, dtype_str, False)
     if isinstance(dtype, dtypes.typeclass):
@@ -545,6 +556,9 @@ def _Attribute(t, symbols, inferred_symbols):
         and t.attr in inferred_type.base_type.fields
     ):
         return inferred_type.base_type.fields[t.attr]
+    if isinstance(inferred_type, dtypes.typeclass) and inferred_type.is_complex() and t.attr in ("real", "imag"):
+        # The real and imaginary parts of a complex number
+        return dtypes.typeclass(np.finfo(inferred_type.type).dtype.type)
     return inferred_type
 
 

@@ -12,6 +12,7 @@ from dace.config import Config
 from dace.sdfg import SDFG, infer_types
 from dace.sdfg.state import SDFGState
 from dace.transformation.pass_pipeline import FixedPointPipeline
+from dace.transformation.passes.lower_consume import LowerConsumeScopes
 from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
@@ -146,21 +147,12 @@ def _get_codegen_targets(sdfg: SDFG, frame: framecode.DaCeCodeGenerator):
         # Instrumentation-related query
         if isinstance(node, SDFGState):
             disp.instrumentation[node.symbol_instrument] = provider_mapping[node.symbol_instrument]
-        # MapEntry and ConsumeEntry forward ``instrument`` to their Map/Consume object
+        # MapEntry forwards ``instrument`` to its Map
         if isinstance(
             node,
-            (
-                SDFGState,
-                dace.nodes.AccessNode,
-                dace.nodes.Tasklet,
-                dace.nodes.NestedSDFG,
-                dace.nodes.MapEntry,
-                dace.nodes.ConsumeEntry,
-            ),
+            (SDFGState, dace.nodes.AccessNode, dace.nodes.Tasklet, dace.nodes.NestedSDFG, dace.nodes.MapEntry),
         ):
             disp.instrumentation[node.instrument] = provider_mapping[node.instrument]
-        elif isinstance(node, dace.nodes.ConsumeExit):
-            disp.instrumentation[node.consume.instrument] = provider_mapping[node.consume.instrument]
         elif isinstance(node, dace.nodes.MapExit):
             disp.instrumentation[node.map.instrument] = provider_mapping[node.map.instrument]
 
@@ -177,6 +169,12 @@ def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
     :param validate: If True, validates the SDFG before generating the code.
     :return: List of code objects that correspond to files to compile.
     """
+    # Lowering is not program history; recorded, the first expansion deep-copies the SDFG into ``orig_sdfg``
+    with config.set_temporary("store_history", value=False):
+        return lower_and_generate_code(sdfg, validate)
+
+
+def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     from dace.codegen.target import TargetCodeGenerator  # Avoid import loop
 
     # Before compiling, validate SDFG correctness
@@ -215,6 +213,10 @@ def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
         # where explicit control flow was not used, continue to work as expected.
         FixedPointPipeline([ControlFlowRaising()]).apply_pass(sdfg, {})
 
+    # Consume scopes become maps over their processing elements, so they follow map code generation on
+    # every target. Before type inference (the lowering adds tasklets) and before explicit copies.
+    LowerConsumeScopes().apply_pass(sdfg, {})
+
     # Before generating the code, run type inference on the SDFG connectors
     infer_types.infer_connector_types(sdfg)
 
@@ -231,6 +233,14 @@ def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
         # The nodes just inserted carry no inferred connector types, and the expansion below reads
         # them to decide pointer vs. value. Storage defaults above already hold.
         infer_types.infer_connector_types(sdfg)
+
+    # Lower memlet access policies (e.g. loop-carried address cursors) to ordinary SDFG constructs on this
+    # code-generation copy of the SDFG. This is a no-op unless a memlet carries a non-default policy. It must
+    # follow InsertExplicitCopies (which moves the policy of a lifted copy onto the library node's operand
+    # memlet) and precede library-node expansion (whose generated code addresses the rewritten operands).
+    from dace.transformation.passes.memlet_access_policy_lowering import LowerMemletAccessPolicies
+
+    LowerMemletAccessPolicies().apply_pass(sdfg, {})
 
     # Recursively expand library nodes that have not yet been expanded
     sdfg.expand_library_nodes()

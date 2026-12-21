@@ -39,7 +39,7 @@ shape and assign the actual size to that symbol on a state's
 .. code-block:: python
 
     sdfg = dace.SDFG('dyn')
-    N = dace.symbol('N')
+    N = dace.symbol('N', positive=True)
     sdfg.add_array('A', (N,), dace.float32, transient=True)
 
     init = sdfg.add_state('init')

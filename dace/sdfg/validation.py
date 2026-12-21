@@ -19,7 +19,8 @@ if TYPE_CHECKING:
     from dace.memlet import Memlet
     from dace.sdfg import SDFG
     from dace.sdfg import graph as gr
-    from dace.sdfg.state import ControlFlowRegion
+    from dace.sdfg.nodes import ConsumeEntry
+    from dace.sdfg.state import ControlFlowRegion, SDFGState
 
 ###########################################
 # Validation
@@ -498,7 +499,7 @@ def _is_scalar(edge: "gr.MultiConnectorEdge[Memlet]", memlet_path: list["gr.Mult
     else:
         src_conntype = None
     dst_conn = memlet_path[-1].dst_conn
-    if dst_conn and dst_conn in memlet_path[0].dst.in_connectors:
+    if dst_conn and dst_conn in memlet_path[-1].dst.in_connectors:
         dst_conntype = memlet_path[-1].dst.in_connectors[dst_conn]
     else:
         dst_conntype = None
@@ -516,6 +517,77 @@ def _is_scalar(edge: "gr.MultiConnectorEdge[Memlet]", memlet_path: list["gr.Mult
 
     # Otherwise, we can assume this is a scalar
     return True
+
+
+def _validate_memlet_tree_roots(state: "dace.sdfg.SDFGState", state_id: int):
+    """
+    Checks that every non-empty memlet tree is rooted at an AccessNode, and that an empty memlet between two code
+    nodes uses no connector.
+
+    :param state: The state to check.
+    :param state_id: The index of the state, for error reporting.
+    """
+    from dace.sdfg import nodes as nd
+
+    for eid, e in enumerate(state.edges()):
+        if e.data.is_empty():
+            if (e.src_conn or e.dst_conn) and isinstance(e.src, nd.CodeNode) and isinstance(e.dst, nd.CodeNode):
+                raise InvalidSDFGEdgeError(
+                    f'The empty memlet from "{e.src}" to "{e.dst}" names a connector; route data through an AccessNode',
+                    state.parent_graph,
+                    state_id,
+                    eid,
+                )
+            continue
+        if isinstance(e.dst, nd.EntryNode) and not isinstance(e.src, nd.EntryNode):
+            ends = (e.src,)
+        elif isinstance(e.src, nd.ExitNode) and not isinstance(e.dst, nd.ExitNode):
+            ends = (e.dst,)
+        elif not isinstance(e.src, nd.EntryNode) and not isinstance(e.dst, nd.ExitNode):
+            ends = (e.src, e.dst)
+        else:
+            continue
+        if not any(isinstance(n, nd.AccessNode) for n in ends):
+            raise InvalidSDFGEdgeError(
+                f'The memlet tree of "{e.data.data}" from "{e.src}" to "{e.dst}" must be rooted at an AccessNode; '
+                f"route the data through an AccessNode",
+                state.parent_graph,
+                state_id,
+                eid,
+            )
+
+
+def _consume_condition_scope_symbols(sdfg: "SDFG", state: "SDFGState", entry: "ConsumeEntry") -> set[str]:
+    """Find stop-condition symbols originating in this or an enclosing dataflow scope."""
+    from dace.sdfg import nodes as nd
+
+    symbols = entry.consume.condition.get_free_symbols()
+    local = {entry.consume.pe_index} | {conn for conn in entry.in_connectors if not conn.startswith("IN_")}
+    node = entry
+    while symbols:
+        scopes = state.scope_dict()
+        scope = scopes[node]
+        while scope is not None:
+            if isinstance(scope, nd.MapEntry):
+                local.update(scope.map.params)
+            elif isinstance(scope, nd.ConsumeEntry):
+                local.add(scope.consume.pe_index)
+            local.update(conn for conn in scope.in_connectors if not conn.startswith("IN_"))
+            scope = scopes[scope]
+        if varying := symbols & local:
+            return varying
+        node = sdfg.parent_nsdfg_node
+        if node is None:
+            break
+        symbols = set().union(
+            *(
+                symbolic.free_symbols_and_functions(node.symbol_mapping[name])
+                for name in symbols & node.symbol_mapping.keys()
+            )
+        )
+        state, sdfg = sdfg.parent, sdfg.parent_sdfg
+        local = set()
+    return set()
 
 
 def validate_state(
@@ -718,17 +790,28 @@ def validate_state(
                             nid,
                         )
 
-        if isinstance(node, nd.ConsumeEntry) and "IN_stream" not in node.in_connectors:
-            raise InvalidSDFGNodeError(
-                "Consume entry node must have an input stream", state.parent_graph, state_id, nid
-            )
-        if isinstance(node, nd.ConsumeEntry) and "OUT_stream" not in node.out_connectors:
-            raise InvalidSDFGNodeError(
-                "Consume entry node must have an internal stream",
-                state.parent_graph,
-                state_id,
-                nid,
-            )
+        if isinstance(node, nd.ConsumeEntry):
+            stream_edges = list(state.in_edges_by_connector(node, "IN_stream"))
+            if len(stream_edges) != 1 or not isinstance(sdfg.arrays.get(stream_edges[0].data.data), dt.Stream):
+                raise InvalidSDFGNodeError(
+                    "Consume entry node must have one input stream connected to IN_stream",
+                    state.parent_graph,
+                    state_id,
+                    nid,
+                )
+            if "OUT_stream" not in node.out_connectors:
+                raise InvalidSDFGNodeError(
+                    "Consume entry node must have an internal stream", state.parent_graph, state_id, nid
+                )
+            if node.consume.condition is not None:
+                varying = _consume_condition_scope_symbols(sdfg, state, node)
+                if varying:
+                    raise InvalidSDFGNodeError(
+                        f"Consume stop condition must not depend on scope-local symbols: {', '.join(sorted(varying))}",
+                        state.parent_graph,
+                        state_id,
+                        nid,
+                    )
 
         # Connector tests
         ########################################
@@ -815,6 +898,8 @@ def validate_state(
                 )
         ########################################
 
+    _validate_memlet_tree_roots(state, state_id)
+
     for eid, e in enumerate(state.edges()):
         # Reference check
         if id(e) in references:
@@ -890,17 +975,6 @@ def validate_state(
         path = state.memlet_path(e)
         src_node = path[0].src
         dst_node = path[-1].dst
-
-        # NestedSDFGs must connect to AccessNodes
-        if not e.data.is_empty():
-            if isinstance(src_node, nd.NestedSDFG) and not isinstance(dst_node, nd.AccessNode):
-                raise InvalidSDFGEdgeError(
-                    "Nested SDFG source nodes must be AccessNodes", state.parent_graph, state_id, eid
-                )
-            if isinstance(dst_node, nd.NestedSDFG) and not isinstance(src_node, nd.AccessNode):
-                raise InvalidSDFGEdgeError(
-                    "Nested SDFG destination nodes must be AccessNodes", state.parent_graph, state_id, eid
-                )
 
         # Set up memlet-specific SDFG context
         memlet_context = copy.copy(context)
@@ -1235,7 +1309,8 @@ class InvalidSDFGError(Exception):
         return dict(message=self.message, cfg_id=self.sdfg.cfg_id, state_id=self.state_id)
 
     def __str__(self):
-        if self.state_id is not None:
+        # A transformation that fails validation may have removed the block it names
+        if self.state_id is not None and 0 <= self.state_id < self.sdfg.number_of_nodes():
             # The id may name a control flow block that is not a state, such as a conditional
             # block, in which case only its label is available.
             block = self.sdfg.node(self.state_id)

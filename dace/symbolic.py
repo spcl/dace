@@ -2,6 +2,7 @@
 import ast
 import collections.abc
 import contextlib
+import math
 import pickle
 import re
 import threading
@@ -140,7 +141,7 @@ _SERIALIZED_TYPED_COMPLEX_CONSTANT = re.compile(
 # The ``.`` matches attribute access only (not a numeric decimal point): routing a float
 # literal through ``ast.parse`` would round a near-max value like HUGE up to ``inf``.
 _NEEDS_AST_REWRITE = re.compile(
-    r"\bnot\b|\band\b|\bor\b|\bNone\b|==|!=|\bis\b|\bif\b|[&]|[|]|[\^]|[~]|[<<]|[>>]|[//]|\.(?![0-9])|[\[]|[\]]"
+    r"\bnot\b|\band\b|\bor\b|\bNone\b|==|!=|\bis\b|\bif\b|[&]|[|]|[\^]|[~]|[<<]|[>>]|[//]|%|\.(?![0-9])|[\[]|[\]]"
 )
 
 
@@ -549,9 +550,9 @@ class SymExpr:
 
     def __floordiv__(self, other):
         if isinstance(other, SymExpr):
-            return SymExpr(int_floor(self.expr, other.expr), int_floor(self.approx, other.approx))
+            return SymExpr(py_floor(self.expr, other.expr), py_floor(self.approx, other.approx))
         if isinstance(other, sympy.Expr):
-            return SymExpr(int_floor(self.expr, other), int_floor(self.approx, other))
+            return SymExpr(py_floor(self.expr, other), py_floor(self.approx, other))
         return self // pystr_to_symbolic(other)
 
     def __mod__(self, other):
@@ -639,7 +640,11 @@ def _typed_constant_suffix(dtype: dtypes.typeclass) -> str:
 
 def _format_float(value: float) -> str:
     # Shortest round-trip form, keeping one fractional digit (5.0, not 5 or 5.000...).
-    s = f"{float(value):.15g}"
+    f = float(value)
+    s = f"{f:.15g}"
+    if float(s) != f:
+        # 15 significant digits do not round-trip every double (``0.1 + 0.2``)
+        s = repr(f)
     if "e" in s or "E" in s:
         return s
     if "." not in s:
@@ -997,6 +1002,7 @@ def swalk(expr, enter_functions=False):
 
 _builtin_userfunctions = {
     "int_floor",
+    "py_floor",
     "int_ceil",
     "ipow",
     "abs",
@@ -1014,6 +1020,10 @@ _builtin_userfunctions = {
     "OR",
     "pow",
     "round",
+    "int32",
+    "int64",
+    "float32",
+    "float64",
 }
 
 
@@ -1097,6 +1107,39 @@ def scalars(expr: SymbolicType | str, descriptors: dict[str, Any]) -> set[str]:
     return {str(s) for s in expr.free_symbols if isinstance(descriptors.get(str(s)), data.Scalar)}
 
 
+def substitutable_names(expr: SymbolicType | SymExpr | str) -> set[str]:
+    """Names a ``subs`` key can match in ``expr``: free symbols, functions and subscripted containers."""
+    if isinstance(expr, SymExpr):
+        return substitutable_names(expr.expr) | substitutable_names(expr.approx)
+    return free_symbols_and_functions(expr) | arrays(expr)
+
+
+def keys_by_free_name(repl_dict: dict) -> dict[str, list]:
+    """Groups the keys of ``repl_dict`` under every name they mention, for :func:`subs_reachable`."""
+    keys_by_name: dict[str, list] = {}
+    for key in repl_dict:
+        for name in substitutable_names(key):
+            keys_by_name.setdefault(name, []).append(key)
+    return keys_by_name
+
+
+def subs_reachable(expr, repl_dict: dict, keys_by_name: dict[str, list]):
+    """``expr.subs(repl_dict)`` with only the entries that can reach ``expr``, directly or through the value of another
+    entry: SymPy walks ``expr`` once per entry it is given. ``keys_by_name`` is ``keys_by_free_name(repl_dict)``."""
+    if not issymbolic(expr):
+        return expr
+    reachable: dict = {}
+    pending = list(substitutable_names(expr))
+    while pending:
+        for key in keys_by_name.get(pending.pop(), ()):
+            if key not in reachable:
+                reachable[key] = None
+                pending.extend(substitutable_names(repl_dict[key]))
+    if not reachable:
+        return expr
+    return expr.subs({key: value for key, value in repl_dict.items() if key in reachable})
+
+
 def is_undefined(expr: SymbolicType | str) -> bool:
     """
     Checks if a symbolic expression contains any UndefinedSymbol atoms.
@@ -1125,6 +1168,9 @@ def sympy_numeric_fix(expr):
     """Fix for printing out integers as floats with ".00000000".
     Converts the float constants in a given expression to integers."""
     if not isinstance(expr, sympy.Basic) or isinstance(expr, sympy.Number):
+        # A finite float stays a float: ``1.0`` collapsed to ``1`` turns ``min(x, 1.0)`` into a mixed int/double Min
+        if isinstance(expr, (sympy.Float, float, numpy.floating)) and math.isfinite(float(expr)):
+            return expr if isinstance(expr, sympy.Float) else sympy.Float(expr)
         try:
             # NOTE: If expr is ~ 1.8e308, i.e. infinity, `numpy.int64(expr)`
             # will throw OverflowError (which we want).
@@ -1151,24 +1197,24 @@ def sympy_numeric_fix(expr):
 
 
 class int_floor(sympy.Function):
+    """C's integer division ``x / y``, which truncates toward zero. Python's ``//`` is :class:`py_floor`; the two
+    agree on a nonnegative dividend and a positive divisor."""
+
     @classmethod
     def eval(cls, x, y):
         """
-        Evaluates integer floor division (``floor(x / y)``).
+        Evaluates truncating integer division (``x / y`` in C).
 
         :param x: Numerator.
         :param y: Denominator.
         :return: Return value (literal or symbolic).
         """
-        if x.is_Number and y.is_Number:
-            return x // y
+        if x.is_Number and y.is_Number and y != 0:
+            return sympy.Integer(x / y)
         if y.is_Number:
-            if y == 1:
-                return x
-            if y == -1:
-                return -x
             # Exact division is not a rounding operation at all -- return the quotient itself, so the
             # expression stays comparable and simplifiable instead of hiding behind an int_floor node.
+            # This also folds a divisor of 1 or -1, for an integer x only.
             quotient = x / y
             if quotient.is_integer:
                 return quotient
@@ -1177,12 +1223,62 @@ class int_floor(sympy.Function):
         return True
 
 
+class py_floor(sympy.Function):
+    """Python's floor division ``x // y``: ``//`` in every SDFG string (memlets, inter-state edges, tasklets), in the
+    Python frontend, on a ``SymExpr`` and on sympy symbols (``floor(a / b)``). It becomes :class:`int_floor` (C's
+    ``/``) where the two agree, a nonnegative dividend and a positive divisor."""
+
+    @classmethod
+    def eval(cls, x, y):
+        if x.is_Number and y.is_Number and y != 0:
+            return x // y
+        quotient = x / y
+        if quotient.is_integer:
+            return quotient
+        if (x.is_nonnegative and y.is_positive) or (x.is_nonpositive and y.is_negative):
+            return int_floor(x, y)
+        # Whole multiples of an integer divisor leave the floor exactly: (2*N + 3) // 2 == N + 3 // 2
+        if y.is_Integer and x.is_Add:
+            whole = sympy.Add(*(term for term in x.args if (term / y).is_integer))
+            if whole != 0:
+                return whole / y + py_floor(x - whole, y)
+
+    def _eval_is_integer(self):
+        return True
+
+
+def ceiling_division(x, y):
+    """Python's ``-(-x // y)``: the fast :class:`int_ceil` where it is exact, a nonnegative ``x`` and a positive ``y``,
+    else ``-py_floor(-x, y)`` (C++ ``int_ceil`` rounds a negative ``x`` wrongly)."""
+    if x.is_nonnegative and y.is_positive:
+        return int_ceil(x, y)
+    return -py_floor(-x, y)
+
+
 class __int_floor(int_floor):
-    """Operator-derived variant of ``int_floor``: the Python ``//`` parses to this so
-    it round-trips to ``//`` (Python) / ``/`` (C++), while an explicit
-    ``int_floor(a, b)`` keeps its function spelling."""
+    """``int_floor`` under the name older SDFG files store; it reads and prints as ``int_floor``."""
 
     pass
+
+
+class CMod(sympy.Function):
+    """C's truncating modulo, the meaning of ``%`` in an SDFG."""
+
+    @classmethod
+    def eval(cls, x, y):
+        if x.is_Number and y.is_Number and y != 0:
+            return x - y * sympy.Integer(int(x / y))
+        # An exact multiple leaves no remainder under either rounding
+        if (x / y).is_integer:
+            return sympy.Integer(0)
+        if x.is_nonnegative and y.is_positive:
+            return sympy.Mod(x, y)
+
+    def _eval_is_integer(self):
+        return self.args[0].is_integer and self.args[1].is_integer
+
+
+MODULO_FUNCTIONS = {"CMod": CMod, "FtnMod": CMod, "Mod": sympy.Mod, "PyMod": sympy.Mod, "FtnModulo": sympy.Mod}
 
 
 class int_ceil(sympy.Function):
@@ -1195,14 +1291,11 @@ class int_ceil(sympy.Function):
         :param y: Denominator.
         :return: Return value (literal or symbolic).
         """
-        if x.is_Number and y.is_Number:
+        if x.is_Number and y.is_Number and y != 0:
             return sympy.ceiling(x / y)
         if y.is_Number:
-            # Mirrors int_floor: dividing by 1 is a no-op. Without this an unpadded (alignment == 1)
-            # descriptor keeps an int_ceil(N, 1) that never folds back to N.
-            if y == 1:
-                return x
-            # Exact division has nothing to round up, so it is just the quotient.
+            # Exact division has nothing to round up, so it is just the quotient. This folds int_ceil(N, 1),
+            # which an unpadded (alignment == 1) descriptor carries, back to an integer N.
             quotient = x / y
             if quotient.is_integer:
                 return quotient
@@ -1247,11 +1340,22 @@ class OR(sympy.Function):
         :param y: Second operand.
         :return: Return value (literal or symbolic).
         """
-        if x.is_Boolean and y.is_Boolean:
-            return x or y
+        # Only a literal operand folds: Python's ``or`` on symbolic booleans returns ``x`` (``(not p) or (not q)`` was
+        # ``not p``). A literal one short-circuits: ``True or p`` is True, ``False or p`` is ``p``.
+        if x is sympy.true or y is sympy.true:
+            return sympy.true
+        if x is sympy.false:
+            return y
+        if y is sympy.false:
+            return x
 
     def _eval_is_boolean(self):
         return True
+
+    def _eval_derivative(self, s):
+        # A truth value is piecewise constant. Without this, SymPy's default would differentiate
+        # the (relational) arguments, which have no derivative.
+        return sympy.S.Zero
 
 
 class AND(sympy.Function):
@@ -1264,11 +1368,22 @@ class AND(sympy.Function):
         :param y: Second operand.
         :return: Return value (literal or symbolic).
         """
-        if x.is_Boolean and y.is_Boolean:
-            return x and y
+        # Only a literal operand folds: Python's ``and`` on symbolic booleans returns ``y`` (``(not p) and (not q)``
+        # was ``not q``). A literal one short-circuits: ``False and p`` is False, ``True and p`` is ``p``.
+        if x is sympy.false or y is sympy.false:
+            return sympy.false
+        if x is sympy.true:
+            return y
+        if y is sympy.true:
+            return x
 
     def _eval_is_boolean(self):
         return True
+
+    def _eval_derivative(self, s):
+        # A truth value is piecewise constant. Without this, SymPy's default would differentiate
+        # the (relational) arguments, which have no derivative.
+        return sympy.S.Zero
 
 
 class IfExpr(sympy.Function):
@@ -1282,8 +1397,15 @@ class IfExpr(sympy.Function):
         :param z: If false return this.
         :return: Return value (literal or symbolic).
         """
-        if x.is_Boolean:
+        # Only a literal predicate picks an arm: a symbolic one is truthy, so ``(a if not p else b)`` was ``a``
+        if isinstance(x, sympy.logic.boolalg.BooleanAtom):
             return y if x else z
+
+    def _eval_derivative(self, s):
+        # Like ``sympy.Piecewise``: differentiate the values and keep the condition. The default
+        # would also differentiate the (relational) condition, which has no derivative.
+        cond, true_value, false_value = self.args
+        return IfExpr(cond, true_value.diff(s), false_value.diff(s))
 
     def _eval_is_real(self):
         if self.args[1].is_real is True and self.args[2].is_real is True:
@@ -1310,20 +1432,70 @@ class IfExpr(sympy.Function):
             return False
 
 
+class int32(sympy.Function):
+    """Cast to ``int32`` in a symbolic expression, where ``dace.int32(x)`` does not parse."""
+
+    nargs = 1
+
+    def _eval_is_integer(self):
+        return True
+
+
+class int64(sympy.Function):
+    nargs = 1
+
+    def _eval_is_integer(self):
+        return True
+
+
+class float32(sympy.Function):
+    nargs = 1
+
+    def _eval_is_real(self):
+        return True
+
+
+class float64(sympy.Function):
+    nargs = 1
+
+    def _eval_is_real(self):
+        return True
+
+
+#: Cast function -> C++ cast
+TYPECAST_CPP = {"int32": "dace::int32", "int64": "dace::int64", "float32": "dace::float32", "float64": "dace::float64"}
+
+
 class bitwise_and(sympy.Function):
-    pass
+    @classmethod
+    def eval(cls, x, y):
+        """Evaluates ``x & y`` if both operands are integer literals (else stays symbolic)."""
+        if x.is_Integer and y.is_Integer:
+            return sympy.Integer(int(x) & int(y))
 
 
 class bitwise_or(sympy.Function):
-    pass
+    @classmethod
+    def eval(cls, x, y):
+        """Evaluates ``x | y`` if both operands are integer literals (else stays symbolic)."""
+        if x.is_Integer and y.is_Integer:
+            return sympy.Integer(int(x) | int(y))
 
 
 class bitwise_xor(sympy.Function):
-    pass
+    @classmethod
+    def eval(cls, x, y):
+        """Evaluates ``x ^ y`` if both operands are integer literals (else stays symbolic)."""
+        if x.is_Integer and y.is_Integer:
+            return sympy.Integer(int(x) ^ int(y))
 
 
 class bitwise_invert(sympy.Function):
-    pass
+    @classmethod
+    def eval(cls, x):
+        """Evaluates ``~x`` if the operand is an integer literal (else stays symbolic)."""
+        if x.is_Integer:
+            return sympy.Integer(~int(x))
 
 
 class left_shift(sympy.Function):
@@ -1362,28 +1534,42 @@ class right_shift(sympy.Function):
 # ``symstr`` prints these as the operator, while the bare ``bitwise_or`` etc. print as
 # ``func(a, b)`` (both lower to the operator in C++). They subclass the bare classes so
 # ``isinstance`` checks still match.
-class __bitwise_and(bitwise_and):
+class _PrintsAsOperator:
+    """Prints a binary (or, without an operator, unary ``~``) function as the Python operator in SymPy's Python code
+    printer, so that the expression can be evaluated (the string printer keeps the function call, which
+    serialization relies on)."""
+
+    OPERATOR = ""
+
+    def _pythoncode(self, printer) -> str:
+        operands = [printer._print(arg) for arg in self.args]
+        if len(operands) == 1:
+            return f"(~({operands[0]}))"
+        return f"(({operands[0]}) {self.OPERATOR} ({operands[1]}))"
+
+
+class __bitwise_and(_PrintsAsOperator, bitwise_and):
+    OPERATOR = "&"
+
+
+class __bitwise_or(_PrintsAsOperator, bitwise_or):
+    OPERATOR = "|"
+
+
+class __bitwise_xor(_PrintsAsOperator, bitwise_xor):
+    OPERATOR = "^"
+
+
+class __bitwise_invert(_PrintsAsOperator, bitwise_invert):
     pass
 
 
-class __bitwise_or(bitwise_or):
-    pass
+class __left_shift(_PrintsAsOperator, left_shift):
+    OPERATOR = "<<"
 
 
-class __bitwise_xor(bitwise_xor):
-    pass
-
-
-class __bitwise_invert(bitwise_invert):
-    pass
-
-
-class __left_shift(left_shift):
-    pass
-
-
-class __right_shift(right_shift):
-    pass
+class __right_shift(_PrintsAsOperator, right_shift):
+    OPERATOR = ">>"
 
 
 class ROUND(sympy.Function):
@@ -1465,9 +1651,6 @@ def sympy_intdiv_fix(expr):
     b = sympy.Wild("b", properties=[lambda k: (k.is_Symbol or k.is_Integer) and k != 1])
     c = sympy.Wild("c")
     d = sympy.Wild("d")
-    e = sympy.Wild("e", properties=[lambda k: isinstance(k, sympy.Basic) and not isinstance(k, sympy.Atom)])
-    int_ceil = sympy.Function("int_ceil")
-    int_floor = sympy.Function("int_floor")
 
     processed = 1
     while processed > 0:
@@ -1476,19 +1659,7 @@ def sympy_intdiv_fix(expr):
             # Simple ceiling
             m = ceil.match(sympy.ceiling(a / b))
             if m is not None:
-                nexpr = nexpr.subs(ceil, int_ceil(m[a], m[b]))
-                processed += 1
-                continue
-            # Ceiling of ceiling: "ceil(ceil(c/d) / b)"
-            m = ceil.match(sympy.ceiling(int_ceil(c, d) / b))
-            if m is not None:
-                nexpr = nexpr.subs(ceil, int_ceil(int_ceil(m[c], m[d]), m[b]))
-                processed += 1
-                continue
-            # Ceiling of ceiling: "ceil(a / ceil(c/d))"
-            m = ceil.match(sympy.ceiling(a / int_ceil(c, d)))
-            if m is not None:
-                nexpr = nexpr.subs(ceil, int_ceil(m[a], int_ceil(m[c], m[d])))
+                nexpr = nexpr.subs(ceil, ceiling_division(m[a], m[b]))
                 processed += 1
                 continue
             # Match ceiling of multiplication with our custom integer functions
@@ -1502,35 +1673,23 @@ def sympy_intdiv_fix(expr):
                 nexpr = nexpr.subs(ceil, m[a] * int_ceil(m[c], m[d]))
                 processed += 1
                 continue
-            # Ceiling with composite expression at the numerator
-            m = ceil.match(sympy.ceiling(e / b))
-            if m is not None:
-                nexpr = nexpr.subs(ceil, int_ceil(m[e], m[b]))
+            # Composite numerator or divisor (nested ceilings included); sympy also distributes a sum, e.g. "ceiling((N - 9) / 2)": recombine it
+            numerator, denominator = sympy.fraction(sympy.together(ceil.args[0]))
+            if denominator != 1 and numerator.is_integer and denominator.is_integer:
+                nexpr = nexpr.subs(ceil, ceiling_division(numerator, denominator))
                 processed += 1
                 continue
         for floor in nexpr.find(sympy.floor):
             # Simple floor
             m = floor.match(sympy.floor(a / b))
             if m is not None:
-                nexpr = nexpr.subs(floor, int_floor(m[a], m[b]))
+                nexpr = nexpr.subs(floor, py_floor(m[a], m[b]))
                 processed += 1
                 continue
-            # Floor of floor: "floor(floor(c/d) / b)"
-            m = floor.match(sympy.floor(int_floor(c, d) / b))
-            if m is not None:
-                nexpr = nexpr.subs(floor, int_floor(int_floor(m[c], m[d]), m[b]))
-                processed += 1
-                continue
-            # Floor of floor: "floor(a / floor(c/d))"
-            m = floor.match(sympy.floor(a / int_floor(c, d)))
-            if m is not None:
-                nexpr = nexpr.subs(floor, int_floor(m[a], int_floor(m[c], m[d])))
-                processed += 1
-                continue
-            # floor with composite expression
-            m = floor.match(sympy.floor(e / b))
-            if m is not None:
-                nexpr = nexpr.subs(floor, int_floor(m[e], m[b]))
+            # Composite numerator or divisor (nested floors included); sympy also distributes a sum, e.g. "(N - 9) // 2" is "floor(N/2 - 9/2)": recombine it
+            numerator, denominator = sympy.fraction(sympy.together(floor.args[0]))
+            if denominator != 1 and numerator.is_integer and denominator.is_integer:
+                nexpr = nexpr.subs(floor, py_floor(numerator, denominator))
                 processed += 1
                 continue
     return nexpr
@@ -1711,7 +1870,8 @@ class PythonOpToSympyConverter(ast.NodeTransformer):
         ast.Invert: "__bitwise_invert",
         ast.LShift: "__left_shift",
         ast.RShift: "__right_shift",
-        ast.FloorDiv: "__int_floor",
+        ast.FloorDiv: "py_floor",
+        ast.Mod: "CMod",
     }
 
     def visit_UnaryOp(self, node):
@@ -1848,6 +2008,22 @@ class PythonOpToSympyConverter(ast.NodeTransformer):
             keywords=[],
         )
         return ast.copy_location(new_node, node)
+
+    def visit_Call(self, node):
+        # ``dace.int32(x)`` -> ``int32(x)``; visit_Attribute would make it an uncallable ``Attr(dace, int32)``
+        func = node.func
+        if (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "dace"
+            and func.attr in TYPECAST_CPP
+        ):
+            new_node = ast.Call(
+                func=ast.Name(id=func.attr, ctx=ast.Load), args=[self.visit(a) for a in node.args], keywords=[]
+            )
+            return ast.copy_location(new_node, node)
+        self.generic_visit(node)
+        return node
 
     def visit_Attribute(self, node):
         new_node = ast.Call(
@@ -1997,7 +2173,7 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
 
     @staticmethod
     def _binop_mod(a, b):
-        return _construct_function_uncached(sympy.Mod, a, b, evaluate=False)
+        return _construct_function_uncached(CMod, a, b)
 
     @staticmethod
     def _unary_minus(a):
@@ -2010,7 +2186,7 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         ast.Div: _binop_div,
         ast.Pow: _binop_pow,
         ast.Mod: _binop_mod,
-        ast.FloorDiv: lambda a, b: _construct_function_uncached(int_floor, a, b),
+        ast.FloorDiv: lambda a, b: _construct_function_uncached(py_floor, a, b),
     }
     _unaryops = {
         ast.UAdd: lambda a: +a,
@@ -2050,10 +2226,11 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         "Lt": sympy.Lt,
         "Le": sympy.Le,
         "int_floor": int_floor,
+        "py_floor": py_floor,
         "int_ceil": int_ceil,
         "ipow": ipow,
         "IfExpr": IfExpr,
-        "Mod": sympy.Mod,
+        **MODULO_FUNCTIONS,
         "Attr": Attr,
         "BitwiseAnd": bitwise_and,
         "BitwiseOr": bitwise_or,
@@ -2251,7 +2428,13 @@ class DaceSympySerializer(sympy.printing.str.StrPrinter):
         return super()._print_Integer(expr)
 
     def _print_Float(self, expr):
-        return _format_float(float(sympy_numeric_fix(expr)))
+        nf = sympy_numeric_fix(expr)
+        if not math.isfinite(float(nf)):
+            # The value exceeds a C double (e.g. Fortran ``HUGE``, just over the max):
+            # let sympy print its own shortest decimal instead of overflowing through
+            # ``float()`` to a spurious ``inf`` (which would then render as ``inf.0``).
+            return super()._print_Float(nf)
+        return _format_float(float(nf))
 
     def _print_Add(self, expr):
         # Sort arguments deterministically using SymPy's default_sort_key
@@ -2448,11 +2631,16 @@ _PYSTR2SYM_locals = {
     "__left_shift": __left_shift,
     "__right_shift": __right_shift,
     "int_floor": int_floor,
+    "py_floor": py_floor,
     "__int_floor": __int_floor,
     "int_ceil": int_ceil,
     "ipow": ipow,
     "IfExpr": IfExpr,
-    "Mod": sympy.Mod,
+    **MODULO_FUNCTIONS,
+    "int32": int32,
+    "int64": int64,
+    "float32": float32,
+    "float64": float64,
     "Attr": Attr,
     "Subscript": Subscript,
     "id": sympy.Symbol("id"),
@@ -2587,9 +2775,10 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
 
     def _print_Float(self, expr):
         nf = sympy_numeric_fix(expr)
-        if isinstance(nf, int) or nf != expr:
-            return self._print(nf)
-        return super()._print_Float(expr)
+        if not math.isfinite(float(nf)):
+            # Beyond a double (Fortran ``HUGE``): sympy's own decimal, not ``inf``
+            return super()._print_Float(expr)
+        return _format_float(float(nf))
 
     def _print_TypedConstant(self, expr):
         value = self._print(expr.value)
@@ -2604,6 +2793,8 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         if str(expr.func) in self.arrays:
             indices = ", ".join(self._print(arg) for arg in expr.args)
             return f"{expr.func}[{indices}]"
+        if self.cpp_mode and str(expr.func) in TYPECAST_CPP:
+            return f"{TYPECAST_CPP[str(expr.func)]}({self._print(expr.args[0])})"
         if str(expr.func) == "AND":
             return f"(({self._print(expr.args[0])}) and ({self._print(expr.args[1])}))"
         if str(expr.func) == "OR":
@@ -2635,11 +2826,13 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         binop = {"bitwise_and": "&", "bitwise_or": "|", "bitwise_xor": "^", "left_shift": "<<", "right_shift": ">>"}
         if base in binop and as_operator:
             return f"(({self._print(expr.args[0])}) {binop[base]} ({self._print(expr.args[1])}))"
-        # ``int_floor`` divides with ``//`` in Python and ``/`` in C++ (the bare name
-        # keeps its ``int_floor(a, b)`` spelling in Python so it round-trips).
-        if base == "int_floor" and as_operator:
-            op = "/" if self.cpp_mode else "//"
-            return f"(({self._print(expr.args[0])}) {op} ({self._print(expr.args[1])}))"
+        # ``int_floor`` truncates: ``/`` in C++ on integers, the runtime ``int_floor`` on a floating-point quotient,
+        # and its function spelling in Python, since ``//`` in an SDFG string floors (``py_floor``).
+        if base == "int_floor":
+            dividend, divisor = (self._print(arg) for arg in expr.args)
+            if self.cpp_mode and expr.args[0].is_integer and expr.args[1].is_integer:
+                return f"(({dividend}) / ({divisor}))"
+            return f"int_floor({dividend}, {divisor})"
         if str(expr.func) == "ipow" and self.cpp_mode:
             return f"dace::math::ipow({self._print(expr.args[0])}, {self._print(expr.args[1])})"
         if str(expr.func) == "IfExpr":
@@ -2661,7 +2854,21 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         return f"ceil({self._print(expr.args[0])})"
 
     def _print_Mod(self, expr):
-        return f"(({self._print(expr.args[0])}) % ({self._print(expr.args[1])}))"
+        # Floored; ``%`` is C's and agrees only on a nonnegative dividend and a positive divisor
+        dividend, divisor = expr.args
+        if dividend.is_nonnegative and divisor.is_positive:
+            # C++ ``%`` takes integers only; ``c_mod`` agrees here and takes a floating-point remainder too
+            if self.cpp_mode and not (dividend.is_integer and divisor.is_integer):
+                return f"c_mod({self._print(dividend)}, {self._print(divisor)})"
+            return f"(({self._print(dividend)}) % ({self._print(divisor)}))"
+        return f"{'py_mod' if self.cpp_mode else 'Mod'}({self._print(dividend)}, {self._print(divisor)})"
+
+    def _print_CMod(self, expr):
+        dividend, divisor = expr.args
+        # C++ ``%`` takes integers only; ``c_mod`` truncates a floating-point remainder with ``std::fmod``
+        if self.cpp_mode and not (dividend.is_integer and divisor.is_integer):
+            return f"c_mod({self._print(dividend)}, {self._print(divisor)})"
+        return f"(({self._print(dividend)}) % ({self._print(divisor)}))"
 
     def _print_Equality(self, expr):
         return f"(({self._print(expr.args[0])}) == ({self._print(expr.args[1])}))"
@@ -2671,6 +2878,13 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
 
     def _print_Not(self, expr):
         return f"(not ({self._print(expr.args[0])}))"
+
+    def _print_And(self, expr):
+        # Logical, not bitwise: ``&`` would parse back as ``bitwise_and``
+        return "(" + (" && " if self.cpp_mode else " and ").join(f"({self._print(arg)})" for arg in expr.args) + ")"
+
+    def _print_Or(self, expr):
+        return "(" + (" || " if self.cpp_mode else " or ").join(f"({self._print(arg)})" for arg in expr.args) + ")"
 
     def _print_Infinity(self, expr):
         # Print as ``inf`` so it round-trips back to ``oo`` via ``pystr_to_symbolic``.

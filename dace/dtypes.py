@@ -100,13 +100,39 @@ class ScheduleType(ExtensibleAttributeEnum):
     Snitch = auto()
     Snitch_Multicore = auto()
 
+    # No code generation yet
+    GPU_Chiplet = auto()  #: AMD XCD
+    GPU_ThreadBlockCluster = auto()
+    GPU_Warp = auto()
 
-# A subset of GPU schedule types
-GPU_SCHEDULES = [
+
+GPU_KERNEL_SCHEDULES = [
     ScheduleType.GPU_Device,
+    ScheduleType.GPU_Persistent,
+]
+
+# Coarsest first
+GPU_THREAD_SCHEDULES = [
+    ScheduleType.GPU_ThreadBlockCluster,
     ScheduleType.GPU_ThreadBlock,
     ScheduleType.GPU_ThreadBlock_Dynamic,
-    ScheduleType.GPU_Persistent,
+    ScheduleType.GPU_Warp,
+]
+
+GPU_SCHEDULES_WITHOUT_CODEGEN = [
+    ScheduleType.GPU_Chiplet,
+    ScheduleType.GPU_ThreadBlockCluster,
+    ScheduleType.GPU_Warp,
+]
+
+GPU_SCHEDULES = GPU_KERNEL_SCHEDULES + [ScheduleType.GPU_Chiplet] + GPU_THREAD_SCHEDULES
+
+# Storages a GPU kernel can address. Register is deliberately absent: outside a kernel it is a CPU
+# stack array. A list, like GPU_SCHEDULES above, because the codegen dispatchers register per list.
+GPU_KERNEL_ACCESSIBLE_STORAGES = [
+    StorageType.GPU_Global,
+    StorageType.GPU_Shared,
+    StorageType.CPU_Pinned,
 ]
 
 # A subset of CPU schedule types
@@ -206,8 +232,11 @@ SCOPEDEFAULT_STORAGE = {
     ScheduleType.CPU_Persistent: StorageType.CPU_Heap,
     ScheduleType.GPU_Persistent: StorageType.GPU_Global,
     ScheduleType.GPU_Device: StorageType.GPU_Shared,
+    ScheduleType.GPU_Chiplet: StorageType.GPU_Global,
+    ScheduleType.GPU_ThreadBlockCluster: StorageType.GPU_Shared,
     ScheduleType.GPU_ThreadBlock: StorageType.Register,
     ScheduleType.GPU_ThreadBlock_Dynamic: StorageType.Register,
+    ScheduleType.GPU_Warp: StorageType.Register,
     ScheduleType.SVE_Map: StorageType.CPU_Heap,
     ScheduleType.Snitch: StorageType.Snitch_TCDM,
 }
@@ -224,6 +253,9 @@ SCOPEDEFAULT_SCHEDULE = {
     ScheduleType.GPU_Device: ScheduleType.GPU_ThreadBlock,
     ScheduleType.GPU_ThreadBlock: ScheduleType.Sequential,
     ScheduleType.GPU_ThreadBlock_Dynamic: ScheduleType.Sequential,
+    ScheduleType.GPU_Chiplet: ScheduleType.GPU_ThreadBlock,
+    ScheduleType.GPU_ThreadBlockCluster: ScheduleType.GPU_ThreadBlock,
+    ScheduleType.GPU_Warp: ScheduleType.Sequential,
     ScheduleType.SVE_Map: ScheduleType.Sequential,
     ScheduleType.Snitch: ScheduleType.Snitch,
     ScheduleType.Snitch_Multicore: ScheduleType.Snitch_Multicore,
@@ -1247,6 +1279,7 @@ if TYPE_CHECKING:
     class string(_DaCeArray, npt.NDArray[numpy.str_]): ...
     class vector(_DaCeArray, npt.NDArray[numpy.void]): ...
     class MPI_Request(_DaCeArray, npt.NDArray[numpy.void]): ...
+    class gpuStream_t(_DaCeArray, npt.NDArray[numpy.void]): ...
     # fmt: on
 else:
     # Runtime definitions
@@ -1275,6 +1308,7 @@ else:
     complex128 = typeclass(numpy.complex128)
     string = stringtype()
     MPI_Request = opaque("MPI_Request")
+    gpuStream_t = opaque("gpuStream_t")
 
 _bool = bool
 
@@ -1609,13 +1643,8 @@ def can_access(schedule: ScheduleType, storage: StorageType):
     if storage == StorageType.Register:
         return True
 
-    if schedule in [
-        ScheduleType.GPU_Device,
-        ScheduleType.GPU_Persistent,
-        ScheduleType.GPU_ThreadBlock,
-        ScheduleType.GPU_ThreadBlock_Dynamic,
-    ]:
-        return storage in [StorageType.GPU_Global, StorageType.GPU_Shared, StorageType.CPU_Pinned]
+    if schedule in GPU_SCHEDULES:
+        return storage in GPU_KERNEL_ACCESSIBLE_STORAGES
     elif schedule in [ScheduleType.Default, ScheduleType.CPU_Multicore, ScheduleType.CPU_Persistent]:
         return storage in [
             StorageType.Default,
@@ -1658,11 +1687,10 @@ def can_allocate(storage: StorageType, schedule: ScheduleType):
 
     # GPU-local memory
     if storage == StorageType.GPU_Shared:
-        return schedule in [
-            ScheduleType.GPU_Device,
+        return schedule in GPU_KERNEL_SCHEDULES + [
+            ScheduleType.GPU_ThreadBlockCluster,
             ScheduleType.GPU_ThreadBlock,
             ScheduleType.GPU_ThreadBlock_Dynamic,
-            ScheduleType.GPU_Persistent,
         ]
 
     # The rest (Registers) can be allocated everywhere

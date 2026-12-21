@@ -658,6 +658,13 @@ def _restate_container(
                 continue
             for stmt in code.code:
                 replacer.visit(stmt)
+    for state in sdfg.states():
+        for node in state.nodes():
+            if not isinstance(node, nd.NestedSDFG):
+                continue
+            for sym, value in list(node.symbol_mapping.items()):
+                if name in str(value):
+                    node.symbol_mapping[sym] = astutils.unparse(replacer.visit(ast.parse(str(value))))
 
     for state in sdfg.states():
         for edge in state.edges():
@@ -1647,7 +1654,7 @@ def remove_symbol_aliases(sdfg: SDFG, symbol_mapping: dict[str, str]) -> dict[st
     )
     repl_dict: dict[str, str] = {}
     for sym in clashing:
-        new_name = data.find_new_name(sym, taken_names)
+        new_name = utils.find_new_name(sym, taken_names)
         repl_dict[sym] = new_name
         taken_names.add(new_name)
 

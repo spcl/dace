@@ -97,14 +97,13 @@ class ArrayElimination(ppl.Pass):
 
         # If node is completely removed from graph, erase data descriptor
         for aname, desc in list(sdfg.arrays.items()):
-            if isinstance(desc, data.DistributedDescriptor):
+            if not desc.transient:
                 continue
-            if not desc.transient or isinstance(desc, data.Scalar):
+            if isinstance(desc, data.Structure) and len(desc.members) > 0:
+                continue
+            if not isinstance(desc, (data.Array, data.Scalar, data.Structure)):
                 continue
             if aname not in access_sets or not access_sets[aname]:
-                desc = sdfg.arrays[aname]
-                if isinstance(desc, data.Structure) and len(desc.members) > 0:
-                    continue
                 sdfg.remove_data(aname, validate=False)
                 result.add(aname)
 
@@ -123,8 +122,16 @@ class ArrayElimination(ppl.Pass):
         Merges access nodes that follow the same conditions together to the first access node.
         """
         removed_nodes: set[nodes.AccessNode] = set()
-        for data_container in access_nodes.keys():
-            nodeset = access_nodes[data_container]
+        # Only nodes of one scope merge: a node in another scope is another place, and merging it would route an edge
+        # across a scope exit. Merging removes nodes and adds edges within one scope, so these scopes stay valid.
+        scope = state.scope_dict()
+        groups: list[tuple[str, list[nodes.AccessNode]]] = []
+        for data_container, all_nodes in access_nodes.items():
+            by_scope: dict[nodes.Node | None, list[nodes.AccessNode]] = {}
+            for node in all_nodes:
+                by_scope.setdefault(scope[node], []).append(node)
+            groups.extend((data_container, group) for group in by_scope.values())
+        for data_container, nodeset in groups:
             if len(nodeset) > 1:
                 # Merge all other access nodes to the first one that fits the condition, if one exists.
                 first_node = None
@@ -182,7 +189,8 @@ class ArrayElimination(ppl.Pass):
                     # Remove merged node and associated edges
                     state.remove_node(node)
                     removed_nodes.add(node)
-                access_nodes[data_container] = [n for n in nodeset if n not in removed_nodes]
+        for data_container in access_nodes:
+            access_nodes[data_container] = [n for n in access_nodes[data_container] if n not in removed_nodes]
         return removed_nodes
 
     def remove_redundant_views(self, sdfg: SDFG, state: SDFGState, access_nodes: dict[str, list[nodes.AccessNode]]):

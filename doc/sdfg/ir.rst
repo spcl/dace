@@ -304,6 +304,116 @@ dimensions:
   b = np.random.rand(20)
   example_with_undefined(a, b)
 
+.. _division-modulo:
+
+Integer Division and Modulo Semantics
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Programming languages disagree on how integer division rounds when operands have opposite signs.
+C/C++ and Fortran's ``/`` and ``MOD`` truncate the quotient toward zero. Python, NumPy, and Fortran's
+``MODULO`` floor the quotient toward negative infinity:
+
++--------------+------------------+----------------------+-------+--------+--------+---------+
+| Language     | Operation        | Rounding             | 7, 3  | -7, 3  | 7, -3  | -7, -3  |
++==============+==================+======================+=======+========+========+=========+
+| C / C++      | ``a / b`` (int)  | toward zero (trunc.) | ``2`` | ``-2`` | ``-2`` | ``2``   |
+|              +------------------+----------------------+-------+--------+--------+---------+
+|              | ``a % b``        | toward zero (trunc.) | ``1`` | ``-1`` | ``1``  | ``-1``  |
++--------------+------------------+----------------------+-------+--------+--------+---------+
+| Fortran      | ``a / b`` (int)  | toward zero (trunc.) | ``2`` | ``-2`` | ``-2`` | ``2``   |
+|              +------------------+----------------------+-------+--------+--------+---------+
+|              | ``MOD(a, b)``    | toward zero (trunc.) | ``1`` | ``-1`` | ``1``  | ``-1``  |
+|              +------------------+----------------------+-------+--------+--------+---------+
+|              | ``MODULO(a, b)`` | toward -inf (floor)  | ``1`` | ``2``  | ``-2`` | ``-1``  |
++--------------+------------------+----------------------+-------+--------+--------+---------+
+| Python/NumPy | ``a // b``       | toward -inf (floor)  | ``2`` | ``-3`` | ``-3`` | ``2``   |
+|              +------------------+----------------------+-------+--------+--------+---------+
+|              | ``a % b``        | toward -inf (floor)  | ``1`` | ``2``  | ``-2`` | ``-1``  |
++--------------+------------------+----------------------+-------+--------+--------+---------+
+
+Both conventions agree whenever the dividend is nonnegative and the divisor is positive. Because SDFGs
+can be constructed by different frontends, manipulated symbolically with SymPy, or built directly
+through the Python API, integer division and modulo have different meanings depending on where they are
+written:
+
++-------------------------------------------+--------------------------------+-----------------------------------+
+| Context                                   | Integer division               | Modulo / remainder                |
++===========================================+================================+===================================+
+| SDFG IR symbolic expression (string)      | ``//``: floor (``py_floor``)   | ``%``: trunc. (``CMod``)          |
++-------------------------------------------+--------------------------------+-----------------------------------+
+| Hand-written Python tasklet               | ``//``: floor (``py_floor``)   | ``%``: trunc. (C++ ``%``)         |
++-------------------------------------------+--------------------------------+-----------------------------------+
+| SymPy in Python (``symbol``/``SymExpr``)  | ``//``: floor (``py_floor``)   | ``%``: floor (``sympy.Mod``)      |
++-------------------------------------------+--------------------------------+-----------------------------------+
+| Python frontend (``@dace.program``)       | ``//``: floor (``py_floor``)   | ``%``: floor (``PyMod``)          |
++-------------------------------------------+--------------------------------+-----------------------------------+
+| Fortran frontend (``dace-fortran``)       | ``/``: trunc. (``int_floor``)  | ``MOD``: trunc. (``FtnMod``);     |
+|                                           |                                | ``MODULO``: floor (``FtnModulo``) |
++-------------------------------------------+--------------------------------+-----------------------------------+
+
+Each frontend keeps its own spelling, so a call shows where it came from. Symbolically, ``Mod``, ``PyMod``
+and ``FtnModulo`` are one ``sympy.Mod`` (C++ ``py_mod``), and ``FtnMod`` is ``CMod`` (C++ ``%`` on
+integers, ``c_mod`` otherwise).
+
+In the SDFG IR
+^^^^^^^^^^^^^^
+
+Within the SDFG IR, each function and operator spelling has a fixed meaning:
+
+.. list-table::
+   :header-rows: 1
+
+   * - IR spelling
+     - Semantics
+     - Symbolic representation
+     - Generated C++
+   * - ``int_floor(a, b)``
+     - truncating division (C ``/``)
+     - :class:`~dace.symbolic.int_floor`
+     - ``a / b`` on integers, else ``int_floor(a, b)``
+   * - ``a // b``, ``py_floor(a, b)``
+     - floored division (Python ``//``)
+     - :class:`~dace.symbolic.py_floor`
+     - ``py_floor(a, b)``
+   * - ``int_ceil(a, b)``
+     - ceiling division (nonnegative ``a``, positive ``b``)
+     - :class:`~dace.symbolic.int_ceil`
+     - ``int_ceil(a, b)`` (``(a + b - 1) / b`` on integers)
+   * - ``a % b``, ``CMod(a, b)``
+     - truncating modulo (C ``%``)
+     - :class:`~dace.symbolic.CMod`
+     - ``a % b``, or ``c_mod(a, b)`` (also supports floats)
+   * - ``PyMod(a, b)``, ``Mod(a, b)``
+     - floored modulo (Python ``%``)
+     - ``sympy.Mod``
+     - ``py_mod(a, b)``
+   * - ``FtnMod(a, b)``
+     - truncating modulo (Fortran ``MOD``)
+     - :class:`~dace.symbolic.CMod`
+     - ``ftn_mod(a, b)``
+   * - ``FtnModulo(a, b)``
+     - floored modulo (Fortran ``MODULO``)
+     - ``sympy.Mod``
+     - ``ftn_modulo(a, b)``
+
+Tasklet code does not inherit the semantics of the language it is written in. A tasklet created with
+:func:`~dace.sdfg.state.SDFGState.add_tasklet` whose Python code reads ``b = a % 3`` computes C's modulo (call
+``PyMod(a, 3)`` for Python's), while ``b = a // 3`` compiles to ``py_floor(a, 3)`` and ``b = a / 3`` to C's ``/``. The
+Python frontend preserves Python and NumPy semantics across tasklets and symbolic expressions by rewriting ``%`` to
+``PyMod`` and ``//`` to ``py_floor``. Other frontends emit the function matching their source language (e.g., Fortran
+passes integer ``/`` through and emits ``FtnMod`` for ``MOD`` and ``FtnModulo`` for ``MODULO``).
+
+In the symbolic engine, ``%`` and ``FtnMod`` parse to :class:`~dace.symbolic.CMod`, ``PyMod`` and ``FtnModulo`` to
+SymPy's ``Mod``, and ``//`` to :class:`~dace.symbolic.py_floor` (floored), in every IR string: memlets, inter-state
+edges and tasklets follow the same rules. Truncating division is spelled ``int_floor(a, b)``. Using ``//`` or ``%`` on
+SymPy or DaCe symbols (or :class:`~dace.symbolic.SymExpr`) in Python keeps Python's floored semantics: ``sympy.floor``
+and ``SymExpr // x`` lower to :class:`~dace.symbolic.py_floor`, and ``%`` builds ``Mod``. Each function folds constants
+by its own rounding (``CMod(-7, 3) == -1``, ``Mod(-7, 3) == 2``; ``int_floor(-7, 2) == -3``, ``py_floor(-7, 2) == -4``).
+When the dividend is provably nonnegative and the divisor provably positive the two agree: ``CMod`` becomes ``Mod``
+(which prints back as ``a % b`` only in that case) and ``py_floor`` becomes ``int_floor`` (printing C++ ``a / b``; also
+when dividend is nonpositive and divisor negative). Otherwise ``Mod`` and ``py_floor`` keep their function names when
+printed back, so a serialized SDFG loads with the meaning it was saved with.
+
 
 .. _connectors:
 
@@ -380,6 +490,78 @@ a read and a write). Several fields describe the data being moved:
 
 There are more properties you can set, see :class:`~dace.memlet.Memlet` for a full list.
 
+**Memlet access policies**: A leaf memlet (one that produces an address in generated code: a memlet connected to a tasklet
+or library node, or a copy between two access nodes) carries an ``access_policy`` property, a
+:class:`~dace.sdfg.memlet_access_policy.MemletAccessPolicy`, that describes *how its addressing is realized* in generated code.
+The policy is purely descriptive: it never changes the semantics of the SDFG, and it is lowered to ordinary SDFG
+constructs (symbols, loop statements, reference containers) in the code-generation window by
+:class:`~dace.transformation.passes.memlet_access_policy_lowering.LowerMemletAccessPolicies`, so that code generation itself knows
+nothing about policies. Memlet paths are global: nested SDFGs receive whole containers, so a path continues through
+the chain of nested SDFGs down to the leaf memlets inside them, and a policy may place the address computation of
+its leaf memlet anywhere along that path (e.g., relative to a loop of an enclosing SDFG). Two kinds exist today:
+
+  * :class:`~dace.sdfg.memlet_access_policies.copy_on_access.CopyOnAccess` (the default): the full offset expression is evaluated at every
+    access and data moves at the access (or through the copy library node inserted for access-node-to-access-node
+    copies). This is the behavior every SDFG had before access policies existed; it is not serialized.
+  * :class:`~dace.sdfg.memlet_access_policies.loop_cursor.LoopCursor`: the memlet's element offset is affine in the induction variable of
+    an enclosing :class:`~dace.sdfg.state.LoopRegion`. The record names the loop and states the number of elements the
+    address advances per iteration (``step``), the loop-invariant part of the base offset (``base_invariant``), the
+    part that depends on thread/lane map parameters (``lane_part``), and optionally the cursor's integer type
+    (``cursor_type``, a DaCe data type; ``None`` picks int32 when the array extent provably fits, else int64).
+    Policies of this kind can be attached by hand, by a tuner, or by the
+    :class:`~dace.transformation.passes.memlet_access_policies.assign_loop_cursors.AssignLoopCursors` analysis pass:
+
+.. code-block:: python
+
+  # Attach loop-cursor policies to every affine leaf memlet in every loop (default scope: only GPU kernels)
+  AssignLoopCursors(scope='all').apply_pass(sdfg, {})
+  for edge in state.edges():
+      print(edge.data, edge.data.access_policy)  # e.g., A[i, 3] -> LoopCursor(loop='for_1', var=i, step=16, ...)
+
+Lowering a loop-cursor policy materializes one loop-carried integer *cursor symbol* per cursor class (memlets of
+the same array and loop whose offsets differ only by a loop-invariant *immediate*), assigned in the loop's init
+statement and advanced in its update statement, and one flat :class:`~dace.data.Reference` per array, set once to the
+array's base at SDFG entry. Each such memlet is rewritten to address ``flat[cursor + immediate]``; a
+non-contiguous read is rewritten to a small *window* reference that is set to that address once per iteration and
+accessed with the memlet's original shape. A class is anchored at the lowest member offset (or, for a stencil-like
+neighbourhood, at its centre) so that the base of an array window is applied once, on loop entry. In loop nests an
+inner cursor is initialized from the outer loop's cursor, so a nest walks each array with one addition per loop
+level, and successive inner nests under one outer loop keep sharing the outer loop's cursors. When the loop is in an
+enclosing SDFG, its cursor is passed to the nested SDFGs between the loop and the memlet as a symbol, and the flat
+reference is set at the entry of the memlet's own SDFG. For example, the loop
+
+.. code-block:: python
+
+  for i in range(N):
+      B[i] = A[i, 3] + 2 * A[i, 7]
+
+(with ``A`` of shape ``[N, 16]``) is generated as follows (schematically). With the default copy-on-access policy,
+every access evaluates its full offset expression:
+
+.. code-block:: c
+
+  for (i = 0; i < N; i = i + 1) {
+      B[i] = A[(16 * i) + 3] + 2 * A[(16 * i) + 7];
+  }
+
+With loop-cursor policies, the offsets become two cursors that advance by one addition per iteration, and the
+second access to ``A`` shares the first one's cursor with an immediate of 4:
+
+.. code-block:: c
+
+  float* __dace_flat_A = A;   // set once, at SDFG entry
+  float* __dace_flat_B = B;
+  for (i = 0, __dace_cur_A_for_1 = 3, __dace_cur_B_for_1 = 0; i < N;
+       i = i + 1, __dace_cur_A_for_1 = __dace_cur_A_for_1 + 16, __dace_cur_B_for_1 = __dace_cur_B_for_1 + 1) {
+      __dace_flat_B[__dace_cur_B_for_1] = __dace_flat_A[__dace_cur_A_for_1] + 2 * __dace_flat_A[(__dace_cur_A_for_1 + 4)];
+  }
+
+Cursor symbols, flat references and the rewritten memlets only exist on the code-generation copy of the SDFG (or on
+an SDFG the lowering pass was applied to explicitly); the SDFG that transformations and tuners see keeps only the
+descriptive records. Because a policy is a claim about the memlet's subset, the lowering pass re-derives it: a
+policy that no longer matches its memlet (e.g., after a transformation changed the subset) is dropped with a
+warning and the memlet falls back to copy-on-access, so a stale policy can never produce incorrect code.
+
 Memlet subsets and volumes are used for analyzing (or estimating, if dynamic) data movement patterns and costs.
 A memlet's ``subset`` does not necessarily mean that all values in that subset would be read at runtime. It rather acts as a
 *constraint* on the potential accessed values. This can be used to ensure certain memory is accessible after some optimizations
@@ -433,9 +615,23 @@ functions (such as summation or product), replacing it with a built-in operator 
 about the function and can use fast version in libraries (for example, ``MPI_SUM`` in MPI). Note that Streams cannot use
 WCR.
 
-WCR updates can be implemented in a platform-dependent way, for example using atomic operations, one-sided communication,
-or different kinds of accumulators on FPGAs. It is thus important to differentiate updates from a simple read+write, since
-it can yield faster, more analyzable code.
+**Data dependencies.** A WCR memlet reads the incoming value and the old destination value, and writes the result to
+the destination: ``dst = wcr(dst, incoming)``. For example, a copy from ``A[i]`` to ``B[j]`` with addition reads
+both ``A[i]`` and ``B[j]`` and writes ``B[j]``. The destination is an input even when it is not connected to a separate
+tasklet input. Analysis must account for these reads and writes regardless of whether the backend uses a native atomic
+instruction, a compare-and-swap loop, or an accumulator.
+
+**Reading the old value.** When a tasklet writes through a dynamic WCR memlet (one with a ``-1`` volume), every
+assignment to its connector is an atomic read-modify-write, after which the connector holds the value that the data had
+*before* the update for a scalar connector. The tasklet may capture it in a chained assignment (``old = conn = value``
+or ``old = conn[i] = value``), or by reading a scalar connector after assigning it. Reading ``conn[i]`` separately reads
+the destination, not the value previously returned by the update. The old value lets tasklets coordinate: to claim a
+unique slot (``slot = count = 1``), or to let the last of many tasks continue the work of all of them
+(``remaining = pending = -1``, then ``if remaining == 1: ...``). Such an
+update is *acquire-release*: a tasklet that reads the old value sees every write that other tasklets made before their
+earlier updates of the same element, and its own writes made before the update are visible to the tasklets that update
+it later. An update whose old value is not read is relaxed: it is atomic, but orders no other memory access, which keeps
+reductions fast. On GPUs, the guarantee covers the whole device, or one thread block for data in shared memory.
 
 Like copies, WCR memlets are applied on the innermost scope of the memlet tree. This requires to exercise caution when
 using such memlets, as they can lead to excessive atomic operations or critical sections. There are, however, transformations
@@ -473,9 +669,10 @@ Maps have other properties that further control their behavior. For example, the
 
 **Consume** scopes are similar to maps, but are used to consume data from a stream. Their processing elements (``num_pes``)
 is a symbolic expression that governs the degree of parallelism during the scope. ``pe_index`` acts as a "thread index"
-variable. The quiescence ``condition`` property can be used to control when to end the scope's execution (by default,
-if ``condition`` is not given, the scope will run until the stream is empty). The ``chunksize`` property specifies
-the granularity of the stream consumption (how many elements to consume at once).
+variable. By default, the scope runs until the stream is empty and no task is still running. An explicit ``condition``
+stops consumption when it becomes true. It must not depend on ``pe_index`` or on other dataflow scope-local symbols
+such as an enclosing map index. If a GPU thread block acts as one PE, its threads stop together when any thread observes
+the condition. The ``chunksize`` property specifies how many elements to consume at once.
 
 
 .. figure:: images/scope-tree.svg

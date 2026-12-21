@@ -66,7 +66,7 @@ def test():
     auto result = 0;
     while (((i < woo) && (i > 0))) {
         for (auto j : range(i)) {
-            result += dace::math::pow(dace::math::ifloor(2 / 1), j);
+            result += dace::math::pow(py_floor(2, 1), j);
         }
     }
     return result;
@@ -106,7 +106,7 @@ l = (l + 8);""",
     success &= _test_py2cpp(
         "l *= 3; l //= 8",
         """l *= 3;
-l = dace::math::ifloor(l / 8);""",
+l = py_floor(l, 8);""",
     )
 
     success &= _test_pyexpr2cpp("a << 3", "(a << 3)")
@@ -142,6 +142,15 @@ if (something) {
     assert success
 
 
+def test_chained_assignment():
+    # The value goes to the last target, and each target to the one before it
+    assert _test_py2cpp("a = b = c + 1", "auto b = (c + 1);\nauto a = b;")
+    assert _test_py2cpp("x = 0\nx = y[1] = 5", "auto x = 0;\ny[1] = 5;\nx = y[1];")
+    # A tuple target is still unpacked
+    assert _test_py2cpp("a, b = f()", "auto [a, b] = f();")
+
+
 if __name__ == "__main__":
     test()
     test_annotated_definition()
+    test_chained_assignment()

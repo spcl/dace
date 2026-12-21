@@ -4,8 +4,11 @@
 import ast
 import copy
 import inspect
+import linecache
 import numbers
+import sys
 from io import StringIO
+from types import FunctionType, MethodType
 from typing import Any
 
 import astunparse
@@ -35,17 +38,19 @@ def _remove_outer_indentation(src: str):
     return "\n".join([line[indentation:] for line in lines])
 
 
-def function_to_ast(f):
+def function_to_ast(function: FunctionType | MethodType) -> tuple[ast.Module, str, int, str]:
     """Obtain the source code of a Python function and create an AST.
 
-    :param f: Python function.
+    :param function: Python function to parse.
     :return: A 4-tuple of (AST, function filename, function line-number,
                            source code as string).
     """
+    if function.__name__ == "<lambda>":
+        return lambda_to_ast(function)
     try:
-        src = inspect.getsource(f)
-        src_file = inspect.getfile(f)
-        _, src_line = inspect.findsource(f)
+        src = inspect.getsource(function)
+        src_file = inspect.getfile(function)
+        _, src_line = inspect.findsource(function)
     # TypeError: X is not a module, class, method, function, traceback, frame,
     # or code object; OR OSError: could not get source code
     except (TypeError, OSError):
@@ -53,7 +58,7 @@ def function_to_ast(f):
         try:
             import dill
 
-            src = dill.source.getsource(f)
+            src = dill.source.getsource(function)
             src_file = "<interpreter>"
             src_line = 0
         except (ImportError, ModuleNotFoundError, TypeError, OSError):
@@ -69,6 +74,73 @@ def function_to_ast(f):
     ast.increment_lineno(src_ast, src_line)
 
     return src_ast, src_file, src_line, src
+
+
+def lambda_to_function(node: ast.Lambda, name: str) -> ast.FunctionDef:
+    """Wrap a lambda body in a named function's return statement.
+
+    For example, naming ``lambda x: x + 1`` as ``increment`` yields ``def increment(x): return x + 1``.
+    """
+    return ast.copy_location(
+        ast.FunctionDef(
+            name=name,
+            args=node.args,
+            body=[ast.copy_location(ast.Return(value=node.body), node.body)],
+            decorator_list=[],
+            returns=None,
+            type_comment=None,
+            type_params=[],
+        ),
+        node,
+    )
+
+
+def lambda_to_ast(function: FunctionType | MethodType) -> tuple[ast.Module, str, int, str]:
+    """Extract a file-backed lambda as a function named by its source location.
+
+    For example, ``op = lambda x: x + 1`` on line 10 yields a module containing
+    ``def lambda_10_5(x): return x + 1``.
+    """
+    filename = inspect.getfile(function)
+    lines = linecache.getlines(filename, function.__globals__)
+    if not lines:
+        raise TypeError("Cannot obtain source code for a DaCe callback lambda")
+    code = function.__code__
+    first_line = code.co_firstlineno
+    candidates = [
+        node
+        for node in ast.walk(ast.parse("".join(lines)))
+        if isinstance(node, ast.Lambda) and node.lineno == first_line
+    ]
+    if len(candidates) > 1 and sys.version_info >= (3, 11):
+        # Two lambdas can start on the same line. Python 3.11+ records the source
+        # columns for each bytecode instruction, locating the body of this lambda.
+        # Ignore instructions such as RESUME that have an empty source span.
+        positions = [
+            ((line, col), (end, end_col))
+            for line, end, col, end_col in code.co_positions()
+            if None not in (line, end, col, end_col) and (line, col) < (end, end_col)
+        ]
+        candidates = [
+            node
+            for node in candidates
+            if positions
+            and all(
+                (node.body.lineno, node.body.col_offset)
+                <= start
+                <= end
+                <= (node.body.end_lineno, node.body.end_col_offset)
+                for start, end in positions
+            )
+        ]
+        # For a lambda returning another lambda, choose the innermost match.
+        candidates.sort(key=lambda node: node.col_offset, reverse=True)
+        candidates = candidates[:1]
+    if len(candidates) != 1:
+        raise TypeError("Cannot identify the source of a DaCe callback lambda")
+    node = candidates[0]
+    definition = lambda_to_function(node, f"lambda_{first_line}_{node.col_offset}")
+    return ast.Module(body=[definition], type_ignores=[]), filename, first_line - 1, ast.unparse(definition)
 
 
 def is_constant(node: ast.AST) -> bool:
@@ -254,9 +326,10 @@ def unparse(node):
         v = StringIO()
         ExtUnparser(node, file=v)
         return v.getvalue().strip()
-    # Support for SymPy expressions
+    # Support for SymPy expressions (with DaCe's functions, such as integer division and bitwise operators)
     if isinstance(node, sympy.Basic):
-        return sympy.printing.pycode(node)
+        # DaCe's printer: it spells py_floor, CMod and the other DaCe functions so the string parses back the same
+        return symbolic.symstr(node)
     # Support for numerical constants
     if isinstance(node, (numbers.Number, numpy.bool_)):
         return str(node)
@@ -389,18 +462,27 @@ def negate_expr(node):
 
 def and_expr(node_a, node_b):
     """Generates the logical AND of two AST expressions."""
+    return _bool_expr(node_a, node_b, ast.And)
+
+
+def or_expr(node_a, node_b):
+    """Generates the logical OR of two AST expressions."""
+    return _bool_expr(node_a, node_b, ast.Or)
+
+
+def _bool_expr(node_a, node_b, op: type[ast.boolop]):
     if type(node_a) is not type(node_b):
         raise ValueError("Node types do not match")
 
     # Support for SymPy expressions
     if isinstance(node_a, sympy.Basic):
-        return sympy.And(node_a, node_b)
+        return (sympy.And if op is ast.And else sympy.Or)(node_a, node_b)
     # Support for numerical constants
     if isinstance(node_a, (numbers.Number, numpy.bool_)):
-        return str(node_a and node_b)
+        return str(node_a and node_b) if op is ast.And else str(node_a or node_b)
     # Support for strings (most likely dace.Data.Scalar names)
     if isinstance(node_a, str):
-        return f"({node_a}) and ({node_b})"
+        return f"({node_a}) {'and' if op is ast.And else 'or'} ({node_b})"
 
     from dace.properties import CodeBlock  # Avoid import loop
 
@@ -434,7 +516,7 @@ def and_expr(node_a, node_b):
         return ast.fix_missing_locations(expr_b)
     else:
         # Otherwise, create a new BoolOp with both expressions
-        newexpr = ast.Expr(value=ast.BoolOp(op=ast.And(), values=[copy_tree(expr_a), copy_tree(expr_b)]))
+        newexpr = ast.Expr(value=ast.BoolOp(op=op(), values=[copy_tree(expr_a), copy_tree(expr_b)]))
         newexpr = ast.copy_location(newexpr, expr_a)
         return ast.fix_missing_locations(newexpr)
 
@@ -581,7 +663,9 @@ class ASTFindReplace(ast.NodeTransformer):
             if isinstance(val, ast.AST):
                 new_node = ast.copy_location(val, node)
             else:
-                new_node = ast.copy_location(ast.parse(str(self.repldict[node.id])).body[0].value, node)
+                # Symbolic expressions as Python (``str`` writes some operators, such as shifts, as function calls)
+                text = symbolic.symstr(val) if isinstance(val, sympy.Basic) else str(val)
+                new_node = ast.copy_location(ast.parse(text).body[0].value, node)
             self.replace_count += 1
             return new_node
 

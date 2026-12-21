@@ -42,6 +42,10 @@ from dace.sdfg import tasklet_validation as tval
 from dace.sdfg.type_inference import infer_iteration_symbol_type, infer_types
 from dace.symbolic import issymbolic, pystr_to_symbolic
 
+#: Reserved implementation of every library node, including ones defined outside DaCe: a tasklet
+#: written by a language model (see :mod:`dace.libraries.ai`). Not stored in ``implementations``.
+AI_IMPLEMENTATION_NAME = "ai"
+
 # -----------------------------------------------------------------------------
 
 
@@ -101,6 +105,15 @@ class Node:
         key_type=str, value_type=dtypes.typeclass, category="General", desc="A set of output connectors for this node."
     )
     guid = Property(dtype=str, allow_none=False, category="(Debug)")
+    gpu_stream_id = Property(
+        dtype=int,
+        default=None,
+        allow_none=True,
+        category="Scheduling",
+        desc="GPU stream this node is scheduled on: a kernel entry, copy, library node or runtime-call tasklet, "
+        "and under the per-component strategy every node of a GPU component. None when on no stream.",
+        serialize_if=lambda node: node.gpu_stream_id is not None,
+    )
 
     def __init__(self, in_connectors=None, out_connectors=None):
         # Convert connectors to typed connectors with autodetect type
@@ -398,6 +411,7 @@ class AccessNode(Node):
         node._in_connectors = dcpy(self._in_connectors, memo=memo)
         node._out_connectors = dcpy(self._out_connectors, memo=memo)
         node._debuginfo = dcpy(self._debuginfo, memo=memo)
+        node._gpu_stream_id = self._gpu_stream_id
 
         node._guid = graph.generate_element_id(node)
 
@@ -1525,13 +1539,28 @@ class Consume:
     relationship between the input stream and the scope subgraph. The
     subgraph is scheduled to a given number of processing elements
     for processing, and they will try to pop elements from the input
-    stream until a given quiescence condition is reached."""
+    stream until a given quiescence condition is reached.
+
+    Its meaning is that of a map over the processing elements, each of which
+    loops popping chunks of up to ``chunksize`` elements from the stream (one
+    global FIFO) and running the scope on each chunk. Tasks of one processing
+    element run in sequence; tasks of different ones race like map iterations.
+    Pushes into the consumed stream from within the scope are enqueued at once
+    and may be popped by any processing element. Code generation lowers the
+    scope to that form (see ``LowerConsumeScopes``)."""
 
     # Properties
     label = Property(dtype=str, category="General", desc="Name of the consume node")
     pe_index = Property(dtype=str, category="Semantics", desc="Processing element identifier")
     num_pes = SymbolicProperty(category="Scheduling", desc="Number of processing elements", default=1)
-    condition = CodeProperty(category="Semantics", desc="Quiescence condition", allow_none=True, default=None)
+    condition = CodeProperty(
+        category="Semantics",
+        desc="Quiescence (stop) condition: a PE stops consuming as soon as it holds. If None, consumption stops "
+        "once nothing is queued and no task is running. Data the condition reads may be written by other PEs at "
+        "the same time; that read is relaxed and only decides when a PE stops.",
+        allow_none=True,
+        default=None,
+    )
     schedule = EnumProperty(
         dtype=dtypes.ScheduleType, category="Scheduling", desc="Consume schedule", default=dtypes.ScheduleType.Default
     )
@@ -1629,6 +1658,11 @@ class LibraryNode(CodeNode):
         desc="Measure execution statistics with given method",
         default=dtypes.InstrumentationType.No_Instrumentation,
     )
+
+    #: Whether the node legitimately connects containers in different storage types (e.g., a copy between
+    #: host and device, or a communication call with host control values and device buffers). Its default
+    #: schedule is then the GPU one if any container is in GPU memory, instead of a schedule conflict.
+    bridges_storage: bool = False
 
     def __init__(self, name, *args, schedule=None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -1760,9 +1794,18 @@ class LibraryNode(CodeNode):
                     # Otherwise we don't know how to expand
                     if target_implementation is None:
                         raise ValueError("No implementation or default implementation specified.")
-        if target_implementation not in self.implementations.keys():
-            raise KeyError(f"Unknown implementation for node {type(self).__name__}: {target_implementation}")
-        transformation_type = type(self).implementations[target_implementation]
+        if target_implementation == AI_IMPLEMENTATION_NAME:
+            from dace.libraries.ai.expansion import ExpandAI  # Avoid a cyclic import
+
+            transformation_type = ExpandAI.for_node_class(type(self))
+        elif target_implementation not in self.implementations.keys():
+            raise KeyError(
+                "Unknown implementation for node {}: {}. Available implementations: {}".format(
+                    type(self).__name__, target_implementation, ", ".join(sorted(self.available_implementations()))
+                )
+            )
+        else:
+            transformation_type = type(self).implementations[target_implementation]
         cfg_id = actual_state.parent_graph.cfg_id
         state_id = actual_state.block_id
         subgraph = {transformation_type._match_node: actual_state.node_id(self)}
@@ -1776,9 +1819,53 @@ class LibraryNode(CodeNode):
 
     @classmethod
     def register_implementation(cls, name, transformation_type):
-        """Register an implementation to belong to this library node type."""
+        """
+        Register an implementation to belong to this library node type.
+
+        :param name: Name of the implementation, other than the reserved ``'ai'``.
+        :param transformation_type: The ``ExpandTransformation`` subclass implementing it.
+        :raises ValueError: If ``name`` is the reserved AI implementation name.
+        """
+        if name == AI_IMPLEMENTATION_NAME:
+            raise ValueError(
+                f'"{AI_IMPLEMENTATION_NAME}" is a reserved implementation name. Register '
+                f"{transformation_type.__name__} for {cls.__name__} under a different name."
+            )
         cls.implementations[name] = transformation_type
         transformation_type._match_node = cls
+
+    @classmethod
+    def available_implementations(cls) -> set[str]:
+        """
+        :return: The registered implementations and the reserved ``'ai'`` implementation.
+        """
+        return set(cls.implementations.keys()) | {AI_IMPLEMENTATION_NAME}
+
+    def generate_prompt(self, state: "dace.sdfg.state.SDFGState") -> str:
+        """
+        Returns the prompt of the ``'ai'`` implementation for this node, to be answered with any
+        model and passed to :meth:`read_prompt_response` (see also :func:`dace.libraries.ai.generate_prompts`).
+
+        :param state: The state containing this node.
+        :return: The prompt, including the response format.
+        """
+        from dace.libraries.ai import exchange  # Avoid a cyclic import
+
+        return exchange.generate_prompt(self, state)
+
+    def read_prompt_response(self, state: "dace.sdfg.state.SDFGState", response: str) -> "Tasklet":
+        """
+        Expands this node with a reply to :meth:`generate_prompt`. The code is compile-checked, and
+        a failure raises an error.
+
+        :param state: The state containing this node.
+        :param response: The model's reply, a single JSON object.
+        :return: The tasklet that replaced this node.
+        :raises AIExpansionError: If the reply cannot be interpreted or does not compile.
+        """
+        from dace.libraries.ai import exchange  # Avoid a cyclic import
+
+        return exchange.read_prompt_response(self, state, response)
 
     @property
     def free_symbols(self) -> set[str]:

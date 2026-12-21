@@ -4,11 +4,11 @@
  **/
 
 #ifdef _WIN32
-    #include <windows.h>
-    #define DACE_EXPORTED extern "C" __declspec(dllexport)
+#include <windows.h>
+#define DACE_EXPORTED extern "C" __declspec(dllexport)
 #else
-    #include <dlfcn.h>
-    #define DACE_EXPORTED extern "C"
+#include <dlfcn.h>
+#define DACE_EXPORTED extern "C"
 #endif
 
 // Workaround (see unload_library)
@@ -24,7 +24,7 @@ DACE_EXPORTED void *load_library(const char *filename) {
     void *hLibrary = nullptr;
 
 #ifdef _WIN32
-    hLibrary = (void *)LoadLibraryW((const wchar_t*)filename);
+    hLibrary = (void *)LoadLibraryW((const wchar_t *)filename);
 #else
     hLibrary = dlopen(filename, RTLD_LOCAL | RTLD_NOW);
 #endif
@@ -40,7 +40,7 @@ DACE_EXPORTED int is_library_loaded(const char *filename) {
     void *hLibrary = nullptr;
 
 #ifdef _WIN32
-    hLibrary = (void *)GetModuleHandleW((const wchar_t*)filename);
+    hLibrary = (void *)GetModuleHandleW((const wchar_t *)filename);
 #else
     hLibrary = dlopen(filename, RTLD_LOCAL | RTLD_NOW | RTLD_NOLOAD);
 #endif

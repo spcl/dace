@@ -11,7 +11,7 @@ from typing import Any, Optional
 import networkx as nx
 
 import dace.sdfg.nodes
-from dace import config, dtypes
+from dace import config, dtypes, symbolic
 from dace import data as dt
 from dace import memlet as mm
 from dace import subsets as sbs
@@ -676,6 +676,9 @@ def canonicalize_memlet_trees_of_scope_node(
     modified_memlet = 0
     for outer_edge in outer_edges:
         outer_edge_connector = get_outer_edge_connector(outer_edge)
+        if outer_edge_connector is None:
+            # An empty Memlet (e.g., an ordering dependency) is not part of a Memlet tree.
+            continue
         if may_have_dynamic_map_range and (not outer_edge_connector.startswith(outer_prefix)):
             continue
         assert outer_edge_connector.startswith(outer_prefix)
@@ -1044,6 +1047,8 @@ def is_array_stream_view(sdfg: SDFG, dfg: SDFGState, node: nd.AccessNode):
     # Special case: stream can be represented as a view of an array
     if (len(all_source_paths) > 0 and len(sink_paths) == 1) or (len(all_sink_paths) > 0 and len(source_paths) == 1):
         # TODO: What about a source path?
+        if not sink_paths:
+            return False  # E.g., a stream that is filled from an array and consumed by code in the same state
         arrnode = sink_paths[0]
         # Only works if the stream itself is not an array of streams
         if list(node.desc(sdfg).shape) == [1]:
@@ -1362,16 +1367,9 @@ def weakly_connected_component(dfg, node_in_component: Node) -> StateSubgraphVie
         if node in seen:
             continue
         seen.add(node)
+        # Follow edges in both directions, so that, e.g., the other inputs of a successor are included
         to_search.extend(dfg.successors(node))
-    to_search = [node_in_component]
-    seen.remove(node_in_component)
-    while to_search:
-        node = to_search.pop()
-        if node in seen:
-            continue
-        seen.add(node)
-        for succ in dfg.predecessors(node):
-            to_search.append(succ)
+        to_search.extend(dfg.predecessors(node))
     subgraph = StateSubgraphView(dfg, seen)
     return subgraph
 
@@ -1792,14 +1790,25 @@ def load_precompiled_sdfg(*args, **kwargs) -> csdfg.CompiledSDFG:
     return sdfg_compiler.load_precompiled_sdfg(*args, **kwargs)
 
 
+class DistributedCompilationError(RuntimeError):
+    """Compiling or loading an SDFG failed on another rank of a :func:`distributed_compile`."""
+
+
 def distributed_compile(sdfg: SDFG | None, comm, *, validate: bool = True) -> csdfg.CompiledSDFG:
     """
     Compiles an SDFG in rank 0 of MPI communicator ``comm``. Then, the compiled SDFG is loaded in all other ranks.
 
+    Every rank raises if any rank fails: rank 0 to compile, or another rank to load. A rank that holds an SDFG checks
+    that it is the one rank 0 compiled (rank-dependent programs, e.g., with the rank as a constant, cannot share a
+    build).
+
     :param sdfg: SDFG to be compiled. Ranks other than 0 only load, and may pass ``None``.
-    :param comm: MPI communicator. ``Intracomm`` is the base mpi4py communicator class.
+    :param comm: MPI communicator. ``Intracomm`` is the base mpi4py communicator class. Only ``Get_rank``, ``bcast``
+                 and ``allgather`` are used, so any object with these methods works.
     :param validate: If True, validates the SDFG prior to generating code.
     :return: Compiled SDFG.
+    :raises DistributedCompilationError: On the ranks that succeeded, if another rank failed. A rank that failed
+                                         raises its own error.
     :note: This method can be used only if the module mpi4py is installed.
     :note: Only rank 0 builds, so a rank holding the SDFG is pinned to rank 0's folder.
     :todo: Relocate this function to `dace.codegen.compiler`.
@@ -1807,25 +1816,69 @@ def distributed_compile(sdfg: SDFG | None, comm, *, validate: bool = True) -> cs
 
     rank = comm.Get_rank()
     func = None
-    folder = None
+    error = None
+    root_outcome = None
 
     # Rank 0 compiles SDFG.
     if rank == 0:
-        func = sdfg.compile(validate=validate)
-        folder = sdfg.build_folder
+        try:
+            digest = sdfg.hash_sdfg()
+            func = sdfg.compile(validate=validate)
+            root_outcome = (sdfg.build_folder, digest, None)
+        except Exception as ex:
+            error = ex
+            root_outcome = (None, None, f"{type(ex).__name__}: {ex}")
 
-    # Broadcasts build folder.
-    folder = comm.bcast(folder, root=0)
-    if sdfg is not None:
-        sdfg.build_folder = folder
+    # Broadcasts build folder (or the error).
+    folder, digest, root_error = comm.bcast(root_outcome, root=0)
+    if root_error is not None:
+        if error is not None:
+            raise error
+        raise DistributedCompilationError(f"Compilation failed on rank 0: {root_error}")
 
     # Loads compiled SDFG.
     if rank > 0:
-        func = sdfg_compiler.load_precompiled_sdfg(folder)
+        try:
+            if sdfg is not None:
+                if sdfg.hash_sdfg() != digest:
+                    raise ValueError(f"The SDFG {sdfg.name} differs from the SDFG that rank 0 compiled")
+                sdfg.build_folder = folder
+            func = sdfg_compiler.load_precompiled_sdfg(folder)
+        except Exception as ex:
+            error = ex
 
-    comm.Barrier()
+    # Every rank learns whether every rank succeeded.
+    outcomes = comm.allgather(None if error is None else f"{type(error).__name__}: {error}")
+    if error is not None:
+        raise error
+    failures = [(r, outcome) for r, outcome in enumerate(outcomes) if outcome is not None]
+    if failures:
+        details = "\n".join(f"  rank {r}: {outcome}" for r, outcome in failures)
+        raise DistributedCompilationError(f"Loading the compiled SDFG failed on other ranks:\n{details}")
 
     return func
+
+
+def data_bound_symbols(sdfg: SDFG) -> set[str]:
+    """
+    Returns the symbols of ``sdfg`` that the enclosing SDFGs bind to data, through the symbol mapping of its nested SDFG
+    node (e.g., ``{'N': N_scalar}`` for a scalar container ``N_scalar``). Inlining ``sdfg`` replaces such a symbol by
+    its binding, so a value that reads one depends on data, and a subset or tasklet that names one would then name the
+    container.
+
+    :param sdfg: The SDFG to inspect.
+    :return: The names of the data-bound symbols of ``sdfg``. Empty for a top-level SDFG.
+    """
+    node = sdfg.parent_nsdfg_node
+    parent = sdfg.parent_sdfg
+    if node is None or parent is None:
+        return set()
+    outer = parent.arrays.keys() | data_bound_symbols(parent)
+    return {
+        sym
+        for sym, value in node.symbol_mapping.items()
+        if (symbolic.free_symbols_and_functions(value) | set(symbolic.arrays(value))) & outer
+    }
 
 
 def get_next_nonempty_states(sdfg: SDFG, state: SDFGState) -> set[SDFGState]:
@@ -1888,8 +1941,9 @@ def is_nonfree_sym_dependent(node: nd.AccessNode, desc: dt.Data, state: SDFGStat
     """
     if isinstance(desc, (dt.View)):
         # Views can be non-free symbol dependent due to the adjacent edges.
+        # None for an orphaned view, which has no edge-side dependency to check
         e = get_view_edge(state, node)
-        if e.data:
+        if e is not None and e.data:
             src_subset = e.data.get_src_subset(e, state)
             dst_subset = e.data.get_dst_subset(e, state)
             free_symbols = set()
@@ -2266,7 +2320,7 @@ def make_dynamic_map_inputs_unique(sdfg: SDFG):
                     for e in state.in_edges(node):
                         if not e.dst_conn.startswith("IN_"):
                             if e.dst_conn in dynamic_map_inputs:
-                                new_name = dt.find_new_name(e.dst_conn, dynamic_map_inputs)
+                                new_name = dace.utils.find_new_name(e.dst_conn, dynamic_map_inputs)
                                 dynamic_map_inputs.add(new_name)
                                 repl_dict[e.dst_conn] = new_name
                                 e._dst_conn = new_name
@@ -2496,14 +2550,18 @@ def get_control_flow_block_dominators(
 
 def set_nested_sdfg_parent_references(sdfg: SDFG):
     """
-    Sets the parent_sdfg attribute for all NestedSDFGs recursively.
+    Sets the parent_sdfg attribute for all NestedSDFGs recursively, and rebuilds the CFG list once.
     """
     sdfg.reset_cfg_list()
+    point_nested_sdfgs_at_their_parents(sdfg)
+
+
+def point_nested_sdfgs_at_their_parents(sdfg: SDFG):
     for state in sdfg.states():
         for node in state.nodes():
             if isinstance(node, NestedSDFG):
                 node.sdfg.parent_sdfg = sdfg
-                set_nested_sdfg_parent_references(node.sdfg)
+                point_nested_sdfgs_at_their_parents(node.sdfg)
 
 
 def get_used_data(

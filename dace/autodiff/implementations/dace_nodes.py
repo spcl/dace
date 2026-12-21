@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Class for defining the reversal of pure SDFG nodes: AccessNode, Tasklet, MapEntry/Exit, NestedSDFG
 Each method should return a tuple (reversed_node, BackwardResult)
@@ -20,7 +20,7 @@ from dace import dtypes
 
 # Autodiff imports
 from dace.autodiff.base_abc import AutoDiffException, BackwardResult
-from dace.data import Reference, Structure, find_new_name
+from dace.data import Reference, Structure
 from dace.sdfg import SDFGState, nodes
 
 if TYPE_CHECKING:
@@ -57,9 +57,9 @@ class DaceNodeBackwardImplementations:
         inputs = {backward_result.given_grad_names[name] for name in sorted(given_gradients)}
         # loop through the arrays that we need from the forward pass
         for name, desc in sorted(backward_input_arrays.items()):
-            # if the name is not already passed to the reverse SDFG node ...
-            if name not in required_gradients and name not in node.in_connectors:
-                # ... this array needs to be forwarded out of the forward SDFG (i.e. it is an intermediate value)
+            # Existing inputs and outputs can be read through the parent SDFG.
+            if name not in node.in_connectors and name not in node.out_connectors:
+                # Expose an internal intermediate to the backward pass.
                 # 1) add it to the current SDFG, and to self.bwd_engine.backward_input_arrays
                 # 2) add an out connector to the forward nested SDFG, add a write node to the current state, and an edge
                 #    from the output to there
@@ -72,7 +72,7 @@ class DaceNodeBackwardImplementations:
                 #     continue
 
                 # (1)
-                new_name = find_new_name(name + "_forwarded", self.bwd_engine.sdfg.arrays)
+                new_name = dace.utils.find_new_name(name + "_forwarded", self.bwd_engine.sdfg.arrays)
                 if new_name in self.bwd_engine.sdfg.arrays or new_name in self.bwd_engine.backward_input_arrays:
                     raise AutoDiffException(f"Attempted to create array with name '{new_name}', but it already existed")
 
@@ -101,9 +101,7 @@ class DaceNodeBackwardImplementations:
                         memlet=self.bwd_engine.backward_sdfg.make_array_memlet(new_name),
                     )
                 )
-                inputs.add(name)
-            else:
-                inputs.add(name)
+            inputs.add(name)
 
         outputs = {backward_result.required_grad_names[name] for name in required_gradients}
 
@@ -127,7 +125,7 @@ class DaceNodeBackwardImplementations:
         for conn in nsdfg.in_connectors.keys():
             if conn in nsdfg.sdfg.symbols:
                 # We need to add a new symbol and create a mapping
-                new_symbol = find_new_name(conn, nsdfg.sdfg.symbols)
+                new_symbol = dace.utils.find_new_name(conn, nsdfg.sdfg.symbols)
                 nsdfg.sdfg.add_symbol(new_symbol, nsdfg.sdfg.symbols[conn])
                 nsdfg.sdfg.replace(conn, new_symbol)
                 nsdfg.symbol_mapping[new_symbol] = conn
@@ -181,21 +179,8 @@ class DaceNodeBackwardImplementations:
         required_gradients: list[str],
     ) -> tuple[nodes.Node, BackwardResult]:
 
-        required_grad_names = {n: ad_utils.invert_map_connector(n) for n in required_gradients}
-        given_grad_names = {n: ad_utils.invert_map_connector(n) for n in given_gradients}
-        result = BackwardResult(required_grad_names=required_grad_names, given_grad_names=given_grad_names)
         rev = nodes.MapExit(self.bwd_engine.reverse_map[node.map])
-
-        for _, conn in sorted(given_grad_names.items()):
-            added = rev.add_in_connector(conn)
-            assert added
-
-        for _, conn in sorted(required_grad_names.items()):
-            added = rev.add_out_connector(conn)
-            assert added
-
-        backward_state.add_node(rev)
-        return rev, result
+        return self._add_reverse_map_node(backward_state, rev, given_gradients, required_gradients)
 
     def _reverse_MapExit(
         self,
@@ -206,30 +191,29 @@ class DaceNodeBackwardImplementations:
         required_gradients: list[str],
     ):
         self.bwd_engine.reverse_map[node.map] = copy.deepcopy(node.map)
-
         rev = nodes.MapEntry(self.bwd_engine.reverse_map[node.map])
-        for conn in sorted(node.in_connectors):
+        return self._add_reverse_map_node(backward_state, rev, given_gradients, required_gradients)
+
+    @staticmethod
+    def _add_reverse_map_node(
+        backward_state: SDFGState,
+        rev: nodes.MapEntry | nodes.MapExit,
+        given_gradients: list[str],
+        required_gradients: list[str],
+    ) -> tuple[nodes.Node, BackwardResult]:
+        """Both ends of the reversed map carry only connectors on differentiated paths."""
+        result = BackwardResult(
+            required_grad_names={n: ad_utils.invert_map_connector(n) for n in required_gradients},
+            given_grad_names={n: ad_utils.invert_map_connector(n) for n in given_gradients},
+        )
+        for conn in sorted(result.given_grad_names.values()):
             added = rev.add_in_connector(conn)
             assert added
-
-        for conn in sorted(node.out_connectors):
+        for conn in sorted(result.required_grad_names.values()):
             added = rev.add_out_connector(conn)
             assert added
-
         backward_state.add_node(rev)
-        # fmt: off
-        return (
-            rev,
-            BackwardResult(required_grad_names={
-                n: ad_utils.invert_map_connector(n)
-                for n in required_gradients
-            },
-                given_grad_names={
-                    n: ad_utils.invert_map_connector(n)
-                    for n in given_gradients
-                }),
-        )
-        # fmt: on
+        return rev, result
 
     def _reverse_Tasklet(
         self,
@@ -389,7 +373,7 @@ class DaceNodeBackwardImplementations:
             if len(required_gradients) == 0:
                 # for this we need to assing a zero to the gradient output
                 # pick a name for the input gradient
-                rev_input_grad_name = find_new_name(output_conn + "_gradient", rev_inputs)
+                rev_input_grad_name = dace.utils.find_new_name(output_conn + "_gradient", rev_inputs)
                 result.given_grad_names[output_conn] = rev_input_grad_name
 
                 # zero out the gradient
@@ -403,7 +387,7 @@ class DaceNodeBackwardImplementations:
 
                 if inp not in result.required_grad_names:
                     # pick a name for the gradient
-                    rev_output_grad_name = find_new_name(inp + "_gradient", rev_outputs)
+                    rev_output_grad_name = dace.utils.find_new_name(inp + "_gradient", rev_outputs)
                     result.required_grad_names[inp] = rev_output_grad_name
                     rev_outputs.add(rev_output_grad_name)
                 else:
@@ -443,7 +427,7 @@ class DaceNodeBackwardImplementations:
 
                 if output_conn not in result.given_grad_names:
                     # pick a name for the input gradient
-                    rev_input_grad_name = find_new_name(output_conn + "_gradient", rev_inputs)
+                    rev_input_grad_name = dace.utils.find_new_name(output_conn + "_gradient", rev_inputs)
                     result.given_grad_names[output_conn] = rev_input_grad_name
                 else:
                     rev_input_grad_name = result.given_grad_names[output_conn]

@@ -1,4 +1,4 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Scalar to symbol promotion functionality."""
 
 import ast
@@ -11,7 +11,7 @@ import numpy as np
 
 import dace
 from dace import data as dt
-from dace import dtypes, nodes, subsets, symbolic
+from dace import dtypes, nodes, subsets, symbolic, utils
 from dace import memlet as mm
 from dace import properties as props
 from dace import sdfg as sd
@@ -288,8 +288,10 @@ def find_promotable_scalars(sdfg: sd.SDFG, transients_only: bool = True, integer
 
     # Filter out non-integral symbols that do not appear in inter-state edges
     interstate_symbols = set()
+    interstate_assigned = set()
     for edge in sdfg.all_interstate_edges():
         interstate_symbols |= edge.data.free_symbols
+        interstate_assigned |= edge.data.assignments.keys()
     for reg in sdfg.all_control_flow_regions():
         interstate_symbols |= reg.used_symbols(all_symbols=True, with_contents=False)
     for candidate in candidates - interstate_symbols:
@@ -298,6 +300,10 @@ def find_promotable_scalars(sdfg: sd.SDFG, transients_only: bool = True, integer
 
     # Only keep candidates that were found in SDFG
     candidates &= candidates_seen | interstate_symbols
+    # A transient that nothing writes has no value to promote: promoting it would add an undefined free symbol
+    candidates -= {
+        c for c in candidates if sdfg.arrays[c].transient and c not in candidates_seen and c not in interstate_assigned
+    }
 
     return candidates
 
@@ -425,7 +431,7 @@ class TaskletIndirectionPromoter(ast.NodeTransformer):
         node = self.generic_visit(node)
         node_name = astutils.rname(node)
         if node_name in self.in_edges:
-            new_name = dt.find_new_name(node_name, self.connector_names)
+            new_name = utils.find_new_name(node_name, self.connector_names)
             self.connector_names.add(new_name)
 
             subset = self._get_requested_range(node, self.in_edges[node_name].subset)
@@ -436,7 +442,7 @@ class TaskletIndirectionPromoter(ast.NodeTransformer):
             else:
                 self.do_not_remove.add(node_name)
         elif node_name in self.out_edges:
-            new_name = dt.find_new_name(node_name, self.connector_names)
+            new_name = utils.find_new_name(node_name, self.connector_names)
             self.connector_names.add(new_name)
 
             subset = self._get_requested_range(node, self.out_edges[node_name].subset)
@@ -477,24 +483,14 @@ def _handle_connectors(
             node.add_in_connector(cname)
         else:
             node.add_out_connector(cname)
-        # Add new edge
+        # Add new edge (an update keeps its write-conflict resolution, and a dynamic access stays dynamic)
         orig_edge = orig_edges[orig]
+        memlet = mm.Memlet(data=orig_edge.data.data, subset=subset, wcr=orig_edge.data.wcr)
+        memlet.dynamic = orig_edge.data.dynamic
         if in_edges:
-            state.add_edge(
-                orig_edge.src,
-                orig_edge.src_conn,
-                orig_edge.dst,
-                cname,
-                mm.Memlet(data=orig_edge.data.data, subset=subset),
-            )
+            state.add_edge(orig_edge.src, orig_edge.src_conn, orig_edge.dst, cname, memlet)
         else:
-            state.add_edge(
-                orig_edge.src,
-                cname,
-                orig_edge.dst,
-                orig_edge.dst_conn,
-                mm.Memlet(data=orig_edge.data.data, subset=subset),
-            )
+            state.add_edge(orig_edge.src, cname, orig_edge.dst, orig_edge.dst_conn, memlet)
     # Remove connectors and edges
     conns_to_remove = {v[0] for v in mapping.values()} - ignore
     for conn in conns_to_remove:
@@ -685,6 +681,10 @@ def remove_scalar_reads(sdfg: sd.SDFG, array_names: dict[str, str]):
 
                         # Set symbol mapping
                         dst.sdfg.remove_data(e.dst_conn, validate=False)
+                        # The remaining uses of the scalar's name are symbolic (e.g., in the symbol mapping of an
+                        # SDFG nested further, or in a memlet): they now refer to the symbol
+                        if e.dst_conn != tmp_symname:
+                            dst.sdfg.replace_dict({e.dst_conn: tmp_symname}, replace_keys=False)
                         dst.remove_in_connector(e.dst_conn)
                         dst.sdfg.symbols[tmp_symname] = sdfg.arrays[node.data].dtype
                         dst.symbol_mapping[tmp_symname] = symname
@@ -827,6 +827,7 @@ class ScalarToSymbolPromotion(passes.Pass):
             state.remove_nodes_from([n for n in scalar_nodes if len(state.all_edges(n)) == 0])
 
         # Step 5: Data descriptor management
+        new_local_symbols: set[str] = set()
         for scalar in to_promote:
             desc = sdfg.arrays[scalar]
             sdfg.remove_data(scalar, validate=False)
@@ -834,6 +835,8 @@ class ScalarToSymbolPromotion(passes.Pass):
             # do not re-add the symbol
             if scalar not in sdfg.symbols:
                 sdfg.add_symbol(scalar, desc.dtype)
+                if desc.transient:
+                    new_local_symbols.add(scalar)
 
         # Step 6: Inter-state edge cleanup
         cleanup_re = {s: re.compile(rf"\b{re.escape(s)}\[.*?\]") for s in to_promote}
@@ -866,6 +869,19 @@ class ScalarToSymbolPromotion(passes.Pass):
 
         # Step 7: Indirection
         remove_symbol_indirection(sdfg)
+
+        # Step 8: A promoted transient that some read may reach unassigned (e.g., written and read under the same
+        # condition) would be a free symbol, i.e., a new argument of the SDFG. Such a read sees an undefined value
+        # anyway, so give the symbol an initial value on entry instead.
+        if new_local_symbols:
+            unassigned = new_local_symbols & {str(s) for s in sdfg.free_symbols}
+            if unassigned:
+                sdfg.add_state_before(
+                    sdfg.start_block,
+                    "init_promoted_scalars",
+                    is_start_block=True,
+                    assignments=dict.fromkeys(sorted(unassigned), "0"),
+                )
 
         return to_promote or None
 
