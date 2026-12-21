@@ -689,7 +689,8 @@ ufuncs = dict(
         operator=None,
         inputs=["__in1", "__in2"],
         outputs=["__out"],
-        code="__out = max(__in1, __in2)",
+        # max already selects the right operand when its comparison is unordered.
+        code="__out = __in1 if isnan(__in1) else max(__in1, __in2)",
         reduce="lambda a, b: max(a, b)",
         initial=-np.inf,
     ),  # np.maximum.identity is None

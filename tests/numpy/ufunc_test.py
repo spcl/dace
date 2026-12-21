@@ -933,10 +933,14 @@ def test_ufunc_maximum_ff(A: dace.float32[10], B: dace.float32[10]):
     return np.maximum(A, B)
 
 
-@compare_numpy_output(check_dtype=True, expect_div_by_zero=True)
-def test_ufunc_maximum_nan_ff(A: dace.float32[10], B: dace.float32[10]):
-    C = np.true_divide(A, 0)
-    return np.maximum(C, B)
+def test_ufunc_maximum_nan_ff() -> None:
+    @dace.program
+    def maximum(A: dace.float32[5], B: dace.float32[5]):
+        return np.maximum(A, B)
+
+    a = np.array([np.nan, 2, np.nan, 1, 3], dtype=np.float32)
+    b = np.array([2, np.nan, np.nan, 3, 1], dtype=np.float32)
+    np.testing.assert_array_equal(maximum(a, b), np.maximum(a, b))
 
 
 @compare_numpy_output(check_dtype=True)
