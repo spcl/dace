@@ -189,6 +189,26 @@ def test_block_strided_accumulates_per_thread():
     assert np.allclose(cp.asnumpy(norms), np.stack([(A * A).sum(axis=1), (B * B).sum(axis=1)], axis=1))
 
 
+@pytest.mark.gpu
+@pytest.mark.new_gpu_codegen_only
+def test_block_strided_maps_accumulate_then_reduce_over_the_block():
+    """The experimental generator accumulates in the same registers, and reduces them over the block."""
+    sdfg = two_norms.to_sdfg(simplify=True)
+    _to_gpu(sdfg, ["i"], [64, 1, 1])
+    _mark_strided(sdfg, ["j"])
+    code = _code(sdfg)
+    assert "sums_acc[" in code
+    assert "gpucub::BlockReduce<" in code and code.count("reduce_atomic(") == 1
+
+    import cupy as cp  # Only GPU tests use CuPy
+
+    rng = np.random.default_rng(5)
+    A, B = rng.random((20, WIDTH)), rng.random((20, WIDTH))
+    norms = cp.zeros((20, 2))
+    sdfg(A=cp.asarray(A), B=cp.asarray(B), norms=norms, N=20)
+    assert np.allclose(cp.asnumpy(norms), np.stack([(A * A).sum(axis=1), (B * B).sum(axis=1)], axis=1))
+
+
 @dace.program
 def strided_bins(A: dace.float64[N, WIDTH], bins: dace.float64[N, 4]):
     for i in dace.map[0:N]:
@@ -262,6 +282,7 @@ if __name__ == "__main__":
     test_block_strided_dynamic_range()
     test_block_strided_moves_arrays_per_thread()
     test_block_strided_accumulates_per_thread()
+    test_block_strided_maps_accumulate_then_reduce_over_the_block()
     test_block_strided_moving_updates()
     test_grid_strided_map()
     test_grid_strided_map_is_refused_by_the_experimental_generator()

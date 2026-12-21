@@ -2439,7 +2439,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         redtype = operations.detect_reduction_type(memlet.wcr)
         # Enclosing GPU block fold accumulates into a register partial drained once per block.
         cover = self._gpu_block_reduction_covered.get(memlet.data)
-        if cover is not None and cover["sdfg"] is sdfg:
+        if cover is not None and cover["sdfg"] is sdfg and cover["redtype"] == redtype:
             slot = gpu_block_reduction_write_slot(
                 memlet.subset, cover["base"], cover["m"], sdfg.arrays[memlet.data].strides
             )
