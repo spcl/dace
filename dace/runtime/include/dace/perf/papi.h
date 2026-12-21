@@ -366,15 +366,12 @@ namespace dace {
                     std::copy(event_override, event_override + sizeof...(events), event_tags);
                 }
                 std::string entry_name = "papi_entry";
-                const char *counter_name = nullptr;
 
                 if (m_flags == ValueSetType::Default || m_flags == ValueSetType::Copy) {
                     entry_name += " (" + std::to_string(m_nodeid) + ", " + std::to_string(m_coreid) + ", " +
                                   std::to_string(m_iteration) + ", " + std::to_string((int)m_flags) + ") ";
-                    counter_name = entry_name.c_str();
                 } else if (m_flags == ValueSetType::OverheadComp) {
                     entry_name = "papi_overhead";
-                    counter_name = entry_name.c_str();
                 } else if (m_flags == ValueSetType::marker_section_start) {
                     entry_name = "papi_section_start (node " + std::to_string(m_nodeid) + ", core " +
                                  std::to_string(m_coreid) + ") ";
