@@ -37,6 +37,7 @@ from dace.transformation.interstate.loop_to_map import (
     read_before_written,
 )
 from dace.transformation.passes.analysis import smt_dependence
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.pipeline import CanonicalizationPipeline
 from dace.transformation.passes.parallelization import parallelize_loops
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
@@ -1589,6 +1590,51 @@ def test_a_bitonic_stage_lifts_under_its_while_condition():
     assert np.array_equal(key, expected)
 
 
+def row_reduction_then_copy() -> dace.SDFG:
+    n, m = dace.symbol("N"), dace.symbol("M")
+    sdfg = dace.SDFG("nested_row_reduction")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_array("A", [n, m], dace.float64)
+    sdfg.add_array("out", [n], dace.float64)
+    sdfg.add_array("acc", [n, 1], dace.float64, transient=True)
+    rows = LoopRegion("rows", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(rows, is_start_block=True)
+    init = rows.add_state("init", is_start_block=True)
+    zero = init.add_tasklet("zero", {}, {"__out"}, "__out = 0.0")
+    init.add_edge(zero, "__out", init.add_write("acc"), None, dace.Memlet("acc[i, 0]"))
+    cols = LoopRegion("cols", "k < M", "k", "k = 0", "k = k + 1")
+    rows.add_node(cols)
+    rows.add_edge(init, cols, dace.InterstateEdge())
+    body = cols.add_state("body", is_start_block=True)
+    add = body.add_tasklet("add", {"__old": None, "__val": None}, {"__out": None}, "__out = __old + __val")
+    body.add_edge(body.add_read("acc"), None, add, "__old", dace.Memlet("acc[i, 0]"))
+    body.add_edge(body.add_read("A"), None, add, "__val", dace.Memlet("A[i, k]"))
+    body.add_edge(add, "__out", body.add_write("acc"), None, dace.Memlet("acc[i, 0]"))
+    copy = LoopRegion("copy", "j < N", "j", "j = 0", "j = j + 1")
+    sdfg.add_node(copy)
+    sdfg.add_edge(rows, copy, dace.InterstateEdge())
+    state = copy.add_state("copy", is_start_block=True)
+    cp = state.add_tasklet("cp", {"__in": None}, {"__out": None}, "__out = __in")
+    state.add_edge(state.add_read("acc"), None, cp, "__in", dace.Memlet("acc[j, 0]"))
+    state.add_edge(cp, "__out", state.add_write("out"), None, dace.Memlet("out[j]"))
+    sdfg.reset_cfg_list()
+    return sdfg
+
+
+def test_reduce_updates_inside_a_lifted_row_keeps_every_row():
+    """The WCR boundary rewrite must re-prove the connector it buffers is the single accumulator element."""
+    sdfg = row_reduction_then_copy()
+    reducing = ParallelizeLoops()
+    reducing.reduce_updates = True
+    assert reducing.apply_pass(sdfg, {}) == 3
+    NormalizeWCR().apply_pass(sdfg, {})
+    a = np.arange(12.0, dtype=np.float64).reshape(4, 3).copy()
+    out = np.zeros(4)
+    sdfg(A=a, out=out, N=4, M=3)
+    assert np.allclose(out, a.sum(axis=1))
+
+
 def nest_in_loop() -> tuple[dace.SDFG, LoopRegion, dace.SDFG, dace.SDFGState, nodes.NestedSDFG]:
     """``for i: A[i] = B[i]``, the copy done in a nested SDFG."""
     n = dace.symbol("n")
@@ -1725,4 +1771,5 @@ if __name__ == "__main__":
     test_two_writes_kept_apart_only_by_an_inner_iterator_stay_a_loop()
     test_a_read_sharing_an_index_that_moves_inside_the_iteration_stays_a_loop()
     test_a_bitonic_stage_lifts_under_its_while_condition()
+    test_reduce_updates_inside_a_lifted_row_keeps_every_row()
     test_forgetting_a_nest_drops_the_body_facts_of_the_loop_around_it()

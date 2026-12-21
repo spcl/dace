@@ -768,6 +768,16 @@ def test_a_plain_boundary_over_many_elements_keeps_the_elements_no_iteration_wro
     assert acc.tolist() == [6.0, 7.0, 8.0, 9.0]
 
 
+def test_a_plain_boundary_naming_one_element_of_a_larger_connector_keeps_the_other_elements():
+    """The whole-connector buffer is also wrong when the boundary names one element of a larger connector."""
+    sdfg = _map_over_nested_wcr(4, "i", "acc[i]", "lambda a, b: a + b")
+    assert NormalizeWCR().apply_pass(sdfg, {}) is None
+    assert not any(name.startswith("_nnr_") for name in sdfg.arrays)
+    acc = np.full(4, 5.0)
+    sdfg(x=np.arange(1.0, 5.0), acc=acc)
+    assert acc.tolist() == [6.0, 7.0, 8.0, 9.0]
+
+
 def test_a_wcr_leaving_an_inner_map_stays_seeded():
     """Only the last edge of a write through an inner map could drop its WCR; the rest accumulate into the buffer."""
     sdfg = dace.SDFG("inner_map_wcr_" + uuid.uuid4().hex[:8])

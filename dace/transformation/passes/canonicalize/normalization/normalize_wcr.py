@@ -215,11 +215,9 @@ class NormalizeWCR(ppl.Pass):
             return False
         if out_edge.data.wcr is not None and _op_from_wcr(out_edge.data.wcr) != op:
             return False
-        # The rewrite buffers the whole connector per iteration; a frontend connector is the outer container, so
-        # only a single-element one is the accumulator itself. A plain boundary naming one element still says which.
-        if symbolic.equal(oc_desc.total_size, 1) is not True and (
-            out_edge.data.wcr is not None or out_edge.data.subset.num_elements() != 1
-        ):
+        # The rewrite buffers the whole connector per iteration, so a multi-element connector with a plain boundary
+        # naming one element would copy back the elements its iteration never wrote.
+        if symbolic.equal(oc_desc.total_size, 1) is not True:
             return False
 
         # (c) The map-level private buffer mirrors `oc`'s inner descriptor. If that
