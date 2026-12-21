@@ -16,6 +16,7 @@ import sympy
 from ordered_set import OrderedSet
 
 from dace import Memlet, data, properties, subsets, symbolic
+from dace.frontend.python import astutils
 from dace.sdfg import SDFG, nodes, propagation
 from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.analysis import cfg as cfg_analysis
@@ -27,6 +28,7 @@ from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_
 from dace.transformation.passes.canonicalize.guards import attached
 from dace.transformation.passes.loop_fission import single_compute_state
 from dace.transformation.passes.loop_specialization import specialize_loop_under_relations
+from dace.transformation.passes.parallelization.contracts.guarded_scatter import resolve_staged_scalar_source
 from dace.transformation.passes.parallelization.facts import SolverFacts
 from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
 
@@ -120,6 +122,21 @@ def array_sourced_symbols(sdfg: SDFG) -> set[str]:
                 sourced.add(lhs)
                 changed = True
     return sourced
+
+
+def loop_bindings(sdfg: SDFG, loop: LoopRegion) -> dict[str, str | None]:
+    """The interstate bindings of ``sdfg`` plus each scalar ``loop`` fills once, from ``arr[f(loop_var)]``: a guard
+    reads that scalar where the frontend's symbol read the same element, so both resolve to the read."""
+    bindings = consistent_bindings(sdfg)
+    writes = [node.data for state in loop.states() for node in state.data_nodes() if is_written(state, node)]
+    for name in OrderedSet(writes):
+        if writes.count(name) != 1 or not isinstance(sdfg.arrays[name], data.Scalar):
+            continue
+        source = resolve_staged_scalar_source(name, loop, sdfg)
+        if source is not None:
+            array, dims = source
+            bindings[name] = f"{array}[{', '.join(astutils.unparse(dim) for dim in dims)}]"
+    return bindings
 
 
 def written_data(loop: LoopRegion) -> set[str]:
@@ -318,7 +335,7 @@ class BreakAntiDependence(ppl.Pass):
         ivar = loop.loop_variable
         guard = cfg_analysis.collect_enclosing_conditions(read_state, stop=loop)
         if bindings is None:
-            bindings = consistent_bindings(sdfg)
+            bindings = loop_bindings(sdfg, loop)
         exprs = [resolve_bindings(e, sdfg, expand_data_reads=True, bindings=bindings) for e in (rb, wb, guard)]
         for e in exprs:
             if ({str(sym) for sym in as_basic(e).free_symbols} - {ivar}) & internal_syms:
@@ -578,7 +595,7 @@ class BreakAntiDependence(ppl.Pass):
                     c = self.dep_class(r, w, loop.loop_variable, loop=loop, sdfg=sdfg, iedge_subs=iedge_subs)
                     if c[0] == "complex":
                         if bindings is None and have_z3:
-                            bindings, loop_bounds = consistent_bindings(sdfg), _smt_loop_bounds(loop)
+                            bindings, loop_bounds = loop_bindings(sdfg, loop), _smt_loop_bounds(loop)
                         c = self._smt_dep_class(
                             r,
                             w,
@@ -711,7 +728,7 @@ class BreakAntiDependence(ppl.Pass):
                             kind = self.dep_class(rs, w, ivar, loop=loop, sdfg=sdfg, iedge_subs=iedge_subs)[0]
                             if kind == "complex":
                                 if bindings is None and have_z3:
-                                    bindings, loop_bounds = consistent_bindings(sdfg), _smt_loop_bounds(loop)
+                                    bindings, loop_bounds = loop_bindings(sdfg, loop), _smt_loop_bounds(loop)
                                 kind = self._smt_dep_class(
                                     rs,
                                     w,
