@@ -60,6 +60,51 @@ M = dace.symbol("M", dtype=dace.int64)
 
 
 @dace.program
+def compact_every_third(run: dace.float64[N], packed: dace.float64[N], c: dace.int64[1]):
+    j = 0
+    for i in range(N):
+        if i % 3 == 0:
+            packed[j] = run[i]
+            j = j + 1
+    c[0] = j
+
+
+@dace.program
+def compact_block(block: dace.float64[N], s: dace.float64[N], packed: dace.float64[N], c: dace.int64[1]):
+    j = 0
+    for i in range(N):
+        if block[i] > 0.0:
+            packed[j] = block[i] * s[i]
+            j = j + 1
+    c[0] = j
+
+
+def chunked_result(program, inputs: dict[str, np.ndarray], n: int) -> np.ndarray:
+    sdfg = program.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    finalize_for_target(sdfg, "cpu", validate=True)
+    assert any(name.startswith("compaction_counts") for name in sdfg.arrays)
+    packed, c = np.zeros(n), np.zeros(1, dtype=np.int64)
+    sdfg(**inputs, packed=packed, c=c, N=n)
+    return packed[: int(c[0])]
+
+
+def test_a_guard_on_the_index_alone_is_chunked():
+    """Its mask map reads no container, so only an empty memlet holds the body in the map."""
+    n = 2 * BLOCK + 5
+    values = np.random.default_rng(1).random(n)
+    np.testing.assert_array_equal(chunked_result(compact_every_third, {"run": values}, n), values[::3])
+
+
+def test_the_chunked_form_keeps_its_names_apart_from_the_program():
+    n = 2 * BLOCK + 5
+    rng = np.random.default_rng(2)
+    block, s = rng.standard_normal(n), rng.standard_normal(n)
+    got = chunked_result(compact_block, {"block": block, "s": s}, n)
+    np.testing.assert_array_equal(got, (block * s)[block > 0.0])
+
+
+@dace.program
 def compact_rows(src: dace.float64[M, N], packed: dace.float64[M, N], count: dace.int64[M]):
     for r in range(M):
         j = 0
