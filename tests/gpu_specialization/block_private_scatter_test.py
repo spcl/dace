@@ -206,6 +206,8 @@ def test_a_symbolic_extent_gets_a_version_per_copy_its_size_allows():
     sdfg, code = kernel_code(scatter_add_symbolic, "bps_symbolic_code", "warp")
     warps = re.search(r"if \(\(M <= (\d+)\)\)", code)
     assert warps and int(warps.group(1)) < 2048
+    # The warps' slices are walked over the M elements in use: walking the capped size committed elements repeatedly
+    assert re.search(r"_warp_private_commit_k < \(\d+ \* M\)", kernel_bodies(code))
     # Every warp's slice holds the capped size, so the shared buffer stays within the shared capacity
     assert re.search(r"__shared__ (?:__align__\(\d+\) )?double \w+_warp_private\[2048\];", code)
     assert re.search(r"__shared__ (?:__align__\(\d+\) )?double \w+_block_private\[2048\];", code)
