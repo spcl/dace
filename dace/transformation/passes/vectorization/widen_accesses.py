@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Widen lane-dependent symbols, boundary subsets, and transient descriptors in one pass.
 
 Gather and scatter obey symmetric rules. Lane-dependent transients widen to tile
@@ -61,7 +62,7 @@ def lane_varying_guard_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterat
     ``(message, map label)``: branch lowering left it, so widening would turn the guard into a lane buffer that a scalar
     ``if`` decides once for all lanes. A guard on the map parameters alone is not data and stays for the mask."""
     analysis = WidenAccesses(widths)
-    for _, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
+    for owner, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
         for nested in (n for n in map_body_nodes(state, entry) if isinstance(n, NestedSDFG)):
             body = nested.sdfg
             blocks = [
@@ -72,6 +73,12 @@ def lane_varying_guard_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterat
             if not blocks:
                 continue
             lane_dep = analysis._classify_non_transients(body, iter_vars)
+            # A value the map body computed ahead of the call is per lane: the connector that receives it holds one
+            lane_dep |= {
+                edge.dst_conn
+                for edge in state.in_edges(nested)
+                if isinstance(edge.src, AccessNode) and owner.arrays[edge.src.data].transient
+            }
             lane_dep |= analysis._propagate_lane_dep(body, iter_vars, lane_dep)
             for block in blocks:
                 bound = {
