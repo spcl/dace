@@ -10,16 +10,24 @@ from ordered_set import OrderedSet
 
 import dace
 from dace import SDFG, dtypes, properties, subsets, symbolic
-from dace.sdfg import nodes, propagation
+from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.state import SDFGState, StateSubgraphView
+from dace.sdfg.state import SDFGState, StateSubgraphView, SymbolResolver
 from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
 from dace.transformation.passes.lower_dynamic_thread_block_maps import guard_block
 
 InnerMap = tuple[SDFGState, nodes.MapEntry]
+
+
+class Access(typing.NamedTuple):
+    """One innermost access of a map to a container."""
+
+    subset: subsets.Subset
+    write: bool
+    wcr: str | None
 
 
 def is_gpu_device_map(node: nodes.Node) -> typing.TypeGuard[nodes.MapEntry]:
@@ -59,16 +67,16 @@ def has_map(nodes_: typing.Iterable[nodes.Node], schedules: tuple[dtypes.Schedul
     return False
 
 
-def inner_accesses(state: SDFGState, entry: nodes.MapEntry) -> dict[str, list[tuple[str, bool, object]]]:
-    """The innermost accesses of the map ``entry`` to each container it reads or writes: subset, write, WCR."""
-    accesses: dict[str, list[tuple[str, bool, object]]] = {}
+def inner_accesses(state: SDFGState, entry: nodes.MapEntry) -> dict[str, list[Access]]:
+    """The innermost accesses of the map ``entry`` to each container it reads or writes."""
+    accesses: dict[str, list[Access]] = {}
     for outer, write in [(e, False) for e in state.in_edges(entry)] + [
         (e, True) for e in state.out_edges(state.exit_node(entry))
     ]:
         if outer.data.is_empty():
             continue
         for leaf in state.memlet_tree(outer).leaves():
-            accesses.setdefault(outer.data.data, []).append((str(leaf.data.subset), write, leaf.data.wcr))
+            accesses.setdefault(outer.data.data, []).append(Access(leaf.data.subset, write, leaf.data.wcr))
     return accesses
 
 
@@ -81,13 +89,13 @@ def same_iteration(inner_maps: list[InnerMap]) -> bool:
         for other_sdfg, theirs in accesses[index + 1 :]:
             for name in mine.keys() & theirs.keys():
                 both = mine[name] + theirs[name]
-                if not any(write for _, write, _ in both):
+                if not any(a.write for a in both):
                     continue
                 if other_sdfg is not sdfg:
                     return False
-                if all(write and wcr is not None for _, write, wcr in both):
+                if all(a.write and a.wcr is not None for a in both):
                     continue
-                if len({subset for subset, _, _ in both}) != 1 or any(wcr is not None for _, _, wcr in both):
+                if any(a.subset != both[0].subset or a.wcr is not None for a in both):
                     return False
     return True
 
@@ -121,16 +129,24 @@ def bound_check(map_entry: nodes.MapEntry) -> str:
 
 @properties.make_properties
 @transformation.explicit_cf_compatible
-class NestedGPUDeviceMapLowering(ppl.Pass):
-    """Lower nested ``GPU_Device`` maps, directly or behind NestedSDFGs, into one bound-checked kernel.
+class LowerNestedGPUDeviceMaps(ppl.Pass):
+    """Lowers ``GPU_Device`` maps nested in a ``GPU_Device`` kernel, directly or behind NestedSDFGs, into one kernel.
 
-    The outermost map absorbs the parameters of the maps below it, merging sibling ranges into a bounding box.
-    Each absorbed body becomes a nested SDFG guarded by the condition selecting the iterations it owns.
-    Bounds must be evaluable where the kernel is launched.
+    ``map i (GPU_Device) { map j in [a:b] (GPU_Device) { body(i, j) } }`` becomes::
 
-    In a ``GPU_Persistent`` kernel, whose blocks run its whole body, every one-dimensional ``GPU_Device`` map becomes a
-    sequential grid-stride loop: over the threads of the grid, or over its blocks if the map has thread-block maps.
+        map i, j in [a:b] (GPU_Device):
+            nested SDFG:
+                if a <= j <= b:
+                    body(i, j)
+
+    The kernel absorbs the parameters of the maps below it; siblings sharing a parameter get the bounding box of
+    their ranges, and each guard keeps the iterations its body owns. Bounds must be evaluable where the kernel is
+    launched. Siblings that touch the same elements in different iterations cannot share a kernel: the kernel is split
+    into one kernel per sibling, or, if it cannot be split, they stay nested and code generation synchronizes the grid
+    between them. ``GPU_Device`` maps in a ``GPU_Persistent`` kernel are :class:`LowerPersistentGPUMaps`' work.
     """
+
+    CATEGORY: str = "Code Generation"
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Nodes | ppl.Modifies.Edges
@@ -138,14 +154,12 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return bool(modified & ppl.Modifies.Nodes)
 
-    def move_map_to_if(self, state: SDFGState, map_entry: nodes.MapEntry) -> None:
-        """Replace a map scope with a bound-checked nested SDFG holding its body."""
+    def move_map_to_if(self, state: SDFGState, map_entry: nodes.MapEntry, defined: dict[str, dtypes.typeclass]) -> None:
+        """Replace a map scope with a bound-checked nested SDFG holding its body; ``defined``: the symbols the map
+        sees, resolved before any map of its kernel was moved."""
         map_exit = typing.cast(nodes.MapExit, state.exit_node(map_entry))
         before = [edge for edge in state.in_edges(map_entry) if edge.data.is_empty()]
         after = [edge for edge in state.out_edges(map_exit) if edge.data.is_empty()]
-        # The map's own params are defined by the map itself.
-        defined = state.symbols_defined_at(map_entry)
-        defined.update(map_entry.new_symbols(state.sdfg, state, defined))
         nsdfg_node = helpers.nest_state_subgraph(
             state.sdfg,
             state,
@@ -232,8 +246,9 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
             inner_map.map.params = [fresh.get(p, p) for p in inner_map.map.params]
             inner_map.map.range = outer_range
 
-    def split(self, state: SDFGState, kernel: nodes.MapEntry) -> bool:
-        """Splits ``kernel`` into one kernel per part; returns whether the split succeeded."""
+    def split(self, state: SDFGState, kernel: nodes.MapEntry) -> None:
+        """Splits ``kernel`` into one kernel per part, or leaves it whole with a warning if the parts depend on each
+        other across iterations."""
         children = [n for n in state.scope_children()[kernel] if n is not state.exit_node(kernel)]
         matched = {"map_entry": kernel}
         if len(children) == 1 and isinstance(children[0], nodes.NestedSDFG):
@@ -245,10 +260,8 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
         except ValueError:
             warnings.warn(
                 f"The device maps nested in {kernel.map.label} depend on each other across iterations and the "
-                "kernel cannot be split; they stay nested"
+                "kernel cannot be split; they stay nested, and code generation synchronizes the grid between them"
             )
-            return False
-        return True
 
     def absorb(self, state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> int:
         """Absorbs independent ``inner_maps`` into ``kernel``; returns how many."""
@@ -278,87 +291,18 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
                         sdfg.add_symbol(param, param_types[param])
                     sdfg.parent_nsdfg_node.symbol_mapping.setdefault(param, param)
 
+        # Resolved before the first move rewrites the scopes; each map's own params are defined by the map itself.
+        resolver = SymbolResolver()
+        defined = []
         for map_state, inner_map in inner_maps:
-            self.move_map_to_if(map_state, inner_map)
+            symbols = resolver.defined_at(map_state, inner_map)
+            symbols.update(inner_map.new_symbols(map_state.sdfg, map_state, symbols))
+            defined.append(symbols)
+        for (map_state, inner_map), symbols in zip(inner_maps, defined, strict=True):
+            self.move_map_to_if(map_state, inner_map, symbols)
         return len(inner_maps)
 
-    def lower_persistent(self, state: SDFGState, kernel: nodes.MapEntry) -> int:
-        """Lowers the ``GPU_Device`` maps of persistent ``kernel``; returns how many."""
-        kernel_exit = state.exit_node(kernel)
-        inside = list(state.all_nodes_between(kernel, kernel_exit))
-        if not has_map(inside, (dtypes.ScheduleType.GPU_Device,)):
-            return 0
-        if len(inside) == 1 and isinstance(inside[0], nodes.NestedSDFG):
-            body_node = inside[0]
-        else:
-            body_node = helpers.nest_state_subgraph(
-                state.sdfg, state, StateSubgraphView(state, inside), name=f"{kernel.map.label}_body"
-            )
-        body = body_node.sdfg
-
-        id_state, ids = self.add_grid_position(body)
-        lowered = self.stride_device_maps(body, id_state, ids)
-        if has_map([n for s in body.states() for n in s.nodes()], (dtypes.ScheduleType.GPU_Device,)):
-            raise NotImplementedError(f"The persistent kernel {kernel.map.label} has device maps nested in others")
-
-        return lowered
-
-    def add_grid_position(self, body: SDFG) -> tuple[SDFGState, dict[str, str]]:
-        """A start state of ``body`` that reads the grid position of the thread once; returns it and the symbols that
-        hold the block, the number of blocks, the thread and the number of threads of a block."""
-        taken = OrderedSet(body.symbols) | OrderedSet(body.arrays) | OrderedSet(body.free_symbols)
-        registers = {"blk": "blockIdx.x", "nblk": "gridDim.x", "tid": "threadIdx.x", "nthr": "blockDim.x"}
-        ids = {}
-        for key in registers:
-            ids[key] = dace.utils.find_new_name(f"__dace_{key}", taken)
-            taken.add(ids[key])
-        start = body.start_block
-        id_state = body.add_state("persistent_ids", is_start_block=True)
-        body.add_edge(id_state, start, dace.InterstateEdge(assignments={ids[k]: f"{ids[k]}_value" for k in ids}))
-        tasklet = id_state.add_tasklet(
-            "persistent_ids",
-            {},
-            {f"__{k}": None for k in ids},
-            "\n".join(f"__{k} = {registers[k]};" for k in ids),
-            language=dtypes.Language.CPP,
-        )
-        for key, name in ids.items():
-            body.add_scalar(f"{name}_value", dtypes.int32, storage=dtypes.StorageType.Register, transient=True)
-            id_state.add_edge(
-                tasklet, f"__{key}", id_state.add_write(f"{name}_value"), None, dace.Memlet(f"{name}_value[0]")
-            )
-            body.add_symbol(name, dtypes.int32)
-        return id_state, ids
-
-    def stride_device_maps(self, body: SDFG, id_state: SDFGState, ids: dict[str, str]) -> int:
-        """Turns the device maps of ``body`` into sequential grid-stride loops; returns how many."""
-        blk, nblk, tid, nthr = (symbolic.pystr_to_symbolic(ids[k]) for k in ("blk", "nblk", "tid", "nthr"))
-        lowered = 0
-        for region_state in [s for s in body.states() if s is not id_state]:
-            # Codegen runs a thread-block map with a dynamic range sequentially in each thread
-            for node in region_state.nodes():
-                if (
-                    isinstance(node, nodes.MapEntry)
-                    and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
-                    and sdutil.has_dynamic_map_inputs(region_state, node)
-                ):
-                    node.map.schedule = dtypes.ScheduleType.Sequential
-            for entry in [n for n in region_state.scope_children()[None] if is_gpu_device_map(n)]:
-                if len(entry.map.params) != 1:
-                    raise NotImplementedError(f"The device map {entry.map.label} of a persistent kernel is not 1D")
-                begin, end, step = entry.map.range[0]
-                if has_map(region_state.scope_subgraph(entry).nodes(), (dtypes.ScheduleType.GPU_ThreadBlock,)):
-                    # The thread-block maps of the map spread each iteration over the threads of a block
-                    first, stride = begin + blk * step, nblk * step
-                else:
-                    first, stride = begin + (blk * nthr + tid) * step, nblk * nthr * step
-                entry.map.range = subsets.Range([(first, end, stride)])
-                entry.map.schedule = dtypes.ScheduleType.Sequential
-                lowered += 1
-            propagation.propagate_memlets_state(body, region_state)
-        return lowered
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, object]) -> int | None:
+    def apply_pass(self, sdfg: SDFG, _: dict[str, object]) -> int | None:
         """Lower every nested ``GPU_Device`` map; returns how many, or ``None`` if there were none.
 
         :raises NotImplementedError: A bound cannot be evaluated at the kernel launch.
@@ -366,24 +310,26 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
         lowered = 0
         for nsdfg in list(sdfg.all_sdfgs_recursive()):
             for state in nsdfg.states():
-                kernels = [n for n in state.scope_children()[None] if is_gpu_device_map(n)]
-                while kernels:
-                    kernel = kernels.pop(0)
-                    # Each layer's bodies become NestedSDFGs holding the next layer.
-                    while True:
-                        inner_maps = list(gpu_maps_below(state, kernel))
-                        if not inner_maps:
-                            break
-                        if not same_iteration(inner_maps):
-                            if self.split(state, kernel):
-                                # Lower the kernels the split left in the state
-                                kernels = [n for n in state.scope_children()[None] if is_gpu_device_map(n)]
-                            break
-                        lowered += self.absorb(state, kernel, inner_maps)
-                for kernel in [
-                    n
-                    for n in state.scope_children()[None]
-                    if isinstance(n, nodes.MapEntry) and n.map.schedule == dtypes.ScheduleType.GPU_Persistent
-                ]:
-                    lowered += self.lower_persistent(state, kernel)
+                lowered += self.lower_state(state)
         return lowered or None
+
+    def lower_state(self, state: SDFGState) -> int:
+        """Lowers the kernels of ``state``, including the ones a split leaves; returns how many maps were absorbed."""
+        lowered = 0
+        done: OrderedSet[nodes.MapEntry] = OrderedSet()
+        while True:
+            pending = [n for n in state.scope_children()[None] if is_gpu_device_map(n) and n not in done]
+            if not pending:
+                return lowered
+            done.add(pending[0])
+            lowered += self.lower_kernel(state, pending[0])
+
+    def lower_kernel(self, state: SDFGState, kernel: nodes.MapEntry) -> int:
+        """Absorbs the device maps below ``kernel`` one layer at a time; a layer that cannot share it splits it."""
+        lowered = 0
+        while inner_maps := list(gpu_maps_below(state, kernel)):
+            if not same_iteration(inner_maps):
+                self.split(state, kernel)
+                return lowered
+            lowered += self.absorb(state, kernel, inner_maps)
+        return lowered

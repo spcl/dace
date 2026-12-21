@@ -14,6 +14,8 @@ from dace.sdfg.state import SDFGState
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.lower_consume import LowerConsumeScopes
 from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
+from dace.transformation.passes.lower_nested_gpu_device_maps import LowerNestedGPUDeviceMaps
+from dace.transformation.passes.lower_persistent_gpu_maps import LowerPersistentGPUMaps
 from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
@@ -177,8 +179,6 @@ def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
 
 def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     from dace.codegen.target import TargetCodeGenerator  # Avoid import loop
-    from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
-    from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering
 
     # Before compiling, validate SDFG correctness
     if validate:
@@ -240,8 +240,9 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         # them to decide pointer vs. value. Storage defaults above already hold.
         infer_types.infer_connector_types(sdfg)
 
-    # GPU device maps nested in kernels become guarded or grid-strided parts of their kernel
-    NestedGPUDeviceMapLowering().apply_pass(sdfg, {})
+    # GPU device maps nested in a kernel become guarded parts of it, and those of a persistent kernel grid-stride loops
+    LowerNestedGPUDeviceMaps().apply_pass(sdfg, {})
+    LowerPersistentGPUMaps().apply_pass(sdfg, {})
 
     # Lower memlet access policies (e.g. loop-carried address cursors) to ordinary SDFG constructs on this
     # code-generation copy of the SDFG. This is a no-op unless a memlet carries a non-default policy. It must
