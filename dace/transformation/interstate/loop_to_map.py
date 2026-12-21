@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loop to map transformation"""
 
 import contextlib
@@ -2723,8 +2724,12 @@ class LoopLift:
         subset: subsets.Subset | None,
         facts: symbolic.Facts | None = None,
     ) -> subsets.Subset | None:
-        """``subset`` widened over the inner loops of :attr:`loop` that enclose ``state``."""
-        if subset is None or state is None:
+        """``subset`` widened over the inner loops of :attr:`loop` that enclose ``state``.
+
+        A subset that names the loop's own iterator is left as points: the guarded solver check wants them, with the
+        inner counters free per side.
+        """
+        if subset is None or state is None or self.loop.loop_variable in {str(s) for s in subset.free_symbols}:
             return subset
         ranges: list[tuple[str, subsets.Range | None]] = []
         region = state.parent_graph
