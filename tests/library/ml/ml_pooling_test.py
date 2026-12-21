@@ -92,6 +92,27 @@ def test_max_pool_symbolic_batch():
     _run_maxpool((4, 3, 9, 7), 3, 2, 1, 1, False, nsym=N, N=4)
 
 
+@pytest.mark.parametrize("gpu", [False, pytest.param(True, marks=pytest.mark.gpu)])
+def test_max_pool_extrema_indices(gpu):
+    if gpu and not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    xshape = (1, 1, 2, 2, 8)
+    sdfg, yshape = _build_maxpool(xshape, 2, 2, 0, 1, False, True)
+    if gpu:
+        sdfg.apply_gpu_transformations()
+        code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
+        assert code.count("__global__ void") == 1 and "maxpool_map" in code
+
+    row = np.array([-np.inf, -np.inf, 1, 1, np.nan, np.nan, np.nan, 0], np.float32)
+    x = np.broadcast_to(row, xshape).copy()
+    y = np.empty(yshape, np.float32)
+    idx = np.empty(yshape, np.int64)
+    sdfg(x=x, y=y, idx=idx)
+    values, indices = F.max_pool3d(torch.from_numpy(x), 2, return_indices=True)
+    np.testing.assert_array_equal(y, values.numpy())
+    np.testing.assert_array_equal(idx, indices.numpy())
+
+
 def _run_avgpool(xshape, k, s, p, ceil_mode, cip, div):
     nd = len(xshape) - 2
     out_sp = [_out_size(xshape[2 + i], k, p, 1, s, ceil_mode) for i in range(nd)]

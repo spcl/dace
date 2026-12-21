@@ -8,7 +8,10 @@ map over the output elements with the window clipped to the input bounds per out
 input is ever materialised. Max-pool indices are the flat row-major index into the unpadded spatial plane of the input.
 """
 
+import math
+
 from dace import SDFG, Memlet, SDFGState, dtypes, library, nodes, properties, symbolic
+from dace.codegen.common import sym2cpp
 from dace.transformation.transformation import ExpandTransformation
 
 
@@ -114,7 +117,7 @@ class MaxPool(nodes.LibraryNode):
 
 @library.register_expansion(MaxPool, "pure")
 class ExpandMaxPoolPure(ExpandTransformation):
-    """One map over the output elements; an inner map reduces the window (clipped per output element, no padded copy)."""
+    """One map over the output elements, each reducing its clipped window into local accumulators."""
 
     environments = []
 
@@ -136,7 +139,8 @@ class ExpandMaxPoolPure(ExpandTransformation):
         in_spatial = [x.shape[2 + i] for i in range(ndim)]
         out_spatial = [y.shape[2 + i] for i in range(ndim)]
 
-        out_index = ", ".join([n, c] + o_params)
+        elements = ["0" if extent == 1 else param for param, extent in zip([n, c] + o_params, y.shape)]
+        out_index = ", ".join(elements)
         out_ranges = {
             p: f"0:{symbolic.symstr(s)}" for p, s in zip([n, c] + o_params, [y.shape[0], y.shape[1]] + out_spatial)
         }
@@ -147,69 +151,43 @@ class ExpandMaxPoolPure(ExpandTransformation):
             f"({o_params[i]})*{node.strides[i]} - {node.pads[i]} + ({k_params[i]})*{node.dilations[i]}"
             for i in range(ndim)
         ]
-        x_index = ", ".join([n, c] + x_pos)
-
-        neg = (
-            repr(float(dtypes.min_value(y.dtype)))
-            if y.dtype in (dtypes.float16, dtypes.float32, dtypes.float64)
-            else str(dtypes.min_value(y.dtype))
-        )
-
-        # State 1: initialise the output to the type minimum.
-        init = sdfg.add_state("init")
-        init.add_mapped_tasklet(
-            "maxpool_init", out_ranges, {}, f"__out = {neg}", {"__out": Memlet(f"_y[{out_index}]")}, external_edges=True
-        )
-
-        # State 2: window maximum (write-conflict-resolved).
-        red = sdfg.add_state_after(init, "reduce")
-        rx = red.add_read("_x")
-        wy = red.add_write("_y")
-        ome, omx = red.add_map("maxpool_outer", out_ranges)
-        # Window bounds depend on the output indices; keep the window in each output thread rather than
-        # using those indices in a host-side GPU block-size expression.
-        ime, imx = red.add_map("maxpool_inner", inner_ranges, schedule=dtypes.ScheduleType.Sequential)
-        tasklet = red.add_tasklet("maxpool_max", {"__x"}, {"__o"}, "__o = __x")
-        red.add_memlet_path(rx, ome, ime, tasklet, dst_conn="__x", memlet=Memlet(f"_x[{x_index}]"))
-        red.add_memlet_path(
-            tasklet, imx, omx, wy, src_conn="__o", memlet=Memlet(f"_y[{out_index}]", wcr="lambda a, b: max(a, b)")
-        )
+        is_float = y.dtype in dtypes.FLOAT_TYPES
+        accum = dtypes.float32 if is_float and y.dtype.bytes < 4 else y.dtype
+        ctype = accum.ctype
+        limits = f"std::numeric_limits<{ctype}>"
+        minimum = f"-{limits}::infinity()" if is_float else f"{limits}::lowest()"
+        code = [f"{ctype} __best = {minimum};"]
+        condition = "__value > __best"
+        if is_float:
+            condition += " || std::isnan(__value)"
+        outputs = {"__out": Memlet(f"_y[{out_index}]")}
+        updates = ["__best = __value;"]
 
         if has_indices:
-            # Flat row-major index into the unpadded spatial plane.
-            plane_stride = ["1"] * ndim
-            for i in range(ndim - 2, -1, -1):
-                plane_stride[i] = f"({plane_stride[i + 1]}) * ({symbolic.symstr(in_spatial[i + 1])})"
-            flat = " + ".join(f"({x_pos[i]}) * ({plane_stride[i]})" for i in range(ndim))
-            sentinel = str(dtypes.max_value(indices.dtype))
+            code.append("int64_t __best_index = -1;")
+            condition = "__best_index < 0 || " + condition
+            flat = " + ".join(f"({pos}) * ({sym2cpp(math.prod(in_spatial[i + 1:]))})" for i, pos in enumerate(x_pos))
+            updates.append(f"__best_index = {flat};")
+            outputs["__index"] = Memlet(f"_indices[{out_index}]")
 
-            init_idx = sdfg.add_state_after(red, "init_idx")
-            init_idx.add_mapped_tasklet(
-                "maxpool_init_idx",
-                out_ranges,
-                {},
-                f"__out = {sentinel}",
-                {"__out": Memlet(f"_indices[{out_index}]")},
-                external_edges=True,
-            )
-            arg = sdfg.add_state_after(init_idx, "argmax")
-            rx2 = arg.add_read("_x")
-            ry = arg.add_read("_y")
-            wi = arg.add_write("_indices")
-            ome2, omx2 = arg.add_map("argmax_outer", out_ranges)
-            ime2, imx2 = arg.add_map("argmax_inner", inner_ranges, schedule=dtypes.ScheduleType.Sequential)
-            t2 = arg.add_tasklet("argmax", {"__x", "__y"}, {"__o"}, f"__o = ({flat}) if (__x == __y) else ({sentinel})")
-            arg.add_memlet_path(rx2, ome2, ime2, t2, dst_conn="__x", memlet=Memlet(f"_x[{x_index}]"))
-            arg.add_memlet_path(ry, ome2, ime2, t2, dst_conn="__y", memlet=Memlet(f"_y[{out_index}]"))
-            arg.add_memlet_path(
-                t2,
-                imx2,
-                omx2,
-                wi,
-                src_conn="__o",
-                memlet=Memlet(f"_indices[{out_index}]", wcr="lambda a, b: min(a, b)"),
-            )
+        for param, bounds in inner_ranges.items():
+            lo, hi = (sym2cpp(symbolic.pystr_to_symbolic(bound)) for bound in bounds.split(":"))
+            code.append(f"for (int64_t {param} = {lo}; {param} < {hi}; ++{param}) {{")
+        offset = " + ".join(f"({pos}) * ({sym2cpp(stride)})" for pos, stride in zip(x_pos, x.strides[2:]))
+        code.append(f"const {ctype} __value = static_cast<{ctype}>(__plane[{offset}]);")
+        code.extend([f"if ({condition}) {{", *updates])
+        code.extend(["}"] * (ndim + 1))
+        code.append("__out = __best;")
+        if has_indices:
+            sentinel = f"std::numeric_limits<{indices.dtype.ctype}>::max()"
+            code.append(f"__index = __best_index < 0 ? {sentinel} : __best_index;")
 
+        input_plane = ", ".join(elements[:2] + [f"0:{symbolic.symstr(dim)}" for dim in in_spatial])
+        tasklet, _, _ = sdfg.add_state("pool").add_mapped_tasklet(
+            "maxpool", out_ranges, {"__plane": Memlet(f"_x[{input_plane}]")}, "\n".join(code), outputs,
+            external_edges=True, language=dtypes.Language.CPP,
+        )
+        tasklet.in_connectors["__plane"] = dtypes.pointer(x.dtype)
         return sdfg
 
 
