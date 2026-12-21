@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Symbolic execution of a control-flow region over z3 bitvectors.
 
 :mod:`~dace.transformation.passes.analysis.smt_body` runs ONE tasklet body. A loop body after canonicalization is
@@ -138,7 +139,7 @@ class RegionEncoder:
                 return None
         return env
 
-    def read(self, state: SDFGState, edge, env: dict[str, Any], name: str | None = None) -> Any | None:
+    def read(self, state: StateSubgraphView, edge, env: dict[str, Any], name: str | None = None) -> Any | None:
         """The value an edge into a tasklet or copy carries."""
         name = edge.data.data if name is None else name
         desc = self.arrays.get(name)
@@ -146,7 +147,7 @@ class RegionEncoder:
             return None
         if scalar_like(desc):
             return env[name] if name in env else self.variable(name, name)
-        subset = edge.data.get_src_subset(edge, state) if name != edge.data.data else edge.data.subset
+        subset = edge.data.get_src_subset(edge, state.graph) if name != edge.data.data else edge.data.subset
         if not self.is_input_index(str(subset), env):
             return None
         return self.variable(f"{name}[{subset}]", name)
@@ -174,7 +175,7 @@ class RegionEncoder:
                 return None
         return env
 
-    def tasklet(self, state: SDFGState, tasklet: nodes.Tasklet, env: dict[str, Any]) -> dict[str, Any] | None:
+    def tasklet(self, state: StateSubgraphView, tasklet: nodes.Tasklet, env: dict[str, Any]) -> dict[str, Any] | None:
         inner: dict[str, Any] = {}
         for edge in state.in_edges(tasklet):
             value = self.read(state, edge, env)
