@@ -76,11 +76,13 @@ subject has.
 ## 6. Status (v1.2.0)
 
 Implemented: maps lowered to loops before normalization, the single WCR helper and update classifier, WCR only at the
-lift boundary, PremiseRepo, no trusted hints in lowering, partial fusion.
+lift boundary (declared maps and lifted loops share NormalizeWCR's boundary rewrite), PremiseRepo, no trusted hints in
+lowering, partial fusion, one versioning pass per premise (declared premises trusted), and the structural symbol rule
+including data guards.
 
 In progress:
-- the structural symbol rule (promotion and demotion on one predicate);
-- folding NormalizeWCR into the lift's boundary helper;
-- one versioning pass per premise;
+- recognizers that match only symbol carriers (argmax value carriers, counters, scans, carried lifts);
 - one ParallelizeLoops configuration and one privatizer;
-- the fill and copy lift running once after fusion.
+- the lift inlining single-state bodies, with the symbol phase as its postcondition;
+- the fill and copy lift running once after fusion;
+- a Reduce absorbing the identity store before it, so maximal fusion can merge it with its neighbors.
