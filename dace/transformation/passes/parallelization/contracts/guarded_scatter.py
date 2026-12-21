@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end pass: detect scatter loops, guard their index arrays, parallelize.
 
 A *scatter loop* is a ``LoopRegion`` writing a non-transient array at an index of the
@@ -1573,22 +1574,28 @@ def resolve_staged_scalar_source(rhs: str, region: LoopRegion, sdfg: SDFG) -> tu
     if not isinstance(desc, data.Scalar):
         return None
     loop_var = region.loop_variable
-    for state in region.states():
-        for node in state.data_nodes():
-            if node.data != tree.id:
-                continue
-            for e in state.in_edges(node):
-                e = _through_copy_tasklet(state, e)
-                if e.data is None or e.data.is_empty() or not isinstance(e.src, nodes.AccessNode):
-                    continue
-                src_subset = e.data.src_subset if e.data.src_subset is not None else e.data.subset
-                if src_subset is None or loop_var not in {str(s) for s in src_subset.free_symbols}:
-                    continue
-                dims = point_index_expressions(src_subset)
-                if dims is None:
-                    continue
-                return e.src.data, [ast.parse(d, mode="eval").body for d in dims]
-    return None
+    # The scalar's value at a read is its one write's: a second write makes the first source stale.
+    writes = [
+        (state, e)
+        for state in region.states()
+        for node in state.data_nodes()
+        if node.data == tree.id
+        for e in state.in_edges(node)
+        if e.data is not None and not e.data.is_empty()
+    ]
+    if len(writes) != 1:
+        return None
+    state, e = writes[0]
+    e = _through_copy_tasklet(state, e)
+    if e.data is None or e.data.is_empty() or not isinstance(e.src, nodes.AccessNode):
+        return None
+    src_subset = e.data.src_subset if e.data.src_subset is not None else e.data.subset
+    if src_subset is None or loop_var not in {str(s) for s in src_subset.free_symbols}:
+        return None
+    dims = point_index_expressions(src_subset)
+    if dims is None:
+        return None
+    return e.src.data, [ast.parse(d, mode="eval").body for d in dims]
 
 
 def _through_copy_tasklet(state: SDFGState, edge: MultiConnectorEdge[mm.Memlet]) -> MultiConnectorEdge[mm.Memlet]:
