@@ -135,6 +135,8 @@ class LowerDynamicThreadBlockMaps(ppl.Pass):
     contain dynamic maps are lowered as kernels.
     """
 
+    CATEGORY: str = "Code Generation"
+
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
 
