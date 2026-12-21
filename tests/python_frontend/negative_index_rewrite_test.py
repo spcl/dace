@@ -147,6 +147,29 @@ def test_negative_entries_of_an_index_list():
 
 
 @dace.program
+def index_list_beyond_the_start(a: dace.float64[5], b: dace.float64[2]):
+    b[:] = a[[-6, 0]]
+
+
+def test_an_index_list_entry_beyond_the_start_is_rejected():
+    # Reproducer: ``-6`` on 5 elements passed validation and read out of bounds at run time.
+    with pytest.raises(DaceSyntaxError, match="out of bounds"):
+        index_list_beyond_the_start.to_sdfg(simplify=False)
+
+
+@dace.program
+def symbol_in_index_list(a: dace.float64[10], b: dace.float64[10]):
+    for i in dace.map[0:9]:
+        b[i] = a[[i, 0]][0]
+
+
+def test_a_symbol_in_an_index_list_is_reported_as_not_constant():
+    # Reproducer: the list was rejected as having a negative entry, which it does not.
+    with pytest.raises(DaceSyntaxError, match="not an integer known at parse time"):
+        symbol_in_index_list.to_sdfg(simplify=False)
+
+
+@dace.program
 def slice_beyond_the_start(a: dace.float64[5], b: dace.float64[5]):
     b[:] = a[-100:]
     b[:0] = a[:-100]
@@ -189,6 +212,8 @@ if __name__ == "__main__":
     test_view_of_a_negative_slice()
     test_a_stop_of_zero_is_empty()
     test_negative_entries_of_an_index_list()
+    test_an_index_list_entry_beyond_the_start_is_rejected()
+    test_a_symbol_in_an_index_list_is_reported_as_not_constant()
     test_a_slice_bound_beyond_the_start_clamps()
     test_an_index_beyond_the_start_is_rejected()
     test_an_index_of_unknown_sign_never_wraps()

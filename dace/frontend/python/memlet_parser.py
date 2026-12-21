@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import copy
+import numbers
 from dataclasses import dataclass
 from typing import Any
 
@@ -108,6 +109,18 @@ def slice_bound(bound: Any, extent: Any) -> Any:
     return 0 if is_negative_constant(bound) else bound
 
 
+def index_list_entry(entry: Any, extent: Any) -> Any:
+    """A constant negative entry of an index list, made explicit; any other entry is returned as written."""
+    if not (isinstance(entry, numbers.Integral) and entry < 0):
+        return entry
+    index = from_the_end(entry, extent)
+    if issymbolic(index):
+        raise NotImplementedError(f"index list entry {entry} counts from the end of the symbolic extent {extent}")
+    if index < 0:
+        raise IndexError(f"index {entry} is out of bounds for an axis of size {extent}")
+    return index
+
+
 def _fill_missing_slices(das, ast_ndslice, array, indices):
     # Filling ndslice with default values from array dimensions
     # if ranges not specified (e.g., of the form "A[:]")
@@ -168,12 +181,7 @@ def _fill_missing_slices(das, ast_ndslice, array, indices):
         elif isinstance(dim, ast.Name) and isinstance(dim.id, (list, tuple)):
             # List/tuple literal
             ndslice[idx] = (0, array.shape[idx] - 1, 1)
-            entries = [from_the_end(i, array.shape[idx]) if isinstance(i, int) else i for i in dim.id]
-            if any(issymbolic(i) for i in entries):
-                raise NotImplementedError(
-                    f"index list {dim.id} has a negative entry over the symbolic extent {array.shape[idx]}"
-                )
-            arrdims[indices[idx]] = entries
+            arrdims[indices[idx]] = [index_list_entry(i, array.shape[idx]) for i in dim.id]
             idx += 1
             new_idx += 1
         elif isinstance(dim, ast.Name) and dim.id in das and isinstance(das[dim.id], data.Array):
