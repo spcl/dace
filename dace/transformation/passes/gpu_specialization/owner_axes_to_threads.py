@@ -46,6 +46,7 @@ from dace.transformation.passes.gpu_specialization.block_tile_kernels import (
     is_kernel,
     lane_strided_hint,
 )
+from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels import FissionImperfectKernels
 from dace.transformation.passes.gpu_specialization.resident_blocks import DeviceLimits, device_limits
 from dace.transformation.passes.split_reduced_axes import split_off_reduced_axes
 
@@ -109,6 +110,9 @@ class OwnerAxesToThreads(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many kernels were split, or ``None`` if none were."""
+        # Offload has fixed the kernels' layouts and real access strides: a zero fill beside a strided fold splits off
+        # before the owner axes become the kernel's threads.
+        FissionImperfectKernels().apply_pass(sdfg, {})
         kernels = [
             (node, state)
             for node, state in sdfg.all_nodes_recursive()
