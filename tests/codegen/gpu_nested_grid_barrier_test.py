@@ -6,9 +6,12 @@ without a grid barrier.
 These assert on emitted code, so they need a GPU for neither compilation nor a run.
 """
 
+from unittest import mock
+
 import pytest
 
 import dace
+from dace.transformation.dataflow import MapFission
 
 N = 32
 W = 4
@@ -84,8 +87,20 @@ def test_maps_depending_across_iterations_become_consecutive_kernels(nested: boo
     assert "this_grid().sync();" not in code
 
 
+def test_maps_that_cannot_be_split_stay_in_one_kernel_with_a_grid_barrier():
+    """If fission refuses the kernel, its maps stay nested and a cooperative launch syncs the grid between them."""
+    sdfg = _kernel_with_consecutive_maps(False, read=f"T[i, {N} - 1 - j]")
+    with mock.patch.object(MapFission, "apply_to", autospec=True, side_effect=ValueError("refused")):
+        with pytest.warns(UserWarning, match="cannot be split"):
+            code = _cuda_code(sdfg)
+    assert code.count("__global__") == 1
+    assert "LaunchCooperativeKernel" in code
+    assert code.count("this_grid().sync();") == 1
+
+
 if __name__ == "__main__":
     test_maps_sharing_their_iterations_become_one_kernel(False)
     test_maps_sharing_their_iterations_become_one_kernel(True)
     test_maps_depending_across_iterations_become_consecutive_kernels(False)
     test_maps_depending_across_iterations_become_consecutive_kernels(True)
+    test_maps_that_cannot_be_split_stay_in_one_kernel_with_a_grid_barrier()
