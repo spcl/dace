@@ -1,4 +1,5 @@
-// Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef __DACE_PERF_PAPI_H
 #define __DACE_PERF_PAPI_H
 
@@ -377,12 +378,11 @@ namespace dace {
                 } else if (m_flags == ValueSetType::marker_section_start) {
                     entry_name = "papi_section_start (node " + std::to_string(m_nodeid) + ", core " +
                                  std::to_string(m_coreid) + ") ";
-                    counter_name = (entry_name + "bytes").c_str();
-                    rep.add_counter((entry_name + "bytes").c_str(), "papi", counter_name,
-                                    static_cast<double>(m_values[0]));
+                    const std::string bytes_name = entry_name + "bytes";
+                    rep.add_counter(bytes_name.c_str(), "papi", bytes_name.c_str(), static_cast<double>(m_values[0]));
                     if (m_values[1] != 0) {
-                        counter_name = (entry_name + "input_bytes").c_str();
-                        rep.add_counter((entry_name + "input_bytes").c_str(), "papi", counter_name,
+                        const std::string input_bytes_name = entry_name + "input_bytes";
+                        rep.add_counter(input_bytes_name.c_str(), "papi", input_bytes_name.c_str(),
                                         static_cast<double>(m_values[1]));
                     }
                     return;
@@ -401,15 +401,12 @@ namespace dace {
                 for (const auto &e : event_tags) {
                     if (e == 0)
                         continue;  // Skip unnecessary/invalid entries
-                    const char *counter_name = (entry_name + std::to_string(e)).c_str();
+                    const std::string entry = entry_name + std::to_string(e);
 
                     /*char buff[PAPI_MAX_STR_LEN] = {0};
                     PAPI_event_code_to_name(e, buff);
                     std::string event_name(buff);*/
-                    rep.add_counter(
-                        //(entry_name + event_name).c_str(),
-                        (entry_name + std::to_string(e)).c_str(), "papi", counter_name,
-                        static_cast<double>(m_values[i]));
+                    rep.add_counter(entry.c_str(), "papi", entry.c_str(), static_cast<double>(m_values[i]));
                     ++i;
                 }
             }
