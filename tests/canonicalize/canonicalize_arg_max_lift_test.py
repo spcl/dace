@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the arg-reduction phase of :class:`~dace.transformation.passes.canonicalize.idiom_recognition.carried.LiftReductions`.
 
 Covers TSVC s314 (max), s316 (min), and refusals on the v1 out-of-scope shapes
@@ -2308,6 +2309,26 @@ def test_a_live_prep_scalar_keeps_the_loop():
     out, idx, tmp = np.zeros(1), np.zeros(1, dtype=np.int64), np.zeros(1)
     sdfg(a=a, out=out, idx=idx, tmp_out=tmp, N=a.size)
     assert out[0] == 7.0 and idx[0] == 3 and tmp[0] == 10.0
+
+
+@dace.program
+def first_negative(d: dace.float64[N], pos: dace.int64[1]):
+    p = -1
+    for i in range(N):
+        if d[i] < 0.0 and p < 0:
+            p = i
+    pos[0] = p
+
+
+# Reproducer: the guard's read of the carrier was wired as a value from before the loop, which made it the last index
+def test_a_guard_that_reads_the_index_carrier_keeps_the_first_index():
+    sdfg = first_negative.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    for hits, expected in ([2, 5], 2), ([], -1), ([0], 0):
+        d, pos = np.ones(8), np.zeros(1, dtype=np.int64)
+        d[hits] = -1.0
+        sdfg(d=d, pos=pos, N=d.size)
+        assert pos[0] == expected, (hits, pos[0])
 
 
 if __name__ == "__main__":
