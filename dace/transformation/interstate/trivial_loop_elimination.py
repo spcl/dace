@@ -136,9 +136,14 @@ class TrivialLoopElimination(transformation.MultiStateTransformation):
             graph.add_node(block, ensure_unique_name=True)
         for e in graph.in_edges(loop):
             graph.add_edge(e.src, loop.start_block, e.data)
-        sink = graph.add_state(loop.label + "_sink")
-        for n in loop.sink_nodes():
-            graph.add_edge(n, sink, InterstateEdge())
+        # One body sink leaves the body itself; only several need an empty join state.
+        body_sinks = loop.sink_nodes()
+        if len(body_sinks) == 1:
+            sink = body_sinks[0]
+        else:
+            sink = graph.add_state(loop.label + "_sink")
+            for n in body_sinks:
+                graph.add_edge(n, sink, InterstateEdge())
         for e in graph.out_edges(loop):
             graph.add_edge(sink, e.dst, e.data)
         for e in loop.edges():
