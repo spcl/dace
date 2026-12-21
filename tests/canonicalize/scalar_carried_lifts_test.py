@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Scalar-carrier forms of the logical, masked, GF(2) state-scan and closed-form lifts."""
 
 import numpy as np
@@ -182,6 +183,55 @@ def test_a_scalar_multi_bumped_counter_closes():
     assert out[0] == k
 
 
+def ssa_increment_loop(tag: str, early_use: bool) -> tuple[SDFG, LoopRegion]:
+    """A loop whose intermediate ``k0`` is read before its assignment (``early_use``) or after the loop."""
+    sdfg = SDFG(f"ssa_intermediate_{tag}")
+    for name in ("N", "k", "k0"):
+        sdfg.add_symbol(name, dtypes.int64)
+    sdfg.add_array("out", [16], dtypes.int64)
+    sdfg.add_array("kout", [1], dtypes.int64)
+    entry = sdfg.add_state("entry", is_start_block=True)
+    loop = LoopRegion("lp", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(entry, loop, InterstateEdge(assignments={"k": "0", "k0": "100"}))
+    a = loop.add_state("A", is_start_block=True)
+    use = a.add_tasklet("use", {}, {"o"}, "o = k0")
+    a.add_edge(use, "o", a.add_write("out"), None, dace.Memlet("out[i]"))
+    b = loop.add_state("B")
+    c = loop.add_state("C")
+    loop.add_edge(a, b, InterstateEdge(assignments={"k0": "k + 1"}))
+    loop.add_edge(b, c, InterstateEdge(assignments={"k": "k0 + 2 * i"}))
+    post = sdfg.add_state("post")
+    sdfg.add_edge(loop, post, InterstateEdge())
+    fin = post.add_tasklet("fin", {}, {"o"}, "o = k" if early_use else "o = k0")
+    post.add_edge(fin, "o", post.add_write("kout"), None, dace.Memlet("kout[0]"))
+    sdfg.validate()
+    return sdfg, loop
+
+
+def check_ssa_intermediate_kept(early_use: bool) -> None:
+    ref, _ = ssa_increment_loop("ref", early_use)
+    sdfg, loop = ssa_increment_loop("ivs", early_use)
+    assert not induction_variable_substitution.merge_ssa_increments(sdfg, loop, sdfg, set(sdfg.free_symbols))
+    results = []
+    for graph in (ref, sdfg):
+        out, kout = np.zeros(16, dtype=np.int64), np.zeros(1, dtype=np.int64)
+        graph(out=out, kout=kout, N=6)
+        results.append((out, kout))
+    assert np.array_equal(results[0][0], results[1][0])
+    assert np.array_equal(results[0][1], results[1][1])
+
+
+# Reproducer: merge_ssa_increments rewrote an intermediate read before its assignment (previous iteration's value).
+def test_an_ssa_intermediate_read_before_its_assignment_is_not_collapsed():
+    check_ssa_intermediate_kept(early_use=True)
+
+
+# Reproducer: merge_ssa_increments rewrote an intermediate read after the loop (its last value).
+def test_an_ssa_intermediate_read_after_the_loop_is_not_collapsed():
+    check_ssa_intermediate_kept(early_use=False)
+
+
 if __name__ == "__main__":
     test_a_scalar_logical_carrier_becomes_a_logical_wcr()
     test_a_scalar_guard_is_wired_into_the_masked_lift()
@@ -189,3 +239,5 @@ if __name__ == "__main__":
     test_a_symbolic_parameter_does_not_bypass_the_affine_proof()
     test_a_late_ssa_intermediate_use_is_not_collapsed()
     test_a_scalar_multi_bumped_counter_closes()
+    test_an_ssa_intermediate_read_before_its_assignment_is_not_collapsed()
+    test_an_ssa_intermediate_read_after_the_loop_is_not_collapsed()
