@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loop to map transformation"""
 
+import ast
 import contextlib
 import contextvars
 import copy
@@ -8,8 +10,9 @@ import enum
 import itertools
 import warnings
 from collections import ChainMap, Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Set
 from dataclasses import dataclass, field
+from functools import lru_cache
 from math import inf
 from re import findall
 from typing import Any, NamedTuple, Optional
@@ -22,6 +25,7 @@ from dace import dtypes, memlet, nodes, properties, subsets, symbolic
 from dace import sdfg as sd
 from dace.config import Config
 from dace.cpf_lowering import LoopClass
+from dace.frontend.python import astutils
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import Scan
 from dace.libraries.standard.nodes.state_scan import StateScan
@@ -1368,6 +1372,16 @@ def read_before_written(
             if isinstance(store, str) or (store[2] is None and not {str(x) for x in store[1].free_symbols} & changed)
         )
 
+    def implied_stores(
+        guarded: dict[str, tuple[OrderedSet[str], OrderedSet[Store]]], known: Set[str]
+    ) -> OrderedSet[Store]:
+        """Stores made under every recorded guard whose terms are all in ``known``."""
+        stores: OrderedSet[Store] = OrderedSet()
+        for key, (_, made) in guarded.items():
+            if guard_terms(key) <= known:
+                stores |= made
+        return stores
+
     def forget(guarded: dict[str, tuple[OrderedSet[str], OrderedSet[str]]], names: OrderedSet[str]) -> None:
         for key in [key for key, (reads, _) in guarded.items() if reads & names]:
             del guarded[key]
@@ -1415,14 +1429,12 @@ def read_before_written(
                         continue
                     # Read sees stores reaching it along state edges; unrelated ordering in-edges do not order it.
                     seen = written.union(*(s for writer, s in stores.items() if dn in reached[writer]))
+                    if read_covered(block, dn, seen):
+                        continue
+                    known = nested_read_guards(block, dn)
                     if (
-                        not read_covered(block, dn, seen)
-                        and not any(
-                            read_covered(
-                                block, dn, guarded[key][1] if key in guarded else skips_first_stored(key, dn.data)
-                            )
-                            for key in nested_read_guards(block, dn)
-                        )
+                        not (known and read_covered(block, dn, seen | implied_stores(guarded, known)))
+                        and not any(read_covered(block, dn, skips_first_stored(term, dn.data)) for term in known)
                         and not nested_writes_first(block, dn)
                     ):
                         carried.add(dn.data)
@@ -1436,8 +1448,8 @@ def read_before_written(
                 for position, (cond, body) in enumerate(block.branches):
                     key = None if cond is None else cond.as_string
                     branch_written = OrderedSet(written)
-                    if key in guarded:
-                        branch_written |= guarded[key][1]
+                    if key is not None:
+                        branch_written |= implied_stores(guarded, guard_terms(key))
                     if cond is not None and earlier:
                         branch_written |= skips_first(cond.as_string)
                     if cond is not None and position == 0:
@@ -1573,6 +1585,17 @@ def nested_blocks(region: ControlFlowRegion) -> Iterator[ControlFlowBlock]:
                     yield from node.sdfg.all_control_flow_blocks()
 
 
+@lru_cache(maxsize=4096, typed=True)
+def guard_terms(cond: str) -> frozenset[str]:
+    """The terms of the conjunction ``cond``, each in one spelling."""
+
+    def flat(term: ast.expr) -> Iterator[ast.expr]:
+        parts = astutils.conjuncts(term)
+        return iter(parts) if len(parts) == 1 else itertools.chain.from_iterable(map(flat, parts))
+
+    return frozenset(ast.unparse(term) for term in flat(ast.parse(cond.strip(), mode="eval").body))
+
+
 def nested_writes_first(state: SDFGState, dn: nodes.AccessNode) -> bool:
     """Whether every use of ``dn`` ends in a NestedSDFG that overwrites the connector."""
     leaves = [
@@ -1590,7 +1613,7 @@ def nested_writes_first(state: SDFGState, dn: nodes.AccessNode) -> bool:
 
 
 def nested_read_guards(state: SDFGState, dn: nodes.AccessNode) -> set[str]:
-    """Outer-scope conditions under which every use of ``dn`` runs."""
+    """Outer-scope terms that hold wherever ``dn`` is used."""
     common: set[str] | None = None
     for edge in state.out_edges(dn):
         if edge.data.is_empty():
@@ -1607,7 +1630,7 @@ def nested_read_guards(state: SDFGState, dn: nodes.AccessNode) -> set[str]:
 
 
 def connector_guards(state: SDFGState, node: nodes.NestedSDFG, conn: str) -> set[str]:
-    """Conditions guarding identity-mapped accesses of ``conn`` inside ``node``."""
+    """Terms guarding identity-mapped accesses of ``conn`` inside ``node``."""
     inner = node.sdfg
     rebound = {name for edge in inner.all_interstate_edges() for name in edge.data.assignments}
     rebound |= {r.loop_variable for r in inner.all_control_flow_regions() if isinstance(r, LoopRegion)}
@@ -1627,9 +1650,10 @@ def connector_guards(state: SDFGState, node: nodes.NestedSDFG, conn: str) -> set
                 if isinstance(parent, ConditionalBlock) and len(parent.branches) == 1:
                     cond, body = parent.branches[0]
                     if body is block and cond is not None:
-                        free = {str(s) for s in cond.get_free_symbols()}
-                        if not free & rebound and all(str(node.symbol_mapping.get(s)) == s for s in free):
-                            conds.add(cond.as_string)
+                        for term in guard_terms(cond.as_string):
+                            free = {str(s) for s in properties.CodeBlock(term).get_free_symbols()}
+                            if not free & rebound and all(str(node.symbol_mapping.get(s)) == s for s in free):
+                                conds.add(term)
                 block = parent
             common = conds if common is None else common & conds
             if not common:
