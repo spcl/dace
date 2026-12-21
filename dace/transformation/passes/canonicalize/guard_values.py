@@ -216,19 +216,20 @@ def guard_source(sdfg: SDFG, name: str, before: ControlFlowBlock, writers: Scala
 def loop_guard_values(sdfg: SDFG, loop: LoopRegion) -> dict[str, str]:
     """The :func:`guard_source` of each scalar ``loop`` writes and its branch conditions or interstate edges read,
     where every one of those reads sees that value."""
-    writers = scalar_writers(sdfg)
-    inside = set(loop.states())
-    written = {name for name, found in writers.items() if len(found) == 1 and found[0][0] in inside}
-    if not written:
-        return {}
     readers: list[tuple[ControlFlowBlock, set[str]]] = [
-        (e.dst, e.data.read_symbols()) for e in loop.all_interstate_edges()
+        (edge.dst, edge.data.read_symbols()) for edge in loop.all_interstate_edges()
     ]
     for region in loop.all_control_flow_regions():
         if isinstance(region, ConditionalBlock):
-            for condition, branch in region.branches:
+            for condition, _ in region.branches:
                 if condition is not None:
                     readers.append((region, {str(name) for name in condition.get_free_symbols()}))
+    readers = [(block, names & sdfg.arrays.keys()) for block, names in readers]
+    if not any(names for block, names in readers):
+        return {}
+    writers = scalar_writers(sdfg)
+    inside = set(loop.states())
+    written = {name for name, found in writers.items() if found[0][0] in inside}
     values: dict[str, str | None] = {}
     for block, names in readers:
         for name in sorted(names & written):
