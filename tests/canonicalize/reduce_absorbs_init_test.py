@@ -148,6 +148,57 @@ def test_an_int_store_is_the_identity_only_when_exactly_equal(fill, absorbed):
     assert s[0] == fill
 
 
+MIN_I64 = -9223372036854775808
+
+
+def int_max_with_seed(fill: int) -> dace.SDFG:
+    sdfg = dace.SDFG("reduce_absorbs_int_max")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_array("a", [N, M], dace.int64)
+    sdfg.add_array("s", [N], dace.int64)
+    state = sdfg.add_state()
+    stored = state.add_access("s")
+    state.add_mapped_tasklet(
+        "init",
+        {"i": "0:N"},
+        {},
+        f"o = {fill}",
+        {"o": dace.Memlet("s[i]")},
+        external_edges=True,
+        output_nodes={"s": stored},
+    )
+    entry, exit_ = state.add_map("rows", {"i": "0:N"})
+    reduce = state.add_reduce("lambda x, y: max(x, y)", [1], None)
+    state.add_memlet_path(state.add_read("a"), entry, reduce, dst_conn="_in", memlet=dace.Memlet("a[i, 0:M]"))
+    summed = state.add_access("s")
+    state.add_memlet_path(reduce, exit_, summed, src_conn="_out", memlet=dace.Memlet("s[i]"))
+    state.add_nedge(stored, entry, dace.Memlet())
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: a int64 seed one above the max-reduction identity compared equal to it through float() and was deleted.
+def test_an_int64_seed_that_differs_by_one_is_kept():
+    sdfg = int_max_with_seed(MIN_I64 + 1)
+    assert sdfg.apply_transformations_repeated(ReduceAbsorbsInit) == 0
+    assert reduces(sdfg)[0].identity is None
+    a = np.full((2, 3), MIN_I64, dtype=np.int64)
+    s = np.zeros(2, dtype=np.int64)
+    sdfg(a=a, s=s, N=2, M=3)
+    assert np.array_equal(s, np.full(2, MIN_I64 + 1, dtype=np.int64))
+
+
+def test_the_exact_int64_identity_is_still_absorbed():
+    sdfg = int_max_with_seed(MIN_I64)
+    assert sdfg.apply_transformations_repeated(ReduceAbsorbsInit) == 1
+    assert reduces(sdfg)[0].identity == MIN_I64
+    a = np.full((2, 3), MIN_I64, dtype=np.int64)
+    s = np.zeros(2, dtype=np.int64)
+    sdfg(a=a, s=s, N=2, M=3)
+    assert np.array_equal(s, np.full(2, MIN_I64, dtype=np.int64))
+
+
 if __name__ == "__main__":
     test_zero_store_becomes_reduce_identity()
     test_non_identity_store_is_kept()
@@ -157,3 +208,5 @@ if __name__ == "__main__":
     test_tasklet_store_read_before_the_reduce_is_kept()
     test_an_int_store_is_the_identity_only_when_exactly_equal(2**63 - 1, True)
     test_an_int_store_is_the_identity_only_when_exactly_equal(2**63 - 2, False)
+    test_an_int64_seed_that_differs_by_one_is_kept()
+    test_the_exact_int64_identity_is_still_absorbed()

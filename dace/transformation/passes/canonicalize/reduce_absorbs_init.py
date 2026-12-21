@@ -10,6 +10,8 @@ identity and the store goes, so the two maps are one fusable form and the seed n
 import ast
 from typing import NamedTuple
 
+import numpy as np
+
 from dace import SDFG, SDFGState, data, dtypes, subsets
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.reduce import Reduce
@@ -50,8 +52,9 @@ def seed_premise(
     """Whether ``seed`` stores the reduction's constant identity into the folded element, ordered before it with no
     read between."""
     value = stored_constant(tasklet)
-    # Exact: a float comparison equates 2**63 - 2 with the int64 identity 2**63 - 1
-    if value is None or value != identity:
+    # Exact Python numbers: a float comparison equates 2**63 - 2 with the int64 identity 2**63 - 1
+    expected = identity.item() if isinstance(identity, np.generic) else identity
+    if value is None or value != expected:
         return False
     if tasklet.in_connectors or any(not e.data.is_empty() for e in state.in_edges(tasklet)):
         return False
