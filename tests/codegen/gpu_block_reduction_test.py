@@ -8,7 +8,7 @@ import pytest
 
 import dace
 
-N = dace.symbol("N")
+N = dace.symbol("N", positive=True)
 TB = dace.ScheduleType.GPU_ThreadBlock
 THREADS = 64
 WIDTH = 200  # Not a multiple of the threads: some threads add more elements than others
