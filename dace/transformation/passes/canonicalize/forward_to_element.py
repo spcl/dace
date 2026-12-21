@@ -3,9 +3,10 @@
 
 Three cases: loop accumulator into its copy-out element (contractions only, so the
 lifts see one update spelling); staged scalar a state copies into one element;
-zero-seeded scalar a map sums into the element it is added to. Refuses when the
-scalar is read elsewhere, the loop touches the target, dtypes differ, or the
-accumulation is not a contraction/product sum."""
+zero-seeded scalar a map sums into the element it is added to. The finish slot also
+hoists the constant a map's nested body seeds its output element with into a fill
+before the map. Refuses when the scalar is read elsewhere, the loop touches the
+target, dtypes differ, or the accumulation is not a contraction/product sum."""
 
 import ast
 import copy
@@ -14,16 +15,18 @@ from typing import Any
 import sympy
 from ordered_set import OrderedSet
 
-from dace import SDFG, InterstateEdge, data, dtypes, subsets, symbolic
+from dace import SDFG, InterstateEdge, data, dtypes, properties, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
 from dace.sdfg import nodes
+from dace.sdfg.analysis import cfg
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.canonicalize.annotate_loop_kinds import as_outer
 from dace.transformation.passes.canonicalize.idiom_recognition.contraction import is_copy_tasklet, tasklet_expr
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -663,11 +666,133 @@ class MapSum:
             src.remove_in_connector(in_conn)
 
 
+def constant_seed(state: SDFGState, node: nodes.AccessNode) -> str | None:
+    """The literal an input-free tasklet stores into ``node``, its only producer, which feeds nothing; else None."""
+    if state.in_degree(node) != 1 or any(not e.data.is_empty() for e in state.out_edges(node)):
+        return None
+    seed = state.in_edges(node)[0].src
+    if not isinstance(seed, nodes.Tasklet) or state.out_degree(seed) != 1:
+        return None
+    if any(not e.data.is_empty() for e in state.in_edges(seed)):
+        return None
+    value = assigned_value(seed)
+    if value is None:
+        return None
+    try:
+        literal = ast.literal_eval(value)
+    except ValueError:
+        return None
+    return repr(literal) if isinstance(literal, (int, float, bool)) else None
+
+
+def touched_only_in(nested: SDFG, name: str, state: SDFGState) -> bool:
+    """Whether ``state`` holds every access of ``name`` in ``nested``, and runs once on every path through it."""
+    if state.parent_graph is not nested:
+        return False
+    if any(n.data == name for s in nested.states() if s is not state for n in s.data_nodes()):
+        return False
+    for edge in nested.all_interstate_edges(recursive=True):
+        if name in edge.data.free_symbols:
+            return False
+    for block in nested.all_control_flow_blocks(recursive=True):
+        if isinstance(block, (ConditionalBlock, LoopRegion)) and any(
+            m.data == name for m in block.get_meta_read_memlets()
+        ):
+            return False
+    dominators = cfg.all_dominators(nested)
+    return all(sink is state or state in dominators[sink] for sink in nested.sink_nodes())
+
+
+def fill_seed(state: SDFGState, entry: nodes.MapEntry, name: str, element: subsets.Subset, value: str) -> None:
+    """Store ``value`` into ``name[element]`` over ``entry``'s range, before ``entry``."""
+    ranges = {param: copy.deepcopy(rng) for param, rng in zip(entry.map.params, entry.map.range.ranges)}
+    fill_exit = state.add_mapped_tasklet(
+        f"{name}_seed",
+        ranges,
+        {},
+        f"__out = {value}",
+        {"__out": Memlet(data=name, subset=copy.deepcopy(element))},
+        external_edges=True,
+    )[2]
+    filled = state.out_edges(fill_exit)[0].dst
+    state.add_nedge(filled, entry, Memlet())
+
+
+def accumulate_seed(state: SDFGState, out: MultiConnectorEdge[Memlet], body: SDFGState, name: str) -> None:
+    """Give the map's write of the element the operator every remaining write in ``body`` accumulates with."""
+    writes = [e for n in body.data_nodes() if n.data == name for e in body.in_edges(n) if not e.data.is_empty()]
+    operators = {e.data.wcr for e in writes}
+    if len(operators) != 1 or None in operators:
+        return
+    wcr = operators.pop()
+    for tree in state.memlet_tree(out).root().traverse_children(include_self=True):
+        tree.edge.data.wcr = wcr
+
+
+def hoist_seed(state: SDFGState, entry: nodes.MapEntry, call: nodes.NestedSDFG) -> bool:
+    """Hoist one constant seed of ``call``'s outputs out of the map ``entry``; whether it did."""
+    nested = call.sdfg
+    for out in state.out_edges(call):
+        name = out.src_conn
+        if out.data.is_empty() or name in call.in_connectors or out.dst is not state.exit_node(entry):
+            continue
+        outer_name = out.data.data
+        inner, outer = nested.arrays[name], state.sdfg.arrays[outer_name]
+        if isinstance(inner, data.View) or list(inner.shape) != list(outer.shape):
+            continue
+        exit_node = state.exit_node(entry)
+        if any(e is not out and e.data.data == outer_name for e in state.in_edges(exit_node)):
+            continue
+        after = set(state.bfs_nodes(exit_node))
+        if any(n.data == outer_name and n not in after for n in state.data_nodes()):
+            continue
+        for body in nested.states():
+            for node in body.data_nodes():
+                value = constant_seed(body, node) if node.data == name else None
+                if value is None or not touched_only_in(nested, name, body):
+                    continue
+                if any(n.data == name and n is not node and n not in body.bfs_nodes(node) for n in body.data_nodes()):
+                    continue
+                write = body.in_edges(node)[0]
+                element = as_outer(write.data.get_dst_subset(write, body), call.symbol_mapping)
+                if element.num_elements() != 1 or str(element) != str(out.data.subset):
+                    continue
+                fill_seed(state, entry, outer_name, element, value)
+                body.remove_nodes_from([write.src, node])
+                accumulate_seed(state, out, body, name)
+                return True
+    return False
+
+
+def hoist_constant_seeds(sdfg: SDFG) -> int:
+    """Hoist every constant a top-level map's nested body seeds its output element with into a fill map."""
+    hoisted = 0
+    for sd in sdfg.all_sdfgs_recursive():
+        for state in sd.states():
+            scope = state.scope_dict()
+            for call in [n for n in state.nodes() if isinstance(n, nodes.NestedSDFG)]:
+                entry = scope[call]
+                if isinstance(entry, nodes.MapEntry) and scope[entry] is None and hoist_seed(state, entry, call):
+                    hoisted += 1
+    return hoisted
+
+
+@properties.make_properties
 @explicit_cf_compatible
 class ForwardToElement(ppl.Pass):
     """Forward every staged scalar into the element it reaches, in the three cases of the module docstring."""
 
     CATEGORY: str = "Canonicalization"
+    hoist_seeds = properties.Property(
+        dtype=bool,
+        default=False,
+        desc="Move a constant a map's nested body seeds its output element with into a fill map before it.",
+    )
+
+    def __init__(self, hoist_seeds: bool | None = None):
+        super().__init__()
+        if hoist_seeds is not None:
+            self.hoist_seeds = hoist_seeds
 
     def modifies(self) -> ppl.Modifies:
         return (
@@ -683,4 +808,6 @@ class ForwardToElement(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         forwarded = LoopAccumulator().run(sdfg) + forward_staged_copies(sdfg) + MapSum().run(sdfg)
+        if self.hoist_seeds:
+            forwarded += hoist_constant_seeds(sdfg)
         return forwarded or None

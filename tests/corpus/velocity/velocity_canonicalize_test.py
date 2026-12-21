@@ -44,7 +44,7 @@ CANONICAL_MAPS = Counter(
         (("cfl_clipping", "levmask", "vcflmax", "z_w_con_c"), 1): 1,
         (("levelmask",), 1): 1,
         (("levmask",), 1): 1,
-        (("levmask", "nnr_priv_maxvcfl"), 1): 1,
+        (("levmask", "nnr_priv_maxvcfl", "z_w_con_c"), 1): 1,
         (("levmask", "p_diag_ddt_w_adv_pc", "p_diag_w_concorr_c", "vcflmax", "z_ekinh", "z_w_con_c_full"), 1): 1,
         (("p_diag_ddt_vn_apc_pc",), 2): 1,
         (("p_diag_ddt_vn_apc_pc", "p_diag_ddt_vn_cor_pc"), 1): 1,
@@ -59,7 +59,7 @@ CANONICAL_MAPS = Counter(
         (("z_ekinh", "z_w_con_c"), 2): 1,
         (("z_v_grad_w",), 1): 1,
         (("z_v_grad_w",), 2): 1,
-        (("z_w_con_c",), 1): 2,
+        (("z_w_con_c",), 1): 1,
         (("z_w_con_c",), 2): 1,
         (("z_w_con_c_full",), 2): 1,
         (("z_w_concorr_mc",), 2): 1,
@@ -77,12 +77,12 @@ REDUCTIONS = 2
 HOST_BLOCK_MAPS = 5
 #: Kernels after the offload, none of them a one-thread ``size1_wrap_region``: the per-block CFL maximum folds into
 #: ``vcflmax[jb]`` from a fill over the blocks (one kernel), and the global maximum is a Reduce onto ``max_vcfl_dyn``.
-#: The CFL clipping splits into seven kernels: three over levels and cells (below) and four over levels, which hand
-#: on the per-level counts and maxima and fold them into ``vcflmax[jb]``. No map runs sequentially inside a kernel.
-KERNELS = 27
+#: The CFL clipping splits into four kernels: two over levels and cells (below) and two over levels, which hand on the
+#: per-level counts and maxima and fold them into ``vcflmax[jb]``. No map runs sequentially inside a kernel.
+KERNELS = 24
 #: The CFL clipping over ``nlev``, split at the per-level count and maximum it hands on: one kernel over levels and
-#: cells each for the clip mask and count, the clipped levels and maximum, and the clipped ``z_w_con_c``.
-CFL_KERNELS = {("cfl_clipping", "clip_count"), ("levmask", "nnr_priv_maxvcfl"), ("z_w_con_c",)}
+#: cells each for the clip mask and count, and the clipped levels, maximum and ``z_w_con_c``.
+CFL_KERNELS = {("cfl_clipping", "clip_count"), ("levmask", "nnr_priv_maxvcfl", "z_w_con_c")}
 #: The containers the host reads once at entry: the namelist bounds and refinement tables the block and column
 #: ranges are computed from, and the flags their guards read. The arguments themselves stay on the device.
 ENTRY_COPIES = {

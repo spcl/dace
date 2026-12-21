@@ -777,9 +777,9 @@ def finish() -> Stages:
         (FINISH, ConvertLengthOneArraysToScalars(single_element=True)),
         # Folds give each element reader its own read before the last cleanup.
         (FINISH, EliminateCommonSubexpressions(values=False)),
-        # Scalar-staged reductions write their element.
-        (FINISH, ForwardToElement()),
-        # The constant such an element starts from is one fill over the blocks, not a store between their kernels
+        # Scalar-staged reductions write their element; a constant seed is one fill over the blocks, not a store
+        # between their kernels.
+        (FINISH, ForwardToElement(hoist_seeds=True)),
         # ``x = max(x, Reduce(max, A))`` is the Reduce folding onto x (velocity's max_vcfl_dyn)
         (FINISH, FoldCombines()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),

@@ -34,7 +34,7 @@ def stored_constant(tasklet: nodes.Tasklet) -> float | None:
         value = ast.literal_eval(assign.value)
     except ValueError:
         return None
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    return float(value) if isinstance(value, (int, float, bool)) else None
 
 
 def seed_premise(
