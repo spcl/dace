@@ -25,6 +25,7 @@ from dace.libraries.blas.blas_helpers import (
     to_blastype,
     to_cublas_computetype,
 )
+from dace.libraries.blas.nodes.gemm import _cblas_coeff, _coeff_conn_descs, _host_coeff
 from dace.libraries.blas.nodes.matmul import _get_batchmm_opts, _get_codegen_gemm_opts, _get_matmul_operands
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.sdfg.symbol_repo import declare_parent_symbols
@@ -223,6 +224,12 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
         _, array_a = sdfg.add_array("_a", shape_a, dtype_a, strides=strides_a, storage=outer_array_a.storage)
         _, array_b = sdfg.add_array("_b", shape_b, dtype_b, strides=strides_b, storage=outer_array_b.storage)
         _, array_c = sdfg.add_array("_c", shape_c, dtype_c, strides=cdata[-3], storage=cdesc.storage)
+        scalars = _coeff_conn_descs(node, parent_state, parent_sdfg)
+        for conn, desc in scalars.items():
+            sdfg.add_array(conn, [1], desc.dtype.base_type, storage=desc.storage)
+        rt_alpha = "_alpha" in scalars
+        rt_beta = "_beta" in scalars
+        dtype_c_type = dace.dtype_to_typeclass(dtype_c)
 
         # C is read and written in place through the sole "_c" connector -- BatchedMatMul carries
         # no _cin, mirroring Gemm(cin=False). beta==1 leaves C for the WCR add below to accumulate
@@ -230,7 +237,7 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
         # existing value in an init state, reading and writing the same array.
         c_dims = {"_o%d" % i: "0:%s" % symstr(d) for i, d in enumerate(shape_c)}
         c_full_index = ",".join(["_o%d" % i for i in range(len(shape_c))])
-        if equal_valued(1, node.beta):
+        if equal_valued(1, node.beta) and not rt_beta:
             state = sdfg.add_state(node.label + "_state")
         else:
             init_state = sdfg.add_state(node.label + "_initstate")
@@ -244,12 +251,18 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
                     external_edges=True,
                 )
             else:
-                beta_lit = format_scalar_literal(node.beta, dace.dtype_to_typeclass(dtype_c))
+                beta_lit = format_scalar_literal(node.beta, dtype_c_type)
+                beta_inputs = {"__beta": dace.Memlet.simple("_beta", "0")} if rt_beta else {}
+                beta_term = (
+                    "__beta"
+                    if rt_beta and equal_valued(1, node.beta)
+                    else (f"{beta_lit} * __beta" if rt_beta else beta_lit)
+                )
                 init_state.add_mapped_tasklet(
                     "batched_matmul_beta_scale",
                     c_dims,
-                    {"inp": dace.Memlet.simple("_c", c_full_index)},
-                    f"out = {beta_lit} * inp",
+                    {"inp": dace.Memlet.simple("_c", c_full_index), **beta_inputs},
+                    f"out = {beta_term} * inp",
                     {"out": dace.Memlet.simple("_c", c_full_index)},
                     external_edges=True,
                 )
@@ -299,14 +312,22 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
 
         # Each product is scaled by alpha, so the summed result is alpha * (A @ B).
         product = "__a * __b"
-        if not equal_valued(1, node.alpha):
-            alpha_lit = format_scalar_literal(node.alpha, dace.dtype_to_typeclass(dtype_c))
+        alpha_inputs = {}
+        if rt_alpha:
+            alpha_inputs["__alpha"] = dace.Memlet.simple("_alpha", "0")
+            if equal_valued(1, node.alpha):
+                product = f"__alpha * {product}"
+            else:
+                alpha_lit = format_scalar_literal(node.alpha, dtype_c_type)
+                product = f"{alpha_lit} * __alpha * {product}"
+        elif not equal_valued(1, node.alpha):
+            alpha_lit = format_scalar_literal(node.alpha, dtype_c_type)
             product = f"{alpha_lit} * {product}"
 
         _, entry, _ = state.add_mapped_tasklet(
             "_BatchedMatMult_",
             map_params,
-            {"__a": dace.Memlet.simple("_a", memlet_a), "__b": dace.Memlet.simple("_b", memlet_b)},
+            {"__a": dace.Memlet.simple("_a", memlet_a), "__b": dace.Memlet.simple("_b", memlet_b), **alpha_inputs},
             f"__c = {product}",
             {"__c": dace.Memlet.simple("_c", c_indices, wcr_str="lambda x, y: x + y")},
             external_edges=True,
@@ -327,6 +348,11 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
         if not (equal_valued(0, node.beta) or equal_valued(1, node.beta)):
             raise NotImplementedError("A gathered batched product takes beta 0 or 1")
         sdfg, subscripts = gathered_sdfg(node, parent_state, parent_sdfg, node.label + "_sdfg")
+        scalars = _coeff_conn_descs(node, parent_state, parent_sdfg)
+        for conn, desc in scalars.items():
+            sdfg.add_array(conn, [1], desc.dtype.base_type, storage=desc.storage)
+        rt_alpha = "_alpha" in scalars
+        rt_beta = "_beta" in scalars
         shape_a, shape_c = sdfg.arrays["_a"].shape, sdfg.arrays["_c"].shape
         extents = {"__p": shape_c[0], "__m": shape_c[1], "__n": shape_c[2], "__k": shape_a[-2 if node.transA else -1]}
         state = sdfg.add_state(node.label + "_state")
@@ -344,6 +370,20 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
                 {"out": dace.Memlet.simple("_c", "__p, __m, __n")},
                 external_edges=True,
             )
+        elif rt_beta:
+            init = sdfg.add_state_before(state, node.label + "_initstate")
+            init.add_mapped_tasklet(
+                "batched_matmul_beta_scale",
+                {
+                    "__p": f"0:{symstr(extents['__p'])}",
+                    "__m": f"0:{symstr(extents['__m'])}",
+                    "__n": f"0:{symstr(extents['__n'])}",
+                },
+                {"inp": dace.Memlet.simple("_c", "__p, __m, __n"), "__beta": dace.Memlet.simple("_beta", "0")},
+                "out = __beta * inp",
+                {"out": dace.Memlet.simple("_c", "__p, __m, __n")},
+                external_edges=True,
+            )
         inputs, factors = {}, []
         for name, conn in (("_a", "__a"), ("_b", "__b")):
             index = BATCH_INDEX[name]
@@ -356,7 +396,13 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
                 inputs[conn] = dace.Memlet.simple(name, ", ".join(subscripts[name]))
                 factors.append(conn)
         product = " * ".join(factors)
-        if not equal_valued(1, node.alpha):
+        if rt_alpha:
+            inputs["__alpha"] = dace.Memlet.simple("_alpha", "0")
+            if equal_valued(1, node.alpha):
+                product = f"__alpha * {product}"
+            else:
+                product = f"{format_scalar_literal(node.alpha, sdfg.arrays['_c'].dtype)} * __alpha * {product}"
+        elif not equal_valued(1, node.alpha):
             product = f"{format_scalar_literal(node.alpha, sdfg.arrays['_c'].dtype)} * {product}"
         state.add_mapped_tasklet(
             "_BatchedMatMult_",
@@ -518,11 +564,29 @@ class ExpandBatchedMatMulMKL(ExpandTransformation):
             raise ValueError("Unsupported type for BLAS dot product: " + str(dtype))
         alpha = mkl_coeff(node.alpha)
         beta = mkl_coeff(node.beta)
+        scalars = _coeff_conn_descs(node, state, sdfg)
+        decls = ""
+        if "_alpha" in scalars:
+            decls += _cblas_coeff("__bmm_alpha", "_alpha", node.alpha, scalars["_alpha"], dtype)
+            if dtype in (dace.float32, dace.float64):
+                alpha = "__bmm_alpha"
+            else:
+                alpha = (
+                    f"{{({dtype.base_type.ctype})(__bmm_alpha.real()), ({dtype.base_type.ctype})(__bmm_alpha.imag())}}"
+                )
+        if "_beta" in scalars:
+            decls += _cblas_coeff("__bmm_beta", "_beta", node.beta, scalars["_beta"], dtype)
+            if dtype in (dace.float32, dace.float64):
+                beta = "__bmm_beta"
+            else:
+                beta = f"{{({dtype.base_type.ctype})(__bmm_beta.real()), ({dtype.base_type.ctype})(__bmm_beta.imag())}}"
         opt = _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, ctype, func)
 
         opt["prefix"] = prefix
 
-        code = """
+        code = (
+            decls
+            + """
         const MKL_INT group_count = 1;
         MKL_INT group_sizes[group_count] = {{ (MKL_INT)({BATCH}) }};
         MKL_INT m_array[group_count] = {{ (MKL_INT)({M}) }};
@@ -551,6 +615,7 @@ class ExpandBatchedMatMulMKL(ExpandTransformation):
         delete[] __mkl_BMM_B;
         delete[] __mkl_BMM_C;
         """.format_map(opt)
+        )
 
         tasklet = dace.sdfg.nodes.Tasklet(
             node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
@@ -584,16 +649,28 @@ class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
         # is materialized into a local and passed by address; the real ?gemm calls take them by
         # value. beta scales C in place through the same pointer cblas already writes through, so
         # passing node.beta needs no separate C read here (mirrors the pure expansion).
+        scalars = _coeff_conn_descs(node, state, sdfg)
         decls = ""
         if dtype in (dace.float32, dace.float64):
-            alpha = f"{dtype.ctype}({node.alpha})"
-            beta = f"{dtype.ctype}({node.beta})"
+            if scalars:
+                decls = _cblas_coeff("__bmm_alpha", "_alpha", node.alpha, scalars.get("_alpha"), dtype) + _cblas_coeff(
+                    "__bmm_beta", "_beta", node.beta, scalars.get("_beta"), dtype
+                )
+                alpha, beta = "__bmm_alpha", "__bmm_beta"
+            else:
+                alpha = f"{dtype.ctype}({node.alpha})"
+                beta = f"{dtype.ctype}({node.beta})"
         elif dtype in (dace.complex64, dace.complex128):
-            calpha, cbeta = complex(node.alpha), complex(node.beta)
-            decls = (
-                f"{dtype.ctype} __bmm_alpha = {dtype.ctype}({calpha.real}, {calpha.imag});\n"
-                f"        {dtype.ctype} __bmm_beta = {dtype.ctype}({cbeta.real}, {cbeta.imag});\n        "
-            )
+            if scalars:
+                decls = _cblas_coeff("__bmm_alpha", "_alpha", node.alpha, scalars.get("_alpha"), dtype) + _cblas_coeff(
+                    "__bmm_beta", "_beta", node.beta, scalars.get("_beta"), dtype
+                )
+            else:
+                calpha, cbeta = complex(node.alpha), complex(node.beta)
+                decls = (
+                    f"{dtype.ctype} __bmm_alpha = {dtype.ctype}({calpha.real}, {calpha.imag});\n"
+                    f"        {dtype.ctype} __bmm_beta = {dtype.ctype}({cbeta.real}, {cbeta.imag});\n        "
+                )
             alpha = "(const void*)&__bmm_alpha"
             beta = "(const void*)&__bmm_beta"
         else:
@@ -618,7 +695,8 @@ class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
         c_at = f"__bmm_i * ({sym2cpp(cdata[3][-2])}) + __bmm_j * ({sym2cpp(cdata[3][-1])})"
         coeff_alpha = "__bmm_alpha" if dtype.is_complex() else alpha
         coeff_beta = "__bmm_beta" if dtype.is_complex() else beta
-        initial = f"static_cast<{dtype}>(0)" if equal_valued(0, node.beta) else f"({coeff_beta}) * __bmm_c[{c_at}]"
+        zero_beta = equal_valued(0, node.beta)
+        initial = f"static_cast<{dtype}>(0)" if zero_beta else f"({coeff_beta}) * __bmm_c[{c_at}]"
         opt["small"] = f"""
             const {dtype}* __bmm_a = ((const {dtype}*)_a) + __ib*{sym2cpp(bopt["sa"])};
             const {dtype}* __bmm_b = ((const {dtype}*)_b) + __ib*{sym2cpp(bopt["sb"])};
@@ -683,26 +761,39 @@ class ExpandBatchedMatMulLIBXSMM(ExpandTransformation):
         dtype = cdesc.dtype.base_type
         check_access(dtypes.ScheduleType.CPU_Multicore, adesc, bdesc, cdesc)
         func = to_blastype(dtype.type).lower() + "gemm"
+        scalars = _coeff_conn_descs(node, state, sdfg)
+        decls = ""
         alpha, beta = f"{dtype.ctype}({node.alpha})", f"{dtype.ctype}({node.beta})"
+        if scalars:
+            decls = _cblas_coeff("__bmm_alpha", "_alpha", node.alpha, scalars.get("_alpha"), dtype) + _cblas_coeff(
+                "__bmm_beta", "_beta", node.beta, scalars.get("_beta"), dtype
+            )
+            alpha, beta = "__bmm_alpha", "__bmm_beta"
         opt = _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, cdesc.dtype.ctype, func)
         shared = shares_out_batch(node, state, sdfg)
         opt["pragma"] = "#pragma omp parallel for\n        " if shared else ""
         if cpf_lowering.standalone_c():
             # The C spelling of the wrapper (``cpf_lowering.LIBXSMM_C_DEFINITIONS``), planned once per batch too
-            code = """
+            code = (
+                decls
+                + """
         const cpf_small_{c}gemm __gemm = cpf_small_{c}gemm_plan('{ta}', '{tb}', {M}, {N}, {K}, {lda}, {ldb}, {ldc},
             {alpha}, {beta});
         {pragma}for (int64_t __ib = 0; __ib < {BATCH}; ++__ib) {{
             cpf_small_{c}gemm_run(&__gemm, (({dtype}*){x}) + __ib*{stride_a}, (({dtype}*){y}) + __ib*{stride_b},
                    (({dtype}*)_c) + __ib*{stride_c});
         }}""".format_map({**opt, "c": func[0]})
+            )
         else:
-            code = """
+            code = (
+                decls
+                + """
         const dace::blas::SmallGemm<{dtype}> __gemm('{ta}', '{tb}', {M}, {N}, {K}, {lda}, {ldb}, {ldc}, {alpha}, {beta});
         {pragma}for (int64_t __ib = 0; __ib < {BATCH}; ++__ib) {{
             __gemm((({dtype}*){x}) + __ib*{stride_a}, (({dtype}*){y}) + __ib*{stride_b},
                    (({dtype}*)_c) + __ib*{stride_c});
         }}""".format_map(opt)
+            )
         return dace.sdfg.nodes.Tasklet(
             node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
         )
@@ -728,6 +819,8 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
 
     @classmethod
     def unsupported(cls, node, state, sdfg):
+        if any(desc.storage == dtypes.StorageType.GPU_Global for desc in _coeff_conn_descs(node, state, sdfg).values()):
+            return "a runtime coefficient must be on the host"
         if gathered_operands(node):
             nsdfg, _ = gathered_sdfg(node, state, sdfg, node.label + "_gathered")
             if not all(desc.storage == dtypes.StorageType.GPU_Global for desc in nsdfg.arrays.values()):
@@ -746,6 +839,11 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
     def gathered_expansion(cls, node, state, sdfg):
         """One ``<T>gemmBatched`` over device pointer arrays that a GPU map fills from the batch indices."""
         nsdfg, subscripts = gathered_sdfg(node, state, sdfg, node.label + "_gathered")
+        scalars = _coeff_conn_descs(node, state, sdfg)
+        for conn, desc in scalars.items():
+            sdesc = dc(desc)
+            sdesc.transient = False
+            nsdfg.add_datadesc(conn, sdesc)
         operands = ("_a", "_b", "_c")
         dtype = nsdfg.arrays["_c"].dtype.base_type
         batch = symstr(nsdfg.arrays["_c"].shape[0])
@@ -797,27 +895,38 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
         tasklet.code = properties.CodeBlock("\n".join(code), dtypes.Language.CPP)
 
         cdtype = cuda_ctype(dtype)
-        alpha = (
-            f"{dtype.ctype}({node.alpha.real}, {node.alpha.imag})"
-            if isinstance(node.alpha, complex)
-            else f"{dtype.ctype}({node.alpha})"
-        )
-        beta = (
-            f"{dtype.ctype}({node.beta.real}, {node.beta.imag})"
-            if isinstance(node.beta, complex)
-            else f"{dtype.ctype}({node.beta})"
-        )
         routine = f"cublas{to_blastype(dtype.type)}gemmBatched"
-        body = f"""{dtype.ctype} __alpha = {alpha}, __beta = {beta};
-dace::blas::CheckCublasError({routine}(__dace_cublas_handle, CUBLAS_OP_{ta}, CUBLAS_OP_{tb},
-    {sym2cpp(rows)}, {sym2cpp(cols)}, {sym2cpp(depth)}, ({cdtype} *)&__alpha,
+        if scalars:
+            adecl, alpha = _host_coeff(
+                "__bmm_alpha", "_alpha", node.alpha, scalars.get("_alpha"), "__in", dtype, cdtype
+            )
+            bdecl, beta = _host_coeff("__bmm_beta", "_beta", node.beta, scalars.get("_beta"), "__in", dtype, cdtype)
+            coeffs = adecl + bdecl
+        else:
+            alpha = (
+                f"{dtype.ctype}({node.alpha.real}, {node.alpha.imag})"
+                if isinstance(node.alpha, complex)
+                else f"{dtype.ctype}({node.alpha})"
+            )
+            beta = (
+                f"{dtype.ctype}({node.beta.real}, {node.beta.imag})"
+                if isinstance(node.beta, complex)
+                else f"{dtype.ctype}({node.beta})"
+            )
+            coeffs = f"{dtype.ctype} __alpha = {alpha}, __beta = {beta};\n"
+            alpha, beta = f"({cdtype} *)&__alpha", f"({cdtype} *)&__beta"
+        body = f"""{coeffs}dace::blas::CheckCublasError({routine}(__dace_cublas_handle, CUBLAS_OP_{ta}, CUBLAS_OP_{tb},
+    {sym2cpp(rows)}, {sym2cpp(cols)}, {sym2cpp(depth)}, {alpha},
     (const {cdtype} * const *)__in_ptr{x}, {sym2cpp(lda)}, (const {cdtype} * const *)__in_ptr{y}, {sym2cpp(ldb)},
-    ({cdtype} *)&__beta, ({cdtype} * const *)__in_ptr_c, {sym2cpp(opt["ldc"])}, {batch}));"""
+    {beta}, ({cdtype} * const *)__in_ptr_c, {sym2cpp(opt["ldc"])}, {batch}));"""
         call_state = nsdfg.add_state_after(fill, node.label + "_call")
         pointer = dtypes.pointer(dtypes.pointer(dtype))
+        call_inputs = {f"__in_ptr{name}": pointer for name in operands}
+        for conn, desc in scalars.items():
+            call_inputs[f"__in{conn}"] = desc.dtype.base_type
         call = call_state.add_tasklet(
             node.label + "_call",
-            {f"__in_ptr{name}": pointer for name in operands},
+            call_inputs,
             {"__c": dtypes.pointer(dtype)},
             cls.environments[0].handle_setup_code(node) + cublas_host_scalar_mode(body),
             language=dtypes.Language.CPP,
@@ -830,6 +939,14 @@ dace::blas::CheckCublasError({routine}(__dace_cublas_handle, CUBLAS_OP_{ta}, CUB
                 call,
                 f"__in_ptr{name}",
                 dace.Memlet.from_array(pointers, nsdfg.arrays[pointers]),
+            )
+        for conn in scalars:
+            call_state.add_edge(
+                call_state.add_read(conn),
+                None,
+                call,
+                f"__in{conn}",
+                dace.Memlet.from_array(conn, nsdfg.arrays[conn]),
             )
         call_state.add_edge(
             call, "__c", call_state.add_write("_c"), None, dace.Memlet.from_array("_c", nsdfg.arrays["_c"])
@@ -874,30 +991,38 @@ dace::blas::CheckCublasError({routine}(__dace_cublas_handle, CUBLAS_OP_{ta}, CUB
 
         call_prefix = cls.environments[0].handle_setup_code(node)
         call_suffix = ""
+        scalars = _coeff_conn_descs(node, state, sdfg)
+        prefix = "_" if needs_copy else ""
         # Alpha and beta go in as host values, under host pointer mode for this call: under device mode rocBLAS
         # copies both back to the host (a synchronizing copy each) to test for a quick return. cuBLAS reads and
         # writes C in place through the one pointer this call already takes, so a nonzero beta needs no separate C
         # connector here.
-        if isinstance(node.alpha, complex):
-            alpha_lit = f"{dtype.ctype}({node.alpha.real}, {node.alpha.imag})"
-        else:
-            alpha_lit = f"{dtype.ctype}({node.alpha})"
-        if isinstance(node.beta, complex):
-            beta_lit = f"{dtype.ctype}({node.beta.real}, {node.beta.imag})"
-        else:
-            beta_lit = f"{dtype.ctype}({node.beta})"
-
-        # Set pointer mode to host
-        call_prefix += f"""dace::blas::CheckCublasError(
+        call_prefix += """dace::blas::CheckCublasError(
             cublasSetPointerMode(__dace_cublas_handle, CUBLAS_POINTER_MODE_HOST));
-            {dtype.ctype} alpha = {alpha_lit};
+            """
+        if scalars:
+            adecl, alpha = _host_coeff(
+                "__bmm_alpha", "_alpha", node.alpha, scalars.get("_alpha"), prefix, dtype, cdtype
+            )
+            bdecl, beta = _host_coeff("__bmm_beta", "_beta", node.beta, scalars.get("_beta"), prefix, dtype, cdtype)
+            call_prefix += adecl + bdecl
+        else:
+            if isinstance(node.alpha, complex):
+                alpha_lit = f"{dtype.ctype}({node.alpha.real}, {node.alpha.imag})"
+            else:
+                alpha_lit = f"{dtype.ctype}({node.alpha})"
+            if isinstance(node.beta, complex):
+                beta_lit = f"{dtype.ctype}({node.beta.real}, {node.beta.imag})"
+            else:
+                beta_lit = f"{dtype.ctype}({node.beta})"
+            call_prefix += f"""{dtype.ctype} alpha = {alpha_lit};
             {dtype.ctype} beta = {beta_lit};
             """
+            beta = f"({cdtype} *)&beta"
+            alpha = f"({cdtype} *)&alpha"
         call_suffix += """
     dace::blas::CheckCublasError(cublasSetPointerMode(__dace_cublas_handle, CUBLAS_POINTER_MODE_DEVICE));
             """
-        beta = f"({cdtype} *)&beta"
-        alpha = f"({cdtype} *)&alpha"
 
         # Set up options for code formatting
         opt = _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, cdtype, func)
@@ -968,9 +1093,12 @@ dace::blas::CheckCublasError({routine}(__dace_cublas_handle, CUBLAS_OP_{ta}, CUB
                 state,
                 node,
             )
+            tasklet_inputs = {"__a": dtypes.pointer(adesc.dtype), "__b": dtypes.pointer(bdesc.dtype)}
+            for conn, desc in scalars.items():
+                tasklet_inputs["_" + conn] = desc.dtype.base_type
             tasklet = dace.sdfg.nodes.Tasklet(
                 node.name,
-                {"__a": dtypes.pointer(adesc.dtype), "__b": dtypes.pointer(bdesc.dtype)},
+                tasklet_inputs,
                 {"__c": dtypes.pointer(cdesc.dtype)},
                 code,
                 language=dace.dtypes.Language.CPP,
@@ -988,6 +1116,10 @@ dace::blas::CheckCublasError({routine}(__dace_cublas_handle, CUBLAS_OP_{ta}, CUB
                 dcopy_gpu.transient = True
                 dcopy_gpu.storage = dace.StorageType.GPU_Global
                 nsdfg.add_datadesc(name + "_gpu", dcopy_gpu)
+            for conn, desc in scalars.items():
+                sdesc = dc(desc)
+                sdesc.transient = False
+                nsdfg.add_datadesc(conn, sdesc)
 
             # A nonzero beta needs the host C staged into `_c_gpu` BEFORE the call -- unlike A/B, C is
             # not otherwise copied in, so a fresh GPU allocation would read uninitialized memory as
@@ -1015,6 +1147,14 @@ dace::blas::CheckCublasError({routine}(__dace_cublas_handle, CUBLAS_OP_{ta}, CUB
             nstate.add_edge(gb, None, tasklet, "__b", dace.Memlet.from_array("_b_gpu", bdesc))
             nstate.add_edge(tasklet, "__c", gc, None, dace.Memlet.from_array("_c_gpu", cdesc))
             nstate.add_nedge(gc, c, dace.Memlet.from_array("_c", cdesc))
+            for conn in scalars:
+                nstate.add_edge(
+                    nstate.add_read(conn),
+                    None,
+                    tasklet,
+                    "_" + conn,
+                    dace.Memlet.from_array(conn, nsdfg.arrays[conn]),
+                )
 
             return nsdfg
         # End of copy to GPU
@@ -1047,6 +1187,9 @@ class BatchedMatMul(dace.sdfg.nodes.LibraryNode):
     }
     transA = properties.Property(dtype=bool, category="Semantics", desc="Whether to transpose A before multiplying")
     transB = properties.Property(dtype=bool, category="Semantics", desc="Whether to transpose B before multiplying")
+    host_connectors = frozenset({"_alpha", "_beta"})
+    coefficient_properties = {"_alpha": "alpha", "_beta": "beta"}
+    composed_coefficients = frozenset({"_alpha", "_beta"})
     alpha = properties.Property(
         allow_none=False,
         default=1,

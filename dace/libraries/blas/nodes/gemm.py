@@ -1440,8 +1440,16 @@ ExpandGemmHipBLAS = hip_dialect.hip_expansion(
 class ExpandGemmPBLAS(ExpandTransformation):
     environments = []
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        wired = {"_alpha", "_beta"} & set(node.in_connectors)
+        if wired or not equal_valued(1, node.alpha) or not equal_valued(0, node.beta):
+            return "the PBLAS lowering delegates to distr.MatMult, which takes no alpha or beta"
+        return None
+
     @staticmethod
     def expansion(node, state, sdfg):
+        ExpandGemmPBLAS.require_supported(node, state, sdfg)
         node.validate(sdfg, state)
         # Read the same matrix view validate accepted; the raw subset would mis-size an operand
         # such as an (NQ, 1, NP) reshape.
@@ -1449,9 +1457,6 @@ class ExpandGemmPBLAS(ExpandTransformation):
         _, adesc, ashape, _ = _matrix_operand(adata)
         _, bdesc, bshape, _ = _matrix_operand(bdata)
         dtype = adesc.dtype.base_type
-
-        if not equal_valued(0, node.beta):
-            raise NotImplementedError
 
         M = ashape[0]
         K = ashape[1]

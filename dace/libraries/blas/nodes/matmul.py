@@ -393,7 +393,8 @@ class SpecializeMatMul(dace.transformation.transformation.ExpandTransformation):
             # Vector and vector -> dot product
             from dace.libraries.blas.nodes.dot import Dot
 
-            if not (symbolic.equal_valued(1, node.alpha) and symbolic.equal_valued(0, node.beta)):
+            wired = {"_alpha", "_beta"} & set(node.in_connectors)
+            if wired or not (symbolic.equal_valued(1, node.alpha) and symbolic.equal_valued(0, node.beta)):
                 raise NotImplementedError(f"{node.label}: Dot takes no alpha or beta")
             # Rename inputs to match dot naming
             a[0].dst_conn = "_x"
@@ -405,6 +406,10 @@ class SpecializeMatMul(dace.transformation.transformation.ExpandTransformation):
 
         result.alpha = node.alpha
         result.beta = node.beta
+        if hasattr(result, "alpha_input") and "_alpha" in node.in_connectors:
+            result.alpha_input = True
+        if hasattr(result, "beta_input") and "_beta" in node.in_connectors:
+            result.beta_input = True
         return result
 
 
@@ -422,6 +427,8 @@ class MatMul(dace.sdfg.nodes.LibraryNode):
         "specialize": SpecializeMatMul,
     }
     default_implementation = "specialize"
+    coefficient_properties = {"_alpha": "alpha", "_beta": "beta"}
+    composed_coefficients = frozenset({"_alpha", "_beta"})
 
     alpha = properties.Property(
         allow_none=False,

@@ -422,8 +422,16 @@ class ExpandGemvMKL(ExpandTransformation):
 class ExpandGemvPBLAS(ExpandTransformation):
     environments = []
 
+    @classmethod
+    def unsupported(cls, node, state, sdfg):
+        wired = {"_alpha", "_beta"} & set(node.in_connectors)
+        if wired or not symbolic.equal_valued(1, node.alpha) or not symbolic.equal_valued(0, node.beta):
+            return "the PBLAS lowering delegates to distr.MatMult, which takes no alpha or beta"
+        return None
+
     @staticmethod
     def expansion(node: "Gemv", state, sdfg, m=None, n=None, **kwargs):
+        ExpandGemvPBLAS.require_supported(node, state, sdfg)
         ExpandGemvCuBLAS.require_supported(node, state, sdfg)
         node.validate(sdfg, state)
         (
