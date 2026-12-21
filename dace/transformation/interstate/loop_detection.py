@@ -17,7 +17,6 @@ from dace.transformation import transformation
 
 
 # NOTE: This class extends PatternTransformation directly in order to not show up in the matches
-@transformation.explicit_cf_compatible
 class DetectLoop(transformation.PatternTransformation):
     """Detects a for-loop construct from an SDFG."""
 

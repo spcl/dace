@@ -17,7 +17,6 @@ from dace.transformation.passes.analysis import loop_analysis
 
 
 @make_properties
-@xf.explicit_cf_compatible
 class LoopUnroll(xf.MultiStateTransformation):
     """Unrolls a for-loop into multiple individual control flow regions"""
 

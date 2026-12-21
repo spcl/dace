@@ -637,8 +637,8 @@ class SubgraphFusion(transformation.SubgraphTransformation):
                 inner_desc.strides = outer_desc.strides
                 inner_desc.total_size = outer_desc.total_size
 
-        # traverse the whole graph and search for arrays
-        for ngraph in nsdfg.nodes():
+        # traverse the whole graph (including states nested in control flow regions) and search for arrays
+        for ngraph in nsdfg.states():
             for nnode in ngraph.nodes():
                 if isinstance(nnode, nodes.AccessNode) and nnode.label == nname:
                     # trace and recurse if necessary

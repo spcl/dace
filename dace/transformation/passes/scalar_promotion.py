@@ -22,7 +22,6 @@ from typing import Any
 from dace import data, dtypes, properties
 from dace.sdfg import SDFG, SDFGState, infer_types, nodes
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     descriptor_is_written,
     rewrite_code_slots,
@@ -178,7 +177,6 @@ def written_by_gpu_map_exit(sdfg: SDFG, name: str) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class PromoteScalarOutputsToArrays(ppl.Pass):
     """Replace every written ``Scalar`` the criteria accept with a length-1 ``Array``."""
 

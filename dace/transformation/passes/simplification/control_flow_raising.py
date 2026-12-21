@@ -15,7 +15,6 @@ from dace.sdfg.sdfg import SDFG, InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, ReturnBlock, UnstructuredControlFlow
 from dace.sdfg.utils import dfs_conditional
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.interstate.loop_lifting import LoopLifting
 
 
@@ -28,7 +27,6 @@ def _negates(condition: sympy.Basic, previous: list[sympy.Basic]) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ControlFlowRaising(ppl.Pass):
     """
     Raises all detectable control flow that can be expressed with native SDFG structures, such as loops and branching.
@@ -224,7 +222,6 @@ class ControlFlowRaising(ppl.Pass):
         lifted = n_cond_regions_post - n_cond_regions_pre
         if lifted:
             sdfg.reset_cfg_list()
-            sdfg.root_sdfg.using_explicit_control_flow = True
         return lifted
 
     def _lift_unstructured(self, sdfg: SDFG) -> int:

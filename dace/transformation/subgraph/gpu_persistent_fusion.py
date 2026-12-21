@@ -7,7 +7,7 @@ from dace.dtypes import ScheduleType, StorageType
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.state import AbstractControlFlowRegion
+from dace.sdfg.state import AbstractControlFlowRegion, ReturnBlock
 from dace.transformation.transformation import SubgraphTransformation
 
 
@@ -81,6 +81,10 @@ class GPUPersistentKernel(SubgraphTransformation):
             if isinstance(nd, AbstractControlFlowRegion):
                 subgraph_blocks.update(nd.all_control_flow_blocks())
         subgraph_states = {blk for blk in subgraph_blocks if isinstance(blk, SDFGState)}
+
+        # A return inside the kernel would only leave the nested kernel SDFG, not the SDFG
+        if any(isinstance(blk, ReturnBlock) for blk in subgraph_blocks):
+            return False
 
         # All states need to be GPU states
         for state in subgraph_states:
@@ -216,7 +220,6 @@ class GPUPersistentKernel(SubgraphTransformation):
         # remove the now nested nodes from the outer sdfg and make sure the
         # launch state is properly connected to remaining states
         sdfg.remove_nodes_from(subgraph.nodes())
-        other_states = sdfg.nodes()
 
         if entry_state_out is not None and len(sdfg.edges_between(entry_state_out, launch_state)) == 0:
             sdfg.add_edge(entry_state_out, launch_state, InterstateEdge())
@@ -228,8 +231,9 @@ class GPUPersistentKernel(SubgraphTransformation):
         kernel_data = {
             node.data for state in kernel_sdfg.states() for node in state.nodes() if isinstance(node, nodes.AccessNode)
         }
+        # States that remain outside the kernel, including those nested in control flow regions
         other_data = {
-            node.data for state in other_states for node in state.nodes() if isinstance(node, nodes.AccessNode)
+            node.data for state in sdfg.states() for node in state.nodes() if isinstance(node, nodes.AccessNode)
         }
 
         # move Streams and Register data into the nested SDFG

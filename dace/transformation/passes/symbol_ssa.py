@@ -5,11 +5,9 @@ from typing import Any
 from dace import SDFG
 from dace.sdfg.state import ControlFlowBlock
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
 
 
-@transformation.explicit_cf_compatible
 class StrictSymbolSSA(ppl.ControlFlowRegionPass):
     """
     Perform an SSA transformation on all symbols in the SDFG in a strict manner, i.e., without introducing phi nodes.

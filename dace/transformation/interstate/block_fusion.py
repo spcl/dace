@@ -5,7 +5,6 @@ from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, Control
 from dace.transformation import transformation
 
 
-@transformation.explicit_cf_compatible
 class BlockFusion(transformation.MultiStateTransformation):
     """Implements the block-fusion transformation.
 

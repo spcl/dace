@@ -16,7 +16,6 @@ from dace.symbolic import pystr_to_symbolic
 from dace.transformation import transformation
 
 
-@transformation.explicit_cf_compatible
 class MoveAssignmentOutsideIf(transformation.MultiStateTransformation):
     conditional = transformation.PatternNode(ConditionalBlock)
 

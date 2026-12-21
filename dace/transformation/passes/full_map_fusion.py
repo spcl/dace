@@ -1,7 +1,7 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
 from typing import Any
 
-from dace import SDFG, properties, transformation
+from dace import SDFG, properties
 from dace.transformation import dataflow as dftrans
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes import analysis as ap
@@ -9,7 +9,6 @@ from dace.transformation.passes import pattern_matching as pmp
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class FullMapFusion(ppl.Pass):
     """Pass that combines `MapFusionVertical`, `MapFusionHorizonatl` and `FindSingleUseData` into one.
 

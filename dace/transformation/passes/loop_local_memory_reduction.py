@@ -14,7 +14,6 @@ from dace.sdfg.state import LoopRegion
 from dace.subsets import Range
 from dace.symbolic import issymbolic, pystr_to_symbolic
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import (
     ConditionUniqueWrites,
     FindAccessStates,
@@ -24,7 +23,6 @@ from dace.transformation.passes.analysis import (
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class LoopLocalMemoryReduction(ppl.Pass):
     """
     This pass replaces thread-local array accesses in a loop with a modulo-indexed access to reduce memory footprint.

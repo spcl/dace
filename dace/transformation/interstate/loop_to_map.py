@@ -369,7 +369,6 @@ def symbols_assigned_before_use(loop: LoopRegion, itervar: str) -> set[str] | No
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class LoopToMap(xf.MultiStateTransformation):
     """
     Convert a control flow loop into a dataflow map. Currently only supports the simple case where there is no overlap

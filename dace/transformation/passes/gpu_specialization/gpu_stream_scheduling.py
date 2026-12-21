@@ -25,7 +25,6 @@ from dace.sdfg.nodes import Node
 from dace.sdfg.state import AbstractControlFlowRegion, BreakBlock, ContinueBlock, LoopRegion, ReturnBlock
 from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
@@ -101,7 +100,6 @@ def both_within_gpu_kernel(state: SDFGState, src: nodes.Node, dst: nodes.Node) -
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class PerComponentGPUStreamScheduler(GPUStreamSchedulingStrategy):
     """One stream per weakly connected component of a root state (wrapping at
     ``compiler.cuda.max_concurrent_streams``); nested SDFGs inherit it. Syncs follow :func:`edge_needs_state_end_sync`."""
@@ -431,7 +429,6 @@ def pooled_gpu_access_nodes(sdfg: SDFG) -> list[nodes.AccessNode]:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
     """Stream 0 everywhere, with sync states where the host waits for GPU work.
 

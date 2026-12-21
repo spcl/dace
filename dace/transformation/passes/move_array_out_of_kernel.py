@@ -27,7 +27,6 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.length_one_array_scalar_conversion import rewrite_code_slots
 
 logger = logging.getLogger(__name__)
@@ -537,7 +536,6 @@ def check_no_global_copy_in_kernel(sdfg: SDFG) -> None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class MoveArrayOutOfKernel(ppl.Pass):
     """Move transient arrays a GPU kernel cannot hold in registers out of the kernel (``GPU_Device`` or
     ``GPU_Persistent`` map).

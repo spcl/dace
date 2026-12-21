@@ -23,7 +23,6 @@ from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.sdfg import InterstateEdge
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as passes
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 def _is_signed_integer(dtype: dtypes.typeclass) -> bool:
@@ -716,7 +715,6 @@ def translate_cpp_tasklet_to_python(code: str):
 
 @dataclass(unsafe_hash=True)
 @props.make_properties
-@explicit_cf_compatible
 class ScalarToSymbolPromotion(passes.Pass):
     CATEGORY: str = "Simplification"
 

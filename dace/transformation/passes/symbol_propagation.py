@@ -21,7 +21,6 @@ from dace.sdfg.state import (
 )
 from dace.symbolic import pystr_to_symbolic
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 def free_symbol_names(value) -> frozenset[str]:
@@ -193,7 +192,6 @@ def reads_data(value, owner: SDFG, data_bound: set[str] = frozenset()) -> bool:
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SymbolPropagation(ppl.Pass):
     """
     Propagates symbols that were assigned to one value forward through the SDFG, reducing the number of overall symbols.
