@@ -142,7 +142,7 @@ def test_warp_aggregated_shared_atomics():
     assert np.allclose(cp.asnumpy(out), expected)
 
 
-def _on_gpu(program) -> dace.SDFG:
+def on_gpu(program) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
     for desc in sdfg.arrays.values():
         if not desc.transient:
@@ -156,7 +156,7 @@ def _on_gpu(program) -> dace.SDFG:
 @pytest.mark.new_gpu_codegen_only
 def test_a_block_partial_spans_every_update_of_its_type():
     """The sums into ``acc[0]`` and ``acc[:]`` share a partial of five elements, the minimum stays an atomic."""
-    code = next(c for c in _on_gpu(warp_aggregation).generate_code() if c.language == "cu").clean_code
+    code = next(c for c in on_gpu(warp_aggregation).generate_code() if c.language == "cu").clean_code
     (partial, size) = re.search(r"double (__bpart_\w+)\[(\d+)\];", code).groups()
     assert size == "5" and f"{partial}[0 + ((th % 2) + 2)]" in code
     assert "dace::ReductionType::Min, double>::reduce_atomic(acc + 1" in code
@@ -166,7 +166,7 @@ def test_a_block_partial_spans_every_update_of_its_type():
 @pytest.mark.new_gpu_codegen_only
 def test_block_reduced_shared_updates():
     """The experimental generator reduces over the block what the legacy one combines per warp."""
-    sdfg = _on_gpu(warp_aggregation)
+    sdfg = on_gpu(warp_aggregation)
 
     import cupy as cp  # Only GPU tests use CuPy
 
@@ -220,7 +220,7 @@ def test_warp_aggregated_atomics_of_statements():
 @pytest.mark.new_gpu_codegen_only
 def test_updates_of_statements_stay_atomics():
     """Updates in a nested SDFG of the thread-block map: one atomic per thread in the experimental generator."""
-    sdfg = _on_gpu(strided_sums)
+    sdfg = on_gpu(strided_sums)
 
     import cupy as cp  # Only GPU tests use CuPy
 

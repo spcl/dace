@@ -146,11 +146,11 @@ def collect_gpu_block_reductions(sdfg: SDFG, state: SDFGState, scope_entry: node
         span = contiguous_span(subset, acc_desc.strides)
         if span is None:
             continue
-        base, _ = span
+
         # The partial takes every ``redtype`` update of the accumulator, so it must span them all; updates of another
         # type stay atomics
         same_type = [e for e in wcr_edges[iedge.data.data] if operations.detect_reduction_type(e.data.wcr) == redtype]
-        union = union_of_spans(same_type, acc_desc.strides, base, redtype, outer_symbols)
+        union = union_of_spans(same_type, acc_desc.strides, span[0], redtype, outer_symbols)
         if union is None:
             continue
         base, m = union

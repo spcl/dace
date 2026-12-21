@@ -318,9 +318,7 @@ def test_a_kernel_someone_else_already_shaped_is_left_alone():
 def test_a_map_that_asks_for_its_own_striding_is_not_folded(schedule):
     """``LowerStridedGPUMaps`` strides a map that sets ``gpu_grid_strided``: no map takes both rewrites."""
     sdfg = straight_line(N)
-    (asked,) = [
-        n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and n.map.schedule == schedule
-    ]
+    (asked,) = [n for n in sdfg.start_state.nodes() if isinstance(n, nodes.MapEntry) and n.map.schedule == schedule]
     asked.map.gpu_grid_strided = True
     assert GridStrideKernels().apply_pass(sdfg, {}) is None
 
