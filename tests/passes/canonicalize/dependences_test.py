@@ -5,7 +5,7 @@ Programs whose dependence facts no pass-level test pins (the descending sweep, t
 between loops over different ranges) are asserted here at the dependence level. A program whose
 dependence only matters through one pass decision is tested by that pass's test file (loop_distribution,
 split_statements_ordered, fuse_loops). Hand-built SDFGs cover what no member program shows alone: the
-interstate read and the symbol chain.
+WCR read, the ordering edge, the symbol chain and the interstate read.
 """
 
 import dace
@@ -156,6 +156,77 @@ def test_different_ranges_still_share_a_zero_flow():
 # Hand-built shapes no member program shows alone.
 
 
+def test_map_then_reduce_is_a_flow_with_unknown_distance():
+    """The reduction reads the whole produced range, so the hand-off has no single distance."""
+    sdfg = dace.SDFG("map_then_reduce")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("a", (N,), dace.float64)
+    sdfg.add_array("out", (1,), dace.float64)
+    sdfg.add_transient("tmp", (N,), dace.float64)
+    loop = LoopRegion("body", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("s", is_start_block=True)
+    entry, exit_node = state.add_map("prod", {"i": "0:N"})
+    square = state.add_tasklet("square", {"x"}, {"y"}, "y = x * x")
+    state.add_memlet_path(state.add_read("a"), entry, square, dst_conn="x", memlet=dace.Memlet("a[i]"))
+    tmp = state.add_access("tmp")
+    state.add_memlet_path(square, exit_node, tmp, src_conn="y", memlet=dace.Memlet("tmp[i]"))
+    red = state.add_reduce("lambda x, y: x + y", None, identity=0)
+    state.add_edge(tmp, None, red, "_in", dace.Memlet("tmp[0:N]"))
+    state.add_edge(red, "_out", state.add_write("out"), None, dace.Memlet("out[0]"))
+    sdfg.validate()
+    statements, deps = dependences(loop, ("i",))
+    assert len(statements) == 1
+    matches = find_deps(statements, deps, "tmp", DepKind.FLOW)
+    assert len(matches) == 1
+    assert (matches[0].src, matches[0].dst) == (0, 0)
+    assert matches[0].distance is None
+
+
+def test_wcr_counts_as_a_read_and_a_write():
+    """A WCR reads its destination: the accumulating block carries itself with a self flow."""
+    sdfg = dace.SDFG("wcr_map")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("a", (N,), dace.float64)
+    sdfg.add_array("acc", (N,), dace.float64)
+    loop = LoopRegion("body", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("s", is_start_block=True)
+    entry, exit_node = state.add_map("accum", {"i": "0:N"})
+    add = state.add_tasklet("add", {"x"}, {"o"}, "o = x")
+    state.add_memlet_path(state.add_read("a"), entry, add, dst_conn="x", memlet=dace.Memlet("a[i]"))
+    acc = state.add_access("acc")
+    state.add_memlet_path(add, exit_node, acc, src_conn="o", memlet=dace.Memlet("acc[i]", wcr="lambda a, b: a + b"))
+    sdfg.validate()
+    statements, deps = dependences(loop, ("i",))
+    assert len(statements) == 1
+    assert "acc" in read_names(statements[0]) and "acc" in written_names(statements[0])
+    matches = find_deps(statements, deps, "acc", DepKind.FLOW)
+    assert len(matches) == 1
+    assert (matches[0].src, matches[0].dst) == (0, 0)
+
+
+def test_ordering_edges_carry_no_dependence():
+    """Empty memlets order without data: two disjoint writes stay independent."""
+    sdfg = dace.SDFG("unordered_pair")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("a", (N,), dace.float64)
+    sdfg.add_array("b", (N,), dace.float64)
+    loop = LoopRegion("body", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("s", is_start_block=True)
+    first = state.add_tasklet("one", {}, {"o"}, "o = 1.0")
+    second = state.add_tasklet("two", {}, {"o"}, "o = 2.0")
+    state.add_edge(first, "o", state.add_write("a"), None, dace.Memlet("a[0]"))
+    state.add_edge(second, "o", state.add_write("b"), None, dace.Memlet("b[0]"))
+    state.add_nedge(first, second, dace.Memlet())
+    sdfg.validate()
+    statements, deps = dependences(loop, ("i",))
+    assert len(statements) == 1
+    assert written_names(statements[0]) == {"a", "b"}
+    assert deps == []
+
+
 def build_symbol_chain() -> dace.SDFG:
     """Three states where the middle one is charged with ``k`` from its entering edge."""
     sdfg = dace.SDFG("symbol_chain")
@@ -284,6 +355,9 @@ if __name__ == "__main__":
     test_descending_consumer_of_ascending_producer_is_a_zero_flow()
     test_doall_pair_has_no_cross_or_carried_dependences()
     test_different_ranges_still_share_a_zero_flow()
+    test_map_then_reduce_is_a_flow_with_unknown_distance()
+    test_wcr_counts_as_a_read_and_a_write()
+    test_ordering_edges_carry_no_dependence()
     test_symbol_assignment_couples_the_reader_to_the_charged_block()
     test_interstate_array_read_is_kept_when_block_also_writes_via_memlet()
     test_dependences_are_deterministic()
