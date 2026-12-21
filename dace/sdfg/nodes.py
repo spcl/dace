@@ -1327,7 +1327,7 @@ class Map:
         dtype=bool, category="Scheduling", desc="Force a call to the __syncthreads for the map", default=False
     )
 
-    gpu_strided = Property(
+    gpu_grid_strided = Property(
         dtype=bool,
         default=False,
         category="Scheduling",

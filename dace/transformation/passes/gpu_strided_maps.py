@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Lowers GPU maps that run in strides of the thread block or of the grid (``Map.gpu_strided``)."""
+"""Lowers GPU maps that run in strides of the thread block or of the grid (``Map.gpu_grid_strided``)."""
 
 import copy
 import itertools
@@ -93,7 +93,7 @@ def _block_size(kernel: nodes.MapEntry, kernel_state: SDFGState) -> list:
         if (
             isinstance(node, nodes.MapEntry)
             and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
-            and not node.map.gpu_strided
+            and not node.map.gpu_grid_strided
         ):
             sizes = list(node.map.range.size()[::-1]) + [1] * 3
             block = sizes[:3] if block is None else [sympy.Max(a, b) for a, b in zip(block, sizes)]
@@ -234,7 +234,7 @@ def _accumulate_per_thread(state: SDFGState, inner_entry: nodes.MapEntry, outer_
 
 @transformation.explicit_cf_compatible
 class LowerStridedGPUMaps(ppl.Pass):
-    """Lowers the GPU maps whose ``gpu_strided`` property is set.
+    """Lowers the GPU maps whose ``gpu_grid_strided`` property is set.
 
     * A ``GPU_ThreadBlock`` map ``i in [b:e:s]`` becomes a thread-block map ``t in [0:B]`` (``B`` the thread block of
       the kernel, per dimension) around a sequential map ``i in [b + t * s : e : B * s]``: each thread loops over its
@@ -258,7 +258,7 @@ class LowerStridedGPUMaps(ppl.Pass):
         strided = [
             (node, state)
             for node, state in sdfg.all_nodes_recursive()
-            if isinstance(node, nodes.MapEntry) and node.map.gpu_strided
+            if isinstance(node, nodes.MapEntry) and node.map.gpu_grid_strided
         ]
         # Device maps first: their thread blocks do not change, and thread-block maps then find their kernel
         for entry, state in strided:
@@ -293,7 +293,7 @@ class LowerStridedGPUMaps(ppl.Pass):
             inner_range.append((begin + symbolic.pystr_to_symbolic(thread) * step, end, step * size))
         smap.range = subsets.Range(inner_range)
         smap.schedule = dtypes.ScheduleType.Sequential
-        smap.gpu_strided = False
+        smap.gpu_grid_strided = False
         outer = _wrap_in_map(state, entry, threads, outer_range, dtypes.ScheduleType.GPU_ThreadBlock)
         _accumulate_per_thread(state, entry, outer)
 
@@ -304,7 +304,7 @@ class LowerStridedGPUMaps(ppl.Pass):
             raise ValueError(f'Strided device map "{smap.label}" is not a kernel (it is nested in another scope)')
         if len(smap.params) > 1:
             raise ValueError(f'Strided device map "{smap.label}" must have one dimension (a persistent kernel)')
-        smap.gpu_strided = False
+        smap.gpu_grid_strided = False
         outer = _wrap_in_map(
             state,
             entry,
@@ -313,6 +313,6 @@ class LowerStridedGPUMaps(ppl.Pass):
             dtypes.ScheduleType.GPU_Persistent,
         )
         # The kernel: launched by the enclosing map, which takes over its launch properties
-        outer.map.gpu_strided = True  # Sized by occupancy
+        outer.map.gpu_grid_strided = True  # Sized by occupancy
         for prop in ("gpu_block_size", "gpu_launch_bounds", "gpu_min_warps_per_eu", "gpu_maxnreg"):
             setattr(outer.map, prop, copy.deepcopy(getattr(smap, prop)))

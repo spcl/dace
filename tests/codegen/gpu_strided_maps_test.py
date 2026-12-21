@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""GPU maps that run in strides of the thread block or of the grid (``Map.gpu_strided``)."""
+"""GPU maps that run in strides of the thread block or of the grid (``Map.gpu_grid_strided``)."""
 
 import numpy as np
 import pytest
@@ -27,7 +27,7 @@ def _mark_strided(sdfg: dace.SDFG, params: list[str]):
     marked = 0
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.params == params:
-            node.map.gpu_strided = True
+            node.map.gpu_grid_strided = True
             marked += 1
     assert marked > 0
 

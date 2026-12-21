@@ -2419,7 +2419,7 @@ void __dace_runkernel_{fname}({fargs})
         dynsmem_size = getattr(scope_entry, "_cuda_dynamic_shared_memory", 0)
         static_smem_size = getattr(scope_entry, "_cuda_static_shared_memory", 0)
 
-        if is_persistent and scope_entry.map.gpu_strided:
+        if is_persistent and scope_entry.map.gpu_grid_strided:
             # A grid-strided map (see ``LowerStridedGPUMaps``): as many blocks as fit on the device at once
             self._localcode.write(
                 f"""
