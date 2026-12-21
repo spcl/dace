@@ -55,23 +55,38 @@ def writes(block: ControlFlowBlock) -> set[str]:
 
 
 class Producer:
-    """The map writing ``X`` elementwise, its tasklet, and its inputs as ``connector -> memlet``."""
+    """The map nest writing ``X`` elementwise, its tasklet, and its inputs as ``connector -> memlet``."""
 
-    def __init__(self, state: SDFGState, entry: nodes.MapEntry, tasklet: nodes.Tasklet, output: str) -> None:
-        self.state, self.entry, self.tasklet, self.output = state, entry, tasklet, output
+    def __init__(self, state: SDFGState, entries: list[nodes.MapEntry], tasklet: nodes.Tasklet, output: str) -> None:
+        self.state, self.entry, self.tasklet, self.output = state, entries[0], tasklet, output
         self.inputs = {e.dst_conn: e.data for e in state.in_edges(tasklet)}
-        self.params = list(entry.map.params)
+        self.params = [param for entry in entries for param in entry.map.params]
         self.output_node: nodes.AccessNode | None = None
 
 
+def map_nest(state: SDFGState, entry: nodes.MapEntry) -> tuple[list[nodes.MapEntry], nodes.Tasklet] | None:
+    """The maps from ``entry`` inward and the one tasklet in the innermost, when each map holds nothing else."""
+    children = state.scope_children()
+    entries = [entry]
+    while True:
+        inner = [n for n in children[entries[-1]] if not isinstance(n, nodes.MapExit)]
+        if len(inner) != 1:
+            return None
+        if isinstance(inner[0], nodes.Tasklet):
+            return entries, inner[0]
+        if not isinstance(inner[0], nodes.MapEntry):
+            return None
+        entries.append(inner[0])
+
+
 def producer(state: SDFGState, entry: nodes.MapEntry) -> Producer | None:
-    """The map ``entry`` as a one-operation elementwise producer of a whole transient, or ``None``."""
-    inner = [n for n in state.scope_children()[entry] if not isinstance(n, nodes.MapExit)]
-    if len(inner) != 1 or not isinstance(inner[0], nodes.Tasklet) or not one_operation(inner[0]):
+    """The map nest of ``entry`` as a one-operation elementwise producer of a whole transient, or ``None``."""
+    found = map_nest(state, entry)
+    if found is None or not one_operation(found[1]):
         return None
-    tasklet = inner[0]
+    entries, tasklet = found
     if any(
-        e.src is not entry or e.data.is_empty() or e.data.wcr is not None or e.data.dynamic
+        e.src is not entries[-1] or e.data.is_empty() or e.data.wcr is not None or e.data.dynamic
         for e in state.in_edges(tasklet)
     ):
         return None
@@ -79,12 +94,14 @@ def producer(state: SDFGState, entry: nodes.MapEntry) -> Producer | None:
     if out is None or out.data.wcr is not None or out.data.dynamic:
         return None
     desc = state.sdfg.arrays[out.data.data]
+    params = [param for e in entries for param in e.map.params]
     indices = [str(i) for i in out.data.subset.min_element()]
-    if not desc.transient or indices != list(entry.map.params) or out.data.subset.num_elements() != 1:
+    if not desc.transient or indices != params or out.data.subset.num_elements() != 1:
         return None
-    if entry.map.range != subsets.Range.from_array(desc) or type(desc) is not data.Array:
+    ranges = subsets.Range([r for e in entries for r in e.map.range])
+    if ranges != subsets.Range.from_array(desc) or type(desc) is not data.Array:
         return None
-    result = Producer(state, entry, tasklet, out.data.data)
+    result = Producer(state, entries, tasklet, out.data.data)
     result.output_node = next(
         (
             edge.dst
@@ -394,7 +411,7 @@ def recompute(p: Producer, readers: list[tuple[SDFGState, Any]], reads: list[lis
     # The producer and its output
     state = p.state
     exit_node = state.exit_node(p.entry)
-    scope = [p.entry, p.tasklet, exit_node]
+    scope = list(state.scope_subgraph(p.entry, include_entry=True, include_exit=True).nodes())
     outside = [e.src for e in state.in_edges(p.entry)] + [e.dst for e in state.out_edges(exit_node)]
     state.remove_nodes_from(scope)
     for node in outside:
