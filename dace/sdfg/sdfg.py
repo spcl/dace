@@ -1468,8 +1468,11 @@ class SDFG(ControlFlowRegion):
         small, parameters = own.small, own.parameters
         node = self.parent_nsdfg_node
         if node is not None and self.parent is not None:
-            # A nested SDFG's symbols have the scales of the values they are mapped to, whatever it declares
-            scales = mapped_scales(node, self.parent_sdfg.facts())
+            # A nested SDFG's symbols have the scales of the values they are mapped to, whatever it declares. A name some
+            # scope of the parent binds may be shadowed at the node, so no value naming it has a scale
+            outer = self.parent_sdfg.facts()
+            shadowed = scope_bound_names(self.parent_sdfg)
+            scales = mapped_scales(node, outer.small - shadowed, outer.parameters - shadowed)
             small = frozenset(name for name, scale in scales.items() if scale is symbolic.Scale.SMALL)
             parameters = frozenset(scales)
         if assigned or (small, parameters) != (own.small, own.parameters):

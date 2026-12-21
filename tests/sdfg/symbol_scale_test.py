@@ -298,6 +298,24 @@ def test_a_nested_symbol_mapped_to_an_iterator_takes_no_scale_order():
     assert symbol_repo.program_assumptions(host) == []
 
 
+def test_a_nested_symbol_mapped_to_a_shadowing_iterator_takes_no_scale_order():
+    # Reproducer (733ebff072): a map iterator named ``n1`` shadows the SMALL parameter, yet ``s`` mapped to it is SMALL inside, so
+    # ``s < n`` is taken and checked on entry against the parameter ``n1``, not the iterator.
+    host = scaled_sdfg("scale_nested_shadow")
+    state = host.add_state(is_start_block=True)
+    entry, exit_ = state.add_map("over", {"n1": "0:2 * N"})
+    inner = dace.SDFG("scale_nested_shadow_inner")
+    inner.add_symbol("s", dace.int64)
+    inner.add_symbol("n", dace.int64)
+    inner.add_state(is_start_block=True)
+    node = state.add_nested_sdfg(inner, {}, {}, symbol_mapping={"s": "n1", "n": "N"})
+    state.add_nedge(entry, node, dace.Memlet())
+    state.add_nedge(node, exit_, dace.Memlet())
+    for facts in (SymbolResolver().facts_at(inner.start_block), inner.facts()):
+        assert symbolic.ask(Relation(RelationKind.LT, s, n), facts) is Truth.UNKNOWN
+    assert symbol_repo.program_assumptions(host) == []
+
+
 def test_sibling_nested_sdfgs_record_their_own_orders():
     # Reproducer: two nests with equal facts share one interned ``Facts``, so the second one's order is recorded in
     # the first one's assumptions, and is lost with it.
@@ -336,5 +354,6 @@ if __name__ == "__main__":
     test_a_nested_symbol_has_the_scale_of_its_mapped_value()
     test_a_nested_small_declaration_yields_to_the_mapped_scale()
     test_a_nested_symbol_mapped_to_an_iterator_takes_no_scale_order()
+    test_a_nested_symbol_mapped_to_a_shadowing_iterator_takes_no_scale_order()
     test_sibling_nested_sdfgs_record_their_own_orders()
     test_an_order_taken_in_a_guarded_nest_is_checked_on_entry()

@@ -5,6 +5,7 @@
 import enum
 import numbers
 from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, Union
 
@@ -555,15 +556,15 @@ class SymbolRepo:
         )
 
 
-def mapped_scales(node: nodes.NestedSDFG, outer: Facts) -> dict[str, Scale]:
-    """The scale (:func:`~dace.symbolic_facts.scale_of`) of each symbol ``node`` maps to a value whose symbols are all
-    ``outer.parameters``, under ``outer``, the facts at ``node``. A symbol mapped to anything else has no scale."""
+def mapped_scales(node: nodes.NestedSDFG, small: AbstractSet[str], parameters: AbstractSet[str]) -> dict[str, Scale]:
+    """The scale (:func:`~dace.symbolic_facts.scale_of`) of each symbol ``node`` maps to a value over ``parameters``
+    only, ``small`` naming the ``SMALL`` ones. A symbol mapped to anything else has no scale."""
     scales = {}
     for name, value in node.symbol_mapping.items():
         expression = numeric_expression(value)
-        if expression is None or not {str(free) for free in expression.free_symbols} <= outer.parameters:
+        if expression is None or not {str(free) for free in expression.free_symbols} <= parameters:
             continue
-        scale = symbolic.scale_of(expression, outer.small)
+        scale = symbolic.scale_of(expression, small)
         if scale is not None:
             scales[name] = scale
     return scales
