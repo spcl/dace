@@ -32,11 +32,14 @@ A name is structural when it appears in one of these places:
 2. an iteration space: a loop's variable, init, condition or update, or a map range (dynamic range inputs included);
 3. a data access: a memlet subset or volume, a tasklet's subscript of a connector (`A[k]`), or a subscript in an
    interstate edge or in a loop or branch condition (`if A[k] > 0` makes `k` structural);
-4. a binding the callee reads as a symbol: a nested SDFG's symbol mapping or a library node property;
-5. the right-hand side of an assignment to a structural name (`j = k + 1` with `j` structural makes `k` structural).
+4. a binding the callee evaluates as a symbol: a nested SDFG's symbol mapping whose inner name is structural in the
+   nested SDFG (a data-only inner name passes as a scalar connector), or a library node property the callee reads as a
+   symbol (a runtime coefficient, such as a BLAS `alpha` or `beta`, is data wired by a scalar connector).
 
-Every other name is a transient scalar: a value read only as data. Free symbols of the program's signature (`N`)
-keep their form, because only names the SDFG assigns are candidates.
+An assignment to a structural name does not make the names its value reads structural: a scalar or a data read can be
+assigned to a symbol (`j = k + 1` leaves `k` data when `k` itself indexes nothing). Every other name is a transient
+scalar: a value read only as data. Free symbols of the program's signature (`N`) keep their form, because only names
+the SDFG assigns are candidates.
 
 | Program | Name | Form | Why |
 |---|---|---|---|

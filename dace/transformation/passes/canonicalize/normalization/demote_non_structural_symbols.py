@@ -17,7 +17,7 @@ from dace import SDFG, InterstateEdge, dtypes, properties, symbolic
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion, SDFGState, is_written
+from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate import StateFusionExtended
@@ -155,38 +155,9 @@ def assigned_symbols(sd: SDFG) -> OrderedSet[str]:
     return OrderedSet(name.strip() for edge in sd.all_interstate_edges() for name in edge.data.assignments)
 
 
-def scalar_reads(sd: SDFG, names: Container[str]) -> dict[str, set[str]]:
-    """What each scalar in ``names`` is computed from: the containers and symbols its writing tasklet or copy reads,
-    and the symbols an interstate assignment to a name reads."""
-    reads: dict[str, set[str]] = {}
-    for state in sd.states():
-        for node in state.data_nodes():
-            if node.data not in names or not is_written(state, node) or state.in_degree(node) != 1:
-                continue
-            source = state.in_edges(node)[0].src
-            if isinstance(source, nodes.AccessNode):
-                found = {source.data}
-            elif isinstance(source, nodes.Tasklet):
-                conns = {e.dst_conn: e.src.data for e in state.in_edges(source) if isinstance(e.src, nodes.AccessNode)}
-                code = source.code.as_string
-                names_in_code = (
-                    tutil.python_names(code)
-                    if source.code.language is dtypes.Language.Python
-                    else set(re.findall(r"[A-Za-z_]\w*", code))
-                )
-                found = {conns.get(name, name) for name in names_in_code}
-            else:
-                continue
-            reads.setdefault(node.data, set()).update(found)
-    for edge in sd.all_interstate_edges():
-        for lhs, value in edge.data.assignments.items():
-            reads.setdefault(lhs.strip(), set()).update(str(s) for s in symbolic.free_symbols_and_functions(value))
-    return reads
-
-
 def structural_scalars(sd: SDFG, names: set[str]) -> set[str]:
     """The scalars in ``names`` that are structural, so promotion makes them symbols: one is read as a subscript
-    index, a dynamic map range, a loop bound or an interstate subscript, or feeds a name that is structural.
+    index, a dynamic map range, a loop bound or an interstate subscript.
 
     This is the scalar side of :func:`structural_symbols`: a name is a symbol exactly when it accesses data or shapes
     it, whichever form it has now, so promotion and demotion never undo each other."""
@@ -211,14 +182,6 @@ def structural_scalars(sd: SDFG, names: set[str]) -> set[str]:
                     for e in state.in_edges(node)
                     if e.dst_conn and not e.dst_conn.startswith("IN_") and not e.data.is_empty()
                 )
-    reads = scalar_reads(sd, names)
-    stack = [name for name in seeds if name in reads]
-    while stack:
-        for name in reads[stack.pop()]:
-            if name not in seeds:
-                seeds.add(name)
-                if name in reads:
-                    stack.append(name)
     return names & seeds
 
 
@@ -342,19 +305,12 @@ def structural_symbols(sdfg: SDFG) -> set[str]:
                 )
         for edge in state.edges():
             structural.update(str(s) for s in edge.data.free_symbols)
-    reads: dict[str, set[str]] = {}
+    # A name an assignment to a structural name reads is not structural for that reason: an interstate edge reads a
+    # scalar as well as a symbol, so ``j = k + 1`` leaves ``k`` data.
     for edge in sdfg.all_interstate_edges():
         structural.update(subscript_index_symbols(edge.data.condition.code, sdfg.arrays))
-        for lhs, value in edge.data.assignments.items():
+        for value in edge.data.assignments.values():
             structural.update(subscript_index_symbols(ast.parse(value), sdfg.arrays))
-            reads.setdefault(lhs.strip(), set()).update(str(s) for s in symbolic.free_symbols_and_functions(value))
-    stack = [name for name in structural if name in reads]
-    while stack:
-        for name in reads[stack.pop()]:
-            if name not in structural:
-                structural.add(name)
-                if name in reads:
-                    stack.append(name)
     for block in sdfg.all_control_flow_blocks():
         if isinstance(block, (LoopRegion, ConditionalBlock)):
             for code in block.get_meta_codeblocks():
