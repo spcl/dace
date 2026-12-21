@@ -1,11 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for the ``UniqueLoopIterators`` pass."""
 
+from math import exp
+
 import numpy as np
+import pytest
 
 import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 
 
@@ -523,6 +528,101 @@ def test_a_post_value_loop_keeps_its_name_and_a_second_pass_changes_nothing():
     assert out[0] == 10
 
 
+@dace.program
+def two_loops_with_one_name(A: dace.float64[16], B: dace.float64[16]):
+    for i in range(1, 16):
+        B[i] = B[i - 1] + exp(A[i]) + i
+    for i in range(16):
+        A[i] = 2.0 * B[i] + i
+
+
+def test_renamed_memlet_subscripts_stay_the_loop_iterator():
+    """A renamed memlet index is the loop's own symbol, dtype included: minted anew it read as loop invariant, and
+    canonicalization hoisted ``exp(A[i_1])`` out of the loop."""
+    A, B = np.linspace(0, 1, 16), np.zeros(16)
+    a, b = A.copy(), B.copy()
+    for i in range(1, 16):
+        b[i] = b[i - 1] + exp(a[i]) + i
+    a[:] = 2.0 * b + np.arange(16)
+    sdfg = two_loops_with_one_name.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True)
+    sdfg(A=A, B=B)
+    assert np.allclose(A, a) and np.allclose(B, b)
+
+
+def counted_loop(name: str, extra_arrays: tuple[str, ...] = ()) -> tuple[dace.SDFG, dace.SDFGState]:
+    """``for {name} in range(4)`` with an empty body state, beside arrays ``A``, ``out`` and ``extra_arrays``."""
+    sdfg = dace.SDFG("counted_loop")
+    for array in ("A", "out", *extra_arrays):
+        sdfg.add_array(array, [4], dace.int64)
+    loop = LoopRegion("loop", f"{name} < 4", name, f"{name} = 0", f"{name} = {name} + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    return sdfg, loop.add_state("body", is_start_block=True)
+
+
+def renamed_once(sdfg: dace.SDFG, name: str) -> None:
+    """The one loop of ``sdfg`` takes ``name``, and a second run finds nothing to do."""
+    sdfg.validate()
+    UniqueLoopIterators().apply_pass(sdfg, None)
+    sdfg.validate()
+    loops = [r.loop_variable for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+    assert loops == [name], loops
+    assert UniqueLoopIterators().apply_pass(sdfg, None) is None
+
+
+def test_a_container_with_the_loop_name_stays_the_container():
+    sdfg, body = counted_loop("i", extra_arrays=("i",))
+    t = body.add_tasklet("t", {"v"}, {"o"}, "o = v + 1")
+    body.add_edge(body.add_read("i"), None, t, "v", dace.Memlet("i[i]"))
+    body.add_edge(t, "o", body.add_write("out"), None, dace.Memlet("out[i]"))
+    renamed_once(sdfg, "i_1")
+    out = np.zeros(4, np.int64)
+    sdfg(A=np.arange(4), i=np.arange(10, 14), out=out)
+    assert np.array_equal(out, np.arange(11, 15))
+
+
+def test_a_tasklet_connector_with_the_loop_name_keeps_reading_its_memlet():
+    sdfg, body = counted_loop("i")
+    t = body.add_tasklet("t", {"i"}, {"o"}, "o = i + 100")
+    body.add_edge(body.add_read("A"), None, t, "i", dace.Memlet("A[i]"))
+    body.add_edge(t, "o", body.add_write("out"), None, dace.Memlet("out[i]"))
+    renamed_once(sdfg, "i_1")
+    out = np.zeros(4, np.int64)
+    sdfg(A=np.arange(4), out=out)
+    assert np.array_equal(out, np.arange(100, 104))
+
+
+def test_a_map_parameter_shadowing_the_loop_keeps_its_name():
+    """The loop takes the suffix alone, so the next run does not find the two sharing a name again."""
+    sdfg, body = counted_loop("i", extra_arrays=("B",))
+    body.add_mapped_tasklet(
+        "m", {"i": "0:4"}, {"v": dace.Memlet("A[i]")}, "o = v + i", {"o": dace.Memlet("out[i]")}, external_edges=True
+    )
+    t = body.add_tasklet("t", {}, {"o": None}, "o = i")
+    body.add_edge(t, "o", body.add_write("B"), None, dace.Memlet("B[i]"))
+    renamed_once(sdfg, "i_1")
+    assert [n.map.params for n in body.nodes() if isinstance(n, dace.nodes.MapEntry)] == [["i"]]
+    out, b = np.zeros(4, np.int64), np.zeros(4, np.int64)
+    sdfg(A=np.arange(4), B=b, out=out)
+    assert np.array_equal(out, 2 * np.arange(4)) and np.array_equal(b, np.arange(4))
+
+
+# A C keyword, names the generated Python binds, and the ``__`` space of generated code
+@pytest.mark.parametrize("name, renamed", [("double", "double_1"), ("range", "range_1"), ("__state", "state_1")])
+def test_a_name_the_generated_code_cannot_declare_is_suffixed(name: str, renamed: str):
+    for backend in ("cpp", "python"):
+        sdfg, body = counted_loop(name)
+        t = body.add_tasklet("t", {"v"}, {"o"}, "o = v + 100")
+        body.add_edge(body.add_read("A"), None, t, "v", dace.Memlet(f"A[{name}]"))
+        body.add_edge(t, "o", body.add_write("out"), None, dace.Memlet(f"out[{name}]"))
+        renamed_once(sdfg, renamed)
+        sdfg.name = f"reserved_{renamed}_{backend}"
+        out = np.zeros(4, np.int64)
+        with dace.config.set_temporary("compiler", "backend", value=backend):
+            sdfg(A=np.arange(4), out=out)
+        assert np.array_equal(out, np.arange(100, 104))
+
+
 if __name__ == "__main__":
     test_nested_sdfg_symbol_mapping()
     test_loop_var_reconstruction()
@@ -541,3 +641,10 @@ if __name__ == "__main__":
     test_a_suffix_never_starts_with_an_underscore()
     test_a_nested_sdfgs_distinct_mapped_symbol_forces_a_suffix()
     test_a_post_value_loop_keeps_its_name_and_a_second_pass_changes_nothing()
+    test_renamed_memlet_subscripts_stay_the_loop_iterator()
+    test_a_container_with_the_loop_name_stays_the_container()
+    test_a_tasklet_connector_with_the_loop_name_keeps_reading_its_memlet()
+    test_a_map_parameter_shadowing_the_loop_keeps_its_name()
+    test_a_name_the_generated_code_cannot_declare_is_suffixed("double", "double_1")
+    test_a_name_the_generated_code_cannot_declare_is_suffixed("range", "range_1")
+    test_a_name_the_generated_code_cannot_declare_is_suffixed("__state", "state_1")
