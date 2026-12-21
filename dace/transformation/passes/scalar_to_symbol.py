@@ -26,7 +26,7 @@ from dace.sdfg.state import is_written
 from dace.sdfg.type_inference import infer_expr_type
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as passes
-from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import promotion_demotes
+from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import structural_scalars
 from dace.transformation.transformation import explicit_cf_compatible
 
 # Every ``aname[subexpr]`` occurrence in C++ tasklet code.
@@ -972,12 +972,12 @@ class ScalarToSymbolPromotion(passes.Pass):
     integers_only = props.Property(
         dtype=bool, default=True, category="Applicability", desc="Allow promotion of integer scalars only."
     )
-    keep_loop_carried_scalars = props.Property(
+    structural_only = props.Property(
         dtype=bool,
-        default=True,
+        default=False,
         category="Applicability",
-        desc="Do not promote loop-carried non-structural scalars that would immediately demote back. "
-        "Ingest scan recognition turns this off so promoted symbols are available to the recognizers.",
+        desc="Promote only the scalars that access data or shape it (canonicalization's symbol rule); counts, sums "
+        "and flags stay scalars.",
     )
 
     def modifies(self) -> passes.Modifies:
@@ -1017,8 +1017,8 @@ class ScalarToSymbolPromotion(passes.Pass):
         to_promote = find_promotable_scalars(sdfg, transients_only=transients_only, integers_only=integers_only)
         if ignore:
             to_promote -= ignore
-        if self.keep_loop_carried_scalars:
-            to_promote -= promotion_demotes(sdfg, to_promote)
+        if self.structural_only:
+            to_promote &= structural_scalars(sdfg, to_promote)
         if len(to_promote) == 0:
             return None
 

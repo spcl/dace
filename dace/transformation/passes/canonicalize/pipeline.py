@@ -134,12 +134,10 @@ from dace.transformation.passes.symbol_ssa import SymbolSSA
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 from dace.transformation.passes.vectorization.tasklet_preprocessing_passes import RewriteModuloToPyMod
 
-#: Canonicalization's simplify fuses states with StateFusionExtended's extra merges.
-CANON_SIMPLIFY_OPTIONS: dict[str, Any] = {"FuseStates.aggressive_merges": True}
-#: Ingest's simplify also promotes loop-carried counter scalars, so LiftScans' COUNTER row sees symbols.
-INGEST_SIMPLIFY_OPTIONS: dict[str, Any] = {
-    **CANON_SIMPLIFY_OPTIONS,
-    "ScalarToSymbolPromotion.keep_loop_carried_scalars": False,
+#: Canonicalization's simplify fuses states with StateFusionExtended's extra merges and promotes only structural scalars.
+CANON_SIMPLIFY_OPTIONS: dict[str, Any] = {
+    "FuseStates.aggressive_merges": True,
+    "ScalarToSymbolPromotion.structural_only": True,
 }
 
 
@@ -488,6 +486,7 @@ def statement_round(target: str = "cpu", peel_limit: int = 4) -> list[ppl.Pass]:
     dead dataflow."""
     promote = ScalarToSymbolPromotion()
     promote.transients_only = False
+    promote.structural_only = True
     # Fold copies before IV matchers (tsvc s318).
     units: list[ppl.Pass] = [promote, PropagateAndPrune()]
     units += [ForwardValues()]
@@ -502,16 +501,15 @@ def statement_round(target: str = "cpu", peel_limit: int = 4) -> list[ppl.Pass]:
 
 
 def normalize_symbols(peel_limit: int = 4) -> list[ppl.Pass]:
-    """One spelling for loop-carried symbols: unique iterators, SSA, closed forms, LICM, demotion of the symbols
-    assigned afresh each iteration. A symbol a loop updates from itself is demoted in ``derive_parallelism``, after
-    the lifts: a scan lifts only a carried state that is still a symbol."""
+    """One spelling for loop-carried symbols: unique iterators, SSA, closed forms, LICM, then every symbol that
+    neither accesses data nor shapes it becomes a scalar (``doc/design/canonicalization.md``, section 2)."""
     return [
         UniqueLoopIterators(),
         SymbolSSA(),
         ClosedFormSubstitution(),
         LoopCarriedRotationSubstitution(peel_limit),
         HoistInterstateAssignments(),
-        DemoteNonStructuralSymbols(fresh_only=True),
+        DemoteNonStructuralSymbols(),
     ]
 
 
@@ -528,7 +526,7 @@ def ingest(target: str) -> Stages:
         (INGEST, ContinueToCondition()),
         # Pure maps from the start so normalization sees maps, not opaque library nodes.
         (INGEST, ExpandIndexRemaps()),
-        (INGEST, SimplifyPass(pass_options=INGEST_SIMPLIFY_OPTIONS)),
+        (INGEST, SimplifyPass(pass_options=CANON_SIMPLIFY_OPTIONS)),
         # Constant table before fusion moves its fill into a loop.
         (INGEST, ConstantTables(expand=False)),
         # Scalar constants read as literals for folding and index tests.
@@ -644,8 +642,6 @@ def derive_parallelism(
     s += [(label, PropagateSymbols())]
     # Demoted guards read as opaque scalars to the anti-dependence proof; run both directions.
     s += [(label, BreakAntiDependence(forward_reads=True)), (label, BreakAntiDependence())]
-    # Promotion can resurrect a demoted counter: demote again before lifting.
-    s += [(label, DemoteNonStructuralSymbols())]
     s += [(label, PrivatizeScalars())]
     # Workspace whose pre-loop fill is unobserved becomes per-iteration private.
     s += [(label, EliminateDeadStores())]
@@ -848,6 +844,9 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
 def finish() -> Stages:
     """Terminal bookkeeping: late dead stores, symbols, annotations, guards, hints, views."""
     s: Stages = [(FINISH, StructuralCleanup()), (FINISH, EliminateDeadStores(peel=False))]
+    # The lifts write their results (a compaction's ``j = total``) on interstate edges; a name only data reads is a
+    # scalar in the canonical form.
+    s += [(FINISH, DemoteNonStructuralSymbols())]
     # Map-invariant guards leave their maps after fusion, one clean map per branch.
     s += [(HOIST_GUARDS, NormalizeGuards()), *rail(HOIST_GUARDS)]
     s += [

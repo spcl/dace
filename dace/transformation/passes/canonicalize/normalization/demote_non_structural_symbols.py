@@ -51,6 +51,7 @@ def extend_structural_symbols(sd: SDFG, found: StructuralSymbols) -> None:
             if isinstance(region, (LoopRegion, ConditionalBlock)):
                 for code in region.get_meta_codeblocks():
                     found.names.update(subscript_index_symbols(code.code, sd.arrays))
+
     for iedge in sd.all_interstate_edges():
         if iedge.data not in found.interstate:
             found.interstate.add(iedge.data)
@@ -153,49 +154,11 @@ def assigned_symbols(sd: SDFG) -> OrderedSet[str]:
     return OrderedSet(name.strip() for edge in sd.all_interstate_edges() for name in edge.data.assignments)
 
 
-def loop_carried_symbols(sd: SDFG, fresh_only: bool = False) -> OrderedSet[str]:
-    """Every symbol a loop body of ``sd`` assigns, or with ``fresh_only`` only those it does not update from
-    themselves (``count := count + 1``, or through the symbols the same loop assigns on the way:
-    ``count_0 := count + 1; count := count_0``)."""
-    carried: OrderedSet[str] = OrderedSet()
-    for loop in sd.all_control_flow_regions(recursive=True):
-        if not isinstance(loop, LoopRegion):
-            continue
-        reads: dict[str, set[str]] = {}
-        for edge in loop.all_interstate_edges():
-            for name, value in edge.data.assignments.items():
-                reads.setdefault(name.strip(), set()).update(symbolic.free_symbols_and_functions(value))
-        # A symbol a body assigns afresh each iteration (``idx := a[i]``) carries nothing either, but it keeps
-        # ``LoopToMap`` from the loop; as a scalar it is per-iteration data.
-        for name in reads:
-            if not (fresh_only and updates_itself(name, reads)):
-                carried.add(name)
-    return carried
-
-
-def updates_itself(name: str, reads: dict[str, set[str]]) -> bool:
-    """Whether ``name`` reads itself through the symbols ``reads`` maps to what their assignments read."""
-    seen: set[str] = set()
-    frontier = set(reads[name])
-    while frontier:
-        current = frontier.pop()
-        if current == name:
-            return True
-        if current in reads and current not in seen:
-            seen.add(current)
-            frontier |= reads[current]
-    return False
-
-
-def loop_carried_scalars(sd: SDFG, names: set[str]) -> set[str]:
-    """The candidates in ``names`` whose updates in a loop read back through their own promoted definitions."""
+def scalar_reads(sd: SDFG, names: Container[str]) -> dict[str, set[str]]:
+    """What each scalar in ``names`` is computed from: the containers and symbols its writing tasklet or copy reads,
+    and the symbols an interstate assignment to a name reads."""
     reads: dict[str, set[str]] = {}
     for state in sd.states():
-        region = state.parent_graph
-        while region is not None and not isinstance(region, LoopRegion):
-            region = region.parent_graph
-        if region is None:
-            continue
         for node in state.data_nodes():
             if node.data not in names or not is_written(state, node) or state.in_degree(node) != 1:
                 continue
@@ -214,77 +177,48 @@ def loop_carried_scalars(sd: SDFG, names: set[str]) -> set[str]:
             else:
                 continue
             reads.setdefault(node.data, set()).update(found)
-    for loop in sd.all_control_flow_regions(recursive=True):
-        if not isinstance(loop, LoopRegion):
-            continue
-        for edge in loop.all_interstate_edges():
-            for lhs, value in edge.data.assignments.items():
-                reads.setdefault(lhs.strip(), set()).update(str(s) for s in symbolic.free_symbols_and_functions(value))
-    carried: set[str] = set()
-    for name in names:
-        seen: set[str] = set()
-        frontier = set(reads.get(name, ()))
-        while frontier:
-            current = frontier.pop()
-            if current == name:
-                carried.add(name)
-                break
-            if current in reads and current not in seen:
-                seen.add(current)
-                frontier |= reads[current]
-    return carried
+    for edge in sd.all_interstate_edges():
+        for lhs, value in edge.data.assignments.items():
+            reads.setdefault(lhs.strip(), set()).update(str(s) for s in symbolic.free_symbols_and_functions(value))
+    return reads
 
 
-def promotion_demotes(sd: SDFG, names: set[str]) -> set[str]:
-    """The candidates in ``names`` whose non-boolean, non-structural loop-carried promoted symbols would immediately demote."""
-    carried = loop_carried_scalars(sd, names)
-    if not carried:
+def structural_scalars(sd: SDFG, names: set[str]) -> set[str]:
+    """The scalars in ``names`` that are structural, so promotion makes them symbols: one is read as a subscript
+    index, a dynamic map range, a loop bound or an interstate subscript, or feeds a name that is structural.
+
+    This is the scalar side of :func:`structural_symbols`: a name is a symbol exactly when it accesses data or shapes
+    it, whichever form it has now, so promotion and demotion never undo each other."""
+    if not names:
         return set()
-    structural = structural_symbols(sd)
+    seeds = structural_symbols(sd) | condition_names(sd)
     for state in sd.states():
         for node in state.nodes():
             if isinstance(node, nodes.Tasklet) and node.code.language is dtypes.Language.Python:
                 indices = subscript_index_symbols(
                     node.code.code, node.in_connectors.keys() | node.out_connectors.keys()
                 )
-                for edge in state.in_edges(node):
-                    if isinstance(edge.src, nodes.AccessNode) and edge.src.data in carried and edge.dst_conn in indices:
-                        structural.add(edge.src.data)
-    skipped: set[str] = set()
-    for name in carried:
-        if name in structural or not symbol_demotes_to_transient_scalar(sd, name):
-            continue
-        if sd.arrays[name].dtype == dtypes.bool:
-            continue
-        values: list[bool] = []
-        for state in sd.states():
-            for node in state.data_nodes():
-                if node.data != name or not is_written(state, node):
-                    continue
-                source = state.in_edges(node)[0].src if state.in_degree(node) == 1 else None
-                if isinstance(source, nodes.AccessNode):
-                    values.append(
-                        sd.arrays.get(source.data) is not None and sd.arrays[source.data].dtype == dtypes.bool
-                    )
-                else:
-                    stmt = tutil.tasklet_assignment(source) if isinstance(source, nodes.Tasklet) else None
-                    conns = (
-                        {
-                            e.dst_conn: sd.arrays[e.src.data].dtype == dtypes.bool
-                            for e in state.in_edges(source)
-                            if isinstance(e.src, nodes.AccessNode)
-                        }
-                        if isinstance(source, nodes.Tasklet)
-                        else {}
-                    )
-                    values.append(stmt is not None and is_boolean_value(sd, stmt.value, conns))
-        for edge in sd.all_interstate_edges():
-            for lhs, rhs in edge.data.assignments.items():
-                if lhs.strip() == name:
-                    values.append(is_boolean_value(sd, ast.parse(rhs, mode="eval").body))
-        if not (values and all(values)):
-            skipped.add(name)
-    return skipped
+                seeds.update(
+                    e.data.data
+                    for e in state.in_edges(node)
+                    if e.dst_conn in indices and not e.data.is_empty() and e.data.data in names
+                )
+            elif isinstance(node, nodes.MapEntry):
+                # A connector other than IN_* reads a value the map range is written in
+                seeds.update(
+                    e.data.data
+                    for e in state.in_edges(node)
+                    if e.dst_conn and not e.dst_conn.startswith("IN_") and not e.data.is_empty()
+                )
+    reads = scalar_reads(sd, names)
+    stack = [name for name in seeds if name in reads]
+    while stack:
+        for name in reads[stack.pop()]:
+            if name not in seeds:
+                seeds.add(name)
+                if name in reads:
+                    stack.append(name)
+    return names & seeds
 
 
 def fuse_with_neighbour(states: Iterable[SDFGState]) -> None:
@@ -327,20 +261,10 @@ def fuse_with_neighbour(states: Iterable[SDFGState]) -> None:
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class DemoteNonStructuralSymbols(ppl.Pass):
-    """Demote every non-boolean symbol a loop updates from itself and no iteration domain or data access is written in to a scalar; a symbol assigned once stays a s."""
+    """Demote every assigned symbol that no data access, shape or iteration domain is written in to a scalar: counts,
+    sums and flags are data. A symbol stays one exactly when :func:`structural_symbols` names it."""
 
     CATEGORY: str = "Canonicalization"
-
-    fresh_only = properties.Property(
-        dtype=bool,
-        default=False,
-        desc="Demote only the symbols a loop assigns afresh each iteration: one it updates from itself stays a"
-        " symbol, which is the carried state a scan lifts.",
-    )
-
-    def __init__(self, fresh_only: bool = False):
-        super().__init__()
-        self.fresh_only = fresh_only
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -354,7 +278,7 @@ class DemoteNonStructuralSymbols(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many symbols were demoted, or ``None`` when none was."""
         before = {id(state) for state in sdfg.states()}
-        demoted = demote_symbols(sdfg, lambda sd: loop_carried_symbols(sd, self.fresh_only))
+        demoted = demote_symbols(sdfg, data_symbols)
         if demoted:
             fuse_with_neighbour([state for state in sdfg.states() if id(state) not in before])
         return demoted or None
@@ -435,6 +359,28 @@ def structural_symbols(sdfg: SDFG) -> set[str]:
             for code in block.get_meta_codeblocks():
                 structural.update(subscript_index_symbols(code.code, sdfg.arrays))
     return structural
+
+
+def data_symbols(sd: SDFG) -> list[str]:
+    """The symbols ``sd`` assigns that no condition reads: the candidates canonicalization demotes."""
+    guards = condition_names(sd)
+    return [name for name in assigned_symbols(sd) if name not in guards]
+
+
+def condition_names(sdfg: SDFG) -> set[str]:
+    """Every name a branch, loop or interstate condition of ``sdfg`` reads. Canonicalization keeps these symbols, so
+    its guard analyses reason about them; the vectorizer demotes data guards later, for its lanes."""
+    names: set[str] = set()
+    for block in sdfg.all_control_flow_blocks():
+        if isinstance(block, ConditionalBlock):
+            for condition, _ in block.branches:
+                if condition is not None:
+                    names.update(str(s) for s in condition.get_free_symbols())
+        elif isinstance(block, LoopRegion) and block.loop_condition is not None:
+            names.update(str(s) for s in block.loop_condition.get_free_symbols())
+    for edge in sdfg.all_interstate_edges():
+        names.update(str(s) for s in edge.data.condition.get_free_symbols())
+    return names
 
 
 def subscript_index_symbols(code: ast.AST | list[ast.AST], containers: Container[str]) -> set[str]:

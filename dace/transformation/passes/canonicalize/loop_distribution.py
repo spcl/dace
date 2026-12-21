@@ -1130,7 +1130,7 @@ def pruned_group_clone(node: nodes.NestedSDFG, grp: dict[str, None]) -> tuple[SD
             desc.transient = True
     # Detached clone has no cfg list for SimplifyPass.
     clone_sdfg.reset_cfg_list()
-    SimplifyPass().apply_pass(clone_sdfg, {})
+    SimplifyPass(pass_options={"ScalarToSymbolPromotion.structural_only": True}).apply_pass(clone_sdfg, {})
     used = {
         n.data for st in clone_sdfg.states() for n in st.data_nodes() if value_edges(st.in_edges(n) + st.out_edges(n))
     }
@@ -1692,7 +1692,7 @@ def split_nested_sdfg(
             for other in [c for c in node.out_connectors if c not in grp]:
                 suppress_writes(clone_sdfg, other)
             drop_dataless_access_nodes(clone_sdfg)
-            SimplifyPass().apply_pass(clone_sdfg, {})
+            SimplifyPass(pass_options={"ScalarToSymbolPromotion.structural_only": True}).apply_pass(clone_sdfg, {})
             # Drop input connectors left unread: an unused input makes the inliner materialize an access node
             # unknown to later memlet-based passes (e.g. ``LoopToMap``).
             used = {
@@ -1722,7 +1722,7 @@ def split_nested_sdfg(
             desc = clone_sdfg.arrays[arr]
             if not desc.transient:
                 desc.transient = True
-        SimplifyPass().apply_pass(clone_sdfg, {})
+        SimplifyPass(pass_options={"ScalarToSymbolPromotion.structural_only": True}).apply_pass(clone_sdfg, {})
     for e in in_edges + out_edges:
         state.remove_edge(e)
     state.remove_node(node)

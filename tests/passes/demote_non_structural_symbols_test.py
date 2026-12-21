@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Only iteration domains and data accesses keep their symbols. The pass demotes a symbol a loop updates from itself;
 the demotion mechanism (``demote_symbols``) is tested on any assigned symbol, which is what other callers hand it."""
 
@@ -225,9 +226,9 @@ def test_a_float_guard_becomes_a_scalar_read_before_the_guarded_write():
     assert A[0] == 0.2
 
 
-def test_a_value_assigned_once_stays_a_symbol():
-    """``z`` is computed once from data and read once: no iteration carries it, so the pass leaves it a symbol and adds
-    no tasklet. The loop counter ``k`` of ``counting_sdfg`` is the case the pass is for."""
+def test_a_value_assigned_once_from_data_becomes_a_scalar():
+    """``z`` is computed from data and read only as data: it neither accesses data nor shapes it, so it is a scalar
+    (``doc/design/canonicalization.md``, section 2)."""
     sdfg = dace.SDFG("assigned_once")
     sdfg.add_symbol("z", dace.float64)
     sdfg.add_array("S", [1], dace.float64)
@@ -236,10 +237,12 @@ def test_a_value_assigned_once_stays_a_symbol():
     use = sdfg.add_state_after(start, "use", assignments={"z": "S[0] * 2.0"})
     write = use.add_tasklet("store", {}, {"o"}, "o = z")
     use.add_edge(write, "o", use.add_write("R"), None, dace.Memlet("R[0]"))
-    tasklets = sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet))
-    assert DemoteNonStructuralSymbols().apply_pass(sdfg, {}) is None
-    assert "z" in sdfg.symbols and "z" not in sdfg.arrays
-    assert sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)) == tasklets
+    assert DemoteNonStructuralSymbols().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert "z" in sdfg.arrays and "z" not in sdfg.symbols
+    S, R = np.array([1.5]), np.zeros(1)
+    sdfg(S=S, R=R)
+    assert R[0] == 3.0
 
 
 def test_a_sum_a_later_branch_reads_folds_into_its_compute_state():
