@@ -554,6 +554,52 @@ def test_a_gf2_scan_whose_last_block_is_short_still_equals_the_bytewise_crc(chun
     assert actual[0] == reference_crc16(data, 0x8408)
 
 
+@dace.program
+def last_state(trans: dace.int64[NS, NA], symbols: dace.int64[N], final: dace.int64[1]):
+    state = 0
+    for i in range(N):
+        state = trans[state, symbols[i]]
+    final[0] = state
+
+
+@pytest.mark.parametrize("implementation", ["CPU", "pure"])
+def test_a_table_entry_of_an_unreachable_state_may_hold_anything(implementation):
+    """The blocks run from every state, the ones the program never reaches included: a missing transition of state 3
+    is no index to continue from."""
+    trans = np.array([[0, 1], [2, 0], [1, 2], [10**12, -(10**12)]], np.int64)
+    symbols = np.random.default_rng(2).integers(0, 2, 3000)
+    state = 0
+    for symbol in symbols:
+        state = trans[state, symbol]
+    sdfg = before_lifting(last_state)
+    LiftScans().apply_pass(sdfg, {})
+    (node,) = state_scans(sdfg)
+    node.implementation = implementation
+    actual = np.zeros(1, np.int64)
+
+    sdfg(trans=trans, symbols=symbols, final=actual, N=3000, NS=4, NA=2)
+
+    assert actual[0] == state
+
+
+@pytest.mark.parametrize("implementation", ["CPU", "pure"])
+@pytest.mark.parametrize("length", [0, 5, 3000])
+def test_the_state_after_the_last_iteration_may_leave_the_range(implementation, length):
+    """No iteration indexes a table with the last state, so it may be one past the table: an end-of-input state."""
+    trans = np.array([[0, 1, 4], [2, 0, 4], [1, 3, 4], [3, 2, 4]], np.int64)
+    symbols = np.random.default_rng(4).integers(0, 2, length)
+    symbols[-1:] = 2
+    sdfg = before_lifting(last_state)
+    LiftScans().apply_pass(sdfg, {})
+    (node,) = state_scans(sdfg)
+    node.implementation = implementation
+    actual = np.zeros(1, np.int64)
+
+    sdfg(trans=trans, symbols=symbols, final=actual, N=length, NS=4, NA=3)
+
+    assert actual[0] == (4 if length else 0)
+
+
 R = dace.symbol("R", dace.int64)
 
 

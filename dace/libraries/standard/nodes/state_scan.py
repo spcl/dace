@@ -98,9 +98,11 @@ def run_sdfg(
     sink: str | None,
     index: str,
     record: bool = False,
+    speculative: bool = False,
 ) -> SDFG:
     """A sequential run of the step from ``seed`` over ``bounds``. It writes its end state to ``sink[index]`` and,
-    with ``record`` or no ``sink``, records every state into ``_out``. ``__c`` and ``__j`` are the map's symbols."""
+    with ``record`` or no ``sink``, records every state into ``_out``. ``__c`` and ``__j`` are the map's symbols.
+    A ``speculative`` run may start from a state the program never reaches (:func:`stay_in_range`)."""
     inner = SDFG(label)
     step = copy.deepcopy(node.step)
     for name, desc in step.arrays.items():
@@ -132,6 +134,8 @@ def run_sdfg(
         )
         loop.add_node(record_state, is_start_block=True)
         loop.add_edge(record_state, step.start_block, dace.InterstateEdge())
+    if speculative:
+        stay_in_range(node, loop, step.start_block)
     entry = dace.SDFGState(f"{label}_entry", sdfg=inner)
     leave = dace.SDFGState(f"{label}_leave", sdfg=inner)
     if sink is not None:
@@ -146,6 +150,17 @@ def run_sdfg(
     return inner
 
 
+def stay_in_range(node: "StateScan", loop: LoopRegion, start: ControlFlowBlock) -> None:
+    """Clamp the state to the FINITE range before the step, whose first block in ``loop`` is ``start``. A table may
+    hold anything for a state the program never reaches (``-1`` for a missing transition), and the step would index
+    with it. The program's own states are in range at every iteration, so the clamp changes none of them."""
+    if loop.in_degree(start) == 0:
+        loop.add_edge(loop.add_state(f"{loop.label}_clamp", is_start_block=True), start, dace.InterstateEdge())
+    (edge,) = loop.in_edges(start)
+    last = text(node.base + node.count - 1)
+    edge.data.assignments[node.state] = f"min(max({node.state}, {text(node.base)}), {last})"
+
+
 def finite_compose_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
     """One thread: ``starts`` from ``_init`` and the block tables, and the final state into ``_out``."""
     inner = SDFG("compose")
@@ -155,7 +170,9 @@ def finite_compose_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
     copy_in = seed.add_tasklet("seed", {"init": None}, {"first": None}, "first = init")
     seed.add_edge(seed.add_read(INIT_CONNECTOR), None, copy_in, "init", Memlet(f"{INIT_CONNECTOR}[0]"))
     seed.add_edge(copy_in, "first", seed.add_write("__scan_starts"), None, Memlet("__scan_starts[0]"))
-    loop = counted_loop("compose_blocks", "__c", "0", text(node.chunks))
+    # Only the blocks that hold an iteration: the state after the last one may be outside the table
+    blocks = used_chunks(node)
+    loop = counted_loop("compose_blocks", "__c", "0", blocks)
     hop = loop.add_state("hop", is_start_block=True)
     look = hop.add_tasklet(
         "look",
@@ -168,7 +185,7 @@ def finite_compose_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
     hop.add_edge(look, "nxt", hop.add_write("__scan_starts"), None, Memlet("__scan_starts[__c + 1]"))
     final = dace.SDFGState("final", sdfg=inner)
     last = final.add_tasklet("last", {"cur": None}, {"out": None}, "out = cur")
-    final.add_edge(final.add_read("__scan_starts"), None, last, "cur", Memlet(f"__scan_starts[{text(node.chunks)}]"))
+    final.add_edge(final.add_read("__scan_starts"), None, last, "cur", Memlet(f"__scan_starts[{blocks}]"))
     final.add_edge(
         last, "out", final.add_write(OUT_CONNECTOR), None, Memlet(f"{OUT_CONNECTOR}[{text(node.end - node.begin)}]")
     )
@@ -403,10 +420,15 @@ def phases(region: ControlFlowRegion, count: int) -> list[dace.SDFGState]:
 SPECULATIVE_SCHEDULES = (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.GPU_Device)
 
 
-def last_chunk(node: "StateScan") -> str:
-    """The last chunk that holds an iteration (0 when none does): the chunks after it are empty."""
+def used_chunks(node: "StateScan") -> str:
+    """How many chunks hold an iteration: the ones after them are empty."""
     span = text(node.end - node.begin)
-    return f"max(int_ceil({span}, max(int_ceil({span}, {text(node.chunks)}), 1)) - 1, 0)"
+    return f"int_ceil({span}, max(int_ceil({span}, {text(node.chunks)}), 1))"
+
+
+def last_chunk(node: "StateScan") -> str:
+    """The last chunk that holds an iteration, 0 when none does."""
+    return f"max({used_chunks(node)} - 1, 0)"
 
 
 def fixup_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
@@ -449,6 +471,7 @@ def fixup_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
             assignments={"__pos": f"{it} + 1", "__rec": f"{OUT_CONNECTOR}[min({it} + 1, __hi - 1) - ({first})]"}
         ),
     )
+    stay_in_range(node, loop, step.start_block)
     entry = dace.SDFGState("fixup_entry", sdfg=inner)
     seed = dace.SDFGState("fixup_seed", sdfg=inner)
     leave = tasklet_state(
@@ -547,7 +570,9 @@ def speculate(
     nest(
         guess,
         sdfg,
-        run_sdfg(node, "block_guess", sdfg, seed, chunk_bounds(node), "__scan_ends", "__c", record=True),
+        run_sdfg(
+            node, "block_guess", sdfg, seed, chunk_bounds(node), "__scan_ends", "__c", record=True, speculative=True
+        ),
         [*tables, INIT_CONNECTOR],
         ["__scan_ends", OUT_CONNECTOR],
         {"__c": f"0:{chunks}"},
@@ -655,6 +680,7 @@ def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: d
                 blocks,
                 "__scan_table",
                 f"__c * ({text(node.count)}) + __j",
+                speculative=True,
             ),
             tables,
             ["__scan_table"],
