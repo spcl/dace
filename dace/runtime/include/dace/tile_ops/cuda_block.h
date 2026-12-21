@@ -10,19 +10,19 @@
 #include "../cuda/gpucub.cuh"
 
 namespace dace {
-namespace tileops {
+    namespace tileops {
 
-template <typename T, char Op>
-struct tile_combine {
-  DACE_DFI T operator()(const T& a, const T& b) const { return tile_apply<T, Op>(a, b); }
-};
+        template <typename T, char Op>
+        struct tile_combine {
+            DACE_DFI T operator()(const T &a, const T &b) const { return tile_apply<T, Op>(a, b); }
+        };
 
-template <typename T, int THREADS>
-using BlockReduce = gpucub::BlockReduce<T, THREADS>;
+        template <typename T, int THREADS>
+        using BlockReduce = gpucub::BlockReduce<T, THREADS>;
 
-template <typename T, int THREADS>
-using BlockScan = gpucub::BlockScan<T, THREADS>;
+        template <typename T, int THREADS>
+        using BlockScan = gpucub::BlockScan<T, THREADS>;
 
-}  // namespace tileops
+    }  // namespace tileops
 }  // namespace dace
 #endif

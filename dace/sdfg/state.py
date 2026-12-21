@@ -5258,6 +5258,12 @@ class ConditionalBlock(AbstractControlFlowRegion):
         return self._branches
 
     def add_branch(self, condition: CodeBlock | str | None, branch: ControlFlowRegion):
+        """
+        Adds a branch to this conditional block.
+
+        :param condition: The condition of the branch, or None for the ``else`` branch.
+        :param branch: The region executed if the condition holds.
+        """
         if condition is not None and not isinstance(condition, CodeBlock):
             condition = CodeBlock(condition)
         # Same check ``add_node`` makes, for the same reason: a branch reached only through this list

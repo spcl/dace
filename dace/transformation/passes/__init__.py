@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 from .analysis import StateReachability, AccessSets, FindAccessStates
 from .array_elimination import ArrayElimination
+from .predicate_to_integer_array import PredicateToIntegerArray
 from .consolidate_edges import ConsolidateEdges
 from .constant_propagation import ConstantPropagation
 from .dead_dataflow_elimination import DeadDataflowElimination
@@ -11,6 +12,7 @@ from .fusion_inline import FuseStates, InlineSDFGs
 from .gpu_block_size_selection import SelectGPUDeviceBlockSize, pick_gpu_block_size, select_gpu_device_block_size
 from .instrument_with_timer import InstrumentWithTimer
 from .loop_local_memory_reduction import LoopLocalMemoryReduction
+from .loop_range_reduction import LoopRangeReduction
 from .memlet_access_policies import AssignLoopCursors
 from .memlet_access_policy_lowering import LowerMemletAccessPolicies
 from .optional_arrays import OptionalArrayInference

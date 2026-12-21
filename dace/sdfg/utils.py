@@ -2793,10 +2793,17 @@ def set_nested_sdfg_parent_references(sdfg: SDFG):
     point_nested_sdfgs_at_their_parents(sdfg)
 
 
-def point_nested_sdfgs_at_their_parents(sdfg: SDFG):
-    for state in sdfg.states():
+def point_nested_sdfgs_at_their_parents(region: ControlFlowRegion):
+    """
+    Sets the parent_sdfg attribute for all NestedSDFGs in an SDFG (or only one of its control flow regions, e.g., after
+    copying it), recursively.
+
+    :param region: The SDFG or region. A region must already belong to its SDFG.
+    """
+    sdfg = region if isinstance(region, SDFG) else region.sdfg
+    for state in region.states():
         for node in state.nodes():
-            if isinstance(node, NestedSDFG):
+            if isinstance(node, NestedSDFG) and node.sdfg is not None:
                 node.sdfg.parent_sdfg = sdfg
                 point_nested_sdfgs_at_their_parents(node.sdfg)
 

@@ -658,6 +658,25 @@ class Tasklet(CodeNode):
 
         return self.code.get_free_symbols(symbols_to_ignore)
 
+    def as_assignment(self) -> tuple[str, ast.expr] | None:
+        """
+        Returns the target name and the value of a Python tasklet that consists of a single assignment to a name (e.g.,
+        an output connector), such as ``out = a + b``.
+
+        :return: ``(name, value)``, where ``value`` is the expression in the code of this tasklet (not a copy), or
+                 ``None`` if the tasklet contains anything else.
+        """
+        if self.code.language != dtypes.Language.Python or len(self.code.code) != 1:
+            return None
+        statement = self.code.code[0]
+        if (
+            not isinstance(statement, ast.Assign)
+            or len(statement.targets) != 1
+            or not isinstance(statement.targets[0], ast.Name)
+        ):
+            return None
+        return statement.targets[0].id, statement.value
+
     def has_side_effects(self, sdfg) -> bool:
         """
         Returns True if this tasklet may have other side effects (e.g., calling stateful libraries, communicating).

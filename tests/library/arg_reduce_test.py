@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Standalone tests for the :class:`~dace.libraries.standard.nodes.ArgReduce`
 libnode (argmax / argmin -> value + index, two scalar outputs).
 
@@ -11,6 +12,7 @@ expansion has to reproduce that however OpenMP split the range across threads.
 """
 
 import pathlib
+import re
 
 import numpy as np
 import pytest
@@ -434,8 +436,10 @@ def test_the_cub_gather_iterator_is_self_contained_and_random_access():
     spellings; this pins that what replaced them is complete."""
     compat = (pathlib.Path(dace.__file__).parent / "runtime" / "include" / "dace" / "cub_compat.cuh").read_text()
     assert "struct GatherIterator" in compat, "the gather iterator is gone; nothing feeds a strided ArgReduce"
-    body = compat[compat.index("struct GatherIterator") :]
-    body = body[: body.index("\n};")]
+    # The struct ends at the first ``};`` at its own indentation (clang-format indents a namespace body).
+    head = re.search(r"^([ \t]*)struct GatherIterator", compat, re.MULTILINE)
+    body = compat[head.start() :]
+    body = body[: body.index("\n" + head.group(1) + "};")]
     # Dereference and index, the two CUB reduces through; then the arithmetic and the ordering
     # rocPRIM's arg_index_iterator performs on it.
     for op in (
