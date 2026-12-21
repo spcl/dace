@@ -702,13 +702,17 @@ _OUTPUT_CONNECTOR = {"forward": "_y", "backward_data": "_dx", "backward_filter":
 _plan_count = 0
 
 
-def _plan_tasklet(node, kind: str, operands: dict, plan_type: str, code: str, field: str) -> nodes.Tasklet:
+def _plan_tasklet(
+    node, kind: str, operands: dict, plan_type: str, code: str, field: str, connector_prefix: str = ""
+) -> nodes.Tasklet:
     """A tasklet that owns one convolution plan (``field`` of the program's state struct) and runs ``code``."""
     out_conn = _OUTPUT_CONNECTOR[kind]
+    if connector_prefix:
+        code = "".join(f"auto {conn} = {connector_prefix}{conn};\n" for conn in operands) + code
     return nodes.Tasklet(
         node.name + "_" + plan_type.lower(),
-        {conn: dtypes.pointer(desc.dtype) for conn, desc in operands.items() if conn != out_conn},
-        {out_conn: dtypes.pointer(operands[out_conn].dtype)},
+        {connector_prefix + conn: dtypes.pointer(desc.dtype) for conn, desc in operands.items() if conn != out_conn},
+        {connector_prefix + out_conn: dtypes.pointer(operands[out_conn].dtype)},
         code,
         language=dtypes.Language.CPP,
         state_fields=[f"dace::ml::{plan_type}ConvolutionPlan {field};"],
@@ -885,7 +889,7 @@ def _cudnn_code(node, kind: str, operands: dict, field: str) -> str:
     return env.cudnn.cuDNN.handle_setup_code(node) + code
 
 
-def _miopen_code(node, kind: str, operands: dict, field: str) -> str:
+def _miopen_code(node, kind: str, operands: dict, field: str, native_bias: bool = False) -> str:
     roles = _PLAN_ROLES[kind]
     y = operands[roles["output"]]
     b = operands.get("_b")
@@ -972,7 +976,7 @@ def _miopen_code(node, kind: str, operands: dict, field: str) -> str:
 """
     separate = f"""        dace::ml::CheckMiopenError({calls["call"].format(**plan)});
 """
-    if b is not None:
+    if b is not None and not native_bias:
         separate += f"""        dace::ml::CheckMiopenError(miopenConvolutionForwardBias(__h, &__alpha, {plan["bias"]}, _b, &__beta, {plan["output"]}, _y));
 """
     if batch_norm:
@@ -1011,7 +1015,49 @@ def _miopen_code(node, kind: str, operands: dict, field: str) -> str:
 {separate}
     }}
 """
+    if native_bias:
+        code += "\n__needs_bias = !__plan.fused;\n"
     return env.miopen.MIOpen.handle_setup_code(node) + code
+
+
+def _miopen_conv3d_bias(node, operands, field):
+    """Use MIOpen's fused plan when available, otherwise add bias in place with a coalesced GPU map."""
+    sdfg = SDFG("miopen_convolution3d")
+    for conn, desc in operands.items():
+        sdfg.add_array(conn, desc.shape, desc.dtype, strides=desc.strides, storage=desc.storage)
+    sdfg.add_scalar("needs_bias", dtypes.bool_, storage=dtypes.StorageType.Register, transient=True)
+
+    state = sdfg.add_state("convolution")
+    code = _miopen_code(node, "forward", operands, field, native_bias=True)
+    prefix = "__operand"
+    tasklet = _plan_tasklet(node, "forward", operands, "Miopen", code, field, connector_prefix=prefix)
+    tasklet.add_out_connector("__needs_bias", dtypes.bool_)
+    state.add_node(tasklet)
+    inputs = {conn: state.add_read(conn) for conn in operands if conn != "_y"}
+    for conn, access in inputs.items():
+        state.add_edge(access, None, tasklet, prefix + conn, Memlet.from_array(conn, sdfg.arrays[conn]))
+    result = state.add_access("_y")
+    needs_bias = state.add_access("needs_bias")
+    state.add_edge(tasklet, prefix + "_y", result, None, Memlet.from_array("_y", sdfg.arrays["_y"]))
+    state.add_edge(tasklet, "__needs_bias", needs_bias, None, Memlet("needs_bias[0]"))
+
+    out = operands["_y"]
+    indices = ("__batch", "__channel", "__depth", "__height", "__width")
+    order = (0, 2, 3, 4, 1) if _layout((out.shape, out.strides)) == "NHWC" else range(len(indices))
+    elements = ["0" if extent == 1 else param for param, extent in zip(indices, out.shape)]
+    index = ", ".join(elements)
+    channel = elements[1]
+    state.add_mapped_tasklet(
+        "convolution_bias",
+        [(indices[dim], f"0:{out.shape[dim]}") for dim in order],
+        {"__conv": Memlet(f"_y[{index}]"), "__bias": Memlet(f"_b[{channel}]"), "__add_bias": Memlet("needs_bias[0]")},
+        "__out = __conv + __bias if __add_bias else __conv",
+        {"__out": Memlet(f"_y[{index}]")},
+        schedule=dtypes.ScheduleType.GPU_Device,
+        external_edges=True,
+        input_nodes=[result, needs_bias, inputs["_b"]],
+    )
+    return sdfg
 
 
 def _register_gpu_expansions(node_class, kind: str) -> None:
@@ -1037,6 +1083,8 @@ def _register_gpu_expansions(node_class, kind: str) -> None:
         def expansion(node, parent_state: SDFGState, parent_sdfg: SDFG):
             operands = _gpu_operands(node, parent_sdfg, parent_state, kind)
             field = _new_plan_field()
+            if kind == "forward" and node.activation == "none" and "_b" in operands and len(operands["_y"].shape) == 5:
+                return _miopen_conv3d_bias(node, operands, field)
             return _plan_tasklet(node, kind, operands, "Miopen", _miopen_code(node, kind, operands, field), field)
 
     for cls, name in ((ExpandCuDNN, "cuDNN"), (ExpandMIOpen, "MIOpen")):

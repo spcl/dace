@@ -332,7 +332,7 @@ def test_gpu_codegen_conv1d_promoted(impl):
 @pytest.mark.parametrize("ndim", [2, 3])
 @pytest.mark.parametrize("bias", [True, False])
 def test_miopen_bias_only_fusion(ndim, bias):
-    """Bias alone attempts fusion, retaining separate calls for unsupported configurations."""
+    """Bias alone attempts fusion; 3D convolution uses a native fallback."""
     sdfg, _ = _build_conv_sdfg(
         (2, 3) + (8,) * ndim, (4, 3) + (3,) * ndim, (1,) * ndim, (1,) * ndim, (1,) * ndim, 1, bias
     )
@@ -341,17 +341,134 @@ def test_miopen_bias_only_fusion(ndim, bias):
     node = next(x for s in sdfg.states() for x in s.nodes() if isinstance(x, ml.Convolution))
     node.implementation = "MIOpen"
     sdfg.expand_library_nodes()
+    sdfg.validate()
     joined = "\n".join(n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet))
     assert ("SetupFusion(__h, true, miopenActivationRELU,\n            false, false)" in joined) == bias
     assert ("miopenExecuteFusionPlan" in joined) == bias
     assert ("miopenSetOpArgsBiasForward" in joined) == bias
     assert "miopenConvolutionForward(" in joined
-    assert ("miopenConvolutionForwardBias" in joined) == bias
+    assert ("miopenConvolutionForwardBias" in joined) == (bias and ndim == 2)
+    assert ("__needs_bias = !__plan.fused" in joined) == (bias and ndim == 3)
     assert "miopenSetOpArgsActivForward" not in joined
     assert "miopenActivationForward" not in joined
     if bias:
         assert "if (!__plan.fused)" in joined
         assert "if (__status == miopenStatusNotImplemented) __plan.fused = false" in joined
+
+
+@pytest.mark.parametrize("channels_last", [False, True])
+def test_miopen_conv3d_bias_codegen(channels_last, monkeypatch):
+    from dace.codegen import common
+    from dace.transformation.dataflow import MapFlattening
+
+    monkeypatch.setattr(common, "get_gpu_backend", lambda: "hip")
+    sdfg, _ = _build_conv_sdfg((2, 3, 8, 9, 10), (4, 3, 3, 3, 3), (1,) * 3, (1,) * 3, (1,) * 3, 1, True)
+    for name, desc in sdfg.arrays.items():
+        desc.storage = dtypes.StorageType.GPU_Global
+        if channels_last and name != "b":
+            desc.strides = _channels_last_strides(desc.shape)
+    node = next(candidate for candidate, _ in sdfg.all_nodes_recursive() if isinstance(candidate, ml.Convolution))
+    node.implementation = "MIOpen"
+    with dace.config.set_temporary("compiler", "cuda", "max_concurrent_streams", value=-1):
+        sdfg.expand_library_nodes()
+        bias_map, bias_state = next(
+            (candidate, state)
+            for candidate, state in sdfg.all_nodes_recursive()
+            if isinstance(candidate, dace.nodes.MapEntry)
+        )
+        assert any(
+            isinstance(candidate, dace.nodes.Tasklet) and "miopenConvolutionForward(" in candidate.code.as_string
+            for candidate in bias_state.nodes()
+        )
+        assert bias_map.map.params[-1] == ("__channel" if channels_last else "__width")
+        assert sdfg.apply_transformations_once_everywhere(MapFlattening, options={"gpu_only": True}) == 1
+        joined = "\n".join(obj.clean_code for obj in sdfg.generate_code())
+    assert "miopenConvolutionForward(" in joined and "miopenExecuteFusionPlan" in joined
+    assert "miopenConvolutionForwardBias" not in joined
+    assert "bool __add_bias = needs_bias;" in joined and "__add_bias ? (__conv + __bias) : __conv" in joined
+    assert "hipLaunchKernel((void*)convolution_bias_map" in joined
+    assert "__flat_idx" in joined and "hipStreamSynchronize" not in joined
+
+
+def test_miopen_conv3d_bias_and_batch_norm_fuse_with_pointwise_map():
+    from dace.transformation.passes import FullMapFusion
+
+    shape = (1, 1, 1, 4, 5)
+    sdfg, _ = _build_conv_sdfg(shape, (1, 1, 1, 1, 1), (1,) * 3, (0,) * 3, (1,) * 3, 1, True)
+    sdfg.arrays["y"].transient = True
+    sdfg.add_transient("activated", shape, dace.float32)
+    sdfg.add_array("normalized", shape, dace.float32)
+    sdfg.add_array("mean", [1], dace.float32)
+    sdfg.add_array("variance", [1], dace.float32)
+    for desc in sdfg.arrays.values():
+        desc.storage = dtypes.StorageType.GPU_Global
+
+    state = sdfg.start_state
+    conv = next(node for node in state.nodes() if isinstance(node, ml.Convolution))
+    conv.implementation = "MIOpen"
+    conv_output = state.out_edges(conv)[0].dst
+    activated = state.add_access("activated")
+    state.add_mapped_tasklet(
+        "softplus",
+        [(f"index_{dim}", f"0:{extent}") for dim, extent in enumerate(shape)],
+        {"value": dace.Memlet("y[0, 0, 0, index_3, index_4]")},
+        "result = log(1.0 + exp(value))",
+        {"result": dace.Memlet("activated[0, 0, 0, index_3, index_4]")},
+        schedule=dtypes.ScheduleType.GPU_Device,
+        external_edges=True,
+        input_nodes=[conv_output],
+        output_nodes=[activated],
+    )
+    norm = ml.BatchNormalization("batch_norm")
+    norm.implementation = "MIOpen"
+    state.add_node(norm)
+    state.add_edge(activated, None, norm, "_x", dace.Memlet("activated"))
+    for name, connector in [("mean", "_mean"), ("variance", "_var")]:
+        norm.add_in_connector(connector)
+        state.add_edge(state.add_read(name), None, norm, connector, dace.Memlet(name))
+    state.add_edge(norm, "_y", state.add_write("normalized"), None, dace.Memlet("normalized"))
+
+    sdfg.expand_library_nodes()
+    sdfg.simplify()
+    FullMapFusion(perform_horizontal_map_fusion=False).apply_pass(sdfg, {})
+    maps = [(node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
+    assert len(maps) == 1
+    entry, state = maps[0]
+    assert {node.label for node in state.scope_subgraph(entry).nodes() if isinstance(node, dace.nodes.Tasklet)} == {
+        "convolution_bias",
+        "softplus",
+        "normalize",
+    }
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("channels_last", [False, True])
+def test_miopen_conv3d_bias_gpu(channels_last):
+    if _gpu_implementation() != "MIOpen":
+        pytest.skip("requires HIP")
+    xshape, wshape = (2, 3, 8, 9, 10), (4, 3, 3, 3, 3)
+    strides = pads = dils = (1, 1, 1)
+    sdfg, yshape = _build_conv_sdfg(xshape, wshape, strides, pads, dils, 1, True)
+    if channels_last:
+        for name in ("x", "w", "y"):
+            sdfg.arrays[name].strides = _channels_last_strides(sdfg.arrays[name].shape)
+    sdfg.apply_gpu_transformations()
+    node = next(candidate for candidate, _ in sdfg.all_nodes_recursive() if isinstance(candidate, ml.Convolution))
+    node.implementation = "MIOpen"
+    rng = np.random.default_rng(2)
+
+    def in_layout(array):
+        return np.moveaxis(np.ascontiguousarray(np.moveaxis(array, 1, -1)), -1, 1) if channels_last else array
+
+    input_data = in_layout(rng.standard_normal(xshape).astype(np.float32))
+    weights = in_layout(rng.standard_normal(wshape).astype(np.float32))
+    bias = rng.standard_normal(wshape[0]).astype(np.float32)
+    output = in_layout(np.empty(yshape, np.float32))
+    with dace.config.set_temporary("compiler", "allow_view_arguments", value=True):
+        sdfg(x=input_data, w=weights, b=bias, y=output)
+    np.testing.assert_allclose(
+        output, _ref_conv(input_data, weights, strides, pads, dils, 1, bias), atol=1e-3, rtol=1e-4
+    )
 
 
 @pytest.mark.parametrize("impl", ["cuDNN", "MIOpen"])
