@@ -7,6 +7,8 @@ import pickle
 from dataclasses import dataclass
 from enum import Enum, auto
 
+import pytest
+
 from dace import serialize
 from dace.attr_enum import ExtensibleAttributeEnum
 
@@ -211,6 +213,41 @@ def test_pickling():
         assert pickle.loads(pickle.dumps(member)) is member
 
 
+def test_attributes_and_replace():
+    """A template reads its defaults and an instance its values; ``replace`` returns the registered instance with the
+    given attributes changed, from a template or from an instance."""
+    from dace.dtypes import StorageType
+
+    assert StorageType.Register.attributes() == {"force": False}
+    assert StorageType.Register(force=True).attributes() == {"force": True}
+    assert StorageType.CPU_Heap.attributes() == {}
+    # A field without a default is not an attribute of the template
+    assert Vehicle.CAR.attributes() == {}
+
+    forced = StorageType.Register.replace(force=True)
+    assert forced is StorageType.Register(force=True)
+    assert forced.replace(force=False) is StorageType.Register(force=False)
+    car = Vehicle.CAR(vin="1", make="A", horsepower=100)
+    assert car.replace(horsepower=200) is Vehicle.CAR(vin="1", make="A", horsepower=200)
+
+    with pytest.raises(TypeError):
+        StorageType.CPU_Heap.replace(force=True)
+    with pytest.raises(TypeError):
+        StorageType.Register.replace(nonexistent=True)
+
+
+def test_serialization_tuple_attribute():
+    """A tuple attribute is stored as a JSON list."""
+    instance = Vehicle.SHIP(imo_number="1", tonnage=2.0)
+    assert serialize.to_json(instance) == {"type": "Vehicle.SHIP", "imo_number": "1", "tonnage": 2.0}
+
+    @dataclass(frozen=True)
+    class Shape:
+        dims: tuple = ()
+
+    assert serialize.to_json(Shape(dims=(1, 2)))["dims"] == [1, 2]
+
+
 if __name__ == "__main__":
     test_attrenum_creation()
     test_attrenum_dynamic_creation()
@@ -221,3 +258,5 @@ if __name__ == "__main__":
     test_serialization()
     test_serialization_nestedclass()
     test_pickling()
+    test_attributes_and_replace()
+    test_serialization_tuple_attribute()

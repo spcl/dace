@@ -1236,6 +1236,18 @@ class MapExit(ExitNode):
         return str(self.map)
 
 
+def _set_map_schedule(map: "Map", schedule: dtypes.ScheduleType) -> None:
+    """Sets the schedule of ``map``. A bare template of the kind the map already has keeps the attributes set on it
+    (as when they were map properties): ``map.schedule = ScheduleType.GPU_Device`` keeps the block size of a kernel.
+    Any other value, including an instance with default attributes, replaces the schedule."""
+    if not isinstance(schedule, dtypes.ScheduleType):
+        raise TypeError(f'Invalid type "{type(schedule).__name__}" for property schedule: expected ScheduleType')
+    current = map.__dict__.get("_schedule")
+    if schedule.is_template and current is not None and current.name == schedule.name:
+        return
+    map._schedule = schedule
+
+
 @make_properties
 class Map:
     """A Map is a two-node representation of parametric graphs, containing
@@ -1245,6 +1257,8 @@ class Map:
     Maps contain a `schedule` property, which specifies how the scope
     should be scheduled (execution order). Code generators can use the
     schedule property to generate appropriate code, e.g., GPU kernels.
+    The attributes of a schedule (e.g., the OpenMP schedule of ``CPU_Multicore`` or the block size of
+    ``GPU_Device``) configure that hardware mapping and do not change the semantics of the map.
     """
 
     # List of (editable) properties
@@ -1252,7 +1266,11 @@ class Map:
     params = ListProperty(element_type=str, category="Semantics", desc="Mapped parameters")
     range = RangeProperty(category="Semantics", desc="Ranges of map parameters", default=sbs.Range([]))
     schedule = EnumProperty(
-        dtype=dtypes.ScheduleType, category="Scheduling", desc="Map schedule", default=dtypes.ScheduleType.Default
+        dtype=dtypes.ScheduleType,
+        category="Scheduling",
+        desc="Map schedule, along with the attributes of its hardware mapping",
+        default=dtypes.ScheduleType.Default,
+        setter=_set_map_schedule,
     )
     unroll = Property(dtype=bool, category="Scheduling", desc="Map unrolling")
     unroll_factor = Property(

@@ -177,9 +177,43 @@ class ExtensibleAttributeEnum(Enum, metaclass=_ExtensibleAttributeEnumMeta):
     def __call__(self, **kwargs):
         if not self._is_template:
             raise TypeError(f"{self._name_} is not a template and cannot be called")
+        return self._instance_of(self._dataclass_type(**kwargs))
 
+    def attributes(self) -> dict[str, Any]:
+        """
+        The attribute values of this member, by name: those of an instance, or the dataclass defaults of a template
+        (a field without a default is left out). A member that is not a template has no attributes.
+
+        :return: A new dictionary that maps each attribute name to its value.
+        """
+        if self._dataclass_type is None:
+            return {}
+        if self._is_template:
+            return {
+                field.name: field.default
+                for field in dataclasses.fields(self._dataclass_type)
+                if field.default is not dataclasses.MISSING
+            }
+        return {field.name: getattr(self._value_, field.name) for field in dataclasses.fields(self._value_)}
+
+    def replace(self, **changes) -> "ExtensibleAttributeEnum":
+        """
+        The instance of this member's template whose attributes are those of this member, with ``changes`` applied.
+        On a template, the attributes not given keep their defaults.
+
+        :param changes: The attributes to change, by name.
+        :return: The (registered) instance with the changed attributes.
+        :raises TypeError: If this member is not a template or an instance of one, or has no attribute of a given name.
+        """
+        if self._dataclass_type is None:
+            raise TypeError(f"{self.__class__.__name__}.{self._name_} has no attributes to replace")
+        if self._is_template:
+            return self(**changes)
+        return self._instance_of(dataclasses.replace(self._value_, **changes))
+
+    def _instance_of(self, data: Any) -> "ExtensibleAttributeEnum":
+        """The registered instance of this member's template that holds the dataclass value ``data``."""
         cls = self.__class__
-        data = self._dataclass_type(**kwargs)
 
         if data in cls._value2member_map_:
             return cls._value2member_map_[data]
