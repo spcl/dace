@@ -44,6 +44,7 @@ from dace.transformation.passes.analysis.recurrence import (
 )
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.induction_variable_substitution import staged_iedge_rhs
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
 
 #: ``(start, end, conditional block, guard, true branch)`` of an ascending, break-free guarded loop.
 LoopSkeleton = tuple[
@@ -1598,7 +1599,7 @@ class ArgReductionLift:
             map_ranges={ivar: subsets.Range([(symbolic.simplify(m.iter_start), symbolic.simplify(m.iter_end), 1)])},
             inputs={conn: copy.deepcopy(memlet) for conn, memlet in m.guard_inputs},
             code=f"__out = (({ivar} + ({symbolic.symstr(m.offset)})) if ({m.guard_code}) else ({seed_str}))",
-            outputs={"__out": mm.Memlet(data=priv, subset=copy.deepcopy(priv_subset), wcr="lambda a, b: max(a, b)")},
+            outputs={"__out": with_wcr(mm.Memlet(data=priv, subset=copy.deepcopy(priv_subset)), "max")},
             external_edges=True,
         )
 
@@ -2204,7 +2205,7 @@ class ArgReductionLift:
             ranges,
             copy.deepcopy(inputs),
             f"__out = ({gather} if ({guard}) else {m.wired_seed})",
-            {"__out": mm.Memlet(data=best, subset=copy.deepcopy(point), wcr=STRICT_WCR[m.op])},
+            {"__out": with_wcr(mm.Memlet(data=best, subset=copy.deepcopy(point)), fold)},
             external_edges=True,
         )
         index_state = host.add_state(f"{loop.label}_arg_index")
@@ -2213,11 +2214,7 @@ class ArgReductionLift:
             ranges,
             {**copy.deepcopy(inputs), "__best": mm.Memlet(data=best, subset=copy.deepcopy(point))},
             f"__out = ({var} if (({guard}) and {gather} == __best) else {sentinel})",
-            {
-                "__out": mm.Memlet(
-                    data=pick, subset=copy.deepcopy(point), wcr=f"lambda a, b: {'max' if m.last_wins else 'min'}(a, b)"
-                )
-            },
+            {"__out": with_wcr(mm.Memlet(data=pick, subset=copy.deepcopy(point)), "max" if m.last_wins else "min")},
             external_edges=True,
         )
 
