@@ -280,15 +280,10 @@ def _mod_wrap_plus3(A: dace.float64[N], B: dace.float64[N]):
 
 @pytest.mark.parametrize("prog,offset", [(_mod_wrap_plus1, 1), (_mod_wrap_minus1, -1), (_mod_wrap_plus3, 3)])
 # Reproducer: feat(canonicalize): peeling-driven parallelization — back-peel fix, range-aware LiftTrivia... (eb99dcf5a5)
-def test_loop_peeling_modulo_wraparound_knob_parallelizes(prog, offset):
-    """A wrap-around write ``A[(i + k) % N] = ...`` is non-affine (the ``% N`` wraps
-    at the boundary): without the knob it maps only as a scatter through ``% N``, once
-    the dependence proof shows the index a permutation. With ``peel_limit>0`` the wrapping
-    iterations are peeled off (the back for a positive offset, the front for a
-    negative one) and the modulo over the remainder is folded to the plain affine
-    index ``i + k`` -- so the body maps. The fold (band reduction) makes both the
-    remainder and the peeled iterations affine, so the result never depends on C's
-    truncated ``%`` (correct for any sign of ``k`` and symbolic ``N``)."""
+def test_loop_peeling_modulo_wraparound_keeps_the_floored_scatter(prog, offset):
+    """A wrap-around write ``A[(i + k) % N] = ...`` is floored: it emits ``py_mod``,
+    correct at the wrap, and LoopToMap already maps it as a modular scatter. The
+    band split is skipped because the loop already maps, with or without the knob."""
     off = prog.to_sdfg(simplify=True)
     canonicalize(off, validate=True, peel_limit=0)
     # Without the knob the dependence proof still maps the wrap, as a scatter through ``% N``.
@@ -296,10 +291,11 @@ def test_loop_peeling_modulo_wraparound_knob_parallelizes(prog, offset):
 
     on = prog.to_sdfg(simplify=True)
     canonicalize(on, validate=True, peel_limit=8)
-    # Only the pinned original is left, for an ``N`` shorter than the peel.
     unpinned = [r for r in on.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion) and not r.pinned_by]
-    assert _nmaps(on) >= 1 and not unpinned, "peeling + modulo fold must parallelize the wrap-around write"
-    assert _modular_map_accesses(on) == 0, "with the knob every mapped access is affine"
+    assert _nmaps(on) >= 1 and not unpinned, "the wrap-around write maps as a scatter"
+    assert _modular_map_accesses(on) == _modular_map_accesses(off), (
+        "a floored wrap on an already mapped loop keeps its py_mod scatter"
+    )
 
     B = np.arange(8, dtype=np.float64) + 0.5
     ref = np.zeros(8)
@@ -325,28 +321,26 @@ def _mod_read_wrap_plus1(A: dace.float64[N], B: dace.float64[N]):
 
 @pytest.mark.parametrize("prog,offset", [(_mod_read_wrap_minus1, -1), (_mod_read_wrap_plus1, 1)])
 # Reproducer: fix(parallelize): peel a wrapping READ modulo to its floor-correct affine form (22517cb677)
-def test_loop_peeling_modulo_read_wraparound_knob_is_correct(prog, offset):
+def test_loop_peeling_modulo_read_wraparound_is_correct_without_a_peel(prog, offset):
     """A wrap-around READ ``A[i] = (B[i] + B[(i + k) % N]) * 0.5`` (TSVC s291) already
-    maps as-is -- the modulo is a pure read, no parallelization blocker -- but the
-    surviving ``% N`` lowers to C's truncated ``%``, which reads the wrong element at
-    the wrapping boundary (``(0 - 1) % N`` is ``-1`` in C, ``N - 1`` in Python): the
-    no-knob result is WRONG. With ``peel_limit>0`` the wrapping boundary iteration is
-    peeled off (front for a negative offset, back for a positive one) and the modulo
-    folded to the plain affine index over both the remainder and the peeled iteration,
-    so no C ``%`` survives and the result is floor-correct -- without changing the
-    global modulo codegen. The correctness peel runs even though LoopToMap already
-    maps the loop."""
+    maps as-is, and the floored modulo emits ``py_mod``, correct at the wrapping
+    boundary; the band split is skipped because the loop already maps, with or
+    without the knob."""
+    off = prog.to_sdfg(simplify=True)
+    canonicalize(off, validate=True, peel_limit=0)
     on = prog.to_sdfg(simplify=True)
     canonicalize(on, validate=True, peel_limit=8)
-    assert _nmaps(on) >= 1 and _nloops(on) == 0, "peeling + modulo fold must keep the wrap-around read mapped"
 
     B = np.arange(8, dtype=np.float64) + 0.5
     ref = np.zeros(8)
     for i in range(8):
         ref[i] = (B[i] + B[(i + offset) % 8]) * 0.5  # Python floor-mod oracle
-    got = np.zeros(8)
-    on(A=got, B=B.copy(), N=8)
-    assert np.allclose(got, ref)  # the OFF (no-knob) result is pre-existing-WRONG; only the peeled form is correct
+    for sdfg in (off, on):
+        assert _nmaps(sdfg) >= 1 and _nloops(sdfg) == 0, "the wrap-around read maps as a py_mod scatter"
+        assert _modular_map_accesses(sdfg) >= 1
+        got = np.zeros(8)
+        sdfg(A=got, B=B.copy(), N=8)
+        assert np.allclose(got, ref)
 
 
 K = dace.symbol("K")
@@ -363,16 +357,10 @@ def _specialize_conditionals(sdfg):
 
 
 # Reproducer: Canonicalization + vectorization: Symm BLAS lift, WCR nested-reduction fix, pow/ipow cleanup (9b80c9ac52)
-def test_loop_peeling_modulo_symbolic_offset_specializes_if_par_else_seq():
-    """A wrap-around write with a SYMBOLIC offset ``A[(i + K) % N]`` wraps at the
-    boundary ``i = N - K`` -- a symbolic index no constant-count peel can reach. The
-    ``peel_limit`` knob instead *specializes* the loop into ``if (K < N) { band split
-    } else { original modular loop }``: the true branch index-set-splits at the band
-    crossing into ``[0, N-K)`` (fold ``% N`` -> ``i + K``) and ``[N-K, N)`` (fold ->
-    ``i + K - N``), two disjoint affine writes that both map; the far half's fold is
-    sound only below the modulus, so the untouched modular loop -- correct for any
-    nonnegative offset via C's floor-mod -- is the sequential fallback for ``K >= N``.
-    No trap: a violated condition degrades to the sequential path, not an abort."""
+def test_loop_peeling_modulo_symbolic_offset_keeps_the_floored_scatter():
+    """A wrap-around write with a SYMBOLIC offset ``A[(i + K) % N]`` already maps
+    through ``py_mod``; the modulo floors and is correct at the wrap, so the band
+    split does not specialize the already-mapped loop with or without the knob."""
     off = _mod_wrap_symK.to_sdfg(simplify=True)
     canonicalize(off, validate=True, peel_limit=0)
     assert _modular_map_accesses(off) >= 1, "without the knob the wrap maps only as a modular scatter"
@@ -380,26 +368,11 @@ def test_loop_peeling_modulo_symbolic_offset_specializes_if_par_else_seq():
 
     on = _mod_wrap_symK.to_sdfg(simplify=True)
     canonicalize(on, validate=True, peel_limit=8)
+    assert not _specialize_conditionals(on), "a floored wrap on a mapped loop needs no specialization"
+    assert _modular_map_accesses(on) == _modular_map_accesses(off)
+    assert _nmaps(on) >= 1 and _nloops(on) == 0
 
-    # Specialized into if (K < N): parallel band-split, else: the sequential loop.
-    cbs = _specialize_conditionals(on)
-    assert len(cbs) == 1, f"expected one if/else specialization, got {len(cbs)}"
-    (cond, par_region), (else_cond, seq_region) = cbs[0].branches
-    assert cond is not None and else_cond is None
-    assert "K < N" in cond.as_string, f"true branch must be guarded by K < N: {cond.as_string!r}"
-    assert any(isinstance(n, nodes.MapEntry) for n, _ in par_region.all_nodes_recursive()), (
-        "the K < N branch must be the band split lifted to Maps"
-    )
-    assert _modular_map_accesses(on) == 0, "the band split maps affine accesses only"
-    seq_loops = [
-        r for r in seq_region.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion) and r.loop_variable
-    ]
-    assert seq_loops and all(l.pinned_by for l in seq_loops), (
-        "the else branch must keep the original (pinned) sequential modular loop"
-    )
-
-    # Value-exact for every offset -- including K >= N, which takes the sequential
-    # fallback and must still compute correctly (no abort).
+    # Value-exact for every offset, including K >= N.
     for kval in (0, 1, 3, 5, 8, 12):
         B = np.arange(8, dtype=np.float64) + 0.5
         ref = np.zeros(8)
@@ -543,8 +516,10 @@ if __name__ == "__main__":
     test_loop_peeling_multi_back_iter_knob_parallelizes()
     test_loop_peeling_fixed_read_first_iter_knob_parallelizes()
     for _p, _o in [(_mod_wrap_plus1, 1), (_mod_wrap_minus1, -1), (_mod_wrap_plus3, 3)]:
-        test_loop_peeling_modulo_wraparound_knob_parallelizes(_p, _o)
+        test_loop_peeling_modulo_wraparound_keeps_the_floored_scatter(_p, _o)
     for _p, _o in [(_mod_read_wrap_minus1, -1), (_mod_read_wrap_plus1, 1)]:
-        test_loop_peeling_modulo_read_wraparound_knob_is_correct(_p, _o)
+        test_loop_peeling_modulo_read_wraparound_is_correct_without_a_peel(_p, _o)
+    test_loop_peeling_modulo_symbolic_offset_keeps_the_floored_scatter()
     test_index_set_split_interior_guard_knob_parallelizes()
     test_index_set_split_body_around_guard_knob_parallelizes()
+    test_loop_peeling_front_range_guard_knob_parallelizes()

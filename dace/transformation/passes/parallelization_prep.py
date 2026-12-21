@@ -49,7 +49,9 @@ DEFAULT_UNROLL_TASKLET_BUDGET = 200
 #: Maximum number of iterations peeled (per side) when searching for a peel that unblocks parallelization.
 DEFAULT_PEEL_LIMIT = 8
 #: Modulo spellings the peel rewrite folds; ``CMod`` only over a nonnegative band.
-_MODULO_FUNC_NAMES = frozenset({"Mod", "py_mod", "ftn_modulo", "CMod"})
+_MODULO_FUNC_NAMES = frozenset({"Mod", "py_mod", "ftn_modulo", "ftn_mod", "c_mod", "CMod"})
+#: Truncating modulo spellings; the floored ones emit ``py_mod`` and stay correct at wrap boundaries.
+TRUNCATING_MODULO_NAMES = frozenset({"CMod", "FtnMod", "c_mod", "ftn_mod"})
 
 
 def all_loops(sdfg: SDFG):
@@ -1187,13 +1189,55 @@ class BestEffortLoopPeeling(ppl.Pass):
                                     continue  # arg not affine in the loop variable
                                 yield mod, arg, m, a, symbolic.simplify(b)
 
+    @staticmethod
+    def is_truncating_modulo(mod) -> bool:
+        """Whether ``mod`` truncates toward zero (``CMod``/``c_mod``/``FtnMod``/``ftn_mod``), not floors."""
+        name = mod.func.__name__ if isinstance(mod, sympy.Basic) else None
+        return isinstance(mod, symbolic.CMod) or name in TRUNCATING_MODULO_NAMES
+
     def _has_wrapping_modulo(self, loop: LoopRegion) -> bool:
-        """Whether a body modulo spans multiple bands over ``loop``, risking wrong C ``%`` boundary values."""
+        """Whether a body modulo spans multiple bands over ``loop``."""
         ranges = self._loop_own_ranges(loop)
         for mod, _arg, _m, _a, _b in self._affine_body_modulos(loop, ranges):
             if self._modulo_to_affine(mod, ranges) is None:
                 return True  # affine but genuinely wrapping
         return False
+
+    def arg_may_be_negative(self, arg, ranges: dict[Any, Any]) -> bool:
+        """Whether the affine modulo argument ``arg`` is not provably nonnegative over ``ranges``."""
+        lo = arg
+        for lv, (start, end) in ranges.items():
+            iv = symbolic.free_symbol_like(arg, lv)
+            if iv is None:
+                continue
+            a = as_expr(arg).coeff(iv, 1)
+            rest = arg - a * iv
+            if symbolic.free_symbol_like(a, lv) is not None or symbolic.free_symbol_like(rest, lv) is not None:
+                return True
+            if self._provably_nonneg(a):
+                lo = lo.subs(iv, start)
+            elif self._provably_nonneg(-required(a)):
+                lo = lo.subs(iv, end)
+            else:
+                return True
+        return not self._provably_nonneg(lo)
+
+    def has_negative_truncating_wrap(self, loop: LoopRegion) -> bool:
+        """Whether ``loop`` has a wrapping truncating modulo whose argument may be negative."""
+        ranges = self._loop_own_ranges(loop)
+        for mod, arg, _m, _a, _b in self._affine_body_modulos(loop, ranges):
+            if not self.is_truncating_modulo(mod) or self._modulo_to_affine(mod, ranges) is not None:
+                continue
+            if self.arg_may_be_negative(arg, ranges):
+                return True
+        return False
+
+    def needs_modulo_rewrite(self, loop: LoopRegion) -> bool:
+        """Whether ``loop`` needs :class:`ModuloBandSplit`: a correctness peel for a negative truncating modulo, or a
+        band split unblocking a loop ``LoopToMap`` refuses. A floored modulo emits ``py_mod``, correct at wraps."""
+        if loop.pinned_by or not self._has_wrapping_modulo(loop):
+            return False
+        return self.has_negative_truncating_wrap(loop) or not loop_parallelizes(loop)
 
     def _modulo_split_points(self, loop: LoopRegion):
         """Candidate symbolic band-boundary split points ``(t*m - b)/a`` for wrapping body modulos."""
@@ -1220,10 +1264,11 @@ class BestEffortLoopPeeling(ppl.Pass):
     def _best_modulo_peel_for(self, loop: LoopRegion, sdfg: SDFG):
         """Smallest ``(count, direction, relations, needs_fallback)`` peel that makes all body modulos affine, or ``None``.
 
-        Runs even when the loop already maps: emitted C ``%`` is wrong at wrapping boundaries, so the peel is a
-        correctness fix. Symbolic loops keep the original form behind the returned relations.
+        Runs even when the loop already maps only for a truncating modulo whose argument may be negative: peeling
+        keeps its ``c_mod`` result exact. Floored ``Mod``/``py_mod`` loops that already map are left alone.
+        Symbolic loops keep the original form behind the returned relations.
         """
-        if loop.pinned_by or not self._has_wrapping_modulo(loop):
+        if not self.needs_modulo_rewrite(loop):
             return None
         start = loop_analysis.get_init_assignment(loop)
         # Smallest peel first (count ascending, single-side before both) so the
@@ -1287,7 +1332,7 @@ class BestEffortLoopPeeling(ppl.Pass):
 
     def _best_modulo_split_for(self, loop: LoopRegion, sdfg: SDFG):
         """``(x, condition_relations)`` for a band-crossing split folding all wrapping modulos, or ``None``."""
-        if loop.pinned_by or not self._has_wrapping_modulo(loop):
+        if not self.needs_modulo_rewrite(loop):
             return None
         for x in self._modulo_split_points(loop):
             plan = self._split_plan(loop.sdfg, loop, x, middle_singleton=False)

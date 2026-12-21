@@ -10,8 +10,9 @@ import pytest
 import dace
 from dace import symbolic
 from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, loop_parallelizes
 from dace.transformation.passes.parallelization_prep import BestEffortLoopPeeling, ModuloBandSplit
 from tests.sdfg.cfg_list_checks import assert_cfg_list_as_after_a_reset, loop_over_nested_sdfg, record_tree_resets
 
@@ -111,37 +112,82 @@ def _json_digest(sdfg: dace.SDFG) -> str:
 
 
 @pytest.mark.parametrize("program", [wrap_at_the_end, wrap_at_the_end_nested])
-def test_the_modulo_peel_is_decided_on_the_loop_itself(program):
-    """``(i + 1) % N`` wraps only on the last iteration, so the smallest peel that folds it is one back iteration. The
-    search decides that from the remaining loop's range -- and, with a loop in the body, from the peeled iteration's --
-    probed on the loop itself, which serializes to the same bytes afterwards."""
+def test_a_floored_modulo_on_a_mapped_loop_is_left_to_py_mod(program):
+    """``(i + 1) % N`` is floored and emits ``py_mod``, correct at the wrap; a loop ``LoopToMap`` already accepts is
+    left alone, while the peel search still reads the loop's own remaining and peeled segments without changing it."""
     sdfg = program.to_sdfg(simplify=True)
     loop = _outer_loop(sdfg)
     peel = ModuloBandSplit(peel_limit=4)
     nested = program is wrap_at_the_end_nested
+    assert loop_parallelizes(loop)
     # The remaining loop, and the peeled iteration only when its body holds a loop that could keep a wrap.
     assert len(peel._peel_segments(loop, 1, "back")) == (2 if nested else 1)
     before = _json_digest(sdfg)
-    assert peel._best_modulo_peel_for(loop, sdfg)[:2] == (1, "back")
+    assert peel._best_modulo_peel_for(loop, sdfg) is None
+    assert peel.apply_pass(sdfg, {}) is None
     assert _json_digest(sdfg) == before
+
+
+def cmod_loop_sdfg(name: str, expr: str) -> tuple[dace.SDFG, LoopRegion]:
+    sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("K", dace.int64)
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    loop = LoopRegion("for", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+    tasklet = state.add_tasklet("copy", {"inp"}, {"out"}, "out = inp")
+    state.add_edge(state.add_access("B"), None, tasklet, "inp", dace.Memlet("B[i]"))
+    state.add_edge(tasklet, "out", state.add_access("A"), None, dace.Memlet(f"A[{expr}]"))
+    sdfg.validate()
+    return sdfg, loop
+
+
+def test_a_negative_truncating_modulo_is_peeled_even_when_the_loop_maps():
+    """``CMod`` truncates, so a wrap whose argument may be negative runs the correctness peel on an already mapped loop
+    and keeps every short ``N`` exact."""
+    sdfg, loop = cmod_loop_sdfg("cmod_peel", "CMod(i + N - 1, N)")
+    assert loop_parallelizes(loop)
+    peel = ModuloBandSplit(peel_limit=4)
+    assert peel._has_negative_truncating_wrap(loop)
+    assert peel._best_modulo_peel_for(loop, sdfg)[:2] == (1, "front")
     assert peel.apply_pass(sdfg, {}) == 1
     sdfg.validate()
-    # Only the pinned original keeps the wrap, for an ``N`` shorter than the peel.
     assert not any(
         peel._has_wrapping_modulo(l)
         for l in sdfg.all_control_flow_regions()
         if isinstance(l, LoopRegion) and not l.pinned_by
     )
+    for n in (1, 2, 3, 12):
+        source = np.arange(n) * 10.0
+        expected = np.zeros(n)
+        for i in range(n):
+            expected[(i + n - 1) % n] = source[i]
+        got = np.zeros(n)
+        sdfg(A=got, B=source.copy(), N=n)
+        assert np.array_equal(got, expected), n
 
 
-def test_the_modulo_split_is_decided_on_the_loop_itself():
-    """``(i + K) % N`` wraps at the symbolic ``i = N - K``, which no bounded peel reaches. The split there folds both
-    halves, the far one under ``K < N`` -- the relation the emitted branch is guarded by -- and the search that finds it
-    leaves the loop as it was."""
+def test_a_floored_symbolic_wrap_on_a_mapped_loop_is_left_alone():
+    """``(i + K) % N`` maps as a scatter through ``py_mod``; the band-split search does not fire on it."""
     sdfg = wrap_at_a_symbolic_point.to_sdfg(simplify=True)
     loop = _outer_loop(sdfg)
     peel = ModuloBandSplit(peel_limit=4)
     before = _json_digest(sdfg)
+    assert loop_parallelizes(loop)
+    assert peel._best_modulo_peel_for(loop, sdfg) is None
+    assert peel._best_modulo_split_for(loop, sdfg) is None
+    assert peel.apply_pass(sdfg, {}) is None
+    assert _json_digest(sdfg) == before
+
+
+def test_a_truncating_symbolic_wrap_splits_at_its_band_crossing_and_keeps_the_values():
+    """``CMod(i + K, N)`` refuses ``LoopToMap``; the split at ``N - K`` runs before the lift and keeps every ``K``."""
+    sdfg, loop = cmod_loop_sdfg("cmod_split", "CMod(i + K, N)")
+    peel = ModuloBandSplit(peel_limit=4)
+    before = _json_digest(sdfg)
+    assert not loop_parallelizes(loop)
     assert peel._best_modulo_peel_for(loop, sdfg) is None
     found = peel._best_modulo_split_for(loop, sdfg)
     assert _json_digest(sdfg) == before
@@ -149,17 +195,7 @@ def test_the_modulo_split_is_decided_on_the_loop_itself():
     x, relations = found
     assert symbolic.simplify(x - symbolic.pystr_to_symbolic("N - K")) == 0, x
     assert [str(r) for r in relations] == ["K < N"], relations
-
-
-def test_the_modulo_split_runs_before_the_lift_and_keeps_the_values():
-    """Canonicalized, ``a[(i + K) % N]`` maps as its two affine bands under ``K < N``, and the pinned modular loop
-    keeps any other ``K`` correct."""
-    from dace.transformation.passes.canonicalize import pipeline as canon
-
-    sdfg = wrap_at_a_symbolic_point.to_sdfg(simplify=True)
-    split = ModuloBandSplit(peel_limit=4)
-    assert split._best_modulo_split_for(_outer_loop(sdfg), sdfg) is not None
-    canon.canonicalize(sdfg, validate=True)
+    canonicalize(sdfg, validate=True)
     loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     assert all(l.pinned_by for l in loops), [l.label for l in loops]
     for n, k in ((8, 0), (8, 3), (8, 7), (8, 11)):
@@ -168,7 +204,7 @@ def test_the_modulo_split_runs_before_the_lift_and_keeps_the_values():
         for i in range(n):
             expected[(i + k) % n] = b[i]
         got = np.zeros(n)
-        sdfg(a=got, b=b.copy(), N=n, K=k)
+        sdfg(A=got, B=b.copy(), N=n, K=k)
         assert np.array_equal(got, expected), (n, k)
 
 
@@ -228,6 +264,30 @@ def test_a_split_point_near_the_end_adds_no_iteration_to_a_short_loop():
         assert np.array_equal(a, expected_a) and np.array_equal(b, expected_b), n
 
 
+@pytest.mark.parametrize("offset", [2, -2])
+def test_a_short_floored_wrap_loop_stays_correct_without_a_peel(offset):
+    """A floored ``(i + offset) % N`` on a loop that already maps needs no peel; ``py_mod`` keeps every short ``N``."""
+
+    N = dace.symbol("N")
+
+    @dace.program
+    def wrap(A: dace.float64[N + 4], B: dace.float64[N + 4]):
+        for i in range(N):
+            A[i] = B[(i + offset) % N]
+
+    sdfg = wrap.to_sdfg(simplify=True)
+    sdfg.name = f"wrap_short_{'p' if offset > 0 else 'm'}{abs(offset)}"
+    assert ModuloBandSplit().apply_pass(sdfg, {}) is None
+    for n in (1, 2, 3, 12):
+        source = np.arange(n + 4) * 10.0
+        expected = np.arange(n + 4, dtype=float)
+        for i in range(n):
+            expected[i] = source[(i + offset) % n]
+        got = np.arange(n + 4, dtype=float)
+        sdfg(A=got, B=source.copy(), N=n)
+        assert np.array_equal(got, expected), n
+
+
 if __name__ == "__main__":
     import _pytest.monkeypatch
 
@@ -239,30 +299,11 @@ if __name__ == "__main__":
             test_a_specialized_loop_keeps_the_cfg_list_in_place(mp, multi_state)
     test_a_split_that_only_copies_mappable_loops_is_not_taken()
     for program in (wrap_at_the_end, wrap_at_the_end_nested):
-        test_the_modulo_peel_is_decided_on_the_loop_itself(program)
-    test_the_modulo_split_is_decided_on_the_loop_itself()
-    test_the_modulo_split_runs_before_the_lift_and_keeps_the_values()
+        test_a_floored_modulo_on_a_mapped_loop_is_left_to_py_mod(program)
+    test_a_negative_truncating_modulo_is_peeled_even_when_the_loop_maps()
+    test_a_floored_symbolic_wrap_on_a_mapped_loop_is_left_alone()
+    test_a_truncating_symbolic_wrap_splits_at_its_band_crossing_and_keeps_the_values()
+    test_a_loop_whose_guarded_store_no_iteration_reads_maps_without_a_split()
     test_a_split_point_near_the_end_adds_no_iteration_to_a_short_loop()
-
-
-@pytest.mark.parametrize("offset", [2, -2])
-def test_modulo_peel_keeps_a_loop_shorter_than_the_peel(offset):
-    """The peel of ``a[(i + 2) % N]`` runs iterations a loop of ``N = 1`` never had: it needs a runtime check."""
-
-    N = dace.symbol("N")
-
-    @dace.program
-    def wrap(A: dace.float64[N + 4], B: dace.float64[N + 4]):
-        for i in range(N):
-            A[i] = B[(i + offset) % N]
-
-    sdfg = wrap.to_sdfg(simplify=True)
-    assert ModuloBandSplit().apply_pass(sdfg, {}) == 1
-    for n in (1, 2, 3, 12):
-        source = np.arange(n + 4) * 10.0
-        expected = np.arange(n + 4, dtype=float)
-        for i in range(n):
-            expected[i] = source[(i + offset) % n]
-        got = np.arange(n + 4, dtype=float)
-        sdfg(A=got, B=source.copy(), N=n)
-        assert np.array_equal(got, expected), n
+    for offset in (2, -2):
+        test_a_short_floored_wrap_loop_stays_correct_without_a_peel(offset)
