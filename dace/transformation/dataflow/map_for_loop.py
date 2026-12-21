@@ -5,7 +5,6 @@ import copy
 
 import dace
 from dace import dtypes, properties, symbolic
-from dace.cpf_lowering import LoopClass, Reason
 from dace.data import Scalar, View
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
@@ -13,11 +12,6 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion
 from dace.transformation import transformation
 from dace.transformation.dataflow.trivial_map_elimination import inline_freed_nested_sdfgs
-
-#: Hint openings of maps whose parallelism rests on a wavefront skew, a proof LoopToMap cannot redo on the loop.
-EXTERNAL_PROOFS = tuple(
-    LoopClass.PARALLEL.prefix + reason.value for reason in (Reason.WAVEFRONT_FRONT, Reason.WAVEFRONT_COLUMN)
-)
 
 
 def dynamic_range_ref(sdfg: SDFG, memlet: Memlet) -> str:
@@ -75,13 +69,12 @@ def _map_body_has_data_dependent_wcr(graph: SDFGState, map_entry: nodes.MapEntry
 
 
 def proven_beyond_loops(state: SDFGState, entry: nodes.MapEntry) -> bool:
-    """Whether ``entry``'s parallelism is a proof LoopToMap cannot redo on the lowered loop: a proof named by its hint
-    (a wavefront front or tile column, the skew's proof), a range read from data, a reduction scattered through a
-    computed index, or a reduction the program declares at the map's exit."""
+    """Whether ``entry``'s parallelism is a proof LoopToMap cannot redo on the lowered loop: a range read from data,
+    a reduction scattered through a computed index, or a reduction the program declares at the map's exit. A hint is
+    never trusted: a wavefront front's independence LoopToMap proves again on the loop."""
     return (
-        (entry.specialization_hint or "").startswith(EXTERNAL_PROOFS)
         # The loop's bounds would be no integers fixed before it, which no proof analyzes
-        or any(not conn.startswith("IN_") for conn in entry.in_connectors)
+        any(not conn.startswith("IN_") for conn in entry.in_connectors)
         # A computed index (``np.add.at``) has no affine accumulator to re-prove
         or _map_body_has_data_dependent_wcr(state, entry)
         # The boundary form a lift would make
@@ -117,9 +110,8 @@ class MapToForLoop(transformation.SingleStateTransformation):
     keep_external_proofs = properties.Property(
         dtype=bool,
         default=False,
-        desc="Refuse a map whose parallelism LoopToMap cannot prove again on the lowered loop: one lifted on a "
-        "proof named by its hint (a wavefront front or tile column, the skew's proof), one whose range reads data, "
-        "one whose body scatters a reduction through a data-dependent index, and one that reduces at its exit.",
+        desc="Refuse a map whose parallelism LoopToMap cannot prove again on the lowered loop: one whose range reads "
+        "data, one whose body scatters a reduction through a data-dependent index, and one that reduces at its exit.",
     )
 
     inline_freed = properties.Property(
