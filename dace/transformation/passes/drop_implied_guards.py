@@ -20,6 +20,8 @@ import ast
 import dataclasses
 import itertools
 import re
+from collections.abc import Iterator
+from typing import Any
 
 import sympy
 
@@ -161,7 +163,7 @@ def tasklet_values(tasklet: nodes.Tasklet, inputs: dict[str, sympy.Basic]) -> di
     return out
 
 
-def run_state(state: SDFGState, env: dict[str, sympy.Basic], fresh: itertools.count) -> None:
+def run_state(state: SDFGState, env: dict[str, sympy.Basic], fresh: Iterator[int]) -> None:
     """Symbolically execute the scalar dataflow of ``state``; anything else becomes an unknown."""
     produced: dict[tuple[nodes.Node, str], sympy.Basic] = {}
     for node in sdutil.dfs_topological_sort(state):
@@ -189,7 +191,7 @@ def run_state(state: SDFGState, env: dict[str, sympy.Basic], fresh: itertools.co
                 produced[(node, conn)] = sympy.Symbol(f"unknown{next(fresh)}")
 
 
-def run_region(region: ControlFlowRegion, env: dict[str, sympy.Basic], fresh: itertools.count) -> bool:
+def run_region(region: ControlFlowRegion, env: dict[str, sympy.Basic], fresh: Iterator[int]) -> bool:
     """Execute an acyclic region whose branches resolve under ``env``; ``False`` when it cannot."""
     if any(not e.data.is_unconditional() for e in region.edges()):
         return False
@@ -354,7 +356,14 @@ def implied_guards(sdfg: SDFG) -> list[ImpliedGuard]:
     return found
 
 
-def check(state, gentry, gnest, block, branch, conjunct) -> ImpliedGuard | None:
+def check(
+    state: SDFGState,
+    gentry: nodes.MapEntry,
+    gnest: nodes.NestedSDFG,
+    block: ConditionalBlock,
+    branch: int,
+    conjunct: sympy.Basic,
+) -> ImpliedGuard | None:
     names = [str(s) for s in conjunct.free_symbols]
     if len(names) != 1 or names[0] not in gnest.in_connectors or not nonzero_when_positive(conjunct, names[0]):
         return None
@@ -439,7 +448,7 @@ class DropImpliedGuards(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return bool(modified & (ppl.Modifies.CFG | ppl.Modifies.Nodes))
 
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict) -> int | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         dropped = 0
         for nested in sdfg.all_sdfgs_recursive():
             for guard in implied_guards(nested):

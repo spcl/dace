@@ -67,6 +67,9 @@ class Liveness:
 #: Axes a write must fix to one index instead of covering: ``{axis: index}`` for the loop around it.
 Fixed = dict[int, symbolic.SymbolicType]
 
+#: What a copy leaves of an array: ``(axis, (begin, end, 1))`` for a prefix/suffix, ``(-1, ())`` for nothing.
+Kept = tuple[int, tuple[symbolic.SymbolicType, ...]]
+
 
 @dataclass(slots=True)
 class Reads:
@@ -357,7 +360,9 @@ def covers_every_element(
     return reads is not None and reads.covered_by(written.data, Range(box))
 
 
-def copy_covers(state: SDFGState, edge, desc: data.Array, fixed: Fixed, reads: Reads | None = None) -> bool:
+def copy_covers(
+    state: SDFGState, edge: MultiConnectorEdge[Memlet], desc: data.Array, fixed: Fixed, reads: Reads | None = None
+) -> bool:
     """Whether the copy ``edge`` writes every element of ``desc`` (``fixed`` axes at that one index) or read."""
     if edge.data.dynamic or edge.data.wcr is not None or edge.src.data == edge.dst.data or from_a_view(state, edge):
         return False
@@ -391,7 +396,7 @@ def overwritten_in_state(
 
 def dead_fill(
     state: SDFGState, fill: FillLibraryNode, reads: Reads | None = None
-) -> tuple[nodes.AccessNode, tuple] | None:
+) -> tuple[nodes.AccessNode, Kept] | None:
     """The access node ``fill`` writes and what of it is dead, or ``None``."""
     if any(not e.data.is_empty() for e in state.in_edges(fill)):
         return None
@@ -429,7 +434,7 @@ def dead_fill(
     return None
 
 
-def copy_leaves(state: SDFGState, written: nodes.AccessNode, desc: data.Array) -> tuple[int, tuple] | None:
+def copy_leaves(state: SDFGState, written: nodes.AccessNode, desc: data.Array) -> Kept | None:
     """What a copy into ``written`` leaves of ``desc``: ``(axis, (begin, end, 1))`` when it writes the whole array but a
     prefix or suffix of one axis, ``(-1, ())`` when it writes all of it; ``None`` for anything else."""
     in_edges = state.in_edges(written)
@@ -441,7 +446,7 @@ def copy_leaves(state: SDFGState, written: nodes.AccessNode, desc: data.Array) -
     subset = edge.data.get_dst_subset(edge, state)
     if subset is None or len(subset.ranges) != len(desc.shape):
         return None
-    left: tuple[int, tuple] = (-1, ())
+    left: Kept = (-1, ())
     for axis, ((begin, end, step), extent) in enumerate(zip(subset.ranges, desc.shape)):
         low, high = symbolic.simplify(begin) == 0, symbolic.simplify(end + 1 - extent) == 0
         if low and high and step == 1:
@@ -454,7 +459,7 @@ def copy_leaves(state: SDFGState, written: nodes.AccessNode, desc: data.Array) -
 
 def dead_part_of_fill_map(
     state: SDFGState, entry: nodes.MapEntry, reads: Reads | None = None
-) -> tuple[nodes.AccessNode, tuple] | None:
+) -> tuple[nodes.AccessNode, Kept] | None:
     """The array a top-level map writes and what of it is dead, or ``None``."""
     exit_node = state.exit_node(entry)
     out_edges = state.out_edges(exit_node)
@@ -499,7 +504,7 @@ def dead_part_of_fill_map(
     return result
 
 
-def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.AccessNode, left: tuple) -> None:
+def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.AccessNode, left: Kept) -> None:
     """Restrict the map writing ``zeroed`` to the ``left`` part of one axis, or drop the map when nothing is left."""
     axis, kept = left
     if axis == -1:
@@ -632,7 +637,7 @@ def overwritten_by_loop(loop: LoopRegion, name: str, desc: data.Array) -> bool:
     return False
 
 
-def recurrence_leaves(state: SDFGState, name: str, desc: data.Array) -> tuple[int, tuple] | None:
+def recurrence_leaves(state: SDFGState, name: str, desc: data.Array) -> Kept | None:
     """What of ``name`` a recurrence loop right after ``state`` leaves visible, or ``None``."""
     graph = state.parent_graph
     loop = unconditional_successor(graph, state, name)
@@ -904,7 +909,9 @@ def enclosing_loops(state: SDFGState, loop: LoopRegion) -> list[LoopRegion] | No
     return loops
 
 
-def swept_interval(begin, end, loops: list[LoopRegion]) -> tuple[Any, Any] | None:
+def swept_interval(
+    begin: symbolic.SymbolicType, end: symbolic.SymbolicType, loops: list[LoopRegion]
+) -> tuple[Any, Any] | None:
     """The interval ``[begin, end]`` of one axis covers over the unit-stride ``loops``: a ``c + v`` index sweeps
     ``[c + start, c + last]``, a ``c - v`` one ``[c - last, c - start]``; an axis naming no loop variable is itself.
     Anything else is ``None``."""
@@ -2449,7 +2456,7 @@ def peeled_edges(sd: SDFG) -> dict[int, bool]:
     return found
 
 
-def fill_kept(sd: SDFG, state: SDFGState, node: nodes.AccessNode) -> tuple[int, tuple] | None:
+def fill_kept(sd: SDFG, state: SDFGState, node: nodes.AccessNode) -> Kept | None:
     """What of ``node``'s fill survives: the ``(axis, kept)`` a copy leaves, ``(-1, ())`` when nothing does, or
     ``None`` when no fill rule fires (the same two checks the analysis runs, for this node alone)."""
     reads = Reads(sd)
@@ -2467,7 +2474,7 @@ def fill_kept(sd: SDFG, state: SDFGState, node: nodes.AccessNode) -> tuple[int, 
     return None
 
 
-def narrow_to_kept(state: SDFGState, edge: Any, kept: tuple[int, tuple]) -> bool:
+def narrow_to_kept(state: SDFGState, edge: Any, kept: Kept) -> bool:
     """Narrow the fill or fill map writing ``edge`` to the ``kept`` part a copy leaves; whether it changed."""
     axis, bounds = kept
     if isinstance(edge.src, FillLibraryNode):

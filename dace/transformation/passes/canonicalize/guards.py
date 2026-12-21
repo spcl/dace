@@ -23,7 +23,7 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock, ListProperty, Property, make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.graph import SubgraphView
+from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.propagation import (
     propagate_memlets_nested_sdfg,
     propagate_memlets_scope,
@@ -1622,7 +1622,7 @@ def equal_guards_at(st: SDFGState, me: nodes.MapEntry) -> list[nodes.NestedSDFG]
     return guards
 
 
-def source_written(st: SDFGState, edge, written: set[str]) -> bool:
+def source_written(st: SDFGState, edge: MultiConnectorEdge[Memlet], written: set[str]) -> bool:
     """Whether the outer end of an edge memlet path is written by the map."""
     source = st.memlet_path(edge)[0].src
     return isinstance(source, nodes.AccessNode) and source.data in written
@@ -1924,7 +1924,7 @@ def move_map_guard(st: SDFGState, me: nodes.MapEntry, ns: nodes.NestedSDFG, cb: 
     attach_guard(cfg, outer_cb, in_edges, out_edges, is_start)
 
 
-def detach_state(st: SDFGState) -> tuple[ControlFlowRegion, list, list, bool]:
+def detach_state(st: SDFGState) -> tuple[ControlFlowRegion, list[InterstateEdge], list[InterstateEdge], bool]:
     """Take ``st`` out of its parent CFG: the parent, ``st``'s in and out edges and whether it was the start block."""
     cfg = st.parent_graph
     in_edges, out_edges = list(cfg.in_edges(st)), list(cfg.out_edges(st))
@@ -1935,7 +1935,13 @@ def detach_state(st: SDFGState) -> tuple[ControlFlowRegion, list, list, bool]:
     return cfg, in_edges, out_edges, is_start
 
 
-def attach_guard(cfg: ControlFlowRegion, outer_cb: ConditionalBlock, in_edges: list, out_edges: list, is_start: bool):
+def attach_guard(
+    cfg: ControlFlowRegion,
+    outer_cb: ConditionalBlock,
+    in_edges: list[InterstateEdge],
+    out_edges: list[InterstateEdge],
+    is_start: bool,
+):
     """Put ``outer_cb`` where a state :func:`detach_state` took out stood."""
     cfg.add_node(outer_cb, ensure_unique_name=True)
     for e in in_edges:
