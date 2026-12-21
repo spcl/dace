@@ -589,7 +589,7 @@ def derive_parallelism(
     # Symbol units tidy what a split, rotation or peel left; on an untouched graph they leave it as it is.
     if peel_limit > 0:
         s += [(label, ModuloBandSplit(peel_limit, segments=segments, validate=validate))]
-    # The updates of a loop a split exposes stay in place: the segment lift below makes them a Reduce.
+    # An update stays in place until the peel split its loop and the segment lift below made it a Reduce.
     s += [(label, parallelize_lift(reduce_updates=False))]
     if peel_limit > 0:
         s += [(label, LoopPeelingPass(peel_limit, segments=segments, validate=validate))]
@@ -601,6 +601,8 @@ def derive_parallelism(
     s += [
         (LIFT_SEMANTICS, IdiomRecognition(target, interchange_carry_with_map=interchange_carry_with_map, only=segments))
     ]
+    # The updates left are WCR maps, which need no conflict check, before the premises below version their loops.
+    s += [(label, parallelize_lift())]
     # First lift nests scratch scalars as symbols so dependence tests read table lookups.
     s += [(label, PropagateAndPrune())]
     # Per-column injective scatter: short corner loop outside, element loops map without atomics.
