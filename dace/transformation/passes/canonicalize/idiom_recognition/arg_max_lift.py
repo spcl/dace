@@ -616,6 +616,37 @@ class ArgReductionLift:
                 bindings[name] = expr
         return bindings
 
+    @staticmethod
+    def scalar_read_outside(loop: LoopRegion, sdfg: SDFG, names: set[str]) -> bool:
+        """Whether anything outside ``loop`` reads one of ``names``."""
+        if not names:
+            return False
+        inside = {id(block) for block in loop.all_control_flow_blocks(recursive=True)} | {id(loop)}
+        inside_edges = {id(edge) for edge in loop.all_interstate_edges(recursive=True)}
+        for edge in sdfg.all_interstate_edges(recursive=True):
+            if id(edge) not in inside_edges and edge.data.read_symbols() & names:
+                return True
+        for block in sdfg.all_control_flow_blocks(recursive=True):
+            if id(block) in inside:
+                continue
+            if isinstance(block, SDFGState):
+                if any(
+                    node.data in names and any(not edge.data.is_empty() for edge in block.out_edges(node))
+                    for node in block.data_nodes()
+                ):
+                    return True
+            elif isinstance(block, LoopRegion):
+                codes = (block.init_statement, block.loop_condition, block.update_statement)
+                if any(code is not None and {str(s) for s in code.get_free_symbols()} & names for code in codes):
+                    return True
+            elif isinstance(block, ConditionalBlock):
+                if any(
+                    condition is not None and {str(s) for s in condition.get_free_symbols()} & names
+                    for condition, _ in block.branches
+                ):
+                    return True
+        return False
+
     def guarded_loop_skeleton(self, loop: LoopRegion, sdfg: SDFG | None = None) -> LoopSkeleton | None:
         """The gate every payload analysis in this pass shares."""
         # Check body shape before expensive bound parses and the break walk.
@@ -637,9 +668,16 @@ class ArgReductionLift:
             resolved = sdfg if sdfg is not None else getattr(loop, "sdfg", None)
             if resolved is None:
                 return None
+            prep_names: set[str] = set()
             for state in prep_states:
-                if not self.reaches_before(loop, state, cond_block) or state_scalar_writes(state, resolved) is None:
+                if not self.reaches_before(loop, state, cond_block):
                     return None
+                writes = state_scalar_writes(state, resolved)
+                if writes is None:
+                    return None
+                prep_names.update(writes)
+            if self.scalar_read_outside(loop, resolved, prep_names):
+                return None
 
         non_else = [(c, br) for c, br in cond_block.branches if c is not None]
         if len(non_else) != 1:

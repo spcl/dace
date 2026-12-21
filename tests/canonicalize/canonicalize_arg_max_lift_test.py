@@ -2284,5 +2284,31 @@ def test_all_scalar_carriers_lift_to_one_argreduce():
     assert out[0] == a.max() and int(idx[0]) == int(np.argmax(a))
 
 
+def test_a_live_prep_scalar_keeps_the_loop():
+    """A scalar written before the guard and read after the loop is not a guard temp."""
+
+    @dace.program
+    def live_prep_scalar(a: dace.float64[N], out: dace.float64[1], idx: dace.int64[1], tmp_out: dace.float64[1]):
+        maxv = a[0]
+        index = 0
+        tmp = 0.0
+        for i in range(1, N):
+            tmp = maxv + a[i]
+            if a[i] > maxv:
+                maxv = a[i]
+                index = i
+        out[0] = maxv
+        idx[0] = index
+        tmp_out[0] = tmp
+
+    sdfg = live_prep_scalar.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    assert _num_loops(sdfg) == 1
+    a = np.array([1.0, 5.0, 2.0, 7.0, 3.0])
+    out, idx, tmp = np.zeros(1), np.zeros(1, dtype=np.int64), np.zeros(1)
+    sdfg(a=a, out=out, idx=idx, tmp_out=tmp, N=a.size)
+    assert out[0] == 7.0 and idx[0] == 3 and tmp[0] == 10.0
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
