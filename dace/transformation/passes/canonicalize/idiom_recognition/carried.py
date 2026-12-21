@@ -64,6 +64,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.candidates import
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.idiom_recognition.masked import mask_guards
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
+from dace.transformation.passes.canonicalize.reduce_absorbs_init import absorb_seed
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.loop_to_reduce import (
     chase_forward_to_accum,
@@ -2169,51 +2170,6 @@ def fold_combines(sdfg: SDFG) -> int:
     return folded
 
 
-def seed_constant(tasklet: nodes.Tasklet) -> float | None:
-    """The number a ``o = <constant>`` Python tasklet stores, or ``None``."""
-    assign = tasklet_assignment(tasklet)
-    if assign is None:
-        return None
-    try:
-        value = ast.literal_eval(assign.value)
-    except ValueError:
-        return None
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
-
-
-def fold_seed(sdfg: SDFG, state: SDFGState, reduce: Reduce) -> bool:
-    """Drop the identity seed of ``reduce`` and give the reduction that identity; whether it did."""
-    outs = state.out_edges(reduce)
-    if len(outs) != 1 or not isinstance(outs[0].dst, nodes.AccessNode) or outs[0].data.wcr is not None:
-        return False
-    target = outs[0].dst
-    identity = dtypes.reduction_identity(sdfg.arrays[target.data].dtype, detect_reduction_type(reduce.wcr))
-    if identity is None:
-        return False
-    written = outs[0].data.get_dst_subset(outs[0], state)
-    scope = state.scope_dict()
-    for seed in state.data_nodes():
-        if seed is target or seed.data != target.data or state.in_degree(seed) != 1:
-            continue
-        edge = state.in_edges(seed)[0]
-        tasklet = edge.src
-        if not isinstance(tasklet, nodes.Tasklet) or state.in_degree(tasklet) != 0 or state.out_degree(tasklet) != 1:
-            continue
-        if scope[tasklet] is not scope[reduce] or str(edge.data.get_dst_subset(edge, state)) != str(written):
-            continue
-        value = seed_constant(tasklet)
-        if value is None or value != float(identity):
-            continue
-        # The seed only orders the reduction: no data edge reads it
-        if any(not e.data.is_empty() for e in state.out_edges(seed)):
-            continue
-        reduce.identity = identity
-        state.remove_node(seed)
-        state.remove_node(tasklet)
-        return True
-    return False
-
-
 def bounds_are_concrete(loop: LoopRegion) -> bool:
     """Whether the trip count of ``loop`` is a compile-time integer: a symbolic extent is refused on cost, since
     whether running the accumulations in parallel, as WCR updates, beats the sequential loop depends on the inner
@@ -2254,14 +2210,14 @@ def fold_identity_seeds(sdfg: SDFG) -> int:
     for sd in sdfg.all_sdfgs_recursive():
         for state in sd.states():
             for reduce in [n for n in state.nodes() if isinstance(n, Reduce) and n.identity is None]:
-                folded += fold_seed(sd, state, reduce)
+                folded += absorb_seed(sd, state, reduce)
     return folded
 
 
 class FoldCombines(ppl.Pass):
-    """Fold every identity seed and every ``X[s] = op(X[s], Reduce(op, A))`` into its Reduce (:func:`fold_seed`,
-    :func:`fold_combine`): the seeds and combines late forwarding exposes after recognize (velocity's
-    ``max_vcfl_dyn``)."""
+    """Fold every identity seed and every ``X[s] = op(X[s], Reduce(op, A))`` into its Reduce
+    (:func:`dace.transformation.passes.canonicalize.reduce_absorbs_init.absorb_seed`, :func:`fold_combine`): the
+    seeds and combines late forwarding exposes after recognize (velocity's ``max_vcfl_dyn``)."""
 
     CATEGORY: str = "Canonicalization"
 

@@ -53,6 +53,32 @@ def run(sdfg: dace.SDFG, rows: int = 5, cols: int = 3) -> np.ndarray:
     return s
 
 
+def tasklet_then_sum(fill: float = 0.0, read_between: bool = False) -> dace.SDFG:
+    """``s = fill`` in one tasklet, then ``s += sum(a)`` as a Reduce without identity in the same scope."""
+    sdfg = dace.SDFG(f"reduce_absorbs_tasklet_{str(fill).replace('.', '_')}_{read_between}")
+    sdfg.add_array("a", [M], dace.float64)
+    sdfg.add_array("s", [1], dace.float64)
+    sdfg.add_array("copy", [1], dace.float64)
+    state = sdfg.add_state()
+    seed = state.add_tasklet("seed", {}, {"o": None}, f"o = {fill}")
+    stored = state.add_access("s")
+    state.add_edge(seed, "o", stored, None, dace.Memlet("s[0]"))
+    reduce = state.add_reduce("lambda x, y: x + y", None, None)
+    state.add_edge(state.add_read("a"), None, reduce, "_in", dace.Memlet("a[0:M]"))
+    target = state.add_access("s")
+    state.add_edge(reduce, "_out", target, None, dace.Memlet("s[0]"))
+    state.add_nedge(stored, reduce, dace.Memlet())
+    if read_between:
+        reader = state.add_read("s")
+        state.add_nedge(stored, reader, dace.Memlet())
+        copy = state.add_tasklet("copy", {"v": None}, {"o": None}, "o = v")
+        state.add_edge(reader, None, copy, "v", dace.Memlet("s[0]"))
+        state.add_edge(copy, "o", state.add_write("copy"), None, dace.Memlet("copy[0]"))
+        state.add_nedge(copy, reduce, dace.Memlet())
+    sdfg.validate()
+    return sdfg
+
+
 def test_zero_store_becomes_reduce_identity():
     sdfg = zero_then_row_sums()
     assert sdfg.apply_transformations_repeated(ReduceAbsorbsInit) == 1
@@ -72,7 +98,32 @@ def test_store_read_before_the_reduce_is_kept():
     assert sdfg.apply_transformations_repeated(ReduceAbsorbsInit) == 0
 
 
+def test_tasklet_zero_store_becomes_reduce_identity():
+    sdfg = tasklet_then_sum()
+    assert sdfg.apply_transformations_repeated(ReduceAbsorbsInit) == 1
+    assert reduces(sdfg)[0].identity == 0
+    assert not any(isinstance(n, nodes.Tasklet) for n in sdfg.start_state.nodes())
+    a = np.random.default_rng(2).standard_normal(4)
+    s = np.array([3.0])
+    sdfg(a=a, s=s, copy=np.zeros(1), M=4)
+    assert np.allclose(s, a.sum())
+
+
+def test_tasklet_non_identity_store_is_kept():
+    sdfg = tasklet_then_sum(fill=1.0)
+    assert sdfg.apply_transformations_repeated(ReduceAbsorbsInit) == 0
+    assert reduces(sdfg)[0].identity is None
+
+
+def test_tasklet_store_read_before_the_reduce_is_kept():
+    sdfg = tasklet_then_sum(read_between=True)
+    assert sdfg.apply_transformations_repeated(ReduceAbsorbsInit) == 0
+
+
 if __name__ == "__main__":
     test_zero_store_becomes_reduce_identity()
     test_non_identity_store_is_kept()
     test_store_read_before_the_reduce_is_kept()
+    test_tasklet_zero_store_becomes_reduce_identity()
+    test_tasklet_non_identity_store_is_kept()
+    test_tasklet_store_read_before_the_reduce_is_kept()
