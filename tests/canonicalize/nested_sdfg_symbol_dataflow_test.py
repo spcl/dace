@@ -32,6 +32,20 @@ def reader_sdfg(name: str, use: str) -> dace.SDFG:
     return sdfg
 
 
+def branching_sdfg() -> dace.SDFG:
+    """Writes 1.0 to ``out[0]`` when the free symbol ``m`` exceeds 2 and 2.0 otherwise: ``m`` is a plain condition value."""
+    sdfg = dace.SDFG("branching")
+    sdfg.add_array("out", [8], dace.float64)
+    sdfg.add_symbol("m", dace.int64)
+    head = sdfg.add_state("head", is_start_block=True)
+    for label, cond, value in (("big", "m > 2", "1.0"), ("small", "not (m > 2)", "2.0")):
+        state = sdfg.add_state(label)
+        tasklet = state.add_tasklet("t", {}, {"o"}, f"o = {value}")
+        state.add_edge(tasklet, "o", state.add_access("out"), None, dace.Memlet("out[0]"))
+        sdfg.add_edge(head, state, dace.InterstateEdge(condition=cond))
+    return sdfg
+
+
 def wrap(name: str, inner: dace.SDFG, inner_name: str, value: str) -> dace.SDFG:
     """An SDFG whose single state holds ``inner`` with ``inner_name: value`` mapped in."""
     sdfg = dace.SDFG(name)
@@ -45,7 +59,7 @@ def wrap(name: str, inner: dace.SDFG, inner_name: str, value: str) -> dace.SDFG:
 
 def program(use: str, value: str, depth: int = 1) -> dace.SDFG:
     """``s = 3`` on an interstate edge, then ``out`` written by ``depth`` nested SDFGs reading it as ``use``."""
-    inner = reader_sdfg("reader", use)
+    inner = branching_sdfg() if use == "branch" else reader_sdfg("reader", use)
     mapped = "m"
     for level in range(depth - 1):
         inner = wrap(f"middle{level}", inner, "m", "m")
@@ -115,6 +129,17 @@ def test_nested_depth_two_data_only(value: str, expected: float):
     assert run(sdfg)[0] == expected
 
 
+@pytest.mark.parametrize("value, expected", [("s", 1.0), ("s - 2", 2.0)])
+def test_symbol_read_by_nested_branch_condition_becomes_scalar_connector(value: str, expected: float):
+    sdfg = program("branch", value)
+    (node,) = nested_nodes(sdfg)
+    assert run(sdfg)[0] == expected
+    assert DemoteNonStructuralSymbols().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert "m" in node.in_connectors
+    assert run(sdfg)[0] == expected
+
+
 def test_nested_depth_two_structural_inside_keeps_mapping():
     sdfg = program("index", "s", depth=2)
     assert DemoteNonStructuralSymbols().apply_pass(sdfg, {}) is None
@@ -130,4 +155,6 @@ if __name__ == "__main__":
     test_structural_use_keeps_mapping("index", "s + 1", 4)
     test_nested_depth_two_data_only("s", 3.0)
     test_nested_depth_two_data_only("s + 1", 4.0)
+    test_symbol_read_by_nested_branch_condition_becomes_scalar_connector("s", 1.0)
+    test_symbol_read_by_nested_branch_condition_becomes_scalar_connector("s - 2", 2.0)
     test_nested_depth_two_structural_inside_keeps_mapping()

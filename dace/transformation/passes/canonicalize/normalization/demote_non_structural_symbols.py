@@ -413,11 +413,12 @@ def pass_mapped_symbol_as_dataflow(state: SDFGState, node: nodes.NestedSDFG, sym
     A bare ``inner: symbol_str`` reads the scalar directly. A compound value (``symbol_str + 1``) is computed by a
     tasklet into a fresh parent scalar first, since a connector carries a container, not an expression."""
     sdict = state.scope_dict()
+    structural = structural_symbols(node.sdfg)
     for inner, value in list(node.symbol_mapping.items()):
         expr = symbolic.pystr_to_symbolic(value)
         if symbol_str not in {str(s) for s in expr.free_symbols}:
             continue
-        if inner in structural_symbols(node.sdfg):
+        if inner in structural:
             raise NotImplementedError(
                 f"Cannot demote {symbol_str}: nested SDFG {node.label} uses {inner} (mapped from {value}) in a "
                 f"shape, iteration space or data access, so it must stay a symbol."
@@ -438,7 +439,7 @@ def pass_mapped_symbol_as_dataflow(state: SDFGState, node: nodes.NestedSDFG, sym
             code = symbolic.symstr(
                 expr.xreplace({sym: symbolic.symbol(conn) for sym in expr.free_symbols if str(sym) == symbol_str})
             )
-            task = state.add_tasklet(f"{inner}_arg", {conn}, {"__out"}, f"__out = {code}")
+            task = state.add_tasklet(f"{inner}_arg", {conn: None}, {"__out": None}, f"__out = {code}")
             state.add_edge(source, None, task, conn, Memlet(expr=f"{scalar}[0]"))
             carrier = state.add_access(fresh)
             state.add_edge(task, "__out", carrier, None, Memlet(expr=f"{fresh}[0]"))
