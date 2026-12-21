@@ -19,7 +19,7 @@ import sympy
 from ordered_set import OrderedSet
 
 from dace import SDFG, InterstateEdge, dtypes, graphlib, subsets, symbolic
-from dace.data import Scalar
+from dace.data import Scalar, Stream, View
 from dace.memlet import Memlet
 from dace.properties import CodeBlock, ListProperty, Property, make_properties
 from dace.sdfg import nodes
@@ -1018,8 +1018,9 @@ SAFE_LOAD_NODES = (
 
 
 def scalar_loads(state: SDFGState, sdfg: SDFG) -> tuple[OrderedSet[str], list[tuple[str, Any]]] | None:
-    """The transient scalars ``state`` writes and the ``(container, subset)`` pairs it reads, when loading them is all it does: access
-    nodes and tasklets of trap-free code only, else None."""
+    """The transient scalars ``state`` writes and the ``(container, subset)`` pairs it reads, when loading them is all
+    it does, so that running it again gives the same scalars: access nodes and tasklets of trap-free code only, no
+    accumulation and no read that moves data (a stream) or hides it (a view); else None."""
     written: OrderedSet[str] = OrderedSet()
     for node in state.nodes():
         if isinstance(node, nodes.Tasklet):
@@ -1035,6 +1036,14 @@ def scalar_loads(state: SDFGState, sdfg: SDFG) -> tuple[OrderedSet[str], list[tu
             if not desc.transient or not isinstance(desc, Scalar):
                 return None
             written.add(node.data)
+    for edge in state.edges():
+        if edge.data.is_empty() or not isinstance(edge.src, nodes.AccessNode):
+            continue
+        carried = edge.src.data in written and not is_written(state, edge.src)
+        if carried or isinstance(sdfg.arrays[edge.src.data], (Stream, View)):
+            return None
+    if any(edge.data.wcr is not None for edge in state.edges()):
+        return None
     reads = [
         (e.src.data, e.data.get_src_subset(e, state))
         for e in state.edges()

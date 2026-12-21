@@ -15,6 +15,7 @@ from dace.memlet import Memlet
 from dace.properties import make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.state import is_written
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
 
@@ -48,7 +49,8 @@ class SinkLoadIntoMap(transformation.SingleStateTransformation):
             return False
         root = graph.memlet_path(load)[0].src
         subset = load.data.get_src_subset(load, graph)
-        if not isinstance(root, nodes.AccessNode) or root.data == scalar.data:
+        # Not a stream, whose read takes an element, nor a view, whose container another name may write
+        if not isinstance(root, nodes.AccessNode) or type(sdfg.arrays[root.data]) not in (data.Array, data.Scalar):
             return False
         if subset is None or subset.num_elements() != 1:
             return False
@@ -57,11 +59,10 @@ class SinkLoadIntoMap(transformation.SingleStateTransformation):
             node.data == scalar.data for state in sdfg.states() for node in state.data_nodes() if node is not scalar
         ) or scalar.data in loop_analysis.control_reads(sdfg):
             return False
-        return not any(
-            e.data.data == root.data
-            for exit_node in (graph.exit_node(inner), graph.exit_node(outer))
-            for e in graph.in_edges(exit_node)
-        )
+        scope = graph.scope_subgraph(outer)
+        stored = [node for node in scope.data_nodes() if is_written(graph, node)]
+        stored += [e.dst for e in graph.out_edges(graph.exit_node(outer)) if isinstance(e.dst, nodes.AccessNode)]
+        return all(node.data != root.data and not isinstance(sdfg.arrays[node.data], data.View) for node in stored)
 
     def apply(self, graph: SDFGState, sdfg: SDFG) -> None:
         outer, scalar, inner = self.outer_entry, self.scalar, self.inner_entry

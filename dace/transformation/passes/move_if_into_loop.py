@@ -408,8 +408,8 @@ def sinkable_loads(cb: ConditionalBlock, region: ControlFlowRegion, loop: LoopRe
     A guard's data operand is a scalar a load state sets before ``cb``, so the load stays on the parent loop's chain
     and keeps that loop at two blocks, as :func:`sinkable_prep` does for a symbol. The same premises let the chain
     follow the guard: only trap-free scalar loads (:func:`~dace.transformation.passes.canonicalize.guards.scalar_loads`),
-    no assignment on the chain, nothing outside the guard reads the scalars, the moved body never writes them, and the
-    elements read do not depend on the loop variable and are never written by the body. Then a load repeated at the top
+    no assignment on the chain, nothing outside the guard reads the scalars, the moved body never writes them, the
+    loads name no symbol the loop or the body binds, and the elements read are never written by the body. Then a load repeated at the top
     of every iteration yields the value the single load did. All or nothing.
 
     :param cb: The guard being pushed into ``loop``.
@@ -439,8 +439,8 @@ def sinkable_loads(cb: ConditionalBlock, region: ControlFlowRegion, loop: LoopRe
         reads += found[1]
     if not names:
         return []
-    lvar = str(loop.loop_variable)
     written = loop_analysis.written_names(region)
+    bound = loop_analysis.assigned_symbols(region)
     inside = {id(block) for r in cb.all_control_flow_regions() for block in r.nodes()} | {id(load) for load in loads}
     if (
         names & (written | loop_analysis.loop_header_names(loop) | reads_outside(cb))
@@ -448,7 +448,8 @@ def sinkable_loads(cb: ConditionalBlock, region: ControlFlowRegion, loop: LoopRe
             id(state) not in inside and not names.isdisjoint(node.data for node in state.data_nodes())
             for state in sdfg.states()
         )
-        or any(subset is None or lvar in {str(sym) for sym in subset.free_symbols} for container, subset in reads)
+        or any(subset is None for _, subset in reads)
+        or any(bound & {str(sym) for sym in load.free_symbols} for load in loads)
     ):
         return []
     if any(body_may_overwrite(region, loop, Memlet(data=name, subset=subset)) for name, subset in reads):

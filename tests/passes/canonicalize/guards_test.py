@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared guard analysis facts for the conditionals family (ticket 17-A).
 
 Covers the member test programs: MoveIfIntoLoop guards over loops and their loop-variant refusal
@@ -29,6 +30,7 @@ from dace.transformation.passes.canonicalize.guards import (
     guard_facts,
     guarded_chains,
     move_guard_match,
+    scalar_loads,
     split_off_first_map,
 )
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
@@ -701,6 +703,32 @@ def test_normalize_guards_ends_on_a_guard_over_a_map_chain_and_values_kept() -> 
         )
 
 
+@pytest.mark.parametrize("kind", ["copy", "accumulation", "wcr", "stream", "view"])
+def test_a_state_that_changes_when_run_again_is_no_scalar_load(kind: str):
+    """``s = x[0]`` may run any number of times; ``s = s + x[0]``, a stream read and a view of ``x`` may not count as it."""
+    sdfg = dace.SDFG(f"scalar_loads_{kind}")
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    if kind == "stream":
+        sdfg.add_stream("x", dace.float64, transient=True)
+    elif kind == "view":
+        sdfg.add_view("x", [4], dace.float64)
+    else:
+        sdfg.add_array("x", [4], dace.float64)
+    state = sdfg.add_state()
+    write = state.add_write("s")
+    if kind == "accumulation":
+        add = state.add_tasklet("add", {"a", "b"}, {"o"}, "o = a + b")
+        state.add_edge(state.add_read("s"), None, add, "a", dace.Memlet("s[0]"))
+        state.add_edge(state.add_read("x"), None, add, "b", dace.Memlet("x[0]"))
+        state.add_edge(add, "o", write, None, dace.Memlet("s[0]"))
+    else:
+        load = state.add_tasklet("load", {"a"}, {"o"}, "o = a")
+        state.add_edge(state.add_read("x"), None, load, "a", dace.Memlet("x[0]"))
+        wcr = "lambda p, q: p + q" if kind == "wcr" else None
+        state.add_edge(load, "o", write, None, dace.Memlet(data="s", subset="0", wcr=wcr))
+    assert (scalar_loads(state, sdfg) is not None) == (kind == "copy")
+
+
 if __name__ == "__main__":
     test_guard_over_loop_found()
     test_loop_variant_guard_stays_inside()
@@ -737,3 +765,5 @@ if __name__ == "__main__":
     test_final_distribute_still_sinks_a_guard_around_a_sole_map()
     test_distribute_leaves_a_guard_over_sole_maps_to_the_hoist()
     test_normalize_guards_ends_on_a_guard_over_a_map_chain_and_values_kept()
+    for kind in ("copy", "accumulation", "wcr", "stream", "view"):
+        test_a_state_that_changes_when_run_again_is_no_scalar_load(kind)

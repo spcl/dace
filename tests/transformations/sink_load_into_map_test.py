@@ -13,8 +13,9 @@ N = dace.symbol("N")
 M = dace.symbol("M")
 
 
-def nest(rewrite_source: bool) -> dace.SDFG:
-    """``Map i { s = x[i]; Map j { y[i, j] = s * 2 [; x[i] = 0] } }`` with ``s`` a transient scalar."""
+def nest(rewrite_source: bool, staged: bool = False) -> dace.SDFG:
+    """``Map i { s = x[i]; Map j { y[i, j] = s * 2 [; x[i] = 0] } }`` with ``s`` a transient scalar; ``staged`` stores
+    the 0 through a scalar whose memlet into the map exit names that scalar, not ``x``."""
     sdfg = dace.SDFG("sink_load_into_map_nest")
     sdfg.add_array("x", [N], dace.float64)
     sdfg.add_array("y", [N, M], dace.float64)
@@ -44,7 +45,13 @@ def nest(rewrite_source: bool) -> dace.SDFG:
     state.add_edge(outer_entry, None, inner_entry, None, dace.Memlet())
     if rewrite_source:
         written = state.add_write("x")
-        state.add_edge(tasklet, "z", inner_exit, "IN_x", dace.Memlet("x[i]"))
+        if staged:
+            sdfg.add_scalar("t", dace.float64, transient=True)
+            zero = state.add_access("t")
+            state.add_edge(tasklet, "z", zero, None, dace.Memlet("t[0]"))
+            state.add_edge(zero, None, inner_exit, "IN_x", dace.Memlet("t[0] -> x[i]"))
+        else:
+            state.add_edge(tasklet, "z", inner_exit, "IN_x", dace.Memlet("x[i]"))
         inner_exit.add_in_connector("IN_x")
         inner_exit.add_out_connector("OUT_x")
         state.add_edge(inner_exit, "OUT_x", outer_exit, "IN_x", dace.Memlet("x[i]"))
@@ -66,10 +73,18 @@ def test_the_load_moves_into_the_inner_map_and_the_nest_collapses():
 
 
 def test_a_source_the_inner_map_writes_keeps_its_load_outside():
-    sdfg = nest(True)
-    assert sdfg.apply_transformations_repeated(SinkLoadIntoMap) == 0
+    for staged in (False, True):
+        assert nest(True, staged).apply_transformations_repeated(SinkLoadIntoMap) == 0
+
+
+def test_a_stream_read_is_not_repeated_per_inner_iteration():
+    sdfg = nest(False)
+    sdfg.remove_data("x", validate=False)
+    sdfg.add_stream("x", dace.float64, shape=[N], transient=True)
+    assert sdfg.apply_transformations_repeated(SinkLoadIntoMap, validate=False) == 0
 
 
 if __name__ == "__main__":
     test_the_load_moves_into_the_inner_map_and_the_nest_collapses()
     test_a_source_the_inner_map_writes_keeps_its_load_outside()
+    test_a_stream_read_is_not_repeated_per_inner_iteration()
