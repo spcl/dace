@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Iteration spaces of loops and maps, and the iterates on which conditions on their variables hold."""
 
 import ast
@@ -185,7 +186,7 @@ def _symbolic_bound(node: ast.expr, info: IterationSpace) -> sympy.Expr | None:
     if not symbolic.free_symbols_and_functions(bound) <= set(names):
         return None  # Calls a function that has no symbolic counterpart
     bound = symbolic.replace_symbols(bound, values)
-    return bound if isinstance(bound, sympy.Expr) and bound.is_integer else None
+    return bound if isinstance(bound, sympy.Expr) and symbolic.integer_operand(bound) else None
 
 
 def _symbolic_atom(atom: ast.expr, info: IterationSpace) -> list[Interval] | None:
