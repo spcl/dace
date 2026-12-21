@@ -3,6 +3,8 @@
 """``ConstantTables``: a table filled once with literals becomes an SDFG constant (any other write keeps it a container),
 and a constant lookup table reads as its values, so no index is read from data."""
 
+import ast
+
 import numpy as np
 import pytest
 
@@ -16,6 +18,7 @@ from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.canonicalize.pipeline import canonicalize, run_structural_cleanup
 from dace.transformation.passes.constant_tables import (
     ConstantTables,
+    DecidedConditions,
     affine_table,
     constant_assignment,
     read_constant_tables,
@@ -245,6 +248,63 @@ def test_a_table_guard_compared_in_a_tasklet_folds():
     assert np.array_equal(q, [0.0, 0.0, 2.0, 0.0, 0.0])
 
 
+def masked_species_loop() -> dace.SDFG:
+    """``for jm in range(5): if not fall[jm] and iphase[jm] > 0: q[jm] += 1`` (CloudSC's subsidence over species)."""
+    sdfg = dace.SDFG("masked_species")
+    sdfg.add_array("q", [5], dace.float64)
+    sdfg.add_array("fall", [5], dace.int32)
+    sdfg.add_array("iphase", [5], dace.int32, transient=True)
+    sdfg.add_constant("iphase", np.array(TABLE, dtype=np.int32), sdfg.arrays["iphase"])
+    sdfg.add_scalar("sinks", dace.bool_, transient=True)
+    loop = LoopRegion("species", "jm < 5", "jm", "jm = 0", "jm = jm + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    test = loop.add_state("test", is_start_block=True)
+    guard = test.add_tasklet("guard", {"f", "p"}, {"o"}, "o = ((not (f != 0)) and (p > 0))")
+    test.add_edge(test.add_read("fall"), None, guard, "f", dace.Memlet("fall[jm]"))
+    test.add_edge(test.add_read("iphase"), None, guard, "p", dace.Memlet("iphase[jm]"))
+    test.add_edge(guard, "o", test.add_write("sinks"), None, dace.Memlet("sinks[0]"))
+    block = ConditionalBlock("if_sinks")
+    loop.add_node(block)
+    loop.add_edge(test, block, dace.InterstateEdge())
+    body = ControlFlowRegion("sink_body", sdfg=sdfg)
+    block.add_branch(CodeBlock("sinks"), body)
+    add = body.add_state("add", is_start_block=True)
+    tasklet = add.add_tasklet("add", {"a"}, {"b"}, "b = a + 1.0")
+    add.add_edge(add.add_read("q"), None, tasklet, "a", dace.Memlet("q[jm]"))
+    add.add_edge(tasklet, "b", add.add_write("q"), None, dace.Memlet("q[jm]"))
+    return sdfg
+
+
+# Reproducer: CloudSC's fifth species (vapour, ``iphase = 0``) kept its maps under ``not llfall[4] and (0 > 0)``
+def test_a_table_value_decides_a_conjunction_with_a_run_time_term():
+    sdfg = masked_species_loop()
+    ConstantTables().apply_pass(sdfg, {})
+    run_structural_cleanup(sdfg)
+    sdfg.validate()
+    codes = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
+    assert sum(" > 0" in code or "and" in code for code in codes) == 0, codes
+    assert sum(isinstance(r, ConditionalBlock) for r in sdfg.all_control_flow_regions(recursive=True)) == 4
+    q = np.zeros(5)
+    sdfg(q=q, fall=np.array([0, 1, 0, 0, 0], dtype=np.int32))
+    assert np.array_equal(q, [1.0, 0.0, 1.0, 1.0, 0.0])
+
+
+@pytest.mark.parametrize(
+    "code, folded",
+    [
+        ("x < 1 and 0 > 1", "False"),
+        ("x < 1 or 2 > 1", "True"),
+        ("x < 1 and 2 > 1", "x < 1"),
+        ("x < 1 or 0 > 1 or y > 2", "x < 1 or y > 2"),
+        ("1 > 0 and 2 > 0", "True"),
+        ("x and 2 > 1", "x and True"),  # ``x`` is no truth value: the ``and`` makes it one
+        ("not x and 2 > 1", "not x"),
+    ],
+)
+def test_a_condition_folds_what_its_literals_decide(code, folded):
+    assert ast.unparse(DecidedConditions().visit(ast.parse(code))) == folded
+
+
 @pytest.mark.parametrize(
     "code, dtype, value",
     [
@@ -451,6 +511,14 @@ if __name__ == "__main__":
     test_a_nested_copy_whose_guard_folds_false_is_pruned_with_its_out_of_bounds_index()
     test_a_table_guard_read_through_a_copy_tasklet_folds()
     test_a_table_guard_compared_in_a_tasklet_folds()
+    test_a_table_value_decides_a_conjunction_with_a_run_time_term()
+    test_a_condition_folds_what_its_literals_decide("x < 1 and 0 > 1", "False")
+    test_a_condition_folds_what_its_literals_decide("x < 1 or 2 > 1", "True")
+    test_a_condition_folds_what_its_literals_decide("x < 1 and 2 > 1", "x < 1")
+    test_a_condition_folds_what_its_literals_decide("x < 1 or 0 > 1 or y > 2", "x < 1 or y > 2")
+    test_a_condition_folds_what_its_literals_decide("1 > 0 and 2 > 0", "True")
+    test_a_condition_folds_what_its_literals_decide("x and 2 > 1", "x and True")
+    test_a_condition_folds_what_its_literals_decide("not x and 2 > 1", "not x")
     test_a_tasklet_of_literals_folds_to_the_value_its_scalar_holds("__out = (0 == 2)", dace.bool_, False)
     test_a_tasklet_of_literals_folds_to_the_value_its_scalar_holds("__out = 5 / 2", dace.int32, 2)
     test_a_tasklet_of_literals_folds_to_the_value_its_scalar_holds("__out = 1 // 0", dace.int32, None)

@@ -31,8 +31,10 @@ import numpy as np
 from ordered_set import OrderedSet
 
 from dace import data, dtypes, properties, symbolic
+from dace.memlet import Memlet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_unroll import MapUnroll
@@ -197,35 +199,6 @@ class NameValues(ast.NodeTransformer):
         return node
 
 
-def read_constant_table_memlets(sdfg: SDFG) -> int:
-    """Write each one-element read of a 1-D integer constant into a Python tasklet as its value (:func:`table_read`):
-    cp2k's ``__in2 = tmp1[j]`` over ``tmp1 = np.arange(3)`` becomes ``j``, and a literal index its element.
-    :return: the number of reads rewritten."""
-    rewritten = 0
-    for nsdfg in sdfg.all_sdfgs_recursive():
-        tables = integer_tables(nsdfg)
-        if not tables:
-            continue
-        for state in nsdfg.states():
-            for edge in list(state.edges()):
-                tasklet = edge.dst
-                if edge.data.data not in tables or not isinstance(tasklet, nodes.Tasklet) or edge.dst_conn is None:
-                    continue
-                if tasklet.language != dtypes.Language.Python or edge.data.subset.num_elements() != 1:
-                    continue
-                index = ast.parse(symbolic.symstr(edge.data.subset.min_element()[0]), mode="eval").body
-                value = table_read(nsdfg, edge.data.data, index)
-                if value is None:
-                    continue
-                code = ast.parse(tasklet.code.as_string)
-                tasklet.code.as_string = ast.unparse(NameValues({edge.dst_conn: value}).visit(code))
-                connector = edge.dst_conn
-                sdutil.remove_edge_and_dangling_path(state, edge)
-                tasklet.remove_in_connector(connector)
-                rewritten += 1
-    return rewritten
-
-
 CONSTANT_EXPRESSION = (
     ast.Constant,
     ast.Compare,
@@ -237,6 +210,83 @@ CONSTANT_EXPRESSION = (
     ast.unaryop,
     ast.operator,
 )
+
+
+class DecidedConditions(ast.NodeTransformer):
+    """Write what literals alone decide: a comparison of literals, an ``and`` with a false term, an ``or`` with a true
+    one. A term that decides nothing goes when the others are truth values already."""
+
+    def visit_Compare(self, node: ast.Compare) -> ast.AST:
+        self.generic_visit(node)
+        if not all(isinstance(n, CONSTANT_EXPRESSION) for n in ast.walk(node)):
+            return node
+        try:
+            return ast.Constant(
+                bool(eval(compile(ast.fix_missing_locations(ast.Expression(node)), "<constant>", "eval")))
+            )
+        except (ArithmeticError, TypeError):
+            return node
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> ast.AST:
+        self.generic_visit(node)
+        decisive = isinstance(node.op, ast.Or)
+        literals = [term for term in node.values if isinstance(term, ast.Constant)]
+        if any(bool(term.value) is decisive for term in literals):
+            return ast.Constant(decisive)
+        rest = [term for term in node.values if not isinstance(term, ast.Constant)]
+        if not literals or not all(
+            isinstance(term, (ast.Compare, ast.BoolOp))
+            or (isinstance(term, ast.UnaryOp) and isinstance(term.op, ast.Not))
+            for term in rest
+        ):
+            return node
+        if not rest:
+            return ast.Constant(not decisive)
+        return rest[0] if len(rest) == 1 else ast.BoolOp(node.op, rest)
+
+
+def disconnect(state: SDFGState, edge: MultiConnectorEdge) -> None:
+    """Remove the input ``edge`` of a tasklet with its path; a tasklet left without inputs stays in its scope."""
+    tasklet, entry = edge.dst, state.entry_node(edge.dst)
+    sdutil.remove_edge_and_dangling_path(state, edge)
+    tasklet.remove_in_connector(edge.dst_conn)
+    if entry is not None and state.in_degree(tasklet) == 0:
+        state.add_nedge(entry, tasklet, Memlet())
+
+
+def read_constant_table_memlets(sdfg: SDFG) -> int:
+    """Write each one-element read of a 1-D integer constant into a Python tasklet as its value (:func:`table_read`):
+    cp2k's ``__in2 = tmp1[j]`` over ``tmp1 = np.arange(3)`` becomes ``j``, and a literal index its element. A condition
+    the value decides folds (CloudSC's ``not llfall[4] and iphase[4] > 0`` is false), and what it no longer reads goes.
+    :return: the number of reads rewritten."""
+    rewritten = 0
+    for nsdfg in sdfg.all_sdfgs_recursive():
+        tables = integer_tables(nsdfg)
+        if not tables:
+            continue
+        for state in nsdfg.states():
+            for edge in list(state.edges()):
+                tasklet = edge.dst
+                if edge.data.data not in tables or not isinstance(tasklet, nodes.Tasklet):
+                    continue
+                if edge.dst_conn not in tasklet.in_connectors:  # an ordering edge, or an input folded away above
+                    continue
+                if tasklet.language != dtypes.Language.Python or edge.data.subset.num_elements() != 1:
+                    continue
+                index = ast.parse(symbolic.symstr(edge.data.subset.min_element()[0]), mode="eval").body
+                value = table_read(nsdfg, edge.data.data, index)
+                if value is None:
+                    continue
+                code = NameValues({edge.dst_conn: value}).visit(ast.parse(tasklet.code.as_string))
+                code = DecidedConditions().visit(code)
+                tasklet.code.as_string = ast.unparse(code)
+                read = {n.id for n in ast.walk(code) if isinstance(n, ast.Name)}
+                # The value replaces its own read; a condition it decides leaves the other operands unread
+                for feed in list(state.in_edges(tasklet)):
+                    if feed.dst_conn is not None and feed.dst_conn not in read:
+                        disconnect(state, feed)
+                rewritten += 1
+    return rewritten
 
 
 def constant_assignment(code: str, dtype: dtypes.typeclass) -> Any | None:
