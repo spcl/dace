@@ -224,7 +224,7 @@ def generate_program_folder(
     # needed only for instrumented SDFGs; development mode (and a missing
     # SDFG) creates it unconditionally to be on the safe side. The production
     # trim list deliberately does not touch `perf`.
-    if (folder_mode == "development") or (sdfg is None) or sdfg.is_instrumented():
+    if folder_mode == "development" or sdfg is None or sdfg.is_instrumented():
         os.makedirs(os.path.join(out_path, "perf"), exist_ok=True)
 
     # Write list of files
