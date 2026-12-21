@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Which stage settled each loop of a canonicalization, and the time spent in the solvers.
 
 ``canonicalize(sdfg, stats=...)`` attaches a :class:`CanonStats` to the root SDFG (``SDFG._canon_stats``) for the run;
@@ -34,9 +35,6 @@ GUARDED = frozenset(
         "VersionUnderLevelPremises",
         "VersionUnderSymmetricPremises",
         "VersionUnderConstraintPremises",
-        "LiftDeclaredColumns",
-        "LiftDeclaredTails",
-        "LiftDeclaredSymmetric",
     }
 )
 

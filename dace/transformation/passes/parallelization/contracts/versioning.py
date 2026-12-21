@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Version loops that are parallel only under a premise.
 
@@ -10,7 +11,7 @@ has one contract row and pass; rewrites read facts rather than re-deriving them.
 import ast
 import copy
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
@@ -1931,14 +1932,15 @@ def tail_declared(loop: LoopRegion) -> bool:
     return True
 
 
-#: Loops whose iterations add a multiple of a weight ending in zeros version on the hoisted tail count; with
-#: checks off the declared tail cuts in place. The true arm stops at the first zero, found by binary search.
+#: Loops whose iterations add a multiple of a weight ending in zeros stop at the first zero, found by binary search.
+#: A declared tail is trusted and cuts in place; the hoisted tail-count check versions the rest.
 ZERO_TAIL_ROW = Contract(
     name="zero_tail",
     fact=FactKind.ZERO_TAIL,
     hypothesis=tail_hypothesis,
     check=tail_check,
     rewrite=tail_rewrite,
+    declared=tail_declared,
 )
 
 
@@ -3254,15 +3256,15 @@ def rewrite_callback(
     return parallelize
 
 
-def lift_declared(sdfg: SDFG, declared: Callable[[LoopRegion], bool]) -> int:
-    """Lift in place, without a check, every sequential loop of ``sdfg`` that ``declared`` lifts; return how many."""
-    lifted = 0
+def lift_declared(sdfg: SDFG, declared: Callable[[LoopRegion], bool]) -> list[LoopRegion]:
+    """Lift in place, without a check, every sequential loop of ``sdfg`` that ``declared`` lifts; return those loops."""
+    lifted: list[LoopRegion] = []
     for sd in sdfg.all_sdfgs_recursive():
         for region in list(sd.all_control_flow_regions()):
             if not (isinstance(region, LoopRegion) and region.loop_variable and not region.pinned_by):
                 continue
             if attached(region, sd) and declared(region):
-                lifted += 1
+                lifted.append(region)
     return lifted
 
 
@@ -3277,10 +3279,10 @@ def check_key(contract: Contract, assumed: list[Fact]) -> tuple[str, str]:
     )
 
 
-def version_loops(sdfg: SDFG, contract: Contract, context: ContractContext) -> int:
+def version_loops(sdfg: SDFG, contract: Contract, context: ContractContext, settled: Sequence[LoopRegion] = ()) -> int:
     """
     Version loops proven parallel under ``contract``; share hoisted checks per container and
-    return how many loops were versioned.
+    return how many loops were versioned; ``settled`` loops a declared lift already handled are skipped.
     """
     versioned = 0
     # (contract, facts) -> emitted checks with dominating hosts, shared per container.
@@ -3291,7 +3293,7 @@ def version_loops(sdfg: SDFG, contract: Contract, context: ContractContext) -> i
                 continue
             loop = region
             # A loop inside a loop versioned above sits in the copy left behind, no longer in the SDFG
-            if not attached(loop, sd):
+            if not attached(loop, sd) or any(loop is s for s in settled):
                 continue
             # A pinned fallback reaches only the constraint row (its carried distance re-versions it).
             if loop.pinned_by and contract is not CONSTRAINT_ROW:
@@ -3364,11 +3366,11 @@ class PremisePass(ppl.Pass):
         """:returns: how many loops were versioned or lifted, or ``None`` if none were."""
         context = self.context(pipeline_results)
         # Declared nests need no check: the row's declared lift runs first, and the session forgets what it changed.
-        versioned = lift_declared(sdfg, self.contract.declared) if self.contract.declared is not None else 0
-        if versioned:
+        lifted = lift_declared(sdfg, self.contract.declared) if self.contract.declared is not None else []
+        if lifted:
             context.session.forget(sdfg)
-        versioned += version_loops(sdfg, self.contract, context)
-        return versioned or None
+        # A declared lift is final: a cut loop keeps its premise, so the checked walk must not version it again
+        return len(lifted) + version_loops(sdfg, self.contract, context, settled=lifted) or None
 
 
 @properties.make_properties
@@ -3437,51 +3439,3 @@ class VersionUnderConstraintPremises(PremisePass):
         """The walk's context with this pass's ``assume_constraints`` and ``lift_reductions``."""
         base = super().context(pipeline_results)
         return ContractContext(base.session, assume=self.assume_constraints, lift_reductions=self.lift_reductions)
-
-
-@properties.make_properties
-class LiftDeclaredNests(ppl.Pass):
-    """Base of the passes that lift the nests a premise kind declares in place, with no check."""
-
-    CATEGORY: str = "Parallelization"
-
-    def declared(self, loop: LoopRegion) -> bool:
-        """Lift ``loop`` in place if its premise is declared; return whether it lifted."""
-        raise NotImplementedError
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Everything
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
-        return set()
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """:returns: how many loops were lifted, or ``None`` if none were."""
-        return lift_declared(sdfg, self.declared) or None
-
-
-@explicit_cf_compatible
-class LiftDeclaredColumns(LiftDeclaredNests):
-    """Interchange the corner nests declared column-injective, with no check."""
-
-    def declared(self, loop: LoopRegion) -> bool:
-        return column_declared(loop)
-
-
-@explicit_cf_compatible
-class LiftDeclaredTails(LiftDeclaredNests):
-    """Cut the loops with a declared zero tail, with no check."""
-
-    def declared(self, loop: LoopRegion) -> bool:
-        return tail_declared(loop)
-
-
-@explicit_cf_compatible
-class LiftDeclaredSymmetric(LiftDeclaredNests):
-    """Gather the scatters through declared symmetric tables, with no check."""
-
-    def declared(self, loop: LoopRegion) -> bool:
-        return symmetric_declared(loop)

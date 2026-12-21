@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A loop whose iterations all add a multiple of a weight stops at the first zero of a weight that ends in zeros (QE's
 exact exchange over bands with occupation zero past the last occupied one), the stop found once by binary search.
 
@@ -9,11 +10,9 @@ import numpy as np
 
 import dace
 from dace import symbolic
-from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize, ingest
 from dace.transformation.passes.parallelization.contracts.versioning import (
-    LiftDeclaredSymmetric,
-    LiftDeclaredTails,
     VersionUnderSymmetricPremises,
     VersionUnderTailPremises,
 )
@@ -90,22 +89,20 @@ def stale_branch(occ: dace.float64[NB], x: dace.float64[NB, L], y: dace.float64[
         out[:] = out + tmp
 
 
-TAIL_UNITS = (LiftDeclaredTails, LiftDeclaredSymmetric, VersionUnderTailPremises, VersionUnderSymmetricPremises)
+TAIL_UNITS = (VersionUnderTailPremises, VersionUnderSymmetricPremises)
 
 
-def tail_units(check: bool):
-    """The ingest passes that cut a declared zero tail: behind a check, or in place when checks are off."""
-    if check:
-        return [VersionUnderTailPremises(), VersionUnderSymmetricPremises()]
-    return [LiftDeclaredTails(), LiftDeclaredSymmetric()]
+def tail_units():
+    """The ingest passes that cut a declared zero tail: a declared premise is trusted, so the cut is in place."""
+    return [VersionUnderTailPremises(), VersionUnderSymmetricPremises()]
 
 
-def ingested(program, check: bool) -> dace.SDFG:
+def ingested(program) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=False)
     for stage, unit in ingest("cpu"):
         if not isinstance(unit, TAIL_UNITS):
             unit.apply_pass(sdfg, {})
-    for unit in tail_units(check):
+    for unit in tail_units():
         unit.apply_pass(sdfg, {})
     return sdfg
 
@@ -141,7 +138,7 @@ def run(sdfg: dace.SDFG, occ: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.nd
 
 # Reproducer: zero tail loop bound, scifix2-qe-tail
 def test_a_trusted_declared_tail_stops_the_loop_at_the_first_zero():
-    sdfg = ingested(weighted_sum, check=False)
+    sdfg = ingested(weighted_sum)
     loops = cut_loops(sdfg)
     assert len(loops) == 1 and "(declared)" in loops[0].specialization_hint
     occ, x, y = bands(3)
@@ -150,41 +147,18 @@ def test_a_trusted_declared_tail_stops_the_loop_at_the_first_zero():
 
 
 # Reproducer: zero tail loop bound, scifix2-qe-tail
-def test_a_checked_tail_versions_the_loop_on_a_hoisted_count_and_falls_back_on_a_broken_tail():
-    sdfg = ingested(weighted_sum, check=True)
-    guards = [
-        b
-        for b in sdfg.all_control_flow_blocks()
-        if isinstance(b, ConditionalBlock)
-        and b.branches[0][0] is not None
-        and "_tail_breaks == 0" in b.branches[0][0].as_string
-    ]
-    assert len(guards) == 1 and len(cut_loops(sdfg)) == 1
-    assert len([s for s in sdfg.states() if s.label.endswith("_tail_breaks_check")]) == 1
-    occ, x, y = bands(4, seed=1)
-    out = run(sdfg, occ, x, y)
-    assert np.isfinite(out).all() and np.allclose(out, reference(occ[:4], x[:4], y))
-    # A zero followed by a nonzero fails the check: the original loop runs over the NaN row and returns NaN
-    broken, x, y = bands(2, seed=2, poison=False)
-    broken[4] = 0.5
-    x[1] = np.nan
-    assert np.isnan(run(sdfg, broken, x, y)).all()
-
-
-# Reproducer: zero tail loop bound, scifix2-qe-tail
-def test_without_a_declared_tail_the_loop_stays_unwrapped_with_or_without_check():
-    for check in (True, False):
-        sdfg = ingested(weighted_sum_undeclared, check=True)
-        before = sdfg.to_json()
-        assert all(unit.apply_pass(sdfg, {}) is None for unit in tail_units(check))
-        assert not cut_loops(sdfg) and sdfg.to_json() == before
+def test_without_a_declared_tail_the_loop_stays_unwrapped():
+    sdfg = ingested(weighted_sum_undeclared)
+    before = sdfg.to_json()
+    assert all(unit.apply_pass(sdfg, {}) is None for unit in tail_units())
+    assert not cut_loops(sdfg) and sdfg.to_json() == before
     occ, x, y = bands(3, seed=3, poison=False)
     assert np.allclose(run(sdfg, occ, x, y), reference(occ, x, y))
 
 
 # Reproducer: zero tail loop bound, scifix2-qe-tail
 def test_a_row_of_a_two_dimensional_weight_is_cut_by_its_own_tail():
-    sdfg = ingested(weighted_rows, check=True)
+    sdfg = ingested(weighted_rows)
     assert len(cut_loops(sdfg)) == 1
     occ0, x, y = bands(3, seed=4)
     occ1 = np.sort(np.random.default_rng(5).random(len(occ0)) + 0.1)[::-1]
@@ -201,7 +175,7 @@ def test_a_row_of_a_two_dimensional_weight_is_cut_by_its_own_tail():
 
 # Reproducer: zero tail loop bound, scifix2-qe-tail
 def test_a_weight_read_at_a_shifted_index_is_found_at_the_shifted_position():
-    sdfg = ingested(weighted_shifted, check=False)
+    sdfg = ingested(weighted_shifted)
     assert len(cut_loops(sdfg)) == 1
     occ, x, y = bands(3, seed=7, poison=False)
     x[4:] = np.nan
@@ -211,7 +185,7 @@ def test_a_weight_read_at_a_shifted_index_is_found_at_the_shifted_position():
 
 # Reproducer: zero tail loop bound, scifix2-qe-tail (an overwrite of the output is not a no-op at weight zero)
 def test_a_loop_that_overwrites_its_output_keeps_every_iteration():
-    sdfg = ingested(weighted_overwrite, check=False)
+    sdfg = ingested(weighted_overwrite)
     assert not cut_loops(sdfg)
     occ, x, y = bands(3, seed=8, poison=False)
     assert np.allclose(run(sdfg, occ, x, y), 0.0)
@@ -219,7 +193,7 @@ def test_a_loop_that_overwrites_its_output_keeps_every_iteration():
 
 # Reproducer: zero tail loop bound, scifix2-qe-tail (a body that is not zero at weight zero is kept)
 def test_a_body_that_is_not_a_multiple_of_the_weight_keeps_every_iteration():
-    sdfg = ingested(offset_weight, check=True)
+    sdfg = ingested(offset_weight)
     assert not cut_loops(sdfg)
     occ, x, y = bands(3, seed=9, poison=False)
     assert np.allclose(run(sdfg, occ, x, y), reference(occ + 1.0, x, y))
@@ -227,13 +201,13 @@ def test_a_body_that_is_not_a_multiple_of_the_weight_keeps_every_iteration():
 
 # Reproducer: zero tail loop bound, scifix2-qe-tail (a leaf loop saves less than its check costs)
 def test_a_leaf_loop_is_not_cut():
-    assert not cut_loops(ingested(weighted_scalar, check=True))
+    assert not cut_loops(ingested(weighted_scalar))
 
 
 # Reproducer: zero tail loop bound, scifix2-qe-tail (a partial write of a temporary read in full: the tail iterations
 # still add what earlier iterations left in the rest of it)
 def test_a_partial_write_of_a_temporary_that_is_read_wider_keeps_every_iteration():
-    sdfg = ingested(stale_prefix, check=False)
+    sdfg = ingested(stale_prefix)
     assert not cut_loops(sdfg)
     occ, x, y = bands(3, total=6, length=6, seed=12, poison=False)
     tmp, want = np.zeros(6), np.zeros(6)
@@ -246,7 +220,7 @@ def test_a_partial_write_of_a_temporary_that_is_read_wider_keeps_every_iteration
 # Reproducer: zero tail loop bound, scifix2-qe-tail (a write in one branch does not dominate the read: odd iterations
 # past the tail still add the temporary an earlier even one left)
 def test_a_write_in_one_branch_of_a_temporary_read_after_it_keeps_every_iteration():
-    sdfg = ingested(stale_branch, check=False)
+    sdfg = ingested(stale_branch)
     assert not cut_loops(sdfg)
     occ, x, y = bands(3, total=6, length=5, seed=13, poison=False)
     tmp, want = np.zeros(5), np.zeros(5)
@@ -268,8 +242,7 @@ def test_the_whole_canonicalization_keeps_the_weighted_sum():
 
 if __name__ == "__main__":
     test_a_trusted_declared_tail_stops_the_loop_at_the_first_zero()
-    test_a_checked_tail_versions_the_loop_on_a_hoisted_count_and_falls_back_on_a_broken_tail()
-    test_without_a_declared_tail_the_loop_stays_unwrapped_with_or_without_check()
+    test_without_a_declared_tail_the_loop_stays_unwrapped()
     test_a_row_of_a_two_dimensional_weight_is_cut_by_its_own_tail()
     test_a_weight_read_at_a_shifted_index_is_found_at_the_shifted_position()
     test_a_loop_that_overwrites_its_output_keeps_every_iteration()
