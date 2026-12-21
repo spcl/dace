@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the shared dependence analysis (canonicalize.dependences).
 
 Programs whose dependence facts no pass-level test pins (the descending sweep, the doall pair, a flow
@@ -8,10 +9,13 @@ split_statements_ordered, fuse_loops). Hand-built SDFGs cover what no member pro
 WCR read, the ordering edge, the symbol chain and the interstate read.
 """
 
+from unittest import mock
+
 import dace
 from dace import subsets
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.canonicalize import dependences as dependence_analysis
 from dace.transformation.passes.canonicalize.dependences import (
     Dependence,
     DepKind,
@@ -351,6 +355,33 @@ def test_a_nested_while_loop_has_only_its_condition_as_bounds():
     assert nested_loop_carried_buffers(outer, {"acc"}) == {"acc"}
 
 
+def test_an_answer_for_a_fixed_index_is_not_reused_where_the_index_varies():
+    """``x[k]`` and ``x[k + 1]`` never meet while ``k`` is fixed and do meet once the body varies ``k``, in either
+    order of asking: the pair answers are kept by the text of the accesses and the names that vary."""
+    node = dace.SDFG("two_slots").add_state()
+    write = Statement(node, (), (("x", subsets.Range.from_string("k")),))
+    read = Statement(node, (("x", subsets.Range.from_string("k + 1")),), ())
+
+    def flows(bound: set[str]) -> int:
+        return len(statement_dependences([write, read], ("i",), [set(), set()], bound, None))
+
+    assert [flows({"i"}), flows({"i", "k"}), flows({"i"})] == [0, 1, 0]
+
+
+def test_a_pair_met_again_in_a_wider_body_is_answered_once():
+    """Distribution asks for the dependences of every enclosing loop in turn, so an inner pair comes back per level."""
+    node = dace.SDFG("one_pair").add_state()
+    write = Statement(node, (), (("x", subsets.Range.from_string("met_again")),))
+    read = Statement(node, (("x", subsets.Range.from_string("met_again")),), ())
+    asked = mock.patch.object(
+        dependence_analysis, "subsets_may_overlap", autospec=True, side_effect=subsets_may_overlap
+    )
+    with asked as counted:
+        for bound in ({"i"}, {"i", "unrelated"}):
+            assert len(statement_dependences([write, read], ("i",), [set(), set()], bound, None)) == 1
+    assert counted.call_count == 1
+
+
 if __name__ == "__main__":
     test_descending_consumer_of_ascending_producer_is_a_zero_flow()
     test_doall_pair_has_no_cross_or_carried_dependences()
@@ -364,4 +395,6 @@ if __name__ == "__main__":
     test_a_slot_and_a_symbolic_index_that_may_meet_stay_one_component()
     test_an_axis_named_in_several_dimensions_keeps_its_forced_distance()
     test_a_nested_while_loop_has_only_its_condition_as_bounds()
+    test_an_answer_for_a_fixed_index_is_not_reused_where_the_index_varies()
+    test_a_pair_met_again_in_a_wider_body_is_answered_once()
     print("dependences tests ok")
