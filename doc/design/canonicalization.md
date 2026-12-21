@@ -25,20 +25,41 @@ maximally distributed sequential loop nests.
 
 ## 2. Symbols and scalars
 
-A name is a symbol if and only if it is structural:
+A name is a symbol if and only if it is structural, that is, it decides which data is touched or how much of it.
+A name is structural when it appears in one of these places:
 
-- it accesses data: a memlet subset, a tasklet subscript index, or an indirect index;
-- it defines a shape, a stride or an offset of a data descriptor.
+1. a data descriptor: a shape, stride, offset or total size;
+2. an iteration space: a loop's variable, init, condition or update, or a map range (dynamic range inputs included);
+3. a data access: a memlet subset or volume, a tasklet's subscript of a connector (`A[k]`), or a subscript in an
+   interstate edge or in a loop or branch condition (`if A[k] > 0` makes `k` structural);
+4. a binding the callee reads as a symbol: a nested SDFG's symbol mapping or a library node property;
+5. the right-hand side of an assignment to a structural name (`j = k + 1` with `j` structural makes `k` structural).
 
-Everything else is a transient scalar: counts, sums, flags, and loop-carried values read only as data. A counter
-`k = k + 1` that only a later store reads is a scalar, and its update is a reduction. A compaction index
-`b[j] = x; j = j + 1` is a symbol.
-A name a condition reads is not structural for that reason: a guard computed from data (`m = a[i]; if m > 0`) is a
-scalar, and if-conversion turns its branch into a select.
+Every other name is a transient scalar: a value read only as data. Free symbols of the program's signature (`N`)
+keep their form, because only names the SDFG assigns are candidates.
 
-Promotion promotes only structural scalars, and demotion demotes only non-structural symbols. Both ask one
-structural predicate, so a name never moves back and forth between the two forms. A recognizer matches the form its
-subject has.
+| Program | Name | Form | Why |
+|---|---|---|---|
+| `for i in range(N): b[i] = ...` | `i`, `N` | symbol | iteration space and index |
+| `b[j] = x; j = j + 1` | `j` | symbol | index of a store (compaction) |
+| `idx = col[k]; y[idx] += v` | `idx` | symbol | read from data, used as an index |
+| `n = ptr[i + 1]; for k in range(ptr[i], n)` | `n` | symbol | loop bound |
+| `k = k + 1`, later `out = k` | `k` | scalar | read only as data; its update is a reduction |
+| `s = s + a[i]` | `s` | scalar | a sum |
+| `m = a[i]; if m > 0: ...` | `m` | scalar | a data guard; if-conversion turns the branch into a select |
+
+A branch condition does not make a name structural. Only a subscript does: `if m > 0` reads `m` as data, while
+`if A[m] > 0` uses `m` to select an element. A loop condition is different: it bounds an iteration space (rule 2).
+
+The rule follows from what each form is for. A symbol is what memlets, dependence tests and code generation turn into
+addresses and trip counts. A value written as a symbol is hidden from dataflow: it lives on interstate edges, so a
+loop that updates it stays a loop and its update cannot become a reduction or a select. A data access written with a
+scalar is opaque to dependence tests, so the loop cannot be proven parallel.
+
+Promotion makes a scalar a symbol only when it is structural, and demotion makes a symbol a scalar only when it is
+not. Both ask one predicate (`structural_symbols`, and `structural_scalars` for the scalar side, in
+`normalization/demote_non_structural_symbols.py`), so a name never moves back and forth between the two forms. A
+recognizer matches the form its subject has.
 
 ## 3. Write-conflict resolution (WCR)
 
