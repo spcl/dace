@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Array facts: what an index array holds where a loop reads it, and the write-uniqueness proofs they admit.
 
 A fact is a property of an array's contents at one program point:
@@ -774,6 +775,8 @@ def scan_segments(
         or any(not isinstance(sdfg.arrays.get(array), dt.Array) for array in loads)
         or {str(x) for x in shift.free_symbols} & {store.itervar, *assigned}
         or {str(x) for x in store.value.free_symbols} & set(assigned)
+        # A bare container name is a data read, which a fact cannot name as a symbol
+        or ({str(x) for x in store.value.free_symbols} - loads) & set(sdfg.arrays)
     ):
         return None
     # A stored comparison counts 1 where it holds (a compaction's keep flag)
