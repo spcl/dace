@@ -1,8 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A loop over the components of a segmented graph lifts when every iteration touches only its own component
 (nfa_frontier), behind an entry guard that checks the data facts the confinement rests on."""
 
 import re
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -14,6 +16,7 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.parallelization.contracts.versioning import (
     SEGMENT_HINT,
+    SegmentLoop,
     VersionUnderConstraintPremises,
     VersionUnderLevelPremises,
     VersionUnderSegmentPremises,
@@ -391,6 +394,27 @@ def test_a_worklist_count_never_reset_per_component_keeps_the_loop():
     assert np.array_equal(out, want)
 
 
+def test_a_flag_test_counts_only_for_the_member_its_guard_reads():
+    """``g = flag[x] == 0; if g`` tests ``flag[x]``: not after ``x`` is rebound, and not for a chained comparison."""
+    for code, rebound, want in (
+        ("o = v == 0", False, "flag"),
+        ("o = v == 0", True, None),
+        ("o = v == 0 != 1", False, None),
+    ):
+        sdfg = dace.SDFG("flag_test")
+        sdfg.add_array("flag", [NS], dace.int64)
+        sdfg.add_scalar("g", dace.bool_, transient=True)
+        sdfg.add_symbol("x", dace.int64)
+        load = sdfg.add_state("load", is_start_block=True)
+        test = load.add_tasklet("test", {"v"}, {"o"}, code)
+        load.add_edge(load.add_read("flag"), None, test, "v", dace.Memlet("flag[x]"))
+        load.add_edge(test, "o", load.add_write("g"), None, dace.Memlet("g[0]"))
+        guard = ConditionalBlock("guard")
+        sdfg.add_edge(load, guard, dace.InterstateEdge(assignments={"x": "x + 1"} if rebound else {}))
+        guard.add_branch(CodeBlock("g"), ControlFlowRegion("arm", sdfg=sdfg))
+        assert SegmentLoop.zero_test_flag(SimpleNamespace(states=sdfg.states), guard, "g", {"x"}) == want
+
+
 if __name__ == "__main__":
     test_a_component_loop_lifts_behind_its_entry_guard_and_computes_the_reference()
     test_inputs_that_break_the_confinement_run_the_original_loop()
@@ -400,3 +424,4 @@ if __name__ == "__main__":
     test_a_declared_nondecreasing_pointer_drops_its_entry_check()
     test_a_loop_whose_interstate_value_is_a_comparison_canonicalizes()
     test_a_worklist_count_never_reset_per_component_keeps_the_loop()
+    test_a_flag_test_counts_only_for_the_member_its_guard_reads()

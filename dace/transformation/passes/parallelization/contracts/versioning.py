@@ -1015,7 +1015,7 @@ class SegmentLoop:
 
     def zero_test_flag(self, block: ConditionalBlock, scalar: str, members: set[str]) -> str | None:
         """The flag array ``F`` when the scalar guard ``scalar`` is ``F[x] == 0`` for a member ``x``, computed by the one
-        tasklet writing it, in the state right before ``block``."""
+        tasklet writing it, in the state right before ``block``, with no member rebound in between."""
         writes = [
             (state, edge)
             for state in self.states()
@@ -1030,6 +1030,8 @@ class SegmentLoop:
         tasklet = write.src
         if len(before) != 1 or before[0].src is not state or not isinstance(tasklet, nodes.Tasklet):
             return None
+        if members & before[0].data.assignments.keys():
+            return None
         try:
             body = ast.parse(tasklet.code.as_string).body
         except SyntaxError:
@@ -1038,14 +1040,16 @@ class SegmentLoop:
             len(body) == 1
             and isinstance(body[0], ast.Assign)
             and isinstance(body[0].value, ast.Compare)
-            and isinstance(body[0].value.ops[0], ast.Eq)
+            and [type(op) for op in body[0].value.ops] == [ast.Eq]
             and isinstance(body[0].value.left, ast.Name)
             and isinstance(body[0].value.comparators[0], ast.Constant)
             and body[0].value.comparators[0].value == 0
         ):
             return None
         reads = [e for e in state.in_edges(tasklet) if e.dst_conn == body[0].value.left.id]
-        if len(reads) != 1 or reads[0].data.is_empty() or len(reads[0].data.subset) != 1:
+        if len(reads) != 1 or not isinstance(reads[0].src, nodes.AccessNode) or len(reads[0].data.subset) != 1:
+            return None
+        if reads[0].data.wcr is not None or reads[0].data.subset.num_elements() != 1:
             return None
         return reads[0].data.data if str(reads[0].data.subset[0][0]) in members else None
 
