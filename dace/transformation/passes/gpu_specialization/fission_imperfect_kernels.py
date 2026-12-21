@@ -15,11 +15,14 @@ kernel and an ``[N]`` buffer of its own.
 A zero-fill tasklet beside the reduction it seeds is decided after the offload, on the kernel's real arrays' strides
 (:func:`imperfect_after_offload`): the fill stays with the reduction iff every reduced axis has a unit-stride access
 in the inner body, so each thread folds the reduction in its own register loop; a strided axis splits the fill off so
-the reduced axes go to the block's lanes.
+the reduced axes go to the block's lanes. A symbolic stride that is not provably 1, or does not compare with 1 at all,
+counts as strided: the split is correct at any stride.
 """
 
 import copy
 from typing import Any
+
+from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, dtypes
 from dace.sdfg import nodes, propagation
@@ -34,6 +37,7 @@ from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads im
     sink_plan,
 )
 from dace.transformation.passes.minimize_access_strides import (
+    UndecidableStride,
     score_indexed_strides,
     stride_difference_sign,
 )
@@ -43,13 +47,29 @@ def inner_outputs(state: SDFGState, inner_exits: list[nodes.MapExit]) -> set[str
     return {e.data.data for x in inner_exits for e in state.out_edges(x) if not e.data.is_empty()}
 
 
+def reduced_params(body_nodes: list[nodes.Node]) -> list[str]:
+    """The parameters of every map among ``body_nodes`` and inside their nested SDFGs."""
+    params = []
+    for node in body_nodes:
+        if isinstance(node, nodes.MapEntry):
+            params.extend(node.map.params)
+        elif isinstance(node, nodes.NestedSDFG):
+            for inner, _ in node.sdfg.all_nodes_recursive():
+                if isinstance(inner, nodes.MapEntry):
+                    params.extend(inner.map.params)
+    return params
+
+
 def unit_stride_fold(state: SDFGState, inner_entries: list[nodes.MapEntry]) -> bool:
     """Every reduced parameter indexes an array at unit stride, so each thread folds it in its own register loop."""
     for inner in inner_entries:
-        params = list(inner.map.params)
         body = state.scope_subgraph(inner, include_entry=True, include_exit=True)
+        params = reduced_params(body.nodes())
         scores = score_indexed_strides(body.edges(), state.sdfg, params)
-        if not params or any(stride_difference_sign(scores[p][0], 1) != 0 for p in params):
+        try:
+            if any(stride_difference_sign(scores[p][0], 1) != 0 for p in params):
+                return False
+        except UndecidableStride:
             return False
     return True
 
@@ -207,6 +227,7 @@ class FissionImperfectKernels(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         split = 0
         touched: list[SDFG] = []
+        parts: list[tuple[SDFG, SDFGState, nodes.MapEntry]] = []
         for nested in sdfg.all_sdfgs_recursive():
             for state in nested.states():
                 for entry in [
@@ -216,29 +237,39 @@ class FissionImperfectKernels(ppl.Pass):
                 ]:
                     sink_inner_prep(nested, state, entry)
                     if MapFission.can_be_applied_to(nested, map_entry=entry):
+                        before = OrderedSet(state.nodes())
                         MapFission.apply_to(nested, verify=False, annotate=False, map_entry=entry)
+                        parts.extend(
+                            (nested, state, n)
+                            for n in state.nodes()
+                            if isinstance(n, nodes.MapEntry) and n not in before
+                        )
                         split += 1
                         touched.append(nested)
         # The split parts are perfect nests now. Propagated once per SDFG split, not after every split map
         for nested in dict.fromkeys(touched):
             propagation.propagate_memlets_sdfg(nested)
-            # An offloaded kernel map beside its sequential fold collapses to one kernel map, as the Default maps did
-            # before the offload; the owner-axes split then takes the reduced axes back off the kernel.
-            for state in nested.states():
-                for outer in [n for n in state.nodes() if isinstance(n, nodes.MapEntry)]:
-                    if outer.map.schedule not in dtypes.GPU_KERNEL_SCHEDULES:
-                        continue
-                    inner = [c for c in state.scope_children()[outer] if isinstance(c, nodes.MapEntry)]
-                    if len(inner) == 1 and MapCollapse.can_be_applied_to(
-                        nested, outer_map_entry=outer, inner_map_entry=inner[0], permissive=True
-                    ):
-                        MapCollapse.apply_to(
-                            nested,
-                            outer_map_entry=outer,
-                            inner_map_entry=inner[0],
-                            permissive=True,
-                            verify=False,
-                            annotate=False,
-                        )
+        # A kernel part beside its sequential fold collapses to one kernel map, as the Default maps did before the
+        # offload; the owner-axes split then takes the reduced axes back off the kernel. Other kernels keep theirs.
+        for nested, state, outer in parts:
+            if outer.map.schedule not in dtypes.GPU_KERNEL_SCHEDULES:
+                continue
+            inner = [c for c in state.scope_children()[outer] if isinstance(c, nodes.MapEntry)]
+            if (
+                len(inner) == 1
+                and inner[0].map.schedule == dtypes.ScheduleType.Sequential
+                and MapCollapse.can_be_applied_to(
+                    nested, outer_map_entry=outer, inner_map_entry=inner[0], permissive=True
+                )
+            ):
+                MapCollapse.apply_to(
+                    nested,
+                    outer_map_entry=outer,
+                    inner_map_entry=inner[0],
+                    permissive=True,
+                    verify=False,
+                    annotate=False,
+                )
+        for nested in dict.fromkeys(touched):
             nested.apply_transformations_repeated(MapCollapse, validate=False)
         return split or None

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Give each thread of a kernel the elements it accumulates into, so the accumulation needs no atomic.
 
 A kernel over ``(nt, na, ig)`` accumulating ``rhoc[nl[ig]] += aux2(na, ig)`` (QE ``addusxx_g``, ``nl`` declared
@@ -103,23 +104,29 @@ class OwnerAxesToThreads(ppl.Pass):
     )
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Scopes | ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Descriptors
+        return (
+            ppl.Modifies.Scopes
+            | ppl.Modifies.Nodes
+            | ppl.Modifies.Edges
+            | ppl.Modifies.Memlets
+            | ppl.Modifies.Descriptors
+        )
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
-        """:returns: how many kernels were split, or ``None`` if none were."""
+        """:returns: how many kernels were split, fissioned or reduced-axis split, or ``None`` if none were."""
         # Offload has fixed the kernels' layouts and real access strides: a zero fill beside a strided fold splits off
         # before the owner axes become the kernel's threads.
-        FissionImperfectKernels().apply_pass(sdfg, {})
+        fissioned = FissionImperfectKernels().apply_pass(sdfg, {}) or 0
         kernels = [
             (node, state)
             for node, state in sdfg.all_nodes_recursive()
             if isinstance(node, nodes.MapEntry) and is_kernel(state, node)
         ]
         limits: list[DeviceLimits] = []  # asked for at the first kernel whose owner extent has a bound, once
-        return sum(self.split(state, kernel, limits) for kernel, state in kernels) or None
+        return fissioned + sum(self.split(state, kernel, limits) for kernel, state in kernels) or None
 
     def split(self, state: SDFGState, kernel: nodes.MapEntry, limits: list[DeviceLimits]) -> bool:
         # Cheapest first: an accumulation leaves the kernel, whose block nothing decided yet
