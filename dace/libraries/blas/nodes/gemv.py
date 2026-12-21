@@ -392,7 +392,7 @@ class ExpandGemvPBLAS(ExpandTransformation):
     def unsupported(cls, node, state, sdfg):
         wired = {"_alpha", "_beta"} & set(node.in_connectors)
         if wired or not symbolic.equal_valued(1, node.alpha) or not symbolic.equal_valued(0, node.beta):
-            return "the PBLAS lowering delegates to distr.MatMult, which takes no alpha or beta"
+            return "the PBLAS lowering delegates to dace.distr.MatMult, which takes no alpha or beta"
         return None
 
     @staticmethod
@@ -431,7 +431,7 @@ class ExpandGemvPBLAS(ExpandTransformation):
             lx = np.empty((n // Px,), dtype=_x.dtype)
             dace.comm.BCScatter(_A, lA, (m // Px, n // Py))
             dace.comm.BCScatter(_x, lx, (n // Px, 1))
-            ly = distr.MatMult(lA, lx, (m, n))
+            ly = dace.distr.MatMult(lA, lx, (m, n))
             dace.comm.BCGather(ly, _y, (m // Px, 1))
 
         @dace.program
@@ -440,7 +440,7 @@ class ExpandGemvPBLAS(ExpandTransformation):
             lx = np.empty((m // Px,), dtype=_x.dtype)
             dace.comm.BCScatter(_A, lA, (m // Px, n // Py))
             dace.comm.BCScatter(_x, lx, (m // Px, 1))
-            ly = distr.MatMult(lx, lA, (m, n))
+            ly = dace.distr.MatMult(lx, lA, (m, n))
             dace.comm.BCGather(ly, _y, (n // Px, 1))
 
         # NOTE: The following is done to avoid scalar promotion, which results

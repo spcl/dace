@@ -413,6 +413,16 @@ def test_pblas_expansion_refuses_a_wired_coefficient(kind: str):
         sdfg.expand_library_nodes()
 
 
+@pytest.mark.parametrize("kind", ["gemm", "gemv"])
+def test_pblas_expansion_keeps_unit_coefficients(kind: str):
+    if kind == "gemm":
+        sdfg, state, unused = gemm_program({}, 1, 0, "PBLAS")
+    else:
+        sdfg, state, unused = gemv_program({}, 1, 0, "PBLAS")
+    sdfg.expand_library_nodes()
+    assert any(isinstance(n, dace.nodes.NestedSDFG) for n in state.nodes())
+
+
 def test_gemv_alpha_expression_is_computed_by_a_tasklet():
     sdfg, state, unused = gemv_program({"s": "xs[0]"}, 3 * S + 1, 0, "pure")
     demote(sdfg)
@@ -481,6 +491,7 @@ if __name__ == "__main__":
         test_matmul_runtime_beta_becomes_connector(shapes)
     for kind in ("gemm", "gemv"):
         test_pblas_expansion_refuses_a_wired_coefficient(kind)
+        test_pblas_expansion_keeps_unit_coefficients(kind)
     test_einsum_runtime_coefficients_become_connectors()
     test_matmul_dot_refuses_a_wired_coefficient()
     for implementation in GEMM_BETA_IMPLEMENTATIONS:

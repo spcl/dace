@@ -1444,7 +1444,7 @@ class ExpandGemmPBLAS(ExpandTransformation):
     def unsupported(cls, node, state, sdfg):
         wired = {"_alpha", "_beta"} & set(node.in_connectors)
         if wired or not equal_valued(1, node.alpha) or not equal_valued(0, node.beta):
-            return "the PBLAS lowering delegates to distr.MatMult, which takes no alpha or beta"
+            return "the PBLAS lowering delegates to dace.distr.MatMult, which takes no alpha or beta"
         return None
 
     @staticmethod
@@ -1472,7 +1472,7 @@ class ExpandGemmPBLAS(ExpandTransformation):
             lB = np.empty((K // Px, N // Py), dtype=_b.dtype)
             dace.comm.BCScatter(_a, lA, (M // Px, K // Py))
             dace.comm.BCScatter(_b, lB, (K // Px, N // Py))
-            lC = distr.MatMult(lA, lB, (M, N, K))
+            lC = dace.distr.MatMult(lA, lB, (M, N, K))
             dace.comm.BCGather(lC, _c, (M // Px, N // Py))
 
         return _gemm_pblas.to_sdfg()
