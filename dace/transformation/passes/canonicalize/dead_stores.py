@@ -25,7 +25,7 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_nested_sdfg, propagate_memlets_scope
-from dace.sdfg.sdfg import InterstateEdge, interstate_bound_names
+from dace.sdfg.sdfg import InterstateEdge, interstate_bound_names, memoize_facts
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -2620,7 +2620,8 @@ class EliminateDeadStores(ppl.Pass):
         count = 0
         while True:
             while True:
-                rows = element_liveness(sdfg, peel=self.peel)
+                with memoize_facts(sdfg):
+                    rows = element_liveness(sdfg, peel=self.peel)
                 made = self.apply_one(sdfg, rows)
                 if not made:
                     break
