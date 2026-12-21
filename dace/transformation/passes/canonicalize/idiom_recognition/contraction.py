@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The shared contraction analysis: what a loop or map nest computing a contraction needs.
 
 A loop or map nest computing ``C[out] (+)= prod(A_k[idx_k])`` over a set of summed indices becomes ONE ``Einsum``
@@ -429,9 +430,9 @@ class EinsumSpec(NamedTuple):
     beta: object
     inputs: list[tuple[str, str, subsets.Subset, object]]  # (connector, array, subset, dtype)
     output: tuple[str, str, subsets.Subset, object]  # (connector, array, subset, dtype)
-    #: ``(connector, op, mask)`` for each operand read through ``op`` (``conj``, ``real``, ``imag`` or ``mask``, the
-    #: element where ``mask`` holds, zero elsewhere): a copy prepares it.
-    prepared: tuple[tuple[str, str, str], ...] = ()
+    #: ``(connector, op, mask, mask scalars)`` for each operand read through ``op`` (``conj``, ``real``, ``imag`` or
+    #: ``mask``, the element where ``mask`` holds, zero elsewhere): a copy prepares it.
+    prepared: tuple[tuple[str, str, str, tuple[str, ...]], ...] = ()
 
 
 class TransposeSpec(NamedTuple):
@@ -486,6 +487,8 @@ class Leaf(NamedTuple):
     part: str = ""
     #: The predicate on ``__in`` (the element) under which the element counts, zero elsewhere; empty for none.
     mask: str = ""
+    #: The scalar containers the ``mask`` reads, by connector ``__in_<name>``.
+    mask_scalars: tuple[str, ...] = ()
 
     def op(self) -> str:
         """What the operand copy applies to the element, empty for none."""
@@ -689,8 +692,13 @@ def part_of_tasklet(tasklet: nodes.Tasklet) -> str:
 
 def mask_of_tasklet(tasklet: nodes.Tasklet) -> str:
     """The predicate ``P`` of ``__out = __in if P else 0`` (the element where ``P`` holds, zero elsewhere), else
-    empty."""
-    if list(tasklet.in_connectors) != ["__in"] or tasklet.code.language != dtypes.Language.Python:
+    empty. ``P`` reads scalars through the connectors ``__in_<name>``."""
+    connectors = list(tasklet.in_connectors)
+    if (
+        "__in" not in connectors
+        or any(not c.startswith("__in_") for c in connectors if c != "__in")
+        or tasklet.code.language != dtypes.Language.Python
+    ):
         return ""
     code = tasklet.code.code
     if not isinstance(code, list) or len(code) != 1 or not isinstance(code[0], ast.Assign):
@@ -762,15 +770,28 @@ def resolve_part(state: SDFGState, sdfg: SDFG, tasklet: nodes.Tasklet, visited: 
     if tasklet in visited or state.out_degree(tasklet) != 1:
         return None
     edges = value_edges(state.in_edges(tasklet))
-    if len(edges) != 1:
+    elements = [edge for edge in edges if not edge.dst_conn.startswith("__in_")]
+    if len(elements) != 1:
         return None
+    scalars = []
+    for edge in edges:
+        if edge is elements[0]:
+            continue
+        origin = state.memlet_path(edge)[0].src
+        if not isinstance(origin, nodes.AccessNode) or edge.dst_conn != f"__in_{origin.data}":
+            return None
+        desc = sdfg.arrays[origin.data]
+        if not isinstance(desc, data.Scalar) or desc.transient or state.in_degree(origin) != 0:
+            return None
+        visited[origin] = None
+        scalars.append(origin.data)
     visited[tasklet] = None
-    leaf = resolve(state, sdfg, edges[0], visited)
+    leaf = resolve(state, sdfg, elements[0], visited)
     mask = mask_of_tasklet(tasklet)
     # The part of a masked element is the masked part: ``re(merge(c, 0, P)) = merge(re(c), 0, P)``
     if not isinstance(leaf, Leaf) or leaf.conjugate or leaf.part or (leaf.mask and mask):
         return None
-    return leaf._replace(part=part_of_tasklet(tasklet), mask=mask or leaf.mask)
+    return leaf._replace(part=part_of_tasklet(tasklet), mask=mask or leaf.mask, mask_scalars=tuple(scalars))
 
 
 def resolve_conjugate(
@@ -1121,7 +1142,7 @@ def summand_einsum(
     # Connector names are chosen so SORTED order is operand order: the ``Einsum``
     # expansion feeds ``*sorted(inputs)`` to the contraction, so the two must agree.
     inputs = [(f"_ein{i:02d}", t.array, axis_subset(t.idx, axes, t.offsets), None) for i, t in enumerate(tensors)]
-    prepared = tuple((f"_ein{i:02d}", t.op(), t.mask) for i, t in enumerate(tensors) if t.op())
+    prepared = tuple((f"_ein{i:02d}", t.op(), t.mask, t.mask_scalars) for i, t in enumerate(tensors) if t.op())
     if coeffs:
         inputs.append(("_alpha", coeffs[0].array, axis_subset(coeffs[0].idx, axes, coeffs[0].offsets), None))
     return EinsumSpec(einsum_str, value.coeff, beta, inputs, output, prepared)

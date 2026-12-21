@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lift contraction nests to library nodes, one family row at a time.
 
 A loop or map nest computing ``C[out] (+)= prod(A_k[idx_k])`` over summed indices becomes one library node;
@@ -678,7 +679,12 @@ def operand_code(op: str, mask: str) -> str:
 
 @explicit_cf_compatible
 def prepared_copy(
-    state: SDFGState, source: nodes.AccessNode, subset: subsets.Range, op: str, mask: str = ""
+    state: SDFGState,
+    source: nodes.AccessNode,
+    subset: subsets.Range,
+    op: str,
+    mask: str = "",
+    mask_scalars: tuple[str, ...] = (),
 ) -> tuple[nodes.AccessNode, subsets.Range]:
     """A transient holding ``op`` (``conj``, ``real`` or ``imag``) of ``source[subset]``, written by one elementwise
     map in ``state``, and its whole range: the operand is prepared once, in ``O(size)``, before the contraction reads it."""
@@ -702,7 +708,8 @@ def prepared_copy(
     state.add_mapped_tasklet(
         f"{name}_map",
         ranges,
-        {"__in": Memlet(data=source.data, subset=point)},
+        {"__in": Memlet(data=source.data, subset=point)}
+        | {f"__in_{scalar}": Memlet(f"{scalar}[0]") for scalar in mask_scalars},
         operand_code(op, mask),
         {"__out": Memlet(f"{name}[{', '.join(params)}]")},
         external_edges=True,
@@ -1767,9 +1774,9 @@ class LiftContractions(ppl.Pass):
         inputs = []
         for conn, array, subset, dtype in spec.inputs:
             source, read = state.add_read(array), copy.deepcopy(subset)
-            for prepared_conn, op, mask in spec.prepared:
+            for prepared_conn, op, mask, mask_scalars in spec.prepared:
                 if prepared_conn == conn:
-                    source, read = prepared_copy(state, source, subset, op, mask)
+                    source, read = prepared_copy(state, source, subset, op, mask, mask_scalars)
             inputs.append((conn, dtype, source, None, Memlet(data=source.data, subset=read)))
         out_conn, out_array, out_subset, out_dtype = spec.output
         output = (

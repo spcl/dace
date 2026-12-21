@@ -11,7 +11,7 @@ import copy
 import enum
 import re
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -1701,9 +1701,22 @@ def hoistable_at(
     return cand
 
 
+def splittable_maps(
+    sdfg: SDFG, require_full_hoist: bool, target: nodes.MapEntry | None
+) -> Iterator[tuple[SDFGState, nodes.MapEntry]]:
+    """The maps whose guards hoist, alone or together (:func:`equal_guards_at`): the state is split around them."""
+    for st, me, *guard in hoist_candidates(sdfg, False, require_full_hoist, target):
+        yield st, me
+    for nested in sdfg.all_sdfgs_recursive():
+        for st in nested.states():
+            for me in [n for n in st.nodes() if isinstance(n, nodes.MapEntry) and (target is None or n is target)]:
+                if equal_guards_at(st, me) is not None:
+                    yield st, me
+
+
 def split_map_producers(sdfg: SDFG, require_full_hoist: bool = False, target: nodes.MapEntry | None = None) -> bool:
     """Split producer dataflow off a hoistable single-map state."""
-    for st, me, *guard in hoist_candidates(sdfg, False, require_full_hoist, target):
+    for st, me in splittable_maps(sdfg, require_full_hoist, target):
         if st.entry_node(me) is not None:
             continue
         top = [n for n in st.nodes() if st.entry_node(n) is None]
@@ -1722,7 +1735,7 @@ def split_map_producers(sdfg: SDFG, require_full_hoist: bool = False, target: no
 
 def split_off_first_map(sdfg: SDFG, require_full_hoist: bool = False, target: nodes.MapEntry | None = None) -> bool:
     """Split a hoistable map with its reads into its own state."""
-    for st, me, *guard in hoist_candidates(sdfg, False, require_full_hoist, target):
+    for st, me in splittable_maps(sdfg, require_full_hoist, target):
         if st.entry_node(me) is not None:
             continue
         top_maps = [n for n in st.nodes() if isinstance(n, nodes.MapEntry) and st.entry_node(n) is None]

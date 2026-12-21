@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 import dataclasses
 import itertools
@@ -959,6 +960,16 @@ def conflicting_accesses(
     return False
 
 
+def relays_ordering(state: dace.SDFGState, node: nodes.Node, second_map_entry: nodes.MapEntry) -> bool:
+    """Whether ``node`` is an access that only the second Map reads and nothing but ordering edges write."""
+    return (
+        isinstance(node, nodes.AccessNode)
+        and state.out_degree(node) > 0
+        and all(e.dst is second_map_entry for e in state.out_edges(node))
+        and all(e.data.is_empty() for e in state.in_edges(node))
+    )
+
+
 def find_happens_before_connection(
     state: dace.SDFGState,
     first_map_entry: nodes.MapEntry,
@@ -1011,6 +1022,9 @@ def find_happens_before_connection(
     ordering_edges: list[graph.MultiConnectorEdge[dace.Memlet]] = []
     for edge in state.edges():
         if edge.data is None or not edge.data.is_empty():
+            continue
+        if edge.src is first_map_exit and relays_ordering(state, edge.dst, second_map_entry):
+            ordering_edges.append(edge)  # ``exit -> a -> entry``: the read of ``a`` only waits for the first Map
             continue
         if edge.dst is not second_map_entry:
             continue
