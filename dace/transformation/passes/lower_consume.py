@@ -212,12 +212,11 @@ def lower_consume(sdfg: SDFG, state: SDFGState, entry: nodes.ConsumeEntry) -> no
         debuginfo=consume.debuginfo,
     )
     pe_map.instrument = consume.instrument
-    if consume.schedule in (dtypes.ScheduleType.Default, dtypes.ScheduleType.CPU_Multicore):
+    if consume.schedule == dtypes.ScheduleType.CPU_Multicore:
         # One PE per thread, like a thread per PE, so every PE polls the queue at once
-        pe_map.omp_schedule = dtypes.OMPScheduleType.Static
-        pe_map.omp_chunk_size = 1
+        pe_map.schedule = consume.schedule.replace(schedule=dtypes.OMPScheduleType.Static, chunk_size=1)
         if consume.num_pes.is_Integer:
-            pe_map.omp_num_threads = int(consume.num_pes)
+            pe_map.schedule = pe_map.schedule.replace(num_threads=int(consume.num_pes))
     map_entry = nodes.MapEntry(pe_map)
     map_exit = nodes.MapExit(pe_map)
     state.add_nodes_from([map_entry, map_exit])

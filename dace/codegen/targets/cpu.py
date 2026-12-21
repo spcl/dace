@@ -2254,29 +2254,30 @@ class CPUCodeGen(TargetCodeGenerator):
             elif node.map.schedule == dtypes.ScheduleType.CPU_Persistent:
                 map_header += "#pragma omp parallel"
 
-            # OpenMP schedule properties
+            # OpenMP schedule attributes
+            omp = node.map.schedule
             if not in_persistent:
-                if node.map.omp_schedule != dtypes.OMPScheduleType.Default:
+                if omp == dtypes.ScheduleType.CPU_Multicore and omp.schedule != dtypes.OMPScheduleType.Default:
                     schedule = " schedule("
-                    if node.map.omp_schedule == dtypes.OMPScheduleType.Static:
+                    if omp.schedule == dtypes.OMPScheduleType.Static:
                         schedule += "static"
-                    elif node.map.omp_schedule == dtypes.OMPScheduleType.Dynamic:
+                    elif omp.schedule == dtypes.OMPScheduleType.Dynamic:
                         schedule += "dynamic"
-                    elif node.map.omp_schedule == dtypes.OMPScheduleType.Guided:
+                    elif omp.schedule == dtypes.OMPScheduleType.Guided:
                         schedule += "guided"
                     else:
                         raise ValueError("Unknown OpenMP schedule type")
-                    if node.map.omp_chunk_size > 0:
-                        schedule += f", {node.map.omp_chunk_size}"
+                    if omp.chunk_size > 0:
+                        schedule += f", {omp.chunk_size}"
                     schedule += ")"
                     map_header += schedule
 
-                if node.map.omp_num_threads > 0:
-                    map_header += f" num_threads({node.map.omp_num_threads})"
+                if omp.num_threads > 0:
+                    map_header += f" num_threads({omp.num_threads})"
 
-            # OpenMP nested loop properties
-            if node.map.schedule == dtypes.ScheduleType.CPU_Multicore and node.map.collapse > 1:
-                map_header += " collapse(%d)" % node.map.collapse
+            # OpenMP nested loop attributes
+            if omp == dtypes.ScheduleType.CPU_Multicore and omp.collapse > 1:
+                map_header += " collapse(%d)" % omp.collapse
 
         if node.map.unroll:
             if node.map.schedule in (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent):

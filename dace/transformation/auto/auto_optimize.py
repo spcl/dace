@@ -681,7 +681,7 @@ def auto_optimize(
         # Set OMP collapse property to map length
         if isinstance(node, nodes.MapEntry):
             # FORNOW: Leave out
-            # node.map.collapse = len(node.map.range)
+            # node.map.schedule = node.map.schedule.replace(collapse=len(node.map.range))
             pass
 
     # Set all library nodes to expand to fast library calls

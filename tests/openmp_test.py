@@ -40,9 +40,9 @@ def test_lack_of_omp_props():
             break
 
     json = sdfg.to_json()
-    assert not key_exists(json, "omp_num_threads")
-    assert not key_exists(json, "omp_schedule")
-    assert not key_exists(json, "omp_chunk_size")
+    assert not key_exists(json, "num_threads")
+    assert not key_exists(json, "chunk_size")
+    assert not key_exists(json, "collapse")
 
 
 def test_omp_props():
@@ -60,22 +60,32 @@ def test_omp_props():
     code = sdfg.generate_code()[0].clean_code
     assert "#pragma omp parallel for" in code
 
-    mapnode.omp_num_threads = 10
+    mapnode.schedule = mapnode.schedule.replace(num_threads=10)
     code = sdfg.generate_code()[0].clean_code
     assert "#pragma omp parallel for num_threads(10)" in code
 
-    mapnode.omp_schedule = dtypes.OMPScheduleType.Guided
+    mapnode.schedule = mapnode.schedule.replace(schedule=dtypes.OMPScheduleType.Guided)
     code = sdfg.generate_code()[0].clean_code
     assert "#pragma omp parallel for schedule(guided) num_threads(10)" in code
 
-    mapnode.omp_chunk_size = 5
+    mapnode.schedule = mapnode.schedule.replace(chunk_size=5)
     code = sdfg.generate_code()[0].clean_code
     assert "#pragma omp parallel for schedule(guided, 5) num_threads(10)" in code
 
+    # Assigning the bare schedule kind keeps the attributes
+    mapnode.schedule = dtypes.ScheduleType.CPU_Multicore
+    assert mapnode.schedule.chunk_size == 5
+
     json = sdfg.to_json()
-    assert key_exists(json, "omp_num_threads")
-    assert key_exists(json, "omp_schedule")
-    assert key_exists(json, "omp_chunk_size")
+    assert key_exists(json, "num_threads")
+    assert key_exists(json, "chunk_size")
+
+    # The attributes survive a round trip through JSON
+    reloaded = dace.SDFG.from_json(json)
+    entry = next(n for n, _ in reloaded.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+    assert entry.map.schedule == dtypes.ScheduleType.CPU_Multicore(
+        num_threads=10, schedule=dtypes.OMPScheduleType.Guided, chunk_size=5
+    )
 
 
 def test_omp_parallel():
@@ -87,7 +97,7 @@ def test_omp_parallel():
 
     sdfg = tester.to_sdfg()
     me = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry))
-    me.map.omp_num_threads = 2
+    me.map.schedule = dace.ScheduleType.CPU_Persistent(num_threads=2)
 
     code = sdfg.generate_code()[0].clean_code
     assert "#pragma omp parallel num_threads(2)" in code
@@ -130,7 +140,7 @@ def test_omp_get_tid():
 
     sdfg = tester.to_sdfg()
     me = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry))
-    me.map.omp_num_threads = 2
+    me.map.schedule = dace.ScheduleType.CPU_Persistent(num_threads=2)
 
     code = sdfg.generate_code()[0].clean_code
     assert "#pragma omp parallel num_threads(2)" in code
@@ -169,7 +179,7 @@ def test_omp_get_ntid():
     assert "omp_get_num_threads()" in code
 
     me = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry))
-    me.map.omp_num_threads = 3
+    me.map.schedule = dace.ScheduleType.CPU_Persistent(num_threads=3)
 
     a = np.zeros([1], dtype=np.int64)
     sdfg(a, __omp_num_threads=1)  # Feed in some other value

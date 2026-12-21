@@ -223,12 +223,12 @@ def test_collapse_is_clamped_to_the_remaining_dimensions():
         external_edges=True,
     )
     entry = next(n for n in state.nodes() if isinstance(n, dace.nodes.MapEntry))
-    entry.map.collapse = 2
+    entry.map.schedule = dace.ScheduleType.CPU_Multicore(collapse=2)
 
     assert sdfg.apply_transformations(MapExpansion) == 1
     for node in state.nodes():
         if isinstance(node, dace.nodes.MapEntry):
-            assert node.map.collapse <= len(node.map.params)
+            assert node.map.schedule.attributes().get("collapse", 1) <= len(node.map.params)
     assert "collapse(2)" not in sdfg.generate_code()[0].clean_code
 
     a = np.random.rand(16, 16)

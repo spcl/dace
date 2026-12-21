@@ -128,13 +128,12 @@ def optimize_for_cpu(sdfg: dace.SDFG, m: int, n: int, k: int):
     find_map_by_param(sdfg, "tile_k").map.schedule = dace.ScheduleType.Sequential
 
     # Collapse maps for more parallelism
-    find_map_by_param(sdfg, "o0").map.collapse = 2
+    find_map_by_param(sdfg, "o0").map.schedule = dace.ScheduleType.CPU_Multicore(collapse=2)
     tile_i = find_map_by_param(sdfg, "tile_i")
     tile_j = find_map_by_param(sdfg, "tile_j")
     MapCollapse.apply_to(sdfg, outer_map_entry=tile_i, inner_map_entry=tile_j)
     tile_ij = find_map_by_param(sdfg, "tile_i")  # Find newly created map
-    tile_ij.map.schedule = dace.ScheduleType.CPU_Multicore
-    tile_ij.map.collapse = 2
+    tile_ij.map.schedule = dace.ScheduleType.CPU_Multicore(collapse=2)
 
 
 def optimize_for_gpu(sdfg: dace.SDFG, m: int, n: int, k: int):

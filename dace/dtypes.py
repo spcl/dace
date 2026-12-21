@@ -88,8 +88,38 @@ class ScheduleType(ExtensibleAttributeEnum):
     Default = auto()  #: Scope-default parallel schedule
     Sequential = auto()  #: Sequential code (single-thread)
     MPI = auto()  #: MPI processes
-    CPU_Multicore = auto()  #: OpenMP parallel for loop
-    CPU_Persistent = auto()  #: OpenMP parallel region
+
+    @dataclass(frozen=True)
+    class CPU_Multicore:
+        """
+        OpenMP parallel for loop.
+
+        ``ScheduleType.CPU_Multicore`` is a template that compares equal to every instance, so it can be used as
+        before; instantiate it to configure the loop, e.g., ``ScheduleType.CPU_Multicore(num_threads=4)``. Inside a
+        ``CPU_Persistent`` region, the loop is shared among the threads of that region, and only ``collapse`` applies.
+        """
+
+        #: Number of OpenMP threads executing the map, or 0 for the OpenMP default.
+        num_threads: int = 0
+        #: OpenMP schedule of the iterations (``static``, ``dynamic`` or ``guided``).
+        schedule: OMPScheduleType = OMPScheduleType.Default
+        #: OpenMP schedule chunk size, or 0 for the OpenMP default.
+        chunk_size: int = 0
+        #: Number of (outermost) map dimensions to collapse into the parallel range.
+        collapse: int = 1
+
+    @dataclass(frozen=True)
+    class CPU_Persistent:
+        """
+        OpenMP parallel region.
+
+        ``ScheduleType.CPU_Persistent`` is a template that compares equal to every instance, so it can be used as
+        before; instantiate it to configure the region, e.g., ``ScheduleType.CPU_Persistent(num_threads=4)``.
+        """
+
+        #: Number of OpenMP threads executing the region, or 0 for the OpenMP default.
+        num_threads: int = 0
+
     SVE_Map = auto()  #: Arm SVE
 
     GPU_Device = auto()  #: Kernel
