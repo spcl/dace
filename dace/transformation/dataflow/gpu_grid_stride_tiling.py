@@ -137,9 +137,6 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
         tile_o_exit = nodes.MapExit(tile_o_map)
         tile_i_exit = nodes.MapExit(tile_i_map)
 
-        # Set block size
-        tile_i_entry.map.gpu_block_size = [self.block_dim, 1, 1]
-
         # Update Range and ScheduleType of the maps
         o_entry.map.range = subsets.Range([o_range_new])
         o_entry.map.schedule = dtypes.ScheduleType.Sequential

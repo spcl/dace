@@ -94,7 +94,7 @@ class KernelDimensions:
     extra_grid_dims: list[symbolic.SymbolicType]
     #: Per nested ``GPU_Device`` map, the offset of its range within the extra grid dimensions.
     extra_dim_offsets: dict[nodes.Map, list[symbolic.SymbolicType]]
-    #: The block sizes of ``gpu_block_size`` and of the thread-block maps, if they differ.
+    #: The block sizes of the kernel schedule's ``block_size`` and of the thread-block maps, if they differ.
     detected_block_sizes: list[list[symbolic.SymbolicType]]
     #: Whether the block size fell back to ``compiler.cuda.default_block_size``.
     default_block_size: bool
@@ -170,10 +170,10 @@ def kernel_dimensions(kernel_entry: nodes.MapEntry, subgraph: SDFGState | StateS
         (tbmap, sym_map) for tbmap, sym_map in sub_maps if tbmap.schedule == dtypes.ScheduleType.GPU_ThreadBlock
     ]
 
-    # Map thread-block size override (copied: the map's property is not modified)
+    # Thread-block size given in the kernel schedule (copied as a list, to complete and linearize below)
     block_size = None
-    if kernel_map.gpu_block_size is not None:
-        block_size = list(kernel_map.gpu_block_size)
+    if kernel_map.schedule.block_size is not None:
+        block_size = list(kernel_map.schedule.block_size)
         # Complement to three dimensions
         block_size += [1] * (3 - len(block_size))
         # Linearize (flatten) rest of dimensions to third

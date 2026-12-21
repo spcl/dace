@@ -81,6 +81,31 @@ class OMPScheduleType(Enum):
     Guided = auto()  #: Guided schedule
 
 
+@dataclass(frozen=True)
+class GPUKernelAttributes:
+    """
+    The attributes of a GPU kernel launch, which every kernel schedule (``GPU_Device`` and ``GPU_Persistent``) has.
+    Use :func:`kernel_attributes` to carry them from one kernel schedule to another.
+    """
+
+    #: Thread-block size ``(x, y, z)``. If None, the size of the thread-block maps of the kernel, or else the
+    #: ``compiler.cuda.default_block_size`` configuration entry.
+    block_size: tuple[int, ...] | None = None
+    #: Launch bounds of the kernel: -1 disables the statement, 0 enables it if the block size is not symbolic, and any
+    #: other value (including tuples) sets it explicitly.
+    launch_bounds: str = "0"
+    #: Minimum number of warps per execution unit, given in the launch bounds (0 to omit).
+    min_warps_per_eu: int = 0
+    #: Maximum number of registers per thread (0 for no limit). Replaces the launch bounds if set.
+    maxnreg: int = 0
+
+    def __post_init__(self):
+        # A frozen dataclass sets its fields through ``object.__setattr__``. JSON stores a tuple as a list.
+        if self.block_size is not None:
+            object.__setattr__(self, "block_size", tuple(int(size) for size in self.block_size))
+        object.__setattr__(self, "launch_bounds", str(self.launch_bounds))
+
+
 @undefined_safe_enum
 class ScheduleType(ExtensibleAttributeEnum):
     """Available map schedule types in the SDFG."""
@@ -122,10 +147,54 @@ class ScheduleType(ExtensibleAttributeEnum):
 
     SVE_Map = auto()  #: Arm SVE
 
-    GPU_Device = auto()  #: Kernel
-    GPU_ThreadBlock = auto()  #: Thread-block code
+    @dataclass(frozen=True)
+    class GPU_Device(GPUKernelAttributes):
+        """
+        GPU kernel, whose grid spans the iterations of the map.
+
+        ``ScheduleType.GPU_Device`` is a template that compares equal to every instance, so it can be used as before;
+        instantiate it to configure the kernel, e.g., ``ScheduleType.GPU_Device(block_size=(128, 1, 1))``.
+        """
+
+        #: Run the map in strides of the grid: as many thread blocks as fit on the device at once loop over the
+        #: iterations, so that the range is independent of the grid size (it may be larger, or depend on data). Lowered
+        #: before code generation into a ``GPU_Persistent`` map (see ``LowerStridedGPUMaps``).
+        grid_strided: bool = False
+        #: Allow the thread blocks of this kernel to be distributed over the chiplets of the GPU (see the
+        #: ``compiler.cuda.chiplet_number`` configuration entry).
+        chiplet_distribution: bool = True
+
+    @dataclass(frozen=True)
+    class GPU_ThreadBlock:
+        """
+        Thread-block code.
+
+        ``ScheduleType.GPU_ThreadBlock`` is a template that compares equal to every instance, so it can be used as
+        before; instantiate it to configure the map, e.g., ``ScheduleType.GPU_ThreadBlock(strided=True)``.
+        """
+
+        #: Run the map in strides of the thread block: each thread loops over the iterations ``thread, thread + block
+        #: size, ...``, so that the range is independent of the block size (it may be larger, or depend on data).
+        #: Lowered before code generation (see ``LowerStridedGPUMaps``).
+        strided: bool = False
+
     GPU_ThreadBlock_Dynamic = auto()  #: Allows rescheduling work within a block
-    GPU_Persistent = auto()
+
+    @dataclass(frozen=True)
+    class GPU_Persistent(GPUKernelAttributes):
+        """
+        Persistent GPU kernel, whose grid is sized by the device rather than by the map, and which may synchronize it.
+
+        ``ScheduleType.GPU_Persistent`` is a template that compares equal to every instance, so it can be used as
+        before; instantiate it to configure the kernel, e.g., ``ScheduleType.GPU_Persistent(blocks_per_sm=4)``.
+        """
+
+        #: Fraction of the multiprocessors (SMs) of the device that the grid uses, ``0 < sm_fraction <= 1``. Rounded
+        #: up to a whole number of multiprocessors.
+        sm_fraction: float = 1.0
+        #: Thread blocks per multiprocessor used. If None, as many as fit at once (by the occupancy of the kernel). It
+        #: is up to the user to check that a given number of thread blocks fits, which a grid barrier requires.
+        blocks_per_sm: int | None = 2
 
     Snitch = auto()
     Snitch_Multicore = auto()
@@ -140,6 +209,22 @@ GPU_KERNEL_SCHEDULES = [
     ScheduleType.GPU_Device,
     ScheduleType.GPU_Persistent,
 ]
+
+
+def kernel_attributes(schedule: ScheduleType) -> dict[str, Any]:
+    """
+    The kernel launch attributes (:class:`GPUKernelAttributes`) of a GPU kernel schedule, by name, to carry them over
+    to another kernel schedule, e.g., ``ScheduleType.GPU_Persistent(**kernel_attributes(device_schedule))``.
+
+    :param schedule: A kernel schedule (one of ``GPU_KERNEL_SCHEDULES``).
+    :return: A new dictionary of the attributes that every kernel schedule has.
+    :raises ValueError: If ``schedule`` is not a GPU kernel schedule.
+    """
+    if schedule not in GPU_KERNEL_SCHEDULES:
+        raise ValueError(f"{schedule} is not a GPU kernel schedule")
+    names = GPUKernelAttributes.__dataclass_fields__.keys()
+    return {name: value for name, value in schedule.attributes().items() if name in names}
+
 
 # Coarsest first
 GPU_THREAD_SCHEDULES = [

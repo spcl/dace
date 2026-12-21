@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""GPU maps that run in strides of the thread block or of the grid (``Map.gpu_grid_strided``)."""
+"""GPU maps that run in strides of the thread block or of the grid (``GPU_ThreadBlock(strided=True)`` and
+``GPU_Device(grid_strided=True)``)."""
 
 import numpy as np
 import pytest
@@ -19,15 +20,18 @@ def _to_gpu(sdfg: dace.SDFG, kernel_params: list[str], block_size: list[int] | N
             desc.storage = dace.StorageType.GPU_Global
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.params == kernel_params:
-            node.map.schedule = dace.ScheduleType.GPU_Device
-            node.map.gpu_block_size = block_size
+            node.map.schedule = dace.ScheduleType.GPU_Device(block_size=block_size)
 
 
 def _mark_strided(sdfg: dace.SDFG, params: list[str]):
     marked = 0
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.params == params:
-            node.map.gpu_grid_strided = True
+            schedule = node.map.schedule
+            if schedule == dace.ScheduleType.GPU_Device:
+                node.map.schedule = schedule.replace(grid_strided=True)
+            else:
+                node.map.schedule = schedule.replace(strided=True)
             marked += 1
     assert marked > 0
 
@@ -219,10 +223,13 @@ def test_grid_strided_map():
 
 
 def test_strided_map_outside_gpu_raises():
+    """Only device and thread-block maps run in strides: other schedules have no such attribute."""
     sdfg = axpy.to_sdfg(simplify=True)
-    _mark_strided(sdfg, ["i"])  # A CPU map
-    with pytest.raises(ValueError, match="neither a thread-block nor a device map"):
-        dace.transformation.passes.gpu_strided_maps.LowerStridedGPUMaps().apply_pass(sdfg, {})
+    entry = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry))  # A CPU map
+    with pytest.raises(TypeError):
+        entry.map.schedule = entry.map.schedule.replace(strided=True)
+    with pytest.warns(DeprecationWarning), pytest.raises(ValueError, match="GPU_Device"):
+        entry.map.gpu_grid_strided = True
 
 
 if __name__ == "__main__":

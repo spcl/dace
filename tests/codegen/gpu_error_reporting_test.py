@@ -31,7 +31,7 @@ def build_doubler():
     for state in sdfg.states():
         for node in state.nodes():
             if isinstance(node, dace.sdfg.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device:
-                node.map.gpu_block_size = [64, 1, 1]
+                node.map.schedule = node.map.schedule.replace(block_size=[64, 1, 1])
     return sdfg.compile()
 
 

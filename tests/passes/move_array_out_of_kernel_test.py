@@ -433,7 +433,7 @@ def kernel_with_scratch_below_a_nested_sdfg(storage=GLOBAL) -> dace.SDFG:
     sdfg.add_array("out", [NX, NZ], dace.float64, storage=GLOBAL)
     state = sdfg.add_state("grid", is_start_block=True)
     entry, exit_node = state.add_map("kernel", dict(i="0:NX"), schedule=GPU_DEVICE)
-    entry.map.gpu_block_size = [32, 1, 1]
+    entry.map.schedule = entry.map.schedule.replace(block_size=[32, 1, 1])
     nsdfg = state.add_nested_sdfg(body, {"a": None}, {"out": None}, symbol_mapping=mapping)
     state.add_memlet_path(state.add_read("a"), entry, nsdfg, dst_conn="a", memlet=dace.Memlet("a[0:NX, 0:NZ]"))
     state.add_memlet_path(
@@ -577,7 +577,7 @@ def kernel_over_k_beside_a_nested_k_loop() -> dace.SDFG:
 
     scratch = sdfg.add_state("scratch", is_start_block=True)
     entry, exit_node = scratch.add_map("kernel_k", dict(k="0:NZ"), schedule=GPU_DEVICE)
-    entry.map.gpu_block_size = [32, 1, 1]
+    entry.map.schedule = entry.map.schedule.replace(block_size=[32, 1, 1])
     snode = scratch.add_nested_sdfg(scratch_body, {"a": None}, {"mid": None}, symbol_mapping=dict(k="k", NX=NX, NZ=NZ))
     scratch.add_memlet_path(scratch.add_read("a"), entry, snode, dst_conn="a", memlet=dace.Memlet("a[0:NX, 0:NZ]"))
     scratch.add_memlet_path(
@@ -586,7 +586,7 @@ def kernel_over_k_beside_a_nested_k_loop() -> dace.SDFG:
 
     sweep_state = sdfg.add_state_after(scratch, "sweep")
     sentry, sexit = sweep_state.add_map("kernel_i", dict(i="0:NX"), schedule=GPU_DEVICE)
-    sentry.map.gpu_block_size = [32, 1, 1]
+    sentry.map.schedule = sentry.map.schedule.replace(block_size=[32, 1, 1])
     wnode = sweep_state.add_nested_sdfg(sweep, {"mid": None}, {"out": None}, symbol_mapping=dict(i="i", NX=NX, NZ=NZ))
     sweep_state.add_memlet_path(
         sweep_state.add_read("mid"), sentry, wnode, dst_conn="mid", memlet=dace.Memlet("mid[0:NX, 0:NZ]")
@@ -640,7 +640,7 @@ def kernel_with_interstate_buffer_read() -> dace.SDFG:
     sdfg.add_array("out", [NX], dace.float64, storage=GLOBAL)
     state = sdfg.add_state("body", is_start_block=True)
     entry, exit_node = state.add_map("grid", dict(i="0:NX"), schedule=GPU_DEVICE)
-    entry.map.gpu_block_size = [32, 1, 1]
+    entry.map.schedule = entry.map.schedule.replace(block_size=[32, 1, 1])
     nsdfg = state.add_nested_sdfg(inner, {"a": None}, {"out": None}, symbol_mapping=dict(i="i", NX=NX, NZ=NZ))
     state.add_memlet_path(state.add_read("a"), entry, nsdfg, dst_conn="a", memlet=dace.Memlet("a[0:NX, 0:NZ]"))
     state.add_memlet_path(nsdfg, exit_node, state.add_write("out"), src_conn="out", memlet=dace.Memlet("out[0:NX]"))
@@ -779,7 +779,7 @@ def kernel_with_accumulator(rows: int = ROWS) -> dace.SDFG:
     sdfg.add_transient("acc", [1], dace.float64, storage=GLOBAL)
     state = sdfg.add_state("s")
     kernel_entry, kernel_exit = state.add_map("kernel", dict(i=f"0:{rows}"), schedule=GPU_DEVICE)
-    kernel_entry.map.gpu_block_size = [32, 1, 1]
+    kernel_entry.map.schedule = kernel_entry.map.schedule.replace(block_size=[32, 1, 1])
     row_entry, row_exit = state.add_map("row", dict(j=f"0:{COLS}"), schedule=SEQUENTIAL)
 
     init = state.add_tasklet("init", {}, {"o": None}, "o = 0.0")
@@ -905,7 +905,8 @@ def test_a_symbolic_per_thread_array_is_moved_out_of_any_kernel(schedule):
 
 def flat_symbolic_scratch() -> dace.SDFG:
     sdfg = kernel_with_internal_transient((NX,), REGISTER)
-    next(n for n in sdfg.start_state.nodes() if isinstance(n, dace.nodes.MapEntry)).map.gpu_block_size = [32, 1, 1]
+    entry = next(n for n in sdfg.start_state.nodes() if isinstance(n, dace.nodes.MapEntry))
+    entry.map.schedule = entry.map.schedule.replace(block_size=(32, 1, 1))
     return sdfg
 
 

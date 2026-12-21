@@ -30,16 +30,41 @@ def test_same_kind_template_keeps_attributes():
         m.schedule = "CPU_Multicore"
 
 
-@pytest.mark.parametrize(
-    "name, value, schedule, attribute",
-    [
-        ("omp_num_threads", 3, dtypes.ScheduleType.CPU_Multicore, "num_threads"),
-        ("omp_num_threads", 3, dtypes.ScheduleType.CPU_Persistent, "num_threads"),
-        ("omp_schedule", dtypes.OMPScheduleType.Dynamic, dtypes.ScheduleType.CPU_Multicore, "schedule"),
-        ("omp_chunk_size", 7, dtypes.ScheduleType.CPU_Multicore, "chunk_size"),
-        ("collapse", 2, dtypes.ScheduleType.CPU_Multicore, "collapse"),
-    ],
-)
+S = dtypes.ScheduleType
+
+#: Each deprecated map property, with a value to set, a schedule that has it and the name of the attribute there
+ALIASES = [
+    ("omp_num_threads", 3, S.CPU_Multicore, "num_threads"),
+    ("omp_num_threads", 3, S.CPU_Persistent, "num_threads"),
+    ("omp_schedule", dtypes.OMPScheduleType.Dynamic, S.CPU_Multicore, "schedule"),
+    ("omp_chunk_size", 7, S.CPU_Multicore, "chunk_size"),
+    ("collapse", 2, S.CPU_Multicore, "collapse"),
+    ("gpu_block_size", (64, 2, 1), S.GPU_Device, "block_size"),
+    ("gpu_block_size", (64, 2, 1), S.GPU_Persistent, "block_size"),
+    ("gpu_launch_bounds", "-1", S.GPU_Device, "launch_bounds"),
+    ("gpu_min_warps_per_eu", 4, S.GPU_Persistent, "min_warps_per_eu"),
+    ("gpu_maxnreg", 64, S.GPU_Device, "maxnreg"),
+    ("gpu_grid_strided", True, S.GPU_Device, "grid_strided"),
+    ("gpu_grid_strided", True, S.GPU_ThreadBlock, "strided"),
+    ("allow_chiplet_threadblock_distribution", False, S.GPU_Device, "chiplet_distribution"),
+]
+
+#: Each deprecated map property, with the value it reads as on other schedules and the schedule its error names
+DEFAULTS = [
+    ("omp_num_threads", 0, "CPU_Multicore"),
+    ("omp_schedule", dtypes.OMPScheduleType.Default, "CPU_Multicore"),
+    ("omp_chunk_size", 0, "CPU_Multicore"),
+    ("collapse", 1, "CPU_Multicore"),
+    ("gpu_block_size", None, "GPU_Device"),
+    ("gpu_launch_bounds", "0", "GPU_Device"),
+    ("gpu_min_warps_per_eu", 0, "GPU_Device"),
+    ("gpu_maxnreg", 0, "GPU_Device"),
+    ("gpu_grid_strided", False, "GPU_Device"),
+    ("allow_chiplet_threadblock_distribution", True, "GPU_Device"),
+]
+
+
+@pytest.mark.parametrize("name, value, schedule, attribute", ALIASES)
 def test_deprecated_alias_forwards(name: str, value, schedule: dtypes.ScheduleType, attribute: str):
     """Each deprecated map property warns and reads or replaces the attribute of the schedule, on the map and on its
     entry and exit nodes."""
@@ -54,18 +79,55 @@ def test_deprecated_alias_forwards(name: str, value, schedule: dtypes.ScheduleTy
             assert getattr(node, name) == value
 
 
-@pytest.mark.parametrize(
-    "name, default",
-    [("omp_num_threads", 0), ("omp_schedule", dtypes.OMPScheduleType.Default), ("omp_chunk_size", 0), ("collapse", 1)],
-)
-def test_deprecated_alias_on_other_schedule(name: str, default):
+@pytest.mark.parametrize("name, default, schedule_name", DEFAULTS)
+def test_deprecated_alias_on_other_schedule(name: str, default, schedule_name: str):
     """On a schedule without the attribute, a deprecated map property reads as its former default, and setting it
     raises instead of dropping the value."""
     m = _map(dtypes.ScheduleType.Sequential)
     with pytest.warns(DeprecationWarning):
         assert getattr(m, name) == default
-    with pytest.warns(DeprecationWarning), pytest.raises(ValueError, match="ScheduleType.CPU_Multicore"):
+    with pytest.warns(DeprecationWarning), pytest.raises(ValueError, match=f"ScheduleType.{schedule_name}"):
         setattr(m, name, default)
+
+
+def test_kernel_attributes_carry_over():
+    """The launch attributes of a kernel carry over from a device to a persistent schedule; the others do not."""
+    device = S.GPU_Device(block_size=[64, 1, 1], maxnreg=32, grid_strided=True)
+    assert device.block_size == (64, 1, 1)
+    persistent = S.GPU_Persistent(**dtypes.kernel_attributes(device), blocks_per_sm=None)
+    assert persistent.block_size == (64, 1, 1) and persistent.maxnreg == 32 and persistent.blocks_per_sm is None
+    assert persistent != device
+    with pytest.raises(ValueError):
+        dtypes.kernel_attributes(S.GPU_ThreadBlock)
+
+
+@dace.program
+def _persistent_program(A: dace.float64[64]):
+    for _ in dace.map[0:1]:
+        for i in dace.map[0:64]:
+            A[i] = i
+
+
+@pytest.mark.parametrize("blocks_per_sm", (3, None))
+def test_persistent_grid_attributes(blocks_per_sm):
+    """The grid of a persistent kernel is sized by the attributes of its schedule: a fraction of the multiprocessors,
+    with a number of blocks each, or as many as fit at once."""
+    sdfg = _persistent_program.to_sdfg(simplify=True)
+    sdfg.apply_gpu_transformations()
+    for node, state in sdfg.all_nodes_recursive():
+        if isinstance(node, nodes.MapEntry):
+            if state.entry_node(node) is None:
+                node.map.schedule = S.GPU_Persistent(
+                    block_size=(64, 1, 1), sm_fraction=0.5, blocks_per_sm=blocks_per_sm
+                )
+            else:
+                node.map.schedule = S.GPU_Device
+    code = next(c for c in sdfg.generate_code() if c.language == "cu").clean_code
+    assert "ceil(0.5 * dace_number_SMs)" in code
+    if blocks_per_sm is None:
+        assert "OccupancyMaxActiveBlocksPerMultiprocessor" in code
+    else:
+        assert "ceil(0.5 * dace_number_SMs)) * 3" in code
 
 
 def test_deprecated_collapse_argument():
@@ -104,16 +166,12 @@ def test_attributes_serialize():
 
 if __name__ == "__main__":
     test_same_kind_template_keeps_attributes()
-    test_deprecated_alias_forwards("omp_num_threads", 3, dtypes.ScheduleType.CPU_Multicore, "num_threads")
-    test_deprecated_alias_forwards("omp_num_threads", 3, dtypes.ScheduleType.CPU_Persistent, "num_threads")
-    test_deprecated_alias_forwards(
-        "omp_schedule", dtypes.OMPScheduleType.Dynamic, dtypes.ScheduleType.CPU_Multicore, "schedule"
-    )
-    test_deprecated_alias_forwards("omp_chunk_size", 7, dtypes.ScheduleType.CPU_Multicore, "chunk_size")
-    test_deprecated_alias_forwards("collapse", 2, dtypes.ScheduleType.CPU_Multicore, "collapse")
-    test_deprecated_alias_on_other_schedule("omp_num_threads", 0)
-    test_deprecated_alias_on_other_schedule("omp_schedule", dtypes.OMPScheduleType.Default)
-    test_deprecated_alias_on_other_schedule("omp_chunk_size", 0)
-    test_deprecated_alias_on_other_schedule("collapse", 1)
+    for alias in ALIASES:
+        test_deprecated_alias_forwards(*alias)
+    for default in DEFAULTS:
+        test_deprecated_alias_on_other_schedule(*default)
+    test_kernel_attributes_carry_over()
+    test_persistent_grid_attributes(3)
+    test_persistent_grid_attributes(None)
     test_deprecated_collapse_argument()
     test_attributes_serialize()
