@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """How CPF spells the functions the DaCe runtime headers normally provide.
 
 CPF emits standalone C++ or C23 without DaCe headers. Lowerings have four lanes:
@@ -1478,14 +1479,15 @@ static inline cpf_lowp_{name}_t<A...> cpf_lowp_{name}(const A &...a) {{
 )
 
 #: The CPU TensorTranspose kernel, ``dace::ttranspose`` in ``dace/ttranspose.h``: a C++ unit carries the header's
-#: definitions whole (the kernel and its helpers), read from the header so the two cannot drift.
+#: definitions whole (the kernel and its helpers), read from the header so the two cannot drift. clang-format indents
+#: the namespace body one level (``NamespaceIndentation: All``): the unit takes it back to column 0, where a function
+#: head starts.
 TTRANSPOSE_HEADER = os.path.join(os.path.dirname(__file__), "runtime", "include", "dace", "ttranspose.h")
 with open(TTRANSPOSE_HEADER) as header:
     TTRANSPOSE_TEXT = header.read()
-INLINE_DEFINITIONS["ttranspose"] = (
-    "#ifdef _OPENMP\n#include <omp.h>\n#endif\n"
-    + TTRANSPOSE_TEXT.partition("namespace dace {\n")[2].partition("}  // namespace dace")[0].strip()
-)
+INLINE_DEFINITIONS["ttranspose"] = "#ifdef _OPENMP\n#include <omp.h>\n#endif\n" + re.sub(
+    r"(?m)^    ", "", TTRANSPOSE_TEXT.partition("namespace dace {\n")[2].partition("}  // namespace dace")[0]
+).strip()
 #: The most axes the kernel takes (``TTRANSPOSE_MAX_RANK`` in the header); a higher rank keeps the pure map.
 TTRANSPOSE_MAX_RANK = 32
 
