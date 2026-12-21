@@ -67,7 +67,34 @@ def test_a_guard_scalar_written_twice_binds_its_last_write():
     assert idx[0] == first_above_three(b)
 
 
+@dace.program
+def overwritten_guard(a: dace.float64[N], c: dace.int64[N], d: dace.float64[N], e: dace.float64[N]):
+    for i in range(N):
+        v = d[i]
+        if c[i] > 0:
+            v = e[i]
+        if v < 0.0:
+            break
+        a[i] = a[i] + 1.0
+
+
+# Reproducer: a guard scalar staged from d[i] and then overwritten in a branch before the test: the search must not
+# bind the test to the first write's element.
+def test_a_conditional_guard_overwrite_is_not_bound_to_the_first_stage():
+    sdfg = overwritten_guard.to_sdfg(simplify=False)
+    sdfg.name = "overwritten_guard"
+    canonicalize(sdfg, validate=True, nonnegative_symbols={"N"})
+    n = 10
+    rng = np.random.default_rng(3)
+    c, d, e = np.ones(n, dtype=np.int64), rng.random(n) + 0.2, rng.random(n) + 0.2
+    c[3], d[2], e[5] = 0, -1.0, -1.0
+    a = np.zeros(n)
+    sdfg(a=a, c=c.copy(), d=d.copy(), e=e.copy(), N=n)
+    assert np.allclose(a, [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+
 if __name__ == "__main__":
     for hit in (None, 0, 17, 63):
         test_a_break_on_a_staged_guard_lifts_to_find_first_and_keeps_the_values(hit)
     test_a_guard_scalar_written_twice_binds_its_last_write()
+    test_a_conditional_guard_overwrite_is_not_bound_to_the_first_stage()
