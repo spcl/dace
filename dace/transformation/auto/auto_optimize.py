@@ -11,11 +11,11 @@ from ordered_set import OrderedSet
 import dace
 from dace import Memlet, config, dtypes, symbolic
 from dace import data as dt
-from dace.libraries.blas.environments import intel_mkl as mkl
 
 # Environments
+from dace.libraries.blas.environments import intel_mkl as mkl
 from dace.libraries.blas.environments import openblas
-from dace.libraries.fft.environments import fftw3
+from dace.libraries.fft import environments as fft_environments
 from dace.libraries.linalg.environments import cutensor, hiptensor
 from dace.sdfg import SDFG, infer_types, nodes, propagation
 from dace.sdfg import graph as gr
@@ -30,7 +30,7 @@ from dace.transformation.estimator.enumeration import GreedyEnumerator
 from dace.transformation.interstate.loop_to_map import private_large_fills
 
 # Transformations
-from dace.transformation.passes import FuseMaps
+from dace.transformation.passes import FullMapFusion
 from dace.transformation.passes.canonicalize.libnode_parallelism import apply_cpu_library_parallelism
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 from dace.transformation.passes.persistent_transients import MakeTransientsPersistent
@@ -68,12 +68,12 @@ def greedy_fuse(
             # If we have an SDFG, recurse into graphs
             graph_or_subgraph.simplify(validate_all=validate_all)
             # Apply MapFusionVertical for the more trivial cases
-            fuse_maps_pass = FuseMaps(
+            full_map_fusion_pass = FullMapFusion(
                 strict_dataflow=True,
                 validate_all=validate_all,
             )
-            fuse_maps_pipeline = ppl.Pipeline([fuse_maps_pass])
-            fuse_maps_pipeline.apply_pass(graph_or_subgraph, {})
+            full_map_fusion_pileline = ppl.Pipeline([full_map_fusion_pass])
+            full_map_fusion_pileline.apply_pass(graph_or_subgraph, {})
 
         # recurse into graphs
         for graph in graph_or_subgraph.nodes():
@@ -95,14 +95,14 @@ def greedy_fuse(
             sdfg = graph_or_subgraph.parent
             # Apply MapFusionVertical for the more trivial cases.
             #  For backwards compatibility we only perform vertical map fusion.
-            fuse_maps_pass = FuseMaps(
+            full_map_fusion_pass = FullMapFusion(
                 strict_dataflow=True,
                 validate_all=validate_all,
                 perform_horizontal_map_fusion=False,
                 perform_vertical_map_fusion=True,
             )
-            fuse_maps_pipeline = ppl.Pipeline([fuse_maps_pass])
-            fuse_maps_pipeline.apply_pass(sdfg, {})
+            full_map_fusion_pileline = ppl.Pipeline([full_map_fusion_pass])
+            full_map_fusion_pileline.apply_pass(sdfg, {})
             graph = graph_or_subgraph
             subgraph = SubgraphView(graph, graph.nodes())
         else:
@@ -458,8 +458,8 @@ def find_fast_library(device: dtypes.DeviceType) -> list[str]:
             result.append("MKL")
         if openblas.OpenBLAS.is_installed():
             result.append("OpenBLAS")
-        # FFT / IFFT: the vendor transform, O(N log N) where ``pure`` is the O(N^2) separable DFT.
-        if fftw3.FFTW3.is_installed():
+        # FFT: after MKL, whose FFTW3 interface serves the FFT nodes wherever MKL is installed
+        if fft_environments.FFTW3.is_installed():
             result.append("FFTW3")
 
         # Same order as canonicalize's ``canonicalize_fast_library_priority``, deliberately: the two
