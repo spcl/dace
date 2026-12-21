@@ -73,9 +73,10 @@ def axpy_unsupported(node, state, sdfg, library: str) -> str | None:
     """Why ``library``'s ``?axpy`` cannot compute ``node``, or None."""
     if is_single_element(node, sdfg, state):
         return f"{library} ?axpy takes a buffer, and a one-element operand is a scalar"
-    # A wired scale may live on either side of the bus; only the pure expansion reads it where it is
     if library == "cuBLAS" and "_alpha" in node.in_connectors:
-        return "cuBLAS ?axpy takes no wired scale"
+        desc = sdfg.arrays[next(state.in_edges_by_connector(node, "_alpha")).data.data]
+        if desc.storage == dace.StorageType.GPU_Global:
+            return "cuBLAS ?axpy reads its wired scale on the host"
     x_outer = sdfg.arrays[next(state.in_edges_by_connector(node, "_x")).data.data]
     dtype = x_outer.dtype.base_type
     if not blas_helpers.blas_supports_type(dtype):
@@ -171,7 +172,7 @@ class ExpandAxpyCuBLAS(ExpandTransformation):
         dtype = x_outer.dtype.base_type
         func = blas_helpers.cublas_type_metadata(dtype)[0]
         sx, sy = _axpy_strides(node, parent_sdfg, parent_state)
-        n, a = node.n, node.a
+        n, a = node.n, blas_helpers.scale_text(node, "alpha", node.a)
         code = environments.cublas.cuBLAS.handle_setup_code(node)
         code += blas_helpers.cublas_host_scalar_mode(
             f"""

@@ -270,7 +270,6 @@ class ExpandGemvCuBLAS(ExpandTransformation):
             (edge_x, outer_array_x, _, _, shape_x, strides_x),
             (edge_y, outer_array_y, _, _, shape_y, strides_y),
         ) = gemv_operands(node, state, sdfg)
-        dtype_a = outer_array_a.dtype.type
         dtype = outer_array_x.dtype.base_type
         m = m or node.m
         n = n or node.n
@@ -290,50 +289,17 @@ class ExpandGemvCuBLAS(ExpandTransformation):
         if not transA:
             m, n = n, m
 
-        func, ctype, runtimetype = blas_helpers.cublas_type_metadata(dtype)
-        func += "gemv"
-        call_prefix = environments.cublas.cuBLAS.handle_setup_code(node)
-        call_suffix = ""
-
-        # Handle alpha / beta
-        constants = {
-            1.0: f"__state->cublas_handle.Constants().{runtimetype}Pone()",
-            0.0: f"__state->cublas_handle.Constants().{runtimetype}Zero()",
-        }
-        wired = any(connector in node.in_connectors for connector in blas_helpers.SCALE_CONNECTORS)
-        if wired or node.alpha not in constants or node.beta not in constants:
-            alpha = f"{dtype.ctype}({blas_helpers.scale_text(node, 'alpha', node.alpha)})"
-            beta = f"{dtype.ctype}({blas_helpers.scale_text(node, 'beta', node.beta)})"
-
-            # Set pointer mode to host
-            call_prefix += f"""dace::blas::CheckCublasError(
-            cublasSetPointerMode(__dace_cublas_handle, CUBLAS_POINTER_MODE_HOST));
-            {dtype.ctype} alpha = {alpha};
-            {dtype.ctype} beta = {beta};
-            """
-            call_suffix += """
-dace::blas::CheckCublasError(cublasSetPointerMode(__dace_cublas_handle, CUBLAS_POINTER_MODE_DEVICE));
-            """
-            alpha = f"({ctype} *)&alpha"
-            beta = f"({ctype} *)&beta"
-        else:
-            alpha = constants[node.alpha]
-            beta = constants[node.beta]
-
-        code = (
-            call_prefix
-            + f"""
-dace::blas::CheckCublasError(cublas{func}(__dace_cublas_handle, {trans}, {m}, {n}, {alpha}, _A, {lda},
-             _x, {strides_x[0]}, {beta}, _y, {strides_y[0]}));
-                """
-            + call_suffix
+        gpu = blas_helpers.cublas_dtype(dtype)
+        values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
+        scalars, arg = blas_helpers.cublas_scalar_pointers(gpu, dtype, **values)
+        call = (
+            f"{gpu.routine('gemv')}({blas_helpers.CUBLAS_HANDLE}, {trans}, {sym2cpp(m)}, {sym2cpp(n)}, {arg['alpha']}, "
+            f"{gpu.pointer('__A')}, {sym2cpp(lda)}, {gpu.pointer('__x')}, {sym2cpp(strides_x[0])}, {arg['beta']}, "
+            f"{gpu.pointer('__y')}, {sym2cpp(strides_y[0])})"
         )
-
-        tasklet = dace.sdfg.nodes.Tasklet(
-            node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
-        )
-
-        return tasklet
+        code = blas_helpers.cublas_call_code(environments.cublas.cuBLAS, node, scalars, call)
+        overwrites = blas_helpers.is_literal_scale(node, "beta", node.beta, 0)
+        return blas_helpers.in_place_call(node, state, sdfg, "_y", "_y", code, overwrites=overwrites)
 
 
 @dace.library.expansion
