@@ -183,7 +183,8 @@ def test_standalone_batch_norm_activation_gpu():
     norms = _norms(compiled._dace_backend.last_sdfg)
     assert len(norms) == 1 and norms[0].activation == "relu" and norms[0].implementation == "MIOpen"
     code = "\n".join(c.clean_code for c in compiled._dace_backend.last_sdfg.generate_code())
-    assert "miopenSetOpArgsBatchNormInference" in code and "miopenExecuteFusionPlan" in code
+    assert "normalize_map" in code
+    assert "miopenBatchNormalizationForwardInference" not in code and "miopenExecuteFusionPlan" not in code
 
 
 @pytest.mark.gpu

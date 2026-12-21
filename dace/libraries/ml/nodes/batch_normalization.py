@@ -7,7 +7,7 @@ from dace import SDFG, Memlet, dtypes, library, nodes, properties, symbolic
 from dace.libraries.ml import environments as env
 from dace.transformation.transformation import ExpandTransformation
 
-from .convolution import ACTIVATIONS, _MIOPEN_DTYPES, _activated, _c_list, _edges_by_connector, _operand
+from .convolution import ACTIVATIONS, _MIOPEN_DTYPES, _activated, _c_list, _edges_by_connector, _layout, _operand
 
 
 @library.node
@@ -71,13 +71,16 @@ class ExpandBatchNormalizationPure(ExpandTransformation):
         x = operands["_x"]
         channels = x.shape[1]
         accum_dtype = dtypes.float32 if x.dtype in (dtypes.float16, dtypes.bfloat16) else x.dtype
-        params = {f"__i{k}": f"0:{s}" for k, s in enumerate(x.shape)}
-        index = ", ".join(params)
+        indices = [f"__i{dim}" for dim in range(len(x.shape))]
+        order = [0, *range(2, len(indices)), 1] if _layout((x.shape, x.strides)) == "NHWC" else range(len(indices))
+        params = {indices[dim]: f"0:{x.shape[dim]}" for dim in order}
+        elements = ["0" if not node.training and extent == 1 else param for param, extent in zip(indices, x.shape)]
+        index = ", ".join(elements)
         count = math.prod(s for k, s in enumerate(x.shape) if k != 1)
-        channel = "__i1"
+        channel = elements[1]
         mean, variance = "_mean", "_var"
-        state = sdfg.add_state("statistics")
         if node.training:
+            state = sdfg.add_state("statistics")
             mean, variance = "_batch_mean", "_batch_var"
             for name in (mean, variance):
                 sdfg.add_transient(name, [channels], accum_dtype, storage=x.storage)
@@ -107,7 +110,11 @@ class ExpandBatchNormalizationPure(ExpandTransformation):
                 {"__v": Memlet(f"{variance}[{channel}]", wcr="lambda a, b: a + b")},
                 external_edges=True,
             )
-        state = sdfg.add_state_after(state, "normalize")
+        state = sdfg.add_state_after(state, "normalize") if node.training else sdfg.add_state("normalize")
+        schedule = dtypes.ScheduleType.Default
+        if not node.training and x.storage == dtypes.StorageType.GPU_Global:
+            if node.schedule != dtypes.ScheduleType.Sequential:
+                schedule = dtypes.ScheduleType.GPU_Device
         inputs = {
             "__x": Memlet(f"_x[{index}]"),
             "__m": Memlet(f"{mean}[{channel}]"),
@@ -122,10 +129,9 @@ class ExpandBatchNormalizationPure(ExpandTransformation):
             code += "\n__z = __z + __b"
         code += f"\n__y = {_activated('__z', node.activation)}"
         state.add_mapped_tasklet(
-            "normalize", params, inputs, code, {"__y": Memlet(f"_y[{index}]")}, external_edges=True
+            "normalize", params, inputs, code, {"__y": Memlet(f"_y[{index}]")}, schedule=schedule, external_edges=True
         )
         # Normalize before updating aliased running inputs (inference may return their values as saved statistics).
-        state = sdfg.add_state_after(state, "save_statistics")
         inputs = {"__m": Memlet(f"{mean}[__c]"), "__v": Memlet(f"{variance}[__c]")}
         outputs, code = {}, []
         for conn, expression in (("_saved_mean", "__m"), ("_saved_invstd", f"1 / sqrt(__v + {node.epsilon})")):
@@ -145,8 +151,8 @@ class ExpandBatchNormalizationPure(ExpandTransformation):
                     expr = f"(1 - {node.momentum}) * {old_conn} + {node.momentum} * ({value})"
                 code.append(f"{out_conn} = {expr}")
         if outputs:
-            state.add_mapped_tasklet(
-                "save", {"__c": f"0:{channels}"}, inputs, "\n".join(code), outputs, external_edges=True
+            sdfg.add_state_after(state, "save_statistics").add_mapped_tasklet(
+                "save", {"__c": f"0:{channels}"}, inputs, "\n".join(code), outputs, schedule=schedule, external_edges=True
             )
         return sdfg
 
@@ -161,12 +167,14 @@ def _miopen_geometry(desc):
 
 @library.register_expansion(BatchNormalization, "MIOpen")
 class ExpandBatchNormalizationMIOpen(ExpandTransformation):
-    """MIOpen forward call, with a cached fusion plan for batch normalization plus activation."""
+    """MIOpen for training; native pointwise normalization for inference."""
 
     environments = [env.miopen.MIOpen]
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg):
+        if not node.training:
+            return ExpandBatchNormalizationPure.expansion(node, parent_state, parent_sdfg)
         operands = node.validate(parent_sdfg, parent_state)
         if any(d.storage != dtypes.StorageType.GPU_Global for d in operands.values()):
             raise ValueError("MIOpen batch normalization requires GPU_Global operands")
@@ -194,38 +202,24 @@ class ExpandBatchNormalizationMIOpen(ExpandTransformation):
             return conn if conn in operands else "nullptr"
 
         def mutable(conn):
-            # Legacy MIOpen APIs take void* even for read-only affine parameters and inference statistics.
+            # Legacy MIOpen APIs take void* even for read-only affine parameters.
             return f"const_cast<void*>(static_cast<const void*>({conn}))"
 
         # Running output buffers have been initialized by the ATen wrapper, including functional outputs.
-        if node.training:
-            call = (
-                "miopenBatchNormalizationForwardTraining(__h, miopenBNSpatial, &__alpha, &__beta, __plan.input, _x, "
-                f"__plan.output, _y, __plan.parameters, {mutable('_scale')}, {mutable('_bias')}, {node.momentum}, "
-                f"{ptr('_out_mean')}, {ptr('_out_var')}, {node.epsilon}, {ptr('_saved_mean')}, {ptr('_saved_invstd')})"
-            )
-            fusion_args = (
-                "miopenSetOpArgsBatchNormForward(__plan.fusion_args, __plan.bn_op, &__alpha, &__beta, "
-                f"_scale, _bias, {ptr('_saved_mean')}, {ptr('_saved_invstd')}, {ptr('_out_mean')}, "
-                f"{ptr('_out_var')}, {node.momentum}, {node.epsilon})"
-            )
-        else:
-            call = (
-                "miopenBatchNormalizationForwardInference(__h, miopenBNSpatial, &__alpha, &__beta, __plan.input, _x, "
-                f"__plan.output, _y, __plan.parameters, {mutable('_scale')}, {mutable('_bias')}, "
-                f"{mutable('_mean')}, {mutable('_var')}, {node.epsilon})"
-            )
-            fusion_args = (
-                "miopenSetOpArgsBatchNormInference(__plan.fusion_args, __plan.bn_op, &__alpha, &__beta, "
-                f"_scale, _bias, _mean, _var, {node.epsilon})"
-            )
-        # Native GPU inference can return running statistics; compute those through the pure implementation.
-        if not node.training and outputs - {"_y"}:
-            return ExpandBatchNormalizationPure.expansion(node, parent_state, parent_sdfg)
+        call = (
+            "miopenBatchNormalizationForwardTraining(__h, miopenBNSpatial, &__alpha, &__beta, __plan.input, _x, "
+            f"__plan.output, _y, __plan.parameters, {mutable('_scale')}, {mutable('_bias')}, {node.momentum}, "
+            f"{ptr('_out_mean')}, {ptr('_out_var')}, {node.epsilon}, {ptr('_saved_mean')}, {ptr('_saved_invstd')})"
+        )
+        fusion_args = (
+            "miopenSetOpArgsBatchNormForward(__plan.fusion_args, __plan.bn_op, &__alpha, &__beta, "
+            f"_scale, _bias, {ptr('_saved_mean')}, {ptr('_saved_invstd')}, {ptr('_out_mean')}, "
+            f"{ptr('_out_var')}, {node.momentum}, {node.epsilon})"
+        )
         setup = ""
         if node.activation != "none":
             setup = (
-                f"__plan.SetupFusion(__h, {'true' if node.training else 'false'}, "
+                "__plan.SetupFusion(__h, true, "
                 f"{'true' if '_out_mean' in operands or '_out_var' in operands else 'false'});"
             )
         code = env.miopen.MIOpen.handle_setup_code(node) + f"""
