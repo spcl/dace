@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
 INPUT_CONNECTOR_NAME = "_cpy_in"
 OUTPUT_CONNECTOR_NAME = "_cpy_out"
+#: Per-element tasklet code of a byte-preserving copy, with ``{inp}``/``{out}`` connector placeholders.
+ASSIGNMENT = "{out} = {inp}"
 
 
 @dataclass
@@ -174,7 +176,10 @@ def _make_expansion_sdfg(
 
 
 def _make_mapped_tasklet_expansion(
-    node: "CopyLibraryNode", parent_state: dace.SDFGState, allow_cross_storage: bool = False
+    node: "CopyLibraryNode",
+    parent_state: dace.SDFGState,
+    allow_cross_storage: bool = False,
+    body: str = ASSIGNMENT,
 ) -> dace.SDFG:
     """Element-wise mapped tasklet expansion. Raises if the copy crosses the CPU/GPU boundary.
 
@@ -185,6 +190,7 @@ def _make_mapped_tasklet_expansion(
     :param node: the :class:`CopyLibraryNode` being expanded.
     :param parent_state: state containing ``node``.
     :param allow_cross_storage: permit differing src/dst storages.
+    :param body: per-element tasklet code with ``{inp}``/``{out}`` placeholders (see :func:`cast_body`).
     :returns: the wrapper SDFG holding the mapped tasklet.
     :raises ValueError: the copy crosses the CPU/GPU boundary.
     """
@@ -291,7 +297,7 @@ def _make_mapped_tasklet_expansion(
         f"{node.label}_tasklet",
         map_rng,
         inputs,
-        copy_assignment_code(inp, out, inner_in, inner_out),
+        body.format(inp=inner_in, out=inner_out),
         outputs,
         schedule=schedule,
         external_edges=True,
@@ -300,18 +306,11 @@ def _make_mapped_tasklet_expansion(
     return ctx.sdfg
 
 
-def copy_assignment_code(inp: data.Data, out: data.Data, in_conn: str, out_conn: str) -> str:
-    """The tasklet body for one element of a copy: an assignment, or a CAST when the copy changes
-    dtype.
-
-    Written out as ``dace.<dtype>(...)`` rather than left to C++'s implicit conversion so the
-    narrowing is visible in the graph and in the emitted code.
-    """
-    if inp.dtype == out.dtype:
-        return f"{out_conn} = {in_conn}"
-    name = out.dtype.to_string()
-    cast = name if out.dtype in (dtypes.bool, dtypes.bool_) else f"dace.{name}"
-    return f"{out_conn} = {cast}({in_conn})"
+def cast_body(dtype: dtypes.typeclass) -> str:
+    """Per-element ``Cast`` tasklet code: an explicit ``dace.<dtype>(...)``, so the conversion shows in the graph."""
+    name = dtype.to_string()
+    cast = name if dtype in (dtypes.bool, dtypes.bool_) else f"dace.{name}"
+    return f"{{out}} = {cast}({{inp}})"
 
 
 def _memcpy_kind(inp: data.Data, out: data.Data) -> str:
@@ -320,15 +319,6 @@ def _memcpy_kind(inp: data.Data, out: data.Data) -> str:
     dst_loc = "Device" if out.storage == dace.dtypes.StorageType.GPU_Global else "Host"
     backend = get_gpu_backend()
     return f"{backend}Memcpy{src_loc}To{dst_loc}"
-
-
-def reject_dtype_change(label: str, inp: data.Data, out: data.Data) -> None:
-    """A byte-moving expansion cannot convert; only the tasklet-based and CastOnDevice ones emit casts."""
-    if inp.dtype != out.dtype:
-        raise ValueError(
-            f"{label} moves bytes and cannot convert {inp.dtype} to {out.dtype}; "
-            "use a cast-capable copy implementation for these storages (the Auto implementation selects one)."
-        )
 
 
 def _make_memcpy_tasklet(node: "CopyLibraryNode", parent_state: dace.SDFGState, *, cuda: bool) -> nodes.Tasklet:
@@ -349,7 +339,6 @@ def _make_memcpy_tasklet(node: "CopyLibraryNode", parent_state: dace.SDFGState, 
     inp_name, inp, in_subset, out_name, out, out_subset = node.validate(
         parent_state.sdfg, parent_state, allow_cross_storage=cuda
     )
-    reject_dtype_change(label, inp, out)
     single_elt = in_subset.num_elements_exact() == 1 and out_subset.num_elements_exact() == 1
     if single_elt:
         pass

@@ -1195,15 +1195,12 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     :raises ValueError: If a connector is read and written through different windows of its container.
     :note: This function operates in-place.
     """
-    # The call's memlets are wired when integration begins; a dtype-only mismatch has to become a
-    # converting copy before a connector is retyped into a view of the parent's descriptor.
-    root = sdfg
-    while root.parent_sdfg is not None:
-        root = root.parent_sdfg
-    CastNestedSDFGArguments().apply_pass(root, {})
-
     if sdfg.parent is None:
         return
+
+    # A dtype-only mismatch becomes a converting copy before a connector is retyped into a view of the parent's
+    # descriptor; only this call's edges are rewired, so integrating many calls stays linear.
+    CastNestedSDFGArguments().cast_arguments(sdfg.parent, sdfg.parent_nsdfg_node)
     if symbols is None:
         symbols = SymbolResolver()
 

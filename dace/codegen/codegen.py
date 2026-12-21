@@ -184,6 +184,8 @@ def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
 
 
 def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
+    """Lower ``sdfg`` in place and generate its code. Lowering first runs ``CastNestedSDFGArguments``, so a
+    nested SDFG argument of another dtype gets a converting copy in the caller's SDFG."""
     from dace.codegen.target import TargetCodeGenerator  # Avoid import loop
 
     # Convert mismatched nested SDFG arguments before the copies they introduce are inferred and expanded.

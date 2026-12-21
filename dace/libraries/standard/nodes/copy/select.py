@@ -31,32 +31,18 @@ def select_copy_implementation(node: "CopyLibraryNode", parent_state: dace.SDFGS
         parent_state.sdfg, parent_state, allow_cross_storage=True
     )
 
+    # Only Cast converts, and it picks its own lowering.
+    if inp.dtype != out.dtype:
+        return "Cast"
+
     # A 0-D map crashes memlet propagation, so single-element copies use Tasklet/MemcpyCUDA1D.
     single_elt = in_subset.num_elements_exact() == 1 and out_subset.num_elements_exact() == 1
 
     # GPU_Shared: SharedMemoryCollective, unless thread-level (Register endpoint or in a map).
     # TODO: replace dace::CopyND with a vectorized 128-bit collective load.
     if inp.storage == dtypes.StorageType.GPU_Shared or out.storage == dtypes.StorageType.GPU_Shared:
-        thread_level = (
-            inp.storage == dtypes.StorageType.Register
-            or out.storage == dtypes.StorageType.Register
-            or is_in_scope(parent_state.sdfg, parent_state, node, [dtypes.ScheduleType.GPU_ThreadBlock])
-        )
-        if thread_level:
-            return "Tasklet" if single_elt else "MappedTasklet"
-        return "SharedMemoryCollective"
-
-    # A cast is not a byte move, so this follows the GPU_Shared branch and refuses in-kernel boundary crossings.
-    if inp.dtype != out.dtype:
-        crosses = _is_cross_cpu_gpu(inp.storage, out.storage, node, parent_state)
-        in_kernel = is_devicelevel_gpu(parent_state.sdfg, parent_state, node)
-        if crosses and in_kernel and not single_elt:
-            raise ValueError(
-                f"No copy implementation crosses the CPU/GPU boundary inside a kernel "
-                f"(got {inp.storage} -> {out.storage} for '{node.label}'); place the copy outside the kernel."
-            )
-        if crosses and not in_kernel:
-            return "CastOnDevice"
+        if is_block_collective(inp, out, node, parent_state):
+            return "SharedMemoryCollective"
         return "Tasklet" if single_elt else "MappedTasklet"
 
     # Single-element non-Shared: MemcpyCUDA1D crossing CPU/GPU or GPU<->GPU from host; else Tasklet.
@@ -132,6 +118,19 @@ def select_copy_implementation(node: "CopyLibraryNode", parent_state: dace.SDFGS
 
     # Rank-mismatched copies (e.g. (2,3,4) -> (8,3)) fall through to the MappedTasklet 1-D walker.
     return impl or "MappedTasklet"
+
+
+def is_block_collective(
+    inp: dace.data.Data, out: dace.data.Data, node: "CopyLibraryNode", parent_state: dace.SDFGState
+) -> bool:
+    """True if a copy touching ``GPU_Shared`` is block-level (every thread of the block shares it), not thread-level."""
+    shared = dtypes.StorageType.GPU_Shared
+    register = dtypes.StorageType.Register
+    return (
+        shared in (inp.storage, out.storage)
+        and register not in (inp.storage, out.storage)
+        and not is_in_scope(parent_state.sdfg, parent_state, node, [dtypes.ScheduleType.GPU_ThreadBlock])
+    )
 
 
 def _refine_cuda_impl_for_subsets(node: "CopyLibraryNode", parent_state: dace.SDFGState) -> str | None:

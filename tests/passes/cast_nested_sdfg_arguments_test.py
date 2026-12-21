@@ -76,7 +76,7 @@ def test_validator_names_the_pass_for_a_dtype_only_mismatch():
 def test_scalar_input_is_cast_with_a_warning():
     """The float64 scalar reaches the float32 connector through one copy; the bytes are never reinterpreted."""
     sdfg = build(dace.float32, dace.float64)
-    with pytest.warns(UserWarning, match="declares 's' as float but is passed 'S' of double"):
+    with pytest.warns(UserWarning, match="'s' converts 'S' from double to float, which can lose values"):
         assert CastNestedSDFGArguments().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert casts(sdfg) == ["S->__cast_s"]
@@ -99,9 +99,9 @@ def test_scalar_input_is_cast_with_a_warning():
 def test_inout_array_is_cast_in_and_back_through_one_transient():
     """An in-out argument is cast in before the call and back after it, through the same transient."""
     sdfg = build(dace.float64, dace.float32)
-    with pytest.warns(UserWarning, match="'x' as float") as record:
+    with pytest.warns(UserWarning, match="'x' converts 'X' from double to float") as record:
         assert CastNestedSDFGArguments().apply_pass(sdfg, {}) == 2
-    assert len(record) == 2
+    assert len(record) == 1, "only the narrowing input warns, not the widening write-back"
     sdfg.validate()
     assert casts(sdfg) == ["X->__cast_x", "__cast_x->X"]
     call = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG) and n.label == "inner")
@@ -130,7 +130,7 @@ def test_matching_dtypes_are_left_alone():
 def test_gpu_kernel_scalar_is_cast_per_thread():
     """spcl/dace#2402: a kernel's float64 scalar reaches a float32 nested SDFG through a per-thread register."""
     sdfg = build(dace.float32, dace.float64, gpu=True)
-    with pytest.warns(UserWarning, match="'s' as float"):
+    with pytest.warns(UserWarning, match="'s' converts 'S' from double to float"):
         assert CastNestedSDFGArguments().apply_pass(sdfg, {}) == 1
     code = "".join(obj.code for obj in sdfg.generate_code())
     assert "*(float *)(&" not in code
@@ -155,10 +155,25 @@ def test_compile_converts_mismatched_argument_automatically():
     np.testing.assert_allclose(x, ref, rtol=1e-12)
 
 
+def test_widening_is_cast_without_a_warning():
+    """A float32 container reaching a float64 connector loses nothing, so it is converted silently."""
+    sdfg = build(dace.float64, dace.float64)
+    sdfg.arrays["S"].dtype = dace.float32
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert CastNestedSDFGArguments().apply_pass(sdfg, {}) == 1
+    assert casts(sdfg) == ["S->__cast_s"]
+    s = np.float32(1.0 / 3.0)
+    x = np.random.default_rng(4).random(N)
+    ref = x * np.float64(s) + np.float64(s)
+    sdfg(S=s, X=x)
+    np.testing.assert_allclose(x, ref, rtol=1e-12)
+
+
 def test_apply_twice_is_a_noop():
     """The second application finds no mismatched edge, warns nothing, and leaves the SDFG bit-identical."""
     sdfg = build(dace.float32, dace.float64)
-    with pytest.warns(UserWarning, match="declares 's' as float"):
+    with pytest.warns(UserWarning, match="'s' converts 'S' from double to float"):
         assert CastNestedSDFGArguments().apply_pass(sdfg, {}) == 1
     before = json.dumps(sdfg.to_json(), sort_keys=True)
     with warnings.catch_warnings():
@@ -174,4 +189,5 @@ if __name__ == "__main__":
     test_scalar_input_is_cast_with_a_warning()
     test_inout_array_is_cast_in_and_back_through_one_transient()
     test_matching_dtypes_are_left_alone()
+    test_widening_is_cast_without_a_warning()
     test_gpu_kernel_scalar_is_cast_per_thread()

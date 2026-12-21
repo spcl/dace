@@ -1,9 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 import re
+import warnings
 
 import numpy as np
-import pytest
 
 import dace
 
@@ -140,8 +140,11 @@ def test_nested_sdfg_with_cast_and_constant():
     A = np.random.rand(30)
     B = np.random.rand(20)
     expected = A[10:] + 23.2 + B
-    with pytest.warns(UserWarning, match="inserted a converting copy"):
+    # float32 to float64 widens, so the conversion is silent.
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
         assert np.allclose(cast_constant_mainprog(A, B), expected)
+    assert not [w for w in record if "converting copy" in str(w.message)]
 
 
 def test_multiple_calls():
