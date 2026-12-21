@@ -962,7 +962,12 @@ def expansion_candidates(
         return None
     # A buffer a nested loop writes carries that loop's iterations. Giving it one slot per OUTER iteration hides the
     # carry from the nested loop's own lifting: its writes become growing prefixes, which no parallel proof accepts.
-    return iteration_private_buffers(sdfg, loop, shared - nested_loop_carried_buffers(loop, transients))
+    carried = nested_loop_carried_buffers(loop, transients)
+    # Only an accumulator that survives the nested-loop carry justifies expanding the buffers coupling the blocks;
+    # without one, expanding only splits off a statement (a loop-invariant copy).
+    if not transients - carried:
+        return None
+    return iteration_private_buffers(sdfg, loop, shared - carried)
 
 
 def output_merged_components(
