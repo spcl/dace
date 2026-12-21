@@ -17,6 +17,7 @@ from dace.sdfg.replace import replace_datadesc_names
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SymbolResolver
 from dace.transformation.helpers import unsqueeze_memlet
+from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
 
 
 def names_in_subtree(sdfg: SDFG) -> set[str]:
@@ -1198,6 +1199,10 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     """
     if sdfg.parent is None:
         return
+
+    # A dtype-only mismatch becomes a converting copy before a connector is retyped into a view of the parent's
+    # descriptor; only this call's edges are rewired, so integrating many calls stays linear.
+    CastNestedSDFGArguments().cast_arguments(sdfg.parent, sdfg.parent_nsdfg_node)
     if symbols is None:
         symbols = SymbolResolver()
 
