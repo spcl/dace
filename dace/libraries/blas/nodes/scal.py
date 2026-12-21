@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import dace
 from dace import SDFG, SDFGState, library, properties
 from dace import memlet as mm
@@ -88,6 +89,7 @@ class Scal(nodes.LibraryNode):
         "CUDA (block strided)": ExpandScalCUDABlock,
     }
     default_implementation = None
+    coefficient_properties = {"_alpha": "a"}
     matrix_connectors = ()
 
     a = properties.SymbolicProperty(allow_none=False, default=1, desc="The scaling factor.")

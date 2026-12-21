@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 import dace
@@ -132,6 +133,7 @@ class Ger(LibraryNode):
         "CUDA (block strided)": ExpandGerCUDABlock,
     }
     default_implementation = None
+    coefficient_properties = {"_alpha": "alpha"}
     matrix_connectors = ("_A", "_res")
 
     # Object fields

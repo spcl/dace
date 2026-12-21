@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import dace
 from dace import SDFG, SDFGState, library, properties, subsets
 from dace import memlet as mm
@@ -144,6 +145,7 @@ class Syrk(nodes.LibraryNode):
         "CUDA (block strided)": ExpandSyrkCUDABlock,
     }
     default_implementation = None
+    coefficient_properties = {"_alpha": "alpha", "_beta": "beta"}
     matrix_connectors = ("_A", "_Cin", "_Cout")
 
     uplo = properties.Property(dtype=bool, default=False, desc="Update the upper triangle of C instead of the lower.")

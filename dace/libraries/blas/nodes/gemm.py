@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import itertools
 import math
 import warnings
@@ -1485,6 +1486,17 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
     default_implementation = None
     #: The vendor calls read a runtime coefficient through a host or a device pointer alike.
     host_or_device_connectors = frozenset({"_alpha", "_beta"})
+    coefficient_properties = {"_alpha": "alpha", "_beta": "beta"}
+    composed_coefficients = frozenset({"_alpha", "_beta"})
+
+    def add_coefficient_connector(self, connector: str) -> None:
+        if connector == "_beta" and "_c" not in self.in_connectors:
+            raise NotImplementedError(f"{self.label}: a runtime beta needs the C input, which this node has not")
+        super().add_coefficient_connector(connector)
+        if connector == "_alpha":
+            self.alpha_input = True
+        else:
+            self.beta_input = True
 
     # Object fields
     transA = properties.Property(dtype=bool, category="Semantics", desc="Whether to transpose A before multiplying")

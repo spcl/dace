@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 General purpose Einstein sum (einsum) library node.
 
@@ -128,6 +129,8 @@ class Einsum(nodes.LibraryNode):
     # Set the default expansion of the node to 'specialize' (registered below)
     implementations = {}
     default_implementation = "specialize"
+    coefficient_properties = {"_alpha": "alpha", "_beta": "beta"}
+    composed_coefficients = frozenset({"_alpha", "_beta"})
 
     # Configurable properties of the einsum node
     einsum_str = properties.Property(

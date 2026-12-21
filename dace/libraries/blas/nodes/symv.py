@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import dace
 from dace import SDFG, SDFGState, library, properties, subsets, symbolic
 from dace import memlet as mm
@@ -154,6 +155,7 @@ class Symv(nodes.LibraryNode):
         "CUDA (block strided)": ExpandSymvCUDABlock,
     }
     default_implementation = None
+    coefficient_properties = {"_alpha": "alpha", "_beta": "beta"}
     matrix_connectors = ("_A",)
 
     uplo = properties.Property(dtype=bool, default=False, desc="Read the upper triangle of _A instead of the lower.")

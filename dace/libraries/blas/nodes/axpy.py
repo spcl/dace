@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 import dace.library
@@ -236,6 +237,7 @@ class Axpy(dace.sdfg.nodes.LibraryNode):
         "CUDA (block strided)": ExpandAxpyCUDABlock,
     }
     default_implementation = None
+    coefficient_properties = {"_alpha": "a"}
 
     # Object fields
     a = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("a"), category="Semantics")

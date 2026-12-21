@@ -69,7 +69,7 @@ def extend_structural_symbols(sd: SDFG, found: StructuralSymbols) -> None:
                 found.names.update(nested_mapping_symbols(node))
             elif isinstance(node, nodes.LibraryNode) and node not in found.library_nodes:
                 found.library_nodes.add(node)
-                found.names.update(str(s) for s in node.free_symbols)
+                found.names.update(str(s) for s in node.structural_free_symbols)
             elif isinstance(node, nodes.Tasklet) and node not in found.tasklets:
                 found.tasklets.add(node)
                 if node.code.language is dtypes.Language.Python:
@@ -334,8 +334,8 @@ def structural_symbols(sdfg: SDFG) -> set[str]:
             elif isinstance(node, nodes.NestedSDFG):
                 structural.update(nested_mapping_symbols(node))
             elif isinstance(node, nodes.LibraryNode):
-                # A library node reads its properties' symbols (a BLAS alpha), which a demotion cannot rewrite
-                structural.update(str(s) for s in node.free_symbols)
+                # A coefficient (a BLAS alpha) is data, wired by the demotion: the other properties are structure
+                structural.update(str(s) for s in node.structural_free_symbols)
             if isinstance(node, nodes.Tasklet) and node.code.language is dtypes.Language.Python:
                 structural.update(
                     subscript_index_symbols(node.code.code, node.in_connectors.keys() | node.out_connectors.keys())
@@ -470,6 +470,40 @@ def symbol_carries_graph_structure(sdfg: SDFG, symbol_str: str, structural: set[
     return symbol_str in (structural if structural is not None else structural_symbols(sdfg))
 
 
+def wire_coefficients(state: SDFGState, node: nodes.LibraryNode, symbol_str: str, scalar_name: str) -> None:
+    """Moves each coefficient property of ``node`` that reads ``symbol_str`` onto the scalar connector of the
+    coefficient: ``scalar_name`` itself, or a tasklet computing the expression of it, which the caller's tasklet
+    rewrite then reads the scalar in. The property is left at 1, the identity of both ways the node reads a wired
+    scalar (it replaces the property, or multiplies it)."""
+    for connector, attr in node.coefficient_properties.items():
+        prop, value = next((p, v) for p, v in node.properties() if p.attr_name == attr)
+        expr = symbolic.pystr_to_symbolic(value)
+        if symbol_str not in {str(sym) for sym in expr.free_symbols}:
+            continue
+        prop.__set__(node, 1)
+        wired = next(iter(state.in_edges_by_connector(node, connector)), None)
+        if wired is not None and connector not in node.composed_coefficients:
+            continue  # the wired scalar replaces the property: it was dead
+        if wired is None:
+            node.add_coefficient_connector(connector)
+        if wired is None and str(expr) == symbol_str:
+            access = state.add_access(scalar_name)
+            state.add_edge(access, None, node, connector, Memlet(expr=f"{scalar_name}[0]"))
+            scope = state.scope_dict()[node]
+            if scope is not None:
+                state.add_edge(scope, None, access, None, Memlet())
+            continue
+        scale, desc = state.sdfg.add_scalar(f"__scale{connector}", dtypes.float64, transient=True, find_new_name=True)
+        code = f"__out = {expr} * __w" if wired else f"__out = {expr}"
+        tasklet = state.add_tasklet(f"{attr}_value", {"__w"} if wired else set(), {"__out"}, code)
+        if wired:
+            state.remove_edge(wired)
+            state.add_edge(wired.src, wired.src_conn, tasklet, "__w", wired.data)
+        access = state.add_access(scale)
+        state.add_edge(tasklet, "__out", access, None, Memlet(scale))
+        state.add_edge(access, None, node, connector, Memlet(scale))
+
+
 def demote_symbol_to_scalar(
     sdfg: SDFG,
     symbol_str: str,
@@ -507,6 +541,11 @@ def demote_symbol_to_scalar(
         scalar_name = symbol_str
     else:
         scalar_name = in_scalar_name
+
+    for g in sdfg.states():
+        for n in g.nodes():
+            if isinstance(n, nodes.LibraryNode):
+                wire_coefficients(g, n, symbol_str, scalar_name)
 
     # For any tasklet that uses the symbol - make an access node to the scalar and connect through the in connector
     # 1. Replace all symbols of name appearing

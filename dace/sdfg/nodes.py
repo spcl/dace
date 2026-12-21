@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains classes implementing the different types of nodes of the stateful
 dataflow multigraph representation."""
 
@@ -9,7 +10,7 @@ import contextvars
 import itertools
 import pydoc
 import warnings
-from collections.abc import KeysView
+from collections.abc import Iterable, KeysView
 from copy import deepcopy as dcpy
 from typing import TYPE_CHECKING, Any, Optional, Union
 
@@ -1847,6 +1848,14 @@ class LibraryNode(CodeNode):
     #: :attr:`host_connectors` this is a permission, not a pin. Same class-level-attribute rationale.
     host_or_device_connectors: frozenset = frozenset()
 
+    #: Coefficient connector -> the property it supplies at run time (a BLAS ``alpha``). A coefficient is data, not
+    #: structure: a symbol only a coefficient property reads is demoted to a scalar wired to the connector.
+    coefficient_properties: dict[str, str] = {}
+
+    #: The :attr:`coefficient_properties` connectors whose scalar multiplies the property; for the others a wired
+    #: scalar replaces it.
+    composed_coefficients: frozenset = frozenset()
+
     #: Whether device auto-selection (``auto_optimize.set_fast_implementations``) may overwrite
     #: :attr:`implementation`. False for nodes whose lowering is chosen DELIBERATELY by a
     #: transformation rather than by the target device -- the tile ops, whose backend is picked from
@@ -2063,13 +2072,26 @@ class LibraryNode(CodeNode):
 
         return exchange.read_prompt_response(self, state, response)
 
-    @property
-    def free_symbols(self) -> set[str]:
+    def property_symbols(self, excluded: Iterable[str] = ()) -> set[str]:
+        """The symbols of the node's symbolic properties, but the ``excluded`` ones."""
         fsyms = super().free_symbols
         for p, v in self.properties():
-            if isinstance(p, SymbolicProperty) and issymbolic(v):
+            if p.attr_name not in excluded and isinstance(p, SymbolicProperty) and issymbolic(v):
                 fsyms.update(str(s) for s in v.free_symbols)
         return fsyms
+
+    @property
+    def free_symbols(self) -> set[str]:
+        return self.property_symbols()
+
+    @property
+    def structural_free_symbols(self) -> set[str]:
+        """:attr:`free_symbols` without the coefficients: those are data a scalar connector can carry."""
+        return self.property_symbols(self.coefficient_properties.values())
+
+    def add_coefficient_connector(self, connector: str) -> None:
+        """Declares ``connector`` of :attr:`coefficient_properties`, to be wired to a scalar."""
+        self.add_in_connector(connector)
 
 
 class UnregisteredLibraryNode(LibraryNode):

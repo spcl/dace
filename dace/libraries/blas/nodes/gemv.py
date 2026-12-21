@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 import numpy as np
@@ -503,6 +504,7 @@ class Gemv(dace.sdfg.nodes.LibraryNode):
         "CUDA (block strided)": ExpandGemvCUDABlock,
     }
     default_implementation = None
+    coefficient_properties = {"_alpha": "alpha", "_beta": "beta"}
     matrix_connectors = ("_A",)
 
     # Object fields
