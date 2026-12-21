@@ -7,6 +7,7 @@ import inspect
 import linecache
 import numbers
 import sys
+from collections.abc import Mapping, Sequence
 from io import StringIO
 from types import FunctionType, MethodType
 from typing import Any
@@ -521,6 +522,93 @@ def _bool_expr(node_a, node_b, op: type[ast.boolop]):
         return ast.fix_missing_locations(newexpr)
 
 
+#: The comparison operator that holds exactly where each one does not
+NEGATED_COMPARISONS: dict[type[ast.cmpop], type[ast.cmpop]] = {
+    ast.Lt: ast.GtE,
+    ast.LtE: ast.Gt,
+    ast.Gt: ast.LtE,
+    ast.GtE: ast.Lt,
+    ast.Eq: ast.NotEq,
+    ast.NotEq: ast.Eq,
+}
+
+#: The comparison operator equivalent to each one after swapping its operands
+MIRRORED_COMPARISONS: dict[type[ast.cmpop], type[ast.cmpop]] = {
+    ast.Lt: ast.Gt,
+    ast.LtE: ast.GtE,
+    ast.Gt: ast.Lt,
+    ast.GtE: ast.LtE,
+    ast.Eq: ast.Eq,
+    ast.NotEq: ast.NotEq,
+}
+
+
+def conjuncts(condition: ast.expr) -> list[ast.expr]:
+    """The operands of a top-level ``and``, or ``[condition]`` for any other expression."""
+    if isinstance(condition, ast.BoolOp) and isinstance(condition.op, ast.And):
+        return list(condition.values)
+    return [condition]
+
+
+def conjunction(operands: Sequence[ast.expr]) -> ast.expr:
+    """The ``and`` of one or more expressions (which the result shares rather than copies)."""
+    if len(operands) == 1:
+        return operands[0]
+    return ast.BoolOp(op=ast.And(), values=list(operands))
+
+
+def disjunctive_normal_form(node: ast.AST, negate: bool = False, max_clauses: int = 64) -> list[list[ast.expr]] | None:
+    """
+    Disjunctive normal form of a Python boolean expression: ``a and (b or not c < d)`` gives
+    ``[[a, b], [a, c >= d]]``.
+
+    :param node: The expression to normalize.
+    :param negate: Normalize the negation of the expression instead.
+    :param max_clauses: Give up on expressions that expand into more clauses than this.
+    :return: A list of clauses, each a list of atoms that must all hold; negation is pushed into the atoms (flipping
+             comparison operators where possible). An empty clause is a tautology; an empty clause list is a
+             contradiction. ``None`` if there are more than ``max_clauses`` clauses.
+    """
+    if isinstance(node, ast.Expr):
+        node = node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return disjunctive_normal_form(node.operand, not negate, max_clauses)
+    if isinstance(node, ast.BoolOp):
+        parts = [disjunctive_normal_form(v, negate, max_clauses) for v in node.values]
+        if any(p is None for p in parts):
+            return None
+        # ``and`` is a conjunction, and so is a negated ``or`` (De Morgan).
+        if isinstance(node.op, ast.And) != negate:
+            clauses: list[list[ast.expr]] = [[]]
+            for part in parts:
+                clauses = [c1 + c2 for c1 in clauses for c2 in part]
+                if len(clauses) > max_clauses:
+                    return None
+            return clauses
+        return [clause for part in parts for clause in part]
+    if isinstance(node, ast.Compare) and len(node.ops) > 1:
+        # ``a < i < b`` is ``a < i and i < b``.
+        operands = [node.left] + list(node.comparators)
+        atoms = [
+            ast.Compare(left=operands[k], ops=[node.ops[k]], comparators=[operands[k + 1]])
+            for k in range(len(node.ops))
+        ]
+        return disjunctive_normal_form(conjunction(atoms), negate, max_clauses)
+    if is_constant(node) and isinstance(node.value, bool):
+        return [[]] if node.value != negate else []
+    if negate:
+        if isinstance(node, ast.Compare) and type(node.ops[0]) in NEGATED_COMPARISONS:
+            negated_op = NEGATED_COMPARISONS[type(node.ops[0])]()
+            return [[ast.Compare(left=node.left, ops=[negated_op], comparators=node.comparators)]]
+        node = negate_expr(node).value
+    return [[node]]
+
+
+def subscript_indices(node: ast.Subscript) -> list[ast.expr]:
+    """The indices (or slices) of a subscript, one per dimension: ``[i, j + 1]`` for ``A[i, j + 1]``."""
+    return list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+
+
 def copy_tree(node: ast.AST) -> ast.AST:
     """
     Copies an entire AST without copying the non-AST parts (e.g., constant values).
@@ -661,7 +749,8 @@ class ASTFindReplace(ast.NodeTransformer):
         if node.id in self.repldict:
             val = self.repldict[node.id]
             if isinstance(val, ast.AST):
-                new_node = ast.copy_location(val, node)
+                # Copied, so that replacing several uses of a name does not share nodes between them
+                new_node = ast.copy_location(copy_tree(val), node)
             else:
                 # Symbolic expressions as Python (``str`` writes some operators, such as shifts, as function calls)
                 text = symbolic.symstr(val) if isinstance(val, sympy.Basic) else str(val)
@@ -680,6 +769,51 @@ class ASTFindReplace(ast.NodeTransformer):
                 val = unparse(val)
             node.arg = val
             self.replace_count += 1
+        return self.generic_visit(node)
+
+
+class ReplaceNodes(ast.NodeTransformer):
+    """Replaces specific AST nodes, rather than every node that looks the same, with expressions.
+
+    :param replacements: The expression for each node to replace, by the ``id`` of the node. It may contain children of
+                         the node it replaces (in which replacement continues), but not the node itself.
+    """
+
+    def __init__(self, replacements: Mapping[int, ast.expr]):
+        self.replacements = replacements
+
+    def visit(self, node: ast.AST):
+        replacement = self.replacements.get(id(node))
+        if replacement is None:
+            return super().visit(node)
+        return ast.copy_location(self.generic_visit(replacement), node)
+
+
+class ReplaceScalarReads(ast.NodeTransformer):
+    """Replaces reads of a single-element data container (``t``, ``t[0]``, ``t[0, 0]``) with copies of an expression.
+    Subscripts with any other index are left alone.
+
+    :param name: The container to replace.
+    :param value: The expression to read instead.
+    """
+
+    def __init__(self, name: str, value: ast.expr):
+        self.name = name
+        self.value = value
+        self.replace_count = 0
+
+    def _replacement(self, node: ast.expr) -> ast.expr:
+        self.replace_count += 1
+        return ast.copy_location(copy_tree(self.value), node)
+
+    def visit_Name(self, node: ast.Name):
+        return self._replacement(node) if node.id == self.name else node
+
+    def visit_Subscript(self, node: ast.Subscript):
+        if isinstance(node.value, ast.Name) and node.value.id == self.name:
+            if all(is_constant(index) and index.value == 0 for index in subscript_indices(node)):
+                return self._replacement(node)
+            return node
         return self.generic_visit(node)
 
 
