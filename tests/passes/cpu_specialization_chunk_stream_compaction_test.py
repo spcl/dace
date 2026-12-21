@@ -200,3 +200,5 @@ if __name__ == "__main__":
     test_a_compaction_in_each_row_of_a_parallel_row_loop_is_not_chunked()
     test_a_compaction_under_a_sequential_outer_loop_reads_the_outer_iterator_in_its_blocks()
     test_a_running_total_stored_per_iteration_stays_a_scan()
+    test_a_guard_on_the_index_alone_is_chunked()
+    test_the_chunked_form_keeps_its_names_apart_from_the_program()
