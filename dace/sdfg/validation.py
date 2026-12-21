@@ -11,6 +11,8 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+import sympy
+
 from dace import dtypes, subsets, symbolic
 from dace import graphlib as nx
 from dace import subsets as sbs
@@ -495,16 +497,16 @@ def negative_under_facts(subset: sbs.Subset, offsets: Any, facts: Callable[[], s
     Only a bound that leads with a minus sign is asked (``-k``, ``3 - i``): the facts cost more than the rest of the
     validation, and an ascending stencil offset such as ``i - 1`` is the common case.
     """
-    bounds = (
-        (low.expr if isinstance(low, symbolic.SymExpr) else low) + off
-        for low, off in zip(subset.min_element(), offsets)
-    )
-    return any(
-        symbolic.issymbolic(bound)
-        and bound.could_extract_minus_sign()
-        and symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, bound, 0), facts())
-        for bound in bounds
-    )
+    for low, off in zip(subset.min_element(), offsets):
+        bound = (low.expr if isinstance(low, symbolic.SymExpr) else low) + off
+        if (
+            isinstance(bound, sympy.Expr)
+            and bound.free_symbols
+            and bound.could_extract_minus_sign()
+            and symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, bound, sympy.Integer(0)), facts())
+        ):
+            return True
+    return False
 
 
 @functools.lru_cache(maxsize=16384)
