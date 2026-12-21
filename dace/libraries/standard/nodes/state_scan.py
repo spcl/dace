@@ -126,15 +126,8 @@ def run_sdfg(
     for edge in step.edges():
         loop.add_edge(edge.src, edge.dst, edge.data)
     if recording:
-        record_state = dace.SDFGState(f"{label}_record", sdfg=inner)
-        write = record_state.add_tasklet("record", {}, {"out": None}, f"out = {node.state}")
-        record_state.add_edge(
-            write,
-            "out",
-            record_state.add_write(OUT_CONNECTOR),
-            None,
-            Memlet(f"{OUT_CONNECTOR}[{node.iterate} - ({text(node.begin)})]"),
-        )
+        at = f"{OUT_CONNECTOR}[{node.iterate} - ({text(node.begin)})]"
+        record_state = store_state(node, inner, f"{label}_record", at)
         loop.add_node(record_state, is_start_block=True)
         loop.add_edge(record_state, step.start_block, dace.InterstateEdge())
     runs = loop
@@ -142,22 +135,28 @@ def run_sdfg(
         inner.add_symbol("__pos", dtypes.int64)
         runs = stay_in_range(node, loop, step.start_block, f"({bounds[1]})")
     entry = dace.SDFGState(f"{label}_entry", sdfg=inner)
-    leave = dace.SDFGState(f"{label}_leave", sdfg=inner)
     if sink is not None:
-        keep = leave.add_tasklet("keep", {}, {"out": None}, f"out = {node.state}")
-        leave.add_edge(keep, "out", leave.add_write(sink), None, Memlet(f"{sink}[{index}]"))
-    chain(inner, [entry, runs, leave])
+        leave = store_state(node, inner, f"{label}_leave", f"{sink}[{index}]")
+    else:
+        leave = dace.SDFGState(f"{label}_leave", sdfg=inner)
+    first = [entry]
+    if node.state in step.arrays:
+        inner.add_symbol("__seed", outer.arrays[OUT_CONNECTOR].dtype)
+        first.append(tasklet_state(inner, f"{label}_seed", "first = __seed", {}, {"first": Memlet(f"{node.state}[0]")}))
+    chain(inner, [*first, runs, leave])
     if speculative:
         inner.out_edges(entry)[0].data.assignments["__pos"] = bounds[0]
-    if node.state in step.arrays:
-        put = entry.add_tasklet("seed_state", {}, {"out"}, f"out = {seed}")
-        entry.add_edge(
-            put, "out", entry.add_write(node.state), None, Memlet.from_array(node.state, inner.arrays[node.state])
-        )
-    else:
-        inner.out_edges(entry)[0].data.assignments[node.state] = seed
+    inner.out_edges(entry)[0].data.assignments["__seed" if node.state in step.arrays else node.state] = seed
     inner.reset_cfg_list()
     return inner
+
+
+def store_state(node: "StateScan", sdfg: SDFG, label: str, target: str) -> dace.SDFGState:
+    """A state that writes the carried state to the element ``target``. A state the step holds in a scalar is read
+    through a memlet, which an inliner renaming the scalar follows; a tasklet's text it does not."""
+    if node.state not in sdfg.arrays:
+        return tasklet_state(sdfg, label, f"out = {node.state}", {}, {"out": Memlet(target)})
+    return tasklet_state(sdfg, label, "out = held", {"held": Memlet(f"{node.state}[0]")}, {"out": Memlet(target)})
 
 
 def stay_in_range(
