@@ -116,6 +116,41 @@ def test_guarded_poly_indirection_parallelizes():
     assert residual_loops(sdfg) == 0
 
 
+@dace.program
+def conditionally_staged_guard(A: dace.float64[N], IDX: dace.int64[N], C: dace.int64[N]):
+    g = 10.0
+    for i in range(1, N):
+        if C[i] > 0:
+            g = IDX[i]
+        if g > i:
+            A[i] = A[IDX[i]] + 1.0
+
+
+def reference_conditionally_staged_guard(a: np.ndarray, idx: np.ndarray, c: np.ndarray) -> np.ndarray:
+    out = a.copy()
+    g = 10.0
+    for i in range(1, a.shape[0]):
+        if c[i] > 0:
+            g = idx[i]
+        if g > i:
+            out[i] = out[idx[i]] + 1.0
+    return out
+
+
+def test_a_conditionally_staged_guard_is_not_bound_to_the_loop_read():
+    """Reproducer: ``g`` is written only inside a branch, so its live value is carried; binding
+    ``g`` to ``IDX[i]`` made the solver prove a read-ahead the loop does not have and snapshot
+    ``A``, dropping the prior iteration's update."""
+    a0 = np.array([5.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0])
+    idx = np.array([0, 0, 1, 2, 3, 4, 5, 6], dtype=np.int64)
+    c = np.zeros(8, dtype=np.int64)
+    expected = reference_conditionally_staged_guard(a0, idx, c)
+    sdfg = cpu_canon(conditionally_staged_guard.to_sdfg(simplify=True))
+    got = a0.copy()
+    sdfg(A=got, IDX=idx.copy(), C=c.copy(), N=8)
+    assert np.allclose(got, expected)
+
+
 # #
 # Case 2 -- asserted unique scatter.                                           #
 # #
