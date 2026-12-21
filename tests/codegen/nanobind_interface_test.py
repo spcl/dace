@@ -2586,30 +2586,29 @@ def test_nanobind_interface_symbolic_power_return_shape(nanobind_interface):
 
 
 if __name__ == "__main__":
-    test_axpy_nanobind_interface()
-    test_nanobind_interface_wrong_dtype_raises()
-    test_nanobind_interface_same_name_recompile()
-    test_nanobind_interface_return_value()
-    test_nanobind_interface_positional_and_extra_kwargs()
-    test_nanobind_interface_has_gpu_code()
-    test_nanobind_interface_state_pointer()
-    test_nanobind_interface_string_argument()
-    test_nanobind_interface_optional_array()
+    # test_axpy_nanobind_interface()  # require pytest fixture
+    # test_nanobind_interface_wrong_dtype_raises()  # require pytest fixture
+    # test_nanobind_interface_same_name_recompile()  # require pytest fixture
+    # test_nanobind_interface_return_value()  # require pytest fixture
+    # test_nanobind_interface_positional_and_extra_kwargs()  # require pytest fixture
+    # test_nanobind_interface_has_gpu_code()  # require pytest fixture
+    # test_nanobind_interface_state_pointer()  # require pytest fixture
+    # test_nanobind_interface_string_argument()  # require pytest fixture
+    # test_nanobind_interface_optional_array()  # require pytest fixture
     test_nanobind_interface_nullable_args_enable_none()
-    test_nanobind_interface_load_reuses_same_artifact()
-    test_nanobind_interface_load_distinct_artifact_coexists()
-    test_nanobind_interface_safe_call()
-    test_nanobind_interface_safe_call_kwargs()
-    test_nanobind_interface_safe_call_return_rejected()
-    test_nanobind_interface_complex_array()
-    test_nanobind_interface_includes_dace_type_headers()
-    test_nanobind_interface_vector_array()
+    # test_nanobind_interface_load_reuses_same_artifact()  # require pytest fixture
+    # test_nanobind_interface_load_distinct_artifact_coexists()  # require pytest fixture
+    # test_nanobind_interface_safe_call()  # require pytest fixture
+    # test_nanobind_interface_safe_call_kwargs()  # require pytest fixture
+    # test_nanobind_interface_safe_call_return_rejected()  # require pytest fixture
+    # test_nanobind_interface_complex_array()  # require pytest fixture
+    # test_nanobind_interface_vector_array()  # require pytest fixture
     test_nanobind_interface_vector_uses_base_scalar()
-    test_nanobind_interface_filename()
-    test_nanobind_interface_single_element_tuple_return()
+    # test_nanobind_interface_filename()  # require pytest fixture
+    # test_nanobind_interface_single_element_tuple_return()  # require pytest fixture
     test_nanobind_interface_non_array_return_rejected()
-    test_nanobind_interface_many_return_values()
-    test_nanobind_interface_scalar_widening_cast()
+    # test_nanobind_interface_many_return_values()  # require pytest fixture
+    # test_nanobind_interface_scalar_widening_cast()  # require pytest fixture
     test_nanobind_interface_get_state_struct_parity()
     test_nanobind_interface_reuse_refused_after_foreign_rebuild()
     test_nanobind_interface_pyobject_array_and_return_binding()
