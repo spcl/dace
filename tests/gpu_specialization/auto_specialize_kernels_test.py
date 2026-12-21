@@ -85,16 +85,6 @@ def offloaded(program, name: str) -> dace.SDFG:
     return sdfg
 
 
-def kernel_axes(sdfg: dace.SDFG) -> list[str]:
-    """The parameters of the one kernel, outermost first: canonicalization names them, so the tests read them."""
-    (kernel,) = [
-        node
-        for node, parent in sdfg.all_nodes_recursive()
-        if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
-    ]
-    return kernel.map.params
-
-
 def kernel_steps(sdfg: dace.SDFG) -> list[int]:
     """The step of the last parameter of every kernel."""
     return [
@@ -119,7 +109,7 @@ def test_each_thread_takes_one_16_byte_word_of_the_unit_stride_axis(dtype):
     "program, reason",
     [
         (zekin("klon", dace.float64), "reads more than one element of kin's unit-stride axis per thread"),
-        (transpose, "b is not unit stride along"),
+        (transpose, "b is not unit stride along jc"),
         (column_sum, "write-conflict-resolved output s"),
     ],
     ids=["gather", "transpose", "wcr"],
@@ -137,7 +127,7 @@ def test_a_coarsened_kernel_is_reported():
     # Reproducer: a kernel CoarsenKernelThreads had tiled (bounds ``Min(NPROMA - 1, c_jc + 2)``, a SymExpr) crashed
     # finalize_for_target with "'SymExpr' object has no attribute 'free_symbols'".
     sdfg = offloaded(zekin("klev", dace.float64), "auto_coarsened")
-    CoarsenKernelThreads(factors={kernel_axes(sdfg)[0]: 3}).apply_pass(sdfg, {})
+    CoarsenKernelThreads(factors={"jc": 3}).apply_pass(sdfg, {})
     report = AutoSpecializeKernels().apply_pass(sdfg, {})
     assert report and list(report.values()) == [
         "reads more than one element of e_bln's unit-stride axis per thread (gather or stencil)"
@@ -147,14 +137,13 @@ def test_a_coarsened_kernel_is_reported():
 def test_finalize_vectorizes_by_default_and_the_switch_turns_it_off():
     for enabled, step in ((True, 2), (False, 1)):
         sdfg = offloaded(zekin("klev", dace.float64), f"auto_switch_{enabled}")
-        lane = kernel_axes(sdfg)[-1]
         finalize_for_target(sdfg, "gpu", gpu=GPUSpecializationOptions(auto_specialize=enabled))
         strided = [
             int(node.map.range[-1][2])
             for node, parent in sdfg.all_nodes_recursive()
             if isinstance(node, dace.nodes.MapEntry)
             and node.map.schedule != dace.ScheduleType.Sequential
-            and node.map.params[-1] == lane
+            and node.map.params[-1] == "jk"
         ]
         assert strided and set(strided) == {step}, (enabled, strided)
 
@@ -250,7 +239,7 @@ if __name__ == "__main__":
     test_a_kernel_out_of_scope_is_unchanged_and_reported(
         zekin("klon", dace.float64), "reads more than one element of kin's unit-stride axis"
     )
-    test_a_kernel_out_of_scope_is_unchanged_and_reported(transpose, "b is not unit stride along")
+    test_a_kernel_out_of_scope_is_unchanged_and_reported(transpose, "b is not unit stride along jc")
     test_a_kernel_out_of_scope_is_unchanged_and_reported(column_sum, "write-conflict-resolved output s")
     test_a_coarsened_kernel_is_reported()
     test_a_kernel_the_vectorizer_leaves_scalar_stays_scalar_and_is_reported()

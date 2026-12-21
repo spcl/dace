@@ -40,7 +40,7 @@ def test_a_copy_leaving_a_transparent_map_refuses_the_lane_interchange():
     with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
         canonicalize(sdfg, target="gpu")
     loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
-    batch_loop = next(loop for loop in loops if loop.loop_variable == "_loop_it_0")
+    batch_loop = next(loop for loop in loops if loop.loop_variable == "b")
     refusal = analyze_lanes(batch_loop, batch_loop.sdfg, True, True).refusal
     assert refusal is not None and "through its exit" in refusal
 

@@ -94,12 +94,31 @@ def header_loops(code: str, kind: str) -> dict[str, str]:
     return dict(re.findall(rf"^//   {kind}: ([^,\n]+), (.*)$", code, re.MULTILINE))
 
 
+def enclosing_loop_variables(loop: LoopRegion) -> list[str]:
+    """The iterators of the loops around ``loop``, across nested SDFGs."""
+    names = []
+    current = loop.parent_graph
+    while current is not None:
+        if isinstance(current, LoopRegion):
+            if current.loop_variable:
+                names.append(current.loop_variable)
+            current = current.parent_graph
+        elif isinstance(current, dace.SDFG):
+            current = current.parent if current.parent_nsdfg_node is not None else None
+        else:
+            current = getattr(current, "parent_graph", None)
+    return names
+
+
 def loop_shape(loop: LoopRegion) -> tuple[str, str]:
     """``(Fortran loop variable, trip count)`` of ``loop``: the variable from dace-fortran's ``loop_<var>_<n>``
     label, the trip count with every enclosing loop's variable spelled ``outer``."""
     match = re.match(r"loop_([a-z]+)_", loop.label)
     trips = symbolic.simplify(get_loop_end(loop) - get_init_assignment(loop) + 1)
-    return (match.group(1) if match else loop.label, re.sub(r"_loop_it_\d+", "outer", str(trips)))
+    text = str(trips)
+    for name in sorted(enclosing_loop_variables(loop), key=len, reverse=True):
+        text = re.sub(rf"\b{re.escape(name)}\b", "outer", text)
+    return (match.group(1) if match else loop.label, text)
 
 
 def is_column_dim(rng: tuple, begin: str = "0", step: int = 1) -> bool:
