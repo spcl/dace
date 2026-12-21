@@ -6,7 +6,10 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import dtypes, nodes, subsets, symbolic
-from dace.libraries.standard.nodes.compute_persistent_kernel_range import NBLK_CONNECTOR, ComputePersistentKernelRange
+from dace.libraries.standard.nodes.compute_persistent_kernel_range import (
+    RESIDENT_BLOCKS_CONNECTOR,
+    ComputePersistentKernelRange,
+)
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, propagation
 from dace.sdfg import utils as sdutil
@@ -108,13 +111,13 @@ def size_persistent_map(state: SDFGState, kernel: nodes.MapEntry, taken: Ordered
         raise NotImplementedError(f"The persistent kernel {kernel.map.label} has more than one parameter")
     sdfg = state.sdfg
     blocks = find_new_name(f"__dace_blocks_{kernel.map.label}", taken)
-    value = find_new_name(f"{blocks}_value", taken | {blocks})
+    value = find_new_name(f"{blocks}_value", taken | OrderedSet([blocks]))
     taken.update((blocks, value))
     sdfg.add_scalar(value, dtypes.int32, transient=True)
     sdfg.add_symbol(blocks, dtypes.int32)
     sizing_state = state.parent_graph.add_state_before(state, f"{kernel.map.label}_size")
     sizing = ComputePersistentKernelRange(f"{kernel.map.label}_size", kernel_handle=kernel.map.label)
-    sizing_state.add_edge(sizing, NBLK_CONNECTOR, sizing_state.add_write(value), None, Memlet(f"{value}[0]"))
+    sizing_state.add_edge(sizing, RESIDENT_BLOCKS_CONNECTOR, sizing_state.add_write(value), None, Memlet(f"{value}[0]"))
     for edge in state.parent_graph.in_edges(state):
         if edge.src is sizing_state:
             edge.data.assignments[blocks] = value

@@ -33,6 +33,7 @@ class Access(typing.NamedTuple):
 
 
 def is_gpu_device_map(node: nodes.Node) -> typing.TypeGuard[nodes.MapEntry]:
+    """Whether ``node`` opens a ``GPU_Device`` map."""
     return isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Device
 
 
