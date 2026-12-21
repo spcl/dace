@@ -114,9 +114,66 @@ def test_a_flag_set_in_a_branch_keeps_its_last_value():
     assert out.tolist() == [1.0, 1.0, 0.0, 0.0]
 
 
+@dace.program
+def first_negative(d: dace.float64[N], pos: dace.int64[1]):
+    p = -1
+    for i in range(N):
+        if d[i] < 0.0 and p < 0:
+            p = i
+    pos[0] = p
+
+
+@dace.program
+def last_negative_value(d: dace.float64[N], val: dace.float64[1]):
+    v = 0.0
+    for i in range(N):
+        if d[i] < 0.0:
+            v = d[i]
+    val[0] = v
+
+
+# Reproducer: the record of a match lives in a scalar container since data symbols are demoted, not on an edge
+@pytest.mark.parametrize("program", [first_negative, last_negative_value], ids=["first", "last"])
+def test_a_match_recorded_in_a_scalar_container_lifts_to_find_first(program):
+    sdfg = program.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    assert any(isinstance(node, FindFirst) for node, _ in sdfg.all_nodes_recursive())
+    assert not [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, dace.sdfg.state.LoopRegion)]
+    for hits in ([2, 5], [], [0], [7]):
+        d = np.ones(8)
+        d[hits] = -1.0 - np.array(hits, dtype=np.float64)
+        first = program is first_negative
+        out = np.zeros(1, np.int64 if first else np.float64)
+        sdfg(d=d, N=d.size, **{"pos" if first else "val": out})
+        assert out[0] == ((hits[0] if hits else -1) if first else (d[hits[-1]] if hits else 0.0)), (hits, out)
+
+
+@dace.program
+def first_negative_from_a_nonnegative_seed(d: dace.float64[N], pos: dace.int64[1], seed: dace.int64[1]):
+    p = seed[0]
+    for i in range(N):
+        if d[i] < 0.0 and p < 3:
+            p = i
+    pos[0] = p
+
+
+def test_a_sentinel_that_a_recorded_index_leaves_open_keeps_the_loop():
+    """``p < 3`` still holds after recording index 1, so a later index records too."""
+    sdfg = first_negative_from_a_nonnegative_seed.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    assert not any(isinstance(node, FindFirst) for node, _ in sdfg.all_nodes_recursive())
+    d, pos = np.ones(8), np.zeros(1, np.int64)
+    d[[1, 2, 5, 6]] = -1.0
+    sdfg(d=d, pos=pos, seed=np.zeros(1, np.int64), N=d.size)
+    assert pos[0] == 5
+
+
 if __name__ == "__main__":
     for hit in (None, 0, 17, 63):
         test_a_break_on_a_staged_guard_lifts_to_find_first_and_keeps_the_values(hit)
     test_a_guard_scalar_written_twice_binds_its_last_write()
     test_a_conditional_guard_overwrite_is_not_bound_to_the_first_stage()
     test_a_flag_set_in_a_branch_keeps_its_last_value()
+    for program in (first_negative, last_negative_value):
+        test_a_match_recorded_in_a_scalar_container_lifts_to_find_first(program)
+    test_a_sentinel_that_a_recorded_index_leaves_open_keeps_the_loop()

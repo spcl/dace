@@ -38,6 +38,7 @@ from dace.transformation.passes.analysis.loop_analysis import (
 )
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import EARLY_EXIT
 from dace.transformation.passes.canonicalize.guard_values import guard_source, scalar_loads
+from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import state_scalar_writes
 
 #: Recorded on every lifted node: the alternative the lift did not take.
 #: What the chunk loop of a lifted early exit adds to its class line: how its iterations run.
@@ -413,8 +414,7 @@ class FindFirstLift:
         if chain is None:
             return None
         tests = [b for b in chain if isinstance(b, ConditionalBlock)]
-        # Nothing but the test does work: the search replaces every iteration but the found one.
-        if len(tests) != 1 or any(does_work(b) for b in chain if b is not tests[0]):
+        if len(tests) != 1:
             return None
         test = tests[0]
         if len(test.branches) != 1 or test.branches[0][0] is None:
@@ -423,7 +423,9 @@ class FindFirstLift:
         effect_chain = linear_chain(match.effect)
         if effect_chain is None or not all(isinstance(b, SDFGState) for b in effect_chain):
             return None
-        assigned = {name for e in match.effect.edges() for name in e.data.assignments}
+        # A record keeps its values in symbols or in scalar containers
+        recorded = written_data(effect_chain)
+        assigned = {name for e in match.effect.edges() for name in e.data.assignments} | recorded
         counter = loop.loop_variable
         reads_index = any(counter in names_in(rhs) for e in match.effect.edges() for rhs in e.data.assignments.values())
         if not reads_index and not any(counter in state.free_symbols for state in effect_chain):
@@ -443,11 +445,13 @@ class FindFirstLift:
             match.last = True
         if not self.build_predicate(sdfg, match, " and ".join(f"({t})" for t in predicate)):
             return None
-        if match.symbols & assigned or set(match.inputs) & written_data(effect_chain):
+        if match.symbols & assigned or set(match.inputs) & recorded:
             return None  # the test reads what the record writes: the order of the records matters
         if not self.private_to_loop(sdfg, match) or not self.reads_stay_in_bounds(sdfg, match):
             return None
-        return match
+        match.spent = self.spent_loads(sdfg, match)
+        # Nothing but the test does work: the search replaces every iteration but the found one.
+        return None if match.works() else match
 
     def record_is_last_wins(
         self, sdfg: SDFG, match: Match, effect_chain: list[ControlFlowBlock], assigned: set[str]
@@ -489,9 +493,13 @@ class FindFirstLift:
         makes them false at every index of the range: then only the first firing index records."""
         loop = match.loop
         moving = {loop.loop_variable, *(n for e in loop.all_interstate_edges() for n in e.data.assignments)} - assigned
-        if names_in(match.sentinel) & (moving | set(sdfg.arrays)):
+        if names_in(match.sentinel) & (moving | (set(sdfg.arrays) - assigned)):
             return False
         values = {name: rhs for e in match.effect.edges() for name, rhs in e.data.assignments.items()}
+        for state in linear_chain(match.effect):
+            values.update(state_scalar_writes(state, sdfg) or {})
+        if names_in(match.sentinel) & (assigned - values.keys()):
+            return False
         closed = substituted(match.sentinel, values)
         if closed is None:
             return False
