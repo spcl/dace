@@ -239,8 +239,9 @@ CONSTANT_EXPRESSION = (
 )
 
 
-def constant_assignment(code: str) -> Any | None:
-    """The value of a tasklet ``__out = <expression of literals>`` (``__out = (0 == 2)``), ``None`` for any other code."""
+def constant_assignment(code: str, dtype: dtypes.typeclass) -> Any | None:
+    """The value a scalar of ``dtype`` holds after a tasklet ``__out = <expression of literals>`` (``__out = (0 == 2)``),
+    ``None`` for any other code and for an expression without a value (``1 // 0``)."""
     try:
         (statement,) = ast.parse(code.strip()).body
     except (SyntaxError, ValueError):
@@ -249,7 +250,10 @@ def constant_assignment(code: str) -> Any | None:
         isinstance(n, CONSTANT_EXPRESSION) for n in ast.walk(statement.value)
     ):
         return None
-    return eval(compile(ast.Expression(statement.value), "<constant>", "eval"), {"__builtins__": {}})
+    try:
+        return dtype.type(eval(compile(ast.Expression(statement.value), "<constant>", "eval"))).item()
+    except (ArithmeticError, TypeError, ValueError):
+        return None
 
 
 def copied_table_element(state: SDFGState, name: str, tables: OrderedSet[str]) -> tuple[bool, Any | None]:
@@ -267,7 +271,7 @@ def copied_table_element(state: SDFGState, name: str, tables: OrderedSet[str]) -
         and not state.in_degree(edge.src)
         and edge.src.language == dtypes.Language.Python
     ):
-        return True, constant_assignment(edge.src.code.as_string)
+        return True, constant_assignment(edge.src.code.as_string, state.sdfg.arrays[name].dtype)
     # The canonical form spells a one-element copy as a ``__out = __in`` tasklet
     if isinstance(edge.src, nodes.Tasklet) and edge.src.code.as_string.strip() == "__out = __in":
         feeds = state.in_edges(edge.src)

@@ -34,8 +34,8 @@ def guard_inner_sdfg() -> dace.SDFG:
     return inner
 
 
-def staged_guard() -> dace.SDFG:
-    """``for i in map(0:N): t = 2 * a[i]; if t > 1: b[i] += t``, the ``if`` in a body called with ``t``, ``b[M]`` too
+def staged_guard(index: str = "i") -> dace.SDFG:
+    """``for i in map(0:N): t = 2 * a[index]; if t > 1: b[i] += t``, the ``if`` in a body called with ``t``, ``b[M]`` too
     short to prove the arm in range without its guard."""
     sdfg = dace.SDFG("staged_guard")
     sdfg.add_array("a", [N], dace.float64)
@@ -44,7 +44,7 @@ def staged_guard() -> dace.SDFG:
     state = sdfg.add_state()
     entry, exit_ = state.add_map("m", {"i": "0:N"})
     double = state.add_tasklet("double", {"x"}, {"o"}, "o = 2.0 * x")
-    state.add_memlet_path(state.add_read("a"), entry, double, dst_conn="x", memlet=dace.Memlet("a[i]"))
+    state.add_memlet_path(state.add_read("a"), entry, double, dst_conn="x", memlet=dace.Memlet(f"a[{index}]"))
     staged = state.add_access("t")
     state.add_edge(double, "o", staged, None, dace.Memlet("t[0]"))
     call = state.add_nested_sdfg(guard_inner_sdfg(), {"t", "b"}, {"b"}, symbol_mapping={"i": "i"})
@@ -54,14 +54,24 @@ def staged_guard() -> dace.SDFG:
     return sdfg
 
 
+def map_labels(sdfg: dace.SDFG) -> set[str]:
+    return {n.map.label for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)}
+
+
 def test_a_guard_fed_a_staged_per_lane_value_marks_the_map_scalar():
     sdfg = staged_guard()
     sdfg.validate()
     with pytest.warns(UserWarning, match=r"lane-varying guard"):
         assert AssertNoUnsplattableAccesses(widths=(4,)).apply_pass(sdfg, {}) is None
-    labels = {n.map.label for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)}
-    assert labels == {"m" + NO_VECTORIZE_MARKER}
+    assert map_labels(sdfg) == {"m" + NO_VECTORIZE_MARKER}
+
+
+def test_a_guard_fed_a_staged_value_equal_on_every_lane_keeps_the_map_tiled():
+    sdfg = staged_guard(index="0")
+    AssertNoUnsplattableAccesses(widths=(4,)).apply_pass(sdfg, {})
+    assert map_labels(sdfg) == {"m"}
 
 
 if __name__ == "__main__":
     test_a_guard_fed_a_staged_per_lane_value_marks_the_map_scalar()
+    test_a_guard_fed_a_staged_value_equal_on_every_lane_keeps_the_map_tiled()

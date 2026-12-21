@@ -14,7 +14,11 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import helpers as xfh
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.canonicalize.pipeline import canonicalize, run_structural_cleanup
-from dace.transformation.passes.constant_tables import ConstantTables, affine_table, read_constant_tables
+from dace.transformation.passes.constant_tables import (
+    ConstantTables,
+    affine_table,
+    read_constant_tables,
+)
 from dace.transformation.passes.finalize.finalize import unroll_short_loops
 
 N = 8
@@ -433,6 +437,10 @@ if __name__ == "__main__":
     test_a_nested_copy_whose_guard_folds_false_is_pruned_with_its_out_of_bounds_index()
     test_a_table_guard_read_through_a_copy_tasklet_folds()
     test_a_table_guard_compared_in_a_tasklet_folds()
+    test_a_tasklet_of_literals_folds_to_the_value_its_scalar_holds("__out = (0 == 2)", dace.bool_, False)
+    test_a_tasklet_of_literals_folds_to_the_value_its_scalar_holds("__out = 5 / 2", dace.int32, 2)
+    test_a_tasklet_of_literals_folds_to_the_value_its_scalar_holds("__out = 1 // 0", dace.int32, None)
+    test_a_tasklet_of_literals_folds_to_the_value_its_scalar_holds("__out = x == 2", dace.bool_, None)
     test_a_table_filled_once_with_literals_becomes_a_constant()
     for options in UNFOLDED_OPTIONS:
         test_a_table_not_filled_once_with_literals_is_left_alone(options)

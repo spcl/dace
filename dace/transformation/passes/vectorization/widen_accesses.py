@@ -30,7 +30,10 @@ from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
 from dace.transformation.passes.analysis import scopes
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
-from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import is_same_domain_constant
+from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import (
+    is_same_domain_constant,
+    lane_invariant_source,
+)
 from dace.transformation.passes.vectorization.split_constant_indexed_buffers import split_constant_indexed_buffer
 from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsupported
 from dace.transformation.passes.vectorization.utils.map_predicates import (
@@ -73,11 +76,13 @@ def lane_varying_guard_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterat
             if not blocks:
                 continue
             lane_dep = analysis._classify_non_transients(body, iter_vars)
-            # A value the map body computed ahead of the call is per lane: the connector that receives it holds one
+            # A value the map body computed from lane data ahead of the call is per lane: its connector holds one
             lane_dep |= {
                 edge.dst_conn
                 for edge in state.in_edges(nested)
-                if isinstance(edge.src, AccessNode) and owner.arrays[edge.src.data].transient
+                if isinstance(edge.src, AccessNode)
+                and owner.arrays[edge.src.data].transient
+                and not lane_invariant_source(state, edge, iter_vars)
             }
             lane_dep |= analysis._propagate_lane_dep(body, iter_vars, lane_dep)
             for block in blocks:
