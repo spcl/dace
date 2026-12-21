@@ -191,7 +191,7 @@ def structural_scalars(sd: SDFG, names: set[str]) -> set[str]:
     it, whichever form it has now, so promotion and demotion never undo each other."""
     if not names:
         return set()
-    seeds = structural_symbols(sd) | condition_names(sd)
+    seeds = structural_symbols(sd)
     for state in sd.states():
         for node in state.nodes():
             if isinstance(node, nodes.Tasklet) and node.code.language is dtypes.Language.Python:
@@ -362,25 +362,8 @@ def structural_symbols(sdfg: SDFG) -> set[str]:
 
 
 def data_symbols(sd: SDFG) -> list[str]:
-    """The symbols ``sd`` assigns that no condition reads: the candidates canonicalization demotes."""
-    guards = condition_names(sd)
-    return [name for name in assigned_symbols(sd) if name not in guards]
-
-
-def condition_names(sdfg: SDFG) -> set[str]:
-    """Every name a branch, loop or interstate condition of ``sdfg`` reads. Canonicalization keeps these symbols, so
-    its guard analyses reason about them; the vectorizer demotes data guards later, for its lanes."""
-    names: set[str] = set()
-    for block in sdfg.all_control_flow_blocks():
-        if isinstance(block, ConditionalBlock):
-            for condition, branch in block.branches:
-                if condition is not None:
-                    names.update(str(s) for s in condition.get_free_symbols())
-        elif isinstance(block, LoopRegion) and block.loop_condition is not None:
-            names.update(str(s) for s in block.loop_condition.get_free_symbols())
-    for edge in sdfg.all_interstate_edges():
-        names.update(str(s) for s in edge.data.condition.get_free_symbols())
-    return names
+    """The symbols ``sd`` assigns: the candidates canonicalization demotes unless they are structural."""
+    return assigned_symbols(sd)
 
 
 def subscript_index_symbols(code: ast.AST | list[ast.AST], containers: Container[str]) -> set[str]:

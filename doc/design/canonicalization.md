@@ -33,6 +33,8 @@ A name is a symbol if and only if it is structural:
 Everything else is a transient scalar: counts, sums, flags, and loop-carried values read only as data. A counter
 `k = k + 1` that only a later store reads is a scalar, and its update is a reduction. A compaction index
 `b[j] = x; j = j + 1` is a symbol.
+A name a condition reads is not structural for that reason: a guard computed from data (`m = a[i]; if m > 0`) is a
+scalar, and if-conversion turns its branch into a select.
 
 Promotion promotes only structural scalars, and demotion demotes only non-structural symbols. Both ask one
 structural predicate, so a name never moves back and forth between the two forms. A recognizer matches the form its
