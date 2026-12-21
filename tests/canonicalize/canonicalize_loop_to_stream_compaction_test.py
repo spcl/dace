@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans`.
 
 Covers the TSVC conditional-append kernels ``s341`` / ``s342`` / ``s343``, two synthetic
@@ -1072,6 +1073,26 @@ def test_a_cursor_bump_under_a_nested_guard_lifts_with_both_guards_in_its_mask()
         sdfg(a=a.copy(), out=got, cnt=got_cnt, N_GUARD=n)
         assert int(got_cnt[0]) == want_cnt
         assert np.array_equal(got[:want_cnt], want[:want_cnt])
+
+
+@dace.program
+def tail_guard_append(a: dace.float64[N_GUARD], out: dace.int64[N_GUARD + 1], cnt: dace.int64[1]):
+    pos = 0
+    for k in range(N_GUARD + 1):
+        if k < N_GUARD:
+            if a[k] > 0.5:
+                out[pos] = k
+                pos = pos + 1
+    cnt[0] = pos
+
+
+def test_an_inner_guard_load_the_outer_guard_keeps_in_bounds_is_not_hoisted():
+    """``a[k]`` is out of bounds at ``k == N``: the load stays under ``k < N`` and the two guards stay nested."""
+    sdfg = up_to_stream_compaction(tail_guard_append)
+    assert any(
+        isinstance(block, ConditionalBlock) and isinstance(block.parent_graph.parent_graph, ConditionalBlock)
+        for block in sdfg.all_control_flow_blocks(recursive=True)
+    )
 
 
 N_ITER = dace.symbol("N_ITER", dtype=dace.int64)
