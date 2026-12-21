@@ -134,14 +134,18 @@ def run_sdfg(
         )
         loop.add_node(record_state, is_start_block=True)
         loop.add_edge(record_state, step.start_block, dace.InterstateEdge())
+    runs = loop
     if speculative:
-        stay_in_range(node, loop, step.start_block)
+        inner.add_symbol("__pos", dtypes.int64)
+        runs = stay_in_range(node, loop, step.start_block, f"({bounds[1]})")
     entry = dace.SDFGState(f"{label}_entry", sdfg=inner)
     leave = dace.SDFGState(f"{label}_leave", sdfg=inner)
     if sink is not None:
         keep = leave.add_tasklet("keep", {}, {"out": None}, f"out = {node.state}")
         leave.add_edge(keep, "out", leave.add_write(sink), None, Memlet(f"{sink}[{index}]"))
-    chain(inner, [entry, loop, leave])
+    chain(inner, [entry, runs, leave])
+    if speculative:
+        inner.out_edges(entry)[0].data.assignments["__pos"] = bounds[0]
     if node.state in step.arrays:
         entry.add_tasklet("seed_state", {}, {}, f"{node.state} = {seed}")
     else:
@@ -150,15 +154,36 @@ def run_sdfg(
     return inner
 
 
-def stay_in_range(node: "StateScan", loop: LoopRegion, start: ControlFlowBlock) -> None:
-    """Clamp the state to the FINITE range before the step, whose first block in ``loop`` is ``start``. A table may
-    hold anything for a state the program never reaches (``-1`` for a missing transition), and the step would index
-    with it. The program's own states are in range at every iteration, so the clamp changes none of them."""
+def stay_in_range(
+    node: "StateScan", loop: LoopRegion, start: ControlFlowBlock, high: str, going: str = ""
+) -> LoopRegion:
+    """``loop`` around the step, whose first block is ``start``, made to run from iteration ``__pos`` and to leave when
+    the state leaves the FINITE range; returns the loop that moves the state back in and resumes until ``high``.
+    ``going`` is a further condition of both.
+
+    A table may hold anything for a state the program never reaches (``-1`` for a missing transition), and the step
+    would index with it. The program's own states are in range at every iteration, so its runs never leave early. An
+    exit costs a predicted branch, where clamping the state each step would lengthen the chain the steps form."""
     if loop.in_degree(start) == 0:
-        loop.add_edge(loop.add_state(f"{loop.label}_clamp", is_start_block=True), start, dace.InterstateEdge())
+        loop.add_edge(loop.add_state(f"{loop.label}_head", is_start_block=True), start, dace.InterstateEdge())
     (edge,) = loop.in_edges(start)
-    last = text(node.base + node.count - 1)
-    edge.data.assignments[node.state] = f"min(max({node.state}, {text(node.base)}), {last})"
+    edge.data.assignments["__pos"] = f"{node.iterate} + 1"
+    base, end = text(node.base), text(node.base + node.count)
+    loop.init_statement = CodeBlock(f"{node.iterate} = __pos")
+    loop.loop_condition = CodeBlock(
+        f"{node.iterate} < {high} and {node.state} >= ({base}) and {node.state} < ({end}){going}"
+    )
+    resume = LoopRegion(f"{loop.label}_resume", f"__pos < {high}{going}")
+    left = ConditionalBlock(f"{loop.label}_left_range")
+    repair = ControlFlowRegion(f"{loop.label}_repair", sdfg=loop.sdfg)
+    repair.add_edge(
+        repair.add_state("repair", is_start_block=True),
+        repair.add_state("repaired"),
+        dace.InterstateEdge(assignments={node.state: f"min(max({node.state}, {base}), {end} - 1)"}),
+    )
+    left.add_branch(CodeBlock(f"__pos < {high}"), repair)
+    chain(resume, [loop, left])
+    return resume
 
 
 def finite_compose_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
@@ -471,7 +496,7 @@ def fixup_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
             assignments={"__pos": f"{it} + 1", "__rec": f"{OUT_CONNECTOR}[min({it} + 1, __hi - 1) - ({first})]"}
         ),
     )
-    stay_in_range(node, loop, step.start_block)
+    runs = stay_in_range(node, loop, step.start_block, "__hi", f" and {node.state} != __rec")
     entry = dace.SDFGState("fixup_entry", sdfg=inner)
     seed = dace.SDFGState("fixup_seed", sdfg=inner)
     leave = tasklet_state(
@@ -481,7 +506,7 @@ def fixup_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
         {"__old": Memlet("__scan_ends[__c]")},
         {"__nxt": Memlet("__scan_next[__c]"), "__moved": Memlet("__scan_moved[__c]")},
     )
-    chain(inner, [entry, seed, loop, leave])
+    chain(inner, [entry, seed, runs, leave])
     inner.out_edges(entry)[0].data.assignments.update(
         {node.state: f"__scan_ends[min(__c - 1, {last_chunk(node)})]", "__lo": low, "__hi": high}
     )
