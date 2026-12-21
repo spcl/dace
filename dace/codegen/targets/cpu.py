@@ -329,8 +329,14 @@ class CPUCodeGen(TargetCodeGenerator):
             elif not is_write and mpath[0].src_conn:
                 field_name = mpath[0].src_conn
 
+            if (
+                isinstance(vdesc, data.ContainerArray)
+                and isinstance(nodedesc, data.ContainerArray)
+                and nodedesc.stype.is_equivalent(vdesc.stype)
+            ):
+                pass  # The view reinterprets the container array itself (e.g., its shape), rather than an element of it
             # Plain view into a container array
-            if isinstance(vdesc, data.ContainerArray) and not isinstance(vdesc.stype, data.Structure):
+            elif isinstance(vdesc, data.ContainerArray) and not isinstance(vdesc.stype, data.Structure):
                 offset = cpp.cpp_offset_expr(vdesc, memlet.subset)
                 value = f"{ptrname}[{offset}]"
             elif field_name is not None:
