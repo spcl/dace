@@ -37,9 +37,15 @@ A name is structural when it appears in one of these places:
    symbol (a runtime coefficient, such as a BLAS `alpha` or `beta`, is data wired by a scalar connector).
 
 An assignment to a structural name does not make the names its value reads structural: a scalar or a data read can be
-assigned to a symbol (`j = k + 1` leaves `k` data when `k` itself indexes nothing). Every other name is a transient
-scalar: a value read only as data. Free symbols of the program's signature (`N`) keep their form, because only names
-the SDFG assigns are candidates.
+assigned to a symbol (`k = a[0]; j = k + 1` leaves `k` data when `k` itself indexes nothing). Two cases are the index
+itself under another name:
+
+- a bare copy: `j = k` with `j` structural makes `k` structural, because the frontend binds an index scalar that way;
+- a scalar that holds no data: an argument never written, or a value computed from symbols alone
+  (`t = i + W; n = min(t, N)` with `n` a loop bound). Promotion makes it a symbol and propagation folds it away.
+
+Every other name is a transient scalar: a value read only as data. Free symbols of the program's signature (`N`) keep
+their form, because only names the SDFG assigns are candidates.
 
 | Program | Name | Form | Why |
 |---|---|---|---|
