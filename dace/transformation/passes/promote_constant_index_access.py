@@ -107,6 +107,7 @@ from dace.sdfg.state import (
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_to_map import LoopLift, loop_varying_symbols
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
 from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
 from dace.transformation.passes.scalar_fission import (
     WHOLE,
@@ -1092,7 +1093,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
                             "_out",
                             state.add_write(last),
                             None,
-                            Memlet(data=last, subset="0", wcr="lambda a, b: max(a, b)"),
+                            with_wcr(Memlet(data=last, subset="0"), "max"),
                         )
             index = last
         # After the loop: the slot takes the stored value when an iteration wrote it
