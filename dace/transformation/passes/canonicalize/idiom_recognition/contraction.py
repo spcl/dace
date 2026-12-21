@@ -313,6 +313,22 @@ class BodyMatcher:
         write = writes[0]
         if write.data.wcr is not None or not self.accumulation_is_sum(tasklet, write.data, other_reads):
             return None
+        # The epilogue body must be only this accumulation: any other edge or access node would be dropped with it.
+        ends = {
+            tasklet,
+            temp_reads[0].dst,
+            other_reads[0].dst,
+            write.dst,
+            temp_reads[0].src,
+            other_reads[0].src,
+            write.src,
+        }
+        if (
+            set(inner.nodes()) != ends
+            or len(inner.edges()) != 3
+            or any(e not in (temp_reads[0], other_reads[0], write) for e in inner.edges())
+        ):
+            return None
         if other_reads[0].data.data != write.data.data or other_reads[0].data.subset != write.data.subset:
             return None
         if write.data.data == temp.data:

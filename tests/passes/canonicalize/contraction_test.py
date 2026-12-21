@@ -303,6 +303,36 @@ def test_conjugated_operand_is_a_prepared_spec() -> None:
     assert isinstance(found, list) and len(found) == 1 and found[0].prepared
 
 
+@dace.program
+def loop_matmul_epilogue_copy(
+    A: dace.float64[NB, N, K],
+    B: dace.float64[NB, K, M],
+    C: dace.float64[N, M],
+    Pin: dace.float64[N, M],
+    Q: dace.float64[N, M],
+):
+    for b in range(NB):
+        tmp = np.matmul(A[b], B[b])
+        for i in range(N):
+            for j in range(M):
+                C[i, j] += tmp[i, j]
+                Q[i, j] = Pin[i, j]
+
+
+# Reproducer: an epilogue state holding a copy beside the accumulation dropped the copy when the nest lifted.
+def test_an_epilogue_beside_the_accumulation_is_not_dropped() -> None:
+    sdfg = loop_matmul_epilogue_copy.to_sdfg(simplify=False)
+    sdfg.name = "contraction_epilogue_copy"
+    canonicalize(sdfg, validate=True)
+    rng = np.random.default_rng(0)
+    a, b = rng.random((3, 4, 5)), rng.random((3, 5, 2))
+    pin, c0 = rng.random((4, 2)), rng.random((4, 2))
+    c, q = c0.copy(), np.zeros_like(pin)
+    sdfg(A=a, B=b, C=c, Pin=pin, Q=q, NB=3, N=4, K=5, M=2)
+    assert np.allclose(c, c0 + (a @ b).sum(axis=0))
+    assert np.allclose(q, pin)
+
+
 def test_sum_of_products_has_two_specs() -> None:
     sdfg = simplified(part_overlap)
     found = analysis.scalar_specs(sdfg, outermost_loop(sdfg))
@@ -327,3 +357,4 @@ if __name__ == "__main__":
     test_map_entry_without_its_state_is_no_contraction()
     test_conjugated_operand_is_a_prepared_spec()
     test_sum_of_products_has_two_specs()
+    test_an_epilogue_beside_the_accumulation_is_not_dropped()
