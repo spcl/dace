@@ -232,9 +232,10 @@ def collapse_accumulator_chains(sdfg: SDFG) -> int:
 
 
 def forward_element_stores(sdfg: SDFG) -> int:
-    """Forward transient scalar stores from their computing tasklet to the destination element; returns count."""
+    """Forward transient scalar stores from their computing tasklet to the destination element in ``sdfg`` and
+    the SDFGs nested in it; returns count."""
     forwarded = 0
-    for state in sdfg.states():
+    for state in [st for nested in sdfg.all_sdfgs_recursive() for st in nested.states()]:
         owner = state.sdfg
         for scalar in [n for n in state.data_nodes() if isinstance(owner.arrays[n.data], data.Scalar)]:
             desc = owner.arrays[scalar.data]
