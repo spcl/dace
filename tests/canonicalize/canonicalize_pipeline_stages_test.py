@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Additional end-to-end unit tests for the full ``canonicalize`` pipeline,
 targeting stage paths not covered by ``canonicalize_pipeline_test.py``:
 accumulator reduction, perfect-loop-nesting fission, a partially-shared
@@ -28,7 +29,6 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
     AssignmentAndCopyKernelToMemsetAndMemcpy,
 )
-from dace.transformation.passes.canonicalize import pipeline as canon_pipeline
 from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
@@ -315,30 +315,6 @@ def test_canonicalize_stage_units_leave_validation_to_the_pipeline():
     assert all(not unit.validate and not unit.validate_all for unit in units)
 
 
-def test_then_if_changed_reports_a_rewrite_of_an_unwatched_unit():
-    """An unwatched unit does not earn the ``then`` units, but its rewrite must still reach the change clock."""
-
-    class Rewrites(ppl.Pass):
-        def modifies(self):
-            return ppl.Modifies.Everything
-
-        def should_reapply(self, modified):
-            return False
-
-        def apply_pass(self, sdfg, _):
-            return 1
-
-    ran = []
-
-    class Then(Rewrites):
-        def apply_pass(self, sdfg, _):
-            ran.append(True)
-
-    unit = canon_pipeline._ThenIfChanged([(Rewrites(), False)], [Then()])
-    assert unit.apply_pass(dace.SDFG("unwatched"), {}) is True
-    assert not ran
-
-
 def guarded_level_columns() -> dace.SDFG:
     """dace-fortran's shape of ICON velocity tendencies' extra-diffusion level loop: ``for jk: if flag != 0:
     {c = lm[jk] != 0 or lm[jk + 1] != 0; if c: for je: out[jk, je] += 2 * a[jk, je]}``."""
@@ -404,5 +380,4 @@ if __name__ == "__main__":
     test_canonicalize_guarded_two_stencils(0)
     test_fill_and_copy_lift_runs_once_after_fusion()
     test_canonicalize_stage_units_leave_validation_to_the_pipeline()
-    test_then_if_changed_reports_a_rewrite_of_an_unwatched_unit()
     test_a_column_map_behind_nested_guards_joins_its_level_map()

@@ -312,38 +312,6 @@ def _inline_single_state(label: str) -> list[tuple[str, ppl.Pass]]:
     return [(label, RouteOrderingThroughData()), (label, PruneAndInlineNestedSDFGs())]
 
 
-class _ThenIfChanged(ppl.Pass):
-    """Run ``first`` in order, then ``then`` only when a watched unit rewrote the graph."""
-
-    CATEGORY: str = "Canonicalization"
-
-    def __init__(self, first: list[tuple[ppl.Pass, bool]], then: list[ppl.Pass]) -> None:
-        super().__init__()
-        self.first = first
-        self.then = then
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Everything
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
-        return []
-
-    def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> bool | None:
-        rewrote = run_then = False
-        for unit, watched in self.first:
-            unit_changed = changed_the_graph(unit, unit.apply_pass(sdfg, {}))
-            rewrote = rewrote or unit_changed
-            run_then = run_then or (watched and unit_changed)
-        if not run_then:
-            return True if rewrote else None
-        for unit in self.then:
-            unit.apply_pass(sdfg, {})
-        return True
-
-
 # Phased canonicalization recipe: the paper's phases in order, with structural cleanup between them.
 
 Stages = list[tuple[str, ppl.Pass]]
@@ -623,30 +591,16 @@ def derive_parallelism(
     s += [(label, DistributeLoops(target=target, peel_limit=peel_limit))]
     # Wrapping modulo maps as affine bands after splitting.
     segments: list = []
-    split: list[tuple[ppl.Pass, bool]] = []
-    rescue: list[tuple[ppl.Pass, bool]] = []
+    # Symbol units tidy what a split, rotation or peel left; on an untouched graph they leave it as it is.
     if peel_limit > 0:
-        split = [(ModuloBandSplit(peel_limit, segments=segments, validate=validate), True)]
-        rescue = [
-            (BestEffortLoopPeeling(peel_limit, segments=segments, validate=validate), True),
-        ]
-    # Symbol units tidy what a split, rotation or peel left; run only when one happened.
-    s += [
-        (
-            label,
-            _ThenIfChanged(
-                [
-                    *split,
-                    (first_lift(), False),
-                    *rescue,
-                    *((unit, False) for unit in dead_dataflow_units()),
-                    (PrivatizeScalarsAndArrays(), False),
-                ],
-                # Peeling copies a loop with the symbols its body assigns
-                [PropagateSymbols(), *normalize_symbols(peel_limit)],
-            ),
-        )
-    ]
+        s += [(label, ModuloBandSplit(peel_limit, segments=segments, validate=validate))]
+    s += [(label, first_lift())]
+    if peel_limit > 0:
+        s += [(label, BestEffortLoopPeeling(peel_limit, segments=segments, validate=validate))]
+    s += [(label, unit) for unit in dead_dataflow_units()]
+    s += [(label, PrivatizeScalarsAndArrays())]
+    # Peeling copies a loop with the symbols its body assigns
+    s += [(label, PropagateSymbols()), *((label, unit) for unit in normalize_symbols(peel_limit))]
     # Split/peel recurrences lift on the split segments only, before levels sequentialize them.
     s += [
         (LIFT_SEMANTICS, IdiomRecognition(target, interchange_carry_with_map=interchange_carry_with_map, only=segments))
@@ -679,31 +633,19 @@ def derive_parallelism(
         (label, PrivatizeScalarsAndArrays()),
     ]
     # Inlined bodies expose in-place accumulations.
-    s += [
-        (
-            label,
-            _ThenIfChanged(
-                [
-                    *[(unit, isinstance(unit, PruneAndInlineNestedSDFGs)) for _, unit in _inline_single_state(label)],
-                    (StructuralCleanup(), False),
-                    # A map the program declares reducing keeps its WCR: it moves to the map boundary, as a lift's does.
-                    (NormalizeWCR(), False),
-                ],
-                [
-                    reducing_lift(),
-                    PrivatizeScalarsAndArrays(),
-                ],
-            ),
-        )
-    ]
+    s += [*_inline_single_state(label)]
+    s += [(label, StructuralCleanup())]
+    # A map the program declares reducing keeps its WCR: it moves to the map boundary, as a lift's does.
+    s += [(label, NormalizeWCR())]
+    s += [(label, reducing_lift()), (label, PrivatizeScalarsAndArrays())]
     if target != "cpu":
         s += guarded_scatters
     # Segment loops lift behind the guard checking their confinement facts.
     # Read/write-disjoint nests version on an O(1) disjointness check.
     s += [(label, VersionUnderDisjointPremises())]
-    s += [(label, _ThenIfChanged([(VersionUnderSegmentPremises(), True)], symbol_phase()))]
+    s += [(label, VersionUnderSegmentPremises()), *((label, unit) for unit in symbol_phase())]
     # Level-scheduled rows lift on a declared schedule, else behind an entry check.
-    s += [(label, _ThenIfChanged([(VersionUnderLevelPremises(), True)], symbol_phase()))]
+    s += [(label, VersionUnderLevelPremises()), *((label, unit) for unit in symbol_phase())]
     # Wavefront: map what now maps, then skew the nests left sequential on a carried dependence.
     s += [*_inline_single_state(label)]
     s += [(label, EliminateTrivialTasklets())]
@@ -890,9 +832,6 @@ def disable_unit_validation(unit: ppl.Pass) -> None:
         unit.validate = False
     if isinstance(unit, ppl.Pipeline):
         for member in unit.passes:
-            disable_unit_validation(member)
-    if isinstance(unit, _ThenIfChanged):
-        for member in (*(pair[0] for pair in unit.first), *unit.then):
             disable_unit_validation(member)
     if isinstance(unit, IdiomRecognition):
         for member in unit.units:
