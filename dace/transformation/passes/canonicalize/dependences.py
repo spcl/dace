@@ -882,20 +882,23 @@ def expansion_candidates(
         accumulated |= writes & reads
     shared = {name for name, count in seen.items() if count > 1}
     transients = {name for name in shared & accumulated if sdfg.arrays[name].transient}
-    if not transients or session.verdict(loop).accepted:
-        return None
-    # avoid an import cycle
-    from dace.transformation.passes.parallelization.parallelize_loops import rescuing_reductions
-
-    # A loop that is a map once its updates are reductions keeps its statements together: the lift reduces them.
-    if rescuing_reductions(loop, session):
+    if not transients:
         return None
     # A buffer a nested loop writes carries that loop's iterations. Giving it one slot per OUTER iteration hides the
     # carry from the nested loop's own lifting: its writes become growing prefixes, which no parallel proof accepts.
     carried = nested_loop_carried_buffers(loop, transients)
     # Only an accumulator that survives the nested-loop carry justifies expanding the buffers coupling the blocks;
-    # without one, expanding only splits off a statement (a loop-invariant copy).
+    # without one, expanding only splits off a statement (a loop-invariant copy). Decided before the loop probe.
     if not transients - carried:
+        return None
+    verdict = session.verdict(loop)
+    if verdict.accepted:
+        return None
+    # avoid an import cycle
+    from dace.transformation.passes.parallelization.parallelize_loops import rescuing_reductions
+
+    # A loop that is a map once its updates are reductions keeps its statements together: the lift reduces them.
+    if rescuing_reductions(loop, session, verdict.refusal):
         return None
     return iteration_private_buffers(sdfg, loop, shared - carried)
 
