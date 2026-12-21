@@ -184,12 +184,8 @@ def generate_program_folder(
     # it is compiled into the program library (the module *is* the library).
     if interface is None:
         interface = resolve_compiler_interface(sdfg)
-    if not isinstance(interface, (CtypesInterfaceSpec, NanobindInterfaceSpec)):
-        raise ValueError(
-            f"Unknown value for the decided compiler interface: `{interface!r}` "
-            "(expected a CtypesInterfaceSpec or NanobindInterfaceSpec descriptor, "
-            "as returned by resolve_compiler_interface)."
-        )
+    assert isinstance(interface, (CtypesInterfaceSpec, NanobindInterfaceSpec))
+
     if sdfg is None:
         # Raw code objects without an SDFG (e.g. helper libraries): no
         # bindings can be generated, so the folder is a ctypes-style artifact
