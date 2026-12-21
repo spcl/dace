@@ -141,12 +141,15 @@ def _body_written_names(inner: LoopRegion) -> OrderedSet[str]:
 
 
 def reloadable(outer: LoopRegion, inner: LoopRegion, pre: list[SDFGState]) -> bool:
-    """Whether ``pre`` only loads array elements into scalars, so every iteration of ``inner`` may load them again."""
+    """Whether ``pre`` only loads array elements into scalars and ``inner`` changes neither the elements nor the
+    indices, so every iteration of ``inner`` may load them again."""
     chain = pre + [inner]
     edges = {(e.src, e.dst): e for e in outer.edges()}
+    changed = _body_written_names(inner) | {inner.loop_variable}
     return (
         bool(pre)
         and all(is_scalar_load(b) for b in pre)
+        and not any(changed & ({n.data for n in b.data_nodes()} | b.free_symbols) for b in pre)
         and not any(edges[(a, b)].data.assignments for a, b in zip(chain, chain[1:]))
     )
 
