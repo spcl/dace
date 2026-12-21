@@ -15,12 +15,12 @@ maximally distributed sequential loop nests.
 2. **Normalize statements** lowers every map to loops, one loop per dimension. Loop distribution is maximal, so each
    loop nest holds one statement or one strongly connected group of statements. Rerolling, untiling, unrolling and
    perfect nesting bring each nest to one shape.
-3. **Lift semantics** recognizes library operators (contractions, reductions, scans, copies, fills) on the
+3. **Lift semantics** recognizes library operators (contractions, reductions, scans) on the
    normalized loop nests. A recognizer matches loops and maps alike.
 4. **Derive parallelism** turns each loop that is proven independent into a map. The lift in ParallelizeLoops is the
    only map maker. Loops that are parallel only under a premise are versioned on it.
 5. **Recompose** fuses maximally. Partial fusion moves a map's summed-only axes innermost, so the shared outer axes
-   fuse.
+   fuse. Contiguous copy and zero-fill maps lift once to Copy/Fill library nodes after that fusion.
 6. **Finish** removes dead stores, hoists map-invariant guards and records each loop's reason.
 
 ## 2. Symbols and scalars
@@ -77,12 +77,11 @@ subject has.
 
 Implemented: maps lowered to loops before normalization, the single WCR helper and update classifier, WCR only at the
 lift boundary (declared maps and lifted loops share NormalizeWCR's boundary rewrite), PremiseRepo, no trusted hints in
-lowering, partial fusion, one versioning pass per premise (declared premises trusted), and the structural symbol rule
-including data guards.
+lowering, partial fusion, one versioning pass per premise (declared premises trusted), the structural symbol rule
+including data guards, and the fill and copy lift running once after fusion.
 
 In progress:
 - recognizers that match only symbol carriers (argmax value carriers, counters, scans, carried lifts);
 - one ParallelizeLoops configuration and one privatizer;
 - the lift inlining single-state bodies, with the symbol phase as its postcondition;
-- the fill and copy lift running once after fusion;
 - a Reduce absorbing the identity store before it, so maximal fusion can merge it with its neighbors.

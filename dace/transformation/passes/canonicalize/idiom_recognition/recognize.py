@@ -13,9 +13,6 @@ from typing import Any
 from dace import SDFG
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import canon_stats
-from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
-    AssignmentAndCopyKernelToMemsetAndMemcpy,
-)
 from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
 from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import index_loops
@@ -51,17 +48,13 @@ def recurrence_recognizers(interchange_carry_with_map: bool, target: str, only: 
     ]
 
 
-def recognizers(
-    lift: bool, lift_copy: bool, interchange_carry_with_map: bool, target: str, find_first_chunk: int
-) -> list[ppl.Pass]:
+def recognizers(lift: bool, interchange_carry_with_map: bool, target: str, find_first_chunk: int) -> list[ppl.Pass]:
     """Every recognizer of the full run in the paper's Stage 2 order: bulk operators, scans, reductions, composites."""
     units: list[ppl.Pass] = []
     # Bulk operators: the linear-algebra routines first, before LiftContractions takes the inner product out of the nest
     if lift:
         units += [LiftLinearAlgebra(target=target)]
     units += [LiftSymmetrize()]
-    if lift_copy:
-        units += [AssignmentAndCopyKernelToMemsetAndMemcpy()]
     if lift:
         units += [MaskGuards(), LiftContractions()]
     # A last-only store the recurrence matchers would read as a carried value is dead before they run
@@ -90,13 +83,12 @@ class IdiomRecognition(ppl.Pass):
         self,
         target: str = "cpu",
         lift: bool = True,
-        lift_copy: bool = True,
         interchange_carry_with_map: bool = True,
         only: list | None = None,
     ) -> None:
         super().__init__()
         if only is None:
-            self.units = recognizers(lift, lift_copy, interchange_carry_with_map, target, FIND_FIRST_CHUNK[target])
+            self.units = recognizers(lift, interchange_carry_with_map, target, FIND_FIRST_CHUNK[target])
         else:
             self.units = recurrence_recognizers(interchange_carry_with_map, target, only)
 

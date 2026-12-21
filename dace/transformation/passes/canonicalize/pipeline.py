@@ -587,14 +587,13 @@ def normalize_statements(
     return s
 
 
-def lift_semantics(lift: bool, lift_copy: bool, interchange_carry_with_map: bool, target: str) -> Stages:
+def lift_semantics(lift: bool, interchange_carry_with_map: bool, target: str) -> Stages:
     """Recognize library operators on the normalized loop nests."""
-    return [(LIFT_SEMANTICS, IdiomRecognition(target, lift, lift_copy, interchange_carry_with_map))]
+    return [(LIFT_SEMANTICS, IdiomRecognition(target, lift, interchange_carry_with_map))]
 
 
 def derive_parallelism(
     peel_limit: int,
-    lift_copy: bool,
     interchange_carry_with_map: bool,
     target: str,
     validate: bool = False,
@@ -651,9 +650,6 @@ def derive_parallelism(
     s += [
         (LIFT_SEMANTICS, IdiomRecognition(target, interchange_carry_with_map=interchange_carry_with_map, only=segments))
     ]
-    # Fill map from stride specialization lifts before cleanup fuses a second writer into its state.
-    if lift_copy:
-        s += [(LIFT_SEMANTICS, AssignmentAndCopyKernelToMemsetAndMemcpy())]
     # First lift nests scratch scalars as symbols so dependence tests read table lookups.
     s += [(label, PropagateAndPrune())]
     # Per-column injective scatter: short corner loop outside, element loops map without atomics.
@@ -749,13 +745,11 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
     return PhaseFixpoint("maximal_fusion", outer_round, FUSION_OUTER_ROUNDS)
 
 
-def after_fusion_units(lift: bool, lift_copy: bool, target: str) -> list[ppl.Pass]:
+def after_fusion_units(lift: bool, target: str) -> list[ppl.Pass]:
     """Lift and tidy what fusion exposed; closes each maximal-fusion round."""
     units: list[ppl.Pass] = [EliminateCommonSubexpressions(reads=False)]
     units += [PatternApplyOnceEverywhere([TrivialMapElimination()])]
     # Fused map form needed before these matchers fire.
-    if lift_copy:
-        units += [AssignmentAndCopyKernelToMemsetAndMemcpy()]
     if lift:
         units += [LiftContractions(after_fusion=target)]
     # Fusion joined a slice update's map with its result copy across frontend states.
@@ -801,7 +795,10 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     # Leftover fills/copies become maps so fusion joins them with producers/consumers.
     s += [(label, ExpandFillCopy()), (label, StructuralCleanup())]
 
-    s += [(FUSE, maximal_fusion(target, lambda: after_fusion_units(lift, lift_copy, target)))]
+    s += [(FUSE, maximal_fusion(target, lambda: after_fusion_units(lift, target)))]
+    # One slot for the fill/copy lift, after maximal fusion has joined every producer and consumer.
+    if lift_copy:
+        s += [(RECOMPOSE, AssignmentAndCopyKernelToMemsetAndMemcpy())]
     return s
 
 
@@ -867,11 +864,10 @@ def build_stages(
     lift, lift_copy = semantic_lifting and lift, semantic_lifting and lift_copy
     s = ingest(target)
     s += normalize_statements(unroll_limit, target, peel_limit)
-    s += lift_semantics(lift, lift_copy, interchange_carry_with_map, target)
+    s += lift_semantics(lift, interchange_carry_with_map, target)
     s += rail()
     s += derive_parallelism(
         peel_limit,
-        lift_copy,
         interchange_carry_with_map,
         target,
         validate,

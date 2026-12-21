@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from ordered_set import OrderedSet
 
 import dace
-from dace import properties
+from dace import graphlib, properties
 from dace.libraries.standard.nodes import copy, fill
 from dace.memlet import Memlet
 from dace.optionals import required
@@ -885,15 +885,18 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
                 )
                 continue
 
-            # The lifted node is an INDEPENDENT library node with no map ordering. If
-            # the destination array has another writer in this state -- e.g. a WCR
-            # accumulate that must run AFTER this zero-init (bicg: ``s`` is memset to
-            # 0, then ``s[j] += ...``) -- the two become unordered same-array writers
-            # and codegen may emit the memset after the accumulate, zeroing the
-            # result. The original map kept the order via node tiebreak; the libnode
-            # does not. Leave such a path as a map (still correct, just not lifted).
+            # The lifted node is an INDEPENDENT library node with no map ordering. Another writer of the
+            # destination array is safe only when the state graph orders it against this write; an unordered
+            # same-array writer (e.g. bicg's WCR accumulate the original map ordered by node tiebreak) would
+            # be free to move across the lifted memset/memcpy.
             if any(
-                other.data == dst_access_node.data and other is not dst_access_node and is_written(state, other)
+                other.data == dst_access_node.data
+                and other is not dst_access_node
+                and is_written(state, other)
+                and not (
+                    graphlib.has_path(state.nx, dst_access_node, other)
+                    or graphlib.has_path(state.nx, other, dst_access_node)
+                )
                 for other in state.data_nodes()
             ):
                 if verbose:
