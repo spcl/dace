@@ -6,7 +6,7 @@ import copy
 import re
 import time
 import warnings
-from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 import numpy
@@ -36,7 +36,6 @@ from dace.sdfg.state import (
     ConditionalBlock,
     ControlFlowBlock,
     ControlFlowRegion,
-    DataflowGraphView,
     LoopRegion,
     SDFGState,
     StateSubgraphView,
@@ -1249,7 +1248,7 @@ def is_array_stream_view(sdfg: SDFG, dfg: SDFGState, node: nd.AccessNode):
     return False
 
 
-def get_view_node(state: DataflowGraphView, view: nd.AccessNode) -> nd.AccessNode:
+def get_view_node(state: SDFGState, view: nd.AccessNode) -> nd.AccessNode:
     """
     Given a view access node, returns the viewed access node
     if existent, else None
@@ -1537,9 +1536,7 @@ def has_dynamic_map_inputs(state: SDFGState, map_entry: nd.MapEntry) -> bool:
     return len(dynamic_map_inputs(state, map_entry)) > 0
 
 
-def is_parallel(
-    state: SDFGState, node: nd.Node | None = None, schedules: Collection[dtypes.ScheduleType] | None = None
-) -> bool:
+def is_parallel(state: SDFGState, node: nd.Node | None = None) -> bool:
     """
     Returns True if a node or state are contained within a parallel
     section.
@@ -1547,7 +1544,6 @@ def is_parallel(
     :param state: The state to test.
     :param node: An optional node in the state to test. If None, only checks
                  state.
-    :param schedules: The schedules that count as parallel. By default every schedule but ``Sequential`` does.
     :return: True if the state or node are located within a map scope that
              is scheduled to run in parallel, False otherwise. Scopes of the SDFGs nesting the state's SDFG count.
     """
@@ -1556,11 +1552,7 @@ def is_parallel(
             sdict = state.scope_dict()
             scope = sdict[node]
             while scope is not None:
-                if (
-                    (scope.schedule in schedules)
-                    if schedules is not None
-                    else (scope.schedule != dtypes.ScheduleType.Sequential)
-                ):
+                if scope.schedule != dtypes.ScheduleType.Sequential:
                     return True
                 scope = sdict[scope]
         nsdfg_node = state.sdfg.parent_nsdfg_node
@@ -2113,7 +2105,7 @@ def data_bound_symbols(sdfg: SDFG) -> set[str]:
     }
 
 
-def get_next_nonempty_states(sdfg: SDFG, state: SDFGState) -> set[ControlFlowBlock]:
+def get_next_nonempty_states(sdfg: SDFG, state: SDFGState) -> set[SDFGState]:
     """
     From the given state, return the next set of states that are reachable
     in the SDFG, skipping empty states. Traversal stops at the non-empty
@@ -2131,7 +2123,7 @@ def get_next_nonempty_states(sdfg: SDFG, state: SDFGState) -> set[ControlFlowBlo
     # Traverse children until states are not empty
     for succ in state.parent_graph.successors(state):
         result |= set(
-            dfs_conditional(state.parent_graph, sources=[succ], condition=lambda parent, child: is_empty_state(parent))
+            dfs_conditional(state.parent_graph, sources=[succ], condition=lambda parent, _: is_empty_state(parent))
         )
 
     # Filter out empty states
@@ -2464,6 +2456,8 @@ def normalize_offsets(sdfg: SDFG):
     """
 
     import ast
+
+    from dace.frontend.python import astutils
 
     for sd in sdfg.all_sdfgs_recursive():
         offsets = dict()
