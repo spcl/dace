@@ -147,7 +147,10 @@ def run_sdfg(
     if speculative:
         inner.out_edges(entry)[0].data.assignments["__pos"] = bounds[0]
     if node.state in step.arrays:
-        entry.add_tasklet("seed_state", {}, {}, f"{node.state} = {seed}")
+        put = entry.add_tasklet("seed_state", {}, {"out"}, f"out = {seed}")
+        entry.add_edge(
+            put, "out", entry.add_write(node.state), None, Memlet.from_array(node.state, inner.arrays[node.state])
+        )
     else:
         inner.out_edges(entry)[0].data.assignments[node.state] = seed
     inner.reset_cfg_list()

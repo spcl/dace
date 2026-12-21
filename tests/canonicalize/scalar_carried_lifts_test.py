@@ -5,7 +5,7 @@
 import numpy as np
 
 import dace
-from dace import SDFG, SDFGState, dtypes
+from dace import SDFG, SDFGState, dtypes, nodes
 from dace.libraries.standard.nodes.state_scan import StateScan, StateScanKind
 from dace.properties import CodeBlock
 from dace.sdfg.sdfg import InterstateEdge
@@ -98,6 +98,27 @@ def test_a_scalar_gf2_state_lifts_to_a_state_scan():
     assert [(scan.kind, scan.state, scan.bits) for scan in scans] == [(StateScanKind.GF2_AFFINE, "c", 64)]
     assert not any(isinstance(region, LoopRegion) for region in sdfg.all_control_flow_regions(recursive=True))
     data = np.random.default_rng(1).integers(0, 256, 20).astype(np.uint8)
+    out = np.zeros(1, dtype=np.int64)
+    sdfg(data=data, out=out, N=len(data))
+    c = 0x5A
+    for byte in data:
+        c = ((c >> 1) ^ 0x8408) if ((c & 1) ^ (int(byte) & 1)) else (c >> 1)
+    assert out[0] == c
+
+
+# Reproducer: the scan's run seeded a scalar state with a tasklet that had no output, so no edge ordered or kept it.
+def test_a_scalar_state_scan_seeds_its_state_through_an_edge():
+    sdfg = scalar_gf2_state.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True)
+    scan = next(node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, StateScan))
+    scan.implementation = "pure"
+    sdfg.expand_library_nodes()
+    sdfg.validate()
+    sunk = [
+        node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.Tasklet) and not node.out_connectors
+    ]
+    assert not sunk, [node.label for node in sunk]
+    data = np.random.default_rng(2).integers(0, 256, 20).astype(np.uint8)
     out = np.zeros(1, dtype=np.int64)
     sdfg(data=data, out=out, N=len(data))
     c = 0x5A
@@ -236,6 +257,7 @@ if __name__ == "__main__":
     test_a_scalar_logical_carrier_becomes_a_logical_wcr()
     test_a_scalar_guard_is_wired_into_the_masked_lift()
     test_a_scalar_gf2_state_lifts_to_a_state_scan()
+    test_a_scalar_state_scan_seeds_its_state_through_an_edge()
     test_a_symbolic_parameter_does_not_bypass_the_affine_proof()
     test_a_late_ssa_intermediate_use_is_not_collapsed()
     test_a_scalar_multi_bumped_counter_closes()
