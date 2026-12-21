@@ -1623,12 +1623,24 @@ def loop_copies(loop: LoopRegion, written: Collection[str]) -> dict[str, tuple[S
     """The single-element transients ``loop`` writes once per iteration, each by a plain copy of one element of a
     container it does not write (``c_index = c[i]``): the writing state and the element read, over the loop's names."""
     sdfg = loop.sdfg
-    found: dict[str, tuple[SDFGState, Any]] = {}
+    candidates = {}
     for name in written:
         desc = sdfg.arrays.get(name)
-        if desc is None or not desc.transient or desc.total_size != 1:
-            continue
-        edges = write_edges(loop, name)
+        if desc is not None and desc.transient and desc.total_size == 1:
+            candidates[name] = desc
+    if not candidates:
+        return {}
+    edges_of: dict[str, list[tuple[SDFGState, Any]]] = {}
+    for state in states_of(loop):
+        for dn in state.data_nodes():
+            if dn.data not in candidates:
+                continue
+            for edge in state.in_edges(dn):
+                if edge.data is not None and not edge.data.is_empty():
+                    edges_of.setdefault(dn.data, []).append((state, edge))
+    found: dict[str, tuple[SDFGState, Any]] = {}
+    for name, desc in candidates.items():
+        edges = edges_of.get(name, [])
         if len(edges) != 1:
             continue
         state, edge = edges[0]
