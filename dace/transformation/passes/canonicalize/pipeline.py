@@ -346,25 +346,6 @@ class _ThenIfChanged(ppl.Pass):
         return True
 
 
-# Per-target knob presets; explicit knob args to ``canonicalize(..., target=...)`` override them.
-CPU_DEFAULTS: dict[str, Any] = {
-    "interchange_carry_with_map": True,
-    "scatter_to_guarded_maps": True,
-}
-GPU_DEFAULTS: dict[str, Any] = {
-    "interchange_carry_with_map": False,
-    "scatter_to_guarded_maps": True,
-}
-TARGET_DEFAULTS: dict[str, dict[str, Any]] = {"cpu": CPU_DEFAULTS, "gpu": GPU_DEFAULTS}
-
-
-def _resolve_target_default(target: str, knob: str, explicit: Any | None, fallback: Any) -> Any:
-    """Pick ``explicit`` if not ``None``, else the per-target preset, else ``fallback``."""
-    if explicit is not None:
-        return explicit
-    return TARGET_DEFAULTS.get(target, {}).get(knob, fallback)
-
-
 # Phased canonicalization recipe: the paper's phases in order, with structural cleanup between them.
 
 Stages = list[tuple[str, ppl.Pass]]
@@ -619,7 +600,6 @@ def lift_semantics(lift: bool, lift_copy: bool, interchange_carry_with_map: bool
 
 def derive_parallelism(
     peel_limit: int,
-    scatter_to_guarded_maps: bool,
     assume_parallel_guards: bool,
     lift_copy: bool,
     interchange_carry_with_map: bool,
@@ -699,7 +679,7 @@ def derive_parallelism(
         s += [(label, VersionUnderDisjointPremises())]
     # CPU: scatter updates versioned on distinct slots before reductions; GPU: reductions first, guard the rest.
     guarded_scatters: Stages = []
-    if scatter_to_guarded_maps and guards:
+    if guards:
         guarded_scatters = [
             (label, PropagateSymbols()),
             (
@@ -892,7 +872,6 @@ def build_stages(
     unroll_limit: int = 0,
     peel_limit: int = DEFAULT_PEEL_LIMIT,
     interchange_carry_with_map: bool = True,
-    scatter_to_guarded_maps: bool = True,
     assume_parallel_guards: bool = False,
     target: str = "cpu",
     lift: bool = True,
@@ -909,7 +888,6 @@ def build_stages(
     s += rail()
     s += derive_parallelism(
         peel_limit,
-        scatter_to_guarded_maps,
         assume_parallel_guards,
         lift_copy,
         interchange_carry_with_map,
@@ -1050,11 +1028,6 @@ class CanonicalizationPipeline(ppl.Pass):
         default=True,
         desc="LiftScans: relocate the carry LoopRegion INTO the per-column Map (on for CPU, off for GPU).",
     )
-    scatter_to_guarded_maps = properties.Property(
-        dtype=bool,
-        default=True,
-        desc="Run ScatterToGuardedMaps in derive_parallelism to lift scatter loops with a sort-based guard.",
-    )
     wavefront = properties.Property(
         dtype=bool,
         default=True,
@@ -1102,7 +1075,6 @@ class CanonicalizationPipeline(ppl.Pass):
         peel_limit: int | None = None,
         target: str = "cpu",
         interchange_carry_with_map: bool | None = None,
-        scatter_to_guarded_maps: bool | None = None,
         assume_parallel_guards: bool = False,
         specialize_constants: dict[str, int] | None = None,
         lift: bool = True,
@@ -1111,19 +1083,16 @@ class CanonicalizationPipeline(ppl.Pass):
         stages: Sequence[str] | None = None,
         wavefront: bool = True,
     ) -> None:
-        if target not in TARGET_DEFAULTS:
-            raise ValueError(f"target must be one of {sorted(TARGET_DEFAULTS)}; got {target!r}")
+        if target not in ("cpu", "gpu"):
+            raise ValueError(f"target must be one of ['cpu', 'gpu']; got {target!r}")
         self.validate = validate
         self.validate_all = validate_all
         self.unroll_limit = unroll_limit
         self.target = target
-        # Per-target knobs: ``None`` -> preset; explicit value overrides preset.
         self.peel_limit = DEFAULT_PEEL_LIMIT if peel_limit is None else peel_limit
-        self.interchange_carry_with_map = _resolve_target_default(
-            target, "interchange_carry_with_map", interchange_carry_with_map, fallback=True
-        )
-        self.scatter_to_guarded_maps = _resolve_target_default(
-            target, "scatter_to_guarded_maps", scatter_to_guarded_maps, fallback=True
+        # ``None`` selects the target's default: on for CPU, off for GPU.
+        self.interchange_carry_with_map = (
+            target == "cpu" if interchange_carry_with_map is None else interchange_carry_with_map
         )
         self.assume_parallel_guards = assume_parallel_guards
         self.lift = lift
@@ -1148,7 +1117,6 @@ class CanonicalizationPipeline(ppl.Pass):
             unroll_limit=self.unroll_limit,
             peel_limit=self.peel_limit,
             interchange_carry_with_map=self.interchange_carry_with_map,
-            scatter_to_guarded_maps=self.scatter_to_guarded_maps,
             assume_parallel_guards=self.assume_parallel_guards,
             target=self.target,
             lift=self.lift,
@@ -1233,7 +1201,6 @@ def canonicalize(
     peel_limit: int | None = None,
     target: str = "cpu",
     interchange_carry_with_map: bool | None = None,
-    scatter_to_guarded_maps: bool | None = None,
     assume_parallel_guards: bool = False,
     specialize_constants: dict[str, int] | None = None,
     lift: bool = True,
@@ -1256,7 +1223,6 @@ def canonicalize(
         peel_limit,
         target,
         interchange_carry_with_map,
-        scatter_to_guarded_maps,
         assume_parallel_guards,
         specialize_constants,
         lift,
@@ -1293,7 +1259,6 @@ def canonicalize_under_authority(
     peel_limit: int | None,
     target: str,
     interchange_carry_with_map: bool | None,
-    scatter_to_guarded_maps: bool | None,
     assume_parallel_guards: bool,
     specialize_constants: dict[str, int] | None,
     lift: bool,
@@ -1311,7 +1276,6 @@ def canonicalize_under_authority(
             peel_limit=peel_limit,
             target=target,
             interchange_carry_with_map=interchange_carry_with_map,
-            scatter_to_guarded_maps=scatter_to_guarded_maps,
             assume_parallel_guards=assume_parallel_guards,
             specialize_constants=specialize_constants,
             lift=lift,

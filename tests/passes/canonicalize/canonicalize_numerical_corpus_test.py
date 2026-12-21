@@ -35,7 +35,6 @@ CPU = dict(
     target="cpu",
     peel_limit=4,
     interchange_carry_with_map=True,
-    scatter_to_guarded_maps=True,
 )
 
 # Kernels where the transformed build and the untransformed baseline are the SAME computation

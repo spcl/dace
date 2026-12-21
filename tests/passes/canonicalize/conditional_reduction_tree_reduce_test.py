@@ -89,7 +89,6 @@ def test_condsum_cpu_emits_reduction_clause_and_no_atomic():
         target="cpu",
         peel_limit=4,
         interchange_carry_with_map=True,
-        scatter_to_guarded_maps=True,
     )
     code = _cpu_code(sdfg)
     assert re.search(r"#pragma omp[^\n]*reduction\(", code), (
@@ -113,7 +112,6 @@ def test_condsum_cpu_value_preserving():
         target="cpu",
         peel_limit=4,
         interchange_carry_with_map=True,
-        scatter_to_guarded_maps=True,
     )
     out = np.zeros(1)
     sdfg(a=a, thresh=thresh, out=out, N=n)
@@ -135,7 +133,6 @@ def test_condsum_symbolic_threshold_cpu():
         target="cpu",
         peel_limit=4,
         interchange_carry_with_map=True,
-        scatter_to_guarded_maps=True,
     )
     code = _cpu_code(sdfg)
     assert re.search(r"#pragma omp[^\n]*reduction\(", code)
@@ -165,7 +162,6 @@ def test_condprod_cpu_uses_multiplicative_identity():
         target="cpu",
         peel_limit=4,
         interchange_carry_with_map=True,
-        scatter_to_guarded_maps=True,
     )
     code = _cpu_code(sdfg)
     assert re.search(r"#pragma omp[^\n]*reduction\(\*", code), "expected a multiplicative reduction clause"
@@ -190,7 +186,6 @@ def test_condsum_gpu_emits_block_reduce():
         target="gpu",
         peel_limit=4,
         interchange_carry_with_map=False,
-        scatter_to_guarded_maps=True,
     )
     code = _gpu_code(sdfg)
     assert "BlockReduce" in code, "conditional sum should lower to a GPU block reduce"
@@ -211,7 +206,6 @@ def test_condsum_gpu_block_reduce_matches_numpy(n):
         target="gpu",
         peel_limit=4,
         interchange_carry_with_map=False,
-        scatter_to_guarded_maps=True,
     )
     assert "BlockReduce" in _gpu_code(sdfg)
     a = np.random.default_rng(n).random(n)

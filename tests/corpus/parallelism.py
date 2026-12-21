@@ -56,7 +56,7 @@ from tests.corpus.tsvc_2_5 import tsvc_2_5 as _T25
 
 
 def cpu_params(peel_limit: int = DEFAULT_PEEL_LIMIT) -> dict:
-    return dict(target="cpu", peel_limit=peel_limit, interchange_carry_with_map=True, scatter_to_guarded_maps=True)
+    return dict(target="cpu", peel_limit=peel_limit, interchange_carry_with_map=True)
 
 
 # #

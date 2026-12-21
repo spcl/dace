@@ -52,7 +52,6 @@ def cpu_canon(sdfg: dace.SDFG) -> dace.SDFG:
         sdfg,
         target="cpu",
         interchange_carry_with_map=True,
-        scatter_to_guarded_maps=True,
         validate_all=False,
     )
     return sdfg

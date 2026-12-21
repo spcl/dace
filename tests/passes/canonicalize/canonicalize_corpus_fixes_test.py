@@ -75,7 +75,6 @@ def test_finalize_does_not_persist_reduction_scalar():
         target="cpu",
         peel_limit=4,
         interchange_carry_with_map=True,
-        scatter_to_guarded_maps=True,
     )
     finalize_for_target(sdfg, "cpu")
 
@@ -134,7 +133,6 @@ def test_finalize_selects_openmp_for_reduce():
             target="cpu",
             peel_limit=4,
             interchange_carry_with_map=True,
-            scatter_to_guarded_maps=True,
         )
         finalize_for_target(sdfg, "cpu")
 
@@ -190,7 +188,6 @@ def test_finalize_selects_openmp_scan_for_prefix_scan():
         target="cpu",
         peel_limit=4,
         interchange_carry_with_map=True,
-        scatter_to_guarded_maps=True,
     )
     finalize_for_target(sdfg, "cpu")
 
@@ -237,7 +234,6 @@ def test_finalize_nested_reduction_stays_sequential():
         target="cpu",
         peel_limit=4,
         interchange_carry_with_map=True,
-        scatter_to_guarded_maps=True,
     )
     finalize_for_target(sdfg, "cpu")
 
@@ -317,7 +313,6 @@ def test_reduction_in_sequential_loop_is_not_parallelized():
             target="cpu",
             peel_limit=4,
             interchange_carry_with_map=True,
-            scatter_to_guarded_maps=True,
         )
 
         assert any(isinstance(c, LoopRegion) for c in sdfg.all_control_flow_regions(recursive=True)), (

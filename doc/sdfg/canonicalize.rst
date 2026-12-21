@@ -43,8 +43,7 @@ returns the same SDFG. ``canonicalize`` followed by ``finalize_for_target`` is t
 
     sdfg.compile()
 
-The ``target`` argument selects a preset of knobs (``CPU_DEFAULTS`` and ``GPU_DEFAULTS`` in the pipeline module);
-an explicit argument overrides the preset. The arguments most callers set are:
+The arguments most callers set are:
 
 .. list-table::
    :header-rows: 1
@@ -53,7 +52,7 @@ an explicit argument overrides the preset. The arguments most callers set are:
    * - Argument
      - Effect
    * - ``target``
-     - ``'cpu'`` (default) or ``'gpu'``. Picks the knob preset, for example whether a carried loop is interchanged
+     - ``'cpu'`` (default) or ``'gpu'``. Picks the target's defaults, for example whether a carried loop is interchanged
        with an enclosing map (on for CPU, off for GPU).
    * - ``lift``, ``lift_copy``, ``semantic_lifting``
      - Recognize contractions, element-wise copies and fills, and the other library operators. All on by default;

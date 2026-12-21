@@ -31,7 +31,6 @@ CPU = dict(
     target="cpu",
     peel_limit=4,
     interchange_carry_with_map=True,
-    scatter_to_guarded_maps=True,
 )
 
 #: Kernel argument order of ``vadv.initialize``'s positional return.
