@@ -62,6 +62,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import CONTRACTION_TYPES
+from dace.transformation.passes.canonicalize.guard_values import is_scalar_load
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops, index_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.contraction import (
     PART_CODES,
@@ -759,6 +760,12 @@ def bindings_only(blocks: Sequence[ControlFlowBlock]) -> bool:
     return all(isinstance(b, SDFGState) and not b.number_of_nodes() for b in blocks)
 
 
+def loads_only(blocks: Sequence[ControlFlowBlock]) -> bool:
+    """Whether ``blocks`` only bind symbols or load array elements into scalars: each copy of the nest runs them again
+    before it reads those scalars."""
+    return all(isinstance(b, SDFGState) and (not b.number_of_nodes() or is_scalar_load(b)) for b in blocks)
+
+
 def written_in(region: ControlFlowRegion) -> set[str]:
     """The containers written inside ``region``."""
     return {n.data for st in region.states() for n in st.data_nodes() if st.in_degree(n) > 0}
@@ -919,9 +926,9 @@ def safe_guard_bindings(
 
 def guarded_work_state(
     nest: LoopRegion,
-) -> tuple[ControlFlowRegion, SDFGState, dict[str, str]] | None:
-    """The one-branch guard of a compaction-shaped ``nest`` and the first state of that branch doing work, when
-    everything else around it only binds symbols."""
+) -> tuple[ControlFlowRegion, SDFGState, dict[str, str], set[str]] | None:
+    """The one-branch guard of a compaction-shaped ``nest``, the first state of that branch doing work, and the
+    scalars its level preambles load (the guard reads them), when everything else around it only binds symbols."""
     # Avoid import loop: lift_scans reaches this module through the codegen targets
     from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
@@ -930,7 +937,7 @@ def guarded_work_state(
     if found is None:
         return None
     levels, guard = found
-    if not all(bindings_only((*level.preamble, *level.tail)) for level in levels):
+    if not all(loads_only(level.preamble) and bindings_only(level.tail) for level in levels):
         return None
     if len(guard.branches) != 1 or guard.branches[0][0] is None:
         return None
@@ -944,7 +951,8 @@ def guarded_work_state(
     bindings = safe_guard_bindings(nest, levels, guard, branch, chain[:at], chain[at])
     if bindings is None:
         return None
-    return branch, chain[at], bindings
+    loaded = {n.data for level in levels for st in level.preamble for n in st.data_nodes() if st.in_degree(n)}
+    return branch, chain[at], bindings, loaded
 
 
 def match_gathered_product(nest: LoopRegion) -> Product | None:
@@ -952,7 +960,7 @@ def match_gathered_product(nest: LoopRegion) -> Product | None:
     found = guarded_work_state(nest)
     if found is None:
         return None
-    branch, state, bindings = found
+    branch, state, bindings, loaded = found
     libs = [n for n in state.nodes() if not isinstance(n, nodes.AccessNode)]
     if len(libs) != 1 or not isinstance(libs[0], (MatMul, Gemm)):
         return None
@@ -974,7 +982,11 @@ def match_gathered_product(nest: LoopRegion) -> Product | None:
         return None
     # The count and fill copies evaluate the guards and bindings before the nest writes anything, so they pick
     # the iterations the nest picks only when nothing the nest writes is read there.
-    if loop_analysis.control_reads(nest) & written_in(nest):
+    guard_reads = loop_analysis.control_reads(nest)
+    for load in nest.states():
+        if is_scalar_load(load):
+            guard_reads |= {e.src.data for e in load.edges() if e.dst.data in guard_reads}
+    if guard_reads & (written_in(nest) - loaded):
         return None
     inside = set(branch.states())
     if any(n.data == result.data for st in sdfg.states() if st not in inside for n in st.data_nodes()):
