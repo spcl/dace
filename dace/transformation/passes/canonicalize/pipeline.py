@@ -786,6 +786,10 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
         (label, EmptyStateElimination()),
         (label, PatternApplyOnceEverywhere([TrivialMapElimination()])),
         (label, EmptyLoopElimination()),
+        # Lifted maps are one-dimensional nests: collapse them so arms merge into one selecting map before the guards
+        # sink into each.
+        (label, PatternApplyOnceEverywhere([MapCollapse()])),
+        (label, NormalizeGuards(rows=(1, 4, 5))),
         (label, NormalizeGuards(final_distribute=True)),
     ]
     s += rail(label)
