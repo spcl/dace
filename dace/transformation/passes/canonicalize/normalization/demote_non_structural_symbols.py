@@ -373,7 +373,7 @@ def condition_names(sdfg: SDFG) -> set[str]:
     names: set[str] = set()
     for block in sdfg.all_control_flow_blocks():
         if isinstance(block, ConditionalBlock):
-            for condition, _ in block.branches:
+            for condition, branch in block.branches:
                 if condition is not None:
                     names.update(str(s) for s in condition.get_free_symbols())
         elif isinstance(block, LoopRegion) and block.loop_condition is not None:
