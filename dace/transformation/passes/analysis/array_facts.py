@@ -886,6 +886,38 @@ def nonnegative_width(value: Any, facts: symbolic.Facts) -> bool:
     return symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, zero, value), facts)
 
 
+def staged_scalars(loop: LoopRegion, name: str, value: Any) -> dict[str, Any]:
+    """The transient scalars of ``value``, stored into ``name``, that each iteration of ``loop`` computes once, before
+    its last store into ``name``: their value, over the elements it reads (``c = keep[i]; if c: w[i] = v``)."""
+    order = list(graphlib.topological_sort(loop.nx))
+
+    def position(state: SDFGState) -> int:
+        top = state
+        while top.parent_graph is not loop:
+            top = top.parent_graph
+        return order.index(top)
+
+    last = max(position(state) for state, _ in write_edges(loop, name))
+    copies = loop_copies(loop, loop.read_and_write_sets()[1])
+    found = {}
+    for scalar in sorted(str(s) for s in value.free_symbols):
+        desc = loop.sdfg.arrays.get(scalar)
+        if not isinstance(desc, dt.Scalar) or not desc.transient:
+            continue
+        edges = write_edges(loop, scalar)
+        if len(edges) != 1:
+            continue
+        state, edge = edges[0]
+        if edge.data.wcr is not None or not runs_once(state, loop) or position(state) >= last:
+            continue
+        what = stored(state, edge, reads=True)
+        if scalar in copies:
+            found[scalar] = copies[scalar][1]
+        elif what is not None and what[0] is not None:
+            found[scalar] = what[0]
+    return found
+
+
 def scan_segments(
     chain: list[ControlFlowBlock], state: SDFGState, name: str, checked: str | None = None
 ) -> symbolic.Premise | None:
@@ -935,6 +967,8 @@ def scan_segments(
     if isinstance(writers[0], LoopRegion):
         # A symbol the iteration binds once from an array it does not write (``c_index = c[i]``) stands for that read
         bindings, _ = loop_bindings(writers[0])
+        # and a scalar it computes once stands for its value
+        bindings |= staged_scalars(writers[0], widths, store.value)
         value = bound_expression(store.value, bindings, assigned)
         if value is None:
             return None
