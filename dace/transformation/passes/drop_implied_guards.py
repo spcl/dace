@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Drop a guard ``count != 0`` that a predicate of the same guard already implies.
 
 The pattern is Fortran's early exit over a count of flags (ICON ``velocity_tendencies``)::
@@ -275,12 +276,17 @@ def flag_element(
     """The outer container and element the predicate ``seen`` of ``nest`` reads, or ``None``.
 
     A subscripted predicate reads its connector's container at the mapped index. A bare one reads a scalar that
-    ``writer`` also stores into one element of a container (the flag a fused map passes through ``__map_fusion_flag``).
+    ``writer`` also stores into one element of a container (the flag a fused map passes through ``__map_fusion_flag``),
+    or one ``nest`` fills itself and hands out through that scalar.
     """
     outer = [e for e in state.in_edges(nest) if e.dst_conn == seen.data]
-    if len(outer) != 1:
-        return None
-    source = state.memlet_path(outer[0])[0].src
+    if not outer and not seen.index:
+        outer = [e for e in state.out_edges(nest) if e.src_conn == seen.data and e.data.wcr is None]
+        source = outer[0].dst if len(outer) == 1 else None
+        if source is not None and state.in_degree(source) != 1:
+            return None
+    else:
+        source = state.memlet_path(outer[0])[0].src if len(outer) == 1 else None
     if not isinstance(source, nodes.AccessNode):
         return None
     if seen.index:
@@ -319,12 +325,17 @@ def flag_reaches_unchanged(
         return False
     order = list(graphlib.topological_sort(region.nx))
     own = writes(cnest.sdfg, seen.data)
+    # A scalar both handed in and rewritten: the stored element may be either value
+    if own and not seen.index and seen.data in cnest.in_connectors:
+        return False
     for wstate, node in own:
         if wstate.parent_graph is not region or order.index(wstate) > order.index(edge.src):
             return False
         for wedge in wstate.in_edges(node):
-            index = tuple(outer_index(cnest, tuple(r[0] for r in wedge.data.subset.ndrange())))
-            if wedge.data.subset.num_elements() != 1 or index != seen_at:
+            if wedge.data.subset.num_elements() != 1 or wedge.data.wcr is not None or wedge.data.dynamic:
+                return False
+            # A bare predicate reads the scalar whole: its one element is the one written
+            if seen.index and outer_index(cnest, tuple(r[0] for r in wedge.data.subset.ndrange())) != seen_at:
                 return False
     sources = [state.memlet_path(e)[0].src for e in state.in_edges(gentry) if e.dst_conn and e.data.data == used.data]
     if not all(isinstance(source, nodes.AccessNode) for source in sources):
