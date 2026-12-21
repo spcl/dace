@@ -171,6 +171,11 @@ jobs:
       OPENBLAS_NUM_THREADS: '1'
       DACE_compiler_max_stack_array_size: '65536'
       DACE_compiler_build_type: 'Release'
+      # Workaround: dace-fortran (<2) links the compiled SDFG into a Fortran library and reads
+      # ctypes-only internals (`CompiledSDFG._lib`, `._sig`). The nanobind module is no plain C
+      # library (it needs the Python interpreter to resolve its symbols), so force ctypes until
+      # dace-fortran selects the interface itself.
+      DACE_compiler_interface: 'ctypes'
     steps:
     - uses: actions/checkout@v7
       with:
