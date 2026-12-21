@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The CUDA unit includes cub (the heaviest header nvcc reads) only when its code names it."""
 
 import os
@@ -27,6 +28,7 @@ TOOLKIT_STUBS = (
     "thrust/iterator/transform_iterator.h",
     "thrust/complex.h",
     "cuda/std/type_traits",
+    "cuda/std/chrono",
     "cuda/atomic",
     "cuda_runtime.h",
     "cuda_fp16.h",
