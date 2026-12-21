@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Comprehensive symbol-lifting / promotion behaviour under ``canonicalize``.
 
 The Python frontend promotes non-symbol expressions that appear in loop
@@ -447,9 +448,16 @@ def test_guarded_promoted_bound_value_preserving(cv):
     sdfg = guarded_promoted_bound.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
     sdfg.validate()
-    # The guard is assigned once, outside any loop, and no iteration carries it, so it stays a symbol (no tasklet
-    # loads it) -- not a per-iteration value inside the loop ``MoveIfIntoLoop`` leaves behind.
-    assert "c_index" in sdfg.symbols and "c_index" not in sdfg.arrays
+    # The guard reads data, so it is a scalar (design doc section 2). It is loaded once, outside the map, not per
+    # iteration inside the loop ``MoveIfIntoLoop`` leaves behind.
+    assert "c_index" in sdfg.arrays and "c_index" not in sdfg.symbols
+    loads = [
+        (node, parent)
+        for node, parent in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.AccessNode) and node.data == "c_index" and parent.in_degree(node) > 0
+    ]
+    state = loads[0][1] if len(loads) == 1 else None
+    assert state is not None and state.sdfg is sdfg and state.entry_node(loads[0][0]) is None, loads
     assert (_nmaps(sdfg), _nloops(sdfg)) == (1, 0), f"expected one map, got {_nmaps(sdfg)}/{_nloops(sdfg)}"
 
     out = np.zeros(n)
