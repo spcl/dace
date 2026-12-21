@@ -270,14 +270,14 @@ def test_non_contraction_noop():
 def test_reset_then_transposed_matvec_lifts():
     """atax's compute_y shape: y is reset by a separate loop (prior in-SDFG writer),
     then ``y[j] += A[i,j]*t[i]`` accumulates over the OUTER i axis. The matvec must
-    lift to one Einsum that FOLDS onto the reset value (beta=1), giving A^T@t. The
-    reset loop is not a contraction and is left alone."""
+    lift to one Einsum giving A^T@t. The reset loop stores zeros over all of y just
+    before it, so the sum folds them (beta=0) and the reset is dead."""
     sdfg = reset_then_transposed_matvec.to_sdfg(simplify=True)
     LiftContractions().apply_pass(sdfg, {})
     einsums = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Einsum)]
     assert len(einsums) == 1, "the transposed matvec must lift to exactly one Einsum node"
     assert einsums[0].einsum_str == "ij,i->j"
-    assert float(einsums[0].beta) == 1.0, "accumulate onto the reset-zeroed y (beta=1)"
+    assert float(einsums[0].beta) == 0.0, "the sum folds the reset zeros (beta=0)"
     sdfg.validate()
 
     n = 13

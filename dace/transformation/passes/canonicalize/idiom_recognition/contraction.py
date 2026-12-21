@@ -29,8 +29,12 @@ from dace.transformation.dataflow.wcr_conversion import sole_access
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import CONTRACTION_TYPES
-from dace.transformation.passes.canonicalize.loop_iteration_value import is_single_element, perfect_nest
-from dace.transformation.passes.canonicalize.zero_prior import ZeroStore, fold_zero_beta
+from dace.transformation.passes.canonicalize.loop_iteration_value import (
+    is_single_element,
+    perfect_nest,
+    single_body_block,
+)
+from dace.transformation.passes.canonicalize.zero_prior import ZeroLoop, ZeroStore, fold_zero_beta
 
 if TYPE_CHECKING:
     from dace.libraries.blas.nodes.einsum import Einsum
@@ -76,7 +80,7 @@ class Contraction:
     output: Operand
     axes: dict[str, Axis]
     #: The zeros stored before the nest that the overwriting einsum makes dead.
-    dead_zeros: ZeroStore | None = None
+    dead_zeros: ZeroStore | ZeroLoop | None = None
 
 
 def same(a: Any, b: Any) -> bool:
@@ -157,6 +161,8 @@ class BodyMatcher:
     state_counts: dict[str, int]
     claimed: OrderedSet[nodes.Node]
     wcr_sum: bool = False
+    #: The loop form of an accumulation map: the perfect nest after the body state, its loops and its one state.
+    epilogue: tuple[list[LoopRegion], SDFGState] | None = None
 
     def outside_node(self, edge: MultiConnectorEdge[Memlet], incoming: bool) -> nodes.AccessNode | None:
         path = self.state.memlet_path(edge)
@@ -170,9 +176,13 @@ class BodyMatcher:
         desc = self.sdfg.arrays[node.data]
         return (
             (isinstance(desc, data.View) or desc.transient)
-            and self.state_counts.get(node.data, 0) == 1
+            and self.state_counts.get(node.data, 0) == 1 + self.epilogue_count(node.data)
             and sum(1 for n in self.state.data_nodes() if n.data == node.data) == 1
         )
+
+    def epilogue_count(self, name: str) -> int:
+        """How many access nodes of ``name`` the epilogue nest's state holds."""
+        return 0 if self.epilogue is None else sum(1 for n in self.epilogue[1].data_nodes() if n.data == name)
 
     def local_extents(self, operand: Operand) -> list[Any]:
         shape = self.sdfg.arrays[operand.array].shape
@@ -225,6 +235,8 @@ class BodyMatcher:
         if not self.is_local(temp) or isinstance(self.sdfg.arrays[temp.data], data.View):
             return None
         outs = self.state.out_edges(temp)
+        if not outs and self.epilogue is not None and self.state.in_degree(temp) == 1:
+            return self.loop_accumulation(temp)
         if len(outs) != 1 or self.state.in_degree(temp) != 1:
             return None
         if isinstance(outs[0].dst, nodes.Tasklet):
@@ -270,6 +282,59 @@ class BodyMatcher:
             self.claimed.add(source)
         for n in (temp, entry, exit_node, tasklet, root):
             self.claimed.add(n)
+        return Operand(root.data, dims, root)
+
+    def loop_accumulation(self, temp: nodes.AccessNode) -> Operand | None:
+        """``X[idx] = X[idx] + T[...]`` by the epilogue loop nest over the whole of the local ``T``: the loop form of
+        :meth:`map_accumulation`."""
+        assert self.epilogue is not None
+        loops, inner = self.epilogue
+        temp_shape = self.sdfg.arrays[temp.data].shape
+        params = [loop.loop_variable for loop in loops]
+        if len(params) != len(temp_shape):
+            return None
+        for loop, extent in zip(loops, temp_shape):
+            init, end = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
+            stride = loop_analysis.get_loop_stride(loop)
+            if init is None or end is None or stride is None:
+                return None
+            if not symbolic.equal_valued(0, init) or not symbolic.equal_valued(1, stride) or not same(end, extent - 1):
+                return None
+        tasklets = [n for n in inner.nodes() if isinstance(n, nodes.Tasklet)]
+        if len(tasklets) != 1 or len(inner.nodes()) != len(tasklets) + len(list(inner.data_nodes())):
+            return None
+        tasklet = tasklets[0]
+        writes = inner.out_edges(tasklet)
+        temp_reads = [e for e in inner.in_edges(tasklet) if e.data.data == temp.data]
+        other_reads = [e for e in inner.in_edges(tasklet) if e.data.data != temp.data]
+        if len(writes) != 1 or len(temp_reads) != 1 or [str(b) for b, _, _ in temp_reads[0].data.subset] != params:
+            return None
+        write = writes[0]
+        if write.data.wcr is not None or not self.accumulation_is_sum(tasklet, write.data, other_reads):
+            return None
+        if other_reads[0].data.data != write.data.data or other_reads[0].data.subset != write.data.subset:
+            return None
+        if write.data.data == temp.data:
+            return None
+        if [str(b) for b, _, _ in write.data.subset if str(b) in params] != params or any(
+            str(b) != str(e) or (str(b) not in params and {str(f) for f in b.free_symbols} & set(params))
+            for b, e, _ in write.data.subset
+        ):
+            return None
+        root = write.dst
+        if not isinstance(root, nodes.AccessNode) or root.data != write.data.data:
+            return None
+        shape = self.sdfg.arrays[root.data].shape
+        region = subsets.Range(
+            [(0, n - 1, 1) if str(b) in params else (b, b, 1) for (b, _, _), n in zip(write.data.subset, shape)]
+        )
+        dims = spec_operand_dims(self.sdfg, root.data, region, self.axes)
+        if dims is None:
+            return None
+        extents = [n for n, d in zip(shape, dims) if d is None]
+        if len(extents) != len(temp_shape) or not all(same(a, b) for a, b in zip(extents, temp_shape)):
+            return None
+        self.claimed.add(temp)
         return Operand(root.data, dims, root)
 
     def accumulation_is_sum(
@@ -1425,7 +1490,12 @@ def local_einsum(
 
 
 def match_nest(
-    sdfg: SDFG, state: SDFGState, loops: list[LoopRegion], chain: list[nodes.MapEntry], state_counts: dict[str, int]
+    sdfg: SDFG,
+    state: SDFGState,
+    loops: list[LoopRegion],
+    chain: list[nodes.MapEntry],
+    state_counts: dict[str, int],
+    epilogue: tuple[list[LoopRegion], SDFGState] | None = None,
 ) -> Contraction | None:
     """The contraction a nest computes, or ``None`` when it breaks the module contract."""
     axes = checked_axes(loops, chain)
@@ -1439,7 +1509,7 @@ def match_nest(
     if len(libs) != 1 or not isinstance(libs[0], CONTRACTION_TYPES):
         return None
     node = libs[0]
-    matcher = BodyMatcher(sdfg, state, axes, state_counts, OrderedSet([node]))
+    matcher = BodyMatcher(sdfg, state, axes, state_counts, OrderedSet([node]), epilogue=epilogue)
     found = read_operands(matcher, node)
     if found is None:
         return None
@@ -1514,13 +1584,17 @@ def library_contraction(
     """
     if isinstance(nest, LoopRegion):
         found = perfect_nest(nest)
+        epilogue = None
         if found is None:
-            return None
+            split = nest_with_epilogue(nest)
+            if split is None:
+                return None
+            found, epilogue = split
         loops, inner = found
         chain = descend(inner, None)
-        if chain is None:
+        if chain is None or (epilogue is not None and chain):
             return None
-        return match_nest(sdfg, inner, loops, chain, state_counts_of(sdfg))
+        return match_nest(sdfg, inner, loops, chain, state_counts_of(sdfg), epilogue)
     if isinstance(nest, nodes.MapEntry):
         if state is None:
             return None
@@ -1529,6 +1603,25 @@ def library_contraction(
             return None
         return match_nest(sdfg, state, [], chain, state_counts_of(sdfg))
     return None
+
+
+def nest_with_epilogue(
+    loop: LoopRegion,
+) -> tuple[tuple[list[LoopRegion], SDFGState], tuple[list[LoopRegion], SDFGState]] | None:
+    """A nest whose innermost body is a state followed by a perfect loop nest: the loop form of a body state that
+    accumulates through a map. ``((loops, state), (epilogue loops, epilogue state))``, or ``None``."""
+    loops = [loop]
+    while isinstance(body := single_body_block(loops[-1]), LoopRegion):
+        loops.append(body)
+    region = loops[-1]
+    blocks = [b for b in region.nodes() if not (isinstance(b, SDFGState) and b.number_of_nodes() == 0)]
+    if len(blocks) != 2 or any(e.data.assignments or not e.data.is_unconditional() for e in region.edges()):
+        return None
+    head, tail = blocks
+    if not isinstance(head, SDFGState) or not isinstance(tail, LoopRegion) or not region.edges_between(head, tail):
+        return None
+    epilogue = perfect_nest(tail)
+    return None if epilogue is None else ((loops, head), epilogue)
 
 
 def split_terms(einsum_str: str) -> tuple[list[str], str] | None:

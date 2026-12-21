@@ -6,8 +6,10 @@ from dataclasses import dataclass
 
 from dace import Memlet, dtypes, nodes, subsets, symbolic
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
-from dace.sdfg.state import ControlFlowBlock, SDFGState
+from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState
 from dace.sdfg.utils import data_in_edges
+from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest, replace_loop_with_state
 
 
 @dataclass(slots=True)
@@ -50,6 +52,65 @@ class ZeroStore:
                     state.add_nedge(src, dst, Memlet())
 
 
+@dataclass(slots=True)
+class ZeroLoop:
+    """The loop form of a zero store: a perfect nest that stores ``0`` into every element of ``subset``."""
+
+    loop: LoopRegion
+    subset: subsets.Subset
+    observed: bool = False
+
+    def remove(self) -> None:
+        """Delete the nest, keeping its place in the control flow."""
+        replace_loop_with_state(self.loop.parent_graph, self.loop, self.loop.label + "_dead_zeros")
+
+
+def zero_loop(loop: LoopRegion, name: str) -> ZeroLoop | None:
+    """The zero store ``loop`` is, when it is a perfect nest whose one tasklet stores ``0`` into ``name`` at the nest's
+    point, every loop running ``0 .. extent - 1`` of its dimension."""
+    found = perfect_nest(loop)
+    if found is None:
+        return None
+    loops, state = found
+    params = [str(lp.loop_variable) for lp in loops]
+    tasklets = [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]
+    if len(tasklets) != 1 or state.number_of_nodes() != 2 or not is_zero_tasklet(tasklets[0]):
+        return None
+    writes = state.out_edges(tasklets[0])
+    if (
+        len(writes) != 1
+        or writes[0].data.data != name
+        or writes[0].data.wcr is not None
+        or state.in_degree(tasklets[0])
+    ):
+        return None
+    index = [str(b) for b, e, _ in writes[0].data.subset if b == e]
+    shape = loop.sdfg.arrays[name].shape
+    if index != params or len(shape) != len(params):
+        return None
+    for lp, extent in zip(loops, shape):
+        init, end = loop_analysis.get_init_assignment(lp), loop_analysis.get_loop_end(lp)
+        stride = loop_analysis.get_loop_stride(lp)
+        if init is None or end is None or stride is None:
+            return None
+        if not symbolic.equal_valued(0, init) or not symbolic.equal_valued(1, stride):
+            return None
+        if not symbolic.equal_valued(0, symbolic.simplify(end - (extent - 1))):
+            return None
+    return ZeroLoop(loop, subsets.Range([(0, n - 1, 1) for n in shape]))
+
+
+def is_zero_tasklet(tasklet: nodes.Tasklet) -> bool:
+    """Whether ``tasklet`` is the Python statement ``out = 0``."""
+    code = tasklet.code.code
+    if tasklet.code.language != dtypes.Language.Python or len(code) != 1:
+        return False
+    if not isinstance(code[0], ast.Assign) or not isinstance(code[0].value, ast.Constant):
+        return False
+    value = code[0].value.value
+    return not isinstance(value, bool) and value == 0
+
+
 def zero_store(state: SDFGState, node: nodes.AccessNode) -> ZeroStore | None:
     """The store of ``0`` that is ``node``'s only write, if it is one (module docstring)."""
     writes = data_in_edges(state, node)
@@ -68,11 +129,7 @@ def zero_store(state: SDFGState, node: nodes.AccessNode) -> ZeroStore | None:
         return None
     if state.out_degree(tasklet) != 1 or any(not e.data.is_empty() for e in state.in_edges(tasklet)):
         return None
-    code = tasklet.code.code
-    if len(code) != 1 or not isinstance(code[0], ast.Assign) or not isinstance(code[0].value, ast.Constant):
-        return None
-    value = code[0].value.value
-    if isinstance(value, bool) or value != 0:
+    if not is_zero_tasklet(tasklet):
         return None
     return ZeroStore(state, node, tasklet, edge.data.subset, observed)
 
@@ -94,7 +151,7 @@ def zero_before_scope(state: SDFGState, out_node: nodes.AccessNode, entry: nodes
     return None
 
 
-def zero_before_block(block: ControlFlowBlock, name: str) -> ZeroStore | None:
+def zero_before_block(block: ControlFlowBlock, name: str) -> ZeroStore | ZeroLoop | None:
     """The zeros array ``name`` holds when ``block`` starts, stored by an earlier state of ``block``'s region and not touched since (module docstring)."""
     region = block.parent_graph
     current = block
@@ -103,6 +160,8 @@ def zero_before_block(block: ControlFlowBlock, name: str) -> ZeroStore | None:
         if len(edges) != 1 or not edges[0].data.is_unconditional() or name in edges[0].data.free_symbols:
             return None
         current = edges[0].src
+        if isinstance(current, LoopRegion):
+            return zero_loop(current, name)
         if not isinstance(current, SDFGState):
             return None
         accesses = [n for n in current.data_nodes() if n.data == name]
@@ -118,8 +177,8 @@ def zero_before_block(block: ControlFlowBlock, name: str) -> ZeroStore | None:
 
 
 def fold_zero_store(
-    zeros: ZeroStore | None, output: subsets.Subset, beta: object, facts: symbolic.Facts
-) -> tuple[object, ZeroStore | None]:
+    zeros: ZeroStore | ZeroLoop | None, output: subsets.Subset, beta: object, facts: symbolic.Facts
+) -> tuple[object, ZeroStore | ZeroLoop | None]:
     """Fold an accumulated beta onto covering zeros; return dead zeros when removal is also safe."""
     if zeros is None or not zeros.subset.covers_precise(output, facts):
         return beta, None
@@ -129,7 +188,7 @@ def fold_zero_store(
 
 def fold_zero_beta(
     block: ControlFlowBlock, array: str, output: subsets.Subset, beta: object
-) -> tuple[object, ZeroStore | None]:
+) -> tuple[object, ZeroStore | ZeroLoop | None]:
     """Fold an accumulated beta onto covering zeros; return dead zeros when removal is also safe."""
     zeros = zero_before_block(block, array) if symbolic.equal_valued(1, beta) else None
     return fold_zero_store(zeros, output, beta, block.sdfg.facts())
