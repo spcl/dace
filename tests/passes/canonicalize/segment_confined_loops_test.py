@@ -412,7 +412,8 @@ def test_a_flag_test_counts_only_for_the_member_its_guard_reads():
         guard = ConditionalBlock("guard")
         sdfg.add_edge(load, guard, dace.InterstateEdge(assignments={"x": "x + 1"} if rebound else {}))
         guard.add_branch(CodeBlock("g"), ControlFlowRegion("arm", sdfg=sdfg))
-        assert SegmentLoop.zero_test_flag(SimpleNamespace(states=sdfg.states), guard, "g", {"x"}) == want
+        segment = SimpleNamespace(sdfg=sdfg)
+        assert SegmentLoop.cleared_flag_test(segment, guard, CodeBlock("g"), {"x"}) == want
 
 
 if __name__ == "__main__":
