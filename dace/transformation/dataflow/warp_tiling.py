@@ -230,6 +230,15 @@ class WarpTiling(xf.SingleStateTransformation):
                         nstate.add_edge(newnode, None, wrt, "__a", Memlet(name))
                         acc_memlet = copy.deepcopy(out_edge.data)
                         acc_memlet.wcr = None
+                        # Every lane writes its fold once: a plain element write, a value connector even into a
+                        # length-1 array (a dynamic one would infer a pointer). Connect the output before the
+                        # accumulator path: the removed edge left a map exit without an incoming edge, and the
+                        # path's memlet propagation resolves scopes.
+                        out_edge.data.wcr = None
+                        out_edge.data.dynamic = False
+                        for outer in path[1:]:
+                            outer.data.wcr = None
+                        nstate.add_edge(wrt, "__out", out_edge.dst, out_edge.dst_conn, out_edge.data)
                         if leaves:
                             # The value the kernel's earlier code (a zero fill) left, read through both scopes
                             nstate.add_memlet_path(
@@ -244,13 +253,6 @@ class WarpTiling(xf.SingleStateTransformation):
                             nstate.add_edge(
                                 accumulator_source(nstate, nmap, out_edge.data.data), None, wrt, "__acc", acc_memlet
                             )
-                        # Every lane writes its fold once: a plain element write, a value connector even into a
-                        # length-1 array (a dynamic one would infer a pointer)
-                        out_edge.data.wcr = None
-                        out_edge.data.dynamic = False
-                        for outer in path[1:]:
-                            outer.data.wcr = None
-                        nstate.add_edge(wrt, "__out", out_edge.dst, out_edge.dst_conn, out_edge.data)
                     else:  # More than one element: mapped tasklet
                         # Could be a parallel summation
                         # TODO(later): Check if reduction

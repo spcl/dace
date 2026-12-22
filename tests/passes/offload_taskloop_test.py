@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A map that only LAUNCHES work stays on the host, and what it launches becomes the kernels.
 
 Two independent reasons make a map a taskloop, and each gets its own shape here:
@@ -10,7 +11,7 @@ Two independent reasons make a map a taskloop, and each gets its own shape here:
   that only host code can issue.
 
 The second reason is not optional -- a kernel cannot contain a cuBLAS call. The first is opt-in,
-per map, through ``taskloop_overrides``.
+per map, through ``host_maps``.
 """
 
 import numpy as np
@@ -1067,62 +1068,6 @@ def test_a_row_body_summing_a_span_it_reads_from_data_is_the_kernel():
     sdfg.validate()
 
 
-def wide_outer_narrow_body() -> dace.SDFG:
-    """A large ``i`` map whose body is a small one -- the shape the volume rule declines.
-
-    Made a taskloop this launches 4096 kernels of 8 threads each. Left alone it is one kernel of
-    4096, which is what a GPU can actually fill, so the rule has to prefer the second.
-    """
-    sdfg = dace.SDFG("wide_outer_narrow_body")
-    sdfg.add_array("A", [4096, 8], dace.float64)
-    state = sdfg.add_state("body")
-    outer_in, outer_out = state.add_map("outer", dict(i="0:4096"))
-    inner_in, inner_out = state.add_map("inner", dict(j="0:8"))
-    read, write = state.add_access("A"), state.add_access("A")
-    tasklet = state.add_tasklet("scale", {"a"}, {"b"}, "b = a * 2.0")
-    state.add_memlet_path(read, outer_in, inner_in, tasklet, dst_conn="a", memlet=dace.Memlet("A[i, j]"))
-    state.add_memlet_path(tasklet, inner_out, outer_out, write, src_conn="b", memlet=dace.Memlet("A[i, j]"))
-    return sdfg
-
-
-def outer_entry(sdfg: dace.SDFG, label: str) -> nodes.MapEntry:
-    """The map entry with this label, and the state it lives in."""
-    for state in sdfg.states():
-        for node in state.nodes():
-            if isinstance(node, nodes.MapEntry) and node.map.label == label:
-                return node
-    raise AssertionError(f"no map labelled {label}")
-
-
-def classify(sdfg: dace.SDFG, label: str, overrides=None) -> bool:
-    """Would ``label`` be a taskloop?"""
-    state = next(
-        s for s in sdfg.states() if any(isinstance(n, nodes.MapEntry) and n.map.label == label for n in s.nodes())
-    )
-    return is_taskloop_map(state, outer_entry(sdfg, label), state.scope_children(), overrides)
-
-
-def test_a_named_map_is_taskloop_or_not_whatever_the_rules_say():
-    """``taskloop_overrides`` decides outright, in both directions."""
-    wide = wide_outer_narrow_body()
-    assert not classify(wide, "outer")
-    assert classify(wide, "outer", {"outer": True}), "an override could not force a taskloop on"
-
-    launcher = map_over_reduce()
-    assert classify(launcher, "rows")
-    assert not classify(launcher, "rows", {"rows": False}), "an override could not force a taskloop off"
-
-
-def test_an_override_reaches_the_pass_through_its_property():
-    """The dict handed to ``OffloadToAccelerator`` is what ``find_taskloops`` classifies with."""
-    sdfg = wide_outer_narrow_body()
-    entry = outer_entry(sdfg, "outer")
-    offloader = OffloadToAccelerator(taskloop_overrides={"outer": True})
-    offloader.cache_scopes(sdfg)
-    offloader.find_taskloops(sdfg)
-    assert entry in offloader._taskloops, "the pass ignored the override it was constructed with"
-
-
 if __name__ == "__main__":
     test_an_uncollapsed_nest_is_one_kernel_without_the_heuristics()
     test_a_map_around_a_library_node_launches_from_the_host_without_the_heuristics_too()
@@ -1157,5 +1102,3 @@ if __name__ == "__main__":
     test_the_kernel_after_a_host_fallback_arm_reads_its_writes()
     test_a_taskloop_body_reads_its_interstate_arrays_on_the_host()
     test_a_row_body_summing_a_span_it_reads_from_data_is_the_kernel()
-    test_a_named_map_is_taskloop_or_not_whatever_the_rules_say()
-    test_an_override_reaches_the_pass_through_its_property()

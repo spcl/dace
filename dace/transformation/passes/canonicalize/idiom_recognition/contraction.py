@@ -313,6 +313,25 @@ class BodyMatcher:
         write = writes[0]
         if write.data.wcr is not None or not self.accumulation_is_sum(tasklet, write.data, other_reads):
             return None
+        # The epilogue body must carry only this accumulation: any other data edge or access node would be dropped with
+        # it. Empty memlets are ordering-only edges, not data content.
+        content = [e for e in inner.edges() if e.data is not None and not e.data.is_empty()]
+        ends = {
+            tasklet,
+            temp_reads[0].dst,
+            other_reads[0].dst,
+            write.dst,
+            temp_reads[0].src,
+            other_reads[0].src,
+            write.src,
+        }
+        touched = {node for e in content for node in (e.src, e.dst)}
+        if (
+            len(content) != 3
+            or any(e not in (temp_reads[0], other_reads[0], write) for e in content)
+            or touched != ends
+        ):
+            return None
         if other_reads[0].data.data != write.data.data or other_reads[0].data.subset != write.data.subset:
             return None
         if write.data.data == temp.data:

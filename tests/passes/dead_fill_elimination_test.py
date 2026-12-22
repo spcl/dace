@@ -535,6 +535,37 @@ def test_a_fill_a_recurrence_stops_short_of_stays_whole():
     assert np.allclose(out, a[1:6].sum(axis=0))
 
 
+def test_zeros_rows_written_whole_by_a_column_map_shrink_to_the_row_left():
+    """The row axis carries no map parameter: the memlets shrink and the map keeps its range."""
+    sdfg = dace.SDFG("zeros_rows_then_prefix_copy")
+    sdfg.add_array("c", [N, 4], dace.float64)
+    sdfg.add_array("out", [N + 1, 4], dace.float64)
+    sdfg.add_transient("sink", [N + 1, 4], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("zeros", {"j": "0:4"})
+    fill = FillLibraryNode("memset_column", value=0)
+    state.add_node(fill)
+    state.add_nedge(entry, fill, dace.Memlet())
+    zeroed = state.add_access("sink")
+    state.add_memlet_path(
+        fill, exit_node, zeroed, src_conn=FillLibraryNode.OUTPUT_CONNECTOR_NAME, memlet=dace.Memlet("sink[0:N + 1, j]")
+    )
+    c = state.add_read("c")
+    state.add_nedge(zeroed, c, dace.Memlet())
+    written = state.add_access("sink")
+    state.add_nedge(c, written, dace.Memlet(data="c", subset="0:N, 0:4", other_subset="0:N, 0:4"))
+    state.add_nedge(written, state.add_write("out"), dace.Memlet("sink[0:N + 1, 0:4]"))
+
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
+    assert zeroing_map_ranges(sdfg) == ["0:4"]
+    assert filled_subsets(sdfg) == ["N, j"]
+    sdfg.validate()
+    values = np.random.rand(9, 4)
+    out = np.full((10, 4), np.nan)
+    sdfg(c=values, out=out, N=9)
+    assert np.array_equal(out, np.concatenate([values, np.zeros((1, 4))]))
+
+
 def zeros_then_prefix_copy(prefix: str, shift: int = 0) -> dace.SDFG:
     """``sink = zeros(N + 1, 4); sink[prefix] = c; out = sink`` in one state, the zeros a map whose row parameter runs
     ``shift`` above the row it writes."""
@@ -615,7 +646,7 @@ def test_zeros_an_inner_map_writes_whole_along_the_uncovered_axis_stay_whole():
     state.add_nedge(zeroed, c, dace.Memlet())
     state.add_nedge(c, written, dace.Memlet(data="c", subset="0:4, 0:N", other_subset="0:4, 0:N"))
     state.add_nedge(written, state.add_write("out"), dace.Memlet("sink[0:4, 0:N + 1]"))
-    EliminateDeadStores().apply_pass(sdfg, {})
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert sorted(zeroing_map_ranges(sdfg)) == ["0:4", "0:N + 1"]
     sdfg.validate()
     values = np.random.rand(4, 9)
@@ -820,3 +851,4 @@ if __name__ == "__main__":
     test_memset_of_an_argument_kept_where_the_overwrite_misses_elements()
     test_memset_of_an_argument_overwritten_whole_inside_a_nested_sdfg_is_dropped()
     test_zeros_map_a_same_array_copy_covers_nothing_and_keeps_it()
+    test_zeros_rows_written_whole_by_a_column_map_shrink_to_the_row_left()

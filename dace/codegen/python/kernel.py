@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tile kernels: a GPU map over BLOCK tile nodes, written in a tile DSL (Triton, cuTile, TileLang).
 
 One program of the kernel runs one iteration of the map, whose parameters it recovers from its program id. The body is
@@ -823,11 +824,36 @@ class KernelEmitter(Emitter):
             if conn is None or edge.data.is_empty() or not (is_register(sdfg.arrays[outer]) or outer in self.values):
                 continue
             node.sdfg.arrays[conn].storage = dtypes.StorageType.Register
-            if edge.src is node and conn != edge.data.data:
-                outputs.append((edge.data.data, conn))
+            if edge.src is not node:
+                continue
+            if leaves_by_value(node, edge):
+                # Every body assigns the connector its own value, which may be the outer register's name
+                self.line(f"{outer}_before = {outer}")
+                value = self.dialect.cast(combined(edge.data.wcr, f"{outer}_before", conn), sdfg.arrays[outer].dtype)
+                outputs.append((outer, value))
+            elif conn != outer:
+                outputs.append((outer, conn))
         super().nested(sdfg, state, node)
-        for outer, conn in outputs:
-            self.line(f"{outer} = {conn}")
+        for outer, value in outputs:
+            self.line(f"{outer} = {value}")
+
+
+def leaves_by_value(node: nodes.NestedSDFG, edge) -> bool:
+    """Whether the body of ``node`` assigns the output of ``edge`` a value the conflict resolution of ``edge`` folds. A
+    body that reads the output back or resolves the conflict itself holds the fold already."""
+    if edge.data.wcr is None or edge.src_conn in node.in_connectors:
+        return False
+    inner = [
+        e
+        for state in node.sdfg.states()
+        for n in state.data_nodes()
+        if n.data == edge.src_conn
+        for e in state.all_edges(n)
+        if not e.data.is_empty()
+    ]
+    return not any(isinstance(e.src, nodes.AccessNode) and e.src.data == edge.src_conn for e in inner) and all(
+        e.data.wcr is None for e in inner
+    )
 
 
 def combined(wcr: str, current: str, value: str) -> str:

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A CPF helper takes each array once: a nested SDFG binding one container through two connectors (icon_gather's
 ``f0(&A[0], &A[0], ...)``) is merged into one connector before rendering (``FuseIdenticalConnectors``)."""
 
@@ -173,7 +174,9 @@ def test_two_column_scatters_over_a_neighbour_table_compute_what_numpy_computes_
     sdfg.name = "cpf_scatter_twice_over_neighbours"
     canonicalize(sdfg, target="cpu")
     finalize_for_target(sdfg, "cpu")
-    assert "idx_asymmetric_total" in sdfg.arrays
+    # The runtime symmetry check of ``idx`` stays in the program; its counter is a guard scalar, so no name is pinned
+    hints = [n.specialization_hint for n, unused in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    assert any(h is not None and h.startswith("runtime check") and "idx" in h for h in hints)
     result = render(sdfg, language="c")
     library = build_standalone(result.code, result.sdfg.name, language="c")
     rng = np.random.default_rng(11)

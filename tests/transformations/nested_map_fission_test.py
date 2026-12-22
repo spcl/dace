@@ -1,3 +1,5 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ``NestedMapFission``.
 
 Each case builds a candidate SDFG (via the Python frontend where
@@ -14,6 +16,7 @@ from dace import dtypes, nodes
 from dace import memlet as mm
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
+from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow.nested_map_fission import NestedMapFission
 from dace.transformation.interstate import LoopToMap, StateFusion
 
@@ -671,7 +674,56 @@ def test_a_copy_beside_the_children_survives():
     np.testing.assert_array_equal(w, x)
 
 
+def loop_around_two_maps() -> SDFG:
+    """A map over a nested body whose loop runs two maps, each reading what the other wrote the trip before."""
+    inner = SDFG("loop_body")
+    inner.add_array("b", [5], dace.float64)
+    inner.add_array("c", [5], dace.float64)
+    loop = LoopRegion("step", "step < 3", "step", "step = 0", "step = step + 1")
+    inner.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    c_mid = body.add_access("c")
+    for label, code, source, target in (
+        ("twice", "out = 2.0 * inp", body.add_read("b"), c_mid),
+        ("plus", "out = inp + 1.0", c_mid, body.add_write("b")),
+    ):
+        body.add_mapped_tasklet(
+            label,
+            {"j": "0:5"},
+            {"inp": mm.Memlet(f"{source.data}[j]")},
+            code,
+            {"out": mm.Memlet(f"{target.data}[j]")},
+            input_nodes={source.data: source},
+            output_nodes={target.data: target},
+            external_edges=True,
+        )
+
+    sdfg = SDFG("loop_around_two_maps")
+    sdfg.add_array("B", [5], dace.float64)
+    sdfg.add_array("C", [5], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("outer", {"i": "0:1"})
+    nested = state.add_nested_sdfg(inner, {"b", "c"}, {"b", "c"})
+    for outer, conn in (("B", "b"), ("C", "c")):
+        whole = f"{outer}[0:5]"
+        state.add_memlet_path(state.add_read(outer), entry, nested, dst_conn=conn, memlet=mm.Memlet(whole))
+        state.add_memlet_path(nested, exit_node, state.add_write(outer), src_conn=conn, memlet=mm.Memlet(whole))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: the offload fissioned a kernel with a time loop inside into two kernels and dropped the loop
+def test_a_loop_around_the_body_is_rejected():
+    sdfg = loop_around_two_maps()
+    assert sdfg.apply_transformations_repeated(NestedMapFission) == 0
+    _force_sequential_maps(sdfg)
+    b, c = np.ones(5), np.zeros(5)
+    sdfg(B=b, C=c)
+    np.testing.assert_array_equal(b, np.full(5, 15.0))
+
+
 if __name__ == "__main__":
+    test_a_loop_around_the_body_is_rejected()
     test_three_parallel_inner_maps_fission_into_three_parents()
     test_mixed_map_and_tasklet_wraps_tasklet_with_trivial_map()
     test_two_state_nested_sdfg_is_rejected()

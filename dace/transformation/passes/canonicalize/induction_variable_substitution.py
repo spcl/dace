@@ -253,6 +253,16 @@ def merge_ssa_increments(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG
         intermediates = chronological[:-1]
         if any(str(name) in {str(sym) for sym in block.free_symbols} for name in intermediates for block in after):
             continue
+        # An intermediate read at or before its own assignment sees the previous iteration's value, and one read
+        # after the loop sees its last value: the rewrite to base + offset changes both.
+        if any(
+            str(name) in {str(sym) for sym in block.free_symbols}
+            for name in intermediates
+            for block in order[: single[name][0] + 1]
+        ):
+            continue
+        if loop_analysis.read_outside(sdfg, loop, set(intermediates), set()):
+            continue
         cycle = set(chronological)
         stray = [
             str(rhs)

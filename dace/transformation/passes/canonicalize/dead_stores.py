@@ -19,7 +19,6 @@ from dace import SDFG, data, graphlib, properties, subsets, symbolic
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
-from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
@@ -502,7 +501,7 @@ def dead_part_of_fill_map(
             dead = None if left is None else (zeroed, left)
         if dead is None:
             return None
-        if dead[1][0] != -1 and (len(out_edges) > 1 or fill_index(state, entry, dead[1][0]) is None):
+        if dead[1][0] != -1 and (len(out_edges) > 1 or not narrows(state, entry, dead[1][0])):
             return None
         result = dead
     return result
@@ -520,6 +519,13 @@ def fill_index(state: SDFGState, entry: nodes.MapEntry, axis: int) -> tuple[str,
     return None if params[0] in offset.free_symbols else (str(params[0]), offset)
 
 
+def narrows(state: SDFGState, entry: nodes.MapEntry, axis: int) -> bool:
+    """Whether :func:`narrow_fill_map` can restrict ``axis``: a parameter indexes it, or a fill node writes it. Any
+    other body goes on writing the axis whole, whatever its memlet is narrowed to."""
+    writers = [edge.src for edge in state.in_edges(state.exit_node(entry))]
+    return fill_index(state, entry, axis) is not None or all(isinstance(n, FillLibraryNode) for n in writers)
+
+
 def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.AccessNode, left: Kept) -> None:
     """Restrict the map writing ``zeroed`` to the ``left`` part of one axis, or drop the map when nothing is left."""
     axis, kept = left
@@ -533,9 +539,17 @@ def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.Acces
         state.remove_nodes_from([*scope, *outputs])
         state.remove_nodes_from([n for n in sources if isinstance(n, nodes.AccessNode) and state.degree(n) == 0])
         return
-    param, offset = required(fill_index(state, entry, axis))
-    entry.map.range[entry.map.params.index(param)] = (kept[0] - offset, kept[1] - offset, 1)
-    outer = state.out_edges(state.exit_node(entry))[0]
+    exit_node = state.exit_node(entry)
+    outer = state.out_edges(exit_node)[0]
+    indexed = fill_index(state, entry, axis)
+    if indexed is not None:
+        param, offset = indexed
+        entry.map.range[entry.map.params.index(param)] = (kept[0] - offset, kept[1] - offset, 1)
+    else:
+        # A fill node writes what its memlet names
+        inner = state.in_edges(exit_node)[0]
+        inner.data.subset[axis] = kept
+        inner.data.volume = inner.data.subset.num_elements()
     outer.data.subset[axis] = kept
     outer.data.volume = outer.data.subset.num_elements()
 

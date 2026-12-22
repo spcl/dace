@@ -221,7 +221,7 @@ def _as_context_manager(
     """
     Returns a context manager from a begin and end functions, if not already given.
 
-    :param begin_func: A callable object or context manager.
+    :param begin_func: A context manager, or a callable object, whose returned context manager (if any) is entered.
     :param end_func: An optional callable object.
     :return: Context manager that calls the given functions.
     """
@@ -238,10 +238,10 @@ def _as_context_manager(
 
     if end_func is None:
 
-        @contextmanager
-        def begin_ctxmgr(*args: Any, **kwargs: Any) -> Generator[None, None, None]:
-            begin_func(*args, **kwargs)
-            yield
+        def begin_ctxmgr(*args: Any, **kwargs: Any) -> contextlib.AbstractContextManager[Any]:
+            returned = begin_func(*args, **kwargs)
+            # A ``@contextmanager`` function or a context manager class only makes the manager: the event enters it
+            return returned if isinstance(returned, contextlib.AbstractContextManager) else contextlib.nullcontext()
 
         return begin_ctxmgr
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Detect scalar-accumulator loops -> ``Reduce`` nodes.
 
 Emitted ``Reduce`` uses ``identity=None`` so the pre-loop accumulator seeds the fold.
@@ -1231,9 +1232,13 @@ def scalar_conditional_reduction(
                     return None
             elif not isinstance(node, nodes.AccessNode):
                 return None
+        # The preamble only computes the condition: scalar temps, ordered before the conditional.
         for node in block.data_nodes():
-            if block.in_degree(node) > 0 and not sdfg.arrays[node.data].transient:
+            desc = sdfg.arrays[node.data]
+            if block.in_degree(node) > 0 and not (desc.transient and array_facts.scalar_like(desc)):
                 return None
+        if conditionals[0] not in loop.bfs_nodes(block):
+            return None
     cb = conditionals[0]
     branches = [(cond, branch) for cond, branch in cb.branches if cond is not None]
     if len(branches) != 1:
@@ -1264,7 +1269,7 @@ def scalar_conditional_reduction(
         return None
     written = {
         node.data
-        for block in loop.all_control_flow_blocks()
+        for block in loop.all_control_flow_blocks(recursive=True)
         if isinstance(block, SDFGState)
         for node in block.data_nodes()
         if block.in_degree(node) > 0 and node.data in sdfg.arrays
@@ -1281,7 +1286,7 @@ def scalar_conditional_reduction(
     if not (isinstance(arr_call, Subscript) and len(arr_call.args) == 2):
         return None
     array = str(arr_call.args[0])
-    if array not in sdfg.arrays or len(sdfg.arrays[array].shape) != 1:
+    if array not in sdfg.arrays or len(sdfg.arrays[array].shape) != 1 or array in written:
         return None
     if dtypes.result_type_of(sdfg.arrays[accum].dtype, sdfg.arrays[array].dtype) != sdfg.arrays[accum].dtype:
         return None

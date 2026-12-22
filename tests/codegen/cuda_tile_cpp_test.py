@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``compiler.cuda.tile_backend: cuda_tile`` writes a GPU map over BLOCK tile nodes as a CUDA Tile C++
 ``__tile_global__`` kernel, one tile block per map iteration; the build takes ``--enable-tile`` only when it holds
 one."""
@@ -21,7 +22,7 @@ from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import RemainderStrategy
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
-pytestmark = [pytest.mark.gpu, pytest.mark.cuda_tile, pytest.mark.tile]
+pytestmark = [pytest.mark.gpu, pytest.mark.tile]
 
 M, N, K, L = (dace.symbol(name) for name in "MNKL")
 
@@ -49,6 +50,7 @@ def scale_add(x: dace.float32[N], y: dace.float32[N], z: dace.float32[N]):
         z[i] = x[i] * 2.0 + y[i]
 
 
+@pytest.mark.cuda_tile
 def test_a_vectorized_map_with_a_ragged_tail_is_one_tile_kernel():
     import cupy
 
@@ -79,6 +81,7 @@ def blocked_gemm(A: dace.float32[M, K], B: dace.float32[K, N], C: dace.float32[M
         dace.tile.store(C[i : i + 16, j : j + 16], acc)
 
 
+@pytest.mark.cuda_tile
 def test_a_blocked_gemm_accumulates_tile_products():
     sdfg = blocked_gemm.to_sdfg()
     sdfg.name = "cuda_tile_gemm"
@@ -101,6 +104,7 @@ def fused_rows(A: dace.float64[L, 64], B: dace.float64[L, 64], D: dace.float64[L
         S[r : r + 1] = dace.tile.sum(row)
 
 
+@pytest.mark.cuda_tile
 def test_a_row_sum_lands_as_a_one_lane_tile_store():
     sdfg = fused_rows.to_sdfg()
     sdfg.name = "cuda_tile_rows"
@@ -123,6 +127,7 @@ def total(A: dace.float64[L], S: dace.float64[1]):
         S[0:1] += dace.tile.sum(A[i : i + 64])
 
 
+@pytest.mark.cuda_tile
 def test_a_sum_every_block_accumulates_adds_atomically():
     sdfg = total.to_sdfg()
     sdfg.name = "cuda_tile_total"
@@ -234,6 +239,7 @@ def modular_gather_both_dims(x: dace.float64[8, 8], y: dace.float64[8, 8]):
         y[i, j] = x[i % 3, j % 3]
 
 
+@pytest.mark.cuda_tile
 def test_a_two_dim_expression_gather_becomes_two_broadcast_tile_iotas():
     import cupy
 
@@ -254,6 +260,7 @@ def test_a_two_dim_expression_gather_becomes_two_broadcast_tile_iotas():
     assert "dace_tile::py_mod(" in source and "ct::broadcast<ct::shape<4, 512>>" in source
 
 
+@pytest.mark.cuda_tile
 def test_a_load_through_an_index_tile_is_a_load_of_a_pointer_tile():
     import cupy
 
@@ -268,6 +275,7 @@ def test_a_load_through_an_index_tile_is_a_load_of_a_pointer_tile():
     assert "ct::load_masked((x + ((0 + _idx_x_0_load0) * 1))" in device_source(sdfg)
 
 
+@pytest.mark.cuda_tile
 def test_a_store_through_an_index_tile_is_a_store_to_a_pointer_tile():
     import cupy
 
@@ -291,6 +299,7 @@ def snapshot_and_stencil(a: dace.float64[N], b: dace.float64[N], c: dace.float64
         d[i] = a[i] + a[i + 1]
 
 
+@pytest.mark.cuda_tile
 def test_two_kernels_of_one_file_share_one_prelude_and_floor_their_tile_starts():
     import cupy
 
@@ -325,6 +334,7 @@ def row_guarded(cond: dace.float64[N], src: dace.float64[N, N], a: dace.float64[
                 a[i, j] = src[i, j] * 2.0
 
 
+@pytest.mark.cuda_tile
 def test_a_two_dim_tile_kernel_masks_a_non_divisible_extent():
     import cupy
 
@@ -348,6 +358,7 @@ def shifted_rows(A: dace.float64[M, N]):
             A[r, j] = A[r, j] + 1.0
 
 
+@pytest.mark.cuda_tile
 def test_a_map_inside_a_tile_kernel_loops_over_block_tiles():
     import cupy
 
@@ -367,6 +378,7 @@ def total_of_squares(x: dace.float64[N], s: dace.float64[1]):
         s[0] += x[i] * x[i]
 
 
+@pytest.mark.cuda_tile
 def test_a_kernel_reduction_adds_one_block_total_per_tile_atomically():
     import cupy
 

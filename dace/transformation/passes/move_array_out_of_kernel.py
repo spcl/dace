@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Move kernel-local arrays that a GPU kernel cannot allocate out of the kernel.
 
 A GPU kernel can neither allocate device-global memory nor hold a symbolically sized or large array in registers;
@@ -32,11 +33,12 @@ from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, host_storages
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
 from dace.sdfg import dealias, is_devicelevel_gpu, nodes, propagation
-from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import LoopRegion
+from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.length_one_array_scalar_conversion import rewrite_code_slots
 
 logger = logging.getLogger(__name__)
@@ -598,12 +600,22 @@ def extent_bounds(
     return result
 
 
+def split_off_writers(state: SDFGState, entry: nodes.MapEntry, names: OrderedSet[str]) -> None:
+    """Move what writes ``names`` ahead of the kernel ``entry`` in ``state`` (a copy to the device) to a state before
+    it, where a fold inserted between the two reads the written values."""
+    upstream = sdutil.find_upstream_nodes(entry, state)
+    writers = [n for n in state.data_nodes() if n in upstream and n.data in names and state.in_degree(n) > 0]
+    if writers:
+        helpers.state_fission(SubgraphView(state, writers))
+
+
 def compute_bound(extent: ExtentBound, kernel: Scope) -> None:
     """Assign ``extent.bound`` before the kernel's state: the maximum, and at least 0, of the element read over the
     kernel's iterations (the minimum, and at most the type's largest value, when ``extent.lower``), folded where the
     data lives (a device map for device data)."""
     entry, kernel_state = kernel
     sdfg = kernel_state.sdfg
+    split_off_writers(kernel_state, entry, OrderedSet((extent.container, *extent.reads)))
     storage = dtypes.StorageType.GPU_Global if extent.on_device else dtypes.StorageType.CPU_Heap
     schedule = dtypes.ScheduleType.GPU_Device if extent.on_device else dtypes.ScheduleType.Sequential
     fold, desc = sdfg.add_array(
