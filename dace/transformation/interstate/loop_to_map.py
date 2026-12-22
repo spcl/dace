@@ -1165,25 +1165,6 @@ def reads_through(edge: gr.MultiConnectorEdge[memlet.Memlet]) -> bool:
     return not edge.data.is_empty() and not isinstance(edge.dst, nodes.ExitNode)
 
 
-def may_skip_store(state: SDFGState, edge: gr.MultiConnectorEdge[memlet.Memlet], holds: Callable[[str], bool]) -> bool:
-    """Whether a tasklet or a nested SDFG behind the write ``edge`` may leave an element it names as it was, where the
-    conditions ``holds`` accepts are true."""
-    if not edge.data.dynamic:
-        return False
-    facts = symbolic.Facts.none()
-    for leaf in state.memlet_tree(edge).leaves():
-        if not leaf.data.dynamic:
-            continue
-        if isinstance(leaf.src, nodes.Tasklet):
-            return True
-        if isinstance(leaf.src, nodes.NestedSDFG):
-            subset = leaf.data.get_dst_subset(leaf, state)
-            boxes = joined(stored_by_nested(state, leaf.src, leaf.src_conn, facts, holds))
-            if subset is None or not covers_read(boxes, subset, state.sdfg.arrays[leaf.data.data], facts):
-                return True
-    return False
-
-
 def read_before_written(
     loop: LoopRegion,
     candidates: OrderedSet[str],
@@ -1253,7 +1234,7 @@ def read_before_written(
             ]
         )
 
-    guard_key = fixed_guard_key(loop)
+    guard_key = fixed_guard_key(loop, ctx)
 
     def keyed(cond: str) -> str:
         """The key ``cond`` has in ``guarded``."""
@@ -1262,13 +1243,16 @@ def read_before_written(
     def stored_by(state: SDFGState, dn: nodes.AccessNode, held: str | None = None) -> OrderedSet[Store]:
         """What writes into ``dn`` guarantee: whole container, or ``(name, subset, scope_entry)`` elements. ``held`` is
         the key of a condition that is true."""
-        elements = [
-            e.data.get_dst_subset(e, state)
-            for e in state.in_edges(dn)
-            if not e.data.is_empty()
-            and not (isinstance(e.src, nodes.EntryNode) and e.data.data == dn.data)
-            and not may_skip_store(state, e, lambda cond: held is not None and guard_key(cond) == held)
-        ]
+        elements = []
+        for e in state.in_edges(dn):
+            if e.data.is_empty() or (isinstance(e.src, nodes.EntryNode) and e.data.data == dn.data):
+                continue
+            if e.data.dynamic:
+                # Its subset only bounds what is stored
+                holds = lambda cond: held is not None and guard_key(cond) == held
+                elements += joined(stored_in_edge(state, e, resolver.facts_at(state), holds))
+            else:
+                elements.append(e.data.get_dst_subset(e, state))
         if any(subset is None for subset in elements):
             return {dn.data}
         scope = state.entry_node(dn)
@@ -1554,14 +1538,16 @@ def read_before_written(
                 forget(guarded, changed_by(block))
 
     scan(loop, OrderedSet(), {})
-    runs: dict[tuple, list[subsets.Range]] = {}
-    outer = resolver.facts_at(loop) if undecided and isinstance(loop, LoopRegion) else symbolic.Facts.none()
+    if not undecided:
+        return carried
+    outer = resolver.facts_at(loop) if isinstance(loop, LoopRegion) else symbolic.Facts.none()
+    iteration = IterationStores(loop, guard_key, outer)
     same = functools.cache(lambda name: stores_same_elements(loop, name))
     for state, dn in undecided:
         if dn.data in carried:
             continue
         facts = resolver.facts_at(state)
-        boxes = stored_before(loop, state, dn, facts, guard_key, outer, runs)
+        boxes = iteration.stored_before(state, dn, facts)
         reads = [e.data.get_src_subset(e, state) for e in state.out_edges(dn) if reads_through(e)]
         if state.entry_node(dn) is not None:
             reads = [subsets.Range.from_array(state.sdfg.arrays[dn.data])]
@@ -1869,8 +1855,13 @@ def straight_line(region: ControlFlowRegion) -> list[ControlFlowBlock] | None:
 
 
 def without_names(boxes: list[subsets.Range], names: set[str]) -> list[subsets.Range]:
-    """The ``boxes`` that name none of ``names``."""
-    return [box for box in boxes if not names & {str(x) for x in box.free_symbols}]
+    """The ``boxes`` that name none of ``names``, neither as a symbol nor as a container their bounds read."""
+    return [
+        box
+        for box in boxes
+        if not names & {str(x) for x in box.free_symbols}
+        and not any(names & symbolic.arrays(bound) for axis in box.ranges for bound in axis)
+    ]
 
 
 def stored_by_nested(
@@ -1889,7 +1880,8 @@ def stored_by_nested(
 def stored_in_edge(
     state: SDFGState, edge: gr.MultiConnectorEdge[memlet.Memlet], facts: symbolic.Facts, holds: Callable[[str], bool]
 ) -> list[subsets.Range]:
-    """Boxes the write ``edge`` certainly stores, without gaps, where the conditions that ``holds`` accepts are true."""
+    """Boxes that one run of the scope around ``edge`` certainly stores through it, without gaps, where the conditions
+    that ``holds`` accepts are true."""
     boxes: list[subsets.Range] = []
     for leaf in state.memlet_tree(edge).leaves():
         source, subset = leaf.src, leaf.data.get_dst_subset(leaf, state)
@@ -1902,8 +1894,8 @@ def stored_in_edge(
         if isinstance(source, nodes.NestedSDFG):
             # Its connector names the whole container, whatever the body stores
             found = stored_by_nested(state, source, leaf.src_conn, facts, holds)
-        entry = state.entry_node(source)
-        while entry is not None:
+        entry, scope = state.entry_node(source), state.entry_node(edge.dst)
+        while entry is not scope:
             if not isinstance(entry, nodes.MapEntry):
                 found = []
                 break
@@ -1938,19 +1930,25 @@ def stored_by_run(
         return [box for box in first if all(box in boxes for boxes in others)]
     if not isinstance(block, ControlFlowRegion) or (blocks := straight_line(block)) is None:
         return []
-    boxes = without_names(
-        [b for inner in blocks for b in stored_by_run(inner, name, facts, holds)], array_facts.assigned_in(block).keys()
-    )
-    if isinstance(block, LoopRegion):
-        boxes = trips_before(block, boxes, loop_analysis.get_loop_end(block), facts)
-    return boxes
+    boxes = [box for inner in blocks for box in stored_by_run(inner, name, facts, holds)]
+    if not boxes:
+        return []
+    if not isinstance(block, LoopRegion):
+        return without_names(boxes, interstate_bound_names(block))
+    boxes = without_names(boxes, interstate_bound_names(block, own_loop=block))
+    swept = trips_before(block, boxes, loop_analysis.get_loop_end(block), facts)
+    # The bounds of the loop may name what its body assigns
+    return without_names(swept, interstate_bound_names(block))
 
 
 def trips_before(loop: LoopRegion, boxes: list[subsets.Range], last: Any, facts: symbolic.Facts) -> list[subsets.Range]:
     """What ``boxes`` of one trip of ``loop`` add up to from its first trip through the one at ``last``."""
     if not loop.loop_variable or loop.inverted:
         return []
-    bounds = (loop_analysis.get_init_assignment(loop), last, loop_analysis.get_loop_stride(loop))
+    first = loop_analysis.get_init_assignment(loop)
+    if first is None or loop.loop_variable in symbolic.free_symbols_and_functions(first):
+        return []  # ``j = j + 1`` reads the value ahead of the loop, which the name ``j`` has lost
+    bounds = (first, last, loop_analysis.get_loop_stride(loop))
     return [swept for box in boxes if (swept := certain_sweep(box, loop.loop_variable, bounds, facts)) is not None]
 
 
@@ -1994,64 +1992,75 @@ def covers_read(boxes: list[subsets.Range], read: subsets.Subset, desc: dt.Data,
     return False
 
 
-def stored_before(
-    loop: ControlFlowRegion,
-    state: SDFGState,
-    node: nodes.AccessNode,
-    facts: symbolic.Facts,
-    guard_key: Callable[[str], str | None],
-    outer: symbolic.Facts,
-    runs: dict[tuple, list[subsets.Range]],
-) -> list[subsets.Range]:
-    """Boxes of the container of ``node`` that the iteration of ``loop`` running ``state`` certainly stored before it
-    reads ``node``. ``facts`` hold at ``state``. ``runs`` keeps what each
-    block stores for the other reads, so it rests on ``outer``, the facts at ``loop``, alone."""
-    name = node.data
-    conditions = {guard_key(text) for text in {*enclosing_conditions(loop, state), *nested_read_guards(state, node)}}
-    conditions.discard(None)
-    holds = lambda condition: guard_key(condition) in conditions
+class IterationStores:
+    """What the blocks of one iteration of ``loop`` store. The boxes of a block serve every read that asks, so they rest
+    on ``facts``, those at ``loop``, alone."""
 
-    def stored_in(block: ControlFlowBlock) -> list[subsets.Range]:
-        key = (block, name, frozenset(conditions))
-        if key not in runs:
-            runs[key] = stored_by_run(block, name, outer, holds)
-        return runs[key]
+    def __init__(self, loop: ControlFlowRegion, guard_key: Callable[[str], str | None], facts: symbolic.Facts):
+        self.loop = loop
+        self.guard_key = guard_key
+        self.facts = facts
+        self.written = {n.data for state in loop.states() for n in state.data_nodes() if is_written(state, n)}
+        self.runs: dict[tuple, list[subsets.Range]] = {}
+        self.bound: dict[ControlFlowBlock, set[str]] = {}
 
-    boxes = [
-        box
-        for other in state.data_nodes()
-        if other.data == name and state.entry_node(other) is None and (other is node or reaches(state, other, node))
-        for edge in state.in_edges(other)
-        if not edge.data.is_empty()
-        for box in stored_in_edge(state, edge, facts, holds)
-    ]
-    block: ControlFlowBlock = state
-    while block is not loop:
-        region = block.parent_graph
-        if isinstance(region, ConditionalBlock):
-            block = region
-            continue
-        blocks = straight_line(region)
-        if blocks is None:
-            # What ran ahead of the loop is still stored when an exit skips the rest of a trip
-            if region is loop:
-                break
-            block = region
-            continue
-        # A name an edge assigns between the store and the read no longer names the stored element
+    def stored_in(self, block: ControlFlowBlock, name: str, conditions: frozenset[str]) -> list[subsets.Range]:
+        """Boxes of ``name`` that every run of ``block`` stores where ``conditions`` are true."""
+        key = (block, name, conditions)
+        if key not in self.runs:
+            self.runs[key] = stored_by_run(block, name, self.facts, lambda text: self.guard_key(text) in conditions)
+        return self.runs[key]
+
+    def assigned_by(self, block: ControlFlowBlock) -> set[str]:
+        """The symbols a run of ``block`` can give another value."""
+        if isinstance(block, SDFGState):
+            return set()
+        if block not in self.bound:
+            self.bound[block] = interstate_bound_names(block)
+        return self.bound[block]
+
+    def stored_before(self, state: SDFGState, node: nodes.AccessNode, facts: symbolic.Facts) -> list[subsets.Range]:
+        """Boxes of the container of ``node`` that an iteration certainly stored before ``state`` reads ``node``, in the
+        values their names have at the read. ``facts`` hold at ``state``."""
+        name = node.data
+        texts = enclosing_conditions(self.loop, state) | nested_read_guards(state, node)
+        conditions = frozenset(key for text in texts if (key := self.guard_key(text)) is not None)
+        boxes = [
+            box
+            for other in state.data_nodes()
+            if other.data == name and state.entry_node(other) is None and (other is node or reaches(state, other, node))
+            for edge in state.in_edges(other)
+            if not edge.data.is_empty()
+            for box in stored_in_edge(state, edge, facts, lambda text: self.guard_key(text) in conditions)
+        ]
+        # What the iteration assigns between a store and the read: a box over it names other elements at the read
         reassigned: set[str] = set()
-        for later, before in zip(blocks[blocks.index(block) :: -1], blocks[: blocks.index(block)][::-1]):
-            for edge in region.in_edges(later):
-                reassigned |= edge.data.assignments.keys()
-            boxes += without_names(stored_in(before), reassigned)
-        if isinstance(region, LoopRegion) and region is not loop and region.loop_variable:
-            trip = [box for inner in blocks for box in stored_in(inner)]
-            counter = symbolic.pystr_to_symbolic(region.loop_variable)
-            boxes += trips_before(
-                region, without_names(trip, array_facts.assigned_in(region).keys()), counter - 1, facts
-            )
-        block = region
-    return joined(boxes)
+        block: ControlFlowBlock = state
+        while block is not self.loop:
+            region = block.parent_graph
+            if isinstance(region, ConditionalBlock):
+                block = region
+                continue
+            blocks = straight_line(region)
+            # An exit can skip the rest of a trip, but not what ran ahead of the loop it leaves
+            position = 0 if blocks is None else blocks.index(block)
+            for later in range(position, 0, -1):
+                for edge in region.in_edges(blocks[later]):
+                    reassigned |= edge.data.assignments.keys()
+                before = blocks[later - 1]
+                boxes += without_names(self.stored_in(before, name, conditions), reassigned)
+                reassigned |= self.assigned_by(before)
+            if region is self.loop:
+                break
+            if blocks is not None and isinstance(region, LoopRegion) and region.loop_variable:
+                body = interstate_bound_names(region, own_loop=region)
+                trip = [box for inner in blocks for box in self.stored_in(inner, name, conditions)]
+                counter = symbolic.pystr_to_symbolic(region.loop_variable)
+                swept = trips_before(region, without_names(trip, body), counter - 1, facts)
+                boxes += without_names(swept, body | reassigned)
+            reassigned |= self.assigned_by(region)
+            block = region
+        return joined(without_names(boxes, self.written))
 
 
 def reaches(state: SDFGState, source: nodes.Node, target: nodes.Node) -> bool:
@@ -2075,9 +2084,42 @@ def enclosing_conditions(loop: ControlFlowRegion, state: SDFGState) -> set[str]:
     return conditions
 
 
-def fixed_guard_key(loop: ControlFlowRegion) -> Callable[[str], str | None]:
+def assigned_ahead(loop: ControlFlowRegion, name: str, ctx: Optional["LiftContext"]) -> bool:
+    """Whether each read of ``name`` in ``loop`` runs after its one assignment there, by an interstate edge or a store.
+    A read ahead of it sees the value of the iteration before."""
+    edges = [edge for edge in loop.all_interstate_edges() if name in edge.data.assignments]
+    writers = [st for st in loop.states() if any(n.data == name and is_written(st, n) for n in st.data_nodes())]
+    if len(edges) + len(writers) != 1 or (
+        isinstance(loop, LoopRegion) and any(name in code.get_free_symbols() for code in loop.get_meta_codeblocks())
+    ):
+        return False
+    readers = [edge.src for edge in loop.all_interstate_edges() if name in edge_read_symbols(edge.data, ctx)]
+    readers += [
+        block
+        for block in loop.all_control_flow_blocks()
+        if name in _own_reads(block, ctx)
+        or isinstance(block, SDFGState)
+        and any(n.data == name and block.out_degree(n) > 0 for n in block.data_nodes())
+    ]
+    for block in OrderedSet(readers):
+        before = array_facts.preceding_chain(block, stop=loop)[0]
+        if writers:
+            if block is not writers[0] and writers[0] not in before:
+                return False
+            continue
+        source, target = edges[0].src, edges[0].dst
+        entered = block is target or target in before
+        if not entered and isinstance(target, AbstractControlFlowRegion):
+            entered = in_region(block, target)
+        if source not in before or not entered:
+            return False
+    return True
+
+
+def fixed_guard_key(loop: ControlFlowRegion, ctx: Optional["LiftContext"] = None) -> Callable[[str], str | None]:
     """The function that writes a condition over names that keep their value during an iteration of ``loop``, with each
-    symbol that a single edge assigns and each scalar that one plain copy fills replaced by its value. None for a condition over other names.
+    symbol that a single edge assigns and each scalar that one plain copy fills replaced by its value. None for a
+    condition over other names, or over a symbol or scalar that is also read ahead of its assignment.
 
     ``if m: ...`` and ``if m2: ...`` with ``m = c[i]`` and ``m2 = c[i]`` get one key.
     """
@@ -2093,12 +2135,13 @@ def fixed_guard_key(loop: ControlFlowRegion) -> Callable[[str], str | None]:
     if isinstance(loop, LoopRegion):
         copies = array_facts.loop_copies(loop, loop.read_and_write_sets()[1])
         values |= {name: value for name, (unused, value) in copies.items()}
+    one_value = functools.cache(lambda name: name in values and assigned_ahead(loop, name, ctx))
 
     @functools.cache
     def key(condition: str) -> str | None:
         text = symbolic.pystr_to_symbolic(condition)
         for unused in range(len(values) + 1):
-            known = {x: values[str(x)] for x in text.free_symbols if str(x) in values}
+            known = {x: values[str(x)] for x in text.free_symbols if one_value(str(x))}
             if not known:
                 break
             text = text.subs(known)
@@ -2171,6 +2214,7 @@ def stores_same_elements(loop: LoopRegion, name: str) -> bool:
     if any(isinstance(b, (BreakBlock, ContinueBlock, ReturnBlock)) for b in loop.all_control_flow_blocks()):
         return False
     moving = names_moving_between_iterations(loop)
+    counters = {b.loop_variable for b in loop.all_control_flow_blocks() if isinstance(b, LoopRegion)}
     if any(
         str(x) in moving
         for edge in loop.all_interstate_edges()
@@ -2182,23 +2226,30 @@ def stores_same_elements(loop: LoopRegion, name: str) -> bool:
         stores = [e for n in state.data_nodes() if n.data == name for e in state.in_edges(n) if not e.data.is_empty()]
         if not stores:
             continue
-        region = state.parent_graph
+        region, around, named = state.parent_graph, set(), set()
         while region is not loop:
             if header_reads(region) & moving:
                 return False
+            if isinstance(region, LoopRegion):
+                around.add(region.loop_variable)
+            named |= header_reads(region)
             region = region.parent_graph
+        # Outside its loop a counter holds what the iteration before left in it
+        stale = counters - around
+        if named & stale:
+            return False
         for leaf in (leaf for edge in stores for leaf in state.memlet_tree(edge).leaves()):
             subset = leaf.data.get_dst_subset(leaf, state)
             # A nested SDFG may skip elements its connector names
             if subset is None or leaf.data.dynamic or isinstance(leaf.src, nodes.NestedSDFG):
                 return False
-            if {str(x) for x in subset.free_symbols} & moving:
+            if {str(x) for x in subset.free_symbols} & (moving | stale):
                 return False
             entry = state.entry_node(leaf.src)
             while entry is not None:
                 if not isinstance(entry, nodes.MapEntry) or moving.intersection(entry.map.params):
                     return False
-                if {str(x) for x in entry.map.range.free_symbols} & (moving | entry.in_connectors.keys()):
+                if {str(x) for x in entry.map.range.free_symbols} & (moving | stale | entry.in_connectors.keys()):
                     return False
                 entry = state.entry_node(entry)
     return True

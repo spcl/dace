@@ -6,11 +6,14 @@ import types
 
 import numpy as np
 import pytest
+from ordered_set import OrderedSet
 
 import dace
 from dace import nodes, subsets, symbolic
-from dace.sdfg.state import LoopRegion
-from dace.transformation.interstate.loop_to_map import certain_sweep
+from dace.properties import CodeBlock
+from dace.sdfg.propagation import propagate_memlets_sdfg
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.transformation.interstate.loop_to_map import certain_sweep, read_before_written
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N, M = dace.symbol("N"), dace.symbol("M")
@@ -215,6 +218,165 @@ def test_a_store_a_tasklet_may_skip_does_not_make_the_buffer_private(nested, ski
     b = np.zeros_like(a)
     sdfg(A=a, B=b, N=ROWS)
     assert np.allclose(b, expected)
+
+
+def copied(region, label: str, source: str, target: str, start: bool = False, bound: str = "m") -> dace.SDFGState:
+    """A state of ``region`` that copies ``source`` to ``target`` for ``k`` in ``0:bound``."""
+    state = region.add_state(label, is_start_block=start)
+    inputs, outputs = {"x": dace.Memlet(source)}, {"y": dace.Memlet(target)}
+    state.add_mapped_tasklet(label, {"k": f"0:{bound}"}, inputs, "y = x", outputs, external_edges=True)
+    return state
+
+
+def chained(region, *blocks, assignments: dict[str, str] | None = None) -> None:
+    """Connects ``blocks`` in order; ``assignments`` are those of the last edge."""
+    for position, (first, second) in enumerate(zip(blocks, blocks[1:])):
+        last = position == len(blocks) - 2
+        region.add_edge(first, second, dace.InterstateEdge(assignments=assignments if last else None))
+
+
+def branch_of(region, label: str, condition: str) -> tuple[ConditionalBlock, ControlFlowRegion]:
+    block, body = ConditionalBlock(label), ControlFlowRegion(f"{label}_body", sdfg=region.sdfg)
+    region.add_node(block)
+    block.add_branch(CodeBlock(condition), body)
+    return block, body
+
+
+def loop_that_moves_a_name(kind: str) -> tuple[dace.SDFG, LoopRegion]:
+    """``row[0:m] = A[i, 0:m]`` and ``B[i, 0:m] = row[0:m]`` in a loop over ``i``, with ``m`` moved in between."""
+    sdfg = dace.SDFG(f"moved_name_{kind}")
+    for name in ("P", "Q"):
+        sdfg.add_array(name, [ROWS], dace.int64)
+    for name in ("A", "B"):
+        sdfg.add_array(name, [ROWS, COLUMNS], dace.float64)
+    sdfg.add_transient("row", [COLUMNS], dace.float64)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    ones = {"o": dace.Memlet("row[k]")}
+    fill.add_mapped_tasklet("ones", {"k": f"0:{COLUMNS}"}, {}, "o = 1.0", ones, external_edges=True)
+    loop = LoopRegion("rows", f"i < {ROWS}", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(fill, loop, dace.InterstateEdge(assignments={"m": "1"} if kind == "guard" else None))
+    first = loop.add_state("first", is_start_block=True)
+    if kind == "guard":
+        # The first condition reads the ``m`` of the iteration before
+        block, body = branch_of(loop, "stores", "m > 20")
+        copied(body, "store", "A[i, k]", "row[k]", start=True, bound=str(COLUMNS))
+        chained(loop, first, block)
+        other, body = branch_of(loop, "reads", "m > 20")
+        copied(body, "read", "row[k]", "B[i, k]", start=True, bound=str(COLUMNS))
+        chained(loop, block, other, assignments={"m": "Q[i]"})
+        return sdfg, loop
+    if kind == "swept":
+        # The body of the loop that stores moves the name in its bound
+        store = LoopRegion("store", "j < m", "j", "j = 0", "j = j + 1")
+        loop.add_node(store)
+        element = store.add_state("element", is_start_block=True)
+        element.add_nedge(element.add_read("A"), element.add_write("row"), dace.Memlet("A[i, j] -> [j]"))
+        chained(store, element, store.add_state("moved"), assignments={"m": "Q[i]"})
+    else:
+        store = copied(loop, "store", "A[i, k]", "row[k]")
+    chained(loop, first, store, assignments={"m": "P[i]"})
+    if kind == "inner":
+        inner = LoopRegion("twice", "j < 2", "j", "j = 0", "j = j + 1")
+        loop.add_node(inner)
+        chained(loop, store, inner)
+        ahead = inner.add_state("ahead", is_start_block=True)
+        chained(inner, ahead, copied(inner, "read", "row[k]", "B[i, k]"), assignments={"m": "Q[i]"})
+        return sdfg, loop
+    read = copied(loop, "read", "row[k]", "B[i, k]")
+    if kind == "branch":
+        block, body = branch_of(loop, "even", "i % 2 == 0")
+        chained(body, body.add_state("a", is_start_block=True), body.add_state("b"), assignments={"m": "Q[i]"})
+        chained(loop, store, block, read)
+    elif kind == "counter":
+        inner = LoopRegion("counts", "m < Q[i]", "m", "m = 0", "m = m + 1")
+        last = inner.add_state("last", is_start_block=True)
+        last.add_nedge(last.add_read("A"), last.add_write("B"), dace.Memlet(f"A[i, m] -> [i, {COLUMNS - 1}]"))
+        loop.add_node(inner)
+        chained(loop, store, inner, read)
+    else:
+        chained(loop, store, read, assignments={"m": "Q[i]"} if kind == "edge" else None)
+    return sdfg, loop
+
+
+@pytest.mark.parametrize("kind", ["plain", "edge", "branch", "inner", "counter", "swept", "guard"])
+def test_a_name_that_moves_between_the_store_and_the_read_names_other_elements(kind):
+    rng = np.random.default_rng(0)
+    p, q = rng.integers(1, COLUMNS // 2, ROWS), rng.integers(COLUMNS // 2, COLUMNS, ROWS)
+    if kind == "guard":
+        q[::3] = 3
+    a, expected, row = rng.random((ROWS, COLUMNS)), np.zeros((ROWS, COLUMNS)), np.ones(COLUMNS)
+    m = 1
+    for i in range(ROWS):
+        if kind == "guard":
+            stored, m = COLUMNS if m > 20 else 0, q[i]
+            read = COLUMNS if m > 20 else 0
+        else:
+            stored = q[i] if kind == "swept" else p[i]
+            read = {"plain": p[i], "branch": p[i] if i % 2 else q[i]}.get(kind, q[i])
+        row[:stored] = a[i, :stored]
+        expected[i, :read] = row[:read]
+        if kind == "counter":
+            expected[i, COLUMNS - 1] = a[i, q[i] - 1]
+
+    sdfg, loop = loop_that_moves_a_name(kind)
+    propagate_memlets_sdfg(sdfg)
+    sdfg.validate()
+    assert ("row" in read_before_written(loop, OrderedSet(["row"]))) == (kind != "plain")
+    for canonical in (False, True):
+        if canonical:
+            canonicalize(sdfg, validate=True, target="cpu")
+            if kind == "plain":
+                assert not any(isinstance(region, LoopRegion) for region in sdfg.all_control_flow_regions())
+        b = np.zeros_like(a)
+        sdfg(A=a.copy(), B=b, P=p.copy(), Q=q.copy())
+        assert np.array_equal(b, expected)
+
+
+def test_a_dynamic_memlet_around_a_map_only_bounds_what_the_map_stores():
+    """``m`` is unknown when the map is built, so the memlet behind it is ``row(dyn)[0:COLUMNS]``."""
+    sdfg, loop = loop_that_moves_a_name("edge")
+    whole = [
+        e.data for state in loop.states() for n in state.data_nodes() for e in state.in_edges(n) if n.data == "row"
+    ]
+    assert [(memlet.dynamic, memlet.num_elements()) for memlet in whole] == [(True, COLUMNS)]
+    assert list(read_before_written(loop, OrderedSet(["row"]))) == ["row"]
+
+
+def test_a_counter_read_ahead_of_its_loop_holds_what_the_iteration_before_left():
+    """``row[j] = A[i, 0]`` stores ``row[5]`` in the first iteration and ``row[3]`` in every later one."""
+    sdfg = dace.SDFG("counter_left_over")
+    for name in ("A", "B"):
+        sdfg.add_array(name, [ROWS, COLUMNS], dace.float64)
+    sdfg.add_transient("row", [COLUMNS], dace.float64)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    ones = {"o": dace.Memlet("row[k]")}
+    fill.add_mapped_tasklet("ones", {"k": f"0:{COLUMNS}"}, {}, "o = 1.0", ones, external_edges=True)
+    loop = LoopRegion("rows", f"i < {ROWS}", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(fill, loop, dace.InterstateEdge(assignments={"j": "5"}))
+    store = loop.add_state("store", is_start_block=True)
+    store.add_nedge(store.add_read("A"), store.add_write("row"), dace.Memlet("A[i, 0] -> [j]"))
+    inner = LoopRegion("counts", "j < 3", "j", "j = 0", "j = j + 1")
+    loop.add_node(inner)
+    last = inner.add_state("last", is_start_block=True)
+    last.add_nedge(last.add_read("A"), last.add_write("B"), dace.Memlet("A[i, j] -> [i, 0]"))
+    chained(loop, store, inner, copied(loop, "read", "row[k + 1]", "B[i, k + 1]", bound=str(COLUMNS - 1)))
+    sdfg.validate()
+
+    outside = set()
+    assert list(read_before_written(loop, OrderedSet(["row"]), from_outside=outside)) == ["row"]
+    assert not outside
+    a = np.random.default_rng(0).random((ROWS, COLUMNS))
+    row, expected = np.ones(COLUMNS), np.zeros_like(a)
+    for i in range(ROWS):
+        row[3 if i else 5] = a[i, 0]
+        expected[i] = row
+    expected[:, 0] = a[:, 2]
+    canonicalize(sdfg, validate=True, target="cpu")
+    b = np.zeros_like(a)
+    sdfg(A=a.copy(), B=b)
+    assert np.array_equal(b, expected)
 
 
 POINT = subsets.Range([(symbolic.pystr_to_symbolic("j + 1"),) * 2 + (1,)])
