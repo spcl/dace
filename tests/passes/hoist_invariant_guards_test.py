@@ -16,7 +16,11 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards, hoist_map_invariant_guards
+from dace.transformation.passes.canonicalize.guards import (
+    hoist_invariant_guards,
+    hoist_map_invariant_guards,
+    resolve_through_mapping,
+)
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 
@@ -244,9 +248,17 @@ def test_the_scope_a_guard_is_hoisted_into_names_only_the_row_of_its_iteration()
     assert subsets == {"x": f"{outer}, 0:N", "z": f"{outer}, 0:N"}
 
 
+def test_a_condition_symbol_mapped_to_a_comparison_resolves():
+    """The mapping may carry a condition, and may swap two names."""
+    text, names = resolve_through_mapping(CodeBlock("flag and a < b"), {"flag": "n > 0", "a": "b", "b": "a"})
+    assert names == {"n", "a", "b"}
+    assert eval(text, {"n": 1, "a": 1, "b": 0}) and not eval(text, {"n": 1, "a": 0, "b": 1})
+
+
 if __name__ == "__main__":
     test_maps_under_equal_hoisted_guards_are_fused()
     test_the_versioning_guard_survives_push_in_and_hoist()
     test_a_guard_reading_device_memory_stays_in_the_kernel()
     test_equal_guards_in_one_map_body_hoist_and_fuse()
     test_the_scope_a_guard_is_hoisted_into_names_only_the_row_of_its_iteration()
+    test_a_condition_symbol_mapped_to_a_comparison_resolves()

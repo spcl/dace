@@ -1471,7 +1471,8 @@ def resolve_through_mapping(cond: CodeBlock, symbol_mapping: dict[str, Any]) -> 
         for s in expr.free_symbols
         if str(s) in symbol_mapping and str(symbol_mapping[str(s)]) != str(s)
     }
-    resolved = expr.subs(repl, simultaneous=True) if repl else expr
+    # ``subs`` multiplies each replacement by a placeholder, which a comparison refuses
+    resolved = expr.xreplace(repl)
     return symbolic.symstr(resolved), {str(s) for s in resolved.free_symbols}
 
 

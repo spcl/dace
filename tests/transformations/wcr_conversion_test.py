@@ -1,3 +1,5 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 import pytest
 
@@ -336,6 +338,36 @@ def test_an_update_by_a_wider_type_stays_a_plain_update():
     state.add_edge(state.add_read("a"), None, update, "y", dace.Memlet("a[0]"))
     state.add_edge(update, "o", state.add_write("acc"), None, dace.Memlet("acc[0]"))
     assert sdfg.apply_transformations_repeated(AugAssignToWCR, permissive=True) == 0
+
+
+@pytest.mark.parametrize(
+    "code, wide, converts",
+    [
+        ("o = x + y", True, True),
+        ("o = x - Max(0, y - 3)", True, True),
+        ("o = x * y", True, True),
+        ("o = min(x, y)", True, False),
+        ("o = min(x, y)", False, True),
+        ("o = x + y * 0.5", False, False),
+    ],
+)
+def test_an_integer_update_converts_only_where_cutting_the_increment_first_changes_nothing(code, wide, converts):
+    results = []
+    for convert in (False, True):
+        sdfg = dace.SDFG(f"integer_update_{convert}")
+        sdfg.add_array("acc", [1], dace.int32)
+        sdfg.add_array("a", [1], dace.int64 if wide else dace.int32)
+        state = sdfg.add_state()
+        update = state.add_tasklet("update", {"x": None, "y": None}, {"o": None}, code)
+        state.add_edge(state.add_read("acc"), None, update, "x", dace.Memlet("acc[0]"))
+        state.add_edge(state.add_read("a"), None, update, "y", dace.Memlet("a[0]"))
+        state.add_edge(update, "o", state.add_write("acc"), None, dace.Memlet("acc[0]"))
+        if convert:
+            assert sdfg.apply_transformations_repeated(AugAssignToWCR, permissive=True) == converts
+        acc = np.array([1], np.int32)
+        sdfg(acc=acc, a=np.array([2**33 + 5 if wide else -1], np.int64 if wide else np.int32))
+        results.append(acc[0])
+    assert results[0] == results[1]
 
 
 def test_aug_assign_same_inconns():

@@ -264,9 +264,11 @@ def stored(state: SDFGState, edge: Any, reads: bool = False) -> tuple[Any, str |
             for conn, m in feeds.items()
         }
         return symbolic.replace_symbols(symbolic.pystr_to_symbolic(text), loads), None
-    if len(node.in_connectors) != 1 or text != next(iter(node.in_connectors)):
+    conn = next(iter(node.in_connectors))
+    # ``0 + x``, what a lift leaves of a sum that starts at 0, stores ``x`` too
+    if len(node.in_connectors) != 1 or symbolic.pystr_to_symbolic(text) != symbolic.symbol(conn):
         return None
-    sources = [e for e in state.in_edges(node) if e.dst_conn == text]
+    sources = [e for e in state.in_edges(node) if e.dst_conn == conn]
     if len(sources) != 1 or sources[0].data.subset.num_elements() != 1:
         return None
     return None, sources[0].data.data
@@ -438,6 +440,13 @@ def constant_element(chain: list[ControlFlowBlock], state: SDFGState, name: str)
         return None
     what = stored(*edges[0])
     return what[0] if what is not None and what[0] is not None and what[0].is_Integer else None
+
+
+def with_constants(value: Any, chain: list[ControlFlowBlock], state: SDFGState) -> Any:
+    """``value`` with each read of a container that holds one constant when ``state`` runs
+    (:func:`constant_element`) replaced by it."""
+    found = {load: constant_element(chain, state, str(load.args[0])) for load in value.atoms(symbolic.Subscript)}
+    return value.xreplace({load: constant for load, constant in found.items() if constant is not None})
 
 
 def iteration_store(block: ControlFlowBlock, name: str, reads: bool = False) -> Store | None:
@@ -713,7 +722,7 @@ def loop_accumulator_width(loop: LoopRegion, acc: str, assigned: Counter) -> Any
     ``acc = acc + w``, or a state store of ``acc + w`` through staged one-element transients."""
     edges = [e for e in loop.all_interstate_edges() if acc in e.data.assignments]
     if edges:
-        if assigned[acc] != 1 or writes(loop, acc) or edges[0] not in loop.edges():
+        if assigned[acc] != 1 or acc in loop.sdfg.arrays or edges[0] not in loop.edges():
             return None
         value = symbolic.pystr_to_symbolic(edges[0].data.assignments[acc])
     else:
@@ -935,12 +944,7 @@ def scan_segments(
             return None
         store = store._replace(value=value)
     # A step an iteration starts from may be one constant hoisted out of the loop
-    constants = {
-        load: constant
-        for load in store.value.atoms(symbolic.Subscript)
-        if (constant := constant_element(chain, state, str(load.args[0]))) is not None
-    }
-    store = store._replace(value=store.value.xreplace(constants))
+    store = store._replace(value=with_constants(store.value, chain, state))
     # A width reads only containers nothing in the SDFG writes, so it means the same wherever the fact is used
     loads = {str(load.args[0]) for load in store.value.atoms(symbolic.Subscript)}
     sdfg = state.sdfg
@@ -1206,6 +1210,10 @@ def segments_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> sy
         return None
     block = writers[0]
     store = iteration_store(block, name)
+    if store is None and (store := iteration_store(block, name, reads=True)) is not None and store.value is not None:
+        # The sum may start at a constant a scalar holds (``offs[i] = W * i + pos``, a lifted running sum)
+        start = with_constants(store.value, chain, write_edges(block, name)[0][0])
+        store = None if start.atoms(symbolic.Subscript) else store._replace(value=start)
     if store is None or not store.once or store.bounds[2] != 1:
         return None
     assigned = assigned_in(block) if isinstance(block, LoopRegion) else Counter()
@@ -1830,7 +1838,7 @@ def loop_copies(loop: LoopRegion, written: Collection[str]) -> dict[str, tuple[S
         state, edge = edges[0]
         if edge.data.wcr is not None or state.entry_node(edge.src) is not None or enclosing_loops(state, loop):
             continue
-        value = scalar_value(state, edge, desc.dtype)
+        value = scalar_term(state, edge, desc.dtype)
         if value is None or {str(load.args[0]) for load in value.atoms(symbolic.Subscript)} & set(written):
             continue
         if set(map(str, value.free_symbols)) & set(written):
@@ -1840,7 +1848,7 @@ def loop_copies(loop: LoopRegion, written: Collection[str]) -> dict[str, tuple[S
     return found
 
 
-def scalar_value(state: SDFGState, edge: Any, dtype: dtypes.typeclass) -> Any | None:
+def scalar_term(state: SDFGState, edge: Any, dtype: dtypes.typeclass) -> Any | None:
     """What ``edge`` stores into a single-element container of ``dtype``: the element ``A[e]`` a copy reads, or the
     integer polynomial a tasklet computes from elements of ``dtype``. A float or a wider integer would be converted by
     the store, so the container would hold another value."""
@@ -1907,15 +1915,15 @@ def bindings_at(
     return {**bindings, **copied}, assigned + Counter(dict.fromkeys(copied, 1))
 
 
-def stored_accesses(state: SDFGState, edge: Any) -> list[tuple[subsets.Subset, Any, str | None, bool]]:
+def stored_accesses(state: SDFGState, edge: Any) -> list[tuple[subsets.Subset | None, Any, str | None, bool]]:
     """What the store ``edge`` really writes, each with the branch conditions inside the nested SDFG it runs under (or
-    ``None``), its write-conflict resolution and whether it is a read-modify-write: the accesses of the nested SDFG behind a map exit (one box each), else
-    the subset of ``edge``."""
+    ``None``), its write-conflict resolution and whether it is a read-modify-write: the accesses of the nested SDFG
+    behind a map exit (one box each), else the subset ``edge`` has on the stored container, ``None`` if unknown."""
     from dace.transformation.interstate.loop_to_map import exact_accesses  # avoid an import loop
 
     point = tasklet_point_store(state, edge)
     return [(a.subset, a.guard, a.wcr, a.update) for a in exact_accesses(state, edge) or []] or [
-        (edge.data.subset if point is None else point, None, edge.data.wcr, False)
+        (edge.data.get_dst_subset(edge, state) if point is None else point, None, edge.data.wcr, False)
     ]
 
 
@@ -2241,8 +2249,8 @@ def conflict_free_under_facts(
         names, counts = bindings_at(loop, state, bindings, assigned, copies)
         for subset, inner, wcr, update in stored_accesses(state, edge):
             wcr = wcr or ("update" if accumulating and update else None)
-            store = write_bounds(loop, state, edge, names, counts, subset, inner)
-            if store is None or len(store[0]) != edges[0][1].data.subset.dims():
+            store = None if subset is None else write_bounds(loop, state, edge, names, counts, subset, inner)
+            if store is None or len(store[0]) != len(sdfg.arrays[name].shape):
                 return None
             stores.append(store)
             reductions.append(wcr)
@@ -2362,7 +2370,7 @@ def segment_hypotheses(sdfg: SDFG, loop: LoopRegion, name: str) -> list[Fact]:
     for state, edge in write_edges(loop, name):
         known, counts = bindings_at(loop, state, bindings, assigned, copies)
         for subset, inner, *unused in stored_accesses(state, edge):
-            store = write_bounds(loop, state, edge, known, counts, subset, inner)
+            store = None if subset is None else write_bounds(loop, state, edge, known, counts, subset, inner)
             for lo, hi in store[0] if store is not None else ():
                 for load in sorted(lo.atoms(symbolic.Subscript), key=str):
                     table = str(load.args[0])

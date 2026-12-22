@@ -75,7 +75,10 @@ def _is_view_of(state: SDFGState, node: nodes.Node, viewed: nodes.AccessNode) ->
 
 
 def keep_nest_order(
-    state: SDFGState, inlined: dict[nodes.Node, nodes.Node], successors: set[nodes.Node], predecessors: set[nodes.Node]
+    state: SDFGState,
+    inlined: dict[nodes.Node, nodes.Node],
+    successors: OrderedSet[nodes.Node],
+    predecessors: OrderedSet[nodes.Node],
 ) -> None:
     """
     Order every inlined node between the predecessors and the successors of the nested node it replaced, where the two
@@ -88,7 +91,8 @@ def keep_nest_order(
 
     :param state: The state the nested SDFG was inlined into.
     :param inlined: The top-level nodes of the inlined body, each with the node that orders it: its scope's exit.
-    :param successors: The nodes the nested SDFG node's out-edges led to, recorded before inlining.
+    :param successors: The nodes the nested SDFG node's out-edges led to, recorded before inlining, in edge order: the
+                       edges added here follow it.
     :param predecessors: The nodes its in-edges came from, likewise; each must stay ahead of a body node it conflicts with.
     """
     body = [(last, *accessed(state, n)) for n, last in inlined.items() if n in state._nodes]
@@ -712,8 +716,8 @@ class InlineSDFG(transformation.SingleStateTransformation):
         # Collect isolated nodes before inlining
         isolated_nodes = {n for n in state.data_nodes() if state.degree(n) == 0}
         # What ran after the nested node as a whole; its body must still precede them once spliced in
-        successors = {e.dst for e in state.out_edges(nsdfg_node)}
-        predecessors = {e.src for e in state.in_edges(nsdfg_node)}
+        successors = OrderedSet(e.dst for e in state.out_edges(nsdfg_node))
+        predecessors = OrderedSet(e.src for e in state.in_edges(nsdfg_node))
 
         # Find original source/destination edges (there is only one edge per
         # connector, according to match)

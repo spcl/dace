@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPU specialization's one decision on parallel axes: which maps share their iterations out over the OpenMP team,
 over which of their axes, and which run sequentially.
 
@@ -48,7 +49,7 @@ from typing import Any
 
 import sympy
 
-from dace import SDFG, cpf_lowering, data, dtypes, properties, subsets, symbolic
+from dace import SDFG, cpf_lowering, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.helper import is_reentered_cpu_transfer
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
@@ -86,6 +87,7 @@ from dace.transformation.passes.minimize_access_strides import (
     score_indexed_strides,
     stride_difference_sign,
 )
+from dace.transformation.passes.privatize_transients import privatize_interior_transients
 from dace.transformation.passes.split_reduced_axes import mark_nonatomic, split_off_reduced_axes
 
 #: Schedules a CPU map or library node still parallelizes under. ``Default`` is included because
@@ -365,56 +367,6 @@ def at_most_one_trip(count: Any, facts_of: Callable[[], symbolic.Facts]) -> bool
         return True
     at_most_one = symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(count), sympy.Integer(1))
     return symbolic.ask(at_most_one, facts_of()) is symbolic.Truth.TRUE
-
-
-def privatize_interior_transients(owner: SDFG, state: SDFGState, entry: nodes.MapEntry) -> bool:
-    """Give every transient the inside of ``entry``'s scope shares with another scope a descriptor of its own, so
-    a parallel schedule allocates it per iteration; ``False`` (and nothing renamed) if one of them is read there
-    before the scope writes it.
-
-    Code generation allocates a transient at the scope common to all of its access nodes. Under a sequential
-    parent, map fusion's per-element scalars may share one name across two maps of the same body, and are then
-    declared once outside both: harmless while each map runs on one thread, a data race once one is shared out
-    (``cloudsc_monolith``'s peeled level, ``__map_fusion_zmfdn_0``). A copy that every use in the scope writes
-    before reading carries no value in from the other scope, so renaming it there is exact.
-    """
-    interior = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
-    names: dict[str, list[nodes.AccessNode]] = {}
-    for node in interior:
-        if isinstance(node, nodes.AccessNode) and owner.arrays[node.data].transient:
-            names.setdefault(node.data, []).append(node)
-    inside = {id(node) for node in interior}
-    shared = []
-    for name, local in names.items():
-        if all(id(n) in inside for st in owner.states() for n in st.data_nodes() if n.data == name):
-            continue
-        written = [n for n in local if any(not e.data.is_empty() for e in state.in_edges(n))]
-        if isinstance(owner.arrays[name], data.View) or len(written) != len(local):
-            return False
-        # A memlet names its container on every edge of its path (a copy ``s -> map entry -> t`` is named ``t``
-        # through the entry), so the whole tree is renamed; one ending at an access of the container outside the
-        # scope would then name the wrong container.
-        path_edges = [
-            tree.edge
-            for node in local
-            for edge in state.all_edges(node)
-            for tree in state.memlet_tree(edge).root().traverse_children(include_self=True)
-            if tree.edge.data.data == name
-        ]
-        if any(
-            isinstance(end, nodes.AccessNode) and end.data == name and id(end) not in inside
-            for e in path_edges
-            for end in (e.src, e.dst)
-        ):
-            return False
-        shared.append((name, local, path_edges))
-    for name, local, path_edges in shared:
-        fresh = owner.add_datadesc(name, copy.deepcopy(owner.arrays[name]), find_new_name=True)
-        for node in local:
-            node.data = fresh
-        for edge in path_edges:
-            edge.data.data = fresh
-    return True
 
 
 def few_trips(count: Any, facts_of: Callable[[], symbolic.Facts]) -> bool:

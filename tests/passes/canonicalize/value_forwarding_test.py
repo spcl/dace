@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared reaching-write analysis for the value-forwarding family (ticket 10-A, template A)."""
 
 from unittest import mock
@@ -467,6 +468,39 @@ def test_a_forwarded_store_into_a_transient_a_later_state_reads_stays():
     c, e = np.zeros(4), np.zeros(4)
     sdfg(b=b, c=c, e=e, N=4)
     assert np.allclose(c, 2 * np.minimum(b, 0.5)) and np.allclose(e, np.minimum(b, 0.5))
+
+
+def test_a_map_filling_a_forwarded_transient_keeps_its_write_whole():
+    """The buffer is dead once its read is forwarded; the map that filled it first was left writing nowhere."""
+    sdfg = dace.SDFG("refilled_row")
+    sdfg.add_array("A", [40], dace.float64)
+    sdfg.add_array("B", [40], dace.float64)
+    sdfg.add_transient("row", [40], dace.float64)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    fill.add_mapped_tasklet("ones", {"k": "0:40"}, {}, "o = 1.0", {"o": dace.Memlet("row[k]")}, external_edges=True)
+    use = sdfg.add_state_after(fill, "use")
+    row = use.add_access("row")
+    for source, target, arrays in (
+        ("A", "row", {"output_nodes": {"row": row}}),
+        ("row", "B", {"input_nodes": {"row": row}}),
+    ):
+        use.add_mapped_tasklet(
+            f"to_{target}",
+            {"k": "0:40"},
+            {"x": dace.Memlet(f"{source}[k]")},
+            "o = x",
+            {"o": dace.Memlet(f"{target}[k]")},
+            external_edges=True,
+            **arrays,
+        )
+    assert ForwardValues().apply_pass(sdfg, {})
+    for state in sdfg.states():
+        for node in state.nodes():
+            if isinstance(node, nodes.MapExit):
+                assert state.in_degree(node) == state.out_degree(node)
+    a, b = np.arange(40.0), np.zeros(40)
+    sdfg(A=a, B=b)
+    assert np.array_equal(a, b)
 
 
 def test_forwarding_in_one_nest_keeps_a_same_named_transient_of_another():
