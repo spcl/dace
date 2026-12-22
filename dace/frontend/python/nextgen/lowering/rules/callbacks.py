@@ -29,6 +29,7 @@ from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
 from dace.frontend.python.nextgen.lowering.mechanisms import iteration
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
+from dace.frontend.python.nextgen.provenance import describe_statement
 from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, item_hint, return_hint
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -397,24 +398,31 @@ def _callee_name(statement: OpaqueStmt) -> str | None:
 
 def _warn_about_the_callback(statement: OpaqueStmt, state: LoweringState) -> None:
     """
-    Report that a statement will run in the Python interpreter.
-
-    Not a diagnostic detail: a callback crosses into the interpreter on every
-    execution of the statement, serializes around it, and cannot propagate an
-    exception back out through the C callback boundary. The classic frontend
-    raises a syntax error for most of what reaches here and warns for the rest,
-    so nothing it accepted degraded silently; this frontend lowers a callback
-    instead of refusing, which makes the warning the only signal the user gets.
+    Warns that a statement will run in the Python interpreter, and names the expression, the reason, and what the user
+    can do about it. This is the only sign of a callback, which can slow the program down considerably.
     """
     callee = _callee_name(statement)
     subject = f'from function "{callee}"' if callee else "for a statement"
     line = getattr(statement, "lineno", 0)
+    sources = state.context.expression_sources
+    code = "; ".join(dict.fromkeys(describe_statement(original, sources) for original in statement.originals))
+    if statement.reason.startswith("[pyobject-propagation]"):
+        advice = (
+            "To compile it, declare the type of the object, for example with an annotation (a: dace.float64[20] = f(b)) "
+            "or a return type hint of the function that creates it."
+        )
+    elif callee and not statement.reason.startswith("[forced-callback]"):
+        advice = (
+            "To compile it, place a @dace.program decorator on the function, or register a replacement through "
+            '"dace.frontend.common.op_repository".'
+        )
+    else:
+        advice = ""
     warnings.warn(
-        f"Performance warning: Automatically creating callback to the Python interpreter "
-        f'{subject}\n  in File "{state.context.filename}", line {line}\n'
-        f"  reason: {statement.reason}\n"
-        "To lower it natively, place a @dace.program decorator on the callee, or register a "
-        'replacement through "dace.frontend.common.op_repository".'
+        f"Performance warning: Automatically creating callback to the Python interpreter {subject}\n"
+        f'  in File "{state.context.filename}", line {line}\n'
+        f"  code: {code}\n"
+        f"  reason: {statement.reason}\n{advice}".rstrip()
     )
 
 

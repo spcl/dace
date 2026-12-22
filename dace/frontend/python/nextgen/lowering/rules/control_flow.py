@@ -95,7 +95,7 @@ def _lower_if_chain(
     _lower_branch(tn.IfScope(condition=CodeBlock(astutils.unparse(condition)), children=[]), statement.body)
 
     orelse = statement.orelse
-    while len(orelse) == 1 and isinstance(orelse[0], ast.If) and not _needs_python(orelse[0].test, state):
+    while len(orelse) == 1 and isinstance(orelse[0], ast.If) and _python_object_in(orelse[0].test, state) is None:
         condition = _lower_condition(orelse[0], state)
         if isinstance(condition, ast.Constant):
             orelse = orelse[0].body if condition.value else orelse[0].orelse
@@ -111,11 +111,14 @@ def _lower_if_chain(
     return branch_scopes, branch_ends
 
 
-def _needs_python(test: ast.expr, state: LoweringState) -> bool:
-    """Whether only the interpreter can evaluate a condition, because it reads Python objects."""
-    bindings = [state.context.resolve(node.id) for node in ast.walk(test) if isinstance(node, ast.Name)]
-    descriptors = [state.context.containers.get(binding.container) for binding in bindings if binding is not None]
-    return any(isinstance(descriptor.dtype, dtypes.pyobject) for descriptor in descriptors if descriptor is not None)
+def _python_object_in(test: ast.expr, state: LoweringState) -> str | None:
+    """The first name in a condition that refers to a Python object, which only the interpreter can evaluate, or None."""
+    for node in ast.walk(test):
+        binding = state.context.resolve(node.id) if isinstance(node, ast.Name) else None
+        descriptor = state.context.containers.get(binding.container) if binding is not None else None
+        if descriptor is not None and isinstance(descriptor.dtype, dtypes.pyobject):
+            return node.id
+    return None
 
 
 def _lower_condition(statement: ast.If, state: LoweringState) -> ast.expr:
@@ -126,13 +129,15 @@ def _lower_condition(statement: ast.If, state: LoweringState) -> ast.expr:
     from dace.frontend.python.nextgen.lowering import dispatch
 
     test = statement.test
-    if _needs_python(test, state):
+    python_object = _python_object_in(test, state)
+    if python_object is not None:
         name = state.context.fresh_name("__condition")
         value = ast.Call(func=ast.Name(id="bool", ctx=ast.Load()), args=[test], keywords=[])
         evaluation = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value)
         evaluation.annotation = ast.Constant(value=dtypes.bool)
         ast.fix_missing_locations(ast.copy_location(evaluation, statement))
-        dispatch.fallback_to_callback(evaluation, state, "condition reads Python objects", "pyobject-propagation")
+        reason = f'the type of "{state.context.describe_expression(python_object)}" is not known'
+        dispatch.fallback_to_callback(evaluation, state, reason, "pyobject-propagation")
         test = ast.copy_location(ast.Name(id=name, ctx=ast.Load()), test)
     return _resolve_condition(test, state)
 
@@ -297,7 +302,7 @@ def _lower_loop(
 
 def _lower_while_loop(statement: ast.While, state: LoweringState) -> None:
     test, body = statement.test, statement.body
-    if _needs_python(test, state):
+    if _python_object_in(test, state) is not None:
         stop = ast.If(test=ast.UnaryOp(op=ast.Not(), operand=test), body=[ast.Break()], orelse=[])
         test, body = (
             ast.Constant(value=True),

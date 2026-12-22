@@ -155,7 +155,7 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
 
         tasklet = nodes.Tasklet(
             f"callback_{id(node)}",
-            {**{f"__in_{c}": connector_type(c, False) for c in node.input_names}, "__istate": dtypes.int32},
+            {**{f"__in_{c}": connector_type(c, False) for c in node.read_containers}, "__istate": dtypes.int32},
             {
                 **{f"__out_{c}": connector_type(c, not returns_value) for c in written},
                 "__ostate": dtypes.int32,
@@ -163,7 +163,7 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
             code,
             side_effects=True,
         )
-        in_memlets = {f"__in_{c}": Memlet.from_array(c, containers[c]) for c in node.input_names}
+        in_memlets = {f"__in_{c}": Memlet.from_array(c, containers[c]) for c in node.read_containers}
         in_memlets["__istate"] = Memlet(data=PYTHON_STATE, subset="0")
         out_memlets = {f"__out_{c}": Memlet.from_array(c, containers[c]) for c in written}
         out_memlets["__ostate"] = Memlet(data=PYTHON_STATE, subset="0")

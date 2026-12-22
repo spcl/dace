@@ -905,6 +905,29 @@ required:
                     Stricter mode of operation where callbacks into Python don't participate
                     in state fusion transformations.
 
+            force_callbacks:
+                type: str
+                title: Functions that always run in Python
+                default: ""
+                description: >
+                    Comma-separated list of functions that the new Python frontend runs in the Python interpreter, even
+                    if they could be compiled. Useful to find out which function causes a problem. Each entry is
+                    a name, either qualified (``numpy.linalg.inv``, ``module.function``, ``numpy.ndarray.sum`` for
+                    methods of arrays) or as the program calls it, and may contain wildcards (``numpy.fft.*``). The entry
+                    ``undecorated`` selects every function that is neither a DaCe program nor has a replacement, i.e.,
+                    the functions that are parsed automatically.
+
+            conservative_callbacks:
+                type: bool
+                title: Callbacks may access all visible arrays
+                default: false
+                description: >
+                    If enabled, the new Python frontend assumes that every callback into Python may read and write all
+                    arguments and global arrays of the program, and all arrays that are passed to or returned by any
+                    callback, instead of only the arrays that the callback uses. Enable this if a function keeps
+                    a reference to an array and accesses it in a later call. This prevents optimizations around
+                    callbacks. Functions that are marked with ``dace.readonly`` are assumed to only read the arrays.
+
             typed_callbacks_only:
                 type: bool
                 title: Only allow typed callbacks

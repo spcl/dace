@@ -2,6 +2,7 @@
 import ast
 import asyncio
 import copy
+import fnmatch
 import functools
 import importlib
 import inspect
@@ -12,7 +13,7 @@ import threading
 import types
 import warnings
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -487,6 +488,20 @@ def has_replacement(callobj: Callable, parent_object: Any | None = None, node: a
     return oprepo.Replacements.get(astutils.rname(node)) is not None
 
 
+def is_forced_callback(names: Iterable[str], is_undecorated: bool = False) -> bool:
+    """
+    Checks whether the configuration entry ``frontend.force_callbacks`` selects a function to run in the Python
+    interpreter.
+
+    :param names: The names of the function: qualified, and as it is called.
+    :param is_undecorated: Whether the function is neither a DaCe program nor has a replacement.
+    """
+    entries = [entry.strip() for entry in Config.get("frontend", "force_callbacks").split(",") if entry.strip()]
+    if is_undecorated and "undecorated" in entries:
+        return True
+    return any(fnmatch.fnmatchcase(name, entry) for entry in entries for name in names)
+
+
 def _create_unflatten_instruction(arg: ast.AST, global_vars: dict[str, Any]) -> tuple[Callable, int]:
     """
     Creates a lambda function for recreating the original Python object and returns the number of
@@ -937,6 +952,8 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                     newnode.oldnode = parent_node.func
 
                 if creates_object or inspect.iscoroutinefunction(value):
+                    return newnode
+                if is_forced_callback([cbqualname, f"{value.__module__}.{value.__qualname__}"], is_undecorated=True):
                     return newnode
 
                 # Decorated or functions with missing source code

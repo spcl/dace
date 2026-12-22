@@ -13,6 +13,7 @@ from collections.abc import Sequence
 
 from dace import data
 from dace.cli.progress import OptionalProgressBar
+from dace.config import Config
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.frontend.python import preprocessing
 from dace.frontend.python.common import SDFGClosure, interpreter_callable
@@ -26,6 +27,7 @@ from dace.frontend.python.nextgen.common import (
 from dace.frontend.python.nextgen.lowering.emitter import TreeEmitter
 from dace.frontend.python.nextgen.lowering.mechanisms.dead_temporaries import drop_unread_symbolic_temporaries
 from dace.frontend.python.nextgen.lowering.mechanisms.iteration_symbols import unify_iteration_symbols
+from dace.frontend.python.nextgen.lowering.mechanisms.reachable_arrays import connect_reachable_arrays
 from dace.frontend.python.nextgen.lowering.mechanisms.return_elision import elide_return_copies
 from dace.frontend.python.nextgen.lowering.mechanisms.thread_local import serialize_thread_local_scopes
 from dace.frontend.python.nextgen.lowering.parse_cache import warm_nested_parses
@@ -149,6 +151,9 @@ def build_schedule_tree(
     serialize_thread_local_scopes(root)
 
     unify_iteration_symbols(root)
+
+    if Config.get_bool("frontend", "conservative_callbacks"):
+        connect_reachable_arrays(root)
 
     # Stage 4: verification of the output contract
     verify_tree(root, context.tasklet_names)

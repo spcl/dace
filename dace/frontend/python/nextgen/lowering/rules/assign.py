@@ -767,7 +767,7 @@ def _lower_subscript_assign(
         # earlier fallback left ``__anf0`` a pyobject): the write has to run in
         # the interpreter too, or it lands in a container unrelated to whatever
         # the object refers to. The read side of the same propagation is
-        # ``dispatch._consumes_pyobject``.
+        # ``dispatch._python_object_operand``.
         raise state.context.unsupported(
             f'Assignment into an opaque Python object "{astutils.unparse(target)}"', statement, "pyobject-propagation"
         )

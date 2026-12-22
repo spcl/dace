@@ -56,7 +56,22 @@ compute something expensive and plot the result during computation, you can!
         ...
 
 
-A warning is issued for any such unintended callback, just in case you wanted to compile that function too.
+A warning is issued for any such unintended callback, just in case you wanted to compile that function too. It contains
+the code that runs in Python, the reason, and what you can do to compile it. The following
+:ref:`configuration entries <config>` control callbacks:
+
+* ``frontend.force_callbacks``: A list of functions that run in Python even though DaCe can compile them, for example
+  ``numpy.linalg.inv,numpy.fft.*``. The entry ``undecorated`` selects all functions that DaCe would otherwise parse
+  automatically. This is useful to find out which function causes a problem.
+* ``frontend.typed_callbacks_only``: Raises an error if the return type of a callback is not known.
+* ``frontend.dont_fuse_callbacks``: Keeps every callback separate from the surrounding computations.
+* ``frontend.conservative_callbacks``: Assumes that every callback may read and write all arguments and global arrays,
+  and all arrays that any callback received or returned. By default, a callback only accesses the arrays that it uses.
+  Enable this if your functions keep references to arrays and access them in later calls. Note that the program can
+  reuse the memory of a local array when its variable is assigned again.
+
+A function that does not modify its arguments can be marked with ``@dace.readonly``, which allows more optimizations
+around the callback.
 
 If you are using classes, methods need to use the ``@dace.method`` decorator (due to how Python function binding works).
 Fields and globals work directly in the Python frontend:

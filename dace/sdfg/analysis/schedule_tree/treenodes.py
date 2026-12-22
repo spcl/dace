@@ -866,6 +866,8 @@ class PythonCallbackNode(ContainerAccessNode):
     outputs: list[str] = field(default_factory=list)  #: Names of containers that the code assigns
     symbols: list[str] = field(default_factory=list)  #: Names of symbols that the code reads
     modifies_arrays: bool = True  #: Whether the code may modify the contents of its input arrays
+    #: Containers that the code may access without receiving them as an argument (see ``frontend.conservative_callbacks``)
+    reachable_arrays: list[str] = field(default_factory=list)
     outlined_function_name: str | None = None
 
     @property
@@ -903,15 +905,15 @@ class PythonCallbackNode(ContainerAccessNode):
 
     @property
     def modified_arrays(self) -> list[str]:
-        """The input arrays that the callback may modify in place."""
+        """The arrays that the callback may modify in place."""
         if not self.modifies_arrays:
             return []
         containers = self.get_root().containers
-        return [name for name in dict.fromkeys(self.input_names) if isinstance(containers[name], data.Array)]
+        return [name for name in self.read_containers if isinstance(containers[name], data.Array)]
 
     @property
     def read_containers(self) -> list[str]:
-        return self.input_names
+        return list(dict.fromkeys(self.input_names + self.reachable_arrays))
 
     @property
     def written_containers(self) -> list[str]:

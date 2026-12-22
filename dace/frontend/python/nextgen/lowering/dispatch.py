@@ -46,11 +46,12 @@ cause. The taxonomy in use:
 
 import ast
 import copy
+from typing import Any
 
 import numpy
 
 from dace import data, dtypes, subsets, symbolic
-from dace.frontend.python import astutils
+from dace.frontend.python import astutils, preprocessing
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
@@ -95,12 +96,12 @@ def lower_computation(
     """
     try:
         value = static_values.fold_static_subscripts(value, state)
-        if _consumes_pyobject(value, state):
+        python_object = _python_object_operand(value, state)
+        if python_object is not None:
             # Subscripting an opaque object would only defer a Python ``TypeError``
             opaque_values.reject_opaque_slice(value, statement, state)
-            fallback_to_callback(
-                statement, state, "operates on an opaque Python object", category="pyobject-propagation"
-            )
+            reason = f'the type of "{state.context.describe_expression(python_object)}" is not known'
+            fallback_to_callback(statement, state, reason, category="pyobject-propagation")
             return
         compute(target, value, statement, state, wcr)
     except UnsupportedFeatureError as reason:
@@ -490,6 +491,15 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
     from dace.frontend.python.nextgen.lowering.rules import calls  # Deferred: rules import this module
 
     qualname, callee = state.inference.resolve_callee(call.func)
+    if _is_forced_callback(call, qualname, callee):
+        if isinstance(target, ast.Name) and getattr(statement, "annotation", None) is None:
+            # The compiled function has a known type, which the program can continue to use
+            result = state.inference.infer_call(call)
+            if result is not None and result.is_data:
+                statement.annotation = ast.Constant(value=result.descriptor)
+        reason = f'"frontend.force_callbacks" contains "{state.context.describe_expression(call.func)}"'
+        fallback_to_callback(statement, state, reason, category="forced-callback")
+        return
     if calls.is_sdfg_convertible(callee):
         calls.lower_nested_call(target, call, callee, statement, state)
         return
@@ -509,6 +519,18 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
     else:
         message = f'no lowering for call "{qualname}"' + (f": {error}" if error is not None else "")
     fallback_to_callback(statement, state, message, category=category)
+
+
+def _is_forced_callback(call: ast.Call, qualname: str, callee: Any | None) -> bool:
+    """Checks whether the configuration selects a function that can be compiled to run in the interpreter instead."""
+    from dace.frontend.python.parser import DaceProgram  # Avoid import loop
+
+    names = [qualname, astutils.rname(call.func)]
+    if isinstance(callee, DaceProgram):
+        names += [callee.f.__qualname__, f"{callee.f.__module__}.{callee.f.__qualname__}"]
+    elif isinstance(call.func, ast.Attribute) and callee is None:
+        names.append(f"numpy.ndarray.{call.func.attr}")
+    return preprocessing.is_forced_callback(names)
 
 
 def rewrite_attribute_subscript_base(subscript: ast.Subscript, state: LoweringState, writable: bool) -> ast.Subscript:
@@ -922,8 +944,8 @@ def _fallback_return(statement: ast.Return, state: LoweringState, reason: str) -
     state.emitter.emit(tn.ReturnNode(values=names))
 
 
-def _consumes_pyobject(value: ast.expr, state: LoweringState) -> bool:
-    """Check whether any operand of a flat expression is an opaque Python object."""
+def _python_object_operand(value: ast.expr, state: LoweringState) -> str | None:
+    """The first operand of a flat expression that is a Python object of unknown type, or None if there is none."""
     # A pyobject name that only appears as the BASE of a member read whose
     # member is real data (``holder.data[i]`` on a ``PythonClass``) is not an
     # operand: the member resolves to an ordinary container, and the object
@@ -946,5 +968,5 @@ def _consumes_pyobject(value: ast.expr, state: LoweringState) -> bool:
             if binding is not None and binding.kind == "container":
                 descriptor = state.context.containers[binding.container]
                 if isinstance(descriptor.dtype, dtypes.pyobject):
-                    return True
-    return False
+                    return node.id
+    return None

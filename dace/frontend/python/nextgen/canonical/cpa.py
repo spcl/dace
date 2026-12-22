@@ -554,20 +554,20 @@ def _violations_in_statement(node: ast.stmt, global_vars: dict[str, Any] | None 
         if len(node.targets) != 1:
             yield "Assign must have exactly one target"
         elif not is_assign_target(node.targets[0]):
-            yield f"Non-canonical assignment target: {ast.dump(node.targets[0])[:80]}"
+            yield f"Unsupported assignment target: {_shorten(node.targets[0])}"
         if not is_flat(node.value):
-            yield f"Non-canonical assignment value: {ast.dump(node.value)[:80]}"
+            yield f"Unsupported assignment value: {_shorten(node.value)}"
     elif isinstance(node, ast.AnnAssign):
         # Only bare declarations survive desugaring (annotated assignments
         # become Assign nodes carrying the annotation as an attribute).
         if node.value is not None or not isinstance(node.target, ast.Name):
-            yield f"Non-canonical annotated assignment: {ast.dump(node)[:80]}"
+            yield f"Unsupported annotated assignment: {_shorten(node)}"
     elif isinstance(node, ast.If):
         if not is_test(node.test):
-            yield f"Non-canonical if-test: {ast.dump(node.test)[:80]}"
+            yield f"Unsupported condition: {_shorten(node.test)}"
     elif isinstance(node, ast.While):
         if not is_test(node.test):
-            yield f"Non-canonical while-test: {ast.dump(node.test)[:80]}"
+            yield f"Unsupported condition: {_shorten(node.test)}"
         if node.orelse:
             yield "while-else must be desugared before verification"
     elif isinstance(node, ast.For):
@@ -585,9 +585,9 @@ def _violations_in_statement(node: ast.stmt, global_vars: dict[str, Any] | None 
                 if isinstance(target, (ast.Tuple, ast.List)):
                     targets.extend(target.elts)
                 elif not is_assign_target(target):
-                    yield f"Non-canonical loop target: {ast.dump(target)[:80]}"
+                    yield f"Unsupported loop target: {_shorten(target)}"
         else:
-            yield f"Non-canonical for-iterator: {ast.dump(node.iter)[:80]}"
+            yield f"Unsupported loop iterator: {_shorten(node.iter)}"
         if node.orelse:
             yield "for-else must be desugared before verification"
     elif isinstance(node, ast.Delete):
@@ -595,17 +595,25 @@ def _violations_in_statement(node: ast.stmt, global_vars: dict[str, Any] | None 
             yield "Only names can be deleted"
     elif isinstance(node, ast.Return):
         if node.value is not None and not is_return_value(node.value):
-            yield f"Non-canonical return value: {ast.dump(node.value)[:80]}"
+            yield f"Unsupported return value: {_shorten(node.value)}"
     elif isinstance(node, ast.Expr):
         # Call statements are canonical (nested programs, library calls);
         # other bare expressions are not.
         is_call = isinstance(node.value, ast.Call) and is_flat(node.value)
         if not is_call and not is_stream_statement(node):
-            yield f"Non-canonical expression statement: {ast.dump(node.value)[:80]}"
+            yield f"Unsupported expression statement: {_shorten(node.value)}"
     elif isinstance(node, (ast.Break, ast.Continue, ast.Pass, NamedRegionStmt)):
         return
     else:
-        yield f"Statement type {type(node).__name__} is not part of the canonical subset"
+        yield f"Unsupported statement: {_shorten(node)}"
+
+
+def _shorten(node: ast.AST) -> str:
+    """The first line of the source code of a node, for error messages."""
+    try:
+        return ast.unparse(node).splitlines()[0][:80]
+    except (AttributeError, RecursionError, ValueError):  # Statements that only exist in this frontend
+        return type(node).__name__
 
 
 def verify_canonical(

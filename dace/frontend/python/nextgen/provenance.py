@@ -43,6 +43,9 @@ EXPRESSION_SOURCE_ATTRIBUTE = "dace_expression_source"
 #: pathological program's diagnostic from expanding without limit.
 _MAX_RESOLUTION_DEPTH = 16
 
+#: Maximum number of characters of a described statement.
+_MAX_DESCRIPTION = 120
+
 
 def record_expression_source(expression: ast.expr, *nodes: ast.AST) -> ast.expr:
     """
@@ -112,6 +115,24 @@ def describe_expression(value: ast.AST | str, sources: Mapping[str, ast.AST] | N
         return astutils.unparse(resolved).strip()
 
 
+def describe_statement(statement: ast.stmt, sources: Mapping[str, ast.AST] | None = None) -> str:
+    """
+    Renders the part of a statement that identifies it as source text (see :func:`describe_expression`): the value of
+    an assignment or a call, or the first line of a compound statement.
+
+    :param statement: The statement.
+    :param sources: Recorded expression sources by generated name.
+    :return: Single-line source text, which is shortened if it is long.
+    """
+    if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.Expr, ast.Return)) and statement.value is not None:
+        text = describe_expression(statement.value, sources)
+    else:
+        text = describe_expression(statement, sources)
+    lines = text.splitlines()
+    text = " ".join(line.strip() for line in lines) if isinstance(statement, ast.Expr) else lines[0]
+    return text if len(text) <= _MAX_DESCRIPTION else f"{text[: _MAX_DESCRIPTION - 3]}..."
+
+
 class _Substituter(ast.NodeTransformer):
     """
     Rewrites a copied expression into the source text it came from: generated
@@ -131,6 +152,9 @@ class _Substituter(ast.NodeTransformer):
         recorded = getattr(node, EXPRESSION_SOURCE_ATTRIBUTE, None)
         if recorded is None:
             recorded = self.sources.get(node.id)
+        if recorded is None:
+            # Preprocessing replaces the name of a function that runs in Python (``np.median`` by ``numpy_median``)
+            recorded = getattr(node, "oldnode", None)
         if recorded is None:
             return node
         return _Substituter(self.sources, self.depth - 1).visit(astutils.copy_tree(recorded))
