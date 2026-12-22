@@ -225,6 +225,19 @@ def test_warning_names_the_statement():
     assert "Unsupported statement: try:" in message
 
 
+def test_warning_names_a_tasklet():
+    @dace.program
+    def program(A: dace.float64[20], indices: dace.int32[20]):
+        for i in dace.map[0:20]:
+            with dace.tasklet:
+                value << A[indices[indices[i]]]
+                result >> A[i]
+                result = value
+
+    (message,) = _warnings_of(program)
+    assert "code: with dace.tasklet:" in message
+
+
 if __name__ == "__main__":
     test_force_callbacks("", [])
     test_force_callbacks("numpy.linalg.inv", ["linalg.inv"])
@@ -241,3 +254,4 @@ if __name__ == "__main__":
     test_callbacks_are_exact_by_default()
     test_warning_names_the_expression()
     test_warning_names_the_statement()
+    test_warning_names_a_tasklet()

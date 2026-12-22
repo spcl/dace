@@ -405,7 +405,12 @@ def _warn_about_the_callback(statement: OpaqueStmt, state: LoweringState) -> Non
     subject = f'from function "{callee}"' if callee else "for a statement"
     line = getattr(statement, "lineno", 0)
     sources = state.context.expression_sources
-    code = "; ".join(dict.fromkeys(describe_statement(original, sources) for original in statement.originals))
+    # Statements that only exist in this frontend, such as tasklets, are restored to print them
+    simple = (ast.Assign, ast.AnnAssign, ast.Expr, ast.Return)
+    originals = [
+        each if isinstance(each, simple) else _reconstitute_source(each, state) for each in statement.originals
+    ]
+    code = "; ".join(dict.fromkeys(describe_statement(original, sources) for original in originals))
     if statement.reason.startswith("[pyobject-propagation]"):
         advice = (
             "To compile it, declare the type of the object, for example with an annotation (a: dace.float64[20] = f(b)) "
