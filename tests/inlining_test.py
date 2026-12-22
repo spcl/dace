@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 import uuid
 import warnings
@@ -346,6 +347,25 @@ def test_inlining_an_empty_body_keeps_an_enclosing_map_that_still_has_content():
     A = np.zeros(4)
     sdfg(A=A, n=4)
     assert np.array_equal(A, np.ones(4)), A
+
+
+def test_inlining_an_empty_body_removes_a_map_that_writes_nothing():
+    """qe_regterg: no edge leaves the map exit, so it was dropped with the edges of the empty body, and the search for
+    the exit of the emptied map raised StopIteration."""
+    body = dace.SDFG("empty_body")
+    body.add_state("body", is_start_block=True)
+    sdfg = dace.SDFG("map_that_writes_nothing")
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_array("A", ["n"], dace.float64)
+    state = sdfg.add_state("state", is_start_block=True)
+    entry, exit_node = state.add_map("only_map", {"i": "0:n"})
+    nsdfg = state.add_nested_sdfg(body, {}, {})
+    state.add_edge(state.add_read("A"), None, entry, None, dace.Memlet())
+    state.add_edge(entry, None, nsdfg, None, dace.Memlet())
+    state.add_edge(nsdfg, None, exit_node, None, dace.Memlet())
+    InlineSDFG.apply_to(sdfg, nested_sdfg=nsdfg, verify=False)
+    assert not state.nodes(), state.nodes()
+    sdfg.validate()
 
 
 def test_multistate_inline():
@@ -2320,6 +2340,7 @@ if __name__ == "__main__":
     test_empty_memlets()
     test_inlining_an_empty_body_removes_the_nested_maps_it_leaves_empty()
     test_inlining_an_empty_body_keeps_an_enclosing_map_that_still_has_content()
+    test_inlining_an_empty_body_removes_a_map_that_writes_nothing()
     test_multistate_inline()
     test_multistate_inline_outer_dependencies()
     test_multistate_inline_concurrent_subgraphs()
