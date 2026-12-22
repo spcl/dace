@@ -68,6 +68,11 @@ class DataAccess:
             # A whole-container access: every axis of the descriptor survives.
             self.plan = container_plan(self.descriptor)
 
+    @classmethod
+    def whole(cls, container: str, descriptor: data.Data) -> "DataAccess":
+        """An access to all elements of a container."""
+        return cls(container, subsets.Range.from_array(descriptor), descriptor)
+
     @property
     def is_scalar_access(self) -> bool:
         return self.subset.num_elements() == 1

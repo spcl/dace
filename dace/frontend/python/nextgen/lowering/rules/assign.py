@@ -39,7 +39,7 @@ from typing import Any
 import numpy
 import sympy
 
-from dace import data, dtypes, subsets, symbolic
+from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
@@ -488,12 +488,7 @@ def _rename_previous(value: ast.expr, name: str, previous: Binding, state: Lower
     """Copies an expression, in which a name that now has another meaning keeps its previous meaning."""
     old_name = state.context.fresh_name(f"__previous_{name}")
     state.context.bindings[old_name] = previous
-
-    class Renamer(ast.NodeTransformer):
-        def visit_Name(self, node: ast.Name) -> ast.Name:
-            return ast.copy_location(ast.Name(old_name, node.ctx), node) if node.id == name else node
-
-    return Renamer().visit(astutils.copy_tree(value))
+    return astutils.ASTFindReplace({name: ast.Name(old_name)}).visit(astutils.copy_tree(value))
 
 
 def _compile_time_scalar_value(inferred: Inferred) -> Any | None:
@@ -596,9 +591,7 @@ def _lower_member_assign(
     if isinstance(member_descriptor, data.Reference):
         _lower_reference_set(label, (path, member_descriptor), value, inferred, statement, state)
         return
-    dispatch.lower_computation(
-        DataAccess(path, subsets.Range.from_array(member_descriptor), member_descriptor), value, statement, state
-    )
+    dispatch.lower_computation(DataAccess.whole(path, member_descriptor), value, statement, state)
 
 
 def _reject_new_object_field(target: ast.Attribute, label: str, statement: ast.stmt, state: LoweringState) -> None:
@@ -933,7 +926,7 @@ def _lower_reference_set(
                     f'Cannot set reference "{label}" to a scalar value', statement, "reference-set"
                 )
             value_container = state.context.add_container(hint, descriptor)
-            value_access = DataAccess(value_container, subsets.Range.from_array(descriptor), descriptor)
+            value_access = DataAccess.whole(value_container, descriptor)
             dispatch.lower_computation(value_access, value, statement, state)
             access = value_access
         else:
@@ -1056,19 +1049,19 @@ def prepare_name_target(
     if binding is not None and binding.kind == "container" and binding.declared:
         declared = state.context.containers[binding.container]
         if _writable_as(declared, result_descriptor):
-            return DataAccess(binding.container, subsets.Range.from_array(declared), declared)
+            return DataAccess.whole(binding.container, declared)
 
     if binding is not None and binding.kind == "container":
         existing = state.context.containers[binding.container]
         if _compatible(existing, result_descriptor) and not _is_shared_array(target.id, statement, state):
             if binding.literal and inferred.kind != "constant":
                 state.context.bindings[target.id] = dataclasses.replace(binding, literal=False)
-            return DataAccess(binding.container, subsets.Range.from_array(existing), existing)
+            return DataAccess.whole(binding.container, existing)
         if isinstance(existing, data.Scalar) and isinstance(result_descriptor, data.Scalar):
             literals = [binding.literal, _is_literal(inferred)]
             if binding.loop_carried:
                 if existing.dtype == promoted_scalar_type([existing, result_descriptor], literals):
-                    return DataAccess(binding.container, subsets.Range.from_array(existing), existing)
+                    return DataAccess.whole(binding.container, existing)
         elif inferred.kind in ("constant", "symbolic") and _writable_as(existing, result_descriptor):
             # A compile-time SCALAR written into a name that already holds a
             # container converts into it (``b = dace.ndarray(...)`` … ``b = 0``
@@ -1077,7 +1070,7 @@ def prepare_name_target(
             # the name to a fresh scalar of the literal's own type instead left
             # the branches of an if/elif/else disagreeing on both the container
             # and its dtype, and the whole chain fell back.
-            return DataAccess(binding.container, subsets.Range.from_array(existing), existing)
+            return DataAccess.whole(binding.container, existing)
 
     if binding is not None and binding.kind == "container" and _updates_in_place(statement):
         existing = state.context.containers[binding.container]
@@ -1088,12 +1081,12 @@ def prepare_name_target(
             # nothing. Python and NumPy define the form as an in-place update
             # anyway -- ``B **= A`` on an int64 ``B`` stays int64 however the
             # right-hand side promotes -- so the value converts on the way in.
-            return DataAccess(binding.container, subsets.Range.from_array(existing), existing)
+            return DataAccess.whole(binding.container, existing)
 
     container_name = state.context.add_container(target.id, result_descriptor)
     state.context.bind(target.id, container_name)
     state.context.bindings[target.id].literal = _is_literal(inferred)
-    return DataAccess(container_name, subsets.Range.from_array(result_descriptor), result_descriptor)
+    return DataAccess.whole(container_name, result_descriptor)
 
 
 def _updates_in_place(statement: ast.Assign) -> bool:

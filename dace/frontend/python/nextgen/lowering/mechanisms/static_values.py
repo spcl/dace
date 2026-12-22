@@ -12,7 +12,7 @@ import ast
 
 import numpy
 
-from dace import data, dtypes, subsets
+from dace import data, dtypes
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.lowering.access import DataAccess
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
@@ -42,14 +42,14 @@ def materialize(sequence: StaticSequence, state: LoweringState, name_hint: str =
             target = ast.Subscript(ast.Name(name, ast.Load()), ast.Constant(i), ast.Store())
             assignment = ast.Assign(targets=[target], value=astutils.copy_tree(element))
             lower_statement(ast.fix_missing_locations(ast.copy_location(assignment, element)), state)
-        return DataAccess(name, subsets.Range.from_array(descriptor), descriptor)
+        return DataAccess.whole(name, descriptor)
     array = numpy.array(state.inference.sequence_constants(sequence))
     descriptor = data.Array(dtypes.dtype_to_typeclass(array.dtype.type), list(array.shape))
     container_name = state.context.add_constant_container(name_hint, descriptor, array)
     # Bind the repository name to itself so access resolution treats the
     # constant like any other container.
     state.context.bind(container_name, container_name)
-    return DataAccess(container_name, subsets.Range.from_array(descriptor), descriptor)
+    return DataAccess.whole(container_name, descriptor)
 
 
 def materialize_call_arguments(call: ast.Call, state: LoweringState) -> ast.Call:

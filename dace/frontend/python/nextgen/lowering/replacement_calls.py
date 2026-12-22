@@ -111,7 +111,7 @@ def read_attribute(value: ast.Attribute, state: LoweringState, writable: bool = 
         return None
     state.context.bind(container, container)
     descriptor = state.context.containers[container]
-    return DataAccess(container, subsets.Range.from_array(descriptor), descriptor)
+    return DataAccess.whole(container, descriptor)
 
 
 def _prepare(call: ResolvedCall, statement: ast.stmt | None, state: LoweringState) -> ReplacementResult | None:
@@ -169,7 +169,7 @@ def _compute_operand(
 
     container = state.context.add_container("__operand", copy.deepcopy(descriptor))
     descriptor = state.context.containers[container]
-    access = DataAccess(container, subsets.Range.from_array(descriptor), descriptor)
+    access = DataAccess.whole(container, descriptor)
     dispatch.compute(access, expression, statement, state)
     return access
 
@@ -204,7 +204,7 @@ def create_view(name: str, access: DataAccess, state: LoweringState) -> DataAcce
     container = state.context.add_container(name, descriptor)
     memlet = Memlet(data=access.container, subset=access.subset)
     state.emitter.emit_view(container, access.container, memlet)
-    return DataAccess(container, subsets.Range.from_array(descriptor), descriptor)
+    return DataAccess.whole(container, descriptor)
 
 
 def _create_transposed_view(value: ast.expr, state: LoweringState) -> DataAccess | None:
@@ -243,7 +243,7 @@ def _create_whole_view(name: str, source: DataAccess, view: data.ArrayView, stat
     container = state.context.add_container(name, view)
     state.emitter.emit_view(container, source.container, Memlet(data=source.container, subset=source.subset))
     state.context.bind(container, container)
-    return DataAccess(container, subsets.Range.from_array(view), view)
+    return DataAccess.whole(container, view)
 
 
 def _create_result_view(name: str, result: ReplacementResult, state: LoweringState) -> str | None:
@@ -342,7 +342,7 @@ def _fills(descriptor: data.Data | None, subset: subsets.Range) -> bool:
 def _copy_result(container: str, target: DataAccess, statement: ast.stmt, state: LoweringState) -> None:
     """Copies a result to a part of another container, or to every element if the result is a scalar."""
     descriptor = state.context.containers[container]
-    access = DataAccess(container, subsets.Range.from_array(descriptor), descriptor)
+    access = DataAccess.whole(container, descriptor)
     if _fills(descriptor, target.subset) and descriptor.dtype == target.descriptor.dtype:
         memlet = Memlet(data=container, subset=access.subset, other_subset=target.subset)
         state.emitter.emit(tn.CopyNode(target=target.container, memlet=memlet))

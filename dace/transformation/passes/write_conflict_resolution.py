@@ -912,7 +912,8 @@ def _compose_region(
     total, contribution = factored
 
     total = _canonical_operand_order(total)
-    combiner = f"lambda x, y: {ast.unparse(_substitute_names(total, {_ACCUMULATOR: 'x', _CONTRIBUTION: 'y'}))}"
+    renamed = _substitute(total, {_ACCUMULATOR: ast.Name("x"), _CONTRIBUTION: ast.Name("y")})
+    combiner = f"lambda x, y: {ast.unparse(renamed)}"
     return ComposedUpdate(
         combiner=combiner,
         contribution=ast.unparse(contribution),
@@ -959,7 +960,7 @@ def _inline_producer(
         name = f"__wcr_in{len(inputs)}"
         inputs.append((name, in_edge))
         substitutions[in_edge.dst_conn] = ast.Name(id=name, ctx=ast.Load())
-    return _substitute_expressions(expression, substitutions)
+    return _substitute(expression, substitutions)
 
 
 def _region_producer(state: SDFGState, in_edge: MultiConnectorEdge[Memlet]) -> nodes.Tasklet | None:
@@ -1003,7 +1004,7 @@ def _fold_existing_wcr(wcr: str, value: ast.expr) -> ast.expr | None:
     if not isinstance(parsed, ast.Lambda) or len(parsed.args.args) != 2:
         return None
     accumulator, contribution = (argument.arg for argument in parsed.args.args)
-    return _substitute_expressions(
+    return _substitute(
         parsed.body,
         {
             accumulator: ast.Name(id=_ACCUMULATOR, ctx=ast.Load()),
@@ -1096,22 +1097,9 @@ def _is_order_independent(total: ast.expr) -> bool:
     return False
 
 
-def _substitute_expressions(expression: ast.expr, substitutions: dict[str, ast.expr]) -> ast.expr:
-    """Replace names in an expression with whole expressions."""
-
-    class _Substituter(ast.NodeTransformer):
-        def visit_Name(self, node: ast.Name) -> ast.AST:
-            replacement = substitutions.get(node.id)
-            return node if replacement is None else copy.deepcopy(replacement)
-
-    return ast.fix_missing_locations(_Substituter().visit(copy.deepcopy(expression)))
-
-
-def _substitute_names(expression: ast.expr, renaming: dict[str, str]) -> ast.expr:
-    """Rename names in an expression."""
-    return _substitute_expressions(
-        expression, {name: ast.Name(id=new, ctx=ast.Load()) for name, new in renaming.items()}
-    )
+def _substitute(expression: ast.expr, substitutions: dict[str, ast.expr]) -> ast.expr:
+    """Returns a copy of an expression, in which names are replaced by expressions."""
+    return astutils.ASTFindReplace(substitutions).visit(astutils.copy_tree(expression))
 
 
 def _apply_composed_resolution(state: SDFGState, edge: MultiConnectorEdge[Memlet], composed: ComposedUpdate) -> None:

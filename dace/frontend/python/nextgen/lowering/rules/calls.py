@@ -327,20 +327,8 @@ def _prepare_callee(
     # and the parse-cache key itself are identity-based on them.
     body = astutils.copy_tree(parse.canonical_body)
     if callback_renames:
-        body = [_rename_callback_references(statement, callback_renames) for statement in body]
+        body = [astutils.ASTFindReplace(callback_renames).visit(statement) for statement in body]
     return body, parameter_bindings, parse.program_globals, argument_labels, pending_views, pending_symbols
-
-
-def _rename_callback_references(statement: ast.stmt, renames: dict[str, str]) -> ast.stmt:
-    """Point a callee body's callback references at their deduplicated names."""
-
-    class _Renamer(ast.NodeTransformer):
-        def visit_Name(self, node: ast.Name) -> ast.Name:
-            if isinstance(node.ctx, ast.Load) and node.id in renames:
-                node.id = renames[node.id]
-            return node
-
-    return ast.fix_missing_locations(_Renamer().visit(statement))
 
 
 def _declared_parameter_descriptor(callee: Any, parameter: str) -> data.Data | None:

@@ -545,20 +545,8 @@ class _LambdaSubstituter(ast.NodeTransformer):
         if len(parameters) != len(node.args):
             return node
         bindings = dict(zip(parameters, node.args))
-        substituted = _substitute_parameters(astutils.copy_tree(definition.body), bindings)
+        substituted = astutils.ASTFindReplace(bindings).visit(astutils.copy_tree(definition.body))
         return ast.copy_location(substituted, node)
-
-
-def _substitute_parameters(body: ast.expr, bindings: dict[str, ast.expr]) -> ast.expr:
-    """Replace a lambda's parameter reads with the call's argument expressions."""
-
-    class _Substituter(ast.NodeTransformer):
-        def visit_Name(self, node: ast.Name) -> ast.expr:
-            if isinstance(node.ctx, ast.Load) and node.id in bindings:
-                return ast.copy_location(astutils.copy_tree(bindings[node.id]), node)
-            return node
-
-    return ast.fix_missing_locations(_Substituter().visit(body))
 
 
 class SplitComparisonChains(_BodyTransformer):

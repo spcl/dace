@@ -522,7 +522,7 @@ def emit_boolean_gather(
         state.emitter.emit_view(result_container, buf_container, memlet)
 
     descriptor = state.context.containers[result_container]
-    return DataAccess(result_container, subsets.Range.from_array(descriptor), descriptor)
+    return DataAccess.whole(result_container, descriptor)
 
 
 def _emit_zero_init(container: str, state: LoweringState) -> None:

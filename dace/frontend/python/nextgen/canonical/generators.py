@@ -88,7 +88,7 @@ class GeneratorInliner(ast.NodeTransformer):
             else:
                 value = value if isinstance(value, ast.AST) else ast.Constant(value)
                 body.append(ast.Assign(targets=[ast.Name(prefix + name, ast.Store())], value=value))
-        replace_names = _NameReplacer(names)
+        replace_names = astutils.ASTFindReplace(names)
         tree.body = [replace_names.visit(statement) for statement in tree.body]
         body += _YieldReplacer(node).replace(tree.body)
         for statement in body:
@@ -162,20 +162,6 @@ class GeneratorInliner(ast.NodeTransformer):
                 self.modules[prefix + name] = value.__name__
             else:
                 return None
-        return result
-
-
-class _NameReplacer(ast.NodeTransformer):
-    """Replaces names by expressions."""
-
-    def __init__(self, expressions: dict[str, ast.expr]):
-        self.expressions = expressions
-
-    def visit_Name(self, node: ast.Name) -> ast.expr:
-        if node.id not in self.expressions:
-            return node
-        result = astutils.copy_tree(self.expressions[node.id])
-        result.ctx = node.ctx
         return result
 
 

@@ -322,9 +322,7 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
             descriptor = data.Scalar(dtype) if is_scalar else data.Array(dtype, shape)
             return_name = _add_return_container(return_name, descriptor, state)
         descriptor = state.context.containers[return_name]
-        dispatch.lower_computation(
-            DataAccess(return_name, subsets.Range.from_array(descriptor), descriptor), value, statement, state
-        )
+        dispatch.lower_computation(DataAccess.whole(return_name, descriptor), value, statement, state)
         return return_name
 
     dtype = state.inference.dtype_of(inferred)

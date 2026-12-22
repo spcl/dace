@@ -50,7 +50,7 @@ from typing import Any
 
 import numpy
 
-from dace import data, dtypes, subsets, symbolic
+from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils, preprocessing
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
@@ -295,7 +295,7 @@ def _array_index_container(element: ast.expr, node: ast.Subscript, state: Loweri
     container = state.context.add_container("__idxarr", descriptor)
     # Bound to itself so the substituted name resolves as an ordinary container.
     state.context.bind(container, container)
-    target = DataAccess(container, subsets.Range.from_array(descriptor), descriptor)
+    target = DataAccess.whole(container, descriptor)
     if access is not None:
         state.emitter.emit(tn.CopyNode(target=container, memlet=Memlet(data=access.container, subset=access.subset)))
     else:
@@ -324,16 +324,16 @@ def materialize_boolean_gathers(value: ast.expr, statement: ast.stmt, state: Low
     Returns the expression unchanged when it contains no mask read, which is
     the overwhelmingly common case.
     """
-    replacements: list[tuple[ast.Subscript, ast.Name]] = []
+    replacements: dict[int, ast.expr] = {}
     for node in ast.walk(value):
         if not isinstance(node, ast.Subscript):
             continue
         container = _boolean_gather_container(node, statement, state)
         if container is not None:
-            replacements.append((node, ast.copy_location(ast.Name(id=container, ctx=ast.Load()), node)))
+            replacements[id(node)] = ast.Name(id=container, ctx=ast.Load())
     if not replacements:
         return value
-    return _substitute_subscripts(value, replacements)
+    return astutils.ReplaceNodes(replacements).visit(value)
 
 
 def _mentions_a_boolean_container(slice_node: ast.expr, state: LoweringState) -> bool:
@@ -398,20 +398,6 @@ def _boolean_gather_container(node: ast.Subscript, statement: ast.stmt, state: L
     return access.container
 
 
-def _substitute_subscripts(value: ast.expr, replacements: list[tuple[ast.Subscript, ast.Name]]) -> ast.expr:
-    """Replace specific subscript NODES (matched by identity, not by text) with
-    the names of the containers they were gathered into."""
-
-    class _Substituter(ast.NodeTransformer):
-        def visit_Subscript(self, subscript: ast.Subscript) -> ast.AST:
-            for original, replacement in replacements:
-                if original is subscript:
-                    return replacement
-            return self.generic_visit(subscript)
-
-    return _Substituter().visit(value)
-
-
 def materialize_advanced_index_reads(value: ast.expr, statement: ast.stmt, state: LoweringState) -> ast.expr:
     """
     Gather EVERY advanced-indexing read in an expression into a temporary,
@@ -455,7 +441,7 @@ def _materialize_advanced_indices(
     if isinstance(value, ast.Subscript) and not include_top_level:
         return value  # A top-level access writes the real target directly
 
-    replacements: list[tuple[ast.Subscript, ast.Name]] = []
+    replacements: dict[int, ast.expr] = {}
     for node in ast.walk(value):
         if not isinstance(node, ast.Subscript):
             continue
@@ -468,13 +454,13 @@ def _materialize_advanced_indices(
         # Bound to itself so the substituted name resolves as an ordinary
         # container read when the enclosing expression is lowered.
         state.context.bind(container, container)
-        temporary = DataAccess(container, subsets.Range.from_array(descriptor), descriptor)
+        temporary = DataAccess.whole(container, descriptor)
         advanced_indexing.emit_gather(temporary, access, statement, state)
-        replacements.append((node, ast.copy_location(ast.Name(id=container, ctx=ast.Load()), node)))
+        replacements[id(node)] = ast.Name(id=container, ctx=ast.Load())
 
     if not replacements:
         return value
-    return _substitute_subscripts(value, replacements)
+    return astutils.ReplaceNodes(replacements).visit(value)
 
 
 def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, state: LoweringState) -> None:
@@ -710,7 +696,7 @@ def _promotable_scalar_arguments(call: ast.Call, state: LoweringState) -> list[t
             return
         if not integral:
             return  # A non-integer scalar is not a symbol; the ordinary paths report it
-        found[expression.id] = DataAccess(binding.container, subsets.Range.from_array(descriptor), descriptor)
+        found[expression.id] = DataAccess.whole(binding.container, descriptor)
 
     for argument in call.args:
         collect(argument)
