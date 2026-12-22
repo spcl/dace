@@ -1915,15 +1915,15 @@ def bindings_at(
     return {**bindings, **copied}, assigned + Counter(dict.fromkeys(copied, 1))
 
 
-def stored_accesses(state: SDFGState, edge: Any) -> list[tuple[subsets.Subset, Any, str | None, bool]]:
+def stored_accesses(state: SDFGState, edge: Any) -> list[tuple[subsets.Subset | None, Any, str | None, bool]]:
     """What the store ``edge`` really writes, each with the branch conditions inside the nested SDFG it runs under (or
-    ``None``), its write-conflict resolution and whether it is a read-modify-write: the accesses of the nested SDFG behind a map exit (one box each), else
-    the subset of ``edge``."""
+    ``None``), its write-conflict resolution and whether it is a read-modify-write: the accesses of the nested SDFG
+    behind a map exit (one box each), else the subset ``edge`` has on the stored container, ``None`` if unknown."""
     from dace.transformation.interstate.loop_to_map import exact_accesses  # avoid an import loop
 
     point = tasklet_point_store(state, edge)
     return [(a.subset, a.guard, a.wcr, a.update) for a in exact_accesses(state, edge) or []] or [
-        (edge.data.subset if point is None else point, None, edge.data.wcr, False)
+        (edge.data.get_dst_subset(edge, state) if point is None else point, None, edge.data.wcr, False)
     ]
 
 
@@ -2249,8 +2249,8 @@ def conflict_free_under_facts(
         names, counts = bindings_at(loop, state, bindings, assigned, copies)
         for subset, inner, wcr, update in stored_accesses(state, edge):
             wcr = wcr or ("update" if accumulating and update else None)
-            store = write_bounds(loop, state, edge, names, counts, subset, inner)
-            if store is None or len(store[0]) != edges[0][1].data.subset.dims():
+            store = None if subset is None else write_bounds(loop, state, edge, names, counts, subset, inner)
+            if store is None or len(store[0]) != len(sdfg.arrays[name].shape):
                 return None
             stores.append(store)
             reductions.append(wcr)
@@ -2370,7 +2370,7 @@ def segment_hypotheses(sdfg: SDFG, loop: LoopRegion, name: str) -> list[Fact]:
     for state, edge in write_edges(loop, name):
         known, counts = bindings_at(loop, state, bindings, assigned, copies)
         for subset, inner, *unused in stored_accesses(state, edge):
-            store = write_bounds(loop, state, edge, known, counts, subset, inner)
+            store = None if subset is None else write_bounds(loop, state, edge, known, counts, subset, inner)
             for lo, hi in store[0] if store is not None else ():
                 for load in sorted(lo.atoms(symbolic.Subscript), key=str):
                     table = str(load.args[0])
