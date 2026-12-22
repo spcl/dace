@@ -1179,7 +1179,7 @@ def may_skip_store(state: SDFGState, edge: gr.MultiConnectorEdge[memlet.Memlet],
         if isinstance(leaf.src, nodes.NestedSDFG):
             subset = leaf.data.get_dst_subset(leaf, state)
             boxes = joined(stored_by_nested(state, leaf.src, leaf.src_conn, facts, holds))
-            if subset is None or not subsets_cover(boxes, subset, facts):
+            if subset is None or not covers_read(boxes, subset, state.sdfg.arrays[leaf.data.data], facts):
                 return True
     return False
 
@@ -1554,18 +1554,21 @@ def read_before_written(
                 forget(guarded, changed_by(block))
 
     scan(loop, OrderedSet(), {})
+    runs: dict[tuple, list[subsets.Range]] = {}
+    outer = resolver.facts_at(loop) if undecided and isinstance(loop, LoopRegion) else symbolic.Facts.none()
+    same = functools.cache(lambda name: stores_same_elements(loop, name))
     for state, dn in undecided:
         if dn.data in carried:
             continue
         facts = resolver.facts_at(state)
-        boxes = stored_before(loop, state, dn, facts, guard_key)
+        boxes = stored_before(loop, state, dn, facts, guard_key, outer, runs)
         reads = [e.data.get_src_subset(e, state) for e in state.out_edges(dn) if reads_through(e)]
         if state.entry_node(dn) is not None:
             reads = [subsets.Range.from_array(state.sdfg.arrays[dn.data])]
-        if all(subset is not None and subsets_cover(boxes, subset, facts) for subset in reads):
+        if all(subset is not None and covers_read(boxes, subset, dn.desc(state.sdfg), facts) for subset in reads):
             continue
         # One run of a nested SDFG reads what was there before it, whoever stored that
-        if isinstance(loop, LoopRegion) and stored_ahead(loop, state, dn) and stores_same_elements(loop, dn.data):
+        if isinstance(loop, LoopRegion) and stored_ahead(loop, state, dn) and same(dn.data):
             if from_outside is not None:
                 from_outside.add(dn.data)
         else:
@@ -1829,7 +1832,7 @@ def dead_fill(state: SDFGState, name: str) -> bool:
     return PRIVATE_LARGE_FILLS.get() or not problem_sized(state.sdfg, name)
 
 
-def swept_box(box: subsets.Range, name: str, bounds: tuple, facts: symbolic.Facts) -> subsets.Range | None:
+def certain_sweep(box: subsets.Range, name: str, bounds: tuple, facts: symbolic.Facts) -> subsets.Range | None:
     """The union of ``box`` over ``name`` in ``bounds`` (first, last, step) if it is a box without gaps.
 
     None if a sweep of no trips would get a box that is not empty: ``box`` does not move with ``name``, or its moving
@@ -1856,54 +1859,13 @@ def swept_box(box: subsets.Range, name: str, bounds: tuple, facts: symbolic.Fact
     return subsets.Range(ranges)
 
 
-def iteration_box(
-    loop: LoopRegion,
-    state: SDFGState | None,
-    data: str,
-    subset: subsets.Subset | None,
-    facts: symbolic.Facts,
-) -> subsets.Subset | None:
-    """``subset`` widened over the inner loops of ``loop`` that enclose ``state``: all one iteration touches."""
-    if subset is None or state is None:
-        return subset
-    ranges: list[tuple[str, subsets.Range | None]] = []
-    region = state.parent_graph
-    while region is not None and region is not loop:
-        if isinstance(region, LoopRegion) and region.loop_variable:
-            bounds = [f(region) for f in (loop_analysis.get_init_assignment, loop_analysis.get_loop_end)]
-            stride = loop_analysis.get_loop_stride(region)
-            known = None not in bounds and stride is not None and step_direction(stride, facts) == 1
-            ranges.append((region.loop_variable, subsets.Range([(*bounds, stride)]) if known else None))
-        region = region.parent_graph
-    if not ranges:
-        return subset
-    cur = subset
-    for _ in range(len(ranges)):
-        changed = False
-        for name, rng in ranges:
-            if rng is None or name not in {str(s) for s in cur.free_symbols}:
-                continue
-            cur = propagate_subset(
-                [memlet.Memlet(data=data, subset=cur)], loop.sdfg.arrays[data], [name], rng, facts
-            ).subset
-            changed = True
-        if not changed:
-            break
-    return cur
-
-
 def straight_line(region: ControlFlowRegion) -> list[ControlFlowBlock] | None:
     """The blocks of ``region`` in order if every pass runs each of them once and to its end, else None."""
-    if any(not e.data.is_unconditional() for e in region.edges()) or any(
+    if not array_facts.straight(region) or any(
         isinstance(b, (BreakBlock, ContinueBlock, ReturnBlock)) for b in region.all_control_flow_blocks()
     ):
         return None
     return list(cfg_analysis.blockorder_topological_sort(region, recursive=False, ignore_nonstate_blocks=False))
-
-
-def edge_assigned(region: ControlFlowRegion) -> set[str]:
-    """Names the interstate edges in ``region`` assign."""
-    return {name for edge in region.all_interstate_edges() for name in edge.data.assignments}
 
 
 def without_names(boxes: list[subsets.Range], names: set[str]) -> list[subsets.Range]:
@@ -1946,7 +1908,7 @@ def stored_in_edge(
                 found = []
                 break
             for param, bounds in reversed(list(zip(entry.map.params, entry.map.range.ranges))):
-                found = [box for old in found if (box := swept_box(old, param, bounds, facts)) is not None]
+                found = [box for old in found if (box := certain_sweep(old, param, bounds, facts)) is not None]
             found = without_names(found, set(entry.in_connectors))
             entry = state.entry_node(entry)
         boxes += found
@@ -1977,7 +1939,7 @@ def stored_by_run(
     if not isinstance(block, ControlFlowRegion) or (blocks := straight_line(block)) is None:
         return []
     boxes = without_names(
-        [b for inner in blocks for b in stored_by_run(inner, name, facts, holds)], edge_assigned(block)
+        [b for inner in blocks for b in stored_by_run(inner, name, facts, holds)], array_facts.assigned_in(block).keys()
     )
     if isinstance(block, LoopRegion):
         boxes = trips_before(block, boxes, loop_analysis.get_loop_end(block), facts)
@@ -1989,7 +1951,7 @@ def trips_before(loop: LoopRegion, boxes: list[subsets.Range], last: Any, facts:
     if not loop.loop_variable or loop.inverted:
         return []
     bounds = (loop_analysis.get_init_assignment(loop), last, loop_analysis.get_loop_stride(loop))
-    return [swept for box in boxes if (swept := swept_box(box, loop.loop_variable, bounds, facts)) is not None]
+    return [swept for box in boxes if (swept := certain_sweep(box, loop.loop_variable, bounds, facts)) is not None]
 
 
 def joined(boxes: list[subsets.Range]) -> list[subsets.Range]:
@@ -2015,19 +1977,46 @@ def joined(boxes: list[subsets.Range]) -> list[subsets.Range]:
     return known
 
 
+def covers_read(boxes: list[subsets.Range], read: subsets.Subset, desc: dt.Data, facts: symbolic.Facts) -> bool:
+    """Whether ``boxes`` hold ``read`` of a container ``desc``. A box that spans an axis whole holds every index of it
+    a read inside the bounds can have: ``t[j, 0:F]`` holds ``t[j, 1]`` whatever ``F`` is."""
+    if subsets_cover(boxes, read, facts):
+        return True
+    whole = unclamped_whole(desc)
+    if not isinstance(read, subsets.Range) or read.dims() != whole.dims():
+        return False
+    for box in boxes:
+        spans = [axis == full for axis, full in zip(box.ranges, whole.ranges)]
+        if any(spans):
+            inside = subsets.Range([axis if span else own for axis, span, own in zip(box.ranges, spans, read.ranges)])
+            if subsets_cover([box], inside, facts):
+                return True
+    return False
+
+
 def stored_before(
     loop: ControlFlowRegion,
     state: SDFGState,
     node: nodes.AccessNode,
     facts: symbolic.Facts,
     guard_key: Callable[[str], str | None],
+    outer: symbolic.Facts,
+    runs: dict[tuple, list[subsets.Range]],
 ) -> list[subsets.Range]:
     """Boxes of the container of ``node`` that the iteration of ``loop`` running ``state`` certainly stored before it
-    reads ``node``."""
+    reads ``node``. ``facts`` hold at ``state``. ``runs`` keeps what each
+    block stores for the other reads, so it rests on ``outer``, the facts at ``loop``, alone."""
     name = node.data
     conditions = {guard_key(text) for text in {*enclosing_conditions(loop, state), *nested_read_guards(state, node)}}
     conditions.discard(None)
     holds = lambda condition: guard_key(condition) in conditions
+
+    def stored_in(block: ControlFlowBlock) -> list[subsets.Range]:
+        key = (block, name, frozenset(conditions))
+        if key not in runs:
+            runs[key] = stored_by_run(block, name, outer, holds)
+        return runs[key]
+
     boxes = [
         box
         for other in state.data_nodes()
@@ -2054,11 +2043,13 @@ def stored_before(
         for later, before in zip(blocks[blocks.index(block) :: -1], blocks[: blocks.index(block)][::-1]):
             for edge in region.in_edges(later):
                 reassigned |= edge.data.assignments.keys()
-            boxes += without_names(stored_by_run(before, name, facts, holds), reassigned)
+            boxes += without_names(stored_in(before), reassigned)
         if isinstance(region, LoopRegion) and region is not loop and region.loop_variable:
-            trip = [box for inner in blocks for box in stored_by_run(inner, name, facts, holds)]
+            trip = [box for inner in blocks for box in stored_in(inner)]
             counter = symbolic.pystr_to_symbolic(region.loop_variable)
-            boxes += trips_before(region, without_names(trip, edge_assigned(region)), counter - 1, facts)
+            boxes += trips_before(
+                region, without_names(trip, array_facts.assigned_in(region).keys()), counter - 1, facts
+            )
         block = region
     return joined(boxes)
 
@@ -2147,7 +2138,7 @@ def stored_ahead(loop: LoopRegion, state: SDFGState, node: nodes.AccessNode) -> 
     return True
 
 
-def moving_names(loop: LoopRegion) -> set[str]:
+def names_moving_between_iterations(loop: LoopRegion) -> set[str]:
     """Names whose value can differ between iterations of ``loop``. A counter of an inner loop or map whose bounds are
     the same in every iteration takes the same values in each, so it is not one of them."""
     moving = iteration_varying_symbols(loop) | {loop.loop_variable}
@@ -2179,7 +2170,7 @@ def stores_same_elements(loop: LoopRegion, name: str) -> bool:
     """
     if any(isinstance(b, (BreakBlock, ContinueBlock, ReturnBlock)) for b in loop.all_control_flow_blocks()):
         return False
-    moving = moving_names(loop)
+    moving = names_moving_between_iterations(loop)
     if any(
         str(x) in moving
         for edge in loop.all_interstate_edges()
@@ -3226,12 +3217,35 @@ class LoopLift:
         subset: subsets.Subset | None,
         facts: symbolic.Facts | None = None,
     ) -> subsets.Subset | None:
-        """:func:`iteration_box` of :attr:`loop`."""
+        """``subset`` widened over the inner loops of :attr:`loop` that enclose ``state``: all one iteration touches."""
         if subset is None or state is None:
             return subset
-        return iteration_box(
-            self.loop, state, data, subset, self.probe_resolver().facts_at(self.loop) if facts is None else facts
-        )
+        ranges: list[tuple[str, subsets.Range | None]] = []
+        region = state.parent_graph
+        while region is not None and region is not self.loop:
+            if isinstance(region, LoopRegion) and region.loop_variable:
+                if facts is None:
+                    facts = self.probe_resolver().facts_at(self.loop)
+                bounds = [f(region) for f in (loop_analysis.get_init_assignment, loop_analysis.get_loop_end)]
+                stride = loop_analysis.get_loop_stride(region)
+                known = None not in bounds and stride is not None and step_direction(stride, facts) == 1
+                ranges.append((region.loop_variable, subsets.Range([(*bounds, stride)]) if known else None))
+            region = region.parent_graph
+        if not ranges:
+            return subset
+        cur = subset
+        for _ in range(len(ranges)):
+            changed = False
+            for name, rng in ranges:
+                if rng is None or name not in {str(s) for s in cur.free_symbols}:
+                    continue
+                cur = propagate_subset(
+                    [memlet.Memlet(data=data, subset=cur)], self.loop.sdfg.arrays[data], [name], rng, facts
+                ).subset
+                changed = True
+            if not changed:
+                break
+        return cur
 
     def loop_box(self, data: str, subset: subsets.Subset, facts: symbolic.Facts) -> subsets.Subset:
         """``subset`` widened over the range of :attr:`loop`."""

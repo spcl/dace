@@ -10,7 +10,7 @@ import pytest
 import dace
 from dace import nodes, subsets, symbolic
 from dace.sdfg.state import LoopRegion
-from dace.transformation.interstate.loop_to_map import swept_box
+from dace.transformation.interstate.loop_to_map import certain_sweep
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N, M = dace.symbol("N"), dace.symbol("M")
@@ -234,18 +234,18 @@ WIDE = subsets.Range([(symbolic.pystr_to_symbolic("j"), symbolic.pystr_to_symbol
 )
 def test_a_sweep_that_may_make_no_trip_claims_no_wide_box(box, bounds, swept):
     first, last, step = (symbolic.pystr_to_symbolic(b) for b in bounds)
-    result = swept_box(box, "j", (first, last, step), symbolic.Facts.none())
+    result = certain_sweep(box, "j", (first, last, step), symbolic.Facts.none())
     assert result == (None if swept is None else subsets.Range.from_string(swept))
 
 
 def test_a_box_an_empty_sweep_emptied_is_not_swept_again():
     """``row[j + k]`` for ``k`` in ``0:K`` and ``j`` in ``0:4`` stores nothing for ``K = 0``."""
     k, j = (symbolic.pystr_to_symbolic(b) for b in ("k", "j"))
-    box = swept_box(
+    box = certain_sweep(
         subsets.Range([(j + k, j + k, 1)]), "k", (0, symbolic.pystr_to_symbolic("K - 1"), 1), symbolic.Facts.none()
     )
     assert box is not None
-    assert swept_box(box, "j", (0, 3, 1), symbolic.Facts.none()) is None
+    assert certain_sweep(box, "j", (0, 3, 1), symbolic.Facts.none()) is None
 
 
 if __name__ == "__main__":
