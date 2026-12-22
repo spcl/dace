@@ -119,6 +119,35 @@ def test_a_step_that_is_no_table_lookup_has_no_table_check(program):
     assert len(team_choices(versioned(program)[1])) == 1
 
 
+@dace.program
+def guarded_lookup(trans: dace.int64[NS, 2], gate: dace.int64[NS], symbols: dace.int64[N], visited: dace.int64[N]):
+    k = 0
+    for i in range(N):
+        s = gate[k]
+        if s > 0:
+            k = trans[k, symbols[i]]
+        visited[i] = k
+
+
+def test_a_lookup_under_a_guard_loaded_from_a_table_has_no_table_check():
+    rng = np.random.default_rng(4)
+    trans, gate, symbols = rng.integers(0, 4, (4, 2)), np.array([1, 1, 0, 1]), rng.integers(0, 2, 300)
+    trans[:2] %= 2  # the walk stays where the gate is open
+    expected, k = np.zeros(300, np.int64), 0
+    for i in range(300):
+        k = trans[k, symbols[i]] if gate[k] > 0 else k
+        expected[i] = k
+    sdfg = guarded_lookup.to_sdfg(simplify=False)
+    pipeline.canonicalize(sdfg)
+    actual = np.zeros(300, np.int64)
+
+    sdfg(trans=trans, gate=gate, symbols=symbols, visited=actual, N=300, NS=4)
+
+    assert len(state_scans(sdfg)) == 1
+    assert len(team_choices(sdfg)) == 1
+    np.testing.assert_array_equal(actual, expected)
+
+
 # Reproducer: the copy ``gate[k] -> s`` names ``gate`` in its memlet, so the column ``s`` passed for one free of the state
 def test_a_column_the_state_picks_through_a_copied_scalar_is_no_transition_table():
     sdfg = dace.SDFG("state_picks_the_column")
@@ -219,6 +248,9 @@ def test_a_loop_inside_a_parallel_map_stays_the_loop():
     actual = np.zeros(30, np.int64)
 
     assert not state_scans(sdfg)
+    # Reproducer: the loop still named the test it was the else arm of (tsvc s141)
+    loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+    assert loops and not any(loop.pinned_by or loop.specialization_hint for loop in loops)
     assert "omp_get_max_threads" not in "".join(unit.clean_code for unit in sdfg.generate_code())
     assert "state_states" not in "".join(unit.clean_code for unit in sdfg.generate_code())
     sdfg(trans=trans, symbols=rows, final=actual, R=30, N=700)

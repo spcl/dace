@@ -16,12 +16,13 @@ import sympy
 from dace import SDFG, SDFGState, dtypes, symbolic
 from dace.libraries.standard.nodes.state_scan import GPU_BLOCK_THREADS, StateScan, StateScanKind
 from dace.properties import CodeBlock
-from dace.sdfg.state import ConditionalBlock
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_is_sequential
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
 from dace.transformation.passes.dead_state_elimination import DeadStateElimination
 from dace.transformation.passes.gpu_specialization.resident_blocks import device_limits
+from dace.transformation.passes.loop_specialization import SPECIALIZATION_FALLBACK_PIN
 
 #: Fewest iterations a chunk is cut to.
 MIN_CHUNK_ITERATIONS = 256
@@ -80,7 +81,8 @@ def inside_map(state: SDFGState, node: StateScan) -> bool:
 def refuse_team(state: SDFGState) -> bool:
     """Make the run-time test of the thread count around ``state`` (:func:`pays_on_team`) fail, as the count it reads is
     the machine's and one thread gets here; returns whether there is one. The check of the table in front of it
-    (``add_merge_check``) runs under the same test and fails with it."""
+    (``add_merge_check``) runs under the same test and fails with it. The loop of the other arm is then no fallback: it
+    loses that pin and the line naming the test."""
     region = state.parent_graph
     while region is not state.sdfg:
         choice = region.parent_graph
@@ -88,6 +90,10 @@ def refuse_team(state: SDFGState) -> bool:
             for block in choice.parent_graph.nodes():
                 if isinstance(block, ConditionalBlock) and tests_team(block):
                     block.branches[0][0] = CodeBlock("False")  # type: ignore[index]  # stored as a list
+            for _, arm in choice.branches[1:]:
+                for loop in arm.nodes():
+                    if isinstance(loop, LoopRegion) and loop.pinned_by == SPECIALIZATION_FALLBACK_PIN:
+                        loop.pinned_by = loop.specialization_hint = ""
             return True
         region = choice
     return False
