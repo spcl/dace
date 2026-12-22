@@ -971,6 +971,9 @@ class CanonicalizationPipeline(ppl.Pass):
         desc="Master gate for the post-LoopToMap map->library-node lifts (Einsum + Copy/Fill). "
         "False (set by the vectorizer) keeps the residual as raw maps it can lower.",
     )
+    specialize_constants = properties.Property(
+        dtype=dict, default={}, desc="Symbol and scalar argument values baked in before canonicalization."
+    )
     stages = properties.ListProperty(
         element_type=str,
         allow_none=True,
@@ -1010,7 +1013,7 @@ class CanonicalizationPipeline(ppl.Pass):
         self.semantic_lifting = semantic_lifting
         self.stages = list(stages) if stages is not None else None
         self.wavefront = wavefront
-        self._specialize_constants = specialize_constants or {}
+        self.specialize_constants = dict(specialize_constants or {})
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -1039,15 +1042,15 @@ class CanonicalizationPipeline(ppl.Pass):
         """Canonicalize ``sdfg`` in place."""
         disable_openmp_sections(sdfg)
         # Specialize first so symbolic trip counts become concrete and unroll.
-        if self._specialize_constants:
+        if self.specialize_constants:
             # Scalar arguments fold through scalars; symbols through symbols.
             scalars = {
                 name: value
-                for name, value in self._specialize_constants.items()
+                for name, value in self.specialize_constants.items()
                 if isinstance(sdfg.arrays.get(name), data.Scalar)
             }
             specialize_scalars(sdfg, scalars)
-            specialize_symbols(sdfg, {n: v for n, v in self._specialize_constants.items() if n not in scalars})
+            specialize_symbols(sdfg, {n: v for n, v in self.specialize_constants.items() if n not in scalars})
         stages = self.build_stages()
         if self.stages is not None:
             known_labels = OrderedSet(label for label, _ in stages)
