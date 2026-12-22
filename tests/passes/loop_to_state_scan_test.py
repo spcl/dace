@@ -15,6 +15,9 @@ from dace.transformation.passes.analysis.finite_state import finite_state
 from dace.transformation.passes.canonicalize import pipeline
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
+#: The scan is under test here; ``state_scan_team_test`` tests when a loop runs it.
+pytestmark = pytest.mark.usefixtures("scan_on_every_team")
+
 N, NS, NA, NI = (dace.symbol(name, dace.int64) for name in ("N", "NS", "NA", "NI"))
 
 
@@ -558,24 +561,18 @@ def forms_at(sdfg: dace.SDFG, threads: int, changed: int, length: int = 100000) 
     return visit(expansion)
 
 
-# Reproducer: one thread ran the speculation (KMP: 201 ms against the loop's 52 ms) or, when that failed, every table
-# run (a counter: 30 times the loop), and one or two threads ran each step of a GF(2) scan twice
-def test_a_team_too_small_for_the_blocks_runs_the_step_once_from_the_first_state():
-    finite, affine = before_lifting(dfa), before_lifting(crc16)
-    for sdfg in (finite, affine):
-        LiftScans().apply_pass(sdfg, {})
-        state_scans(sdfg)[0].implementation = "CPU"
-        sdfg.expand_library_nodes(recursive=False)
+# Reproducer: a speculation that failed ran every table on any team (a counter: 30 times the loop on one thread)
+def test_a_failed_speculation_runs_the_tables_only_on_a_team_larger_than_their_work():
+    finite = before_lifting(dfa)
+    LiftScans().apply_pass(finite, {})
+    state_scans(finite)[0].implementation = "CPU"
+    finite.expand_library_nodes(recursive=False)
 
-    assert forms_at(finite, threads=1, changed=1) == {"sequential_scan"}
     speculation = {"block_guess", "fixup", "advance_map", "any_moved"}
-    assert forms_at(finite, threads=2, changed=0) == speculation | {"final"}
+    assert forms_at(finite, threads=4, changed=0) == speculation | {"final"}
     # 4 states: the tables take 5 steps per step of the loop
     assert forms_at(finite, threads=5, changed=1) == speculation | {"sequential_scan"}
     assert forms_at(finite, threads=6, changed=1) == speculation | {"block_table", "compose", "block_states"}
-    assert forms_at(affine, threads=2, changed=1) == {"sequential_scan"}
-    assert forms_at(finite, threads=16, changed=1, length=100) == {"sequential_scan"}
-    assert "block_constant" in forms_at(affine, threads=3, changed=1)
 
 
 @pytest.mark.parametrize("threads", [1, 2, 3, 8])

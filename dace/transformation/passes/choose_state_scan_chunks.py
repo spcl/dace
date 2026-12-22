@@ -15,9 +15,12 @@ import sympy
 
 from dace import SDFG, SDFGState, dtypes, symbolic
 from dace.libraries.standard.nodes.state_scan import GPU_BLOCK_THREADS, StateScan, StateScanKind
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_is_sequential
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
+from dace.transformation.passes.dead_state_elimination import DeadStateElimination
 from dace.transformation.passes.gpu_specialization.resident_blocks import device_limits
 
 #: Fewest iterations a chunk is cut to.
@@ -67,6 +70,25 @@ def inside_map(state: SDFGState, node: StateScan) -> bool:
     return False
 
 
+def refuse_team(state: SDFGState) -> bool:
+    """Make the run-time test of the thread count around ``state`` (:func:`pays_on_team`) fail, as the count it reads is
+    the machine's and one thread gets here; returns whether there is one."""
+    block = state
+    while block is not state.sdfg:
+        conditional = block.parent_graph.parent_graph if block.parent_graph is not state.sdfg else None
+        if isinstance(conditional, ConditionalBlock):
+            for index, (test, branch) in enumerate(conditional.branches):
+                if (
+                    branch is block.parent_graph
+                    and test is not None
+                    and (symbolic.NUM_THREADS_SYMBOL in test.get_free_symbols())
+                ):
+                    conditional.branches[index] = [CodeBlock("False"), branch]
+                    return True
+        block = block.parent_graph
+    return False
+
+
 class ChooseStateScanChunks(ppl.Pass):
     """Set the chunk count of every ``StateScan``: one inside a parallel scope, from the target machine at top level."""
 
@@ -86,17 +108,20 @@ class ChooseStateScanChunks(ppl.Pass):
         """:returns: The number of scans given a chunk count, or ``None`` if none was."""
         targets: dict[dtypes.DeviceType, int | None] = {}
         chosen = 0
+        refused = False
         for node, state in sdfg.all_nodes_recursive():
             if not isinstance(node, StateScan) or not isinstance(state, SDFGState):
                 continue
             device = dtypes.DeviceType.CPU
             if self.device == dtypes.DeviceType.GPU and node.schedule in dtypes.GPU_SCHEDULES:
                 device = dtypes.DeviceType.GPU
-            # one thread runs a scan inside a parallel scope: in one chunk. A block scan sizes itself
+            # one thread runs a scan inside a parallel scope: as the loop it was lifted from, else in one chunk. A block
+            # scan sizes itself
             on_gpu = self.device == dtypes.DeviceType.GPU
             if inside_map(state, node) if on_gpu else libnode_is_sequential(node, state, sdfg):
                 node.chunks = 1
                 chosen += 1
+                refused = refuse_team(state) or refused
                 continue
             if device not in targets:
                 targets[device] = machine_chunks(device)
@@ -105,4 +130,7 @@ class ChooseStateScanChunks(ppl.Pass):
                 continue
             node.chunks = capped(node, target)
             chosen += 1
+        if refused:
+            for owner in list(sdfg.all_sdfgs_recursive()):
+                DeadStateElimination().apply_pass(owner, {})
         return chosen or None

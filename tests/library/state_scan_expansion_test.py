@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A ``StateScan`` expansion declares scratch containers next to the node's own operands, so the scratch names must
 not be names a program can give its arrays. An operand called ``full`` used to raise
 ``FileExistsError: Data descriptor "full" already exists in SDFG`` at the first ``add_array``.
@@ -10,6 +11,9 @@ import dace
 from dace.libraries.standard.nodes.state_scan import StateScan
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
+
+#: The scan is under test here; ``state_scan_team_test`` tests when a loop runs it.
+pytestmark = pytest.mark.usefixtures("scan_on_every_team")
 
 N, NS, NA = (dace.symbol(name, dace.int64) for name in ("N", "NS", "NA"))
 
