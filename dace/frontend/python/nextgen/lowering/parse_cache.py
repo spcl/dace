@@ -1,27 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Per-program cache of preprocessed and canonicalized callee ASTs.
+Cache of preprocessed and canonicalized callees, which belongs to the context of a program.
 
-Inlining a nested ``@dace.program`` call runs the two expensive, caller-state-
-independent stages — closure preprocessing and canonicalization — through this
-cache, so a callee invoked from multiple call sites with the same
-specialization (argument descriptors, constant values, bound method object)
-parses exactly once per :func:`~dace.frontend.python.nextgen.build_schedule_tree`
-invocation. The cache lives on the
-:class:`~dace.frontend.python.nextgen.semantics.context.ProgramContext`, so
-nested inline scopes share it automatically.
-
-Entries are keyed by callee identity plus a specialization key derived from
-the mapped arguments (see ``rules/calls.py::_map_arguments``); the cached
-value holds the *canonical body* (which lowering mutates — every consumer
-must deep-copy it), the callee's resolved globals, and the preprocessing
-closure (shared deliberately: closure-array descriptor identity drives
-qualified-name deduplication in ``register_closure_array``).
-
-The get-or-parse primitive is future-based and thread-safe so a later
-speculative parallel warm-up can share work with the sequential lowering
-path; failures cache too (the future re-raises for every call site,
-preserving the per-site callback fallback).
+Each nested ``@dace.program`` is parsed once for every specialization, i.e., combination of argument descriptors,
+constant values, and bound object. The cache is safe to use from several threads, as :func:`warm_nested_parses` fills it
+in parallel. Errors are stored as well, and raised for every call.
 """
 
 import ast
@@ -35,27 +18,23 @@ from typing import Any
 
 @dataclass
 class CalleeParse:
-    """The caller-independent parse of one specialized callee."""
+    """The result of parsing a specialized callee, which does not depend on the caller."""
 
-    canonical_body: list[ast.stmt]  #: Canonical statements — deep-copy before lowering (lowering mutates)
-    program_globals: dict[str, Any]  #: The callee's resolved globals (for the inline scope)
-    closure: Any  #: The preprocessing closure (callbacks, constants, closure arrays)
+    canonical_body: list[ast.stmt]  #: Canonical statements, which must be copied before lowering changes them
+    program_globals: dict[str, Any]  #: The global variables of the callee
+    closure: Any  #: The preprocessing closure (callbacks, constants, and arrays), shared by all calls
     filename: str  #: Source filename of the callee
 
 
 @dataclass
 class CalleeParseCache:
-    """Future-based per-parse cache of specialized callee parses."""
+    """Cache of specialized callees."""
 
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _entries: dict[Hashable, Future] = field(default_factory=dict)
 
     def get_or_parse(self, key: Hashable, parse: Callable[[], CalleeParse]) -> CalleeParse:
-        """
-        Return the cached parse for ``key``, running ``parse`` exactly once
-        per key across all requesters. A raised exception caches as well and
-        re-raises for every requester of the same key.
-        """
+        """Returns the result (or raises the exception) of ``parse``, which is only called once for each key."""
         with self._lock:
             future = self._entries.get(key)
             owner = future is None
@@ -75,30 +54,14 @@ class CalleeParseCache:
 
 def warm_nested_parses(body: list[ast.stmt], context) -> None:
     """
-    Speculatively pre-parse nested ``@dace.program`` callees of a canonical
-    program body, in parallel, before sequential lowering begins.
+    Parses the nested ``@dace.program`` callees of a program in parallel before lowering.
 
-    Call sites whose arguments are statically resolvable against the initial
-    binding environment (program arguments, closure arrays, literals) get
-    their exact specialization key computed through the same
-    ``_map_arguments`` code path lowering uses; anything else is skipped and
-    parses inline on demand. Speculation is sound by construction: a
-    mismatched guess is only a cache miss, never a wrong reuse, because
-    lowering always recomputes the authoritative key.
+    Only calls whose arguments are known before lowering are included, others are parsed when they are lowered. Lowering
+    computes the key again, so a wrong assumption only leads to a missing cache entry. Each thread also parses the
+    callees of its own callee, since submitting them to the thread pool could lead to a deadlock.
 
-    Unique callees parse in a thread pool (with a progress bar for lengthy
-    parses, matching the old frontend's ``resolve_function_calls``); each
-    worker recursively warms ITS callee's own nested calls depth-first in the
-    same thread — bottom-up ordering without nested executor submission
-    (which could deadlock a saturated pool). Workers touch only their own
-    inputs and the (thread-safe) shared cache; the caller's context is read,
-    never written. Parse failures stay cached and surface per call site as
-    callback fallbacks during lowering.
-
-    :param body: The canonical (post-Stage-1) statement list.
-    :param context: The program's semantic context
-                    (:class:`~dace.frontend.python.nextgen.semantics.context.ProgramContext`);
-                    its ``parse_cache`` receives the warmed entries.
+    :param body: The canonical statements of the program.
+    :param context: The :class:`~dace.frontend.python.nextgen.semantics.context.ProgramContext`, whose cache is filled.
     """
     from dace.cli.progress import optional_progressbar
 
@@ -118,20 +81,20 @@ def _run_warm_task(cache: CalleeParseCache, key: Hashable, thunk: Callable[[], C
     try:
         cache.get_or_parse(key, thunk)
     except Exception:
-        pass  # Cached; the call site falls back to a callback during lowering
+        pass  # The error is in the cache, and lowering creates a callback
 
 
 def _collect_warm_tasks(
     body: list[ast.stmt], context, visited: set[int]
 ) -> list[tuple[Hashable, Callable[[], CalleeParse]]]:
     """
-    Warm tasks (cache key + parse thunk) for the statically-resolvable
-    ``@dace.program`` call sites of a canonical body, deduplicated by key.
-    ``visited`` carries the callee functions already on the warm path
-    (recursion guard, mirroring the lowering-time ``inline_stack`` check).
+    Collects the cache keys and parse functions of the ``@dace.program`` calls whose arguments are known.
+
+    :param body: The canonical statements.
+    :param context: The context of the program that contains the statements.
+    :param visited: The functions that are currently being parsed, to stop at recursive calls.
     """
-    # Deferred imports: this module must stay import-light (the semantic
-    # context imports it), and the rules package imports the semantic layer.
+    # Avoid import loop
     from dace.frontend.python.nextgen.lowering.rules import calls
     from dace.frontend.python.nextgen.semantics.inference import InferenceService
 
@@ -146,7 +109,7 @@ def _collect_warm_tasks(
                 call, callee, state
             )
         except Exception:
-            continue  # Not statically resolvable here; parses inline on demand
+            continue  # The arguments are not known yet
         key = (id(callee), callee.resolve_functions, id(callee.methodobj), spec_key)
         if key in seen:
             continue
@@ -177,11 +140,7 @@ def _warm_thunk(
     cache: CalleeParseCache,
     visited: set[int],
 ) -> Callable[[], CalleeParse]:
-    """
-    A parse thunk that, after parsing its callee, synchronously warms the
-    callee's own nested calls (depth-first, in the same worker thread) against
-    the shared cache.
-    """
+    """Creates a function that parses a callee, and then the callees of that callee in the same thread."""
 
     def parse() -> CalleeParse:
         from dace.frontend.python.nextgen.lowering.rules import calls
@@ -198,12 +157,11 @@ def _warm_thunk(
 
 def _dace_program_calls(body: list[ast.stmt], context) -> Iterator[tuple[ast.Call, Any]]:
     """
-    The ``@dace.program`` call sites of a canonical body: callees embedded by
-    preprocessing as constant nodes, or names resolving through the program
-    globals. Opaque/tasklet leaves hide their contents (``_fields = ()``), so
-    the walk never descends into interpreter-bound or tasklet code.
+    Finds the ``@dace.program`` calls in canonical statements. The callee is either a constant that preprocessing
+    embedded or a global variable. Opaque statements and tasklets have no AST fields, so their contents are not
+    included.
     """
-    from dace.frontend.python.parser import DaceProgram  # Deferred to avoid an import cycle
+    from dace.frontend.python.parser import DaceProgram  # Avoid import loop
 
     for statement in body:
         for node in ast.walk(statement):

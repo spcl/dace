@@ -1,13 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Closed schedule-tree emitter for the next-generation Python frontend.
-
-The emitter is the only way lowering rules add nodes to the tree, and it only
-accepts the *frontend-legal* subset of schedule tree node types: a statement
-either lowers to a semantic node or becomes a fully specified
-:class:`~dace.sdfg.analysis.schedule_tree.treenodes.PythonCallbackNode`.
-Attempting to emit anything else is an immediate frontend bug, not a runtime
-warning.
+Schedule tree emitter, through which lowering rules add nodes. Unexpected types of nodes are a bug and raise an error.
 """
 
 from collections.abc import Iterator, Mapping
@@ -54,7 +47,7 @@ FRONTEND_LEGAL_NODES: frozenset[type[tn.ScheduleTreeNode]] = frozenset(
 
 
 def _convert_modulo(code: CodeBlock | None) -> CodeBlock | None:
-    """Convert Python's ``%`` in emitted code, as a bare ``%`` in an SDFG is C's."""
+    """Converts Python's ``%`` operator, which differs from the C operator that SDFGs use for negative numbers."""
     if code is None or code.language != dtypes.Language.Python or "%" not in code.as_string:
         return code
     return CodeBlock([ModuloConverter().visit(statement) for statement in code.code])
@@ -62,7 +55,7 @@ def _convert_modulo(code: CodeBlock | None) -> CodeBlock | None:
 
 def _to_sdfg_semantics(node: tn.ScheduleTreeNode) -> None:
     """
-    Give the code of a node the semantics of code in an SDFG, in-place. Callbacks are exempt, as they run in Python.
+    Converts the code of a node to the semantics of SDFGs in place. Callbacks do not change, as they run in Python.
     """
     if isinstance(node, tn.TaskletNode):
         if isinstance(node.node, nodes.Tasklet):
@@ -97,16 +90,12 @@ class TreeEmitter:
 
     @property
     def in_dataflow_scope(self) -> bool:
-        """Whether emission currently targets (a descendant of) a dataflow
-        scope (map/consume), where interstate mechanisms like scalar-to-symbol
-        promotion cannot apply."""
+        """Whether the current scope is in a map or consume scope, where interstate edges cannot be used."""
         return any(isinstance(scope, tn.DataflowScope) for scope in self._scope_stack)
 
     @property
     def enclosing_map_params(self) -> list[str]:
-        """The parameters of every map scope currently on the emission stack,
-        outermost first. A write whose subset does not vary with all of these
-        is executed concurrently by several iterations."""
+        """The parameters of all surrounding maps, starting with the outermost one."""
         params: list[str] = []
         for scope in self._scope_stack:
             if isinstance(scope, tn.MapScope):
@@ -115,9 +104,9 @@ class TreeEmitter:
 
     def emit(self, node: tn.ScheduleTreeNode) -> tn.ScheduleTreeNode:
         """
-        Append a node to the current scope.
+        Appends a node to the current scope.
 
-        :raises TreeVerificationError: If the node type is not frontend-legal.
+        :raises TreeVerificationError: If the frontend may not create this type of node.
         """
         if type(node) not in FRONTEND_LEGAL_NODES:
             raise TreeVerificationError(
@@ -133,7 +122,7 @@ class TreeEmitter:
 
     @contextmanager
     def scope(self, scope_node: tn.ScheduleTreeScope) -> Iterator[tn.ScheduleTreeScope]:
-        """Emit a scope node and make it the current emission target."""
+        """Emits a scope node and makes it the current scope."""
         self.emit(scope_node)
         self._scope_stack.append(scope_node)
         try:
@@ -198,15 +187,11 @@ class TreeEmitter:
         self.emit(tn.AssignNode(name=name, value=CodeBlock(expression), edge=edge))
 
     def checkpoint(self) -> int:
-        """A rollback mark for the current scope (see :meth:`rollback`)."""
+        """Returns a mark for the current scope (see :meth:`rollback`)."""
         return len(self.current_scope.children)
 
     def rollback(self, mark: int) -> None:
         """
-        Discard every node emitted into the current scope since ``mark`` was
-        taken. Used by rules that must retract partially emitted structures
-        (e.g., an if-chain whose join cannot be merged) before falling back to
-        a callback. Containers registered meanwhile stay in the repository;
-        orphaned containers are harmless.
+        Discards the nodes that were emitted into the current scope after a checkpoint, but keeps their containers.
         """
         del self.current_scope.children[mark:]

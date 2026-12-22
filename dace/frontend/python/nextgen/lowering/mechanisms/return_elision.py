@@ -1,23 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Elision of the copy that materializes a return value.
+Removes the copy of a returned array to its ``__return`` container.
 
-``rules.returns`` materializes every returned value into a ``__return``
-container with an explicit copy, because by the time the ``return`` statement
-is reached the container holding the value has long been written. When the
-returned value IS a whole program-local array (``b = np.zeros(...); ...;
-return b`` -- the shape of most programs that return an array), that copy is
-pure overhead: it allocates a second full-size buffer and fills it on every
-call.
-
-The copy cannot be removed downstream. ``RedundantArray`` declines a transient
-that has access nodes in more than one state, which is exactly what a returned
-array is: allocated in one state and filled in another.
-
-So remove it here, where the whole tree is in hand: rename the source container
-to the return container and drop the copy. This is an optimization, and it
-declines whenever the rename cannot be shown safe -- the copy then simply
-stays.
+If a program returns a whole transient array (``b = np.zeros(...); ...; return b``), the array takes the name of the
+return container instead. ``RedundantArray`` cannot remove this copy later, because the array is used in several states.
 """
 
 import sympy
@@ -30,16 +16,13 @@ from dace.sdfg.analysis.schedule_tree.passes.common import names_read, names_wri
 
 def elide_return_copies(root: tn.ScheduleTreeRoot) -> None:
     """
-    Rename returned program-local arrays to their ``__return`` container,
-    dropping the copies that would otherwise materialize them.
+    Renames returned transient arrays to their ``__return`` container and removes the copies, if this is safe.
 
-    :param root: The lowered tree, modified in place.
+    :param root: The schedule tree, modified in place.
     """
     returns = [node for node in root.preorder_traversal() if isinstance(node, tn.ReturnNode) and node.values]
     if len(returns) != 1:
-        # With early returns, several containers reach the same ``__return``;
-        # renaming one of them would leave the others writing a container that
-        # no longer exists.
+        # Several containers are copied to the same return container
         return
     return_node = returns[0]
 
@@ -58,15 +41,9 @@ def _elidable_source(
     root: tn.ScheduleTreeRoot, return_name: str, return_node: tn.ReturnNode, elided: set[str]
 ) -> tuple[tn.CopyNode, str] | None:
     """
-    The copy materializing ``return_name`` and the container it copies from, if
-    that container can take the return container's name instead.
+    Finds the copy to a return container and the source container that can take its name, or returns None.
 
-    :param root: The lowered tree.
-    :param return_name: The ``__return`` container the copy writes.
-    :param return_node: The tree's single value-returning node.
-    :param elided: Containers already renamed for an earlier return value, so
-                   ``return b, b`` does not rename ``b`` twice.
-    :return: The (copy node, source container) pair, or None to keep the copy.
+    :param elided: Containers that were already renamed, as in ``return b, b``.
     """
     copies = [
         node for node in root.preorder_traversal() if isinstance(node, tn.CopyNode) and node.target == return_name
@@ -115,10 +92,9 @@ def _names_in_code(node: tn.ScheduleTreeNode) -> set[str]:
 
 
 def _interchangeable(source: data.Data, target: data.Data) -> bool:
-    """Whether one container can carry the other's contents under its name."""
+    """Whether two containers are arrays with the same properties."""
     if type(source) is not data.Array or type(target) is not data.Array:
-        # A view aliases another container and a stream has its own lifetime:
-        # neither is a buffer the caller can simply be handed.
+        # Views and streams do not have memory of their own that the caller could receive
         return False
     return (
         source.dtype == target.dtype
@@ -132,14 +108,8 @@ def _interchangeable(source: data.Data, target: data.Data) -> bool:
 
 def _copies_whole(memlet: Memlet, source: data.Data, target: data.Data) -> bool:
     """
-    Whether a copy moves all of ``source`` into all of ``target``.
-
-    The two sides are compared symbolically: a subset covering a whole array
-    counts its elements as the product of the shape, while ``total_size`` is
-    derived from the strides, so for a symbolic shape the two are equal but not
-    identical (``C_out*N*(H - K + 1)*(W - K + 1)`` against a sum of stride
-    terms). Structural comparison called those different and declined every
-    elision on a symbolically shaped array.
+    Whether a copy covers all elements of both containers. The sizes need a symbolic comparison, because the number of
+    elements is a product of the shape, whereas ``total_size`` depends on the strides.
     """
     if memlet.subset is None or not _same_size(memlet.subset.num_elements(), source.total_size):
         return False
@@ -149,12 +119,7 @@ def _copies_whole(memlet: Memlet, source: data.Data, target: data.Data) -> bool:
 
 
 def _same_size(a, b) -> bool:
-    """
-    Whether two element counts are provably the same. ``symbolic.equal`` answers
-    for the easy cases and returns None when its assumption solver cannot decide;
-    a product of shape terms against a sum of stride terms lands there, so fall
-    back to simplifying the difference. Anything still undecided is a no.
-    """
+    """Whether two sizes are always the same. Simplifies the difference if ``symbolic.equal`` cannot decide."""
     if symbolic.equal(a, b) is True:
         return True
     try:
@@ -164,10 +129,7 @@ def _same_size(a, b) -> bool:
 
 
 def _rename_container(root: tn.ScheduleTreeRoot, old: str, new: str) -> None:
-    """
-    Rename a container throughout the tree, keeping ``new``'s descriptor: it is
-    the non-transient one, which is what makes the container a program output.
-    """
+    """Renames a container in the whole tree, and keeps the descriptor of the new name, which is not transient."""
     for node in root.preorder_traversal():
         if node is not root:
             node.rename_container(old, new)

@@ -1,12 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Elementwise computation mechanism: lowers a canonical flat expression into a
-:class:`TaskletNode` (scalar result) or a :class:`MapScope` with a tasklet
-(array result), with NumPy-style broadcasting of operands.
-
-This mechanism serves *any* frontend construct that reduces to an elementwise
-operation over data operands — Python operators, NumPy ufuncs, and future
-registry entries all converge here.
+Elementwise computations: Lowers a canonical flat expression, or a NumPy universal function, to a tasklet for scalar
+results or to a map with a tasklet for array results. Operands are broadcast as in NumPy.
 """
 
 import ast
@@ -33,32 +28,23 @@ def iteration_shape(
     target: DataAccess, operands: list[tuple[str, DataAccess]], statement: ast.stmt, state: LoweringState
 ) -> list:
     """
-    Compute the elementwise iteration space for a computation into a target:
-    the target's non-degenerate shape, validated against the NumPy-style
-    broadcast of all operand shapes.
+    Returns the iteration space of a computation, which is the shape of the target.
 
-    The target subset stays authoritative for the map extent (writes never
-    exceed the target); the operand broadcast only detects incompatibilities.
-    Symbolically unequal dimensions are assumed equal, deferring the mismatch
-    to runtime like the stable frontend.
+    The shapes of the operands are only checked for compatibility. Symbolic sizes that may differ are assumed to be
+    equal.
 
-    :raises UnsupportedFeatureError: If the broadcast operand rank exceeds the
-                                     target rank (the result cannot fit the
-                                     write subset elementwise).
+    :raises UnsupportedFeatureError: If the operands have more dimensions than the target, except for leading dimensions
+        of size 1.
     """
     target_shape = target.numpy_shape
     operand_shape: tuple = ()
     for _, access in operands:
         if access.indirect:
-            continue  # Full-array pointer connectors do not participate in broadcasting
+            continue  # The whole array is passed to the tasklet
         operand_shape = broadcast_shapes(operand_shape, tuple(access.numpy_shape))
     excess = len(operand_shape) - len(target_shape)
     if excess > 0 and any(size != 1 for size in operand_shape[:excess]):
-        # Leading SINGLETON dimensions beyond the target rank are fine -- NumPy
-        # assigns a (1, 3) value into a (3,) target -- but a real extent has
-        # nowhere to go. A dace ``Scalar``-valued result carried as an
-        # ``Array(dtype, [1])`` (a callee's scalar return) is the common case
-        # of the former.
+        # NumPy can assign a value of shape (1, 3) to a target of shape (3,)
         raise state.context.unsupported(
             f"Broadcast operand shape {operand_shape} has higher rank than the write "
             f"target shape {tuple(target_shape)}",
@@ -72,12 +58,9 @@ def emit_computation(
     target: DataAccess, value: ast.expr, statement: ast.stmt, state: LoweringState, wcr: str | None = None
 ) -> None:
     """
-    Emit a tasklet (scalar result) or map-with-tasklet (array result) that
-    computes a canonical flat expression into the target access.
+    Emits a tasklet or a map with a tasklet that computes a canonical flat expression.
 
-    :param wcr: Conflict-resolution lambda applied to the write, for
-                accumulations inside a dataflow scope (see
-                ``mechanisms/conflict.py::accumulation_wcr``).
+    :param wcr: Conflict resolution function for accumulations in a dataflow scope.
     """
     value = replace_boolean_inversion(value, state)
     code, operands = substitute_data_operands(value, state)
@@ -109,20 +92,14 @@ def _is_boolean(node: ast.expr, state: LoweringState) -> bool:
 
 def operand_casts(operand_values: list, operator: str | None) -> list[str | None] | None:
     """
-    The per-operand casts ``replacements.operators.result_type`` prescribes for
-    an operation, or None when it has no rule for this operator.
+    Returns the type cast that each operand needs in a tasklet, or None if there is no rule for the operator.
 
-    A tasklet computes in the types of its CONNECTORS: ``__in0 / __in1`` over
-    two ``uint32`` connectors is integer division in the generated C++ however
-    the result container is typed, so ``3 / 5`` stores 0 and not 0.6. These
-    casts -- the same ones the classic frontend emits -- are what make the
-    tasklet compute what NumPy would.
+    C++ computes in the types of the operands: dividing two integers would result in an integer, unlike in NumPy. The
+    casts differ from the result type for comparisons, which return boolean values.
 
-    Per operand rather than "cast everything to the result type": a comparison
-    yields ``bool`` yet must still compare its operands in their promoted type.
-
-    :raises InvalidProgram: If the operand types are invalid for the operator
-                            (``float & float``).
+    :param operand_values: Descriptors or values of the operands.
+    :param operator: The name of the operator.
+    :raises InvalidProgram: If the operator does not support the operand types (``float & float``).
     """
     from dace.frontend.python.replacements.operators import result_type
 
@@ -141,16 +118,11 @@ def operand_casts(operand_values: list, operator: str | None) -> list[str | None
 
 def _cast_operands(code: str, value: ast.expr, state: LoweringState) -> str:
     """
-    Apply :func:`operand_casts` to the tasklet code of a binary operator.
+    Applies :func:`operand_casts` to the tasklet code of a binary operator.
 
-    An operand spelled inline -- a literal, or a symbol the generated code
-    declares itself -- is left alone when C++ promotes it on its own, which it
-    does exactly when some other operand already carries the operation's type
-    and that type is not complex. Both halves matter: ``10 ** -2`` has no such
-    operand, so without the casts the generated code raises an int to an int
-    and stores 0 rather than 0.01, and ``std::complex`` defines its arithmetic
-    only between its own type, so ``complex128 + 32`` does not compile however
-    the other operand is typed.
+    Literals and symbols do not need a cast if C++ converts them itself, i.e., if another operand already has the type
+    of the operation. This does not hold for ``std::complex``, which only supports operands of its own type, and for
+    powers.
     """
     if not isinstance(value, ast.BinOp):
         return code
@@ -167,9 +139,7 @@ def _cast_operands(code: str, value: ast.expr, state: LoweringState) -> str:
     promotes = operation_dtype not in (dtypes.complex64, dtypes.complex128) and any(
         _carries_dtype(operand, operation_dtype) for operand in operand_values
     )
-    # Each side as a WHOLE, rather than by connector name: an indirect read
-    # substitutes as ``__in0[__in1]``, and casting the names inside it would
-    # cast the index rather than the value it selects.
+    # Cast each side as a whole: In an indirect read (``__in0[__in1]``), casting the names would cast the index as well
     for operand, side, cast in zip(operand_values, ("left", "right"), casts):
         is_inline = not isinstance(operand, data.Data) and not state.inference.is_python_number(getattr(value, side))
         if cast is None or (promotes and is_inline and not isinstance(value.op, ast.Pow)):
@@ -180,9 +150,7 @@ def _cast_operands(code: str, value: ast.expr, state: LoweringState) -> str:
 
 
 def _carries_dtype(operand, dtype: dtypes.typeclass | None) -> bool:
-    """Whether an operand reaches the generated code already typed ``dtype`` --
-    a container through its connector, a symbol through its own declaration. A
-    literal does not: its C++ type comes from how it is spelled."""
+    """Whether an operand has the given type in generated code. The type of a literal depends on how it is written."""
     if dtype is None:
         return False
     if isinstance(operand, data.Data):
@@ -196,16 +164,13 @@ def emit_ufunc(
     target: DataAccess, ufunc_name: str, arguments: list[ast.expr], statement: ast.stmt, state: LoweringState
 ) -> None:
     """
-    Emit an elementwise computation for a NumPy universal function call,
-    taking the scalar tasklet code from the shared ufunc table in
+    Emits an elementwise computation for a NumPy universal function, using the tasklet code in
     :mod:`dace.frontend.python.replacements.ufunc`.
 
-    :raises UnsupportedFeatureError: If the ufunc is unknown, its tasklet code
-                                     is not a single-expression form, or an
-                                     argument is neither data nor a
-                                     constant/symbolic value.
+    :raises UnsupportedFeatureError: If the function is unknown, its code is not a single expression, or an argument is
+        neither data nor a compile-time value.
     """
-    from dace.frontend.python.replacements.ufunc import ufuncs  # Deferred to avoid an import cycle
+    from dace.frontend.python.replacements.ufunc import ufuncs  # Avoid import loop
 
     if ufunc_name == "invert" and arguments and _is_boolean(arguments[0], state):
         ufunc_name = "logical_not"
@@ -236,11 +201,7 @@ def emit_ufunc(
         expression = re.sub(rf"\b{connector}\b", f"({inferred.value})", expression)
         operand_values.append(inferred.value)
 
-    # The same hazard :func:`_cast_operands` covers for Python operators:
-    # ``numpy.divide`` of two ``uint32`` arrays produces ``float64``, but its
-    # table code is ``__in1 / __in2`` and two uint32 connectors divide as
-    # integers. Table code names its operands as bare connectors, so a name
-    # substitution reaches exactly the operand.
+    # As in :func:`_cast_operands`, C++ would divide integers differently than ``numpy.divide``
     casts = operand_casts(operand_values, specification.get("operator"))
     if casts is not None:
         data_connectors = dict(operands)
@@ -254,18 +215,9 @@ def emit_cast(
     target: DataAccess, dtype: dtypes.typeclass, argument: ast.expr, statement: ast.stmt, state: LoweringState
 ) -> None:
     """
-    Emit a datatype conversion (``dace.int64(x)``) as a single-operand
-    elementwise computation.
+    Emits a type conversion (``dace.int64(x)``) as an elementwise computation, which also works in dataflow scopes.
 
-    This mirrors the tasklet the registry converter builds
-    (``replacements/array_manipulation.py::_datatype_converter``) — including
-    its exception for booleans, whose typeclass string is already the callable
-    name — but without the surrounding state machinery, so a cast can also be
-    emitted inside a dataflow scope, where deferred replacement expansion
-    cannot run.
-
-    :raises UnsupportedFeatureError: If the argument is neither data nor a
-                                     compile-time constant/symbolic value.
+    :raises UnsupportedFeatureError: If the argument is neither data nor a compile-time value.
     """
     name = dtype.to_string()
     function = name if dtype in (dtypes.bool, dtypes.bool_) else f"dace.{name}"
@@ -281,26 +233,10 @@ def emit_cast(
 
 def _staged_scalar(access: DataAccess, state: LoweringState) -> DataAccess:
     """
-    Read a loop-invariant single element of an ARRAY into a scalar first.
+    Copies a single element of an array, such as ``c[0]`` in ``a + b + c[0]``, to a scalar before the map.
 
-    ``a + b @ b + c[0]`` reads one element of ``c`` on every iteration of the
-    elementwise map. Routing the array itself through the map entry to do that
-    makes ``c`` one of the arrays the map touches, and schedule inference reads
-    the map's schedule off the storage of those arrays -- so a host array beside
-    device ones left the map with two answers and no way to choose
-    ("Cannot determine default schedule ... {CPU_Multicore, GPU_Device}").
-
-    The value is what the expression wants, and a scalar is how DaCe spells a
-    value: inference skips scalars for exactly this reason. This is also what
-    the classic frontend does, which is why it never hits the ambiguity.
-
-    Only an ARRAY needs it -- a scalar container already is one -- and only a
-    subset with no map parameter in it, which a single-element access has by
-    construction here.
-
-    :param access: The operand access.
-    :param state: The active lowering state.
-    :return: The access to read the operand through.
+    The schedule of a map depends on the storage of the arrays that it reads. An array in another storage location than
+    the other operands would make the schedule ambiguous, whereas scalars are ignored.
     """
     if access.indirect or not access.is_scalar_access:
         return access
@@ -329,34 +265,30 @@ def emit_elementwise(
     wcr: str | None = None,
 ) -> None:
     """
-    Emit a tasklet (scalar result) or map-with-tasklet (array result) that
-    computes ``expression`` — scalar code over the given (connector, access)
-    operands — into the target access. Map parameters ``__i0..__iN`` are in
-    scope inside the expression for array results.
+    Emits a tasklet for a scalar result, or a map with a tasklet for an array result.
 
-    :param wcr: Conflict-resolution lambda applied to the write memlet, for
-                accumulations inside a dataflow scope.
+    :param expression: The tasklet code, which can use the connectors of the operands and the map parameters ``__i0`` to
+        ``__iN``.
+    :param operands: Pairs of connector and access.
+    :param wcr: Conflict resolution function for accumulations in a dataflow scope.
     """
     code = expression
     line = getattr(statement, "lineno", 0)
     result_shape = iteration_shape(target, operands, statement, state)
 
-    # A size-1 result dimension is part of the SHAPE but not of the iteration
-    # space: it is pinned in every subset, so giving it a map parameter emits a
-    # one-iteration map dimension that no write depends on -- which then reads
-    # as a race to the write-conflict pass. ``None`` marks such a dimension for
-    # ``indexed_subset``, which pins it.
+    # Dimensions of size 1 do not become map parameters, as writes that do not depend on a parameter look like write
+    # conflicts. ``indexed_subset`` sets the index of dimensions that are None.
     params: list[str | None] = [f"__i{i}" if size != 1 else None for i, size in enumerate(result_shape)]
     iterating = [(param, size) for param, size in zip(params, result_shape) if param is not None]
 
     if not iterating:
-        # Scalar result: single tasklet
+        # Scalar result
         in_memlets = {connector: Memlet(data=access.container, subset=access.subset) for connector, access in operands}
         out_memlets = {"__out": Memlet(data=target.container, subset=target.subset, wcr=wcr)}
         state.emitter.emit_tasklet(f"assign_{line}", f"__out = {code}", in_memlets, out_memlets)
         return
 
-    # Array result: elementwise map over the dimensions that actually iterate
+    # Array result
     operands = [(connector, _staged_scalar(access, state)) for connector, access in operands]
     if wcr is None:
         operands = [(connector, overlap.read_before_write(access, target, state)) for connector, access in operands]

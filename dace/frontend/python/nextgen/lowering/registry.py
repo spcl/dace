@@ -1,11 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Lowering-rule registry and statement dispatcher.
+Registry of lowering rules, and the function that applies them to statements.
 
-Each Canonical Python AST statement type is handled by exactly one registered
-:class:`LoweringRule`. Because the canonicalization stage is total, dispatch
-failure is a frontend bug (a canonical node type without a rule), never a user
-error.
+Each type of statement in the Canonical Python AST has exactly one :class:`LoweringRule`. Canonicalization supports all
+programs, so a missing rule is a bug in the frontend and not a user error.
 """
 
 import ast
@@ -26,41 +24,24 @@ _RULES: dict[type[ast.stmt], LoweringRule] = {}
 
 
 class LoweringState:
-    """Bundles everything a lowering rule needs: context, inference, emitter."""
+    """The state that lowering rules use: the context, type inference, and the emitter."""
 
     def __init__(self, context: ProgramContext, emitter: TreeEmitter):
         self.context = context
         self.emitter = emitter
         self.inference = InferenceService(context)
-        #: Optional progress feedback (dace.cli.progress.OptionalProgressBar),
-        #: ticked once per lowered statement when set.
+        #: Optional progress bar (dace.cli.progress.OptionalProgressBar), which advances with each lowered statement
         self.progress = None
-        #: Scalar read -> symbol promoted from it for a range bound
-        #: (``lowering.access._promote_range_scalars``). A statement's target
-        #: and operands resolve separately, so without this ``O[0:n] = A[0:n] +
-        #: 1.0`` would define two symbols and give the write and the read
-        #: subsets different extents. Reuse extends past the statement that
-        #: defined the symbol for exactly as long as the value it holds is
-        #: provably unchanged -- see :meth:`reusable_index_symbol` -- which is
-        #: what lets the ANF temporaries hoisted out of ONE source expression
-        #: (``numpy.add(Z[:n], C[:n])`` becomes two view statements and a call)
-        #: agree on one extent.
+        #: The symbol that was defined from each scalar expression in a range. Reusing it gives both sides of
+        #: ``O[0:n] = A[0:n] + 1.0`` the same size (see :meth:`reusable_index_symbol`).
         self.index_symbols: dict[str, str] = {}
-        #: Where each :attr:`index_symbols` entry was defined, as (emission
-        #: scope, position in that scope right after the defining node, names
-        #: the read expression reads). Reuse is only offered against this site.
+        #: For each :attr:`index_symbols` entry, the scope, the position after the definition, and the names that it
+        #: reads
         self.index_symbol_sites: dict[str, tuple[Any, int, frozenset[str]]] = {}
-        #: Index expression -> container materialized for it
-        #: (``lowering.normalize.materialize_array_indices``), valid for the
-        #: current statement only, so an array-valued index named on both sides
-        #: of an accumulation is evaluated once.
+        #: The containers that store index expressions of the current statement, so that each is only computed once
         self.index_arrays: dict[str, str] = {}
-        #: Source names bound to a symbol for the current statement only
-        #: (``lowering.call_dispatch._promote_scalar_arguments``), with the binding
-        #: to put back afterwards. The symbol keeps the value the scalar had
-        #: when the statement ran, which is what the statement needed; leaving
-        #: the name pointing at it would make a LATER read miss a write that
-        #: no assignment statement performed (a callee writing the scalar).
+        #: Names that refer to a symbol instead of a scalar in the current statement, and their previous meaning. Later
+        #: statements must read the scalar, as a called function can change it.
         self.promoted_scalars: list[tuple[str, Any]] = []
         #: For each loop around the current statement, the points at which an iteration ends
         #: (``mechanisms.loop_carried.LoopExit``).
@@ -76,15 +57,12 @@ class LoweringState:
 
     def record_index_symbol(self, expression: str, symbol_name: str, sources: Iterable[str]) -> None:
         """
-        Register the symbol just defined from the scalar read ``expression``,
-        together with the emission site that makes it reusable.
+        Records the symbol that was just defined from a scalar expression. Must run directly after emitting the
+        definition.
 
-        Call this immediately after emitting the defining
-        :class:`~dace.sdfg.analysis.schedule_tree.treenodes.AssignNode`.
-
-        :param expression: The scalar read the symbol was defined from.
-        :param symbol_name: The symbol defined from it.
-        :param sources: Container names ``expression`` reads.
+        :param expression: The expression that defines the symbol.
+        :param symbol_name: The name of the symbol.
+        :param sources: The names of the containers that the expression reads.
         """
         scope = self.emitter.current_scope
         self.index_symbols[expression] = symbol_name
@@ -92,27 +70,10 @@ class LoweringState:
 
     def reusable_index_symbol(self, expression: str) -> str | None:
         """
-        The symbol already defined from the scalar read ``expression``, when
-        reusing it is guaranteed to mean the same thing as defining a new one,
-        or None otherwise.
+        Returns the symbol that was defined from an expression, or None if the value may have changed since then.
 
-        A promoted symbol holds the value the scalar had WHERE IT WAS DEFINED,
-        so reuse is only sound while nothing can have changed that value in
-        between. Both halves of that are checked against the emission site:
-
-        - the definition must sit in the scope being emitted into right now, so
-          that "in between" is a straight run of siblings rather than a path
-          that a loop or branch may re-enter (a definition outside a loop says
-          nothing about the value on the loop's second iteration);
-        - every sibling emitted since must be a node that cannot change a
-          container's contents -- an interstate assignment (which defines a
-          symbol) or a view binding of something else (which only aliases).
-          Anything that runs code, copies, or calls invalidates the entry.
-
-        The window this leaves open is the one that matters: the ANF temporaries
-        hoisted out of a single source expression are emitted as exactly such a
-        run of view bindings, and the extents of the operands and of the target
-        have to agree for the expression to lower at all.
+        The definition must be in the current scope, because a loop can run its body again with other values. Since the
+        definition, the scope may only contain other symbol definitions and views, which do not change containers.
         """
         symbol_name = self.index_symbols.get(expression)
         site = self.index_symbol_sites.get(expression)
@@ -130,14 +91,13 @@ class LoweringState:
         return symbol_name
 
     def forget_index_symbol(self, expression: str) -> None:
-        """Drop a single :attr:`index_symbols` entry and its emission site."""
+        """Removes an entry of :attr:`index_symbols`."""
         self.index_symbols.pop(expression, None)
         self.index_symbol_sites.pop(expression, None)
 
     def forget_index_symbols_after(self, mark: int) -> None:
         """
-        Drop every :attr:`index_symbols` entry whose defining node was just
-        discarded by ``TreeEmitter.rollback(mark)``.
+        Removes the :attr:`index_symbols` entries whose definition was discarded by ``TreeEmitter.rollback(mark)``.
         """
         scope = self.emitter.current_scope
         for expression, (site_scope, position, _) in list(self.index_symbol_sites.items()):
@@ -160,16 +120,12 @@ def rule(*statement_types: type[ast.stmt]) -> Callable[[LoweringRule], LoweringR
 
 def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
     """
-    Dispatch a canonical statement to its lowering rule.
+    Applies the lowering rule of a canonical statement.
 
-    A :class:`UnsupportedFeatureError` escaping a rule is a semantic feature
-    gap, not a failure: the partially emitted structure is rolled back and the
-    whole statement falls back to the interpreter (totality safety net). Rules
-    that can fall back more precisely catch the error themselves first.
+    If the rule raises an :class:`UnsupportedFeatureError`, its nodes are discarded and the statement becomes a
+    callback. Rules can catch the error themselves to use a smaller callback.
 
-    :raises CanonicalViolationError: If no rule exists for the statement type,
-        which indicates that canonicalization and the rule registry are out of
-        sync (a frontend bug).
+    :raises CanonicalViolationError: If no rule exists for the type of statement, which is a bug in the frontend.
     """
     handler = _RULES.get(type(statement))
     if handler is None:
@@ -180,9 +136,7 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
         )
     if state.progress is not None:
         state.progress.next()
-    # What this statement's temporary stands for, for the diagnostics that hold
-    # a container name rather than a node. Recorded before the rule runs, since
-    # the rule itself may be the one that refuses something.
+    # Must precede the rule, which may need the source expression for an error message
     provenance.adopt_statement_source(statement, state.context.expression_sources)
     mark = state.emitter.checkpoint()
     saved_bindings = state.context.snapshot()
@@ -196,11 +150,10 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
             else:
                 state.context.bindings[source_name] = previous
     except UnsupportedFeatureError as reason:
+        from dace.frontend.python.nextgen.lowering import fallback  # Avoid import loop
+
         state.emitter.rollback(mark)
         state.forget_index_symbols_after(mark)
         state.context.restore(saved_bindings)
-        # An error reaching this net without a raise-site category has the
-        # highest bug suspicion: no rule anticipated it.
-        from dace.frontend.python.nextgen.lowering import fallback  # Avoid import loop
-
+        # The category shows that no rule expected this error, which makes a bug more likely
         fallback.fallback_to_callback(statement, state, reason, category="safety-net")

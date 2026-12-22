@@ -1,11 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Structure member-access helpers for the next-generation frontend.
-
-The frontend registers only base :class:`~dace.data.Structure` containers in
-the repository; members are addressed by dotted data paths (``tracers.data``,
-``outer.inner.data``) that resolve through the base structure's ``members``,
-matching ``SDFG.arrays`` (a ``NestedDict``).
+Access to the members of structures. Only the :class:`~dace.data.Structure` itself is registered as a container. Its
+members are addressed by paths (``outer.inner.data``), as in ``SDFG.arrays``.
 """
 
 import copy
@@ -16,7 +12,7 @@ from dace import data
 
 
 def structure_member_path(base_path: str, member_name: str) -> str:
-    """The dotted repository data path of a structure member."""
+    """Returns the path of a structure member."""
     return f"{base_path}.{member_name}"
 
 
@@ -27,10 +23,7 @@ class StructureMemberAccess:
 
 
 def descriptor_members(descriptor: data.Data) -> Mapping[str, data.Data] | None:
-    """
-    The member descriptors of a structure (or structure-view) descriptor, or
-    None if the descriptor has no members.
-    """
+    """Returns the member descriptors of a structure or structure view, or None if the descriptor has no members."""
     if hasattr(descriptor, "members"):
         return descriptor.members
     stype = getattr(descriptor, "stype", None)
@@ -45,11 +38,7 @@ def supports_member_access(descriptor: data.Data) -> bool:
 
 def member_descriptor(descriptor: data.Data, member_name: str) -> data.Data | None:
     """
-    A clone of a structure member's descriptor carrying the parent's
-    transience, or None if the descriptor has no such member. The registered
-    (uncloned) member descriptor stays reachable through the repository's
-    dotted-path resolution; the clone exists so inference and lowering can
-    hold member descriptors without aliasing the structure's own.
+    Returns a copy of a member's descriptor that is transient if the structure is, or None if there is no such member.
     """
     members = descriptor_members(descriptor)
     if members is None or member_name not in members:

@@ -1,27 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Reporting for uses of opaque Python objects that no lowering can satisfy.
+Error messages for uses of opaque Python objects that cannot be lowered.
 
-A callback whose return type is neither annotated nor inferable produces a
-``pyobject`` container. That is the correct result -- the value really is an
-arbitrary Python object -- and passing it along to further callbacks is fine:
-it never leaves the interpreter.
-
-What is not fine is asking the *generated program* to make sense of one. A
-branch condition becomes C++, an operand becomes a tasklet's connector, and a
-``pyobject`` is a ``void *`` there. Falling back to a callback does not help,
-because the position needing the value is not itself a statement that could run
-in the interpreter -- so the failure lands either in the C++ compiler
-(``invalid operands of types 'double' and 'pyobject'``) or, worse, inside a
-callback whose exception cannot cross the C ABI.
-
-The frontend therefore refuses, and names the two ways out: annotate the
-binding (``a: dace.float64[20] = callee(b)``) or give the callee a return type
-hint. Refusals here are :class:`~dace.frontend.python.common.DaceSyntaxError`,
-the class the stable frontend raises for the same programs.
-
-Post-ANF every such use is a use of a *named* binding, so recognizing one is a
-lookup of the name's descriptor rather than an analysis of the expression.
+The result of a callback without a declared type is a Python object (``pyobject``), which only other callbacks can use.
+A subscript of it needs a shape and type in generated code, so the frontend raises an error that explains how to declare
+the type.
 """
 
 import ast
@@ -32,18 +15,7 @@ from dace.frontend.python.nextgen.lowering.registry import LoweringState
 
 
 def sliced_opaque_names(expression: ast.expr, state: LoweringState) -> list[str]:
-    """
-    The source-level names in ``expression`` that are bound to opaque Python
-    objects *and* subscripted (``a[:20]`` where ``a`` came back untyped).
-
-    An opaque value that is merely passed on can still travel to another
-    callback, whereas a subscript of one cannot be given a shape or a dtype by
-    any later step.
-
-    :param expression: The expression to inspect.
-    :param state: The active lowering state.
-    :return: The offending names, sorted, without duplicates.
-    """
+    """Finds the names of opaque Python objects that an expression subscripts (``a[:20]``), in sorted order."""
     return sorted(
         {
             node.value.id
@@ -55,11 +27,8 @@ def sliced_opaque_names(expression: ast.expr, state: LoweringState) -> list[str]
 
 def reject_opaque_slice(expression: ast.expr, statement: ast.stmt, state: LoweringState) -> None:
     """
-    Refuse a subscript of an opaque Python object.
+    Raises an error if an expression contains a subscript of an opaque Python object.
 
-    :param expression: The expression to inspect.
-    :param statement: The statement carrying it, for the error location.
-    :param state: The active lowering state.
     :raises DaceSyntaxError: If the expression subscripts an opaque Python object.
     """
     names = sliced_opaque_names(expression, state)
@@ -83,15 +52,10 @@ _REMEDY = (
 
 def _is_opaque(source_name: str, state: LoweringState) -> bool:
     """
-    Whether a source-level name holds the result of a call whose return type
-    could not be inferred.
+    Whether a name refers to the result of a call whose type is unknown.
 
-    Deliberately narrower than "is a ``pyobject``". Plenty of opaque values are
-    not a problem: a dict literal, or a binding the join merge could not
-    reconcile, becomes a ``pyobject`` too, and a statement consuming one -- even
-    subscripting it -- lowers to a callback that writes an ordinary container,
-    which works. Those also have nothing the user could annotate. Only a call
-    result carries both a real remedy and a real hazard, so only it is reported.
+    Other Python objects, such as dictionaries, are not included, because the user cannot declare their type and
+    callbacks can use them.
     """
     binding = state.context.resolve(source_name)
     if binding is None or binding.kind != "container" or binding.container not in state.context.containers:
@@ -102,7 +66,7 @@ def _is_opaque(source_name: str, state: LoweringState) -> bool:
 
 
 def _listed(names: list[str]) -> str:
-    """Render offending names for a message: ``"a"`` / ``"a" and "b"``."""
+    """Formats names as a list for a message, such as ``"a" and "b"``."""
     quoted = [f'"{name}"' for name in names]
     if len(quoted) == 1:
         return quoted[0]

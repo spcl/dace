@@ -1,20 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Stream-push mechanism for dataflow scopes.
+Lowering of stream accesses.
 
-``stream.push(value)`` normally lowers through the replacement registry
-(``Stream.push``, see :mod:`dace.frontend.python.replacements.streams`) as a
-deferred :class:`~dace.sdfg.analysis.schedule_tree.treenodes.ReplacementCallNode`.
-That expansion adds state machinery and therefore cannot run inside a map or
-consume scope, which is exactly where a filtering push belongs::
-
-    for i in dace.map[0:N]:
-        if A[i] >= 0.5:
-            ostream.push(A[i])
-
-Inside a dataflow scope the push is instead emitted directly as a tasklet with
-a dynamic write to the stream -- the same shape the explicit-tasklet rule
-produces for ``b >> ostream(-1)``.
+``stream.push(value)`` normally uses the replacement registry, whose replacements can create states and thus cannot run
+in maps. There, the push of a single element becomes a tasklet with a dynamic memlet to the stream.
 """
 
 import ast
@@ -49,15 +38,9 @@ def access_statement(statement: ast.Expr, state: LoweringState) -> ast.stmt | No
 
 def lower_stream_push(call: ast.Call, statement: ast.stmt, state: LoweringState) -> bool:
     """
-    Emit a dynamic single-element stream push as a tasklet inside the current
-    dataflow scope.
+    Emits a tasklet that pushes a single element to a stream, in a map or consume scope.
 
-    :return: False when the call is not a stream push, when the mechanism is
-             not needed (outside a dataflow scope the registry expansion
-             produces the classic-identical form, including bulk pushes), or
-             when the pushed value is not a single element this tasklet form
-             can carry. The syntactic checks come first so that no other call
-             form pays for receiver resolution.
+    :return: False if the call is not a push of one element, or not in a dataflow scope.
     """
     if not state.emitter.in_dataflow_scope:
         return False
@@ -66,8 +49,7 @@ def lower_stream_push(call: ast.Call, statement: ast.stmt, state: LoweringState)
     if not isinstance(call.func.value, (ast.Name, ast.Attribute)):
         return False
     if len(call.args) != 1 or call.keywords:
-        # An explicit element count is a static-volume bulk push, which has no
-        # tasklet form; fall back rather than silently pushing one element.
+        # A push with a number of elements cannot become a tasklet
         return False
 
     receiver = resolve_access(call.func.value, state)

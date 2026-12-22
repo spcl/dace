@@ -1,7 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""
-Shared errors and helpers for the next-generation Python frontend.
-"""
+"""Shared errors and helpers for the next-generation Python frontend."""
 
 import ast
 from typing import Any
@@ -27,14 +25,10 @@ class FrontendError(Exception):
 
 class UnsupportedFeatureError(FrontendError):
     """
-    Raised when a program uses a Python feature the frontend does not support
-    yet.
+    Raised when a program uses a Python feature that the frontend does not support.
 
-    :param category: Stable kebab-case gap category (e.g. ``memlet-parse``,
-        ``join-merge``) used for callback provenance: when the error falls back
-        to a Python callback, the category is rendered as a ``[category]``
-        prefix on the callback reason. ``None`` lets the catch site supply its
-        own default.
+    :param category: Short name of the reason (e.g. ``memlet-parse``, ``join-merge``), which becomes a prefix of the
+        reason of the resulting callback. If None, the code that catches the error chooses one.
     """
 
     def __init__(
@@ -45,31 +39,19 @@ class UnsupportedFeatureError(FrontendError):
 
 
 class CanonicalViolationError(FrontendError):
-    """
-    Raised when the output of the canonicalization stage violates the Canonical
-    Python AST (CPA) contract. This always indicates a frontend bug, not a user
-    error: canonicalization is total and must either produce canonical nodes or
-    explicit ``OpaqueStmt`` markers.
-    """
+    """Raised when canonicalization creates statements that are not canonical, which is a bug in the frontend."""
 
     pass
 
 
 class TreeVerificationError(FrontendError):
-    """
-    Raised when a produced schedule tree violates the frontend-legal node
-    contract (e.g., dangling container references).
-    This always indicates a frontend bug, not a user error.
-    """
+    """Raised when lowering creates an invalid schedule tree, which is a bug in the frontend."""
 
     pass
 
 
 def sdfg_expression(node: ast.expr) -> str:
-    """
-    Render a Python expression as source text with the semantics an SDFG gives it: a ``%`` in an SDFG is C's truncating
-    modulo, Python's is spelled ``PyMod``.
-    """
+    """Converts a Python expression to code for an SDFG, where ``%`` is the C operator and Python's is ``PyMod``."""
     text = astutils.unparse(node).strip()
     return astutils.unparse(ModuloConverter().visit(astutils.copy_tree(node))).strip() if "%" in text else text
 
@@ -79,12 +61,7 @@ def symbolic_expression(node: ast.expr) -> sympy.Basic:
     return symbolic.pystr_to_symbolic(sdfg_expression(node))
 
 
-#: Real module paths under which a registry-facing name is actually defined,
-#: rewritten to the shorter form used as replacement-registry keys (e.g. a
-#: callee resolved to its real module ``dace.frontend.python.wrappers.ndarray``
-#: normalizes to the registry key ``dace.ndarray``). Keyed by the real-module
-#: prefix (with a trailing dot) so a longest-match-first scan isn't needed --
-#: entries currently don't nest.
+#: Modules that define functions of the replacement registry, and the prefixes of the names in the registry
 _QUALNAME_MODULE_REWRITES = {
     "dace.frontend.python.wrappers.": "dace.",
     "dace.frontend.operations.": "dace.",
@@ -93,13 +70,10 @@ _QUALNAME_MODULE_REWRITES = {
 
 def normalize_qualname(name: str | None) -> str | None:
     """
-    Collapse a resolved qualified name to the registry-facing form used as
-    keys in :class:`~dace.frontend.common.op_repository.Replacements`.
+    Converts a qualified name to the form that :class:`~dace.frontend.common.op_repository.Replacements` uses.
 
     :param name: A qualified name, or None.
-    :return: ``name`` rewritten to its registry-facing form (unchanged if it
-             does not start with a known real-module prefix), or None if
-             ``name`` is None.
+    :return: The name in the registry, or the unchanged name if it is not in a known module.
     """
     if name is None:
         return None
@@ -111,19 +85,12 @@ def normalize_qualname(name: str | None) -> str | None:
 
 def registry_argument_value(value: Any) -> Any:
     """
-    A compile-time argument value in the form the replacement registry
-    expects, converting a symbol-free symbolic expression to the equivalent
-    Python number.
+    Converts symbolic expressions without symbols to Python numbers, which the replacement registry expects.
 
-    Compile-time arithmetic is evaluated symbolically, so a constant expression over closure values, such as
-    ``order + 1``, is a sympy number. The replacements only distinguish Python numbers and symbolic expressions.
+    Compile-time arithmetic such as ``order + 1`` creates such expressions.
 
-    Symbolic expressions with free symbols (real shape/bound quantities) pass
-    through untouched: those the registry does handle.
-
-    :param value: A compile-time value from the ``'constant'``/``'symbolic'``
-                  value domains.
-    :return: ``value``, or its Python-number equivalent.
+    :param value: A compile-time value.
+    :return: The number, or the unchanged value if it is something else.
     """
     if not isinstance(value, sympy.Basic) or value.free_symbols:
         return value

@@ -1,33 +1,15 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-The NumPy subscript model: one plan per subscript, built once.
+Model of NumPy subscripts.
 
-A NumPy subscript decides several things at the same time — which source axes
-survive, which collapse, where the advanced-indexing chunk lands, and where
-``newaxis`` inserts — and every one of them is a function of the *index forms*
-alone. Deriving them separately, as this frontend used to, means several
-parallel bookkeeping structures that have to be kept in lockstep by hand;
-that is what produced silently wrong result shapes when ``newaxis`` met an
-advanced index.
+:class:`IndexPlan` classifies each index of a subscript once (:class:`AxisKind`). Result shapes, subsets and map ranges
+are all created from :meth:`IndexPlan.result_layout`, so that they agree. The rules of NumPy are:
 
-:class:`IndexPlan` is that single derivation. It classifies each index slot
-once (:class:`AxisKind`), then answers every downstream question from the same
-:meth:`IndexPlan.result_layout`, so shapes, subsets and map ranges cannot
-disagree with each other by construction.
-
-NumPy's own rules, as implemented here (each verified against NumPy):
-
-- a *slice*-formed axis survives at its size, **including size 1**
-  (``A[0:1, :]`` is ``(1, 10)``, not ``(10,)``);
-- an *integer*-formed axis is dropped;
-- ``newaxis``/``None`` consumes no source axis and inserts a size-1 result axis;
-- ``Ellipsis`` expands in place to as many whole axes as are left over;
-- the advanced (array-valued) indices collapse into a single chunk whose shape
-  is the broadcast of the index arrays. The chunk stays where the indices are
-  when they form one run, and moves to the front when they are separated —
-  and only a **slice, Ellipsis or newaxis separates**, never an integer index
-  (``A[:, ind, 0, jnd]`` is ``(8, 3)``, whereas ``A[:, ind, :, jnd]`` is
-  ``(3, 8, 4)``).
+- A slice keeps its axis, including those of size 1 (``A[0:1, :]`` has the shape ``(1, 10)``). An integer removes it.
+- ``newaxis``/``None`` does not use an axis and inserts one of size 1. ``Ellipsis`` stands for all axes that remain.
+- The index arrays are replaced by one chunk of axes with their broadcast shape. The chunk is in the place of the
+  arrays, or at the front if a slice, ``Ellipsis`` or ``newaxis`` separates them: ``A[:, ind, 0, jnd]`` has the shape
+  ``(8, 3)``, but ``A[:, ind, :, jnd]`` has the shape ``(3, 8, 4)``.
 """
 
 import ast
@@ -81,13 +63,7 @@ def _is_ellipsis(element: ast.expr) -> bool:
 
 @dataclass(frozen=True)
 class IndexPlan:
-    """
-    The resolved per-axis meaning of one subscript.
-
-    Build with :func:`build_plan`, which returns ``None`` for an index that
-    cannot be modeled against the base rank (a malformed or not-yet-canonical
-    subscript); callers must then fall back rather than guess.
-    """
+    """The meaning of each index of a subscript, created by :func:`build_plan`."""
 
     slots: list[IndexSlot]
     ndim: int  #: Rank of the base container
@@ -100,16 +76,11 @@ class IndexPlan:
     @property
     def advanced_group(self) -> list[int]:
         """
-        The slot positions NumPy treats as one advanced-indexing group.
+        The positions of the slots that NumPy treats as one group of advanced indices.
 
-        An integer index JOINS the group whenever any array index is present:
-        NumPy broadcasts a scalar against the index arrays, so it is an
-        advanced index too. That is what makes ``A[:5, ind, jnd, ..., 1:3, 4]``
-        a *separated* group -- the trailing ``4`` belongs to it, and slices
-        stand between it and the arrays -- which moves the chunk to the front.
-
-        With no array index there is no group at all; ``A[0, 1]`` is ordinary
-        basic indexing and its axes simply drop.
+        If there are index arrays, integers belong to the group, as NumPy broadcasts them with the arrays. In
+        ``A[:5, ind, jnd, ..., 1:3, 4]``, the group is therefore separated by slices. Without index arrays, there is no
+        group.
         """
         arrays = [position for position, slot in enumerate(self.slots) if slot.kind is AxisKind.ADVANCED]
         if not arrays:
@@ -120,14 +91,9 @@ class IndexPlan:
     @property
     def separated(self) -> bool:
         """
-        Whether the advanced-indexing group is split apart, which moves the
-        chunk to the front of the result.
+        Whether the group of advanced indices is separated, which moves the chunk to the front of the result.
 
-        Only a slice, an ``Ellipsis`` (which expands to slices) or a
-        ``newaxis`` separates. An integer index between two index arrays does
-        not, being a member of the group rather than a break in it, so
-        ``A[:, ind, 0, jnd]`` is ``(8, 3)`` where ``A[:, ind, :, jnd]`` is
-        ``(3, 8, 4)``.
+        Slices, ``Ellipsis`` (which becomes slices) and ``newaxis`` separate the group. Integers are part of it.
         """
         group = self.advanced_group
         if len(group) < 2:
@@ -137,24 +103,13 @@ class IndexPlan:
         )
 
     def result_layout(self) -> list[ResultAxis]:
-        """
-        The result axes in order, with the advanced chunk as a single
-        :data:`CHUNK` entry standing for its whole broadcast rank.
-
-        This is the one derivation every consumer reads: result shape, result
-        subset, and map-range placement are all this list with a different
-        value substituted per entry.
-        """
+        """Returns the axes of the result in order. One :data:`CHUNK` entry stands for all axes of the index arrays."""
         group = self.advanced_group
         separated = self.separated
 
         entries: list[ResultAxis] = []
         for position, slot in enumerate(self.slots):
-            # The chunk is emitted once, in place at the head of the group, and
-            # only when the group is unbroken; otherwise it is prepended below.
-            # The head may be an integer slot, since integers are members of
-            # the group -- so this is checked before the slot kind, not inside
-            # the ADVANCED branch.
+            # The first slot of the group may be an integer, so check this before the kind of the slot
             if group and not separated and position == group[0]:
                 entries.append(ResultAxis(CHUNK))
             if slot.kind in (AxisKind.ADVANCED, AxisKind.DROP):
@@ -169,17 +124,11 @@ class IndexPlan:
 
     def place(self, per_axis: Sequence[Any], chunk: Sequence[Any] = (), newaxis: Any = 1) -> list[Any]:
         """
-        Lay a per-source-axis quantity out in result order.
+        Arranges values that exist for each source axis in the order of the result.
 
-        Every derived quantity goes through here, which is the point of this
-        class: a result shape, the subset written into it, and the strides of
-        the view binding it are the same layout with a different value
-        substituted, so they cannot disagree.
-
-        :param per_axis: One value per SOURCE axis.
-        :param chunk: The values contributed by the advanced-index chunk
-                      (its broadcast shape, or the matching map ranges).
-        :param newaxis: The value an inserted size-1 axis contributes.
+        :param per_axis: One value for each source axis.
+        :param chunk: The values for the axes of the index arrays, e.g., their broadcast shape.
+        :param newaxis: The value for inserted axes.
         """
         result: list[Any] = []
         for entry in self.result_layout():
@@ -193,36 +142,25 @@ class IndexPlan:
 
     def result_shape(self, sizes: Sequence[Any], chunk_shape: Sequence[Any] = ()) -> list[Any]:
         """
-        The NumPy result shape.
+        Returns the shape of the result.
 
-        :param sizes: Per source axis, the extent the subset selects.
-        :param chunk_shape: The broadcast shape of the index arrays; unused
-                            when the subscript has no advanced index.
+        :param sizes: The size that the subset selects for each source axis.
+        :param chunk_shape: The broadcast shape of the index arrays, if there are any.
         """
         return self.place(sizes, chunk_shape, newaxis=1)
 
 
 def index_slots(slice_node: ast.expr) -> list[ast.expr]:
-    """
-    The per-dimension elements of a subscript index, as a flat list.
-
-    The one place the "is this a tuple index or a single one" question is
-    answered: every consumer that classifies, substitutes or counts index
-    elements reads this, so they cannot disagree about what a slot is.
-    """
+    """Returns the elements of a subscript index as a list, which has one element if the index is not a tuple."""
     return list(slice_node.elts) if isinstance(slice_node, ast.Tuple) else [slice_node]
 
 
 def substitute_slots(node: ast.Subscript, replacements: dict[int, ast.expr]) -> ast.Subscript:
     """
-    Replace whole index slots of a subscript, addressed by POSITION.
+    Replaces the elements of a subscript index at the given positions.
 
-    Positional replacement is what makes the two rewrites that feed the shared
-    memlet parser -- inference's typing placeholders and lowering's
-    materialized index containers -- exact. Both previously matched on
-    ``astutils.unparse`` of the element and walked the whole index looking for
-    that text, which replaces any nested occurrence as readily as the slot
-    itself and cannot distinguish two slots that happen to unparse alike.
+    :param node: The subscript, which does not change.
+    :param replacements: The new elements by position.
     """
     if not replacements:
         return node
@@ -239,25 +177,14 @@ def substitute_slots(node: ast.Subscript, replacements: dict[int, ast.expr]) -> 
 
 def array_index_slots(slice_node: ast.expr, describe: Callable[[ast.expr], Any | None]) -> dict[int, Any]:
     """
-    The index slots holding an array-valued *expression*, with whatever
-    ``describe`` reports about each.
+    Finds the elements of an index that are expressions with an array as a result, such as ``ind[0]`` or ``ind + 1``.
 
-    This is the single classification both stages share. The shared memlet
-    parser recognizes an advanced (array-valued) index only when it is spelled
-    as a bare name it can look up; written any other way -- ``A[ind[0]]``,
-    ``A[2:4, ind[1], 3]``, ``A[ind + 1]`` -- the index becomes an applied
-    symbolic function and the access types as a single ELEMENT, which is a
-    wrong shape rather than a refusal. Both inference (which substitutes a
-    typing placeholder) and lowering (which substitutes a materialized
-    container) therefore have to find these slots, and they must agree
-    exactly; deriving the answer twice is what let them drift.
+    The memlet parser only recognizes index arrays that are names, and would treat others as the index of a single
+    element. Inference and lowering therefore replace these elements, and must find the same ones.
 
-    Slices, bare names and constants are skipped: a slice is not an index
-    array, and a name or constant is already a spelling the parser accepts.
-
-    :param describe: Reports an array-valued index's descriptor, or None for
-                     anything that does not index as an array (a scalar, a
-                     symbol, an untypable expression).
+    :param slice_node: The index of the subscript.
+    :param describe: Returns a description of an expression if it is an index array, or None.
+    :return: The descriptions by position in the index.
     """
     described: dict[int, Any] = {}
     for position, element in enumerate(index_slots(slice_node)):
@@ -273,26 +200,16 @@ def reverse_normalized(
     node: ast.Subscript, shape: Sequence[Any], constant_of: Callable[[ast.expr | None], int | None]
 ) -> tuple[ast.Subscript, frozenset[int]]:
     """
-    Rewrite each negative-step slice into the equivalent FORWARD slice,
-    reporting which axes are then traversed in reverse.
+    Rewrites each slice with a negative step into the forward slice of the same elements, and returns the reversed axes.
 
-    The shared memlet parser applies forward-slice conventions unconditionally
-    -- ``A[::-1]`` comes back as ``(0, 19, -1)`` and ``A[10:2:-1]`` as
-    ``(10, 1, -1)`` -- so its ranges are unusable for a negative step: one has
-    a negative extent, the other the wrong element count. Rewriting first hands
-    it a range it computes correctly, and the *direction* travels separately
-    (``DataAccess.reversed_axes``) to the one place it matters: forming the
-    index, which then walks the axis from the top down.
+    The memlet parser and memlet subsets do not support negative steps, so the direction is stored separately
+    (``DataAccess.reversed_axes``). Steps that are unknown at compile time do not change.
 
-    A memlet subset cannot express a reversal, which is why this is not a
-    subset property. Only slices with a compile-time negative step are
-    rewritten; a step that is not a compile-time negative number is returned
-    unchanged, since nothing here claims to know its direction.
-
-    :param constant_of: Resolves an index expression to a compile-time integer.
-    :return: The rewritten subscript and the source axes now read in reverse.
-    :raises InvalidSubscript: If a negative-step slice has a bound this cannot
-                             evaluate, so its element count is unknown.
+    :param node: The subscript.
+    :param shape: The shape of the container.
+    :param constant_of: Evaluates an index expression to a compile-time integer, or returns None.
+    :return: The new subscript and the source axes that are read in reverse.
+    :raises InvalidSubscript: If the bounds of a slice with a negative step are unknown.
     """
     ndim = len(shape)
     elements = index_slots(node.slice)
@@ -305,20 +222,15 @@ def reverse_normalized(
         if _is_newaxis(element):
             continue  # Consumes no source axis
         if _is_ellipsis(element):
-            axis += ndim - explicit  # Stands for however many whole axes are left
+            axis += ndim - explicit  # Stands for all axes that remain
             continue
         if isinstance(element, ast.Slice) and axis < ndim:
             step = constant_of(element.step) if element.step is not None else None
             if step is not None and step < 0:
                 forward = _forward_slice(element, step, shape[axis], constant_of)
                 if forward is None:
-                    # Left alone, the shared memlet parser applies FORWARD
-                    # conventions to it and returns a range with the wrong
-                    # element count -- from which an elementwise copy took the
-                    # destination's extent as authoritative and walked the
-                    # source down from a start nothing had checked, reading off
-                    # the end of the array. Refuse instead: a slice whose
-                    # element count is unknown cannot be lowered correctly.
+                    # The memlet parser would compute a wrong size for the original slice, which leads to accesses out
+                    # of bounds
                     raise InvalidSubscript(
                         None,
                         element,
@@ -340,13 +252,9 @@ def _forward_slice(
     element: ast.Slice, step: int, extent: Any, constant_of: Callable[[ast.expr | None], int | None]
 ) -> ast.Slice | None:
     """
-    The forward slice selecting the same elements as a negative-step slice.
+    Creates the forward slice that selects the same elements as a slice with a negative step.
 
-    Follows Python's own defaults for a negative step: an omitted start is the
-    last element, an omitted stop is one before the first. Returns None when a
-    needed bound or the axis extent is not a compile-time integer, since the
-    element count -- and hence the forward start -- cannot be derived without
-    them.
+    :return: The slice, or None if it is empty or if a necessary bound or size is not a compile-time integer.
     """
     try:
         length = int(extent)
@@ -356,13 +264,11 @@ def _forward_slice(
     lower = constant_of(element.lower) if element.lower is not None else None
     upper = constant_of(element.upper) if element.upper is not None else None
     if (element.lower is not None and lower is None) or (element.upper is not None and upper is None):
-        return None  # A symbolic bound gives no element count
+        return None  # The number of elements is unknown
 
-    # Python resolves an omitted bound, a negative bound (counted from the end)
-    # and an over-large start (clamped) against the axis length, so each of
-    # those needs a concrete extent. Note that an EXPLICIT ``-1`` is the last
-    # element, not the "one before the first" sentinel an omitted stop means:
-    # ``a[7:-1:-2]`` on eight elements is empty, where ``a[7::-2]`` is four.
+    # Omitted bounds, negative bounds, and a start after the end all depend on the length. An omitted stop is before the
+    # first element, whereas an explicit ``-1`` is the last element: ``a[7:-1:-2]`` is empty for eight elements,
+    # ``a[7::-2]`` is not.
     if length is None:
         if lower is None or upper is None or lower < 0 or upper < 0:
             return None
@@ -381,29 +287,12 @@ def _forward_slice(
 
 
 def whole_container_plan(ndim: int) -> IndexPlan:
-    """
-    The plan of an access with no subscript at all: every axis survives.
-
-    Distinct from ``plan=None``, which means "could not be modeled" and makes
-    consumers fall back to squeezing. A whole-container read of a
-    ``(1, 10)`` array is ``(1, 10)`` in NumPy, not ``(10,)``.
-    """
+    """Creates the plan of an access without a subscript, which keeps every axis, including those of size 1."""
     return IndexPlan(slots=[IndexSlot(AxisKind.KEEP, axis) for axis in range(ndim)], ndim=ndim)
 
 
 def _is_slice_valued(element: ast.expr) -> bool:
-    """
-    Whether an index element selects a RANGE of an axis rather than one
-    position -- the distinction between an axis that survives into the result
-    shape and one that is dropped.
-
-    Two spellings mean the same thing: the syntactic ``a[1:10:2]``, and a
-    ``slice`` object, which preprocessing embeds as a constant when it comes
-    from a ``dace.compiletime`` argument or a resolved attribute
-    (``self.kslice``). Reading only the first classified the second as an
-    integer index, so the axis was dropped and an elementwise write over it
-    collapsed to a single scalar tasklet.
-    """
+    """Whether an index element is a slice and keeps its axis. Constants can also contain ``slice`` objects."""
     if isinstance(element, ast.Slice):
         return True
     return isinstance(element, ast.Constant) and isinstance(element.value, slice)
@@ -411,20 +300,17 @@ def _is_slice_valued(element: ast.expr) -> bool:
 
 def build_plan(slice_node: ast.expr, ndim: int, advanced_axes: frozenset[int] = frozenset()) -> IndexPlan | None:
     """
-    Classify a subscript's index against the base rank.
+    Classifies the index of a subscript.
 
     :param slice_node: The canonical ``ast.Subscript.slice``.
-    :param ndim: Rank of the base container.
-    :param advanced_axes: Source axes indexed by an array, as the shared memlet
-                          parser reports them (``MemletExpr.arrdims`` keys).
-    :return: The plan, or None when the index cannot be modeled against
-             ``ndim`` (more elements than axes, or several ``Ellipsis``) --
-             callers must fall back rather than guess a shape.
+    :param ndim: The number of dimensions of the container.
+    :param advanced_axes: The source axes that are indexed by an array (the keys of ``MemletExpr.arrdims``).
+    :return: The plan, or None if the index is not valid for ``ndim`` (too many elements or several ``Ellipsis``). The
+        caller must not guess a shape in this case.
     """
     raw = index_slots(slice_node)
 
-    # ``newaxis`` consumes no source axis, so it plays no part in matching the
-    # element count against the rank.
+    # ``newaxis`` does not use a source axis
     consuming = [element for element in raw if not _is_newaxis(element)]
     ellipses = [element for element in consuming if _is_ellipsis(element)]
     if len(ellipses) > 1:
@@ -455,7 +341,7 @@ def build_plan(slice_node: ast.expr, ndim: int, advanced_axes: frozenset[int] = 
         else:
             consume(is_slice=_is_slice_valued(element))
 
-    # Dimensions the subscript never mentions stay whole.
+    # Dimensions without an index stay whole
     while axis < ndim:
         consume(is_slice=True)
 

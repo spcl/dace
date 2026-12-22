@@ -1,18 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Compile-time value domain for the next-generation Python frontend.
+Python sequences that are known at compile time.
 
-Native Python containers (lists, tuples) are not data containers: they are
-*static values* tracked in the binding layer. Operations on them follow Python
-semantics and are evaluated at parse time (concatenation, repetition,
-indexing, slicing) without emitting tree nodes. A static value only touches
-the dataflow world when it is materialized — e.g., used as an operand of an
-array operation or passed to a library call — at which point it becomes a
-constant container.
-
-Static sequences store their elements as canonical *atom ASTs*, so elements
-may be compile-time constants, symbolic expressions, or references to runtime
-data (the ANF pass guarantees element expressions are pre-flattened).
+Lists and tuples are not containers. Operations on them (concatenation, repetition, indexing, and slicing) are evaluated
+by the frontend, and they are only stored in a container if an array operation or library function uses them. The
+elements are canonical atoms, which can also refer to data that is only known at runtime.
 """
 
 import ast
@@ -29,9 +21,7 @@ from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 
 @dataclass
 class StaticSequence:
-    """
-    A compile-time Python sequence (list or tuple) of canonical atom ASTs.
-    """
+    """A list or tuple whose elements are canonical atoms."""
 
     elements: list[ast.expr] = field(default_factory=list)
     kind: str = "list"  #: ``'list'`` or ``'tuple'``
@@ -57,7 +47,7 @@ class StaticSequence:
         return StaticSequence(elements=self.elements[slice(lower, upper, step)], kind=self.kind)
 
 
-#: Resolves a canonical atom AST to a compile-time int, or None.
+#: Evaluates a canonical atom to a compile-time integer, or returns None.
 ConstantResolver = Callable[[ast.expr], int | None]
 
 
@@ -65,13 +55,13 @@ def fold_subscript(
     sequence: StaticSequence, node: ast.Subscript, constant_of: ConstantResolver
 ) -> ast.expr | StaticSequence:
     """
-    Apply Python subscript semantics to a static sequence at compile time.
+    Evaluates a subscript of a sequence.
 
-    :param sequence: The static sequence being indexed.
-    :param node: The canonical subscript AST.
-    :param constant_of: Resolver from atom ASTs to compile-time integers.
-    :return: The selected element AST (integer index) or a sliced sequence.
-    :raises UnsupportedFeatureError: If the index is not a compile-time value.
+    :param sequence: The sequence.
+    :param node: The canonical subscript.
+    :param constant_of: Evaluates an atom to a compile-time integer, or returns None.
+    :return: The selected element, or a sequence for slices.
+    :raises UnsupportedFeatureError: If the index is out of range or not known at compile time.
     """
     index_node = node.slice
     if isinstance(index_node, ast.Slice):
@@ -106,10 +96,9 @@ def fold_binop(
     node: ast.BinOp, left: StaticSequence | None, right: StaticSequence | None, constant_of: ConstantResolver
 ) -> StaticSequence:
     """
-    Apply Python operator semantics to static sequence operands at compile
-    time: ``+`` concatenates, ``*`` repeats.
+    Evaluates the concatenation (``+``) or repetition (``*``) of sequences.
 
-    :raises UnsupportedFeatureError: For any other operator or operand mix.
+    :raises UnsupportedFeatureError: If the operator or the operands are not supported.
     """
     if isinstance(node.op, ast.Add) and left is not None and right is not None:
         return left.concat(right)

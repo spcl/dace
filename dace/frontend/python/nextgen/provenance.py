@@ -1,30 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Provenance of generated names: recovering what the user actually wrote.
+Finds the source code that generated names stand for, to use it in messages.
 
-Canonicalization converts expressions to A-normal form, hoisting every compound
-subexpression into a fresh single-assignment temporary (``return A[A > 15]``
-becomes ``__anf0 = A > 15; __anf1 = A[__anf0]; return __anf1``). By the time a
-lowering rule refuses something, the expression it holds is therefore a
-generated name with no visible relation to the program text, and unparsing it
-names the temporary rather than the user's expression.
+Canonicalization assigns subexpressions to temporaries: ``return A[A > 15]`` becomes
+``__anf0 = A > 15; __anf1 = A[__anf0]; return __anf1``. This module records the expression of each temporary, and
+replaces temporaries recursively to obtain the original expression.
 
-This module records, at the moment of the hoist, the expression each temporary
-replaced, and resolves a *chain* of such records back into source text for
-diagnostics. Resolution is transitive on purpose: a temporary's recorded
-expression is the already-flattened one (``A[__anf0]``), so only substituting
-the inner records back in yields text the user recognizes (``A[A > 15]``).
-Substitution happens on the AST rather than on strings, so the rendered text is
-parenthesized correctly.
-
-The record lives **on the AST node** the hoist produced, which is what makes it
-survive everything the frontend does with the tree afterwards — including the
-per-call-site deep copy of an inlined callee's body, where a name-keyed map
-built by the caller's canonicalization would answer with the wrong expression.
-Diagnostics that hold only a container name and no node read a name-keyed map
-instead (:attr:`ProgramContext.expression_sources`), which lowering fills from
-these same records as it walks the statements (see
-:func:`adopt_statement_source`), so its entries are always the ones in scope.
+The expressions are stored on the AST nodes, because the names of temporaries are only unique within a function. For
+messages about containers, :attr:`ProgramContext.expression_sources` contains the expressions by name.
 """
 
 import ast
@@ -32,15 +15,10 @@ from collections.abc import Mapping, MutableMapping
 
 from dace.frontend.python import astutils
 
-#: Attribute under which a hoisted expression is recorded, both on the ``Name``
-#: node substituted for it and on the target of the assignment that binds the
-#: temporary.
+#: Attribute that stores the expression of a temporary, on its ``Name`` nodes including the assignment target
 EXPRESSION_SOURCE_ATTRIBUTE = "dace_expression_source"
 
-#: Maximum number of nested temporaries substituted while describing an
-#: expression. A-normal form is single-assignment and a record can only mention
-#: earlier temporaries, so the chain always terminates; the bound only keeps a
-#: pathological program's diagnostic from expanding without limit.
+#: Maximum depth of nested temporaries in a description, which limits its length
 _MAX_RESOLUTION_DEPTH = 16
 
 #: Maximum number of characters of a described statement.
@@ -49,14 +27,11 @@ _MAX_DESCRIPTION = 120
 
 def record_expression_source(expression: ast.expr, *nodes: ast.AST) -> ast.expr:
     """
-    Record the expression that a generated temporary replaced.
+    Records the expression that a generated temporary replaces.
 
-    :param expression: The expression that was hoisted into the temporary.
-    :param nodes: The nodes standing for it — the ``Name`` substituted for the
-                  expression, and the target of the assignment binding it.
-    :return: The snapshot stored on the nodes — a copy, so later passes that
-             rewrite the hoisted assignment in place cannot alter what a
-             diagnostic reports.
+    :param expression: The expression.
+    :param nodes: The nodes that refer to the temporary.
+    :return: The copy of the expression that is stored on the nodes. Later changes to the expression do not affect it.
     """
     snapshot = astutils.copy_tree(expression)
     for node in nodes:
@@ -66,16 +41,12 @@ def record_expression_source(expression: ast.expr, *nodes: ast.AST) -> ast.expr:
 
 def adopt_statement_source(statement: ast.stmt, sources: MutableMapping[str, ast.AST]) -> None:
     """
-    Record the provenance a statement carries in a name-keyed map, for the
-    diagnostics that hold a container name rather than an AST node.
+    Copies the recorded expression of a statement to a dictionary, for messages about containers.
 
-    Called as each statement is lowered, so the map only ever holds the
-    temporaries of the function body being lowered — an inlined callee's
-    ``__anf0`` never answers for its caller's.
+    This runs when the statement is lowered, so that the entries refer to the function that is currently lowered.
 
-    :param statement: The canonical statement about to be lowered.
-    :param sources: The map to fill, usually
-                    :attr:`ProgramContext.expression_sources`.
+    :param statement: The canonical statement.
+    :param sources: The dictionary to update, usually :attr:`ProgramContext.expression_sources`.
     """
     if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
         return
@@ -87,16 +58,11 @@ def adopt_statement_source(statement: ast.stmt, sources: MutableMapping[str, ast
 
 def describe_expression(value: ast.AST | str, sources: Mapping[str, ast.AST] | None = None) -> str:
     """
-    Render an expression (or a container name) as the source text it came from,
-    resolving generated temporaries back to what the user wrote.
+    Returns the source code of an expression or container, in which generated temporaries are replaced.
 
-    Falls back to the plain unparse (or to the name itself) when nothing was
-    recorded, so this is always safe to call in an error path.
-
-    :param value: An expression node, or the name of a container.
-    :param sources: Recorded expression sources by generated name, usually
-                    :attr:`ProgramContext.expression_sources`.
-    :return: Single-line source text describing the expression.
+    :param value: An expression, or the name of a container.
+    :param sources: Recorded expressions by generated name, usually :attr:`ProgramContext.expression_sources`.
+    :return: The source code, or the unchanged expression or name if nothing was recorded.
     """
     recorded = sources or {}
     if isinstance(value, str):
@@ -107,9 +73,7 @@ def describe_expression(value: ast.AST | str, sources: Mapping[str, ast.AST] | N
         node = value
     resolved = _Substituter(recorded, _MAX_RESOLUTION_DEPTH).visit(astutils.copy_tree(node))
     try:
-        # ``ast.unparse`` rather than ``astutils.unparse``: this text is read by
-        # a person, and the latter fully parenthesizes every operator
-        # (``A[(A > 15)]``). Falls back to it for anything it cannot render.
+        # ``astutils.unparse`` adds parentheses around every operator, which is harder to read
         return ast.unparse(resolved).strip()
     except Exception:
         return astutils.unparse(resolved).strip()
@@ -134,13 +98,7 @@ def describe_statement(statement: ast.stmt, sources: Mapping[str, ast.AST] | Non
 
 
 class _Substituter(ast.NodeTransformer):
-    """
-    Rewrites a copied expression into the source text it came from: generated
-    temporaries become the expressions they replaced, and a global that
-    preprocessing resolved to the object itself becomes the name it was written
-    under again (otherwise a nested ``@dace.program`` call unparses as the
-    ``repr`` of a ``DaceProgram``).
-    """
+    """Replaces generated temporaries by their expressions, and objects that preprocessing embedded by their names."""
 
     def __init__(self, sources: Mapping[str, ast.AST], depth: int):
         self.sources = sources
@@ -161,14 +119,9 @@ class _Substituter(ast.NodeTransformer):
 
     def visit_Constant(self, node: ast.Constant) -> ast.AST:
         if isinstance(node.value, (bool, int, float, complex, str, bytes, type(None))):
-            return node  # An ordinary literal, which renders as itself
-        # An object preprocessing resolved and embedded (a nested
-        # ``@dace.program``, a module, a constant global), whose ``repr`` is no
-        # use in a message. ``qualname`` records the source it came from --
-        # for a resolved callee, the whole call text ("selector(A)"), whose
-        # head is the name it was written under. The object's own name is the
-        # last resort: a nested program renamed by its module ends up under a
-        # name the program text never mentions.
+            return node  # Literal
+        # For embedded objects, ``qualname`` is the source code, which is the whole call for functions (``f(A)``). The
+        # name of the object itself is less useful, as it may not appear in the program.
         qualname = getattr(node, "qualname", None)
         candidates = [qualname.split("(", 1)[0]] if isinstance(qualname, str) else []
         candidates += [getattr(node.value, "__name__", None), getattr(node.value, "name", None)]

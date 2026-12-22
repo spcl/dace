@@ -1,24 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Pipeline driver for the next-generation Python frontend.
+Canonicalization pipeline of the next-generation Python frontend, which has the following stages:
 
-The frontend is organized as a sequence of stages with explicit, checkable
-contracts:
+1. **Canonicalization** reduces the preprocessed AST to the Canonical Python AST (CPA). Statements that cannot be
+   reduced become ``OpaqueStmt`` with their inputs and outputs.
+2. **Semantic binding** determines the containers, symbols and types that names refer to, when lowering needs them.
+3. **Lowering** applies one rule to each statement, which emits schedule tree nodes.
+4. **Verification** checks the resulting tree.
 
-1. **Closure acquisition**: resolve globals/closure and preprocess the source
-   AST (reuses :mod:`dace.frontend.python.preprocessing`).
-2. **Canonicalization**: AST-to-AST passes that reduce the program to the
-   Canonical Python AST (CPA) subset. This stage is *total*: any statement
-   that cannot be canonicalized becomes an explicit ``OpaqueStmt`` marker with
-   precomputed input/output sets.
-3. **Lowering**: a rule registry maps each CPA statement type to exactly one
-   lowering rule that emits frontend-legal schedule tree nodes through a
-   closed emitter.
-4. **Verification**: structural invariants of the resulting tree are checked.
-
-Each canonicalization pass implements :class:`CanonicalPass`. The pipeline
-optionally verifies the CPA contract after every pass (debug mode) and always
-verifies it once at the end of the stage.
+The canonical form is verified once, after all canonicalization passes.
 """
 
 import ast
@@ -29,9 +19,9 @@ from dace.frontend.python.nextgen.canonical.cpa import ExplicitConsume, verify_c
 
 @runtime_checkable
 class CanonicalPass(Protocol):
-    """A single AST-to-AST normalization pass."""
+    """A transformation of the AST."""
 
-    #: Human-readable pass name for diagnostics.
+    #: Name of the pass, for diagnostics.
     name: str
 
     def apply(self, tree: ast.FunctionDef, context: "PipelineContext") -> ast.FunctionDef:
@@ -40,44 +30,36 @@ class CanonicalPass(Protocol):
 
 
 class PipelineContext:
-    """
-    Read-only information shared by canonicalization passes: the program name,
-    source filename, resolved globals, and known argument descriptors.
-    """
+    """Information that all canonicalization passes share."""
 
     def __init__(self, name: str, filename: str, global_vars: dict, argtypes: dict):
         self.name = name
         self.filename = filename
         self.global_vars = global_vars
         self.argtypes = argtypes
-        #: Fresh-name counter shared across passes so generated temporaries never collide.
+        #: Number of generated names, which makes names unique across passes
         self._name_counter = 0
 
     def fresh_name(self, prefix: str = "__tmp") -> str:
-        """Allocate a program-unique generated name."""
+        """Creates a name that is unique in the program."""
         result = f"{prefix}{self._name_counter}"
         self._name_counter += 1
         return result
 
 
 class CanonicalizationPipeline:
-    """Runs canonicalization passes in order and enforces the CPA postcondition."""
+    """Runs canonicalization passes in order, and checks that the result is canonical."""
 
     def __init__(self, passes: list[CanonicalPass], debug: bool = False):
         """
-        :param passes: Ordered list of AST normalization passes.
-        :param debug: If True, verifies the CPA contract after each pass rather
-                      than only at the end of the stage. Intermediate passes
-                      are allowed to see non-canonical input, so per-pass
-                      verification only checks well-formedness, not the full
-                      CPA subset.
+        :param passes: The passes in order.
+        :param debug: If True, updates the source locations of the AST after each pass.
         """
         self.passes = passes
         self.debug = debug
 
     def run(self, tree: ast.FunctionDef, context: PipelineContext) -> ast.FunctionDef:
-        # Progress appears only for pathologically long canonicalizations
-        # (threshold- and config-gated; invisible otherwise).
+        # The progress bar only appears for long programs
         from dace.cli.progress import optional_progressbar
 
         for pass_object in optional_progressbar(

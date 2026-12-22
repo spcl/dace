@@ -2,17 +2,9 @@
 """
 Lowering rules for canonical ``return`` statements.
 
-Return values are materialized into the conventional non-transient
-``__return`` containers (``__return_<index>`` for tuples), followed by an
-explicit :class:`ReturnNode` naming them.
-
-Inside an inlined nested ``@dace.program``
-(:attr:`ProgramContext.return_prefix` is non-empty), return containers are
-prefixed transients instead and their names are recorded in
-:attr:`ProgramContext.return_names` for the call rule to bind. The
-:class:`ReturnNode` is emitted uniformly; inside a
-:class:`FunctionCallScope` it means "exit the inlined callee", and the call
-rule strips a trailing one (a tail return falls off the scope end).
+Return values are stored in containers named ``__return``, or ``__return_<index>`` for tuples, followed by a
+:class:`ReturnNode`. In an inlined ``@dace.program``, the containers are transients whose names start with
+:attr:`ProgramContext.return_prefix`, and the call rule reads them from :attr:`ProgramContext.return_names`.
 """
 
 import ast
@@ -39,11 +31,7 @@ def lower_return(statement: ast.Return, state: LoweringState) -> None:
         state.emitter.emit(tn.ReturnNode())
         return
 
-    # Indexed ``__return_<i>`` containers are what tells the calling convention
-    # to hand back a tuple, so the choice follows the SYNTAX of the returned
-    # expression rather than how many values it has: ``return (x, )`` returns a
-    # one-element tuple in Python, and naming its single value ``__return``
-    # would flatten it to a bare array.
+    # Containers with an index make the program return a tuple, even if it has one element (``return (x, )``)
     is_tuple = isinstance(statement.value, (ast.Tuple, ast.List))
     values = statement.value.elts if is_tuple else [statement.value]
     if isinstance(statement.value, ast.Name):
@@ -65,31 +53,10 @@ def lower_return(statement: ast.Return, state: LoweringState) -> None:
 
 def _reject_deferred_size(shape, value: ast.expr, statement: ast.Return, state: LoweringState) -> None:
     """
-    Refuse to return a container whose size is only known while the program
-    runs -- the result of a boolean-mask gather (``B = A[mask]``), or a shape
-    the program computed from data (``np.zeros((counts[0] + 1, ))``, whose size
-    is read back into a symbol by ``call_dispatch._promote_scalar_arguments``).
+    Raises an error if the size of a return value is only known while the program runs, as for ``B = A[mask]``.
 
-    A compiled SDFG's calling convention needs every argument's memory --
-    including the return value's -- to exist before the call, so a size
-    computed mid-call cannot cross the boundary however it is produced. That is
-    a property of the boundary, not of the producer: the same container is
-    fully usable inside the program (``np.sum(A[mask])`` lowers and runs).
-
-    Raised as a hard :class:`DaceSyntaxError` rather than an
-    :class:`UnsupportedFeatureError`, deliberately: the usual degradation to a
-    Python callback cannot help here either, since the callback would still
-    have to write a ``__return`` of a size the caller could not allocate. What
-    this replaces is a ``TypeError`` about an unevaluatable shape, raised from
-    the runtime argument marshalling long after any connection to the source
-    was lost. Supporting the form needs a count-then-fill two-kernel dispatch,
-    which is future work.
-
-    Both halves of the message are stated in the user's terms: the returned
-    expression through :meth:`ProgramContext.describe_expression` (after
-    A-normal form the node here is usually a generated ``__anf`` temporary),
-    and the size through the description recorded with the deferred symbol
-    (its generated name says nothing to a reader).
+    The caller of a compiled program allocates the return value before the call. A callback would have the same problem,
+    so this is a :class:`DaceSyntaxError` instead of an unsupported feature.
     """
     deferred = sorted(
         {
@@ -115,17 +82,8 @@ def _reject_deferred_size(shape, value: ast.expr, statement: ast.Return, state: 
 
 def _reject_disagreeing_shape(return_name: str, shape, value: ast.expr, statement: ast.Return, state: LoweringState):
     """
-    Refuse a second ``return`` that hands back a different shape from the first
-    (``if c: return <20 elements>`` against ``else: return <30 elements>``).
-
-    A compiled program has ONE return container, and its caller allocates the
-    memory before the call -- so a size chosen at run time has nowhere to live.
-    Without this the later ``return`` simply copied its own extent into the
-    container the first one sized, writing past the end of it.
-
-    Raised as :class:`~dace.frontend.python.common.DaceSyntaxError`, the class
-    the stable frontend raises for the same program and the one callers already
-    catch, rather than this frontend's own hierarchy.
+    Raises an error if a ``return`` statement has a different shape than an earlier one, since the caller allocates one
+    container before the call and a larger value would be written out of bounds.
     """
     existing = state.context.containers.get(return_name)
     if existing is None or list(existing.shape) == list(shape):
@@ -248,7 +206,7 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
         # The type hint of the program defines a scalar, but programs can only return arrays
         state.context.containers[return_name] = data.Array(hinted.dtype, [1])
 
-    # Compile-time Python sequences materialize as constant containers first
+    # Compile-time sequences are stored in a constant container first
     if isinstance(value, ast.Name):
         sequence = state.context.static_value_of(value.id)
         if sequence is not None:
@@ -257,8 +215,7 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
             access = static_values.materialize(sequence, state)
             value = ast.copy_location(ast.Name(id=access.container, ctx=ast.Load()), value)
 
-    # Top-level returns are non-transient program outputs; inlined-callee
-    # returns are internal temporaries.
+    # The results of inlined functions are internal, as opposed to those of the program
     transient = bool(state.context.return_prefix)
 
     access = None
@@ -267,10 +224,7 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
     elif isinstance(value, ast.Attribute):
         access = resolve_access(value, state) or replacement_calls.read_attribute(value, state)
     if access is not None:
-        # The returned container takes the access's NumPy result shape, so a
-        # size-1 dimension the subscript asked for survives (``return A[0:1]``
-        # hands back shape (1, N), as NumPy does) and a ``newaxis`` is not
-        # dropped on the way out.
+        # As in NumPy, ``A[0:1]`` keeps its dimension of size 1
         shape = access.numpy_shape or [1]
         if not transient:
             _reject_deferred_size(shape, value, statement, state)
@@ -283,9 +237,7 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
             elif transient and not access.numpy_shape:
                 descriptor = data.Scalar(source.dtype)
             elif isinstance(source, data.Array) and list(source.shape) == list(shape):
-                # A whole-array return keeps the source's LAYOUT: ``return A``
-                # hands back A itself in Python, strides included, so a
-                # default-layout copy would change what the caller observes.
+                # Returning an array in Python returns the same object, so keep its strides
                 descriptor = data.Array(source.dtype, shape, strides=list(source.strides))
             else:
                 descriptor = data.Array(access.descriptor.dtype, shape)
@@ -303,13 +255,7 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
 
     inferred = state.inference.infer(value)
     if inferred.is_data:
-        # A DATA-valued expression that is not a plain access: ``return -A``,
-        # since ``UnaryOp(op, atom)`` is a canonical atom and nothing hoisted
-        # it out of the return. The scalar tasklet below would type the result
-        # (1,) whatever the operand's shape and leave ``A`` in the code as a
-        # bare name -- a raw pointer where the tasklet expects an element.
-        # Compute it into the return container instead, which is exactly what
-        # the equivalent ``C = -A; return C`` already does.
+        # An expression such as ``return -A``, which is canonical. The tasklet below only supports scalar values.
         source = inferred.descriptor
         shape = list(source.shape) if isinstance(source, data.Array) else [1]
         if not transient:
@@ -335,10 +281,7 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
     _reject_disagreeing_shape(return_name, [1], value, statement, state)
     _set_common_type(return_name, dtype, value, statement, state)
     if return_name not in state.context.containers:
-        # An inlined callee's ``-> dtype`` annotation names the type it hands
-        # back, over the one inferred from the returned expression: ``return 5``
-        # under ``-> dace.int32`` is an int32, not the literal's own type. The
-        # tasklet below performs the conversion.
+        # The declared return type of an inlined function takes precedence over the type of the value (``return 5``)
         dtype = state.context.return_dtype or dtype
         descriptor = data.Scalar(dtype) if transient else data.Array(dtype, [1])
         return_name = _add_return_container(return_name, descriptor, state)

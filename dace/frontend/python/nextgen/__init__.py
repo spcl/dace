@@ -1,10 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Next-generation Python frontend: lowers preprocessed ``@dace.program`` ASTs to
-verified schedule trees through a staged pipeline (canonicalization, semantic
-binding, rule-driven lowering, verification).
-
-See :mod:`dace.frontend.python.nextgen.pipeline` for the stage contracts.
+Next-generation Python frontend, which lowers preprocessed ``@dace.program`` ASTs to verified schedule trees. See
+:mod:`dace.frontend.python.nextgen.pipeline` for the stages.
 """
 
 import ast
@@ -43,7 +40,7 @@ from dace.frontend.python.nextgen.semantics.context import (
 )
 from dace.frontend.python.nextgen.verify import verify_tree
 
-# Importing the rule modules registers all lowering rules.
+# Registers the lowering rules
 from dace.frontend.python.nextgen.lowering import rules  # noqa: F401
 
 
@@ -61,38 +58,29 @@ def build_schedule_tree(
     debug: bool = False,
 ) -> tn.ScheduleTreeRoot:
     """
-    Build a verified schedule tree from a preprocessed Python program AST.
+    Builds a verified schedule tree from a preprocessed Python program.
 
     :param name: Program name.
     :param parsed_ast: Preprocessed program AST and metadata.
-    :param argtypes: Mapping from argument names to data descriptors. The
-                     descriptors are registered in the resulting tree's
-                     repository by reference (not cloned).
+    :param argtypes: Mapping from argument names to data descriptors, which the tree uses without copying them.
     :param constants: Compile-time constants as (descriptor, value) tuples.
-    :param callback_mapping: Mapping from callback symbol names to original
-                             function names.
-    :param callbacks: Python callables of the callbacks preprocessing detected,
-                      keyed by the same names as ``callback_mapping``. Needed
-                      by statements that end up executing in the interpreter,
-                      which reference the callable by that name.
+    :param callback_mapping: Mapping from callback symbol names to original function names.
+    :param callbacks: The Python functions of the callbacks, with the same keys as ``callback_mapping``.
     :param arg_names: Ordered argument names.
-    :param closure_arrays: External arrays referenced by the program, as a
-                           mapping from the preprocessed reference name to
-                           (source qualified name, descriptor, identity of the
-                           resolved array object or None). Registered as
-                           non-transient containers.
+    :param closure_arrays: External arrays that the program uses, as a mapping from the name in the preprocessed program
+        to a tuple of qualified name, descriptor, and identity of the array object or None.
     :param closure: The closure of the program, for functions that it passes to library functions.
-    :param debug: If True, runs extra verification between pipeline passes.
+    :param debug: If True, updates the source locations of the AST after each canonicalization pass.
     :return: A verified :class:`ScheduleTreeRoot`.
     """
     program = _program_node(parsed_ast)
 
-    # Stage 1: canonicalization (total; ends with a verified CPA contract)
+    # Canonicalization
     pipeline_context = PipelineContext(name, parsed_ast.filename, parsed_ast.program_globals, argtypes)
     pipeline = CanonicalizationPipeline(default_passes(), debug=debug)
     program = pipeline.run(program, pipeline_context)
 
-    # Stage 2: semantic context (single repository, shared with the tree root)
+    # Semantic context, which shares its containers with the tree
     context = ProgramContext(name, parsed_ast.filename, argtypes, parsed_ast.program_globals, constants or {})
     context.closure = closure or context.closure
     context.foldable_scalar_names = foldable_scalar_names(program.body)
@@ -108,8 +96,7 @@ def build_schedule_tree(
 
     warn_about_missing_results(program, context)
 
-    # Stage 2.5: speculatively pre-parse nested @dace.program callees in
-    # parallel (bottom-up), so sequential lowering hits the parse cache.
+    # Parse nested programs in parallel, so that lowering finds them in the cache
     warm_nested_parses(program.body, context)
 
     root = tn.ScheduleTreeRoot(
@@ -123,9 +110,7 @@ def build_schedule_tree(
         arg_names=list(arg_names or argtypes.keys()),
     )
 
-    # Stage 3: rule-driven lowering through the closed emitter. Progress
-    # feedback appears only for lengthy parses (threshold- and config-gated);
-    # the statement count is a lower bound (inlined callees also tick).
+    # Lowering. The number of statements is a lower bound, as inlined functions also advance the progress bar.
     state = LoweringState(context, TreeEmitter(root))
     total_statements = sum(1 for node in ast.walk(program) if isinstance(node, ast.stmt))
     state.progress = OptionalProgressBar(n=total_statements, title=f"Parsing {name}")
@@ -136,18 +121,11 @@ def build_schedule_tree(
 
     convert_return_values(root, context.untyped_returns)
 
-    # A returned program-local array can carry the return container's name
-    # instead of being copied into it. Done on the finished tree, where every
-    # use of the container is visible.
+    # The following passes need the complete tree, in which all uses of a container are visible
     elide_return_copies(root)
 
-    # A recorded compile-time scalar every consumer took the record of instead
-    # of reading back leaves a tasklet computing a number no one looks at.
     drop_unread_symbolic_temporaries(root, context.symbolic_scalar_values)
 
-    # Per-thread storage makes every map that touches it single-threaded. Also
-    # done on the finished tree: an inline ``@ StorageType`` hint moves a
-    # container's storage after the map filling it was already emitted.
     serialize_thread_local_scopes(root)
 
     unify_iteration_symbols(root)
@@ -155,25 +133,22 @@ def build_schedule_tree(
     if Config.get_bool("frontend", "conservative_callbacks"):
         connect_reachable_arrays(root)
 
-    # Stage 4: verification of the output contract
+    # Verification
     verify_tree(root, context.tasklet_names)
 
-    # The tree carries the source of every callback it emitted; turning that
-    # into live callables here is what makes the tree (and the SDFG converted
-    # from it) callable without the caller reconstructing them.
+    # Creates functions from the source code of callbacks, so that the tree and its SDFG can be called directly
     root.materialize_callbacks()
     return root
 
 
 def parse_program(program, *args, debug: bool = False, **kwargs) -> tn.ScheduleTreeRoot:
     """
-    Convenience entry point: preprocess a :class:`DaceProgram` and build a
-    verified schedule tree from it.
+    Preprocesses a :class:`DaceProgram` and builds a verified schedule tree from it.
 
     :param program: The ``@dace.program`` to lower.
-    :param args: JIT argument examples.
-    :param debug: If True, runs extra verification between pipeline passes.
-    :param kwargs: JIT keyword argument examples.
+    :param args: Examples of positional arguments, which define the types of parameters without type hints.
+    :param debug: See :func:`build_schedule_tree`.
+    :param kwargs: Examples of keyword arguments.
     :return: A verified :class:`ScheduleTreeRoot`.
     """
     return program.to_schedule_tree(*args, debug=debug, **kwargs)

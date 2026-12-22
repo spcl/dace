@@ -1,32 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Join merging for branch-scoped name bindings.
+Merges the meaning of names after an ``if``/``elif``/``else`` chain, whose branches can bind them differently:
 
-After lowering an ``if``/``elif``/``else`` chain, each branch may have rebound
-names independently. This module reconciles the branch-end binding states into
-a single post-join state:
+- Names with the same meaning on all paths do not change. This includes scalars, which are updated in place.
+- Different containers of the same shape are merged into a new one, which each branch assigns at its end. Arrays use a
+  :class:`~dace.data.Reference`, so that later writes reach the original array. Scalars are copied.
+- Names that are only bound on some paths keep that meaning. Reading them after another path is an error of the user.
+- Compile-time sequences that differ are stored in constant containers, and then merged like other containers.
 
-1. **Identical bindings** across all paths are kept as-is. This is the
-   dominant case: scalar names are containers updated in place, so plain
-   conditional assignments never diverge.
-2. **Shape- and dtype-compatible container divergence** (each path bound the
-   name to a different repository container) merges — the φ node of the
-   SSA-lite binding design, materialized only when needed. Array bindings
-   merge through a :class:`~dace.data.Reference` container that each branch
-   re-points with a :class:`RefSetNode` (a pointer set, preserving Python
-   aliasing semantics for writes after the join); scalar bindings, which are
-   immutable in Python, merge through a plain container with a full-range
-   copy at each branch tail.
-3. **Conditional definitions** (a name bound on some paths only) keep the
-   binding of the paths that define it; reading the name after the join when
-   an undefined path was taken is a user error, matching the stable frontend.
-4. **Diverging compile-time sequences** (differing static values, or a static
-   value on one path and a container on another) materialize the static
-   paths as constant containers and join the container merge of rule 2.
-5. Anything else (kind divergence, shape/dtype divergence, non-constant
-   sequence elements) raises :class:`UnsupportedFeatureError`; the
-   control-flow rule rolls the whole chain back and re-lowers it as a single
-   Python callback, preserving totality.
+Other differences raise :class:`UnsupportedFeatureError`, and the control flow rule turns the chain into a callback.
 """
 
 import copy
@@ -49,34 +31,22 @@ def merge_branches(
     state,
 ) -> None:
     """
-    Reconcile the binding states at the ends of a branch chain and update the
-    context to the merged post-join state.
+    Merges the meaning of names at the ends of all branches into the context.
 
-    :param before: Binding state before the chain (the caller must have
-                   restored the context to it already).
-    :param branch_ends: Binding state at the end of each path. A path that
-                        does not execute any branch body (the implicit
-                        fall-through of a chain without ``else``) is
-                        represented by ``before`` itself.
-    :param branch_scopes: The emitted scope of each path, aligned with
-                          ``branch_ends``; None for the implicit fall-through
-                          (an ``ElseScope`` is created lazily if that path
-                          needs a merge copy).
-    :param statement: The source statement, for error locations.
+    :param before: The names before the branches, which the caller has restored in the context.
+    :param branch_ends: The names at the end of each path. If there is no ``else`` branch, ``before`` represents its
+        path.
+    :param branch_scopes: The scope of each path, or None for a missing ``else`` branch, which is created if it is
+        needed.
+    :param statement: The statement, for error messages.
     :param state: The active lowering state.
-    :raises UnsupportedFeatureError: If the bindings cannot be merged soundly.
+    :raises UnsupportedFeatureError: If the names cannot be merged.
     """
-    # A path that ends in a ``return`` never reaches the join, so what it bound
-    # cannot be read afterwards and must not constrain the merge. Without this,
-    # ``if c: tmp = <20 elements>; return tmp`` against ``else: tmp = <30
-    # elements>; return tmp[0:20]`` refused on a shape mismatch for a name
-    # nothing can observe, and the control-flow rule re-lowered the whole chain
-    # -- its ``return`` statements included -- as one Python callback. A
-    # ``return`` cannot execute in a callback, so the program's result was
-    # simply never written.
+    # Paths that end in a ``return``, ``break`` or ``continue`` do not reach the code after the branches, so their names
+    # must not prevent the merge. A callback for the chain would not support these statements.
     returning = [_path_returns(scope) for scope in branch_scopes]
     if all(returning):
-        return  # No path reaches the join; the caller's restored state stands
+        return  # The restored names of the caller apply
     branch_ends = [end for end, ends_in_return in zip(branch_ends, returning) if not ends_in_return]
     branch_scopes = [scope for scope, ends_in_return in zip(branch_scopes, returning) if not ends_in_return]
 
@@ -86,8 +56,7 @@ def merge_branches(
 
     for name in sorted(names):
         before_binding = before.bindings.get(name)
-        # Per-path effective (binding, static value): paths that never rebound
-        # the name keep its pre-chain binding.
+        # Paths that do not bind the name keep its previous meaning
         effective = []
         definitions = [end if name in end.bindings else before for end in branch_ends]
         for end in branch_ends:
@@ -114,10 +83,7 @@ def merge_branches(
                 "join-merge",
             )
 
-        # Per-path container names; compile-time sequences materialize as
-        # constant containers so they can join the container merge. Sequences
-        # with non-constant elements raise, which the control-flow rule turns
-        # into a whole-chain callback.
+        # Find the container of each path. Sequences become constants, which fails if their elements are not constant.
         path_containers: list[str | None] = []
         for binding, static in effective:
             if binding is None:
@@ -125,7 +91,7 @@ def merge_branches(
             elif binding.kind == "container":
                 path_containers.append(binding.container)
             else:
-                # Deferred import: the mechanism layer imports semantics
+                # Avoid import loop
                 from dace.frontend.python.nextgen.lowering.mechanisms import static_values
 
                 access = static_values.materialize(static, state, name_hint=f"__const_{name}")
@@ -134,9 +100,7 @@ def merge_branches(
         descriptors = [state.context.containers[container] for container in path_containers if container is not None]
         literals = [binding.literal for binding, _ in defined]
         merged_descriptor = _merged_descriptor(name, descriptors, literals, statement, state)
-        # Arrays are mutable: the merged name must alias the branch's actual
-        # container so post-join writes reach it — a runtime reference set,
-        # not a copy. Scalars are immutable, so a value copy is exact.
+        # Arrays are mutable, so later writes have to reach the container of the branch. Scalars can be copied.
         reference_merge = isinstance(merged_descriptor, data.Array)
         if reference_merge:
             merged_descriptor = data.Reference.view(merged_descriptor)
@@ -144,7 +108,7 @@ def merge_branches(
 
         for index, container in enumerate(path_containers):
             if container is None or container == merged:
-                continue  # Undefined on this path: nothing to merge
+                continue  # Undefined on this path, or already the same container
             scope = branch_scopes[index]
             if scope is None:
                 scope = _implicit_else(branch_scopes, index, state)
@@ -154,13 +118,9 @@ def merge_branches(
 
 def _path_returns(scope: tn.ScheduleTreeScope | None) -> bool:
     """
-    Whether control leaves a branch path through a ``return`` rather than
-    falling out of its scope.
-
-    Only an unconditional tail return counts: a ``return`` nested inside the
-    path's own control flow leaves the fall-through alive, and that path does
-    reach the join. ``None`` is the implicit fall-through of a chain without
-    ``else``, which by construction returns nothing.
+    Whether a path ends with a ``return``, ``break`` or ``continue`` and thus does not reach the code after the
+    branches. Such statements inside the control flow of the path do not count, as other cases still reach its end. None
+    represents a missing ``else`` branch.
     """
     if scope is None or not scope.children:
         return False
@@ -168,8 +128,7 @@ def _path_returns(scope: tn.ScheduleTreeScope | None) -> bool:
 
 
 def _reinstate(name: str, names: BindingSnapshot, state) -> None:
-    """Adopt an agreed-upon binding (e.g., a conditional definition) into the
-    restored post-chain context."""
+    """Adds a name to the context with the meaning from a snapshot."""
     state.context.bindings[name] = names.bindings[name]
     if name in names.static_values:
         state.context.static_values[name] = names.static_values[name]
@@ -254,8 +213,7 @@ def _merged_descriptor(name: str, descriptors: list[data.Data], literals: list[b
 
 
 def _implicit_else(branch_scopes: list[tn.ScheduleTreeScope | None], index: int, state) -> tn.ScheduleTreeScope:
-    """Lazily create the ElseScope of the implicit fall-through path, so merge
-    copies for the not-taken case have a home."""
+    """Creates the missing ``else`` scope, to which merged names can be assigned."""
     scope = tn.ElseScope(children=[])
     state.emitter.emit(scope)
     branch_scopes[index] = scope

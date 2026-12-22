@@ -1,38 +1,31 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-The Canonical Python AST (CPA) contract.
+The Canonical Python AST (CPA), the restricted AST subset that canonicalization produces.
 
-The canonicalization stage reduces arbitrary preprocessed Python programs to
-the restricted AST subset defined in this module. The subset is designed so
-that the lowering stage can be *total*: every canonical statement type has
-exactly one lowering rule, and no lowering rule ever encounters an unexpected
-node shape.
+Every canonical type of statement has exactly one lowering rule. Statements that cannot be reduced to this grammar
+become :class:`OpaqueStmt`, which lowers to a Python callback::
 
-Canonical statement grammar::
-
-    stmt := Assign(target, flat)         # single target: Name | Attribute(Name) | Subscript(dataref, idx)
-          | AnnAssign(Name, T)           # bare declaration (no value): descriptor hint
-          | Expr(Call)                   # call statement (flat call)
-          | Expr(BinOp(atom, << | >>, atomexpr))            # stream access
+    stmt := Assign(target, flat)         # single target: dataref | Subscript(dataref, idx)
+          | AnnAssign(Name, T)           # declaration without a value
+          | Expr(Call)                   # call without a result
+          | Expr(BinOp(operand, << | >>, operand))          # stream access
           | If(test, [stmt], [stmt])
           | While(test, [stmt])          # other tests are evaluated in the loop body
           | For(Name, range(atom, atom, atom), [stmt])
-          | For([Name...], <dace.map expression>, [stmt])    # any expression evaluating to a
-                                                             # map generator, e.g.
-                                                             # dace.map[...] @ ScheduleType
+          | For(Name | Tuple[Name], <dace.map expression>, [stmt])    # e.g., dace.map[...] @ ScheduleType
           | For(target, iterable, [stmt])                    # target may contain nested tuples
           | Return(atom | Tuple[atom] | None)
           | Break | Continue | Pass
           | Delete([Name])
-          | ExplicitTasklet              # explicit-dataflow tasklet (opaque body)
-          | ExplicitConsume              # explicit consume scope (stream pop)
-          | NamedRegionStmt([stmt])      # labeled statement grouping (dace.named)
-          | OpaqueStmt                   # explicit interpreter-fallback marker
+          | ExplicitTasklet | ExplicitConsume | NamedRegionStmt([stmt]) | OpaqueStmt
 
     iterable := atom | range(atom, atom, atom) | f(iterable...)    # f is enumerate, zip, reversed or iter
 
     flat  := test
-           | Call(callable-ref, [atom...], keywords with atom values)
+           | List[atom] | Tuple[atom]
+           | Call(atom, [argument...], keywords with argument values)
+
+    argument := atom | Lambda
 
     atomexpr := operand
               | BinOp(operand, op, operand)
@@ -42,27 +35,15 @@ Canonical statement grammar::
 
     operand := atom | Subscript(dataref, idx) | UnaryOp(op, operand)
 
-    dataref := Name | Attribute(Name)    # container or single-level structure member
-                                          # (nested structure members reach this
-                                          # form via ANF hoisting, see
-                                          # ANFTransform._as_dataref)
+    dataref := Name | Attribute(Name)    # container or structure member
 
-    atom  := Name | Constant | UnaryOp(op, atom) | Attribute-chain over Name
+    atom  := Name | Constant | UnaryOp(op, atom) | Attribute(atom)
 
     idx     := idxexpr | Slice(idxexpr?, idxexpr?, idxexpr?) | Tuple([idx...])
 
-    idxexpr := operand | BinOp(operand, op, operand)
+    idxexpr := operand | BinOp(operand, op, operand)    # subscripts inside must not contain other subscripts
 
-Statements that cannot be reduced to this grammar become :class:`OpaqueStmt`
-markers carrying the original statement and its input/output name sets, so
-that the lowering stage can emit a fully-specified Python callback. This makes
-"unhandled AST node" unreachable by construction.
-
-The distinction between syntax and semantics is intentional: canonicalization
-marks statements opaque when their *syntax* cannot be reduced (e.g.
-``try``/``except``). A canonical ``Call`` whose target turns out to be an
-unparseable Python function is resolved by the *call lowering rule*, which
-falls back to the same callback outlining path.
+Only the syntax determines whether a statement is opaque. Whether a canonical ``Call`` can be lowered is decided later.
 """
 
 import ast
@@ -88,21 +69,15 @@ class CollectedItems(NamedTuple):
 
 class OpaqueStmt(ast.stmt):
     """
-    Explicit marker for one or more statements that must execute in the
-    Python interpreter. Produced only by the canonicalization stage; adjacent
-    markers are coalesced by the batching pass into a single marker carrying
-    the whole statement run.
+    Marker for one or more statements that must run in the Python interpreter.
 
-    :param original: The first original (non-canonical) statement.
+    :param original: The first original statement.
     :param reason: Human-readable reason why the statement is opaque.
-    :param inputs: Names read by the statement run (excluding names produced
-                   earlier within the same run).
-    :param outputs: Names written by the statement run.
-    :param originals: All original statements of the run, in order. Defaults
-                      to ``[original]``.
-    :param native: Canonical statements that create the elements of a list
-                   (see :class:`CollectedItems`), which are used instead of the
-                   interpreter if they can be lowered.
+    :param inputs: Names that the statements read, except for names that they produce themselves.
+    :param outputs: Names that the statements write.
+    :param originals: All original statements, in order. Defaults to ``[original]``.
+    :param native: Canonical statements that create the elements of a list (see :class:`CollectedItems`), which are used
+        instead of the interpreter if they can be lowered.
     """
 
     _fields = ()
@@ -116,9 +91,7 @@ class OpaqueStmt(ast.stmt):
         originals: list[ast.stmt] | None = None,
         native: "CollectedItems | None" = None,
     ):
-        # All parameters default so ``copy.deepcopy`` can reconstruct the node
-        # (``ast.AST.__reduce__`` rebuilds with no arguments, then restores
-        # the instance dictionary).
+        # ``copy.deepcopy`` creates AST nodes without arguments, so every parameter needs a default value
         super().__init__()
         self.original = original
         self.reason = reason
@@ -137,25 +110,21 @@ class OpaqueStmt(ast.stmt):
 
 class ExplicitTasklet(ast.stmt):
     """
-    Canonical marker for explicit-dataflow tasklets (``with dace.tasklet:``
-    blocks and ``@dace.tasklet``-decorated functions).
+    Marker for tasklets with explicit dataflow (``with dace.tasklet:`` blocks and ``@dace.tasklet`` functions).
 
-    The tasklet body is *tasklet code*, not program code: canonicalization
-    passes must not desugar, flatten, or otherwise rewrite it. Memlet
-    statements (``local << A[i]``, ``local >> B[i]``) are parsed during
-    lowering, when data descriptors are available.
+    Canonicalization must not change the body, which is the code of a tasklet. Lowering parses its memlets
+    (``local << A[i]``, ``local >> B[i]``).
 
     :param label: Tasklet label (function name or generated from the line).
-    :param statements: The raw tasklet body statements.
+    :param statements: The statements of the tasklet body.
     :param language: Optional language name (e.g. ``'Python'``, ``'CPP'``).
-    :param side_effects: Optional explicit side-effect flag.
-    :param code_global: Global-scope code emitted alongside the tasklet.
-    :param code_init: Initialization code emitted alongside the tasklet.
-    :param code_exit: Finalization code emitted alongside the tasklet.
-    :param original: The original (pre-canonicalization) statement, restored
-                     when a surrounding region falls back to a callback. None
-                     for synthesized tasklets with no standalone source form
-                     (e.g. the body of a desugared ``@dace.map`` function).
+    :param side_effects: Whether the tasklet has side effects, or None if not given.
+    :param code_global: Code in the global scope of the generated file.
+    :param code_init: Initialization code.
+    :param code_exit: Finalization code.
+    :param location: The node from which to copy the source location.
+    :param original: The original statement, which is used if the surrounding code becomes a callback. None for tasklets
+        that are not a statement of their own (e.g., the body of a ``@dace.map`` function).
     """
 
     _fields = ()
@@ -172,8 +141,7 @@ class ExplicitTasklet(ast.stmt):
         location: ast.AST | None = None,
         original: ast.stmt | None = None,
     ):
-        # All parameters default so ``copy.deepcopy`` can reconstruct the node
-        # (``ast.AST.__reduce__`` rebuilds with no arguments).
+        # See :class:`OpaqueStmt` for the default values
         super().__init__()
         self.label = label
         self.statements = statements if statements is not None else []
@@ -189,21 +157,14 @@ class ExplicitTasklet(ast.stmt):
 
 class NamedRegionStmt(ast.stmt):
     """
-    Canonical marker for a labeled statement grouping (``with dace.named("phase
-    1"):``), lowered to a
-    :class:`~dace.sdfg.analysis.schedule_tree.treenodes.NamedRegionScope`.
+    Marker for a group of statements with a label (``with dace.named("phase 1"):``).
 
-    Unlike the other ``with``-derived markers, the body is ordinary *program*
-    code: the label groups statements for readability, profiling and
-    transformation targeting without changing what they mean. So ``body`` is
-    exposed under the name every canonicalization pass already recurses into
-    (``_BodyTransformer._recurse``), and the statements inside are
-    canonicalized exactly as they would be outside.
+    The body is ordinary program code. Its attribute is called ``body``, so that canonicalization passes transform it.
 
-    :param label: The region label.
-    :param body: The grouped statements.
-    :param original: The original ``with`` statement, restored when a
-                     surrounding region falls back to a callback.
+    :param label: The label of the region.
+    :param body: The statements in the region.
+    :param location: The node from which to copy the source location.
+    :param original: The original ``with`` statement, which is used if the surrounding code becomes a callback.
     """
 
     _fields = ()
@@ -215,8 +176,7 @@ class NamedRegionStmt(ast.stmt):
         location: ast.AST | None = None,
         original: ast.stmt | None = None,
     ):
-        # All parameters default so ``copy.deepcopy`` can reconstruct the node
-        # (``ast.AST.__reduce__`` rebuilds with no arguments).
+        # See :class:`OpaqueStmt` for the default values
         super().__init__()
         self.label = label
         self.body = body if body is not None else []
@@ -227,29 +187,21 @@ class NamedRegionStmt(ast.stmt):
 
 class ExplicitConsume(ast.stmt):
     """
-    Canonical marker for explicit consume scopes (``@dace.consume(stream,
-    num_pes[, condition, chunksize])`` and ``@dace.consumescope(...)``
-    decorated functions, following the classic frontend's contract: the
-    decorated function takes exactly two parameters — the popped stream
-    element and the processing-element index).
+    Marker for consume scopes (``@dace.consume(stream, num_pes[, condition, chunksize])`` and
+    ``@dace.consumescope(...)`` functions). The function has two parameters: the stream element and the index of the
+    processing element.
 
     :param label: Scope label (the function name).
-    :param stream: The stream expression from the decorator (an ``ast.expr``).
-    :param num_pes_src: Source text of the number-of-processing-elements
-                        argument.
-    :param condition_src: Source text of the quiescence condition, or None
-                          (run until the stream is empty).
-    :param chunksize_src: Source text of the chunk size (default ``'1'``).
-    :param element: Name of the popped-element parameter.
-    :param pe_index: Name of the processing-element index parameter.
-    :param statements: The function body. For the ``consume`` (tasklet) form
-                       these are raw tasklet statements; for the
-                       ``consumescope`` form they are canonicalized program
-                       statements.
-    :param scope_body: True for ``@dace.consumescope`` (statement body),
-                       False for ``@dace.consume`` (tasklet body).
-    :param original: The original decorated FunctionDef, restored when a
-                     surrounding region falls back to a callback.
+    :param stream: The stream expression.
+    :param num_pes_src: Source code of the number of processing elements.
+    :param condition_src: Source code of the condition to stop, or None to run until the stream is empty.
+    :param chunksize_src: Source code of the chunk size.
+    :param element: Name of the parameter for the stream element.
+    :param pe_index: Name of the parameter for the index of the processing element.
+    :param statements: The function body: canonical statements for ``consumescope``, or tasklet code for ``consume``.
+    :param scope_body: Whether the function is a ``@dace.consumescope``.
+    :param location: The node from which to copy the source location.
+    :param original: The original function, which is used if the surrounding code becomes a callback.
     """
 
     _fields = ()
@@ -268,8 +220,7 @@ class ExplicitConsume(ast.stmt):
         location: ast.AST | None = None,
         original: ast.stmt | None = None,
     ):
-        # All parameters default so ``copy.deepcopy`` can reconstruct the node
-        # (``ast.AST.__reduce__`` rebuilds with no arguments).
+        # See :class:`OpaqueStmt` for the default values
         super().__init__()
         self.label = label
         self.stream = stream
@@ -301,8 +252,9 @@ def is_atom(node: ast.AST) -> bool:
 
 
 def is_dataref(node: ast.AST) -> bool:
-    """Check whether an expression is a canonical data reference: a name or a
-    single-level attribute over a name (a structure member)."""
+    """
+    Check whether an expression is a canonical data reference: a name, or an attribute of a name (a structure member).
+    """
     if isinstance(node, ast.Name):
         return True
     return isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
@@ -341,19 +293,11 @@ def is_test(node: ast.AST) -> bool:
 
 def is_bounded_index_operand(node: ast.AST) -> bool:
     """
-    Check whether an expression is valid AS PART OF an index expression: an
-    atom, or a data subscript (``A_col[j]``) whose OWN index is atom-only.
+    Check whether an expression is valid as an operand in an index: an atom, or a data subscript whose own index only
+    consists of atoms (``columns[j]`` in ``x[columns[j]]``).
 
-    This is deliberately NOT :func:`is_operand`: ``is_operand``'s own
-    Subscript branch calls :func:`is_index`, which calls :func:`is_index_expr`
-    -- if that in turn called ``is_operand`` again on a subscript operand, the
-    two functions would mutually recurse with no depth bound, making
-    ``A[x[x[i]]]`` (and any deeper nesting) canonical. This helper is the
-    depth cutoff: it allows exactly the one level of subscript nesting
-    genuine indirection needs (``x[A_col[j]]``'s ``A_col[j]``), and requires
-    that nesting's OWN index to be a plain atom, matching every other
-    depth-1 rule in this grammar (``is_atomexpr``, ``is_index_expr`` itself).
-    Anything deeper is not canonical; ANF hoists it into a temporary instead.
+    Unlike :func:`is_operand`, this limits the depth to one level of indirection. Deeper expressions (``A[x[x[i]]]``)
+    are not canonical and are hoisted into temporaries.
     """
     if is_atom(node):
         return True
@@ -366,16 +310,7 @@ def is_bounded_index_operand(node: ast.AST) -> bool:
 
 def _is_atom_index(node: ast.AST) -> bool:
     """
-    Check whether a subscript index is built from atoms (and depth-1
-    arithmetic on atoms) only -- the innermost level
-    :func:`is_bounded_index_operand` allows a nested subscript's own index
-    to use. Deliberately admits ``ptr[i + 1]``-shaped bounds (a BinOp of two
-    atoms), matching :func:`is_index_expr`'s own top-level allowance -- this
-    is the measured-working dynamic-range-bound pattern
-    (``A[ptr[i]:ptr[i+1]]``, the map-range half of the indirection
-    machinery) and must not regress. What it does NOT admit is another
-    subscript at this level (``ptr[q[i]]``): that is the actual unbounded
-    case being cut off.
+    Check whether an index only has atoms and arithmetic on two atoms, such as ``ptr[i + 1]``, but no other subscript.
     """
     if isinstance(node, ast.Slice):
         return all(part is None or _is_atom_index(part) for part in (node.lower, node.upper, node.step))
@@ -387,12 +322,7 @@ def _is_atom_index(node: ast.AST) -> bool:
 
 
 def is_index_expr(node: ast.AST) -> bool:
-    """
-    Check whether an expression is a canonical index expression (depth-1): a
-    bounded index operand (see :func:`is_bounded_index_operand`), or a
-    binary operation of two of them (e.g. the ``i + 1`` in ``A[i + 1]``, or
-    the ``A_col[j]`` data-read operand in ``x[A_col[j]]``).
-    """
+    """Check whether an expression is a canonical index expression: an operand or a binary operation on two operands."""
     if is_bounded_index_operand(node):
         return True
     if isinstance(node, ast.BinOp):
@@ -414,7 +344,7 @@ def is_flat(node: ast.AST) -> bool:
     if is_test(node):
         return True
     if isinstance(node, (ast.List, ast.Tuple)) and not isinstance(getattr(node, "ctx", ast.Load()), ast.Store):
-        # Sequence literals of atoms are compile-time values in the semantic layer
+        # Sequence literals of atoms are compile-time values
         return all(is_atom(element) for element in node.elts)
     if isinstance(node, ast.Call):
         callable_ok = is_atom(node.func)
@@ -426,15 +356,10 @@ def is_flat(node: ast.AST) -> bool:
 
 def is_call_argument(node: ast.AST) -> bool:
     """
-    Check whether an expression is a canonical call argument: an atom, or a
-    lambda.
+    Check whether an expression is a canonical call argument: an atom, or a lambda.
 
-    Lambdas are arguments, never operands — they are the combiner of a
-    reduction intrinsic (``dace.reduce(lambda a, b: a + b, ...)``,
-    ``dace.elementwise``), which both frontends pass to the replacement
-    registry as source text. They cannot be hoisted to
-    a temporary the way other compound arguments are, since there is no
-    container to hold a Python function.
+    Lambdas are passed to replacements as source code (``dace.reduce(lambda a, b: a + b, ...)``) and cannot be hoisted,
+    as no container can hold a function.
     """
     return is_atom(node) or isinstance(node, ast.Lambda)
 
@@ -450,20 +375,14 @@ def is_assign_target(node: ast.AST) -> bool:
 
 def is_dace_map_iterator(node: ast.AST, global_vars: dict[str, Any] | None = None) -> bool:
     """
-    Check whether a for-loop iterator denotes a ``dace.map`` iteration.
+    Check whether the iterator of a loop is a ``dace.map``.
 
-    The check evaluates the header rather than matching its syntax (see
-    :mod:`~dace.frontend.python.iterators`), so every spelling that
-    produces the same generator object is one canonical form here:
-    ``dace.map[...]``, an aliased import (``dc.map[...]``, ``from dace import
-    map``), and any operator the generator defines
-    (``dace.map[...] @ ScheduleType.Sequential``).
+    The expression is evaluated (see :mod:`~dace.frontend.python.iterators`), so aliased imports and operators on the
+    map (``dace.map[...] @ ScheduleType.Sequential``) are supported.
 
-    :param global_vars: The program's global namespace, used to resolve the
-        header's names. Without it, only headers rooted in the ``dace`` module
-        itself resolve.
+    :param global_vars: The global variables of the program. Without them, only names in the ``dace`` module are found.
     """
-    # Deferred to avoid an import cycle during package initialization
+    # Avoid import loop
     from dace.frontend.python import interface, iterators
 
     return isinstance(iterators.iteration_object(node, global_vars), interface.MapGenerator)
@@ -471,17 +390,12 @@ def is_dace_map_iterator(node: ast.AST, global_vars: dict[str, Any] | None = Non
 
 def is_range_iterator(node: ast.AST, global_vars: dict[str, Any] | None = None) -> bool:
     """
-    Check whether a for-loop iterator is a normalized 3-argument ``range`` call.
+    Check whether the iterator of a loop is a ``range`` call with three arguments.
 
-    Like :func:`is_dace_map_iterator`, the callee is resolved through the
-    program globals rather than matched by name (see
-    :mod:`~dace.frontend.python.iterators`), so a program that rebinds
-    ``range`` is not read as looping over the built-in.
-
-    :param global_vars: The program's global namespace. Without it, only the
-        built-in itself resolves.
+    :param global_vars: The global variables of the program, which can define another ``range``. Without them, only the
+        built-in function is found.
     """
-    from dace.frontend.python import iterators  # Deferred to avoid an import cycle during package initialization
+    from dace.frontend.python import iterators  # Avoid import loop
 
     return (
         iterators.iteration_callable(node, global_vars) is not None
@@ -506,7 +420,7 @@ def is_iterable(node: ast.AST, global_vars: dict[str, Any] | None = None) -> boo
     :param node: The expression.
     :param global_vars: The program's global namespace.
     """
-    from dace.frontend.python import iterators  # Deferred to avoid an import cycle during package initialization
+    from dace.frontend.python import iterators  # Avoid import loop
 
     function = iterators.iteration_function(node, global_vars)
     if function is None:
@@ -541,13 +455,7 @@ def is_return_value(node: ast.AST) -> bool:
 
 
 def _violations_in_statement(node: ast.stmt, global_vars: dict[str, Any] | None = None) -> Iterable[str]:
-    """
-    Yield CPA violations for a single statement (non-recursive).
-
-    :param global_vars: Passed through to :func:`is_range_iterator` and
-        :func:`is_dace_map_iterator` so for-iterators are recognized through
-        whatever names the program bound them to.
-    """
+    """Yield the CPA violations of a statement, without the statements inside it."""
     if isinstance(node, CANONICAL_LEAVES):
         return
     if isinstance(node, ast.Assign):
@@ -558,8 +466,7 @@ def _violations_in_statement(node: ast.stmt, global_vars: dict[str, Any] | None 
         if not is_flat(node.value):
             yield f"Unsupported assignment value: {_shorten(node.value)}"
     elif isinstance(node, ast.AnnAssign):
-        # Only bare declarations survive desugaring (annotated assignments
-        # become Assign nodes carrying the annotation as an attribute).
+        # Annotated assignments with a value are Assign nodes after desugaring
         if node.value is not None or not isinstance(node.target, ast.Name):
             yield f"Unsupported annotated assignment: {_shorten(node)}"
     elif isinstance(node, ast.If):
@@ -597,8 +504,7 @@ def _violations_in_statement(node: ast.stmt, global_vars: dict[str, Any] | None 
         if node.value is not None and not is_return_value(node.value):
             yield f"Unsupported return value: {_shorten(node.value)}"
     elif isinstance(node, ast.Expr):
-        # Call statements are canonical (nested programs, library calls);
-        # other bare expressions are not.
+        # Of all expressions, only calls and stream accesses are canonical statements
         is_call = isinstance(node.value, ast.Call) and is_flat(node.value)
         if not is_call and not is_stream_statement(node):
             yield f"Unsupported expression statement: {_shorten(node.value)}"
@@ -620,14 +526,12 @@ def verify_canonical(
     tree: ast.FunctionDef, filename: str | None = None, global_vars: dict[str, Any] | None = None
 ) -> None:
     """
-    Verify the CPA postcondition of the canonicalization stage.
+    Verify that all statements in a function are canonical.
 
-    :param global_vars: Passed through to :func:`is_range_iterator` and
-        :func:`is_dace_map_iterator` so for-iterators are recognized through
-        whatever names the program bound them to.
-    :raises CanonicalViolationError: If any statement violates the contract.
-        This indicates a canonicalization bug — the stage is required to be
-        total over arbitrary input.
+    :param tree: The function.
+    :param filename: The file name for error messages.
+    :param global_vars: The global variables of the program, to resolve the iterators of loops.
+    :raises CanonicalViolationError: If a statement is not canonical, which is a bug in canonicalization.
     """
     violations: list[str] = []
 

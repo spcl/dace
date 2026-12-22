@@ -1,11 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Materialization mechanism for Python sequences.
-
-Static sequences (see :mod:`~dace.frontend.python.nextgen.semantics.values`)
-stay in the binding layer until an operation forces them into the dataflow
-world; this module performs that conversion by registering a constant
-container in the repository.
+Conversion of compile-time Python sequences (see :mod:`~dace.frontend.python.nextgen.semantics.values`) to containers,
+and of expressions with compile-time values to these values.
 """
 
 import ast
@@ -28,11 +24,11 @@ _ARRAY_FUNCTIONS = {
 
 def materialize(sequence: StaticSequence, state: LoweringState, name_hint: str = "__constant") -> DataAccess:
     """
-    Materialize a static sequence: compile-time constants as a constant
-    container in the repository, and other values in a transient array.
+    Stores a sequence in a new container, which is a constant if all elements are known at compile time.
 
+    :param name_hint: The preferred name of the container.
+    :return: An access to the whole container.
     :raises UnsupportedFeatureError: If the elements do not form an array.
-    :return: A full-range access of the new container.
     """
     if state.inference.has_runtime_elements(sequence):
         descriptor = state.inference.sequence_descriptor(sequence)
@@ -46,8 +42,7 @@ def materialize(sequence: StaticSequence, state: LoweringState, name_hint: str =
     array = numpy.array(state.inference.sequence_constants(sequence))
     descriptor = data.Array(dtypes.dtype_to_typeclass(array.dtype.type), list(array.shape))
     container_name = state.context.add_constant_container(name_hint, descriptor, array)
-    # Bind the repository name to itself so access resolution treats the
-    # constant like any other container.
+    # Makes the container available as a name, so that expressions can refer to it
     state.context.bind(container_name, container_name)
     return DataAccess.whole(container_name, descriptor)
 
@@ -67,12 +62,9 @@ def materialize_call_arguments(call: ast.Call, state: LoweringState) -> ast.Call
 
 def fold_static_subscripts(value: ast.expr, state: LoweringState) -> ast.expr:
     """
-    Replace subscripts of static sequences with their compile-time elements
-    inside a canonical flat expression (e.g. ``sizes[1]`` becomes ``20.0``).
-    Non-constant indices raise
-    :class:`~dace.frontend.python.nextgen.common.UnsupportedFeatureError`
-    through the value-domain folding, which the dispatch seam converts to a
-    callback.
+    Replaces subscripts of compile-time sequences by their elements (``sizes[1]`` becomes ``20.0``).
+
+    :raises UnsupportedFeatureError: If an index is not known at compile time.
     """
 
     class _Folder(ast.NodeTransformer):
@@ -83,8 +75,7 @@ def fold_static_subscripts(value: ast.expr, state: LoweringState) -> ast.expr:
                     folded = values.fold_subscript(sequence, subscript_node, state.inference.constant_int)
                     if isinstance(folded, ast.expr):
                         return ast.copy_location(astutils.copy_tree(folded), subscript_node)
-                    # Sliced sequences stay static; leave the name reference
-                    # for materialization to handle.
+                    # Slices of sequences are converted to a container later
                     return subscript_node
             return self.generic_visit(subscript_node)
 
@@ -93,19 +84,10 @@ def fold_static_subscripts(value: ast.expr, state: LoweringState) -> ast.expr:
 
 def fold_descriptor_properties(value: ast.expr, state: LoweringState) -> ast.expr:
     """
-    Replace descriptor-property reads inside an expression with the
-    compile-time value they denote: ``A.shape[0]`` becomes ``N`` (or ``20``),
-    ``A.ndim`` becomes ``2``.
+    Replaces properties of descriptors by their values: ``A.shape[0]`` becomes ``N``, and ``A.ndim`` becomes ``2``.
 
-    Inference already resolves these, but every consumer downstream of it
-    resolves ATTRIBUTES as data — ``A.shape`` names ``A``, and the operand
-    silently becomes the whole array. Folding them here is what lets a shape
-    read appear anywhere an ordinary number can (``A[i, j] *= A.shape[0]``, or
-    a map bound), not just as an entire right-hand side.
-
-    Registry attributes that need a real data operation (``A.T``, ``.real``,
-    ``.flat``) infer as data and are left untouched, as is ``A.dtype``, whose
-    value is a typeclass rather than a number.
+    Lowering would otherwise treat ``A.shape`` as a read of ``A``. Attributes that contain data (``A.T``) and
+    ``A.dtype``, which is not a number, do not change.
     """
 
     class _Folder(ast.NodeTransformer):
@@ -125,11 +107,7 @@ def fold_descriptor_properties(value: ast.expr, state: LoweringState) -> ast.exp
 
 
 def materialize_operands(value: ast.expr, state: LoweringState) -> ast.expr:
-    """
-    Replace static-sequence name operands inside a canonical flat expression
-    with materialized constant containers, returning the rewritten expression.
-    Non-static parts are left untouched.
-    """
+    """Replaces the names of compile-time sequences in an expression by containers with their elements."""
 
     class _Materializer(ast.NodeTransformer):
         def visit_Name(self, name_node: ast.Name) -> ast.Name:

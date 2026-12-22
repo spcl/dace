@@ -322,16 +322,8 @@ class _CallbackInputs:
 
 def _declared_descriptor(name: str, statement: OpaqueStmt, state: LoweringState) -> data.Data | None:
     """
-    The descriptor an annotation declares for an output of the opaque
-    statement, or None if nothing types it.
-
-    Two spellings elucidate a callback result, and both are offered by the
-    error raised when neither is present (see
-    :mod:`~dace.frontend.python.nextgen.lowering.mechanisms.opaque_values`):
-    an annotation on the assignment itself (``a: dace.float64[20] =
-    callee(b)``), and a return type hint on the callee (``def callee(b) ->
-    dace.float64[20]``). The first is read off the statement; the second off
-    the resolved callee object.
+    Returns the descriptor that the program declares for a result of the statement, or None. It can be declared by an
+    annotation (``a: dace.float64[20] = f(b)``) or by the return type hint of the called function.
     """
     from dace.frontend.python.nextgen.lowering.rules.assign import annotation_descriptor
 
@@ -354,11 +346,7 @@ def _declared_descriptor(name: str, statement: OpaqueStmt, state: LoweringState)
 
 
 def _return_hint_descriptor(value: ast.expr, state: LoweringState) -> data.Data | None:
-    """
-    The descriptor declared by the return type hint of the function ``value``
-    calls, or None if it is not a call, the callee does not resolve, or it
-    carries no usable hint.
-    """
+    """Returns the descriptor from the return type hint of the function that a value calls, or None if there is none."""
     if not isinstance(value, ast.Call):
         return None
     try:
@@ -385,9 +373,7 @@ def _record_object_type(container: str, statement: OpaqueStmt, state: LoweringSt
 
 
 def _callee_name(statement: OpaqueStmt) -> str | None:
-    """The name of the function the opaque statement calls, when it makes a
-    single call -- what the user has to decorate or register to get rid of the
-    callback."""
+    """Returns the name of the function that the statement calls, or None if it does not call exactly one function."""
     names = set()
     for original in statement.originals:
         for node in ast.walk(original):
@@ -433,11 +419,9 @@ def _warn_about_the_callback(statement: OpaqueStmt, state: LoweringState) -> Non
 
 def _report_untyped_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
     """
-    Report a callback result no annotation types, which therefore travels as an
-    opaque Python object.
+    Warns about a callback result without a declared type, which becomes an opaque Python object.
 
-    :raises DaceSyntaxError: If ``frontend.typed_callbacks_only`` is set, the
-                             configured refusal to accept exactly this.
+    :raises DaceSyntaxError: If the ``frontend.typed_callbacks_only`` configuration entry is set.
     """
     callee = _callee_name(statement)
     subject = f'of function call "{callee}"' if callee else f'of the value assigned to "{name}"'
@@ -504,31 +488,19 @@ def _is_struct_field(node: ast.Attribute, state: LoweringState) -> bool:
 
 def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
     """
-    Return a copy of a statement in which canonicalization/preprocessing
-    artifacts are restored to interpreter-executable source form:
+    Copies a statement and restores a form that the Python interpreter can run:
 
-    - objects embedded as constants by preprocessing's global resolution
-      (dace programs, SDFGs, modules, ...) become their source-level
-      qualified names again,
-    - nested :class:`OpaqueStmt` markers (inside a rolled-back compound
-      statement) are replaced by their original statements,
-    - nested :class:`ExplicitTasklet` markers are restored to their original
-      statement (interpreter-executable ``with dace.tasklet:`` blocks), or a
-      synthesized equivalent with-block when no original exists,
-    - a field read on a container of struct dtype (``a.x``) becomes the
-      subscript NumPy uses for it (``a['x']``).
+    - Objects that preprocessing embedded as constants become names again.
+    - Markers of canonicalization (:class:`OpaqueStmt`, :class:`ExplicitTasklet`, :class:`ExplicitConsume`) become their
+      original statements.
+    - Fields of containers with a struct type (``a.x``) become subscripts (``a['x']``), as in NumPy.
     """
     from dace.frontend.python.nextgen.canonical.cpa import ExplicitTasklet, OpaqueStmt
     from dace.frontend.python.nextgen.semantics.inferred import is_literal_constant
 
     class _Restorer(ast.NodeTransformer):
         def visit_Attribute(self, node: ast.Attribute) -> ast.expr:
-            # A container declared with a struct dtype (``dace.struct(...)``)
-            # reaches the interpreter as a NumPy structured array, whose fields
-            # are addressed by subscript, not by attribute. Rewriting the access
-            # is what makes the fallback actually run: left as written it raises
-            # AttributeError inside the callback, where the C callback ABI has
-            # no way to propagate it, and the statement silently did nothing.
+            # In Python, fields of these containers are not attributes, and the error could not leave the callback
             self.generic_visit(node)
             if not _is_struct_field(node, state):
                 return node
@@ -536,8 +508,7 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
             return ast.copy_location(subscript, node)
 
         def visit_Call(self, node: ast.Call) -> ast.expr:
-            # Detected callables in callee position carry the *full call
-            # expression* as their qualified name; restore only the callee.
+            # The name of an embedded callable can be the whole call expression. Only the function is needed here.
             restored = self._restore_constant(node.func)
             if restored is not None:
                 if isinstance(restored, ast.Call):
@@ -552,8 +523,7 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
             return ast.copy_location(restored, node)
 
         def _restore_constant(self, node: ast.expr) -> ast.expr | None:
-            """The source expression of an embedded resolved object, or None
-            for plain literals and non-constant expressions."""
+            """Returns the source expression of an embedded object, or None for literals and other expressions."""
             if not isinstance(node, ast.Constant) or is_literal_constant(node.value):
                 return None
             qualname = getattr(node, "qualname", None)
@@ -562,20 +532,15 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
                     return ast.parse(qualname, mode="eval").body
                 except SyntaxError:
                     pass
-            # No parseable source form (e.g. a repr-derived name for a
-            # resolved object attribute): bind the object as a named program
-            # constant and reference it by that name.
+            # There is no source expression, so refer to the object as a constant of the program
             return ast.Name(id=_constant_reference(node.value, state), ctx=ast.Load())
 
         def visit_OpaqueStmt(self, node: OpaqueStmt) -> ast.stmt:
             return self.visit(node.original)
 
         def visit_ExplicitTasklet(self, node: ExplicitTasklet) -> ast.stmt:
-            # A tasklet inside a rolled-back region replays through the
-            # interpreter: restore the original statement (``with
-            # dace.tasklet:`` blocks are interpreter-executable), or
-            # synthesize an equivalent with-block for markers without a
-            # standalone source form (desugared ``@dace.map`` bodies).
+            # The interpreter supports ``with dace.tasklet:``. The bodies of ``@dace.map`` functions have no original
+            # statement.
             if node.original is not None:
                 return self.visit(node.original)
             context = ast.Attribute(value=ast.Name(id="dace", ctx=ast.Load()), attr="tasklet", ctx=ast.Load())
@@ -586,9 +551,7 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
             return ast.copy_location(with_block, node)
 
         def visit_ExplicitConsume(self, node) -> ast.stmt:
-            # Consume markers always carry their original decorated
-            # FunctionDef (the desugar deep-copies it before transforming the
-            # body).
+            # Canonicalization always stores the original function
             return self.visit(node.original)
 
     return ast.fix_missing_locations(_Restorer().visit(astutils.copy_tree(statement)))
