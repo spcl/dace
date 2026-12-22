@@ -127,6 +127,7 @@ def test_two_branches_storing_at_one_loaded_index_select_and_scatter(remainder: 
 
 @pytest.mark.parametrize("remainder", REMAINDERS)
 def test_two_branches_storing_at_different_loaded_indices_keep_their_values(remainder: RemainderStrategy):
+    """Branches storing at different elements are no select into one tile: the map stays scalar."""
     check_vectorized(index_body("k"), f"staged_different_{remainder.name.lower()}", SIZE, remainder)
 
 
