@@ -8,6 +8,7 @@ import pytest
 import dace
 from dace.libraries.standard.nodes.find_first import FindFirst
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from tests.helpers.premises import nonnegative
 
 N = dace.symbol("N")
 
@@ -25,7 +26,7 @@ def exit_on_negative(a: dace.float64[N], b: dace.float64[N], d: dace.float64[N])
 def test_a_break_on_a_staged_guard_lifts_to_find_first_and_keeps_the_values(hit):
     sdfg = exit_on_negative.to_sdfg(simplify=True)
     sdfg.name = f"exit_on_negative_staged_{hit}"
-    canonicalize(sdfg, validate=True, nonnegative_symbols={"N"})
+    canonicalize(nonnegative(sdfg, ["N"]), validate=True)
     assert any(isinstance(node, FindFirst) for node, _ in sdfg.all_nodes_recursive())
 
     rng = np.random.default_rng(7)
@@ -83,7 +84,7 @@ def overwritten_guard(a: dace.float64[N], c: dace.int64[N], d: dace.float64[N], 
 def test_a_conditional_guard_overwrite_is_not_bound_to_the_first_stage():
     sdfg = overwritten_guard.to_sdfg(simplify=False)
     sdfg.name = "overwritten_guard"
-    canonicalize(sdfg, validate=True, nonnegative_symbols={"N"})
+    canonicalize(nonnegative(sdfg, ["N"]), validate=True)
     n = 10
     rng = np.random.default_rng(3)
     c, d, e = np.ones(n, dtype=np.int64), rng.random(n) + 0.2, rng.random(n) + 0.2

@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Canonicalization assumes nonnegative exactly the symbols its caller declares so (``nonnegative_symbols``): they are
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Canonicalization assumes nonnegative exactly the symbols its caller states so (``PremiseKind.NONNEGATIVE``): they are
 registered in the SDFG's facts before the first pass and read by every proof. Any other symbol has an unknown sign,
 and a lift that needs its sign is versioned on it."""
 
@@ -10,10 +11,11 @@ from dace import symbolic
 from dace.libraries.tileops.alignment import linear_base_offset
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
+from dace.sdfg.symbol_repo import program_assumptions
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import collect_assumptions
+from tests.helpers.premises import nonnegative
 
 N = dace.symbol("N", dtype=dace.int64)
 K = dace.symbol("K", dtype=dace.int64)
@@ -57,14 +59,14 @@ def versions(sdfg: dace.SDFG) -> list[str]:
     ]
 
 
-def test_an_undeclared_symbol_is_neither_assumed_nor_trapped_and_its_sign_is_versioned():
+def test_an_undeclared_symbol_is_neither_assumed_nor_checked_and_its_sign_is_versioned():
     sdfg = shifted_recurrence.to_sdfg(simplify=True)
     sdfg.name = "contract_undeclared_shift"
-    canonicalize(sdfg, validate=True, nonnegative_symbols={"N"})
+    canonicalize(nonnegative(sdfg, ["N"]), validate=True)
     predicates = sdfg.symbol_repo.params.predicates
     assert symbolic.Predicate.NONNEGATIVE not in predicates.get("K", frozenset())
     assert symbolic.Predicate.NONNEGATIVE in predicates.get("N", frozenset())
-    assert not [a for a in collect_assumptions(sdfg) if "K" in {str(s) for s in a.free_symbols}]
+    assert not [r for r in program_assumptions(sdfg) if "K" in symbolic.relation_names(r)]
     assert any("K" in condition for condition in versions(sdfg))
     run_shifted_recurrence(sdfg, (-3, -1, 0, 2, 5))
 
@@ -74,7 +76,7 @@ def test_a_declared_nonnegative_offset_renames_without_a_version():
     afterwards, so ``K >= 0`` (the declaration) is all the rename needs."""
     sdfg = shifted_recurrence.to_sdfg(simplify=True)
     sdfg.name = "contract_declared_shift"
-    canonicalize(sdfg, validate=True, nonnegative_symbols={"N", "K"})
+    canonicalize(nonnegative(sdfg, ["N", "K"]), validate=True)
     assert versions(sdfg) == []
     run_shifted_recurrence(sdfg, (0, 2, 5))
 
@@ -91,7 +93,7 @@ def test_a_read_ahead_after_a_write_of_the_same_iteration_is_versioned_on_positi
     snapshot does not hold, so even a declared nonnegative ``K`` is versioned on ``K >= 1``."""
     sdfg = written_then_read_ahead.to_sdfg(simplify=True)
     sdfg.name = "contract_written_then_read_ahead"
-    canonicalize(sdfg, validate=True, nonnegative_symbols={"N", "K"})
+    canonicalize(nonnegative(sdfg, ["N", "K"]), validate=True)
     # The fallback (``K == 0`` here) is versioned again on the carried distance, which then always holds
     assert versions(sdfg) == ["(1 <= K)", "((K == 0) or (K >= (N - 2)) or (K <= (- (N - 2))))"]
     compiled = sdfg.compile()
@@ -110,18 +112,18 @@ def test_a_read_ahead_after_a_write_of_the_same_iteration_is_versioned_on_positi
 def test_the_declared_symbols_are_in_the_facts_before_the_first_pass():
     sdfg = shifted_recurrence.to_sdfg(simplify=True)
     sdfg.name = "contract_registered_first"
-    canonicalize(sdfg, stages=[], nonnegative_symbols={"N"})
+    canonicalize(nonnegative(sdfg, ["N"]), stages=[])
     facts = sdfg.facts()
     assert symbolic.provably_nonnegative(symbolic.pystr_to_symbolic("N"), facts)
     assert not symbolic.provably_nonnegative(symbolic.pystr_to_symbolic("K"), facts)
 
 
-def test_nothing_declared_assumes_and_traps_nothing():
+def test_nothing_declared_assumes_and_checks_nothing():
     sdfg = shifted_recurrence.to_sdfg(simplify=True)
     sdfg.name = "contract_none_declared"
     canonicalize(sdfg, stages=[])
     assert not sdfg.symbol_repo.params.predicates.get("N", frozenset())
-    assert collect_assumptions(sdfg) == []
+    assert program_assumptions(sdfg) == []
 
 
 @dace.program
@@ -164,10 +166,10 @@ def test_an_alignment_stride_nonnegative_by_a_relation_is_bounded():
 
 
 if __name__ == "__main__":
-    test_an_undeclared_symbol_is_neither_assumed_nor_trapped_and_its_sign_is_versioned()
+    test_an_undeclared_symbol_is_neither_assumed_nor_checked_and_its_sign_is_versioned()
     test_a_declared_nonnegative_offset_renames_without_a_version()
     test_a_read_ahead_after_a_write_of_the_same_iteration_is_versioned_on_positivity()
     test_the_declared_symbols_are_in_the_facts_before_the_first_pass()
-    test_nothing_declared_assumes_and_traps_nothing()
+    test_nothing_declared_assumes_and_checks_nothing()
     test_a_read_ahead_by_a_relation_is_not_a_scan()
     test_an_alignment_stride_nonnegative_by_a_relation_is_bounded()

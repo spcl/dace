@@ -9,12 +9,12 @@ of the six patterns, and that nothing changes about which ones are refused.
 """
 
 import copy
-import dataclasses
 
 import numpy as np
 import pytest
 
 import dace
+from dace import PremiseKind as P
 from dace.sdfg import nodes
 from dace.transformation.dataflow import WCRToAugAssign
 from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import (
@@ -364,7 +364,7 @@ def _wcr_into(sdfg, name):
 def test_an_accumulation_through_a_declared_permutation_is_a_plain_update():
     """``out[idx[i]] += a[i]`` with ``idx`` a permutation: no two iterations meet on one element, so the accumulation
     needs no atomic and reverts to the indexed update, values unchanged."""
-    sdfg = _canonical_accumulation(dace.symbolic.permutation(0, M - 1))
+    sdfg = _canonical_accumulation(P.PERMUTATION)
     assert not _wcr_into(sdfg, "out")
     rng = np.random.default_rng(4)
     idx = rng.permutation(40).astype(np.int64)
@@ -381,7 +381,7 @@ def test_an_accumulation_through_a_declared_permutation_is_a_plain_update():
         # Nothing known of ``idx``: two iterations may meet.
         None,
         # Distinct apart from a sentinel, which any number of iterations may hold.
-        dataclasses.replace(dace.symbolic.permutation(0, M - 1), sentinel=-1),
+        P.INJECTIVE(low=0, high="M - 1", sentinel=-1),
     ],
 )
 def test_an_accumulation_through_an_index_with_repeats_keeps_its_wcr(fact):

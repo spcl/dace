@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Python interface for DaCe functions."""
 
 import inspect
@@ -39,8 +40,7 @@ def program(
     regenerate_code: bool = True,
     recompile: bool = True,
     constant_functions=False,
-    facts: parser.FactsSpec | None = None,
-    premises: parser.premise_spec.PremisesSpec | None = None,
+    premises: parser.PremisesSpec | None = None,
     **kwargs,
 ) -> Callable[..., parser.DaceProgram]: ...
 
@@ -57,8 +57,7 @@ def program(
     distributed_compilation: bool = False,
     constant_functions=False,
     use_explicit_cf=True,
-    facts: parser.FactsSpec | None = None,
-    premises: parser.premise_spec.PremisesSpec | None = None,
+    premises: parser.PremisesSpec | None = None,
     **kwargs,
 ) -> Callable[..., parser.DaceProgram]:
     """
@@ -85,10 +84,9 @@ def program(
                                This will hardcode their return values into the
                                resulting program.
     :param use_explicit_cf: If True, makes use of explicit control flow constructs.
-    :param facts: Facts assumed of the contents of the arguments when the program is called, registered as data
-                  assumptions of the parsed SDFG (see :func:`~dace.frontend.python.parser.register_data_facts`).
-    :param premises: Input contracts of the arguments (:data:`~dace.premises.spec.PremisesSpec`): stated, checkable,
-                     and assumed by canonicalization where their kind has facts.
+    :param premises: The input contracts of the program: a symbol or argument name to a list of
+                     :class:`dace.PremiseKind` members, called with arguments where a kind takes any. A premise of a
+                     symbol is checked on every call; one of an array is trusted (see :meth:`SDFG.add_premise`).
     :note: If arguments are defined with type hints, the program can be compiled
            ahead-of-time with ``.compile()``.
     """
@@ -107,7 +105,6 @@ def program(
         recompile=recompile,
         distributed_compilation=distributed_compilation,
         use_explicit_cf=use_explicit_cf,
-        facts=facts,
         premises=premises,
     )
 

@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace import PremiseKind as P
 from dace import symbolic
 from dace.codegen.cpf import render
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -43,7 +44,9 @@ def neighbour_scatter(
 
 
 def program(declared: bool):
-    return dace.program(facts={"nbr_idx": [SYMMETRIC]} if declared else {})(neighbour_scatter)
+    return dace.program(premises={"nbr_idx": [P.SYMMETRIC_ADJACENCY(block="nbr_blk")]} if declared else {})(
+        neighbour_scatter
+    )
 
 
 def render_cpu(declared: bool, name: str):
@@ -76,13 +79,13 @@ def run(rendering, idx: np.ndarray, blk: np.ndarray) -> None:
 
 def test_a_symmetric_adjacency_fact_needs_a_table_shaped_like_its_blocks():
     sdfg = program(False).to_sdfg(simplify=True)
-    sdfg.add_premise("nbr_idx", SYMMETRIC)
+    sdfg.add_premise("nbr_idx", P.SYMMETRIC_ADJACENCY(block="nbr_blk"))
     assert sdfg.premises("nbr_idx") == (SYMMETRIC,)
     sdfg.add_array("flat", [NB], dace.int64)
     with pytest.raises(symbolic.InconsistentAssumptionsError):
-        sdfg.add_premise("flat", symbolic.Premise(symbolic.FactKind.SYMMETRIC_ADJACENCY))
+        sdfg.add_premise("flat", P.SYMMETRIC_ADJACENCY)
     with pytest.raises(symbolic.InconsistentAssumptionsError):
-        sdfg.add_premise("nbr_idx", symbolic.Premise(symbolic.FactKind.SYMMETRIC_ADJACENCY, segments="val"))
+        sdfg.add_premise("nbr_idx", P.SYMMETRIC_ADJACENCY(block="val"))
 
 
 def test_a_declared_symmetric_scatter_is_an_owner_gather_without_atomics():

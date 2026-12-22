@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains functionality to load, use, and invoke compiled SDFG libraries."""
 
 import ctypes
@@ -278,7 +279,7 @@ class CompiledSDFG:
         self._gpu_last_error = self.get_exported_function("__dace_gpu_last_error", restype=ctypes.c_int)
         from dace.sdfg.symbol_repo import program_assumptions  # Avoid import loop
 
-        # The orders proofs took from symbol scales, checked against the symbol values of every call
+        # What is assumed of the symbols, checked against their values on every call
         self._assumptions = program_assumptions(sdfg)
         self._check_assumptions = (
             lib.get_symbol(f"__dace_check_assumptions_{sdfg.name}", restype=ctypes.c_int) if self._assumptions else None
@@ -723,22 +724,17 @@ with open(r"{temp_path}", "wb") as f:
             raise
 
     def raise_on_broken_assumption(self, initargs: Sequence[Any]) -> None:
-        """Raises if the symbol values break a declared assumption or an order a proof took from the symbol scales."""
+        """Raises if the symbol values break a premise or a runtime assumption of the program."""
         broken = self._check_assumptions(*initargs)
         if broken == 0:
             return
-        relation = self._assumptions[broken - 1]
-        values = ", ".join(
-            f"{name}={value.value if isinstance(value, ctypes._SimpleCData) else value}"
-            for name, value in zip(self._initarg_names, initargs)
-            if name in symbolic.relation_names(relation)
-        )
-        from dace.sdfg.symbol_repo import relation_text  # Avoid import loop
+        from dace.sdfg.symbol_repo import broken_assumption  # Avoid import loop
 
-        raise ValueError(
-            f'"{self._sdfg.name}" was optimized assuming {relation_text(relation)} (declared, or SMALL symbols being '
-            f"much smaller than the others), which does not hold for {values}"
-        )
+        values = {
+            name: value.value if isinstance(value, ctypes._SimpleCData) else value
+            for name, value in zip(self._initarg_names, initargs)
+        }
+        raise broken_assumption(self._sdfg.name, self._assumptions[broken - 1], values)
 
     def __del__(self):
         if self._initialized is True:

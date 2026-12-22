@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Implements the map interchange transformation."""
 
 import sympy
@@ -9,9 +10,13 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.state import SymbolResolver
+from dace.sdfg.symbol_repo import readable_on_entry
 from dace.symbolic import symlist
 from dace.transformation import transformation
-from dace.transformation.tracked_assumptions import record_assumption
+
+
+def at_least_one(slope: sympy.Expr) -> symbolic.Relation:
+    return symbolic.Relation(symbolic.RelationKind.LE, sympy.Integer(1), slope)
 
 
 @make_properties
@@ -72,14 +77,16 @@ class MapInterchange(transformation.SingleStateTransformation):
         if slope.is_number:
             if slope.is_negative:
                 return None
-        elif (
-            symbolic.ask(
-                symbolic.predicate_relation(symbolic.Predicate.NEGATIVE, slope),
-                SymbolResolver().facts_at(state, self.outer_map_entry),
-            )
-            is symbolic.Truth.TRUE
-        ):
-            return None
+        else:
+            facts = SymbolResolver().facts_at(state, self.outer_map_entry)
+            negative = symbolic.predicate_relation(symbolic.Predicate.NEGATIVE, slope)
+            if symbolic.ask(negative, facts) is symbolic.Truth.TRUE:
+                return None
+            # A slope not proven positive is checked on entry
+            if symbolic.ask(at_least_one(slope), facts) is not symbolic.Truth.TRUE and not readable_on_entry(
+                state.sdfg, symbolic.relation_names(at_least_one(slope))
+            ):
+                return None
         return outer.params[0], plo, phi, slope, base
 
     @classmethod
@@ -224,11 +231,8 @@ class MapInterchange(transformation.SingleStateTransformation):
         therefore identical; only its traversal order changes, which is what a Map leaves free.
 
         A symbolic ``slope`` must be ``>= 1`` for the inverted bound to mean anything (it is a
-        divisor). Unless the facts at the nest prove it, that is recorded as a tracked assumption rather than assumed
-        silently, so
-        :func:`~dace.transformation.passes.canonicalize.premises.assume_symbol_constraints.insert_assumption_guards`
-        emits the matching runtime trap -- the same discipline the modular-wrap split uses for
-        ``K < N``.
+        divisor). Unless the facts at the nest prove it, that becomes a runtime assumption of the SDFG, which the
+        program checks on every call.
         """
         param, plo, phi, slope, base = trapezoid
         # After the swap the node that WAS inner sits outermost, still carrying its own map.
@@ -238,9 +242,8 @@ class MapInterchange(transformation.SingleStateTransformation):
         new_outer.range = subsets.Range([(symbolic.simplify(base + slope * plo), qhi, 1)])
         reach = symbolic.py_floor(q - base, slope)
         new_inner.range = subsets.Range([(plo, sympy.Min(phi, reach), 1)])
-        at_least_one = symbolic.Relation(symbolic.RelationKind.LE, sympy.Integer(1), slope)
-        if not slope.is_number and symbolic.ask(at_least_one, facts) is not symbolic.Truth.TRUE:
-            record_assumption(sdfg, sympy.Ge(slope, 1))
+        if not slope.is_number and symbolic.ask(at_least_one(slope), facts) is not symbolic.Truth.TRUE:
+            sdfg.symbol_repo.runtime_assumptions.add(at_least_one(slope))
 
     @staticmethod
     def annotates_memlets():

@@ -48,7 +48,7 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.sdfg.tasklet_utils import tasklet_assignment
-from dace.symbolic import DistinctGroup, as_expr
+from dace.symbolic import DistinctGroup, FactKind, as_expr
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.analysis.analysis import covers_full_extent
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
@@ -63,10 +63,6 @@ SUBSTITUTION_DEPTH = 8
 
 #: The bound variable of :func:`bounded_sum`, a name no program symbol has.
 BOUND = "__s0"
-
-#: The kinds are the IR's (:class:`~dace.symbolic_facts.FactKind`), so declared and derived facts are one thing.
-FactKind = symbolic.FactKind
-
 
 #: An inferred fact with the container it holds of: the former ``ArrayFact.array`` is the tuple's first element.
 Fact = tuple[str, symbolic.Premise]

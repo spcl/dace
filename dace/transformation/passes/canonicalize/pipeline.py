@@ -3,7 +3,7 @@
 """SDFG canonicalization pipeline."""
 
 import contextlib
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from ordered_set import OrderedSet
@@ -63,10 +63,6 @@ from dace.transformation.passes.canonicalize.normalization.normalize_map_body im
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import RevertNonReductionWCR
 from dace.transformation.passes.canonicalize.one_element_copies_to_tasklets import OneElementCopiesToTasklets
-from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import (
-    AssumeSymbolConstraints,
-    declare_nonnegative_symbols,
-)
 from dace.transformation.passes.canonicalize.prune_and_inline_nested_sdfgs import PruneAndInlineNestedSDFGs
 from dace.transformation.passes.canonicalize.reduce_absorbs_init import ReduceAbsorbsInit
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import RedundantOrderingEdgeElimination
@@ -761,7 +757,6 @@ def finish() -> Stages:
         # Fusion writes later overwritten in the same map body.
         (FINISH, EliminateDeadStores()),
         (FINISH, InlineControlFlowRegions()),
-        (FINISH, AssumeSymbolConstraints()),
         # ``//`` on compound sympy leaves a floor; renormalize.
         (FINISH, NormalizeIntegerDivision()),
         # Runtime call opaque to symbolic/SMT reasoning; spell for codegen once analysis is done.
@@ -1118,7 +1113,6 @@ def canonicalize(
     lift_copy: bool = False,
     semantic_lifting: bool = True,
     stages: Sequence[str] | None = None,
-    nonnegative_symbols: Iterable[str] | None = None,
     stats: dict | str | None = None,
     wavefront: bool = True,
 ) -> SDFG:
@@ -1140,8 +1134,6 @@ def canonicalize(
     recorder = canon_stats.CanonStats(sdfg.name) if stats is not None else None
     recording = recorder.recording(sdfg) if recorder is not None else contextlib.nullcontext()
     with recording:
-        if nonnegative_symbols is not None:
-            declare_nonnegative_symbols(sdfg, nonnegative_symbols)
         InferPremises().apply_pass(sdfg, {})
         # Loop bounds are string-backed; re-parse them under the SDFG's symbol dtypes.
         authority = {name: dtype for nested in sdfg.all_sdfgs_recursive() for name, dtype in nested.symbols.items()}

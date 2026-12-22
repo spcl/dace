@@ -36,6 +36,7 @@ from dace.config import Config
 from dace.data.distributed import ProcessGrid, RedistrArray, SubArray
 from dace.dtypes import validate_name
 from dace.frontend.python import astutils
+from dace.premises import PremiseKind, PremiseUse, as_use
 from dace.properties import (
     CodeBlock,
     CodeProperty,
@@ -1356,26 +1357,50 @@ class SDFG(ControlFlowRegion):
         """
         self._symbol_repo.add_relation(relation)
 
-    def add_premise(self, name: str, fact: symbolic.Premise) -> None:
-        """Assumes ``fact`` of the contents of the non-transient container ``name`` when the program is called (see
-        :class:`~dace.symbolic_facts.FactKind`); adding a known fact again does nothing.
+    def add_premise(self, name: str, premise: PremiseKind | PremiseUse) -> None:
+        """States an input contract of the program. The name decides what it is about: a premise of a symbol is a
+        fact of the symbol repository, checked on every call, and one of a data container is a fact of the premise
+        repository, trusted without a check, so a wrong one gives wrong results. Stating a premise again does nothing.
 
-        :raise KeyError: If the container does not exist.
-        :raise InconsistentAssumptionsError: If the fact cannot hold for the container (see :meth:`check_premise`).
+        :param name: A symbol, or a non-transient data container.
+        :param premise: The kind, called with its arguments if it takes any: ``PremiseKind.BOUNDED(low=0, high='N')``.
+        :raise KeyError: If the SDFG has no such symbol or container.
+        :raise TypeError: If ``premise`` is no premise kind.
+        :raise ValueError: If the kind is not one a symbol, or a container, can have.
+        :raise InconsistentAssumptionsError: If the premise contradicts what is known of the symbol, or cannot hold
+                                             for the container (see :meth:`check_premise`).
         """
-        self.check_premise(name, fact)
-        self._premise_repo.add(name, fact)
+        use = as_use(name, premise)
+        if name not in self.symbols:
+            for container, fact in self.container_facts(name, use):
+                self._premise_repo.add(container, fact)
+            return
+        record = use.kind.spec.symbol
+        if record is None:
+            raise ValueError(f'{use.kind} is a premise of a data container, "{name}" is a symbol of "{self.name}"')
+        record(self, name, use.args)
 
-    def set_premises(self, name: str, facts: Iterable[symbolic.Premise]) -> None:
-        """Replaces the facts assumed of container ``name`` when the program is called.
+    def set_premises(self, name: str, premises: Iterable[PremiseKind | PremiseUse]) -> None:
+        """Replaces the facts assumed of data container ``name`` when the program is called by those ``premises``
+        state (see :meth:`add_premise`)."""
+        facts = [fact for premise in premises for fact in self.container_facts(name, as_use(name, premise))]
+        self._premise_repo.set(name, [])
+        for container, fact in facts:
+            self._premise_repo.add(container, fact)
 
-        :raise KeyError: If the container does not exist.
-        :raise InconsistentAssumptionsError: If a fact cannot hold for the container.
-        """
-        facts = list(facts)
-        for fact in facts:
-            self.check_premise(name, fact)
-        self._premise_repo.set(name, facts)
+    def container_facts(self, name: str, use: PremiseUse) -> list[tuple[str, symbolic.Premise]]:
+        """The checked facts ``use`` states of data container ``name``, with the container each is about."""
+        if name not in self._arrays:
+            raise KeyError(f'Premise {use.kind.name}: "{name}" is no symbol or data container of SDFG "{self.name}"')
+        if use.kind.spec.container is None:
+            raise ValueError(
+                f'{use.kind} is a premise of a symbol, "{name}" is a data container of "{self.name}": declare it as a '
+                "dace.symbol"
+            )
+        facts = use.kind.spec.container(self, name, use.args)
+        for container, fact in facts:
+            self.check_premise(container, fact)
+        return facts
 
     def check_premise(self, name: str, fact: symbolic.Premise) -> None:
         """Raises if ``fact`` cannot hold for container ``name``: a fact not stated for any rank (see
@@ -2553,10 +2578,9 @@ class SDFG(ControlFlowRegion):
         find_new_name=False,
         alignment=0,
         may_alias=False,
-        premises: Iterable[symbolic.Premise] = (),
+        premises: Iterable[PremiseKind | PremiseUse] = (),
     ) -> tuple[str, dt.Array]:
-        """Adds an array to the SDFG data descriptor store; ``premises`` are facts assumed of its contents when the
-        program is called (:meth:`add_premise`)."""
+        """Adds an array to the SDFG data descriptor store; ``premises`` are stated of its contents (:meth:`add_premise`)."""
 
         shape = [normalize_shape_entry(s) for s in shape]
         strides = strides or None
@@ -2589,8 +2613,8 @@ class SDFG(ControlFlowRegion):
             )
 
         name = self.add_datadesc(name, desc, find_new_name=find_new_name)
-        for fact in premises:
-            self.add_premise(name, fact)
+        for premise in premises:
+            self.add_premise(name, premise)
         return name, desc
 
     def add_view(

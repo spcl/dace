@@ -61,9 +61,6 @@ The arguments most callers set are:
      - Recognize contractions, element-wise copies and fills, and the other library operators. ``lift`` and
        ``semantic_lifting`` default on, while ``lift_copy`` defaults off (copies and fills stay maps and fuse with
        their neighbours); ``semantic_lifting=False`` keeps every loop nest as plain maps (the vectorizer uses it).
-   * - ``nonnegative_symbols``
-     - The symbols the caller knows are never negative. Every proof can use them, and the program checks them at
-       entry. Any other symbol has an unknown sign.
    * - ``specialize_constants``
      - Symbol values to bake in before canonicalization, so constant trip counts unroll and small matrix extents
        become concrete.
@@ -101,7 +98,7 @@ inside the pipeline must preserve them.
    reduction is reverted to a plain write.
 5. **Guarded parallelism is explicit.** A loop that is parallel only under a runtime fact (no index conflicts in a
    scatter, a bound on a symbol) becomes a conditional block: the parallel map when the condition holds, the original
-   loop otherwise. Facts the caller declared (``nonnegative_symbols``) are checked once at program entry.
+   loop otherwise. What the caller states as a premise (see below) needs no such version.
 6. **Few target decisions.** The form contains no OpenMP or kernel-launch choices and no persistent kernels. Guards
    leave the maps they are invariant over (stage ``hoist_guards``), and hoisting them out of loops is a step of the
    target specialization. The
@@ -109,6 +106,43 @@ inside the pipeline must preserve them.
    with an enclosing map, the chunk of a find-first search, and the tile a wavefront skew walks (64 by 64 on both
    targets, with a thread-block diagonal inside a GPU tile). Canonicalization does not tile any other nest.
 7. **Deterministic.** The same input SDFG and the same DaCe commit produce the same form, node for node.
+
+
+Premises
+--------
+
+A premise is an input contract: something the caller knows of a symbol or an input array and the program does not
+show. Every proof can use it. Premises are stated per name, as members of :class:`dace.PremiseKind`, called with
+arguments where a kind takes any:
+
+.. code-block:: python
+
+    from dace import PremiseKind as P
+
+    @dace.program(premises={
+        'idx': [P.INJECTIVE, P.BOUNDED(low=0, high='N - 1')],
+        'col': [P.SEGMENT_INJECTIVE(segments='row_ptr')],
+        'K':   [P.SMALL, P.LESS_THAN('N')],
+        'N':   [P.POSITIVE, P.DIVISIBLE_BY(64)],
+    })
+    def program(...): ...
+
+A program that exists only as an SDFG states them with :meth:`SDFG.add_premise <dace.sdfg.sdfg.SDFG.add_premise>`,
+one at a time: ``sdfg.add_premise('N', P.NONNEGATIVE)``. Canonicalization assumes nothing it was not told: a symbol
+without a premise has an unknown sign.
+
+The name decides where a premise goes, and whether it is checked:
+
+* **A premise of a symbol is checked on every call.** The call raises a ``ValueError`` that names the premise and the
+  values that break it. The bounds that accesses of the program imply, and what an optimization assumed of a symbol
+  without a proof (a tile size that divides an extent), are checked the same way.
+* **A premise of an array or a scalar argument is trusted.** Nothing checks it, and a wrong one gives wrong results:
+  two iterations of a loop over an array falsely declared ``INJECTIVE`` race. ``dace.premises.check(premises, inputs)``
+  tests the inputs of one call, for use in a test.
+
+:class:`~dace.transformation.passes.analysis.infer_premises.InferPremises` adds the facts the program itself implies,
+and a loop versioned on a runtime check assumes what the check found inside its parallel branch only. Each stored fact
+names its source: ``DECLARED``, ``INFERRED`` or ``CHECKED``.
 
 
 Pipeline Stages

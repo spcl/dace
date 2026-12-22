@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A triangular / trapezoidal nest must still be reordered for locality.
 
 Two gates kept every LLR nest in whatever order it was written. ``MapInterchange`` refused any nest
@@ -15,7 +16,6 @@ from dace.sdfg import nodes
 from dace.transformation.dataflow.map_interchange import MapInterchange
 from dace.transformation.passes.canonicalize import pipeline as canon
 from dace.transformation.passes.minimize_access_strides import UndecidableStride, stride_difference_sign
-from dace.transformation.tracked_assumptions import tracked_assumptions
 
 N = dace.symbol("N", dtype=dace.int64)
 V = dace.symbol("V", dtype=dace.int64)
@@ -112,7 +112,7 @@ def test_a_slope_positive_by_the_sdfg_facts_records_no_runtime_assumption():
     outer, inner = nest(sdfg)
     options = {"transform_bounds": True}
     MapInterchange.apply_to(sdfg, options=options, outer_map_entry=outer, inner_map_entry=inner)
-    assert tracked_assumptions(sdfg) == []
+    assert not sdfg.symbol_repo.runtime_assumptions
 
 
 def test_a_slope_negative_by_the_sdfg_facts_is_refused():

@@ -34,6 +34,23 @@ def test_an_always_executed_access_bounds_its_extent():
     assert any("NZ" in str(relation) for relation in program_assumptions(sdfg))
 
 
+# Reproducer: the bound was stored as if the caller had declared it
+def test_an_inferred_extent_bound_names_its_source_until_the_caller_declares_it():
+    sdfg = sdfg_over("inferred_bound")
+    write_at(sdfg, "NZ - 2")
+    infer_in_bounds_extents(sdfg)
+    for params in (sdfg.symbol_repo.params, dace.SDFG.from_json(sdfg.to_json()).symbol_repo.params):
+        (relation,) = params.relations
+        assert params.source(relation) is dace.symbolic.PremiseSource.INFERRED
+    sdfg.replace_dict({"NZ": "NNZ"})
+    params = sdfg.symbol_repo.params
+    (relation,) = params.relations
+    assert params.source(relation) is dace.symbolic.PremiseSource.INFERRED
+    sdfg.add_premise("NNZ", dace.PremiseKind.BOUNDED(low=2))
+    assert list(params.relations) == [relation]
+    assert params.source(relation) is dace.symbolic.PremiseSource.DECLARED
+
+
 def test_an_access_in_a_branch_bounds_nothing():
     sdfg = sdfg_over("branch")
     guard = ConditionalBlock("guard")
@@ -175,6 +192,7 @@ def test_sign_facts_ignore_complex_squares():
 
 if __name__ == "__main__":
     test_an_always_executed_access_bounds_its_extent()
+    test_an_inferred_extent_bound_names_its_source_until_the_caller_declares_it()
     test_an_access_in_a_branch_bounds_nothing()
     test_an_access_after_a_possible_return_bounds_nothing()
     test_an_access_under_a_map_that_may_not_run_bounds_nothing()

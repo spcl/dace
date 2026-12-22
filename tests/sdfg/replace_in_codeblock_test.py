@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests that shadowing a name inside a C++ tasklet declares it with the type it was declared
 with, rather than deducing one from whatever expression a pass substituted."""
 
@@ -82,8 +83,8 @@ def test_cpp_shadow_of_a_map_parameter_deduces():
 
 
 def test_cpp_same_name_rebind_emits_no_shadow():
-    """A symbol re-minted with new sympy assumptions (``AssumeSymbolConstraints`` stamps
-    ``nonnegative=True``) keeps its NAME. Shadowing it would emit ``int64_t i = i;`` -- a local
+    """A symbol re-minted with new sympy assumptions (``nonnegative=True``)
+    keeps its NAME. Shadowing it would emit ``int64_t i = i;`` -- a local
     initialized from itself, i.e. an uninitialized read -- and every use in the tasklet would then
     see garbage. Measured: a canonicalization trap guard built this way aborted at runtime on a
     valid input."""

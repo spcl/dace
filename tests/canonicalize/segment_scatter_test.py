@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A scatter whose rows segments of its iteration space own: ``x[k]`` lies in the block row ``k // 9`` (three rows
 ``3 * (k // 9) .. + 2``, built from ``repeat(arange(n), 3)`` and an argmax over three) or in a dump row nothing reads.
 The CPU form shares out the segments with the nine offsets of each in order inside: no atomic, no private rows."""
@@ -12,6 +13,7 @@ from dace.sdfg import nodes
 from dace.transformation.passes.analysis.element_ranges import scatter_rows, segment_rows
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
+from tests.helpers.premises import nonnegative
 
 N = dace.symbol("N", dtype=dace.int64)
 
@@ -54,7 +56,7 @@ def test_the_scatter_rows_are_confined_to_block_row_segments():
     """``scatter_rows`` reads off the stores that nine consecutive ``k`` update three rows of one block row: the dump
     row ``3N`` drops out behind its guard, and ``segment_rows`` finds segments of nine rows three apart."""
     sdfg = block_row_scatter.to_sdfg(simplify=True)
-    canonicalize(sdfg, target="cpu", nonnegative_symbols=["N"])
+    canonicalize(nonnegative(sdfg, ["N"]), target="cpu")
     found = []
     for node, state in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapExit) and len(state.entry_node(node).map.params) == 1:
@@ -76,7 +78,7 @@ def test_a_block_row_scatter_shares_out_its_segments_without_atomics():
     # Reproducer: cp2k_density_matrix_trs4's block product scatter sink[x0[k]] += prod[k] range-privatized its rows
     # per thread although the nine products of a block row update that block row's three rows alone
     sdfg = block_row_scatter.to_sdfg(simplify=True)
-    canonicalize(sdfg, target="cpu", nonnegative_symbols=["N"])
+    canonicalize(nonnegative(sdfg, ["N"]), target="cpu")
     fin = finalize_for_target(copy.deepcopy(sdfg), "cpu")
     owners = [
         (n, st)

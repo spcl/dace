@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ``NormalizeIterationDomains``: every Map range / ``LoopRegion``
 counter is rebased to a 0-based begin while KEEPING its stride (unlike
 ``NormalizeLoopsAndMaps``, which folds the stride into the index).
@@ -17,6 +18,7 @@ from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.normalization.iteration_domains import NormalizeIterationDomains
 from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeLoopsAndMaps
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from tests.helpers.premises import nonnegative
 
 N = dace.symbol("N")
 
@@ -548,7 +550,7 @@ def test_stopped_flip_slices_preserve_durbin_during_canonicalization():
     sdfg = durbin_with_stopped_flip_slices.to_sdfg(simplify=True)
     reference = copy.deepcopy(sdfg)
 
-    canonicalize(sdfg, validate=True, validate_all=True, target="cpu", nonnegative_symbols=["N"])
+    canonicalize(nonnegative(sdfg, ["N"]), validate=True, validate_all=True, target="cpu")
 
     n = 6
     r = np.array([0.2, -0.1, 0.05, 0.125, -0.075, 0.025], dtype=np.float64)

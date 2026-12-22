@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace import symbolic
+from dace import PremiseKind as P
 from tests.codegen.cpf.conftest import render_gpu, require_gpu_backend
 
 N = dace.symbol("N", dtype=dace.int64, positive=True)
@@ -28,8 +28,8 @@ def scatter_sum(out: dace.float64[N], a: dace.float64[M, K], perm: dace.int64[K]
 
 
 def program(injective: bool):
-    facts = {"perm": [symbolic.Premise(symbolic.FactKind.DISTINCT)]} if injective else {}
-    return dace.program(facts=facts)(scatter_sum)
+    premises = {"perm": [P.INJECTIVE]} if injective else {}
+    return dace.program(premises=premises)(scatter_sum)
 
 
 def kernels(device_code: str) -> list[str]:

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the CPU specialization ChunkAntiDependence (snapshot -> per-chunk seam buffer).
 
 The canonical input is what ``BreakAntiDependence`` + ``LoopToMap`` leave behind: a window
@@ -20,8 +21,8 @@ from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize.normalization.normalize_integer_division import NormalizeIntegerDivision
-from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import AssumeSymbolConstraints
 from dace.transformation.passes.cpu_specialization.chunk_anti_dependence import ChunkAntiDependence
+from tests.helpers.premises import nonnegative
 
 N = dace.symbol("N")
 
@@ -495,9 +496,7 @@ def test_the_full_pipeline_reaches_the_seam_rewrite(prog, offset):
     cpu_specialize(sdfg)
     assert [n for n in sdfg.arrays if n.endswith("_antidep_seam")], "ChunkAntiDependence did not fire"
     assert not _snapshot_copies(sdfg), "the whole-window snapshot copy survived the rewrite"
-    # The prologue and seam states need no guard re-anchored, and no index is left a python ``//``: the CPU stage
-    # needs no second run of either canonical hygiene pass
-    assert AssumeSymbolConstraints().apply_pass(sdfg, {}) is None
+    # No index is left a python ``//``: the CPU stage needs no second run of the canonical hygiene pass
     assert NormalizeIntegerDivision().apply_pass(sdfg, {}) is None
 
     n = 4096
@@ -805,8 +804,8 @@ def test_symbolic_read_behind_chunks_the_scicomp_subset_sum():
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
     from dace.transformation.passes.finalize.finalize import finalize_for_target
 
-    reference = canonicalize(_subset_sum.to_sdfg(simplify=True), target="cpu", validate=True, nonnegative_symbols=["N"])
-    sdfg = canonicalize(_subset_sum.to_sdfg(simplify=True), target="cpu", validate=True, nonnegative_symbols=["N"])
+    reference = canonicalize(nonnegative(_subset_sum.to_sdfg(simplify=True), ["N"]), target="cpu", validate=True)
+    sdfg = canonicalize(nonnegative(_subset_sum.to_sdfg(simplify=True), ["N"]), target="cpu", validate=True)
     assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
     finalize_for_target(sdfg, "cpu")
     sdfg.validate()

@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace import symbolic
+from dace import PremiseKind as P
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 
@@ -28,10 +28,7 @@ def ragged_rows(offsets: dace.int64[NB + 1], x: dace.float64[T, H, D], out: dace
 
 
 def canonical_cpu(nondecreasing: bool) -> dace.SDFG:
-    ragged_rows.facts = {}
-    if nondecreasing:
-        zero, last = symbolic.pystr_to_symbolic("0"), symbolic.pystr_to_symbolic("NB")
-        ragged_rows.facts = {"offsets": [symbolic.Premise(symbolic.FactKind.ORDER, zero, last)]}
+    ragged_rows.premises = {"offsets": [P.NONDECREASING]} if nondecreasing else {}
     sdfg = ragged_rows.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu")
     finalize_for_target(sdfg, "cpu")

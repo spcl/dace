@@ -29,6 +29,7 @@ from dace.transformation.passes.parallelization.contracts.guarded_scatter import
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, Verdict
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 from tests.corpus.parallelism import guarded_fallback_loop_set
+from tests.helpers.premises import known_nonnegative, nonnegative
 
 N = dace.symbol("N")
 K = dace.symbol("K")
@@ -723,7 +724,7 @@ def test_no_conflict_guard_survives_full_canonicalize(kernel):
 
     sdfg = kernel.to_sdfg(simplify=True)
     # The kernel's sizes, as a caller such as the benchmark declares them
-    canonicalize(sdfg, validate=True, nonnegative_symbols=sdfg.free_symbols)
+    canonicalize(nonnegative(sdfg, known_nonnegative(sdfg)), validate=True)
     sdfg.validate()
 
     has_check = _count_guard_nodes(sdfg) >= 1

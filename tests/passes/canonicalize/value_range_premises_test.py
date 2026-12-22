@@ -4,17 +4,16 @@
 arrays (NarrowIndexArrays)."""
 
 import numpy as np
-import sympy
 
 import dace
+from dace import PremiseKind as P
 from dace.sdfg import nodes
 from dace.sdfg.premise_repo import premise_from_json, premise_to_json
-from dace.symbolic import DistinctGroup, FactKind, Premise
 from dace.transformation.passes.cpu_specialization.narrow_index_arrays import NarrowIndexArrays
 
 N = dace.symbol("N")
 NNZ = dace.symbol("NNZ")
-INT32 = Premise(FactKind.BOUND, sympy.Integer(0), sympy.Integer(2**31 - 1))
+INT32 = P.BOUNDED(low=0, high=2**31 - 1)
 
 
 def tasklet_code(sdfg: dace.SDFG) -> list[str]:
@@ -31,12 +30,12 @@ def hints(sdfg: dace.SDFG) -> list[str]:
 
 #: A CSR pattern: nondecreasing row pointers, and columns distinct within each row
 CSR = {
-    "ptr": Premise(FactKind.ORDER, sympy.Integer(0), N),
-    "idx": [INT32, Premise(FactKind.DISTINCT, group=DistinctGroup.SEGMENT, segments="ptr")],
+    "ptr": [P.NONDECREASING],
+    "idx": [INT32, P.SEGMENT_INJECTIVE(segments="ptr")],
 }
 
 
-@dace.program(facts=CSR)
+@dace.program(premises=CSR)
 def csr_sweeps(
     ptr: dace.int64[N + 1],
     idx: dace.int64[NNZ],
@@ -55,13 +54,13 @@ def csr_sweeps(
             x[i] = 0.5 * y[i]
 
 
-@dace.program(facts={"idx": INT32})
+@dace.program(premises={"idx": [INT32]})
 def gather_once(idx: dace.int64[NNZ], val: dace.float64[NNZ], x: dace.float64[N], y: dace.float64[NNZ]):
     for k in range(NNZ):
         y[k] = val[k] * x[idx[k]]
 
 
-@dace.program(facts={"idx": INT32})
+@dace.program(premises={"idx": [INT32]})
 def gather_three_times(idx: dace.int64[NNZ], x: dace.float64[N], y: dace.float64[NNZ]):
     for t in range(3):
         for k in range(NNZ):
@@ -71,7 +70,7 @@ def gather_three_times(idx: dace.int64[NNZ], x: dace.float64[N], y: dace.float64
 def test_positive_fact_is_elementwise_and_serializes() -> None:
     sdfg = dace.SDFG("positive_fact")
     sdfg.add_array("A", [N, 3], dace.float64)
-    sdfg.add_premise("A", Premise(FactKind.BOUND, sympy.Integer(0), strict=True))
+    sdfg.add_premise("A", P.POSITIVE)
     sdfg.add_state()
     sdfg.validate()
     (fact,) = sdfg.premises("A")

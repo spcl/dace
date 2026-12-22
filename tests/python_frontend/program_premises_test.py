@@ -1,14 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""``@dace.program(facts=...)`` registers facts of the arguments' contents as data assumptions of the parsed SDFG:
-per container; ``premises=`` states a CSR pattern. Both serialize and ``ParallelizeLoops`` uses them without proving
-them."""
+"""``@dace.program(premises=...)`` records facts of the arguments' contents on the parsed SDFG. They serialize, and
+``ParallelizeLoops`` uses them without proving them."""
 
 import numpy as np
 import pytest
 import sympy
 
 import dace
+from dace import PremiseKind as P
 from dace.sdfg.state import LoopRegion
 from dace.symbolic import DistinctGroup, FactKind, Premise, permutation
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
@@ -27,13 +27,13 @@ def loop_variables(sdfg: dace.SDFG) -> set[str]:
     }
 
 
-@dace.program(facts={"perm": [permutation(0, M - 1), Premise(FactKind.BOUND, sympy.Integer(0))]})
+@dace.program(premises={"perm": [P.PERMUTATION, P.NONNEGATIVE]})
 def scatter_through_permutation(perm: dace.int64[M], val: dace.float64[M], out: dace.float64[M]):
     for r in range(M):
         out[perm[r]] = val[r] * 2.0
 
 
-@dace.program(premises={"indptr": ["nondecreasing"], "indices": [{"segment_injective": {"segments": "indptr"}}]})
+@dace.program(premises={"indptr": [P.NONDECREASING], "indices": [P.SEGMENT_INJECTIVE(segments="indptr")]})
 def scatter_rows(
     indptr: dace.int64[M + 1], indices: dace.int64[NNZ], vals: dace.float64[NNZ], dense: dace.float64[M, N]
 ):
@@ -42,12 +42,12 @@ def scatter_rows(
             dense[i, indices[k]] = vals[k]
 
 
-@dace.program(facts={"missing": Premise(FactKind.BOUND, sympy.Integer(0))})
+@dace.program(premises={"missing": [P.NONNEGATIVE]})
 def names_no_argument(A: dace.float64[M]):
     A[:] = 1.0
 
 
-def test_declared_facts_are_data_assumptions_that_serialize_and_map_the_scatter():
+def test_declared_premises_serialize_and_map_the_scatter():
     sdfg = scatter_through_permutation.to_sdfg(simplify=True)
     assert sdfg.premises("perm") == (permutation(0, M - 1), Premise(FactKind.BOUND, sympy.Integer(0)))
     assert dace.SDFG.from_json(sdfg.to_json()).premises("perm") == sdfg.premises("perm")
@@ -86,6 +86,6 @@ def test_a_fact_of_no_argument_is_refused():
 
 
 if __name__ == "__main__":
-    test_declared_facts_are_data_assumptions_that_serialize_and_map_the_scatter()
+    test_declared_premises_serialize_and_map_the_scatter()
     test_csr_premises_declare_nondecreasing_row_pointers_and_unique_columns_per_row()
     test_a_fact_of_no_argument_is_refused()

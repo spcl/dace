@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Collapse a manually-tiled loop nest back to a single unit-stride loop per axis."""
 
 import copy
@@ -16,6 +17,7 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import NodeNotFoundError
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import BreakBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.symbol_repo import readable_on_entry
 from dace.subsets import as_range
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
@@ -24,7 +26,6 @@ from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimi
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.fresh_names import lowest_free_suffix
 from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_iterator
-from dace.transformation.tracked_assumptions import record_assumption
 
 #: Prefix for the synthesised unit-stride iterator that replaces the (i, ii) pair.
 UNTILE_PREFIX = "_untile_k_"
@@ -197,6 +198,10 @@ def enclosing_loop_variables(block: ControlFlowRegion | SDFGState) -> frozenset[
     return frozenset(names)
 
 
+def divides(divisor: symbolic.SymbolicType, multiple: symbolic.SymbolicType) -> symbolic.Relation:
+    return symbolic.Relation(symbolic.RelationKind.DIVIDES, sympy.sympify(divisor), sympy.sympify(multiple))
+
+
 def union_stop(
     sdfg: SDFG,
     start: symbolic.SymbolicType,
@@ -211,13 +216,15 @@ def union_stop(
         return stop_excl
     span = symbolic.simplify(stop_excl - start)
     tiles_end = symbolic.simplify(symbolic.int_ceil(span, K_expr) * K_expr)
+    whole_tiles = divides(K_expr, span)
     if (
         diff_is_zero(tiles_end, span)
         or as_basic(tiles_end).is_number
         or not tiles_a_parent_window(enclosing, start, span)
+        or not readable_on_entry(sdfg, symbolic.relation_names(whole_tiles))
     ):
         return symbolic.simplify(start + tiles_end)
-    record_assumption(sdfg, sympy.Eq(sympy.Mod(span, K_expr), 0))
+    sdfg.symbol_repo.runtime_assumptions.add(whole_tiles)
     return stop_excl
 
 
@@ -300,7 +307,7 @@ def classify_inner_range(
                 return None
         else:
             # Concrete stride into a symbolic tile: divisibility unprovable -> admit
-            # under a recorded ``K % S == 0`` assumption.
+            # under a runtime assumption ``K % S == 0``.
             needs_div_assumption = True
     else:
         # Symbolic inner stride: accept only a bare positive symbol (a block-size parameter -- the inner tile ``T2`` of
@@ -549,6 +556,9 @@ def match_map_pair(
             )
             if match is None:
                 continue
+            # The divisibility the pair rests on is checked on entry
+            if match[2] and not readable_on_entry(state.sdfg, symbolic.relation_names(divides(match[1], K_expr))):
+                continue
             others = (
                 str(bound)
                 for j, rng in enumerate(inner.map.range.ranges)
@@ -633,7 +643,7 @@ def untile_map_pair(sdfg: SDFG, state: SDFGState, pair: MapTilePair) -> None:
         ranges[pair.inner_dim] = widen_scaled_point(state, inner, outer_var, inner_var, begin, end, pair.K_expr)
     else:
         if pair.needs_div:
-            record_assumption(sdfg, sympy.Eq(sympy.Mod(pair.K_expr, pair.stride), 0))
+            sdfg.symbol_repo.runtime_assumptions.add(divides(pair.stride, pair.K_expr))
         scope = state.scope_dict()[outer]
         names = []
         while scope is not None:
@@ -812,6 +822,11 @@ class UntileLoops(ppl.Pass):
             if any(isinstance(jump, BreakBlock) for jump in loop_analysis.loop_jumps(candidate)):
                 continue
             cand_case, cand_stride, cand_needs_div, cand_clamped = match
+            # The divisibility the pair rests on is checked on entry
+            if cand_needs_div and not readable_on_entry(
+                outer.sdfg, symbolic.relation_names(divides(cand_stride, K_expr))
+            ):
+                continue
             if not _audit_combined_access(candidate, outer.loop_variable, candidate.loop_variable, cand_case):
                 continue
             # Multi-dim sanity: any intermediate LoopRegion between outer and candidate must not reference outer's
@@ -842,10 +857,9 @@ class UntileLoops(ppl.Pass):
         K_expr, outer_start_sym, outer_end = pair.tile, pair.outer_start, pair.outer_end
 
         # A cascade rung whose stride divides the tile only under an unprovable relation (symbolic tile and/or symbolic
-        # stride) is admitted here; record ``K % S == 0`` so the terminal AssumeSymbolConstraints pass emits a runtime
-        # trap.
+        # stride) is admitted here on ``K % S == 0``, which the program checks on every call.
         if needs_div_assumption:
-            record_assumption(sdfg, sympy.Eq(sympy.Mod(K_expr, inner_stride), 0))
+            sdfg.symbol_repo.runtime_assumptions.add(divides(inner_stride, K_expr))
 
         # New iterator with step ``inner_stride``; > 1 is a cascade rung collapsed on a later sweep.
         k_var = f"{UNTILE_PREFIX}{lowest_free_suffix(sdfg, (UNTILE_PREFIX,))}"

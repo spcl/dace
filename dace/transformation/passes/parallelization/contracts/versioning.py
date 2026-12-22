@@ -203,8 +203,10 @@ def add_segment_check(sdfg: SDFG, host: ControlFlowBlock, table: str, fact: symb
 
 
 def assume_in_arm(region: ControlFlowRegion, table: str, fact: symbolic.Premise) -> None:
-    """Declare ``fact`` on nested SDFGs in the guarded arm that take the whole ``table``."""
-    declared = symbolic.Premise(fact.kind, fact.lo, fact.hi, width=fact.width)
+    """Record ``fact``, which the arm's check established, on nested SDFGs in the arm that take the whole ``table``."""
+    checked = symbolic.Premise(
+        fact.kind, fact.lo, fact.hi, width=fact.width, source=symbolic.PremiseSource.CHECKED, origin="runtime check"
+    )
     for state in array_facts.states_of(region):
         for node in state.nodes():
             if not isinstance(node, nodes.NestedSDFG):
@@ -216,9 +218,9 @@ def assume_in_arm(region: ControlFlowRegion, table: str, fact: symbolic.Premise)
             outer = state.sdfg.arrays[table]
             if edges[0].data.subset.num_elements() != outer.total_size:
                 continue
-            if any(str(node.symbol_mapping.get(n, "")) != n for n in declared.names()):
+            if any(str(node.symbol_mapping.get(n, "")) != n for n in checked.names()):
                 continue
-            inner.add_premise(edges[0].dst_conn, declared)
+            inner.premise_repo.add(edges[0].dst_conn, checked)
 
 
 class FootprintCase(NamedTuple):
@@ -541,7 +543,7 @@ def column_guarded(loop: LoopRegion, inner: LoopRegion, name: str) -> str | None
 COLUMN_CHECKED = symbolic.Premise(
     FactKind.DISTINCT,
     group=symbolic.DistinctGroup.COLUMN,
-    source=symbolic.PremiseSource.INFERRED,
+    source=symbolic.PremiseSource.CHECKED,
     origin="runtime check",
 )
 
@@ -603,7 +605,7 @@ def column_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
     for state in par_loop.nodes():
         for node in state.nodes() if isinstance(state, SDFGState) else ():
             if isinstance(node, nodes.NestedSDFG) and idx in node.in_connectors:
-                node.sdfg.add_premise(idx, symbolic.Premise(FactKind.DISTINCT, group=symbolic.DistinctGroup.COLUMN))
+                node.sdfg.premise_repo.add(idx, COLUMN_CHECKED)
     return True
 
 
@@ -2939,7 +2941,7 @@ def pointer_fact(loop: LoopRegion, pointer: str) -> tuple[Fact, str, str]:
             FactKind.ORDER,
             symbolic.pystr_to_symbolic(low),
             symbolic.pystr_to_symbolic(high),
-            source=symbolic.PremiseSource.INFERRED,
+            source=symbolic.PremiseSource.CHECKED,
             origin="runtime check",
         ),
     )

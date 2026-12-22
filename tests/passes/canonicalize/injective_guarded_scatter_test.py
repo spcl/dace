@@ -11,7 +11,7 @@ import re
 import numpy as np
 
 import dace
-from dace import symbolic
+from dace import PremiseKind as P
 from dace.codegen.cpf import render
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
@@ -43,8 +43,8 @@ def guarded_scatter(
 
 
 def program(injective: bool):
-    facts = {"perm": [symbolic.Premise(symbolic.FactKind.DISTINCT)]} if injective else {}
-    return dace.program(facts=facts)(guarded_scatter)
+    premises = {"perm": [P.INJECTIVE]} if injective else {}
+    return dace.program(premises=premises)(guarded_scatter)
 
 
 def render_cpu(injective: bool, name: str):

@@ -105,7 +105,7 @@ def single_symbol_bound(slack: sympy.Expr, names: frozenset[str]) -> tuple[str, 
 
 
 def infer_in_bounds_extents(sdfg: SDFG) -> dict[str, int]:
-    """Declare on ``sdfg`` (the root) the single-symbol lower bounds its always-executed accesses imply; returns them."""
+    """Record on ``sdfg`` (the root) the single-symbol lower bounds its always-executed accesses imply; returns them."""
     names = frozenset(sdfg.free_symbols)
     bounds: dict[str, int] = {}
     # The graph is only read here, so one facts derivation per SDFG serves every proof
@@ -150,7 +150,7 @@ def infer_in_bounds_extents(sdfg: SDFG) -> dict[str, int]:
     for name, low in sorted(bounds.items()):
         relation = symbolic.comparison_relation(sympy.Ge(symbolic.symbol(name), low))
         if relation is not None and low > 1:
-            sdfg.add_symbol_relation(relation)
+            sdfg.symbol_repo.add_relation(relation, source=symbolic.PremiseSource.INFERRED)
     return {name: low for name, low in bounds.items() if low > 1}
 
 
@@ -159,13 +159,15 @@ DTYPE_ORIGIN = "unsigned dtype"
 
 
 def infer_dtype_bounds(sdfg: SDFG) -> int:
-    """Declare a nonnegative ``BOUND`` on every unsigned argument array of ``sdfg`` (the root); returns how many were new."""
+    """Record a nonnegative ``BOUND`` on every unsigned argument array of ``sdfg`` (the root); returns how many were new."""
     added = 0
     for name, desc in sdfg.arrays.items():
         fact = symbolic.Premise(symbolic.FactKind.BOUND, sympy.Integer(0))
         if desc.transient or desc.dtype not in UNSIGNED_TYPES or fact in sdfg.premises(name):
             continue
-        sdfg.add_premise(name, dataclasses.replace(fact, source=symbolic.PremiseSource.INFERRED, origin=DTYPE_ORIGIN))
+        sdfg.premise_repo.add(
+            name, dataclasses.replace(fact, source=symbolic.PremiseSource.INFERRED, origin=DTYPE_ORIGIN)
+        )
         added += 1
     return added
 
@@ -250,7 +252,7 @@ def infer_sign_facts(sdfg: SDFG) -> int:
                 continue
             for fact in existing:
                 subsdfg.premise_repo.data[name].discard(fact)
-            subsdfg.add_premise(
+            subsdfg.premise_repo.add(
                 name,
                 symbolic.Premise(
                     symbolic.FactKind.BOUND,

@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace import PremiseKind as P
 from dace import symbolic
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver
 from dace.transformation.passes.analysis import array_facts
@@ -15,6 +16,7 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderDisjointPremises
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from tests.helpers.premises import stored_facts
 
 N = dace.symbol("N", positive=True)
 W = dace.symbol("W", positive=True)
@@ -61,8 +63,8 @@ def test_disjoint_segments_needs_a_vector_and_serializes_its_width():
     sdfg = dace.program(segment_update).to_sdfg(simplify=False)
     fact = symbolic.disjoint_segments(0, N - 1, W)
     with pytest.raises(symbolic.InconsistentAssumptionsError, match="one-dimensional"):
-        sdfg.add_premise("x", fact)
-    sdfg.add_premise("offs", fact)
+        sdfg.add_premise("x", P.DISJOINT_SEGMENTS(width="W"))
+    sdfg.add_premise("offs", P.DISJOINT_SEGMENTS(width="W"))
     loaded = dace.SDFG.from_json(sdfg.to_json())
     assert loaded.premises("offs") == (fact,)
     assert fact.text("offs") == "offs starts ascending disjoint segments of width W on [0, N - 1]"
@@ -78,6 +80,9 @@ def test_an_undeclared_segment_update_is_versioned_on_one_entry_check():
     (conditional,) = conditionals(sdfg)
     assert len(checks) == 1 and not [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
     owner, fallback = (branch for unused, branch in conditional.branches)
+    # The caller declared nothing: what the owner arm assumes of ``offs``, the check established
+    segments = [fact for fact in stored_facts(sdfg) if fact.kind is symbolic.FactKind.ORDER]
+    assert segments and {fact.source for fact in segments} == {symbolic.PremiseSource.CHECKED}
     # Overlapping segments still map, with atomic updates
     assert not wcr_writes(owner) and wcr_writes(fallback)
     rng = np.random.default_rng(0)
@@ -90,8 +95,8 @@ def test_an_undeclared_segment_update_is_versioned_on_one_entry_check():
 
 # Reproducer: schedule choice, declared segments revert the block WCR to owner-computes (lavamd facts, scifix-segments)
 def test_declared_disjoint_segments_make_the_block_loop_owner_computes():
-    facts = {"offs": symbolic.disjoint_segments(0, N - 1, W)}
-    sdfg = dace.program(facts=facts)(segment_update).to_sdfg(simplify=True)
+    premises = {"offs": [P.DISJOINT_SEGMENTS(width=W)]}
+    sdfg = dace.program(premises=premises)(segment_update).to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu")
     assert not wcr_writes(sdfg) and not conditionals(sdfg)
     assert not [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
@@ -104,8 +109,8 @@ def test_declared_disjoint_segments_make_the_block_loop_owner_computes():
 
 # Reproducer: the pass versioned a loop on segments the program declares
 def test_declared_segments_get_no_entry_check():
-    facts = {"offs": symbolic.disjoint_segments(0, N - 1, W)}
-    sdfg = dace.program(facts=facts)(segment_update).to_sdfg(simplify=True)
+    premises = {"offs": [P.DISJOINT_SEGMENTS(width=W)]}
+    sdfg = dace.program(premises=premises)(segment_update).to_sdfg(simplify=True)
     assert VersionUnderDisjointPremises().apply_pass(sdfg, {}) is None and not conditionals(sdfg)
 
 
