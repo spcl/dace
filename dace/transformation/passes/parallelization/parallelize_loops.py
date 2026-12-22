@@ -161,9 +161,9 @@ REFUSALS = "ParallelizeLoops.refusals"
 FACTS_NOTE = "stores proven disjoint by array facts: {facts}"
 
 
-def candidate_loops(sdfg: SDFG) -> list[LoopRegion]:
-    """Every loop in ``sdfg`` and its nested SDFGs that carries an iteration variable."""
-    return [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion) and r.loop_variable]
+def candidate_loops(region: ControlFlowRegion) -> list[LoopRegion]:
+    """Every loop in ``region``, itself included, and its nested SDFGs that carries an iteration variable."""
+    return [r for r in region.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion) and r.loop_variable]
 
 
 def edge_assignment_counts(region: ControlFlowRegion) -> Counter[str]:
@@ -347,8 +347,9 @@ class ParallelizeLoops(ppl.Pass):
 
     @staticmethod
     def version_updates(sdfg: SDFG, session: ProbeSession) -> int:
-        """Version the loops refused on updates that need no reduction under a premise: segments that do not overlap,
-        distinct columns, a nonzero stride or a carried distance. :returns: how many were versioned."""
+        """Version the nests that hold a loop refused on updates under the premises that make them maps with no
+        reduction: segments that do not overlap, distinct columns, a nonzero stride or a carried distance. The outermost
+        loop a premise covers is versioned, whatever it was refused on itself. :returns: how many were versioned."""
         # avoid an import cycle (the versioning passes lift through this module)
         from dace.transformation.passes.parallelization.contracts.versioning import (
             VersionUnderColumnPremises,
@@ -356,12 +357,13 @@ class ParallelizeLoops(ppl.Pass):
             VersionUnderDisjointPremises,
         )
 
+        def updates(loop: LoopRegion) -> bool:
+            return any(refused_on_updates(inner, session.verdict(inner).refusal) for inner in candidate_loops(loop))
+
         versioned = 0
         for premise in (VersionUnderDisjointPremises(), VersionUnderColumnPremises(), VersionUnderConstraintPremises()):
             with canon_stats.nested_unit(sdfg, premise):
-                versioned += premise.version(
-                    sdfg, session, among=lambda loop: refused_on_updates(loop, session.verdict(loop).refusal)
-                )
+                versioned += premise.version(sdfg, session, among=updates)
         return versioned
 
     def lift_all(self, sdfg: SDFG, pipeline_results: dict[str, Any], reduce_updates: bool = False) -> int:

@@ -105,8 +105,8 @@ and a pass that needs one proves it again.
   in its `PremiseRepo`. A premise holds on entry to the SDFG or inside one region, such as the arm of a run-time check.
 - **Who states them.** Every premise has a source.
   - `DECLARED`: the caller, or a parallel map of the program. A `dace.map` with a plain store `X[idx[i]] = v` declares
-    `idx` injective over the range of the map (`DeclareMapPremises`). A map with a write-conflict resolution or a store
-    under a condition declares nothing.
+    `idx` injective over the range of the map (`DeclareMapPremises`). A map with a write-conflict resolution, a store
+    that updates what it reads, and a store under a condition declare nothing.
   - `INFERRED`: the program itself implies it, for example a transient is nonnegative because every store into it is.
   - `CHECKED`: a run-time check established it. It holds in the arm behind the check only.
 - **What is trusted.** A declared premise about a container is trusted and never checked, so a wrong declaration gives

@@ -44,6 +44,12 @@ def accumulating(x: dace.float64[M], v: dace.float64[N], idx: dace.int64[N]):
 
 
 @dace.program
+def updating(x: dace.float64[M], v: dace.float64[N], idx: dace.int64[N]):
+    for i in dace.map[0:N]:
+        x[idx[i]] = min(x[idx[i]], v[i])
+
+
+@dace.program
 def masked(x: dace.float64[M], v: dace.float64[N], idx: dace.int64[N]):
     for i in dace.map[0:N]:
         if v[i] > 0:
@@ -113,7 +119,15 @@ def test_a_map_over_a_part_declares_only_the_entries_it_reads():
 
 @pytest.mark.parametrize(
     "program",
-    [accumulating, masked, numpy_store, slot_moves_with_the_map, index_loaded_on_a_condition, index_written_before],
+    [
+        accumulating,
+        updating,
+        masked,
+        numpy_store,
+        slot_moves_with_the_map,
+        index_loaded_on_a_condition,
+        index_written_before,
+    ],
 )
 def test_a_store_that_may_repeat_an_index_declares_nothing(program):
     assert declared(program)[1] == ()
@@ -163,6 +177,7 @@ if __name__ == "__main__":
     test_a_map_over_a_part_declares_only_the_entries_it_reads()
     for case in (
         accumulating,
+        updating,
         masked,
         numpy_store,
         slot_moves_with_the_map,

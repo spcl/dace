@@ -25,8 +25,8 @@ class DeclareMapPremises(ppl.Pass):
     branch or loop the map runs in when the SDFG may skip that.
 
     It runs before guards become selects, which store in every iteration. No premise comes from a map with a
-    write-conflict resolution, a store under a condition, an index array the SDFG writes or allocates, or a sequential
-    map.
+    write-conflict resolution, a store that updates what it reads (``X[idx[i]] = min(X[idx[i]], v)``, a reduction in
+    other words), a store under a condition, an index array the SDFG writes or allocates, or a sequential map.
     """
 
     CATEGORY: str = "Canonicalization"
@@ -76,10 +76,12 @@ def stored_through(
     assigned = Counter(name for edge in inner.all_interstate_edges() for name in edge.data.assignments)
     # The edges outside every branch and loop: all of them run where a store does
     values = {name: value for edge in inner.edges() for name, value in edge.data.assignments.items()}
+    read = inner.read_and_write_sets()[0]
     for st in inner.states():
         if running_scope(st) is not inner:
             continue
-        for edge in [e for n in st.data_nodes() if n.data in body.out_connectors for e in st.in_edges(n)]:
+        stored = [n for n in st.data_nodes() if n.data in body.out_connectors and n.data not in read]
+        for edge in [e for n in stored for e in st.in_edges(n)]:
             if edge.data.is_empty() or edge.data.dynamic:
                 continue
             subset = edge.data.get_dst_subset(edge, st)
