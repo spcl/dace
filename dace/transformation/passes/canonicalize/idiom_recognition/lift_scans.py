@@ -290,12 +290,11 @@ def scan_node(loop: LoopRegion) -> tuple[StateScan, StepSlice] | None:
     if chain is None:
         return None
     carried = list(dict.fromkeys([*carried_symbols(loop, chain), *carried_scalars(loop)]))
-    reductions = {name for name in carried if is_reduction(loop, name)}
-    steps = [
-        step
-        for step in step_slices(loop)
-        if set(carried) - reductions <= {step.symbol} and not folds_only(loop, step.symbol)
-    ]
+    others = {name for name in carried if not is_reduction(loop, name)}
+    # Slicing walks the body once per carried value, and no step covers two values that are no reductions
+    if len(others) > 1:
+        return None
+    steps = [step for step in step_slices(loop) if others <= {step.symbol} and not folds_only(loop, step.symbol)]
     if not steps:
         return None
     finite = finite_state(loop, steps)

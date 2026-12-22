@@ -1,7 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :func:`classify_scan` and :class:`LiftScans`: one test program per scan row, plus negatives."""
 
 import dataclasses
+from unittest import mock
 
 import numpy as np
 
@@ -9,6 +11,7 @@ import dace
 from dace import symbolic
 from dace.libraries.standard.nodes.scan import Scan, ScanOp
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.canonicalize.idiom_recognition import lift_scans
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     ScanRow,
     carried_values,
@@ -243,6 +246,28 @@ def test_lift_scans_lifts_the_affine_row():
     assert np.allclose(got, expected)
 
 
+def two_state_loop(second: bool) -> LoopRegion:
+    """A loop that carries the state ``q = table[q, i]`` and, with ``second``, ``r = table[r, i]`` too."""
+    sdfg = dace.SDFG("two_state_loop")
+    sdfg.add_array("table", [4, N], dace.int64)
+    for name in ("i", "q", "r"):
+        sdfg.add_symbol(name, dace.int64)
+    loop = LoopRegion("walk", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    assignments = {"q": "table[q, i]", **({"r": "table[r, i]"} if second else {})}
+    loop.add_edge(loop.add_state(is_start_block=True), loop.add_state(), dace.InterstateEdge(assignments=assignments))
+    return loop
+
+
+def test_a_loop_carrying_two_states_is_not_sliced():
+    """Reproducer: slicing walks the body once per carried value, over 500 s of CloudSC, and no slice could qualify."""
+    with mock.patch.object(lift_scans, "step_slices", autospec=True, side_effect=lift_scans.step_slices) as sliced:
+        assert lift_scans.scan_node(two_state_loop(second=True)) is None
+        assert not sliced.called
+        assert lift_scans.scan_node(two_state_loop(second=False)) is not None
+        assert sliced.called
+
+
 if __name__ == "__main__":
     test_classify_scan_affine_array()
     test_classify_scan_affine_scalar()
@@ -259,3 +284,4 @@ if __name__ == "__main__":
     test_lift_scans_default_params()
     test_lift_scans_lifts_a_compaction()
     test_lift_scans_lifts_the_affine_row()
+    test_a_loop_carrying_two_states_is_not_sliced()
