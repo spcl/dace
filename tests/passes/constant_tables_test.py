@@ -259,6 +259,9 @@ def test_a_table_guard_read_into_a_symbol_folds():
     (into_branch,) = read.parent_graph.out_edges(read)
     into_branch.data.assignments["phase_symbol"] = "iphase[jm]"
     ConstantTables().apply_pass(sdfg, {})
+    blocks = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
+    guards = [condition.as_string for block in blocks for condition, _ in block.branches]
+    assert guards == [f"({phase} == 2)" for phase in TABLE]
     run_structural_cleanup(sdfg)
     sdfg.validate()
     q = np.zeros(5)
