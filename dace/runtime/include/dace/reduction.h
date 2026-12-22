@@ -293,6 +293,8 @@ namespace dace {
 
     template <typename T>
     struct _wcr_fixed<ReductionType::Min, T> {
+        // Minimum and maximum keep the old value unless they can compare the new one, i.e., they ignore NaN. This is
+        // the same as ``old = max(old, value)`` in Python.
         static DACE_HDFI T reduce_atomic(T *ptr, const T &value) {
 #ifdef DACE_USE_GPU_ATOMICS
             using A = typename _gpu_atomic<T>::type;
@@ -302,7 +304,7 @@ namespace dace {
 #endif
         }
 
-        DACE_HDFI T operator()(const T &a, const T &b) const { return ::min(a, b); }
+        DACE_HDFI T operator()(const T &a, const T &b) const { return ::min(b, a); }
     };
 
     template <typename T>
@@ -316,7 +318,7 @@ namespace dace {
 #endif
         }
 
-        DACE_HDFI T operator()(const T &a, const T &b) const { return ::max(a, b); }
+        DACE_HDFI T operator()(const T &a, const T &b) const { return ::max(b, a); }
     };
 
     // Specialization for floating point types
@@ -326,7 +328,7 @@ namespace dace {
             return wcr_custom<float>::reduce_atomic(_wcr_fixed<ReductionType::Min, float>(), ptr, value);
         }
 
-        DACE_HDFI float operator()(const float &a, const float &b) const { return ::min(a, b); }
+        DACE_HDFI float operator()(const float &a, const float &b) const { return ::min(b, a); }
     };
 
     template <>
@@ -335,7 +337,7 @@ namespace dace {
             return wcr_custom<float>::reduce_atomic(_wcr_fixed<ReductionType::Max, float>(), ptr, value);
         }
 
-        DACE_HDFI float operator()(const float &a, const float &b) const { return ::max(a, b); }
+        DACE_HDFI float operator()(const float &a, const float &b) const { return ::max(b, a); }
     };
 
     template <>
@@ -344,7 +346,7 @@ namespace dace {
             return wcr_custom<double>::reduce_atomic(_wcr_fixed<ReductionType::Min, double>(), ptr, value);
         }
 
-        DACE_HDFI double operator()(const double &a, const double &b) const { return ::min(a, b); }
+        DACE_HDFI double operator()(const double &a, const double &b) const { return ::min(b, a); }
     };
 
     template <>
@@ -353,7 +355,7 @@ namespace dace {
             return wcr_custom<double>::reduce_atomic(_wcr_fixed<ReductionType::Max, double>(), ptr, value);
         }
 
-        DACE_HDFI double operator()(const double &a, const double &b) const { return ::max(a, b); }
+        DACE_HDFI double operator()(const double &a, const double &b) const { return ::max(b, a); }
     };
     // End of specialization
 

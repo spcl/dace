@@ -17,6 +17,7 @@ from sympy.concrete.summations import Sum
 
 from dace import data, dtypes, registry, subsets, symbolic
 from dace.config import Config
+from dace.frontend import operations
 from dace.memlet import Memlet
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
@@ -1180,6 +1181,20 @@ def _append_border_memlet_candidates(border_memlets, propagated_memlets) -> None
                 border_memlets[direction][connector].append(memlet)
 
 
+def _merge_conflict_resolution(result: Memlet, incoming: Memlet) -> None:
+    """
+    Sets the conflict resolution of a merged border memlet, and warns if the memlets have different ones. Additions and
+    subtractions can be applied in any order, so they are compatible.
+    """
+    if incoming.wcr is None:
+        return
+    if result.wcr is not None and result.wcr != incoming.wcr:
+        kinds = {operations.detect_reduction_type(memlet.wcr, openmp=True) for memlet in (result, incoming)}
+        if not kinds <= {dtypes.ReductionType.Sum, dtypes.ReductionType.Sub}:
+            warnings.warn("Memlet appears with more than one type of write-conflict resolution.")
+    result.wcr = incoming.wcr
+
+
 def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data) -> Memlet:
     """
     Merge two border memlets using union aggregation semantics.
@@ -1203,10 +1218,7 @@ def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data) -
 
     result = copy.deepcopy(existing)
 
-    if incoming.wcr is not None:
-        if result.wcr is not None and result.wcr != incoming.wcr:
-            warnings.warn("Memlet appears with more than one type of write-conflict resolution.")
-        result.wcr = incoming.wcr
+    _merge_conflict_resolution(result, incoming)
 
     if result.dynamic and result.volume == 0:
         pass
@@ -1253,10 +1265,7 @@ def _merge_border_memlet_upper_bound(existing: Memlet, incoming: Memlet, array: 
 
     result = copy.deepcopy(existing)
 
-    if incoming.wcr is not None:
-        if result.wcr is not None and result.wcr != incoming.wcr:
-            warnings.warn("Memlet appears with more than one type of write-conflict resolution.")
-        result.wcr = incoming.wcr
+    _merge_conflict_resolution(result, incoming)
 
     if result.dynamic and result.volume == 0:
         pass

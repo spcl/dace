@@ -157,6 +157,9 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         self._flat_scope_locals: list[set[str]] = []
         """The local containers of every dataflow scope that is being converted, see ``_scope_locals``."""
 
+        self._flat_scope_writes: list[dict[str, list[nodes.AccessNode]]] = []
+        """The access nodes that write each container in every dataflow scope that is being converted, in order."""
+
         self._max_nested_sdfg = max_nested_sdfg
 
     def _parent_sdfg_with_array(self, name: str, sdfg: SDFG) -> SDFG:
@@ -620,7 +623,7 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         # prepare inner SDFG
         inner_sdfg = SDFG("nested_sdfg", parent=self._current_state)
         start_state = inner_sdfg.add_state("nested_root", is_start_block=True)
-        scope_locals = self._scope_locals.get(id(node), set()) if scope_body else set()
+        scope_locals = self._scope_locals.get(id(node), set())
         for name in sorted(scope_locals):
             inner_sdfg.add_datadesc(name, self._ctx.root.containers[name].clone())
 
@@ -799,7 +802,9 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         pop = tn.CopyNode(target=element, memlet=Memlet(f"{stream}[0]"))
         pop.parent = node
         if nest:
-            node.children = [pop, _NestedSDFGScope(children=body, parent=node)]
+            nested_body = _NestedSDFGScope(children=body, parent=node)
+            self._scope_locals[id(nested_body)] = self._scope_locals.get(id(node), set())
+            node.children = [pop, nested_body]
         else:
             node.children = [pop] + body
 
@@ -861,6 +866,7 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
 
         self._dataflow_stack.append((map_entry, dict()))
         self._flat_scope_locals.append(self._scope_locals.get(id(node), set()))
+        self._flat_scope_writes.append({})
 
         # visit children inside the map
         type_of_children = [type(child) for child in node.children]
@@ -884,6 +890,7 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
 
         # dataflow stack management
         self._flat_scope_locals.pop()
+        scope_writes = self._flat_scope_writes.pop()
         _, to_connect = self._dataflow_stack.pop()
         assert len(self._dataflow_stack) == dataflow_stack_size
         outer_map_entry, outer_to_connect = self._dataflow_stack[-1] if dataflow_stack_size else (None, None)
@@ -991,6 +998,7 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
                 self._current_state.add_edge(access_node, name, map_exit, in_connector_name, memlet)
             else:
                 assert isinstance(access_node, nodes.AccessNode)
+                remaining_writes = self._remaining_writes(scope_writes.get(name, []), access_node)
                 edges = self._current_state.in_edges(access_node)
                 if edges and self._current_state.out_degree(access_node) == 0:
                     # this access_node is not used for anything else.
@@ -1016,6 +1024,14 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
                 else:
                     self._current_state.add_memlet_path(
                         access_node, map_exit, dst_conn=in_connector_name, memlet=memlet
+                    )
+                for writer, subset in remaining_writes:
+                    suffix = map_exit.next_connector(name)
+                    out_connector_names.append(f"{PREFIX_PASSTHROUGH_OUT}{suffix}")
+                    map_exit.add_in_connector(f"{PREFIX_PASSTHROUGH_IN}{suffix}")
+                    map_exit.add_out_connector(out_connector_names[-1])
+                    self._current_state.add_edge(
+                        writer, None, map_exit, f"{PREFIX_PASSTHROUGH_IN}{suffix}", Memlet(data=name, subset=subset)
                     )
 
             if isinstance(outer_map_entry, SDFG):
@@ -1056,6 +1072,7 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
                 )
 
             if isinstance(outer_map_entry, nodes.EntryNode):
+                self._record_scope_write(access_node)
                 if name in self._flat_scope_locals[-1]:
                     # The value does not leave the outer scope
                     outer_to_connect[f"local_{id(access_node)}"] = (access_node, Memlet())
@@ -1070,6 +1087,43 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
 
         if effectful:
             self._add_barrier()
+
+    def _record_scope_write(self, access_node: nodes.AccessNode) -> None:
+        """Records that an access node writes its container in the current dataflow scope."""
+        writers = self._flat_scope_writes[-1].setdefault(access_node.data, [])
+        if access_node not in writers:
+            writers.append(access_node)
+
+    def _remaining_writes(
+        self, writers: list[nodes.AccessNode], latest: nodes.AccessNode
+    ) -> list[tuple[nodes.AccessNode, subsets.Subset]]:
+        """
+        Finds the writes of a scope to a container that are visible after the scope, in addition to the latest one.
+
+        If a scope reads a container between two writes (``x[0] += a; x[1] += b``), there are several access nodes. An
+        earlier one must also be connected to the exit of the scope, unless later writes overwrite the same elements.
+
+        :param writers: The access nodes that write the container in the scope, in order.
+        :param latest: The last access node, whose last write is always connected to the exit of the scope.
+        :return: Pairs of access node and written subset.
+        """
+        state = self._current_state
+        remaining: list[tuple[nodes.AccessNode, subsets.Subset]] = []
+        later: list[subsets.Subset] = []
+        for writer in reversed(writers):
+            for index, edge in enumerate(reversed(state.in_edges(writer))):
+                if edge.data.is_empty():
+                    continue
+                subset = edge.data.get_dst_subset(edge, state)
+                if subset is None:
+                    subset = subsets.Range.from_array(self._ctx.root.containers[writer.data])
+                connected = writer is latest and (index == 0 or state.out_degree(writer) == 0)
+                if not connected and not any(other.covers(subset) for other in later):
+                    remaining.append((writer, copy.deepcopy(subset)))
+                # The memlets of nested scopes are not propagated yet, and may contain more than what is written
+                if not edge.data.dynamic and not isinstance(edge.src, (nodes.ExitNode, nodes.NestedSDFG)):
+                    later.append(subset)
+        return remaining[::-1]
 
     def _stage_scope_copy(
         self,
@@ -1112,7 +1166,27 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
             self._ctx.access_cache[cache_key] = {}
         return self._ctx.access_cache[cache_key]
 
-    def _read_source(self, name: str, sdfg: SDFG) -> tuple[nodes.Node, str | None]:
+    def _is_written_in_scope(self, name: str, subset: subsets.Subset | None) -> bool:
+        """
+        Returns whether the current dataflow scope may have written elements of a container before.
+
+        :param name: The name of a container that the scope writes.
+        :param subset: The elements, or None if they are not known.
+        """
+        state = self._current_state
+        if subset is None or id(self._local_access_cache()[name]) in self._frozen_access_nodes:
+            return True
+        return any(
+            subsets.intersects(subset, edge.data.get_dst_subset(edge, state)) is not False
+            or edge.data.get_dst_subset(edge, state) is None
+            for writer in self._flat_scope_writes[-1].get(name, [])
+            for edge in state.in_edges(writer)
+            if not edge.data.is_empty()
+        )
+
+    def _read_source(
+        self, name: str, sdfg: SDFG, subset: subsets.Subset | None = None
+    ) -> tuple[nodes.Node, str | None]:
         """
         Returns the node and output connector that provide the data container ``name`` for reading in the current
         state and dataflow scope. Creates access nodes, map pass-through connectors, and nested SDFG inputs as
@@ -1120,6 +1194,8 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
 
         :param name: The name of the data container to read.
         :param sdfg: The SDFG that is currently being built.
+        :param subset: The elements that are read, or None if they are not known. Elements that a dataflow scope did not
+                       write come from outside of the scope, as they do not depend on its other writes.
         :return: A tuple of the source node and its output connector.
         """
         cache = self._local_access_cache()
@@ -1130,7 +1206,7 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
             return self._add_view_access(name, sdfg, is_write=False), None
 
         # connect to local access node if possible
-        if name in cache:
+        if name in cache and (not isinstance(scope_node, nodes.EntryNode) or self._is_written_in_scope(name, subset)):
             return cache[name], None
 
         if isinstance(scope_node, nodes.ConsumeEntry) and self._consume_streams.get(id(scope_node)) == name:
@@ -1206,6 +1282,7 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         self._current_state.add_memlet_path(src, access_node, src_conn=src_conn, memlet=memlet)
 
         if isinstance(scope_node, nodes.EntryNode):
+            self._record_scope_write(access_node)
             if name in self._flat_scope_locals[-1]:
                 # The value does not leave the scope
                 to_connect[f"local_{id(access_node)}"] = (access_node, Memlet())
@@ -1261,7 +1338,7 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         if is_write:
             self._connect_output(view_access, "views", view.source, copy.deepcopy(view.memlet), sdfg)
         else:
-            source, source_conn = self._read_source(view.source, sdfg)
+            source, source_conn = self._read_source(view.source, sdfg, view.memlet.subset)
             self._current_state.add_edge(source, source_conn, view_access, "views", copy.deepcopy(view.memlet))
         return view_access
 
@@ -1292,7 +1369,7 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         outputs = out_memlets.items() if isinstance(out_memlets, dict) else [(None, memlet) for memlet in out_memlets]
 
         for name, memlet in inputs:
-            source, source_conn = self._read_source(memlet.data, sdfg)
+            source, source_conn = self._read_source(memlet.data, sdfg, memlet.subset)
             self._current_state.add_edge(source, source_conn, code_node, name, memlet)
 
         # Add empty memlet if this code node is a source node

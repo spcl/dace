@@ -62,7 +62,7 @@ from dataclasses import dataclass
 from dace import SDFG, SDFGState, data, dtypes, properties, symbolic
 from dace.frontend.python import astutils
 from dace.memlet import Memlet
-from dace.sdfg import nodes
+from dace.sdfg import nodes, type_inference
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.transformation import explicit_cf_compatible
@@ -90,7 +90,7 @@ WCR_OPERATORS: dict[type, str] = {
 
 #: Two-argument functions that fold their accumulator order-independently, and
 #: so may become a conflict-resolution lambda just like :data:`WCR_OPERATORS`.
-WCR_CALL_COMBINERS: tuple[str, ...] = ("min", "max")
+WCR_CALL_COMBINERS: tuple[str, ...] = ("min", "max", "fmin", "fmax")
 
 
 @dataclass
@@ -114,6 +114,10 @@ class ConflictReport:
     only the values of the index array decide. Reported, but not warned about
     by default — a warning that fires on every scatter teaches people to ignore
     warnings."""
+    updates_element: bool = False
+    """For an undecidable write, whether the new value depends on the container,
+    as in ``a[k[i]] = a[k[i]] * 2 + b[i]``. Unlike a scatter, such an update is
+    wrong if an index occurs twice, so it is always warned about."""
 
     def __str__(self) -> str:
         return f'{self.data}[{self.subset}] in state "{self.state}": {self.reason}'
@@ -158,16 +162,22 @@ class ResolveWriteConflicts(ppl.Pass):
         unresolved: list[ConflictReport] = []
         undecidable: list[ConflictReport] = []
 
-        aliased = _reference_targets(sdfg)
-        for state in sdfg.states():
-            for edge in _conflicting_writes(state, sdfg):
-                report = _classify_and_resolve(state, edge, sdfg, aliased)
-                if report is None:
-                    continue
-                if not report.decidable:
-                    undecidable.append(report)
-                else:
-                    (resolved if report.resolved else unresolved).append(report)
+        # The scopes in a nested SDFG can conflict in their own right, for example on containers of the nested SDFG
+        for nested_sdfg in sdfg.all_sdfgs_recursive():
+            aliased = _reference_targets(nested_sdfg)
+            for state in nested_sdfg.states():
+                for edge in _conflicting_writes(state, nested_sdfg):
+                    report = _classify_and_resolve(state, edge, nested_sdfg, aliased)
+                    if report is None:
+                        continue
+                    if not report.decidable:
+                        undecidable.append(report)
+                    else:
+                        (resolved if report.resolved else unresolved).append(report)
+        if resolved:
+            for nested_sdfg in sdfg.all_sdfgs_recursive():
+                for state in nested_sdfg.states():
+                    _connect_updates_to_exit(state)
 
         if self.warn:
             for report in unresolved:
@@ -188,8 +198,14 @@ class ResolveWriteConflicts(ppl.Pass):
                     UserWarning,
                 )
 
-        if self.warn_undecidable:
-            for report in undecidable:
+        for report in undecidable:
+            if self.warn and report.updates_element:
+                warnings.warn(
+                    f"Possible write conflict: {report}. If two concurrent iterations of the enclosing parallel scope "
+                    f"use the same index, the generated code contains a data race.",
+                    UserWarning,
+                )
+            elif self.warn_undecidable:
                 warnings.warn(f"Possibly conflicting write: {report}.", UserWarning)
 
         if not resolved and not unresolved and not undecidable:
@@ -203,7 +219,9 @@ class ResolveWriteConflicts(ppl.Pass):
         )
 
 
-def enclosing_parallel_ranges(state: SDFGState, node: nodes.Node) -> dict[str, tuple | None]:
+def enclosing_parallel_ranges(
+    state: SDFGState, node: nodes.Node, until: nodes.EntryNode | None = None
+) -> dict[str, tuple | None]:
     """
     The parameters of every parallel scope enclosing a node, mapped to the
     ``(begin, end, step)`` range each iterates over.
@@ -213,11 +231,12 @@ def enclosing_parallel_ranges(state: SDFGState, node: nodes.Node) -> dict[str, t
 
     :param state: The state holding the node.
     :param node: The node whose enclosing scopes to walk.
+    :param until: If given, only the scopes within this one are considered.
     :return: Parameter name to its range, outermost scope last.
     """
     ranges: dict[str, tuple | None] = {}
     entry = state.entry_node(node)
-    while entry is not None:
+    while entry is not None and entry is not until:
         if isinstance(entry, nodes.MapEntry):
             ranges.update(zip(entry.map.params, entry.map.range))
         elif isinstance(entry, nodes.ConsumeEntry):
@@ -244,6 +263,8 @@ def _conflicting_writes(state: SDFGState, sdfg: SDFG) -> list[MultiConnectorEdge
             inner = state.memlet_path(edge)[0]
             if isinstance(inner.src, nodes.EntryNode):
                 continue  # A pass-through read, not a write produced in this scope
+            if isinstance(inner.src, nodes.AccessNode) and inner.src.data == node.data:
+                continue  # The writes to this access node within the scope are checked instead
             ranges = enclosing_parallel_ranges(state, inner.src)
             params = set(ranges.keys())
             if not params:
@@ -255,6 +276,13 @@ def _conflicting_writes(state: SDFGState, sdfg: SDFG) -> list[MultiConnectorEdge
                 continue
             if all(_partitions(subset, params, ranges) for subset in written):
                 continue  # Partitioned: iterations write disjoint elements
+            # Iterations of the scope that owns a transient, and of those around it, have their own copy
+            owner = _owning_scope(sdfg, node.data)
+            if owner is not None:
+                ranges = enclosing_parallel_ranges(state, inner.src, until=owner)
+                params = set(ranges.keys())
+                if all(_partitions(subset, params, ranges) for subset in written):
+                    continue
             # A nested SDFG's connector memlet covers the whole container until
             # propagation narrows it, so the per-iteration subset is only
             # visible inside. Ask there before calling it a collision.
@@ -270,6 +298,92 @@ def _conflicting_writes(state: SDFGState, sdfg: SDFG) -> list[MultiConnectorEdge
                 continue  # Per-iteration storage: every instance has its own copy
             result.append(inner)
     return result
+
+
+def _owning_scope(sdfg: SDFG, data_name: str) -> nodes.EntryNode | None:
+    """
+    The innermost scope that contains all uses of a transient, or None if there is none.
+
+    A transient is allocated in this scope, so that each of its iterations has its own copy. Only the scopes within can
+    write the same element concurrently.
+    """
+    descriptor = sdfg.arrays.get(data_name)
+    if descriptor is None or not descriptor.transient or descriptor.lifetime != dtypes.AllocationLifetime.Scope:
+        return None
+    common: list[nodes.EntryNode] | None = None
+    for state in sdfg.states():
+        for node in state.data_nodes():
+            if node.data != data_name:
+                continue
+            scopes = []
+            entry = state.entry_node(node)
+            while entry is not None:
+                scopes.append(entry)
+                entry = state.entry_node(entry)
+            common = scopes if common is None else [scope for scope in common if scope in scopes]
+            if not common:
+                return None
+    if common and not any(data_name in edge.data.free_symbols for edge in sdfg.all_interstate_edges()):
+        return common[0]
+    return None
+
+
+def _connect_updates_to_exit(state: SDFGState) -> None:
+    """
+    Connects writes to the exit of their scope if the access node in between is no longer read.
+
+    An update reads the access node of the update before it (``x[0] += a; x[0] += b``). Once the updates have a conflict
+    resolution, the access node has no purpose other than to connect the first update to the exit.
+
+    :param state: The state to modify.
+    """
+    for node in state.data_nodes():
+        writes, outputs = state.in_edges(node), state.out_edges(node)
+        if writes and not outputs and state.entry_node(node) is not None:
+            _connect_unread_node(state, node)
+            continue
+        if not outputs or len(writes) != len(outputs):
+            continue
+        if any(write.data.data != node.data or isinstance(write.src, nodes.EntryNode) for write in writes):
+            continue
+        if any(not isinstance(edge.dst, nodes.ExitNode) or edge.data.data != node.data for edge in outputs):
+            continue
+        if any(state.memlet_path(edge)[-1].dst.data != node.data for edge in outputs):
+            continue
+        output_of = {str(edge.data.subset): edge for edge in outputs}
+        if output_of.keys() != {str(write.data.subset) for write in writes}:
+            continue
+        for write in writes:
+            output = output_of[str(write.data.subset)]
+            for edge in state.memlet_path(output):
+                edge.data.wcr = write.data.wcr
+            state.add_edge(write.src, write.src_conn, output.dst, output.dst_conn, write.data)
+        state.remove_node(node)
+
+
+def _connect_unread_node(state: SDFGState, node: nodes.AccessNode) -> None:
+    """
+    Connects an access node without outgoing edges to the exit of its scope.
+
+    If other writes to the container leave the scope, the writes to the node leave it as well, and the node is removed.
+
+    :param state: The state to modify.
+    :param node: An access node within a scope.
+    """
+    exits = [state.exit_node(state.entry_node(node))]
+    others = [edge for edge in state.in_edges(exits[0]) if edge.data.data == node.data]
+    if not others:
+        state.add_nedge(node, exits[0], Memlet())
+        return
+    path = state.memlet_path(others[0])
+    exits += [edge.dst for edge in path[path.index(others[0]) + 1 : -1]]
+    for write in state.in_edges(node):
+        memlet = copy.deepcopy(write.data)
+        state.add_memlet_path(write.src, *exits, path[-1].dst, src_conn=write.src_conn, memlet=memlet)
+        connection = next(edge for edge in state.in_edges(exits[0]) if edge.data is memlet)
+        for edge in state.memlet_path(connection):
+            edge.data.wcr = write.data.wcr
+    state.remove_node(node)
 
 
 def _is_scope_private(state: SDFGState, sdfg: SDFG, data_name: str, writer: nodes.Node) -> bool:
@@ -357,6 +471,8 @@ def _classify_and_resolve(
             "collision can be neither proved nor ruled out"
         )
         location.decidable = False
+        has_resolution = (edge.data.wcr or _nested_write_wcr(edge.src, edge.src_conn)) is not None
+        location.updates_element = not has_resolution and bool(_self_reads(state, edge, data_name, str(subset)))
         return location
 
     self_reads = _self_reads(state, edge, data_name, str(subset))
@@ -376,6 +492,9 @@ def _classify_and_resolve(
         # visible; the read-modify-write itself is in there, where the region
         # feeding it can be seen. Descend and resolve it at its own level.
         return _resolve_inside(edge.src, edge.src_conn, location, aliased)
+
+    if not self_reads and _writes_constant(edge):
+        return None  # Every iteration writes the same value
 
     if not self_reads:
         location.reason = (
@@ -408,6 +527,14 @@ def _classify_and_resolve(
     location.resolved = True
     location.order_independent = composed.order_independent
     return location
+
+
+def _writes_constant(edge: MultiConnectorEdge[Memlet]) -> bool:
+    """Whether a tasklet writes a literal, so that all iterations write the same value."""
+    if not isinstance(edge.src, nodes.Tasklet) or edge.src.in_connectors:
+        return False
+    expression = _single_output_expression(edge.src)
+    return expression is not None and not _names(expression)
 
 
 def _self_reads(
@@ -488,6 +615,7 @@ def _resolve_inside(
         return location
     inner_sdfg = node.sdfg
     reports: list[ConflictReport] = []
+    writes_constants = False
     for inner_state in inner_sdfg.states():
         for access in inner_state.data_nodes():
             if access.data != connector:
@@ -501,6 +629,10 @@ def _resolve_inside(
                 report = _classify_and_resolve(inner_state, inner, inner_sdfg, aliased)
                 if report is not None:
                     reports.append(report)
+                elif _writes_constant(inner):
+                    writes_constants = True
+    if not reports and writes_constants:
+        return None
     if not reports:
         # Nothing recognizable in there: report the write as the caller saw it.
         location.reason = (
@@ -516,6 +648,7 @@ def _resolve_inside(
     unresolved = [report for report in reports if not report.resolved]
     location.reason = "; ".join(sorted({report.reason for report in unresolved}))
     location.decidable = all(report.decidable for report in unresolved)
+    location.updates_element = any(report.updates_element for report in unresolved)
     return location
 
 
@@ -900,7 +1033,10 @@ def _compose_region(
         if total is None:
             return None
 
-    factored = _factor_contribution(total)
+    symbol_types = state.symbols_defined_at(edge.src)
+    symbol_types |= {name: state.sdfg.arrays[source.data.data].dtype for name, source in inputs}
+    symbol_types[_ACCUMULATOR] = state.sdfg.arrays[edge.data.data].dtype
+    factored = _factor_contribution(_regroup_chain(total, symbol_types))
     if factored is None:
         return None
     total, contribution = factored
@@ -1005,6 +1141,83 @@ def _fold_existing_wcr(wcr: str, value: ast.expr) -> ast.expr | None:
             contribution: value,
         },
     )
+
+
+def _regroup_chain(total: ast.expr, symbol_types: dict[str, dtypes.typeclass]) -> ast.expr:
+    """
+    Collects the operands of a chain of one associative operation, so that they become a single contribution:
+    ``(x + a) - b`` becomes ``x + (a - b)``, and ``max(max(x, a), b)`` becomes ``max(x, max(a, b))``.
+
+    Every operand is converted to the type of the entire expression, in which Python would compute the chain. Otherwise,
+    ``a + b`` could overflow if the element has a larger type.
+
+    :param total: The new value of the element.
+    :param symbol_types: The types of all names in the expression.
+    :return: The regrouped expression, or the same expression if it is not such a chain.
+    """
+    result_type = type_inference.infer_expr_type(total, symbol_types)
+    element_type = symbol_types[_ACCUMULATOR]
+    if not isinstance(result_type, dtypes.typeclass):
+        return total
+
+    def _without_cast(node: ast.expr) -> ast.expr:
+        """Removes conversions of the element, which only affect rounding if the kind of number stays the same."""
+        if isinstance(node, ast.Call) and len(node.args) == 1 and _ACCUMULATOR in _names(node):
+            is_cast = isinstance(node.func, ast.Attribute) and node.func.attr in dtypes.TYPECLASS_STRINGS
+            if is_cast and _is_integral(result_type) == _is_integral(element_type):
+                return _without_cast(node.args[0])
+        return node
+
+    def _operands(node: ast.expr, is_added: bool = True) -> list[tuple[ast.expr, bool]]:
+        """The operands of the chain, and whether each one is added (or multiplied, etc.) or subtracted."""
+        node = _without_cast(node)
+        if _ACCUMULATOR in _names(node):
+            if isinstance(node, ast.Call) and _function_name(node) == function and function is not None:
+                return [operand for argument in node.args for operand in _operands(argument)]
+            if isinstance(node, ast.BinOp) and isinstance(node.op, operators):
+                right_is_added = is_added != isinstance(node.op, ast.Sub)
+                return _operands(node.left, is_added) + _operands(node.right, right_is_added)
+        return [(node, is_added)]
+
+    def _combine(left: ast.expr, right: ast.expr, is_added: bool = True) -> ast.expr:
+        if function is not None:
+            return ast.Call(func=ast.Name(id=function, ctx=ast.Load()), args=[left, right], keywords=[])
+        return ast.BinOp(left=left, op=operators[0]() if is_added else ast.Sub(), right=right)
+
+    def _converted(node: ast.expr) -> ast.expr:
+        if type_inference.infer_expr_type(node, symbol_types) == result_type:
+            return node
+        return ast.Call(func=ast.parse(f"dace.{result_type.to_string()}", mode="eval").body, args=[node], keywords=[])
+
+    total = _without_cast(total)
+    function, operators = None, ()
+    if isinstance(total, ast.Call) and _function_name(total) in WCR_CALL_COMBINERS and not total.keywords:
+        function = _function_name(total)
+    elif isinstance(total, ast.BinOp) and isinstance(total.op, (ast.Add, ast.Sub)):
+        operators = (ast.Add, ast.Sub)
+    elif isinstance(total, ast.BinOp) and isinstance(total.op, astutils.COMMUTATIVE_OPERATORS):
+        operators = (type(total.op),)
+    else:
+        return total
+
+    operands = _operands(total)
+    elements = [node for node, is_added in operands if is_added and ast.unparse(node) == _ACCUMULATOR]
+    others = [(node, is_added) for node, is_added in operands if _ACCUMULATOR not in _names(node)]
+    if len(elements) != 1 or len(operands) != len(others) + 1 or not others:
+        return total
+    others.sort(key=lambda operand: not operand[1])  # Begin with an operand that is added
+    contribution, is_added = _converted(others[0][0]), others[0][1]
+    for node, other_is_added in others[1:]:
+        contribution = _combine(contribution, _converted(node), other_is_added == is_added)
+    return ast.fix_missing_locations(_combine(elements[0], contribution, is_added))
+
+
+def _function_name(call: ast.Call) -> str | None:
+    return call.func.id if isinstance(call.func, ast.Name) else None
+
+
+def _is_integral(dtype: dtypes.typeclass) -> bool:
+    return dtype in dtypes.INTEGER_TYPES
 
 
 def _factor_contribution(total: ast.expr) -> tuple[ast.expr, ast.expr] | None:
