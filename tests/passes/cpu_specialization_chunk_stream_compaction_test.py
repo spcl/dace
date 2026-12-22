@@ -9,6 +9,8 @@ import pytest
 import dace
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import Scan
+from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.canonicalize.annotate_loop_kinds import AnnotateLoopKinds
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import IDX_PREFIX, MASK_PREFIX
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.chunk_stream_compaction import BLOCK
@@ -39,6 +41,14 @@ def test_the_chunked_form_has_no_mask_rank_scan_or_reduce():
     assert not any(name.startswith((MASK_PREFIX, IDX_PREFIX)) for name in sdfg.arrays)
     assert not any(isinstance(node, (Scan, Reduce)) for node, _ in sdfg.all_nodes_recursive())
     assert any(name.startswith("compaction_counts") for name in sdfg.arrays)
+
+
+# Reproducer: the sum over the blocks runs to ``int_ceil(N, BLOCK)``, which the witness search took for an opaque value
+def test_the_loop_summing_the_block_counts_is_labelled_sequential():
+    sdfg = lowered()
+    AnnotateLoopKinds().apply_pass(sdfg, {})
+    loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+    assert loops and all(loop.specialization_hint.startswith("sequential -- proven dependence") for loop in loops)
 
 
 @pytest.mark.parametrize("n", [1, 7, BLOCK - 1, BLOCK, 3 * BLOCK + 11])
@@ -195,6 +205,7 @@ def test_a_running_total_stored_per_iteration_stays_a_scan():
 
 if __name__ == "__main__":
     test_the_chunked_form_has_no_mask_rank_scan_or_reduce()
+    test_the_loop_summing_the_block_counts_is_labelled_sequential()
     for n in (1, 7, BLOCK - 1, BLOCK, 3 * BLOCK + 11):
         test_the_chunked_form_packs_in_order_and_counts(n)
     test_a_compaction_in_each_row_of_a_parallel_row_loop_is_not_chunked()

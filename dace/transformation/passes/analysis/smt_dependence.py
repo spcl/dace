@@ -224,6 +224,9 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
             return then if cond is True else None
         return required(z3).If(cond, _z3_int(then), _z3_int(other))
 
+    if isinstance(expr, sp.Sum):
+        return sum_term(expr, sym_cache, arr_cache)
+
     if not isinstance(expr, sp.Function):
         return None
     args = [_sympy_to_z3(a, sym_cache, arr_cache) for a in expr.args]
@@ -258,6 +261,25 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
     # Any other function is uninterpreted: equal arguments give equal values, which is all a proof for every
     # interpretation may rely on
     return required(z3).Function(f"fn_{name}", *[required(z3).IntSort()] * (len(args) + 1))(*args)
+
+
+def sum_term(expr: sp.Sum, sym_cache: dict[str, Any], arr_cache: dict[str, Any]) -> Any:
+    """``expr`` as an uninterpreted function of its summand, a lambda over the bound variable, and its two limits: sums
+    of one summand over one range are one value, and nothing else is known of a sum."""
+    if len(expr.limits) != 1:
+        return None
+    z = required(z3)
+    name, low, high = expr.limits[0]
+    # The bound variable is no symbol of the program: it hides one of its name in the summand alone
+    bound = z.Int(str(name))
+    summand = _sympy_to_z3(expr.function, {**sym_cache, str(name): bound}, arr_cache)
+    lo, hi = (_sympy_to_z3(end, sym_cache, arr_cache) for end in (low, high))
+    if any(term is None or not z.is_int(_z3_int(term)) for term in (summand, lo, hi)):
+        return None
+    # One spelling per summand, whatever order its terms were written in
+    body = z.Lambda([bound], z.simplify(_z3_int(summand), som=True, sort_sums=True))
+    total = z.Function("sum", z.ArraySort(z.IntSort(), z.IntSort()), z.IntSort(), z.IntSort(), z.IntSort())
+    return total(body, _z3_int(lo), _z3_int(hi))
 
 
 def element_predicate(expr: sp.Rel, sym_cache: dict[str, Any], arr_cache: dict[str, Any]) -> Any:
@@ -838,8 +860,12 @@ def is_interpreted_guard(expr: sp.Basic) -> bool:
 
 
 def is_plain_index(expr: sp.Basic) -> bool:
-    """Whether ``expr`` is integer arithmetic over symbols: no array read, no opaque function."""
-    return not expr.atoms(sp.Indexed, symbolic.Subscript, sp.Function) - expr.atoms(sp.Min, sp.Max, sp.Mod)
+    """Whether ``expr`` is integer arithmetic over symbols: no array read, no opaque function. A rounding division by a
+    positive number is arithmetic, which :func:`_sympy_to_z3` gives its exact value."""
+    known = expr.atoms(sp.Min, sp.Max, sp.Mod)
+    divisions = expr.atoms(symbolic.int_ceil, symbolic.int_floor, symbolic.py_floor)
+    known |= {d for d in divisions if d.args[1].is_Integer and d.args[1] > 0}
+    return not expr.atoms(sp.Indexed, symbolic.Subscript, sp.Function) - known
 
 
 def admissible(exprs: list[sp.Basic], allowed: set[str]) -> bool:
@@ -875,7 +901,10 @@ class NeedsComputed(NamedTuple):
 
 
 def selects(term: Any, found: dict[str, list[Any]]) -> None:
-    """Collect every ``Select(array, index)`` in ``term`` by array name."""
+    """Collect every ``Select(array, index)`` in ``term`` by array name, those under a binder (the summand of
+    :func:`sum_term`) excepted: their index is no term of the query."""
+    if required(z3).is_quantifier(term):
+        return
     if required(z3).is_select(term):
         found.setdefault(str(term.arg(0)), []).append(term.arg(1))
     for child in term.children():
