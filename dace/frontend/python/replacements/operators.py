@@ -3,6 +3,7 @@
 Contains operator replacements (e.g., NumPy Mathematical Functions) for supported objects.
 """
 
+import itertools
 import warnings
 from collections.abc import Sequence
 from numbers import Number
@@ -952,18 +953,6 @@ def _makebinop(op, opcode):
     def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: str, op2: str):
         return _array_sym_binop(visitor, sdfg, state, op1, op2, op, opcode)
 
-    @oprepo.replaces_operator("Array", op, otherclass="ListLiteral")
-    @oprepo.elementwise_operator
-    def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: str, op2: ListLiteral):
-        op2_arr = _materialize_sequence_literal(visitor, sdfg, state, op2)
-        return _array_array_binop(visitor, sdfg, state, op1, op2_arr, op, opcode)
-
-    @oprepo.replaces_operator("Array", op, otherclass="TupleLiteral")
-    @oprepo.elementwise_operator
-    def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: str, op2: TupleLiteral):
-        op2_arr = _materialize_sequence_literal(visitor, sdfg, state, op2)
-        return _array_array_binop(visitor, sdfg, state, op1, op2_arr, op, opcode)
-
     @oprepo.replaces_operator("View", op, otherclass="View")
     @oprepo.elementwise_operator
     def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: str, op2: str):
@@ -993,18 +982,6 @@ def _makebinop(op, opcode):
     @oprepo.elementwise_operator
     def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: str, op2: str):
         return _array_sym_binop(visitor, sdfg, state, op1, op2, op, opcode)
-
-    @oprepo.replaces_operator("View", op, otherclass="ListLiteral")
-    @oprepo.elementwise_operator
-    def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: str, op2: ListLiteral):
-        op2_arr = _materialize_sequence_literal(visitor, sdfg, state, op2)
-        return _array_array_binop(visitor, sdfg, state, op1, op2_arr, op, opcode)
-
-    @oprepo.replaces_operator("View", op, otherclass="TupleLiteral")
-    @oprepo.elementwise_operator
-    def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: str, op2: TupleLiteral):
-        op2_arr = _materialize_sequence_literal(visitor, sdfg, state, op2)
-        return _array_array_binop(visitor, sdfg, state, op1, op2_arr, op, opcode)
 
     @oprepo.replaces_operator("Scalar", op, otherclass="Array")
     @oprepo.elementwise_operator
@@ -1066,30 +1043,6 @@ def _makebinop(op, opcode):
     def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: str, op2: str):
         return _const_const_binop(visitor, sdfg, state, op1, op2, op, opcode)
 
-    @oprepo.replaces_operator("ListLiteral", op, otherclass="Array")
-    @oprepo.elementwise_operator
-    def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: ListLiteral, op2: str):
-        op1_arr = _materialize_sequence_literal(visitor, sdfg, state, op1)
-        return _array_array_binop(visitor, sdfg, state, op1_arr, op2, op, opcode)
-
-    @oprepo.replaces_operator("ListLiteral", op, otherclass="View")
-    @oprepo.elementwise_operator
-    def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: ListLiteral, op2: str):
-        op1_arr = _materialize_sequence_literal(visitor, sdfg, state, op1)
-        return _array_array_binop(visitor, sdfg, state, op1_arr, op2, op, opcode)
-
-    @oprepo.replaces_operator("TupleLiteral", op, otherclass="Array")
-    @oprepo.elementwise_operator
-    def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: TupleLiteral, op2: str):
-        op1_arr = _materialize_sequence_literal(visitor, sdfg, state, op1)
-        return _array_array_binop(visitor, sdfg, state, op1_arr, op2, op, opcode)
-
-    @oprepo.replaces_operator("TupleLiteral", op, otherclass="View")
-    @oprepo.elementwise_operator
-    def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: TupleLiteral, op2: str):
-        op1_arr = _materialize_sequence_literal(visitor, sdfg, state, op1)
-        return _array_array_binop(visitor, sdfg, state, op1_arr, op2, op, opcode)
-
     @oprepo.replaces_operator("BoolConstant", op, otherclass="Array")
     @oprepo.elementwise_operator
     def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: str, op2: str):
@@ -1149,6 +1102,22 @@ def _makebinop(op, opcode):
     @oprepo.elementwise_operator
     def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: str, op2: str):
         return _const_const_binop(visitor, sdfg, state, op1, op2, op, opcode)
+
+    for sequence, array in itertools.product(("ListLiteral", "TupleLiteral"), ("Array", "View")):
+
+        @oprepo.replaces_operator(array, op, otherclass=sequence)
+        @oprepo.elementwise_operator
+        def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: str, op2: ListLiteral | TupleLiteral):
+            return _array_array_binop(
+                visitor, sdfg, state, op1, _materialize_sequence_literal(visitor, sdfg, state, op2), op, opcode
+            )
+
+        @oprepo.replaces_operator(sequence, op, otherclass=array)
+        @oprepo.elementwise_operator
+        def _op(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: ListLiteral | TupleLiteral, op2: str):
+            return _array_array_binop(
+                visitor, sdfg, state, _materialize_sequence_literal(visitor, sdfg, state, op1), op2, op, opcode
+            )
 
 
 def _makeboolop(op: str, method: str):

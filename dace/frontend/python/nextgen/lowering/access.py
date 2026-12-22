@@ -171,31 +171,26 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
             # apply at all. Reporting it here keeps both spellings on the
             # tasklet indirection path instead of ending one of them in a
             # memlet-parse failure.
-            raise UnsupportedFeatureError(
+            raise state.context.unsupported(
                 f"Data-dependent subscript index (reads {', '.join(sorted(member_reads))}) is not supported here",
-                state.context.filename,
                 node,
-                category="data-dependent-subscript",
+                "data-dependent-subscript",
             )
         expr = state.inference.parse_access(node)
         subset = substitute_symbolic_scalars(expr.subset, state.context)
         if expr.arrdims:
-            raise UnsupportedFeatureError(
-                "Advanced (array-valued) indexing is not supported yet",
-                state.context.filename,
-                node,
-                category="data-dependent-subscript",
+            raise state.context.unsupported(
+                "Advanced (array-valued) indexing is not supported yet", node, "data-dependent-subscript"
             )
         _, array_reads = data_dependent_container_names(subset, state.context)
         if array_reads:
             # An array element read left in an ELEMENT position of an
             # otherwise element-only subscript (x[A_col[j]]): genuine
             # indirection, lowered by the tasklet paths, not here.
-            raise UnsupportedFeatureError(
+            raise state.context.unsupported(
                 f"Data-dependent subscript index (reads {', '.join(sorted(array_reads))}) is not supported here",
-                state.context.filename,
                 node,
-                category="data-dependent-subscript",
+                "data-dependent-subscript",
             )
         _reject_out_of_range(node, subset, base_descriptor, state)
         plan = build_plan(node.slice, len(subset.ranges))
@@ -441,22 +436,18 @@ def _index_symbol(read: ast.expr, node: ast.AST, state: LoweringState) -> str:
     access = resolve_access(read, state)
     expression = scalar_read_expression(access) if access is not None else None
     if expression is None or data_dependent_container_names(access.subset, state.context) != (set(), set()):
-        raise UnsupportedFeatureError(
+        raise state.context.unsupported(
             f'Subscript index reads "{astutils.unparse(read)}", which is not a single element of known position',
-            state.context.filename,
             node,
-            category="data-dependent-subscript",
+            "data-dependent-subscript",
         )
     existing = state.reusable_index_symbol(expression)
     if existing is not None:
         return existing
     dtype = access.descriptor.dtype
     if not isinstance(dtype, dtypes.typeclass) or dtype not in dtypes.INTEGER_TYPES:
-        raise UnsupportedFeatureError(
-            f'Subscript index depends on non-integer data "{access.container}"',
-            state.context.filename,
-            node,
-            category="data-dependent-subscript",
+        raise state.context.unsupported(
+            f'Subscript index depends on non-integer data "{access.container}"', node, "data-dependent-subscript"
         )
     # A structure member arrives as a dotted repository path, which is not a
     # legal symbol name.
@@ -871,11 +862,8 @@ def substitute_data_operands(
                     return self._connector_for(name_node, access)
             value = state.inference.compile_time_expression(name_node)
             if value is None and name_node.id not in state.context.symbols:
-                raise UnsupportedFeatureError(
-                    f'Generated code cannot use the value of "{name_node.id}"',
-                    state.context.filename,
-                    name_node,
-                    category="compile-time-value",
+                raise state.context.unsupported(
+                    f'Generated code cannot use the value of "{name_node.id}"', name_node, "compile-time-value"
                 )
             return value or name_node
 
@@ -887,12 +875,11 @@ def substitute_data_operands(
         def _indirect_subscript(self, node: ast.Subscript) -> ast.AST:
             base_access = resolve_access(node.value, state)
             if base_access is None or isinstance(base_access.descriptor.dtype, dtypes.pyobject):
-                raise UnsupportedFeatureError(
+                raise state.context.unsupported(
                     f"Indirect access references unknown or interpreter-only container "
                     f'"{astutils.unparse(node.value)}"',
-                    state.context.filename,
                     node,
-                    category="indirect-memlet",
+                    "indirect-memlet",
                 )
             base_key = astutils.unparse(node.value) + "\0indirect"
             if base_key not in seen:
@@ -989,11 +976,10 @@ def lower_indirect_write(
         return False
     base_access = resolve_access(target.value, state)
     if base_access is None or isinstance(base_access.descriptor.dtype, dtypes.pyobject):
-        raise UnsupportedFeatureError(
+        raise state.context.unsupported(
             f'Indirect write references unknown or interpreter-only container "{astutils.unparse(target.value)}"',
-            state.context.filename,
             target,
-            category="indirect-memlet",
+            "indirect-memlet",
         )
 
     index_names: dict[str, str] = {}
@@ -1001,11 +987,8 @@ def lower_indirect_write(
     for read in reads:
         access = resolve_access(read, state)
         if access is None or isinstance(access.descriptor.dtype, dtypes.pyobject):
-            raise UnsupportedFeatureError(
-                "Indirect write index references an unknown or interpreter-only container",
-                state.context.filename,
-                target,
-                category="indirect-memlet",
+            raise state.context.unsupported(
+                "Indirect write index references an unknown or interpreter-only container", target, "indirect-memlet"
             )
         connector = f"__ind{len(index_names)}"
         in_memlets[connector] = Memlet(data=access.container, subset=access.subset)

@@ -15,7 +15,6 @@ import re
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import InvalidProgram
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indexed_subset,
@@ -60,12 +59,11 @@ def iteration_shape(
         # nowhere to go. A dace ``Scalar``-valued result carried as an
         # ``Array(dtype, [1])`` (a callee's scalar return) is the common case
         # of the former.
-        raise UnsupportedFeatureError(
+        raise state.context.unsupported(
             f"Broadcast operand shape {operand_shape} has higher rank than the write "
             f"target shape {tuple(target_shape)}",
-            state.context.filename,
             statement,
-            category="broadcast",
+            "broadcast",
         )
     return target_shape
 
@@ -187,21 +185,14 @@ def emit_ufunc(
 
     specification = ufuncs.get(ufunc_name)
     if specification is None:
-        raise UnsupportedFeatureError(
-            f'Unknown NumPy ufunc "{ufunc_name}"', state.context.filename, statement, category="ufunc"
-        )
+        raise state.context.unsupported(f'Unknown NumPy ufunc "{ufunc_name}"', statement, "ufunc")
     if len(specification["outputs"]) != 1 or len(arguments) != len(specification["inputs"]):
-        raise UnsupportedFeatureError(
-            f'Unsupported call form for NumPy ufunc "{ufunc_name}"', state.context.filename, statement, category="ufunc"
-        )
+        raise state.context.unsupported(f'Unsupported call form for NumPy ufunc "{ufunc_name}"', statement, "ufunc")
     code = specification["code"]
     prefix = f"{specification['outputs'][0]} ="
     if "\n" in code or not code.startswith(prefix):
-        raise UnsupportedFeatureError(
-            f'NumPy ufunc "{ufunc_name}" has no single-expression tasklet form',
-            state.context.filename,
-            statement,
-            category="ufunc",
+        raise state.context.unsupported(
+            f'NumPy ufunc "{ufunc_name}" has no single-expression tasklet form', statement, "ufunc"
         )
     expression = code[len(prefix) :].strip()
 
@@ -215,12 +206,7 @@ def emit_ufunc(
             continue
         inferred = state.inference.infer(argument)
         if inferred.kind not in ("constant", "symbolic"):
-            raise UnsupportedFeatureError(
-                f'Unsupported ufunc argument type for "{ufunc_name}"',
-                state.context.filename,
-                statement,
-                category="ufunc",
-            )
+            raise state.context.unsupported(f'Unsupported ufunc argument type for "{ufunc_name}"', statement, "ufunc")
         expression = re.sub(rf"\b{connector}\b", f"({inferred.value})", expression)
         operand_values.append(inferred.value)
 
@@ -263,12 +249,7 @@ def emit_cast(
         return
     inferred = state.inference.infer(argument)
     if inferred.kind not in ("constant", "symbolic"):
-        raise UnsupportedFeatureError(
-            f'Unsupported operand for the "{name}" conversion',
-            state.context.filename,
-            statement,
-            category="type-inference",
-        )
+        raise state.context.unsupported(f'Unsupported operand for the "{name}" conversion', statement, "type-inference")
     emit_elementwise(target, f"{function}({inferred.value})", [], statement, state)
 
 

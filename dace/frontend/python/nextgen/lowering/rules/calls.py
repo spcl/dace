@@ -422,21 +422,15 @@ def _map_arguments(
     """
     parameter_names = list(callee.argnames)
     if len(call.args) > len(parameter_names):
-        raise UnsupportedFeatureError(
-            f'Too many arguments in call to "{callee.name}"',
-            state.context.filename,
-            call,
-            category="inline-fallback:arguments",
+        raise state.context.unsupported(
+            f'Too many arguments in call to "{callee.name}"', call, "inline-fallback:arguments"
         )
     provided: dict[str, ast.expr] = dict(zip(parameter_names, call.args))
     symbol_keywords: dict[str, ast.expr] = {}
     for keyword in call.keywords:
         if keyword.arg is None or keyword.arg in provided:
-            raise UnsupportedFeatureError(
-                f'Unsupported keyword argument in call to "{callee.name}"',
-                state.context.filename,
-                call,
-                category="inline-fallback:arguments",
+            raise state.context.unsupported(
+                f'Unsupported keyword argument in call to "{callee.name}"', call, "inline-fallback:arguments"
             )
         if keyword.arg not in parameter_names:
             # A keyword naming one of the callee's free SYMBOLS specializes it
@@ -445,11 +439,8 @@ def _map_arguments(
             # frontend's symbol mapping on the nested SDFG. Anything else is a
             # keyword the callee has no use for.
             if not _names_callee_symbol(callee, keyword.arg):
-                raise UnsupportedFeatureError(
-                    f'Unsupported keyword argument in call to "{callee.name}"',
-                    state.context.filename,
-                    call,
-                    category="inline-fallback:arguments",
+                raise state.context.unsupported(
+                    f'Unsupported keyword argument in call to "{callee.name}"', call, "inline-fallback:arguments"
                 )
             symbol_keywords[keyword.arg] = keyword.value
             continue
@@ -470,11 +461,8 @@ def _map_arguments(
     for parameter in parameter_names:
         if parameter not in provided:
             if parameter not in callee.default_args:
-                raise UnsupportedFeatureError(
-                    f'Missing argument "{parameter}" in call to "{callee.name}"',
-                    state.context.filename,
-                    call,
-                    category="inline-fallback:arguments",
+                raise state.context.unsupported(
+                    f'Missing argument "{parameter}" in call to "{callee.name}"', call, "inline-fallback:arguments"
                 )
             default_value = callee.default_args[parameter]
             callee_globals[parameter] = default_value
@@ -485,19 +473,13 @@ def _map_arguments(
         argument_labels[parameter] = astutils.unparse(argument)
         inferred = state.inference.infer(argument)
         if inferred.is_pyobject:
-            raise UnsupportedFeatureError(
-                f'Opaque Python object passed to "{callee.name}"',
-                state.context.filename,
-                argument,
-                category="pyobject-propagation",
+            raise state.context.unsupported(
+                f'Opaque Python object passed to "{callee.name}"', argument, "pyobject-propagation"
             )
         if inferred.is_data:
             if not isinstance(argument, ast.Name):
-                raise UnsupportedFeatureError(
-                    f'Unsupported data argument form in call to "{callee.name}"',
-                    state.context.filename,
-                    argument,
-                    category="inline-fallback:arguments",
+                raise state.context.unsupported(
+                    f'Unsupported data argument form in call to "{callee.name}"', argument, "inline-fallback:arguments"
                 )
             container = state.context.container_of(argument.id, argument)
             caller_descriptor = state.context.containers[container]  # By reference: shared repository
@@ -524,11 +506,8 @@ def _map_arguments(
             callee_globals[parameter] = tuple(constants) if inferred.value.kind == "tuple" else constants
             specialization.append((parameter, "static", repr(callee_globals[parameter])))
         else:
-            raise UnsupportedFeatureError(
-                f'Unsupported argument kind in call to "{callee.name}"',
-                state.context.filename,
-                argument,
-                category="inline-fallback:arguments",
+            raise state.context.unsupported(
+                f'Unsupported argument kind in call to "{callee.name}"', argument, "inline-fallback:arguments"
             )
     # Applied before the explicit ``SYMBOL=value`` keywords below, which name
     # the same symbols deliberately and must win.
@@ -678,20 +657,18 @@ def _map_symbol_keywords(
             specialization.append((name, "symbol", repr(inferred.value)))
             continue
         if not inferred.is_data or not isinstance(argument, ast.Name):
-            raise UnsupportedFeatureError(
+            raise state.context.unsupported(
                 f'Unsupported symbol argument "{name}" in call to "{callee.name}"',
-                state.context.filename,
                 argument,
-                category="inline-fallback:arguments",
+                "inline-fallback:arguments",
             )
         container = state.context.container_of(argument.id, argument)
         descriptor = state.context.containers[container]
         if data._prod(descriptor.shape) != 1:
-            raise UnsupportedFeatureError(
+            raise state.context.unsupported(
                 f'Symbol argument "{name}" in call to "{callee.name}" is not a scalar',
-                state.context.filename,
                 argument,
-                category="inline-fallback:arguments",
+                "inline-fallback:arguments",
             )
         symbol_name = f"__sym_{name}_{call.lineno}_{call.col_offset}"
         state.context.symbols.setdefault(symbol_name, symbolic.symbol(symbol_name, descriptor.dtype))
@@ -916,11 +893,8 @@ def _bind_call_results(target: ast.expr | None, returned: list[str], statement: 
             )
             return
 
-    raise UnsupportedFeatureError(
-        "Unsupported assignment target for a nested program call",
-        state.context.filename,
-        statement,
-        category="inline-fallback:result-binding",
+    raise state.context.unsupported(
+        "Unsupported assignment target for a nested program call", statement, "inline-fallback:result-binding"
     )
 
 
@@ -1038,6 +1012,10 @@ def _lower_sdfg_call(
     """
     from dace.frontend.python.nextgen.lowering.dispatch import fallback_to_callback
 
+    def reject_result_binding() -> None:
+        reason = "unsupported result binding for an SDFG call"
+        fallback_to_callback(statement, state, reason, category="inline-fallback:result-binding")
+
     arguments: dict[str, str] = {}
     argument_names, constant_names = _sdfg_positional_parameters(callee, sdfg)
     for name, argument in zip(argument_names, call.args):
@@ -1057,12 +1035,7 @@ def _lower_sdfg_call(
             name: descriptor for name, descriptor in sdfg.arrays.items() if name.startswith("__return")
         }
         if len(return_descriptors) != 1:
-            fallback_to_callback(
-                statement,
-                state,
-                "unsupported result binding for an SDFG call",
-                category="inline-fallback:result-binding",
-            )
+            reject_result_binding()
             return
         descriptor = copy.deepcopy(next(iter(return_descriptors.values())))
         if isinstance(target, ast.Name):
@@ -1073,12 +1046,7 @@ def _lower_sdfg_call(
             # container, which is then copied into the target subset.
             target_access = resolve_access(target, state)
             if target_access is None:
-                fallback_to_callback(
-                    statement,
-                    state,
-                    "unsupported result binding for an SDFG call",
-                    category="inline-fallback:result-binding",
-                )
+                reject_result_binding()
                 return
             container = state.context.add_container(f"__{sdfg.name}_result", descriptor)
             result_copy = tn.CopyNode(
@@ -1088,12 +1056,7 @@ def _lower_sdfg_call(
                 ),
             )
         else:
-            fallback_to_callback(
-                statement,
-                state,
-                "unsupported result binding for an SDFG call",
-                category="inline-fallback:result-binding",
-            )
+            reject_result_binding()
             return
         return_targets.append(container)
 

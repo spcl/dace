@@ -142,11 +142,8 @@ def lower_explicit_tasklet(
     language = _language(statement, intrinsic_code, state)
     if intrinsic_code is not None:
         if prelude or epilogue:
-            raise UnsupportedFeatureError(
-                "Indirect memlets are not supported with intrinsic tasklet code",
-                state.context.filename,
-                statement,
-                category="indirect-memlet",
+            raise state.context.unsupported(
+                "Indirect memlets are not supported with intrinsic tasklet code", statement, "indirect-memlet"
             )
         code = intrinsic_code
     else:
@@ -203,13 +200,12 @@ def _restore_tasklet_callbacks(
         and isinstance(code_statement.value, ast.Call)
         and len(calls) == 1
     ):
-        raise UnsupportedFeatureError(
+        raise state.context.unsupported(
             "A Python callback inside a tasklet must be the whole right-hand side of an assignment to an output "
             f'connector ("b = f(a)"), so that its argument and return types can be read off the connectors. '
             f'Cannot lower "{astutils.unparse(code_statement).strip()}".',
-            state.context.filename,
             code_statement,
-            category="callback-in-tasklet",
+            "callback-in-tasklet",
         )
 
     call = code_statement.value
@@ -222,19 +218,15 @@ def _restore_tasklet_callbacks(
         elif isinstance(argument, ast.Constant) and isinstance(argument.value, (bool, int, float, complex)):
             argument_types.append(dtypes.dtype_to_typeclass(type(argument.value)))
         else:
-            raise UnsupportedFeatureError(
+            raise state.context.unsupported(
                 f'Argument "{astutils.unparse(argument)}" of the tasklet callback "{name}" is neither an input '
                 "connector nor a literal, so its type cannot be determined.",
-                state.context.filename,
                 code_statement,
-                category="callback-in-tasklet",
+                "callback-in-tasklet",
             )
     if call.keywords:
-        raise UnsupportedFeatureError(
-            f'Tasklet callback "{name}" cannot be called with keyword arguments.',
-            state.context.filename,
-            code_statement,
-            category="callback-in-tasklet",
+        raise state.context.unsupported(
+            f'Tasklet callback "{name}" cannot be called with keyword arguments.', code_statement, "callback-in-tasklet"
         )
 
     state.context.symbols[name] = dtypes.callback(return_type, *argument_types)
@@ -293,35 +285,25 @@ def _lower_indirect_memlet(
     cannot be indirected this way and fall back.
     """
     if not isinstance(connector_expression, ast.Name):
-        raise UnsupportedFeatureError(
-            "Indirect memlets require a plain connector name",
-            state.context.filename,
-            statement,
-            category="indirect-memlet",
-        )
+        raise state.context.unsupported("Indirect memlets require a plain connector name", statement, "indirect-memlet")
     if not isinstance(array_expression.value, (ast.Name, ast.Attribute)):
         # e.g. a WCR/volume call form b(1, lambda a, b: ...)[...] — the
         # write-conflict semantics cannot move into the tasklet code.
-        raise UnsupportedFeatureError(
-            "Indirect memlets do not support write-conflict or volume annotations",
-            state.context.filename,
-            statement,
-            category="indirect-memlet",
+        raise state.context.unsupported(
+            "Indirect memlets do not support write-conflict or volume annotations", statement, "indirect-memlet"
         )
     array_access = resolve_access(array_expression.value, state)
     if array_access is None:
-        raise UnsupportedFeatureError(
+        raise state.context.unsupported(
             f'Indirect memlet references unknown container "{astutils.unparse(array_expression.value)}"',
-            state.context.filename,
             statement,
-            category="indirect-memlet",
+            "indirect-memlet",
         )
     if isinstance(array_access.descriptor.dtype, dtypes.pyobject):
-        raise UnsupportedFeatureError(
+        raise state.context.unsupported(
             f'Indirect memlet references interpreter-only container "{astutils.unparse(array_expression.value)}"',
-            state.context.filename,
             statement,
-            category="indirect-memlet",
+            "indirect-memlet",
         )
 
     connector = connector_expression.id
@@ -332,11 +314,8 @@ def _lower_indirect_memlet(
     for read in reads:
         access = resolve_access(read, state)
         if isinstance(access.descriptor.dtype, dtypes.pyobject):
-            raise UnsupportedFeatureError(
-                "Indirect memlet index references an interpreter-only container",
-                state.context.filename,
-                statement,
-                category="indirect-memlet",
+            raise state.context.unsupported(
+                "Indirect memlet index references an interpreter-only container", statement, "indirect-memlet"
             )
         synthetic = _fresh_connector("__ind", in_memlets, out_memlets)
         _check_connector(synthetic, in_memlets, out_memlets, state, statement)
@@ -380,9 +359,7 @@ def _parse_tasklet_memlet(
     except UnsupportedFeatureError:
         raise
     except Exception as error:
-        raise UnsupportedFeatureError(
-            f"Cannot parse tasklet memlet: {error}", state.context.filename, statement, category="memlet-parse"
-        )
+        raise state.context.unsupported(f"Cannot parse tasklet memlet: {error}", statement, "memlet-parse")
 
 
 def _names_a_symbol(name: str, state: LoweringState) -> bool:
@@ -531,12 +508,7 @@ def _check_connector(
     statement: ast.stmt,
 ) -> None:
     if connector is None:
-        raise UnsupportedFeatureError(
-            "Memlet statements require a local connector name",
-            state.context.filename,
-            statement,
-            category="memlet-parse",
-        )
+        raise state.context.unsupported("Memlet statements require a local connector name", statement, "memlet-parse")
     if connector in in_memlets or connector in out_memlets:
         raise FrontendError(
             f'Local variable "{connector}" is already a tasklet input or output', state.context.filename, statement
@@ -547,20 +519,14 @@ def _to_repository(memlet: Memlet, state: LoweringState, statement: ast.stmt) ->
     """Rewrite a parsed memlet to reference the repository container name."""
     binding = state.context.resolve(memlet.data)
     if binding is None or binding.kind != "container":
-        raise UnsupportedFeatureError(
-            f'Tasklet memlet references unknown container "{memlet.data}"',
-            state.context.filename,
-            statement,
-            category="memlet-parse",
+        raise state.context.unsupported(
+            f'Tasklet memlet references unknown container "{memlet.data}"', statement, "memlet-parse"
         )
     if isinstance(state.context.containers[binding.container].dtype, dtypes.pyobject):
         # The producer of this name fell back to the interpreter; its typed
         # form is unavailable, so the tasklet must replay there too.
-        raise UnsupportedFeatureError(
-            f'Tasklet memlet references interpreter-only container "{memlet.data}"',
-            state.context.filename,
-            statement,
-            category="pyobject-propagation",
+        raise state.context.unsupported(
+            f'Tasklet memlet references interpreter-only container "{memlet.data}"', statement, "pyobject-propagation"
         )
     memlet.data = binding.container
     return memlet
@@ -582,20 +548,16 @@ def lower_explicit_consume(statement: ExplicitConsume, state: LoweringState) -> 
     """
     stream_access = resolve_access(statement.stream, state) if statement.stream is not None else None
     if stream_access is None or not isinstance(stream_access.descriptor, data.Stream):
-        raise UnsupportedFeatureError(
+        raise state.context.unsupported(
             f'Consume scope requires a stream input (got "{astutils.unparse(statement.stream)}")',
-            state.context.filename,
             statement,
-            category="explicit-consume",
+            "explicit-consume",
         )
     try:
         num_pes = symbolic.pystr_to_symbolic(statement.num_pes_src)
     except Exception:
-        raise UnsupportedFeatureError(
-            f'Cannot parse consume processing-element count "{statement.num_pes_src}"',
-            state.context.filename,
-            statement,
-            category="explicit-consume",
+        raise state.context.unsupported(
+            f'Cannot parse consume processing-element count "{statement.num_pes_src}"', statement, "explicit-consume"
         )
     chunksize = state.inference.constant_int(ast.parse(statement.chunksize_src, mode="eval").body) or 1
     condition = CodeBlock(statement.condition_src) if statement.condition_src is not None else None

@@ -11,7 +11,7 @@ initialization (a fill map, a copy, or nothing for ``empty``).
 
 import ast
 
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError, sdfg_expression
+from dace.frontend.python.nextgen.common import sdfg_expression
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
@@ -77,20 +77,15 @@ def lower_creation(
             else next((keyword.value for keyword in call.keywords if keyword.arg == "fill_value"), None)
         )
         if fill_value is None:
-            raise UnsupportedFeatureError(
-                f'"{qualname}" requires an explicit fill value',
-                state.context.filename,
-                statement,
-                category="array-creation",
+            raise state.context.unsupported(
+                f'"{qualname}" requires an explicit fill value', statement, "array-creation"
             )
         _emit_fill(target, fill_value, statement, state)
         return
     if function == "copy":
         source = resolve_access(call.args[0], state) if call.args else None
         if source is None:
-            raise UnsupportedFeatureError(
-                f'"{qualname}" requires a data source', state.context.filename, statement, category="array-creation"
-            )
+            raise state.context.unsupported(f'"{qualname}" requires a data source', statement, "array-creation")
         state.emitter.emit(
             tn.CopyNode(
                 target=target.container,
@@ -101,9 +96,7 @@ def lower_creation(
     if function == "arange":
         _emit_arange(target, call, statement, state)
         return
-    raise UnsupportedFeatureError(
-        f'Unsupported creation call "{qualname}"', state.context.filename, statement, category="array-creation"
-    )
+    raise state.context.unsupported(f'Unsupported creation call "{qualname}"', statement, "array-creation")
 
 
 def _emit_fill(target: DataAccess, value: ast.expr, statement: ast.stmt, state: LoweringState) -> None:
@@ -117,12 +110,7 @@ def _emit_arange(target: DataAccess, call: ast.Call, statement: ast.stmt, state:
     from dace.frontend.python.nextgen.lowering.access import nondegenerate_shape
 
     if len(nondegenerate_shape(target.subset)) != 1:
-        raise UnsupportedFeatureError(
-            "numpy.arange requires a one-dimensional result",
-            state.context.filename,
-            statement,
-            category="array-creation",
-        )
+        raise state.context.unsupported("numpy.arange requires a one-dimensional result", statement, "array-creation")
     start: str | None = None
     step: str | None = None
     if len(call.args) == 1:
@@ -133,11 +121,8 @@ def _emit_arange(target: DataAccess, call: ast.Call, statement: ast.stmt, state:
         start = _scalar_code(call.args[0], state)
         step = _scalar_code(call.args[2], state)
     if start is None or step is None:
-        raise UnsupportedFeatureError(
-            "numpy.arange bounds must be constants or symbolic expressions",
-            state.context.filename,
-            statement,
-            category="array-creation",
+        raise state.context.unsupported(
+            "numpy.arange bounds must be constants or symbolic expressions", statement, "array-creation"
         )
     elementwise.emit_elementwise(target, f"({start}) + __i0 * ({step})", [], statement, state)
 

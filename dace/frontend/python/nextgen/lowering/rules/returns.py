@@ -20,7 +20,7 @@ import ast
 from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
-from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
+from dace.frontend.python.nextgen.common import FrontendError
 from dace.frontend.python.nextgen.lowering import dispatch
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access, resolve_symbol_names
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
@@ -209,11 +209,10 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
 
     dtype = state.inference.dtype_of(inferred)
     if dtype is None:
-        raise UnsupportedFeatureError(
+        raise state.context.unsupported(
             f"Cannot determine return value type: {state.context.describe_expression(value)}",
-            state.context.filename,
             statement,
-            category="type-inference",
+            "type-inference",
         )
     _reject_disagreeing_shape(return_name, [1], value, statement, state)
     if return_name not in state.context.containers:

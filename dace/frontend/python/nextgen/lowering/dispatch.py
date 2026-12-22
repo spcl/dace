@@ -254,11 +254,8 @@ def _materialize_attribute_reads(value: ast.expr, state: LoweringState) -> ast.e
         if base is None:
             continue
         if state.emitter.in_dataflow_scope:
-            raise UnsupportedFeatureError(
-                f'Attribute "{astutils.unparse(read)}" inside a dataflow scope',
-                state.context.filename,
-                read,
-                category="attribute",
+            raise state.context.unsupported(
+                f'Attribute "{astutils.unparse(read)}" inside a dataflow scope', read, "attribute"
             )
         access = resolve_attribute_data(base, read.attr, state)
         if access is not None:
@@ -325,21 +322,15 @@ def _lower_registry_operator(target: DataAccess, value: ast.expr, statement: ast
             continue
         access = _whole_container_operand(expression, statement, state)
         if access is None:
-            raise UnsupportedFeatureError(
-                f'Operand of "{optype}" does not resolve to a container',
-                state.context.filename,
-                statement,
-                category="registry-operator",
+            raise state.context.unsupported(
+                f'Operand of "{optype}" does not resolve to a container', statement, "registry-operator"
             )
         arguments.append(access.container)
         data_arguments.add(access.container)
     qualname = oprepo.operator_qualname(optype)
     if not _expansion_viable(qualname, arguments, {}, data_arguments, state):
-        raise UnsupportedFeatureError(
-            f'Deferred expansion of "{optype}" is not viable here',
-            state.context.filename,
-            statement,
-            category="registry-operator",
+        raise state.context.unsupported(
+            f'Deferred expansion of "{optype}" is not viable here', statement, "registry-operator"
         )
     target_container, copy_out = _replacement_write_target(target, state.inference.infer(value), state)
     state.emitter.emit(
@@ -546,12 +537,11 @@ def _array_index_container(element: ast.expr, node: ast.Subscript, state: Loweri
     if not isinstance(dtype, dtypes.typeclass) or (
         dtype not in dtypes.INTEGER_TYPES and dtype not in (dtypes.bool, dtypes.bool_)
     ):
-        raise UnsupportedFeatureError(
+        raise state.context.unsupported(
             f'Index expression "{state.context.describe_expression(element)}" is an array of {dtype}, '
             "which cannot index (only integer and boolean arrays can)",
-            state.context.filename,
             node,
-            category="advanced-index",
+            "advanced-index",
         )
 
     # A value-numbering key, not a classification one: within a single
@@ -2645,9 +2635,7 @@ def _call_target_access(target: ast.expr, inferred, statement: ast.stmt, state: 
         return prepare_name_target(target, inferred, state, statement)
     access = resolve_access(target, state)
     if access is None:
-        raise UnsupportedFeatureError(
-            "Unsupported call assignment target", state.context.filename, statement, category="assign-target"
-        )
+        raise state.context.unsupported("Unsupported call assignment target", statement, "assign-target")
     return access
 
 

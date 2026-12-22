@@ -70,6 +70,15 @@ def _parallel_range_map(call: ast.Call) -> ast.Subscript:
     return ast.fix_missing_locations(_located(ast.Subscript(value=base, slice=dimension, ctx=ast.Load()), call))
 
 
+def _as_load(expression: ast.AST) -> ast.AST:
+    """Returns a copy of an expression, such as an assignment target, that reads it."""
+    result = astutils.copy_tree(expression)
+    for node in ast.walk(result):
+        if hasattr(node, "ctx"):
+            node.ctx = ast.Load()
+    return result
+
+
 def _name_store(name: str, template: ast.AST) -> ast.Name:
     return _located(ast.Name(id=name, ctx=ast.Store()), template)
 
@@ -563,10 +572,7 @@ class DesugarStatements(_BodyTransformer):
             statements: list[ast.stmt] = [
                 _located(ast.Assign(targets=[first], value=statement.value), statement),
             ]
-            source = astutils.copy_tree(first)
-            for node in ast.walk(source):
-                if hasattr(node, "ctx"):
-                    node.ctx = ast.Load()
+            source = _as_load(first)
             statements.extend(
                 _located(ast.Assign(targets=[target], value=astutils.copy_tree(source)), statement) for target in rest
             )
@@ -578,10 +584,7 @@ class DesugarStatements(_BodyTransformer):
             if unpacked is not None:
                 return self._transform_body(unpacked)
         if isinstance(statement, ast.AugAssign):
-            read_target = astutils.copy_tree(statement.target)
-            for node in ast.walk(read_target):
-                if hasattr(node, "ctx"):
-                    node.ctx = ast.Load()
+            read_target = _as_load(statement.target)
             value = _located(ast.BinOp(left=read_target, op=statement.op, right=statement.value), statement)
             assign = _located(ast.Assign(targets=[statement.target], value=value), statement)
             # An accumulation inside a dataflow scope needs conflict resolution
@@ -760,18 +763,6 @@ class DesugarStatements(_BodyTransformer):
                         self._flag_breaks(child, flag, template)
 
 
-#: Binary operators whose operands may be swapped without changing the result
-#: of a *numeric* computation. IEEE 754 addition and multiplication commute
-#: exactly (they are only non-associative), so the swap is bit-exact for floats
-#: too — unlike re-associating a longer chain, which this pass refuses.
-#:
-#: ``+`` also concatenates Python sequences, where it does **not** commute. That
-#: is safe here only because this pass merely annotates: the swap is performed
-#: at lowering, and only for a target that resolves to a data container, which a
-#: compile-time list or string never does.
-_COMMUTATIVE_OPERATORS = (ast.Add, ast.Mult, ast.BitOr, ast.BitXor, ast.BitAnd)
-
-
 class DetectAccumulations(_BodyTransformer):
     """
     Recognize self-referential writes — reductions spelled without an augmented
@@ -827,7 +818,7 @@ class DetectAccumulations(_BodyTransformer):
                 statement.accumulator_side = "left"
                 return statement
             if (
-                isinstance(value.op, _COMMUTATIVE_OPERATORS)
+                isinstance(value.op, astutils.COMMUTATIVE_OPERATORS)
                 and _reference_key(value.right) == key
                 and not _reads_reference(value.left, key)
             ):
@@ -847,11 +838,7 @@ def _reference_key(expression: ast.AST) -> str | None:
     """
     if not isinstance(expression, (ast.Name, ast.Subscript, ast.Attribute)):
         return None
-    clone = astutils.copy_tree(expression)
-    for node in ast.walk(clone):
-        if hasattr(node, "ctx"):
-            node.ctx = ast.Load()
-    return ast.dump(clone)
+    return ast.dump(_as_load(expression))
 
 
 def _reads_reference(expression: ast.AST, key: str) -> bool:

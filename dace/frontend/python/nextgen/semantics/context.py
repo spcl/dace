@@ -18,7 +18,7 @@ from dace import data, dtypes, symbolic
 from dace.frontend.python.nextgen import provenance
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow, tasklet_connections
-from dace.frontend.python.nextgen.common import FrontendError
+from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
@@ -692,6 +692,19 @@ class ProgramContext:
                 self.return_dtype,
                 self.foldable_scalar_names,
             ) = saved
+
+    def unsupported(
+        self, message: str, node: ast.AST | None = None, category: str | None = None
+    ) -> UnsupportedFeatureError:
+        """
+        Creates an error for a feature that the frontend cannot lower, at a location in the current file.
+
+        :param message: The error message.
+        :param node: The AST node that caused the error.
+        :param category: See :class:`~dace.frontend.python.nextgen.common.UnsupportedFeatureError`.
+        :return: The error to raise.
+        """
+        return UnsupportedFeatureError(message, self.filename, node, category)
 
     def resolve(self, source_name: str) -> Binding | None:
         """Look up the current binding of a source-level name."""

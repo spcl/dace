@@ -26,6 +26,7 @@ import numpy
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError, InvalidProgram
+from dace.frontend.python.iterators import UNARY_OPERATORS
 from dace.frontend.python.memlet_parser import MemletExpr, ParseMemlet
 from dace.frontend.python.nextgen.common import (
     UnsupportedFeatureError,
@@ -142,17 +143,6 @@ def _attribute_value(descriptor: data.Data, attr_name: str) -> Any:
     if isinstance(result, (int, float, complex)) or symbolic.issymbolic(result):
         return result
     return None
-
-
-def _apply_unary_operator(operator: ast.unaryop, value: Any) -> Any:
-    """Apply a unary AST operator to a compile-time constant."""
-    if isinstance(operator, ast.USub):
-        return -value
-    if isinstance(operator, ast.UAdd):
-        return +value
-    if isinstance(operator, ast.Invert):
-        return ~value
-    raise TypeError(f"Cannot constant-fold unary operator {type(operator).__name__}")
 
 
 def is_none_literal(node: ast.expr) -> bool:
@@ -456,8 +446,8 @@ class InferenceService:
                 return self._demote_to_bool(operand)
             if operand.kind == "constant":
                 try:
-                    return Inferred(kind="constant", value=_apply_unary_operator(node.op, operand.value))
-                except TypeError:
+                    return Inferred(kind="constant", value=UNARY_OPERATORS[type(node.op)](operand.value))
+                except (KeyError, TypeError):
                     pass
             if operand.kind == "symbolic":
                 return Inferred(kind="symbolic", value=self._symbolic_expression(node))
@@ -473,11 +463,8 @@ class InferenceService:
             # expression operand; only a genuine result is usable here.
             if inferred is not None and inferred.kind != "none":
                 return inferred
-        raise UnsupportedFeatureError(
-            f"Cannot infer type of expression: {astutils.unparse(node)}",
-            self.context.filename,
-            node,
-            category="type-inference",
+        raise self.context.unsupported(
+            f"Cannot infer type of expression: {astutils.unparse(node)}", node, "type-inference"
         )
 
     def _identity_with_none(self, node: ast.Compare) -> Inferred | None:
@@ -1040,11 +1027,8 @@ class InferenceService:
             # spellings ("A.flat", "A.T") the caller does go on to handle.
             raise
         except Exception as error:
-            raise UnsupportedFeatureError(
-                f'Unsupported access expression "{astutils.unparse(node)}": {error}',
-                self.context.filename,
-                node,
-                category="memlet-parse",
+            raise self.context.unsupported(
+                f'Unsupported access expression "{astutils.unparse(node)}": {error}', node, "memlet-parse"
             )
 
     def _forward_reversed_slices(self, node: ast.Name | ast.Subscript) -> ast.Name | ast.Subscript:
@@ -1290,11 +1274,10 @@ class InferenceService:
                 if nested is not None:
                     result.append(self.sequence_constants(nested))
                     continue
-                raise UnsupportedFeatureError(
+                raise self.context.unsupported(
                     f'Python sequence element "{astutils.unparse(element)}" is not a compile-time constant',
-                    self.context.filename,
                     element,
-                    category="static-sequence",
+                    "static-sequence",
                 )
             result.append(value)
         return result
@@ -1348,9 +1331,7 @@ class InferenceService:
             if isinstance(value, symbolic.symbol):
                 return Inferred(kind="symbolic", value=value)
             return Inferred(kind="constant", value=value)
-        raise UnsupportedFeatureError(
-            f'Use of undefined name "{node.id}"', self.context.filename, node, category="undefined-name"
-        )
+        raise self.context.unsupported(f'Use of undefined name "{node.id}"', node, "undefined-name")
 
     def _infer_attribute(self, node: ast.Attribute) -> Inferred:
         """Infer a structure member access (``tracers.data``) or an attribute
@@ -1411,11 +1392,8 @@ class InferenceService:
             if isinstance(resolved, symbolic.symbol):
                 return Inferred(kind="symbolic", value=resolved)
             return Inferred(kind="constant", value=resolved)
-        raise UnsupportedFeatureError(
-            f"Cannot infer type of expression: {astutils.unparse(node)}",
-            self.context.filename,
-            node,
-            category="type-inference",
+        raise self.context.unsupported(
+            f"Cannot infer type of expression: {astutils.unparse(node)}", node, "type-inference"
         )
 
     def _infer_constant_element(self, sequence, node: ast.Subscript) -> Inferred:
@@ -1428,11 +1406,8 @@ class InferenceService:
         """
         index = self.constant_int(node.slice)
         if index is None or not -len(sequence) <= index < len(sequence):
-            raise UnsupportedFeatureError(
-                f'Cannot index "{astutils.unparse(node.value)}" at compile time',
-                self.context.filename,
-                node,
-                category="type-inference",
+            raise self.context.unsupported(
+                f'Cannot index "{astutils.unparse(node.value)}" at compile time', node, "type-inference"
             )
         element = sequence[index]
         if symbolic.issymbolic(element):
@@ -1472,9 +1447,7 @@ class InferenceService:
             # that reads it.
             return self._infer_constant_element(base.value, node)
         if not base.is_data:
-            raise UnsupportedFeatureError(
-                "Subscript of a non-container value", self.context.filename, node, category="type-inference"
-            )
+            raise self.context.unsupported("Subscript of a non-container value", node, "type-inference")
         expr, index_types = self.parse_access_typed(node)
         # Array-read indices (``x[A_col[j]]``) are NOT rejected here: the
         # shared memlet parser represents them as applied sympy functions,
@@ -1516,11 +1489,8 @@ class InferenceService:
         except Exception as error:
             # Exotic subsets produce non-real symbolic sizes (e.g. sympy zoo)
             # that crash descriptor validation; treat them as feature gaps.
-            raise UnsupportedFeatureError(
-                f'Cannot infer subscript shape of "{astutils.unparse(node)}": {error}',
-                self.context.filename,
-                node,
-                category="data-dependent-subscript",
+            raise self.context.unsupported(
+                f'Cannot infer subscript shape of "{astutils.unparse(node)}": {error}', node, "data-dependent-subscript"
             )
 
     def dtype_of(self, inferred: Inferred) -> dtypes.typeclass | None:
@@ -1787,11 +1757,8 @@ class InferenceService:
         if not isinstance(result, data.Data):
             # The registry owns this operator's meaning here and could not type
             # it, so nothing else may guess: the statement goes to a callback.
-            raise UnsupportedFeatureError(
-                f'Cannot determine the result of "{optype}" on these operands',
-                self.context.filename,
-                node,
-                category="type-inference",
+            raise self.context.unsupported(
+                f'Cannot determine the result of "{optype}" on these operands', node, "type-inference"
             )
         return Inferred(kind="data", descriptor=result)
 

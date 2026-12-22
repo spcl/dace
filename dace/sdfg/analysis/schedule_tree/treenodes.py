@@ -1,7 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import builtins
-import copy
 import types
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -1728,18 +1727,6 @@ class StateBoundaryNode(ScheduleTreeNode):
 
     def output_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
         return MemletSet()
-
-
-def clone_descriptor_with_shape(descriptor: data.Data, shape: Sequence[Any]) -> data.Data:
-    """
-    Clone a data descriptor and update its shape if supported.
-    """
-    result = copy.deepcopy(descriptor)
-    if hasattr(result, "set_shape"):
-        result.set_shape(list(shape))
-    elif hasattr(result, "shape"):
-        result.shape = list(shape)
-    return result
 
 
 # Classes based on Python's AST NodeVisitor/NodeTransformer for schedule tree nodes

@@ -221,10 +221,8 @@ def lower_for(statement: ast.For, state: LoweringState) -> None:
     elif cpa.is_dace_map_iterator(statement.iter, state.context.globals):
         _lower_loop_with_stability_check(statement, lambda s: _lower_map_loop(statement, s), state)
     else:
-        raise UnsupportedFeatureError(
-            f"Non-canonical for-iterator reached lowering: {astutils.unparse(statement.iter)}",
-            state.context.filename,
-            statement,
+        raise state.context.unsupported(
+            f"Non-canonical for-iterator reached lowering: {astutils.unparse(statement.iter)}", statement
         )
 
 
@@ -384,21 +382,15 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
     params = [target.id for target in targets]
     generator = iterators.iteration_object(statement.iter, state.context.globals)
     if generator is None:
-        raise UnsupportedFeatureError(
-            f"Could not resolve dace.map iterator: {astutils.unparse(statement.iter)}",
-            state.context.filename,
-            statement.iter,
-            category="explicit-map",
+        raise state.context.unsupported(
+            f"Could not resolve dace.map iterator: {astutils.unparse(statement.iter)}", statement.iter, "explicit-map"
         )
     schedule = generator.schedule
     dynamic_inputs: list[tn.DynScopeCopyNode] = []
     ranges = _parse_map_ranges(generator.rng, statement.iter, state, dynamic_inputs)
     if len(params) != len(ranges):
-        raise UnsupportedFeatureError(
-            "Number of dace.map indices does not match number of ranges",
-            state.context.filename,
-            statement,
-            category="explicit-map",
+        raise state.context.unsupported(
+            "Number of dace.map indices does not match number of ranges", statement, "explicit-map"
         )
     shadowed = {param: state.context.bindings.get(param) for param in params}
     known_types = {name: symbol.dtype for name, symbol in state.context.symbols.items()}
@@ -459,9 +451,7 @@ def _parse_map_ranges(
         stop = _bound(dimension.upper, None, state, dynamic_inputs)
         step = _bound(dimension.step, 1, state, dynamic_inputs)
         if stop is None:
-            raise UnsupportedFeatureError(
-                "dace.map dimensions require an upper bound", state.context.filename, location, category="explicit-map"
-            )
+            raise state.context.unsupported("dace.map dimensions require an upper bound", location, "explicit-map")
         ranges.append((start, stop - 1, step))
     return ranges
 
@@ -505,11 +495,8 @@ def _bound(node, default, state: LoweringState, dynamic_inputs: list[tn.DynScope
     except Exception:
         # Not symbolizable (e.g. references a value only the interpreter
         # knows); the loop falls back to a callback.
-        raise UnsupportedFeatureError(
-            f'Cannot parse loop bound "{astutils.unparse(node)}" symbolically',
-            state.context.filename,
-            node,
-            category="dynamic-bound",
+        raise state.context.unsupported(
+            f'Cannot parse loop bound "{astutils.unparse(node)}" symbolically', node, "dynamic-bound"
         )
 
 
@@ -618,12 +605,11 @@ def _dynamic_bound(
         scalar) -- those forms are not supported as dynamic map-range inputs.
     """
     if not access.is_scalar_access or access.descriptor.dtype not in dtypes.INTEGER_TYPES:
-        raise UnsupportedFeatureError(
+        raise state.context.unsupported(
             f'Data-dependent dace.map bound "{astutils.unparse(node)}" must be a scalar integer '
             f"element (got subset {access.subset} of {access.descriptor})",
-            state.context.filename,
             node,
-            category="dynamic-bound",
+            "dynamic-bound",
         )
     memlet = Memlet(data=access.container, subset=access.subset)
     # The same element read twice in one map header (``tmp:tmp + 1``) is one

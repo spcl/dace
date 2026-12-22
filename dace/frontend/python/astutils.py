@@ -151,6 +151,11 @@ def is_constant(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant)
 
 
+#: Operators whose operands can be exchanged without changing the result, including for floating point numbers. Note that
+#: ``+`` on Python sequences does not commute.
+COMMUTATIVE_OPERATORS = (ast.Add, ast.Mult, ast.BitOr, ast.BitXor, ast.BitAnd)
+
+
 def evalnode(node: ast.AST, gvars: dict[str, Any]) -> Any:
     """
     Tries to evaluate an AST node given only global variables.

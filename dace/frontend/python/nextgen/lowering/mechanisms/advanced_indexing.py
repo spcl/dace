@@ -173,11 +173,10 @@ def analyze(
                                      cannot be resolved to a container.
     """
     if has_boolean_index(expr, context):
-        raise UnsupportedFeatureError(
+        raise context.unsupported(
             "Boolean-mask indexing produces a data-dependent result size and is only supported on assignment targets",
-            context.filename,
             node,
-            category="advanced-indexing",
+            "advanced-indexing",
         )
 
     ndrange = expr.subset.ndrange()
@@ -379,12 +378,11 @@ def emit_masked_write(
     }
     for connector, operand in operands:
         if not operand.is_scalar_access:
-            raise UnsupportedFeatureError(
+            raise state.context.unsupported(
                 "Boolean-mask assignment from an array requires as many values as the mask "
                 "selects, which is only known at runtime",
-                state.context.filename,
                 node,
-                category="advanced-indexing",
+                "advanced-indexing",
             )
         in_memlets[connector] = Memlet(data=operand.container, subset=operand.subset, volume=1)
 
@@ -430,16 +428,11 @@ def resolve_single_boolean_mask(node: ast.Subscript, expr: MemletExpr, container
     index_map = index_arrays(expr)
     masks = [index for index in index_map.values() if _index_dtype(index, context) == dtypes.bool]
     if len(masks) != len(index_map):
-        raise UnsupportedFeatureError(
-            "Boolean-mask indexing cannot be combined with integer array indexing",
-            context.filename,
-            node,
-            category="advanced-indexing",
+        raise context.unsupported(
+            "Boolean-mask indexing cannot be combined with integer array indexing", node, "advanced-indexing"
         )
     if len(masks) != 1:
-        raise UnsupportedFeatureError(
-            "Only a single boolean mask index is supported", context.filename, node, category="advanced-indexing"
-        )
+        raise context.unsupported("Only a single boolean mask index is supported", node, "advanced-indexing")
     mask_container = _index_container(masks[0], next(iter(index_map)), container, context, inference, node)
     mask_shape = list(context.containers[mask_container].shape)
     target_shape = list(expr.subset.size())
@@ -449,12 +442,11 @@ def resolve_single_boolean_mask(node: ast.Subscript, expr: MemletExpr, container
     # that covers only PART of the selected region (a 1-D mask against
     # ``A[:, mask]``, whose NumPy result is 2-D) does not, and is still refused.
     if [size for size in mask_shape if size != 1] != [size for size in target_shape if size != 1]:
-        raise UnsupportedFeatureError(
+        raise context.unsupported(
             f"Boolean mask of shape {tuple(mask_shape)} does not cover the indexed "
             f"region of shape {tuple(target_shape)}",
-            context.filename,
             node,
-            category="advanced-indexing",
+            "advanced-indexing",
         )
     return mask_container
 
@@ -878,9 +870,7 @@ def _broadcast_index_shape(
         shape = _index_shape(index, context, inference, node, index_types)
         result = tuple(shape) if result is None else broadcast_together(shape, result)[0]
     if result is None:
-        raise UnsupportedFeatureError(
-            "Advanced indexing with no index arrays", context.filename, node, category="advanced-indexing"
-        )
+        raise context.unsupported("Advanced indexing with no index arrays", node, "advanced-indexing")
     return result
 
 
@@ -913,9 +903,7 @@ def _index_shape(
         static = _static_index_sequence(index, context, inference, node)
         if static is not None:
             return static.shape
-        raise UnsupportedFeatureError(
-            f'Index array "{index}" is not a known container', context.filename, node, category="advanced-indexing"
-        )
+        raise context.unsupported(f'Index array "{index}" is not a known container', node, "advanced-indexing")
     return _literal_index_array(index, inference, node).shape
 
 
@@ -960,9 +948,7 @@ def _index_container(index: Any, dimension: int, container: str, context, infere
         # so the parser reports the temporary's *name* rather than the values.
         literal = _static_index_sequence(index, context, inference, node)
         if literal is None:
-            raise UnsupportedFeatureError(
-                f'Index array "{index}" is not a known container', context.filename, node, category="advanced-indexing"
-            )
+            raise context.unsupported(f'Index array "{index}" is not a known container', node, "advanced-indexing")
         return _constant_index_container(literal, dimension, container, context)
 
     literal = _literal_index_array(index, inference, node)
@@ -1002,11 +988,8 @@ def _literal_index_array(index: Any, inference, node: ast.expr) -> numpy.ndarray
             continue
         resolved = inference.constant_int(element) if isinstance(element, ast.AST) else None
         if resolved is None:
-            raise UnsupportedFeatureError(
-                "Index sequence element is not a compile-time integer",
-                inference.context.filename,
-                node,
-                category="advanced-indexing",
+            raise inference.context.unsupported(
+                "Index sequence element is not a compile-time integer", node, "advanced-indexing"
             )
         values.append(resolved)
     return numpy.array(values, dtype=dtypes.typeclass(int).type)

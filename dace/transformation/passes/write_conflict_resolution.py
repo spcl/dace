@@ -60,6 +60,7 @@ import warnings
 from dataclasses import dataclass
 
 from dace import SDFG, SDFGState, data, dtypes, properties, symbolic
+from dace.frontend.python import astutils
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
@@ -90,10 +91,6 @@ WCR_OPERATORS: dict[type, str] = {
 #: Two-argument functions that fold their accumulator order-independently, and
 #: so may become a conflict-resolution lambda just like :data:`WCR_OPERATORS`.
 WCR_CALL_COMBINERS: tuple[str, ...] = ("min", "max")
-
-#: Operators whose operands may be exchanged without changing the result, used
-#: to present a combiner canonically (the element first).
-_COMMUTATIVE_OPERATORS = (ast.Add, ast.Mult, ast.BitOr, ast.BitXor, ast.BitAnd)
 
 
 @dataclass
@@ -1068,7 +1065,7 @@ def _canonical_operand_order(total: ast.expr) -> ast.expr:
         if total.func.id in WCR_CALL_COMBINERS and len(total.args) == 2:
             if ast.unparse(total.args[0]) == _CONTRIBUTION and ast.unparse(total.args[1]) == _ACCUMULATOR:
                 total.args.reverse()
-    elif isinstance(total, ast.BinOp) and isinstance(total.op, _COMMUTATIVE_OPERATORS):
+    elif isinstance(total, ast.BinOp) and isinstance(total.op, astutils.COMMUTATIVE_OPERATORS):
         if ast.unparse(total.left) == _CONTRIBUTION and ast.unparse(total.right) == _ACCUMULATOR:
             total.left, total.right = total.right, total.left
     return total
@@ -1091,7 +1088,7 @@ def _is_order_independent(total: ast.expr) -> bool:
             return True
         # The other order only folds for a commutative operator: ``y - x`` is
         # "contribution minus element", which does not accumulate at all.
-        return left == _CONTRIBUTION and right == _ACCUMULATOR and isinstance(total.op, _COMMUTATIVE_OPERATORS)
+        return left == _CONTRIBUTION and right == _ACCUMULATOR and isinstance(total.op, astutils.COMMUTATIVE_OPERATORS)
     if isinstance(total, ast.Call) and isinstance(total.func, ast.Name):
         if total.func.id not in WCR_CALL_COMBINERS or len(total.args) != 2:
             return False
@@ -1244,7 +1241,7 @@ def _combiner_of(expression: ast.expr, accumulator: str) -> str | None:
             return None
         if _names(expression.left) == {accumulator} and accumulator not in _names(expression.right):
             return f"lambda x, y: x {symbol} y"
-        commutative = isinstance(expression.op, _COMMUTATIVE_OPERATORS)
+        commutative = isinstance(expression.op, astutils.COMMUTATIVE_OPERATORS)
         if commutative and _names(expression.right) == {accumulator} and accumulator not in _names(expression.left):
             return f"lambda x, y: x {symbol} y"
         return None

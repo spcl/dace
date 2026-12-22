@@ -177,11 +177,8 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
     elif isinstance(target, ast.Subscript):
         _lower_subscript_assign(target, value, statement, state)
     else:
-        raise UnsupportedFeatureError(
-            f"Unsupported assignment target: {astutils.unparse(target)}",
-            state.context.filename,
-            statement,
-            category="assign-target",
+        raise state.context.unsupported(
+            f"Unsupported assignment target: {astutils.unparse(target)}", statement, "assign-target"
         )
 
 
@@ -406,11 +403,8 @@ def _lower_name_assign(
             # handles the ordinary Ellipsis/newaxis cases correctly; this only
             # remains reachable for whatever it still can't model, so fail
             # loudly instead of guessing.
-            raise UnsupportedFeatureError(
-                "Cannot determine the exact NumPy result shape of this subscript",
-                state.context.filename,
-                value,
-                category="data-dependent-subscript",
+            raise state.context.unsupported(
+                "Cannot determine the exact NumPy result shape of this subscript", value, "data-dependent-subscript"
             )
         if access is not None and access.numpy_shape and not access.reversed_axes:
             # A reversed traversal (``A[::-1]``) is not a view: the subset is
@@ -424,11 +418,8 @@ def _lower_name_assign(
         # base (``A[:, 1:5][:, 0:2] = ...``), so it must alias what it names.
         # Every path below computes a fresh container, through which a write
         # would be silently discarded.
-        raise UnsupportedFeatureError(
-            f'Assignment target base "{astutils.unparse(value)}" cannot bind a view',
-            state.context.filename,
-            statement,
-            category="assign-target",
+        raise state.context.unsupported(
+            f'Assignment target base "{astutils.unparse(value)}" cannot bind a view', statement, "assign-target"
         )
 
     # Constants with no C representation (enum classes, type objects, ...)
@@ -563,12 +554,7 @@ def _lower_member_assign(
     created = _create_pythonclass_member(target, inferred, state)
     if created is None:
         _reject_new_object_field(target, label, statement, state)
-        raise UnsupportedFeatureError(
-            f'Assignment to unsupported attribute "{label}"',
-            state.context.filename,
-            statement,
-            category="structure-member",
-        )
+        raise state.context.unsupported(f'Assignment to unsupported attribute "{label}"', statement, "structure-member")
     path, member_descriptor = created
     if isinstance(member_descriptor, data.Reference):
         _lower_reference_set(label, (path, member_descriptor), value, inferred, statement, state)
@@ -735,11 +721,8 @@ def _lower_subscript_assign(
         return
     if target_access is None:
         _reject_unbound_target(target, statement, state)
-        raise UnsupportedFeatureError(
-            f'Assignment to unknown container "{astutils.unparse(target)}"',
-            state.context.filename,
-            statement,
-            category="undefined-name",
+        raise state.context.unsupported(
+            f'Assignment to unknown container "{astutils.unparse(target)}"', statement, "undefined-name"
         )
     if isinstance(target_access.descriptor.dtype, dtypes.pyobject):
         # Writing INTO an opaque Python object (``__anf0[0] = 5`` where an
@@ -747,11 +730,8 @@ def _lower_subscript_assign(
         # the interpreter too, or it lands in a container unrelated to whatever
         # the object refers to. The read side of the same propagation is
         # ``dispatch._consumes_pyobject``.
-        raise UnsupportedFeatureError(
-            f'Assignment into an opaque Python object "{astutils.unparse(target)}"',
-            state.context.filename,
-            statement,
-            category="pyobject-propagation",
+        raise state.context.unsupported(
+            f'Assignment into an opaque Python object "{astutils.unparse(target)}"', statement, "pyobject-propagation"
         )
 
     # Subset-to-subset copy
@@ -986,38 +966,30 @@ def _lower_reference_set(
         elif inferred.is_data:
             descriptor = _result_descriptor(inferred, state, statement)
             if not isinstance(descriptor, data.Array):
-                raise UnsupportedFeatureError(
-                    f'Cannot set reference "{label}" to a scalar value',
-                    state.context.filename,
-                    statement,
-                    category="reference-set",
+                raise state.context.unsupported(
+                    f'Cannot set reference "{label}" to a scalar value', statement, "reference-set"
                 )
             value_container = state.context.add_container(hint, descriptor)
             value_access = DataAccess(value_container, subsets.Range.from_array(descriptor), descriptor)
             dispatch.lower_computation(value_access, value, statement, state)
             access = value_access
         else:
-            raise UnsupportedFeatureError(
+            raise state.context.unsupported(
                 f'Cannot set reference "{label}" to non-data value "{astutils.unparse(value)}"',
-                state.context.filename,
                 statement,
-                category="reference-set",
+                "reference-set",
             )
 
     if access.is_scalar_access:
-        raise UnsupportedFeatureError(
-            f'Cannot set reference "{label}" to a scalar element',
-            state.context.filename,
-            statement,
-            category="reference-set",
+        raise state.context.unsupported(
+            f'Cannot set reference "{label}" to a scalar element', statement, "reference-set"
         )
     if list(nondegenerate_shape(access.subset)) != [s for s in reference_descriptor.shape if s != 1]:
-        raise UnsupportedFeatureError(
+        raise state.context.unsupported(
             f'Reference "{label}" of shape {tuple(reference_descriptor.shape)} cannot be set '
             f"to source of shape {tuple(nondegenerate_shape(access.subset))}",
-            state.context.filename,
             statement,
-            category="reference-set",
+            "reference-set",
         )
 
     state.emitter.emit(

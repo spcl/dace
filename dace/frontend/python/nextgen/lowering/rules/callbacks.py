@@ -27,7 +27,6 @@ from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -264,9 +263,7 @@ class _CallbackInputs:
             self.add(name)
 
     def _fail(self, problem: str) -> None:
-        raise UnsupportedFeatureError(
-            f"A Python callback {problem}", self.state.context.filename, self.statement, category="callback-input"
-        )
+        raise self.state.context.unsupported(f"A Python callback {problem}", self.statement, "callback-input")
 
 
 def _declared_descriptor(name: str, statement: OpaqueStmt, state: LoweringState) -> data.Data | None:

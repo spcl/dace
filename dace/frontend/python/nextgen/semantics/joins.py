@@ -32,7 +32,6 @@ a single post-join state:
 import copy
 
 from dace import data
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.semantics.context import Binding, BindingSnapshot
 from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -104,12 +103,11 @@ def merge_branches(
 
         kinds = {binding.kind for binding, _ in defined}
         if not kinds <= {"container", "static"}:
-            raise UnsupportedFeatureError(
+            raise state.context.unsupported(
                 f'Cannot merge conditional rebinding of "{name}" across branches '
                 f"(diverging binding kinds: {sorted(kinds)})",
-                state.context.filename,
                 statement,
-                category="join-merge",
+                "join-merge",
             )
 
         # Per-path container names; compile-time sequences materialize as
@@ -206,25 +204,16 @@ def _merged_descriptor(name: str, descriptors: list[data.Data], statement, state
     first = descriptors[0]
     for descriptor in descriptors[1:]:
         if descriptor.dtype != first.dtype:
-            raise UnsupportedFeatureError(
-                f'Cannot merge conditional rebinding of "{name}": dtype mismatch',
-                state.context.filename,
-                statement,
-                category="join-merge",
+            raise state.context.unsupported(
+                f'Cannot merge conditional rebinding of "{name}": dtype mismatch', statement, "join-merge"
             )
         if tuple(descriptor.shape) != tuple(first.shape):
-            raise UnsupportedFeatureError(
-                f'Cannot merge conditional rebinding of "{name}": shape mismatch',
-                state.context.filename,
-                statement,
-                category="join-merge",
+            raise state.context.unsupported(
+                f'Cannot merge conditional rebinding of "{name}": shape mismatch', statement, "join-merge"
             )
         if isinstance(descriptor, data.View) or isinstance(first, data.View):
-            raise UnsupportedFeatureError(
-                f'Cannot merge conditional rebinding of "{name}" through views',
-                state.context.filename,
-                statement,
-                category="join-merge",
+            raise state.context.unsupported(
+                f'Cannot merge conditional rebinding of "{name}" through views', statement, "join-merge"
             )
     if isinstance(first, data.Scalar):
         return data.Scalar(first.dtype)

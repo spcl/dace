@@ -94,25 +94,6 @@ def infer_python_dict_descriptor_from_value(
     )
 
 
-def python_dataclass_descriptor(cls: type[Any], *, by_value: bool = False, **overrides) -> Data:
-    """Create the canonical descriptor for a Python dataclass.
-
-    ``by_value=True`` selects ``Structure`` and is intended for classes whose
-    full field layout is known and safe to marshal as a by-value C struct.
-    ``by_value=False`` keeps the descriptor on the ``PythonClass`` path, which
-    preserves analyzable member information while still treating the value as a
-    Python object reference.
-
-    In particular, frontends should prefer ``PythonClass`` whenever code may
-    rebind a non-array field to a different object or create new fields at
-    runtime, because those operations cannot be represented as mutation of a
-    fixed by-value struct layout.
-    """
-    if by_value:
-        return Structure.from_dataclass(cls, **overrides)
-    return PythonClass.from_dataclass(cls, **overrides)
-
-
 @make_properties
 class PythonList(Array):
     """Represents a native Python list argument."""
