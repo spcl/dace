@@ -48,13 +48,12 @@ def _unwrap_array_likes(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[
     def _view(value):
         if isinstance(value, np.ndarray) or not dtypes.is_array(value):
             return None
-        if hasattr(value, "__cuda_array_interface__"):
+        elif dtypes.is_gpu_array(value):
             import cupy
 
             return cupy.asarray(value)
-        if hasattr(value, "__array_interface__"):
-            return np.asarray(value)
-        return None
+        # An array, but not a GPU array, thus a CPU array.
+        return np.asarray(value)
 
     changed = False
     new_args = []
