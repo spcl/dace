@@ -174,6 +174,36 @@ def test_genuine_rebinding_still_falls_back():
     assert "loop-stability" in callbacks[0].reason
 
 
+def test_loop_changes_variable_in_bounds():
+    """Python evaluates the bounds of a loop once, before the loop changes the variables in them."""
+
+    def program(a: dace.float64[40]):
+        for i in range(3):
+            a[i] += 1
+        for j in range(i):
+            for i in range(5, 9):
+                a[i] += 10 + j
+        for i in range(i, i + 4):
+            a[i] += 2
+        i = 0
+        while i < 3:
+            for j in range(i, i + 2):
+                i += 1
+                a[j] += i
+        for i in range(3):
+            for j in range(4):
+                a[j] += 1
+            k = j + i
+            for j in range(8):
+                a[j] += k
+            a[k] = j
+
+    expected, result = np.arange(40.0), np.arange(40.0)
+    program(expected)
+    dace.program(program)(result)
+    assert np.array_equal(result, expected)
+
+
 if __name__ == "__main__":
     test_one_element_accumulator_writes_through()
     test_typed_counter_keeps_its_dtype()
@@ -182,3 +212,4 @@ if __name__ == "__main__":
     test_map_parameter_does_not_outlive_its_scope()
     test_compile_time_value_is_promoted_before_the_loop()
     test_genuine_rebinding_still_falls_back()
+    test_loop_changes_variable_in_bounds()

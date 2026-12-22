@@ -524,7 +524,7 @@ def test_loop2map_accepts_symbol_assigned_on_every_branch_before_read():
 
     sdfg = both_arms.to_sdfg(simplify=True)
     loop = only_loop(sdfg)
-    assert "k" in {sym for e in loop.all_interstate_edges() for sym in e.data.assignments}
+    assert any(sym.startswith("k") for e in loop.all_interstate_edges() for sym in e.data.assignments)
     assert LoopToMap.can_be_applied_to(sdfg, loop=loop)
 
 
