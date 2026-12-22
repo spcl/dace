@@ -34,6 +34,7 @@ from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.contraction import match_copy_chain
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest, unit_stride
+from dace.transformation.passes.canonicalize.violation_count import count_violations
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.transformation import explicit_cf_compatible
 

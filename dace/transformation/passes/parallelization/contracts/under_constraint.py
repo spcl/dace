@@ -48,6 +48,7 @@ from dace.subsets import as_range
 from dace.symbolic import as_expr
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.canonicalize.violation_count import count_violations
 from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
 
 if TYPE_CHECKING:
