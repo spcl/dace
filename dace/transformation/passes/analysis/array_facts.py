@@ -713,7 +713,7 @@ def loop_accumulator_width(loop: LoopRegion, acc: str, assigned: Counter) -> Any
     ``acc = acc + w``, or a state store of ``acc + w`` through staged one-element transients."""
     edges = [e for e in loop.all_interstate_edges() if acc in e.data.assignments]
     if edges:
-        if assigned[acc] != 1 or writes(loop, acc) or edges[0] not in loop.edges():
+        if assigned[acc] != 1 or acc in loop.sdfg.arrays or edges[0] not in loop.edges():
             return None
         value = symbolic.pystr_to_symbolic(edges[0].data.assignments[acc])
     else:
