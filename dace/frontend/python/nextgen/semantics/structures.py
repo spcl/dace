@@ -15,10 +15,6 @@ from dataclasses import dataclass
 from dace import data
 
 
-def clone_descriptor(descriptor: data.Data) -> data.Data:
-    return copy.deepcopy(descriptor)
-
-
 def structure_member_path(base_path: str, member_name: str) -> str:
     """The dotted repository data path of a structure member."""
     return f"{base_path}.{member_name}"
@@ -58,7 +54,7 @@ def member_descriptor(descriptor: data.Data, member_name: str) -> data.Data | No
     members = descriptor_members(descriptor)
     if members is None or member_name not in members:
         return None
-    result = clone_descriptor(members[member_name])
+    result = copy.deepcopy(members[member_name])
     result.transient = descriptor.transient
     return result
 
