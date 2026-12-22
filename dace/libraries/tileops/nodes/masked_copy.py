@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``MaskedCopyLibraryNode``: a copy between a global array and a register tile that a per-lane mask gates."""
 
 from dataclasses import dataclass
@@ -41,6 +42,10 @@ LOAD_STORAGES = frozenset(
         (dtypes.StorageType.Default, dtypes.StorageType.Default),
         # A later pass may give an array of registers (a reduction buffer) the storage of its tile.
         (dtypes.StorageType.Register, dtypes.StorageType.Register),
+        # The tile of a block is in shared memory before the array has a storage. Either may be the tile, so both
+        # directions are here and the descriptors tell them apart.
+        (dtypes.StorageType.Default, dtypes.StorageType.GPU_Shared),
+        (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Default),
     }
 )
 #: The ``(source, destination)`` storages of a masked store, which writes the active lanes only.
@@ -55,9 +60,10 @@ def holds_a_tile(desc: dace.data.Data) -> bool:
 def is_load(source: dace.data.Data, destination: dace.data.Data, label: str) -> bool:
     """Whether a masked copy from ``source`` to ``destination`` loads a tile (else it stores one).
 
-    The storages tell the tile from the array. The same storage on both sides (``Default``, or ``Register``) does not,
-    so the descriptors do: the tile is the transient side, which owns its elements (a view of an array is no tile). A
-    pair that is neither, or that both rules read as the other direction, is refused instead of guessed.
+    The storages tell the tile from the array. The same storage on both sides (``Default``, or ``Register``), or
+    ``Default`` beside ``GPU_Shared``, does not, so the descriptors do: the tile is the transient side, which owns its
+    elements (a view of an array is no tile). A pair that is neither, or that both rules read as the other direction,
+    is refused instead of guessed.
 
     :raises NotImplementedError: If the storages are no masked load or store, or the direction is ambiguous.
     """

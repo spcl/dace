@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The kinds of expansion of a tile node.
 
 DaCe ties an expansion class to the one node it expands, so a node declares its own subclass of each backend; the
@@ -17,6 +18,7 @@ from dace.libraries.tileops.dispatch import TileGroup, lane_implementation
 from dace.libraries.tileops.isa import CHUNK_OFFSET
 from dace.libraries.tileops.lanes import SEQUENTIAL, LaneBounds, LaneDistribution, TileLowering
 from dace.memlet import Memlet
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.transformation.transformation import ExpandTransformation
 
@@ -66,6 +68,10 @@ class ExpandTileBlock(ExpandTransformation):
     """A ``BLOCK`` node in a GPU kernel: a thread-block map whose thread ``t`` runs its share of the output elements
     (:func:`block_layout`).
 
+    The map ranges over the threads the kernel launches
+    (:func:`~dace.transformation.passes.tile_synchronization.block_threads`), so all its nodes declare one block size:
+    a thread past the shares of a node runs no lane, and a node that runs on one thread runs on thread 0.
+
     The register tiles the node touches move to shared memory, where every thread of the block sees them. The barriers
     between the nodes come from :class:`~dace.transformation.passes.tile_synchronization.InsertTileSync`. The lanes
     past the ``lane_bounds`` of the node, which a tile at the end of its map has, are skipped.
@@ -78,6 +84,9 @@ class ExpandTileBlock(ExpandTransformation):
     def expansion(cls, node: nodes.LibraryNode, parent_state: dace.SDFGState, parent_sdfg: dace.SDFG) -> dace.SDFG:
         if node.group is TileGroup.WARP:
             raise NotImplementedError(f"{node.label}: a WARP group has no lowering yet, use BLOCK or THREAD")
+        # Avoid import loop
+        from dace.transformation.passes.tile_synchronization import block_threads
+
         layout = block_layout(node, parent_state)
         bounds = LaneBounds(tuple(node.widths), tuple(node.lane_bounds)) if node.lane_bounds else None
         lowering = TileLowering(bounds=bounds)
@@ -97,20 +106,18 @@ class ExpandTileBlock(ExpandTransformation):
             edge for edge in (*parent_state.in_edges(node), *parent_state.out_edges(node)) if not edge.data.is_empty()
         ]
         # A node run on one thread that writes only scalars writes each thread's own register: every thread runs it
-        outputs_are_scalars = all(
-            isinstance(parent_sdfg.arrays[edge.data.data], data.Scalar) for edge in edges if edge.src is node
-        )
-        if threads == 1 and outputs_are_scalars and any(edge.src is node for edge in edges):
-            threads = node.group_threads()
-        for edge in edges:
-            share_tile(parent_sdfg.arrays[edge.data.data])
+        written = [parent_sdfg.arrays[edge.data.data] for edge in edges if edge.src is node]
+        writes_registers = bool(written) and all(isinstance(desc, data.Scalar) for desc in written)
+        if threads == 1 and not writes_registers:
+            tasklet.code = CodeBlock(f"if ({THREAD_INDEX} == 0) {{\n{tasklet.code.as_string}\n}}", dtypes.Language.CPP)
+        share_tiles(node, parent_state)
 
         nsdfg = dace.SDFG(f"{TILE_THREADS_MAP}{node.label}")
         defined = parent_state.symbols_defined_at(node)
         state = nsdfg.add_state(is_start_block=True)
         entry, exit_node = state.add_map(
             f"{TILE_THREADS_MAP}{node.label}",
-            {THREAD_INDEX: f"0:{threads}"},
+            {THREAD_INDEX: f"0:{block_threads(node, parent_state)}"},
             schedule=dtypes.ScheduleType.GPU_ThreadBlock,
         )
         state.add_node(tasklet)
@@ -262,12 +269,16 @@ def renamed_connectors(tasklet: nodes.Tasklet) -> nodes.Tasklet:
     )
 
 
-def share_tile(desc: data.Data) -> None:
-    """Move a register tile to shared memory, where the threads that each compute some of its lanes all see it."""
-    if (
-        isinstance(desc, data.Array)
-        and not isinstance(desc, data.View)
-        and desc.transient
-        and desc.storage in (dtypes.StorageType.Register, dtypes.StorageType.Default)
-    ):
-        desc.storage = dtypes.StorageType.GPU_Shared
+def share_tiles(node: nodes.LibraryNode, state: dace.SDFGState) -> None:
+    """Move the register tiles ``node`` touches to shared memory, where the threads that each compute some of their
+    lanes all see them. The tile synchronization does so before it looks for write conflicts; a node expanded without
+    it does so itself."""
+    for edge in state.all_edges(node):
+        desc = None if edge.data.is_empty() else state.sdfg.arrays[edge.data.data]
+        if (
+            isinstance(desc, data.Array)
+            and not isinstance(desc, data.View)
+            and desc.transient
+            and desc.storage in (dtypes.StorageType.Register, dtypes.StorageType.Default)
+        ):
+            desc.storage = dtypes.StorageType.GPU_Shared

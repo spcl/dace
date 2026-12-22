@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains classes of a single SDFG state and dataflow subgraphs."""
 
 import abc
@@ -2936,9 +2937,9 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         path = self.memlet_path(edge)
 
         is_read = isinstance(path[0].src, nd.AccessNode)
-        if is_read:
+        if is_read and not (path[0] is edge and isinstance(edge.dst, nd.ExitNode)):
             # Traverse from connector to access node, so we can check if it's
-            # safe to delete edges going out of a scope
+            # safe to delete edges going out of a scope. A write from an access node inside the scope starts there.
             path = reversed(path)
 
         for edge in path:

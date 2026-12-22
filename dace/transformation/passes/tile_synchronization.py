@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Place the thread-block barriers between the block-level tile nodes of the GPU kernels.
 
 A ``WARP`` or ``BLOCK`` tile node spreads its tiles over the threads of a block (:func:`block_layout`), so a tile one
@@ -17,7 +18,8 @@ so the first node of a kernel to expand places the barriers of all of them; a ke
 left alone, and a barrier already in a kernel settles the tokens like a new one.
 
 Every thread of the block runs the code between the tile nodes, so a write-conflict resolution there into data the
-threads share would land once per thread. Before the walk, such a scope -- a tasklet, or the map over the lanes that
+threads share would land once per thread. Before the walk, the register tiles of the block-level nodes move to shared
+memory, their storage from here on, and such a scope -- a tasklet, or the map over the lanes that
 ``S[...] += tile`` makes -- moves into a one-thread ``GPU_ThreadBlock`` map: its conflicts stay a loop of atomics.
 """
 
@@ -30,9 +32,9 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.helper import EXPERIMENTAL_GPU_SCHEDULES
-from dace.libraries.standard.nodes.sync import Sync, SyncScope
+from dace.libraries.standard.nodes.sync import Sync, SyncScope, enclosing_kernel
 from dace.libraries.tileops.dispatch import TileGroup
-from dace.libraries.tileops.expansions import TILE_THREADS_MAP, BlockLayout, block_layout
+from dace.libraries.tileops.expansions import TILE_THREADS_MAP, BlockLayout, block_layout, share_tiles
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.memlet import Memlet
 from dace.sdfg import nodes
@@ -138,7 +140,7 @@ class InsertTileSync(ppl.Pass):
     CATEGORY: str = "GPU"
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Nodes | ppl.Modifies.Edges
+        return ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Descriptors
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return modified & ppl.Modifies.Nodes
@@ -148,12 +150,16 @@ class InsertTileSync(ppl.Pass):
         for state in (state for sd in sdfg.all_sdfgs_recursive() for state in sd.states()):
             for node in state.nodes():
                 if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Device:
-                    inner_nodes = [inner for inner, _ in kernel_nodes(state, node)]
-                    groups = {inner.group for inner in inner_nodes if is_block_tile_node(inner)}
+                    inner = list(kernel_nodes(state, node))
+                    block_nodes = [(tile_node, parent) for tile_node, parent in inner if is_block_tile_node(tile_node)]
+                    groups = {tile_node.group for tile_node, parent in block_nodes}
                     # A kernel with an expanded tile node was synchronized before that node expanded
-                    if groups and not any(is_tile_expansion(inner) for inner in inner_nodes):
+                    if groups and not any(is_tile_expansion(inner_node) for inner_node, parent in inner):
+                        # The tiles get their final storage first: which writes conflict depends on it
+                        for tile_node, parent in block_nodes:
+                            share_tiles(tile_node, parent)
                         for wcr_state, scope in list(shared_wcr_scopes(state, node, shared_data(state.sdfg))):
-                            run_on_one_thread(wcr_state, scope)
+                            run_on_one_thread(wcr_state, scope, block_threads(*block_nodes[0]))
                         # Tiles that only warps share need only their warp to wait
                         walk.scope_of_kernel = SyncScope.WARP if groups == {TileGroup.WARP} else SyncScope.BLOCK
                         walk.scope(state, node, Tokens())
@@ -205,12 +211,27 @@ def shared_wcr_scopes(
             yield state, node
 
 
-def run_on_one_thread(state: SDFGState, node: nodes.CodeNode | nodes.MapEntry) -> None:
-    """Move the tasklet or map ``node`` into a one-thread ``GPU_ThreadBlock`` map."""
+def run_on_one_thread(state: SDFGState, node: nodes.CodeNode | nodes.MapEntry, threads: int) -> None:
+    """Move the tasklet or map ``node`` into a map over the ``threads`` threads of the block, where thread 0 runs it.
+
+    The map spans the block so that every thread map of the kernel declares one block size. The sequential map inside
+    has one iteration on thread 0 and none on the others, which skips the write conflict together with its body."""
+    label = f"{WCR_THREAD_MAP}{node.label}"
+    wrap_in_map(state, node, f"{label}_first", {"__wcr_first": "__wcr_t:1"}, dtypes.ScheduleType.Sequential)
+    first = state.entry_node(node)
+    wrap_in_map(state, first, label, {"__wcr_t": f"0:{threads}"}, dtypes.ScheduleType.GPU_ThreadBlock)
+
+
+def wrap_in_map(
+    state: SDFGState,
+    node: nodes.CodeNode | nodes.MapEntry,
+    label: str,
+    ranges: dict[str, str],
+    schedule: dtypes.ScheduleType,
+) -> None:
+    """Move the tasklet or map ``node`` into a new map."""
     last = state.exit_node(node) if isinstance(node, nodes.MapEntry) else node
-    entry, exit_node = state.add_map(
-        f"{WCR_THREAD_MAP}{node.label}", {"__wcr_t": "0:1"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock
-    )
+    entry, exit_node = state.add_map(label, ranges, schedule=schedule)
     for edge in list(state.in_edges(node)):
         state.remove_edge(edge)
         if edge.data.is_empty():
@@ -251,6 +272,31 @@ def kernel_nodes(state: SDFGState, kernel: nodes.MapEntry):
         yield node, state
         if isinstance(node, nodes.NestedSDFG):
             yield from node.sdfg.all_nodes_recursive()
+
+
+def threads_needed(node: TileOp, state: SDFGState) -> int:
+    """The threads the ``block`` lowering of ``node`` gives work: the group for a collective, else those of its
+    layout."""
+    if node.block_collective(state, state.sdfg) is not None:
+        return node.group_threads()
+    return block_layout(node, state).threads
+
+
+def block_threads(node: TileOp, state: SDFGState) -> int:
+    """The threads every thread map of the kernel around the block-level ``node`` ranges over: the most any tile node
+    of the kernel needs, since threads that only idle still take the place of other blocks. The first of these maps
+    holds the number for the nodes that expand after it."""
+    kernel = enclosing_kernel(state.sdfg, state, node)
+    if kernel is None:
+        return threads_needed(node, state)
+    threads = 1
+    for inner, inner_state in kernel_nodes(*kernel):
+        if isinstance(inner, nodes.MapEntry) and inner.map.label.startswith((TILE_THREADS_MAP, WCR_THREAD_MAP)):
+            if inner.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+                return int(inner.map.range.num_elements())
+        elif is_block_tile_node(inner):
+            threads = max(threads, threads_needed(inner, inner_state))
+    return threads
 
 
 @dataclasses.dataclass
