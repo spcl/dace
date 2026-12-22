@@ -125,7 +125,9 @@ def analyze(node: ast.Subscript, base: DataAccess, state: LoweringState) -> Adva
     :raises UnsupportedFeatureError: If an index array is a boolean mask, or cannot be resolved to a container.
     """
     context, inference, container = state.context, state.inference, base.container
-    node, reversed_axes = reverse_normalized(node, base.descriptor.shape, inference.constant_int)
+    node, reversed_axes = reverse_normalized(
+        node, base.descriptor.shape, inference.constant_int, inference.is_nonnegative
+    )
     expr = inference.accesses.parse_access(node)
     if not expr.arrdims:
         return None

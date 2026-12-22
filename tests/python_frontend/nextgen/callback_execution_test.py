@@ -369,6 +369,25 @@ def test_string_in_loop():
     assert A[0] == 1
 
 
+def test_symbolic_value_as_argument():
+    """An expression of symbols has a value in the callback."""
+    N = dace.symbol("N")
+
+    def store(value, target):
+        target[0] = value
+
+    @dace.program
+    def program(a: dace.float64[N], b: dace.float64[N]):
+        for i in range(3):
+            value = 4 * N + i
+            store(value, a)
+            b[i] = a[0]
+
+    result = np.zeros(5)
+    program(np.zeros(5), result)
+    assert np.array_equal(result, [20, 21, 22, 0, 0])
+
+
 if __name__ == "__main__":
     test_tree_carries_its_callbacks()
     test_converted_sdfg_carries_its_callbacks()
@@ -392,3 +411,4 @@ if __name__ == "__main__":
     test_string_operations("ab")
     test_string_operations("aab")
     test_string_in_loop()
+    test_symbolic_value_as_argument()

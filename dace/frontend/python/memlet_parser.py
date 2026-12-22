@@ -14,7 +14,7 @@ from dace.frontend.python import astutils
 from dace.frontend.python.astutils import rname
 from dace.frontend.python.common import DaceSyntaxError
 from dace.memlet import Memlet
-from dace.symbolic import IfExpr, SymbolicType, pyindex, pystr_to_symbolic
+from dace.symbolic import SymbolicType, pyindex, pystr_to_symbolic
 
 MemletType = ast.Call | ast.Attribute | ast.Subscript | ast.Name
 
@@ -91,18 +91,6 @@ def _parse_dim_atom(das, atom):
     return result
 
 
-def declared_nonnegative(index_expr: SymbolicType, extent: SymbolicType) -> bool | None:
-    """
-    The sign analysis for callers that know nothing about symbols other than how they are declared.
-
-    :param index_expr: The index.
-    :param extent: The size of the indexed dimension.
-    :return: True if the index is known to be nonnegative, or None.
-    """
-    # TODO: Use the assumptions of the symbol repository once it exists
-    return True if index_expr.is_nonnegative else None
-
-
 def wrap_scalar_index(
     index_expr: SymbolicType, extent: SymbolicType, is_nonnegative: SignAnalysis | None
 ) -> SymbolicType:
@@ -119,22 +107,21 @@ def wrap_scalar_index(
     nonnegative = _is_nonnegative(index_expr, extent, is_nonnegative)
     if nonnegative is False:
         return index_expr + extent
-    # Code generation implements ``pyindex`` with ``py_mod``
-    return index_expr if nonnegative else pyindex(index_expr, extent)
+    if nonnegative:
+        return index_expr
+    return sympy.Integer(0) if extent == 1 else pyindex(index_expr, extent)
 
 
 def _wrap_slice_bound(
     index_expr: SymbolicType, extent: SymbolicType, *, inclusive_stop: bool, is_nonnegative: SignAnalysis | None
 ) -> SymbolicType:
-    # Slice bounds are different: positive stop=size must remain size rather
-    # than wrapping to zero, so we normalize only negative values.
     nonnegative = _is_nonnegative(index_expr, extent, is_nonnegative)
     if nonnegative is False:
         wrapped = index_expr + extent
     elif nonnegative:
         wrapped = index_expr
     else:
-        wrapped = IfExpr(index_expr < 0, index_expr + extent, index_expr)
+        wrapped = pyindex(index_expr, extent)
 
     if inclusive_stop:
         return wrapped - 1
@@ -431,7 +418,7 @@ def ParseMemlet(
     parsed_slice: Any = None,
     arrname: str | None = None,
     partial_boolean_index: bool = False,
-    is_nonnegative: SignAnalysis = declared_nonnegative,
+    is_nonnegative: SignAnalysis | None = None,
 ) -> MemletExpr:
     das = defined_arrays_and_symbols
     arrname = arrname or rname(node)
@@ -489,7 +476,7 @@ def parse_memlet(
     src: MemletType,
     dst: MemletType,
     defined_arrays_and_symbols: dict[str, data.Data],
-    is_nonnegative: SignAnalysis = declared_nonnegative,
+    is_nonnegative: SignAnalysis | None = None,
 ):
     srcexpr, dstexpr, localvar = None, None, None
     if isinstance(src, ast.Name) and rname(src) not in defined_arrays_and_symbols:

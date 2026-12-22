@@ -238,9 +238,14 @@ def test_strided_copy_symbolic_1():
     def strided_copy_symbolic_1(dst: dace.uint32[N], src: dace.uint32[2 * N]):
         dst[0:N:2] = src[4 * N - 1 : -1 : -4]
 
-    with pytest.raises(dace.frontend.python.common.DaceSyntaxError):
-        # This should raise an error because of the negative stride in the source.
-        strided_copy_symbolic_1.to_sdfg(simplify=False)
+    if dace.Config.get_bool("frontend", "use_nextgen"):
+        # The source has no elements, which NumPy cannot broadcast
+        with pytest.raises(ValueError):
+            strided_copy_symbolic_1(np.zeros(20, dtype=np.uint32), np.zeros(40, dtype=np.uint32))
+    else:
+        with pytest.raises(dace.frontend.python.common.DaceSyntaxError):
+            # This should raise an error because of the negative stride in the source.
+            strided_copy_symbolic_1.to_sdfg(simplify=False)
 
 
 def test_strided_copy_symbolic_2():
@@ -355,9 +360,9 @@ def test_negative_step_empty_slice():
     which stands for "past the front of the axis". With a negative step that
     makes ``a[7:-1:-2]`` empty, where ``a[7::-2]`` has four elements.
 
-    An empty result has no representation here, so this is refused rather than
-    returned -- but it must not silently come back as the four elements the
-    omitted-stop reading would give.
+    The classic frontend has no representation for an empty result and refuses
+    it. It must not silently come back as the four elements the omitted-stop
+    reading would give.
     """
 
     @dace.program
@@ -365,8 +370,11 @@ def test_negative_step_empty_slice():
         return src[7:-1:-2]
 
     assert len(empty_slice.f(np.arange(8, dtype=np.int64))) == 0
-    with pytest.raises(Exception):
-        empty_slice(np.arange(8, dtype=np.int64))
+    if dace.Config.get_bool("frontend", "use_nextgen"):
+        assert len(empty_slice(np.arange(8, dtype=np.int64))) == 0
+    else:
+        with pytest.raises(Exception):
+            empty_slice(np.arange(8, dtype=np.int64))
 
 
 if __name__ == "__main__":

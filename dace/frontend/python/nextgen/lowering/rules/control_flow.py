@@ -309,7 +309,8 @@ def _iteration_bounds(
 ) -> Bounds:
     """
     The lowest and highest value of a loop variable or map parameter, to find out which indices are never negative. A
-    bound is None if it is not known, for example because it is computed at run time.
+    bound is None if it is not known, for example because it is computed at run time. Generated loops and maps go forward
+    unless the step is known to be negative.
     """
     # The symbols of the context have the signs that the program declares
     first, last, step = (
@@ -318,8 +319,6 @@ def _iteration_bounds(
     )
     if step.is_negative:
         first, last = last, first
-    elif not step.is_positive:
-        return None, None
     low, high = (
         bound if symbolic.free_symbols_and_functions(bound).isdisjoint(state.context.containers) else None
         for bound in (first, last)

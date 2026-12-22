@@ -167,7 +167,7 @@ def test_read_through_a_data_bound_is_not_indirection():
     assert set(read.in_memlets) == {"__in0"} and read.in_memlets["__in0"].data == "A"
     assert str(read.in_memlets["__in0"].subset) == "__i0"  # elementwise, not a whole-array pointer
     maps = [node for node in tree.preorder_traversal() if isinstance(node, tn.MapScope)]
-    assert str(maps[0].node.map.range) == f"0:{symbol}"
+    assert str(maps[0].node.map.range) == f"0:pyindex({symbol}, 10)"
 
     tree.as_sdfg().compile()(bounds=bounds, A=A, O=O)
     assert np.allclose(O[:4], A[:4] + 1.0) and np.allclose(O[4:], 0.0)
@@ -188,7 +188,7 @@ def test_single_element_slice_is_still_a_range():
     tree = nextgen.parse_program(one_wide_slice, bounds, A, O)
     assert not _callbacks(tree)
     tasklet = [node for node in tree.preorder_traversal() if isinstance(node, tn.TaskletNode)][-1]
-    assert str(tasklet.in_memlets["__in0"].subset).startswith("__idx_n")
+    assert "__idx_n" in str(tasklet.in_memlets["__in0"].subset)
 
     tree.as_sdfg().compile()(bounds=bounds, A=A, O=O)
     assert O[4] == A[4] + 1.0 and not O[:4].any() and not O[5:].any()
@@ -233,7 +233,7 @@ def test_a_bound_read_through_a_scalar_index():
     assert len(assigns) == 2
     # A scalar is named on its own -- it generates as a value, not a pointer.
     assert assigns[0].name.startswith("__idx_k") and assigns[0].value.as_string == "k"
-    assert assigns[1].value.as_string == f"ends[{assigns[0].name}]"
+    assert assigns[1].value.as_string == f"ends[pyindex({assigns[0].name}, 4)]"
 
     tree.as_sdfg().compile()(idx=idx, ends=ends, A=A, O=O)
     assert np.allclose(O[:4], A[:4] + 1.0) and not O[4:].any()
@@ -322,7 +322,7 @@ def test_element_index_alone_stays_indirection():
     assert not [node for node in tree.preorder_traversal() if isinstance(node, tn.AssignNode)]
     tasklet = [node for node in tree.preorder_traversal() if isinstance(node, tn.TaskletNode)][-1]
     assert str(tasklet.in_memlets["__in0"].subset) == "0:10"  # the whole array, through a pointer
-    assert "__in0[__in1]" in tasklet.node.code.as_string
+    assert "__in0[((__in1 + 10) if (__in1 < 0) else __in1)]" in tasklet.node.code.as_string
 
     tree.as_sdfg().compile()(idx=idx, A=A, O=O)
     assert np.allclose(O, A[idx] + 1.0)
@@ -345,7 +345,7 @@ def test_explicit_tasklet_memlet_with_a_data_bound():
     tree = nextgen.parse_program(explicit_chunked, rows, x, O)
     assert not _callbacks(tree)
     tasklet = [node for node in tree.preorder_traversal() if isinstance(node, tn.TaskletNode)][-1]
-    assert str(tasklet.in_memlets["chunk"].subset).startswith("__idx_rows")
+    assert "__idx_rows" in str(tasklet.in_memlets["chunk"].subset)
 
     tree.as_sdfg().compile()(rows=rows, x=x, O=O)
     assert np.allclose(O, [x[row] + x[row + 1] for row in rows])

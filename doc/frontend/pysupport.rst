@@ -117,8 +117,17 @@ Some binary operations are handled differently, as described in the sections bel
 - Calls: Supported for other DaCe programs, Python functions whose source code is available, and a subset of the
   functions and methods from the DaCe and NumPy modules. Other calls are callbacks
 
-One caveat of subscripts with NumPy arrays is that NumPy allows negative indices to wrap around the array. In DaCe
-this is not supported.
+Negative indices and slice bounds count from the end of the dimension, as in Python. If the frontend cannot find out
+whether an index is negative, the generated code checks it with a conditional expression (``i + N if i < 0 else i``). A
+performance warning reports the number of such indices in a program. There are three ways to avoid these checks:
+
+- State that the index is not negative, for example with ``assert i >= 0`` or in the condition of a branch
+- Use an unsigned type for the index
+- Set the ``frontend.runtime_negative_indices`` configuration entry to ``False`` if the program has no indices that may be
+  negative. Indices that are always negative, such as ``A[-1]``, still count from the end
+
+This also applies to indices in the Python code of explicit tasklets, which count from the end of the memlet, but not to
+tasklets in other languages. As opposed to Python, an index outside of the array does not raise an ``IndexError``.
 
 6.4 Await expression
 ^^^^^^^^^^^^^^^^^^^^
@@ -228,7 +237,7 @@ If the condition is known at compile time, the ``assert`` is removed, or the DaC
 ``AssertionError``. Otherwise, the condition is compiled and a callback raises the error (see 7.8).
 
 An assertion also states what is known about sizes and indices. After ``assert N > 7``, for example, ``A[N - 2]`` does
-not need a check for negative indices if ``frontend.runtime_negative_indices`` is enabled.
+not need a check for negative indices (see 6.3).
 
 7.4 The pass statement
 ^^^^^^^^^^^^^^^^^^^^^^

@@ -1335,18 +1335,15 @@ class ipow(sympy.Function):
 
 
 class pyindex(sympy.Function):
-    """Python-style wraparound for scalar element indices.
-
-    This is intentionally not used for slice bounds, where positive ``stop``
-    values such as ``size`` must not wrap to zero.
+    """
+    The position that the index ``x`` of a dimension with size ``y`` refers to, as in Python: ``x + y if x < 0 else x``.
+    Positions outside of the dimension are not detected, and the end of a slice (``x == y``) stays the same.
     """
 
     @classmethod
     def eval(cls, x, y):
-        if x.is_Number and y.is_Number:
-            return sympy.Mod(x, y)
-        if y.is_Number and y == 1:
-            return 0
+        if x.is_Number:
+            return x + y if x.is_negative else x
 
     def _eval_is_integer(self):
         return True
@@ -2892,7 +2889,9 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         if self.cpp_mode and str(expr.func) in TYPECAST_CPP:
             return f"{TYPECAST_CPP[str(expr.func)]}({self._print(expr.args[0])})"
         if self.cpp_mode and str(expr.func) == "pyindex":
-            return "py_mod(%s, %s)" % (self._print(expr.args[0]), self._print(expr.args[1]))
+            # Compilers can vectorize accesses with a conditional expression, as opposed to a modulo operation
+            index, size = (self._print(arg) for arg in expr.args)
+            return f"((({index}) < 0) ? (({index}) + ({size})) : ({index}))"
         if str(expr.func) == "AND":
             return f"(({self._print(expr.args[0])}) and ({self._print(expr.args[1])}))"
         if str(expr.func) == "OR":

@@ -304,6 +304,8 @@ class _CallbackInputs:
         """Adds a name that refers to a compile-time value, which can be an expression."""
         from dace.frontend.python.nextgen.semantics.inferred import is_literal_constant  # Avoid import loop
 
+        if symbolic.issymbolic(value):
+            value = astutils.symbolic_ast(value)  # The callback receives the values of the symbols
         if isinstance(value, ast.expr):
             self._add_names_of(value)
             self.values[name] = astutils.copy_tree(value)
@@ -385,8 +387,11 @@ def _callee_name(statement: OpaqueStmt) -> str | None:
 def _warn_about_the_callback(statement: OpaqueStmt, state: LoweringState) -> None:
     """
     Warns that a statement will run in the Python interpreter, and names the expression, the reason, and what the user
-    can do about it. This is the only sign of a callback, which can slow the program down considerably.
+    can do about it. This is the only sign of a callback, which can slow the program down considerably. There is no
+    warning for statements that raise an exception, as they run at most once.
     """
+    if statement.always_raises:
+        return
     callee = _callee_name(statement)
     subject = f'from function "{callee}"' if callee else "for a statement"
     line = getattr(statement, "lineno", 0)

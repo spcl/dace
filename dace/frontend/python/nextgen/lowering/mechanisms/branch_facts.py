@@ -50,7 +50,15 @@ def assume(
 
 def assume_false_from_here(condition: ast.expr, state: LoweringState) -> None:
     """Adds what is known if a condition is not true for the remaining statements of the current body."""
-    _add(condition, False, set(), state)
+    context = state.context
+    unchanged = set()
+    for name, binding in context.bindings.items():
+        descriptor = context.containers.get(binding.container)
+        # Names in ``foldable_scalar_names`` are assigned once, but arguments also have a value before that
+        assigned_once = name in context.foldable_scalar_names and descriptor is not None and descriptor.transient
+        if assigned_once or name not in context.assigned_source_names:
+            unchanged.add(binding.container)
+    _add(condition, False, unchanged & context.containers.keys(), state)
 
 
 def transfer(container: str, symbol: str, state: LoweringState) -> None:

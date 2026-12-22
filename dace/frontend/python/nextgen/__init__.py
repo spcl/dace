@@ -26,6 +26,7 @@ from dace.frontend.python.nextgen.lowering.mechanisms.dead_temporaries import dr
 from dace.frontend.python.nextgen.lowering.mechanisms.iteration_symbols import unify_iteration_symbols
 from dace.frontend.python.nextgen.lowering.mechanisms.reachable_arrays import connect_reachable_arrays
 from dace.frontend.python.nextgen.lowering.mechanisms.return_elision import elide_return_copies
+from dace.frontend.python.nextgen.lowering.mechanisms.runtime_indices import warn_about_runtime_indices
 from dace.frontend.python.nextgen.lowering.mechanisms.thread_local import serialize_thread_local_scopes
 from dace.frontend.python.nextgen.lowering.parse_cache import warm_nested_parses
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
@@ -135,6 +136,8 @@ def build_schedule_tree(
 
     # Verification
     verify_tree(root, context.tasklet_names)
+
+    warn_about_runtime_indices(root, parsed_ast.filename)
 
     # Creates functions from the source code of callbacks, so that the tree and its SDFG can be called directly
     root.materialize_callbacks()

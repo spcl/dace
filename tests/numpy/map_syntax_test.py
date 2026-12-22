@@ -52,7 +52,7 @@ def test_nested_map_with_indirection():
     b = np.zeros(50)
     ind = np.array([0, 5, 10, 15, 20, 25, 30, 35, 40, 45], dtype=np.int32)
     sdfg = indirect_to_indirect.to_sdfg(simplify=False)
-    sdfg(a, ind, b)
+    sdfg(a, ind, b, N=50)
 
     ref = np.zeros(50)
     for i in range(9):
@@ -90,7 +90,7 @@ def test_nested_map_with_indirection_view(scope_type, scope_use_type):
     b = np.zeros(50)
     ind = np.array([0, 5, 10, 15, 20, 25, 30, 35, 40, 45], dtype=np.int32)
     sdfg = indirect_to_indirectv.to_sdfg(simplify=False)
-    sdfg(a, ind, b)
+    sdfg(a, ind, b, N=50)
 
     ref = np.zeros(50)
     for i in range(9):

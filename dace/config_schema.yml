@@ -838,7 +838,7 @@ required:
             runtime_negative_indices:
                 type: bool
                 title: Runtime negative-index wrapping
-                default: false
+                default: true
                 description: >
                     If enabled, indices and slice bounds that may be negative at run
                     time count from the end of the dimension, as in Python. This
@@ -846,11 +846,10 @@ required:
                     arrays. Indices that are never negative according to the
                     ranges of the surrounding loops and maps, the conditions of
                     branches and assertions, and the sizes of the arrays are not
-                    changed. The others use ``pyindex(ind, size)``
-                    in memlets, which can prevent vectorization, or a conditional
-                    expression in slice bounds, tasklets and conditions. If
-                    disabled, only indices that are always negative count from
-                    the end.
+                    changed. The others are checked by a conditional expression,
+                    and a performance warning reports their number. If disabled,
+                    only indices that are always negative count from the end.
+                    Only applies to the new Python frontend.
 
             verbose_errors:
                 type: bool

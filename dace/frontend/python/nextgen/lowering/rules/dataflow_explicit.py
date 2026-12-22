@@ -27,6 +27,7 @@ from dace.frontend.python.nextgen.lowering.access import (
     substitute_index_reads,
     wrap_negative_indices,
 )
+from dace.frontend.python.nextgen.lowering.mechanisms.tasklet_indices import wrap_tasklet_indices
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.accesses import LocationShim
 from dace.memlet import Memlet
@@ -131,6 +132,7 @@ def lower_explicit_tasklet(
     else:
         code_statements = [_restore_tasklet_callbacks(s, in_memlets, out_memlets, state) for s in code_statements]
         _validate_tasklet_body(code_statements, in_memlets, out_memlets, state)
+        code_statements = wrap_tasklet_indices(code_statements, {**in_memlets, **out_memlets}, state)
         code = "\n".join(prelude + [astutils.unparse(s) for s in code_statements] + epilogue)
 
     tasklet = nodes.Tasklet(

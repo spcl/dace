@@ -18,6 +18,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 
@@ -197,7 +198,10 @@ def array_index_slots(slice_node: ast.expr, describe: Callable[[ast.expr], Any |
 
 
 def reverse_normalized(
-    node: ast.Subscript, shape: Sequence[Any], constant_of: Callable[[ast.expr | None], int | None]
+    node: ast.Subscript,
+    shape: Sequence[Any],
+    constant_of: Callable[[ast.expr | None], int | None],
+    is_nonnegative: Callable[[ast.expr, Any], bool | None],
 ) -> tuple[ast.Subscript, frozenset[int]]:
     """
     Rewrites each slice with a negative step into the forward slice of the same elements, and returns the reversed axes.
@@ -208,6 +212,7 @@ def reverse_normalized(
     :param node: The subscript.
     :param shape: The shape of the container.
     :param constant_of: Evaluates an index expression to a compile-time integer, or returns None.
+    :param is_nonnegative: Finds out the sign of an index into a dimension of the given size, or returns None.
     :return: The new subscript and the source axes that are read in reverse.
     :raises UnsupportedFeatureError: If a slice with a negative step has no elements.
     """
@@ -227,7 +232,7 @@ def reverse_normalized(
         if isinstance(element, ast.Slice) and axis < ndim:
             step = constant_of(element.step) if element.step is not None else None
             if step is not None and step < 0:
-                replacements[position] = _forward_slice(element, step, shape[axis], constant_of)
+                replacements[position] = _forward_slice(element, step, shape[axis], constant_of, is_nonnegative)
                 reversed_axes.add(axis)
         axis += 1
 
@@ -237,12 +242,17 @@ def reverse_normalized(
 
 
 def _forward_slice(
-    element: ast.Slice, step: int, extent: Any, constant_of: Callable[[ast.expr | None], int | None]
+    element: ast.Slice,
+    step: int,
+    extent: Any,
+    constant_of: Callable[[ast.expr | None], int | None],
+    is_nonnegative: Callable[[ast.expr, Any], bool | None],
 ) -> ast.Slice:
     """
     Creates the forward slice that selects the same elements as a slice with a negative step.
 
-    Bounds that are not known at compile time are assumed to be in the container, as those of other slices.
+    Bounds that are not known at compile time are assumed to be in the container, as those of other slices, unless they
+    are always after its end.
 
     :raises UnsupportedFeatureError: If the slice has no elements.
     """
@@ -269,19 +279,34 @@ def _forward_slice(
         bounds = [ast.Constant(value=first), ast.Constant(value=start + 1)]
     else:
         size = f"({ast.unparse(astutils.symbolic_ast(extent))})"
-        start = f"{size} - 1" if element.lower is None else _bound_from_start(element.lower, lower, size)
-        stop = "-1" if element.upper is None else _bound_from_start(element.upper, upper, size)
+
+        def is_after_end(bound: ast.expr) -> bool:
+            return is_nonnegative(ast.parse(f"({astutils.unparse(bound)}) - {size}", mode="eval").body, extent) is True
+
+        def from_start(bound: ast.expr) -> str:
+            nonnegative = is_nonnegative(bound, extent)
+            code = f"({astutils.unparse(bound)})"
+            if nonnegative is None and Config.get_bool("frontend", "runtime_negative_indices"):
+                return f"pyindex({code}, {size})"
+            return f"({code} + {size})" if nonnegative is False else code
+
+        if element.lower is None or is_after_end(element.lower):
+            start = f"{size} - 1"
+            if upper == -1:
+                raise UnsupportedFeatureError(
+                    f'The slice "{astutils.unparse(element).strip()}" has no elements',
+                    node=element,
+                    category="empty-slice",
+                )
+        else:
+            start = from_start(element.lower)
+        stop = "-1" if element.upper is None else from_start(element.upper)
         first = f"{stop} + 1" if stride == 1 else f"{start} - ({start} - {stop} - 1) // {stride} * {stride}"
         if element.upper is None and stride == 1:
             first = "0"
-        end = size if element.lower is None else f"{start} + 1"
+        end = size if start == f"{size} - 1" else f"{start} + 1"
         bounds = [ast.parse(bound, mode="eval").body for bound in (first, end)]
     return ast.Slice(lower=bounds[0], upper=bounds[1], step=ast.Constant(value=stride))
-
-
-def _bound_from_start(bound: ast.expr, value: int | None, size: str) -> str:
-    """The source code of a bound of a slice, where negative constants are counted from the end."""
-    return f"({size} - {-value})" if value is not None and value < 0 else f"({astutils.unparse(bound)})"
 
 
 def whole_container_plan(ndim: int) -> IndexPlan:

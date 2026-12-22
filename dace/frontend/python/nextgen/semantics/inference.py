@@ -89,6 +89,10 @@ class InferenceService:
             return self.accesses.infer_subscript(node)
         if isinstance(node, (ast.BinOp, ast.Compare, ast.BoolOp)):
             return self._infer_operator(node)
+        if isinstance(node, ast.IfExp):  # Only sizes that depend on the sign of an index contain such an expression
+            operands = [self.infer(each) for each in (node.test, node.body, node.orelse)]
+            if all(each.kind in ("symbolic", "constant") for each in operands):
+                return Inferred(kind="symbolic", value=self._symbolic_expression(node))
         if isinstance(node, ast.Call):
             inferred = self.calls.infer_call(node)
             if inferred is not None and inferred.kind != "none":
@@ -96,6 +100,17 @@ class InferenceService:
         raise self.context.unsupported(
             f"Cannot infer type of expression: {astutils.unparse(node)}", node, "type-inference"
         )
+
+    def is_nonnegative(self, index: ast.expr, extent: symbolic.SymbolicType) -> bool | None:
+        """
+        Finds out the sign of an index expression (see :meth:`.ProgramContext.is_nonnegative`).
+
+        :return: True if it is never negative, False if it is always negative, or None if this is not known.
+        """
+        inferred = self.infer(index)
+        if inferred.kind not in ("symbolic", "constant"):
+            return None
+        return self.context.is_nonnegative(inferred.value, extent)
 
     def constant_int(self, node: ast.expr) -> int | None:
         """The value of an expression, if it is a compile-time integer, or None."""

@@ -60,7 +60,7 @@ def test_spmv_structure():
     assert tasklet.in_memlets["in_x__arr"].data == "x"
     assert str(tasklet.in_memlets["in_x__arr"].subset) == "0:W"
     # The element access moved into the tasklet code.
-    assert "in_x = in_x__arr[__ind0]" in tasklet.node.code.as_string
+    assert "in_x = in_x__arr[((__ind0 + W) if (__ind0 < 0) else __ind0)]" in tasklet.node.code.as_string
     # The WCR output stays a plain affine memlet.
     assert tasklet.out_memlets["out"].data == "b"
     assert tasklet.out_memlets["out"].wcr is not None

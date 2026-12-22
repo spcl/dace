@@ -1,5 +1,6 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
+import warnings
 from collections.abc import Callable
 from typing import Any
 
@@ -120,16 +121,15 @@ def runtime_nested_negative_range(A: dace.int64[10], offset: dace.int64, offset2
     return out
 
 
+@nextgen_only
 def test_runtime_nested_negative_range():
     A = np.random.randint(0, 100, size=10, dtype=np.int64)
 
     with dace.config.set_temporary("frontend", "runtime_negative_indices", value=True):
         sdfg = runtime_nested_negative_range.to_sdfg(A, np.int64(-6), np.int64(-1), simplify=False)
-        runtime_code = sdfg.generate_code()[0].clean_code
         out = sdfg(A=A, offset=np.int64(-6), offset2=np.int64(-1))
 
     expected = np.full(5, np.sum(A[-6:-1]), dtype=np.int64)
-    assert "py_mod(" not in runtime_code.split("reduce_1_1_6", 1)[-1]
     assert np.array_equal(out[:5], expected)
     assert np.array_equal(out[5:], expected)
 
@@ -330,7 +330,12 @@ def test_nonnegative_indices_are_unchanged():
             k = i + 1
             a[k, 0:k] = a[k - 2, i - 1]
 
-    for function in (loops, maps, slices):
+    def tiles(a: dace.float64[N]):
+        for i in dace.map[0:N:M]:
+            for j in dace.map[0:M]:
+                a[i + j] = 1
+
+    for function in (loops, maps, slices, tiles):
         assert wrapped_subsets(function) == []
 
 
@@ -450,9 +455,41 @@ def test_indices_known_from_assertions():
         for k in range(N - 1, N):
             a[k - 1] = 1
 
-    assert wrapped_subsets(assertion) == []
-    assert wrapped_subsets(weak_assertion)
-    assert wrapped_subsets(conditional_assertion)
+    def argument(a: dace.float64[N], k: dace.int64):
+        assert k >= 2
+        a[k - 2] = 1
+
+    def early_return(a: dace.float64[N], k: dace.int64):
+        if k < 0:
+            return
+        a[k] = 1
+
+    def changed_later(a: dace.float64[N], k: dace.int64):
+        assert k >= 0
+        k = k - 5
+        a[k:] = 1
+
+    def element(a: dace.float64[N], indices: dace.int64[2]):
+        k = indices[0]
+        assert k >= 0
+        a[k] = 1
+        a[k:] += 1
+
+    def changed_element(a: dace.float64[N], indices: dace.int64[2]):
+        k = indices[0]
+        assert k >= 0
+        a[k] = 1
+        k = indices[1]
+        a[k:] += 1
+
+    for function in (assertion, argument, early_return, element):
+        assert wrapped_subsets(function) == [], function.__name__
+    for function in (weak_assertion, conditional_assertion, changed_later, changed_element):
+        assert wrapped_subsets(function), function.__name__
+    check_runtime_indices(early_return, np.zeros(10), 3)
+    check_runtime_indices(changed_later, np.zeros(10), 3)
+    check_runtime_indices(element, np.zeros(10), np.array([3, -2]))
+    check_runtime_indices(changed_element, np.zeros(10), np.array([3, -2]))
 
     program = dace.program(assertion)
     values = np.zeros(8)
@@ -462,15 +499,129 @@ def test_indices_known_from_assertions():
         program(np.zeros(7))
 
 
+@nextgen_only
+def test_runtime_index_in_explicit_tasklet():
+    """The code of a tasklet can index connectors, whose memlets have several (or an unknown number of) elements."""
+
+    def read(a: dace.float64[N, M], indices: dace.int64[4], result: dace.float64[4]):
+        for i in dace.map[0:4]:
+            with dace.tasklet:
+                whole << a[:, :]
+                part << a[2:8, 1]
+                k << indices[i]
+                out >> result[i]
+                out = whole[k, -k] + (part[k] if k != 0 else part[-1])
+
+    def write(a: dace.float64[N], indices: dace.int64[4], result: dace.float64[4]):
+        for i in dace.map[0:4]:
+            with dace.tasklet:
+                k << indices[i]
+                value << result[i]
+                out >> a(-1)[:]
+                if k != 3:
+                    out[k] = value + 1
+
+    def known(a: dace.float64[N], indices: dace.uint32[4], result: dace.float64[4]):
+        for i in dace.map[0:4]:
+            with dace.tasklet:
+                whole << a[:]
+                k << indices[i]
+                out >> result[i]
+                out = whole[k] + whole[i + 1]
+                for j in range(1, 4):
+                    out += whole[j - 1]
+
+    indices = np.array([-2, 0, 3, -4], dtype=np.int64)
+    unsigned = np.array([1, 2, 3, 4], dtype=np.uint32)
+    with dace.config.set_temporary("frontend", "runtime_negative_indices", value=True):
+        values, result = np.random.rand(10, 9), np.zeros(4)
+        dace.program(read)(values, indices, result)
+        assert np.allclose(result, values[indices, -indices] + values[2:8, 1][[-2, -1, 3, -4]])
+
+        values, result = np.zeros(10), np.random.rand(4)
+        dace.program(write)(values, indices, result)
+        expected = np.zeros(10)
+        expected[[-2, 0, -4]] = result[[0, 1, 3]] + 1
+        assert np.array_equal(values, expected)
+
+        values, result = np.random.rand(10), np.zeros(4)
+        dace.program(known)(values, unsigned, result)
+        assert np.allclose(result, values[unsigned] + values[1:5] + values[:3].sum())
+    assert "1 array index in" in performance_warnings(write)[0]
+    assert performance_warnings(known) == []
+
+
+def test_cpp_tasklet_index_is_unchanged():
+    """In C++, a negative index refers to the element before the pointer."""
+
+    @dace.program
+    def before_the_memlet(a: dace.float64[10], result: dace.float64[2]):
+        with dace.tasklet:
+            part << a[2:8]
+            out >> result[0]
+            """
+            out = part[-1];
+            """
+        with dace.tasklet(language=dace.Language.CPP):
+            part << a[2:8]
+            k << a[0]
+            out >> result[1]
+            """
+            out = part[(int)k];
+            """
+
+    values = np.arange(10.0) - 2  # k is -2
+    result = np.zeros(2)
+    before_the_memlet(values, result)
+    assert np.array_equal(result, [values[1], values[0]])
+
+
+def performance_warnings(function: Callable) -> list[str]:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with dace.config.set_temporary("frontend", "runtime_negative_indices", value=True):
+            dace.program(function).to_sdfg()
+    return [str(each.message) for each in caught if "Performance warning" in str(each.message)]
+
+
+@nextgen_only
+def test_warning_about_runtime_indices():
+    def checked(a: dace.float64[N], b: dace.float64[N], c: dace.int64[4], k: dace.int64):
+        for i in range(N):
+            b[i] = a[i - k]
+        b[k] += 1
+        b[c] = a[c]
+        b[c[2]] = 3
+        a[-k:] = 5
+        if a[k + 1] > 2:
+            b[0] = 8
+
+    def one(a: dace.float64[N], k: dace.int64):
+        a[k] = 1
+
+    def known(a: dace.float64[N], k: dace.int64):
+        assert k >= 0
+        a[k] = a[-1]
+
+    (message,) = performance_warnings(checked)
+    assert '7 array indices in program "negative_indices_test_checked"' in message
+    assert "k, c[__ind0], c[2], -k, ..." in message
+    (message,) = performance_warnings(one)
+    assert '1 array index in program "negative_indices_test_one"' in message
+    assert performance_warnings(known) == []
+
+
 if __name__ == "__main__":
     test_negative_index()
     if dace.Config.get_bool("frontend", "use_nextgen"):
         test_runtime_negative_index()
+    test_cpp_tasklet_index_is_unchanged()
     test_nested_negative_index()
     test_negative_range()
     test_nested_negative_range()
     test_jacobi_2d()
     if dace.Config.get_bool("frontend", "use_nextgen"):
+        test_runtime_nested_negative_range()
         test_runtime_scalar_index()
         test_runtime_index_from_data()
         test_runtime_index_in_condition()
@@ -482,3 +633,5 @@ if __name__ == "__main__":
         test_indices_known_from_conditions()
         test_conditions_that_say_too_little()
         test_indices_known_from_assertions()
+        test_runtime_index_in_explicit_tasklet()
+        test_warning_about_runtime_indices()

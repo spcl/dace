@@ -42,7 +42,9 @@ def test_nested_constants():
         l = i + k  # 2*i + 2
         A[l] = k
 
-    sdfg = program.to_sdfg()
+    # The sign of the index is not known, which would add a conditional expression
+    with dace.config.set_temporary("frontend", "runtime_negative_indices", value=False):
+        sdfg = program.to_sdfg()
     ScalarToSymbolPromotion().apply_pass(sdfg, {})
     ConstantPropagation().apply_pass(sdfg, {})
 
@@ -112,7 +114,9 @@ def test_cprop_outside_loop():
         # Use k - const
         a[j, k] = 1
 
-    sdfg = program.to_sdfg()
+    # The sign of the index is not known, which would add a conditional expression
+    with dace.config.set_temporary("frontend", "runtime_negative_indices", value=False):
+        sdfg = program.to_sdfg()
     ScalarToSymbolPromotion().apply_pass(sdfg, {})
     ConstantPropagation().apply_pass(sdfg, {})
 

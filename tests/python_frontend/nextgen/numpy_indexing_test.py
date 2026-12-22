@@ -466,10 +466,10 @@ def test_negative_index_array_wraps_when_enabled():
         _check(program, A2[negative, 4], A=A2, ind=negative)
 
 
-def test_negative_index_array_wrap_is_off_by_default():
+def test_negative_index_array_wrap_can_be_disabled():
     """
-    The default stays byte-identical: no wrap in the tasklet, so a nonnegative
-    index array costs exactly what it did before.
+    Without the configuration entry, there is no wrap in the tasklet, so a
+    nonnegative index array costs nothing extra.
     """
 
     @dace.program
@@ -634,7 +634,7 @@ if __name__ == "__main__":
     test_reversed_slice_as_a_write_target()
     test_reversed_slice_combined_with_an_index_array()
     test_negative_index_array_wraps_when_enabled()
-    test_negative_index_array_wrap_is_off_by_default()
+    test_negative_index_array_wrap_can_be_disabled()
     test_negative_index_array_wraps_on_a_scatter()
     test_gather_and_scatter_in_one_statement()
     test_gather_and_scatter_with_overlapping_indices()

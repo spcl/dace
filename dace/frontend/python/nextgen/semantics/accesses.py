@@ -62,7 +62,7 @@ class AccessInference:
             node = self._forward_reversed_slices(node)
             node, index_types = self._name_array_index_expressions(self._restore_index_sequences(node), defined)
             node = ModuloConverter().visit(astutils.copy_tree(node))
-            defined = {**defined, **symbolic.MODULO_FUNCTIONS}
+            defined = {**defined, **symbolic.MODULO_FUNCTIONS, "pyindex": symbolic.pyindex}
             shim = LocationShim(self.context.filename)
             is_nonnegative = self.context.is_nonnegative
             access = ParseMemlet(shim, defined, node, partial_boolean_index=True, is_nonnegative=is_nonnegative)
@@ -87,7 +87,7 @@ class AccessInference:
         shape = self._subscript_base_shape(node)
         if shape is None:
             return node
-        rewritten, _ = reverse_normalized(node, shape, self.inference.constant_int)
+        rewritten, _ = reverse_normalized(node, shape, self.inference.constant_int, self.inference.is_nonnegative)
         return rewritten
 
     def _subscript_base_shape(self, node: ast.Subscript):

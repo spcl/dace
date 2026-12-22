@@ -191,12 +191,17 @@ def evalnode(node: ast.AST, gvars: dict[str, Any]) -> Any:
 def symbolic_ast(value: Any) -> ast.expr:
     """
     Converts a symbolic expression to an expression that Python can evaluate. DaCe prints integer division and modulo as
-    functions, such as ``py_floor(a, b)`` for ``a // b``.
+    functions, such as ``py_floor(a, b)`` for ``a // b``, and ``pyindex(i, n)`` for ``i + n if i < 0 else i``.
     """
 
     class Operators(ast.NodeTransformer):
         def visit_Call(self, node: ast.Call) -> ast.expr:
             self.generic_visit(node)
+            if rname(node.func) == "pyindex":
+                index, size = node.args
+                test = ast.Compare(left=index, ops=[ast.Lt()], comparators=[ast.Constant(value=0)])
+                wrapped = ast.BinOp(left=copy_tree(index), op=ast.Add(), right=size)
+                return ast.IfExp(test=test, body=wrapped, orelse=copy_tree(index))
             operator = {"py_floor": ast.FloorDiv, "Mod": ast.Mod}.get(rname(node.func))
             return node if operator is None else ast.BinOp(left=node.args[0], op=operator(), right=node.args[1])
 

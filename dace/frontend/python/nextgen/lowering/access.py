@@ -129,7 +129,10 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
         else:
             return None
         node = promote_index_reads(node, state, ndim=len(base_descriptor.shape))
-        node, reversed_axes = reverse_normalized(node, base_descriptor.shape, state.inference.constant_int)
+        inference = state.inference
+        node, reversed_axes = reverse_normalized(
+            node, base_descriptor.shape, inference.constant_int, inference.is_nonnegative
+        )
         member_reads = _member_index_reads(node, state)
         if member_reads:
             # An index that reads a structure member (``B[i, A.indices[idx]]``). The memlet parser would raise another
@@ -491,10 +494,18 @@ def wrap_negative_indices(index: ast.expr, code: ast.expr, extents: Sequence[Any
 
 def _wrap_index(element: ast.expr, code: ast.expr, extent: Any, state: LoweringState) -> ast.expr:
     """Converts one index in generated code."""
-    inferred = state.inference.infer(element)
-    nonnegative = None
-    if inferred.kind in ("symbolic", "constant"):
-        nonnegative = state.context.is_nonnegative(inferred.value, extent)
+    return wrap_index_code(code, extent, state.inference.is_nonnegative(element, extent))
+
+
+def wrap_index_code(code: ast.expr, extent: Any, nonnegative: bool | None) -> ast.expr:
+    """
+    Converts one index in generated code to the position it refers to.
+
+    :param code: The index.
+    :param extent: The size of the dimension.
+    :param nonnegative: Whether the index is never negative (True) or always (False), or None if this is not known.
+    :return: The position, which is a conditional expression if the sign is only known at run time.
+    """
     if nonnegative or (nonnegative is None and not Config.get_bool("frontend", "runtime_negative_indices")):
         return code
     wrapped = ast.BinOp(left=astutils.copy_tree(code), op=ast.Add(), right=astutils.symbolic_ast(extent))
