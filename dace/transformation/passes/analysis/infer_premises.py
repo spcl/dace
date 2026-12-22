@@ -1,16 +1,19 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Premises the program itself implies, recorded as facts in the symbol repository.
+"""Premises the program itself implies, recorded as ``INFERRED`` facts: symbol bounds in the symbol repository, facts
+about container contents in the premise repository.
 
 :class:`InferPremises` runs one small pass per fact source: :class:`InferInBoundsExtents` (lower bounds on extent
 symbols that always-executed accesses imply), :class:`InferDtypeBounds` (unsigned arrays are nonnegative) and
-:class:`InferSignFacts` (transients every store into which is provably nonnegative: clips at zero, squares). Sign
-facts are re-derived exactly, so a rerun drops facts a later rewrite broke; every other fact only grows, so a rerun
-adds nothing it already recorded. Canonicalization runs it at ingest and again once normalization has exposed
-accesses the frontend form hides. Properties of input values (injectivity, monotonicity, symmetry, zero tails,
+:class:`InferSignFacts` (transients every store into which is provably nonnegative: clips at zero, squares). The
+sign facts of :class:`InferSignFacts` are dropped and rebuilt on a rerun, so one a later rewrite broke goes away; every
+other fact only grows, so a rerun adds nothing it already recorded. Canonicalization runs it at ingest and again once
+normalization has exposed accesses the frontend form hides. Properties of input values (injectivity, monotonicity,
+symmetry, zero tails,
 level schedules) are never inferred: only a declaration states them.
 """
 
+import dataclasses
 from collections.abc import Collection
 from typing import Any
 
@@ -151,6 +154,10 @@ def infer_in_bounds_extents(sdfg: SDFG) -> dict[str, int]:
     return {name: low for name, low in bounds.items() if low > 1}
 
 
+#: Origin of the sign premise an unsigned dtype fixes; no rewrite of a store can break it.
+DTYPE_ORIGIN = "unsigned dtype"
+
+
 def infer_dtype_bounds(sdfg: SDFG) -> int:
     """Declare a nonnegative ``BOUND`` on every unsigned argument array of ``sdfg`` (the root); returns how many were new."""
     added = 0
@@ -158,7 +165,9 @@ def infer_dtype_bounds(sdfg: SDFG) -> int:
         fact = symbolic.Premise(symbolic.PremiseKind.BOUND, sympy.Integer(0))
         if desc.transient or desc.dtype not in UNSIGNED_TYPES or fact in sdfg.data_assumptions(name):
             continue
-        sdfg.add_data_assumption(name, fact)
+        sdfg.add_data_assumption(
+            name, dataclasses.replace(fact, source=symbolic.PremiseSource.INFERRED, origin=DTYPE_ORIGIN)
+        )
         added += 1
     return added
 
@@ -185,7 +194,7 @@ def proven_alone(facts: Collection[symbolic.Premise]) -> bool:
     inferred from the program alone."""
     signs = [fact for fact in facts if fact.is_nonnegative()]
     return bool(signs) and all(
-        fact.source is symbolic.PremiseSource.INFERRED and fact.origin == SIGN_ORIGIN for fact in signs
+        fact.source is symbolic.PremiseSource.INFERRED and fact.origin in (SIGN_ORIGIN, DTYPE_ORIGIN) for fact in signs
     )
 
 
@@ -256,7 +265,7 @@ def infer_sign_facts(sdfg: SDFG) -> int:
         for name in list(subsdfg.premise_repo.data.keys()):
             facts = subsdfg.premise_repo.data[name]
             for fact in [fact for fact in facts if fact.source is symbolic.PremiseSource.INFERRED]:
-                if is_sign_premise(fact) and name not in proven:
+                if is_sign_premise(fact) and fact.origin != DTYPE_ORIGIN and name not in proven:
                     facts.discard(fact)
     return added
 
@@ -310,7 +319,8 @@ class InferSignFacts(ppl.Pass):  # type: ignore[type-var]  # decorator is typed 
 
 
 class InferPremises(ppl.Pipeline):
-    """Every premise the program implies, one subpass per source (module docstring)."""
+    """Every premise the program implies, one subpass per source. Symbol bounds go to the symbol repository, data facts
+    to the premise repository. A rerun drops and rebuilds the inferred sign facts; the others only grow."""
 
     CATEGORY: str = "Canonicalization"
 
