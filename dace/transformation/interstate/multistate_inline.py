@@ -427,12 +427,10 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
 
         # Loop variables are not declared symbols
         allnames = set(outer_symbols.keys()) | set(sdfg.arrays.keys()) | outer_assignments
-        # Declared in the parent below, which a scope binding the name there forbids
-        allnames |= {
-            name
-            for name in (edge_assigned - loop_variables) | non_identity_mapping.keys()
-            if is_scope_bound_name(sdfg, name)
-        }
+        # Declared in the parent below, which a scope binding the name there forbids, and so does a tasklet connector
+        declared = (edge_assigned - loop_variables) | non_identity_mapping.keys()
+        parent_connectors = tasklet_connector_names(sdfg) if declared else set()
+        allnames |= {name for name in declared if name in parent_connectors or is_scope_bound_name(sdfg, name)}
         assignments_to_replace = inner_assignments & (outer_assignments | allnames)
         # Inner symbols that received their value from an IDENTITY symbol-mapping entry
         # (outer ``K`` -> inner ``K``, lowered above via ``safe_replace`` as a no-op rename).
@@ -440,7 +438,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         identity_names = {str(k) for k in identity_mapping}
         sym_replacements: dict[str, str] = {}
         for assign in assignments_to_replace:
-            newname = utils.find_new_name(assign, allnames)
+            newname = utils.find_new_name(assign, allnames | parent_connectors)
             allnames.add(newname)
             # A loop variable stays bound by its loop; declaring its new name too would be invalid
             if assign not in loop_variables:
@@ -470,7 +468,8 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         # and code only: a nested container of the same name keeps it), and no inlined transient takes a name
         # either set of tasklets uses.
         disambiguate_code_connectors(
-            nsdfg, set(sdfg.arrays) | set(nsdfg.arrays) | set(outer_symbols) | set(sdfg.constants)
+            nsdfg,
+            set(sdfg.arrays) | set(nsdfg.arrays) | set(outer_symbols) | set(sdfg.symbols) | set(sdfg.constants),
         )
         # Built on the first transient that needs it: the scan covers every state of the parent
         connectors: set[str] | None = None
@@ -548,7 +547,9 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
 
         # Rename code-node connectors that would clash with outer arrays, symbols,
         # constants, or interstate assignments once the nodes are in the parent.
-        reserved_names = allnames | set(sdfg.constants) | set(sdfg.constants_prop.keys()) | outer_assignments
+        reserved_names = (
+            allnames | set(sdfg.symbols) | set(sdfg.constants) | set(sdfg.constants_prop.keys()) | outer_assignments
+        )
         disambiguate_code_connectors(nsdfg, reserved_names)
 
         #######################################################

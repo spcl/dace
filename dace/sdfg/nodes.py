@@ -1855,11 +1855,12 @@ class LibraryNode(CodeNode):
     host_connectors: frozenset = frozenset()
 
     #: Connector names whose single-element operand the device expansions read from EITHER memory
-    #: space, so an offloader may leave it on the host. A vendor BLAS call takes ``alpha``/``beta``
-    #: through a host or a device pointer (the pointer mode follows the storage); an expansion that
-    #: is a device map, like ``MergeLibraryNode``'s, dereferences every operand inside the kernel,
-    #: where a host pointer faults (QE vexx_k's ``np.where(nonsing, fac, -exxdiv)``). Unlike
-    #: :attr:`host_connectors` this is a permission, not a pin. Same class-level-attribute rationale.
+    #: space, so an offloader may leave it on the host; every :attr:`coefficient_properties` connector is one.
+    #: A vendor BLAS call takes ``alpha``/``beta`` through a host or a device pointer (the pointer mode follows
+    #: the storage), and a kernel takes a host scalar by value. An expansion that is a device map over the
+    #: operand, like ``MergeLibraryNode``'s, dereferences it inside the kernel, where a host pointer faults
+    #: (QE vexx_k's ``np.where(nonsing, fac, -exxdiv)``). Unlike :attr:`host_connectors` this is a permission,
+    #: not a pin. Same class-level-attribute rationale.
     host_or_device_connectors: frozenset = frozenset()
 
     #: Coefficient connector -> the property it supplies at run time (a BLAS ``alpha``). A coefficient is data, not
@@ -1878,6 +1879,11 @@ class LibraryNode(CodeNode):
     #: rationale as :attr:`expand_before_peers`: it describes the node type, is not serialised, and
     #: keeps the core unaware of the libraries that set it.
     auto_select_implementation: bool = True
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        cls.host_or_device_connectors = cls.host_or_device_connectors | frozenset(cls.coefficient_properties)
+
     #: Whether the node legitimately connects containers in different storage types (e.g., a copy between
     #: host and device, or a communication call with host control values and device buffers). Its default
     #: schedule is then the GPU one if any container is in GPU memory, instead of a schedule conflict.

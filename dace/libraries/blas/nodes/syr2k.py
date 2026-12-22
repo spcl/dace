@@ -88,16 +88,16 @@ def syr2k_call(node, state, sdfg, environment=None) -> SDFG:
     if environment is not None:
         # In column-major order a row-major A reads as A^T and C as C^T: the transposition and the triangle flip
         gpu = blas_helpers.cublas_dtype(a.desc.dtype)
-        values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
-        scalars, arg = blas_helpers.cublas_scalar_pointers(gpu, a.desc.dtype, **values)
+        scales = blas_helpers.cublas_scales(node, state, sdfg, gpu, a.desc.dtype, alpha=node.alpha, beta=node.beta)
+        arg = scales.args
         upper, trans = node.uplo != layout.row_major, node.transA != layout.row_major
         call = (
             f"{gpu.routine('syr2k')}({blas_helpers.CUBLAS_HANDLE}, {blas_helpers.cublas_fill(upper)}, {blas_helpers.cublas_op(trans)}, "
             f"{c.shape[0]}, {k}, {arg['alpha']}, {gpu.pointer('__A')}, {lda}, {gpu.pointer('__B')}, {ldb}, "
             f"{arg['beta']}, {gpu.pointer('__Cout')}, {ldc})"
         )
-        code = blas_helpers.cublas_call_code(environment, node, scalars, call)
-        return blas_helpers.in_place_call(node, state, sdfg, "_Cin", "_Cout", code)
+        code = blas_helpers.cublas_call_code(environment, node, scales, call)
+        return blas_helpers.in_place_call(node, state, sdfg, "_Cin", "_Cout", code, device_scales=scales.device)
     values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
     scalars, arg = blas_helpers.scalar_arguments(a.desc.dtype, **values)
     order = "CblasRowMajor" if layout.row_major else "CblasColMajor"

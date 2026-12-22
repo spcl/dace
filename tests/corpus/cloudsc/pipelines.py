@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CloudSC e2e pipeline driver: canon_cpu / canon_gpu, phase-checkpointed.
 
 Both variants run the full canonicalization recipe, with peeling and anti-dependence breaking on (their defaults).
@@ -63,7 +64,7 @@ def _regime_params(regime: str) -> tuple[str, bool, float, float]:
     BOTH regimes run MULTITHREADED. A numerical-correctness check compares the shipped
     configuration, and a sequential oracle does neither half of that job: it never exercises the
     OpenMP path the candidate is compiled with, and it compares two different reduction orders, so a
-    difference in the report is as likely to be the schedule as the transform. ``ieee`` keeps -O0
+    difference in the report is as likely to be the schedule as the transform. ``ieee`` keeps
     ``-fno-fast-math -ffp-contract=off`` so the compiler contributes no reassociation of its own;
     ``o3`` lets it, hence the looser reassociation bound."""
     from tests.corpus.cloudsc.generate_data_for_cloudsc import IEEE_CPU_ARGS, O3_CPU_ARGS
@@ -124,7 +125,7 @@ OFFLOAD_VARIANTS: tuple[str, ...] = VARIANTS
 
 #: Device-side FP flags for the offload phase's numeric run, prepended to the configured CUDA args.
 #: The host reference legs already build strict (``IEEE_CPU_ARGS`` / the dace-fortran
-#: ``_strict_fp_cpu_args`` fixture: ``-O0 -fno-fast-math -ffp-contract=off``); nvcc contracts to FMA and
+#: ``_strict_fp_cpu_args`` fixture: ``-fno-fast-math -ffp-contract=off``); nvcc contracts to FMA and
 #: approximates division/sqrt by DEFAULT, so without these the device leg is compiled under looser FP
 #: rules than the reference it is compared against. Measured on the gpu_scc CLOUDSC graph: leaving
 #: nvcc's defaults on costs ~2.5e-12 worst relative error and 19 non-bit-exact output arrays, turning

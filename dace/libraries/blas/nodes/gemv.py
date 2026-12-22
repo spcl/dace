@@ -290,16 +290,18 @@ class ExpandGemvCuBLAS(ExpandTransformation):
             m, n = n, m
 
         gpu = blas_helpers.cublas_dtype(dtype)
-        values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
-        scalars, arg = blas_helpers.cublas_scalar_pointers(gpu, dtype, **values)
+        scales = blas_helpers.cublas_scales(node, state, sdfg, gpu, dtype, alpha=node.alpha, beta=node.beta)
+        arg = scales.args
         call = (
             f"{gpu.routine('gemv')}({blas_helpers.CUBLAS_HANDLE}, {trans}, {sym2cpp(m)}, {sym2cpp(n)}, {arg['alpha']}, "
             f"{gpu.pointer('__A')}, {sym2cpp(lda)}, {gpu.pointer('__x')}, {sym2cpp(strides_x[0])}, {arg['beta']}, "
             f"{gpu.pointer('__y')}, {sym2cpp(strides_y[0])})"
         )
-        code = blas_helpers.cublas_call_code(environments.cublas.cuBLAS, node, scalars, call)
+        code = blas_helpers.cublas_call_code(environments.cublas.cuBLAS, node, scales, call)
         overwrites = blas_helpers.is_literal_scale(node, "beta", node.beta, 0)
-        return blas_helpers.in_place_call(node, state, sdfg, "_y", "_y", code, overwrites=overwrites)
+        return blas_helpers.in_place_call(
+            node, state, sdfg, "_y", "_y", code, overwrites=overwrites, device_scales=scales.device
+        )
 
 
 @dace.library.expansion

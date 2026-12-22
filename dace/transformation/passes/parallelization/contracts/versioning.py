@@ -256,7 +256,10 @@ def segment_case(loop: LoopRegion, context: ContractContext) -> SegmentCase | No
             ),
             None,
         )
-        if tabled is not None:
+        # Segments the program declares or proves need no check
+        if tabled is not None and not any(
+            same_segments(known, tabled[1]) for known in array_facts.facts_at(sdfg, loop, [tabled[0]])
+        ):
             return SegmentCase(name, tabled[0], tabled[1])
     return None
 
@@ -289,16 +292,19 @@ def disjoint_case(loop: LoopRegion, context: ContractContext) -> FootprintCase |
     return context.case(loop, lambda: footprint_case(loop, context) or segment_case(loop, context))
 
 
+def same_segments(known: symbolic.Premise, fact: symbolic.Premise) -> bool:
+    """Whether ``known`` states what ``fact`` does: the kind, the range and the width."""
+    return known.kind is fact.kind and all(
+        spelling(got) == spelling(want)
+        for got, want in ((known.lo, fact.lo), (known.hi, fact.hi), (known.width, fact.width))
+    )
+
+
 def checked_segment(loop: LoopRegion, table: str, fact: symbolic.Premise) -> bool:
     """Whether a dominating segment check established ``fact`` about ``table``."""
 
     checked = array_facts.checked_fact(loop, table)
-    if checked is None or checked.kind is not fact.kind:
-        return False
-    return all(
-        spelling(got) == spelling(want)
-        for got, want in ((checked.lo, fact.lo), (checked.hi, fact.hi), (checked.width, fact.width))
-    )
+    return checked is not None and same_segments(checked, fact)
 
 
 @explicit_cf_compatible
