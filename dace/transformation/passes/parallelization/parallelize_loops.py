@@ -333,9 +333,14 @@ class ParallelizeLoops(ppl.Pass):
             )
         with scope:
             applied = self.lift_all(sdfg, pipeline_results)
-            if any(refused_on_updates(loop, refusal) for loop, refusal in pipeline_results[REFUSALS].items()):
-                applied += self.version_updates(sdfg, ProbeSession(pipeline_results[REFUSALS]))
-                applied += self.lift_all(sdfg, pipeline_results, reduce_updates=True)
+            refusals = pipeline_results[REFUSALS]
+            updating = [loop for loop, refusal in refusals.items() if refused_on_updates(loop, refusal)]
+            if updating:
+                session = ProbeSession(refusals)
+                versioned = self.version_updates(sdfg, session)
+                # Each sweep probes every loop left, so none runs for updates that no reduction rescues
+                if versioned or any(rescuing_reductions(loop, session, refusals[loop]) for loop in updating):
+                    applied += versioned + self.lift_all(sdfg, pipeline_results, reduce_updates=True)
             if applied:
                 finish(sdfg, self.propagate)
         return applied or None
