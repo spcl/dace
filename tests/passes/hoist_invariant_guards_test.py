@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The guard step of specialization: canonicalization pushes invariant guards inward, ``hoist_invariant_guards``
 takes them back up, and what it leaves behind is fused.
 
@@ -70,7 +71,7 @@ def test_maps_under_equal_hoisted_guards_are_fused():
 @dace.program
 def strided_update(a: dace.float64[N * 4], b: dace.float64[N]):
     for i in range(N):
-        a[i * INC] = a[i * INC] + b[i]
+        a[i * INC] = 0.5 * a[i * INC] + b[i]
 
 
 def versioning_guard(sdfg: dace.SDFG) -> ConditionalBlock:
@@ -85,7 +86,8 @@ def versioning_guard(sdfg: dace.SDFG) -> ConditionalBlock:
 
 
 def test_the_versioning_guard_survives_push_in_and_hoist():
-    """``a[i * INC]`` is injective only when ``INC != 0``, so derive-parallelism emits ``if INC != 0: map else: loop``.
+    """``a[i * INC] = 0.5 * a[i * INC] + b[i]`` is no reduction and ``i * INC`` is injective only when ``INC != 0``, so
+    derive-parallelism emits ``if INC != 0: map else: loop``.
     The guard selects between two schedules of one computation; the push-in pass and the hoist must leave it as is."""
     sdfg = strided_update.to_sdfg(simplify=True)
     canonicalize(sdfg, lift=False)  # lifting turns the INC == 0 loop into a Reduce, leaving no loop arm
@@ -103,7 +105,7 @@ def test_the_versioning_guard_survives_push_in_and_hoist():
         b = np.random.rand(8)
         expected = a.copy()
         for i in range(8):
-            expected[i * inc] += b[i]
+            expected[i * inc] = 0.5 * expected[i * inc] + b[i]
         sdfg(a=a, b=b, N=8, INC=inc)
         assert np.allclose(a, expected)
 
