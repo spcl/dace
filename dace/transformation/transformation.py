@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 This file contains classes that describe data-centric transformations.
 
@@ -772,6 +773,7 @@ def share_out_no_small_axis(expansion: SDFG) -> None:
     """
     # Avoid import loop
     from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
+        nested_loop_work,
         pinned_inner_trips,
         set_parallel_work_guard,
     )
@@ -786,7 +788,9 @@ def share_out_no_small_axis(expansion: SDFG) -> None:
     ]
     for entry, state in candidates:
         count = entry.map.range.num_elements() * pinned_inner_trips(entry, children[state])
-        set_parallel_work_guard(state, entry, count)
+        facts = resolver.facts_at(state, entry)
+        # Loops the count cannot see pay for the fork at any trip count: a state scan's 32 blocks hold all iterations
+        set_parallel_work_guard(state, entry, None if nested_loop_work(state, entry, facts) else count)
         share_out_past_leading_small_axes(state, entry, resolver)
 
 

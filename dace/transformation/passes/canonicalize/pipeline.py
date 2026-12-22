@@ -413,13 +413,13 @@ def dead_dataflow_units() -> list[ppl.Pass]:
     ]
 
 
-def parallelize_lift() -> ParallelizeLoops:
+def parallelize_lift(reduce_updates: bool = True) -> ParallelizeLoops:
     """The one ParallelizeLoops configuration: LoopToMap on every loop it accepts, sibling chains held for
-    ``WavefrontSkew``; a loop refused on a scratch buffer lifts with the buffer expanded per iteration, and one refused
-    only on in-place updates lifts with the updates as WCR at the map boundary."""
+    ``WavefrontSkew``; a loop refused on a scratch buffer lifts with the buffer expanded per iteration, and with
+    ``reduce_updates`` one refused only on in-place updates lifts with the updates as WCR at the map boundary."""
     parallelize = ParallelizeLoops(propagate=False, hold_sibling_chains=True)
     parallelize.expand_buffers = True
-    parallelize.reduce_updates = True
+    parallelize.reduce_updates = reduce_updates
     return parallelize
 
 
@@ -589,7 +589,8 @@ def derive_parallelism(
     # Symbol units tidy what a split, rotation or peel left; on an untouched graph they leave it as it is.
     if peel_limit > 0:
         s += [(label, ModuloBandSplit(peel_limit, segments=segments, validate=validate))]
-    s += [(label, parallelize_lift())]
+    # An update stays in place until the peel split its loop and the segment lift below made it a Reduce.
+    s += [(label, parallelize_lift(reduce_updates=False))]
     if peel_limit > 0:
         s += [(label, LoopPeelingPass(peel_limit, segments=segments, validate=validate))]
     s += [(label, unit) for unit in dead_dataflow_units()]
@@ -600,6 +601,8 @@ def derive_parallelism(
     s += [
         (LIFT_SEMANTICS, IdiomRecognition(target, interchange_carry_with_map=interchange_carry_with_map, only=segments))
     ]
+    # The updates left are WCR maps, which need no conflict check, before the premises below version their loops.
+    s += [(label, parallelize_lift())]
     # First lift nests scratch scalars as symbols so dependence tests read table lookups.
     s += [(label, PropagateAndPrune())]
     # Per-column injective scatter: short corner loop outside, element loops map without atomics.

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A GPU kernel's scatter reduction folds into a private copy per thread block, which commits once per element.
 
 A ``ScatterReduce`` node lowers the copy to plain SDFG nodes before code generation: a copy of at most
@@ -173,7 +174,12 @@ def test_a_scatter_into_a_few_bins_gives_each_warp_its_own_shared_copy():
     _, code = kernel_code(scatter_add, "bps_warp_code", "warp")
     copy = re.search(r"__shared__ (?:__align__\(\d+\) )?double (\w+_warp_private)\[(\d+)\];", code)
     assert copy and int(copy.group(2)) > BINS and int(copy.group(2)) % BINS == 0, "one slice of the bins per warp"
-    assert f"{copy.group(1)}_slice" in kernel_bodies(code), "each lane folds into its warp's slice"
+    body, name = kernel_bodies(code), copy.group(1)
+    picked = re.search(rf"{name}_slice = &{name}\[(.*)\];", body)
+    assert picked, "each lane folds into its warp's slice"
+    # The slice is picked by the lane: every index in it is declared by then
+    for index in re.findall(r"[A-Za-z_]\w*", picked.group(1)):
+        assert re.search(rf"\bint(64_t)? {index} = ", body[: picked.start()]), index
 
 
 @pytest.mark.parametrize("backend", ["hip", "cuda"])
@@ -200,6 +206,8 @@ def test_a_symbolic_extent_gets_a_version_per_copy_its_size_allows():
     sdfg, code = kernel_code(scatter_add_symbolic, "bps_symbolic_code", "warp")
     warps = re.search(r"if \(\(M <= (\d+)\)\)", code)
     assert warps and int(warps.group(1)) < 2048
+    # The warps' slices are walked over the M elements in use: walking the capped size committed elements repeatedly
+    assert re.search(r"_warp_private_commit_k < \(\d+ \* M\)", kernel_bodies(code))
     # Every warp's slice holds the capped size, so the shared buffer stays within the shared capacity
     assert re.search(r"__shared__ (?:__align__\(\d+\) )?double \w+_warp_private\[2048\];", code)
     assert re.search(r"__shared__ (?:__align__\(\d+\) )?double \w+_block_private\[2048\];", code)

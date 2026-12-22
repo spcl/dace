@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests WarpTiling and fusion on the softmax operator."""
 
 import numpy as np
@@ -150,6 +151,48 @@ def test_warp_reduction_into_a_length_one_array_writes_a_value():
     assert fold.out_connectors["__out"] == dace.float64
 
 
+def warp_matvec_leaves() -> dace.SDFG:
+    """``y[i] += A[i, :] @ x``: the inner reduction leaves the kernel map into the one global element ``i`` owns."""
+    sdfg = dace.SDFG("warp_matvec_leaves")
+    for name, shape in (("A", ["M", "N"]), ("x", ["N"]), ("y", ["M"])):
+        sdfg.add_array(name, shape, dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    rows, rows_exit = state.add_map("rows", dict(i="0:M"), schedule=dace.ScheduleType.GPU_Device)
+    cols, cols_exit = state.add_map("cols", dict(j="0:N"))
+    A, x, y = (state.add_access(name) for name in "Axy")
+    mult = state.add_tasklet("mult", {"a", "v"}, {"out"}, "out = a * v")
+    state.add_memlet_path(A, rows, cols, mult, dst_conn="a", memlet=dace.Memlet("A[i, j]"))
+    state.add_memlet_path(x, rows, cols, mult, dst_conn="v", memlet=dace.Memlet("x[j]"))
+    state.add_memlet_path(
+        mult, cols_exit, rows_exit, y, src_conn="out", memlet=dace.Memlet("y[i]", wcr="lambda a, b: a + b")
+    )
+    sdfg.validate()
+    return sdfg, rows
+
+
+@pytest.mark.gpu
+def test_warp_reduction_leaving_the_kernel_counts_the_global_once():
+    """The fold into an element the kernel owns reads ``y[i]`` once and adds every lane's partial to it."""
+    import cupy as cp
+
+    sdfg, rows = warp_matvec_leaves()
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+    sdfg.validate()
+    ((fold, state),) = (
+        (node, parent)
+        for node, parent in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.Tasklet) and node.label == "lanereduce"
+    )
+    assert "__start = __acc" in fold.code.as_string
+
+    m, n = 37, 300
+    rng = np.random.default_rng(0)
+    A, x, initial = rng.random((m, n)), rng.random(n), rng.random(m)
+    y = cp.asarray(initial)
+    sdfg(A=cp.asarray(A), x=cp.asarray(x), y=y, M=m, N=n)
+    np.testing.assert_allclose(y.get(), initial + A @ x, rtol=1e-12)
+
+
 def test_warp_tiling_skips_an_ordering_edge_into_a_tasklet():
     """An inner map exit ordered before a tasklet by an empty edge (bout_arakawa's GPU kernel) is lane-strided."""
     sdfg = dace.SDFG("warp_ordering_edge_into_tasklet")
@@ -176,4 +219,5 @@ if __name__ == "__main__":
     test_warp_softmax()
     test_warp_reduction_counts_the_initial_value_once()
     test_warp_reduction_into_a_length_one_array_writes_a_value()
+    test_warp_reduction_leaving_the_kernel_counts_the_global_once()
     test_warp_tiling_skips_an_ordering_edge_into_a_tasklet()

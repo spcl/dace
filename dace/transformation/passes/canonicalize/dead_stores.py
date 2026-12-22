@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """No write to a transient survives that no read observes.
 
 :func:`element_liveness` computes the observable part of every write; :class:`EliminateDeadStores`
@@ -520,10 +521,17 @@ def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.Acces
     exit_node = state.exit_node(entry)
     inner = next(iter(state.in_edges(exit_node)))
     index = symbolic.pystr_to_symbolic(inner.data.subset.ranges[axis][0])
-    param = next(s for s in index.free_symbols if str(s) in entry.map.params)
-    offset = symbolic.simplify(index - param)
-    entry.map.range[entry.map.params.index(str(param))] = (kept[0] - offset, kept[1] - offset, 1)
+    matching = [s for s in index.free_symbols if str(s) in entry.map.params]
     outer = state.out_edges(exit_node)[0]
+    if matching:
+        param = matching[0]
+        offset = symbolic.simplify(index - param)
+        entry.map.range[entry.map.params.index(str(param))] = (kept[0] - offset, kept[1] - offset, 1)
+    else:
+        ranges = list(inner.data.subset.ranges)
+        ranges[axis] = kept
+        inner.data.subset = subsets.Range(ranges)
+        inner.data.volume = inner.data.subset.num_elements()
     outer.data.subset[axis] = kept
     outer.data.volume = outer.data.subset.num_elements()
 

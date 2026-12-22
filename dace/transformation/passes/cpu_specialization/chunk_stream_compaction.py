@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Chunk a lifted stream compaction: count per block, offsets, write per block.
 
 :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans` leaves the
@@ -32,6 +33,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.helpers import nest_state_subgraph
 
 #: Iterations one block covers. A block's guard reads are re-read by phase 3 from cache when the block's inputs fit
 #: in L2 at a few arrays of eight bytes.
@@ -43,11 +45,11 @@ GPU_BLOCK = 1024
 
 
 class Phase(NamedTuple):
-    """A one-dimensional top-level map whose body is a single nested SDFG."""
+    """A one-dimensional top-level map whose body is a single nested SDFG or an inlined body."""
 
     entry: nodes.MapEntry
     exit: nodes.MapExit
-    body: nodes.NestedSDFG
+    body: nodes.NestedSDFG | None
 
 
 class Match(NamedTuple):
@@ -63,16 +65,28 @@ class Match(NamedTuple):
 
 def single_body_map(state: SDFGState, entry: nodes.MapEntry) -> Phase | None:
     """``entry``'s map as a :class:`Phase` when it is one-dimensional, unit-stride from 0, top level and holds
-    one nested SDFG and nothing else."""
+    one nested SDFG or an inlined body and nothing else."""
     if len(entry.map.params) != 1 or state.entry_node(entry) is not None:
         return None
     begin, _, step = entry.map.range[0]
     if begin != 0 or step != 1:
         return None
     inner = [n for n in state.scope_children()[entry] if not isinstance(n, nodes.MapExit)]
-    if len(inner) != 1 or not isinstance(inner[0], nodes.NestedSDFG):
+    if not inner:
         return None
-    return Phase(entry, state.exit_node(entry), inner[0])
+    body = inner[0] if len(inner) == 1 and isinstance(inner[0], nodes.NestedSDFG) else None
+    return Phase(entry, state.exit_node(entry), body)
+
+
+def with_body(state: SDFGState, sdfg: SDFG, phase: Phase) -> Phase:
+    """``phase`` with its inlined body nested into one SDFG, ready to be cloned."""
+    if phase.body is not None:
+        return phase
+    subgraph = state.scope_subgraph(phase.entry, include_entry=False, include_exit=False)
+    nested = nest_state_subgraph(sdfg, state, subgraph)
+    if not isinstance(nested, nodes.NestedSDFG):
+        raise TypeError(f"Expected a nested SDFG, got {type(nested).__name__}")
+    return phase._replace(body=nested)
 
 
 def only_access(sdfg: SDFG, node: nodes.AccessNode) -> bool:
@@ -249,6 +263,8 @@ class ChunkStreamCompaction(ppl.Pass):
         return done or None
 
     def rewrite(self, state: SDFGState, sdfg: SDFG, m: Match) -> None:
+        if m.mask.body is None or m.scatter.body is None:
+            m = m._replace(mask=with_body(state, sdfg, m.mask), scatter=with_body(state, sdfg, m.scatter))
         count_dtype = sdfg.arrays[m.total_node.data].dtype
         blocks = symbolic.int_ceil(m.length, self.block)
         counts, _ = sdfg.add_array("compaction_counts", [blocks], count_dtype, transient=True, find_new_name=True)

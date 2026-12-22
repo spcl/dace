@@ -398,8 +398,9 @@ class DistributeLoops(ppl.Pass):
                 changed = True
             if eliminate_trivial_loops(sdfg, verdicts):
                 changed = True
-            # Sink last so distribution can separate statements before imperfect-nest sinking.
-            if self.target == "gpu" and sift_imperfect_nests(sdfg):
+            # Sink last so distribution can separate statements before imperfect-nest sinking. A guard's loads sink on
+            # every target: they keep the guard in the loop it tests, where equality guards bind their axis.
+            if sift_imperfect_nests(sdfg, loads_only=self.target != "gpu"):
                 changed = True
             if not changed:
                 break
@@ -498,12 +499,11 @@ def staged_producer_edges(
     return [(st, e) for st, n in sites.get(node.data, ()) if st is not state for e in producer_edges(st, n)]
 
 
-#: ``(per-state names, states per name, always-outside, per-loop condition names, loop conditions per
+#: ``(per-block and per-edge names, blocks and edges per name, per-loop condition names, loop conditions per
 #: name, candidate positions, candidates no state or loop condition names)``.
 LocalTransientIndex = tuple[
     dict[int, dict[str, None]],
     Counter[str],
-    dict[str, None],
     dict[int, dict[str, None]],
     Counter[str],
     dict[str, int],
@@ -519,9 +519,11 @@ def local_transient_index(sdfg: SDFG) -> LocalTransientIndex:
         names = dict.fromkeys(n.data for n in state.data_nodes())
         state_names[id(state)] = names
         in_states.update(names.keys())
-    always: dict[str, None] = {}
+    # An edge reads the containers it names where it sits, as a state does (a guard scalar an assignment tests)
     for e in sdfg.all_interstate_edges():
-        always.update(dict.fromkeys(s for s in e.data.free_symbols if s in sdfg.arrays))
+        names = dict.fromkeys(s for s in e.data.free_symbols if s in sdfg.arrays)
+        state_names[id(e.data)] = names
+        in_states.update(names.keys())
     cond_names: dict[int, dict[str, None]] = {}
     in_conditions: Counter[str] = Counter()
     for cfr in sdfg.all_control_flow_regions(recursive=True):
@@ -541,19 +543,21 @@ def local_transient_index(sdfg: SDFG) -> LocalTransientIndex:
             cond_names[id(cfr)] = names
             in_conditions.update(names.keys())
     # Only these can be loop-local; position preserves ``sdfg.arrays`` order.
-    position = {nm: i for i, (nm, desc) in enumerate(sdfg.arrays.items()) if desc.transient and nm not in always}
+    position = {nm: i for i, (nm, desc) in enumerate(sdfg.arrays.items()) if desc.transient}
     unnamed = [nm for nm in position if in_states[nm] == 0 and in_conditions[nm] == 0]
-    return state_names, in_states, always, cond_names, in_conditions, position, unnamed
+    return state_names, in_states, cond_names, in_conditions, position, unnamed
 
 
 def loop_local_transients(loop: LoopRegion, sdfg: SDFG, index: LocalTransientIndex | None = None) -> dict[str, None]:
     """``sdfg``'s transients that nothing outside ``loop`` observes -- the loop's own temporaries."""
-    state_names, in_states, _, cond_names, in_conditions, position, unnamed = index or local_transient_index(sdfg)
+    state_names, in_states, cond_names, in_conditions, position, unnamed = index or local_transient_index(sdfg)
     inner: Counter[str] = Counter()
     for block in loop.all_control_flow_blocks():
         names = state_names.get(id(block))
         if names is not None:
             inner.update(names.keys())
+    for edge in loop.all_interstate_edges():
+        inner.update(state_names[id(edge.data)].keys())
     own_cond = cond_names.get(id(loop), {})
     # Loop-local names are held by all loop states (or no state) and untouched by outside states or conditions.
     local = [
@@ -1347,7 +1351,7 @@ def guarded_body(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> Guarded
                 continue
             # A guard scalar a state wrote this iteration: clones recompute it from the reads that fed it
             written = temporaries.get(m.data)
-            if not isinstance(site, ConditionalBlock) or written is None or not within(region, written[0]):
+            if written is None or not within(region, written[0]):
                 return None
             accesses.extend(written[1])
         body.control_reads.extend(accesses)

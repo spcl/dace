@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Maps that stay on the HOST; the maps under them become the kernels.
 
 The offloading otherwise makes every top-level map a ``GPU_Device`` kernel. That is wrong for a map
@@ -17,7 +18,6 @@ from dace.sdfg import SDFG, nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver, is_written
 from dace.symbolic_facts import is_small_extent
 from dace.transformation.passes.loop_specialization import FALLBACK_PINS
-from dace.transformation.passes.offloading.taskloop import is_computation, sdfg_only_launches
 
 #: Maps that keep a host schedule: ``None`` names none, a list names each as a map label or as the ``MapEntry``.
 HostMapSpec = Sequence[str | nodes.MapEntry] | None
@@ -36,29 +36,13 @@ def holds_kernels(state: SDFGState, entry: nodes.MapEntry) -> bool:
     return False
 
 
-def only_launches(state: SDFGState, entry: nodes.MapEntry, scope_children: dict) -> bool:
-    """``entry``'s scope launches work rather than doing any itself."""
-    launches = False
-    for node in scope_children.get(entry, ()):
-        if is_computation(node):
-            return False
-        if isinstance(node, nodes.MapEntry):
-            launches = True
-        elif isinstance(node, nodes.NestedSDFG):
-            if not sdfg_only_launches(node.sdfg):
-                return False
-            launches = True
-    return launches
-
-
 def is_host_map(
     state: SDFGState,
     entry: nodes.MapEntry,
     scope_children: dict,
     pinned_labels: OrderedSet,
     pinned_entries: OrderedSet,
-    sdfg: SDFG = None,
-    callback_names: OrderedSet | None = None,
+    callback_names: OrderedSet,
 ) -> bool:
     """``entry`` belongs on the host, so the maps under it become the kernels.
 
@@ -68,8 +52,8 @@ def is_host_map(
     ``jb`` over its small number of blocks). Its own scalar work beside them runs where its data lives, on the device
     without copies. Around small maps only it launches nothing: the whole nest is one kernel.
 
-    ``callback_names`` is ``sdfg``'s
-    :func:`~dace.transformation.passes.offloading.offloading_helpers.callback_symbol_names`.
+    ``callback_names`` is :func:`~dace.transformation.passes.offloading.offloading_helpers.callback_symbol_names`
+    of ``state``'s SDFG.
     """
     named = (
         entry in pinned_entries
@@ -80,7 +64,7 @@ def is_host_map(
         return True
     # A callback is host code whatever the shape around it: a Python callback needs the interpreter,
     # and a GPU callback is itself a launch, so a kernel cannot issue one.
-    return sdfg is not None and helpers.scope_holds_callback(state, entry, scope_children, sdfg, callback_names)
+    return helpers.scope_holds_callback(state, entry, scope_children, callback_names)
 
 
 def host_maps(sdfg: SDFG, spec: HostMapSpec = None) -> OrderedSet:
@@ -111,7 +95,7 @@ def host_maps(sdfg: SDFG, spec: HostMapSpec = None) -> OrderedSet:
             scope_children = state.scope_children()
             for node in state.nodes():
                 if isinstance(node, nodes.MapEntry) and is_host_map(
-                    state, node, scope_children, pinned_labels, pinned_entries, nested, callback_names
+                    state, node, scope_children, pinned_labels, pinned_entries, callback_names
                 ):
                     found.add(node)
     return found

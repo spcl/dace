@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """One reproducer per wrong or missing fact the second usability review found in the CPF loop comments.
 
 Each test renders a few-line program the way the bench does and checks the line the finding is about."""
@@ -151,9 +152,8 @@ def test_a_time_loop_names_the_flow_dependence_alike_on_cpu_and_gpu():
         assert line.startswith(flow), line
 
 
-def test_a_fallback_arm_that_sums_into_one_element_says_it_is_a_reduction():
-    """Finding 7: under default lifting the ``inc == 0`` arm lifts to a parallel reduction; when lifting is disabled,
-    the sequential fallback names the reduction explicitly."""
+def test_a_sum_at_an_unknown_stride_is_an_atomic_map_without_a_fallback_arm():
+    """``a[i * inc] += b[i]`` holds for every ``inc``, 0 included, as one atomic map: no guard, no sequential arm."""
     inc = dace.symbol("inc")
 
     @dace.program
@@ -161,18 +161,9 @@ def test_a_fallback_arm_that_sums_into_one_element_says_it_is_a_reduction():
         for i in range(N):
             a[i * inc] = a[i * inc] + b[i]
 
-    lifted = bench_c(strided, "cpf_review2_guard")
-    assert "// reduction: + of b[0:N] over axis 0 into a[0]" in lifted, lifted
-    assert "// sequential --" not in lifted, lifted
-
-    sdfg = strided.to_sdfg(simplify=True)
-    sdfg.name = "cpf_review2_guard_nolift"
-    canonicalize(sdfg, validate=True, validate_all=False, target="cpu", lift=False)
-    finalize_for_target(sdfg, "cpu", validate=True)
-    unlifted = render(sdfg, language="c", llm_friendly=True).code
-    (line,) = [line.strip() for line in unlifted.splitlines() if "// sequential --" in line]
-    assert "(the loop then makes a sum into a[0]): a reduction, kept in order here because" in line, line
-    assert line.endswith("parallel with reduction(+:a[0]) if a different rounding is acceptable"), line
+    code = bench_c(strided, "cpf_review2_guard")
+    assert "// parallel -- reduction: + into a" in code and "#pragma omp atomic update" in code, code
+    assert "// sequential --" not in code and "if (inc" not in code, code
 
 
 @dace.program
@@ -358,7 +349,7 @@ def test_the_closing_line_names_fallback_arms_and_units_without_loops():
     @dace.program
     def strided_closing(a: dace.float64[N], b: dace.float64[N]):
         for i in range(N):
-            a[i * inc] = a[i * inc] + b[i]
+            a[i * inc] = b[i]
 
     assert cpf_summary.CLOSING_WITH_FALLBACKS in bench_c(strided_closing, "cpf_review2_closing_guard", lift=False)
     loop_free = bench_c(max_reduce, "cpf_review2_closing_library")
@@ -547,7 +538,7 @@ if __name__ == "__main__":
     test_a_kernel_library_loop_names_the_kernel_not_its_launch_bounds()
     test_a_simd_loop_says_vectorized_not_not_parallelized()
     test_a_time_loop_names_the_flow_dependence_alike_on_cpu_and_gpu()
-    test_a_fallback_arm_that_sums_into_one_element_says_it_is_a_reduction()
+    test_a_sum_at_an_unknown_stride_is_an_atomic_map_without_a_fallback_arm()
     test_a_scatter_guard_says_what_its_flag_is_and_names_the_scattered_element()
     test_a_gpu_fallback_arm_says_it_runs_on_the_host_and_what_it_copies()
     test_an_unprivatized_scatter_takes_atomics_not_an_array_section(dace.float64)

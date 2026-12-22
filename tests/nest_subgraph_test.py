@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import numpy as np
 import pytest
@@ -7,9 +8,9 @@ import sympy
 import dace
 from dace import symbolic
 from dace.sdfg.graph import NodeNotFoundError, SubgraphView
-from dace.sdfg.nodes import MapEntry, Tasklet
+from dace.sdfg.nodes import MapEntry, NestedSDFG, Tasklet
 from dace.transformation.dataflow import tiling
-from dace.transformation.helpers import nest_state_subgraph
+from dace.transformation.helpers import nest_sdfg_subgraph, nest_state_subgraph
 
 N = dace.symbol("N")
 
@@ -466,3 +467,17 @@ def test_nesting_a_subgraph_drops_the_facts_of_the_transients_it_moves():
 
     assert "tmp" not in sdfg.arrays
     sdfg.validate()
+
+
+def test_a_nest_of_states_with_a_partial_write_claims_it_as_dynamic():
+    """As above for ``nest_sdfg_subgraph``, which nests whole states."""
+    sdfg = interior_double.to_sdfg(simplify=True)
+
+    first = sdfg.start_state
+    last = sdfg.add_state_after(first, "last")
+
+    outer = nest_sdfg_subgraph(sdfg, SubgraphView(sdfg, [first, last]))
+
+    (nested,) = [n for n in outer.nodes() if isinstance(n, NestedSDFG)]
+    (written,) = [e.data for e in outer.out_edges(nested)]
+    assert (written.data, written.dynamic) == ("B", True)
