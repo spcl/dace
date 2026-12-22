@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``VersionUnderDisjointPremises``: a nest that reads one part of an array and writes another (mg's prolongation of a
 packed multigrid hierarchy, coarse level ``up + 1`` into fine level ``up``) is versioned on one ``O(1)`` check that
 the swept read and write hulls are apart; the parallel arm lifts the whole nest. Overlapping parts take the original
@@ -9,6 +10,7 @@ import functools
 import numpy as np
 
 import dace
+from dace import symbolic
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate import loop_to_map
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -105,6 +107,10 @@ def specialized_arms(sdfg: dace.SDFG) -> tuple[ControlFlowRegion, ControlFlowReg
     return parallel, fallback
 
 
+def condition_of(arm: ControlFlowRegion) -> str:
+    return next(condition.as_string for condition, branch in arm.parent_graph.branches if branch is arm)
+
+
 def run(sdfg: dace.SDFG, offs: np.ndarray) -> None:
     ns = np.array([8, 4, 2], dtype=np.int64)
     uh = np.random.default_rng(0).random(700)
@@ -119,6 +125,8 @@ def test_a_prolongation_of_a_packed_hierarchy_maps_behind_one_separation_check()
     parallel, fallback = specialized_arms(sdfg)
     assert not [r for r in parallel.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     assert [r for r in fallback.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+    # Reproducer: the check compared the stores with the whole array (up to ``T - 1``), so it never held
+    assert "T" not in symbolic.free_symbol_names([symbolic.pystr_to_symbolic(condition_of(parallel))])
     # Levels laid out as the program packs them: 512 + 64 + 8 elements, apart
     run(sdfg, np.array([0, 512, 576], dtype=np.int64))
 
