@@ -50,7 +50,7 @@ def lower_replacement(
     if inferred.is_data_tuple and target is not None:
         return _lower_multiple_results(target, call, inferred, statement, state)
     if result.is_view:
-        return _lower_view(target, call, result, statement, state)
+        return _lower_view(target, result, statement, state)
 
     node = call.node
     source = result.value if isinstance(result.value, str) and result.value in node.data_arguments else None
@@ -258,7 +258,6 @@ def _create_result_view(name: str, result: ReplacementResult, state: LoweringSta
 
 def _lower_view(
     target: ast.expr | DataAccess | None,
-    call: ResolvedCall,
     result: ReplacementResult,
     statement: ast.stmt,
     state: LoweringState,

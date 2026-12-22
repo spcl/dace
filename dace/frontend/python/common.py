@@ -3,13 +3,10 @@ import ast
 import collections
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional
+from typing import Any, Optional
 
 from dace import data, utils
 from dace.sdfg.sdfg import SDFG
-
-if TYPE_CHECKING:
-    from dace.sdfg.analysis.schedule_tree.treenodes import ScheduleTreeRoot
 
 
 class DaceSyntaxError(Exception):
@@ -215,36 +212,6 @@ class SDFGConvertible:
         :return: New SDFG closure object representing the convertible object.
         """
         return SDFGClosure()
-
-
-class ScheduleTreeConvertible:
-    """
-    A mixin that defines the interface to annotate schedule-tree-convertible
-    objects.
-    """
-
-    def __schedule_tree__(self, *args, **kwargs) -> "ScheduleTreeRoot":
-        """
-        Returns a schedule-tree representation of this object.
-
-        :param args: Arguments or argument types that can be used for
-                     specialization.
-        :param kwargs: Keyword arguments or argument types that can be used for
-                       specialization.
-        :return: A schedule-tree root representing this object.
-        """
-        raise NotImplementedError
-
-    def __schedule_tree_signature__(self) -> tuple[Sequence[str], Sequence[str]]:
-        """
-        Returns the schedule-tree call signature represented by this object as
-        a sequence of all argument names that will be found in a call to this
-        object and a sequence of the constant argument names from the first
-        sequence.
-
-        :return: A 2-tuple of (all arguments, constant arguments).
-        """
-        raise NotImplementedError
 
 
 @dataclass

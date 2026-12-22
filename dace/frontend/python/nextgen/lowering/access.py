@@ -117,20 +117,6 @@ def nondegenerate_shape(subset: subsets.Range) -> list:
     return [s for s in subset.size() if s != 1]
 
 
-def kept_dimensions(slice_node: ast.expr, ndim: int) -> list[bool] | None:
-    """
-    Which subset dimensions a subscript keeps in its NumPy result shape:
-    slice-formed indices keep their dimension, integer indices drop it, and
-    unindexed trailing dimensions are kept.
-
-    A thin view over :class:`~...semantics.indexing.IndexPlan` for callers that
-    only need the per-dimension flags. Returns None (unknown -- caller must not
-    blindly squeeze) when the index cannot be modeled against ``ndim``.
-    """
-    plan = build_plan(slice_node, ndim)
-    return None if plan is None else plan.kept_dims
-
-
 def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
     """
     Resolve a canonical data reference (``Name``, structure member
@@ -196,7 +182,7 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
                 node,
                 "data-dependent-subscript",
             )
-        _reject_out_of_range(node, subset, base_descriptor, state)
+        _reject_out_of_range(node, subset, base_descriptor)
         plan = build_plan(node.slice, len(subset.ranges))
         return DataAccess(
             base_container,
@@ -210,9 +196,7 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
     return None
 
 
-def _reject_out_of_range(
-    node: ast.Subscript, subset: subsets.Range, descriptor: data.Data, state: LoweringState
-) -> None:
+def _reject_out_of_range(node: ast.Subscript, subset: subsets.Range, descriptor: data.Data) -> None:
     """
     Refuse a subscript whose bounds are known at compile time and fall outside
     the container.
@@ -296,7 +280,7 @@ def keeps_range(node: ast.Subscript, state: LoweringState, ndim: int | None = No
         if base is None:
             return False
         ndim = len(base.subset.ranges)
-    # ``newaxis`` consumes no source dimension (see ``kept_dimensions``).
+    # ``newaxis`` consumes no source dimension.
     indexed = [element for element in elements if not (isinstance(element, ast.Constant) and element.value is None)]
     return len(indexed) < ndim
 
@@ -1138,7 +1122,7 @@ def _squeeze_index_to_memlet(index: ast.expr, subset: subsets.Range) -> ast.expr
     return kept[0] if len(kept) == 1 else ast.Tuple(elts=kept, ctx=ast.Load())
 
 
-def indexed_subset(access: DataAccess, params: list[str], result_shape: list) -> subsets.Range:
+def indexed_subset(access: DataAccess, params: list[str]) -> subsets.Range:
     """
     Compute the per-element subset of an access inside a map over the broadcast
     result, applying NumPy broadcasting: the access's NumPy shape is
@@ -1155,7 +1139,6 @@ def indexed_subset(access: DataAccess, params: list[str], result_shape: list) ->
 
     :param access: The access (its subset defines extents and offsets).
     :param params: Map parameter names, one per result dimension.
-    :param result_shape: The broadcast result shape.
     """
     shape = access.numpy_shape
     excess = len(shape) - len(params)

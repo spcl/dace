@@ -658,16 +658,6 @@ class InferenceService:
         call = self.resolve_replacement(node)
         return None if call is None else self.replacement_type(call)
 
-    def _is_replacement_handle(self, node: ast.expr) -> bool:
-        """Whether an argument names a container holding an opaque handle a
-        registry replacement produced (see
-        :attr:`ProgramContext.replacement_handles`), which the next replacement
-        consumes by name even though it is Python-object-typed."""
-        if not isinstance(node, ast.Name):
-            return False
-        binding = self.context.resolve(node.id)
-        return binding is not None and binding.container in self.context.replacement_handles
-
     def constant_object(self, node: ast.expr) -> Any | None:
         """
         The compile-time Python OBJECT a name refers to (an MPI communicator

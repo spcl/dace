@@ -106,7 +106,6 @@ def test_if_shape_divergent_falls_back():
     assert not _nodes_of_type(tree, tn.ElseScope)
     callbacks = _nodes_of_type(tree, tn.PythonCallbackNode)
     assert any("shape mismatch" in callback.reason for callback in callbacks)
-    assert not _nodes_of_type(tree, tn.StatementNode)
 
 
 def test_static_divergence_falls_back():

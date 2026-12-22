@@ -306,23 +306,6 @@ def test_indirection_through_a_structure_member():
     _assert_no_callbacks(nextgen.parse_program(csr_to_dense))
 
 
-def test_python_object_array_field_is_not_opaque():
-    """A ``PythonClass`` name that only bases a member read is not itself an
-    operand: the member resolves to an ordinary container."""
-
-    class Holder:
-        data: dace.float64[4]
-
-    PythonHolder = dace.data.PythonClass.from_class(Holder)
-
-    @dace.program
-    def prog(holder: PythonHolder):
-        for i in range(4):
-            holder.data[i] = holder.data[i] + 1.0
-
-    _assert_no_callbacks(nextgen.parse_program(prog))
-
-
 def test_ufunc_over_a_constant_folded_closure_expression():
     """``numpy.power(x, nord + 1)`` over closure constants: the exponent folds
     to a SYMBOL-FREE symbolic value, which is a sympy number and not the
@@ -419,7 +402,6 @@ if __name__ == "__main__":
     test_nested_program_specializes_its_shape_symbols()
     test_sdfg_call_result_into_a_subscript_target()
     test_indirection_through_a_structure_member()
-    test_python_object_array_field_is_not_opaque()
     test_ufunc_over_a_constant_folded_closure_expression()
     test_ufunc_keyword_form_over_a_constant_folded_closure_expression()
     test_replacement_result_broadcast_across_its_write_target()

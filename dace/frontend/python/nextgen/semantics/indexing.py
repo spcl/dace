@@ -98,20 +98,6 @@ class IndexPlan:
         return [slot.axis for slot in self.slots if slot.kind is AxisKind.ADVANCED]
 
     @property
-    def kept_dims(self) -> list[bool]:
-        """
-        Per source axis, whether it survives into the NumPy result.
-
-        An advanced axis is *not* kept in this sense: it is consumed by the
-        chunk, which is placed separately.
-        """
-        kept = [False] * self.ndim
-        for slot in self.slots:
-            if slot.kind is AxisKind.KEEP and slot.axis is not None:
-                kept[slot.axis] = True
-        return kept
-
-    @property
     def advanced_group(self) -> list[int]:
         """
         The slot positions NumPy treats as one advanced-indexing group.
@@ -214,26 +200,6 @@ class IndexPlan:
                             when the subscript has no advanced index.
         """
         return self.place(sizes, chunk_shape, newaxis=1)
-
-    def new_axis_positions(self, chunk_rank: int = 0) -> list[int]:
-        """
-        Where the inserted size-1 axes land in the FINAL result numbering.
-
-        Reported against the post-collapse layout, so a chunk of rank > 1
-        shifts them by its whole rank -- the renumbering that was previously
-        done against the pre-collapse axis list and got this wrong.
-        """
-        positions: list[int] = []
-        cursor = 0
-        for entry in self.result_layout():
-            if entry.kind == CHUNK:
-                cursor += chunk_rank
-            elif entry.kind == NEWAXIS:
-                positions.append(cursor)
-                cursor += 1
-            else:
-                cursor += 1
-        return positions
 
 
 def index_slots(slice_node: ast.expr) -> list[ast.expr]:

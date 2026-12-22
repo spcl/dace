@@ -2,14 +2,9 @@
 import ast
 import builtins
 import types
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Literal,
-    Optional,
-)
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import sympy
 
@@ -30,71 +25,6 @@ INDENTATION = "  "
 
 class UnsupportedScopeException(Exception):
     pass
-
-
-def _format_frontend_range(start: str, stop: str, step: str) -> str:
-    if step == "1":
-        return f"{start}:{stop}"
-    return f"{start}:{stop}:{step}"
-
-
-@dataclass(frozen=True)
-class FrontendLoop:
-    """
-    Lightweight loop metadata used by frontends that construct schedule trees
-    without first materializing an SDFG control-flow region.
-    """
-
-    loop_condition: CodeBlock
-    init_statement: CodeBlock | None = None
-    update_statement: CodeBlock | None = None
-    loop_variable: str | None = None
-    inverted: bool = False
-    update_before_condition: bool = False
-
-
-@dataclass(frozen=True)
-class FrontendMap:
-    """
-    Lightweight map metadata used by frontends that construct schedule trees
-    without first materializing SDFG map nodes.
-    """
-
-    params: Sequence[str]
-    ranges: Sequence[tuple[str, str, str]]
-    schedule: str | None = None
-
-
-@dataclass(frozen=True)
-class FrontendConsume:
-    """
-    Lightweight consume-scope metadata used by frontend-produced schedule
-    trees.
-    """
-
-    pe_index: str
-    num_pes: str
-    condition: CodeBlock | None = None
-
-
-@dataclass(frozen=True)
-class FrontendTasklet:
-    """
-    Lightweight tasklet metadata used by frontend-produced schedule trees.
-    """
-
-    name: str
-    code: CodeBlock = field(default_factory=lambda: CodeBlock(""))
-
-
-@dataclass(frozen=True)
-class FrontendLibrary:
-    """
-    Lightweight library call metadata used by frontend-produced schedule trees.
-    """
-
-    name: str
-    properties: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -749,7 +679,7 @@ class SDFGCallNode(ContainerAccessNode):
 
 @dataclass
 class DataflowScope(ScheduleTreeScope):
-    node: nodes.EntryNode | FrontendMap | FrontendConsume
+    node: nodes.EntryNode
     state: SDFGState | None = None
 
     def __init__(
@@ -854,39 +784,10 @@ class AssignNode(ScheduleTreeNode):
 
 
 @dataclass
-class ReassignExternalNode(ScheduleTreeNode):
-    """
-    Explicit reassignment of an external Python binding captured via
-    ``global`` or ``nonlocal``.
-    """
-
-    name: str
-    value: CodeBlock
-    scope: Literal["global", "nonlocal"]
-
-    def as_string(self, indent: int = 0):
-        return indent * INDENTATION + f"reassign_external {self.scope} {self.name} = {self.value.as_string}"
-
-
-@dataclass
-class StatementNode(ScheduleTreeNode):
-    """
-    Opaque statement node used by source frontends when a statement has not yet
-    been lowered into a more structured dataflow node.
-    """
-
-    code: CodeBlock
-
-    def as_string(self, indent: int = 0):
-        return indent * INDENTATION + f"stmt {self.code.as_string}"
-
-
-@dataclass
 class PythonCallbackNode(ContainerAccessNode):
     """
     Python code that cannot be represented in the dataflow model and must be
-    executed via native Python callback at runtime. Distinct from StatementNode
-    in that it explicitly marks code as never lowerable.
+    executed via native Python callback at runtime.
 
     The code is the body of a function. The names it uses are its parameters and results, so that they do not depend on
     the names of the containers.
@@ -966,29 +867,6 @@ class PythonCallbackNode(ContainerAccessNode):
 
 
 @dataclass
-class RaiseNode(ScheduleTreeNode):
-    """
-    Explicit raise statement emitted by source frontends when the exception
-    shape is known well enough to remain compilable.
-    """
-
-    exception_type: CodeBlock | None = None
-    args: list[CodeBlock] = field(default_factory=list)
-    kwargs: dict[str, CodeBlock] = field(default_factory=dict)
-
-    def as_string(self, indent: int = 0):
-        if self.exception_type is None:
-            return indent * INDENTATION + "raise"
-
-        call_args = [argument.as_string for argument in self.args]
-        call_args.extend(f"{name}={value.as_string}" for name, value in self.kwargs.items())
-        rendered = self.exception_type.as_string
-        if call_args:
-            rendered = f"{rendered}({', '.join(call_args)})"
-        return indent * INDENTATION + f"raise {rendered}"
-
-
-@dataclass
 class ReturnNode(ContainerAccessNode):
     """
     Explicit return node used by source frontends before lowering returns to a
@@ -1020,7 +898,7 @@ class LoopScope(ControlFlowScope):
     General loop scope (representing a loop region).
     """
 
-    loop: LoopRegion | FrontendLoop
+    loop: LoopRegion
 
     def __init__(
         self, *, loop: LoopRegion, children: list[ScheduleTreeNode], parent: ScheduleTreeScope | None = None
@@ -1332,13 +1210,8 @@ class MapScope(DataflowScope):
         super().__init__(node=node, state=state, children=children, parent=parent)
 
     def as_string(self, indent: int = 0):
-        if isinstance(self.node, FrontendMap):
-            rangestr = ", ".join(_format_frontend_range(start, stop, step) for start, stop, step in self.node.ranges)
-            params = ", ".join(self.node.params)
-        else:
-            rangestr = ", ".join(subsets.Range.dim_to_string(d) for d in self.node.map.range)
-            params = ", ".join(self.node.map.params)
-        result = indent * INDENTATION + f"map {params} in [{rangestr}]:\n"
+        rangestr = ", ".join(subsets.Range.dim_to_string(d) for d in self.node.map.range)
+        result = indent * INDENTATION + f"map {', '.join(self.node.map.params)} in [{rangestr}]:\n"
         return result + super().as_string(indent)
 
     def input_memlets(
@@ -1381,7 +1254,7 @@ class ConsumeScope(DataflowScope):
         super().__init__(node=node, state=state, children=children, parent=parent)
 
     def as_string(self, indent: int = 0):
-        consume = self.node if isinstance(self.node, FrontendConsume) else self.node.consume
+        consume = self.node.consume
         # The condition is a stop condition; without one, consumption ends at quiescence
         cond = "quiescence" if consume.condition is None else consume.condition.as_string
         result = indent * INDENTATION + f"consume (PE {consume.pe_index} out of {consume.num_pes}) until {cond}:\n"
@@ -1398,7 +1271,7 @@ def _accesses_stream(memlets: Iterable[Memlet], root: ScheduleTreeRoot) -> bool:
 
 @dataclass
 class TaskletNode(ScheduleTreeNode):
-    node: nodes.Tasklet | FrontendTasklet
+    node: nodes.Tasklet
     in_memlets: dict[str, Memlet]
     out_memlets: dict[str, Memlet]
 
@@ -1438,7 +1311,7 @@ class TaskletNode(ScheduleTreeNode):
 
 @dataclass
 class LibraryCall(ScheduleTreeNode):
-    node: nodes.LibraryNode | FrontendLibrary
+    node: nodes.LibraryNode
     in_memlets: dict[str, Memlet] | set[Memlet]
     out_memlets: dict[str, Memlet] | set[Memlet]
 
@@ -1471,16 +1344,12 @@ class LibraryCall(ScheduleTreeNode):
             out_memlets = ", ".join(f"{v}" for v in self.out_memlets)
         else:
             out_memlets = ", ".join(f"{v}" for v in self.out_memlets.values())
-        if isinstance(self.node, FrontendLibrary):
-            libname = self.node.name
-            own_properties = ", ".join(f"{k}={v}" for k, v in self.node.properties.items())
-        else:
-            libname = type(self.node).__name__
-            own_properties = ", ".join(
-                f"{k}={getattr(self.node, k)}"
-                for k, v in self.node.__properties__.items()
-                if v.owner not in {nodes.Node, nodes.CodeNode, nodes.LibraryNode}
-            )
+        libname = type(self.node).__name__
+        own_properties = ", ".join(
+            f"{k}={getattr(self.node, k)}"
+            for k, v in self.node.__properties__.items()
+            if v.owner not in {nodes.Node, nodes.CodeNode, nodes.LibraryNode}
+        )
         call = f"library {libname}[{own_properties}]({in_memlets})"
         if not out_memlets:
             return indent * INDENTATION + call

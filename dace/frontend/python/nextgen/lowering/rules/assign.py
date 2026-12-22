@@ -564,15 +564,10 @@ def _lower_member_assign(
     whole — the assignment re-points the member (a :class:`RefSetNode`),
     matching SDFG reference semantics. Any other existing member is embedded
     STORAGE, so assigning to it writes into that storage (``B.sum = tmp`` is a
-    write of ``tmp`` into the member's element, ``B.y = A.y`` a copy) — the
-    same treatment a newly created member gets below. Re-POINTING a
-    non-reference member is what has no dataflow equivalent, and a value that
-    does not fit its storage surfaces as a feature gap from the computation
-    path. A member that does not exist yet on a
-    :class:`~dace.data.PythonClass` base is created dynamically (mirroring
-    the classic frontend's ``_ensure_pythonclass_member``, see
-    :func:`_create_pythonclass_member`); attributes that are neither an
-    existing member nor a creatable one are a feature gap.
+    write of ``tmp`` into the member's element, ``B.y = A.y`` a copy).
+    Re-POINTING a non-reference member is what has no dataflow equivalent, and
+    a value that does not fit its storage surfaces as a feature gap from the
+    computation path. Attributes that are not a member are a feature gap.
     """
     label = astutils.unparse(target)
     access = resolve_access(target, state)
@@ -583,15 +578,8 @@ def _lower_member_assign(
         _lower_reference_set(label, (access.container, access.descriptor), value, inferred, statement, state)
         return
 
-    created = _create_pythonclass_member(target, inferred, state)
-    if created is None:
-        _reject_new_object_field(target, label, statement, state)
-        raise state.context.unsupported(f'Assignment to unsupported attribute "{label}"', statement, "structure-member")
-    path, member_descriptor = created
-    if isinstance(member_descriptor, data.Reference):
-        _lower_reference_set(label, (path, member_descriptor), value, inferred, statement, state)
-        return
-    dispatch.lower_computation(DataAccess.whole(path, member_descriptor), value, statement, state)
+    _reject_new_object_field(target, label, statement, state)
+    raise state.context.unsupported(f'Assignment to unsupported attribute "{label}"', statement, "structure-member")
 
 
 def _reject_new_object_field(target: ast.Attribute, label: str, statement: ast.stmt, state: LoweringState) -> None:
@@ -625,57 +613,6 @@ def _reject_new_object_field(target: ast.Attribute, label: str, statement: ast.s
         f"storage and the assignment would not be visible to the caller. Initialize the field "
         f"before calling (e.g. in __init__).",
     )
-
-
-def _create_pythonclass_member(
-    target: ast.Attribute, inferred: Inferred, state: LoweringState
-) -> tuple[str, data.Data] | None:
-    """
-    Dynamically create a new field on a :class:`~dace.data.PythonClass`
-    structure, mirroring the classic frontend's dynamic attribute creation
-    (``_ensure_pythonclass_member``): an array-valued assignment creates a
-    :class:`~dace.data.Reference` member (set via :class:`RefSetNode`, a
-    pointer copy on every subsequent assignment); any other value creates a
-    plain member of the value's own type (written by a normal
-    copy/computation). Members are non-transient (their storage belongs to
-    the enclosing object, not an SDFG-scoped temporary). Other structure
-    kinds (plain :class:`~dace.data.Structure`) have a fixed member set and
-    do not support this.
-
-    :return: The (dotted member path, registered descriptor) pair, or None if
-             the target's base is not a name bound to a ``PythonClass`` or the
-             value's descriptor cannot be determined.
-    """
-    if not isinstance(target.value, ast.Name):
-        return None
-    binding = state.context.resolve(target.value.id)
-    if binding is None or binding.kind != "container":
-        return None
-    base_container = binding.container
-    base_descriptor = state.context.containers.get(base_container)
-    if not isinstance(base_descriptor, data.PythonClass):
-        return None
-    member = target.attr
-    if member in base_descriptor.members:
-        return None  # Already a member: the normal resolve_access path handles it
-
-    if inferred.is_data:
-        member_descriptor = (
-            data.Reference.view(inferred.descriptor)
-            if isinstance(inferred.descriptor, data.Array)
-            else copy.deepcopy(inferred.descriptor)
-        )
-    else:
-        dtype = state.inference.dtype_of(inferred)
-        if dtype is None:
-            try:
-                dtype = dtypes.typeclass(type(inferred.value))
-            except (KeyError, TypeError):
-                return None
-        member_descriptor = data.Scalar(dtype)
-    member_descriptor.transient = False
-    base_descriptor.members[member] = member_descriptor
-    return structure_support.structure_member_path(base_container, member), member_descriptor
 
 
 def _reject_unbound_target(target: ast.expr, statement: ast.stmt, state: LoweringState) -> None:

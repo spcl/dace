@@ -121,7 +121,6 @@ def test_dynamic_raise_can_be_ignored():
     with dace.config.set_temporary("frontend", "raise_statements", value="ignore_dynamic"):
         stree = raise_prog.to_schedule_tree()
 
-    assert not any(isinstance(node, tn.RaiseNode) for node in stree.preorder_traversal())
     assert not any(
         isinstance(node, tn.PythonCallbackNode) and node.reason == "raise" for node in stree.preorder_traversal()
     )
@@ -138,7 +137,6 @@ def test_raise_can_be_ignored_entirely():
     with dace.config.set_temporary("frontend", "raise_statements", value="ignore_all"):
         stree = raise_prog.to_schedule_tree()
 
-    assert not any(isinstance(node, tn.RaiseNode) for node in stree.preorder_traversal())
     assert not any(
         isinstance(node, tn.PythonCallbackNode) and node.reason == "raise" for node in stree.preorder_traversal()
     )

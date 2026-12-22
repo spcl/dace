@@ -14,25 +14,8 @@ import sympy
 
 from dace import SDFG, Memlet, SDFGState, data, dtypes, symbolic
 from dace.frontend.common import op_repository as oprepo
-from dace.frontend.python.common import DaceSyntaxError, InvalidOperandTypes, StringLiteral
+from dace.frontend.python.common import DaceSyntaxError, StringLiteral
 from dace.frontend.python.replacements.utils import ProgramVisitor, Shape, Size, sym_type
-
-
-def _normalize_allocator_shape(shape: Shape):
-    if isinstance(shape, Integral) or symbolic.issymbolic(shape):
-        return [shape]
-    if not isinstance(shape, (list, tuple)):
-        return None
-    shape = list(shape)
-    for dimension in shape:
-        if isinstance(dimension, (list, tuple)):
-            # A nested sequence is not a shape in any frontend, and no
-            # descriptor can be built from it. Raised rather than reported as
-            # "cannot infer": that answer sends the allocation to a Python
-            # callback, where the TypeError NumPy raises has no way back across
-            # the callback ABI, so the allocation silently did nothing.
-            raise InvalidOperandTypes(f"Invalid array shape {shape}: dimension {dimension!r} is a sequence, not a size")
-    return shape
 
 
 def infer_array_creation_descriptor(

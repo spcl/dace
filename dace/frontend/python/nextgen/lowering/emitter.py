@@ -3,11 +3,11 @@
 Closed schedule-tree emitter for the next-generation Python frontend.
 
 The emitter is the only way lowering rules add nodes to the tree, and it only
-accepts the *frontend-legal* subset of schedule tree node types. In
-particular, :class:`~dace.sdfg.analysis.schedule_tree.treenodes.StatementNode`
-is not legal: a statement either lowers to a semantic node or becomes a fully
-specified :class:`PythonCallbackNode`. Attempting to emit anything else is an
-immediate frontend bug, not a runtime warning.
+accepts the *frontend-legal* subset of schedule tree node types: a statement
+either lowers to a semantic node or becomes a fully specified
+:class:`~dace.sdfg.analysis.schedule_tree.treenodes.PythonCallbackNode`.
+Attempting to emit anything else is an immediate frontend bug, not a runtime
+warning.
 """
 
 from collections.abc import Iterator, Mapping
@@ -45,9 +45,7 @@ FRONTEND_LEGAL_NODES: frozenset[type[tn.ScheduleTreeNode]] = frozenset(
         tn.BreakNode,
         tn.ContinueNode,
         tn.ReturnNode,
-        tn.RaiseNode,
         tn.PythonCallbackNode,
-        tn.ReassignExternalNode,
         tn.FunctionCallScope,
         tn.NamedRegionScope,
         tn.SDFGCallNode,

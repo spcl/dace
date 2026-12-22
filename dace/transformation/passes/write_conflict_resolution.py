@@ -203,12 +203,6 @@ class ResolveWriteConflicts(ppl.Pass):
         )
 
 
-def enclosing_parallel_params(state: SDFGState, node: nodes.Node) -> set[str]:
-    """The parameters of every parallel scope enclosing a node: map parameters,
-    and a consume scope's processing-element index."""
-    return set(enclosing_parallel_ranges(state, node).keys())
-
-
 def enclosing_parallel_ranges(state: SDFGState, node: nodes.Node) -> dict[str, tuple | None]:
     """
     The parameters of every parallel scope enclosing a node, mapped to the
@@ -395,14 +389,14 @@ def _classify_and_resolve(
     # ANF left behind, possibly with a conflict resolution ALREADY on the write
     # that silently folds a stale value) goes through region composition.
     if resolution is None:
-        combiner = _extract_combiner(state, edge, self_reads)
+        combiner = _extract_combiner(edge, self_reads)
         if combiner is not None:
             _apply_conflict_resolution(state, edge, combiner, self_reads)
             location.reason = f'resolved into conflict resolution "{combiner}"'
             location.resolved = True
             return location
 
-    composed = _compose_region(state, edge, self_reads, data_name)
+    composed = _compose_region(state, edge, self_reads)
     if composed is None:
         location.reason = (
             "the read-modify-write does not reduce to a combiner over the element and a single contribution"
@@ -863,7 +857,7 @@ class ComposedUpdate:
 
 
 def _compose_region(
-    state: SDFGState, edge: MultiConnectorEdge[Memlet], self_reads: list[MultiConnectorEdge[Memlet]], data_name: str
+    state: SDFGState, edge: MultiConnectorEdge[Memlet], self_reads: list[MultiConnectorEdge[Memlet]]
 ) -> ComposedUpdate | None:
     """
     Reduce a whole read-modify-write region to one conflict resolution.
@@ -1172,9 +1166,7 @@ def _keep_inside_scope(state: SDFGState, node: nodes.Node, scope: nodes.EntryNod
     state.add_nedge(scope, node, Memlet())
 
 
-def _extract_combiner(
-    state: SDFGState, edge: MultiConnectorEdge[Memlet], self_reads: list[MultiConnectorEdge[Memlet]]
-) -> str | None:
+def _extract_combiner(edge: MultiConnectorEdge[Memlet], self_reads: list[MultiConnectorEdge[Memlet]]) -> str | None:
     """
     The conflict-resolution lambda equivalent to a read-modify-write, or None
     when the region does not reduce to one.

@@ -826,17 +826,6 @@ class ProgramContext:
         self._member_descriptors[path] = resolved.descriptor
         return resolved.data_name, resolved.descriptor
 
-    def descriptor_of(self, source_name: str, node: ast.AST | None = None) -> data.Data:
-        """
-        Return the descriptor a source-level name currently refers to.
-
-        :raises FrontendError: If the name is not bound to a container.
-        """
-        binding = self.bindings.get(source_name)
-        if binding is None or binding.kind != "container" or binding.container not in self.containers:
-            raise FrontendError(f'Name "{source_name}" is not bound to a data container', self.filename, node)
-        return self.containers[binding.container]
-
     def container_of(self, source_name: str, node: ast.AST | None = None) -> str:
         """
         Return the repository container name a source-level name refers to.

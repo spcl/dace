@@ -488,7 +488,7 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
         calls.lower_nested_call(target, call, callee, statement, state)
         return
     try:
-        if _lower_registry_call(target, call, qualname, callee, statement, state):
+        if _lower_registry_call(target, call, qualname, statement, state):
             return
     except UnsupportedFeatureError as reason:
         fallback_to_callback(statement, state, reason)
@@ -706,7 +706,7 @@ def _promotable_scalar_arguments(call: ast.Call, state: LoweringState) -> list[t
 
 
 def _lower_registry_call(
-    target: ast.expr | None, call: ast.Call, qualname: str, callee: object, statement: ast.stmt, state: LoweringState
+    target: ast.expr | None, call: ast.Call, qualname: str, statement: ast.stmt, state: LoweringState
 ) -> bool:
     """
     Try to lower a call through the descriptor-inference registry and the
@@ -925,24 +925,8 @@ def _fallback_return(statement: ast.Return, state: LoweringState, reason: str) -
 
 def _python_object_operand(value: ast.expr, state: LoweringState) -> str | None:
     """The first operand of a flat expression that is a Python object of unknown type, or None if there is none."""
-    # A pyobject name that only appears as the BASE of a member read whose
-    # member is real data (``holder.data[i]`` on a ``PythonClass``) is not an
-    # operand: the member resolves to an ordinary container, and the object
-    # itself is never read as a value. Flagging it here sent every access to
-    # an analyzable Python object's fields to the interpreter.
-    typed_member_bases = set()
     for node in ast.walk(value):
-        if not isinstance(node, ast.Attribute) or not isinstance(node.value, ast.Name):
-            continue
-        try:
-            access = resolve_access(node, state)
-        except UnsupportedFeatureError:
-            continue
-        if access is not None and not isinstance(access.descriptor.dtype, dtypes.pyobject):
-            typed_member_bases.add(id(node.value))
-
-    for node in ast.walk(value):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and id(node) not in typed_member_bases:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             binding = state.context.resolve(node.id)
             if binding is not None and binding.kind == "container":
                 descriptor = state.context.containers[binding.container]

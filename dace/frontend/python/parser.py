@@ -127,27 +127,6 @@ def _get_cell_contents_or_none(cell):
         return None
 
 
-def _collect_annotation_class_globals(annotation: Any) -> dict[str, type]:
-    result: dict[str, type] = {}
-
-    origin = get_origin(annotation)
-    if origin is not None:
-        for arg in get_args(annotation):
-            result.update(_collect_annotation_class_globals(arg))
-        return result
-
-    if not isinstance(annotation, type):
-        return result
-
-    try:
-        data.Structure.from_class(annotation)
-    except (TypeError, ValueError):
-        return result
-
-    result[annotation.__name__] = annotation
-    return result
-
-
 def _get_locals_and_globals(f):
     """Retrieves a list of local and global variables for the function ``f``.
     This is used to retrieve variables around and defined before  @dace.programs for adding symbols and constants.
@@ -177,14 +156,6 @@ def _get_locals_and_globals(f):
                     )
                 )
             )
-
-    # Python 3.10-3.13 do not expose annotation-only local names through
-    # ``__annotate__``. Recover direct class annotations from resolved
-    # annotations so schedule-tree lowering can still identify PythonClass
-    # promotion candidates.
-    for annotation in getattr(f, "__annotations__", {}).values():
-        for name, value in _collect_annotation_class_globals(annotation).items():
-            result.setdefault(name, value)
 
     return result
 
@@ -268,7 +239,7 @@ def infer_symbols_from_datadescriptor(
     return {str(k)[8:]: v for k, v in result.items()}
 
 
-class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
+class DaceProgram(pycommon.SDFGConvertible):
     """A data-centric program object, obtained by decorating a function with
     ``@dace.program``."""
 
@@ -354,9 +325,6 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
 
         # Cache SDFGs with last used arguments
         self._cache = cached_program.DaceProgramCache(self._eval_closure)
-        self._schedule_tree_cache: dict[cached_program.ProgramCacheKey, tn.ScheduleTreeRoot] = (
-            cached_program.LimitedSizeDict(size_limit=self._cache.size)
-        )
         # These sets fill up after the first parsing of the program and stay
         # the same unless the argument types change
         self.closure_array_keys: set[str] = set()
@@ -457,13 +425,12 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
 
         return sdfg
 
-    def to_schedule_tree(self, *args, use_cache: bool = False, debug: bool = False, **kwargs) -> "tn.ScheduleTreeRoot":
+    def to_schedule_tree(self, *args, debug: bool = False, **kwargs) -> "tn.ScheduleTreeRoot":
         """
         Creates a schedule tree directly from the DaCe Python frontend.
 
         :param args: JIT argument examples.
         :param kwargs: JIT keyword argument examples.
-        :param use_cache: If True, reuses a cached schedule tree when possible.
         :param debug: If True, runs extra verification between frontend passes.
         :return: A schedule-tree root object.
         """
@@ -473,26 +440,8 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
         if self.methodobj is not None:
             self.global_vars[self.objname] = self.methodobj
 
-        cachekey = None
-        if use_cache:
-            argtypes, _, constant_args, specified = self._get_type_annotations(args, kwargs)
-            self.global_vars.update(constant_args)
-
-            cachekey = self._cache.make_key(
-                argtypes, specified, self.closure_array_keys, self.closure_constant_keys, constant_args
-            )
-            if cachekey in self._schedule_tree_cache:
-                return copy.deepcopy(self._schedule_tree_cache[cachekey])
-
-        stree = self._generate_schedule_tree(args, kwargs, debug=debug)
-
-        if use_cache:
-            self._schedule_tree_cache[cachekey] = copy.deepcopy(stree)
-
-        return stree
-
-    def __schedule_tree__(self, *args, **kwargs) -> "tn.ScheduleTreeRoot":
-        return self._generate_schedule_tree(tuple(args), dict(kwargs))
+        parsed_ast, closure, argtypes, removed_args, _, _ = self._preprocess_program(args, kwargs, next_frontend=True)
+        return self._schedule_tree_from_closure(parsed_ast, closure, argtypes, removed_args, debug=debug)
 
     def __sdfg__(self, *args, **kwargs) -> SDFG:
         return self._parse(args, kwargs, simplify=None, save=False, validate=False)
@@ -531,9 +480,6 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
 
     def __sdfg_signature__(self) -> tuple[Sequence[str], Sequence[str]]:
         return self.argnames, self.constant_args
-
-    def __schedule_tree_signature__(self) -> tuple[Sequence[str], Sequence[str]]:
-        return self.__sdfg_signature__()
 
     def __sdfg_closure__(self, reevaluate: dict[str, str] | None = None) -> dict[str, Any]:
         """
@@ -663,9 +609,8 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
 
         def _try_create_datadescriptor(key: str, val: Any) -> data.Data:
             """
-            Tries to create a data descriptor from the given argument. If this fails but the argument has a type
-            annotation, uses the annotation to create the data descriptor instead. This allows users to pass in
-            ``PythonClass`` arguments.
+            Creates a data descriptor from the given argument, or uses the type annotation of the argument if that is
+            not possible, for example if the argument is any Python object.
             """
             try:
                 return create_datadescriptor(val)
@@ -1159,8 +1104,7 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
         self,
         args: tuple[Any],
         kwargs: dict[str, Any],
-        update_program_state: bool = True,
-        preserve_fstrings: bool = False,
+        next_frontend: bool,
     ) -> tuple[preprocessing.PreprocessedAST, "pycommon.SDFGClosure", ArgTypes, set[str], dict[str, Any], set[str]]:
         """
         Runs the shared Python preprocessing stage on this program.
@@ -1170,9 +1114,7 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
 
         :param args: The given arguments to the program.
         :param kwargs: The given keyword arguments to the program.
-        :param update_program_state: If True, records the resolved closure on
-                                     this object.
-        :param preserve_fstrings: If True, f-strings with run-time values are kept in the AST.
+        :param next_frontend: Whether to preprocess the program for the next-generation frontend.
         :return: A 6-tuple of (preprocessed AST, closure, argument types, names
                  of the arguments removed from the signature, extra global
                  variables, names of the specified arguments).
@@ -1234,11 +1176,10 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
             modules,
             resolve_functions=self.resolve_functions,
             default_args=unspecified_default_args.keys(),
-            **(preprocessing.next_frontend_options() if preserve_fstrings else {}),
+            **(preprocessing.next_frontend_options() if next_frontend else {}),
         )
 
-        if update_program_state:
-            self._set_closure(closure, removed_args)
+        self._set_closure(closure, removed_args)
 
         return parsed_ast, closure, argtypes, removed_args, gvars, specified
 
@@ -1295,15 +1236,6 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
             debug=debug,
         )
 
-    def _generate_schedule_tree(
-        self, args: tuple[Any], kwargs: dict[str, Any], *, debug: bool = False, update_program_state: bool = True
-    ) -> "tn.ScheduleTreeRoot":
-        """Generates a schedule tree directly from the preprocessed frontend AST."""
-        parsed_ast, closure, argtypes, removed_args, _, _ = self._preprocess_program(
-            args, kwargs, update_program_state=update_program_state, preserve_fstrings=True
-        )
-        return self._schedule_tree_from_closure(parsed_ast, closure, argtypes, removed_args, debug=debug)
-
     def _generate_pdp(
         self, args: tuple[Any], kwargs: dict[str, Any], simplify: bool | None = None
     ) -> tuple[SDFG, bool]:
@@ -1317,7 +1249,7 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
                  from cache).
         """
         parsed_ast, closure, argtypes, removed_args, gvars, specified = self._preprocess_program(
-            args, kwargs, preserve_fstrings=Config.get_bool("frontend", "use_nextgen")
+            args, kwargs, next_frontend=Config.get_bool("frontend", "use_nextgen")
         )
 
         # If recreate flag is False, check and load from cache

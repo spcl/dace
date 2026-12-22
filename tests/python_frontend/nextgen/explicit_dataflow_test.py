@@ -46,7 +46,6 @@ def test_with_tasklet_in_map():
     # Memlet statements are stripped from the tasklet code
     assert "<<" not in tasklet.node.code.as_string
     assert ">>" not in tasklet.node.code.as_string
-    assert not _nodes_of_type(tree, tn.StatementNode)
     assert not _nodes_of_type(tree, tn.PythonCallbackNode)
 
 
@@ -173,7 +172,6 @@ def test_bare_call_falls_back_to_callback():
     callbacks = _nodes_of_type(tree, tn.PythonCallbackNode)
     assert len(callbacks) == 1
     assert callbacks[0].reason
-    assert not _nodes_of_type(tree, tn.StatementNode)
 
 
 def test_local_name_tasklet_not_hijacked():

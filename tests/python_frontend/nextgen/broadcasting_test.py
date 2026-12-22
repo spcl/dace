@@ -94,7 +94,6 @@ def test_operand_rank_exceeds_target_falls_back():
     callbacks = _nodes_of_type(tree, tn.PythonCallbackNode)
     assert len(callbacks) == 1
     assert not _nodes_of_type(tree, tn.MapScope)
-    assert not _nodes_of_type(tree, tn.StatementNode)
 
 
 if __name__ == "__main__":

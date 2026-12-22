@@ -81,7 +81,7 @@ def emit_computation(
     """
     value = replace_boolean_inversion(value, state)
     code, operands = substitute_data_operands(value, state)
-    code = _cast_operands(code, value, operands, state)
+    code = _cast_operands(code, value, state)
     emit_elementwise(target, code, operands, statement, state, wcr=wcr)
 
 
@@ -139,7 +139,7 @@ def operand_casts(operand_values: list, operator: str | None) -> list[str | None
     return list(casting)
 
 
-def _cast_operands(code: str, value: ast.expr, operands: list[tuple[str, DataAccess]], state: LoweringState) -> str:
+def _cast_operands(code: str, value: ast.expr, state: LoweringState) -> str:
     """
     Apply :func:`operand_casts` to the tasklet code of a binary operator.
 
@@ -279,7 +279,7 @@ def emit_cast(
     emit_elementwise(target, f"{function}({inferred.value})", [], statement, state)
 
 
-def _staged_scalar(access: DataAccess, statement: ast.stmt, state: LoweringState) -> DataAccess:
+def _staged_scalar(access: DataAccess, state: LoweringState) -> DataAccess:
     """
     Read a loop-invariant single element of an ARRAY into a scalar first.
 
@@ -299,7 +299,6 @@ def _staged_scalar(access: DataAccess, statement: ast.stmt, state: LoweringState
     construction here.
 
     :param access: The operand access.
-    :param statement: The source statement, for the label.
     :param state: The active lowering state.
     :return: The access to read the operand through.
     """
@@ -358,7 +357,7 @@ def emit_elementwise(
         return
 
     # Array result: elementwise map over the dimensions that actually iterate
-    operands = [(connector, _staged_scalar(access, statement, state)) for connector, access in operands]
+    operands = [(connector, _staged_scalar(access, state)) for connector, access in operands]
     if wcr is None:
         operands = [(connector, overlap.read_before_write(access, target, state)) for connector, access in operands]
     ranges = {param: (0, size - 1, 1) for param, size in iterating}
@@ -367,8 +366,8 @@ def emit_elementwise(
         if access.indirect or access.is_scalar_access:
             in_memlets[connector] = Memlet(data=access.container, subset=access.subset)
         else:
-            in_memlets[connector] = Memlet(data=access.container, subset=indexed_subset(access, params, result_shape))
-    out_memlets = {"__out": Memlet(data=target.container, subset=indexed_subset(target, params, result_shape), wcr=wcr)}
+            in_memlets[connector] = Memlet(data=access.container, subset=indexed_subset(access, params))
+    out_memlets = {"__out": Memlet(data=target.container, subset=indexed_subset(target, params), wcr=wcr)}
     state.emitter.emit_mapped_tasklet(
         f"assign_{line}",
         ranges,

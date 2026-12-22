@@ -756,7 +756,7 @@ def _index_shape(
         descriptor = _index_descriptor(index, context, index_types)
         if descriptor is not None:
             return descriptor.shape
-        static = _static_index_sequence(index, context, inference, node)
+        static = _static_index_sequence(index, context, inference)
         if static is not None:
             return static.shape
         raise context.unsupported(f'Index array "{index}" is not a known container', node, "advanced-indexing")
@@ -802,7 +802,7 @@ def _index_container(index: Any, dimension: int, container: str, context, infere
         # A literal index sequence in the subscript (``A[:, (1, 2, 3)]``) is
         # hoisted by ANF into a name bound to a compile-time Python sequence,
         # so the parser reports the temporary's *name* rather than the values.
-        literal = _static_index_sequence(index, context, inference, node)
+        literal = _static_index_sequence(index, context, inference)
         if literal is None:
             raise context.unsupported(f'Index array "{index}" is not a known container', node, "advanced-indexing")
         return _constant_index_container(literal, dimension, container, context)
@@ -817,7 +817,7 @@ def _constant_index_container(literal: numpy.ndarray, dimension: int, container:
     return context.add_constant_container(f"__ind{dimension}_{container}", descriptor, literal)
 
 
-def _static_index_sequence(name: str, context, inference, node: ast.expr) -> numpy.ndarray | None:
+def _static_index_sequence(name: str, context, inference) -> numpy.ndarray | None:
     """The constant array behind a name bound to a compile-time Python
     sequence, or None if the name is not such a binding."""
     binding = context.resolve(name)

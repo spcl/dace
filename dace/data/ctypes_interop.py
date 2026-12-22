@@ -101,7 +101,7 @@ def make_ctypes_argument(
         )
     elif (
         not isinstance(argtype, (Array, Structure))
-        and not isinstance(argtype.dtype, dtypes.callback)
+        and not isinstance(argtype.dtype, (dtypes.callback, dtypes.pyobject))
         and not isinstance(arg, (argtype.dtype.type, sp.Basic))
         and not (isinstance(arg, symbolic.symbol) and arg.dtype == argtype.dtype)
     ):
@@ -151,8 +151,8 @@ def make_ctypes_argument(
     except TypeError as ex:
         raise TypeError(f'Invalid type for scalar argument "{a}": {ex}')
 
-    # Map the ctypes argument back to the original Python object
-    if argument_to_pyobject is not None:
+    # Map the ctypes argument back to the original Python object. Handles of objects refer to the object themselves
+    if argument_to_pyobject is not None and not isinstance(result, ctypes.py_object):
         try:
             addr = result.value
         except AttributeError:

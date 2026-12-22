@@ -36,9 +36,6 @@ ABSTRACT_NODE_TYPES = {
     tn.DataflowScope,
 }
 
-#: Node types that frontends may use in an intermediate tree, but must lower before the conversion to an SDFG
-FRONTEND_INTERNAL_NODE_TYPES = {tn.StatementNode, tn.RaiseNode, tn.ReassignExternalNode}
-
 
 def _write_tasklet(state: dace.SDFGState, value: str, memlet: str) -> None:
     """
@@ -373,9 +370,7 @@ def _concrete_node_types() -> set[type[tn.ScheduleTreeNode]]:
     return {
         cls
         for cls in vars(tn).values()
-        if isinstance(cls, type)
-        and issubclass(cls, tn.ScheduleTreeNode)
-        and cls not in ABSTRACT_NODE_TYPES | FRONTEND_INTERNAL_NODE_TYPES
+        if isinstance(cls, type) and issubclass(cls, tn.ScheduleTreeNode) and cls not in ABSTRACT_NODE_TYPES
     }
 
 

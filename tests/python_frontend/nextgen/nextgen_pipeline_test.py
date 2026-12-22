@@ -134,7 +134,6 @@ def test_lower_copy():
     assert len(copies) == 1
     assert copies[0].target == "B"
     assert copies[0].memlet.data == "A"
-    assert not _nodes_of_type(tree, tn.StatementNode)
 
 
 def test_lower_elementwise():
@@ -151,7 +150,6 @@ def test_lower_elementwise():
     tasklet = tasklets[0]
     assert set(tasklet.in_memlets.keys()) == {"__in0", "__in1"}
     assert tasklet.out_memlets["__out"].data == "C"
-    assert not _nodes_of_type(tree, tn.StatementNode)
 
 
 def test_lower_scalar_accumulation_loop():
@@ -172,7 +170,6 @@ def test_lower_scalar_accumulation_loop():
     returns = _nodes_of_type(tree, tn.ReturnNode)
     assert len(returns) == 1
     assert returns[0].values and returns[0].values[0].startswith("__return")
-    assert not _nodes_of_type(tree, tn.StatementNode)
 
 
 def test_lower_if_else():
@@ -189,7 +186,6 @@ def test_lower_if_else():
     else_scopes = _nodes_of_type(tree, tn.ElseScope)
     assert len(if_scopes) == 1
     assert len(else_scopes) == 1
-    assert not _nodes_of_type(tree, tn.StatementNode)
 
 
 def test_lower_dace_map():
@@ -203,7 +199,6 @@ def test_lower_dace_map():
     maps = _nodes_of_type(tree, tn.MapScope)
     assert len(maps) == 1
     assert maps[0].node.map.params == ["i"]
-    assert not _nodes_of_type(tree, tn.StatementNode)
 
 
 def test_lower_return_expression():
@@ -217,7 +212,6 @@ def test_lower_return_expression():
     assert len(returns) == 1
     assert "__return" in tree.containers
     assert tree.containers["__return"].transient is False
-    assert not _nodes_of_type(tree, tn.StatementNode)
 
 
 def test_lower_view_binding():
@@ -234,7 +228,6 @@ def test_lower_view_binding():
     # The write through the view targets the view container
     tasklets = _nodes_of_type(tree, tn.TaskletNode)
     assert any(t.out_memlets["__out"].data == views[0].target for t in tasklets)
-    assert not _nodes_of_type(tree, tn.StatementNode)
 
 
 def test_opaque_statement_becomes_callback():
@@ -249,16 +242,15 @@ def test_opaque_statement_becomes_callback():
     assert len(callbacks) == 1
     assert "A" in callbacks[0].input_names
     assert callbacks[0].reason
-    assert not _nodes_of_type(tree, tn.StatementNode)
 
 
-def test_no_statement_nodes_ever():
-    """The frontend-legal contract bans StatementNode emission outright."""
+def test_emitter_rejects_other_nodes():
+    """Rules can only emit the node types that the frontend may produce."""
 
     root = tn.ScheduleTreeRoot(name="test", children=[])
     emitter = TreeEmitter(root)
     with pytest.raises(TreeVerificationError):
-        emitter.emit(tn.StatementNode(code=dace.properties.CodeBlock("pass")))
+        emitter.emit(tn.GotoNode("label"))
 
 
 def test_repository_is_shared_not_cloned():

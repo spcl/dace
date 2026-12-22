@@ -1,15 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Programs that used to trip the non-stree frontend's diagnostics --
-reference assignments, PythonClass containers -- and must lower cleanly
+reference assignments, Python objects as arguments -- and must lower cleanly
 through ``to_sdfg`` and the next-generation frontend.
 """
 
 import numpy as np
 
 import dace
-from dace.frontend.python import nextgen
-from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
 def test_parallel_path_object_attribute_assignment():
@@ -29,27 +27,18 @@ def test_parallel_path_object_attribute_assignment():
     sdfg = prog.to_sdfg(simplify=False)
     assert sdfg is not None
 
-    # The next-gen tree contains no legacy StatementNodes (verified contract)
-    tree = nextgen.parse_program(prog)
-    assert not any(isinstance(node, tn.StatementNode) for node in tree.preorder_traversal())
 
-
-def test_parallel_path_pythonclass_argument():
-
-    class Holder:
-        scalar: dace.float64
-
-    PythonHolder = dace.data.PythonClass.from_class(Holder)
+def test_parallel_path_object_argument():
 
     @dace.program
-    def prog(holder: PythonHolder, A: dace.float64[4], out: dace.float64[4]):
+    def prog(holder: dace.data.Scalar(dace.dtypes.pyobject()), A: dace.float64[4], out: dace.float64[4]):
         holder.new_data = A
         out[:] = holder.new_data[:]
 
     sdfg = prog.to_sdfg(simplify=False)
-    assert sdfg is not None
+    assert isinstance(sdfg.arrays["holder"].dtype, dace.dtypes.pyobject)
 
 
 if __name__ == "__main__":
     test_parallel_path_object_attribute_assignment()
-    test_parallel_path_pythonclass_argument()
+    test_parallel_path_object_argument()

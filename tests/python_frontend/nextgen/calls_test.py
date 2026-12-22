@@ -204,7 +204,6 @@ def test_nonconstant_axis_falls_back():
     tree = nextgen.parse_program(dynamic_axis)
     callbacks = _nodes_of_type(tree, tn.PythonCallbackNode)
     assert len(callbacks) == 1
-    assert not _nodes_of_type(tree, tn.StatementNode)
 
 
 def test_arange():
@@ -234,7 +233,6 @@ def test_unknown_call_falls_back():
     callbacks = _nodes_of_type(tree, tn.PythonCallbackNode)
     assert len(callbacks) == 1
     assert "svd" in callbacks[0].reason or "no lowering" in callbacks[0].reason
-    assert not _nodes_of_type(tree, tn.StatementNode)
 
 
 if __name__ == "__main__":

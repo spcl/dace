@@ -89,11 +89,6 @@ class Replacements:
                 return Replacements._attr_rep[(classname, attr_name)]
         return None
 
-    @staticmethod
-    def has_attribute(attr_name: str) -> bool:
-        """Whether any class has an implementation of an attribute with this name."""
-        return any(name == attr_name for _, name in Replacements._attr_rep)
-
 
 #: Marker separating a data-descriptor classname from an attribute name in a
 #: :class:`~dace.sdfg.analysis.schedule_tree.treenodes.ReplacementCallNode`
