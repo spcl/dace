@@ -29,7 +29,7 @@ def largest(name: str, size: str) -> sympy.Expr:
 
 def test_relations_with_other_names_are_solved_once() -> None:
     symbolic_facts.solve.cache_clear()
-    symbolic_facts.solve_named.cache_clear()
+    symbolic_facts.solve_question.cache_clear()
     with mock.patch.object(
         symbolic_facts, "eliminate", autospec=True, side_effect=symbolic_facts.eliminate
     ) as eliminate:
