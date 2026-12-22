@@ -12,7 +12,7 @@ Briefly, it works by parsing the Python AST, preprocessing it into a more suitab
 There are two versions of the frontend, which share the preprocessing step and the implementations of library functions.
 :doc:`pipeline` describes the default one. The classic frontend, which creates the SDFG directly from the AST and is
 described in :doc:`parsing`, is available until DaCe 2.1 by setting the :ref:`configuration entry <config>`
-``frontend.use_nextgen`` to ``False``.
+``frontend.use_nextgen`` to ``False``. :doc:`differences` lists the programs in which their results differ.
 
 The process of the classic frontend is summarized in the following diagram:
 
@@ -34,3 +34,4 @@ capabilities DaCe provides by default.
     preprocessing
     pysupport
     npsupport
+    differences

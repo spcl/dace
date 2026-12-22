@@ -15,7 +15,7 @@ Scope
 
 This document describes how the Python frontend works internally, for developers who want to fix or extend it. The code
 is in :mod:`dace.frontend.python.nextgen`. If the :ref:`configuration entry <config>` ``frontend.use_nextgen`` is set
-to ``False``, the classic frontend is used instead (see :doc:`parsing`).
+to ``False``, the classic frontend is used instead (see :doc:`parsing` and :doc:`differences`).
 
 After :doc:`preprocessing <preprocessing>`, which both frontends share, a program goes through four stages. Each of them
 has one task and a result that can be checked:
