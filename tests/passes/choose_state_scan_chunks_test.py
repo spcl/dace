@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.libraries.standard.nodes.state_scan import StateScan
+from dace.libraries.standard.nodes.state_scan import StateScan, StateScanKind
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.choose_state_scan_chunks import capped, machine_chunks
 from dace.transformation.passes.finalize.finalize import finalize_for_target
@@ -58,6 +58,18 @@ def test_the_chunk_count_keeps_the_dtype_of_the_extent_it_reads():
         state = trans[state, symbol]
         want[state] += 1
     np.testing.assert_array_equal(counts, want)
+
+
+# Reproducer: 200000 iterations over 256 states were cut into 512 chunks of 391 on 128 cores. Runs of a random automaton of
+# 256 states meet after up to 2000 iterations, so the speculation failed: 1.7 times the loop's time on 4 threads
+@pytest.mark.parametrize(("states", "longest"), [(4, 391), (16, 391), (256, 2000)])
+def test_a_chunk_is_long_enough_for_the_runs_of_a_large_automaton_to_meet(states, longest):
+    node = StateScan("dfa")
+    node.kind, node.begin, node.end, node.count = StateScanKind.FINITE, 0, N, NS
+
+    chunks = int(capped(node, 512).subs({N: 200000, NS: states}))
+
+    assert -(-200000 // chunks) >= longest
 
 
 # Reproducer: another test module's int32 ``N`` (a module-level ``dace.symbol("N")``) came back from SymPy's construction

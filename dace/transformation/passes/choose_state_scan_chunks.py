@@ -5,8 +5,8 @@ for the target like an OpenMP schedule.
 
 A scan's chunks run at once, so a scan fills the machine only with enough of them: on a CPU a few per core (the
 ``ITERATIONS_PER_THREAD`` the parallel axes decision asks of a map), on a GPU one per resident thread. A chunk
-still needs enough iterations for its run to dwarf its fix-up and its share of the compose, and the table form a
-FINITE scan falls back on holds ``chunks * count`` states, so the count is capped by both.
+still needs enough iterations for its run to meet the one that corrects it and to dwarf its fix-up and its share of the
+compose, and the table form a FINITE scan falls back on holds ``chunks * count`` states, so the count is capped by both.
 """
 
 from typing import Any
@@ -25,6 +25,9 @@ from dace.transformation.passes.gpu_specialization.resident_blocks import device
 
 #: Fewest iterations a chunk is cut to.
 MIN_CHUNK_ITERATIONS = 256
+#: Fewest iterations per state a chunk of a FINITE scan is cut to on a CPU: runs from two states of a random automaton
+#: meet after about ``count`` iterations, and a chunk that ends before its runs meet moves the next one's start.
+MEETING_ITERATIONS_PER_STATE = 8
 #: Most entries of a FINITE scan's fallback tables (``chunks * count``).
 MAX_TABLE_ENTRIES = 1 << 24
 
@@ -41,14 +44,18 @@ def machine_chunks(device: dtypes.DeviceType) -> int | None:
         return None
 
 
-def capped(node: StateScan, target: int):
-    """``target`` chunks, at most one per :data:`MIN_CHUNK_ITERATIONS` and within :data:`MAX_TABLE_ENTRIES`, and at
-    least two: the fix-up maps run over the chunks after the first."""
+def capped(node: StateScan, target: int, device: dtypes.DeviceType = dtypes.DeviceType.CPU):
+    """``target`` chunks, at most one per :data:`MIN_CHUNK_ITERATIONS` (on a CPU also
+    :data:`MEETING_ITERATIONS_PER_STATE` per state) and within :data:`MAX_TABLE_ENTRIES`, and at least two: the fix-up
+    maps run over the chunks after the first."""
     # from the node's own expressions, not their text: a symbol re-parsed from a name loses its dtype
     span = symbolic.pystr_to_symbolic(node.end) - symbolic.pystr_to_symbolic(node.begin)
     bound = symbolic.int_ceil(span, MIN_CHUNK_ITERATIONS)
     if node.kind is StateScanKind.FINITE:
-        bound = sympy.Min(bound, symbolic.py_floor(MAX_TABLE_ENTRIES, symbolic.pystr_to_symbolic(node.count)))
+        count = symbolic.pystr_to_symbolic(node.count)
+        if device == dtypes.DeviceType.CPU:
+            bound = sympy.Min(bound, symbolic.int_ceil(span, MEETING_ITERATIONS_PER_STATE * count))
+        bound = sympy.Min(bound, symbolic.py_floor(MAX_TABLE_ENTRIES, count))
     chunks = sympy.Min(target, sympy.Max(2, bound))
     # SymPy's construction cache can hand back an equal expression over a same-named symbol of another dtype: put the
     # node's own instances back (``xreplace``; ``subs`` sees the two as equal and keeps the stale one)
@@ -131,7 +138,7 @@ class ChooseStateScanChunks(ppl.Pass):
             target = targets[device]
             if target is None:
                 continue
-            node.chunks = capped(node, target)
+            node.chunks = capped(node, target, device)
             chosen += 1
         if refused:
             for owner in list(sdfg.all_sdfgs_recursive()):
