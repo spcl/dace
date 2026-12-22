@@ -88,7 +88,7 @@ def writes_scanned_segments(state: SDFGState, entry: nodes.MapEntry) -> bool:
             scans = [writer for writer, e in array_facts.write_edges(sdfg, name) if isinstance(e.src, Scan)]
             ranks[name] = bool(scans) and not (
                 any(
-                    fact.kind is symbolic.PremiseKind.ORDER and fact.width != 0
+                    fact.kind is symbolic.FactKind.ORDER and fact.width != 0
                     for fact in array_facts.facts_at(sdfg, state, [name])
                 )
                 # The scan may share the state of the map that reads it
@@ -109,6 +109,10 @@ def writes_scanned_segments(state: SDFGState, entry: nodes.MapEntry) -> bool:
             for inner in nested
             for edge in inner.all_interstate_edges()
             for name, value in edge.data.assignments.items()
+        ] + [
+            (name, {str(s) for s in symbolic.pystr_to_symbolic(value).free_symbols})
+            for inner in nested[1:]
+            for name, value in inner.parent_nsdfg_node.symbol_mapping.items()
         ]
         # An inner counter adds its own rank to the outer one's: every symbol assigned from an offset is one
         offsets: set[str] = set()
