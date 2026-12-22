@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The find-first row: an early-exit loop becomes FindFirst, a loop below the hit and the effect once."""
 
 import numpy as np
@@ -8,6 +9,7 @@ import dace
 from dace.libraries.standard.nodes.find_first import FindFirst
 from dace.sdfg.state import BreakBlock, LoopRegion
 from dace.transformation.passes.canonicalize.idiom_recognition.find_first import LiftFindFirst
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N", dace.int64)
 
@@ -146,12 +148,32 @@ def test_a_test_dividing_by_data_is_refused():
     assert result is None and has_break(sdfg) and not find_firsts(sdfg)
 
 
+@dace.program
+def scalar_written_twice(a: dace.float64[N], b: dace.float64[N], idx: dace.int64[1]):
+    idx[0] = -1
+    for i in range(N):
+        t = a[i]
+        t = b[i]
+        if t > 3.0:
+            idx[0] = i
+            break
+
+
+def test_a_guard_scalar_written_twice_is_not_resolved_to_its_first_source():
+    """The test reads ``b[i]``, the second write of ``t``: reading the first (``a[i]``) finds index 0."""
+    sdfg = scalar_written_twice.to_sdfg(simplify=False)
+    sdfg.name = "lift_ff_scalar_written_twice"
+    canonicalize(sdfg)
+    a, b, idx = np.arange(16) + 8.0, np.arange(16) * 1.0, np.zeros(1, np.int64)
+    sdfg(a=a, b=b, idx=idx, N=16)
+    assert idx[0] == 4
+
+
 @pytest.mark.parametrize("program", [body_then_break, break_then_body])
 def test_the_chunked_search_stays_parallel_inside_its_chunk_loop(program):
     """Canonicalize lifts the break from the unsimplified frontend graph, whose guard reads its condition through
     a preparation region (TSVC ``s481``), and the chunk loop hands the search a chunk of work per entry: the CPU
     tail must not serialize it."""
-    from dace.transformation.passes.canonicalize.pipeline import canonicalize
     from dace.transformation.passes.finalize.finalize import finalize_for_target
 
     sdfg = program.to_sdfg(simplify=False)
@@ -450,6 +472,7 @@ def test_pure_expansion_still_declares_a_symbol_only_the_descriptor_names():
 
 
 if __name__ == "__main__":
+    test_a_guard_scalar_written_twice_is_not_resolved_to_its_first_source()
     test_capture_finds_the_first_hit_and_runs_the_effect_once(17)
     test_capture_finds_the_first_hit_and_runs_the_effect_once(0)
     test_capture_finds_the_first_hit_and_runs_the_effect_once(None)

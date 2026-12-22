@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A guarded product of gathered blocks in a loop nest becomes ONE gathered ``BatchedMatMul`` on the GPU target."""
 
 import os
@@ -13,7 +14,11 @@ import pytest
 
 import dace
 from dace.libraries.blas.nodes.batched_matmul import BATCH_INDEX, BatchedMatMul
+from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.blas.nodes.matmul import MatMul
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import batch_gathered_products
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
@@ -304,6 +309,67 @@ def test_chained_dominating_guard_bindings_are_batched():
     sdfg.validate()
 
 
+def scaled_products(name: str, wired: str, coefficient=1) -> dace.SDFG:
+    """``if index[i] >= 0: C[i] = coefficient * wired * (pool[index[i]] @ W)`` with ``wired`` on ``_alpha``."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("index", [5], dace.int64)
+    sdfg.add_array("pool", [5, 3, 3], dace.float64)
+    sdfg.add_array("W", [3, 3], dace.float64)
+    sdfg.add_array("C", [5, 3, 3], dace.float64)
+    sdfg.add_array("scales", [5], dace.float64)
+    sdfg.add_scalar("moving", dace.float64, transient=True)
+    sdfg.add_transient("product", [3, 3], dace.float64)
+    loop = LoopRegion("loop", "i < 5", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    guard = ConditionalBlock("guard")
+    loop.add_node(guard, is_start_block=True)
+    branch = ControlFlowRegion("then", sdfg=sdfg)
+    guard.add_branch(CodeBlock("index[i] >= 0"), branch)
+    bind = branch.add_state("bind", is_start_block=True)
+    sdfg.add_symbol("at", dace.int64)
+    work = branch.add_state("work")
+    branch.add_edge(bind, work, dace.InterstateEdge(assignments={"at": "index[i]"}))
+    node = Gemm("scaled", alpha=dace.symbolic.pystr_to_symbolic(coefficient), beta=0)
+    node.add_coefficient_connector("_alpha")
+    work.add_edge(work.add_read("pool"), None, node, "_a", dace.Memlet("pool[at, 0:3, 0:3]"))
+    work.add_edge(work.add_read("W"), None, node, "_b", dace.Memlet("W[0:3, 0:3]"))
+    scale = work.add_access(wired.split("[")[0])
+    if scale.data == "moving":
+        work.add_nedge(work.add_read("scales"), scale, dace.Memlet("scales[i]"))
+    work.add_edge(scale, None, node, "_alpha", dace.Memlet(wired))
+    product = work.add_access("product")
+    work.add_edge(node, "_c", product, None, dace.Memlet("product[0:3, 0:3]"))
+    work.add_nedge(product, work.add_write("C"), dace.Memlet("product[0:3, 0:3] -> [i, 0:3, 0:3]"))
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize(
+    "case, wired, coefficient, factor, batched",
+    [
+        ("shared", "scales[2]", 1, lambda s, i: s[2], True),
+        ("shared_times_property", "scales[2]", 3, lambda s, i: 3 * s[2], True),
+        ("indexed_by_the_loop", "scales[i]", 1, lambda s, i: s[i], False),
+        ("loaded_in_the_loop", "moving[0]", 1, lambda s, i: s[i], False),
+        ("property_of_the_loop", "scales[2]", "i + 1", lambda s, i: (i + 1) * s[2], False),
+    ],
+)
+def test_a_wired_coefficient_scales_every_product(case, wired, coefficient, factor, batched):
+    sdfg = scaled_products(f"gathered_scaled_{case}", wired, coefficient)
+    batch_gathered_products(sdfg, {})
+    sdfg.validate()
+    assert any(isinstance(n, BatchedMatMul) for n, state in sdfg.all_nodes_recursive()) == batched
+    rng = np.random.default_rng(11)
+    index = np.array([3, -1, 0, 4, 3], dtype=np.int64)
+    pool, W, scales, C = rng.random((5, 3, 3)), rng.random((3, 3)), rng.random(5) + 2.0, np.zeros((5, 3, 3))
+    sdfg(index=index, pool=pool, W=W, scales=scales, C=C)
+    expected = np.zeros_like(C)
+    for i, at in enumerate(index):
+        if at >= 0:
+            expected[i] = factor(scales, i) * (pool[at] @ W)
+    np.testing.assert_allclose(C, expected, rtol=1e-12)
+
+
 @pytest.mark.gpu
 def test_the_gathered_batched_product_matches_numpy():
     """The device run sums each guarded pair's product into its block, as the nest does."""
@@ -338,3 +404,10 @@ if __name__ == "__main__":
     test_a_chained_tail_bound_guard_is_not_batched_and_keeps_its_numerics()
     test_a_carry_in_read_in_the_work_batches_the_product_and_keeps_its_numerics()
     test_chained_dominating_guard_bindings_are_batched()
+    test_a_wired_coefficient_scales_every_product("shared", "scales[2]", 1, lambda s, i: s[2], True)
+    test_a_wired_coefficient_scales_every_product("shared_times_property", "scales[2]", 3, lambda s, i: 3 * s[2], True)
+    test_a_wired_coefficient_scales_every_product("indexed_by_the_loop", "scales[i]", 1, lambda s, i: s[i], False)
+    test_a_wired_coefficient_scales_every_product("loaded_in_the_loop", "moving[0]", 1, lambda s, i: s[i], False)
+    test_a_wired_coefficient_scales_every_product(
+        "property_of_the_loop", "scales[2]", "i + 1", lambda s, i: (i + 1) * s[2], False
+    )

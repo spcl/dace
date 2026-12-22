@@ -8,7 +8,10 @@ import itertools
 import os
 import warnings
 from collections import defaultdict
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
+
+import sympy
 
 from dace import dtypes, subsets, symbolic
 from dace import graphlib as nx
@@ -488,6 +491,42 @@ def _is_negative_index(index: symbolic.SymbolicType | int, offset: symbolic.Symb
     return ((index + offset) < 0) == True
 
 
+def in_branch(state: "dace.sdfg.SDFGState") -> bool:
+    """Whether ``state`` is inside a branch of a conditional, of its own SDFG or of one around it."""
+    # Avoid import loop
+    from dace.sdfg.state import ConditionalBlock
+
+    region = state
+    while region is not None:
+        if isinstance(region.parent_graph, ConditionalBlock):
+            return True
+        region = region.sdfg.parent if region.parent_graph is region.sdfg else region.parent_graph
+    return False
+
+
+def negative_under_facts(
+    state: "dace.sdfg.SDFGState", subset: sbs.Subset, offsets: Any, facts: Callable[[], symbolic.Facts]
+) -> bool:
+    """Whether a symbolic lower bound of ``subset`` in ``state`` is provably negative under the facts: an index never
+    wraps. A proof inside a branch may rest on its condition, and a valid run may never enter the branch (the
+    ``k >= 1`` arm a pass makes for ``c[i - k]``), so nothing in a branch is rejected.
+
+    Only a bound that leads with a minus sign is asked (``-k``, ``3 - i``): the facts cost more than the rest of the
+    validation, and an ascending stencil offset such as ``i - 1`` is the common case.
+    """
+    for low, off in zip(subset.min_element(), offsets):
+        bound = (low.expr if isinstance(low, symbolic.SymExpr) else low) + off
+        if (
+            isinstance(bound, sympy.Expr)
+            and bound.free_symbols
+            and bound.could_extract_minus_sign()
+            and not in_branch(state)
+            and symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, bound, sympy.Integer(0)), facts())
+        ):
+            return True
+    return False
+
+
 @functools.lru_cache(maxsize=16384)
 def _is_out_of_bounds_index(
     index: symbolic.SymbolicType | int, offset: symbolic.SymbolicType | int, size: symbolic.SymbolicType | int
@@ -691,6 +730,7 @@ def validate_state(
     from dace.sdfg import nodes as nd
     from dace.sdfg import utils as sdutil
     from dace.sdfg.scope import is_devicelevel_gpu, scope_contains_scope
+    from dace.sdfg.state import SymbolResolver
 
     sdfg = sdfg or state.parent
     state_id = state_id if state_id is not None else state.parent_graph.node_id(state)
@@ -705,6 +745,8 @@ def validate_state(
 
     # Hoisted out of the per-edge loop below: the config cannot change mid-validation
     validate_undefs = Config.get_bool("experimental", "validate_undefs")
+    # Facts prove a symbolic subset bound negative; each scope's facts are derived once, on first use
+    resolver = SymbolResolver()
 
     # Reference check
     if id(state) in references:
@@ -1224,7 +1266,14 @@ def validate_state(
                     )
 
                 # Bounds
-                if any(itertools.starmap(_is_negative_index, zip(e.data.subset.min_element(), arr.offset))):  # type: ignore[union-attr]  # Array offset
+                if any(
+                    itertools.starmap(_is_negative_index, zip(e.data.subset.min_element(), arr.offset))  # type: ignore[union-attr]  # Array offset
+                ) or negative_under_facts(
+                    state,
+                    e.data.subset,
+                    arr.offset,  # type: ignore[union-attr]  # Array offset
+                    lambda: resolver.facts_at(state, subset_node),
+                ):
                     # In case of dynamic memlet, only output a warning
                     if e.data.dynamic:
                         warnings.warn(f"Potential negative out-of-bounds memlet subset: {e}")
@@ -1256,7 +1305,14 @@ def validate_state(
                     )
 
                 # Bounds
-                if any(itertools.starmap(_is_negative_index, zip(e.data.other_subset.min_element(), arr.offset))):  # type: ignore[union-attr]  # Array offset
+                if any(
+                    itertools.starmap(_is_negative_index, zip(e.data.other_subset.min_element(), arr.offset))  # type: ignore[union-attr]  # Array offset
+                ) or negative_under_facts(
+                    state,
+                    e.data.other_subset,
+                    arr.offset,  # type: ignore[union-attr]  # Array offset
+                    lambda: resolver.facts_at(state, other_subset_node),
+                ):
                     if e.data.dynamic:
                         warnings.warn(f"Potential negative out-of-bounds memlet other_subset: {e}")
                     else:

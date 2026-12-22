@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``InlineSDFG`` names an inlined transient apart from the connectors of the parent's code nodes, which validation
 forbids data to share (an expanded copy's tasklet reads ``_cpy_in``, and so is named every copy nest's local view)."""
 
@@ -8,10 +9,102 @@ import pytest
 import dace
 from dace.libraries.standard.nodes import CopyLibraryNode
 from dace.transformation.interstate import InlineSDFG
-from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
+from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG, tasklet_connector_names
 
 #: The connector names of an expanded copy's tasklet, which every copy nest also gives its local views.
 CPY_IN, CPY_OUT = CopyLibraryNode.INPUT_CONNECTOR_NAME, CopyLibraryNode.OUTPUT_CONNECTOR_NAME
+
+
+N = 8
+
+
+@dace.program
+def follow(table: dace.int64[N], positions: dace.int64[N], out: dace.int64[N]):
+    for i in range(N):
+        nxt = positions[i]
+        if nxt > 3:
+            out[i] = table[nxt]
+        else:
+            out[i] = table[nxt + 1]
+
+
+@dace.program
+def follow_beside_a_nxt_connector(
+    table: dace.int64[N], positions: dace.int64[N], out: dace.int64[N], first: dace.int64[1]
+):
+    with dace.tasklet:
+        nxt << positions[0]
+        o >> first[0]
+        o = nxt + 1
+    follow(table, positions, out)
+
+
+@dace.program
+def follow_through_a_nxt_connector(table: dace.float64[N], positions: dace.int64[N], out: dace.float64[N]):
+    for i in range(N):
+        nxt_0 = positions[i]
+        if nxt_0 > 3:
+            with dace.tasklet:
+                nxt << table[nxt_0]
+                o >> out[i]
+                o = nxt
+
+
+@dace.program
+def follow_after_a_nxt_symbol(
+    table: dace.float64[N], positions: dace.int64[N], out: dace.float64[N], last: dace.float64[N]
+):
+    for i in range(N):
+        nxt = positions[i]
+        if nxt > 5:
+            last[i] = table[nxt]
+    follow_through_a_nxt_connector(table, positions, out)
+
+
+def simplified_callees(program) -> dace.SDFG:
+    """``program`` with its callees simplified in place, so their locals are symbols when they are inlined."""
+    sdfg = program.to_sdfg(simplify=False)
+    for state in sdfg.states():
+        for node in state.nodes():
+            if isinstance(node, dace.nodes.NestedSDFG):
+                node.sdfg.simplify()
+    return sdfg
+
+
+def test_an_inlined_symbol_is_named_apart_from_a_parent_connector():
+    """The callee's local ``nxt`` is a symbol and the caller holds a tasklet that reads through a connector ``nxt``."""
+    sdfg = simplified_callees(follow_beside_a_nxt_connector)
+    assert sdfg.apply_transformations_repeated(InlineMultistateSDFG) == 1
+    sdfg.validate()
+
+    table, positions = np.arange(10, 10 + N), np.array([3, 0, 7, 4, 1, 6, 2, 5])
+    out, first = np.zeros(N, np.int64), np.zeros(1, np.int64)
+    sdfg(table=table, positions=positions, out=out, first=first)
+    np.testing.assert_array_equal(out, table[np.where(positions > 3, positions, positions + 1)])
+    assert first[0] == positions[0] + 1
+
+
+def test_a_renamed_connector_is_named_apart_from_an_inlined_symbol():
+    """The callee's connector ``nxt`` gives way to the caller's symbol, and ``nxt_0`` is a symbol of the callee."""
+    sdfg = follow_after_a_nxt_symbol.to_sdfg(simplify=False)
+    callee = next(
+        n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG) and "through" in n.sdfg.name
+    )
+    callee.sdfg.simplify()
+    callee.no_inline = True
+    sdfg.simplify()
+    callee = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG))
+    assert "nxt" in sdfg.symbols and "nxt_0" in callee.sdfg.symbols
+    assert "nxt" in tasklet_connector_names(callee.sdfg)
+    callee.no_inline = False
+    assert sdfg.apply_transformations_repeated(InlineMultistateSDFG) == 1
+    sdfg.validate()
+
+    table, positions = np.arange(10.0, 10.0 + N), np.array([3, 0, 7, 4, 1, 6, 2, 5])
+    out, last = np.zeros(N), np.zeros(N)
+    sdfg(table=table, positions=positions, out=out, last=last)
+    np.testing.assert_array_equal(out, np.where(positions > 3, table[positions], 0))
+    np.testing.assert_array_equal(last, np.where(positions > 5, table[positions], 0))
 
 
 def test_a_multistate_inlined_transient_is_named_apart_from_a_parent_connector():

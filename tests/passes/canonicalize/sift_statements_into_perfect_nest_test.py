@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ``sift_imperfect_nests``: sink outer-level statements into the
 inner loop under boundary guards to make an imperfect nest perfect (GPU-only).
 
@@ -25,7 +26,10 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.loop_distribution import DistributeLoops
-from dace.transformation.passes.canonicalize.sift_statements_into_perfect_nest import sift_imperfect_nests
+from dace.transformation.passes.canonicalize.sift_statements_into_perfect_nest import (
+    reloadable,
+    sift_imperfect_nests,
+)
 from tests.cfg_tree import assert_tree_matches_a_reset, spy_on_resets
 
 N = dace.symbol("N")
@@ -515,6 +519,49 @@ def test_inner_loop_whose_body_moves_its_bound_is_refused():
     assert c.tolist() == [1, 1] and b.sum() == 4
 
 
+@dace.program
+def reload_after_write(a: dace.float64[N], b: dace.float64[N, 4], c: dace.float64[N, 4]):
+    for i in range(N):
+        t = a[i]
+        for j in range(4):
+            a[i] = b[i, j]
+            c[i, j] = t
+
+
+@pytest.mark.parametrize("loads_only", [True, False])
+def test_a_load_whose_source_the_inner_loop_writes_is_not_repeated(loads_only):
+    """Reproducer: the sift ran ``t = a[i]`` again in every ``j`` iteration, after ``a[i] = b[i, j]``."""
+    sdfg = reload_after_write.to_sdfg(simplify=True)
+    sdfg.name = f"reload_after_write_{loads_only}"
+    sift_imperfect_nests(sdfg, loads_only=loads_only)
+    rng = np.random.default_rng(0)
+    a, b, c = rng.random(5), rng.random((5, 4)), np.zeros((5, 4))
+    expected = np.repeat(a[:, None], 4, axis=1)
+    sdfg(a=a, b=b, c=c, N=5)
+    assert np.array_equal(c, expected)
+
+
+@pytest.mark.parametrize("shifted", [True, False])
+def test_a_load_repeats_only_when_no_other_load_moves_its_source(shifted):
+    """``t = u; u = a[i]`` run twice gives ``t = a[i]``. ``t = a[i]; u = a[i]`` gives the same scalars."""
+    sdfg = dace.SDFG(f"repeated_loads_{shifted}")
+    sdfg.add_array("a", [N], dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    sdfg.add_scalar("u", dace.float64, transient=True)
+    outer = LoopRegion("outer", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(outer, is_start_block=True)
+    pre = [outer.add_state("first", is_start_block=True), outer.add_state("second")]
+    inner = LoopRegion("inner", "j < 4", "j", "j = 0", "j = j + 1")
+    outer.add_node(inner)
+    outer.add_edge(pre[0], pre[1], dace.InterstateEdge())
+    outer.add_edge(pre[1], inner, dace.InterstateEdge())
+    inner.add_state("body", is_start_block=True)
+    source = dace.Memlet("u[0]") if shifted else dace.Memlet("a[i]")
+    pre[0].add_nedge(pre[0].add_read(source.data), pre[0].add_write("t"), source)
+    pre[1].add_nedge(pre[1].add_read("a"), pre[1].add_write("u"), dace.Memlet("a[i]"))
+    assert reloadable(outer, inner, pre) == (not shifted)
+
+
 if __name__ == "__main__":
     test_pre_only_sift()
     test_post_only_sift()
@@ -535,3 +582,7 @@ if __name__ == "__main__":
     with pytest.MonkeyPatch.context() as patch:
         test_sifting_keeps_the_cfg_list_of_a_fresh_reset(patch)
     test_inner_loop_whose_body_moves_its_bound_is_refused()
+    for only in (True, False):
+        test_a_load_whose_source_the_inner_loop_writes_is_not_repeated(only)
+    for shifted in (True, False):
+        test_a_load_repeats_only_when_no_other_load_moves_its_source(shifted)

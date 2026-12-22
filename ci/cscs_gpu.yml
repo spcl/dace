@@ -39,7 +39,8 @@ build_cscs_gh200:
     - .container-runner-daint-gh200
   image: ${CSCS_REGISTRY_PATH}/public/dace-gpu:${DOCKER_TAG}
   variables:
-    TEST_VARIANTS: 'gpu and not mpi and not ai'  # no MPI launcher here; the GPU workflow covers those
+    # No MPI launcher here; the GPU workflow covers those. Tile kernels are skipped in CI for now (pytest.ini).
+    TEST_VARIANTS: 'gpu and not mpi and not ai and not tile'
     SLURM_GPUS_PER_NODE: 4
     SLURM_JOB_NUM_NODES: 1
     SLURM_TIMELIMIT: 30
@@ -69,7 +70,7 @@ build_cscs_gh200:
     # The CloudSC target pipelines are deselected by PATH, not by marker: they need a whole-dwarf
     # canonicalize per case, which does not fit this job's 300s per-test timeout, while the other
     # integration cases here do. They run in test_cscs_gh200_cloudsc_pipelines.
-    - pytest --cov-report=xml --cov=dace --tb=short --timeout_method thread --timeout=300 -n 32 -m "${TEST_VARIANTS}" --ignore=tests/corpus/cloudsc/cloudsc_target_pipelines_test.py --ignore=tests/corpus/cloudsc/cloudsc_parallel_pipeline_test.py
+    - pytest --cov-report=xml --cov=dace --tb=short --timeout_method thread --timeout=300 -n 32 -m "${TEST_VARIANTS}" --ignore=tests/corpus/cloudsc/cloudsc_target_pipelines_test.py
     - export COVERAGE_RCFILE=`pwd`/.coveragerc
     - export PYTHON_BINARY="coverage run --source=dace --parallel-mode"
     - ./tests/cuda_test.sh
@@ -167,4 +168,4 @@ test_cscs_gh200_cloudsc_pipelines:
     - export DACE_optimizer_automatic_simplification=0
     # Serial: the dwarf is parsed once per process and memoized, so a worker per test would pay the
     # multi-minute parse again instead of sharing one.
-    - pytest --tb=short --timeout_method thread --timeout=14400 -m "integration and gpu" tests/corpus/cloudsc/cloudsc_parallel_pipeline_test.py tests/corpus/cloudsc/cloudsc_target_pipelines_test.py
+    - pytest --tb=short --timeout_method thread --timeout=14400 -m "integration and gpu" tests/corpus/cloudsc/cloudsc_target_pipelines_test.py

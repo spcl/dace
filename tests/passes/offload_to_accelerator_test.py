@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``OffloadToAccelerator`` places a copy where the location CHANGES, not around every kernel.
 
 The shape that exercises it is the guarded one canonicalize emits for a
@@ -12,8 +13,8 @@ sequential arm needs one each way. Those copies belong INSIDE that arm: hoisting
 enclosing region makes every execution pay for a host round-trip that only the fallback needs, and
 that is precisely the cost the old transformation could not avoid.
 
-TSVC ``s171`` is the corpus kernel that canonicalizes to this shape (``a[i * inc] += b[i]``, whose
-parallelism turns on ``inc != 0``). Nothing here compiles or runs -- the pass rewrites the SDFG, so
+``scaled_stride_update`` canonicalizes to this shape: ``a[i * inc] = 0.5 * a[i * inc] + b[i]`` is no reduction, so
+its parallelism turns on ``inc != 0``. Nothing here compiles or runs -- the pass rewrites the SDFG, so
 these assertions need no GPU.
 """
 
@@ -23,6 +24,7 @@ from ordered_set import OrderedSet
 
 import dace
 from dace import dtypes
+from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
 from dace.libraries.sort.nodes.scatter_conflict_check import INPUT_CONNECTOR_NAME as SCATTER_INPUT
 from dace.libraries.sort.nodes.scatter_conflict_check import OUTPUT_CONNECTOR_NAME as SCATTER_FLAG
 from dace.libraries.sort.nodes.scatter_conflict_check import SCRATCH_CONNECTOR_NAME as SCATTER_SCRATCH
@@ -37,6 +39,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDF
 from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.auto.auto_optimize import set_fast_implementations
+from dace.transformation.passes.analysis.analysis import has_wcr_in_edge
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.loop_specialization import SPECIALIZATION_FALLBACK_PIN
@@ -45,19 +48,27 @@ from dace.transformation.passes.offloading.offloading_helpers import traverse_IR
 from dace.transformation.passes.offloading.offloading_ir_node import OffloadingIRNode
 from tests.corpus.tsvc import tsvc
 
-GUARDED_KERNEL = "s171_d_single"
+
+@dace.program
+def scaled_stride_update(a: dace.float64[dace.symbol("N")], b: dace.float64[dace.symbol("N")], inc: dace.int64):
+    for i in range(a.shape[0]):
+        a[i * inc] = 0.5 * a[i * inc] + b[i]
 
 
-def canonicalized_with_gpu_inputs(name: str, lift: bool = True) -> dace.SDFG:
-    """The kernel after ``canonicalize``, with every signature array pinned to the device.
+def tsvc_sdfg(name: str) -> dace.SDFG:
+    """The TSVC corpus kernel ``name``."""
+    kernel = next(k for k in tsvc.collect() if k.name == name)
+    return tsvc.to_sdfg(kernel, name, simplify=True)
+
+
+def canonicalized_with_gpu_inputs(sdfg: dace.SDFG, lift: bool = True) -> dace.SDFG:
+    """``sdfg`` after ``canonicalize``, with every signature array pinned to the device.
 
     Pinning is what makes the assertions below about copy PLACEMENT rather than copy count: with
     the inputs already on the GPU, the only copies left in the graph are the ones some branch
     genuinely asked for. ``lift=False`` keeps a guard's ``inc == 0`` arm the sequential loop that the guard tests place
     copies around; lifting turns it into a parallel Reduce.
     """
-    kernel = next(k for k in tsvc.collect() if k.name == name)
-    sdfg = tsvc.to_sdfg(kernel, name, simplify=True)
     canonicalize(sdfg, validate=False, validate_all=False, peel_limit=4, lift=lift)
     for desc in sdfg.arrays.values():
         if not desc.transient:
@@ -101,7 +112,7 @@ def guard_block(sdfg: dace.SDFG) -> ConditionalBlock:
 def test_the_guarded_kernel_still_canonicalizes_to_a_parallel_and_a_sequential_arm():
     """Guard on the fixture itself: everything below is vacuous if the shape stops appearing, and a
     silently-vacuous placement test is worse than no test."""
-    sdfg = canonicalized_with_gpu_inputs(GUARDED_KERNEL, lift=False)
+    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
     branches = guard_block(sdfg).branches
     assert len(branches) == 2, f"expected a parallel arm and a fallback; got {len(branches)} branches"
 
@@ -109,7 +120,7 @@ def test_the_guarded_kernel_still_canonicalizes_to_a_parallel_and_a_sequential_a
 def test_the_fallback_arm_owns_its_copies():
     """The sequential arm round-trips through the host; the parallel arm and the enclosing region
     stay clear of it."""
-    sdfg = canonicalized_with_gpu_inputs(GUARDED_KERNEL, lift=False)
+    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
     sdfg.validate()
 
@@ -142,7 +153,7 @@ def test_the_fallback_copies_in_before_it_runs_and_out_after():
     """Placement is not enough -- the copy has to be ORDERED against the loop. A copy-in scheduled
     after the loop feeds it whatever the device buffer held, and a copy-out scheduled before it
     publishes a stale result."""
-    sdfg = canonicalized_with_gpu_inputs(GUARDED_KERNEL, lift=False)
+    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
 
     sequential = next(
@@ -173,7 +184,7 @@ def test_apply_gpu_transformations_offloads_with_the_pass():
     one; the transformation it replaced started on the host and never needed such a copy, so the
     ``_host`` name is the signature of which offloader ran.
     """
-    sdfg = canonicalized_with_gpu_inputs(GUARDED_KERNEL, lift=False)
+    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
     sdfg.apply_gpu_transformations(validate=False, simplify=False)
     sdfg.validate()
 
@@ -190,16 +201,17 @@ def test_simplify_is_honoured_by_the_offloading(monkeypatch):
     """
     calls = []
     original = dace.SDFG.simplify
+    # Built before the counter is in place: canonicalize simplifies on its own
+    plain = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
+    simplified = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
 
     def counting_simplify(self, *args, **kwargs):
         calls.append(self)
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(dace.SDFG, "simplify", counting_simplify)
-    plain = canonicalized_with_gpu_inputs(GUARDED_KERNEL, lift=False)
     plain.apply_gpu_transformations(validate=False, simplify=False)
     assert plain not in calls
-    simplified = canonicalized_with_gpu_inputs(GUARDED_KERNEL, lift=False)
     simplified.apply_gpu_transformations(validate=False, simplify=True)
     assert simplified in calls
     simplified.validate()
@@ -215,7 +227,7 @@ def test_an_offloaded_scan_gets_its_device_lowering():
     descriptor's storage is final. Nothing is compiled here: the assertion is on the lowering the
     node is pointed at, which is what codegen would emit.
     """
-    sdfg = canonicalized_with_gpu_inputs("s126_d_single")
+    sdfg = canonicalized_with_gpu_inputs(tsvc_sdfg("s126_d_single"))
     scans = [n for n, _ in sdfg.all_nodes_recursive() if type(n).__name__ == "Scan"]
     assert scans, "s126 no longer canonicalizes to a Scan; the check below would be vacuous"
 
@@ -245,7 +257,7 @@ def test_a_host_pinned_library_node_keeps_its_operands_on_the_host():
     buffer from the scratch array. The new pass gives a whole state ONE location, so it would move
     both with the rest and the node's own validation rejects the result. Leaving the node's
     operands where it declared them is what keeps that from becoming a mid-rewrite crash."""
-    sdfg = canonicalized_with_gpu_inputs("s4113_d_single")
+    sdfg = canonicalized_with_gpu_inputs(tsvc_sdfg("s4113_d_single"))
     checks = [n for n, _ in sdfg.all_nodes_recursive() if type(n).__name__ == "ScatterConflictCheck"]
     assert checks, "s4113 no longer canonicalizes to a ScatterConflictCheck"
     assert all(n.host_connectors for n in checks), "the node must declare which connectors stay on the host"
@@ -307,7 +319,7 @@ def test_a_scatter_dispatcher_copies_only_inside_its_sequential_arm():
     loop on the host. Only that fallback pays host copies, in and back out inside itself: s4113 ran
     the arm first in the IR and the conditional closed on the host, so the parallel arm copied ``a``
     to the host and the program copied it back after the guard on every execution."""
-    sdfg = canonicalized_with_gpu_inputs("s4113_d_single")
+    sdfg = canonicalized_with_gpu_inputs(tsvc_sdfg("s4113_d_single"))
     sdfg.apply_gpu_transformations(validate=False, simplify=False)
     sdfg.validate()
 
@@ -579,7 +591,9 @@ def where_with_a_device_reduced_fallback() -> dace.SDFG:
     sdfg.add_array("out", [64], dace.int32)
     sdfg.add_scalar("max_jv", dace.int32, transient=True)
     reduce_state = sdfg.add_state("reduce")
-    reduce = Reduce("max", wcr="lambda a, b: max(a, b)", axes=None, identity=None)
+    # ``np.max`` starts from the smallest value of its type; without an identity the fold starts from ``max_jv`` itself
+    identity = dtypes.min_value(dace.int32)
+    reduce = Reduce("max", wcr="lambda a, b: max(a, b)", axes=None, identity=identity)
     reduce_state.add_node(reduce)
     reduce_state.add_edge(reduce_state.add_read("jv"), None, reduce, "_in", dace.Memlet("jv[0:64]"))
     reduce_state.add_edge(reduce, "_out", reduce_state.add_write("max_jv"), None, dace.Memlet("max_jv[0]"))
@@ -633,6 +647,20 @@ def test_a_select_with_a_host_computed_fallback_runs_on_the_device():
     out = np.zeros(64)
     sdfg(fac=fac, nonsing=nonsing, x=1.5, out=out)
     assert np.array_equal(out, np.where(nonsing, fac, -1.5))
+
+
+def test_a_device_reduced_fallback_starts_from_the_identity_of_its_reduction():
+    """Nothing writes ``max_jv`` before the reduction, so a ``Reduce`` that folds onto its output would start from
+    whatever the fresh allocation holds."""
+    sdfg = where_with_a_device_reduced_fallback()
+    sdfg.apply_gpu_transformations()
+    ((reduced, state),) = [
+        (edge.dst, state)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, Reduce)
+        for edge in state.out_edges(node)
+    ]
+    assert not has_wcr_in_edge(state, reduced), f"the reduction reads {reduced.data}, which nothing wrote"
 
 
 @pytest.mark.gpu
@@ -1480,7 +1508,7 @@ def test_the_sequential_arm_of_a_guarded_loop_keeps_its_host_copies():
     """
     from dace.transformation.passes.offloading.offload_to_accelerator import in_sequential_specialization_arm
 
-    sdfg = canonicalized_with_gpu_inputs(GUARDED_KERNEL, lift=False)
+    sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True), lift=False)
     conditionals = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
     assert conditionals, "the kernel lost its guard, so this test would pass without checking one"
 
@@ -1768,6 +1796,7 @@ if __name__ == "__main__":
         test_a_select_kernel_reads_its_single_element_fallback_from_the_device(build)
     test_a_vendor_coefficient_may_stay_on_the_host()
     test_a_select_with_a_host_computed_fallback_runs_on_the_device()
+    test_a_device_reduced_fallback_starts_from_the_identity_of_its_reduction()
     test_a_select_with_a_device_reduced_fallback_runs_on_the_device()
     test_an_interstate_read_does_not_hand_the_next_state_the_device_name()
     test_fusing_the_wrappers_does_not_validate_before_the_copies_exist()
@@ -1804,3 +1833,30 @@ if __name__ == "__main__":
     test_an_input_only_copy_routed_out_of_a_wrapped_region_reads_only_its_source()
     test_isolating_a_host_pinned_map_after_a_loop_requeues_only_states()
     test_a_host_pinned_result_is_copied_back_into_its_device_argument()
+
+
+def test_a_library_node_folding_onto_its_output_has_it_copied_in():
+    """A nonzero ``beta`` reads the prior value of an output no edge reads, so the host values go to the device."""
+    sdfg = dace.SDFG("folding_output_copy_in")
+    for name, shape in {"A": (2, 4, 3), "B": (2, 3, 5), "C": (2, 4, 5)}.items():
+        sdfg.add_array(name, shape, dace.float64)
+    state = sdfg.add_state("call")
+    node = BatchedMatMul("bmm")
+    node.beta = 0.5
+    state.add_node(node)
+    for name, connector in (("A", "_a"), ("B", "_b")):
+        memlet = dace.Memlet.from_array(name, sdfg.arrays[name])
+        state.add_edge(state.add_read(name), None, node, connector, memlet)
+    state.add_edge(node, "_c", state.add_write("C"), None, dace.Memlet.from_array("C", sdfg.arrays["C"]))
+
+    sdfg.apply_gpu_transformations(simplify=False)
+
+    copied_in = {
+        edge.src.data
+        for block in sdfg.states()
+        for edge in block.edges()
+        if isinstance(edge.src, nodes.AccessNode)
+        and isinstance(edge.dst, nodes.AccessNode)
+        and sdfg.arrays[edge.dst.data].storage == dtypes.StorageType.GPU_Global
+    }
+    assert copied_in == {"A", "B", "C"}

@@ -71,8 +71,8 @@ def symm_call(node, state, sdfg, environment=None) -> SDFG:
         # Row-major C = A B is column-major C^T = B^T A^T = B^T A: the side and the stored triangle flip, the
         # dimensions swap
         gpu = blas_helpers.cublas_dtype(a.desc.dtype)
-        values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
-        scalars, arg = blas_helpers.cublas_scalar_pointers(gpu, a.desc.dtype, **values)
+        scales = blas_helpers.cublas_scales(node, state, sdfg, gpu, a.desc.dtype, alpha=node.alpha, beta=node.beta)
+        arg = scales.args
         right, upper = node.side != layout.row_major, node.uplo != layout.row_major
         rows, cols = (n, m) if layout.row_major else (m, n)
         call = (
@@ -80,9 +80,11 @@ def symm_call(node, state, sdfg, environment=None) -> SDFG:
             f"{arg['alpha']}, {gpu.pointer('__A')}, {sym2cpp(lda)}, {gpu.pointer('__B')}, {sym2cpp(ldb)}, {arg['beta']}, "
             f"{gpu.pointer('__Cout')}, {sym2cpp(ldc)})"
         )
-        code = blas_helpers.cublas_call_code(environment, node, scalars, call)
+        code = blas_helpers.cublas_call_code(environment, node, scales, call)
         overwrites = blas_helpers.is_literal_scale(node, "beta", node.beta, 0)
-        return blas_helpers.in_place_call(node, state, sdfg, "_Cin", "_Cout", code, overwrites=overwrites)
+        return blas_helpers.in_place_call(
+            node, state, sdfg, "_Cin", "_Cout", code, overwrites=overwrites, device_scales=scales.device
+        )
     values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
     scalars, arg = blas_helpers.scalar_arguments(a.desc.dtype, **values)
     order = "CblasRowMajor" if layout.row_major else "CblasColMajor"

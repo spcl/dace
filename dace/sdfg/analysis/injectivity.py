@@ -145,9 +145,10 @@ def wrapped_write_is_injective(
     desc: dt.Data,
     facts: symbolic.Facts,
 ) -> bool:
-    """True when a write at ``py_mod(lane + off, M)`` provably hits a DISTINCT element per iteration of ``lane_range``.
+    """True when a write at ``(lane + off) mod M`` provably hits a DISTINCT element per iteration of ``lane_range``.
 
-    Two iterations differ by less than ``M`` when the range has at most ``M`` iterations, so their residues differ.
+    Two iterations differ by less than ``M`` when the range has at most ``M`` iterations, so ``M`` does not divide the
+    difference and their residues differ, floored (``py_mod``, ``Mod``) or truncated (``CMod``) alike.
     A dim qualifies with a unit-slope argument, ``off`` and ``M`` free of ``lane_var`` and of array reads, and a
     range whose span ``end - begin + 1`` is at most ``M``: a tiled range strides by the tile width, and its masked
     lanes stay inside the span (an empty range writes nothing, so ``M`` needs no sign).
@@ -166,7 +167,11 @@ def wrapped_write_is_injective(
     for dim in equalized_range(write_subset).ranges:
         dim_begin, dim_end = dim[0], dim[1]
         index = as_basic(dim_begin)
-        if dim_begin != dim_end or not isinstance(index, symbolic.py_mod) or index.atoms(symbolic.Subscript):
+        if (
+            dim_begin != dim_end
+            or not isinstance(index, (symbolic.py_mod, sympy.Mod, symbolic.CMod))
+            or index.atoms(symbolic.Subscript)
+        ):
             continue
         argument, modulus = index.args
         lane = next((sym for sym in index.free_symbols if str(sym) == lane_var), None)

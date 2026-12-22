@@ -20,6 +20,7 @@ from ordered_set import OrderedSet
 import dace
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
 from dace import memlet as mm
+from dace.cpf_lowering import LoopClass, Reason
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import (
     COEF2_CONNECTOR_NAME,
@@ -34,9 +35,17 @@ from dace.libraries.standard.nodes.scan import (
     init_connector,
     out_connector,
 )
-from dace.libraries.standard.nodes.state_scan import INIT_CONNECTOR, OUT_CONNECTOR, StateScan, StateScanKind
+from dace.libraries.standard.nodes.state_scan import (
+    INIT_CONNECTOR,
+    OUT_CONNECTOR,
+    StateScan,
+    StateScanKind,
+    declare_thread_count,
+    pays_on_team,
+)
 from dace.memlet import Memlet
 from dace.optionals import required
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.replace import replace_in_codeblock
@@ -75,6 +84,7 @@ from dace.transformation.passes.analysis.recurrence import (
     value_walk,
 )
 from dace.transformation.passes.buffer_expansion import BufferExpansion
+from dace.transformation.passes.canonicalize.guard_values import scalar_loads
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import (
     candidate_loops,
     index_loops,
@@ -98,7 +108,10 @@ from dace.transformation.passes.parallelization.parallelize_loops import (
     rescuing_buffers,
 )
 from dace.transformation.passes.scalar_fission import (
+    Accesses,
     AccessIndex,
+    MustDefinition,
+    RegionShapes,
     ScalarFission,
     rename_access,
     rename_into_nested_sdfgs,
@@ -226,15 +239,18 @@ def attached(region: ControlFlowRegion, sdfg: SDFG) -> bool:
 from dace.sdfg.facts_analysis import FactsAnalysis
 from dace.transformation.passes.analysis.carried_state import gf2_state
 from dace.transformation.passes.analysis.finite_state import (
+    FiniteState,
     StepSlice,
     assignments_in,
     carried_scalars,
     carried_symbols,
+    definitions,
     finite_state,
     names,
     step_sdfg,
     step_slices,
     straight_chain,
+    transition_table,
 )
 
 
@@ -290,12 +306,11 @@ def scan_node(loop: LoopRegion) -> tuple[StateScan, StepSlice] | None:
     if chain is None:
         return None
     carried = list(dict.fromkeys([*carried_symbols(loop, chain), *carried_scalars(loop)]))
-    reductions = {name for name in carried if is_reduction(loop, name)}
-    steps = [
-        step
-        for step in step_slices(loop)
-        if set(carried) - reductions <= {step.symbol} and not folds_only(loop, step.symbol)
-    ]
+    others = {name for name in carried if not is_reduction(loop, name)}
+    # Slicing walks the body once per carried value, and no step covers two values that are no reductions
+    if len(others) > 1:
+        return None
+    steps = [step for step in step_slices(loop) if others <= {step.symbol} and not folds_only(loop, step.symbol)]
     if not steps:
         return None
     finite = finite_state(loop, steps)
@@ -478,6 +493,73 @@ def lift_state_scan(loop: LoopRegion, node: StateScan, found: StepSlice, target:
         else:
             parent.add_state_after(loop, f"{loop.label}_end_state", assignments={found.symbol: f"{sequence}[{last}]"})
     sdfg.reset_cfg_list()
+
+
+#: The class lines of the two arms of a finite-state or GF(2) lift; ``{guard}`` is :func:`pays_on_team`'s test.
+TEAM_SCAN = LoopClass.PARALLEL.prefix + Reason.GUARDED.value + "{guard}): the state scan gives it every start state"
+TEAM_FALLBACK = (
+    LoopClass.SEQUENTIAL.prefix + Reason.FALLBACK.value + "{guard}), taken when the team is too small or the loop too "
+    "short for the state scan to pay: each iteration starts from the state the last one left"
+)
+
+
+def add_merge_check(loop: LoopRegion, node: StateScan, table: str, dim: int, premise: str) -> str:
+    """Insert a check of ``table``, the whole step of ``node``, before ``loop``; return the symbol that is 0 when every
+    input permutes the states along ``dim``. Two runs then never meet (a counter modulo ``count``) and speculation is
+    lost work. The check compares each pair of states, in parallel: it runs where ``premise`` holds and the pairs are
+    no more than the iterations, and leaves the symbol at 1 elsewhere. It stays next to the loop, in reach of the pass
+    that refuses the team when the loop ends up inside a parallel scope."""
+    # avoid an import cycle
+    from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
+
+    sdfg = loop.sdfg
+    shape = sdfg.arrays[table].shape
+    pairs = symbolic.symstr(node.count * sympy.prod(shape), cpp_mode=False)
+    span = symbolic.symstr(node.end - node.begin, cpp_mode=False)
+    test = CodeBlock(f"{premise} and {pairs} <= {span}")
+    merges = sdfg.find_new_symbol(f"{table}_merges")
+    sdfg.add_symbol(merges, dtypes.int64)
+    total = sdfg.add_array(f"{merges}_total", [1], dtypes.int64, transient=True, find_new_name=True)[0]
+
+    region = loop.parent_graph
+    check = ConditionalBlock(f"{merges}_check", sdfg=sdfg)
+    body = ControlFlowRegion(f"{merges}_pairs", sdfg=sdfg)
+    first = region.add_state_before(loop, f"{merges}_unknown", is_start_block=region.start_block is loop)
+    region.add_node(check)
+    for edge in region.out_edges(first):
+        region.remove_edge(edge)
+    region.add_edge(first, check, InterstateEdge(assignments={merges: "1"}))
+    region.add_edge(check, loop, InterstateEdge())
+    check.add_branch(test, body)
+
+    zero = body.add_state(f"{merges}_zero", is_start_block=True)
+    init = zero.add_tasklet(f"{merges}_zero", {}, {"__out": None}, "__out = 0")
+    zero.add_edge(init, "__out", zero.add_write(total), None, Memlet(f"{total}[0]"))
+    scan = body.add_state_after(zero, f"{merges}_scan")
+    index = [f"{merges}_{axis}" for axis in range(len(shape))]
+    other = f"{merges}_other"
+    ranges = {name: f"0:{symbolic.symstr(extent, cpp_mode=False)}" for name, extent in zip(index, shape)}
+    ranges[other] = f"0:{symbolic.symstr(shape[dim], cpp_mode=False)}"
+    entry, exit_ = scan.add_map(f"{merges}_pairs", ranges)
+    entry.specialization_hint = (
+        f"runtime check: compares the entries of {table} two states of one input lead to; {merges} counts the pairs "
+        f"that agree, and the loop after it branches on {merges}"
+    )
+    step = scan.add_tasklet(
+        f"{merges}_step", {"__a": None, "__b": None}, {"__out": None}, "__out = 1 if __a == __b else 0"
+    )
+    source = scan.add_read(table)
+    partner = [other if axis == dim else name for axis, name in enumerate(index)]
+    scan.add_memlet_path(source, entry, step, dst_conn="__a", memlet=Memlet(f"{table}[{', '.join(index)}]"))
+    scan.add_memlet_path(source, entry, step, dst_conn="__b", memlet=Memlet(f"{table}[{', '.join(partner)}]"))
+    scan.add_memlet_path(
+        step, exit_, scan.add_write(total), src_conn="__out", memlet=with_wcr(Memlet(f"{total}[0]"), "+")
+    )
+    # each entry agrees with itself
+    entries = symbolic.symstr(sympy.prod(shape), cpp_mode=False)
+    done = body.add_state(f"{merges}_done")
+    body.add_edge(scan, done, InterstateEdge(assignments={merges: f"{total}[0] - ({entries})"}))
+    return merges
 
 
 class _Scan(NamedTuple):
@@ -3034,6 +3116,9 @@ class LiftScans(ppl.Pass):
             return None
         # FINITE_STATE runs at recognizer sites only; ingest passes lift_finite=False.
         lifted = self.lift_finite_scans(sdfg, pipeline_results)
+        if lifted:
+            # A versioned loop left the SDFG: the loop index the caller cached still holds it
+            pipeline_results = {key: value for key, value in pipeline_results.items() if key != index_loops.__name__}
         planned = self.scan_plan(sdfg, pipeline_results)
         rows = {row for _, _, row in planned}
         # COUNTER: plan sees dataflow carries, not interstate-symbol bumps; an empty plan still runs the counter
@@ -3104,12 +3189,36 @@ class LiftScans(ppl.Pass):
             only = {id(loop) for loop in self._only}
             loops = [loop for loop in loops if id(loop) in only]
         for loop in loops:
-            made = scan_node(loop)
+            # The fallback of a lift below is the loop as it was
+            made = scan_node(loop) if not loop.pinned_by else None
             if made is None:
                 continue
-            lift_state_scan(loop, made[0], made[1], self.target)
+            self.lift_finite_scan(loop, *made)
             lifted += 1
         return lifted
+
+    def lift_finite_scan(self, loop: LoopRegion, node: StateScan, found: StepSlice) -> None:
+        """Replace ``loop``'s carried state by ``node``; on a CPU only for a team the scan pays on, the loop otherwise."""
+        if self.target == "gpu":
+            lift_state_scan(loop, node, found, self.target)
+            return
+        node.begin = loop_analysis.get_init_assignment(loop)
+        node.end = loop_analysis.get_loop_end(loop) + 1
+        redone = any(name not in found.values for name, _ in definitions(loop))
+        declare_thread_count(loop.sdfg)
+        guard = pays_on_team(node, redone)
+        finite = node.kind is StateScanKind.FINITE
+        table = transition_table(loop, FiniteState(found, node.base, node.count)) if finite else None
+        if table is not None:
+            merges = add_merge_check(loop, node, *table, guard)
+            guard = f"{guard} and ({merges} != 0 or {pays_on_team(node, redone, tables=True)})"
+        specialize_loop_under_condition(
+            loop,
+            guard,
+            lambda par_loop, _region, _owner: lift_state_scan(par_loop, node, found, self.target),
+            loop.sdfg,
+            labels=(TEAM_SCAN.format(guard=guard), TEAM_FALLBACK.format(guard=guard)),
+        )
 
     def lift_general_scans(self, sdfg: SDFG) -> int:
         """Lift every matched array-carried, affine and multi-slot scan candidate into Scan nodes; returns how many."""
@@ -3301,6 +3410,35 @@ class LiftScans(ppl.Pass):
                 found.append((tasklet, state, update[1], out, update[0], update[2], chain))
         return found[0] if len(found) == 1 else None
 
+    def read_after_update(self, loop: LoopRegion, state: SDFGState, tasklet: nodes.Tasklet, counter: str) -> bool:
+        """Whether an iteration reads ``counter`` after ``tasklet`` updates it: such a read sees the inclusive value,
+        while the lift binds every body access to the exclusive one."""
+
+        def reads(st: SDFGState, node: nodes.Node) -> bool:
+            return isinstance(node, nodes.AccessNode) and node.data == counter and bool(data_out_edges(st, node))
+
+        if any(reads(state, node) for node in state.bfs_nodes(tasklet)):
+            return True
+        block: ControlFlowBlock = state
+        while block is not loop:
+            region = block.parent_graph
+            if isinstance(region, ConditionalBlock):
+                block = region  # sibling branches are exclusive: only what follows the conditional runs later
+                continue
+            later = [b for b in region.nodes() if b is not block and self.reaches(region, block, b)]
+            if any(counter in e.data.free_symbols for b in [block, *later] for e in region.out_edges(b)):
+                return True
+            for blk in later:
+                states = [blk] if isinstance(blk, SDFGState) else list(blk.all_states())
+                if any(reads(st, n) for st in states for n in st.data_nodes()):
+                    return True
+                if not isinstance(blk, SDFGState) and any(
+                    counter in e.data.free_symbols for e in blk.all_interstate_edges()
+                ):
+                    return True
+            block = region
+        return False
+
     def scalar_counter_match(self, sdfg: SDFG, loop: LoopRegion) -> CounterMatch | None:
         """The counter match for a scalar accumulator tasklet-updated in ``loop``, else ``None``."""
         from dace.transformation.passes.canonicalize.idiom_recognition.carried import carried_values
@@ -3322,6 +3460,8 @@ class LiftScans(ppl.Pass):
             tasklet, state, acc_edge, out_edge, op, inc_ast, chain = found
             if op != "+":
                 continue
+            if self.read_after_update(loop, state, tasklet, counter):
+                continue  # the lift binds every body read to the exclusive value
             region = state.parent_graph
             nested = False
             while region is not loop:
@@ -3342,6 +3482,11 @@ class LiftScans(ppl.Pass):
             staging = tuple(
                 n.data for n in chain if isinstance(n, nodes.AccessNode) and n.data != counter and n.data in sdfg.arrays
             )
+            # The lift drops the scalars that stage the update: another access of one would read the bumped counter
+            if set(staging) & loop_analysis.control_reads(sdfg) or any(
+                node.data in staging and node not in chain for st in sdfg.states() for node in st.data_nodes()
+            ):
+                continue
             every_iteration = state.parent_graph is loop and linear_chain(loop) is not None
             return CounterMatch(
                 loop,
@@ -4623,7 +4768,8 @@ class LiftScans(ppl.Pass):
             own = next((s for s in form.free_symbols if str(s) == cursor), None)
             closed[name] = form if own is None else form.subs(own, closed[cursor])
         probe = LoopLift()
-        while not loop_parallelizes(loop, probe, closed_forms=closed):
+        private = self.loaded_scalars(required(loop.sdfg), loop, levels)
+        while not loop_parallelizes(loop, probe, assume_private=private, closed_forms=closed):
             refusal = probe.last_refusal
             name = None if refusal is None else refusal.container
             if (
@@ -4637,6 +4783,28 @@ class LiftScans(ppl.Pass):
                 return None
             probe.assume_wcr = probe.assume_wcr | {name}
         return probe.assume_wcr
+
+    @staticmethod
+    def loaded_scalars(sdfg: SDFG, loop: LoopRegion, levels: tuple[NestLevel, ...]) -> frozenset[str]:
+        """The scalars the preambles load (``a_k_index = a_k[i]``) that are private to an iteration of ``loop``: every
+        read follows a write of the same iteration, and nothing outside the loop reads or writes them."""
+        loaded: OrderedSet[str] = OrderedSet()
+        for level in levels:
+            for block in level.preamble:
+                if isinstance(block, SDFGState) and block.number_of_nodes():
+                    found = scalar_loads(block, sdfg)
+                    loaded.update(() if found is None else found[0])
+        index, shapes = AccessIndex(sdfg), RegionShapes()
+        headers = {
+            name for level in levels for name in loop_analysis.control_reads(level.loop, nested=False, edges=False)
+        }
+        return frozenset(
+            name
+            for name in loaded
+            if name not in headers
+            and not loop_analysis.read_outside(sdfg, loop, {name}, {name})
+            and not MustDefinition(Accesses(name), index, shapes).exposed(loop)
+        )
 
     def preamble_states(self, levels: tuple[NestLevel, ...]) -> list[SDFGState]:
         """The states of every level's preamble: what phase 1 runs as well as phase 3."""

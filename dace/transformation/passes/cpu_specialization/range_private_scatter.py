@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The range-private lowering of a CPU :class:`~dace.libraries.standard.nodes.scatter_reduce.ScatterReduce` body.
 
 The thread-private lowering gives each thread a copy of the whole target. Here each thread first finds the rows its
@@ -106,9 +107,17 @@ def bound_writes(state: SDFGState, roots: list, lo: str, hi: str) -> None:
             for edge in state.in_edges(dst):
                 for path_edge in state.memlet_path(edge):
                     path_edge.data.wcr_nonatomic = True
+    # A scope that read only through the removed paths keeps its place under its parent through an empty edge
+    entries = OrderedSet(
+        state.entry_node(edge.dst) for leaf in leaves for edge in state.memlet_path(leaf)[:-1] if edge.dst is not None
+    )
+    parents = [(entry, state.entry_node(entry)) for entry in entries]
     for leaf in leaves:
         state.remove_memlet_path(leaf)
     prune(state)
+    for entry, parent in parents:
+        if parent is not None and entry in state.nodes() and state.in_degree(entry) == 0:
+            state.add_nedge(parent, entry, Memlet())
 
 
 def bound_nested(node: nodes.NestedSDFG, conn: str) -> tuple[str, str]:

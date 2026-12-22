@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Perfect-loop-nesting of a guarded imperfect nest.
 
 ``if c: for i: { for j: b[i,j]=...; c[i]=... }`` -- the ``c[i]`` write
@@ -13,7 +14,6 @@ surviving top-level guard -- it has been moved/duplicated inside by
 """
 
 import numpy as np
-import pytest
 
 import dace
 from dace.properties import CodeBlock
@@ -129,5 +129,28 @@ def test_single_trip_loop_with_a_break_is_kept_beside_a_twin_without_one():
     assert a.tolist() == [1, 1, 1, 1] and b.tolist() == [1, 0, 1, 1]
 
 
+@dace.program
+def guard_operand_written_by_the_loop(x: dace.float64[N]):
+    for i in range(N):
+        if x[i] > 0.0:
+            for j in range(M):
+                x[i] = x[i] - 1.0
+
+
+def test_a_guard_load_the_loop_body_overwrites_stays_before_the_loop():
+    """Reproducer: ``if x[i] > 0: for j: x[i] -= 1`` loads the guard once; re-loading it per ``j`` would stop early."""
+    n, m = 4, 5
+    x = np.array([2.5, -1.0, 0.5, 7.0])
+    expected = np.where(x > 0.0, x - m, x)
+    sdfg = guard_operand_written_by_the_loop.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    got = x.copy()
+    sdfg(x=got, N=n, M=m)
+    assert np.allclose(got, expected)
+
+
 if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    test_guard_over_imperfect_nest_parallelizes_value_preserving()
+    test_refusal_leaves_sdfg_byte_identical()
+    test_single_trip_loop_with_a_break_is_kept_beside_a_twin_without_one()
+    test_a_guard_load_the_loop_body_overwrites_stays_before_the_loop()

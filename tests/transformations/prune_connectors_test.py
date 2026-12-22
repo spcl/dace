@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
 import copy
 import os
@@ -804,13 +805,11 @@ if __name__ == "__main__":
 
     n = np.int32(args.N)
 
-    test_prune_connectors(False, n=n)
-    test_prune_connectors(True, n=n)
+    test_prune_connectors(n=n)
     test_unused_retval()
     test_unused_retval_2()
     test_prune_connectors_with_dependencies()
-    test_read_write_1()
-    test_read_write_2()
+    test_read_write()
     test_prune_connectors_with_conditional_block()
     test_prune_connectors_keeps_inner_wcr_accumulator()
     test_prune_connectors_keeps_memlet_subset_index()

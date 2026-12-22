@@ -37,7 +37,8 @@ from dace.transformation.passes.analysis.loop_analysis import (
     symbol_used_outside,
 )
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import EARLY_EXIT
-from dace.transformation.passes.parallelization.contracts.guarded_scatter import resolve_staged_scalar_source
+from dace.transformation.passes.canonicalize.guard_values import guard_source, scalar_loads
+from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import state_scalar_writes
 
 #: Recorded on every lifted node: the alternative the lift did not take.
 #: What the chunk loop of a lifted early exit adds to its class line: how its iterations run.
@@ -72,6 +73,8 @@ class Match:
         "inputs",
         "reads",
         "symbols",
+        "staged",
+        "spent",
     )
 
     loop: LoopRegion
@@ -86,6 +89,8 @@ class Match:
     inputs: dict[str, str]
     reads: dict[str, list[list[str]]]
     symbols: set[str]
+    staged: set[str]
+    spent: list[ControlFlowBlock]
 
     def __init__(self, loop: LoopRegion, chain: list[ControlFlowBlock], test: ConditionalBlock) -> None:
         self.loop = loop
@@ -104,6 +109,14 @@ class Match:
         #: Per array the test subscripts: each read's per-dimension index, written over ``INDEX_NAME``.
         self.reads = {}
         self.symbols = set()
+        #: The transient scalars the predicate reads as the element they were loaded from.
+        self.staged = set()
+        #: The blocks before the test that only load ``staged`` scalars: the search makes them unnecessary.
+        self.spent = []
+
+    def works(self) -> bool:
+        """Whether a block beside the test does work the lift must keep as a loop body."""
+        return any(does_work(b) for b in self.pre + self.post if b not in self.spent)
 
 
 def linear_chain(region: ControlFlowRegion) -> list[ControlFlowBlock] | None:
@@ -263,7 +276,12 @@ class PredicateBuilder(ast.NodeTransformer):
     """Rewrites the test over the loop's symbols into a Python predicate over FindFirst's connectors."""
 
     def __init__(
-        self, sdfg: SDFG, counter: str, bindings: dict[str, ast.expr], match: Match, index: ast.expr | None = None
+        self,
+        sdfg: SDFG,
+        counter: str,
+        bindings: dict[str, ast.expr],
+        match: Match,
+        index: ast.expr | None = None,
     ) -> None:
         self.sdfg = sdfg
         self.counter = counter
@@ -280,6 +298,11 @@ class PredicateBuilder(ast.NodeTransformer):
             return copy.deepcopy(self.bindings[node.id])
         if node.id == self.counter:
             return copy.deepcopy(self.index)
+        desc = self.sdfg.arrays.get(node.id)
+        source = guard_source(self.sdfg, node.id, self.match.test) if isinstance(desc, data.Scalar) else None
+        if source is not None:
+            self.match.staged.add(node.id)
+            return self.visit(ast.parse(source, mode="eval").body)
         if node.id in self.sdfg.arrays:
             desc = self.sdfg.arrays[node.id]
             if not isinstance(desc, data.Scalar):
@@ -378,6 +401,7 @@ class FindFirstLift:
             return None
         if not self.reads_stay_in_bounds(sdfg, match):
             return None
+        match.spent = self.spent_loads(sdfg, match)
         return match
 
     def match_record(self, sdfg: SDFG, loop: LoopRegion) -> Match | None:
@@ -390,8 +414,7 @@ class FindFirstLift:
         if chain is None:
             return None
         tests = [b for b in chain if isinstance(b, ConditionalBlock)]
-        # Nothing but the test does work: the search replaces every iteration but the found one.
-        if len(tests) != 1 or any(does_work(b) for b in chain if b is not tests[0]):
+        if len(tests) != 1:
             return None
         test = tests[0]
         if len(test.branches) != 1 or test.branches[0][0] is None:
@@ -400,7 +423,9 @@ class FindFirstLift:
         effect_chain = linear_chain(match.effect)
         if effect_chain is None or not all(isinstance(b, SDFGState) for b in effect_chain):
             return None
-        assigned = {name for e in match.effect.edges() for name in e.data.assignments}
+        # A record keeps its values in symbols or in scalar containers
+        recorded = written_data(effect_chain)
+        assigned = {name for e in match.effect.edges() for name in e.data.assignments} | recorded
         counter = loop.loop_variable
         reads_index = any(counter in names_in(rhs) for e in match.effect.edges() for rhs in e.data.assignments.values())
         if not reads_index and not any(counter in state.free_symbols for state in effect_chain):
@@ -420,11 +445,13 @@ class FindFirstLift:
             match.last = True
         if not self.build_predicate(sdfg, match, " and ".join(f"({t})" for t in predicate)):
             return None
-        if match.symbols & assigned or set(match.inputs) & written_data(effect_chain):
+        if match.symbols & assigned or set(match.inputs) & recorded:
             return None  # the test reads what the record writes: the order of the records matters
         if not self.private_to_loop(sdfg, match) or not self.reads_stay_in_bounds(sdfg, match):
             return None
-        return match
+        match.spent = self.spent_loads(sdfg, match)
+        # Nothing but the test does work: the search replaces every iteration but the found one.
+        return None if match.works() else match
 
     def record_is_last_wins(
         self, sdfg: SDFG, match: Match, effect_chain: list[ControlFlowBlock], assigned: set[str]
@@ -466,9 +493,13 @@ class FindFirstLift:
         makes them false at every index of the range: then only the first firing index records."""
         loop = match.loop
         moving = {loop.loop_variable, *(n for e in loop.all_interstate_edges() for n in e.data.assignments)} - assigned
-        if names_in(match.sentinel) & (moving | set(sdfg.arrays)):
+        if names_in(match.sentinel) & (moving | (set(sdfg.arrays) - assigned)):
             return False
         values = {name: rhs for e in match.effect.edges() for name, rhs in e.data.assignments.items()}
+        for state in linear_chain(match.effect):
+            values.update(state_scalar_writes(state, sdfg) or {})
+        if names_in(match.sentinel) & (assigned - values.keys()):
+            return False
         closed = substituted(match.sentinel, values)
         if closed is None:
             return False
@@ -527,7 +558,6 @@ class FindFirstLift:
         loop_written = written_data(match.pre + match.post)
         try:
             condition = ast.parse(match.test.branches[0][0].as_string if test is None else test, mode="eval").body
-            self.bind_staged_guards(sdfg, match, builder, bindings, condition)
             for block in match.pre:
                 for name, rhs in match.loop.out_edges(block)[0].data.assignments.items():
                     bindings[name] = builder.visit(ast.parse(rhs, mode="eval").body)
@@ -547,28 +577,31 @@ class FindFirstLift:
         match.predicate = ast.unparse(predicate)
         return INDEX_NAME in match.predicate
 
-    def bind_staged_guards(
-        self, sdfg: SDFG, match: Match, builder: PredicateBuilder, bindings: dict[str, ast.expr], condition: ast.expr
-    ) -> None:
-        """Bind each transient scalar the test reads and the blocks before it fill from ``arr[f(i)]`` to that element."""
-        filled_below = written_data([*match.post, match.effect])
-        filled_above = written_data(match.pre)
-        for name in sorted({node.id for node in ast.walk(condition) if isinstance(node, ast.Name)}):
-            desc = sdfg.arrays.get(name)
-            if (
-                not (isinstance(desc, data.Scalar) and desc.transient)
-                or name in filled_below
-                or name not in filled_above
+    def spent_loads(self, sdfg: SDFG, match: Match) -> list[ControlFlowBlock]:
+        """The states before the test that only load scalars the predicate reads from their source, when nothing
+        outside the loop reads those scalars: the iterations below the hit have nothing left to do for them."""
+        use_sites, descriptor_symbols = symbol_use_sites(sdfg)
+        inside = {id(match.loop)}
+        inside.update(id(b) for b in match.loop.all_control_flow_blocks())
+        inside.update(id(e) for e in match.loop.all_interstate_edges())
+        spent: list[ControlFlowBlock] = []
+        for block in match.pre:
+            loaded = scalar_loads(block, sdfg) if isinstance(block, SDFGState) else None
+            if loaded is None or not loaded[0] or not loaded[0] <= match.staged:
+                continue
+            if any(
+                symbol_used_outside(name, inside, use_sites, descriptor_symbols)
+                or any(
+                    node.data == name
+                    for state in sdfg.states()
+                    if id(state) not in inside
+                    for node in state.data_nodes()
+                )
+                for name in loaded[0]
             ):
                 continue
-            source = resolve_staged_scalar_source(name, match.loop, sdfg)
-            if source is None:
-                continue
-            array, dims = source
-            index = dims[0] if len(dims) == 1 else ast.Tuple(elts=dims, ctx=ast.Load())
-            bindings[name] = builder.visit(
-                ast.Subscript(value=ast.Name(array, ast.Load()), slice=index, ctx=ast.Load())
-            )
+            spent.append(block)
+        return spent
 
     def private_to_loop(self, sdfg: SDFG, match: Match) -> bool:
         """Whether the counter and every symbol an iteration assigns stay inside the loop."""
@@ -589,7 +622,7 @@ class FindFirstLift:
         parent = loop.parent_graph
         begin = get_init_assignment(loop)
         end = get_loop_end(loop) + 1
-        chunked = any(does_work(b) for b in match.pre + match.post) and self.chunk > 0
+        chunked = match.works() and self.chunk > 0
         if chunked:
             # Chunks in order: search a chunk, run the body below its hit while the chunk is still in cache.
             chunk = sdfg.find_new_symbol(f"{loop.label}_chunk")
@@ -628,7 +661,7 @@ class FindFirstLift:
         counter = loop.loop_variable
         first_data, _ = sdfg.add_scalar(f"{loop.label}_first", dtypes.int64, transient=True, find_new_name=True)
         first_sym = sdfg.find_new_symbol(f"{loop.label}_hit")
-        has_body = any(does_work(b) for b in match.pre + match.post)
+        has_body = match.works()
 
         search = container.add_state(
             f"{loop.label}_find_first", is_start_block=chunked or container.start_block is loop

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """One dependence analysis for the fusion and distribution family.
 
 Distribution: every loop body is split into one loop per strongly connected component of its
@@ -180,11 +181,43 @@ def scoped_accesses(
     return node_accesses(state, member)
 
 
+@dataclass(frozen=True, eq=False)
+class Access:
+    """One accessed subset, equal to every other with the same text: the pair analysis reads bounds as text
+    (:func:`parsed_bound`), so an answer about two accesses holds wherever the same texts meet again."""
+
+    subset: subsets.Range
+    text: tuple[object, ...]
+    names: frozenset[str]
+    text_hash: int
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Access) and self.text == other.text
+
+    def __hash__(self) -> int:
+        return self.text_hash
+
+
+@functools.lru_cache(maxsize=32768, typed=True)
+def bound_text(bound: object) -> str:
+    """A bound printed once: every sweep of an enclosing loop reads the same bounds again."""
+    return str(bound)
+
+
+def access_of(subset: subsets.Range) -> Access:
+    """``subset`` with its text key and the names its bounds use."""
+    text = (
+        tuple((bound_text(rb), bound_text(re), bound_text(rs), bool(rb == re)) for rb, re, rs in subset.ndrange()),
+        tuple(bound_text(tile) for tile in subset.tile_sizes),
+    )
+    return Access(subset, text, frozenset(subset.free_symbols), hash(text))
+
+
 def deduped(accesses: list[tuple[str, subsets.Range]]) -> tuple[tuple[str, subsets.Range], ...]:
     """Accesses without exact duplicates, in first-seen order."""
-    kept: dict[tuple[str, str], tuple[str, subsets.Range]] = {}
+    kept: dict[tuple[str, Access], tuple[str, subsets.Range]] = {}
     for name, subset in accesses:
-        kept.setdefault((name, str(subset)), (name, subset))
+        kept.setdefault((name, access_of(subset)), (name, subset))
     return tuple(kept.values())
 
 
@@ -641,6 +674,44 @@ def shift_separates(
     return distance is not None and any(shifted_gap(w, r, axis, distance).is_nonzero is True for w, r in pairs)
 
 
+@dataclass(frozen=True)
+class IterationBox:
+    """The text of the loop domain the SMT oracle is asked over."""
+
+    start: str
+    end: str
+    step: str
+    itersym: str
+
+
+def iteration_box(smt: tuple[object, object, object, set[str], str] | None) -> IterationBox | None:
+    """The key of ``smt``'s domain, ``None`` without an oracle."""
+    return None if smt is None else IterationBox(str(smt[0]), str(smt[1]), str(smt[2]), smt[4])
+
+
+@functools.lru_cache(maxsize=65536, typed=True)
+def overlap_of(
+    write: Access, read: Access, axis_names: frozenset[str], params: frozenset[str], box: IterationBox | None
+) -> bool:
+    """:func:`subsets_may_overlap` by content; ``params`` are the varying names the two accesses use."""
+    smt = None if box is None else (box.start, box.end, box.step, set(params) - axis_names, box.itersym)
+    return subsets_may_overlap(write.subset, read.subset, set(axis_names), set(params), smt)
+
+
+@functools.lru_cache(maxsize=65536, typed=True)
+def distance_of(
+    write: Access,
+    read: Access,
+    axes: tuple[str, ...],
+    write_params: frozenset[str],
+    read_params: frozenset[str],
+    params: frozenset[str],
+) -> tuple[sp.Basic, ...] | None:
+    """:func:`pair_distance` by content; the parameter sets hold only names the two accesses use."""
+    aliases = pair_aliases(tuple(sorted(write_params)), tuple(sorted(read_params)), write.subset, read.subset)
+    return pair_distance(write.subset, read.subset, axes, aliases, set(params))
+
+
 def statement_dependences(
     statements: list[Statement],
     axes: tuple[str, ...],
@@ -649,77 +720,68 @@ def statement_dependences(
     smt: tuple[object, object, object, set[str], str] | None,
 ) -> list[Dependence]:
     """Flow, anti and output dependences among statements."""
-    axis_names = set(axes)
-    reads_of: list[dict[str, list[subsets.Range]]] = []
-    writes_of: list[dict[str, list[subsets.Range]]] = []
+    axis_names = frozenset(axes)
+    box = iteration_box(smt)
+    reads_of: list[dict[str, list[Access]]] = []
+    writes_of: list[dict[str, list[Access]]] = []
     for statement in statements:
-        reads: dict[str, list[subsets.Range]] = {}
-        writes: dict[str, list[subsets.Range]] = {}
+        reads: dict[str, list[Access]] = {}
+        writes: dict[str, list[Access]] = {}
         for name, subset in statement.reads:
-            reads.setdefault(name, []).append(subset)
+            reads.setdefault(name, []).append(access_of(subset))
         for name, subset in statement.writes:
-            writes.setdefault(name, []).append(subset)
+            writes.setdefault(name, []).append(access_of(subset))
         reads_of.append(reads)
         writes_of.append(writes)
+
+    def overlapping(write: Access, read: Access) -> bool:
+        return overlap_of(write, read, axis_names, frozenset(bound & (write.names | read.names)), box)
+
+    def distance_between(write: Access, read: Access, src: int, dst: int) -> tuple[sp.Basic, ...] | None:
+        used = write.names | read.names
+        write_params, read_params = params_of[src] & used, params_of[dst] & used
+        return distance_of(
+            write,
+            read,
+            axes,
+            frozenset(write_params),
+            frozenset(read_params),
+            frozenset(write_params | read_params | (bound & used)),
+        )
 
     found: list[Dependence] = []
     for src in range(len(statements)):
         for dst in range(src, len(statements)):
             if src == dst:
                 for name in sorted(set(reads_of[src]) & set(writes_of[src])):
-                    pairs = [
-                        (write_sub, read_sub)
-                        for write_sub in writes_of[src][name]
-                        for read_sub in reads_of[src][name]
-                        if subsets_may_overlap(write_sub, read_sub, axis_names, bound, smt)
+                    distances = [
+                        distance_between(write, read, src, src)
+                        for write in writes_of[src][name]
+                        for read in reads_of[src][name]
+                        if overlapping(write, read)
                     ]
-                    if pairs:
-                        aliases_list = [
-                            pair_aliases(tuple(params_of[src]), tuple(params_of[src]), write_sub, read_sub)
-                            for write_sub, read_sub in pairs
-                        ]
-                        distances = [
-                            pair_distance(write_sub, read_sub, axes, alias, params_of[src] | bound)
-                            for (write_sub, read_sub), alias in zip(pairs, aliases_list)
-                        ]
+                    if distances:
                         found.append(Dependence(src, dst, DepKind.FLOW, common_distance(distances)))
                 for name in sorted(set(writes_of[src])):
                     subsets_here = writes_of[src][name]
                     if len(subsets_here) > 1 and not reads_of[src].get(name):
                         found.append(Dependence(src, dst, DepKind.OUTPUT, None))
                 continue
-            kinds: list[tuple[DepKind, dict[str, list[subsets.Range]], dict[str, list[subsets.Range]]]] = [
+            kinds: list[tuple[DepKind, dict[str, list[Access]], dict[str, list[Access]]]] = [
                 (DepKind.FLOW, writes_of[src], reads_of[dst]),
                 (DepKind.ANTI, reads_of[src], writes_of[dst]),
                 (DepKind.OUTPUT, writes_of[src], writes_of[dst]),
             ]
             for kind, first, second in kinds:
-                shared = sorted(set(first) & set(second))
-                pairs = [
-                    (write_sub, read_sub)
-                    for name in shared
-                    for write_sub in first[name]
-                    for read_sub in second[name]
-                    if subsets_may_overlap(write_sub, read_sub, axis_names, bound, smt)
-                ]
-                if not pairs:
-                    continue
-                write_params = params_of[src]
-                read_params = params_of[dst]
-                aliases_list = [
-                    pair_aliases(tuple(write_params), tuple(read_params), write_sub, read_sub)
-                    for write_sub, read_sub in pairs
-                ]
                 distances = [
-                    pair_distance(
-                        write_sub,
-                        read_sub,
-                        axes,
-                        alias,
-                        (params_of[src] | params_of[dst]) | bound,
-                    )
-                    for (write_sub, read_sub), alias in zip(pairs, aliases_list)
+                    distance_between(write, read, src, dst)
+                    for name in sorted(set(first) & set(second))
+                    for write in first[name]
+                    for read in second[name]
+                    if overlapping(write, read)
                 ]
+                if not distances:
+                    continue
                 distance = common_distance(distances)
                 if distance is not None and kind == DepKind.ANTI:
                     distance = tuple(symbolic.simplify(-part) for part in distance)
@@ -820,20 +882,23 @@ def expansion_candidates(
         accumulated |= writes & reads
     shared = {name for name, count in seen.items() if count > 1}
     transients = {name for name in shared & accumulated if sdfg.arrays[name].transient}
-    if not transients or session.verdict(loop).accepted:
-        return None
-    # avoid an import cycle
-    from dace.transformation.passes.parallelization.parallelize_loops import rescuing_reductions
-
-    # A loop that is a map once its updates are reductions keeps its statements together: the lift reduces them.
-    if rescuing_reductions(loop, session):
+    if not transients:
         return None
     # A buffer a nested loop writes carries that loop's iterations. Giving it one slot per OUTER iteration hides the
     # carry from the nested loop's own lifting: its writes become growing prefixes, which no parallel proof accepts.
     carried = nested_loop_carried_buffers(loop, transients)
     # Only an accumulator that survives the nested-loop carry justifies expanding the buffers coupling the blocks;
-    # without one, expanding only splits off a statement (a loop-invariant copy).
+    # without one, expanding only splits off a statement (a loop-invariant copy). Decided before the loop probe.
     if not transients - carried:
+        return None
+    verdict = session.verdict(loop)
+    if verdict.accepted:
+        return None
+    # avoid an import cycle
+    from dace.transformation.passes.parallelization.parallelize_loops import rescuing_reductions
+
+    # A loop that is a map once its updates are reductions keeps its statements together: the lift reduces them.
+    if rescuing_reductions(loop, session, verdict.refusal):
         return None
     return iteration_private_buffers(sdfg, loop, shared - carried)
 
@@ -848,11 +913,12 @@ def output_merged_components(
     smt: tuple[object, object, object, set[str], str] | None,
 ) -> list[list[int]]:
     """Components with overlapping buffer writers merged."""
-    axis_names = set(axes)
+    axis_names = frozenset(axes)
+    box = iteration_box(smt)
     extra: list[Dependence] = []
     for name in buffers:
         writers = [
-            (index, subset)
+            (index, access_of(subset))
             for index, statement in enumerate(statements)
             for written, subset in statement.writes
             if written == name
@@ -861,7 +927,10 @@ def output_merged_components(
             for second in range(first + 1, len(writers)):
                 src, write_src = writers[first]
                 dst, write_dst = writers[second]
-                if src != dst and subsets_may_overlap(write_src, write_dst, axis_names, bound, smt):
+                if src == dst:
+                    continue
+                varying = frozenset(bound & (write_src.names | write_dst.names))
+                if overlap_of(write_src, write_dst, axis_names, varying, box):
                     extra.append(Dependence(src, dst, DepKind.FLOW, None))
                     extra.append(Dependence(dst, src, DepKind.FLOW, None))
     return components(statements, [*deps, *extra])

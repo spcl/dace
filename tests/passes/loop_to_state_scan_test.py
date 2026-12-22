@@ -2,16 +2,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans` (FINITE_STATE row) and the finite-state analysis."""
 
+import ctypes
+
 import numpy as np
 import pytest
 
 import dace
 from dace.libraries.standard.nodes.state_scan import StateScan, StateScanKind
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.analysis.carried_state import gf2_state
 from dace.transformation.passes.analysis.finite_state import finite_state
 from dace.transformation.passes.canonicalize import pipeline
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
+
+#: The scan is under test here; ``state_scan_team_test`` tests when a loop runs it.
+pytestmark = pytest.mark.usefixtures("scan_on_every_team")
 
 N, NS, NA, NI = (dace.symbol(name, dace.int64) for name in ("N", "NS", "NA", "NI"))
 
@@ -264,6 +269,35 @@ def test_the_huffman_step_keeps_the_branch_that_resets_the_node():
     assert sut is not None
     assert (sut.step.symbol, sut.count) == ("node", NI)
     assert {"nxt", "node"} <= sut.step.values
+
+
+@dace.program
+def gated_by_a_loaded_scalar(gate: dace.float64[NS], nxt: dace.int64[N], visited: dace.int64[N]):
+    k = 0
+    for i in range(N):
+        s = gate[k]
+        if s > 0:
+            k = nxt[i]
+        visited[i] = k
+
+
+def test_the_step_keeps_a_copy_whose_memlet_names_the_table():
+    """The step dropped ``gate[k] -> s``, as the memlet names ``gate``, and its guard read an ``s`` nothing declared."""
+    rng = np.random.default_rng(13)
+    gate, nxt = np.array([1.0, 1.0, -1.0, 1.0]), rng.integers(0, 4, 300)
+    nxt[:200] %= 2  # state 2 closes the gate for good
+    expected, k = np.zeros(300, np.int64), 0
+    for i in range(300):
+        k = nxt[i] if gate[k] > 0 else k
+        expected[i] = k
+    sdfg = gated_by_a_loaded_scalar.to_sdfg(simplify=False)
+    pipeline.canonicalize(sdfg)
+    actual = np.zeros(300, np.int64)
+
+    sdfg(gate=gate, nxt=nxt, visited=actual, N=300, NS=4)
+
+    assert len(state_scans(sdfg)) == 1
+    np.testing.assert_array_equal(actual, expected)
 
 
 def test_a_dfa_scan_leaves_a_map_and_counts_the_states_the_loop_counted():
@@ -524,6 +558,128 @@ def test_the_block_count_does_not_change_the_states_a_scan_records(chunks):
     actual = np.zeros(16, np.int64)
 
     sdfg(trans=trans, symbols=symbols, counts=actual, N=3000, NS=16, NA=4)
+
+    np.testing.assert_array_equal(actual, expected)
+
+
+def forms_at(sdfg: dace.SDFG, threads: int, changed: int, length: int = 100000) -> set[str]:
+    """The labels of the scan's maps a team of ``threads`` runs over ``length`` iterations, with ``changed`` end states
+    left moving."""
+    values = {dace.symbolic.NUM_THREADS_SYMBOL: threads, "__changed": changed, "NS": 4, "N": length}
+    values |= {"int_ceil": lambda a, b: -(-a // b), "min": min, "max": max}
+
+    def visit(region) -> set[str]:
+        found: set[str] = set()
+        for block in region.nodes():
+            if isinstance(block, ConditionalBlock):
+                taken = next(
+                    (body for test, body in block.branches if test is None or eval(test.as_string, {}, values)), None
+                )
+                found |= visit(taken) if taken is not None else set()
+            elif isinstance(block, dace.SDFGState):
+                found |= {n.map.label for n in block.nodes() if isinstance(n, dace.nodes.MapEntry)}
+            else:
+                found |= visit(block)
+        return found
+
+    (expansion,) = [
+        n.sdfg
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, dace.nodes.NestedSDFG) and "scan" in n.sdfg.name and n.sdfg.parent_sdfg is sdfg
+    ]
+    return visit(expansion)
+
+
+# Reproducer: a speculation that failed ran every table on any team (a counter: 30 times the loop on one thread)
+def test_a_failed_speculation_runs_the_tables_only_on_a_team_larger_than_their_work():
+    finite = before_lifting(dfa)
+    LiftScans().apply_pass(finite, {})
+    state_scans(finite)[0].implementation = "CPU"
+    finite.expand_library_nodes(recursive=False)
+
+    speculation = {"block_guess", "fixup", "advance_map", "any_moved"}
+    assert forms_at(finite, threads=4, changed=0) == speculation | {"final"}
+    # 4 states: the tables take 5 steps per step of the loop
+    assert forms_at(finite, threads=5, changed=1) == speculation | {"sequential_scan"}
+    assert forms_at(finite, threads=6, changed=1) == speculation | {"block_table", "compose", "block_states"}
+
+
+@pytest.mark.parametrize("threads", [1, 2, 3, 8])
+@pytest.mark.parametrize("states", [4, 16])
+@pytest.mark.parametrize("forgets", [True, False])
+def test_a_finite_scan_is_exact_on_any_team(threads, states, forgets):
+    rng = np.random.default_rng(states)
+    trans, symbols = automaton(rng, states, 4, 3000)
+    if not forgets:
+        trans = (np.arange(states)[:, None] + np.arange(4)) % states
+    expected = np.zeros(states, np.int64)
+    reference_dfa(trans, symbols, expected)
+    sdfg = before_lifting(dfa)
+    LiftScans().apply_pass(sdfg, {})
+    compiled = sdfg.compile()
+    ctypes.CDLL("libgomp.so.1").omp_set_num_threads(threads)
+    actual = np.zeros(states, np.int64)
+
+    compiled(trans=trans, symbols=symbols, counts=actual, N=3000, NS=states, NA=4)
+
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("threads", [1, 2, 3])
+def test_a_gf2_scan_is_exact_on_any_team(threads):
+    data = np.random.default_rng(threads).integers(0, 256, 1500).astype(np.uint8)
+    sdfg = before_lifting(crc16)
+    LiftScans().apply_pass(sdfg, {})
+    compiled = sdfg.compile()
+    ctypes.CDLL("libgomp.so.1").omp_set_num_threads(threads)
+    actual = np.zeros(1, np.int64)
+
+    compiled(data=data, crc=actual, polynomial=np.int64(0x8408), N=1500)
+
+    assert actual[0] == reference_crc16(data, 0x8408)
+
+
+# Reproducer: the work guard counted the blocks and not their iterations, so a scan cut into fewer than 256 blocks (a
+# machine of fewer than 64 cores, or a stream under 65536 symbols) ran them all on one thread
+def test_the_blocks_of_a_scan_run_on_a_team_however_few_they_are():
+    from dace.transformation.passes.finalize import finalize
+
+    for program in (dfa, crc16):
+        sdfg = program.to_sdfg(simplify=True)
+        pipeline.canonicalize(sdfg)
+        finalize.finalize_for_target(sdfg, "cpu")
+        assert "N" in {str(sym) for sym in state_scans(sdfg)[0].chunks.free_symbols}
+
+        sdfg.expand_library_nodes()
+
+        blocks = [
+            node.map
+            for node, _ in sdfg.all_nodes_recursive()
+            if isinstance(node, dace.nodes.MapEntry) and node.map.label in ("block_guess", "block_constant", "fixup")
+        ]
+        assert blocks
+        assert {(entry.schedule, entry.omp_parallel_if) for entry in blocks} == {
+            (dace.ScheduleType.CPU_Multicore, None)
+        }
+
+
+# Reproducer: the chunk choice left a scan inside a parallel map at 256 chunks, each run from every state on one thread
+def test_a_scan_inside_a_parallel_map_runs_in_one_chunk():
+    from dace.transformation.passes.finalize import finalize
+
+    rng = np.random.default_rng(9)
+    trans, rows = rng.integers(0, 8, (8, 4)), rng.integers(0, 4, (30, 700))
+    expected = np.zeros(30, np.int64)
+    for row, symbols in enumerate(rows):
+        for symbol in symbols:
+            expected[row] = trans[expected[row], symbol]
+    sdfg = batched_dfa.to_sdfg(simplify=True)
+    pipeline.canonicalize(sdfg)
+    finalize.finalize_for_target(sdfg, "cpu")
+    actual = np.zeros(30, np.int64)
+
+    assert [node.chunks for node in state_scans(sdfg)] == [1]
+    sdfg(trans=trans, symbols=rows, final=actual, R=30, N=700)
 
     np.testing.assert_array_equal(actual, expected)
 

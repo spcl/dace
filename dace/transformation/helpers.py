@@ -41,6 +41,25 @@ def names_in(code: str | ast.AST) -> OrderedSet[str]:
     return OrderedSet(n.id for n in ast.walk(tree) if isinstance(n, ast.Name))
 
 
+def staying_descriptor_symbols(sdfg: SDFG, states: list[SDFGState], moved: Collection[str]) -> OrderedSet[str]:
+    """Symbols mentioned by descriptors outside ``states`` (excluding moved and inside descriptors)."""
+    inner = {
+        id(nested)
+        for state in states
+        for node in state.nodes()
+        if isinstance(node, nodes.NestedSDFG)
+        for nested in node.sdfg.all_sdfgs_recursive()
+    }
+    found: OrderedSet[str] = OrderedSet()
+    for nested in sdfg.all_sdfgs_recursive():
+        if id(nested) in inner:
+            continue
+        for name, desc in nested.arrays.items():
+            if nested is not sdfg or name not in moved:
+                found.update(str(s) for s in desc.free_symbols)
+    return found
+
+
 from dace.sdfg.symbol_repo import move_scopes
 
 
@@ -164,8 +183,9 @@ def nest_sdfg_subgraph(
         )
         write_set = OrderedSet(sorted(n for n in write_set if n not in unique_set or not sdfg.arrays[n].transient))
 
-        # Index defined symbols once.
-        use_sites, descriptor_symbols = loop_analysis.symbol_use_sites(sdfg)
+        # Index defined symbols once; moved descriptors are evaluated in the nest.
+        use_sites, all_descriptor_symbols = loop_analysis.symbol_use_sites(sdfg)
+        descriptor_symbols = staying_descriptor_symbols(sdfg, states, unique_set)
         inside_sites: set[int] = {id(b) for b in all_blocks}
         inside_sites.update(id(e) for e in is_edges)
         # Read before anything assigns them, so the value comes from this SDFG's caller.
@@ -374,7 +394,10 @@ def nest_sdfg_subgraph(
             new_state.add_edge(r, None, cnode, name, Memlet.from_array(name, sdfg.arrays[name]))
         for name in write_set:
             w = new_state.add_write(name)
-            new_state.add_edge(cnode, name, w, None, Memlet.from_array(name, sdfg.arrays[name]))
+            # A boundary write may cover only part of the container; keep the subset so copy-in cannot be skipped.
+            written = Memlet.from_array(name, sdfg.arrays[name])
+            written.dynamic = True
+            new_state.add_edge(cnode, name, w, None, written)
 
         # Part (2)
         if out_state is not None:

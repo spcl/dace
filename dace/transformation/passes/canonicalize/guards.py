@@ -67,6 +67,7 @@ from dace.transformation.interstate.move_if_into_map import (
 from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp, decide_known_guards
 from dace.transformation.interstate.state_fusion import keep_start_block
 from dace.transformation.passes.analysis.analysis import names_read_by_text
+from dace.transformation.passes.canonicalize.guard_values import SAFE_LOAD_NODES, scalar_loads
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import move_blocks
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
@@ -988,44 +989,25 @@ def merge_consecutive(first: ConditionalBlock, second: ConditionalBlock, verdict
     return True
 
 
-#: Expression nodes a hoisted load may hold: nothing a skipped iteration could trip on (a division, a call).
-SAFE_LOAD_NODES = (
-    ast.Expression,
-    ast.Name,
-    ast.Constant,
-    ast.Subscript,
-    ast.Tuple,
-    ast.Load,
-    ast.BinOp,
-    ast.UnaryOp,
-    ast.Add,
-    ast.Sub,
-    ast.Mult,
-    ast.USub,
-    # Comparisons and boolean operators cannot trap.
-    ast.Compare,
-    ast.Eq,
-    ast.NotEq,
-    ast.Lt,
-    ast.LtE,
-    ast.Gt,
-    ast.GtE,
-    ast.BoolOp,
-    ast.And,
-    ast.Or,
-    ast.Not,
-)
-
-
 def hoist_loads(outer: ConditionalBlock, inner: ConditionalBlock) -> bool:
-    """Move symbol loads between outer and inner tests above the outer guard."""
+    """Move the loads between outer and inner tests above the outer guard: symbol loads on interstate edges and
+    states that only load transient scalars."""
     branch = inner.parent_graph
     order = linear_blocks(branch, allow_assignments=True)
-    if order is None or order[-1] is not inner or any(b.number_of_nodes() for b in order[:-1]):
+    if order is None or order[-1] is not inner:
         return False
     sdfg = outer.sdfg
     loads = [branch.edges_between(a, b)[0].data for a, b in zip(order, order[1:])]
     names = {lhs for load in loads for lhs in load.assignments}
+    reads = [(m.data, m.subset) for load in loads for m in load.get_read_memlets(sdfg.arrays)]
+    for block in order[:-1]:
+        if not isinstance(block, SDFGState):
+            return False
+        loaded = scalar_loads(block, sdfg)
+        if loaded is None:
+            return False
+        names |= set(loaded[0])
+        reads += loaded[1]
     if names & {str(s) for s in single_guard(outer)[0].get_free_symbols()}:
         return False
     if any(
@@ -1035,23 +1017,30 @@ def hoist_loads(outer: ConditionalBlock, inner: ConditionalBlock) -> bool:
         for n in ast.walk(ast.parse(rhs, mode="eval"))
     ):
         return False
-    reads = [m for load in loads for m in load.get_read_memlets(sdfg.arrays)]
-    if {m.data for m in reads} & changed_by(outer):
+    if {name for name, _ in reads} & changed_by(outer):
         return False
     inside = set(outer.all_control_flow_blocks(recursive=True))
     if any(
         edge.src not in inside and names & (edge.data.assignments.keys() | edge.data.free_symbols)
         for edge in sdfg.all_interstate_edges(recursive=True)
-    ) or any(names & state.free_symbols for state in sdfg.states() if state not in inside):
+    ) or any(
+        names & (state.free_symbols | {n.data for n in state.data_nodes()})
+        for state in sdfg.states()
+        if state not in inside
+    ):
         return False
     facts = SymbolResolver().facts_at(outer.parent_graph)
-    if not all(subset_in_bounds(m.subset, sdfg.arrays[m.data], facts) for m in reads):
+    if not all(subset is not None and subset_in_bounds(subset, sdfg.arrays[name], facts) for name, subset in reads):
         return False
     region = outer.parent_graph
-    for load in loads:
-        region.add_state_before(
+    for block, load in zip(order, loads):
+        hoisted = region.add_state_before(
             outer, f"{outer.label}_load", is_start_block=region.start_block is outer, assignments=load.assignments
         )
+        for node in block.nodes():
+            hoisted.add_node(node)
+        for edge in block.edges():
+            hoisted.add_edge(edge.src, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
     for block in order[:-1]:
         branch.remove_node(block)
     return True
@@ -1482,7 +1471,8 @@ def resolve_through_mapping(cond: CodeBlock, symbol_mapping: dict[str, Any]) -> 
         for s in expr.free_symbols
         if str(s) in symbol_mapping and str(symbol_mapping[str(s)]) != str(s)
     }
-    resolved = expr.subs(repl, simultaneous=True) if repl else expr
+    # ``subs`` multiplies each replacement by a placeholder, which a comparison refuses
+    resolved = expr.xreplace(repl)
     return symbolic.symstr(resolved), {str(s) for s in resolved.free_symbols}
 
 

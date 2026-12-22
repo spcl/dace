@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`NestedGPUDeviceMapLowering`: nested ``GPU_Device`` maps become one bound-checked kernel."""
 
 import re
@@ -645,16 +646,25 @@ def test_a_thread_block_map_with_a_dynamic_range_runs_in_each_thread_of_a_thread
     assert not tblock_maps
 
 
-def test_a_persistent_kernel_writes_global_memory_outside_its_maps_from_one_thread():
-    """The map-free parts run where codegen would run them: global writes on one thread, register updates on all."""
+def persistent_kernel_with_flag(scalar: bool = False) -> dace.SDFG:
+    """A persistent kernel that doubles ``A`` in a device map and raises a global flag outside it."""
     sdfg = persistent_kernel(tiled=False)
-    sdfg.add_array("flag", [1], dace.int32, storage=GPU_GLOBAL)
+    if scalar:
+        sdfg.add_scalar("flag", dace.int32, storage=GPU_GLOBAL)
+    else:
+        sdfg.add_array("flag", [1], dace.int32, storage=GPU_GLOBAL)
     state = sdfg.start_state
     kernel = kernel_of(sdfg)
     exit_ = state.exit_node(kernel)
     tasklet = state.add_tasklet("raise_flag", {}, {"f"}, "f = 1")
     state.add_nedge(kernel, tasklet, dace.Memlet())
     state.add_memlet_path(tasklet, exit_, state.add_write("flag"), src_conn="f", memlet=dace.Memlet("flag[0]"))
+    return sdfg
+
+
+def test_a_persistent_kernel_writes_global_memory_outside_its_maps_from_one_thread():
+    """The map-free parts run where codegen would run them: global writes on one thread, register updates on all."""
+    sdfg = persistent_kernel_with_flag()
     sdfg.validate()
     lower(sdfg)
     guards = [
@@ -665,6 +675,27 @@ def test_a_persistent_kernel_writes_global_memory_outside_its_maps_from_one_thre
     ]
     expected = dace.symbolic.pystr_to_symbolic("(__dace_blk == 0) and (__dace_tid == 0)")
     assert [dace.symbolic.pystr_to_symbolic(g) for g in guards] == [expected], guards
+
+
+@pytest.mark.old_gpu_codegen_only  # GPU_Persistent kernels: not supported by the experimental CUDA codegen
+def test_a_lowered_persistent_kernel_waits_for_the_grid_only_at_its_sync_nodes():
+    """A barrier inside the guard of the one thread that writes the flag would wait forever for the other threads."""
+    sdfg = persistent_kernel_with_flag()
+    syncs = "cooperative_groups::this_grid().sync();"
+    code = "\n".join(c.clean_code for c in sdfg.generate_code())
+    lower(sdfg)
+    sync_nodes = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Sync)]
+    assert code.count(syncs) == len(sync_nodes) > 0, code
+
+
+@pytest.mark.old_gpu_codegen_only  # GPU_Persistent kernels: not supported by the experimental CUDA codegen
+@pytest.mark.parametrize("scalar", [False, True])
+def test_a_persistent_kernel_promises_no_exclusive_access_to_what_it_writes(scalar: bool):
+    """The threads of the kernel read the flag another thread raised: under ``__restrict__`` nvcc kept the value from
+    before the barrier, and a loop over the flag never ended."""
+    code = "\n".join(c.clean_code for c in persistent_kernel_with_flag(scalar).generate_code() if c.language == "cu")
+    assert re.search(r"int\s*\*\s*flag\b", code), code
+    assert not re.search(r"__restrict__\s*flag\b", code), code
 
 
 @pytest.mark.old_gpu_codegen_only  # GPU_Persistent kernels: not supported by the experimental CUDA codegen
@@ -716,4 +747,7 @@ if __name__ == "__main__":
         test_a_device_map_of_a_persistent_kernel_becomes_a_grid_stride_loop(tiled)
     test_a_lowered_persistent_kernel_is_not_lowered_again()
     test_a_persistent_kernel_writes_global_memory_outside_its_maps_from_one_thread()
+    test_a_lowered_persistent_kernel_waits_for_the_grid_only_at_its_sync_nodes()
+    for scalar in (False, True):
+        test_a_persistent_kernel_promises_no_exclusive_access_to_what_it_writes(scalar)
     test_a_thread_block_map_with_a_dynamic_range_runs_in_each_thread_of_a_thread_strided_loop()

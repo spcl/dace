@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Decide accelerator placement, propagate wanted CPU/GPU locations, then insert copies where they change."""
 
 from collections import deque
@@ -41,6 +42,7 @@ from dace.transformation.interstate.map_loop_interchange import isolate_map
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes import FuseMaps
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.analysis import has_wcr_in_edge
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.canonicalize.guards import hoist_map_invariant_guards, move_guards_into_maps
 from dace.transformation.passes.canonicalize.require_structured_control_flow import require_structured_control_flow
@@ -95,6 +97,11 @@ from dace.transformation.passes.simplification.control_flow_raising import Contr
 from dace.transformation.transformation import explicit_cf_compatible
 
 
+def holds_fallback_loop(region: ControlFlowRegion) -> bool:
+    """Whether a sequential fallback loop (:func:`is_fallback_loop`) sits at the top level of ``region``."""
+    return any(isinstance(block, LoopRegion) and is_fallback_loop(block) for block in region.nodes())
+
+
 def in_sequential_specialization_arm(block) -> bool:
     """Whether ``block`` is inside the sequential arm of a guarded specialization.
 
@@ -107,7 +114,7 @@ def in_sequential_specialization_arm(block) -> bool:
         if (
             isinstance(current, ControlFlowRegion)
             and isinstance(current.parent_graph, ConditionalBlock)
-            and any(isinstance(b, LoopRegion) and is_fallback_loop(b) for b in current.nodes())
+            and holds_fallback_loop(current)
         ):
             return True
         current = current.parent_graph
@@ -119,10 +126,7 @@ def is_own_fallback_arm(conditional: ControlFlowBlock | None, block: ControlFlow
     (not merely nested deeper inside that arm)."""
     if not isinstance(conditional, ConditionalBlock) or block is None:
         return False
-    return any(
-        block.parent_graph is branch and any(isinstance(b, LoopRegion) and is_fallback_loop(b) for b in branch.nodes())
-        for condition, branch in conditional.branches
-    )
+    return any(block.parent_graph is branch and holds_fallback_loop(branch) for _, branch in conditional.branches)
 
 
 def runs_on_every_path(block) -> bool:
@@ -165,17 +169,7 @@ class OffloadToAccelerator(ppl.Pass):
 
     CATEGORY: str = "Offload To Accelerator"
 
-    taskloop_overrides = properties.DictProperty(
-        key_type=str,
-        value_type=bool,
-        default={},
-        desc="Map label -> whether that map is a taskloop, deciding it outright. Final in both "
-        "directions and consulted before any heuristic: a caller naming a map has looked at the "
-        "kernel, and the rules have not. Maps left unnamed are classified as usual.",
-    )
-
-    def __init__(self, taskloop_overrides: dict[str, bool] | None = None, host_maps: HostMapSpec = None):
-        self.taskloop_overrides = dict(taskloop_overrides) if taskloop_overrides else {}
+    def __init__(self, host_maps: HostMapSpec = None):
         self._host_maps = host_maps
         self._host_map_entries: OrderedSet[nodes.MapEntry] = OrderedSet()
         self._host_pinned: OrderedSet[nodes.MapEntry] = OrderedSet()
@@ -409,11 +403,14 @@ class OffloadToAccelerator(ppl.Pass):
         return dead
 
     def read_anywhere(self, sdfg: SDFG, name: str) -> bool:
-        """Whether anything reads ``name`` through an access-node out-edge or an interstate edge
-        (condition/assignment)."""
+        """Whether anything reads ``name`` through an access-node out-edge, an interstate edge
+        (condition/assignment), or a write that folds onto the prior value (:func:`~.analysis.has_wcr_in_edge`)."""
         for nested in sdfg.all_sdfgs_recursive():
             for state in nested.states():
-                if any(node.data == name and state.out_degree(node) > 0 for node in state.data_nodes()):
+                if any(
+                    node.data == name and (state.out_degree(node) > 0 or has_wcr_in_edge(state, node))
+                    for node in state.data_nodes()
+                ):
                     return True
             if any(name in edge.data.used_arrays(nested.arrays) for edge in nested.all_interstate_edges()):
                 return True
@@ -716,8 +713,8 @@ class OffloadToAccelerator(ppl.Pass):
             self.cache_scopes(sdfg)
         self.initialize_device_tables_on_the_device(sdfg)
 
-        # A round converts a new name (``attempted`` only grows) or wraps host work into kernels, exposing
-        # device-written containers; bound rounds by two changes per container, not a constant.
+        # A round converts a name it has not tried (``attempted`` only grows) or wraps host work into kernels, which
+        # exposes the containers they write: at most two changes per container, then a round that changes nothing.
         for _ in range(2 * len(sdfg.arrays) + 1):
             # step 2: copy analysis -> IR stores analysis results
             self._hybrid_states: OrderedSet[SDFGState] = OrderedSet()
@@ -794,9 +791,8 @@ class OffloadToAccelerator(ppl.Pass):
 
         else:
             raise RuntimeError(
-                "Offloading did not settle: the copy analysis, the hybrid-state "
-                "resolution and the scalar/len-1 assignment kept changing the graph "
-                "for more rounds than there are containers to move."
+                "Offloading did not settle: the hybrid-state resolution and the scalar/len-1 assignment kept changing "
+                "the graph for more rounds than there are containers to move"
             )
 
         def assert_no_scalars(node: OffloadingIRNode):
@@ -807,7 +803,7 @@ class OffloadToAccelerator(ppl.Pass):
 
         traverse_IR(sdfgIR, assert_no_scalars)
 
-        # step 4: insert copies based on IR
+        # step 5: insert copies based on IR
         self.eval_IR(sdfg, sdfgIR)
         self.drop_copies_of_unchanged_data(sdfg)
         remove_empty_return_entries(entries)
@@ -942,7 +938,7 @@ class OffloadToAccelerator(ppl.Pass):
             for node in self.host_level_nested_sdfgs(state, None):
                 self.stage_device_scalar_bindings(sdfg, state, node)
                 self.inherit_binding_storage(sdfg, state, node)
-                body = type(self)(self.taskloop_overrides, self._host_maps)
+                body = type(self)()
                 # Found tree-wide by ``find_taskloops``: a host map or pinned map of the body is one of these.
                 body._taskloops = self._taskloops
                 body._host_map_entries = self._host_map_entries
@@ -1054,7 +1050,7 @@ class OffloadToAccelerator(ppl.Pass):
     # STEP 1
     def find_taskloops(self, sdfg: SDFG) -> None:
         """Record maps belonging on the host (e.g. one enclosing a device-wide library node issued by host code)."""
-        self._taskloops = taskloop_maps(sdfg, overrides=self.taskloop_overrides)
+        self._taskloops = taskloop_maps(sdfg)
         # Keep host maps apart from taskloops: they do not become kernels and skip taskloop-specific handling.
         self._host_map_entries = host_maps(sdfg, self._host_maps)
         # A host map launches the kernels under it; a pinned map keeps its whole subtree host code.
@@ -1065,24 +1061,22 @@ class OffloadToAccelerator(ppl.Pass):
             for state, children in self._cached_scope_children.items()
             for entry in children
             if entry in self._taskloops
-            and entry.map.label not in self.taskloop_overrides
             and encloses_device_wide_libnode(state, entry, children, is_fixed_size_host_call)
         )
         self._taskloops -= host_calls
         self._host_pinned |= host_calls
         # The experimental device code generator has no streams: a map pushing to or popping from one stays host code.
-        streams_on_device = Config.get("compiler", "cuda", "implementation") != "experimental"
-        self._host_pinned |= OrderedSet(
-            entry
-            for state, children in self._cached_scope_children.items()
-            for entry in children
-            if not streams_on_device
-            and isinstance(entry, nodes.MapEntry)
-            and any(
-                edge.data.data is not None and isinstance(state.sdfg.arrays[edge.data.data], data.Stream)
-                for edge in state.scope_subgraph(entry).edges()
+        if Config.get("compiler", "cuda", "implementation") == "experimental":
+            self._host_pinned |= OrderedSet(
+                entry
+                for state, children in self._cached_scope_children.items()
+                for entry in children
+                if isinstance(entry, nodes.MapEntry)
+                and any(
+                    edge.data.data is not None and isinstance(state.sdfg.arrays[edge.data.data], data.Stream)
+                    for edge in state.scope_subgraph(entry).edges()
+                )
             )
-        )
 
     def is_kernel(self, node: nodes.MapEntry, host_level: bool) -> bool:
         """Whether the map ``node``, at a host level or not, is a kernel: see :meth:`assign_schedules`."""
@@ -1420,8 +1414,10 @@ class OffloadToAccelerator(ppl.Pass):
     def assign_schedules(self, sdfg: SDFG, host_level: bool = True) -> None:
         """``GPU_Device`` at a host level, ``Sequential`` below one; a taskloop keeps its body host-level.
 
-        Host maps that launch nothing follow the CPU sequential rule, with inner maps in its one parallel
-        region; without taskloops top-level maps are the kernels.
+        A map already ``GPU_Device`` keeps its interior, thread-block maps included, so a kernel can hold more than
+        one parallel map; the device specialization later gives a kernel's inner loops to threads as well. Host maps
+        that launch nothing follow the CPU sequential rule, with inner maps in its one parallel region; without
+        taskloops top-level maps are the kernels.
         """
 
         def walk(state: SDFGState, entry, host_level: bool) -> None:
@@ -1526,18 +1522,12 @@ class OffloadToAccelerator(ppl.Pass):
             )
         node.schedule = schedule
 
-    # generic HELPERS
-
-    # STEP 2: copy analysis
-
-    # Helpers to get the set of arrays accessed by specific nodes or edges
-
     def get_arrays_used_by_edge(self, sdfg: SDFG, state: SDFGState, edge, is_out_edge: bool):
         if edge.data and not edge.data.is_empty():
             data_name = edge.data.data
 
             if is_array(data_name, sdfg):  # array access on edge
-                return {data_name}
+                return OrderedSet([data_name])
 
             elif is_view(data_name, sdfg):  # view -> we need to find the corresponding view access node by iteration.
                 for n in state.data_nodes():
@@ -1886,7 +1876,7 @@ class OffloadToAccelerator(ppl.Pass):
         # add array accesses in branches
         sides = [(branch, *self.get_data_locations_of_cfregion(sdfg, branch)) for _, branch in block.branches]
         for branch, g, c in sides:
-            if any(isinstance(b, LoopRegion) and is_fallback_loop(b) for b in branch.nodes()):
+            if holds_fallback_loop(branch):
                 # A fallback arm copies inside itself, so data kept on device by other arms is device data here too,
                 # not a host round-trip for the rarely-taken arm.
                 device_elsewhere = OrderedSet(name for other, og, _oc in sides if other is not branch for name in og)
@@ -1929,8 +1919,8 @@ class OffloadToAccelerator(ppl.Pass):
         elif isinstance(block, ControlFlowRegion):
             return self.get_data_locations_of_cfregion(sdfg, block)
 
-        elif isinstance(block, (nodes.NestedSDFG, ReturnBlock, ContinueBlock, BreakBlock)):
-            return OrderedSet(), OrderedSet()  # do nothing
+        elif isinstance(block, (ReturnBlock, ContinueBlock, BreakBlock)):
+            return OrderedSet(), OrderedSet()
 
         raise RuntimeError(f"Unknown block type: {block} of type {block.__class__.__name__}")
 
@@ -2090,10 +2080,6 @@ class OffloadToAccelerator(ppl.Pass):
                     curr_node = self._parse_to_IR(sdfg, block, curr_node)
                     curr_node.append_node(required(outer_node.close))
 
-                elif isinstance(block, nodes.NestedSDFG):
-                    curr_node = self._parse_to_IR(block.sdfg, block.sdfg, curr_node)
-                    curr_node.append_node(required(outer_node.close))
-
                 else:
                     raise RuntimeError(f"Unknown block type: {block} of type {block.__class__.__name__}")
 
@@ -2150,11 +2136,6 @@ class OffloadToAccelerator(ppl.Pass):
         location_on_gpu = {}
 
         def gather_data(node: OffloadingIRNode):
-            if isinstance(
-                node.block, nodes.NestedSDFG
-            ):  # Nested SDFGs do not share namespace, array names should not leak to outer scope
-                return
-
             for array_name in node.gpu_set:
                 if array_name not in location_on_gpu:
                     location_on_gpu[array_name] = True
@@ -2180,7 +2161,6 @@ class OffloadToAccelerator(ppl.Pass):
                 if (
                     node is not IR
                     and node.type != OffloadingIRNode.CLOSE
-                    and not isinstance(node.block, nodes.NestedSDFG)
                     and not in_sequential_specialization_arm(node.block)
                 ):
                     found.update(dict.fromkeys(node.gpu_set, True))
@@ -2207,11 +2187,6 @@ class OffloadToAccelerator(ppl.Pass):
             location_on_gpu = {}
 
             def gather_data(node: OffloadingIRNode):
-                if isinstance(
-                    node.block, nodes.NestedSDFG
-                ):  # Nested SDFGs do not share namespace, array names should not leak to outer scope
-                    return
-
                 for array_name in node.gpu_set:
                     location_on_gpu[array_name] = True
 
@@ -2666,16 +2641,12 @@ class OffloadToAccelerator(ppl.Pass):
             )
 
     def _get_host_name(self, name: str) -> str:
-        """Host-side copy of ``name``; ``__return`` gets a buffer twin, not another return value."""
-        if name.startswith("__return"):
-            return f"buffer__return{name[8:]}_host"
-        return f"{name}_host"
+        """Host-side copy of ``name``."""
+        return twin_name(name, "host")
 
     def _get_gpu_name(self, name: str) -> str:
-        """Device-side copy of ``name``; see :meth:`_get_host_name` for ``__return``."""
-        if name.startswith("__return"):
-            return f"buffer__return{name[8:]}_gpu"
-        return f"{name}_gpu"
+        """Device-side copy of ``name``."""
+        return twin_name(name, "gpu")
 
     def twin_copies(self, sdfg: SDFG, state: SDFGState) -> list | None:
         """The edges of a state that only copies whole containers to or from their twins, each named once; else None."""
@@ -3233,9 +3204,12 @@ class OffloadToAccelerator(ppl.Pass):
 
         return new_maps
 
-    ## Fix Point Iteration Over Lattice
-    # GPU-scheduled writes need a len-1 array, not a by-value scalar that loses the write; GPU-written
-    # tasklet outputs propagate, so take the fixpoint and convert mismatched scalars/len-1 arrays.
+
+def twin_name(name: str, side: str) -> str:
+    """The copy of ``name`` on ``side``; ``__return`` gets a buffer twin, not another return value."""
+    if name.startswith("__return"):
+        return f"buffer__return{name[len('__return') :]}_{side}"
+    return f"{name}_{side}"
 
 
 def host_connector_data(state: SDFGState) -> OrderedSet[str]:

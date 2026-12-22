@@ -11,10 +11,18 @@ leaves the map (``s[i]``) cannot be recomputed per lane, and that pass refuses i
 leaves collapse: an ``[N]`` kernel for ``s`` and an ``[N, M]`` kernel for ``c``. What only feeds the inner map (a
 guard's ``y_index = y[i]``) first sinks into it, as ContiguousAxisToThreads sinks it, so fission does not give it a
 kernel and an ``[N]`` buffer of its own.
+
+A zero-fill tasklet beside the reduction it seeds is decided after the offload, on the kernel's real arrays' strides
+(:func:`imperfect_after_offload`): the fill stays with the reduction iff every reduced axis has a unit-stride access
+in the inner body, so each thread folds the reduction in its own register loop; a strided axis splits the fill off so
+the reduced axes go to the block's lanes. A symbolic stride that is not provably 1, or does not compare with 1 at all,
+counts as strided: the split is correct at any stride.
 """
 
 import copy
 from typing import Any
+
+from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, dtypes
 from dace.sdfg import nodes, propagation
@@ -23,18 +31,55 @@ from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow import MapCollapse, MapFission
-from dace.transformation.passes.gpu_specialization.block_tile_kernels import coalesced_by_the_kernel
 from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import (
     rewire_forwarded,
     sink_node,
     sink_plan,
 )
+from dace.transformation.passes.minimize_access_strides import (
+    UndecidableStride,
+    score_indexed_strides,
+    stride_difference_sign,
+)
+
+
+def inner_outputs(state: SDFGState, inner_exits: list[nodes.MapExit]) -> set[str]:
+    return {e.data.data for x in inner_exits for e in state.out_edges(x) if not e.data.is_empty()}
+
+
+def reduced_params(body_nodes: list[nodes.Node]) -> list[str]:
+    """The parameters of every map among ``body_nodes`` and inside their nested SDFGs."""
+    params = []
+    for node in body_nodes:
+        if isinstance(node, nodes.MapEntry):
+            params.extend(node.map.params)
+        elif isinstance(node, nodes.NestedSDFG):
+            for inner, _ in node.sdfg.all_nodes_recursive():
+                if isinstance(inner, nodes.MapEntry):
+                    params.extend(inner.map.params)
+    return params
+
+
+def unit_stride_fold(state: SDFGState, inner_entries: list[nodes.MapEntry]) -> bool:
+    """Every reduced parameter indexes an array at unit stride, so each thread folds it in its own register loop."""
+    for inner in inner_entries:
+        body = state.scope_subgraph(inner, include_entry=True, include_exit=True)
+        params = reduced_params(body.nodes())
+        scores = score_indexed_strides(body.edges(), state.sdfg, params)
+        try:
+            if any(stride_difference_sign(scores[p][0], 1) != 0 for p in params):
+                return False
+        except UndecidableStride:
+            return False
+    return True
 
 
 def imperfect(state: SDFGState, entry: nodes.MapEntry) -> bool:
-    """Whether ``entry``'s top-level map holds an inner map and, beside it, a tasklet that writes out of the map and
-    reads nothing an inner map computes: fission would store such a result (a row sum) to an ``[N]`` buffer between
-    kernels, where one kernel with a block per row keeps it on chip."""
+    """Whether pre-offload ``entry`` holds an inner map and leaving work that does not write an inner map's output.
+
+    A tasklet that only fills an output an inner map folds into is deferred until the offload fixes the kernel's
+    layout and real access strides; see :func:`imperfect_after_offload`.
+    """
     if state.entry_node(entry) is not None or entry.map.schedule != dtypes.ScheduleType.Default:
         return False
     children = state.scope_children()[entry]
@@ -43,16 +88,7 @@ def imperfect(state: SDFGState, entry: nodes.MapEntry) -> bool:
         return False
     exit_node = state.exit_node(entry)
     members = set(children)
-    # A zero fill stays with the inner map folding into it when one block per row keeps the sum on chip (a row
-    # kernel) or each thread walks a one-axis fold itself (the kernel's threads coalesce it, GEMM's ``k``). A fold over
-    # several axes splits off as a kernel of its own that takes the lanes.
-    inner_entries = [n for n in children if isinstance(n, nodes.MapEntry)]
-    keeps_fold = len(entry.map.params) == 1 or all(
-        len(inner.map.params) == 1 and coalesced_by_the_kernel(state, entry, inner) for inner in inner_entries
-    )
-    folded = (
-        {e.data.data for x in inner_exits for e in state.out_edges(x) if not e.data.is_empty()} if keeps_fold else set()
-    )
+    folded = inner_outputs(state, inner_exits)
     leaving = [
         n
         for n in children
@@ -60,6 +96,34 @@ def imperfect(state: SDFGState, entry: nodes.MapEntry) -> bool:
         and any(e.dst is exit_node and e.data.data not in folded for e in state.out_edges(n))
     ]
     return bool(leaving) and not any(reaches(state, x, n, members) for x in inner_exits for n in leaving)
+
+
+def imperfect_after_offload(state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Whether offloaded kernel ``entry`` must split off its zero fill before the block fold.
+
+    Premise: a zero fill stays with the inner reduction iff every reduced parameter has a unit-stride access in the
+    inner body (the real GPU arrays' strides), so each thread folds the reduction in its own register loop. A fold
+    over a strided axis cannot stay a per-thread loop and splits off so the reduced axes take the block's lanes.
+    """
+    if state.entry_node(entry) is not None or entry.map.schedule not in dtypes.GPU_KERNEL_SCHEDULES:
+        return False
+    children = state.scope_children()[entry]
+    inner_entries = [n for n in children if isinstance(n, nodes.MapEntry)]
+    inner_exits = [state.exit_node(n) for n in inner_entries]
+    if not inner_exits:
+        return False
+    exit_node = state.exit_node(entry)
+    members = set(children)
+    leaving = [
+        n for n in children if isinstance(n, nodes.Tasklet) and any(e.dst is exit_node for e in state.out_edges(n))
+    ]
+    if not leaving or any(reaches(state, x, n, members) for x in inner_exits for n in leaving):
+        return False
+    folded = inner_outputs(state, inner_exits)
+    fills = [n for n in leaving if any(e.dst is exit_node and e.data.data in folded for e in state.out_edges(n))]
+    if not fills:
+        return True
+    return not (fills == leaving and unit_stride_fold(state, inner_entries))
 
 
 def reaches(state: SDFGState, start: nodes.Node, target: nodes.Node, members: set[nodes.Node]) -> bool:
@@ -163,16 +227,49 @@ class FissionImperfectKernels(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         split = 0
         touched: list[SDFG] = []
+        parts: list[tuple[SDFG, SDFGState, nodes.MapEntry]] = []
         for nested in sdfg.all_sdfgs_recursive():
             for state in nested.states():
-                for entry in [n for n in state.nodes() if isinstance(n, nodes.MapEntry) and imperfect(state, n)]:
+                for entry in [
+                    n
+                    for n in state.nodes()
+                    if isinstance(n, nodes.MapEntry) and (imperfect(state, n) or imperfect_after_offload(state, n))
+                ]:
                     sink_inner_prep(nested, state, entry)
                     if MapFission.can_be_applied_to(nested, map_entry=entry):
+                        before = OrderedSet(state.nodes())
                         MapFission.apply_to(nested, verify=False, annotate=False, map_entry=entry)
+                        parts.extend(
+                            (nested, state, n)
+                            for n in state.nodes()
+                            if isinstance(n, nodes.MapEntry) and n not in before
+                        )
                         split += 1
                         touched.append(nested)
         # The split parts are perfect nests now. Propagated once per SDFG split, not after every split map
         for nested in dict.fromkeys(touched):
             propagation.propagate_memlets_sdfg(nested)
+        # A kernel part beside its sequential fold collapses to one kernel map, as the Default maps did before the
+        # offload; the owner-axes split then takes the reduced axes back off the kernel. Other kernels keep theirs.
+        for nested, state, outer in parts:
+            if outer.map.schedule not in dtypes.GPU_KERNEL_SCHEDULES:
+                continue
+            inner = [c for c in state.scope_children()[outer] if isinstance(c, nodes.MapEntry)]
+            if (
+                len(inner) == 1
+                and inner[0].map.schedule == dtypes.ScheduleType.Sequential
+                and MapCollapse.can_be_applied_to(
+                    nested, outer_map_entry=outer, inner_map_entry=inner[0], permissive=True
+                )
+            ):
+                MapCollapse.apply_to(
+                    nested,
+                    outer_map_entry=outer,
+                    inner_map_entry=inner[0],
+                    permissive=True,
+                    verify=False,
+                    annotate=False,
+                )
+        for nested in dict.fromkeys(touched):
             nested.apply_transformations_repeated(MapCollapse, validate=False)
         return split or None

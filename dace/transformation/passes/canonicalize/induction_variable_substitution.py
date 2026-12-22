@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Closed-form substitution for simple induction-variable loops."""
 
 import ast
@@ -17,7 +18,7 @@ from dace.optionals import required
 from dace.sdfg import SDFGState
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import Edge, MultiConnectorEdge
-from dace.sdfg.sdfg import InterstateEdge
+from dace.sdfg.sdfg import InterstateEdge, memoize_facts
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import value_edges
@@ -251,6 +252,16 @@ def merge_ssa_increments(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG
         after = order[base_position + 1 :]
         intermediates = chronological[:-1]
         if any(str(name) in {str(sym) for sym in block.free_symbols} for name in intermediates for block in after):
+            continue
+        # An intermediate read at or before its own assignment sees the previous iteration's value, and one read
+        # after the loop sees its last value: the rewrite to base + offset changes both.
+        if any(
+            str(name) in {str(sym) for sym in block.free_symbols}
+            for name in intermediates
+            for block in order[: single[name][0] + 1]
+        ):
+            continue
+        if loop_analysis.read_outside(sdfg, loop, set(intermediates), set()):
             continue
         cycle = set(chronological)
         stray = [
@@ -1802,20 +1813,21 @@ def try_substitute_rotation(parent: ControlFlowRegion, loop: LoopRegion, sdfg: S
             symbolic.evaluate(start + stride, sdfg.constants)
         except Exception:
             return False
-        # ``LoopPeeling`` names the peeled iteration after the loop, so a second peel on the same loop
-        peel_prefix = f"{loop.label}_{loop.loop_variable}"
-        if any(b.label.startswith(peel_prefix) for b in loop.sdfg.all_control_flow_blocks()):
-            loop.label = unique_block_label(loop.sdfg, loop.label)
-        # Delete the dead update before peeling clones the body; shift reads only in the
-        # narrowed loop where the shifted read is in range.
-        delete_rotation_update(chain, plan)
-        LoopPeeling().apply_to(
-            sdfg=loop.sdfg, loop=loop, verify=False, options={"count": 1, "begin": True, "guarded": True}
-        )
-        if plan.remat is None:
-            shift_rotation_reads(plan)
-        else:
-            rematerialize_rotation_reads(sdfg, plan)
+        with memoize_facts(sdfg, active=False):
+            # ``LoopPeeling`` names the peeled iteration after the loop, so a second peel on the same loop
+            peel_prefix = f"{loop.label}_{loop.loop_variable}"
+            if any(b.label.startswith(peel_prefix) for b in loop.sdfg.all_control_flow_blocks()):
+                loop.label = unique_block_label(loop.sdfg, loop.label)
+            # Delete the dead update before peeling clones the body; shift reads only in the
+            # narrowed loop where the shifted read is in range.
+            delete_rotation_update(chain, plan)
+            LoopPeeling().apply_to(
+                sdfg=loop.sdfg, loop=loop, verify=False, options={"count": 1, "begin": True, "guarded": True}
+            )
+            if plan.remat is None:
+                shift_rotation_reads(plan)
+            else:
+                rematerialize_rotation_reads(sdfg, plan)
         budget[loop] -= 1
         return True
     return False
@@ -1853,13 +1865,15 @@ class LoopCarriedRotationSubstitution(ppl.Pass):
         budget: dict[Any, int] = {}
         count = 0
         while True:
-            for node, _parent in list(sdfg.all_nodes_recursive()):
-                if not isinstance(node, LoopRegion) or loop_analysis.loop_jumps(node):
-                    continue
-                budget.setdefault(node, self.peel_limit)
-                if try_substitute_rotation(node.parent_graph, node, sdfg, budget):
-                    count += 1
-                    break  # SDFG mutated -> restart the scan on a fresh node list
-            else:
-                break
+            # The graph stands from here to the rewrite that ends the scan
+            with memoize_facts(sdfg):
+                for node, _parent in list(sdfg.all_nodes_recursive()):
+                    if not isinstance(node, LoopRegion) or loop_analysis.loop_jumps(node):
+                        continue
+                    budget.setdefault(node, self.peel_limit)
+                    if try_substitute_rotation(node.parent_graph, node, sdfg, budget):
+                        count += 1
+                        break  # SDFG mutated -> restart the scan on a fresh node list
+                else:
+                    break
         return count or None

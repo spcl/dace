@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 from ordered_set import OrderedSet
 
@@ -63,10 +64,6 @@ class OffloadingIRNode:
         for next in next_list:
             s += f"{self.debug_name} => {next._get_str(visited_set, len(self.debug_name))}"
         return s
-
-    # utility functions
-    def is_empty(self) -> bool:
-        return not self.cpu_set and not self.gpu_set
 
     def is_open_node(self) -> bool:
         return self.type in [OffloadingIRNode.OPEN, OffloadingIRNode.OPEN_LOOP, OffloadingIRNode.OPEN_COND]

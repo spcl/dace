@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """SMT-backed dependence oracle for non-affine loop-carried dependences.
 
 The oracle is a *conservative* fallback: it asks z3 to prove the absence of a
@@ -8,7 +9,7 @@ their existing safe refusal.
 """
 
 from collections.abc import Mapping
-from typing import Any, NamedTuple
+from typing import Any, ClassVar, NamedTuple
 
 import sympy as sp
 
@@ -44,19 +45,44 @@ DEFAULT_RLIMIT = 50_000_000
 WITNESS_RLIMIT = 10_000_000
 
 
-def bounded_solver(rlimit: int = DEFAULT_RLIMIT) -> Any:
-    """A z3 solver limited to ``rlimit`` resource units, with no wall-clock limit."""
-    solver = required(z3).Solver()
-    solver.set("rlimit", rlimit)
-    return solver
+class QuerySolver:
+    """A z3 solver for one query, limited to ``rlimit`` resource units, with no wall-clock limit.
+
+    z3 numbers the terms of a context in the order they are made and its search follows the numbers, so in a shared
+    context an answer near the budget depended on the queries asked before it. Each query runs in its own context;
+    callers build terms and read models in the main one."""
+
+    spent: ClassVar[int] = 0
+
+    def __init__(self, rlimit: int) -> None:
+        self.context = required(z3).Context()
+        self.solver = required(z3).Solver(ctx=self.context)
+        self.solver.set("rlimit", rlimit)
+
+    def add(self, *terms: Any) -> None:
+        self.solver.add(*(term if isinstance(term, bool) else term.translate(self.context) for term in terms))
+
+    def units(self) -> int:
+        return int(self.solver.statistics().get_key_value("rlimit count"))
+
+    def check(self) -> Any:
+        before = self.units()
+        verdict = self.solver.check()
+        QuerySolver.spent += self.units() - before
+        return verdict
+
+    def model(self) -> Any:
+        return self.solver.model().translate(required(z3).main_ctx())
+
+
+def bounded_solver(rlimit: int = DEFAULT_RLIMIT) -> QuerySolver:
+    """A :class:`QuerySolver` limited to ``rlimit`` units."""
+    return QuerySolver(rlimit)
 
 
 def spent_units() -> int:
-    """The resource units z3 has counted in this process so far: a fresh solver reports its context's counter, which
-    every solver's ``rlimit`` is measured from; 0 without z3."""
-    if not _HAS_Z3:
-        return 0
-    return int(required(z3).Solver().statistics().get_key_value("rlimit count"))
+    """The resource units the queries of this process have spent so far."""
+    return QuerySolver.spent
 
 
 def _z3_int(expr):
@@ -224,6 +250,9 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
             return then if cond is True else None
         return required(z3).If(cond, _z3_int(then), _z3_int(other))
 
+    if isinstance(expr, sp.Sum):
+        return sum_term(expr, sym_cache, arr_cache)
+
     if not isinstance(expr, sp.Function):
         return None
     args = [_sympy_to_z3(a, sym_cache, arr_cache) for a in expr.args]
@@ -258,6 +287,25 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
     # Any other function is uninterpreted: equal arguments give equal values, which is all a proof for every
     # interpretation may rely on
     return required(z3).Function(f"fn_{name}", *[required(z3).IntSort()] * (len(args) + 1))(*args)
+
+
+def sum_term(expr: sp.Sum, sym_cache: dict[str, Any], arr_cache: dict[str, Any]) -> Any:
+    """``expr`` as an uninterpreted function of its summand, a lambda over the bound variable, and its two limits: sums
+    of one summand over one range are one value, and nothing else is known of a sum."""
+    if len(expr.limits) != 1:
+        return None
+    z = required(z3)
+    name, low, high = expr.limits[0]
+    # The bound variable is no symbol of the program: it hides one of its name in the summand alone
+    bound = z.Int(str(name))
+    summand = _sympy_to_z3(expr.function, {**sym_cache, str(name): bound}, arr_cache)
+    lo, hi = (_sympy_to_z3(end, sym_cache, arr_cache) for end in (low, high))
+    if any(term is None or not z.is_int(_z3_int(term)) for term in (summand, lo, hi)):
+        return None
+    # One spelling per summand, whatever order its terms were written in
+    body = z.Lambda([bound], z.simplify(_z3_int(summand), som=True, sort_sums=True))
+    total = z.Function("sum", z.ArraySort(z.IntSort(), z.IntSort()), z.IntSort(), z.IntSort(), z.IntSort())
+    return total(body, _z3_int(lo), _z3_int(hi))
 
 
 def element_predicate(expr: sp.Rel, sym_cache: dict[str, Any], arr_cache: dict[str, Any]) -> Any:
@@ -838,8 +886,12 @@ def is_interpreted_guard(expr: sp.Basic) -> bool:
 
 
 def is_plain_index(expr: sp.Basic) -> bool:
-    """Whether ``expr`` is integer arithmetic over symbols: no array read, no opaque function."""
-    return not expr.atoms(sp.Indexed, symbolic.Subscript, sp.Function) - expr.atoms(sp.Min, sp.Max, sp.Mod)
+    """Whether ``expr`` is integer arithmetic over symbols: no array read, no opaque function. A rounding division by a
+    positive number is arithmetic, which :func:`_sympy_to_z3` gives its exact value."""
+    known = expr.atoms(sp.Min, sp.Max, sp.Mod)
+    divisions = expr.atoms(symbolic.int_ceil, symbolic.int_floor, symbolic.py_floor)
+    known |= {d for d in divisions if d.args[1].is_Integer and d.args[1] > 0}
+    return not expr.atoms(sp.Indexed, symbolic.Subscript, sp.Function) - known
 
 
 def admissible(exprs: list[sp.Basic], allowed: set[str]) -> bool:
@@ -875,7 +927,10 @@ class NeedsComputed(NamedTuple):
 
 
 def selects(term: Any, found: dict[str, list[Any]]) -> None:
-    """Collect every ``Select(array, index)`` in ``term`` by array name."""
+    """Collect every ``Select(array, index)`` in ``term`` by array name, those under a binder (the summand of
+    :func:`sum_term`) excepted: their index is no term of the query."""
+    if required(z3).is_quantifier(term):
+        return
     if required(z3).is_select(term):
         found.setdefault(str(term.arg(0)), []).append(term.arg(1))
     for child in term.children():

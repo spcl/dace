@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The VersionUnderConstraintPremises pass: specialize a symbolic-stride loop into
 ``if cond: parallel-Map else: sequential-loop``.
 
@@ -6,9 +7,11 @@ A symbolic-stride write is data-parallel iff its stride coefficient is nonzero. 
 pass replaces the loop with a two-way conditional: true branch (guard ``coeff != 0``)
 = loop lifted to a plain WCR-free Map, else branch = original sequential loop -- a
 violating value still computes on the fallback, never a trap. Two write shapes qualify:
-in-place RMW TSVC ``s171`` (``a[i*inc] = a[i*inc] + b[i]``) and the injective store
+an in-place update (``a[i*inc] = 0.5 * a[i*inc] + b[i]``) and the injective store
 (``dst[i*S] = src[i]*scale``, TSVC-2.5 ``ext_strided_store_ssym``). A loop-carried
-recurrence (array read at a *different* subset) is excluded.
+recurrence (array read at a *different* subset) is excluded. A sum (TSVC ``s171``,
+``a[i*inc] = a[i*inc] + b[i]``) takes the same condition, with a reduction on the other arm: its atomic map is right for
+every stride but several times slower than the plain map.
 """
 
 import os
@@ -40,6 +43,12 @@ S = dace.symbol("S")
 def affine_stride_rmw(a: dace.float64[N], b: dace.float64[N], inc: dace.int64):
     for i in range(N):
         a[i * inc] = a[i * inc] + b[i]
+
+
+@dace.program
+def scaled_stride_rmw(a: dace.float64[N], b: dace.float64[N], inc: dace.int64):
+    for i in range(N):
+        a[i * inc] = 0.5 * a[i * inc] + b[i]
 
 
 @dace.program
@@ -105,22 +114,47 @@ def single_state_stride_loop(read_subset):
 
 # Reproducer: Canonicalization + vectorization: Symm BLAS lift, WCR nested-reduction fix, pow/ipow cleanup (9b80c9ac52)
 def test_symbolic_stride_specializes_if_par_else_seq():
-    sdfg = affine_stride_rmw.to_sdfg(simplify=True)
+    sdfg = scaled_stride_rmw.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
 
     cond, par_region, seq_region = specialize_conditional(sdfg)
     assert "inc" in cond and "!= 0" in cond, f"true branch must be guarded by inc != 0: {cond!r}"
     assert has_map(par_region), "the inc != 0 branch must be the loop lifted to a Map"
-    reduces = [n for n, parent in seq_region.all_nodes_recursive() if isinstance(n, Reduce)]
-    assert reduces, "the inc == 0 branch of an associative sum must lift to a parallel Reduce"
-    assert not sequential_loops(seq_region), "lifting inc == 0 leaves no sequential loop in the else branch"
+    assert sequential_loops(seq_region), "at inc == 0 every iteration updates a[0], in order"
     assert all(e.data.wcr is None for s in par_region.states() for e in s.edges()), (
         "the parallel-branch Map must carry no WCR"
     )
 
 
+def test_value_preserving_scaled_update_at_every_stride():
+    n = 16
+    rng = np.random.default_rng(2)
+    a0, b = rng.standard_normal(n), rng.standard_normal(n)
+    sdfg = scaled_stride_rmw.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    for inc in (0, 1):
+        got, exp = a0.copy(), a0.copy()
+        sdfg(a=got, b=b, inc=inc, N=n)
+        for i in range(n):
+            exp[i * inc] = 0.5 * exp[i * inc] + b[i]
+        assert np.allclose(got, exp), f"value mismatch at inc={inc}"
+
+
+def test_a_strided_sum_is_versioned_on_its_stride():
+    sdfg = affine_stride_rmw.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+
+    cond, par_region, else_region = specialize_conditional(sdfg)
+    assert "inc" in cond and "!= 0" in cond, f"true branch must be guarded by inc != 0: {cond!r}"
+    assert has_map(par_region), "the inc != 0 branch must be the loop lifted to a Map"
+    assert all(e.data.wcr is None for s in par_region.states() for e in s.edges()), "a plain map vectorizes"
+    reduces = [n for n, parent in else_region.all_nodes_recursive() if isinstance(n, Reduce)]
+    assert reduces, "the inc == 0 branch of a sum is a parallel Reduce"
+    assert not sequential_loops(sdfg)
+
+
 def test_value_preserving_under_zero_stride_reduction():
-    """At ``inc == 0``, ``a[i * inc] += b[i]`` reduces ``b`` into ``a[0]`` via the lifted parallel ``Reduce``."""
+    """At ``inc == 0``, ``a[i * inc] += b[i]`` sums ``b`` into ``a[0]``."""
     n = 64
     rng = np.random.default_rng(1)
     a0, b = rng.standard_normal(n), rng.standard_normal(n)
@@ -243,8 +277,8 @@ def test_value_preserving_symbolic_stride_store():
 
 
 def test_guarded_region_counts_as_parallel():
-    """The DEFAULT ``if cond: par else: seq`` guard pins a non-reducible fallback (plain store) and lifts a
-    reducible ``inc == 0`` fallback to ``Reduce``, so neither leaves any residual sequential loop."""
+    """The ``if cond: par else: seq`` guard pins its fallback loop, and the fallback of a sum is a reduction, so
+    neither leaves a sequential loop that is not pinned."""
     store_sdfg = symbolic_stride_store.to_sdfg(simplify=True)
     canonicalize(store_sdfg, validate=True)
     store_loops = sequential_loops(store_sdfg)
@@ -254,8 +288,8 @@ def test_guarded_region_counts_as_parallel():
 
     rmw_sdfg = affine_stride_rmw.to_sdfg(simplify=True)
     canonicalize(rmw_sdfg, validate=True)
-    assert not sequential_loops(rmw_sdfg), "s171 lifts both arms (Map and Reduce), leaving no sequential loop"
-    assert has_map(rmw_sdfg), "the parallel-branch Map must be present"
+    assert not sequential_loops(rmw_sdfg), "s171 is a map or a reduction for every stride"
+    assert has_map(rmw_sdfg)
 
 
 def test_nondecreasing_check_tolerates_kernel_arrays_named_like_connectors():
@@ -290,6 +324,8 @@ def test_nondecreasing_check_tolerates_kernel_arrays_named_like_connectors():
 
 if __name__ == "__main__":
     test_symbolic_stride_specializes_if_par_else_seq()
+    test_value_preserving_scaled_update_at_every_stride()
+    test_a_strided_sum_is_one_wcr_map_without_a_condition()
     test_value_preserving_under_zero_stride_reduction()
     test_value_preserving_under_nonzero_stride()
     test_symbolic_stride_condition_matches_store_and_rmw_excludes_recurrence()

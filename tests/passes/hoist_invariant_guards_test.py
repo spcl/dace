@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The guard step of specialization: canonicalization pushes invariant guards inward, ``hoist_invariant_guards``
 takes them back up, and what it leaves behind is fused.
 
@@ -15,7 +16,7 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
+from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards, resolve_through_mapping
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 
@@ -70,7 +71,7 @@ def test_maps_under_equal_hoisted_guards_are_fused():
 @dace.program
 def strided_update(a: dace.float64[N * 4], b: dace.float64[N]):
     for i in range(N):
-        a[i * INC] = a[i * INC] + b[i]
+        a[i * INC] = 0.5 * a[i * INC] + b[i]
 
 
 def versioning_guard(sdfg: dace.SDFG) -> ConditionalBlock:
@@ -85,7 +86,8 @@ def versioning_guard(sdfg: dace.SDFG) -> ConditionalBlock:
 
 
 def test_the_versioning_guard_survives_push_in_and_hoist():
-    """``a[i * INC]`` is injective only when ``INC != 0``, so derive-parallelism emits ``if INC != 0: map else: loop``.
+    """``a[i * INC] = 0.5 * a[i * INC] + b[i]`` is no reduction and ``i * INC`` is injective only when ``INC != 0``, so
+    derive-parallelism emits ``if INC != 0: map else: loop``.
     The guard selects between two schedules of one computation; the push-in pass and the hoist must leave it as is."""
     sdfg = strided_update.to_sdfg(simplify=True)
     canonicalize(sdfg, lift=False)  # lifting turns the INC == 0 loop into a Reduce, leaving no loop arm
@@ -103,7 +105,7 @@ def test_the_versioning_guard_survives_push_in_and_hoist():
         b = np.random.rand(8)
         expected = a.copy()
         for i in range(8):
-            expected[i * inc] += b[i]
+            expected[i * inc] = 0.5 * expected[i * inc] + b[i]
         sdfg(a=a, b=b, N=8, INC=inc)
         assert np.allclose(a, expected)
 
@@ -217,8 +219,16 @@ def test_equal_guards_in_one_map_body_hoist_and_fuse():
             assert np.allclose(results[0][name], results[1][name]), name
 
 
+def test_a_condition_symbol_mapped_to_a_comparison_resolves():
+    """The mapping may carry a condition, and may swap two names."""
+    text, names = resolve_through_mapping(CodeBlock("flag and a < b"), {"flag": "n > 0", "a": "b", "b": "a"})
+    assert names == {"n", "a", "b"}
+    assert eval(text, {"n": 1, "a": 1, "b": 0}) and not eval(text, {"n": 1, "a": 0, "b": 1})
+
+
 if __name__ == "__main__":
     test_maps_under_equal_hoisted_guards_are_fused()
     test_the_versioning_guard_survives_push_in_and_hoist()
     test_a_guard_reading_device_memory_stays_in_the_kernel()
     test_equal_guards_in_one_map_body_hoist_and_fuse()
+    test_a_condition_symbol_mapped_to_a_comparison_resolves()

@@ -1,4 +1,5 @@
 # Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The contraction spellings of QE kernels lift to ``Einsum`` nodes: an operand read at a fixed coordinate (cegterg's
 ``vkb[current_k - 1, j, l]``), regterg's gamma-point overlap ``2 * (re(A) re(B)^T + im(A) im(B)^T) - re(A[:, 0])
 re(B[:, 0])^T`` staged in a scalar, and vexx's ``add_nlxx_pot`` GEMV whose terms a guard on the coefficient skips."""
@@ -334,6 +335,19 @@ def test_the_nonlocal_exchange_potential_lifts_under_its_invariant_branch():
         assert np.allclose(y, 1 - 0.5 * x @ kept, rtol=1e-13, atol=1e-13)
 
 
+# Reproducer: ``ityp[na] == nt`` was taken for loop-invariant while the inner loop rewrites its scalar, so the species
+# loop became an OpenMP map around the gemv's unprotected ``hpsi = hpsi + ...`` (wrong values with 8 threads)
+def test_a_loop_around_an_accumulating_einsum_is_no_parallel_map():
+    sdfg = nlxx_pot.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    (einsum,) = einsums(sdfg)
+    node, state = next((n, s) for n, s in sdfg.all_nodes_recursive() if n is einsum)
+    while state is not None:
+        assert state.entry_node(node) is None, "the einsum updates hpsi in place, so its iterations conflict"
+        node = state.sdfg.parent_nsdfg_node
+        state = state.sdfg.parent
+
+
 def test_the_fortran_nonlocal_exchange_potential_lifts_to_a_masked_gemv():
     sdfg = fortran_nlxx_pot()
     assert MaskGuards().apply_pass(sdfg, {}) == 1
@@ -358,6 +372,7 @@ if __name__ == "__main__":
     test_a_guard_on_the_coefficient_becomes_a_masked_gemv()
     test_a_guard_on_a_value_that_is_no_factor_stays()
     test_the_nonlocal_exchange_potential_lifts_under_its_invariant_branch()
+    test_a_loop_around_an_accumulating_einsum_is_no_parallel_map()
     test_the_fortran_nonlocal_exchange_potential_lifts_to_a_masked_gemv()
     test_an_ordering_edge_into_the_stored_element_is_no_store()
     test_a_coefficient_copied_into_a_scalar_is_masked_on_its_copy()
