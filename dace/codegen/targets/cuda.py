@@ -2928,7 +2928,8 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
 
         # Thread-block-level information of another kernel does not apply to this one
         self._scope_has_collaborative_copy = False
-        self._kernel_syncs_grid = False
+        # A lowered kernel brings its grid barriers as Sync nodes; the ones emitted for its states set this as well
+        self._kernel_syncs_grid = has_grid_sync(cfg.node(state_id), node)
 
         # Get the thread/block index types
         index_types = common.gpu_map_index_types(sdfg, cfg.node(state_id), node)
