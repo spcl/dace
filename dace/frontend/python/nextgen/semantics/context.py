@@ -6,7 +6,7 @@ The containers, symbols and constants become part of the resulting schedule tree
 """
 
 import ast
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -535,6 +535,19 @@ class ProgramContext:
         self.bindings = dict(saved.bindings)
         self.static_values = dict(saved.static_values)
         self.constant_values = dict(saved.constant_values)
+
+    def restore_names(self, names: Iterable[str], saved: BindingSnapshot) -> None:
+        """Restores the meaning of single names from a snapshot, for example of map parameters after the map."""
+        for current, previous in (
+            (self.bindings, saved.bindings),
+            (self.static_values, saved.static_values),
+            (self.constant_values, saved.constant_values),
+        ):
+            for name in names:
+                if name in previous:
+                    current[name] = previous[name]
+                else:
+                    current.pop(name, None)
 
     # Inlined functions
 

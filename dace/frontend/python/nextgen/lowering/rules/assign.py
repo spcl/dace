@@ -102,6 +102,7 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
 
     # Sequence literals and compile-time operations on them do not emit nodes
     try:
+        value = statement.value = normalize.promote_slice_bounds(value, state)
         inferred = state.inference.infer(value)
     except UnsupportedFeatureError as reason:
         # The memlet parser does not support attributes (``b = A.flat[10:15]``), so the attribute needs its own

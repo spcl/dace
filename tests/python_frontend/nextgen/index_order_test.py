@@ -133,6 +133,55 @@ def test_modified_reversed_view(change):
         program.to_schedule_tree()
 
 
+def test_reversed_with_symbolic_bounds():
+    N = dace.symbol("N")
+
+    @dace.program
+    def program(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N], k: dace.int64):
+        a[:] = b[::-1]
+        b[k:0:-1] = a[1 : k + 1]
+        b[-2:-4:-1] = a[:2]
+        c[:k] = b[k - 1 :: -1]
+        c[-3:] = a[k:0:-2][:1]
+
+    def arguments():
+        return np.arange(9.0), np.arange(9.0) + 10, np.arange(9.0) + 20, 3
+
+    assert not any(isinstance(node, tn.PythonCallbackNode) for node in program.to_schedule_tree().preorder_traversal())
+    expected, result = arguments(), arguments()
+    program.f(*expected)
+    program(*result)
+    for expected_array, result_array in zip(expected, result):
+        assert np.array_equal(expected_array, result_array)
+
+
+def test_size_of_strided_slices():
+    N = dace.symbol("N")
+
+    @dace.program
+    def program(a: dace.float64[N], c: dace.float64[N], k: dace.int64):
+        backward = a[k:0:-2] + 1
+        forward = a[1:k:2] * 2
+        c[0] = np.sum(backward)
+        c[1] = np.sum(forward)
+        c[2] = backward.shape[0]
+        c[3] = forward.shape[0]
+
+    compiled = program.to_sdfg().compile()
+    for k in range(2, 6):
+        a, expected, result = np.arange(9.0), np.zeros(9), np.zeros(9)
+        program.f(a, expected, k)
+        compiled(a=a, c=result, k=k, N=9)
+        assert np.array_equal(result, expected)
+
+
+def test_empty_reversed_slice():
+    def function(a, b, matrix, indices, mask):
+        a[1:4:-1] = 5
+
+    _check(function, allow_callbacks=True)
+
+
 def test_map_parameter_with_used_name():
     def function(a, b, matrix, indices, mask):
         i = 5
@@ -153,4 +202,7 @@ if __name__ == "__main__":
     test_modified_reversed_view("view")
     test_modified_reversed_view("in_place")
     test_modified_reversed_view("source")
+    test_reversed_with_symbolic_bounds()
+    test_size_of_strided_slices()
+    test_empty_reversed_slice()
     test_map_parameter_with_used_name()

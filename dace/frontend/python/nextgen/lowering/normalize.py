@@ -15,7 +15,7 @@ from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering import replacement_calls
-from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access
+from dace.frontend.python.nextgen.lowering.access import DataAccess, promote_index_reads, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import advanced_indexing, elementwise
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, index_slots, substitute_slots
@@ -61,6 +61,18 @@ def fold_known_comparisons(node: ast.expr, state: LoweringState) -> ast.expr:
             return ast.copy_location(ast.Constant(value=inferred.value), compare_node)
 
     return ast.fix_missing_locations(_Folder().visit(astutils.copy_tree(node)))
+
+
+def promote_slice_bounds(value: ast.expr, state: LoweringState) -> ast.expr:
+    """
+    Replaces the data that slices in an expression read as bounds (``a[:k] + 1``) by symbols, because the bounds become
+    the shape of the result.
+    """
+    replacements: dict[int, ast.expr] = {}
+    for node in ast.walk(value):
+        if isinstance(node, ast.Subscript) and any(isinstance(slot, ast.Slice) for slot in index_slots(node.slice)):
+            replacements[id(node)] = promote_index_reads(node, state)
+    return astutils.ReplaceNodes(replacements).visit(value) if replacements else value
 
 
 def materialize_attribute_reads(value: ast.expr, state: LoweringState) -> ast.expr:

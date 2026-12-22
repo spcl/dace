@@ -486,6 +486,8 @@ def lower_explicit_consume(statement: ExplicitConsume, state: LoweringState) -> 
     chunksize = state.inference.constant_int(ast.parse(statement.chunksize_src, mode="eval").body) or 1
     condition = CodeBlock(statement.condition_src) if statement.condition_src is not None else None
 
+    # As in maps, the names of the element and the processing element have their previous meaning after the scope
+    previous = state.context.snapshot()
     state.context.bind_symbol(statement.pe_index)
     consume_node = nodes.Consume(statement.label, (statement.pe_index, num_pes), condition, chunksize=chunksize)
     element_memlet = Memlet(data=stream_access.container, subset=subsets.Range([(0, 0, 1)]))
@@ -507,6 +509,7 @@ def lower_explicit_consume(statement: ExplicitConsume, state: LoweringState) -> 
         else:
             tasklet = ExplicitTasklet(label=statement.label, statements=statement.statements, location=statement)
             lower_explicit_tasklet(tasklet, state, extra_inputs={statement.element: element_memlet})
+    state.context.restore_names((statement.pe_index, statement.element), previous)
 
 
 def _language(statement: ExplicitTasklet, intrinsic_code: str | None, state: LoweringState) -> dtypes.Language:

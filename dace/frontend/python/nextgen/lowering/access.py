@@ -26,6 +26,7 @@ from dace.frontend.python.nextgen.semantics.indexing import (
     reverse_normalized,
     whole_container_plan,
 )
+from dace.frontend.python.nextgen.semantics.values import symbolic_ast
 from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -502,7 +503,7 @@ def wrap_negative_indices(index_node: ast.expr, extents: Sequence[Any]) -> ast.e
 def _wrap_one_index(element: ast.expr, extent: Any) -> ast.expr:
     """One axis of :func:`wrap_negative_indices`, left alone if its extent will not parse."""
     try:
-        size = ast.parse(symbolic.symstr(extent), mode="eval").body
+        size = symbolic_ast(extent)
     except SyntaxError:
         return element
     wrapped = ast.IfExp(

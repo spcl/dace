@@ -30,6 +30,7 @@ from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
 from dace.frontend.python.nextgen.semantics.inferred import is_fractional
 from dace.frontend.python.nextgen.semantics.joins import merge_branches
+from dace.frontend.python.nextgen.semantics.values import symbolic_ast
 from dace.frontend.python.nextgen.verify import BUILTIN_NAMES
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -333,7 +334,7 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
         raise state.context.unsupported(
             "Number of dace.map indices does not match number of ranges", statement, "explicit-map"
         )
-    shadowed = {param: state.context.bindings.get(param) for param in params}
+    previous = state.context.snapshot()
     known_types = _known_types(state)
     map_symbols = [_iteration_symbol(param, state) for param in params]
     for param, name, (begin, end, _) in zip(params, map_symbols, ranges):
@@ -349,11 +350,7 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
     with state.emitter.scope(tn.MapScope(node=map_node, children=[])), _active_symbols(map_symbols, state):
         loop_carried.lower_loop_body(statement.body, state)
     # Parameters only exist in the map, so the names have their previous meaning again
-    for param, previous in shadowed.items():
-        if previous is None:
-            state.context.bindings.pop(param, None)
-        else:
-            state.context.bindings[param] = previous
+    state.context.restore_names(params, previous)
 
 
 def _parse_map_ranges(
@@ -445,7 +442,7 @@ def _fold_symbolic_temporaries(node: ast.expr, state: LoweringState, keep_fracti
             try:
                 # ``str`` would print functions that are not valid Python, such as ``__int_floor(S1, 2)`` for
                 # ``S1 // 2``
-                return ast.parse(symbolic.symstr(value), mode="eval").body
+                return symbolic_ast(value)
             except SyntaxError:
                 return name_node
 

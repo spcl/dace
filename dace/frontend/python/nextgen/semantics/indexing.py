@@ -19,7 +19,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from dace.frontend.python import astutils
-from dace.frontend.python.common import InvalidSubscript
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.semantics.values import symbolic_ast
 
 
 class AxisKind(enum.Enum):
@@ -209,7 +210,7 @@ def reverse_normalized(
     :param shape: The shape of the container.
     :param constant_of: Evaluates an index expression to a compile-time integer, or returns None.
     :return: The new subscript and the source axes that are read in reverse.
-    :raises InvalidSubscript: If the bounds of a slice with a negative step are unknown.
+    :raises UnsupportedFeatureError: If a slice with a negative step has no elements.
     """
     ndim = len(shape)
     elements = index_slots(node.slice)
@@ -227,19 +228,7 @@ def reverse_normalized(
         if isinstance(element, ast.Slice) and axis < ndim:
             step = constant_of(element.step) if element.step is not None else None
             if step is not None and step < 0:
-                forward = _forward_slice(element, step, shape[axis], constant_of)
-                if forward is None:
-                    # The memlet parser would compute a wrong size for the original slice, which leads to accesses out
-                    # of bounds
-                    raise InvalidSubscript(
-                        None,
-                        element,
-                        f"Cannot determine how many elements the negative-step slice "
-                        f'"{astutils.unparse(element).strip()}" selects: its bounds are not compile-time values, and '
-                        "a reversed range needs the element count to form its indices. Use compile-time bounds, or "
-                        "express the reversal with an explicit map.",
-                    )
-                replacements[position] = forward
+                replacements[position] = _forward_slice(element, step, shape[axis], constant_of)
                 reversed_axes.add(axis)
         axis += 1
 
@@ -250,40 +239,50 @@ def reverse_normalized(
 
 def _forward_slice(
     element: ast.Slice, step: int, extent: Any, constant_of: Callable[[ast.expr | None], int | None]
-) -> ast.Slice | None:
+) -> ast.Slice:
     """
     Creates the forward slice that selects the same elements as a slice with a negative step.
 
-    :return: The slice, or None if it is empty or if a necessary bound or size is not a compile-time integer.
+    Bounds that are not known at compile time are assumed to be in the container, as those of other slices.
+
+    :raises UnsupportedFeatureError: If the slice has no elements.
     """
+    stride = -step
+    lower, upper = (None if bound is None else constant_of(bound) for bound in (element.lower, element.upper))
+    is_constant = (element.lower is None or lower is not None) and (element.upper is None or upper is not None)
+    # An omitted stop is before the first element, whereas an explicit ``-1`` is the last element: ``a[7:-1:-2]`` is empty
+    # for eight elements, ``a[7::-2]`` is not
     try:
         length = int(extent)
     except (TypeError, ValueError):
         length = None
-
-    lower = constant_of(element.lower) if element.lower is not None else None
-    upper = constant_of(element.upper) if element.upper is not None else None
-    if (element.lower is not None and lower is None) or (element.upper is not None and upper is None):
-        return None  # The number of elements is unknown
-
-    # Omitted bounds, negative bounds, and a start after the end all depend on the length. An omitted stop is before the
-    # first element, whereas an explicit ``-1`` is the last element: ``a[7:-1:-2]`` is empty for eight elements,
-    # ``a[7::-2]`` is not.
-    if length is None:
-        if lower is None or upper is None or lower < 0 or upper < 0:
-            return None
-        start, stop = lower, upper
+    if is_constant and (length is not None or (element.lower is not None and lower >= 0 and (upper or 0) >= 0)):
+        start = length - 1 if lower is None else lower
+        stop = -1 if upper is None else upper
+        if length is not None:
+            start = start + length if start < 0 else min(start, length - 1)
+            stop = max(upper + length, -1) if upper is not None and upper < 0 else stop
+        if start <= stop:
+            raise UnsupportedFeatureError(
+                f'The slice "{astutils.unparse(element).strip()}" has no elements', node=element, category="empty-slice"
+            )
+        first = start - (start - stop - 1) // stride * stride
+        bounds = [ast.Constant(value=first), ast.Constant(value=start + 1)]
     else:
-        start = length - 1 if lower is None else (lower + length if lower < 0 else min(lower, length - 1))
-        stop = -1 if upper is None else max(upper + length, -1) if upper < 0 else upper
-    stride = -step
-    count = (start - stop + stride - 1) // stride
-    if count <= 0:
-        return None
-    first = start - (count - 1) * stride
-    return ast.Slice(
-        lower=ast.Constant(value=first), upper=ast.Constant(value=start + 1), step=ast.Constant(value=stride)
-    )
+        size = f"({ast.unparse(symbolic_ast(extent))})"
+        start = f"{size} - 1" if element.lower is None else _bound_from_start(element.lower, lower, size)
+        stop = "-1" if element.upper is None else _bound_from_start(element.upper, upper, size)
+        first = f"{stop} + 1" if stride == 1 else f"{start} - ({start} - {stop} - 1) // {stride} * {stride}"
+        if element.upper is None and stride == 1:
+            first = "0"
+        end = size if element.lower is None else f"{start} + 1"
+        bounds = [ast.parse(bound, mode="eval").body for bound in (first, end)]
+    return ast.Slice(lower=bounds[0], upper=bounds[1], step=ast.Constant(value=stride))
+
+
+def _bound_from_start(bound: ast.expr, value: int | None, size: str) -> str:
+    """The source code of a bound of a slice, where negative constants are counted from the end."""
+    return f"({size} - {-value})" if value is not None and value < 0 else f"({astutils.unparse(bound)})"
 
 
 def whole_container_plan(ndim: int) -> IndexPlan:

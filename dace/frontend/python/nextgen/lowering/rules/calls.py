@@ -187,7 +187,9 @@ def _annotated_return_dtype(callee: Any) -> dtypes.typeclass | None:
 
 def _prepare_callee(
     call: ast.Call, callee: Any, state: LoweringState
-) -> tuple[list[ast.stmt], dict[str, str], dict[str, Any], dict[str, str], list[tuple[str, str]]]:
+) -> tuple[
+    list[ast.stmt], dict[str, str], dict[str, Any], dict[str, str], list[tuple[str, str]], list[tuple[str, str]]
+]:
     """
     Maps the arguments of a call to parameters, and returns the canonical body of the callee, which is parsed once for
     each specialization.
