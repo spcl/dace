@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ChunkStreamCompaction: a lifted stream compaction runs as per-block counts and ordered per-block writes on the CPU,
 with the same results and no mask or rank buffer."""
 
@@ -122,9 +123,35 @@ def test_a_compaction_under_a_sequential_outer_loop_reads_the_outer_iterator_in_
         scale = 0.5 * scale + src[r, 0]
 
 
+@dace.program
+def row_offsets(width: dace.int64[N], start: dace.int64[N], total: dace.int64[1]):
+    n = 0
+    for i in range(N):
+        start[i] = n
+        if width[i] > 2:
+            n = n + width[i]
+    total[0] = n
+
+
+def test_a_running_total_stored_per_iteration_stays_a_scan():
+    """Every iteration keeps the total at a slot of its own, so there is nothing to pack."""
+    sdfg = row_offsets.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    finalize_for_target(sdfg, "cpu", validate=True)
+    assert not any(name.startswith("compaction_") for unused_sdfg, name, unused_desc in sdfg.arrays_recursive())
+    n = 2 * BLOCK + 5
+    width = np.random.default_rng(3).integers(0, 9, n)
+    start, total = np.zeros(n, np.int64), np.zeros(1, np.int64)
+    sdfg(width=width, start=start, total=total, N=n)
+    taken = np.where(width > 2, width, 0)
+    np.testing.assert_array_equal(start, np.cumsum(taken) - taken)
+    assert int(total[0]) == taken.sum()
+
+
 if __name__ == "__main__":
     test_the_chunked_form_has_no_mask_rank_scan_or_reduce()
     for n in (1, 7, BLOCK - 1, BLOCK, 3 * BLOCK + 11):
         test_the_chunked_form_packs_in_order_and_counts(n)
     test_a_compaction_in_each_row_of_a_parallel_row_loop_is_not_chunked()
     test_a_compaction_under_a_sequential_outer_loop_reads_the_outer_iterator_in_its_blocks()
+    test_a_running_total_stored_per_iteration_stays_a_scan()

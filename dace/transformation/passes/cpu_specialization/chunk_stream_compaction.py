@@ -133,6 +133,11 @@ def match(state: SDFGState, scan: Scan, sdfg: SDFG) -> Match | None:
     scatter_phase = single_body_map(state, rank_readers[0].dst)
     if scatter_phase is None:
         return None
+    # A compaction places its writes by the rank. A loop whose every write goes to its own iteration's slot stores
+    # the running total itself (row offsets): its Scan is the parallel form.
+    param = scatter_phase.entry.map.params[0]
+    if all(param in edge.data.free_symbols for edge in state.in_edges(scatter_phase.exit)):
+        return None
     for phase in (mask_phase, scatter_phase):
         if not symbolic.equal_valued(phase.entry.map.range[0][1] + 1, length):
             return None
