@@ -1025,6 +1025,24 @@ def test_promoted_scalar_renames_symbolic_uses_in_nested_sdfg():
     assert list(h[8:11]) == [0, 1, 2]
 
 
+def test_do_not_promote_cpp_names():
+    """A tasklet that reads a macro cannot move to an interstate edge, where the name is an undefined symbol."""
+    sdfg = dace.SDFG("do_not_promote_cpp_names")
+    sdfg.add_array("A", [1], dace.int32)
+    sdfg.add_scalar("large", dace.bool_, transient=True)
+    init = sdfg.add_state(is_start_block=True)
+    tasklet = init.add_tasklet("compare", {}, {"out"}, "out = (INT_MAX > 5);", dace.Language.CPP)
+    init.add_edge(tasklet, "out", init.add_write("large"), None, dace.Memlet("large[0]"))
+    write = sdfg.add_state()
+    assign = write.add_tasklet("assign", {}, {"out"}, "out = 1")
+    write.add_edge(assign, "out", write.add_write("A"), None, dace.Memlet("A[0]"))
+    sdfg.add_edge(init, write, dace.InterstateEdge("large"))
+    sdfg.add_edge(init, sdfg.add_state(), dace.InterstateEdge("not large"))
+    assert "large" not in scalar_to_symbol.find_promotable_scalars(sdfg, integers_only=False)
+    sdfg.simplify()
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_find_promotable()
     test_promote_simple()
@@ -1063,3 +1081,4 @@ if __name__ == "__main__":
     test_promoted_transient_stays_out_of_the_signature()
     test_promoted_indirection_keeps_write_conflict_resolution()
     test_promoted_scalar_renames_symbolic_uses_in_nested_sdfg()
+    test_do_not_promote_cpp_names()

@@ -274,9 +274,16 @@ def find_promotable_scalars(sdfg: sd.SDFG, transients_only: bool = True, integer
                             continue
                         newcode = translate_cpp_tasklet_to_python(cstr)
                         try:
-                            ast.parse(str(newcode))
+                            tree = ast.parse(str(newcode))
                         except SyntaxError:
                             # if we cannot parse the expression to pythonize it, we cannot promote the candidate
+                            candidates.remove(candidate)
+                            continue
+                        # Names that only exist in C++ (macros, global variables) are not symbols
+                        functions = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+                        names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and id(n) not in functions}
+                        known = edge.src.in_connectors.keys() | sdfg.symbols.keys() | sdfg.constants_prop.keys()
+                        if names - known - {"true", "false"}:
                             candidates.remove(candidate)
                             continue
                     else:  # Other languages are currently unsupported
