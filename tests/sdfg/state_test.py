@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import warnings
 from copy import deepcopy
 
@@ -367,6 +368,57 @@ def test_removing_a_path_between_access_nodes_and_a_tasklet_removes_only_the_tas
     assert not tasklet.in_connectors and not tasklet.out_connectors
 
 
+def two_accesses_through_one_scope_connector(write: bool) -> tuple[SDFGState, list, object]:
+    """A map whose two inner access nodes share one connector: the state, the inner edges and the outer one."""
+    sdfg = dace.SDFG("shared_scope_connector")
+    sdfg.add_array("A", [8, 2], dace.float64)
+    state = sdfg.add_state()
+    entry, map_exit = state.add_map("m", {"i": "0:8"})
+    scope = map_exit if write else entry
+    scope.add_in_connector("IN_A")
+    scope.add_out_connector("OUT_A")
+    inner = []
+    for column, name in enumerate(("first", "second")):
+        sdfg.add_transient(name, [1], dace.float64)
+        value, element = state.add_access(name), dace.Memlet(f"A[i, {column}]")
+        if write:
+            tasklet = state.add_tasklet(name, {}, {"o"}, f"o = {column + 1}")
+            state.add_nedge(entry, tasklet, dace.Memlet())
+            state.add_edge(tasklet, "o", value, None, dace.Memlet(f"{name}[0]"))
+            inner.append(state.add_edge(value, None, map_exit, "IN_A", element))
+        else:
+            inner.append(state.add_edge(entry, "OUT_A", value, None, element))
+            state.add_nedge(value, map_exit, dace.Memlet())
+    whole = dace.Memlet("A[0:8, 0:2]")
+    if write:
+        outer = state.add_edge(map_exit, "OUT_A", state.add_write("A"), None, whole)
+    else:
+        outer = state.add_edge(state.add_read("A"), None, entry, "IN_A", whole)
+    return state, inner, outer
+
+
+def test_removing_one_write_leaves_the_map_exit_connector_its_other_writes_share():
+    """The edge behind the exit went with the first write, and the second one led nowhere."""
+    state, writes, outer = two_accesses_through_one_scope_connector(write=True)
+    state.remove_memlet_path(writes[0])
+    assert state.memlet_path(writes[1]) == [writes[1], outer]
+    state.sdfg.validate()
+    state.remove_memlet_path(writes[1])
+    assert outer not in state.edges() and not outer.src.in_connectors and not outer.src.out_connectors
+
+
+def test_removing_the_edge_behind_a_map_exit_removes_the_write():
+    state, _, outer = two_accesses_through_one_scope_connector(write=True)
+    state.remove_memlet_path(outer)
+    assert outer not in state.edges() and outer.dst not in state.nodes()
+
+
+def test_removing_the_edge_ahead_of_a_map_entry_keeps_it_for_the_other_reads():
+    state, reads, outer = two_accesses_through_one_scope_connector(write=False)
+    state.remove_memlet_path(outer)
+    assert reads[0] not in state.edges() and state.memlet_path(reads[1]) == [outer, reads[1]]
+
+
 # Reproducer: a state-local transient scalar that a tasklet names in its code became a state argument.
 def test_a_local_transient_scalar_a_tasklet_names_is_no_argument() -> None:
     sdfg = dace.SDFG("named_local_scalar")
@@ -398,4 +450,7 @@ if __name__ == "__main__":
     for _cls in (SDFGState, BreakBlock, ContinueBlock, ReturnBlock):
         test_every_control_flow_block_answers_the_meta_access_queries(_cls)
     test_removing_a_path_between_access_nodes_and_a_tasklet_removes_only_the_tasklet_connectors()
+    test_removing_one_write_leaves_the_map_exit_connector_its_other_writes_share()
+    test_removing_the_edge_behind_a_map_exit_removes_the_write()
+    test_removing_the_edge_ahead_of_a_map_entry_keeps_it_for_the_other_reads()
     test_a_local_transient_scalar_a_tasklet_names_is_no_argument()
