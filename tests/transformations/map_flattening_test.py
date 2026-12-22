@@ -260,6 +260,42 @@ def test_fortran_order():
     _check(sdfg, ["k_j_i"], dict(A=A, B=B, M=4, N=5, K=6), ["B"], 2)
 
 
+@pytest.mark.parametrize("gap", ("padding", "halo"))
+def test_partial_fortran_order_refused(gap):
+    """Two of the dimensions are contiguous in the opposite order, but the third one would remain."""
+    padding, begin = (3, 0) if gap == "padding" else (0, 1)
+    array = data.Array(dace.float64, [M, N, K], strides=[1, M, M * N + padding], total_size=(M * N + padding) * K)
+    sdfg = _elementwise_sdfg(
+        f"flatten_partial_fortran_{gap}",
+        dict(i=f"{begin}:M - {begin}", j="0:N", k="0:K"),
+        {"a": (array, "A[i, j, k]")},
+        {"b": (array, "B[i, j, k]")},
+        "b = a + 1",
+    )
+    plan = _plan(sdfg)
+    assert not plan.applicable
+    assert "reorders" in plan.refusals[("j", "i") if gap == "padding" else ("k", "j")]
+    assert sdfg.apply_transformations(MapFlattening) == 0
+    assert _map_entry(sdfg).map.params == ["i", "j", "k"]
+
+
+def test_partial_fortran_order_keeps_other_groups():
+    """The first two dimensions are only contiguous in the opposite order, whereas the last two can be merged."""
+    m, n, k, l = sizes = (3, 4, 5, 6)
+    block = k * l + 2
+    array = data.Array(dace.float64, sizes, strides=[block, m * block, l, 1], total_size=m * n * block)
+    sdfg = _elementwise_sdfg(
+        "flatten_partial_fortran_groups",
+        dict(i=f"0:{m}", j=f"0:{n}", k=f"0:{k}", l=f"0:{l}"),
+        {"a": (array, "A[i, j, k, l]")},
+        {"b": (array, "B[i, j, k, l]")},
+        "b = a + 1",
+    )
+    # The arguments are entire buffers, including the padding
+    arguments = dict(A=np.random.rand(m * n * block), B=np.zeros(m * n * block))
+    _check(sdfg, ["i", "j", "k_l"], arguments, ["B"], 2)
+
+
 def test_strided_runs():
     """The last dimension is fixed, so that contiguous iterations are a constant distance apart."""
     sdfg = _elementwise_sdfg(
@@ -1003,6 +1039,9 @@ if __name__ == "__main__":
     test_inner_halo_refused()
     test_partial_halo()
     test_fortran_order()
+    test_partial_fortran_order_refused("padding")
+    test_partial_fortran_order_refused("halo")
+    test_partial_fortran_order_keeps_other_groups()
     test_strided_runs()
     test_map_step()
     test_negative_direction()

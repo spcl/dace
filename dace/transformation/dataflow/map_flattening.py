@@ -39,8 +39,9 @@ class MapFlattening(transformation.SingleStateTransformation):
     A map may have several such sets, which are all merged at once. All accesses in the scope have to agree on a set:
     each of them either traverses it contiguously (considering strides, for symbolic sizes as well), or does not depend
     on it. Containers that are not indexed by more than one merged dimension, such as scalars, need no view. The order of
-    the map dimensions may change if that makes the accesses contiguous, e.g., for Fortran-ordered arrays. See
-    :mod:`~dace.transformation.passes.analysis.map_flattening_plan` for the exact conditions.
+    the map dimensions may change if that makes the accesses contiguous, e.g., for Fortran-ordered arrays, but only if
+    the entire map becomes one dimension. See :mod:`~dace.transformation.passes.analysis.map_flattening_plan` for the
+    exact conditions.
 
     :note: Views always cover the entire container and begin at its first element; the offset of every access remains in
            its memlet. A tasklet that uses a connector as a pointer (e.g., to call a runtime library) thus receives the

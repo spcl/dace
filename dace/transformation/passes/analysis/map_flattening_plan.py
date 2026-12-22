@@ -20,6 +20,9 @@ index spans no more values than the offsets that the original program computed, 
 Nested SDFGs in the scope address the same containers, so their accesses (in memlets, interstate edges and conditions)
 take part in the analysis, restated in the symbols of the SDFG that contains the map (see :class:`SymbolFrame`).
 
+Dimensions are merged against their order in the map (e.g., for Fortran-ordered arrays) only if the entire map becomes
+one dimension. This analysis does not order dimensions that remain separate.
+
 On the GPU, dimensions are not merged if that may increase the grid of a kernel beyond the limits of the hardware.
 
 Optionally, dimensions are also merged if only some of the accesses traverse them contiguously. The original indices are
@@ -741,14 +744,19 @@ def plan_map_flattening(
             return None
         return next((reason for reason in reasons if reason is not None), None)
 
-    def chains(forbidden: set[frozenset[str]]) -> list[list[str]]:
-        """Maximal chains of dimensions that merge onto each other, outermost first."""
+    def chains(forbidden: set[frozenset[str]], reorder: bool) -> list[list[str]]:
+        """
+        Maximal chains of dimensions that merge onto each other, outermost first.
+
+        :param forbidden: Sets of dimensions that must not be merged.
+        :param reorder: Whether to also merge dimensions onto ones that are outside of them in the map.
+        """
         result = [[p] for p in candidates]
         for inner in reversed(candidates):
             # Prefer the closest dimension outside of the inner one, then dimensions that need reordering
             position = params.index(inner)
             before = [p for p in reversed(candidates) if params.index(p) < position]
-            after = [p for p in candidates if params.index(p) > position]
+            after = [p for p in candidates if params.index(p) > position] if reorder else []
             for outer in before + after:
                 inner_chain = next(c for c in result if inner in c)
                 outer_chain = next(c for c in result if outer in c)
@@ -769,11 +777,22 @@ def plan_map_flattening(
     is_kernel = _is_kernel_map(sdfg, map_entry, scope.containers)
     forbidden: set[frozenset[str]] = set()
     while True:
+        merged_chains = chains(forbidden, reorder=True)
+        reordered = [c for c in merged_chains if c != sorted(c, key=params.index)]
+        if reordered and len(merged_chains[0]) < len(params):
+            # Merging dimensions against their order in the map makes the accesses within a group contiguous, but if
+            # other dimensions remain, they and the groups are still in the wrong order: a padded Fortran-ordered array
+            # yields ``[b_a, c, f_e_d]``, whose outermost dimension has the smallest stride. This can be several times
+            # slower than the original map, so only merge such dimensions if none remain.
+            # TODO(later): Order map dimensions by stride in a separate pass before flattening to not need this
+            for chain in reordered:
+                plan.refusals[tuple(chain)] = "merging them reorders the map, but other dimensions remain"
+            merged_chains = chains(forbidden, reorder=False)
         plan.groups = [
             DimensionGroup(
                 chain, [bounds[p][0] for p in chain], [bounds[p][2] for p in chain], [sizes[p] for p in chain]
             )
-            for chain in chains(forbidden)
+            for chain in merged_chains
         ]
         if is_kernel and (too_large := _exceeds_kernel_grid(params, plan.groups)) is not None:
             plan.refusals[tuple(too_large[0].params)] = too_large[1]
