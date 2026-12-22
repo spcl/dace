@@ -55,11 +55,24 @@ def count_histogram(binidx: dace.int64[N]):
     return hist
 
 
-@dace.program
-def store_beside_histogram(binidx: dace.int64[N], weights: dace.float64[N], out: dace.float64[N + bins]):
-    for i in dace.map[0:N]:
-        out[i] = 2.0 * weights[i]
-        out[N + binidx[i]] += weights[i]
+def store_beside_fold() -> dace.SDFG:
+    """``out[i] = 2 * weights[i]; out[N + i % bins] += weights[i]`` in one parallel map."""
+    sdfg = dace.SDFG("store_beside_fold")
+    sdfg.add_array("weights", [N], dace.float64)
+    sdfg.add_array("out", [N + bins], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("both", {"i": "0:N"}, schedule=dace.ScheduleType.CPU_Multicore)
+    read, write = state.add_read("weights"), state.add_write("out")
+    for label, code, target, wcr in (
+        ("store", "o = 2.0 * w", "i", None),
+        ("fold", "o = w", "N + i % bins", "lambda x, y: x + y"),
+    ):
+        tasklet = state.add_tasklet(label, {"w"}, {"o"}, code)
+        state.add_memlet_path(read, entry, tasklet, dst_conn="w", memlet=dace.Memlet("weights[i]"))
+        state.add_memlet_path(
+            tasklet, exit_node, write, src_conn="o", memlet=dace.Memlet(data="out", subset=target, wcr=wcr)
+        )
+    return sdfg
 
 
 def privatized_folds(sdfg: dace.SDFG) -> list:
@@ -201,18 +214,16 @@ def test_refuse_scalar_reduction():
 
 def test_a_map_that_also_stores_into_the_array_keeps_its_atomic():
     """A private copy cannot hold a stored value beside folded ones: the fold stays on the shared array."""
-    sdfg = store_beside_histogram.to_sdfg(simplify=True)
-    _unique_build(sdfg, "store_beside")
+    sdfg = store_beside_fold()
     assert not thread_private_copies(sdfg)
     rng = np.random.default_rng(0)
     n, nb = 20000, 37
-    binidx, weights = rng.integers(0, nb, n).astype(np.int64), rng.random(n)
-    start = rng.random(n + nb)
+    weights, start = rng.random(n), rng.random(n + nb)
     out = start.copy()
-    sdfg(binidx=binidx, weights=weights, out=out, N=n, bins=nb)
+    sdfg(weights=weights, out=out, N=n, bins=nb)
     expected = start.copy()
     expected[:n] = 2.0 * weights
-    np.add.at(expected, n + binidx, weights)
+    np.add.at(expected, n + np.arange(n) % nb, weights)
     assert np.allclose(out, expected)
 
 
