@@ -7,7 +7,7 @@ import pytest
 
 import dace
 from dace.libraries.blas import nodes as blas
-from dace.sdfg import nodes
+from dace.sdfg import infer_types, nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 
 GPU = dace.StorageType.GPU_Global
@@ -124,7 +124,7 @@ def scale_values(kind: str, beta) -> dict[str, float]:
     return values
 
 
-def build(kind: str, implementation: str, source: str, beta) -> dace.SDFG:
+def build(kind: str, implementation: str, source: str, beta, offload: bool = True) -> dace.SDFG:
     shapes, inputs, (out_connector, out_array) = CASES[kind][:3]
     sdfg = dace.SDFG(f"scale_{kind}_{implementation}_{source}_{str(beta).replace('.', '_')}")
     storage = GPU if source == "device" else dace.StorageType.Default
@@ -175,7 +175,7 @@ def build(kind: str, implementation: str, source: str, beta) -> dace.SDFG:
         None,
         dace.Memlet.from_array(out_array, sdfg.arrays[out_array]),
     )
-    if source != "device":
+    if source != "device" and offload:
         sdfg.apply_gpu_transformations(simplify=False)
     if kind == "matmul":
         # MatMul only specializes: pick the implementation on the Gemm it becomes
@@ -236,6 +236,26 @@ def test_every_scale_is_read_where_it_lives(kind, implementation, source, beta):
         wrong = misplaced_reads(sdfg)
         assert not wrong, wrong
         sdfg.generate_code()
+
+
+@pytest.mark.parametrize("kind", CASES)
+def test_a_host_scale_stays_on_the_host_and_places_nothing(kind):
+    offloaded = build(kind, "pure", "host", "both")
+    copied = {
+        edge.src.data
+        for state in offloaded.states()
+        for edge in state.edges()
+        if isinstance(edge.src, nodes.AccessNode) and isinstance(edge.dst, nodes.AccessNode)
+    }
+    assert not copied & set(scale_values(kind, "both")), copied
+
+    # Device operands and host scales: the operands alone say where the node runs
+    sdfg = build(kind, "pure", "host", "both", offload=False)
+    for name in CASES[kind][0]:
+        sdfg.arrays[name].storage = GPU
+    infer_types.set_default_schedule_and_storage_types(sdfg, None)
+    schedules = {node.schedule for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.LibraryNode)}
+    assert schedules == {dace.ScheduleType.GPU_Device}
 
 
 def run(kind: str, implementation: str, source: str, beta) -> None:
