@@ -1989,7 +1989,7 @@ def spanned_box(
         if len(load.args) != 2 or writes(inner, name) or not isinstance(writer, SDFGState):
             return None
         fact = scan_segments(chain[chain.index(writer) :], writer, name)
-        if fact is None or not spans_input(writer, name):
+        if fact is None or not spans_input(writer, name) or fact.names() & reassigned_since(inner, chain, name):
             return None
         at = {fact.element: load.args[1]}
         exprs = [bounds[0], bounds[1], fact.lo, fact.hi, fact.width]

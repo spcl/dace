@@ -76,12 +76,14 @@ def packed_triangles(
     extent: str = "nh[j] - k",
     guard: str = "j >= 0",
     rewrite: bool = False,
+    late: bool = False,
 ) -> tuple[dace.SDFG, LoopRegion]:
     """:func:`packed_rows` with the rows of each ``j`` behind ``base[j]``, the exclusive prefix sum over ``j`` of
     ``total[j] = sum(summand for k < terms) if guard else 0``, and the ``j`` loop. The rows are ``extent`` wide,
     ``width`` is what the scan inside ``j`` sums.
-    ``rewrite`` stores into ``nh`` between the totals and the rows."""
-    sdfg, rows = packed_rows(width=width)
+    ``rewrite`` stores into ``nh`` between the totals and the rows. With ``late``, the scan inside ``j`` sums ``p``
+    widths, and ``p`` becomes ``nh[j]`` only after it."""
+    sdfg, rows = packed_rows(width=width, summed="p" if late else "n", rebound="nh[j]" if late else None)
     outer = rows.parent_graph
     for name in ("total", "base"):
         sdfg.add_transient(name, ["M"], dace.int64)
@@ -124,6 +126,13 @@ def packed_triangles(
         sdfg.add_state_after(based, "rewrite").add_mapped_tasklet(
             "rewrite", {"j": "0:M"}, {}, "o = j", out, external_edges=True
         )
+    if late:
+        sdfg.add_symbol("p", dace.int64)
+        next(e for e in outer.edges() if e.dst is rows).data.assignments = {"p": "nh[j]"}
+        widths = next(state for state in outer.nodes() if state.label == "widths")
+        next(
+            n for n in widths.nodes() if isinstance(n, dace.nodes.MapEntry)
+        ).map.range = dace.subsets.Range.from_string("0:p")
     rows.edges()[0].data.assignments["first"] = "base[j] + start[k]"
     store = next(state for state in rows.nodes() if state.label == "store")
     entry = next(n for n in store.nodes() if isinstance(n, dace.nodes.MapEntry))
@@ -244,6 +253,7 @@ REFUSED = {
     "a total of other widths": {"summand": "Max(0, m - k - 1)"},
     "a total taken under a guard the rows are not": {"guard": "j < 5"},
     "a table rewritten between the total and the rows": {"rewrite": True},
+    "a scan of the count of the iteration before": {"late": True},
     "rows one element wider than their width": {"extent": "nh[j] - k + 1"},
 }
 
