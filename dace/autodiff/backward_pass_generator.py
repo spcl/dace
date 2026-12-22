@@ -9,7 +9,9 @@ import dace
 import dace.transformation.transformation as xf
 from dace import data as dt
 from dace import dtypes, subsets
-from dace.sdfg import SDFG, SDFGState
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
+from dace.sdfg import SDFG, SDFGState, dealias, nodes
 from dace.sdfg import state as dstate
 from dace.sdfg import utils as dace_utils
 from dace.sdfg.state import LoopRegion

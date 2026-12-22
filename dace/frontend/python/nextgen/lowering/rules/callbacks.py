@@ -22,14 +22,13 @@ import copy
 import warnings
 from collections.abc import Sequence
 
-from dace.config import Config
-from dace.properties import CodeBlock
-
 from dace import data, dtypes
+from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
+from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 

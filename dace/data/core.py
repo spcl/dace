@@ -11,7 +11,8 @@ import copy as cp
 import ctypes
 import dataclasses
 from collections import OrderedDict
-from typing import Any, ClassVar, get_origin, get_type_hints
+from numbers import Integral
+from typing import Any, ClassVar, Union, get_origin, get_type_hints
 
 import numpy as np
 import sympy as sp

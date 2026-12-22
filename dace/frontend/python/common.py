@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
-from dace import data
+from dace import data, utils
 from dace.sdfg.sdfg import SDFG
 
 if TYPE_CHECKING:

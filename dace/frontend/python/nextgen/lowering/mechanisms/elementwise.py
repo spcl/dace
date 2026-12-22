@@ -12,21 +12,20 @@ registry entries all converge here.
 import ast
 import re
 
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.registry import LoweringState
-from dace.frontend.python.replacements.utils import sym_type
-from dace.memlet import Memlet
-
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import InvalidProgram
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indexed_subset,
     resolve_access,
     substitute_data_operands,
 )
+from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.inference import broadcast_shapes
+from dace.frontend.python.replacements.utils import sym_type
+from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 

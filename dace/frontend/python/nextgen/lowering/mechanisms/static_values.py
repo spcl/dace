@@ -12,7 +12,6 @@ import ast
 from numbers import Number
 
 import numpy
-from dace.frontend.python.nextgen.semantics.values import StaticSequence
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
@@ -20,6 +19,7 @@ from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics import values
+from dace.frontend.python.nextgen.semantics.values import StaticSequence
 
 
 def materialize(sequence: StaticSequence, state: LoweringState, name_hint: str = "__const") -> DataAccess:

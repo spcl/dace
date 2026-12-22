@@ -7,14 +7,6 @@ from typing import Any
 
 import networkx as nx
 import numpy as np
-from dace.cli import progress
-from dace.codegen.common import codeblock_to_cpp, sym2cpp
-from dace.codegen.prettycode import CodeIOStream
-from dace.codegen.target import TargetCodeGenerator
-from dace.memlet import Memlet
-from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion
-from dace.sdfg.type_inference import infer_expr_type
-from dace.transformation.passes.analysis import FindReferenceSources, StateReachability, loop_analysis
 
 import dace
 from dace import config, data, dtypes, symbolic
@@ -24,9 +16,20 @@ from dace.codegen import dispatcher as disp
 from dace.codegen.common import codeblock_to_cpp, sym2cpp
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator
+from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes, utils
 from dace.sdfg import scope as sdscope
 from dace.sdfg.analysis import cfg as cfg_analysis
+from dace.sdfg.state import (
+    AbstractControlFlowRegion,
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SymbolResolver,
+)
+from dace.sdfg.type_inference import infer_expr_type
+from dace.transformation.passes.analysis import FindReferenceSources, loop_analysis
 
 
 def _get_or_eval_sdfg_first_arg(func, sdfg):
@@ -35,25 +38,26 @@ def _get_or_eval_sdfg_first_arg(func, sdfg):
     return func
 
 
-def _interstate_assigned_symbols(sdfg: SDFG) -> set[str]:
-    """
-    The symbols ``sdfg`` gives a value to itself, on one of its own interstate
-    edges or as a loop variable, rather than receiving one at entry.
+def constant_as_stored(desc: data.Array, value: Any) -> np.ndarray:
+    """The elements of constant ``value`` in the order ``desc`` lays them out in memory.
 
-    Such a symbol holds nothing where the SDFG's transients are allocated, so a
-    transient whose shape depends on it cannot be allocated at SDFG scope.
-
-    :param sdfg: The SDFG to inspect. Nested SDFGs are not descended into --
-                 each has its own symbol scope.
-    :return: The set of symbol names assigned inside ``sdfg``.
+    ``value`` holds the elements by index, and the code reads element ``i`` at ``sum(i * strides)``: a Fortran-ordered
+    constant written in index order reads its transpose. A value that is not of the descriptor's shape, or a
+    descriptor with symbolic strides, is written in index order.
     """
-    assigned = set()
-    for edge in sdfg.all_interstate_edges():
-        assigned |= set(edge.data.assignments.keys())
-    for cfg in sdfg.all_control_flow_regions():
-        if isinstance(cfg, LoopRegion) and cfg.loop_variable:
-            assigned.add(cfg.loop_variable)
-    return assigned
+    value = np.asarray(value)
+    try:
+        shape = tuple(int(extent) for extent in desc.shape)
+        strides = tuple(int(stride) for stride in desc.strides)
+        size = int(desc.total_size)
+    except TypeError:
+        return value
+    if value.shape != shape or not value.size:
+        return value
+    offsets = sum(index * stride for index, stride in zip(np.indices(shape), strides))
+    stored = np.zeros(max(size, int(offsets.max()) + 1), dtype=value.dtype)
+    stored[offsets] = value
+    return stored
 
 
 class DaCeCodeGenerator:
@@ -102,14 +106,11 @@ class DaCeCodeGenerator:
                 # A symbol of the parent reaches the nested SDFG only through the symbol mapping, as a same-named one
                 # of the nested SDFG is its own, which the nested SDFG may assign itself.
                 parent_constants = self._symbols_and_constants[nsdfg.parent_sdfg.cfg_id]
-                # A symbol this nested SDFG assigns on an interstate edge of
-                # its own shadows whatever the parent holds under that name,
-                # and only takes its value once the state machine reaches that
-                # edge. Inheriting the parent's entry for it would make a
-                # transient whose shape depends on it look allocatable at this
-                # SDFG's entry -- emitting the ``new[]`` above the assignment,
-                # against a symbol not yet declared there.
-                result |= parent_constants - _interstate_assigned_symbols(nsdfg)
+                result |= {
+                    inner
+                    for inner, outer in nested.symbol_mapping.items()
+                    if {str(sym) for sym in symbolic.pystr_to_symbolic(outer).free_symbols} <= parent_constants
+                }
 
                 # check for constant inputs
                 for edge in state.in_edges(nested):
@@ -772,7 +773,6 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         shared_transients = {}
         fsyms = {}
         reference_aliases: dict[int, dict[str, set[str]]] = {}
-        reachability = StateReachability().apply_pass(top_sdfg, {})
         reference_sources = FindReferenceSources().apply_pass(top_sdfg, {})
         access_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.AccessNode]]]] = {}
         code_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.Node]]]] = {}
@@ -948,23 +948,19 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 # Does the array appear in inter-state edges or loop / conditional block conditions etc.?
                 multistate = name in control_flow_symbols[sdfg.cfg_id]
 
-                # A reference pointing at this container accesses its storage,
-                # so it counts as an appearance of the container itself --
-                # without which a transient set into a reference inside a
-                # branch is freed at the end of that branch, and the read of
-                # the reference after the join is a use-after-free.
-                aliases = reference_aliases[sdfg.cfg_id].get(name, ())
-
-                for state in sdfg.states():
+                # Code nodes naming the container in their code are uses as well, and so are accesses through a reference
+                # to it: a transient set into a reference in a branch must outlive reads of the reference after the join
+                state_uses: dict[SDFGState, list[nodes.Node]] = {}
+                for used in (name, *reference_aliases[sdfg.cfg_id].get(name, ())):
+                    for state, state_accesses in root_data_accesses[sdfg.cfg_id].get(used, {}).items():
+                        state_uses.setdefault(state, []).extend(state_accesses)
+                for state, node in code_instances[sdfg.cfg_id].get(name, []):
+                    state_uses.setdefault(state, []).append(node)
+                for state, state_accesses in state_uses.items():
                     if multistate:
                         break
                     sdict = state.scope_dict()
-                    for node in state.nodes():
-                        if not isinstance(node, nodes.AccessNode):
-                            continue
-                        if node.root_data != name and node.root_data not in aliases:
-                            continue
-
+                    for node in state_accesses:
                         # If already found in another state, set scope to SDFG
                         if curstate is not None and curstate != state:
                             multistate = True

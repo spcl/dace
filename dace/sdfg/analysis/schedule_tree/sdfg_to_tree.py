@@ -13,9 +13,19 @@ from dace.frontend.python import astutils
 from dace.frontend.python.astutils import negate_expr
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
-from dace.sdfg.replace import replace_datadesc_names
+from dace.sdfg import dealias
+from dace.sdfg import graph as gr
+from dace.sdfg import nodes as nd
+from dace.sdfg import utils as sdutil
+from dace.sdfg.analysis.schedule_tree import passes as stpasses
+from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.sdfg.memlet_utils import MemletReplacer
+from dace.sdfg.propagation import align_memlet
+from dace.sdfg.sdfg import SDFG, InterstateEdge
 from dace.sdfg.state import (
+    BreakBlock,
     ConditionalBlock,
+    ContinueBlock,
     ControlFlowBlock,
     ControlFlowRegion,
     FunctionCallRegion,
@@ -25,18 +35,7 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
-from dace.transformation.helpers import unsqueeze_memlet
 from dace.transformation.passes.analysis import StateReachability
-
-import dace
-from dace import data, subsets, symbolic
-from dace.frontend.python.astutils import negate_expr
-from dace.sdfg import graph as gr
-from dace.sdfg import nodes as nd
-from dace.sdfg import utils as sdutil
-from dace.sdfg.analysis.schedule_tree import passes as stpasses
-from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.sdfg import SDFG, InterstateEdge
 
 NODE_TO_SCOPE_TYPE = {
     dace.nodes.MapEntry: tn.MapScope,
@@ -370,15 +369,8 @@ def _prepare_schedule_tree_edges(
 
         # Part of a memlet path - only consider innermost memlets
         mtree = state.memlet_tree(edge)
-        all_edges = set(e for e in mtree)
-        # ``leaves()`` descends from the node it is called on, and
-        # ``memlet_tree`` returns the tree positioned AT the queried edge --
-        # while iterating it yields the WHOLE tree. Taking the leaves from the
-        # queried edge alone therefore put every sibling leaf into
-        # ``edges_to_ignore``, and those edges never got a node. Two dynamic
-        # map ranges fed from one map-entry connector (``A_row[i]`` and
-        # ``A_row[i + 1]`` through ``OUT_A_row``) lost one of the two copies,
-        # leaving a range bound nothing defined. Start from the root.
+        all_edges = set(mtree)
+        # Iterating the tree yields all of it, but ``leaves`` descends from the queried edge
         leaves = set(mtree.root().leaves())
         edges_to_ignore.update(all_edges - leaves)
 
@@ -664,13 +656,8 @@ def _block_schedule_tree(block: ControlFlowBlock) -> list[tn.ScheduleTreeNode]:
                 else:
                     pivot = None
 
-        # NOTE: FunctionCallRegion derives from NamedRegion but is not one --
-        # it keeps flattening here, as it did before named regions were
-        # represented at all.
+        # Function call regions derive from named regions, but are flattened like any other region
         if isinstance(block, NamedRegion) and not isinstance(block, FunctionCallRegion):
-            # A labeled grouping: keep the label, which is the whole point of
-            # the region -- flattening it here would lose it on every
-            # round-trip through the schedule tree.
             return [tn.NamedRegionScope(label=block.label, children=children)]
 
         if isinstance(block, LoopRegion):

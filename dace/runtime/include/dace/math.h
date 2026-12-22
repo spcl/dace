@@ -381,12 +381,11 @@ static DACE_CONSTEXPR DACE_HDFI std::complex<double> np_float_pow(const std::com
 // Computes Python modulus (also NumPy remainder)
 // Formula: num - (num // den) * den
 // NOTE: This is different than Python math.remainder and C remainder,
-// which are equaivalent to the IEEE remainder: num - round(num / den) * den
-template<typename T1, typename T2>
-static DACE_CONSTEXPR DACE_HDFI std::common_type_t<T1, T2> py_mod(const T1& numerator, const T2& denominator) {
-    using CT = std::common_type_t<T1, T2>;
-    CT quotient = py_floor((CT)numerator, (CT)denominator);
-    return (CT)(numerator - quotient * denominator);
+// which are equivalent to the IEEE remainder: num - round(num / den) * den
+template <typename T, std::enable_if_t<!std::is_floating_point<T>::value> * = nullptr>
+static DACE_CONSTEXPR DACE_HDFI T py_mod(const T &numerator, const T &denominator) {
+    T quotient = py_floor(numerator, denominator);
+    return (T)(numerator - quotient * denominator);
 }
 // fmod is exact; the formula above rounds the division first (1.0 % 0.1, 1e20 % 3, 5 % inf)
 template <typename T, std::enable_if_t<std::is_floating_point<T>::value> * = nullptr>

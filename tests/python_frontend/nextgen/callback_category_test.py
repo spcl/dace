@@ -137,7 +137,7 @@ def test_every_callback_reason_is_categorized():
     def mixed(A: dace.float64[N]):
         print(A)
         y = uninlinable(2)
-        d = [x for x in range(int(y))]
+        d = [x for x in range(int(y))]  # noqa: C416 -- the comprehension is what is tested
         A[0] = len(d)
 
     tree = nextgen.parse_program(mixed)

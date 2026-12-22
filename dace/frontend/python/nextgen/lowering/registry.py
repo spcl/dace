@@ -12,10 +12,9 @@ import ast
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from dace.frontend.python.nextgen.lowering.emitter import TreeEmitter
-
 from dace.frontend.python.nextgen import provenance
 from dace.frontend.python.nextgen.common import CanonicalViolationError, UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.emitter import TreeEmitter
 from dace.frontend.python.nextgen.semantics.context import ProgramContext
 from dace.frontend.python.nextgen.semantics.inference import InferenceService
 from dace.sdfg.analysis.schedule_tree import treenodes as tn

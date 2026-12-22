@@ -25,13 +25,13 @@ import sys
 import types
 
 import numpy as np
-from dace.autodiff.analysis import dependency_analysis
-from dace.memlet import Memlet
 
 import dace
 from dace import properties
+from dace.autodiff.analysis import dependency_analysis
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import nextgen
+from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import from_schedule_tree
 

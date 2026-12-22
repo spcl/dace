@@ -18,10 +18,22 @@ from dace.frontend.python.replacements.utils import (
     representative_num,
     sym_type,
 )
+import dace.frontend.python.memlet_parser as mem_parser
+from dace import InterstateEdge, Memlet, SDFG, SDFGState
+from dace import dtypes, data, symbolic, nodes
+from dace.sdfg import dealias
 
-from dace import SDFG, InterstateEdge, Memlet, SDFGState, data, dtypes, nodes, symbolic
-from dace.frontend.common import op_repository as oprepo
-from dace.frontend.python import astutils
+import ast
+import copy
+import functools
+import itertools
+from numbers import Integral, Number
+from typing import Any
+from collections.abc import Callable, Sequence
+import warnings
+
+import numpy as np
+import sympy as sp
 
 numpy_version = np.lib.NumpyVersion(np.__version__)
 
@@ -2211,9 +2223,8 @@ def _ndarray_any(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, axi
 #  Descriptor inference for method reductions (schedule-tree frontend)   #
 # -------------------------------------------------------------------- #
 
-from dace.frontend.python.replacements.type_inference import _method_reduction_descriptor, scalar_operand_descriptor
-
 from dace.frontend.common.op_repository import infers_descriptor, infers_method_descriptor, infers_ufunc_descriptor
+from dace.frontend.python.replacements.type_inference import _method_reduction_descriptor, scalar_operand_descriptor
 
 
 def _clone_inferred_output(output):

@@ -7,21 +7,17 @@ import copy
 import itertools
 from collections.abc import Sequence
 
+import dace.sdfg.sdfg
+from dace import SDFG, SDFGState, data, utils
+from dace.autodiff import analysis as autodiff_analysis
 from dace.autodiff.library.library import BackwardPass, ParameterArray
 from dace.frontend.common import op_repository
 from dace.frontend.python import common, newast
 from dace.libraries.onnx.op_implementations.common import iterables_equal
+from dace.sdfg.utils import expand_nodes
 from dace.transformation.passes.fusion_inline import InlineControlFlowRegions
 
-import dace.sdfg.sdfg
-from dace import SDFG, SDFGState, data
-from dace.autodiff import analysis as autodiff_analysis
-from dace.data import find_new_name
-from dace.frontend.common import op_repository
-from dace.frontend.python import common, newast
-from dace.sdfg.utils import expand_nodes
-
-TensorOrTensors = Union[str, Sequence[str]]
+TensorOrTensors = str | Sequence[str]
 
 
 @op_repository.replaces("torch.autograd.backward")

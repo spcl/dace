@@ -12,6 +12,7 @@ from dace import SDFG, Memlet, SDFGState, data, dtypes, symbolic
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python.replacements.array_creation_dace import _normalize_allocator_shape
 from dace.frontend.python.replacements.type_inference import _get_desc
+from dace.frontend.python.replacements.utils import ProgramVisitor, Shape, sym_type
 
 
 def _normalize_cupy_dtype(dtype: dtypes.typeclass):

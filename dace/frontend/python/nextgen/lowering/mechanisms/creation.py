@@ -11,13 +11,11 @@ initialization (a fill map, a copy, or nothing for ``empty``).
 
 import ast
 
-from dace.memlet import Memlet
-
-from dace.frontend.python import astutils
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError, sdfg_expression
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
+from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Creation calls this mechanism lowers, by registry-qualified name.
@@ -148,5 +146,5 @@ def _scalar_code(node: ast.expr, state: LoweringState) -> str | None:
     """Render a canonical atom as scalar code, if it is compile-time or symbolic."""
     inferred = state.inference.infer(node)
     if inferred.kind in ("constant", "symbolic"):
-        return astutils.unparse(node) if inferred.kind == "symbolic" else repr(inferred.value)
+        return sdfg_expression(node) if inferred.kind == "symbolic" else repr(inferred.value)
     return None

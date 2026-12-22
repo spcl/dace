@@ -2,11 +2,7 @@
 """Interchange conditional blocks with nested map regions."""
 
 import copy
-
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-from dace.sdfg.nodes import MapEntry, MapExit, NestedSDFG
-from dace.transformation.helpers import nest_state_subgraph
+import itertools
 
 from dace import dtypes
 from dace import sdfg as sd
@@ -17,7 +13,7 @@ from dace.sdfg import dealias
 from dace.sdfg import utils as sdutil
 from dace.sdfg.nodes import MapEntry, MapExit, NestedSDFG
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, StateSubgraphView
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.sdfg.utils import set_nested_sdfg_parent_references
 from dace.transformation import transformation
 
@@ -78,14 +74,116 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
                 if len(body) == 1 and isinstance(body[0], NestedSDFG):
                     continue
 
-                # The general subgraph-nesting utility, rather than assembling
-                # the body by hand: a hand-rolled version has to re-derive the
-                # body's own index space, and gets it wrong as soon as the
-                # boundary memlets are indexed by anything but this map's
-                # parameters -- an enclosing map's parameter (``A[i, j]`` in the
-                # body of a ``j`` map nested in an ``i`` map), or two accesses
-                # to one container through different windows.
-                nest_state_subgraph(state.sdfg, state, StateSubgraphView(state, body), name="map_body")
+                # Get inputs and outputs of the nested SDFG
+                map_exit = state.exit_node(node)
+                inputs = set()
+                outputs = set()
+                for edge in state.out_edges(node):
+                    if edge.data.data is not None:
+                        inputs.add(edge.data.data)
+                for edge in state.in_edges(map_exit):
+                    if edge.data.data is not None:
+                        outputs.add(edge.data.data)
+
+                # Create the nested SDFG and add all symbols
+                sym_mapping = {s: s for s in list(state.sdfg.symbols.keys()) + node.map.params}
+                nsdfg = state.add_nested_sdfg(
+                    sd.SDFG("map_body", parent=state),
+                    inputs=inputs,
+                    outputs=outputs,
+                    symbol_mapping=sym_mapping,
+                )
+                for sym, dt in state.sdfg.symbols.items():
+                    if sym not in nsdfg.sdfg.symbols:
+                        nsdfg.sdfg.add_symbol(sym, dt)
+                for a, desc in state.sdfg.arrays.items():
+                    if desc.transient:
+                        nsdfg.sdfg.add_datadesc(a, desc)
+
+                start_state = nsdfg.sdfg.add_state(is_start_block=True)
+                copy_mapping = {}
+                for n in body:
+                    new_n = copy.deepcopy(n)
+                    start_state.add_node(new_n)
+                    copy_mapping[n] = new_n
+
+                # A connector covers the union of the windows of its container that cross the boundary
+                windows = {}
+                for boundary_edge in itertools.chain(state.out_edges(node), state.in_edges(map_exit)):
+                    name = boundary_edge.data.data
+                    if name is None or boundary_edge.data.subset is None:
+                        continue
+                    if name in windows:
+                        windows[name] = sbs.union(windows[name], boundary_edge.data.subset)
+                    else:
+                        windows[name] = copy.deepcopy(boundary_edge.data.subset)
+
+                # Rebase crossing memlets by the connector window's origin
+                for n in body + [map_exit]:
+                    for edge in state.in_edges(n):
+                        src = None
+                        src_conn = edge.src_conn
+                        dst = None
+                        dst_conn = edge.dst_conn
+                        memlet = copy.deepcopy(edge.data)
+
+                        if edge.src in copy_mapping:
+                            src = copy_mapping[edge.src]
+                        elif edge.src is node:
+                            if edge.data.data is None:
+                                continue
+                            src = start_state.add_access(edge.data.data)
+                            src_conn = None
+                            if memlet.subset is not None and windows.get(edge.data.data) is not None:
+                                memlet.subset.offset(windows[edge.data.data], True)
+                        if edge.dst in copy_mapping:
+                            dst = copy_mapping[edge.dst]
+                        elif edge.dst is map_exit:
+                            if edge.data.data is None:
+                                continue
+                            dst = start_state.add_access(edge.data.data)
+                            dst_conn = None
+                            if memlet.subset is not None and windows.get(edge.data.data) is not None:
+                                memlet.subset.offset(windows[edge.data.data], True)
+                        start_state.add_edge(src, src_conn, dst, dst_conn, memlet)
+
+                def _connector_memlet(memlet):
+                    # An other subset of a different rank no longer refers to this edge's other end
+                    result = copy.deepcopy(memlet)
+                    desc = state.sdfg.arrays.get(result.data, None)
+                    if (
+                        result.other_subset is not None
+                        and desc is not None
+                        and result.other_subset.dims() != len(desc.shape)
+                    ):
+                        result.other_subset = None
+                    return result
+
+                def _add_connector(edges, to_nested):
+                    seen = set()
+                    for edge in edges:
+                        name = edge.data.data
+                        if name in seen:
+                            continue
+                        if name is not None:
+                            seen.add(name)
+                            if name not in nsdfg.sdfg.arrays:
+                                desc = copy.deepcopy(state.sdfg.arrays[name])
+                                desc.shape = windows[name].size()
+                                nsdfg.sdfg.add_datadesc(name, desc)
+                        memlet = _connector_memlet(edge.data)
+                        if name is not None:
+                            memlet.subset = copy.deepcopy(windows[name])
+                        if to_nested:
+                            state.add_edge(edge.src, edge.src_conn, nsdfg, name, memlet)
+                        else:
+                            state.add_edge(nsdfg, name, edge.dst, edge.dst_conn, memlet)
+
+                _add_connector(state.out_edges(node), True)
+                _add_connector(state.in_edges(state.exit_node(node)), False)
+
+                state.remove_nodes_from(body)
+                dealias.integrate_nested_sdfg(nsdfg.sdfg)
 
         # Wrap all states in the nested SDFGs with the conditional block
         for state in all_states:

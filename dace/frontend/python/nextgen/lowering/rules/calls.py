@@ -17,18 +17,18 @@ import types
 from typing import Any
 
 import sympy
+
+from dace import data, dtypes, subsets, symbolic
+from dace.frontend.python import astutils
 from dace.frontend.python.common import closure_array_identities, closure_constant_descriptor, interpreter_callable
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError, sdfg_expression
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
+from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.sdfg import InterstateEdge
 from dace.utils import prod
-
-from dace import data, dtypes, subsets, symbolic
-from dace.frontend.python import astutils
-from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
 def lower_call_assign(statement: ast.Assign, state: LoweringState) -> None:
@@ -177,7 +177,7 @@ def lower_nested_call(
             )
         )
 
-    return_prefix = state.context.fresh_name(f"__{callee.name}_ret")
+    return_prefix = state.context.fresh_name(f"__call_{callee.name}_ret")
     scope = tn.FunctionCallScope(
         call=tn.FrontendFunctionCall(callee_name=callee.name, arguments=argument_labels), children=[]
     )
@@ -709,11 +709,10 @@ def _parse_callee(
     lowering state — it touches no context, emitter, or inference objects —
     so results are cacheable (and, later, parallelizable).
     """
-    from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
-
     from dace.frontend.python import preprocessing  # Deferred to keep rule import light
     from dace.frontend.python.nextgen.canonical.passes import default_passes
     from dace.frontend.python.nextgen.lowering import parse_cache
+    from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
 
     modules = {key: value.__name__ for key, value in callee_globals.items() if isinstance(value, types.ModuleType)}
     modules["builtins"] = ""
@@ -995,7 +994,7 @@ def _sdfg_call_argument(argument: ast.expr, state: LoweringState) -> str:
         binding = state.context.resolve(argument.id)
         if binding is not None and binding.kind == "container" and binding.container in state.context.containers:
             return binding.container
-    return astutils.unparse(argument)
+    return sdfg_expression(argument)
 
 
 def _sdfg_positional_parameters(callee: Any, sdfg: Any) -> tuple[list[str | None], set[str]]:

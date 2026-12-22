@@ -12,12 +12,12 @@ tree-to-SDFG reproduces as a real :class:`~dace.sdfg.state.NamedRegion`.
 """
 
 import numpy as np
-from dace.transformation.passes.simplify import SimplifyPass
 
 import dace
 from dace.frontend.python import nextgen
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import NamedRegion
+from dace.transformation.passes.simplify import SimplifyPass
 
 
 def _regions(tree):

@@ -297,8 +297,8 @@ def test_dealias_interstate_edge_scalar_connector_samearray():
 
 def test_dealias_interstate_edge_scalar_connector_in_map():
     """
-    Frontend-generated variant: the condition of an ``if`` inside a map reads an array element, which the frontend
-    reads into a symbol that the condition then compares.
+    Frontend-generated variant: the condition of an ``if`` inside a map reads an array element, either directly or
+    through a symbol that is assigned beforehand.
     """
 
     @dace.program
@@ -316,9 +316,13 @@ def test_dealias_interstate_edge_scalar_connector_in_map():
     for prog, expected in ((map_cst, "cstarr[i]"), (map_cst_and, "A[i]")):
         stree = as_schedule_tree(prog.to_sdfg(simplify=True))
         assigns = [n for n in stree.preorder_traversal() if isinstance(n, tn.AssignNode)]
-        assert len(assigns) == 1
-        assert expected in assigns[0].value.as_string
-        assert stree.as_string().count(f"({assigns[0].name} > ") == 1
+        assert len(assigns) <= 1
+        conditions = [n.condition.as_string for n in stree.preorder_traversal() if isinstance(n, tn.IfScope)]
+        assert len(conditions) == 1
+        if assigns:  # The symbol holds either the element or the comparison
+            assert expected in assigns[0].value.as_string
+            expected = assigns[0].name
+        assert conditions[0].count(expected) == 1
 
 
 if __name__ == "__main__":

@@ -22,10 +22,9 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import is_dataclass
 from typing import Any
 
-from dace.properties import NestedDataClassProperty, make_properties
-
 from dace import dtypes
 from dace.data.core import Array, Data, Scalar, Structure, infer_structured_class_members
+from dace.properties import NestedDataClassProperty, make_properties
 
 
 def _clone_descriptor(descriptor: Data) -> Data:

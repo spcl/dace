@@ -18,11 +18,11 @@ from numbers import Number
 from typing import Any
 
 import sympy as sp
-from dace.frontend.python.replacements.utils import ProgramVisitor
 
 from dace import SDFG, Memlet, SDFGState, data, subsets, symbolic
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.replacements.utils import ProgramVisitor
 
 
 def _stream_descriptor(sdfg: SDFG, name: str, method: str) -> data.Stream:

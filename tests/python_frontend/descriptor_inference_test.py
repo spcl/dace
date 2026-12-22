@@ -40,8 +40,8 @@ def test_descriptor_inference_numpy_rot90():
 
     stree = prog.to_schedule_tree()
 
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (3, 2)
     assert desc.dtype == dace.float64
@@ -57,8 +57,8 @@ def test_descriptor_inference_numpy_fft():
 
     stree = prog.to_schedule_tree()
 
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (8,)
     assert desc.dtype == dace.complex64
@@ -74,8 +74,8 @@ def test_descriptor_inference_numpy_ifft():
 
     stree = prog.to_schedule_tree()
 
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (8,)
     assert desc.dtype == dace.complex64
@@ -91,8 +91,8 @@ def test_descriptor_inference_numpy_linalg_inv():
 
     stree = prog.to_schedule_tree()
 
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (4, 4)
     assert desc.dtype == dace.float64
@@ -108,8 +108,8 @@ def test_descriptor_inference_numpy_linalg_solve():
 
     stree = prog.to_schedule_tree()
 
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (4,)
     assert desc.dtype == dace.float64
@@ -125,8 +125,8 @@ def test_descriptor_inference_numpy_linalg_cholesky():
 
     stree = prog.to_schedule_tree()
 
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (4, 4)
     assert desc.dtype == dace.float64
@@ -142,8 +142,8 @@ def test_descriptor_inference_numpy_dot():
 
     stree = prog.to_schedule_tree()
 
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (4, 2)
     assert desc.dtype == dace.float64
@@ -159,8 +159,8 @@ def test_descriptor_inference_numpy_tensordot():
 
     stree = prog.to_schedule_tree()
 
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (2, 5)
     assert desc.dtype == dace.float64
@@ -176,8 +176,8 @@ def test_descriptor_inference_numpy_einsum():
 
     stree = prog.to_schedule_tree()
 
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (4, 2)
     assert desc.dtype == dace.float64
@@ -195,8 +195,8 @@ def test_descriptor_inference_numpy_einsum_multi_contraction():
 
     stree = prog.to_schedule_tree()
 
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (A_dim, E_dim)
     assert desc.dtype == dace.float64
@@ -214,8 +214,8 @@ def test_descriptor_inference_numpy_einsum_repeated_output_index():
 
     stree = prog.to_schedule_tree()
 
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (vec_len, vec_len)
     assert desc.dtype == dace.float64
@@ -233,8 +233,8 @@ def test_descriptor_inference_numpy_einsum_contracts_away_input():
 
     stree = prog.to_schedule_tree()
 
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (kept_dim,)
     assert desc.dtype == dace.float64
@@ -252,8 +252,8 @@ def test_descriptor_inference_numpy_reshape():
 
     # numpy.reshape may be lowered as a TaskletNode or LibraryCall — either is fine.
     # The important thing is the output descriptor has the correct shape.
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (12,)
 
@@ -269,8 +269,8 @@ def test_descriptor_inference_numpy_transpose():
     stree = prog.to_schedule_tree()
 
     # The important thing is the output descriptor has the reversed shape.
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (5, 3)
 
@@ -284,8 +284,8 @@ def test_descriptor_inference_numpy_vstack():
 
     stree = prog.to_schedule_tree()
 
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (4, 3)
 
@@ -320,8 +320,8 @@ def test_descriptor_inference_numpy_split_structured_result():
 
         stree = prog.to_schedule_tree()
 
-        assert "x" in stree.containers
-        desc = stree.containers["x"]
+        assert "__return" in stree.containers
+        desc = stree.containers["__return"]
         assert isinstance(desc, dace.data.Scalar)
         assert desc.dtype == dace.int64
 
@@ -341,8 +341,8 @@ def test_method_inference_reshape():
 
     stree = prog.to_schedule_tree()
 
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (12,)
 
@@ -451,8 +451,8 @@ def test_descriptor_inference_numpy_asarray_custom_arraylike():
 
     stree = prog.to_schedule_tree()
 
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (2, 5)
     assert desc.dtype == dace.float64
@@ -478,8 +478,8 @@ def test_descriptor_inference_custom_array_interface():
 
     stree = prog.to_schedule_tree()
 
-    assert "x" in stree.containers
-    desc = stree.containers["x"]
+    assert "__return" in stree.containers
+    desc = stree.containers["__return"]
     assert isinstance(desc, dace.data.Array)
     assert tuple(desc.shape) == (5, 2)
     assert desc.dtype == dace.float64

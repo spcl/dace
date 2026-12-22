@@ -531,7 +531,9 @@ def _resolve_converter_dtype(typeclass: str) -> dtypes.typeclass:
         return dtypes.bool
     if typeclass in {"int", "float", "complex"}:
         return dtypes.dtype_to_typeclass(eval(typeclass))
-    return dtypes.dtype_to_typeclass(getattr(np, typeclass))
+    # np.dtype resolves numpy names and the ml_dtypes-registered low-precision
+    # names (bfloat16 / float8_e4m3fn / float8_e5m2) alike.
+    return dtypes.dtype_to_typeclass(np.dtype(typeclass).type)
 
 
 def _make_datatype_converter(typeclass: str):
@@ -977,10 +979,9 @@ def _vsplit(
 #  Descriptor inference for array manipulation (schedule-tree frontend)  #
 # -------------------------------------------------------------------- #
 
-from dace.frontend.python.replacements.utils import normalize_axes
-
 from dace.frontend.common.op_repository import infers_attribute_descriptor, infers_descriptor, infers_method_descriptor
 from dace.frontend.python.replacements.type_inference import _get_desc, _to_int, scalar_operand_descriptor
+from dace.frontend.python.replacements.utils import normalize_axes
 
 # -- Free functions ---------------------------------------------------- #
 
@@ -1015,7 +1016,7 @@ def _infer_transpose(input_descs, arr, axes=None, **_kw):
         return None
     shape = list(desc.shape)
     if axes is None:
-        shape = list(reversed(shape))
+        shape.reverse()
     else:
         if not isinstance(axes, (tuple, list)):
             return None
@@ -1332,7 +1333,7 @@ for _cls in ("Array", "Scalar", "View"):
 def _infer_method_transpose(self_desc, *axes, **_kw):
     shape = list(self_desc.shape)
     if len(axes) == 0 or axes[0] is None:
-        shape = list(reversed(shape))
+        shape.reverse()
     else:
         if len(axes) == 1 and isinstance(axes[0], (tuple, list)):
             axes = axes[0]

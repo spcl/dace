@@ -8,7 +8,8 @@ import pytest
 from sympy import core as sympy_core
 
 import dace
-from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import interstate as isxf
 from dace.transformation.passes import scalar_to_symbol
 

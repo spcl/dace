@@ -9,9 +9,9 @@ registrations live next to their SDFG-level replacements in the respective
 from numbers import Number
 
 import numpy as np
-from dace.frontend.python.replacements.utils import normalize_axes
 
 from dace import data, dtypes, symbolic
+from dace.frontend.python.replacements.utils import normalize_axes
 
 # -------------------------------------------------------------------- #
 #  Helpers                                                               #

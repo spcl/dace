@@ -91,7 +91,7 @@ def test_parse_memlet_subset_nested_subscripts_keep_original_dimension_mapping()
     ).body
     array = dace.data.Array(dace.float64, [64] * 20)
 
-    subset, new_axes, arrdims = parse_memlet_subset(array, expr, {"A": array})
+    subset, new_axes, arrdims, _ = parse_memlet_subset(array, expr, {"A": array})
     expected_axis_values, expected_new_axes = _expected_axis_values(array.shape, layer1, layer2)
 
     assert _subset_axis_values(subset) == expected_axis_values
@@ -159,7 +159,7 @@ def test_parse_memlet_subset_three_nested_subscripts_keep_original_dimension_map
     ).body
     array = dace.data.Array(dace.float64, [64] * 20)
 
-    subset, new_axes, arrdims = parse_memlet_subset(array, expr, {"A": array})
+    subset, new_axes, arrdims, _ = parse_memlet_subset(array, expr, {"A": array})
     expected_axis_values, expected_new_axes = _expected_axis_values(array.shape, layer1, layer2, layer3)
 
     assert _subset_axis_values(subset) == expected_axis_values

@@ -62,18 +62,18 @@ from numbers import Number
 from typing import Any
 
 import numpy
-from dace.config import Config
-from dace.frontend.python.nextgen.lowering.mechanisms.conflict import WCR_OPERATORS
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
 
 from dace import data, dtypes, subsets, symbolic
+from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.memlet_parser import MemletExpr
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess
+from dace.frontend.python.nextgen.lowering.mechanisms.conflict import WCR_OPERATORS
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import SOURCE, IndexPlan, build_plan
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
 from dace.sdfg import InterstateEdge, nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -266,8 +266,7 @@ def emit_gather(target: DataAccess, access: AdvancedIndex, statement: ast.stmt, 
     code = f"__out = __arr[{', '.join(index_expressions(access))}]"
 
     in_memlets = {"__arr": Memlet(data=access.container, subset=access.base_subset, volume=1)}
-    for connector, memlet in zip(connectors, access.index_memlets):
-        in_memlets[connector] = memlet
+    in_memlets.update(zip(connectors, access.index_memlets))
 
     parameters = list(access.map_ranges)
     map_node = nodes.MapEntry(
@@ -925,7 +924,7 @@ def _index_dtype(index: Any, context, index_types: dict[str, data.Data] | None =
         descriptor = _index_descriptor(index, context, index_types)
         return None if descriptor is None else descriptor.dtype
     try:
-        values = [value for value in index]
+        values = list(index)
     except TypeError:
         return None
     return dtypes.bool if values and all(isinstance(value, (bool, numpy.bool_)) for value in values) else None

@@ -35,16 +35,11 @@ import numbers
 from typing import Any
 
 import numpy
-from dace.frontend.python.common import DaceSyntaxError
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.mechanisms import conflict, static_values
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-from dace.sdfg.sdfg import InterstateEdge
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
+from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering import dispatch
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
@@ -54,9 +49,14 @@ from dace.frontend.python.nextgen.lowering.access import (
     resolve_access,
     scalar_read_expression,
 )
+from dace.frontend.python.nextgen.lowering.mechanisms import conflict, static_values
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.inference import Inferred, is_none_literal
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.sdfg.sdfg import InterstateEdge
 
 
 def _aliasing_required(statement: ast.stmt) -> bool:
@@ -771,10 +771,11 @@ def _lower_subscript_assign(
             and not target_access.is_scalar_access
             and not source_access.reversed_axes
             and not target_access.reversed_axes
+            and source_access.descriptor.dtype == target_access.descriptor.dtype
             and nondegenerate_shape(source_access.subset) == nondegenerate_shape(target_access.subset)
         ):
-            # A plain memlet copy cannot reverse a traversal, so a reversed
-            # access on either side falls through to the elementwise map.
+            # A plain memlet copy can neither reverse a traversal nor convert
+            # the element type, so those fall through to the elementwise map.
             source_access = _buffer_overlapping_source(source_access, target_access, state)
             state.emitter.emit(
                 tn.CopyNode(

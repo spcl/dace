@@ -8,6 +8,10 @@ from typing import Any
 
 import sympy
 
+from dace import symbolic
+from dace.frontend.python import astutils
+from dace.frontend.python.preprocessing import ModuloConverter
+
 
 class FrontendError(Exception):
     """Base class for next-generation frontend errors."""
@@ -59,6 +63,20 @@ class TreeVerificationError(FrontendError):
     """
 
     pass
+
+
+def sdfg_expression(node: ast.expr) -> str:
+    """
+    Render a Python expression as source text with the semantics an SDFG gives it: a ``%`` in an SDFG is C's truncating
+    modulo, Python's is spelled ``PyMod``.
+    """
+    text = astutils.unparse(node).strip()
+    return astutils.unparse(ModuloConverter().visit(astutils.copy_tree(node))).strip() if "%" in text else text
+
+
+def symbolic_expression(node: ast.expr) -> sympy.Basic:
+    """Parse a Python expression to a symbolic one (see :func:`sdfg_expression`)."""
+    return symbolic.pystr_to_symbolic(sdfg_expression(node))
 
 
 #: Data-descriptor attributes (``A.T``, ``A.real``, ...) whose replacement-

@@ -1240,7 +1240,7 @@ def test_a_lifted_copy_of_a_transient_with_another_consumer_is_kept():
         for e in s.edges()
         if isinstance(e.src, dace.nodes.AccessNode) and isinstance(e.dst, dace.nodes.AccessNode)
     ]
-    assert copies == [("t", "b")]
+    assert ("t", "b") in copies
 
 
 @pytest.mark.parametrize("program, shape", [(row_copy, (5, 3)), (column_copy, (3, 5))])

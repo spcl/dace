@@ -23,9 +23,9 @@ stays.
 import re
 
 import sympy
-from dace.memlet import Memlet
 
 from dace import data, symbolic
+from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Node types whose every reference to a container this pass can rewrite. A

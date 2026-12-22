@@ -2,7 +2,7 @@
 import functools
 import itertools
 import warnings
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from copy import deepcopy
 from typing import TYPE_CHECKING, Optional
 
@@ -14,15 +14,6 @@ from dace.codegen.common import codeblock_to_cpp, sym2cpp, update_persistent_des
 from dace.codegen.dispatcher import DefinedType, TargetDispatcher
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator, make_absolute
-from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
-from dace.sdfg.state import ControlFlowRegion, SDFGState, StateSubgraphView
-from dace.sdfg.validation import validate_memlet_data
-
-from dace import Config, data, dtypes, registry, subsets, symbolic
-from dace import memlet as mmlt
-from dace.codegen import cppunparse
-from dace.codegen import exceptions as cgx
 from dace.codegen.targets import cpp
 from dace.frontend import operations
 from dace.sdfg import (
@@ -35,6 +26,10 @@ from dace.sdfg import (
     scope_contains_scope,
 )
 from dace.sdfg import utils as sdutils
+from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
+from dace.sdfg.state import ControlFlowRegion, SDFGState, StateSubgraphView
+from dace.sdfg.validation import validate_memlet_data
 
 if TYPE_CHECKING:
     from dace.codegen.targets.framecode import DaCeCodeGenerator
@@ -947,12 +942,15 @@ class CPUCodeGen(TargetCodeGenerator):
                 )
                 return
 
-            # Writing from/to a stream. The memlet may be anchored at either
-            # end, so the descriptors of both access nodes decide, not just
-            # the one the memlet happens to name: a source-anchored
-            # array-to-stream copy (what ``sdfg_to_tree`` normalizes every
-            # such copy to) reaches the array-copy path below otherwise, which
-            # cannot compute strides for a stream.
+            # The count of a non-blocking pop is written by the pop itself (see ``_stream_try_pop``)
+            if (
+                isinstance(src_node, nodes.AccessNode)
+                and isinstance(src_nodedesc, data.Stream)
+                and uconn == data.Stream.NUM_POPPED_CONNECTOR
+            ):
+                return
+
+            # Writing from/to a stream. The memlet may be anchored at either end, so both descriptors decide
             if (
                 isinstance(sdfg.arrays[memlet.data], data.Stream)
                 or (isinstance(src_node, nodes.AccessNode) and isinstance(src_nodedesc, data.Stream))
@@ -2015,16 +2013,7 @@ class CPUCodeGen(TargetCodeGenerator):
                     dtypes.AllocationLifetime.Persistent,
                     dtypes.AllocationLifetime.External,
                 )
-                try:
-                    defined_type, _ = self._dispatcher.defined_vars.get(ptrname, is_global=is_global)
-                except KeyError:
-                    # A transient whose SHAPE depends on a symbol the program
-                    # itself assigns has its declaration separated from its
-                    # allocation (see `determine_allocation_lifetime`): it is
-                    # declared at SDFG scope and allocated in the state that
-                    # first uses it, so any later state sees the declaration
-                    # alone. Same lookup order as `cpp.cpp_ptr_expr`.
-                    defined_type, _ = self._dispatcher.declared_arrays.get(ptrname, is_global=is_global)
+                defined_type, _ = self.defined_type(sdfg, ptrname, desc, is_global)
                 base_ptr = cpp.cpp_ptr_expr(sdfg, edge.data, defined_type, codegen=self)
                 callsite_stream.write(f"{cdtype.ctype} {edge.src_conn} = {base_ptr};", cfg, state_id, src_node)
             else:

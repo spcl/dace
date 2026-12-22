@@ -3,11 +3,11 @@
 Contains replacements for array metadata (shape, strides, etc.).
 """
 
-from dace.frontend.python.replacements.utils import ProgramVisitor, Size
-
-from dace import SDFG, SDFGState, data, dtypes
+import dace  # noqa
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.common.op_repository import infers_attribute_descriptor, infers_descriptor
+from dace.frontend.python.replacements.utils import ProgramVisitor, Size
+from dace import data, dtypes, SDFG, SDFGState
 
 
 @oprepo.replaces("len")

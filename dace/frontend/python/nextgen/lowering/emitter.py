@@ -13,7 +13,11 @@ immediate frontend bug, not a runtime warning.
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+from dace import dtypes
 from dace.frontend.python.nextgen.common import TreeVerificationError
+from dace.frontend.python.preprocessing import ModuloConverter
+from dace.properties import CodeBlock
+from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Schedule tree node types the frontend is allowed to produce.
@@ -46,6 +50,36 @@ FRONTEND_LEGAL_NODES: frozenset[type[tn.ScheduleTreeNode]] = frozenset(
         tn.SDFGCallNode,
     }
 )
+
+
+def _convert_modulo(code: CodeBlock | None) -> CodeBlock | None:
+    """Convert Python's ``%`` in emitted code, as a bare ``%`` in an SDFG is C's."""
+    if code is None or code.language != dtypes.Language.Python or "%" not in code.as_string:
+        return code
+    return CodeBlock([ModuloConverter().visit(statement) for statement in code.code])
+
+
+def _to_sdfg_semantics(node: tn.ScheduleTreeNode) -> None:
+    """
+    Give the code of a node the semantics of code in an SDFG, in-place. Callbacks are exempt, as they run in Python.
+    """
+    if isinstance(node, tn.TaskletNode):
+        if isinstance(node.node, nodes.Tasklet):
+            node.node.code = _convert_modulo(node.node.code)
+    elif isinstance(node, tn.AssignNode):
+        node.value = _convert_modulo(node.value)
+        node.edge.assignments = {
+            name: _convert_modulo(CodeBlock(value)).as_string if "%" in str(value) else value
+            for name, value in node.edge.assignments.items()
+        }
+    elif isinstance(node, (tn.IfScope, tn.ElifScope)):
+        node.condition = _convert_modulo(node.condition)
+    elif isinstance(node, tn.LoopScope):
+        node.loop.loop_condition = _convert_modulo(node.loop.loop_condition)
+        node.loop.init_statement = _convert_modulo(node.loop.init_statement)
+        node.loop.update_statement = _convert_modulo(node.loop.update_statement)
+    elif isinstance(node, tn.ConsumeScope):
+        node.node.consume.condition = _convert_modulo(node.node.consume.condition)
 
 
 class TreeEmitter:
@@ -89,6 +123,7 @@ class TreeEmitter:
                 "This is a frontend bug: statements must lower to semantic nodes or "
                 "explicit Python callbacks."
             )
+        _to_sdfg_semantics(node)
         self.current_scope.add_child(node)
         return node
 

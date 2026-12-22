@@ -30,23 +30,22 @@ import ast
 import copy
 from collections.abc import Iterator
 
-from dace.frontend.python.common import DaceSyntaxError
-from dace.frontend.python.memlet_parser import parse_memlet
-from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
+from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.memlet_parser import parse_memlet
 from dace.frontend.python.nextgen.canonical.cpa import ExplicitConsume, ExplicitTasklet
+from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import (
     indirect_index_reads,
     promote_index_reads,
     resolve_access,
     substitute_index_reads,
 )
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.inference import _LocationShim
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 

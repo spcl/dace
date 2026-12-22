@@ -59,13 +59,12 @@ import copy
 import warnings
 from dataclasses import dataclass
 
-from dace.memlet import Memlet
-from dace.sdfg.graph import MultiConnectorEdge
-from dace.transformation.transformation import explicit_cf_compatible
-
 from dace import SDFG, SDFGState, data, dtypes, properties, symbolic
+from dace.memlet import Memlet
 from dace.sdfg import nodes
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.transformation import explicit_cf_compatible
 
 #: Binary operators that may become a conflict-resolution lambda.
 #:
@@ -163,7 +162,7 @@ class ResolveWriteConflicts(ppl.Pass):
         undecidable: list[ConflictReport] = []
 
         aliased = _reference_targets(sdfg)
-        for state in sdfg.all_states():
+        for state in sdfg.states():
             for edge in _conflicting_writes(state, sdfg):
                 report = _classify_and_resolve(state, edge, sdfg, aliased)
                 if report is None:
@@ -229,8 +228,7 @@ def enclosing_parallel_ranges(state: SDFGState, node: nodes.Node) -> dict[str, t
     entry = state.entry_node(node)
     while entry is not None:
         if isinstance(entry, nodes.MapEntry):
-            for param, rng in zip(entry.map.params, entry.map.range):
-                ranges[param] = rng
+            ranges.update(zip(entry.map.params, entry.map.range))
         elif isinstance(entry, nodes.ConsumeEntry):
             if entry.consume.pe_index:
                 ranges[entry.consume.pe_index] = None
@@ -303,7 +301,7 @@ def _is_scope_private(state: SDFGState, sdfg: SDFG, data_name: str, writer: node
     scope = state.entry_node(writer)
     if scope is None:
         return False
-    for other_state in sdfg.all_states():
+    for other_state in sdfg.states():
         for node in other_state.data_nodes():
             if node.data != data_name:
                 continue
@@ -499,7 +497,7 @@ def _resolve_inside(
         return location
     inner_sdfg = node.sdfg
     reports: list[ConflictReport] = []
-    for inner_state in inner_sdfg.all_states():
+    for inner_state in inner_sdfg.states():
         for access in inner_state.data_nodes():
             if access.data != connector:
                 continue
@@ -540,7 +538,7 @@ def _reference_targets(sdfg: SDFG) -> set[str]:
     everything in this pass relies on, does not hold for them.
     """
     targets: set[str] = set()
-    for state in sdfg.all_states():
+    for state in sdfg.states():
         for edge in state.edges():
             if edge.dst_conn == "set" and edge.data.data is not None:
                 targets.add(edge.data.data)
@@ -619,16 +617,18 @@ def _separates(dimension, params: set[str], ranges: dict[str, tuple | None]) -> 
     """
     begin, end, _ = dimension
     try:
-        begin = symbolic.pystr_to_symbolic(begin)
-        if symbolic.simplify(symbolic.pystr_to_symbolic(end) - begin) != 0:
+        begin, end = symbolic.equalize_symbols(symbolic.pystr_to_symbolic(begin), symbolic.pystr_to_symbolic(end))
+        if symbolic.simplify(end - begin) != 0:
             return False  # Writes a whole window per iteration, not one element
 
+        # Symbols of the same name but different types are not equal, so use the ones of the expression
+        symbols = {symbol.name: symbol for symbol in begin.free_symbols}
         terms = []
         for param in params:
             parameter_range = ranges.get(param)
             if parameter_range is None:
                 return False
-            symbol = symbolic.symbol(param)
+            symbol = symbols[param]
             coefficient = symbolic.simplify(begin.diff(symbol))
             if coefficient.free_symbols or symbolic.simplify(begin.diff(symbol, 2)) != 0:
                 return False  # Not affine in this parameter, or a symbolic weight
@@ -667,7 +667,7 @@ def _nested_write_subsets(node: nodes.Node, connector: str | None) -> list:
     if not isinstance(node, nodes.NestedSDFG) or connector is None:
         return []
     result = []
-    for state in node.sdfg.all_states():
+    for state in node.sdfg.states():
         for access in state.data_nodes():
             if access.data != connector:
                 continue
@@ -785,7 +785,7 @@ def _nested_write_wcr(node: nodes.Node, connector: str | None) -> str | None:
         return None
     resolutions = {
         in_edge.data.wcr
-        for state in node.sdfg.all_states()
+        for state in node.sdfg.states()
         for access in state.data_nodes()
         if access.data == connector
         for in_edge in state.in_edges(access)
@@ -811,7 +811,7 @@ def _depends_within(sdfg: SDFG, source: str, target: str) -> bool:
     """
     dependencies: dict[str, set[str]] = {}
     consumed_by_writers: set[str] = set()
-    for state in sdfg.all_states():
+    for state in sdfg.states():
         for node in state.nodes():
             if isinstance(node, nodes.AccessNode):
                 for edge in state.out_edges(node):

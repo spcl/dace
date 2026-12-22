@@ -19,7 +19,6 @@ import ast
 from typing import Any
 
 from dace.properties import CodeBlock
-
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
@@ -94,10 +93,7 @@ def _read_names(root: tn.ScheduleTreeRoot, candidates: set[str]) -> set[str]:
 
 def _code_strings(node: tn.ScheduleTreeNode) -> list[str]:
     """Every source string ``node`` carries that names things by identifier."""
-    texts: list[str] = []
-    for value in vars(node).values():
-        if isinstance(value, CodeBlock):
-            texts.append(value.as_string)
+    texts = [value.as_string for value in vars(node).values() if isinstance(value, CodeBlock)]
     loop = getattr(node, "loop", None)
     if loop is not None:
         for attribute in ("init_statement", "loop_condition", "update_statement"):

@@ -10,12 +10,12 @@ import sys
 import types as pytypes
 import warnings
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, ForwardRef, Union, get_args, get_origin
 
 import sympy
-from dace.config import Config
 
 from dace import data, dtypes, hooks, symbolic
+from dace.config import Config
 from dace.data import Data, create_datadescriptor
 from dace.frontend.python import cached_program, newast, preprocessing
 from dace.frontend.python import common as pycommon
@@ -1227,11 +1227,7 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
         )
 
         if update_program_state:
-            # Create new argument mapping from closure arrays
-            self.closure_arg_mapping = {k: v for k, (_, _, v, _) in closure.closure_arrays.items()}
-            self.closure_array_keys = set(closure.closure_arrays.keys()) - removed_args
-            self.closure_constant_keys = set(closure.closure_constants.keys()) - removed_args
-            self.resolver = closure
+            self._set_closure(closure, removed_args)
 
         return parsed_ast, closure, argtypes, removed_args, gvars, specified
 

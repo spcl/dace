@@ -3,18 +3,19 @@
 Contains linear algebra function and operator replacements.
 """
 
+import ast
+import copy
+import warnings
+from collections.abc import Sequence
+from numbers import Integral
+
+import numpy as np
+
 import dace  # noqa
+from dace import SDFG, Memlet, SDFGState, data, dtypes, symbolic
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python.common import StringLiteral
 from dace.frontend.python.replacements.utils import ProgramVisitor
-from dace import data, dtypes, symbolic, Memlet, SDFG, SDFGState
-
-import ast
-from numbers import Integral
-from collections.abc import Sequence
-import warnings
-
-import numpy as np
 
 
 @oprepo.replaces_operator("Array", "MatMult")
@@ -344,11 +345,9 @@ def _einsum(
 #  Descriptor inference for operators (schedule-tree frontend)           #
 # -------------------------------------------------------------------- #
 
-from dace.frontend.common.einsum import EinsumParser
+from dace.frontend.common.op_repository import infers_descriptor, infers_operator_descriptor
 from dace.frontend.python.replacements.type_inference import _get_desc
 from dace.frontend.python.replacements.utils import broadcast_together
-
-from dace.frontend.common.op_repository import infers_descriptor, infers_operator_descriptor
 
 
 def _broadcast_prefix_shapes(
@@ -551,6 +550,8 @@ def _infer_einsum(input_descs, einsum_string, *arrays, dtype=None, optimize=Fals
         return copy.deepcopy(explicit)
 
     try:
+        from dace.frontend.common.einsum import EinsumParser  # Avoid import loop
+
         parser = EinsumParser(str(einsum_string))
     except Exception:
         return None

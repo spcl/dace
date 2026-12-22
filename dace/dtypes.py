@@ -1146,6 +1146,10 @@ class callback(typeclass):
                     # Multi-output form: the object is written back through a
                     # PyObject* out-parameter slot
                     ret_converters.append(lambda a, *args: _PyObjectOutParameter(a))
+            elif not self.is_scalar_function():
+                ret_arraypos.append(index + offset)
+                ret_types_and_sizes.append((arg.dtype.as_ctypes(), arg.shape))
+                ret_converters.append(partial(_pyobject_converter, arg))
             else:
                 ret_converters.append(lambda a, *args: a)
         if len(inp_arraypos) == 0 and len(ret_arraypos) == 0:

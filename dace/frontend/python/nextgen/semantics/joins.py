@@ -31,13 +31,12 @@ a single post-join state:
 
 import copy
 
-from dace.memlet import Memlet
-from dace.subsets import Range
-
 from dace import data
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.semantics.context import Binding, BindingSnapshot
+from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.subsets import Range
 
 
 def merge_branches(

@@ -21,20 +21,10 @@ import dace
 from dace import data, dtypes, subsets, symbolic, utils
 from dace import sdfg as sd
 from dace.config import Config
-from dace.memlet import Memlet
-from dace.properties import CodeBlock, LambdaProperty
-from dace.sdfg.replace import replace_datadesc_names
-from dace.sdfg.type_inference import infer_expr_type
-from dace.utils import until
-
-import dace
-from dace import data, dtypes, subsets, symbolic
-from dace import sdfg as sd
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils, nested_call, preprocessing, replacements
 from dace.frontend.python.astutils import ExtNodeTransformer, ExtNodeVisitor, rname
 from dace.frontend.python.common import (
-    DaceSyntaxError,
     ListLiteral,
     SDFGClosure,
     SDFGConvertible,
@@ -43,8 +33,18 @@ from dace.frontend.python.common import (
     inverse_dict_lookup,
 )
 from dace.frontend.python.memlet_parser import DaceSyntaxError, MemletExpr, ParseMemlet, inner_eval_ast, parse_memlet
-from dace.sdfg import SDFG, SDFGState, nodes
-from dace.sdfg.propagation import align_memlet, propagate_memlet, propagate_states, propagate_subset
+from dace.memlet import Memlet
+from dace.properties import CodeBlock, LambdaProperty
+from dace.sdfg import SDFG, SDFGState, dealias, nodes
+from dace.sdfg.propagation import (
+    align_memlet,
+    propagate_memlet,
+    propagate_memlets_map_scope,
+    propagate_memlets_nested_sdfg,
+    propagate_states,
+    propagate_subset,
+)
+from dace.sdfg.replace import replace_datadesc_names
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -55,7 +55,9 @@ from dace.sdfg.state import (
     LoopRegion,
     NamedRegion,
 )
+from dace.sdfg.type_inference import infer_iteration_symbol_type
 from dace.symbolic import inequal_symbols, pystr_to_symbolic
+from dace.utils import until
 
 numpy_version = numpy.lib.NumpyVersion(numpy.__version__)
 
@@ -260,6 +262,8 @@ def parse_dace_program(
                         If False, never prints progress.
     :return: A 2-tuple of SDFG and its reduced (used) closure.
     """
+    preprocessed_ast.preprocessed_ast = preprocessing.ModuloConverter().visit(preprocessed_ast.preprocessed_ast)
+
     # Progress bar handling (pre-parse)
     teardown_progress = False
     if progress is None and not Config.get_bool("progress"):
@@ -1364,8 +1368,6 @@ class ProgramVisitor(ExtNodeVisitor):
             from mpi4py import MPI
 
             result.update({k: v for k, v in self.globals.items() if isinstance(v, MPI.Comm)})
-        except (ImportError, ModuleNotFoundError, RuntimeError):
-            pass
 
         return result
 

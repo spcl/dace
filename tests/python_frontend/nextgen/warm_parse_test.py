@@ -97,7 +97,7 @@ def test_bottom_up_nested_warmup(monkeypatch):
     # in the same thread (bottom-up), and lowering re-parsed nothing.
     names = [name for name, _ in recorder.calls]
     assert sorted(names) == ["add1", "middle", "scale2"]
-    threads = dict((name, thread) for name, thread in recorder.calls)
+    threads = dict(recorder.calls)
     assert threads["scale2"] == threads["middle"]
 
 

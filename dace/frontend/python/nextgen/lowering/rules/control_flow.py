@@ -13,15 +13,12 @@ import ast
 import numbers
 
 import numpy
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-from dace.sdfg.state import LoopRegion
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils, iterators
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical import cpa
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError, symbolic_expression
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     resolve_access,
@@ -32,8 +29,12 @@ from dace.frontend.python.nextgen.lowering.mechanisms import opaque_values, stat
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
 from dace.frontend.python.nextgen.semantics.joins import merge_branches
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.sdfg.state import LoopRegion
+from dace.sdfg.type_inference import infer_iteration_symbol_type
 
 
 @rule(ast.If)
@@ -400,8 +401,10 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
             category="explicit-map",
         )
     shadowed = {param: state.context.bindings.get(param) for param in params}
-    for param in params:
-        state.context.bind_symbol(param)
+    known_types = {name: symbol.dtype for name, symbol in state.context.symbols.items()}
+    known_types.update({name: descriptor.dtype for name, descriptor in state.context.containers.items()})
+    for param, (begin, end, _) in zip(params, ranges):
+        state.context.bind_symbol(param, infer_iteration_symbol_type(begin, end, symbols=known_types))
     # Dynamic-range inputs (data-dependent bounds) are emitted as siblings
     # immediately preceding the map scope, matching how SDFG-derived schedule
     # trees place them (see sdfg_to_tree.py) rather than as children inside
@@ -496,14 +499,14 @@ def _bound(node, default, state: LoweringState, dynamic_inputs: list[tn.DynScope
             return _dynamic_bound(node, access, state, dynamic_inputs)
     node = _fold_symbolic_temporaries(node, state)
     node = _promote_bound_reads(node, state, dynamic_inputs)
-    expression = astutils.unparse(resolve_symbol_names(node, state))
+    node = resolve_symbol_names(node, state)
     try:
-        return symbolic.pystr_to_symbolic(expression)
+        return symbolic_expression(node)
     except Exception:
         # Not symbolizable (e.g. references a value only the interpreter
         # knows); the loop falls back to a callback.
         raise UnsupportedFeatureError(
-            f'Cannot parse loop bound "{expression}" symbolically',
+            f'Cannot parse loop bound "{astutils.unparse(node)}" symbolically',
             state.context.filename,
             node,
             category="dynamic-bound",

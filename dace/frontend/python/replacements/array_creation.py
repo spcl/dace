@@ -12,9 +12,8 @@ from dace.frontend.python.replacements.operators import result_type
 from dace import data, dtypes, symbolic, Memlet, SDFG, SDFGState
 
 import copy
+from numbers import Number, Integral
 import re
-from collections.abc import Sequence
-from numbers import Integral, Number
 from typing import Any
 from collections.abc import Sequence
 
@@ -497,9 +496,8 @@ def _linspace(
 #  Descriptor inference for array creation (schedule-tree frontend)      #
 # -------------------------------------------------------------------- #
 
-from dace.frontend.python.replacements.type_inference import _get_desc, _to_int
-
 from dace.frontend.common.op_repository import infers_descriptor, infers_method_descriptor
+from dace.frontend.python.replacements.type_inference import _get_desc, _to_int
 
 
 @infers_descriptor("numpy.full")

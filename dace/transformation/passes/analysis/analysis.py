@@ -1169,15 +1169,15 @@ class FindReferenceSources(ppl.Pass):
                     changed = False
                     for name in list(result.keys()):
                         sources = result[name]
-                        extended = set(sources)
+                        extended = OrderedSet(sources)
                         for src in sources:
                             # Only a memlet names a container to follow; a
                             # reference set by a tasklet points at memory no
                             # descriptor describes, and has no ``data``.
                             if isinstance(src, nd.CodeNode):
                                 continue
-                            extended |= result.get(src.data, set())
-                        if extended != sources:
+                            extended.update(result.get(src.data, ()))
+                        if len(extended) != len(sources):
                             result[name] = extended
                             changed = True
 

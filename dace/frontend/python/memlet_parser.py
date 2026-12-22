@@ -2,16 +2,16 @@
 import ast
 import copy
 from dataclasses import dataclass
-from typing import Any, Union
+from typing import Any
 
-from dace.config import Config
-from dace.memlet import Memlet
 from sympy.core.relational import Relational
 
 from dace import data, dtypes, subsets
+from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import rname
 from dace.frontend.python.common import DaceSyntaxError
+from dace.memlet import Memlet
 from dace.symbolic import IfExpr, SymbolicType, pyindex, pystr_to_symbolic
 
 MemletType = ast.Call | ast.Attribute | ast.Subscript | ast.Name
@@ -193,6 +193,7 @@ def _fill_missing_slices(das, ast_ndslice, shape, partial_boolean_index: bool = 
             remaining_dims = len(ast_ndslice) - num_new_axes - idx - 1
             for j in range(idx, len(ndslice) - remaining_dims):
                 ndslice[j] = (0, shape[j] - 1, 1)
+                offsets.append(idx)  # ellipsis full ranges keep their axis
                 idx += 1
                 new_idx += 1
         elif dim is None or (isinstance(dim, ast.Constant) and dim.value is None) or inner_eval_ast(das, dim) is None:
@@ -240,6 +241,7 @@ def _fill_missing_slices(das, ast_ndslice, shape, partial_boolean_index: bool = 
                 _wrap_slice_bound(re, dim_extent, inclusive_stop=True),
                 rs,
             )
+            offsets.append(idx)  # a slice keeps its axis, even length-1
             idx += 1
             new_idx += 1
         elif isinstance(dim, ast.Name) and dim.id in das and isinstance(das[dim.id], data.Array):
@@ -323,7 +325,7 @@ def parse_memlet_subset(
     das: dict[str, Any],
     parsed_slice: Any = None,
     partial_boolean_index: bool = False,
-) -> tuple[subsets.Range, list[int], list[int]]:
+) -> tuple[subsets.Range, list[int], dict[int, str], list[int]]:
     """
     Parses an AST subset and returns access range, as well as new dimensions to
     add.
@@ -338,7 +340,9 @@ def parse_memlet_subset(
                                   parses this form must also be able to lower
                                   it; the classic frontend cannot, and keeps
                                   rejecting it at parse time.
-    :return: A 3-tuple of (subset, list of new axis indices, list of index-to-array-dimension correspondence).
+    :return: A 4-tuple of (subset, list of new axis indices, index-to-array-dimension correspondence,
+             list of subset dimensions that came from a slice/full range and must not be squeezed,
+             empty when that provenance was not tracked).
     """
     # Get memlet range
     ndslice = [(0, s - 1, 1) for s in array.shape]
@@ -428,7 +432,9 @@ def ParseMemlet(
             write_conflict_resolution = node.value.args[1]
 
     try:
-        subset, new_axes, arrdims = parse_memlet_subset(array, node, das, parsed_slice, partial_boolean_index)
+        subset, new_axes, arrdims, slice_dims = parse_memlet_subset(
+            array, node, das, parsed_slice, partial_boolean_index
+        )
     except IndexError:
         raise DaceSyntaxError(
             visitor,

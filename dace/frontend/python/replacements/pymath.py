@@ -5,8 +5,6 @@ Contains replacements of Python mathematical operations.
 
 from numbers import Number
 
-from dace.frontend.python.replacements.utils import ProgramVisitor, complex_to_scalar, simple_call
-
 from dace import SDFG, SDFGState, data, dtypes, symbolic
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python.replacements.utils import ProgramVisitor, complex_to_scalar, simple_call
@@ -139,10 +137,9 @@ def _round(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, input: str | Number
 #  Descriptor inference for math attributes (schedule-tree frontend)     #
 # -------------------------------------------------------------------- #
 
+from dace.frontend.common.op_repository import infers_attribute_descriptor, infers_descriptor, infers_method_descriptor
 from dace.frontend.python.replacements.type_inference import _get_desc, scalar_operand_descriptor
 from dace.frontend.python.replacements.utils import complex_to_scalar as _complex_to_scalar
-
-from dace.frontend.common.op_repository import infers_attribute_descriptor, infers_descriptor, infers_method_descriptor
 
 
 def _clone_shape_preserving_descriptor(desc: data.Data, dtype=None):

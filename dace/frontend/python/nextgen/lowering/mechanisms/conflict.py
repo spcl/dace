@@ -23,7 +23,6 @@ value and looked correct.
 import ast
 
 from dace.config import Config
-
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import resolve_access
 from dace.frontend.python.nextgen.lowering.registry import LoweringState

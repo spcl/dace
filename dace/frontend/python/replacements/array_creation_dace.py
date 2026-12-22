@@ -10,11 +10,12 @@ from numbers import Integral
 from typing import Any
 
 import numpy as np
-from dace.frontend.python.replacements.utils import ProgramVisitor, Shape, Size, sym_type
+import sympy
 
 from dace import SDFG, Memlet, SDFGState, data, dtypes, symbolic
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python.common import DaceSyntaxError, InvalidOperandTypes, StringLiteral
+from dace.frontend.python.replacements.utils import ProgramVisitor, Shape, Size, sym_type
 
 
 def _normalize_allocator_shape(shape: Shape):
@@ -383,6 +384,25 @@ def _infer_literal_array_descriptor(
         # fills the container one element at a time).
         descriptor = infer_dynamic_literal_descriptor(obj, input_descs, dtype=dtype, ndmin=ndmin)
     return descriptor
+
+
+def promote_size_scalars_in_shape(pv: ProgramVisitor, sdfg: SDFG, shape: Shape) -> Shape:
+    """Reads each size-1 descriptor an extent names (``nt = Nt + 1; np.empty(nt)``) into a symbol.
+
+    :return: The shape with those extents replaced by symbols.
+    """
+    resolved = [symbolic.pystr_to_symbolic(e) if isinstance(e, str) else e for e in shape]
+    names = [
+        n
+        for n in symbolic.symlist(resolved)
+        if n in sdfg.arrays and n not in sdfg.symbols and sdfg.arrays[n].total_size == 1
+    ]
+    if not names:
+        return shape
+
+    # sorted(): deterministic promotion states
+    replacements = {symbolic.pystr_to_symbolic(n): pv.promote_scalar_to_symbol(n) for n in sorted(names)}
+    return [e.subs(replacements) if isinstance(e, sympy.Basic) else e for e in resolved]
 
 
 @oprepo.replaces("dace.define_local")

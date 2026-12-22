@@ -63,18 +63,24 @@ def verify_tree(root: tn.ScheduleTreeRoot) -> None:
             elif isinstance(child, tn.PythonCallbackNode):
                 if not child.reason:
                     problems.append(f"{where}: callback node without a reason")
-                for name in list(child.input_names) + list(child.output_names):
-                    if name not in root.containers and name not in root.symbols:
-                        problems.append(f'{where}: callback references unknown name "{name}"')
+                problems.extend(
+                    f'{where}: callback references unknown name "{name}"'
+                    for name in (*child.input_names, *child.output_names)
+                    if name not in root.containers and name not in root.symbols
+                )
             elif isinstance(child, tn.ReplacementCallNode):
                 if not child.qualname:
                     problems.append(f"{where}: replacement call without a qualified name")
-                for name in child.targets:
-                    if not _known_container(name):
-                        problems.append(f'{where}: target "{name}" is not a registered container')
-                for name in child.data_arguments:
-                    if not _known_container(name):
-                        problems.append(f'{where}: replacement call references unknown container "{name}"')
+                problems.extend(
+                    f'{where}: target "{name}" is not a registered container'
+                    for name in child.targets
+                    if not _known_container(name)
+                )
+                problems.extend(
+                    f'{where}: replacement call references unknown container "{name}"'
+                    for name in child.data_arguments
+                    if not _known_container(name)
+                )
                 if (
                     child.receiver is not None
                     and child.receiver_object is None
@@ -87,9 +93,11 @@ def verify_tree(root: tn.ScheduleTreeRoot) -> None:
                         f'{where}: replacement receiver "{child.receiver}" is not a registered data argument'
                     )
             elif isinstance(child, tn.ReturnNode):
-                for name in child.values:
-                    if name not in root.containers:
-                        problems.append(f'{where}: return references unknown container "{name}"')
+                problems.extend(
+                    f'{where}: return references unknown container "{name}"'
+                    for name in child.values
+                    if name not in root.containers
+                )
             if isinstance(child, tn.ScheduleTreeScope):
                 _walk(child)
 

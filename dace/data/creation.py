@@ -11,11 +11,7 @@ from numbers import Number
 from typing import Any
 
 import numpy as np
-
-try:
-    from numpy.typing import ArrayLike
-except (ModuleNotFoundError, ImportError):
-    ArrayLike = Any
+from numpy.typing import ArrayLike
 
 from dace import dtypes, symbolic
 from dace.data.core import Array, Data, Scalar, Structure
@@ -267,7 +263,9 @@ def make_reference_from_descriptor(
         except (ImportError, ModuleNotFoundError):
             raise NotImplementedError("GPU memory can only be referenced in Python if cupy is installed")
 
-        def create_array(shape: tuple[int], dtype: np.dtype, total_size: int, strides: tuple[int]) -> ArrayLike:
+        def create_array(
+            shape: tuple[int, ...], dtype: np.dtype, total_size: int, strides: tuple[int, ...]
+        ) -> ArrayLike:
             # Only the buffer's ADDRESS is used below, so it is taken as raw
             # bytes -- see the CPU branch for why the element type is avoided.
             buffer = dtypes.ptrtocupy(original_array, np.uint8, (total_size * dtype.itemsize,))
@@ -278,7 +276,9 @@ def make_reference_from_descriptor(
 
     else:
 
-        def create_array(shape: tuple[int], dtype: np.dtype, total_size: int, strides: tuple[int]) -> ArrayLike:
+        def create_array(
+            shape: tuple[int, ...], dtype: np.dtype, total_size: int, strides: tuple[int, ...]
+        ) -> ArrayLike:
             # Take the memory as raw bytes and let the view below impose the
             # element type. Going through the dtype's ctypes equivalent
             # instead makes this fail for every type whose C representation

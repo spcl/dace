@@ -21,9 +21,9 @@ import warnings
 
 import numpy as np
 import pytest
-from dace.memlet import Memlet
 
 import dace
+from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.transformation.passes.write_conflict_resolution import ResolveWriteConflicts
 
@@ -93,7 +93,7 @@ def _apply(sdfg: dace.SDFG):
 
 
 def _wcrs(sdfg: dace.SDFG):
-    return {edge.data.wcr for state in sdfg.all_states() for edge in state.edges() if edge.data.wcr}
+    return {edge.data.wcr for state in sdfg.states() for edge in state.edges() if edge.data.wcr}
 
 
 @pytest.mark.parametrize(
@@ -351,7 +351,7 @@ def test_accumulator_initialization_survives_resolution():
     result, warned = _apply(sdfg)
     assert len(result["resolved"]) == 1 and not result["unresolved"] and not warned
 
-    state = sdfg.states()[0]
+    state = sdfg.start_block
     init = next(node for node in state.nodes() if isinstance(node, nodes.Tasklet) and node.label == "init")
     initialized = next(iter(state.successors(init)))
     entry = next(node for node in state.nodes() if isinstance(node, nodes.MapEntry))
@@ -490,7 +490,7 @@ def test_corpus_chained_self_reference_is_resolved():
     assert not result["resolved"] and not result["unresolved"]
     sdfg.validate()
 
-    for state in sdfg.all_states():
+    for state in sdfg.states():
         for node in state.nodes():
             if isinstance(node, sdfg_nodes.MapEntry):
                 node.map.schedule = dtypes.ScheduleType.Sequential

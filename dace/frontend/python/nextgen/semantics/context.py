@@ -14,15 +14,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from dace.frontend.python.nextgen.common import FrontendError
-from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
-from dace.frontend.python.nextgen.semantics.values import StaticSequence
-from dace.sdfg.sdfg import NestedDict
-
 from dace import data, dtypes, symbolic
 from dace.frontend.python.nextgen import provenance
 from dace.frontend.python.nextgen.canonical import cpa
+from dace.frontend.python.nextgen.common import FrontendError
+from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics import structures as structure_support
+from dace.frontend.python.nextgen.semantics.values import StaticSequence
+from dace.sdfg.sdfg import NestedDict
 
 
 @dataclass
@@ -408,7 +407,7 @@ class ProgramContext:
             self.bindings[argument_name] = Binding(kind="container", container=argument_name)
             for free_symbol in descriptor.free_symbols:
                 self.symbols.setdefault(free_symbol.name, free_symbol)
-        for global_name, value in global_vars.items():
+        for value in global_vars.values():
             if isinstance(value, symbolic.symbol):
                 self.symbols.setdefault(value.name, value)
 
@@ -808,12 +807,16 @@ class ProgramContext:
                         member = self.member_access_of(source_name, member_name)
                         if member is not None:
                             result[f"{source_name}.{member_name}"] = member[1]
-        for source_name, value in self.constant_values.items():
-            # Names bound to a compile-time SYMBOLIC value (an index hoisted
-            # out of a subscript, see ``rules.assign._bind_index_symbol``)
-            # resolve to the expression itself.
-            if symbolic.issymbolic(value) or isinstance(value, int):
-                result[source_name] = value
+        # Names bound to a compile-time SYMBOLIC value (an index hoisted out of
+        # a subscript, see ``rules.assign._bind_index_symbol``) resolve to the
+        # expression itself.
+        result.update(
+            {
+                source_name: value
+                for source_name, value in self.constant_values.items()
+                if symbolic.issymbolic(value) or isinstance(value, int)
+            }
+        )
         result.update(self.symbols)
         for source_name, symbol_name in self.symbol_aliases.items():
             if symbol_name in self.symbols:

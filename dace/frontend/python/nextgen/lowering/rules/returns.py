@@ -17,15 +17,14 @@ rule strips a trailing one (a tail return falls off the scope end).
 
 import ast
 
-from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
-from dace.memlet import Memlet
-
 from dace import data, subsets
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering import dispatch
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
+from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 

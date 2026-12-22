@@ -566,8 +566,9 @@ class DesugarStatements(_BodyTransformer):
             for node in ast.walk(source):
                 if hasattr(node, "ctx"):
                     node.ctx = ast.Load()
-            for target in rest:
-                statements.append(_located(ast.Assign(targets=[target], value=astutils.copy_tree(source)), statement))
+            statements.extend(
+                _located(ast.Assign(targets=[target], value=astutils.copy_tree(source)), statement) for target in rest
+            )
             return self._transform_body(statements)
         if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
             unpacked = self._desugar_tuple_swap(statement)

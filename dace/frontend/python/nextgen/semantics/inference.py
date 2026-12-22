@@ -22,21 +22,23 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import numpy
+
+from dace import data, dtypes, symbolic
+from dace.frontend.python import astutils
+from dace.frontend.python.common import DaceSyntaxError, InvalidProgram
 from dace.frontend.python.memlet_parser import MemletExpr, ParseMemlet
 from dace.frontend.python.nextgen.common import (
     UnsupportedFeatureError,
     normalize_qualname,
     registry_argument_value,
     supported_data_attribute,
+    symbolic_expression,
 )
-from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, reverse_normalized, substitute_slots
-from dace.frontend.python.nextgen.semantics.values import StaticSequence
-
-from dace import data, dtypes, symbolic
-from dace.frontend.python import astutils
-from dace.frontend.python.common import DaceSyntaxError, InvalidProgram
 from dace.frontend.python.nextgen.semantics import values
 from dace.frontend.python.nextgen.semantics.context import ProgramContext
+from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, reverse_normalized, substitute_slots
+from dace.frontend.python.nextgen.semantics.values import StaticSequence
+from dace.frontend.python.preprocessing import ModuloConverter
 
 #: Comparison and boolean operators always produce booleans.
 _BOOLEAN_OPS = (ast.Compare, ast.BoolOp)
@@ -85,7 +87,7 @@ def _with_operand_storage(result: "Inferred", data_operands: list["Inferred"]) -
     different answers off the arrays around one map and refuses to pick a
     default schedule for it. It also blocks a replacement from adopting the
     declared target as its own result (see
-    ``tree_to_sdfg._adopt_replacement_result``, which requires the two
+    ``frontend_nodes.FrontendNodeConverter._adopt_result``, which requires the two
     descriptors to agree), leaving a copy behind.
 
     :param result: The inferred result of an operator.
@@ -118,10 +120,9 @@ def _attribute_value(descriptor: data.Data, attr_name: str) -> Any:
     whatever inference reports), so registering a new such attribute needs no
     frontend change.
     """
-    from dace.sdfg.sdfg import SDFG
-
     from dace.frontend.common import op_repository as oprepo  # Deferred: registry population
-    from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import ReplacementVisitorShim
+    from dace.sdfg.analysis.schedule_tree.frontend_nodes import ReplacementVisitorShim
+    from dace.sdfg.sdfg import SDFG
 
     function = oprepo.Replacements.get_attribute(type(descriptor), attr_name)
     if function is None:
@@ -424,18 +425,6 @@ def registry_operator_operands(node: ast.expr, operands: Sequence["Inferred"]) -
         else:
             return None  # A compile-time sequence or an opaque object
     return optype, values
-
-
-def operator_lookup_arguments(optype: str, values: Sequence[Any]) -> tuple[Any, ...]:
-    """The arguments to :meth:`Replacements.getop` for an operator over
-    ``values`` — (left, optype[, right]), each operand reduced to the key the
-    registry rules are registered under."""
-    from dace.frontend.common import op_repository as oprepo  # Deferred: registry population
-
-    keys = [oprepo.operand_lookup_key(value) for value in values]
-    if len(keys) == 1:
-        return (keys[0], optype)
-    return (keys[0], optype, keys[1])
 
 
 class InferenceService:
@@ -1034,6 +1023,8 @@ class InferenceService:
             defined = self.context.defined_view()
             node = self._forward_reversed_slices(node)
             node, index_types = self._name_array_index_expressions(self._restore_index_sequences(node), defined)
+            node = ModuloConverter().visit(astutils.copy_tree(node))
+            defined = {**defined, **symbolic.MODULO_FUNCTIONS}
             # ``partial_boolean_index``: this frontend can lower a mask over a
             # single dimension (``A[0, mask]``), so it asks the shared parser
             # to report one instead of refusing it.
@@ -1579,7 +1570,7 @@ class InferenceService:
         compile-time values of names bound to one, and the registered
         (correctly typed) symbol objects for program symbols.
         """
-        expr = symbolic.pystr_to_symbolic(astutils.unparse(node))
+        expr = symbolic_expression(node)
         if not hasattr(expr, "free_symbols"):
             return expr
         replacements = {}
@@ -1752,7 +1743,7 @@ class InferenceService:
         if resolved is None:
             return None
         optype, values = resolved
-        implementation = oprepo.Replacements.getop(*operator_lookup_arguments(optype, values))
+        implementation = oprepo.Replacements.getop(*oprepo.operator_lookup_arguments(optype, values))
         if implementation is None or oprepo.is_elementwise_operator(implementation):
             return None
         infer_fn = oprepo.Replacements.get_operator_descriptor_inference(optype, *values)

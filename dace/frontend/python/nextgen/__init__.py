@@ -8,7 +8,7 @@ See :mod:`dace.frontend.python.nextgen.pipeline` for the stage contracts.
 """
 
 import ast
-from typing import Any, Dict, Optional, Tuple
+from typing import Any
 from collections.abc import Sequence
 
 from dace import data
@@ -39,14 +39,7 @@ from dace.frontend.python.nextgen.semantics.context import (
 from dace.frontend.python.nextgen.verify import verify_tree
 
 # Importing the rule modules registers all lowering rules.
-from dace.frontend.python.nextgen.lowering.rules import (
-    assign,
-    callbacks,
-    calls,
-    control_flow,
-    dataflow_explicit,
-    returns,
-)  # noqa: F401
+from dace.frontend.python.nextgen.lowering import rules  # noqa: F401
 
 
 def build_schedule_tree(

@@ -20,11 +20,11 @@ import contextlib
 import types
 
 import numpy as np
-from dace.memlet import Memlet
 
 import dace
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import nextgen
+from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: A library package whose public path is not where its objects are defined.

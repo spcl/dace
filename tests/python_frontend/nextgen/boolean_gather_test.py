@@ -46,9 +46,9 @@ before comparing).
 
 import numpy as np
 import pytest
-from dace.config import Config
 
 import dace
+from dace.config import Config
 from dace.frontend.python import nextgen
 from dace.frontend.python.nextgen.common import FrontendError
 from dace.sdfg.analysis.schedule_tree import treenodes as tn

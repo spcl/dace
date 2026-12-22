@@ -19,11 +19,10 @@ produces for ``b >> ostream(-1)``.
 
 import ast
 
-from dace.memlet import Memlet
-
 from dace import data, dtypes, nodes, subsets
 from dace.frontend.python.nextgen.lowering.access import resolve_access
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
+from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 

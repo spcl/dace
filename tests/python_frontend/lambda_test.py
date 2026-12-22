@@ -4,6 +4,7 @@
 import operator
 
 import numpy as np
+import pytest
 
 import dace
 from dace.frontend.python.common import DaceSyntaxError

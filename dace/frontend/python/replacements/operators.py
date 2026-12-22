@@ -14,8 +14,9 @@ import sympy as sp
 import dace  # noqa: F401 (used during evaluation of data types, e.g. casting in replaced op)
 from dace import SDFG, Memlet, SDFGState, data, dtypes, subsets, symbolic
 from dace.frontend.common import op_repository as oprepo
+from dace.frontend.common.op_repository import infers_descriptor, infers_operator_descriptor
 from dace.frontend.python import astutils
-from dace.frontend.python.common import StringLiteral
+from dace.frontend.python.common import InvalidOperandTypes, ListLiteral, StringLiteral, TupleLiteral
 from dace.frontend.python.replacements.utils import (
     ProgramVisitor,
     broadcast_together,
@@ -24,12 +25,6 @@ from dace.frontend.python.replacements.utils import (
     representative_num,
     sym_type,
 )
-
-from dace import SDFG, Memlet, SDFGState, data, dtypes, subsets, symbolic
-from dace.frontend.common import op_repository as oprepo
-from dace.frontend.common.op_repository import infers_operator_descriptor
-from dace.frontend.python import astutils
-from dace.frontend.python.common import InvalidOperandTypes, ListLiteral, StringLiteral, TupleLiteral
 
 numpy_version = np.lib.NumpyVersion(np.__version__)
 
@@ -1207,6 +1202,34 @@ _boolop_to_method = {
 }
 for op, method in _boolop_to_method.items():
     _makeboolop(op, method)
+
+
+def make_modulo_call(name: str):
+    """Registers ``name(left, right)`` as a call that dispatches to the ``name`` operator, like ``%``."""
+
+    @oprepo.replaces(name)
+    def modulo_call(
+        pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, left: str | Number | sp.Basic, right: str | Number | sp.Basic
+    ):
+        ((left, left_type),) = pv._gettype(left)
+        ((right, right_type),) = pv._gettype(right)
+        func = oprepo.Replacements.getop(left_type, name, otherclass=right_type)
+        if func is None:
+            raise SyntaxError(f"{name} is not defined for types {left_type} and {right_type}")
+        return func(pv, sdfg, state, left, right)
+
+    @infers_descriptor(name)
+    def _infer_modulo_call(input_descriptors: dict[str, data.Data], left, right) -> data.Data | None:
+        operands = [
+            input_descriptors.get(operand, operand) if isinstance(operand, str) else operand
+            for operand in (left, right)
+        ]
+        return _elementwise_binary_descriptor(*operands, name)
+
+
+for name in MODULO_CALLS:
+    _makebinop(name, name)
+    make_modulo_call(name)
 
 
 def _operand_shape(operand) -> list[Any]:

@@ -8,6 +8,7 @@ import pytest
 
 import dace
 from dace.frontend.python.common import SDFGConvertible
+from dace.transformation.pass_pipeline import FixedPointPipeline
 
 
 def test_kwargs():

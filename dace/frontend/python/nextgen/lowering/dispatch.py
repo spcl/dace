@@ -51,8 +51,6 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import numpy
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
@@ -80,6 +78,8 @@ from dace.frontend.python.nextgen.lowering.mechanisms import (
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, index_slots, substitute_slots
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.sdfg import InterstateEdge
 
@@ -92,7 +92,7 @@ _BUILTIN_ELEMENTWISE_ARITY = {"min": 2, "max": 2, "abs": 1}
 def _replacement_registered(name: str, require_descriptor_inference: bool = True) -> bool:
     """
     Whether a call is eligible for deferred replacement expansion
-    (``tree_to_sdfg.visit_ReplacementCallNode``): it must have BOTH a
+    (``frontend_nodes.FrontendNodeConverter.visit_ReplacementCallNode``): it must have BOTH a
     registered replacement (the expansion body) and a descriptor inference
     entry (the frontend must type the result to allocate the target
     container). Replacements needing ``ProgramVisitor`` machinery beyond the
@@ -297,7 +297,7 @@ def _lower_registry_operator(target: DataAccess, value: ast.expr, statement: ast
         cannot be — the caller turns that into a callback, correct if slow.
     """
     from dace.frontend.common import op_repository as oprepo  # Deferred: registry population
-    from dace.frontend.python.nextgen.semantics.inference import operator_lookup_arguments, registry_operator_operands
+    from dace.frontend.python.nextgen.semantics.inference import registry_operator_operands
 
     if not isinstance(value, (ast.BinOp, ast.UnaryOp)):
         return False
@@ -310,7 +310,7 @@ def _lower_registry_operator(target: DataAccess, value: ast.expr, statement: ast
     if resolved is None:
         return False
     optype, values = resolved
-    implementation = oprepo.Replacements.getop(*operator_lookup_arguments(optype, values))
+    implementation = oprepo.Replacements.getop(*oprepo.operator_lookup_arguments(optype, values))
     if implementation is None or oprepo.is_elementwise_operator(implementation):
         return False
 
@@ -364,10 +364,10 @@ def _operator_lookup(optype: str, arguments: list[Any], data_arguments: set, con
     Shared by the viability trial here and the real expansion in
     ``tree_to_sdfg``, so the two look the same implementation up.
     """
-    from dace.frontend.python.nextgen.semantics.inference import operator_lookup_arguments
+    from dace.frontend.common import op_repository as oprepo  # Deferred: registry population
 
     values = [containers[argument] if argument in data_arguments else argument for argument in arguments]
-    return operator_lookup_arguments(optype, values)
+    return oprepo.operator_lookup_arguments(optype, values)
 
 
 def _whole_container_operand(operand: ast.expr, statement: ast.stmt, state: LoweringState) -> DataAccess | None:
@@ -1288,8 +1288,7 @@ def _materialize_attribute_replacement(base: DataAccess, attr_name: str, state: 
     which no scratch SDFG holds."""
     from dace.frontend.common import op_repository as oprepo  # Deferred: registry population needs replacements
 
-    typename = type(base.descriptor).__name__
-    function = oprepo.Replacements.get_attribute(typename, attr_name)
+    function = oprepo.Replacements.get_attribute(type(base.descriptor), attr_name)
     if function is None:
         return None
     if oprepo.is_program_dependent(function):
@@ -1299,11 +1298,13 @@ def _materialize_attribute_replacement(base: DataAccess, attr_name: str, state: 
     if result_descriptor is None:
         return None
     descriptor = copy.deepcopy(result_descriptor)
+    if isinstance(descriptor, data.View):  # The implementation returned its operand, which is copied here
+        descriptor = data.Array(descriptor.dtype, descriptor.shape, storage=descriptor.storage)
     container = state.context.add_container("__attr", descriptor)
     state.context.bind(container, container)  # Self-bound, see _materialize_flat_view
     state.emitter.emit(
         tn.ReplacementCallNode(
-            qualname=oprepo.attribute_qualname(typename, attr_name),
+            qualname=oprepo.attribute_qualname(type(base.descriptor).__name__, attr_name),
             target=container,
             arguments=[base.container],
             keyword_arguments={},
@@ -1356,7 +1357,7 @@ def _run_attribute_trial(function, container: str, state: LoweringState) -> data
     argument (every registered attribute implementation takes exactly the
     base container, plus attribute-specific defaulted keyword arguments) and
     return the resulting descriptor when deferred expansion will succeed at
-    SDFG-build time (``tree_to_sdfg.visit_ReplacementCallNode`` runs the exact
+    SDFG-build time (``frontend_nodes.FrontendNodeConverter.visit_ReplacementCallNode`` runs the exact
     same call): no recorded view bindings, and a single named result. Returns
     None otherwise, including on any exception the trial call raises.
 
@@ -1365,7 +1366,7 @@ def _run_attribute_trial(function, container: str, state: LoweringState) -> data
     than a separate inference call) so the emitted container's shape is
     guaranteed consistent with what expansion will actually produce.
     """
-    from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import ReplacementVisitorShim
+    from dace.sdfg.analysis.schedule_tree.frontend_nodes import ReplacementVisitorShim
     from dace.sdfg.sdfg import SDFG
 
     scratch = SDFG("__attribute_viability")
@@ -1701,6 +1702,12 @@ def _lower_registry_call(
             # if the write turns out to collide.
             target_access = _call_target_access(target, inferred, statement, state)
             elementwise.emit_ufunc(target_access, builtin_ufunc, call.args, statement, state)
+            return True
+
+        # Modulo functions with explicit semantics are operators in tasklet code
+        if qualname in symbolic.MODULO_FUNCTIONS and len(call.args) == 2:
+            target_access = _call_target_access(target, inferred, statement, state)
+            elementwise.emit_computation(target_access, call, statement, state)
             return True
 
         # Datatype conversions INSIDE a dataflow scope. Outside one the
@@ -2267,7 +2274,7 @@ def _replacement_trial_scratch(data_arguments: set, state: LoweringState, global
     just the data arguments a replacement call touches, on which the
     replacement can be trial-run without mutating the real program.
     """
-    from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import ReplacementVisitorShim
+    from dace.sdfg.analysis.schedule_tree.frontend_nodes import ReplacementVisitorShim
     from dace.sdfg.sdfg import SDFG
 
     producers = _handle_producers(data_arguments, state)
@@ -2279,7 +2286,7 @@ def _replacement_trial_scratch(data_arguments: set, state: LoweringState, global
     # handle's own name; pre-declaring the frontend's placeholder there would
     # take the name and force the replay to uniquify away from it (the real
     # expansion releases the same declaration, see
-    # ``tree_to_sdfg._release_declared_descriptor``).
+    # ``frontend_nodes._release_handle_declaration``).
     needed -= {producer.target for producer in producers}
     for data_name in needed:
         descriptor = copy.deepcopy(state.context.containers[data_name])
@@ -2365,7 +2372,7 @@ def _expansion_viable(
     Trial-run a replacement on a scratch SDFG to decide, at tree-build time
     (where the graceful fallback is a callback), whether deferred expansion
     will succeed at tree-to-SDFG time (where failure would be a hard error).
-    Runs the exact code path of ``tree_to_sdfg.visit_ReplacementCallNode``:
+    Runs the exact code path of ``frontend_nodes.FrontendNodeConverter.visit_ReplacementCallNode``:
     non-viable outcomes are exceptions, recorded view bindings, and
     unsupported return forms.
 

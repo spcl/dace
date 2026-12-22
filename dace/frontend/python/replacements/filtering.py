@@ -279,7 +279,8 @@ def _infer_where(input_descs, cond_operand, left_operand=None, right_operand=Non
         out_shape, _all_idx, _out_idx, _left_idx, _right_idx = broadcast_together(
             _where_operand_shape(left_value), _where_operand_shape(right_value)
         )
-        broadcast_together(list(cond_desc.shape), out_shape)
+        # A condition wider than both operands widens the result
+        out_shape = broadcast_together(list(cond_desc.shape), out_shape)[0]
     except Exception:
         return None
 

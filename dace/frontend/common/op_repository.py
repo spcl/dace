@@ -1,13 +1,13 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 import itertools
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from numbers import Number
 from typing import Any
 
 import numpy as np
-from dace.dtypes import paramdec
 
 from dace import symbolic
+from dace.dtypes import paramdec
 
 MethodType = Callable[..., tuple[str]]
 _INFERENCE_MISSING = object()
@@ -182,7 +182,7 @@ def attribute_qualname(classname: str, attr_name: str) -> str:
     """
     The :class:`~dace.sdfg.analysis.schedule_tree.treenodes.ReplacementCallNode`
     qualname encoding an ATTRIBUTE-family replacement (e.g. ``Array.@T``),
-    decoded back by ``tree_to_sdfg.visit_ReplacementCallNode``.
+    decoded back by ``frontend_nodes.FrontendNodeConverter.visit_ReplacementCallNode``.
     """
     return f"{classname}{ATTRIBUTE_QUALNAME_MARKER}{attr_name}"
 
@@ -205,7 +205,7 @@ def operator_qualname(optype: str) -> str:
     """
     The :class:`~dace.sdfg.analysis.schedule_tree.treenodes.ReplacementCallNode`
     qualname encoding an OPERATOR-family replacement (e.g. ``A @ B``), decoded
-    back by ``tree_to_sdfg.visit_ReplacementCallNode``.
+    back by ``frontend_nodes.FrontendNodeConverter.visit_ReplacementCallNode``.
     """
     return f"{OPERATOR_QUALNAME_MARKER}{optype}"
 
@@ -501,3 +501,15 @@ def infers_operator_descriptor(
     """
     Replacements._dtype_op_rep[(classname, otherclass, optype)] = func
     return func
+
+
+def operator_lookup_arguments(optype: str, operands: Sequence[Any]) -> tuple[Any, ...]:
+    """
+    Returns the arguments of :meth:`Replacements.getop` for an operator with the given operands.
+
+    :param optype: The name of the AST operator class.
+    :param operands: The one or two operands, as data descriptors or compile-time values.
+    :return: The registry key, as (left class, operator[, right class]).
+    """
+    left, *right = (operand_lookup_key(operand) for operand in operands)
+    return (left, optype, *right)

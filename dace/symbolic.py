@@ -720,9 +720,9 @@ def symtype(expr):
         return stypes[0]
     else:
         raise TypeError(
-            'Cannot infer symbolic type from expression "%s"'
-            " with symbols [%s]"
-            % (str(expr), ", ".join([str(s) + ": " + str(s.dtype) for s in symlist(expr).values()]))
+            'Cannot infer symbolic type from expression "{}" with symbols [{}]'.format(
+                str(expr), ", ".join([str(s) + ": " + str(s.dtype) for s in symlist(expr).values()])
+            )
         )
 
 
@@ -1004,6 +1004,7 @@ _builtin_userfunctions = {
     "int_floor",
     "py_floor",
     "int_ceil",
+    "ipow",
     "pyindex",
     "abs",
     "Abs",
@@ -1302,6 +1303,32 @@ class int_ceil(sympy.Function):
 
     def _eval_is_integer(self):
         return True
+
+
+class ipow(sympy.Function):
+    """Integer power ``base ** exp`` with a non-negative integer exponent, lowered
+    to ``dace::math::ipow`` (repeated multiply, exact integer) -- valid where
+    ``dace::math::pow`` (libm ``double``) is not: an array size, subscript or loop
+    bound.  ``RelaxIntegerPowers`` mints these from ``Pow``."""
+
+    @classmethod
+    def eval(cls, base, exp):
+        # A negative constant is a reciprocal, which is a ``Pow``, not an ``ipow``; an exponent of unknown
+        # sign is the caller's to prove
+        if exp.is_Number and exp.is_negative:
+            raise ValueError(f"ipow exponent must be non-negative, got {exp}")
+        if base.is_Number and exp.is_Number:
+            return base**exp
+
+    def _eval_is_integer(self):
+        base, exp = self.args
+        if base.is_integer and exp.is_integer:
+            return True
+
+    def _eval_is_positive(self):
+        base, _exp = self.args
+        if base.is_positive:
+            return True
 
 
 class pyindex(sympy.Function):
@@ -2240,15 +2267,11 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         "RightShift": right_shift,
         "left_shift": left_shift,
         "right_shift": right_shift,
-        "int_floor": int_floor,
-        "int_ceil": int_ceil,
         "pyindex": pyindex,
-        "IfExpr": IfExpr,
-        "Mod": sympy.Mod,
-        "Attr": Attr,
         "id": sympy.Symbol("id"),
         "diag": sympy.Symbol("diag"),
         "jn": sympy.Symbol("jn"),
+        **_SERIALIZED_OPERATOR_FUNCTIONS,
     }
     _constants = {
         "True": sympy.true,
@@ -2831,8 +2854,8 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         if str(expr.func) in self.arrays:
             indices = ", ".join(self._print(arg) for arg in expr.args)
             return f"{expr.func}[{indices}]"
-        if self.cpp_mode and str(expr.func) == "int_floor":
-            return "((%s) / (%s))" % (self._print(expr.args[0]), self._print(expr.args[1]))
+        if self.cpp_mode and str(expr.func) in TYPECAST_CPP:
+            return f"{TYPECAST_CPP[str(expr.func)]}({self._print(expr.args[0])})"
         if self.cpp_mode and str(expr.func) == "pyindex":
             return "py_mod(%s, %s)" % (self._print(expr.args[0]), self._print(expr.args[1]))
         if str(expr.func) == "AND":

@@ -1587,7 +1587,7 @@ def _process_grid_descriptor(shape: ShapeType):
     installed by :meth:`~dace.sdfg.sdfg.SDFG.add_pgrid` when the replacement
     runs, which is also what fills in its ``name`` -- so an UNNAMED descriptor
     is the marker for "declared by the frontend, not yet installed" (see
-    ``tree_to_sdfg._StreeToSDFG._release_declared_descriptor``).
+    ``frontend_nodes._release_handle_declaration``).
     """
     from dace.data.distributed import ProcessGrid
 

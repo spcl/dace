@@ -19,13 +19,11 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Sequence
-from typing import Union
-
-from dace.properties import CodeBlock
 
 from dace.frontend.python import astutils
+from dace.properties import CodeBlock
 
-CallbackBody = Union[ast.AST, Sequence[ast.stmt]]
+CallbackBody = ast.AST | Sequence[ast.stmt]
 
 
 class CallbackOutliner:

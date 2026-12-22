@@ -10,9 +10,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from dace import data, dtypes, subsets, symbolic
 from dace.config import Config
+from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError, symbolic_expression
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import (
     SOURCE,
@@ -24,12 +26,9 @@ from dace.frontend.python.nextgen.semantics.indexing import (
 )
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
-from dace.sdfg.sdfg import InterstateEdge
-
-from dace import data, dtypes, subsets, symbolic
-from dace.frontend.python import astutils
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.sdfg.sdfg import InterstateEdge
 
 
 @dataclass
@@ -180,8 +179,6 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
             )
         expr = state.inference.parse_access(node)
         subset = substitute_symbolic_scalars(expr.subset, state.context)
-        if isinstance(subset, subsets.Indices):
-            subset = subsets.Range.from_indices(subset)
         if expr.arrdims:
             raise UnsupportedFeatureError(
                 "Advanced (array-valued) indexing is not supported yet",
@@ -1041,7 +1038,7 @@ def _indirect_write_subset(
             ranges.append((0, extent - 1, 1))
             continue
         try:
-            index = symbolic.pystr_to_symbolic(astutils.unparse(resolve_symbol_names(element, state)))
+            index = symbolic_expression(resolve_symbol_names(element, state))
         except Exception:
             return base_access.subset  # Not symbolizable: keep the safe over-approximation
         ranges.append((index, index, 1))

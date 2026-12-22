@@ -63,12 +63,10 @@ def _write_wcrs(program, *arguments):
     stack = [sdfg]
     while stack:
         current = stack.pop()
-        for state in current.all_states():
+        for state in current.states():
             for edge in state.edges():
                 found.append(edge.data.wcr)
-                for node in (edge.src, edge.dst):
-                    if hasattr(node, "sdfg"):
-                        stack.append(node.sdfg)
+                stack.extend(node.sdfg for node in (edge.src, edge.dst) if isinstance(node, dace.nodes.NestedSDFG))
     return found
 
 
