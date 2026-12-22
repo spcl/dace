@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """State fusion transformation"""
 
+from collections.abc import Iterable
+
 import networkx as nx
 
 from dace import data as dt
@@ -42,6 +44,11 @@ def read_only_data_nodes(state: SDFGState) -> set[nodes.AccessNode]:
         for node in state.scope_children()[None]
         if isinstance(node, nodes.AccessNode) and all(e.data.is_empty() for e in state.in_edges(node))
     }
+
+
+def writers_of(state: SDFGState, group: Iterable[nodes.AccessNode]) -> list[nodes.Node]:
+    """The nodes that write to a group of access nodes."""
+    return [writer for node in group for writer in state.predecessors(node)]
 
 
 @transformation.explicit_cf_compatible
@@ -174,13 +181,15 @@ class StateFusion(transformation.MultiStateTransformation):
         first_read: bool,
         second_read: bool,
     ) -> bool:
-        # Every first-state node needs its own path to every second-state node
+        # Every first-state node needs its own path to every second-state node. Each write to a node happens on its own,
+        # so a path to the node through another write is not sufficient
+        ends = nodes_second if second_read else writers_of(second_state, nodes_second)
         unordered = [
             node_a
             for node_a in nodes_first
             if not all(
-                self.has_path(first_state, second_state, match_nodes, sa, node_b)
-                for node_b in nodes_second
+                self.has_path(first_state, second_state, match_nodes, sa, end)
+                for end in ends
                 for sa in first_state.successors(node_a)
             )
         ]
@@ -202,6 +211,7 @@ class StateFusion(transformation.MultiStateTransformation):
         second_read: bool,
     ) -> bool:
         fail = False
+        ends = nodes_second if second_read else writers_of(second_state, nodes_second)
         ordered = set()  # One ordered node must not exempt its unordered siblings
         for match in match_nodes:
             for node in nodes_first:
@@ -210,7 +220,7 @@ class StateFusion(transformation.MultiStateTransformation):
                     continue
                 ordered.add(node)
                 node2 = next(n for n in second_input if n.data == match.data)
-                if not all(nx.has_path(second_state._nx, node2, n) for n in nodes_second):
+                if not all(nx.has_path(second_state._nx, node2, n) for n in ends):
                     fail = True
                     break
             # We keep looking for a potential match with a path that fail to find

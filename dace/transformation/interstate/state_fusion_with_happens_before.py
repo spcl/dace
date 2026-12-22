@@ -11,7 +11,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowRegion, SDFGState
 from dace.sdfg.validation import InvalidSDFGEdgeError, validate_state
 from dace.transformation import transformation
-from dace.transformation.interstate.state_fusion import StateFusion
+from dace.transformation.interstate.state_fusion import StateFusion, writers_of
 
 
 # Helper class for finding connected component correspondences
@@ -139,10 +139,12 @@ class StateFusionExtended(transformation.MultiStateTransformation):
 
     def _check_paths(self, first_state, second_state, match_nodes, nodes_first, nodes_second, first_read, second_read):
         # Ordered when one match node is reached from every first-state node and its second-state partner
-        # reaches every second-state node; any such match proves it, whichever position it sits in (s253)
+        # reaches every second-state node; any such match proves it, whichever position it sits in (s253).
+        # Each write to a node happens on its own, so a path to the node through another write is not sufficient.
+        ends = nodes_second if second_read else writers_of(second_state, nodes_second)
         for match, second_match in match_nodes.items():
             if all(nx.has_path(first_state._nx, n, match) for n in nodes_first) and all(
-                nx.has_path(second_state._nx, second_match, n) for n in nodes_second
+                nx.has_path(second_state._nx, second_match, n) for n in ends
             ):
                 return True
         # Not ordered by dataflow. Only an actual overlap is a hazard.
