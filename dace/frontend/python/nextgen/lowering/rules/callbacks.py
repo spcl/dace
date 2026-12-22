@@ -491,11 +491,10 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
     Copies a statement and restores a form that the Python interpreter can run:
 
     - Objects that preprocessing embedded as constants become names again.
-    - Markers of canonicalization (:class:`OpaqueStmt`, :class:`ExplicitTasklet`, :class:`ExplicitConsume`) become their
-      original statements.
+    - Markers of canonicalization, such as :class:`OpaqueStmt`, become their original statements.
     - Fields of containers with a struct type (``a.x``) become subscripts (``a['x']``), as in NumPy.
     """
-    from dace.frontend.python.nextgen.canonical.cpa import ExplicitTasklet, OpaqueStmt
+    from dace.frontend.python.nextgen.canonical.cpa import ExplicitTasklet, NamedRegionStmt, OpaqueStmt
     from dace.frontend.python.nextgen.semantics.inferred import is_literal_constant
 
     class _Restorer(ast.NodeTransformer):
@@ -535,20 +534,27 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
             # There is no source expression, so refer to the object as a constant of the program
             return ast.Name(id=_constant_reference(node.value, state), ctx=ast.Load())
 
-        def visit_OpaqueStmt(self, node: OpaqueStmt) -> ast.stmt:
-            return self.visit(node.original)
+        def visit_OpaqueStmt(self, node: OpaqueStmt) -> ast.stmt | list[ast.stmt]:
+            originals = [self.visit(original) for original in node.originals]
+            return originals[0] if len(originals) == 1 else originals
+
+        def visit_NamedRegionStmt(self, node: NamedRegionStmt) -> ast.stmt:
+            return self._with_block("named", [ast.Constant(node.label)], node.body, node)
 
         def visit_ExplicitTasklet(self, node: ExplicitTasklet) -> ast.stmt:
             # The interpreter supports ``with dace.tasklet:``. The bodies of ``@dace.map`` functions have no original
             # statement.
             if node.original is not None:
                 return self.visit(node.original)
-            context = ast.Attribute(value=ast.Name(id="dace", ctx=ast.Load()), attr="tasklet", ctx=ast.Load())
-            with_block = ast.With(
-                items=[ast.withitem(context_expr=context, optional_vars=None)],
-                body=[self.visit(child) for child in node.statements],
-            )
-            return ast.copy_location(with_block, node)
+            return self._with_block("tasklet", [], node.statements, node)
+
+        def _with_block(self, name: str, arguments: list[ast.expr], body: list[ast.stmt], node: ast.stmt) -> ast.With:
+            """Creates a ``with dace.<name>:`` statement."""
+            context = ast.Attribute(value=ast.Name(id="dace", ctx=ast.Load()), attr=name, ctx=ast.Load())
+            if arguments:
+                context = ast.Call(func=context, args=arguments, keywords=[])
+            block = ast.With(items=[ast.withitem(context_expr=context, optional_vars=None)], body=body)
+            return ast.copy_location(self.generic_visit(block), node)
 
         def visit_ExplicitConsume(self, node) -> ast.stmt:
             # Canonicalization always stores the original function

@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import builtins
+import hashlib
+import linecache
 import types
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -416,7 +418,10 @@ def build_synthesized_callback(source: str, name: str, namespace: dict[str, Any]
     module = synthesized_callback_definition(source, name)
     if module is None:
         return None
-    module_code = compile(module, f"<dace callback: {name}>", "exec")
+    # Python finds the source by file name, for tracebacks and "with dace.tasklet". Different callbacks can have one name
+    filename = f"<dace callback: {name}, {hashlib.sha256(source.encode()).hexdigest()[:8]}>"
+    linecache.cache[filename] = (len(source), None, source.splitlines(keepends=True), filename)
+    module_code = compile(module, filename, "exec")
     # A valid single-definition module has exactly one nested code object: the
     # function's own. Anything it defines in turn lives inside that one.
     function_code = [const for const in module_code.co_consts if isinstance(const, types.CodeType)]

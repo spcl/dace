@@ -228,6 +228,45 @@ def test_missing_callback_is_reported_as_a_callback():
         sdfg(A=np.array([1.0, 2.0]))
 
 
+def test_named_region_in_callback():
+    """A labeled group of statements stays complete in a statement that the interpreter runs."""
+
+    @dace.program
+    def program(A: dace.float64[20]):
+        try:
+            with dace.named("first part"):
+                A[:] = 3
+                A[1] = 4
+        except ValueError:
+            pass
+
+    A = np.zeros(20)
+    program(A)
+    assert A[0] == 3 and A[1] == 4 and A[19] == 3
+
+
+def test_merged_statements_in_callback():
+    """All statements that canonicalization merged run, if the statement around them also becomes a callback."""
+
+    @dace.program
+    def program(A: dace.float64[20]):
+        for i in range(20):
+            first = {"value": i}
+            second = {"value": 2 * i}
+            with dace.tasklet:
+                a << A[indices[indices[i]]]
+                b >> A[i]
+                b = a + 1
+            A[i] += first["value"] + second["value"]
+
+    indices = np.arange(20)
+    A, expected = np.zeros(20), np.zeros(20)
+    program(A)
+    for i in range(20):
+        expected[i] = expected[i] + 1 + 3 * i
+    assert np.allclose(A, expected)
+
+
 if __name__ == "__main__":
     test_tree_carries_its_callbacks()
     test_converted_sdfg_carries_its_callbacks()
@@ -242,3 +281,5 @@ if __name__ == "__main__":
     test_deep_copied_sdfg_keeps_its_callbacks()
     test_serialization_drops_callbacks()
     test_missing_callback_is_reported_as_a_callback()
+    test_named_region_in_callback()
+    test_merged_statements_in_callback()

@@ -7,6 +7,7 @@ statements.
 import ast
 import copy
 import inspect
+import linecache
 import textwrap
 from collections.abc import Callable
 from types import CodeType
@@ -36,7 +37,8 @@ def get_tasklet_ast(stack_depth=2, frame=None) -> ast.With:
             pysrc = fp.read()
     except (OSError, FileNotFoundError):
         try:
-            pysrc = inspect.getsource(frame)
+            # Code without a file, such as callbacks, can be registered in the line cache
+            pysrc = "".join(linecache.getlines(caller.filename)) or inspect.getsource(frame)
         except (OSError, FileNotFoundError):
             raise FileNotFoundError(
                 "Cannot recover tasklet source code. This is likely because "
