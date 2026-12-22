@@ -28,7 +28,7 @@ def held_value(sdfg: dace.SDFG, edge: Any, name: str) -> Any | None:
     chain = [edge.src, *array_facts.preceding_chain(edge.src)[0]]
     if state not in chain or store.data.wcr is not None or state.entry_node(store.src) is not None:
         return None
-    value = array_facts.scalar_value(state, store, desc.dtype)
+    value = array_facts.scalar_term(state, store, desc.dtype)
     if value is None or not value.atoms(symbolic.Subscript):
         return None
     since = chain[: chain.index(state) + 1]

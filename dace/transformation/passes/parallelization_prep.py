@@ -1048,24 +1048,28 @@ class LoopPeelingPass(ppl.Pass):
             return frozenset(relied | ({m} if C0 + C1 < 0 else set()))
         return None
 
+    def value_bounds(self, loop: LoopRegion, scoped: dict[str, Any]) -> tuple[Any, Any] | None:
+        """``(lowest, highest)`` value of the variable of ``loop``: its start and end, swapped when it counts down;
+        ``None`` when a bound or the direction is unknown."""
+        start = loop_analysis.get_init_assignment(loop)
+        end = loop_analysis.get_loop_end(loop)
+        stride = loop_analysis.get_loop_stride(loop)
+        if start is None or end is None or stride is None:
+            return None
+        first, last = (_retyped(_as_symbolic(bound), loop.sdfg, scoped) for bound in (start, end))
+        if self._provably_nonneg(stride):
+            return first, last
+        return (last, first) if self._provably_nonneg(-stride) else None
+
     def _enclosing_loop_ranges(self, block) -> dict[Any, Any]:
-        """``{loop_variable: (start, end)}`` for enclosing loops, inclusive."""
+        """``{loop_variable: value_bounds}`` for enclosing loops."""
         ranges: dict[Any, Any] = {}
         graph = block.parent_graph
         seen = set()
         while graph is not None and id(graph) not in seen:
             seen.add(id(graph))
             if isinstance(graph, LoopRegion) and graph.loop_variable:
-                start = loop_analysis.get_init_assignment(graph)
-                end = loop_analysis.get_loop_end(graph)
-                if start is not None and end is not None:
-                    owner = graph.sdfg
-                    scoped = scopes.enclosing_region_symbols(graph, owner.symbols)
-                    scoped.update(graph.new_symbols(scoped))
-                    ranges[_retyped(symbolic.pystr_to_symbolic(graph.loop_variable), owner, scoped)] = (
-                        _retyped(_as_symbolic(start), owner, scoped),
-                        _retyped(_as_symbolic(end), owner, scoped),
-                    )
+                ranges.update(self._loop_own_ranges(graph))
             graph = graph.parent_graph
         return ranges
 
@@ -1098,7 +1102,9 @@ class LoopPeelingPass(ppl.Pass):
         ``relations`` holds relied-on ``offset < m`` facts; avoiding C's truncated ``%`` keeps negative or
         wrapped arguments floor-correct.
         """
-        operands = self._modulo_operands(_unified(mod, *(b for se in ranges.values() for b in se)))
+        operands = self._modulo_operands(
+            _unified(mod, *(b for bounds in ranges.values() if bounds is not None for b in bounds))
+        )
         if operands is None:
             return None
         arg, m = operands
@@ -1106,20 +1112,23 @@ class LoopPeelingPass(ppl.Pass):
         not_offsets = {str(lv) for lv in ranges}
         not_offsets.add(str(m))
         offsets = frozenset(s for s in arg.free_symbols if str(s) not in not_offsets)
-        # Affine arg reaches extremes at range ends according to slope sign.
+        # Affine arg reaches its extremes at the lowest and highest iterate, according to slope sign.
         lo = hi = arg
-        for lv, (start, end) in ranges.items():
+        for lv, bounds in ranges.items():
             iv = symbolic.free_symbol_like(arg, lv)
             if iv is None:
                 continue
+            if bounds is None:
+                return None
+            low, high = bounds
             a = as_expr(arg).coeff(iv, 1)
             rest = arg - a * iv
             if symbolic.free_symbol_like(a, lv) is not None or symbolic.free_symbol_like(rest, lv) is not None:
                 return None  # not affine in this loop variable
             if self._provably_nonneg(a):
-                lo, hi = lo.subs(iv, start), hi.subs(iv, end)
+                lo, hi = lo.subs(iv, low), hi.subs(iv, high)
             elif self._provably_nonneg(-required(a)):
-                lo, hi = lo.subs(iv, end), hi.subs(iv, start)
+                lo, hi = lo.subs(iv, high), hi.subs(iv, low)
             else:
                 return None  # indeterminate slope sign
         # Find band t with arg - t*m in [0, m-1]; bounded peels stay within peel_limit + 1.
@@ -1140,19 +1149,14 @@ class LoopPeelingPass(ppl.Pass):
         return None
 
     def _loop_own_ranges(self, loop: LoopRegion) -> dict[Any, Any]:
-        """``{loop_variable: (start, end)}`` for ``loop`` itself, inclusive."""
-        start = loop_analysis.get_init_assignment(loop)
-        end = loop_analysis.get_loop_end(loop)
-        if start is None or end is None or not loop.loop_variable:
+        """``{loop_variable: value_bounds}`` for ``loop`` itself."""
+        if not loop.loop_variable:
             return {}
         owner = loop.sdfg
         scoped = scopes.enclosing_region_symbols(loop, owner.symbols)
         scoped.update(loop.new_symbols(scoped))
         return {
-            _retyped(symbolic.pystr_to_symbolic(loop.loop_variable), owner, scoped): (
-                _retyped(_as_symbolic(start), owner, scoped),
-                _retyped(_as_symbolic(end), owner, scoped),
-            )
+            _retyped(symbolic.pystr_to_symbolic(loop.loop_variable), owner, scoped): self.value_bounds(loop, scoped)
         }
 
     def _affine_body_modulos(self, loop: LoopRegion, ranges: dict[Any, Any] | None = None):
@@ -1207,18 +1211,21 @@ class LoopPeelingPass(ppl.Pass):
     def arg_may_be_negative(self, arg, ranges: dict[Any, Any]) -> bool:
         """Whether the affine modulo argument ``arg`` is not provably nonnegative over ``ranges``."""
         lo = arg
-        for lv, (start, end) in ranges.items():
+        for lv, bounds in ranges.items():
             iv = symbolic.free_symbol_like(arg, lv)
             if iv is None:
                 continue
+            if bounds is None:
+                return True
+            low, high = bounds
             a = as_expr(arg).coeff(iv, 1)
             rest = arg - a * iv
             if symbolic.free_symbol_like(a, lv) is not None or symbolic.free_symbol_like(rest, lv) is not None:
                 return True
             if self._provably_nonneg(a):
-                lo = lo.subs(iv, start)
+                lo = lo.subs(iv, low)
             elif self._provably_nonneg(-required(a)):
-                lo = lo.subs(iv, end)
+                lo = lo.subs(iv, high)
             else:
                 return True
         return not self._provably_nonneg(lo)
@@ -1245,7 +1252,10 @@ class LoopPeelingPass(ppl.Pass):
         ranges = self._loop_own_ranges(loop)
         if not ranges:
             return []
-        ((ivar, (start, end)),) = ranges.items()
+        ((ivar, bounds),) = ranges.items()
+        if bounds is None:
+            return []
+        low, high = bounds
         points = []
         for _mod, _arg, m, a, b in self._affine_body_modulos(loop, ranges):
             if not (required(a).is_number and _is_zero(required(a) * a - 1)):
@@ -1254,9 +1264,9 @@ class LoopPeelingPass(ppl.Pass):
                 x = symbolic.pystr_to_symbolic(str(symbolic.simplify((t * as_expr(m) - b) / a)))  # emit spelling
                 if symbolic.free_symbol_like(x, ivar) is not None:
                     continue
-                # Drop x at/left of the start (empty/no-op before-segment) or right of
-                # the end (empty after-segment) when that is PROVABLE; keep the rest.
-                if self._provably_nonneg(start - x) or self._provably_nonneg(x - end - 1):
+                # Drop x at/below the lowest iterate (empty/no-op before-segment) or above
+                # the highest (empty after-segment) when that is PROVABLE; keep the rest.
+                if self._provably_nonneg(low - x) or self._provably_nonneg(x - high - 1):
                     continue
                 if x not in points:
                     points.append(x)

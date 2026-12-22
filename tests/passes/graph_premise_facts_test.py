@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The ``UNIQUE_PAIRS`` premise makes a COO scatter ``dense[rows[k], cols[k]]`` collision-free, so the loop maps with no
 runtime check; without it, the joint-key check versions the loop."""
 
@@ -113,21 +114,30 @@ def scope_has_wcr(state: dace.SDFGState, entry: dace.nodes.MapEntry) -> bool:
     return any(e.data.wcr for e in scope.edges() + inner)
 
 
-def test_a_coo_update_without_the_pair_fact_is_versioned_on_its_joint_key():
-    """Reproducer: without the fact, the accumulator passes made the update a reduction before the scatter guard ran,
-    so the run-time check never versioned it. The guard now runs first: distinct (row, col) keys take a plain map, a
-    repeated key the reduction."""
+def versioned_bodies(sdfg: dace.SDFG) -> tuple[int, int]:
+    """The conditionals and conflict checks of ``sdfg``."""
+    from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
+
+    conditionals = sum(isinstance(r, ConditionalBlock) for r in sdfg.all_control_flow_regions(recursive=True))
+    checks = sum(isinstance(n, ScatterConflictCheck) for n, parent in sdfg.all_nodes_recursive())
+    return conditionals, checks
+
+
+REPEATED_PAIRS = (([0, 0, 1, 2, 2, 1], [1, 2, 0, 0, 3, 3]), ([0, 0, 1, 2, 0, 1], [1, 2, 0, 0, 1, 0]))
+
+
+@pytest.mark.parametrize("target", ["cpu", "gpu"])
+def test_a_coo_update_without_the_pair_fact_is_one_wcr_map(target: str):
+    """A reduction update is right for every input as one WCR map, so no key is checked and nothing is versioned."""
     sdfg = coo_add_to_dense.to_sdfg(simplify=True)
-    canonicalize(sdfg, target="cpu")
-    assert sum(isinstance(r, ConditionalBlock) for r in sdfg.all_control_flow_regions(recursive=True)) == 1
-    bodies = [
-        scope_has_wcr(parent, n)
-        for n, parent in sdfg.all_nodes_recursive()
-        if isinstance(n, dace.nodes.MapEntry) and n.map.label == "single_state_body_map"
-    ]
-    assert sorted(bodies) == [False, True]
+    canonicalize(sdfg, target=target)
+    assert versioned_bodies(sdfg) == (0, 0) and not loop_variables(sdfg)
+    wcr = {e.data.data for sd in sdfg.all_sdfgs_recursive() for st in sd.states() for e in st.edges() if e.data.wcr}
+    assert "dense" in wcr
+    if target == "gpu":
+        return
     vals = np.arange(6, dtype=np.float64) + 1
-    for rows, cols in (([0, 0, 1, 2, 2, 1], [1, 2, 0, 0, 3, 3]), ([0, 0, 1, 2, 0, 1], [1, 2, 0, 0, 1, 0])):
+    for rows, cols in REPEATED_PAIRS:
         dense = np.ones((3, 4))
         sdfg(rows=np.array(rows), cols=np.array(cols), vals=vals, dense=dense, M=3, N=4, NNZ=6)
         ref = np.ones((3, 4))
@@ -135,29 +145,55 @@ def test_a_coo_update_without_the_pair_fact_is_versioned_on_its_joint_key():
         assert np.array_equal(dense, ref)
 
 
-@pytest.mark.parametrize("target", ["cpu", "gpu"])
-def test_a_top_level_scatter_update_without_the_fact_is_versioned_on_the_cpu_only(target: str):
-    """Reproducer: the GPU took the CPU's versioning too, an entry check per call (coo_todense 0.68 to 1.29 ms,
-    edge_laplacian 17.5 to 35.1 ms on Daint 5559266) in front of the atomics it ran before. On the GPU the update
-    stays the WCR reduction with no check; on the CPU it is versioned on one."""
-    from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
+def test_a_coo_store_without_the_pair_fact_is_versioned_on_its_joint_key():
+    """A plain store needs distinct (row, col) keys to map: distinct keys take the map, a repeated one the loop."""
+    sdfg = coo_to_dense.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    assert versioned_bodies(sdfg) == (1, 1)
+    vals = np.arange(6, dtype=np.float64) + 1
+    for rows, cols in REPEATED_PAIRS:
+        dense = np.ones((3, 4))
+        sdfg(rows=np.array(rows), cols=np.array(cols), vals=vals, dense=dense, M=3, N=4, NNZ=6)
+        ref = np.ones((3, 4))
+        for row, col, val in zip(rows, cols, vals):
+            ref[row, col] = val
+        assert np.array_equal(dense, ref)
 
-    sdfg = coo_add_to_dense.to_sdfg(simplify=True)
-    canonicalize(sdfg, target=target)
-    checks = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, ScatterConflictCheck)]
-    wcr = {e.data.data for sd in sdfg.all_sdfgs_recursive() for st in sd.states() for e in st.edges() if e.data.wcr}
-    assert len(checks) == (1 if target == "cpu" else 0)
-    assert "dense" in wcr, "the unchecked form is the WCR reduction (atomics on the GPU)"
+
+@dace.program
+def edge_store(src: dace.int64[E], dst: dace.int64[E], w: dace.float64[E], x: dace.float64[N], lx: dace.float64[N]):
+    flux = np.empty_like(w)
+    for e in range(E):
+        flux[e] = w[e] * (x[src[e]] - x[dst[e]])
+    for e in range(E):
+        lx[src[e]] = flux[e]
+    back = -flux
+    for e in range(E):
+        lx[dst[e]] = back[e]
+
+
+def test_the_edge_laplacian_update_is_two_wcr_maps_without_a_check():
+    sdfg = edge_laplacian.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    assert versioned_bodies(sdfg) == (0, 0) and not loop_variables(sdfg)
+    rng = np.random.default_rng(0)
+    src, dst = rng.integers(0, 8, 40), rng.integers(0, 8, 40)
+    w, x, lx = rng.uniform(0.5, 1.5, 40), rng.uniform(0, 1, 8), np.zeros(8)
+    sdfg(src=src, dst=dst, w=w, x=x, lx=lx, E=40, N=8)
+    ref = np.zeros(8)
+    np.add.at(ref, src, w * (x[src] - x[dst]))
+    np.add.at(ref, dst, -w * (x[src] - x[dst]))
+    assert np.allclose(lx, ref)
 
 
 def test_a_checked_scatter_shares_one_conditional_with_its_producers():
-    """Reproducer: edge_laplacian CPU without facts ran 9% behind the unversioned form (Daint 5560465). Hoisting split
+    """Reproducer: edge_laplacian without facts ran 9% behind the unversioned form (Daint 5560465). Hoisting split
     each dispatch in two conditionals, the fallback with the producers and the checked map alone under the opposite
     guard, so the fallback kept storing ``-flux`` for a checked map it never runs. One conditional now holds both, and
-    the fallback stores no ``back``."""
+    the fallback stores no ``back``. The scatters here are plain stores, which need the check."""
     from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
 
-    sdfg = edge_laplacian.to_sdfg(simplify=True)
+    sdfg = edge_store.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu")
     checks = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, ScatterConflictCheck)]
     fallbacks = [
@@ -182,8 +218,10 @@ def test_a_checked_scatter_shares_one_conditional_with_its_producers():
         lx = np.zeros(8)
         sdfg(src=src, dst=dst, w=w, x=x, lx=lx, E=len(src), N=8)
         ref = np.zeros(8)
-        np.add.at(ref, src, w * (x[src] - x[dst]))
-        np.add.at(ref, dst, -w * (x[src] - x[dst]))
+        flux = w * (x[src] - x[dst])
+        for index, values in ((src, flux), (dst, -flux)):
+            for i, value in zip(index, values):
+                ref[i] = value
         assert np.allclose(lx, ref)
 
 
@@ -251,9 +289,11 @@ def test_the_pair_fact_survives_serialization():
 if __name__ == "__main__":
     test_unique_pairs_map_a_coo_scatter()
     test_a_coo_update_mapped_on_unique_pairs_stays_a_plain_update()
-    test_a_coo_update_without_the_pair_fact_is_versioned_on_its_joint_key()
-    test_a_top_level_scatter_update_without_the_fact_is_versioned_on_the_cpu_only("cpu")
-    test_a_top_level_scatter_update_without_the_fact_is_versioned_on_the_cpu_only("gpu")
+    test_a_coo_update_without_the_pair_fact_is_one_wcr_map("cpu")
+    test_a_coo_update_without_the_pair_fact_is_one_wcr_map("gpu")
+    test_a_coo_store_without_the_pair_fact_is_versioned_on_its_joint_key()
+    test_the_edge_laplacian_update_is_two_wcr_maps_without_a_check()
+    test_a_checked_scatter_shares_one_conditional_with_its_producers()
     test_a_scatter_update_inside_another_loop_stays_one_reduction()
     test_declared_unique_pairs_need_no_joint_key_guard()
     test_a_coo_scatter_without_the_pair_fact_stays_sequential()

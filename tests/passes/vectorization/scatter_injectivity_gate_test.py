@@ -120,6 +120,9 @@ def test_a_write_over_several_map_params_is_injective_when_each_param_owns_a_dim
         ("py_mod(K + i*i, N)", "N", False),
         ("py_mod(K + i, i + 1)", "N", False),
         ("py_mod(K + i, idx[0])", "N", False),
+        ("CMod(K + i, N)", "N", True),
+        ("CMod(K + i, N)", "N + 1", False),
+        ("CMod(K + 2*i, N)", "N", False),
     ],
 )
 def test_a_wrapped_write_is_injective_when_the_range_spans_at_most_the_modulus(written, span, injective):
@@ -142,5 +145,8 @@ if __name__ == "__main__":
         ("py_mod(K + i*i, N)", "N", False),
         ("py_mod(K + i, i + 1)", "N", False),
         ("py_mod(K + i, idx[0])", "N", False),
+        ("CMod(K + i, N)", "N", True),
+        ("CMod(K + i, N)", "N + 1", False),
+        ("CMod(K + 2*i, N)", "N", False),
     ):
         test_a_wrapped_write_is_injective_when_the_range_spans_at_most_the_modulus(*case)

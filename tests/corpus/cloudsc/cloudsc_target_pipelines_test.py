@@ -1,10 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end integration test: the five CloudSC optimization pipelines each stay NUMERICALLY
 FAITHFUL to the un-transformed kernel.
 
 Every leg starts from the same oracle -- the un-transformed ``simplify=False`` CloudSC SDFG run
 sequentially under the IEEE build (:data:`~tests.corpus.cloudsc.generate_data_for_cloudsc.
-IEEE_CPU_ARGS`, ``-O0 -fno-fast-math -ffp-contract=off``) on the physical input set from the dwarf
+IEEE_CPU_ARGS`, ``-fno-fast-math -ffp-contract=off``) on the physical input set from the dwarf
 reference -- and each leg re-drives the SAME inputs and compares every output array to it. The five
 legs are the five recipes this branch ships for CloudSC:
 

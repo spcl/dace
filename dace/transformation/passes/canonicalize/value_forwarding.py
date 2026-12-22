@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """One reaching-write forwarder: analysis shared by the value-forwarding family.
 
 A read of a transient (or a scalar) whose value comes from ONE reaching write that is a copy, a constant
@@ -1770,6 +1771,10 @@ def cleanup_copy_transient(owner: SDFG, transient_name: str) -> None:
                 for node in inner.data_nodes()
                 if node.data == transient_name
             ):
+                continue
+            # Cutting the edge behind a map exit would leave the map a write without a target.
+            # DeadDataflowElimination drops such a write with its map.
+            if any(isinstance(edge.src, nodes.ExitNode) for edge in state.in_edges(transient)):
                 continue
             entry = state.entry_node(transient)
             for edge in list(state.out_edges(transient)):
