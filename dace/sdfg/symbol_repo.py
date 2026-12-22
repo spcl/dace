@@ -212,6 +212,9 @@ def interstate_bound_names(region: AbstractControlFlowRegion, own_loop: LoopRegi
 def move_scopes(source: "SDFG", target: "SDFG") -> None:
     """Moves the scope declarations and premises of ``source`` whose owners are in ``target`` (not in its nested SDFGs) to
     ``target``."""
+    # Most SDFGs declare nothing in a scope: ``target`` need not be walked for them
+    if not source.symbol_repo.scopes and not source.premise_repo.scopes:
+        return
     owners = {owner for scope, owner in scope_owners(target)}
     for owner in [owner for owner in source.symbol_repo.scopes if owner in owners]:
         target.symbol_repo.scopes[owner] = source.symbol_repo.scopes.pop(owner)

@@ -105,6 +105,21 @@ def test_an_undefined_mapped_value_has_no_scale() -> None:
     assert scales == {"K": symbolic.Scale.SMALL}
 
 
+def test_moving_scopes_walks_the_target_only_for_declared_scopes() -> None:
+    """Inlining moves the scopes of the nested SDFG into its parent, whose every state the walk visits."""
+    declaring, plain, parent = loop_in_loop_sdfg(), dace.SDFG("declares_no_scope"), dace.SDFG("parent")
+    walk = symbol_repo.scope_owners
+    with mock.patch.object(symbol_repo, "scope_owners", autospec=True, side_effect=walk) as walked:
+        symbol_repo.move_scopes(plain, parent)
+        assert walked.call_count == 0
+        block = declaring.nodes()[0]
+        declaring.remove_node(block)
+        parent.add_node(block, is_start_block=True)
+        symbol_repo.move_scopes(declaring, parent)
+    assert not declaring.symbol_repo.scopes
+    assert set(parent.symbol_repo.scopes) == set(scope_owners(parent))
+
+
 def test_inner_scope_shadows_outer_after_round_trip():
     loaded = reloaded(loop_in_loop_sdfg())
     outer, inner, entry = scope_owners(loaded)
@@ -348,6 +363,7 @@ if __name__ == "__main__":
     test_symbols_is_a_read_only_view_of_the_params()
     test_scopes_round_trip_to_their_owners()
     test_an_undefined_mapped_value_has_no_scale()
+    test_moving_scopes_walks_the_target_only_for_declared_scopes()
     test_inner_scope_shadows_outer_after_round_trip()
     test_deepcopy_keys_scopes_by_the_copied_owners()
     test_nested_sdfg_round_trips_its_own_repo()
