@@ -602,6 +602,9 @@ def derive_parallelism(
     s += [
         (LIFT_SEMANTICS, IdiomRecognition(target, interchange_carry_with_map=interchange_carry_with_map, only=segments))
     ]
+    # Updates of whole segments versioned on a disjointness check: their owner writes them with no atomics, which the
+    # reducing lift below would give them.
+    s += [(label, VersionUnderDisjointPremises())]
     # The updates left are WCR maps, which need no conflict check, before the premises below version their loops.
     s += [(label, parallelize_lift())]
     # First lift nests scratch scalars as symbols so dependence tests read table lookups.
@@ -609,8 +612,6 @@ def derive_parallelism(
     # Per-column injective scatter: short corner loop outside, element loops map without atomics.
     s += [(label, VersionUnderColumnPremises())]
     s += [(label, VersionUnderConstraintPremises(lift_reductions=lift))]
-    # Segment updates versioned on a disjointness check.
-    s += [(label, VersionUnderDisjointPremises())]
     # CPU: scatter updates versioned on distinct slots before reductions; GPU: reductions first, guard the rest.
     guarded_scatters: Stages = [
         (label, PropagateSymbols()),

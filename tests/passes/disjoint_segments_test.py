@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``DISJOINT_SEGMENTS``: a block loop ``out[offs[b] : offs[b] + W] += x[b]`` owns its segment when the segments of
 ``offs`` do not overlap. Declared, the fact makes the loop an owner-computes map; undeclared, the loop is versioned on
 an entry check of the fact; built in the program as a cumulative sum, the table proves the fact itself."""
@@ -101,6 +102,34 @@ def test_declared_disjoint_segments_make_the_block_loop_owner_computes():
     assert np.allclose(out, reference(offs, x, out.size))
 
 
+# Reproducer: the pass versioned a loop on segments the program declares
+def test_declared_segments_get_no_entry_check():
+    facts = {"offs": symbolic.disjoint_segments(0, N - 1, W)}
+    sdfg = dace.program(facts=facts)(segment_update).to_sdfg(simplify=True)
+    assert VersionUnderDisjointPremises().apply_pass(sdfg, {}) is None and not conditionals(sdfg)
+
+
+# Reproducer: a lifted running sum, ``offs[b] = 3 * b + pos`` with ``pos`` a scalar 0, gave no segments
+def test_a_cumulative_table_starting_at_a_scalar_constant_proves_its_segments():
+    for known in (True, False):
+        sdfg = dace.SDFG("scalar_start")
+        sdfg.add_symbol("N", dace.int64)
+        sdfg.add_array("out", [N], dace.int64)
+        sdfg.add_transient("offs", [N], dace.int64)
+        sdfg.add_scalar("pos", dace.int64, transient=True)
+        first = sdfg.add_state("first", is_start_block=True)
+        inputs = {} if known else {"p": dace.Memlet("out[0]")}
+        begin = first.add_tasklet("begin", dict.fromkeys(inputs), {"o"}, "o = 0" if known else "o = p")
+        for conn, memlet in inputs.items():
+            first.add_edge(first.add_read("out"), None, begin, conn, memlet)
+        first.add_edge(begin, "o", first.add_write("pos"), None, dace.Memlet("pos[0]"))
+        table = sdfg.add_state_after(first, "table")
+        reads, writes = {"p": dace.Memlet("pos[0]")}, {"o": dace.Memlet("offs[b]")}
+        table.add_mapped_tasklet("table", {"b": "0:N"}, reads, "o = 3 * b + p", writes, external_edges=True)
+        fact = array_facts.segments_fact([table, first], "offs", sdfg.arrays["offs"])
+        assert (None if fact is None else str(fact.width)) == ("3" if known else None)
+
+
 # Reproducer: in-program cumulative offset table proves its segments, no guard (mg_vcycle offs, scifix-segments)
 def test_an_in_program_cumulative_table_proves_its_segments():
     sdfg = dace.program(built_update).to_sdfg(simplify=True)
@@ -172,6 +201,8 @@ def test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once():
 
 
 if __name__ == "__main__":
+    test_declared_segments_get_no_entry_check()
+    test_a_cumulative_table_starting_at_a_scalar_constant_proves_its_segments()
     test_disjoint_segments_needs_a_vector_and_serializes_its_width()
     test_an_undeclared_segment_update_is_versioned_on_one_entry_check()
     test_declared_disjoint_segments_make_the_block_loop_owner_computes()

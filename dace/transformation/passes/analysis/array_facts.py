@@ -442,6 +442,13 @@ def constant_element(chain: list[ControlFlowBlock], state: SDFGState, name: str)
     return what[0] if what is not None and what[0] is not None and what[0].is_Integer else None
 
 
+def with_constants(value: Any, chain: list[ControlFlowBlock], state: SDFGState) -> Any:
+    """``value`` with each read of a container that holds one constant when ``state`` runs
+    (:func:`constant_element`) replaced by it."""
+    found = {load: constant_element(chain, state, str(load.args[0])) for load in value.atoms(symbolic.Subscript)}
+    return value.xreplace({load: constant for load, constant in found.items() if constant is not None})
+
+
 def iteration_store(block: ControlFlowBlock, name: str, reads: bool = False) -> Store | None:
     """The :class:`Store` of ``block`` into ``name``: a loop whose body, or a state whose one-dimensional map,
     stores into ``name`` through one edge, at most once per iteration; ``reads`` as :func:`stored` takes it."""
@@ -937,12 +944,7 @@ def scan_segments(
             return None
         store = store._replace(value=value)
     # A step an iteration starts from may be one constant hoisted out of the loop
-    constants = {
-        load: constant
-        for load in store.value.atoms(symbolic.Subscript)
-        if (constant := constant_element(chain, state, str(load.args[0]))) is not None
-    }
-    store = store._replace(value=store.value.xreplace(constants))
+    store = store._replace(value=with_constants(store.value, chain, state))
     # A width reads only containers nothing in the SDFG writes, so it means the same wherever the fact is used
     loads = {str(load.args[0]) for load in store.value.atoms(symbolic.Subscript)}
     sdfg = state.sdfg
@@ -1208,6 +1210,10 @@ def segments_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> sy
         return None
     block = writers[0]
     store = iteration_store(block, name)
+    if store is None and (store := iteration_store(block, name, reads=True)) is not None and store.value is not None:
+        # The sum may start at a constant a scalar holds (``offs[i] = W * i + pos``, a lifted running sum)
+        start = with_constants(store.value, chain, write_edges(block, name)[0][0])
+        store = None if start.atoms(symbolic.Subscript) else store._replace(value=start)
     if store is None or not store.once or store.bounds[2] != 1:
         return None
     assigned = assigned_in(block) if isinstance(block, LoopRegion) else Counter()
