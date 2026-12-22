@@ -24,7 +24,6 @@ import uuid
 import warnings
 from collections.abc import Callable
 from functools import cache, lru_cache
-from types import ModuleType
 from typing import Literal, Optional, TypeVar, overload
 
 import dace
@@ -34,7 +33,7 @@ from dace.codegen import exceptions as cgx
 from dace.codegen.codeobject import CodeObject
 from dace.codegen.compiled_sdfg import BindingInterfaceSpec, CompiledSDFGProtocol
 from dace.codegen.ctypes_compiled_sdfg import CtypesInterfaceSpec
-from dace.codegen.nanobind_compiled_sdfg import NanobindCompiledSDFG, NanobindInterfaceSpec
+from dace.codegen.nanobind_compiled_sdfg import NanobindInterfaceSpec
 from dace.codegen.target import TargetCodeGenerator, make_absolute
 from dace.config import Config
 
@@ -46,9 +45,6 @@ CACHES_SUPPORTED = os.name != "nt"
 #: Last-resort cache location inside the build folder. Prefixed so it cannot collide with the
 #: per-SDFG folders next to it, which are named after the SDFG.
 BUILD_CACHE_FOLDER = "__dace_build_cache"
-
-#: Namespace under which generated nanobind modules are registered in ``sys.modules``.
-GENERATED_NAMESPACE = "dace.generated"
 
 #: Glob for nanobind's helper archive. nanobind derives the library NAME from the options passed
 #: to ``nanobind_add_module()`` (``NB_STATIC`` -> ``nanobind-static``, ``PROTECT_STACK`` appends
@@ -343,19 +339,6 @@ def _warn_nanobind_unavailable() -> None:
     )
 
 
-def nanobind_qualified_module_name(build_folder, module_name: str) -> str:
-    """Generate the qualified name used for importing the ``nanobind`` extension module.
-
-    The module will be imported under ``dace.generated.<magic>.<module_name>``.
-    ``<module_name>`` is the name of the module and must match the ``SDFG.name`` property.
-    The intermediate level ``<magic>`` is unspecific but derived from ``build_folder``.
-    This means that (in general) SDFGs with the same name, but different build folders,
-    can be imported without issues.
-    """
-    magic = hashlib.sha256(os.path.realpath(os.fspath(build_folder)).encode("utf-8")).hexdigest()[:16]
-    return f"{GENERATED_NAMESPACE}.{magic}.{module_name}"
-
-
 def get_program_interface(program_folder) -> str:
     """Returns which Python interface ('ctypes' or 'nanobind') produced ``program_folder``.
 
@@ -373,69 +356,6 @@ def get_program_interface(program_folder) -> str:
             assert interface in ["nanobind", "ctypes"]
             return interface
     return "ctypes"
-
-
-def load_nanobind_module(
-    library_path: str | pathlib.Path, module_name: str, build_folder: str | pathlib.Path
-) -> ModuleType:
-    """Loads the compiled nanobind module of an SDFG and returns it.
-
-    The module is imported once per process under the qualified name from
-    :func:`nanobind_qualified_module_name`.
-
-    :param library_path: Path to the compiled shared library (the nanobind
-                         extension module) to import.
-    :param module_name: The SDFG name (the last component of the registered
-                        qualified name).
-    :param build_folder: The SDFG's build folder, hashed into the registry
-                         key's magic component.
-    :return: The imported module.
-    :raises ValueError: If the registry key is taken by a module from a
-                        different file (a folder-magic hash collision, or the
-                        folder's artifact changed path under a loaded module).
-
-    :note: If the compiled extension was regenerated after the first call, the
-        function keeps returning the module the first call imported.
-    """
-    library_path = os.fspath(library_path)
-    qualified = nanobind_qualified_module_name(build_folder, module_name)
-
-    existing = sys.modules.get(qualified)
-    if existing is not None:
-        # A hit must mean the very same artifact - verify, so a hash collision
-        # fails loudly instead of silently aliasing the artifacts. A module
-        # without `__file__` under our key is something we did not load:
-        # treat it as a mismatch too. realpath() keeps relative spellings and
-        # symlinks of the same file from being flagged as collisions.
-        existing_file = getattr(existing, "__file__", None)
-        if existing_file is None or os.path.realpath(existing_file) != os.path.realpath(library_path):
-            raise ValueError(
-                f"Generated-module registry collision: key '{qualified}' is taken by the module "
-                f"loaded from '{existing_file}', but '{library_path}' hashes to the same key. "
-                f"Rename the SDFG or move the build folder to resolve the folder-hash collision."
-            )
-        return existing
-
-    # The unprefixed module_name makes the loader resolve the matching init
-    # hook in the library; the shared library's file name itself is irrelevant.
-    spec = importlib.util.spec_from_file_location(module_name, library_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot create an import spec for the compiled SDFG module at {library_path}.")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    sys.modules[qualified] = module
-    return module
-
-
-def load_nanobind_compiled_sdfg(
-    library_path: pathlib.Path, sdfg: "dace.SDFG", build_folder: str | pathlib.Path
-) -> NanobindCompiledSDFG:
-    """Loads the compiled nanobind module for ``sdfg`` and mints a fresh handle.
-
-    The nanobind counterpart of ``load_ctypes_compiled_sdfg()``.
-    """
-    module = load_nanobind_module(library_path, sdfg.name, build_folder)
-    return NanobindCompiledSDFG(sdfg, module, sdfg.arg_names)
 
 
 def nanobind_static_cache_dir() -> str:
@@ -1179,7 +1099,7 @@ def load_precompiled_sdfg(
 
     # Dispatch on the interface that produced the folder (INTERFACE marker).
     if get_program_interface(folder) == "nanobind":
-        return load_nanobind_compiled_sdfg(library_path=library_path, sdfg=sdfg, build_folder=folder)
+        return nanobind_bindings.load_nanobind_compiled_sdfg(library_path=library_path, sdfg=sdfg, build_folder=folder)
     return load_ctypes_compiled_sdfg(library_path=library_path, sdfg=sdfg)
 
 

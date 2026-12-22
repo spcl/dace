@@ -43,7 +43,7 @@ def test_axpy_nanobind_interface(nanobind_interface):
 
     assert np.allclose(b, expected)
     # The module is registered under dace.generated.<folder magic>.<name>.
-    from dace.codegen.compiler import nanobind_qualified_module_name
+    from dace.codegen.nanobind_bindings import nanobind_qualified_module_name
 
     qualname = nanobind_qualified_module_name(csdfg.sdfg.build_folder, sdfg.name)
     assert qualname.startswith("dace.generated.")
@@ -102,7 +102,7 @@ def test_nanobind_interface_same_name_recompile(nanobind_interface):
         csdfg2(A=a, B=b, alpha=np.float64(3.0), N=np.int32(n))
         assert np.allclose(b, expected)
         assert csdfg2.sdfg.name == f"{base_name}_0"
-        from dace.codegen.compiler import nanobind_qualified_module_name
+        from dace.codegen.nanobind_bindings import nanobind_qualified_module_name
 
         assert nanobind_qualified_module_name(csdfg2.sdfg.build_folder, f"{base_name}_0") in sys.modules
 
@@ -1424,7 +1424,7 @@ def test_nanobind_interface_must_pass_symbols_extracted_first():
 
 def test_nanobind_interface_load_reuses_same_artifact(nanobind_interface):
     """Loading the same artifact path again reuses the module (one module, many handles)."""
-    from dace.codegen.compiler import load_nanobind_module
+    from dace.codegen.nanobind_bindings import load_nanobind_module
 
     N = dace.symbol("N")
 
@@ -1445,7 +1445,7 @@ def test_nanobind_interface_load_distinct_artifact_coexists(nanobind_interface):
     import shutil
     import tempfile
 
-    from dace.codegen.compiler import load_nanobind_module, nanobind_qualified_module_name
+    from dace.codegen.nanobind_bindings import load_nanobind_module, nanobind_qualified_module_name
     from dace.codegen.nanobind_compiled_sdfg import NanobindCompiledSDFG
 
     N = dace.symbol("N")
@@ -1488,7 +1488,7 @@ def test_nanobind_interface_load_magic_collision_detected():
     hard error instead of silently aliasing two artifacts."""
     import types
 
-    from dace.codegen.compiler import load_nanobind_module, nanobind_qualified_module_name
+    from dace.codegen.nanobind_bindings import load_nanobind_module, nanobind_qualified_module_name
 
     bogus_folder = "/nonexistent/collision_probe"
     bogus = f"{bogus_folder}/libcollision_probe.so"
@@ -1508,7 +1508,7 @@ def test_nanobind_interface_load_unverifiable_module_rejected():
     ours, so it must not be reused silently - it is rejected like a mismatch."""
     import types
 
-    from dace.codegen.compiler import load_nanobind_module, nanobind_qualified_module_name
+    from dace.codegen.nanobind_bindings import load_nanobind_module, nanobind_qualified_module_name
 
     folder = "/nonexistent/unverifiable_probe"
     library = f"{folder}/libunverifiable_probe.so"

@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Generator for the nanobind bindings of a compiled SDFG.
+"""Generator for the nanobind bindings of a compiled SDFG, and loading of the compiled module.
 
 Emits one C++ source file that is compiled into the program library itself
 (the nanobind extension module *is* the shared library). The module exposes a
@@ -9,16 +9,24 @@ The bound methods use typed parameters, so argument matching and casting
 happen in nanobind's dispatcher.
 """
 
+import hashlib
+import importlib.util
 import io
+import os
+import pathlib
+import sys
 from collections import OrderedDict
 from hashlib import md5
+from types import ModuleType
 
 import numpy
 import sympy
 
+import dace
 from dace import data as dt
 from dace import dtypes, symbolic
 from dace.codegen.common import get_gpu_backend, sdfg_has_gpu_code, sym2cpp
+from dace.codegen.nanobind_compiled_sdfg import NanobindCompiledSDFG
 from dace.config import Config
 
 # ml_dtypes-backed low-precision types: numpy cannot export their arrays via
@@ -942,3 +950,86 @@ NB_MODULE({name}, m) {{
     m.def("make_compiled_sdfg", []() {{ return new DaceHandle_{name}(); }});{source_hash_attr}
 }}
 """
+
+
+# --- Loading of the compiled nanobind module ---
+
+
+#: Namespace under which generated nanobind modules are registered in ``sys.modules``.
+GENERATED_NAMESPACE = "dace.generated"
+
+
+def nanobind_qualified_module_name(build_folder, module_name: str) -> str:
+    """Generate the qualified name used for importing the ``nanobind`` extension module.
+
+    The module will be imported under ``dace.generated.<magic>.<module_name>``.
+    ``<module_name>`` is the name of the module and must match the ``SDFG.name`` property.
+    The intermediate level ``<magic>`` is unspecific but derived from ``build_folder``.
+    This means that (in general) SDFGs with the same name, but different build folders,
+    can be imported without issues.
+    """
+    magic = hashlib.sha256(os.path.realpath(os.fspath(build_folder)).encode("utf-8")).hexdigest()[:16]
+    return f"{GENERATED_NAMESPACE}.{magic}.{module_name}"
+
+
+def load_nanobind_module(
+    library_path: str | pathlib.Path, module_name: str, build_folder: str | pathlib.Path
+) -> ModuleType:
+    """Loads the compiled nanobind module of an SDFG and returns it.
+
+    The module is imported once per process under the qualified name from
+    :func:`nanobind_qualified_module_name`.
+
+    :param library_path: Path to the compiled shared library (the nanobind
+                         extension module) to import.
+    :param module_name: The SDFG name (the last component of the registered
+                        qualified name).
+    :param build_folder: The SDFG's build folder, hashed into the registry
+                         key's magic component.
+    :return: The imported module.
+    :raises ValueError: If the registry key is taken by a module from a
+                        different file (a folder-magic hash collision, or the
+                        folder's artifact changed path under a loaded module).
+
+    :note: If the compiled extension was regenerated after the first call, the
+        function keeps returning the module the first call imported.
+    """
+    library_path = os.fspath(library_path)
+    qualified = nanobind_qualified_module_name(build_folder, module_name)
+
+    existing = sys.modules.get(qualified)
+    if existing is not None:
+        # A hit must mean the very same artifact - verify, so a hash collision
+        # fails loudly instead of silently aliasing the artifacts. A module
+        # without `__file__` under our key is something we did not load:
+        # treat it as a mismatch too. realpath() keeps relative spellings and
+        # symlinks of the same file from being flagged as collisions.
+        existing_file = getattr(existing, "__file__", None)
+        if existing_file is None or os.path.realpath(existing_file) != os.path.realpath(library_path):
+            raise ValueError(
+                f"Generated-module registry collision: key '{qualified}' is taken by the module "
+                f"loaded from '{existing_file}', but '{library_path}' hashes to the same key. "
+                f"Rename the SDFG or move the build folder to resolve the folder-hash collision."
+            )
+        return existing
+
+    # The unprefixed module_name makes the loader resolve the matching init
+    # hook in the library; the shared library's file name itself is irrelevant.
+    spec = importlib.util.spec_from_file_location(module_name, library_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot create an import spec for the compiled SDFG module at {library_path}.")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    sys.modules[qualified] = module
+    return module
+
+
+def load_nanobind_compiled_sdfg(
+    library_path: pathlib.Path, sdfg: "dace.SDFG", build_folder: str | pathlib.Path
+) -> NanobindCompiledSDFG:
+    """Loads the compiled nanobind module for ``sdfg`` and mints a fresh handle.
+
+    The nanobind counterpart of ``compiler.load_ctypes_compiled_sdfg()``.
+    """
+    module = load_nanobind_module(library_path, sdfg.name, build_folder)
+    return NanobindCompiledSDFG(sdfg, module, sdfg.arg_names)

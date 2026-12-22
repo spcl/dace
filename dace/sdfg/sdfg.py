@@ -2763,7 +2763,7 @@ class SDFG(ControlFlowRegion):
             falling back to the configuration.
         """
         # Avoid import loops
-        from dace.codegen import compiler
+        from dace.codegen import compiler, nanobind_bindings
         from dace.codegen import ctypes_compiled_sdfg as cs
 
         # Checking BOTH mechanisms is deliberate: the interfaces share the
@@ -2775,7 +2775,7 @@ class SDFG(ControlFlowRegion):
 
         # Nanobind residency: generated modules register in `sys.modules` under a
         #  qualified name derived from (build folder, SDFG name).
-        if compiler.nanobind_qualified_module_name(self.build_folder, self.name) in sys.modules:
+        if nanobind_bindings.nanobind_qualified_module_name(self.build_folder, self.name) in sys.modules:
             return True
 
         build_folder = self.build_folder
@@ -2865,7 +2865,7 @@ class SDFG(ControlFlowRegion):
             #  the stale sys.modules entry would hand out a module whose
             #  folder now belongs to the other interface. Refused reuse falls
             #  through to the rename loop.
-            module = sys.modules.get(compiler.nanobind_qualified_module_name(build_folder, self.name))
+            module = sys.modules.get(nanobind_bindings.nanobind_qualified_module_name(build_folder, self.name))
             if (
                 module is not None
                 and getattr(module, "source_sdfg_hash", None) == interface.source_hash
