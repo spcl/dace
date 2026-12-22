@@ -1,4 +1,5 @@
-// Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef __DACE_STREAM_H
 #define __DACE_STREAM_H
 
@@ -32,16 +33,13 @@ namespace dace {
     };
 
     template <typename T, bool IS_POW2>
-    void FreeGPUArrayStreamView(GPUStream<T, IS_POW2> &stream) {
-        gpuFree(stream.m_start);
-        gpuFree(stream.m_end);
-        gpuFree(stream.m_pending);
+    gpuError_t FreeGPUArrayStreamView(GPUStream<T, IS_POW2> &stream) {
+        return cuda::free_all(stream.m_start, stream.m_end, stream.m_pending);
     }
 
     template <typename T, bool IS_POW2>
-    void FreeGPUStream(GPUStream<T, IS_POW2> &stream) {
-        FreeGPUArrayStreamView(stream);
-        gpuFree(stream.m_data);
+    gpuError_t FreeGPUStream(GPUStream<T, IS_POW2> &stream) {
+        return cuda::free_all(stream.m_start, stream.m_end, stream.m_pending, stream.m_data);
     }
 
     // Mirror of the device work queue (see cuda/stream.cuh), allocated by the GPU code
@@ -56,10 +54,8 @@ namespace dace {
     };
 
     template <typename T>
-    void FreeGPUStream(GPUQueue<T> &queue) {
-        gpuFree(queue.m_data);
-        gpuFree(queue.m_seq);
-        gpuFree(queue.m_counters);
+    gpuError_t FreeGPUStream(GPUQueue<T> &queue) {
+        return cuda::free_all(queue.m_data, queue.m_seq, queue.m_counters);
     }
 }  // namespace dace
 #endif

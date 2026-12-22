@@ -1146,9 +1146,9 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         dataname = self.ptr(node.data, nodedesc, sdfg)
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
             if is_array_stream_view(sdfg, dfg, node):
-                callsite_stream.write(f"dace::FreeGPUArrayStreamView({dataname});", cfg, state_id, node)
+                callsite_stream.write(f"DACE_GPU_CHECK(dace::FreeGPUArrayStreamView({dataname}));", cfg, state_id, node)
             else:
-                callsite_stream.write(f"dace::FreeGPUStream({dataname});", cfg, state_id, node)
+                callsite_stream.write(f"DACE_GPU_CHECK(dace::FreeGPUStream({dataname}));", cfg, state_id, node)
 
     def deallocate_array(
         self,
