@@ -9,13 +9,15 @@ both the taken and not-taken condition.
 """
 
 import copy
+from unittest import mock
 
 import numpy as np
 import pytest
 
 import dace
 from dace.properties import CodeBlock
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import upward_exposed_reads
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
@@ -418,10 +420,6 @@ def test_a_counter_read_past_a_false_guard_keeps_the_guard_around_the_loop():
     assert guard in sdfg.nodes()
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 def test_a_read_an_ordering_edge_puts_after_its_writer_is_not_upward_exposed():
     """Canonicalization reads a scalar through a second access node ordered after its writer by an empty memlet.
     Counting that read as exposed made MapLoopInterchange call the scalar loop-carried (spcl/NestForge#29)."""
@@ -495,3 +493,76 @@ def test_prep_that_reads_loop_written_data_is_not_sunk():
     ways = ways0.copy()
     sdfg(items=items.copy(), goal=np.array([m - 1], np.int64), ways=ways, prev=np.zeros(m, np.int64), N=len(items), M=m)
     assert np.array_equal(ways, _s3_oracle(items, m - 1, ways0, m)), "0/1 counts must survive the pass"
+
+
+@dace.program
+def three_guards(a: dace.float64[N], b: dace.float64[N], c: dace.int32[3]):
+    if c[0] > 0:
+        for i in range(N):
+            b[i] = a[i] + 1.0
+    if c[1] > 0:
+        for j in range(N):
+            b[j] = b[j] * 2.0
+    if c[2] > 0:
+        for k in range(N):
+            b[k] = b[k] - a[k]
+
+
+def three_guards_inside_and_after() -> dace.SDFG:
+    """Three guarded loops in a nested SDFG, and three more after the state that nests it."""
+    sdfg = three_guards.to_sdfg(simplify=True)
+    inner = three_guards.to_sdfg(simplify=True)
+    inner.name = "three_guards_inside"
+    state = sdfg.add_state_before(sdfg.start_block, "nesting", is_start_block=True)
+    node = state.add_nested_sdfg(inner, {"a": None, "b": None, "c": None}, {"b": None}, symbol_mapping={"N": "N"})
+    for name in ("a", "b", "c"):
+        state.add_edge(state.add_read(name), None, node, name, sdfg.make_array_memlet(name))
+    state.add_edge(node, "b", state.add_write("b"), None, sdfg.make_array_memlet("b"))
+    return sdfg
+
+
+def test_the_symbols_of_a_block_are_collected_once_over_all_moves() -> None:
+    """Whether a counter is used outside its loop is asked per guard: each move asked every state of the SDFG again."""
+    sdfg = three_guards.to_sdfg(simplify=True)
+    states = len(list(sdfg.states()))
+    with mock.patch.object(SDFGState, "used_symbols", autospec=True, side_effect=SDFGState.used_symbols) as used:
+        assert MoveIfIntoLoop().apply_pass(sdfg, {}) == 3
+    walked = [call for call in used.call_args_list if call.kwargs == {"all_symbols": True, "with_contents": True}]
+    assert len(walked) <= states
+
+
+def test_the_kept_symbols_are_those_a_new_walk_finds() -> None:
+    """Also of a state nesting an SDFG whose guards moved."""
+    sdfg = three_guards_inside_and_after()
+    sdfg.validate()
+    index = loop_analysis.symbol_use_sites
+    asked = []
+
+    def compare(asked_sdfg: dace.SDFG, block_symbols: dict | None = None) -> tuple[dict[str, set[int]], set[str]]:
+        kept = index(asked_sdfg, block_symbols)
+        assert kept == index(asked_sdfg)
+        asked.append(asked_sdfg)
+        return kept
+
+    with mock.patch.object(loop_analysis, "symbol_use_sites", autospec=True, side_effect=compare):
+        assert MoveIfIntoLoop().apply_pass(sdfg, {}) == 6
+    assert len(set(asked)) == 2
+    sdfg.validate()
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
+    test_move_if_into_loop_basic()
+    test_move_if_into_loop_refuses_loop_variant_condition()
+    test_move_if_into_loop_nested_guards_cascade()
+    test_refuses_a_prep_that_carries_its_own_value()
+    test_staged_prep_still_sinks()
+    test_imperfect_nest_keeps_the_cfg_list_of_a_fresh_reset()
+    test_push_moves_only_the_guard_it_is_given()
+    test_push_refuses_a_guard_that_reads_the_loop_variable()
+    test_a_prep_reading_the_slot_the_loop_updates_stays_ahead_of_the_loop()
+    test_a_counter_read_past_a_false_guard_keeps_the_guard_around_the_loop()
+    test_a_read_an_ordering_edge_puts_after_its_writer_is_not_upward_exposed()
+    test_prep_that_reads_loop_written_data_is_not_sunk()
+    test_the_symbols_of_a_block_are_collected_once_over_all_moves()
+    test_the_kept_symbols_are_those_a_new_walk_finds()
