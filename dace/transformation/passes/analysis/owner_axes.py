@@ -203,7 +203,8 @@ def row_major_distinct(index: sympy.Expr, names: list[str], ranges: dict[str, An
     if any(str(s) in names for expr in [rest, *strides.values()] for s in expr.free_symbols):
         return False
     extents = {
-        name: symbolic.simplify(subsets._expr(ranges[name][1]) - subsets._expr(ranges[name][0]) + 1) for name in names
+        name: symbolic.simplify(symbolic.as_expr(ranges[name][1]) - symbolic.as_expr(ranges[name][0]) + 1)
+        for name in names
     }
     return any(
         strides[order[0]].is_positive
@@ -220,7 +221,7 @@ def owned_by_iteration(subset: subsets.Subset, params: list[str], ranges: dict[s
     owners: list[str] = []
     for begin, end, step in subset.ndrange():
         # A bound may be a ``SymExpr``: ownership is about its exact form, not the overapproximation it carries.
-        begin, end = subsets._expr(begin), subsets._expr(end)
+        begin, end = symbolic.as_expr(begin), symbolic.as_expr(end)
         if not symbolic.provably_equal(begin, end):
             return False
         index = symbolic.pystr_to_symbolic(begin)
