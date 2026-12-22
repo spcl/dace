@@ -102,7 +102,16 @@ Bounds = tuple[symbolic.SymbolicType | None, symbolic.SymbolicType | None]
 Ranges = dict[str, Bounds]
 
 #: Operations whose result is nonnegative if all of their operands are
-_SIGN_PRESERVING = (sympy.Add, sympy.Mul, sympy.Min, sympy.Max, symbolic.int_floor, symbolic.int_ceil)
+_SIGN_PRESERVING = (
+    sympy.Add,
+    sympy.Mul,
+    sympy.Min,
+    sympy.Max,
+    sympy.floor,
+    symbolic.int_floor,
+    symbolic.py_floor,
+    symbolic.int_ceil,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +125,7 @@ class SignFacts:
 
     @staticmethod
     def of_sdfg(sdfg: "SDFG") -> "SignFacts":
+        # TODO: Use the assumptions of the symbol repository once it exists.
         # The assumptions live on the symbol objects in the descriptors; ``sdfg.free_symbols`` only has names.
         syms = set()
         for desc in sdfg.arrays.values():
@@ -194,6 +204,26 @@ def proven_nonnegative(exp: sympy.Expr, ranges: Ranges, facts: SignFacts) -> boo
                     corner = high
                 if corner is not None and is_nonnegative(constant + slope * with_known_signs(corner), enclosing):
                     return True
+        for division in value.atoms(sympy.floor, symbolic.int_floor, symbolic.py_floor):
+            # (x - y + 1) / y <= x // y <= x / y. Truncation only rounds down if x is nonnegative.
+            if isinstance(division, sympy.floor):
+                dividend, divisor = sympy.fraction(sympy.together(division.args[0]))
+            else:
+                dividend, divisor = division.args
+            expanded = value.expand()
+            factor = expanded.coeff(division)
+            if not divisor.is_positive or factor.has(division) or (expanded - factor * division).has(division):
+                continue
+            quotient = None
+            if is_nonnegative(factor, iterators):
+                quotient = (dividend - divisor + 1) / divisor
+            elif is_nonnegative(-factor, iterators):
+                if not isinstance(division, symbolic.int_floor) or is_nonnegative(dividend, iterators):
+                    quotient = dividend / divisor
+            if quotient is not None and is_nonnegative(
+                (expanded - factor * division + factor * quotient).expand(), iterators
+            ):
+                return True
         return isinstance(value, _SIGN_PRESERVING) and all(is_nonnegative(each, iterators) for each in value.args)
 
     # The signs of the iterators themselves decide those of products and divisions

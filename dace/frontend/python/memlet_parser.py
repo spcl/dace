@@ -1,7 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import copy
-import operator
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -19,8 +18,9 @@ from dace.symbolic import IfExpr, SymbolicType, pyindex, pystr_to_symbolic
 
 MemletType = ast.Call | ast.Attribute | ast.Subscript | ast.Name
 
-#: Whether an index (the first argument) into a dimension of the given size is known to be nonnegative
-SignAnalysis = Callable[[SymbolicType, SymbolicType], bool]
+#: Whether an index (the first argument) into a dimension of the given size is never negative (True) or always negative
+#: (False), or None if this is not known
+SignAnalysis = Callable[[SymbolicType, SymbolicType], bool | None]
 
 
 @dataclass
@@ -91,15 +91,16 @@ def _parse_dim_atom(das, atom):
     return result
 
 
-def declared_nonnegative(index_expr: SymbolicType, extent: SymbolicType) -> bool:
+def declared_nonnegative(index_expr: SymbolicType, extent: SymbolicType) -> bool | None:
     """
     The sign analysis for callers that know nothing about symbols other than how they are declared.
 
     :param index_expr: The index.
     :param extent: The size of the indexed dimension.
-    :return: True if the index is known to be nonnegative.
+    :return: True if the index is known to be nonnegative, or None.
     """
-    return index_expr.is_nonnegative is True
+    # TODO: Use the assumptions of the symbol repository once it exists
+    return True if index_expr.is_nonnegative else None
 
 
 def wrap_scalar_index(
@@ -110,17 +111,16 @@ def wrap_scalar_index(
 
     :param index_expr: The index.
     :param extent: The size of the indexed dimension.
-    :param is_nonnegative: Decides which indices to use as they are if the sign is only known at run time. If None,
-                           only indices that are always negative are converted.
+    :param is_nonnegative: Finds out the sign of an index. If it is not known, ``frontend.runtime_negative_indices``
+                           determines whether to check it at run time. If this function is None, only the expression
+                           itself decides, and there is no check at run time.
     :return: The position.
     """
-    # Scalar element access uses Python wraparound semantics, which codegen
-    # implements via pyindex(...)->py_mod(...).
-    if _always(index_expr, operator.lt):
+    nonnegative = _is_nonnegative(index_expr, extent, is_nonnegative)
+    if nonnegative is False:
         return index_expr + extent
-    if is_nonnegative is None or not _has_unknown_sign(index_expr, extent, is_nonnegative):
-        return index_expr
-    return pyindex(index_expr, extent)
+    # Code generation implements ``pyindex`` with ``py_mod``
+    return index_expr if nonnegative else pyindex(index_expr, extent)
 
 
 def _wrap_slice_bound(
@@ -128,9 +128,10 @@ def _wrap_slice_bound(
 ) -> SymbolicType:
     # Slice bounds are different: positive stop=size must remain size rather
     # than wrapping to zero, so we normalize only negative values.
-    if _always(index_expr, operator.lt):
+    nonnegative = _is_nonnegative(index_expr, extent, is_nonnegative)
+    if nonnegative is False:
         wrapped = index_expr + extent
-    elif is_nonnegative is None or not _has_unknown_sign(index_expr, extent, is_nonnegative):
+    elif nonnegative:
         wrapped = index_expr
     else:
         wrapped = IfExpr(index_expr < 0, index_expr + extent, index_expr)
@@ -140,21 +141,20 @@ def _wrap_slice_bound(
     return wrapped
 
 
-def _always(index_expr: Any, comparison: Callable[[Any, Any], Any]) -> bool | None:
-    """Whether the comparison of an index to zero holds for all symbol values, or None if it cannot be compared."""
+def _is_nonnegative(index_expr: Any, extent: SymbolicType, is_nonnegative: SignAnalysis | None) -> bool | None:
+    """Whether to use an index as it is (True), to add the size to it (False), or to check it at run time (None)."""
     try:
-        return comparison(index_expr, 0) == True
+        comparison = index_expr < 0
     except (TypeError, ValueError):
-        return None
-
-
-def _has_unknown_sign(index_expr: Any, extent: SymbolicType, is_nonnegative: SignAnalysis) -> bool:
-    """Whether an index that is not always negative can be negative at run time."""
-    if _always(index_expr, operator.ge) is not False:
-        return False
-    if isinstance(index_expr, sympy.Basic) and index_expr.is_integer is False:
-        return False
-    return not is_nonnegative(index_expr, extent)
+        return True
+    if comparison == True or comparison == False:
+        return comparison == False
+    if is_nonnegative is None or (isinstance(index_expr, sympy.Basic) and index_expr.is_integer is False):
+        return True
+    nonnegative = is_nonnegative(index_expr, extent)
+    if nonnegative is None and not Config.get_bool("frontend", "runtime_negative_indices"):
+        return True
+    return nonnegative
 
 
 def _fill_missing_slices(
@@ -367,8 +367,7 @@ def parse_memlet_subset(
                                   parses this form must also be able to lower
                                   it; the classic frontend cannot, and keeps
                                   rejecting it at parse time.
-    :param is_nonnegative: Decides which indices to use as they are if the sign is only known at run time (see
-                           ``wrap_scalar_index``). If None, no index is converted at run time.
+    :param is_nonnegative: Finds out the signs of indices (see ``wrap_scalar_index``).
     :return: A 4-tuple of (subset, list of new axis indices, index-to-array-dimension correspondence,
              list of subset dimensions that came from a slice/full range and must not be squeezed,
              empty when that provenance was not tracked).
@@ -468,7 +467,7 @@ def ParseMemlet(
             das,
             parsed_slice,
             partial_boolean_index,
-            is_nonnegative if Config.get_bool("frontend", "runtime_negative_indices") else None,
+            is_nonnegative,
         )
     except IndexError:
         raise DaceSyntaxError(

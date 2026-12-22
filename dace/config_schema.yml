@@ -844,8 +844,9 @@ required:
                     time count from the end of the dimension, as in Python. This
                     includes indices that are given as arguments or read from
                     arrays. Indices that are never negative according to the
-                    ranges of the surrounding loops and maps and the sizes of the
-                    arrays are not changed. The others use ``pyindex(ind, size)``
+                    ranges of the surrounding loops and maps, the conditions of
+                    branches and assertions, and the sizes of the arrays are not
+                    changed. The others use ``pyindex(ind, size)``
                     in memlets, which can prevent vectorization, or a conditional
                     expression in slice bounds, tasklets and conditions. If
                     disabled, only indices that are always negative count from

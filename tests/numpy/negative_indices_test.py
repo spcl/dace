@@ -360,6 +360,108 @@ def test_possibly_negative_indices():
         assert wrapped_subsets(function), function.__name__
 
 
+@nextgen_only
+def test_indices_known_from_conditions():
+    def guarded(a: dace.float64[N], b: dace.float64[N], k: dace.int64):
+        for i in range(len(a)):
+            if i > 0 and i != 5:
+                b[i] = a[i - 1]
+            if i < 2:
+                continue
+            b[i] += a[i - 2]
+        if k >= 0:
+            a[k] = 1
+
+    def otherwise(a: dace.float64[N], b: dace.float64[N]):
+        for i in range(N):
+            if i == 0:
+                b[i] = 0
+            else:
+                b[i] = a[i - 1]
+
+    def halves(a: dace.float64[N], b: dace.float64[N]):
+        for i in range(len(a) // 2):
+            b[i] = a[len(a) - 1 - i]
+
+    def blocks(a: dace.float64[N]):
+        for i in range(0, N, 4):
+            for j in range(i, min(i + 4, N)):
+                a[j] = i
+
+    def always_negative(a: dace.float64[N], k: dace.int64):
+        if k < 0:
+            a[k] = 1
+
+    for function in (guarded, otherwise, halves, blocks, always_negative):
+        assert wrapped_subsets(function) == [], function.__name__
+    values = np.random.rand(10)
+    for k in (-3, 0, 4):
+        check_runtime_indices(guarded, values, np.zeros(10), k)
+        check_runtime_indices(always_negative, values, k)
+    check_runtime_indices(halves, values, np.zeros(10))
+
+
+@nextgen_only
+def test_conditions_that_say_too_little():
+    def changed(a: dace.float64[N], k: dace.int64):
+        if k >= 0:
+            k = k - 5
+            a[k] = 1
+
+    def changed_in_loop(a: dace.float64[N], k: dace.int64):
+        if k >= 0:
+            for i in range(3):
+                a[k] = 1
+                k = k - 1
+
+    def after_branch(a: dace.float64[N], k: dace.int64):
+        if k >= 0:
+            a[0] = 1
+        a[k] = 1
+
+    def either(a: dace.float64[N], k: dace.int64):
+        if k >= 0 or a[0] > 0:
+            a[k] = 1
+
+    def not_equal(a: dace.float64[N], k: dace.int64):
+        if k != 0:
+            a[k - 1] = 1
+
+    for function in (changed, changed_in_loop, after_branch, either, not_equal):
+        for k in (-3, -1, 0, 1, 2):
+            check_runtime_indices(function, np.random.rand(10), k)
+
+
+@nextgen_only
+def test_indices_known_from_assertions():
+    def assertion(a: dace.float64[N]):
+        assert N > 7
+        for k in range(N - 1, N):
+            a[k - 1] = 1
+
+    def weak_assertion(a: dace.float64[N]):
+        assert N > 0
+        for k in range(N - 1, N):
+            a[k - 1] = 1
+
+    def conditional_assertion(a: dace.float64[N], b: dace.bool):
+        if b:
+            assert N > 7
+        for k in range(N - 1, N):
+            a[k - 1] = 1
+
+    assert wrapped_subsets(assertion) == []
+    assert wrapped_subsets(weak_assertion)
+    assert wrapped_subsets(conditional_assertion)
+
+    program = dace.program(assertion)
+    values = np.zeros(8)
+    program(values)
+    assert np.array_equal(values, [0, 0, 0, 0, 0, 0, 1, 0])
+    with pytest.raises(AssertionError):
+        program(np.zeros(7))
+
+
 if __name__ == "__main__":
     test_negative_index()
     if dace.Config.get_bool("frontend", "use_nextgen"):
@@ -377,3 +479,6 @@ if __name__ == "__main__":
         test_runtime_index_loop_variable()
         test_nonnegative_indices_are_unchanged()
         test_possibly_negative_indices()
+        test_indices_known_from_conditions()
+        test_conditions_that_say_too_little()
+        test_indices_known_from_assertions()

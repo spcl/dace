@@ -19,7 +19,6 @@ from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_acc
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import ProgramContext
 from dace.frontend.python.nextgen.semantics.joins import promoted_scalar_type
-from dace.frontend.python.nextgen.semantics.values import symbolic_ast
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -43,7 +42,7 @@ def lower_return(statement: ast.Return, state: LoweringState) -> None:
         inferred = state.inference.infer(statement.value)
         if inferred.kind == "constant" and isinstance(inferred.value, tuple):
             is_tuple = True
-            values = [symbolic_ast(element) for element in inferred.value]
+            values = [astutils.symbolic_ast(element) for element in inferred.value]
     names: list[str] = []
     for index, value in enumerate(values):
         base_name = f"__return_{index}" if is_tuple else "__return"

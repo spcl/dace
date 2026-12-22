@@ -19,6 +19,9 @@ from dace.frontend.python.nextgen.lowering.access import DataAccess, promote_ind
 from dace.frontend.python.nextgen.lowering.mechanisms import advanced_indexing, elementwise
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, index_slots, substitute_slots
+from dace.memlet import Memlet
+from dace.sdfg import nodes
+from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
 def fold_compile_time_boolops(value: ast.expr, state: LoweringState) -> ast.expr:
@@ -61,6 +64,41 @@ def fold_known_comparisons(node: ast.expr, state: LoweringState) -> ast.expr:
             return ast.copy_location(ast.Constant(value=inferred.value), compare_node)
 
     return ast.fix_missing_locations(_Folder().visit(astutils.copy_tree(node)))
+
+
+def materialize_process_grid_comparisons(node: ast.expr, state: LoweringState) -> ast.expr:
+    """
+    Replaces comparisons of a process grid with ``MPI.COMM_NULL``, which find out whether the rank belongs to the grid,
+    by a new scalar with the result.
+    """
+
+    def grid_of(operand: ast.expr) -> str | None:
+        binding = state.context.bindings.get(operand.id) if isinstance(operand, ast.Name) else None
+        container = binding.container if binding is not None else None
+        return container if isinstance(state.context.containers.get(container), data.ProcessGrid) else None
+
+    replacements: dict[int, ast.expr] = {}
+    for comparison in ast.walk(node):
+        if not isinstance(comparison, ast.Compare) or len(comparison.ops) != 1:
+            continue
+        operands = (comparison.left, comparison.comparators[0])
+        grid = grid_of(operands[0]) or grid_of(operands[1])
+        is_null = any(isinstance(operand, ast.Attribute) and operand.attr == "COMM_NULL" for operand in operands)
+        if grid is None or not is_null:
+            continue
+        operator = "==" if isinstance(comparison.ops[0], (ast.Eq, ast.Is)) else "!="
+        result = state.context.add_container(f"{grid}_check", data.Scalar(dtypes.bool_))
+        # ``MPI_COMM_NULL`` is a macro
+        code = f"__out = (__grid {operator} MPI_COMM_NULL);"
+        tasklet = nodes.Tasklet("check_process_grid", {"__grid"}, {"__out"}, code, dtypes.Language.CPP)
+        inputs, outputs = (
+            {"__grid": Memlet.from_array(grid, state.context.containers[grid])},
+            {"__out": Memlet(data=result, subset="0")},
+        )
+        state.emitter.emit(tn.TaskletNode(node=tasklet, in_memlets=inputs, out_memlets=outputs))
+        state.context.bind(result, result)
+        replacements[id(comparison)] = ast.copy_location(ast.Name(id=result, ctx=ast.Load()), comparison)
+    return astutils.ReplaceNodes(replacements).visit(node) if replacements else node
 
 
 def promote_slice_bounds(value: ast.expr, state: LoweringState) -> ast.expr:

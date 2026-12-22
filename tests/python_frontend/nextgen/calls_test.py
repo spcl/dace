@@ -235,6 +235,43 @@ def test_unknown_call_falls_back():
     assert "svd" in callbacks[0].reason or "no lowering" in callbacks[0].reason
 
 
+def test_symbolic_size_in_callee():
+    """The size of an argument is an expression with an integer division, which is part of the called function."""
+    size = dace.symbol("size")
+
+    @dace.program
+    def previous_half(a: dace.float64[size]):
+        result = np.zeros(size - 1)
+        for i in range(size - 1):
+            result[i] = a[i + 1]
+        return result
+
+    @dace.program
+    def halves(a: dace.float64[N]):
+        half = np.zeros(N // 2)
+        half[:] = a[: N // 2]
+        return previous_half(half)
+
+    assert not _nodes_of_type(nextgen.parse_program(halves), tn.PythonCallbackNode)
+    values = np.random.rand(9)
+    assert np.array_equal(halves(values), values[1:4])
+
+
+def test_python_object_as_loop_bound():
+    def load():
+        return {"count": 3}
+
+    def program(a: dace.float64[8]):
+        settings = load()
+        for i in range(settings["count"]):
+            a[i] += 1
+
+    result, expected = np.zeros(8), np.zeros(8)
+    dace.program(program)(result)
+    program(expected)
+    assert np.array_equal(result, expected)
+
+
 if __name__ == "__main__":
     test_np_zeros_descriptor_and_fill()
     test_np_full_value()
@@ -250,3 +287,5 @@ if __name__ == "__main__":
     test_nonconstant_axis_falls_back()
     test_arange()
     test_unknown_call_falls_back()
+    test_symbolic_size_in_callee()
+    test_python_object_as_loop_bound()

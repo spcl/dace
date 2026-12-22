@@ -131,7 +131,7 @@ def _collect_warm_tasks(
         )
     # Arguments with another shape have added views, which lowering adds again
     for repository, previous in repositories:
-        for name in repository.keys() - previous:
+        for name in set(repository) - previous:
             del repository[name]
     return tasks
 

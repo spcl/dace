@@ -22,7 +22,6 @@ from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.mechanisms import static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
 from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, item_hint
-from dace.frontend.python.nextgen.semantics.values import symbolic_ast
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
@@ -212,7 +211,7 @@ def _array_items(node: ast.expr, state: LoweringState) -> _Items | None:
     descriptor = state.context.containers[state.context.container_of(name)]
     if not isinstance(descriptor, data.Array):
         return None
-    length = symbolic_ast(descriptor.shape[0])
+    length = astutils.symbolic_ast(descriptor.shape[0])
     return _Items(length, lambda i: ast.Subscript(ast.Name(name, ast.Load()), i, ast.Load()))
 
 

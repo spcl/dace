@@ -188,6 +188,21 @@ def evalnode(node: ast.AST, gvars: dict[str, Any]) -> Any:
         raise SyntaxError
 
 
+def symbolic_ast(value: Any) -> ast.expr:
+    """
+    Converts a symbolic expression to an expression that Python can evaluate. DaCe prints integer division and modulo as
+    functions, such as ``py_floor(a, b)`` for ``a // b``.
+    """
+
+    class Operators(ast.NodeTransformer):
+        def visit_Call(self, node: ast.Call) -> ast.expr:
+            self.generic_visit(node)
+            operator = {"py_floor": ast.FloorDiv, "Mod": ast.Mod}.get(rname(node.func))
+            return node if operator is None else ast.BinOp(left=node.args[0], op=operator(), right=node.args[1])
+
+    return Operators().visit(ast.parse(symbolic.symstr(value), mode="eval").body)
+
+
 def rname(node):
     """Obtains names from different types of AST nodes."""
 

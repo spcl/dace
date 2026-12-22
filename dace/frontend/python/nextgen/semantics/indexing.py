@@ -20,7 +20,6 @@ from typing import Any
 
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.semantics.values import symbolic_ast
 
 
 class AxisKind(enum.Enum):
@@ -269,7 +268,7 @@ def _forward_slice(
         first = start - (start - stop - 1) // stride * stride
         bounds = [ast.Constant(value=first), ast.Constant(value=start + 1)]
     else:
-        size = f"({ast.unparse(symbolic_ast(extent))})"
+        size = f"({ast.unparse(astutils.symbolic_ast(extent))})"
         start = f"{size} - 1" if element.lower is None else _bound_from_start(element.lower, lower, size)
         stop = "-1" if element.upper is None else _bound_from_start(element.upper, upper, size)
         first = f"{stop} + 1" if stride == 1 else f"{start} - ({start} - {stop} - 1) // {stride} * {stride}"

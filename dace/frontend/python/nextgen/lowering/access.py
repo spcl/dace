@@ -18,6 +18,7 @@ from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.memlet_parser import wrap_scalar_index
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, symbolic_expression
+from dace.frontend.python.nextgen.lowering.mechanisms import branch_facts
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import (
     SOURCE,
@@ -27,7 +28,6 @@ from dace.frontend.python.nextgen.semantics.indexing import (
     reverse_normalized,
     whole_container_plan,
 )
-from dace.frontend.python.nextgen.semantics.values import symbolic_ast
 from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -350,6 +350,8 @@ def _index_symbol(read: ast.expr, node: ast.AST, state: LoweringState) -> str:
     symbol_name = state.context.fresh_name(f"__idx_{access.container.lstrip('_').replace('.', '_')}_")
     state.emitter.define_symbol(symbol_name, expression, dtype)
     state.record_index_symbol(expression, symbol_name, (access.container,))
+    if expression == access.container:
+        branch_facts.transfer(access.container, symbol_name, state)
     return symbol_name
 
 
@@ -469,10 +471,8 @@ def _member_access(node: ast.Attribute, state: LoweringState) -> DataAccess | No
 
 def wrap_negative_indices(index: ast.expr, code: ast.expr, extents: Sequence[Any], state: LoweringState) -> ast.expr:
     """
-    Converts negative indices, which count from the end, in generated code (``frontend.runtime_negative_indices``).
-
-    ``memlet_parser.wrap_scalar_index`` does the same for memlets. The code contains a conditional expression, because
-    ``%`` truncates in C++.
+    Converts negative indices, which count from the end, in generated code. ``memlet_parser.wrap_scalar_index`` does the
+    same for memlets.
 
     :param index: The index expression of the program, a tuple for a multidimensional access.
     :param code: The same expression as it appears in generated code.
@@ -480,38 +480,28 @@ def wrap_negative_indices(index: ast.expr, code: ast.expr, extents: Sequence[Any
     :param state: The lowering state to resolve names in.
     :return: The generated code, which converts the indices that can be negative.
     """
-    if not Config.get_bool("frontend", "runtime_negative_indices"):
-        return code
     elements, codes = index_slots(index), index_slots(code)
     if len(codes) != len(extents):
         return code
-    wrapped = [
-        generated if _never_negative(element, extent, state) else _wrap_one_index(generated, extent)
-        for element, generated, extent in zip(elements, codes, extents)
-    ]
+    wrapped = [_wrap_index(*each, state) for each in zip(elements, codes, extents)]
     if not isinstance(code, ast.Tuple):
         return wrapped[0]
     return ast.copy_location(ast.Tuple(elts=wrapped, ctx=ast.Load()), code)
 
 
-def _never_negative(element: ast.expr, extent: Any, state: LoweringState) -> bool:
-    """Whether an index expression of the program is known to be nonnegative (see ``ProgramContext.is_nonnegative``)."""
+def _wrap_index(element: ast.expr, code: ast.expr, extent: Any, state: LoweringState) -> ast.expr:
+    """Converts one index in generated code."""
     inferred = state.inference.infer(element)
-    return inferred.kind in ("symbolic", "constant") and state.context.is_nonnegative(inferred.value, extent)
-
-
-def _wrap_one_index(element: ast.expr, extent: Any) -> ast.expr:
-    """Converts one index, unless the size of the dimension cannot be parsed."""
-    try:
-        size = symbolic_ast(extent)
-    except SyntaxError:
-        return element
-    wrapped = ast.IfExp(
-        test=ast.Compare(left=astutils.copy_tree(element), ops=[ast.Lt()], comparators=[ast.Constant(value=0)]),
-        body=ast.BinOp(left=astutils.copy_tree(element), op=ast.Add(), right=size),
-        orelse=astutils.copy_tree(element),
-    )
-    return ast.fix_missing_locations(ast.copy_location(wrapped, element))
+    nonnegative = None
+    if inferred.kind in ("symbolic", "constant"):
+        nonnegative = state.context.is_nonnegative(inferred.value, extent)
+    if nonnegative or (nonnegative is None and not Config.get_bool("frontend", "runtime_negative_indices")):
+        return code
+    wrapped = ast.BinOp(left=astutils.copy_tree(code), op=ast.Add(), right=astutils.symbolic_ast(extent))
+    if nonnegative is None:  # ``%`` truncates in C++
+        test = ast.Compare(left=astutils.copy_tree(code), ops=[ast.Lt()], comparators=[ast.Constant(value=0)])
+        wrapped = ast.IfExp(test=test, body=wrapped, orelse=code)
+    return ast.fix_missing_locations(ast.copy_location(wrapped, code))
 
 
 def indirect_index_reads(array_expression: ast.expr, state: LoweringState) -> list[ast.expr]:
@@ -872,8 +862,7 @@ def _indirect_write_subset(
             index = symbolic_expression(resolve_symbol_names(element, state))
         except Exception:
             return base_access.subset  # Not symbolizable: keep the safe over-approximation
-        if Config.get_bool("frontend", "runtime_negative_indices"):
-            index = wrap_scalar_index(index, extent, state.context.is_nonnegative)
+        index = wrap_scalar_index(index, extent, state.context.is_nonnegative)
         ranges.append((index, index, 1))
     return subsets.Range(ranges)
 

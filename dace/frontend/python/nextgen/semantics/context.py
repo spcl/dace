@@ -6,6 +6,7 @@ The containers, symbols and constants become part of the resulting schedule tree
 """
 
 import ast
+import itertools
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -252,6 +253,9 @@ class ProgramContext:
         #: Symbols of the loops and maps around the current statement, including those that call the current function.
         #: Other loops must not use the same symbols. The values are the lowest and highest values that they can have.
         self.active_symbols: Ranges = {}
+        #: Expressions that are never negative at the current point of the program, because of the branches around it
+        #: (``i - 1`` in ``if i > 0``)
+        self.nonnegative_expressions: list[sympy.Expr] = []
         #: Sizes of the arrays that the caller passes, which are never negative.
         self.size_symbols: set[str] = {name for each in argtypes.values() for name in _size_symbols(each)}
         #: Names that loops only assign before a ``break``, and whose value is used after the loop.
@@ -686,14 +690,14 @@ class ProgramContext:
             raise FrontendError(f'Name "{source_name}" is not bound to a data container', self.filename, node)
         return binding.container
 
-    def is_nonnegative(self, index: symbolic.SymbolicType, extent: symbolic.SymbolicType) -> bool:
+    def is_nonnegative(self, index: symbolic.SymbolicType, extent: symbolic.SymbolicType) -> bool | None:
         """
-        Whether an index into a dimension of an array is never negative at the current point of the program, according
-        to the ranges of the loops and maps around it and the sizes of arrays.
+        Finds out the sign of an index into a dimension of an array at the current point of the program, from the ranges
+        of the loops and maps around it and the sizes of arrays.
 
         :param index: The index.
         :param extent: The size of the dimension. Only the elements of an array that is not empty can be accessed.
-        :return: True if the index is proven to be nonnegative, False if it may be negative.
+        :return: True if the index is never negative, False if it is always negative, or None if this is not known.
         """
         index = symbolic.pystr_to_symbolic(index)
         extent = symbolic.pystr_to_symbolic(extent)
@@ -704,7 +708,7 @@ class ProgramContext:
                 continue
             # A variable of the program, which can have the same name as the symbol of a loop that it is defined in
             if binding.kind != "container" or binding.container not in self.symbolic_scalar_values:
-                return False
+                return None
             values[name] = self.symbolic_scalar_values[binding.container]
         index = symbolic.replace_symbols(index, symbolic.symbol_replacements(values))
         symbols = {name: self.symbols.get(name) for name in symbolic.symlist(index)}
@@ -718,10 +722,25 @@ class ProgramContext:
             nonnegative=frozenset(self.size_symbols | unsigned),
         )
         # The loops around the access and the dimension have at least one element, e.g., N >= 3 in range(1, N - 1)
-        differences = [high - low for low, high in self.active_symbols.values() if low is not None and high is not None]
-        names = symbolic.symlist(index).keys()
-        differences = [each for each in (extent - 1, *differences) if names & symbolic.symlist(each).keys()]
-        return any(proven_nonnegative(index - each, self.active_symbols, facts) for each in (0, *differences))
+        known = [high - low for low, high in self.active_symbols.values() if low is not None and high is not None]
+        # TODO: Use the assumptions of the symbol repository once it exists (``N > 7`` means that ``N - 8`` is known to be
+        # nonnegative). Symbols in expressions are not a reliable source, since SymPy caches ``N + 1`` across programs.
+        # The index also depends on the names in the ranges of its iterators, which refer to the iterators around them
+        names = set(symbolic.symlist(index))
+        for name, bounds in reversed(self.active_symbols.items()):
+            if name in names:
+                names |= {each for bound in bounds if bound is not None for each in symbolic.symlist(bound)}
+        known = [
+            each
+            for each in (extent - 1, *known, *self.nonnegative_expressions)
+            if names & symbolic.symlist(each).keys()
+        ]
+        # An expression is not negative if it is at least the sum of others that are not
+        sums = [sympy.Integer(0), *known, *(first + second for first, second in itertools.combinations(known, 2))]
+        for expression, result in ((index, True), (-index - 1, False)):
+            if any(proven_nonnegative(expression - each, self.active_symbols, facts) for each in sums):
+                return result
+        return None
 
     def defined_view(self) -> dict[str, Any]:
         """

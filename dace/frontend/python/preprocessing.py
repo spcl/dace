@@ -741,7 +741,7 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
             # Symbols resolve to the symbol name
             newnode = ast.Name(id=value.name, ctx=ast.Load())
         elif isinstance(value, sympy.Basic):  # Symbolic or constant expression
-            newnode = ast.parse(symbolic.symstr(value)).body[0].value
+            newnode = astutils.symbolic_ast(value)
         elif isinstance(value, ast.Name):
             newnode = ast.Name(id=value.id, ctx=ast.Load())
         elif dtypes.isconstant(value) or isinstance(value, (StringLiteral, SDFG)) or hasattr(value, "__sdfg__"):
@@ -1159,8 +1159,11 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
         # Try to evaluate assertion statically
         try:
             global_val = astutils.evalnode(node.test, self.globals)
-            if global_val:  # Check condition the same way as assert does
-                return None
+            try:
+                if global_val:  # Check condition the same way as assert does
+                    return None
+            except TypeError as ex:  # The value depends on a symbol (``assert N > 7``)
+                raise SyntaxError("The condition is only known at run time") from ex
             try:
                 msg = astutils.evalnode(node.msg, self.globals)
                 if msg is not None:

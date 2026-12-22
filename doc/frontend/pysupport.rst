@@ -227,6 +227,9 @@ rejected by ``DisallowedAssignmentChecker`` during preprocessing.
 If the condition is known at compile time, the ``assert`` is removed, or the DaCe program fails to compile with an
 ``AssertionError``. Otherwise, the condition is compiled and a callback raises the error (see 7.8).
 
+An assertion also states what is known about sizes and indices. After ``assert N > 7``, for example, ``A[N - 2]`` does
+not need a check for negative indices if ``frontend.runtime_negative_indices`` is enabled.
+
 7.4 The pass statement
 ^^^^^^^^^^^^^^^^^^^^^^
 

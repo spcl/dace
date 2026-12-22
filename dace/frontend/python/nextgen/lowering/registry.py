@@ -49,11 +49,15 @@ class LoweringState:
 
     def lower_body(self, body) -> None:
         """Lower a list of canonical statements into the current scope."""
-        for statement in body:
-            lower_statement(statement, self)
-            nodes = self.emitter.current_scope.children
-            if nodes and isinstance(nodes[-1], (tn.ReturnNode, tn.BreakNode, tn.ContinueNode)):
-                return  # The remaining statements never run
+        nonnegative_expressions = self.context.nonnegative_expressions
+        try:
+            for statement in body:
+                lower_statement(statement, self)
+                nodes = self.emitter.current_scope.children
+                if nodes and isinstance(nodes[-1], (tn.ReturnNode, tn.BreakNode, tn.ContinueNode)):
+                    return  # The remaining statements never run
+        finally:
+            self.context.nonnegative_expressions = nonnegative_expressions
 
     def record_index_symbol(self, expression: str, symbol_name: str, sources: Iterable[str]) -> None:
         """

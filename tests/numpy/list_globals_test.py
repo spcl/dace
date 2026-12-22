@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.frontend.python.common import DaceSyntaxError
 
 ##################
 # Lists
@@ -83,7 +84,7 @@ def test_local_list_nested_lists():
 
     inp = np.random.randint(0, 10, (3, 2, 4)).astype(np.int32)
 
-    with pytest.raises(TypeError):
+    with pytest.raises((TypeError, DaceSyntaxError)):
         result = local_list(A=inp.copy())
 
 

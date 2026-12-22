@@ -12,8 +12,7 @@ from contextlib import contextmanager
 
 import numpy
 
-from dace import data, dtypes, subsets, symbolic
-from dace.config import Config
+from dace import dtypes, subsets, symbolic
 from dace.frontend.python import astutils, iterators
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical import cpa
@@ -26,12 +25,17 @@ from dace.frontend.python.nextgen.lowering.access import (
     resolve_condition_names,
     resolve_symbol_names,
 )
-from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, iteration, loop_carried, static_values
+from dace.frontend.python.nextgen.lowering.mechanisms import (
+    branch_facts,
+    elementwise,
+    iteration,
+    loop_carried,
+    static_values,
+)
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
 from dace.frontend.python.nextgen.semantics.inferred import is_fractional
 from dace.frontend.python.nextgen.semantics.joins import merge_branches
-from dace.frontend.python.nextgen.semantics.values import symbolic_ast
 from dace.frontend.python.nextgen.verify import BUILTIN_NAMES
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -40,6 +44,9 @@ from dace.sdfg.analysis.intervals import Bounds, Ranges
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import LoopRegion
 from dace.sdfg.type_inference import infer_iteration_symbol_type
+
+#: Nodes after which no other statement of a branch runs
+_EXITS = (tn.BreakNode, tn.ContinueNode, tn.ReturnNode)
 
 
 @rule(ast.If)
@@ -62,6 +69,10 @@ def lower_if(statement: ast.If, state: LoweringState) -> None:
         branch_scopes, branch_ends = _lower_if_chain(statement, condition, before, state)
         state.context.restore(before)
         merge_branches(before, branch_ends, branch_scopes, statement, state)
+        last = statement.body[-1]
+        raises = isinstance(last, cpa.OpaqueStmt) and last.always_raises  # For example, an ``assert`` statement
+        if raises or (branch_scopes[0].children and isinstance(branch_scopes[0].children[-1], _EXITS)):
+            branch_facts.assume_false_from_here(condition, state)
     except UnsupportedFeatureError as reason:
         state.emitter.rollback(mark)
         state.context.restore(before)
@@ -82,14 +93,18 @@ def _lower_if_chain(
     branch_scopes: list[tn.ScheduleTreeScope | None] = []
     branch_ends: list[BindingSnapshot] = []
 
-    def _lower_branch(scope: tn.ScheduleTreeScope, body: list[ast.stmt]) -> None:
-        with state.emitter.scope(scope):
+    previous_conditions: list[ast.expr] = []
+
+    def _lower_branch(scope: tn.ScheduleTreeScope, body: list[ast.stmt], condition: ast.expr | None = None) -> None:
+        with state.emitter.scope(scope), branch_facts.assume(condition, previous_conditions, body, state):
             state.lower_body(body)
+        if condition is not None:
+            previous_conditions.append(condition)
         branch_scopes.append(scope)
         branch_ends.append(state.context.snapshot())
         state.context.restore(before)
 
-    _lower_branch(tn.IfScope(condition=CodeBlock(astutils.unparse(condition)), children=[]), statement.body)
+    _lower_branch(tn.IfScope(condition=CodeBlock(astutils.unparse(condition)), children=[]), statement.body, condition)
 
     orelse = statement.orelse
     while len(orelse) == 1 and isinstance(orelse[0], ast.If) and _python_object_in(orelse[0].test, state) is None:
@@ -97,7 +112,8 @@ def _lower_if_chain(
         if isinstance(condition, ast.Constant):
             orelse = orelse[0].body if condition.value else orelse[0].orelse
             continue
-        _lower_branch(tn.ElifScope(condition=CodeBlock(astutils.unparse(condition)), children=[]), orelse[0].body)
+        scope = tn.ElifScope(condition=CodeBlock(astutils.unparse(condition)), children=[])
+        _lower_branch(scope, orelse[0].body, condition)
         orelse = orelse[0].orelse
 
     if orelse:
@@ -126,27 +142,33 @@ def _lower_condition(statement: ast.If, state: LoweringState) -> ast.expr:
     callback that returns its truth value precedes the branch.
     """
 
-    test = statement.test
-    python_object = _python_object_in(test, state)
-    if python_object is not None:
-        name = state.context.fresh_name("__condition")
-        value = ast.Call(func=ast.Name(id="bool", ctx=ast.Load()), args=[test], keywords=[])
-        evaluation = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value)
-        evaluation.annotation = ast.Constant(value=dtypes.bool)
-        ast.fix_missing_locations(ast.copy_location(evaluation, statement))
-        reason = f'the type of "{state.context.describe_expression(python_object)}" is not known'
-        fallback.fallback_to_callback(evaluation, state, reason, "pyobject-propagation")
-        test = ast.copy_location(ast.Name(id=name, ctx=ast.Load()), test)
-    return _resolve_condition(test, state)
+    return _resolve_condition(_convert_python_object(statement.test, "bool", dtypes.bool, state), state)
+
+
+def _convert_python_object(value: ast.expr, function: str, dtype: dtypes.typeclass, state: LoweringState) -> ast.expr:
+    """
+    If only the interpreter can evaluate an expression, emits a callback that converts the result with a function of
+    Python, and returns the name of the result. Otherwise, returns the expression.
+    """
+    python_object = _python_object_in(value, state)
+    if python_object is None:
+        return value
+    name = state.context.fresh_name(f"__{function}")
+    call = ast.Call(func=ast.Name(id=function, ctx=ast.Load()), args=[value], keywords=[])
+    evaluation = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=call)
+    evaluation.annotation = ast.Constant(value=dtype)
+    ast.fix_missing_locations(ast.copy_location(evaluation, value))
+    reason = f'the type of "{state.context.describe_expression(python_object)}" is not known'
+    fallback.fallback_to_callback(evaluation, state, reason, "pyobject-propagation")
+    return ast.copy_location(ast.Name(id=name, ctx=ast.Load()), value)
 
 
 def _resolve_condition(test: ast.expr, state: LoweringState) -> ast.expr:
     """Replaces the names in a condition, and evaluates what is known at compile time."""
     test = elementwise.replace_boolean_inversion(test, state)
     test = _fold_symbolic_temporaries(test, state, keep_fractions=True)
-    test = resolve_condition_names(
-        _fold_process_grid_validity(normalize.fold_known_comparisons(test, state), state), state
-    )
+    test = normalize.materialize_process_grid_comparisons(normalize.fold_known_comparisons(test, state), state)
+    test = resolve_condition_names(test, state)
     _check_names(test, state)
     return test
 
@@ -166,41 +188,6 @@ def _check_names(expression: ast.expr, state: LoweringState) -> None:
         raise DaceSyntaxError(None, node, f'Name "{node.id}" is not defined')
 
 
-def _is_process_grid(node: ast.expr, state: LoweringState) -> bool:
-    """Whether a name is bound to a process-grid handle."""
-    if not isinstance(node, ast.Name):
-        return False
-    binding = state.context.bindings.get(node.id)
-    if binding is None or binding.kind != "container" or binding.container is None:
-        return False
-    return isinstance(state.context.containers.get(binding.container), data.ProcessGrid)
-
-
-def _fold_process_grid_validity(node: ast.expr, state: LoweringState) -> ast.expr:
-    """
-    Replaces comparisons of a process grid with ``MPI.COMM_NULL`` by the result for a valid grid.
-
-    A process grid is not data that generated code can compare. The branch therefore also runs on ranks outside of the
-    grid, where the code for distributed arrays does nothing, as it checks ``<grid>_valid`` itself.
-
-    :param node: The canonical condition.
-    :param state: The lowering state.
-    :return: The converted copy of the condition.
-    """
-
-    class _Folder(ast.NodeTransformer):
-        def visit_Compare(self, compare_node: ast.Compare) -> ast.AST:
-            if len(compare_node.ops) != 1 or not isinstance(compare_node.ops[0], (ast.Eq, ast.NotEq)):
-                return self.generic_visit(compare_node)
-            operands = (compare_node.left, compare_node.comparators[0])
-            names_null = any(isinstance(operand, ast.Attribute) and operand.attr == "COMM_NULL" for operand in operands)
-            if not names_null or not any(_is_process_grid(operand, state) for operand in operands):
-                return self.generic_visit(compare_node)
-            return ast.copy_location(ast.Constant(value=isinstance(compare_node.ops[0], ast.NotEq)), compare_node)
-
-    return ast.fix_missing_locations(_Folder().visit(astutils.copy_tree(node)))
-
-
 @rule(ast.While)
 def lower_while(statement: ast.While, state: LoweringState) -> None:
     _lower_loop(statement, lambda s: _lower_while_loop(statement, s), state, set())
@@ -209,6 +196,9 @@ def lower_while(statement: ast.While, state: LoweringState) -> None:
 @rule(ast.For)
 def lower_for(statement: ast.For, state: LoweringState) -> None:
     if cpa.is_range_iterator(statement.iter, state.context.globals):
+        statement.iter.args = [
+            _convert_python_object(argument, "int", dtypes.int64, state) for argument in statement.iter.args
+        ]
         # The loop variable keeps its value after a loop, and is assigned in every iteration
         _lower_loop(statement, lambda s: _lower_range_loop(statement, s), state, {statement.target.id})
     elif cpa.is_dace_map_iterator(statement.iter, state.context.globals):
@@ -294,7 +284,13 @@ def _lower_range_loop(statement: ast.For, state: LoweringState) -> None:
         update_expr=f"{loop_variable} = {loop_variable} + {step}",
     )
     bounds = _iteration_bounds(start, f"({stop}) {'-' if comparator == '<' else '+'} 1", step, state)
-    with state.emitter.scope(tn.ForScope(loop=loop, children=[])), _active_symbols({loop_variable: bounds}, state):
+    # Iterations only exist if the range is not empty
+    is_not_empty = ast.parse(f"({start}) {comparator} ({stop})", mode="eval").body
+    with (
+        state.emitter.scope(tn.ForScope(loop=loop, children=[])),
+        _active_symbols({loop_variable: bounds}, state),
+        branch_facts.assume(is_not_empty, [], statement.body, state),
+    ):
         loop_carried.lower_loop_body(statement.body, state)
 
 
@@ -315,9 +311,11 @@ def _iteration_bounds(
     The lowest and highest value of a loop variable or map parameter, to find out which indices are never negative. A
     bound is None if it is not known, for example because it is computed at run time.
     """
-    if not Config.get_bool("frontend", "runtime_negative_indices"):
-        return None, None
-    first, last, step = (symbolic.pystr_to_symbolic(each) for each in (first, last, step))
+    # The symbols of the context have the signs that the program declares
+    first, last, step = (
+        symbolic.replace_symbols(symbolic.pystr_to_symbolic(each), state.context.symbols)
+        for each in (first, last, step)
+    )
     if step.is_negative:
         first, last = last, first
     elif not step.is_positive:
@@ -467,7 +465,7 @@ def _fold_symbolic_temporaries(node: ast.expr, state: LoweringState, keep_fracti
             try:
                 # ``str`` would print functions that are not valid Python, such as ``__int_floor(S1, 2)`` for
                 # ``S1 // 2``
-                return symbolic_ast(value)
+                return astutils.symbolic_ast(value)
             except SyntaxError:
                 return name_node
 
