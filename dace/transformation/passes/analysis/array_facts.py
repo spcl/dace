@@ -2472,6 +2472,8 @@ def fact_axioms(facts: Iterable[Fact], arrays: dict[str, Any], terms: list[Any],
                 if fact.is_distinct(DistinctGroup.ALL):
                     premise = x != y if fact.sentinel is None else z.And(x != y, ax != fact.sentinel)
                     axioms.append(z.Implies(premise, ax != ay))
+                elif fact.is_distinct(DistinctGroup.SPAN):
+                    axioms.append(z.Implies(z.And(lo <= x, x < y, y <= hi), ax != ay))
                 elif fact.kind is FactKind.ORDER:
                     span = width if fact.element is None else smt_dependence.segment_width(fact, x, sym_cache, arrays)
                     if span is None:

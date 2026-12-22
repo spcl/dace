@@ -67,6 +67,7 @@ from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints 
     AssumeSymbolConstraints,
     declare_nonnegative_symbols,
 )
+from dace.transformation.passes.canonicalize.premises.declare_map_premises import DeclareMapPremises
 from dace.transformation.passes.canonicalize.prune_and_inline_nested_sdfgs import PruneAndInlineNestedSDFGs
 from dace.transformation.passes.canonicalize.reduce_absorbs_init import ReduceAbsorbsInit
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import RedundantOrderingEdgeElimination
@@ -470,6 +471,8 @@ def ingest(target: str) -> Stages:
         # Pure maps from the start so normalization sees maps, not opaque library nodes.
         (INGEST, ExpandIndexRemaps()),
         (INGEST, SimplifyPass(pass_options=CANON_SIMPLIFY_OPTIONS)),
+        # A parallel map promises that its iterations store apart; the loop it lowers to is proven from that promise.
+        (INGEST, DeclareMapPremises()),
         # Constant table before fusion moves its fill into a loop.
         (INGEST, ConstantTables(expand=False)),
         # Scalar constants read as literals for folding and index tests.

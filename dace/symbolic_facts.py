@@ -115,6 +115,8 @@ class DistinctGroup(enum.Enum):
     #: the pairs ``(A[x], segments[x])`` are distinct (a COO list after ``sum_duplicates``, a mesh edge list): a store
     #: into ``C[A[x], B[x]]`` meets no other iteration's.
     COLOR = enum.auto()
+    #: The entries at the positions ``lo <= x <= hi`` (what a parallel map that covers part of the container declares).
+    SPAN = enum.auto()
 
 
 #: The fields a premise of each kind, or of each distinct group, cannot do without; the others default to the whole
@@ -122,6 +124,7 @@ class DistinctGroup(enum.Enum):
 REQUIRED_FIELDS: dict[PremiseKind | DistinctGroup, tuple[str, ...]] = {
     DistinctGroup.SEGMENT: ("segments",),
     DistinctGroup.COLOR: ("segments",),
+    DistinctGroup.SPAN: ("lo", "hi"),
     PremiseKind.LEVEL_SCHEDULE: ("segments",),
     PremiseKind.HERMITIAN: ("partners", "grid"),
 }
@@ -243,6 +246,8 @@ class Premise:
                 return f"{array} injective within each segment of {self.segments}"
             if self.group is DistinctGroup.COLOR:
                 return f"{array} injective within each color of {self.segments}"
+            if self.group is DistinctGroup.SPAN:
+                return f"{array} injective on [{self.lo}, {self.hi}]"
             values = f" with values in [{self.lo}, {self.hi}]" if self.lo is not None else ""
             off = f" apart from {self.sentinel}" if self.sentinel is not None else ""
             return f"{array} injective{off}{values}"
