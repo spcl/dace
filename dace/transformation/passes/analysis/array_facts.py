@@ -332,8 +332,15 @@ def outer_element(outer: SDFGState, node: nodes.NestedSDFG, load: Any, mapping: 
 def constant_element(chain: list[ControlFlowBlock], state: SDFGState, name: str) -> Any | None:
     """The integer the single-element transient ``name`` holds once ``state`` runs: its one store in the SDFG writes
     that constant, in ``state``, in a state of ``chain``, which runs before it on every path, or before a loop around
-    ``state``."""
+    ``state``. An input of a nested SDFG nothing in it writes holds what the caller's container holds there."""
     desc = state.sdfg.arrays.get(name)
+    node = state.sdfg.parent_nsdfg_node
+    if desc is not None and not desc.transient and node is not None and not writes(state.sdfg, name):
+        outer = state.sdfg.parent
+        inputs = [edge for edge in outer.in_edges(node) if edge.dst_conn == name and not edge.data.is_empty()]
+        if len(inputs) != 1 or name in node.out_connectors:
+            return None
+        return constant_element(preceding_chain(outer)[0], outer, inputs[0].data.data)
     if desc is None or not desc.transient or desc.total_size != 1:
         return None
     edges = write_edges(state.sdfg, name)

@@ -147,6 +147,14 @@ def test_a_copy_stores_the_element_its_memlet_names_on_the_target():
     assert (str(store.index), store.source) == ("j + 1", "total")
 
 
+# Reproducer: a hoisted constant handed to a loop's body was an unknown value inside it (QE vexx ijh)
+def test_a_constant_handed_to_a_nested_sdfg_is_known_inside_it():
+    _, state = counted_in_a_body("s + Max(0, m)")
+    body = next(node.sdfg for node in state.nodes() if isinstance(node, dace.nodes.NestedSDFG))
+    assert array_facts.constant_element([], body.start_state, "step") == 1
+    assert array_facts.constant_element([], body.start_state, "nh") is None
+
+
 # Reproducer: the fact took the widths past the ones the loop stores for its closed form too
 def test_a_scan_of_more_widths_than_are_stored_is_no_fact():
     for summed, known in (("n", True), ("NH", False)):
@@ -163,4 +171,5 @@ if __name__ == "__main__":
     test_widths_of_a_symbol_reassigned_before_the_scan_are_no_fact()
     test_a_connector_of_the_containers_shape_is_read_at_the_containers_index()
     test_a_copy_stores_the_element_its_memlet_names_on_the_target()
+    test_a_constant_handed_to_a_nested_sdfg_is_known_inside_it()
     test_a_scan_of_more_widths_than_are_stored_is_no_fact()
