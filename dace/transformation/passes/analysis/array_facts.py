@@ -264,9 +264,11 @@ def stored(state: SDFGState, edge: Any, reads: bool = False) -> tuple[Any, str |
             for conn, m in feeds.items()
         }
         return symbolic.replace_symbols(symbolic.pystr_to_symbolic(text), loads), None
-    if len(node.in_connectors) != 1 or text != next(iter(node.in_connectors)):
+    conn = next(iter(node.in_connectors))
+    # ``0 + x``, what a lift leaves of a sum that starts at 0, stores ``x`` too
+    if len(node.in_connectors) != 1 or symbolic.pystr_to_symbolic(text) != symbolic.symbol(conn):
         return None
-    sources = [e for e in state.in_edges(node) if e.dst_conn == text]
+    sources = [e for e in state.in_edges(node) if e.dst_conn == conn]
     if len(sources) != 1 or sources[0].data.subset.num_elements() != 1:
         return None
     return None, sources[0].data.data
@@ -438,6 +440,13 @@ def constant_element(chain: list[ControlFlowBlock], state: SDFGState, name: str)
         return None
     what = stored(*edges[0])
     return what[0] if what is not None and what[0] is not None and what[0].is_Integer else None
+
+
+def with_constants(value: Any, chain: list[ControlFlowBlock], state: SDFGState) -> Any:
+    """``value`` with each read of a container that holds one constant when ``state`` runs
+    (:func:`constant_element`) replaced by it."""
+    found = {load: constant_element(chain, state, str(load.args[0])) for load in value.atoms(symbolic.Subscript)}
+    return value.xreplace({load: constant for load, constant in found.items() if constant is not None})
 
 
 def iteration_store(block: ControlFlowBlock, name: str, reads: bool = False) -> Store | None:
@@ -713,7 +722,7 @@ def loop_accumulator_width(loop: LoopRegion, acc: str, assigned: Counter) -> Any
     ``acc = acc + w``, or a state store of ``acc + w`` through staged one-element transients."""
     edges = [e for e in loop.all_interstate_edges() if acc in e.data.assignments]
     if edges:
-        if assigned[acc] != 1 or writes(loop, acc) or edges[0] not in loop.edges():
+        if assigned[acc] != 1 or acc in loop.sdfg.arrays or edges[0] not in loop.edges():
             return None
         value = symbolic.pystr_to_symbolic(edges[0].data.assignments[acc])
     else:
@@ -935,12 +944,7 @@ def scan_segments(
             return None
         store = store._replace(value=value)
     # A step an iteration starts from may be one constant hoisted out of the loop
-    constants = {
-        load: constant
-        for load in store.value.atoms(symbolic.Subscript)
-        if (constant := constant_element(chain, state, str(load.args[0]))) is not None
-    }
-    store = store._replace(value=store.value.xreplace(constants))
+    store = store._replace(value=with_constants(store.value, chain, state))
     # A width reads only containers nothing in the SDFG writes, so it means the same wherever the fact is used
     loads = {str(load.args[0]) for load in store.value.atoms(symbolic.Subscript)}
     sdfg = state.sdfg
@@ -1206,6 +1210,10 @@ def segments_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> sy
         return None
     block = writers[0]
     store = iteration_store(block, name)
+    if store is None and (store := iteration_store(block, name, reads=True)) is not None and store.value is not None:
+        # The sum may start at a constant a scalar holds (``offs[i] = W * i + pos``, a lifted running sum)
+        start = with_constants(store.value, chain, write_edges(block, name)[0][0])
+        store = None if start.atoms(symbolic.Subscript) else store._replace(value=start)
     if store is None or not store.once or store.bounds[2] != 1:
         return None
     assigned = assigned_in(block) if isinstance(block, LoopRegion) else Counter()
