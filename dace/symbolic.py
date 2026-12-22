@@ -2179,6 +2179,11 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
     def _unary_minus(a):
         return _SerializedSymbolicParser._negate(a)
 
+    @staticmethod
+    def _piecewise(*branches):
+        # Each branch is an ``(expression, condition)`` tuple, which SymPy converts to its own pair type
+        return sympy.Piecewise(*branches, evaluate=False)
+
     _binops = {
         ast.Add: _binop_add,
         ast.Sub: _binop_sub,
@@ -2187,6 +2192,9 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         ast.Pow: _binop_pow,
         ast.Mod: _binop_mod,
         ast.FloorDiv: lambda a, b: _construct_function_uncached(py_floor, a, b),
+        # SymPy prints logical And/Or as ``&`` and ``|``; bitwise operations are serialized as function calls
+        ast.BitAnd: sympy.And,
+        ast.BitOr: sympy.Or,
     }
     _unaryops = {
         ast.UAdd: lambda a: +a,
@@ -2230,6 +2238,9 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         "int_ceil": int_ceil,
         "ipow": ipow,
         "IfExpr": IfExpr,
+        "Sum": sympy.Sum,
+        "Product": sympy.Product,
+        "Piecewise": _piecewise,
         **MODULO_FUNCTIONS,
         "Attr": Attr,
         "BitwiseAnd": bitwise_and,
@@ -2285,6 +2296,10 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         if isinstance(node.value, complex):
             return TypedConstant(node.value, dtypes.complex128)
         raise TypeError(f"Unsupported literal {node.value!r}")
+
+    def visit_Tuple(self, node):
+        # Limits of a Sum/Product or a branch of a Piecewise
+        return sympy.Tuple(*(self.visit(element) for element in node.elts))
 
     def visit_UnaryOp(self, node):
         return self._unaryops[type(node.op)](self.visit(node.operand))
