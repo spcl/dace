@@ -27,7 +27,7 @@ from dace.transformation.estimator.enumeration import GreedyEnumerator
 from dace.transformation.interstate import LoopToMap
 
 # Transformations
-from dace.transformation.passes import FullMapFusion
+from dace.transformation.passes import FlattenMaps, FullMapFusion
 from dace.transformation.subgraph import helpers as xfsh
 from dace.transformation.subgraph.composite import CompositeFusion
 
@@ -619,6 +619,7 @@ def auto_optimize(
         * Collapse all maps to parallelize across all dimensions
         * Set all library nodes to expand to ``fast`` expansion, which calls
           the fastest library on the target device
+        * Merge map dimensions that traverse memory contiguously
 
     :param sdfg: The SDFG to optimize.
     :param device: the device to optimize for.
@@ -691,6 +692,11 @@ def auto_optimize(
     infer_types.infer_connector_types(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
     sdfg.expand_library_nodes()
+
+    # Merge contiguously traversed map dimensions, including those of expanded library nodes
+    FlattenMaps().apply_pass(sdfg, {})
+    if validate_all:
+        sdfg.validate()
 
     # TODO(later): Safe vectorization
 
