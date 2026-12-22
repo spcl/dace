@@ -31,6 +31,7 @@ from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
+from dace.sdfg.analysis.injectivity import wrapped_write_is_injective
 from dace.sdfg.propagation import align_memlet, propagate_memlet, propagate_subset
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.sdfg import interstate_bound_names, scope_bound_names
@@ -980,6 +981,22 @@ def write_guard(state: SDFGState, loop: Any, itersym: sp.Symbol, varying: set[st
     return symbolic.pystr_to_symbolic(" and ".join(f"({c})" for c in kept)) if kept else sp.true
 
 
+def cyclic_shift_write(
+    subset: subsets.Subset, itervar: str, swept: tuple[Any, Any, Any], varying: set[str], sdfg: SDFG, name: str
+) -> bool:
+    """Whether a dimension of ``subset`` is ``(i + off) mod M`` over at most ``M`` values of ``i``, so no two
+    iterations write one element. Asked before z3, whose answer to this product of unknowns hangs on its budget."""
+    if varying & {str(s) for s in subset.free_symbols}:
+        return False
+    start, end, step = (sp.sympify(bound) for bound in swept)
+    direction = step_direction(step, symbolic.Facts.none())
+    if direction is None:
+        return False
+    low, high = (start, end) if direction > 0 else (end, start)
+    dims = subsets.Range(subset.ndrange())
+    return wrapped_write_is_injective(dims, itervar, (low, high, step), sdfg.arrays[name], symbolic.Facts.none())
+
+
 def write_refusal(
     sdfg: SDFG,
     state: SDFGState,
@@ -1038,6 +1055,8 @@ def write_refusal(
             ]
             if dst_subset and 0 < len(moving) < dst_subset.dims():
                 dst_subset = subsets.Range(moving)
+            if dst_subset and cyclic_shift_write(dst_subset, itersym.name, (start, end, step), varying, sdfg, dn.data):
+                return None
             with canon_stats.timed("z3", sdfg):
                 # A branch-unique write also requires the loop not to read the container elsewhere.
                 lone = lift is not None and dn.data not in lift.loop.read_and_write_sets()[0]

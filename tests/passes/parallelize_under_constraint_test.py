@@ -7,10 +7,11 @@ A symbolic-stride write is data-parallel iff its stride coefficient is nonzero. 
 pass replaces the loop with a two-way conditional: true branch (guard ``coeff != 0``)
 = loop lifted to a plain WCR-free Map, else branch = original sequential loop -- a
 violating value still computes on the fallback, never a trap. Two write shapes qualify:
-an in-place update that is no reduction (``a[i*inc] = 0.5 * a[i*inc] + b[i]``) and the injective store
+an in-place update (``a[i*inc] = 0.5 * a[i*inc] + b[i]``) and the injective store
 (``dst[i*S] = src[i]*scale``, TSVC-2.5 ``ext_strided_store_ssym``). A loop-carried
-recurrence (array read at a *different* subset) is excluded, and a sum (TSVC ``s171``,
-``a[i*inc] = a[i*inc] + b[i]``) needs no condition: its WCR map is right for every stride.
+recurrence (array read at a *different* subset) is excluded. A sum (TSVC ``s171``,
+``a[i*inc] = a[i*inc] + b[i]``) takes the same condition, with a reduction on the other arm: its atomic map is right for
+every stride but several times slower than the plain map.
 """
 
 import os
@@ -24,6 +25,7 @@ import numpy as np
 
 import dace
 from dace import Memlet
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -138,19 +140,17 @@ def test_value_preserving_scaled_update_at_every_stride():
         assert np.allclose(got, exp), f"value mismatch at inc={inc}"
 
 
-def test_a_strided_sum_is_one_wcr_map_without_a_condition():
+def test_a_strided_sum_is_versioned_on_its_stride():
     sdfg = affine_stride_rmw.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
-    assert not [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ConditionalBlock)]
-    assert has_map(sdfg) and not sequential_loops(sdfg)
-    writes = [
-        e
-        for n, state in sdfg.all_nodes_recursive()
-        if isinstance(n, nodes.AccessNode) and n.data == "a"
-        for e in state.in_edges(n)
-        if not e.data.is_empty()
-    ]
-    assert writes and all(e.data.wcr is not None for e in writes), "without the WCR the map is a race at inc == 0"
+
+    cond, par_region, else_region = specialize_conditional(sdfg)
+    assert "inc" in cond and "!= 0" in cond, f"true branch must be guarded by inc != 0: {cond!r}"
+    assert has_map(par_region), "the inc != 0 branch must be the loop lifted to a Map"
+    assert all(e.data.wcr is None for s in par_region.states() for e in s.edges()), "a plain map vectorizes"
+    reduces = [n for n, parent in else_region.all_nodes_recursive() if isinstance(n, Reduce)]
+    assert reduces, "the inc == 0 branch of a sum is a parallel Reduce"
+    assert not sequential_loops(sdfg)
 
 
 def test_value_preserving_under_zero_stride_reduction():
@@ -277,8 +277,8 @@ def test_value_preserving_symbolic_stride_store():
 
 
 def test_guarded_region_counts_as_parallel():
-    """The ``if cond: par else: seq`` guard pins its fallback loop, and a sum needs no guard, so neither leaves a
-    sequential loop that is not pinned."""
+    """The ``if cond: par else: seq`` guard pins its fallback loop, and the fallback of a sum is a reduction, so
+    neither leaves a sequential loop that is not pinned."""
     store_sdfg = symbolic_stride_store.to_sdfg(simplify=True)
     canonicalize(store_sdfg, validate=True)
     store_loops = sequential_loops(store_sdfg)
@@ -288,7 +288,7 @@ def test_guarded_region_counts_as_parallel():
 
     rmw_sdfg = affine_stride_rmw.to_sdfg(simplify=True)
     canonicalize(rmw_sdfg, validate=True)
-    assert not sequential_loops(rmw_sdfg), "s171 is one map for every stride"
+    assert not sequential_loops(rmw_sdfg), "s171 is a map or a reduction for every stride"
     assert has_map(rmw_sdfg)
 
 
