@@ -1,5 +1,4 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains functionality to perform find-and-replace of symbols in SDFGs."""
 
 import ast
@@ -120,18 +119,6 @@ def _replsym(symlist, symrepl):
     return symlist
 
 
-def replace_memlet_symbols(memlet: "dace.Memlet", repl: dict[str, str], symrepl: dict) -> None:
-    """Replaces the symbols of ``memlet``'s subsets and volume; the container it names stays."""
-    if memlet.subset is not None and repl.keys() & memlet.subset.free_symbols:
-        memlet.subset = _replsym(memlet.subset, symrepl)
-    if memlet.other_subset is not None and repl.keys() & memlet.other_subset.free_symbols:
-        memlet.other_subset = _replsym(memlet.other_subset, symrepl)
-    # By name, like the subsets above: symbol identity includes the dtype, and the keys are minted
-    # from bare names, so an intersection of instances would miss the very symbols to replace.
-    if repl.keys() & set(map(str, memlet.volume.free_symbols)):
-        memlet.volume = _replsym(memlet.volume, symrepl)
-
-
 def symbolic_replacements(repl: dict[str, Any], symbols: dict[str, "dace.dtypes.typeclass"]) -> dict:
     """``repl`` as symbolic expressions, each name taking its dtype from ``symbols`` (its declaring SDFG)."""
     if not repl:
@@ -217,7 +204,14 @@ def replace_dict(
     for edge in subgraph.edges():
         if edge.data.data in repl:
             edge.data.data = str(repl[edge.data.data])
-        replace_memlet_symbols(edge.data, repl, symrepl)
+        if edge.data.subset is not None and repl.keys() & edge.data.subset.free_symbols:
+            edge.data.subset = _replsym(edge.data.subset, symrepl)
+        if edge.data.other_subset is not None and repl.keys() & edge.data.other_subset.free_symbols:
+            edge.data.other_subset = _replsym(edge.data.other_subset, symrepl)
+        # By name, like the subsets above: symbol identity includes the dtype, and the keys are minted
+        # from bare names, so an intersection of instances would miss the very symbols to replace.
+        if repl.keys() & set(map(str, edge.data.volume.free_symbols)):
+            edge.data.volume = _replsym(edge.data.volume, symrepl)
 
 
 def replace(subgraph: "StateSubgraphView", name: str, new_name: str):

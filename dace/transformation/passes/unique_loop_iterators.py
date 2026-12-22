@@ -15,15 +15,10 @@ from collections import Counter
 from ordered_set import OrderedSet
 
 import dace
-from dace import dtypes, nodes, properties, symbolic
-from dace.sdfg.replace import (
-    replace_in_codeblock,
-    replace_memlet_symbols,
-    replace_properties_dict,
-    symbolic_replacements,
-)
+from dace import dtypes, nodes, symbolic
+from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import ControlFlowBlockReachability, loop_analysis
 from dace.transformation.passes.iteration_domain import executed_trip_count
@@ -173,142 +168,47 @@ def loop_name_conflicts(
     return any(not symbol_aliases_loop(loop, sd, old) for sd in symbol_sites.get(old, ()))
 
 
+def rename_shadowing_maps(loop: LoopRegion, old: str, taken: set[str]) -> None:
+    """Give every map in ``loop`` whose parameter shadows the iterator ``old`` a name of its own, so that renaming the
+    iterator does not take the parameter along."""
+    for state in loop.states():
+        for entry in [n for n in state.nodes() if isinstance(n, nodes.MapEntry) and old in n.map.params]:
+            state.scope_subgraph(entry).replace_dict({old: fresh_loop_name(old, taken)})
+
+
 def rename_iterator(cfg: ControlFlowRegion, old: str, new: str) -> None:
     """Rename ``old`` to ``new`` in ``cfg``, the descriptors its states access and the nested SDFGs importing it."""
     rename_iterators(cfg, {old: new})
-
-
-def scope_entry_bindings(entry: nodes.EntryNode) -> set[str]:
-    """The names a map or consume entry binds in its scope."""
-    if isinstance(entry, nodes.MapEntry):
-        return {*entry.map.params, *(c for c in entry.in_connectors if not c.startswith("IN_"))}
-    if isinstance(entry, nodes.ConsumeEntry):
-        return {entry.consume.pe_index, *(c for c in entry.in_connectors if not c.startswith("IN_"))}
-    return set()
-
-
-def replace_node_properties(node: nodes.Node, repl: dict[str, str], symrepl: dict, sdfg: dace.SDFG) -> None:
-    """Replace symbolic uses in ``node`` without renaming a data container or a scope parameter it binds."""
-    if not repl or isinstance(node, nodes.AccessNode):
-        return
-    saved_data = [
-        (propclass.attr_name, propval)
-        for propclass, propval in node.properties()
-        if isinstance(propclass, properties.DataProperty)
-    ]
-    params = list(node.map.params) if isinstance(node, (nodes.MapEntry, nodes.MapExit)) else None
-    replace_properties_dict(node, repl, symrepl, sdfg)
-    for attr, val in saved_data:
-        setattr(node, attr, val)
-    if params is not None and list(node.map.params) != params:
-        node.map.params = params
-
-
-def replace_state(state: SDFGState, repl: dict[str, str], symrepl: dict, sdfg: dace.SDFG, shadowed: set[str]) -> None:
-    """Replace symbolic uses in one state, skipping scopes that bind a replaced name themselves."""
-    scope = state.scope_dict()
-    hidden_by_node: dict[nodes.Node, set[str]] = {}
-
-    def hidden(node: nodes.Node) -> set[str]:
-        if node not in hidden_by_node:
-            names = set(shadowed)
-            parent = scope.get(node)
-            while parent is not None:
-                names.update(scope_entry_bindings(parent))
-                parent = scope.get(parent)
-            hidden_by_node[node] = names
-        return hidden_by_node[node]
-
-    for node in state.nodes():
-        names = hidden(node)
-        active = {old: new for old, new in repl.items() if old not in names}
-        if active:
-            active_sym = {key: value for key, value in symrepl.items() if str(key) not in names}
-            replace_node_properties(node, active, active_sym, sdfg)
-    for edge in state.edges():
-        names = hidden(edge.src) | hidden(edge.dst)
-        active = {old: new for old, new in repl.items() if old not in names}
-        if active:
-            active_sym = {key: value for key, value in symrepl.items() if str(key) not in names}
-            replace_memlet_symbols(edge.data, active, active_sym)
-
-
-def replace_region(
-    region: ControlFlowRegion,
-    repl: dict[str, str],
-    symrepl: dict,
-    sdfg: dace.SDFG,
-    target: LoopRegion | None,
-    shadowed: set[str],
-) -> None:
-    """Replace symbolic uses in ``region`` and below; the target loop's iterator is the binding being renamed."""
-    active = {old: new for old, new in repl.items() if old not in shadowed}
-    active_sym = {key: value for key, value in symrepl.items() if str(key) not in shadowed}
-    if isinstance(region, LoopRegion):
-        if region is target:
-            if region.loop_variable in repl:
-                region.loop_variable = str(repl[region.loop_variable])
-            if active:
-                replace_properties_dict(region, active, active_sym, sdfg)
-        else:
-            shadowed = shadowed | ({region.loop_variable} if region.loop_variable else set())
-            active = {old: new for old, new in repl.items() if old not in shadowed}
-            active_sym = {key: value for key, value in symrepl.items() if str(key) not in shadowed}
-            if active:
-                replace_properties_dict(region, active, active_sym, sdfg)
-    elif isinstance(region, ConditionalBlock):
-        for condition, _ in region.branches:
-            if condition is not None and active:
-                replace_in_codeblock(condition, active)
-    for edge in region.edges():
-        if active:
-            edge.data.replace_dict(active, replace_keys=True)
-    for block in region.nodes():
-        if isinstance(block, SDFGState):
-            replace_state(block, repl, symrepl, sdfg, shadowed)
-        elif isinstance(block, ControlFlowRegion):
-            replace_region(block, repl, symrepl, sdfg, target, shadowed)
 
 
 def rename_iterators(cfg: ControlFlowRegion, repl: dict[str, str]) -> None:
     """:func:`rename_iterator` for several names at once: one walk of ``cfg`` instead of one per name. The names must
     be distinct iterators of ``cfg``'s tree (no loop rebinding another's name), as after :class:`UniqueLoopIterators`.
     """
-    if not repl:
-        return
-    owner = cfg if isinstance(cfg, dace.SDFG) else cfg.sdfg
-    symrepl = symbolic_replacements(repl, owner.symbols)
-    target = cfg if isinstance(cfg, LoopRegion) else None
-    if isinstance(cfg, dace.SDFG):
-        renames = {old: new for old, new in repl.items() if old in cfg.symbols}
-        if renames:
-            sym_by_name = {str(key): value for key, value in symrepl.items()}
-            cfg.symbol_repo.replace(renames, {old: sym_by_name[old] for old in renames}, set(cfg.arrays.keys()))
-        for desc in cfg.arrays.values():
-            if not repl.keys().isdisjoint(str(s) for s in desc.free_symbols):
-                replace_properties_dict(desc, repl, symrepl)
-    replace_region(cfg, repl, symrepl, owner, target, set())
-    # A premise a region inside records (a checked arm's) may name an enclosing iterator
-    scopes = owner.premise_repo.scopes
-    mapping = {old: symbolic.pystr_to_symbolic(new) for old, new in repl.items()}
-    for region in cfg.all_control_flow_regions():
-        if not isinstance(region, (LoopRegion, ControlFlowRegion)):
-            continue
-        premises = scopes.get(region)
-        if premises:
-            scopes[region] = {name: OrderedSet(f.replaced(mapping) for f in facts) for name, facts in premises.items()}
-    if not isinstance(cfg, dace.SDFG):
+    cfg.replace_meta_accesses(repl)
+    cfg.replace_dict(repl)
+    if not isinstance(cfg, dace.SDFG):  # ``SDFG.replace_dict`` renames its own descriptors and the repository's facts
+        # A premise a region inside records (a checked arm's) may name an enclosing iterator
+        scopes = cfg.sdfg.premise_repo.scopes
+        mapping = {old: symbolic.pystr_to_symbolic(new) for old, new in repl.items()}
+        for region in cfg.all_control_flow_regions():
+            if not isinstance(region, (LoopRegion, ControlFlowRegion)):
+                continue
+            premises = scopes.get(region)
+            if premises:
+                scopes[region] = {
+                    name: OrderedSet(f.replaced(mapping) for f in facts) for name, facts in premises.items()
+                }
         accessed = {n.data for state in cfg.states() for n in state.data_nodes()}
         for name in accessed:
             desc = cfg.sdfg.arrays[name]
             if not repl.keys().isdisjoint(str(s) for s in desc.free_symbols):
-                replace_properties_dict(desc, repl, symrepl)
-    cfg.forget_bound_names()
+                replace_properties_dict(desc, repl)
     for state in cfg.states():
         for node in state.nodes():
             if not isinstance(node, nodes.NestedSDFG):
                 continue
-            # The walk renamed the mapped value. A nested SDFG that does not import the iterator under its own
+            # ``replace_dict`` renamed the mapped value. A nested SDFG that does not import the iterator under its own
             # name owns any ``old`` it declares (its own loop's iterator), so it is left alone.
             imported = {old: new for old, new in repl.items() if str(node.symbol_mapping.get(old)) == new}
             for old, new in imported.items():
@@ -390,8 +290,7 @@ class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for inst
     A source name is unique when no other loop, map parameter, symbol, container, constant, assignment or mapped
     symbol in its SDFG or nested SDFGs uses a distinct binding of that name. A C or Python keyword or library name and
     a ``__`` name are suffixed too: the generated code cannot declare them. Suffixed names count from 1 and never start
-    with an underscore. A rename touches the iterator alone, never a container, connector or scope parameter that
-    shares its spelling.
+    with an underscore.
 
     Where a block after a loop reads the original iterator name, that name is assigned the iterator's exit value. We
     follow the DO rule: the exit value is one step past the last iteration, so after ``range(10)`` it is ``10``.
@@ -465,6 +364,7 @@ class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for inst
                 renamed.add(new)
         for loop, old, new in reversed(plan):
             if new != old:
+                rename_shadowing_maps(loop, old, taken)
                 rename_iterator(loop, old, new)
         done = bool(renamed)
         with memoize_facts(sdfg):
