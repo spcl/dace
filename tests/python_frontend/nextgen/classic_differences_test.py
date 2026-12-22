@@ -392,6 +392,11 @@ def comparison_chain(a: F4):
 
 
 @program("Expressions")
+def maximum_with_nan(a: F4):
+    return max(a[0], a[1] * np.nan)
+
+
+@program("Expressions")
 def round_half_to_even(x: dace.float64):
     return round(x + 1)
 

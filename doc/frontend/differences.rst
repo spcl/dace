@@ -57,6 +57,9 @@ The classic frontend compiles the following programs without an error or a warni
    * - ``n[0] or 5``, ``n[0] and n[2]``
      - One of the operands
      - ``True`` or ``False``
+   * - ``max(x, y)`` and ``min(x, y)``, where ``y`` is NaN
+     - ``x``
+     - NaN
    * - ``np.invert(a > 2)``
      - The logical negation
      - The bitwise negation of 0 and 1, which is always true
@@ -72,6 +75,16 @@ The classic frontend compiles the following programs without an error or a warni
    * - An exception in a Python function that the program calls
      - Ends the program with this exception
      - Is printed, and the program continues
+
+
+Updates in maps
+---------------
+
+In the classic frontend, only augmented assignments (``a[0] += b[i]``) are atomic in a map. Other forms of the same
+update, such as ``a[0] = a[0] + b[i]``, ``a[0] = max(a[0], b[i])``, or ``if b[i] > a[0]: a[0] = b[i]``, compile without a
+warning, but lose updates if several iterations run at the same time. The default frontend makes them atomic, and warns
+about updates for which this is not possible (see :ref:`updates-in-maps`). The programs are in
+``tests/python_frontend/nextgen/accumulation_wcr_test.py``.
 
 
 Programs that only the default frontend supports
@@ -102,4 +115,6 @@ What still differs from Python
 - Indices in tasklets that are written in C++ are not changed: ``v[-1]`` is the element before the memory that ``v``
   points to. In Python tasklets, negative indices have the same meaning as elsewhere.
 - Integers have a fixed size, so that large values overflow as they do in NumPy.
+- ``np.maximum(x, y)`` and ``np.minimum(x, y)`` return ``y`` if one of the values is NaN, which avoids another
+  comparison for each element. In NumPy, they return NaN. Updates of a minimum or maximum in a map ignore NaN.
 - :ref:`npsupport_types` lists the differences in the types of results.

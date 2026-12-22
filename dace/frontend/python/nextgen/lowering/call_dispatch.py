@@ -32,10 +32,6 @@ from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.inferred import Inferred
 from dace.frontend.python.nextgen.semantics.values import value_expression
 
-#: Builtin functions of scalars that are also NumPy universal functions, and their number of arguments
-_BUILTIN_ELEMENTWISE = {"min": "minimum", "max": "maximum", "abs": "absolute"}
-_BUILTIN_ELEMENTWISE_ARITY = {"min": 2, "max": 2, "abs": 1}
-
 
 def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, state: LoweringState) -> None:
     """
@@ -238,10 +234,13 @@ def _lower_registry_call(
 
     # Operations on scalars that also have to work in dataflow scopes, where replacements cannot be used
     if target is not None and not call.keywords:
-        builtin_ufunc = _BUILTIN_ELEMENTWISE.get(qualname)
-        if builtin_ufunc is not None and len(call.args) == _BUILTIN_ELEMENTWISE_ARITY[qualname]:
+        if qualname == "abs" and len(call.args) == 1:
             target_access = replacement_calls.target_access(target, inferred, statement, state)
-            elementwise.emit_ufunc(target_access, builtin_ufunc, call.args, statement, state)
+            elementwise.emit_ufunc(target_access, "absolute", call.args, statement, state)
+            return True
+        if qualname in ("min", "max") and len(call.args) > 1:
+            target_access = replacement_calls.target_access(target, inferred, statement, state)
+            elementwise.emit_computation(target_access, _nested_extremum(call), statement, state)
             return True
 
         # Modulo functions with explicit semantics are operators in tasklet code
@@ -288,6 +287,19 @@ def _lower_registry_call(
         return True
 
     return replacement_calls.lower_replacement(target, call, inferred, statement, state)
+
+
+def _nested_extremum(call: ast.Call) -> ast.expr:
+    """
+    Returns the code of ``min`` or ``max`` as calls with two arguments: ``max(c, max(b, a))`` for ``max(a, b, c)``.
+
+    Python returns the first argument unless another one is larger, whereas the C++ functions return the last argument
+    unless another one is larger. This matters for NaN, which is not larger than any other value.
+    """
+    result = call.args[0]
+    for argument in call.args[1:]:
+        result = ast.copy_location(ast.Call(func=call.func, args=[argument, result], keywords=[]), call)
+    return ast.fix_missing_locations(result)
 
 
 def _converter_dtype(qualname: str) -> dtypes.typeclass | None:

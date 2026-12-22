@@ -27,7 +27,7 @@ from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, sdfg_expression
 from dace.frontend.python.nextgen.lowering import call_dispatch, fallback, parse_cache
-from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access
+from dace.frontend.python.nextgen.lowering.access import DataAccess, indirect_index_reads, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, streams
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement, rule
 from dace.frontend.python.nextgen.lowering.rules.returns import always_returns
@@ -38,6 +38,22 @@ from dace.utils import find_new_name, prod
 
 def lower_call_assign(statement: ast.Assign, state: LoweringState) -> None:
     """Lowers ``target = f(args...)``."""
+
+    target = statement.targets[0]
+    if (
+        isinstance(target, ast.Subscript)
+        and indirect_index_reads(target, state)
+        and state.inference.calls.infer_call(statement.value) is not None
+    ):
+        # Only assignments of computed values support an index that depends on data (``x[columns[j]] = f(y)``)
+        name = state.context.fresh_name("__call")
+        for assigned, value in (
+            (ast.Name(id=name, ctx=ast.Store()), statement.value),
+            (target, ast.Name(id=name, ctx=ast.Load())),
+        ):
+            step = ast.copy_location(ast.Assign(targets=[assigned], value=value), statement)
+            lower_statement(ast.fix_missing_locations(step), state)
+        return
 
     call_dispatch.lower_call(statement.targets[0], statement.value, statement, state)
 

@@ -436,6 +436,41 @@ and a write-conflicted memlet:
                 # One output, at index "i,j", write-conflict resolution is summation
                 c >> C(1, lambda a, b: a + b)[i, j]
 
+.. _updates-in-maps:
+
+Updates in Maps
+~~~~~~~~~~~~~~~
+
+The iterations of a map can run at the same time. If several of them update the same element, the update must be atomic.
+The frontend turns the following forms into a write-conflict resolution, where ``T`` is an element or a slice of an
+array, such as ``total[0]`` or ``histogram[bins[i]]``:
+
+- Augmented assignments: ``T += x``, also with ``-``, ``*``, ``/``, ``//``, ``**``, ``<<``, ``>>``, ``|``, ``^``, and
+  ``&``. The operator ``%`` is not included, because its result depends on the order of the iterations.
+- The same updates in other words: ``T = T + x``, ``T = x + T``, or ``T = x + y * z + T - w``. The element can be at any
+  position in a sum, a product, or a chain of ``|``, ``^``, or ``&``.
+- Minimum and maximum: ``T = max(T, x)``, ``T = min(x, T, y)``, ``T = np.maximum(T, x)``, as a branch
+  ``if x > T: T = x``, or as an expression ``T = x if x > T else T``.
+
+The iterations apply the updates in any order, so sums of floating-point numbers can have other rounding errors than in
+Python.
+
+.. code-block:: python
+
+    @dace.program
+    def statistics(values: dace.float64[N], bins: dace.int64[N], sums: dace.float64[K], largest: dace.float64[K]):
+        for i in dace.map[0:N]:
+            sums[bins[i]] += values[i]
+            if values[i] > largest[bins[i]]:
+                largest[bins[i]] = values[i]
+
+All other updates cannot be expressed as a write-conflict resolution, for example ``T = T * x + y``, or a branch that
+also stores the index of the maximum. They cause a warning ("Possible write conflict"), and the result of the program
+depends on which iterations run at the same time. Use a ``for`` loop over a ``range`` instead, or one of the functions
+in the next section. There is no warning if an iteration only reads an element that another one writes, as in
+``a[i] = a[i + 1]``.
+
+
 Atomic Updates
 ~~~~~~~~~~~~~~
 

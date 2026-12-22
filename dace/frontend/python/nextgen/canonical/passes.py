@@ -6,7 +6,8 @@ Canonicalization passes, which reduce a preprocessed Python AST to the Canonical
 :func:`default_passes` fixes the order, which matters:
 
 - :class:`RecognizeExplicitDataflow` runs first, so that no other pass rewrites the bodies of tasklets.
-- :class:`DetectAccumulations` precedes the passes that move the read of ``b`` in ``b = b + x`` out of the statement.
+- :class:`DetectAccumulations` and :class:`NormalizeMapUpdates` precede the passes that move the read of ``b`` in
+  ``b = b + x`` out of the statement.
 - :class:`DesugarStatements` and :class:`NormalizeLoops` leave fewer forms of statements for :class:`ANFTransform`,
   which hoists compound subexpressions into temporaries.
 - :class:`MarkOpaque` wraps whatever is still not canonical, which makes the stage total, and :class:`BatchOpaque`
@@ -17,6 +18,9 @@ import ast
 import builtins
 import copy
 
+import numpy
+
+from dace import dtypes
 from dace.frontend.python import astutils, iterators
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen import provenance
@@ -624,6 +628,7 @@ class DesugarStatements(_BodyTransformer):
     - ``else`` clauses of loops become explicit flags.
     - Docstrings and ``...`` statements are removed, and ``return None`` becomes ``return``.
     - ``del a, b`` becomes ``del a; del b``.
+    - ``b = np.empty(N) @ storage`` becomes ``b = np.empty(N); b = b @ storage``.
     - ``global`` declarations are removed. Programs cannot assign global variables.
     """
 
@@ -669,6 +674,9 @@ class DesugarStatements(_BodyTransformer):
                 unpacked = self._desugar_sequence_unpack(statement)
             if unpacked is not None:
                 return self._transform_body(unpacked)
+            with_storage = self._separate_storage(statement)
+            if with_storage is not None:
+                return self._transform_body(with_storage)
         if isinstance(statement, ast.AugAssign):
             read_target = astutils.as_load(statement.target)
             value = _located(ast.BinOp(left=read_target, op=statement.op, right=statement.value), statement)
@@ -692,6 +700,26 @@ class DesugarStatements(_BodyTransformer):
             if statement.value.value is None:
                 statement.value = None
         return self._recurse(statement)
+
+    def _separate_storage(self, statement: ast.Assign) -> list[ast.stmt] | None:
+        """
+        Rewrites ``b = np.empty(N) @ dace.StorageType.Register`` to ``b = np.empty(N)`` and
+        ``b = b @ dace.StorageType.Register``, so that the array is called ``b`` from the start. Returns None for others.
+        """
+        target, value = statement.targets[0], statement.value
+        if (
+            not isinstance(target, ast.Name)
+            or not isinstance(value, ast.BinOp)
+            or not isinstance(value.op, ast.MatMult)
+        ):
+            return None
+        if not isinstance(value.left, ast.Call):
+            return None
+        if not isinstance(iterators.closure_value(value.right, self.context.global_vars), dtypes.StorageType):
+            return None
+        creation = _located(ast.Assign(targets=[target], value=value.left), statement)
+        value.left = astutils.as_load(target)
+        return [creation, statement]
 
     def _desugar_tuple_swap(self, statement: ast.Assign) -> list[ast.stmt] | None:
         """
@@ -870,6 +898,199 @@ class DetectAccumulations(_BodyTransformer):
                 return statement
 
         return statement
+
+
+class NormalizeMapUpdates(_BodyTransformer):
+    """
+    Rewrites updates in a map that would otherwise not become a conflict resolution.
+
+    Updates of a minimum or maximum become ``T = max(T, x)``:
+
+    - ``if x > T: T = x``, and the same with ``<``, ``>=``, or exchanged operands.
+    - ``T = x if x > T else T`` and ``T = T if T > x else x``.
+    - ``T = max(x, T, y)`` and ``T = max(max(T, x), y)`` become ``T = max(T, max(x, y))``.
+
+    As in Python, a value that is not a number does not replace ``T`` in the first two forms. The pass sets
+    ``accumulation_function`` of the assignment to the name of the function, which lowering needs if the dataflow graph
+    does not show which element is written (``T`` is ``best[bins[i]]``).
+
+    For such elements, and for slices, ``T = x + T - y`` becomes ``T = T + x`` and ``T = T - y``.
+    ``ResolveWriteConflicts`` collects the operands of all other sums in the graph, where their types are known.
+    """
+
+    name = "normalize-map-updates"
+
+    def apply(self, tree: ast.FunctionDef, context) -> ast.FunctionDef:
+        self._in_map = False
+        loop_variables = set().union(
+            *(name_flow(node.target).bound for node in ast.walk(tree) if isinstance(node, ast.For))
+        )
+        self._variables = name_flow(tree.body).bound - loop_variables
+        # The names may refer to something else in the program
+        rebound = name_flow(tree.body).bound | {argument.arg for argument in tree.args.args}
+        self._functions = {
+            function.__name__
+            for function in (min, max)
+            if function.__name__ not in rebound and context.global_vars.get(function.__name__, function) is function
+        }
+        return super().apply(tree, context)
+
+    def transform_statement(self, statement: ast.stmt) -> ast.stmt | list[ast.stmt] | None:
+        if isinstance(statement, CANONICAL_LEAVES):
+            return statement
+        if isinstance(statement, ast.For) and not self._in_map:
+            self._in_map = _is_parallel_loop(statement, self.context.global_vars)
+            result = self._recurse(statement)
+            self._in_map = False
+            return result
+        if self._in_map:
+            if isinstance(statement, ast.If) and len(statement.body) == 1 and len(statement.orelse) <= 1:
+                assignments = [*statement.body, *statement.orelse]
+                if all(isinstance(node, ast.Assign) and len(node.targets) == 1 for node in assignments):
+                    target = assignments[0].targets[0]
+                    otherwise = assignments[-1] if statement.orelse else None
+                    if otherwise is None or _reference_key(otherwise.targets[0]) == _reference_key(target):
+                        orelse = otherwise.value if otherwise is not None else astutils.as_load(target)
+                        update = self._selected(target, statement.test, assignments[0].value, orelse, statement)
+                        return statement if update is None else update
+            elif isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+                target, value = statement.targets[0], statement.value
+                update = None
+                if isinstance(value, ast.IfExp):
+                    update = self._selected(target, value.test, value.body, value.orelse, statement)
+                elif isinstance(value, ast.Call):
+                    update = self._collected(target, value, statement)
+                elif isinstance(value, ast.BinOp) and getattr(statement, "augmented_op", None) is None:
+                    update = self._split(target, value, statement)
+                return statement if update is None else update
+        return self._recurse(statement)
+
+    def _selected(
+        self, target: ast.expr, test: ast.expr, body: ast.expr, orelse: ast.expr, template: ast.stmt
+    ) -> ast.Assign | None:
+        """Returns ``target = max(target, x)`` for ``target = body if test else orelse``, or None."""
+        key = _reference_key(target)
+        if key is None or not isinstance(test, ast.Compare) or len(test.ops) != 1:
+            return None
+        if not isinstance(test.ops[0], (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
+            return None
+        keeps_target = _reference_key(body) == key
+        value = orelse if keeps_target else body
+        if not keeps_target and _reference_key(orelse) != key:
+            return None
+        if _reads_reference(value, key) or not self._is_repeatable(value) or not self._is_repeatable(target):
+            return None
+        dumped = ast.dump(value)
+        operands = [_reference_key(node) == key for node in (test.left, test.comparators[0])]
+        others = [node for node, is_target in zip((test.left, test.comparators[0]), operands) if not is_target]
+        if len(others) != 1 or ast.dump(others[0]) != dumped:
+            return None
+        value_is_larger = isinstance(test.ops[0], (ast.Gt, ast.GtE)) == operands[1]
+        name = "max" if value_is_larger != keeps_target else "min"
+        # ``max(a, b)`` returns ``a`` if it cannot compare them
+        arguments = [value, astutils.as_load(target)] if keeps_target else [astutils.as_load(target), value]
+        return self._update(target, name, arguments, template)
+
+    def _collected(self, target: ast.expr, call: ast.Call, template: ast.stmt) -> ast.Assign | None:
+        """Returns ``target = max(target, x)`` for a call of ``max`` that has ``target`` as one of its arguments."""
+        key = _reference_key(target)
+        if key is None or not isinstance(call.func, ast.Name):
+            return None
+        name = call.func.id
+
+        def arguments_of(node: ast.expr) -> list[ast.expr]:
+            is_same = isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
+            if not is_same or not _reads_reference(node, key) or node.keywords or len(node.args) < 2:
+                return [node]
+            return [argument for child in node.args for argument in arguments_of(child)]
+
+        arguments = arguments_of(call)
+        others = [argument for argument in arguments if _reference_key(argument) != key]
+        if len(others) != len(arguments) - 1 or any(_reads_reference(argument, key) for argument in others):
+            return None
+        if any(isinstance(argument, ast.Starred) for argument in others) or not self._is_repeatable(target):
+            return None
+        value = others[0]
+        for other in others[1:]:
+            value = _located(ast.Call(func=_name_load(name, call), args=[value, other], keywords=[]), call)
+        is_first = _reference_key(arguments[0]) == key
+        element = astutils.as_load(target)
+        return self._update(target, name, [element, value] if is_first else [value, element], template)
+
+    def _split(self, target: ast.expr, value: ast.BinOp, template: ast.stmt) -> list[ast.stmt] | None:
+        """Returns ``target = target + x`` and ``target = target - y`` for ``target = x + target - y``, or None."""
+        if not self._needs_split(target) or not self._is_repeatable(target):
+            return None
+        keys = {_reference_key(target)}
+        if ast.unparse(target.slice) in (":", "...", "Ellipsis"):
+            keys.add(_reference_key(target.value))
+        if isinstance(value.op, (ast.Add, ast.Sub)):
+            operators = (ast.Add, ast.Sub)
+        elif isinstance(value.op, astutils.COMMUTATIVE_OPERATORS):
+            operators = (type(value.op),)
+        else:
+            return None
+
+        array = astutils.rname(target)
+
+        def is_other(node: ast.expr) -> bool:
+            """An operand cannot read the array, because the first update would already have changed it."""
+            return array not in name_flow([ast.copy_location(ast.Expr(value=node), node)]).reads
+
+        def operands_of(node: ast.expr, is_added: bool) -> list[tuple[ast.expr, bool]]:
+            if isinstance(node, ast.BinOp) and isinstance(node.op, operators) and not is_other(node):
+                right_is_added = is_added != isinstance(node.op, ast.Sub)
+                return operands_of(node.left, is_added) + operands_of(node.right, right_is_added)
+            return [(node, is_added)]
+
+        operands = operands_of(value, True)
+        others = [(node, is_added) for node, is_added in operands if is_other(node)]
+        elements = [is_added for node, is_added in operands if _reference_key(node) in keys]
+        if elements != [True] or len(others) != len(operands) - 1:
+            return None
+        updates = []
+        for operand, is_added in others:
+            operator = operators[0]() if is_added else ast.Sub()
+            update = _located(ast.BinOp(left=astutils.as_load(target), op=operator, right=operand), template)
+            assignment = _located(ast.Assign(targets=[astutils.copy_tree(target)], value=update), template)
+            assignment.augmented_op = operator
+            assignment.accumulator_side = "left"
+            updates.append(ast.fix_missing_locations(assignment))
+        return updates
+
+    def _needs_split(self, target: ast.expr) -> bool:
+        """Whether a target is a slice, or its index may depend on data, i.e., it contains a subscript or a variable."""
+        return isinstance(target, ast.Subscript) and any(
+            isinstance(node, (ast.Subscript, ast.Slice)) or (isinstance(node, ast.Name) and node.id in self._variables)
+            for node in ast.walk(target.slice)
+        )
+
+    def _update(self, target: ast.expr, name: str, arguments: list[ast.expr], template: ast.stmt) -> ast.Assign | None:
+        if name not in self._functions:
+            return None
+        call = _located(ast.Call(func=_name_load(name, template), args=arguments, keywords=[]), template)
+        assignment = _located(ast.Assign(targets=[target], value=call), template)
+        assignment.accumulation_function = name
+        assignment.accumulator_side = "left" if _reference_key(arguments[0]) == _reference_key(target) else "right"
+        return ast.fix_missing_locations(assignment)
+
+    def _is_repeatable(self, expression: ast.expr) -> bool:
+        """Whether an expression has the same value and no other effects if it is evaluated once or several times."""
+        for node in ast.walk(expression):
+            if isinstance(node, (ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
+                return False
+            if isinstance(node, ast.Call):
+                function = iterators.closure_value(node.func, {**vars(builtins), **self.context.global_vars})
+                if function not in (abs, min, max, int, float) and not isinstance(function, numpy.ufunc):
+                    return False
+        return True
+
+
+def _is_parallel_loop(loop: ast.For, global_vars: dict) -> bool:
+    """Whether a loop is a map, or one of the ranges that :class:`NormalizeLoops` turns into a map."""
+    if isinstance(loop.iter, ast.Call) and astutils.rname(loop.iter.func) in NormalizeLoops.PARALLEL_RANGES:
+        return True
+    return cpa.is_dace_map_iterator(loop.iter, global_vars)
 
 
 def _reference_key(expression: ast.AST) -> str | None:
@@ -1670,6 +1891,7 @@ def default_passes() -> list[_BodyTransformer]:
     return [
         RecognizeExplicitDataflow(),
         DetectAccumulations(),
+        NormalizeMapUpdates(),
         InlineLambdas(),
         FoldSliceCalls(),
         DesugarMatch(),

@@ -78,6 +78,12 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
     # Any other read with a boolean mask, e.g., in a computation, is first stored in a container with a symbolic size
     value = statement.value = normalize.materialize_boolean_gathers(value, statement, state)
 
+    # For data-dependent targets (``hist[bin] += 1``), the graph does not show whether iterations write to the same
+    # element. ``ResolveWriteConflicts`` handles all other accumulations.
+    wcr = conflict.accumulation_wcr(statement, state)
+    if wcr is not None and _lower_indirect_accumulation(target, statement, wcr, state):
+        return
+
     if isinstance(value, ast.Call):
         # Symbolic functions (``ceiling(N / 32)``) are compile-time values without an implementation at runtime
         if isinstance(target, ast.Name):
@@ -89,12 +95,6 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
 
         statement.value = static_values.materialize_call_arguments(value, state)
         calls.lower_call_assign(statement, state)
-        return
-
-    # For data-dependent targets (``hist[bin] += 1``), the graph does not show whether iterations write to the same
-    # element. ``ResolveWriteConflicts`` handles all other accumulations.
-    wcr = conflict.accumulation_wcr(statement, state)
-    if wcr is not None and _lower_indirect_accumulation(target, statement, wcr, state):
         return
 
     # Properties of descriptors (``A.shape[0]``, ``A.ndim``) are compile-time values, but would be lowered as reads
@@ -239,12 +239,9 @@ def _lower_indirect_accumulation(target: ast.expr, statement: ast.Assign, wcr: s
 
     :return: False if the target is not data-dependent, as ``ResolveWriteConflicts`` handles other accumulations.
     """
-    if not isinstance(target, ast.Subscript) or not isinstance(statement.value, ast.BinOp):
+    accumulated = conflict.accumulated_value(statement)
+    if not isinstance(target, ast.Subscript) or accumulated is None:
         return False
-    # Statements that were augmented assignments have no ``accumulator_side`` and read the target on the left
-    accumulated = (
-        statement.value.left if getattr(statement, "accumulator_side", "left") == "right" else statement.value.right
-    )
     # ``resolve_access`` does not fail if a scalar container is used as an index, so check for indirection first
     if indirect_index_reads(target, state):
         return lower_indirect_write(target, accumulated, statement, state, wcr=wcr)
@@ -294,6 +291,17 @@ def _lower_name_assign(
             return
         # Arrays are mutable, so both names must refer to the same container
         if source_access is not None and isinstance(source_access.descriptor, data.Array):
+            state.context.bind(target.id, source_access.container)
+            return
+
+    # As in Python, ``A @ dace.StorageType.GPU_Shared`` is the same array, whose storage changes. The storage of an
+    # argument belongs to the caller, so that it is copied instead.
+    if isinstance(value, ast.BinOp) and isinstance(value.op, ast.MatMult):
+        storage = state.inference.infer(value.right).value
+        source_access = resolve_access(value.left, state) if isinstance(storage, dtypes.StorageType) else None
+        is_array = source_access is not None and type(source_access.descriptor) is data.Array
+        if is_array and source_access.descriptor.transient:
+            state.context.containers[source_access.container].storage = storage
             state.context.bind(target.id, source_access.container)
             return
 

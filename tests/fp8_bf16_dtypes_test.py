@@ -137,6 +137,22 @@ def test_gpu_cpu_representation_equivalence(tc, scalar, nbytes, ctype, raw):
     np.testing.assert_array_equal(gpu.view(raw), a.view(raw))
 
 
+@pytest.mark.parametrize("tc", [dace.float16, dace.bfloat16, dace.float8_e5m2])
+def test_literals_have_the_type_of_the_array(tc):
+    """The C++ classes of these types may not support operands of other types."""
+
+    @dace.program
+    def compute(a: tc[8], b: tc[8], larger: dace.bool[8]):
+        b[:] = 2 * a + 1
+        larger[:] = a > 1
+
+    a = np.array([0, 1, 2, 3, 1, 1, 4, 0.5]).astype(tc.type)
+    b, larger = np.zeros(8, tc.type), np.zeros(8, bool)
+    compute(a, b, larger)
+    assert np.array_equal(b, (2 * a + 1).astype(tc.type))
+    assert np.array_equal(larger, a > 1)
+
+
 def test_openmp_reduction_bf16():
     # Forces the OpenMP Reduce expansion, which emits `reduction(+: out)` over dace::bfloat16 and so
     # needs the `declare reduction` the runtime header provides. N <= 256 keeps a bf16 sum of ones
@@ -184,5 +200,7 @@ if __name__ == "__main__":
         test_descriptor_serialization_roundtrip(*args)
         test_numpy_roundtrip_and_compute(*args)
     test_sdfg_serialization_roundtrip()
+    for dtype in [dace.float16, dace.bfloat16, dace.float8_e5m2]:
+        test_literals_have_the_type_of_the_array(dtype)
     test_openmp_reduction_bf16()
     print("fp8/bf16 dtype tests passed")

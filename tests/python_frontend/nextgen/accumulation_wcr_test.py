@@ -34,6 +34,7 @@ import pytest
 import dace
 from dace.frontend.python import nextgen
 from dace.frontend.python.nextgen.canonical import passes
+from dace.frontend.python.nextgen.pipeline import PipelineContext
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 N = dace.symbol("N")
@@ -314,12 +315,249 @@ def test_non_commuting_update_is_resolved_but_reported():
     assert any("order-dependent" in message.lower() for message in warned)
 
 
-def test_two_contribution_update_is_reported_unresolved():
-    """``b[0] = b[0] + A[i] + B[i]`` needs two independent per-iteration values,
-    and conflict resolution passes exactly two arguments -- the element and one
-    contribution -- so it cannot be expressed at all."""
-    warned = _conflict_warnings(_accumulate_needs_reassociation, np.zeros(8), np.zeros(8))
-    assert any("write conflict" in message for message in warned)
+def test_chain_becomes_one_contribution():
+    """``b[0] = b[0] + A[i] + B[i]`` adds ``A[i] + B[i]`` to the element."""
+    assert not _conflict_warnings(_accumulate_needs_reassociation, np.zeros(8), np.zeros(8))
+    assert "lambda x, y: x + y" in _write_wcrs(_accumulate_needs_reassociation, np.zeros(8), np.zeros(8))
+
+
+# --- Forms of updates in maps
+
+
+@dace.program
+def _element_in_the_middle(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        a[0] = b[i] + c[i] * 2 + a[0] - i
+
+
+@dace.program
+def _element_in_parentheses(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        a[0] = b[i] - (c[i] - a[0])
+
+
+@dace.program
+def _chain_of_products(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        a[0] = (b[i] + 1) * a[0] * (c[i] + 1)
+
+
+@dace.program
+def _maximum_of_several(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        a[0] = max(b[i], a[0], c[i])
+
+
+@dace.program
+def _nested_maximum(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        a[0] = np.maximum(np.maximum(a[0], b[i]), c[i])
+
+
+@dace.program
+def _maximum_as_branch(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        if b[i] + c[i] > a[0]:
+            a[0] = b[i] + c[i]
+
+
+@dace.program
+def _minimum_as_branch(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        if a[0] >= b[i]:
+            a[0] = b[i]
+
+
+@dace.program
+def _maximum_as_expression(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        a[0] = b[i] if b[i] > a[0] else a[0]
+
+
+@dace.program
+def _minimum_that_keeps_the_element(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        a[0] = a[0] if a[0] < b[i] else b[i]
+
+
+@dace.program
+def _sum_at_index(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        a[k[i]] = b[i] + a[k[i]] - c[i]
+
+
+@dace.program
+def _sum_at_variable_index(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        j = k[i]
+        a[j] = b[i] + a[j] + c[i]
+
+
+@dace.program
+def _maximum_at_index(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        a[k[i]] = max(a[k[i]], b[i])
+
+
+@dace.program
+def _maximum_at_index_as_branch(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        if a[k[i]] < b[i]:
+            a[k[i]] = b[i]
+
+
+@dace.program
+def _sum_of_slices(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        a[:] = b[i] + a + c[i]
+
+
+UPDATES = [
+    _element_in_the_middle,
+    _element_in_parentheses,
+    _maximum_of_several,
+    _nested_maximum,
+    _maximum_as_branch,
+    _minimum_as_branch,
+    _maximum_as_expression,
+    _minimum_that_keeps_the_element,
+    _sum_at_index,
+    _sum_at_variable_index,
+    _maximum_at_index,
+    _maximum_at_index_as_branch,
+    _sum_of_slices,
+    _chain_of_products,
+]
+
+
+def _update_arguments():
+    generator = np.random.default_rng(0)
+    b, c = generator.integers(-100, 100, 64) / 128, generator.integers(-100, 100, 64) / 128
+    return np.ones(4), b, c, generator.integers(0, 4, 64)
+
+
+@pytest.mark.parametrize("program", UPDATES)
+def test_update_forms_are_atomic(program):
+    """All of these are reductions, however they are written."""
+    from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import from_schedule_tree
+
+    arguments, expected = _update_arguments(), _update_arguments()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # No reports of races or callbacks
+        warnings.filterwarnings("ignore", message=".*negative values at run time")
+        sdfg = from_schedule_tree(nextgen.parse_program(program, *arguments))
+    assert any(wcr is not None for wcr in _write_wcrs(program, *arguments))
+    program.f(*expected)
+    sdfg(**dict(zip("abck", arguments)))
+    assert np.allclose(arguments[0], expected[0])
+
+
+@pytest.mark.parametrize("program", [_maximum_as_expression, _maximum_as_branch, _maximum_at_index, _minimum_as_branch])
+def test_extrema_ignore_nan(program):
+    arguments, expected = _update_arguments(), _update_arguments()
+    for values in (arguments, expected):
+        values[1][::3] = np.nan
+        values[1][-1] = np.nan
+    program.f(*expected)
+    program(*arguments)
+    assert np.allclose(arguments[0], expected[0])
+
+
+@dace.program
+def _small_operands(a: dace.int64[1], b: dace.uint8[64], c: dace.uint8[64]):
+    for i in dace.map[0:64]:
+        a[0] = a[0] + b[i] + c[i]
+
+
+def test_chain_is_computed_in_the_type_of_the_element():
+    """``b[i] + c[i]`` would overflow in the type of the operands."""
+    from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import from_schedule_tree
+
+    a, b = np.zeros(1, np.int64), np.full(64, 200, np.uint8)
+    from_schedule_tree(nextgen.parse_program(_small_operands, a, b, b))(a=a, b=b, c=b)
+    assert a[0] == 64 * 400
+
+
+@dace.program
+def _single_precision(a: dace.float32[1], b: dace.float64[64]):
+    for i in dace.map[0:64]:
+        a[0] = a[0] + b[i]
+
+
+def test_cast_of_the_element_is_not_part_of_the_resolution():
+    assert "lambda x, y: x + y" in _write_wcrs(_single_precision, np.zeros(1, np.float32), np.zeros(64))
+    assert not _conflict_warnings(_single_precision, np.zeros(1, np.float32), np.zeros(64))
+
+
+@dace.program
+def _recurrence(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        a[0] = a[0] * 2 + b[i]
+
+
+@dace.program
+def _recurrence_at_index(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        a[k[i]] = a[k[i]] * 2 + b[i]
+
+
+@dace.program
+def _index_of_maximum(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        if b[i] > a[0]:
+            a[0] = b[i]
+            a[1] = i
+
+
+@dace.program
+def _reads_another_element(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        a[k[i]] = b[i] + a[k[i]] + a[0]
+
+
+@pytest.mark.parametrize("program", [_recurrence, _recurrence_at_index, _index_of_maximum, _reads_another_element])
+def test_races_without_resolution_are_reported(program):
+    assert any("data race" in message for message in _conflict_warnings(program, *_update_arguments()))
+
+
+@dace.program
+def _flag(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        if b[i] > 0:
+            a[0] = 1
+
+
+@dace.program
+def _scatter(a: dace.float64[4], b: dace.float64[64], c: dace.float64[64], k: dace.int64[64]):
+    for i in dace.map[0:64]:
+        a[k[i]] = b[i]
+
+
+@pytest.mark.parametrize("program", [_flag, _scatter])
+def test_harmless_writes_are_not_reported(program):
+    """Writing the same value is not a race, and one of the values remains in a scatter, as in NumPy."""
+    assert not _conflict_warnings(program, *_update_arguments())
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "if f(x) > a[0]: a[0] = f(x)",  # Would call the function a different number of times
+        "if x > a[0]: a[0] = y",
+        "if x > a[0]: a[1] = x",
+        "if x == a[0]: a[0] = x",
+        "a[0] = x if x > y else a[0]",
+        "a[0] = max(a[0], b[0], key=f)",
+        "a[0] = max(a[0], *b)",
+        "a[j] = x + a[j] + a[0]",
+        "a[j] = x - a[j] + y",
+    ],
+)
+def test_other_updates_are_not_rewritten(source):
+    tree = ast.parse(f"def f(a, b, x, y):\n  for i in dace.map[0:8]:\n    j = 0\n    {source}").body[0]
+    expected = ast.unparse(tree)
+    context = PipelineContext("test", "<test>", {"dace": dace}, {})
+    assert ast.unparse(passes.NormalizeMapUpdates().apply(tree, context)) == expected
 
 
 @pytest.mark.parametrize(
@@ -396,7 +634,17 @@ if __name__ == "__main__":
     test_combiner_call_accumulation_uses_wcr(_accumulate_maximum, "max", np.max)
     test_combiner_call_accumulation_uses_wcr(_accumulate_minimum, "min", np.min)
     test_non_commuting_update_is_resolved_but_reported()
-    test_two_contribution_update_is_reported_unresolved()
+    test_chain_becomes_one_contribution()
+    for _program in UPDATES:
+        test_update_forms_are_atomic(_program)
+    for _program in [_maximum_as_expression, _maximum_as_branch, _maximum_at_index, _minimum_as_branch]:
+        test_extrema_ignore_nan(_program)
+    test_chain_is_computed_in_the_type_of_the_element()
+    test_cast_of_the_element_is_not_part_of_the_resolution()
+    for _program in [_recurrence, _recurrence_at_index, _index_of_maximum, _reads_another_element]:
+        test_races_without_resolution_are_reported(_program)
+    for _program in [_flag, _scatter]:
+        test_harmless_writes_are_not_reported(_program)
     test_no_conflict_report_without_a_race(_self_referential_outside_map, (np.zeros(8),))
     test_no_conflict_report_without_a_race(_plain_assign_in_map, (np.zeros(8), np.zeros(8)))
     test_no_conflict_report_without_a_race(_accumulate_spelled_out, (np.zeros(8),))
