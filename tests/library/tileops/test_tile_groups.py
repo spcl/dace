@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The group of a tile node: ``dace.tile`` calls make ``BLOCK`` nodes, which a CPU runs as ``THREAD`` nodes and a GPU
 kernel spreads over the threads of a block, with the tiles in shared memory. Tile nodes are supported by the new code
 generators, ``experimental_readable`` on the CPU and ``experimental`` on the GPU."""
@@ -11,6 +12,8 @@ import numpy as np
 import pytest
 
 import dace
+from dace.libraries.standard.nodes.copy.common import INPUT_CONNECTOR_NAME, OUTPUT_CONNECTOR_NAME
+from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.tileops.dispatch import TileGroup
 from dace.libraries.tileops.lanes import LaneDistribution, TileLowering, nested_loops
 from dace.libraries.tileops.nodes.tile_op import TileOp
@@ -245,6 +248,64 @@ def test_a_write_conflict_from_a_tile_lands_once_per_block_on_a_gpu():
 
 
 @dace.program
+def added_then_read(A: dace.float64[L, 64], O: dace.float64[L, 64]):
+    for r in dace.map[0:L]:
+        acc = dace.define_local([64], dace.float64, storage=dace.StorageType.Register)
+        dace.tile.fill(acc, 1.0)
+        acc[0:64] += dace.tile.exp(A[r, :])
+        dace.tile.store(O[r, :], dace.tile.sqrt(acc))
+
+
+def added_then_read_in_shared_memory(name: str, copied: bool) -> dace.SDFG:
+    """``acc += exp(A[r, :])`` into block-shared memory, then ``O[r, :] = sqrt(acc)`` in the same kernel; ``copied``
+    reads ``acc`` through a block-wide copy."""
+    sdfg = added_then_read.to_sdfg()
+    sdfg.name = name
+    body = next(nested for nested in sdfg.all_sdfgs_recursive() if "acc" in nested.arrays)
+    body.arrays["acc"].storage = dace.StorageType.GPU_Shared
+    if copied:
+        state, read = next(
+            (state, edge)
+            for state in body.states()
+            for edge in state.edges()
+            if edge.data.data == "acc" and edge.dst.label == "sqrt"
+        )
+        body.add_transient("acc_copy", [64], dace.float64, storage=dace.StorageType.GPU_Shared)
+        copy, held = CopyLibraryNode("copy_acc"), state.add_access("acc_copy")
+        state.add_node(copy)
+        state.add_edge(read.src, None, copy, INPUT_CONNECTOR_NAME, dace.Memlet("acc[0:64]"))
+        state.add_edge(copy, OUTPUT_CONNECTOR_NAME, held, None, dace.Memlet("acc_copy[0:64]"))
+        state.add_edge(held, None, read.dst, read.dst_conn, dace.Memlet("acc_copy[0:64]"))
+        state.remove_edge(read)
+    sdfg.apply_gpu_transformations()
+    return sdfg
+
+
+# Reproducer: 'SharedMemoryCollective ... declares thread-block sizes [(1, 1, 1), (128, 1, 1)]' with ``copied``
+@pytest.mark.parametrize("copied", [False, True])
+def test_a_shared_write_conflict_is_settled_by_a_barrier_before_its_target_is_read(copied: bool):
+    """One thread adds, every thread of the block reads: the barrier must not depend on how the addition is emitted."""
+    with new_code_generators():
+        code = "\n".join(
+            obj.clean_code
+            for obj in added_then_read_in_shared_memory(f"added_then_read_{copied}", copied).generate_code()
+        )
+    added = code.index("reduce_atomic(acc ")
+    read = code.index("acc[0]" if not copied else "acc_copy", added)
+    assert "// tile_sync" in code[added:read] and "__syncthreads();" in code[added:read]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("copied", [False, True])
+def test_a_shared_write_conflict_is_read_by_every_thread_on_a_gpu(copied: bool):
+    a = np.random.default_rng(3).random((300, 64))
+    o = np.zeros_like(a)
+    with new_code_generators():
+        added_then_read_in_shared_memory(f"added_then_read_gpu_{copied}", copied)(A=a, O=o, L=len(a))
+    np.testing.assert_allclose(o, np.sqrt(1.0 + np.exp(a)), rtol=1e-12)
+
+
+@dace.program
 def row_sums_per_slice(A: dace.float64[L, 4, 64], S: dace.float64[L, 4]):
     for r in dace.map[0:L]:
         for k in dace.map[0:4]:
@@ -276,4 +337,7 @@ if __name__ == "__main__":
     test_block_reductions_and_scans_use_cub_on_a_gpu()
     test_opposite_infinities_survive_block_reductions_and_scans_on_a_gpu()
     test_a_write_conflict_from_a_tile_lands_once_per_block_on_a_gpu()
+    for through_copy in (False, True):
+        test_a_shared_write_conflict_is_settled_by_a_barrier_before_its_target_is_read(through_copy)
+        test_a_shared_write_conflict_is_read_by_every_thread_on_a_gpu(through_copy)
     test_a_block_reduction_under_a_sequential_map_on_a_gpu()

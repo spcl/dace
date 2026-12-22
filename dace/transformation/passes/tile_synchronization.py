@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Place the thread-block barriers between the block-level tile nodes of the GPU kernels.
 
 A ``WARP`` or ``BLOCK`` tile node spreads its tiles over the threads of a block (:func:`block_layout`), so a tile one
@@ -152,8 +153,9 @@ class InsertTileSync(ppl.Pass):
                     groups = {inner.group for inner in inner_nodes if is_block_tile_node(inner)}
                     # A kernel with an expanded tile node was synchronized before that node expanded
                     if groups and not any(is_tile_expansion(inner) for inner in inner_nodes):
+                        threads = max(inner.group_threads() for inner in inner_nodes if is_block_tile_node(inner))
                         for wcr_state, scope in list(shared_wcr_scopes(state, node, shared_data(state.sdfg))):
-                            run_on_one_thread(wcr_state, scope)
+                            run_on_one_thread(wcr_state, scope, threads)
                         # Tiles that only warps share need only their warp to wait
                         walk.scope_of_kernel = SyncScope.WARP if groups == {TileGroup.WARP} else SyncScope.BLOCK
                         walk.scope(state, node, Tokens())
@@ -205,12 +207,27 @@ def shared_wcr_scopes(
             yield state, node
 
 
-def run_on_one_thread(state: SDFGState, node: nodes.CodeNode | nodes.MapEntry) -> None:
-    """Move the tasklet or map ``node`` into a one-thread ``GPU_ThreadBlock`` map."""
+def run_on_one_thread(state: SDFGState, node: nodes.CodeNode | nodes.MapEntry, threads: int) -> None:
+    """Move the tasklet or map ``node`` into a map over the ``threads`` threads of the block, where thread 0 runs it.
+
+    The map spans the block so that every thread map of the kernel declares one block size. The sequential map inside
+    has one iteration on thread 0 and none on the others, which skips the write conflict together with its body."""
+    label = f"{WCR_THREAD_MAP}{node.label}"
+    wrap_in_map(state, node, f"{label}_first", {"__wcr_first": "__wcr_t:1"}, dtypes.ScheduleType.Sequential)
+    first = state.entry_node(node)
+    wrap_in_map(state, first, label, {"__wcr_t": f"0:{threads}"}, dtypes.ScheduleType.GPU_ThreadBlock)
+
+
+def wrap_in_map(
+    state: SDFGState,
+    node: nodes.CodeNode | nodes.MapEntry,
+    label: str,
+    ranges: dict[str, str],
+    schedule: dtypes.ScheduleType,
+) -> None:
+    """Move the tasklet or map ``node`` into a new map."""
     last = state.exit_node(node) if isinstance(node, nodes.MapEntry) else node
-    entry, exit_node = state.add_map(
-        f"{WCR_THREAD_MAP}{node.label}", {"__wcr_t": "0:1"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock
-    )
+    entry, exit_node = state.add_map(label, ranges, schedule=schedule)
     for edge in list(state.in_edges(node)):
         state.remove_edge(edge)
         if edge.data.is_empty():
