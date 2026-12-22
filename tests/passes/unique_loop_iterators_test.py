@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.libraries.tileops.nodes.tile_binop import TileBinop
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -630,6 +631,18 @@ def test_a_container_named_like_the_iterator_keeps_its_name():
     np.testing.assert_array_equal(out, np.arange(11, 15))
 
 
+def test_an_expression_a_tile_node_spells_follows_the_rename():
+    """The vectorizer's two copies of a loop get names of their own, and a tile node still read the old one."""
+    sdfg = dace.SDFG("tile_expression_of_an_iterator")
+    node = TileBinop("sum", op="+", kind_a="Symbol", kind_b="Symbol", expr_a="j", expr_b="j + 1", widths=(8,))
+    state = sdfg.add_state()
+    state.add_node(node)
+
+    state.replace_dict({"j": "j_1"})
+
+    assert (node.expr_a, node.expr_b, node.op) == ("j_1", "j_1 + 1", "+")
+
+
 if __name__ == "__main__":
     test_nested_sdfg_symbol_mapping()
     test_loop_var_reconstruction()
@@ -655,3 +668,4 @@ if __name__ == "__main__":
     test_a_name_the_generated_code_cannot_declare_is_suffixed("range", "range_1")
     test_a_name_the_generated_code_cannot_declare_is_suffixed("__state", "state_1")
     test_a_container_named_like_the_iterator_keeps_its_name()
+    test_an_expression_a_tile_node_spells_follows_the_rename()
