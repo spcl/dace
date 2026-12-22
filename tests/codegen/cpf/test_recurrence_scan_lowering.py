@@ -1,7 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Every scan the host lowering can emit renders without the runtime: the second-order and the linear-fractional
-recurrence, and a max scan whose integer element type is spelled ``int64_t``."""
+recurrence, and a max scan whose integer element type is spelled ``int64_t``. The runtime runs a recurrence in
+blocks and CPF renders one sequential loop, which its comments must say."""
+
+import copy
+import re
 
 import numpy as np
 import pytest
@@ -51,12 +55,45 @@ def test_a_scan_renders_without_the_runtime_and_computes_what_the_loop_computes(
     sdfg.name = f"cpf_scan_{op.name.lower()}_{'c' if language == 'c' else 'cpp'}"
     rendering = cpf.render(sdfg, language=language)
     unit = build_standalone(rendering.code, sdfg.name, language=language)
+    runtime = copy.deepcopy(sdfg)
+    runtime.name = f"{sdfg.name}_runtime"
+    for node, _ in runtime.all_nodes_recursive():
+        if isinstance(node, Scan):
+            node.implementation = "CPU"
+    compiled = runtime.compile()
 
     rng = np.random.default_rng(5)
-    for size in (1, 2, 3, 700):
+    # Scans over none, one and two elements first: element 0 and 1 of a recurrence read the seeds
+    seeds = 2 if op is ScanOp.LINEAR2 else 1
+    for size in (seeds, seeds + 1, seeds + 2, 700):
         arrays = {"a": rng.random(size), "b": rng.random(size) + 2.0, "c": rng.random(size) * 0.4}
         expected = {name: array.copy() for name, array in arrays.items()}
+        entry = {name: array.copy() for name, array in arrays.items()}
         program.f(**expected)
+        compiled(**entry, N=size)
         call_standalone(unit, rendering.sdfg, {**arrays, "N": size})
         for name, array in arrays.items():
             np.testing.assert_allclose(array, expected[name], rtol=1e-12, err_msg=f"{name} at N = {size}")
+            np.testing.assert_allclose(array, entry[name], rtol=1e-12, err_msg=f"{name}, runtime at N = {size}")
+
+
+@dace.program
+def first_order(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
+    for i in range(1, N):
+        a[i] = a[i] + a[i - 1] * b[i]
+
+
+@pytest.mark.parametrize(
+    "program", [first_order, second_order, linear_fractional], ids=lambda program: program.f.__name__
+)
+def test_the_comments_call_a_recurrence_loop_sequential(program):
+    sdfg = program.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    finalize_for_target(sdfg, "cpu")
+
+    code = cpf.render(sdfg, language="c").code
+
+    assert "// sequential -- scan" in code
+    assert "parallel -- scan" not in code
+    assert "the passes are parallel" not in code
+    assert re.search(r"^// {3}sequential: scan, scan: ", code, re.MULTILINE), "the summary lists the scan"

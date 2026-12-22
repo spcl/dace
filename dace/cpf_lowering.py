@@ -319,6 +319,8 @@ REASON_LEGEND: dict[Reason, tuple[str, str]] = {
     Reason.RANGE_READ: ("a read known only as a bounded range", "an affine index"),
     Reason.BUDGET_EXPIRED: ("the solver gave up within its budget", "a simpler index or a fact"),
 }
+#: The legend of a scan on one sequential loop, in place of its :data:`REASON_LEGEND` entry.
+SEQUENTIAL_SCAN_LEGEND = ("running combination, one pass in order", "blocks folded apart, their results combined")
 
 
 #: A hint's class prefix -> the one word :attr:`HintDetail.KINDS` writes; a reduction or a scan is a kind of parallel loop.
@@ -2288,6 +2290,8 @@ SCAN_ENTRY_CALL: "re.Pattern" = re.compile(
 AFFINE_SCAN_ENTRY_CALL: "re.Pattern" = re.compile(r"(?:::)?dace::scan::inclusive_affine(_strided)?\s*\(")
 #: The second-order and linear-fractional recurrences, whose carries are the last two values and the last one.
 RECURRENCE_SCAN_ENTRY_CALL: "re.Pattern" = re.compile(r"(?:::)?dace::scan::inclusive_(linear2|moebius)\s*\(")
+#: The entry points the runtime runs in blocks and CPF renders as one sequential loop.
+SEQUENTIAL_SCAN_ENTRY_CALL: "re.Pattern" = re.compile(r"(?:::)?dace::scan::inclusive_(affine|linear2|moebius)\s*\(")
 #: The ``Reduce`` CPU lowering's ``dace::reduce`` entry points, respelled by :func:`respell_reduce_entry_points`.
 REDUCE_ENTRY_CALL: "re.Pattern" = re.compile(r"(?:::)?\bdace::reduce::(seq::)?(%s)\s*\(" % "|".join(REDUCE_OPERATIONS))
 #: The copy node's contiguous CPU lowering, ``dace::CopyImpl<T, 1>(src, dst, count)``.
