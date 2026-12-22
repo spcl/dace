@@ -2286,6 +2286,8 @@ SCAN_ENTRY_CALL: "re.Pattern" = re.compile(
     r"(?:::)?dace::scan::(inclusive|exclusive|strided_inclusive)_(sum|product|min|max)\s*\("
 )
 AFFINE_SCAN_ENTRY_CALL: "re.Pattern" = re.compile(r"(?:::)?dace::scan::inclusive_affine(_strided)?\s*\(")
+#: The second-order and linear-fractional recurrences, whose carries are the last two values and the last one.
+RECURRENCE_SCAN_ENTRY_CALL: "re.Pattern" = re.compile(r"(?:::)?dace::scan::inclusive_(linear2|moebius)\s*\(")
 #: The ``Reduce`` CPU lowering's ``dace::reduce`` entry points, respelled by :func:`respell_reduce_entry_points`.
 REDUCE_ENTRY_CALL: "re.Pattern" = re.compile(r"(?:::)?\bdace::reduce::(seq::)?(%s)\s*\(" % "|".join(REDUCE_OPERATIONS))
 #: The copy node's contiguous CPU lowering, ``dace::CopyImpl<T, 1>(src, dst, count)``.
@@ -2327,6 +2329,22 @@ def residue_class_loop(n: str, s: str, head: str, step: str, parallel: bool) -> 
         "  }\n"
         "}" % (parenthesized(n), parenthesized(s), "  #pragma omp parallel for\n" if parallel else "", head, step)
     )
+
+
+def recurrence_loop(n: str, target: str, seeds: tuple[str, ...], step: Callable[[str, tuple[str, ...]], str]) -> str:
+    """The loop of a recurrence over its last ``len(seeds)`` values. ``step`` spells element ``k`` from ``k`` and those
+    values, latest first, and ``seeds`` are the values before element 0. The first elements, which read a seed, stand
+    before the loop."""
+    order = len(seeds)
+    lines = ["{ const long cpf_n = (long)%s;" % parenthesized(n)]
+    for k in range(order):
+        carried = (*("%s[%d]" % (target, k - back) for back in range(1, k + 1)), *seeds)[:order]
+        lines.append("  if (cpf_n > %d) %s[%d] = %s;" % (k, target, k, step(str(k), carried)))
+    carried = tuple("%s[cpf_j - %d]" % (target, back) for back in range(1, order + 1))
+    lines.append(
+        "  for (long cpf_j = %d; cpf_j < cpf_n; ++cpf_j) %s[cpf_j] = %s;" % (order, target, step("cpf_j", carried))
+    )
+    return "\n".join((*lines, "}"))
 
 
 #: Rescan arms of a strided scan by carry distance ``K``: ``(least K, runtime finding, arm code)``.
@@ -2496,7 +2514,7 @@ def blocked_strided_scan(n: str, s: str, source: str, target: str, operation: st
 def respell_scan_entry_points(code: str) -> str:
     """Spell the ``Scan`` CPU lowering's ``dace::scan`` calls in CPF's vocabulary: unit-stride calls
     become ``scan_incl_*`` / ``scan_excl_*``, strided calls use :func:`blocked_strided_scan`,
-    and affine calls become residue-class loops.
+    affine calls become residue-class loops, and the second-order and linear-fractional ones a loop over their carry.
     """
 
     def scan(match: "re.Match", arguments: tuple[str, ...]) -> str | None:
@@ -2525,8 +2543,26 @@ def respell_scan_entry_points(code: str) -> str:
         step = "%s[cpf_j] = %s[cpf_j] * %s[cpf_j - cpf_s] + %s[cpf_j]" % (target, coef, target, source)
         return residue_class_loop(n, s, head, step, parallel=bool(match.group(1)))
 
+    def recurrence(match: "re.Match", arguments: tuple[str, ...]) -> str | None:
+        if match.group(1) == "linear2":
+            coef, coef2, source, target, n, seeds = arguments
+            return recurrence_loop(
+                n,
+                target,
+                ("%s[1]" % seeds, "%s[0]" % seeds),
+                lambda k, carry: f"{coef}[{k}] * {carry[0]} + {coef2}[{k}] * {carry[1]} + {source}[{k}]",
+            )
+        p1, p0, q1, q0, target, n, seed = arguments
+        return recurrence_loop(
+            n,
+            target,
+            ("(%s)" % seed,),
+            lambda k, carry: f"({p1}[{k}] * {carry[0]} + {p0}[{k}]) / ({q1}[{k}] * {carry[0]} + {q0}[{k}])",
+        )
+
     code = c_rewrite_calls(code, SCAN_ENTRY_CALL, scan)
-    return c_rewrite_calls(code, AFFINE_SCAN_ENTRY_CALL, affine)
+    code = c_rewrite_calls(code, AFFINE_SCAN_ENTRY_CALL, affine)
+    return c_rewrite_calls(code, RECURRENCE_SCAN_ENTRY_CALL, recurrence)
 
 
 def respell_reduce_entry_points(code: str) -> str:
@@ -5283,19 +5319,29 @@ C_COMPLEX_CONSTRUCTORS: dict[str, str] = {
 }
 _C_COMPLEX_CONSTRUCTOR = re.compile(r"(?<![\w:.])(" + "|".join(map(re.escape, C_COMPLEX_CONSTRUCTORS)) + r")\s*\(")
 
+#: Largest and lowest value of each integer type as C constants, by either spelling of the type.
+C_INTEGER_LIMITS: dict[str, tuple[str, str]] = {
+    "int": ("INT_MAX", "INT_MIN"),
+    "unsigned int": ("UINT_MAX", "0"),
+    "long": ("LONG_MAX", "LONG_MIN"),
+    "unsigned long": ("ULONG_MAX", "0"),
+    "long long": ("LLONG_MAX", "LLONG_MIN"),
+    "unsigned long long": ("ULLONG_MAX", "0"),
+    **{f"int{bits}_t": (f"INT{bits}_MAX", f"INT{bits}_MIN") for bits in (8, 16, 32, 64)},
+    **{f"uint{bits}_t": (f"UINT{bits}_MAX", "0") for bits in (8, 16, 32, 64)},
+}
+
 #: Scan min/max neutral constant expressions per element type, mirroring the runtime identity
 #: templates (infinity when available, else the extreme value).
 C_SCAN_IDENTITIES: dict[str, tuple[str, str]] = {
-    "int": ("INT_MAX", "INT_MIN"),
-    "long": ("LONG_MAX", "LONG_MIN"),
-    "long long": ("LLONG_MAX", "LLONG_MIN"),
+    **C_INTEGER_LIMITS,
     "float": ("INFINITY", "-INFINITY"),
     "double": ("INFINITY", "-INFINITY"),
     "long double": ("INFINITY", "-INFINITY"),
 }
 
 #: ``min_identity<double>()`` as a hand-written expansion writes it, qualified or not.
-_C_IDENTITY_CALL = re.compile(r"(?:::)?(?:\w+::)*\b(min|max)_identity\s*<\s*([A-Za-z_][A-Za-z_ ]*?)\s*>\s*\(\s*\)")
+_C_IDENTITY_CALL = re.compile(r"(?:::)?(?:\w+::)*\b(min|max)_identity\s*<\s*([A-Za-z_][\w ]*?)\s*>\s*\(\s*\)")
 
 
 def c_scan_identities(code: str) -> str:
@@ -5806,12 +5852,7 @@ def c_native_renames(code: str) -> str:
 #: ``numeric_limits<T>::max()`` / ``::lowest()`` per element type as C constants. ``lowest()`` is the
 #: most negative finite value (``-<T>_MAX``), not ``<T>_MIN``.
 C_NUMERIC_LIMITS: dict[str, tuple[str, str]] = {
-    "int": ("INT_MAX", "INT_MIN"),
-    "unsigned int": ("UINT_MAX", "0"),
-    "long": ("LONG_MAX", "LONG_MIN"),
-    "unsigned long": ("ULONG_MAX", "0"),
-    "long long": ("LLONG_MAX", "LLONG_MIN"),
-    "unsigned long long": ("ULLONG_MAX", "0"),
+    **C_INTEGER_LIMITS,
     "float": ("FLT_MAX", "-FLT_MAX"),
     "double": ("DBL_MAX", "-DBL_MAX"),
     "long double": ("LDBL_MAX", "-LDBL_MAX"),
@@ -5819,7 +5860,7 @@ C_NUMERIC_LIMITS: dict[str, tuple[str, str]] = {
 
 #: ``std::numeric_limits<double>::lowest()`` as an expansion writes it, qualified or not.
 _C_NUMERIC_LIMIT_CALL = re.compile(
-    r"(?:::)?(?:\w+::)*\bnumeric_limits\s*<\s*([A-Za-z_][A-Za-z_ ]*?)\s*>\s*"
+    r"(?:::)?(?:\w+::)*\bnumeric_limits\s*<\s*([A-Za-z_][\w ]*?)\s*>\s*"
     r"::\s*(max|lowest)\s*\(\s*\)"
 )
 
