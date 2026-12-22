@@ -9,12 +9,16 @@ from dace.transformation.passes.analysis import array_facts
 
 
 def packed_rows(
-    step: str | None = None, rebound: str | None = None, before_scan: str | None = None
+    step: str | None = None,
+    rebound: str | None = None,
+    before_scan: str | None = None,
+    width: str = "Max(0, m - i)",
+    summed: str = "n",
 ) -> tuple[dace.SDFG, LoopRegion]:
-    """``for j: n = nh[j]; width[i] = max(0, n - i); start = scan(width); for k < n: out[start[k] : start[k] + n - k]``,
+    """``for j: n = nh[j]; width[i] = max(0, n - i) (``width``, over ``m = nh[j]``); start = scan(width); for k < n: out[start[k] : start[k] + n - k]``,
     and the ``k`` loop. ``step`` is a value stored in a container before the ``j`` loop and added to every width,
     ``rebound`` a value ``n`` takes between the scan and the ``k`` loop, ``before_scan`` one it takes between the widths
-    and the scan, with the widths ``n - i``."""
+    and the scan, which sums ``summed`` of them."""
     sdfg = dace.SDFG("packed_rows")
     for name in ("M", "NH", "n", "first"):
         sdfg.add_symbol(name, dace.int64)
@@ -36,15 +40,18 @@ def packed_rows(
     widths = outer.add_state("widths")
     outer.add_edge(entry, widths, dace.InterstateEdge(assignments={"n": "nh[j]"}))
     inputs["m"] = dace.Memlet("nh[j]")
-    width = "Max(0, m - i)" if before_scan is None else "Max(0, n - i)"
     code = "o = " + ("s + " if step is not None else "") + width
     widths.add_mapped_tasklet("widths", {"i": "0:n"}, inputs, code, {"o": dace.Memlet("width[i]")}, external_edges=True)
     scanned = outer.add_state("scanned")
     outer.add_edge(widths, scanned, dace.InterstateEdge(assignments={} if before_scan is None else {"n": before_scan}))
     scan = Scan("scan", exclusive=True)
     scanned.add_node(scan)
-    scanned.add_edge(scanned.add_read("width"), None, scan, Scan.INPUT_CONNECTOR_NAME, dace.Memlet("width[0:n]"))
-    scanned.add_edge(scan, Scan.OUTPUT_CONNECTOR_NAME, scanned.add_write("start"), None, dace.Memlet("start[0:n]"))
+    scanned.add_edge(
+        scanned.add_read("width"), None, scan, Scan.INPUT_CONNECTOR_NAME, dace.Memlet(f"width[0:{summed}]")
+    )
+    scanned.add_edge(
+        scan, Scan.OUTPUT_CONNECTOR_NAME, scanned.add_write("start"), None, dace.Memlet(f"start[0:{summed}]")
+    )
     rows = LoopRegion("rows", "k < n", "k", "k = 0", "k = k + 1")
     outer.add_node(rows)
     outer.add_edge(scanned, rows, dace.InterstateEdge(assignments={} if rebound is None else {"n": rebound}))
@@ -83,9 +90,18 @@ def test_segments_of_a_symbol_reassigned_since_the_scan_are_no_fact():
 
 # Reproducer: the width ``n - i`` was read under the ``n`` assigned after the widths were stored
 def test_widths_of_a_symbol_reassigned_before_the_scan_are_no_fact():
-    sdfg, rows = packed_rows(before_scan="n + 1")
+    sdfg, rows = packed_rows(before_scan="n + 1", width="Max(0, n - i)")
     start = next(state for state in sdfg.states() if state.label == "scanned")
     assert array_facts.scan_segments(array_facts.preceding_chain(rows)[0], start, "start") is None
+
+
+# Reproducer: the fact took the widths past the ones the loop stores for its closed form too
+def test_a_scan_of_more_widths_than_are_stored_is_no_fact():
+    for summed, known in (("n", True), ("NH", False)):
+        sdfg, rows = packed_rows(summed=summed)
+        start = next(state for state in sdfg.states() if state.label == "scanned")
+        fact = array_facts.scan_segments(array_facts.preceding_chain(rows)[0], start, "start")
+        assert (fact is not None) is known, summed
 
 
 if __name__ == "__main__":
@@ -93,3 +109,4 @@ if __name__ == "__main__":
     test_segments_and_loop_range_are_read_under_the_same_names()
     test_segments_of_a_symbol_reassigned_since_the_scan_are_no_fact()
     test_widths_of_a_symbol_reassigned_before_the_scan_are_no_fact()
+    test_a_scan_of_more_widths_than_are_stored_is_no_fact()

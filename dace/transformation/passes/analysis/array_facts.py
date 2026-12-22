@@ -812,6 +812,12 @@ def scan_segments(
         return None
     itervar = symbolic.symbol(store.itervar)
     shift = symbolic.simplify(store.index - itervar)
+    start, end, step = store.bounds
+    # A width the scan sums outside of the stores is what an earlier writer left there
+    reach = start + shift + sympy.Max(0, end - start + 1) - 1
+    inside = (source[0][0] - start - shift, reach - source[0][1])
+    if step != 1 or any(sign(symbolic.simplify(e), state.sdfg.facts()) != 1 for e in inside):
+        return None
     assigned = assigned_in(writers[0]) if isinstance(writers[0], LoopRegion) else Counter()
     if isinstance(writers[0], LoopRegion):
         # A symbol the iteration binds once from an array it does not write (``c_index = c[i]``) stands for that read
