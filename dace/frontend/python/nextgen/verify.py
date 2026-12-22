@@ -9,7 +9,6 @@ from collections.abc import Set as AbstractSet
 from dace.frontend.python.nextgen.common import TreeVerificationError
 from dace.frontend.python.nextgen.lowering.emitter import FRONTEND_LEGAL_NODES
 from dace.memlet import Memlet
-from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Names that generated code defines in every program
@@ -106,9 +105,4 @@ def _used_names(node: tn.ScheduleTreeNode) -> set[str]:
         result |= node.node.free_symbols - node.in_memlets.keys() - node.out_memlets.keys()
     elif isinstance(node, tn.MapScope):
         result |= {str(symbol) for symbol in node.node.map.range.free_symbols}
-    elif isinstance(node, tn.PythonCallbackNode):
-        result |= set(node.symbol_names)
-    elif isinstance(node, tn.SDFGCallNode):
-        for argument in node.call.arguments.values():
-            result |= CodeBlock(argument).get_free_symbols()
     return result

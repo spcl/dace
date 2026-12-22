@@ -151,6 +151,18 @@ class ScheduleTreeNode:
         """The symbol or container that this node assigns by name, i.e., other than through a memlet."""
         return None
 
+    def rename_container(self, old: str, new: str) -> None:
+        """
+        Replaces the name of a container in this node itself (not its children). Code that uses the name, as in
+        conditions and subsets, does not change.
+
+        :param old: The name to replace.
+        :param new: The new name.
+        """
+        for memlet in self.own_input_memlets + self.own_output_memlets:
+            if memlet.data == old:
+                memlet.data = new
+
     def has_side_effects(self, root: Optional["ScheduleTreeRoot"] = None) -> bool:
         """
         Returns whether running this node (or any of its children) may do more than write its outputs. Such nodes may
@@ -187,6 +199,18 @@ class ScheduleTreeNode:
         :return: A set of memlets representing the inputs of this node.
         """
         raise NotImplementedError
+
+
+def _renamed(values: Iterable[Any], old: str, new: str) -> list[Any]:
+    """Replaces every value that is equal to a name, also in nested sequences."""
+    return [
+        type(value)(_renamed(value, old, new))
+        if type(value) in (list, tuple)
+        else new
+        if isinstance(value, str) and value == old
+        else value
+        for value in values
+    ]
 
 
 @dataclass
@@ -706,6 +730,16 @@ class SDFGCallNode(ContainerAccessNode):
         # Without analyzing the callee, any argument may be written
         return self.read_containers + self.return_targets
 
+    @property
+    def own_code_blocks(self) -> list[CodeBlock]:
+        containers = self.get_root().containers
+        return [CodeBlock(value) for value in self.call.arguments.values() if value not in containers]
+
+    def rename_container(self, old: str, new: str) -> None:
+        arguments = {name: new if value == old else value for name, value in self.call.arguments.items()}
+        self.call = FrontendFunctionCall(self.call.callee_name, arguments)
+        self.return_targets = _renamed(self.return_targets, old, new)
+
     def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
         return any(
             isinstance(node, nodes.CodeNode) and node.has_side_effects(parent.sdfg)
@@ -919,6 +953,14 @@ class PythonCallbackNode(ContainerAccessNode):
     def written_containers(self) -> list[str]:
         return self.output_names + self.modified_arrays
 
+    @property
+    def own_code_blocks(self) -> list[CodeBlock]:
+        return [CodeBlock(name) for name in self.symbol_names]  # The code itself uses names of its own
+
+    def rename_container(self, old: str, new: str) -> None:
+        self.names = {name: new if container == old else container for name, container in self.names.items()}
+        self.reachable_arrays = _renamed(self.reachable_arrays, old, new)
+
     def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
         return True
 
@@ -967,6 +1009,9 @@ class ReturnNode(ContainerAccessNode):
     @property
     def read_containers(self) -> list[str]:
         return self.values
+
+    def rename_container(self, old: str, new: str) -> None:
+        self.values = _renamed(self.values, old, new)
 
 
 @dataclass
@@ -1465,6 +1510,11 @@ class CopyNode(ScheduleTreeNode):
     def assigned_name(self) -> str:
         return self.target
 
+    def rename_container(self, old: str, new: str) -> None:
+        super().rename_container(old, new)
+        if self.target == old:
+            self.target = new
+
     def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
         root = root if root is not None else self.get_root()
         return _accesses_stream([self.memlet], root) or isinstance(root.containers.get(self.target), data.Stream)
@@ -1509,6 +1559,11 @@ class DynScopeCopyNode(ScheduleTreeNode):
     def assigned_name(self) -> str:
         return self.target
 
+    def rename_container(self, old: str, new: str) -> None:
+        super().rename_container(old, new)
+        if self.target == old:
+            self.target = new
+
     def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
         root = root if root is not None else self.get_root()
         return _accesses_stream([self.memlet], root) or isinstance(root.containers.get(self.target), data.Stream)
@@ -1539,6 +1594,13 @@ class ViewNode(ScheduleTreeNode):
     def assigned_name(self) -> str:
         return self.target
 
+    def rename_container(self, old: str, new: str) -> None:
+        super().rename_container(old, new)
+        if self.target == old:
+            self.target = new
+        if self.source == old:
+            self.source = new
+
     def as_string(self, indent: int = 0):
         return indent * INDENTATION + f"{self.target} = view {self.memlet} as {self.view_desc.shape}"
 
@@ -1563,11 +1625,16 @@ class RefSetNode(ScheduleTreeNode):
 
     @property
     def own_input_memlets(self) -> list[Memlet]:
-        return [self.memlet]
+        return [self.memlet] if self.memlet is not None else []
 
     @property
     def assigned_name(self) -> str:
         return self.target
+
+    def rename_container(self, old: str, new: str) -> None:
+        super().rename_container(old, new)
+        if self.target == old:
+            self.target = new
 
     def as_string(self, indent: int = 0):
         if isinstance(self.src_desc, nodes.CodeNode):
@@ -1709,6 +1776,21 @@ class ReplacementCallNode(ContainerAccessNode):
     @property
     def written_containers(self) -> list[str]:
         return self.targets
+
+    def rename_container(self, old: str, new: str) -> None:
+        self.target, *self.extra_targets = _renamed(self.targets, old, new)
+        if self.receiver == old:
+            self.receiver = new
+        if old in self.data_arguments:
+            self.data_arguments = set(_renamed(self.data_arguments, old, new))
+            self.arguments = _renamed(self.arguments, old, new)
+            self.keyword_arguments = {
+                name: _renamed([value], old, new)[0] for name, value in self.keyword_arguments.items()
+            }
+        self.callback_graphs = [
+            (sdfg, {name: new if container == old else container for name, container in captured.items()})
+            for sdfg, captured in self.callback_graphs
+        ]
 
     def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
         # The replacement is only known after the conversion to an SDFG. NumPy functions have no side effects, except

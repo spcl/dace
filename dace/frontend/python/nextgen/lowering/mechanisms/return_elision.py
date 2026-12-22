@@ -20,65 +20,12 @@ declines whenever the rename cannot be shown safe -- the copy then simply
 stays.
 """
 
-import re
-
 import sympy
 
 from dace import data, symbolic
 from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-
-#: Node types whose every reference to a container this pass can rewrite. A
-#: type outside this set is not necessarily unsafe -- it has simply not been
-#: taught to the rewriter, so a container it mentions is left alone.
-_REWRITABLE = (
-    tn.TaskletNode,
-    tn.LibraryCall,
-    tn.CopyNode,
-    tn.DynScopeCopyNode,
-    tn.ViewNode,
-    tn.RefSetNode,
-    tn.ReturnNode,
-    tn.ReplacementCallNode,
-)
-
-#: Attributes holding memlets, whichever way a node stores them.
-_MEMLET_FIELDS = ("memlet", "in_memlets", "out_memlets", "memlets")
-
-#: Attributes naming containers directly.
-_NAME_FIELDS = (
-    "target",
-    "source",
-    "values",
-    "return_targets",
-    "data_arguments",
-    "receiver",
-    "extra_targets",
-    "input_names",
-    "output_names",
-    "targets",
-    "container",
-    "name",
-    "arguments",
-    "keyword_arguments",
-)
-
-#: Attributes holding free-form expressions, where a container can be named
-#: without this pass being able to tell where.
-_EXPRESSION_FIELDS = ("condition", "init", "update", "value", "expression")
-
-#: The subset of :data:`_NAME_FIELDS` the rewriter knows how to write back.
-_REWRITABLE_NAME_FIELDS = (
-    "target",
-    "source",
-    "values",
-    "return_targets",
-    "extra_targets",
-    "data_arguments",
-    "receiver",
-    "arguments",
-    "keyword_arguments",
-)
+from dace.sdfg.analysis.schedule_tree.passes.common import names_read, names_written
 
 
 def elide_return_copies(root: tn.ScheduleTreeRoot) -> None:
@@ -142,26 +89,29 @@ def _elidable_source(
     if not _copies_whole(copy_node.memlet, source_descriptor, return_descriptor):
         return None
 
-    # Every use of the source becomes a use of the return container, so each
-    # one has to be rewritable -- and none may come after the copy, where a
-    # write would land in the buffer the caller is about to read.
+    # Every use of the source becomes a use of the return container. None may come after the copy, where a write would
+    # change the array that the caller is about to read, and nothing else may already use the return container.
     seen_copy = False
     for node in root.preorder_traversal():
         if node is copy_node:
             seen_copy = True
             continue
-        if node is root or not _references(node, source):
+        if node is root or node is return_node:
             continue
-        if seen_copy or not isinstance(node, _REWRITABLE):
+        names = names_read(node) | names_written(node)
+        if return_name in names:
             return None
-
-    # And nothing else may already be using the return container's name.
-    for node in root.preorder_traversal():
-        if node is root or node is copy_node or node is return_node:
-            continue
-        if _references(node, return_name):
+        if source in names and (seen_copy or source in _names_in_code(node)):
             return None
     return copy_node, source
+
+
+def _names_in_code(node: tn.ScheduleTreeNode) -> set[str]:
+    """The names that a node uses in expressions, which :meth:`ScheduleTreeNode.rename_container` does not replace."""
+    names = set().union(*(code.get_free_symbols() for code in node.own_code_blocks))
+    for memlet in node.own_input_memlets + node.own_output_memlets:
+        names |= memlet.free_symbols - {memlet.data}
+    return names
 
 
 def _interchangeable(source: data.Data, target: data.Data) -> bool:
@@ -213,92 +163,12 @@ def _same_size(a, b) -> bool:
         return False
 
 
-def _references(node: tn.ScheduleTreeNode, name: str) -> bool:
-    """
-    Whether a node mentions a container, counting only what the node holds
-    itself: a scope's memlet sets aggregate its children, which the traversal
-    visits in their own right.
-    """
-    if any(memlet.data == name for memlet in _own_memlets(node)):
-        return True
-    if name in _own_names(node):
-        return True
-    return _mentions_in_expression(node, name)
-
-
-def _own_memlets(node: tn.ScheduleTreeNode) -> list[Memlet]:
-    """The memlets a node holds directly, in no particular order."""
-    memlets: list[object] = []
-    for attribute in _MEMLET_FIELDS:
-        value = getattr(node, attribute, None)
-        if isinstance(value, Memlet):
-            memlets.append(value)
-        elif isinstance(value, dict):
-            memlets.extend(value.values())
-        elif isinstance(value, (list, set, tuple)):
-            memlets.extend(value)
-    return [memlet for memlet in memlets if isinstance(memlet, Memlet)]
-
-
-def _own_names(node: tn.ScheduleTreeNode) -> set[str]:
-    """The container names a node holds directly as strings."""
-    names: set[str] = set()
-    for attribute in _NAME_FIELDS:
-        value = getattr(node, attribute, None)
-        if isinstance(value, str):
-            names.add(value)
-        elif isinstance(value, dict):
-            names.update(item for item in value.values() if isinstance(item, str))
-        elif isinstance(value, (list, set, tuple)):
-            names.update(item for item in value if isinstance(item, str))
-    if isinstance(node, tn.SDFGCallNode):
-        # A nested SDFG call binds containers through argument expressions.
-        names.update(str(expression) for expression in node.call.arguments.values())
-    return names
-
-
-def _mentions_in_expression(node: tn.ScheduleTreeNode, name: str) -> bool:
-    """
-    Whether a container appears inside one of a node's free-form expressions
-    (a loop condition, an interstate assignment). Such an occurrence is a real
-    reference this pass cannot rewrite, so finding one declines the elision.
-    """
-    pattern = re.compile(rf"\b{re.escape(name)}\b")
-    for attribute in _EXPRESSION_FIELDS:
-        value = getattr(node, attribute, None)
-        if value is None:
-            continue
-        text = value if isinstance(value, str) else getattr(value, "as_string", None)
-        if isinstance(text, str) and pattern.search(text):
-            return True
-    return False
-
-
 def _rename_container(root: tn.ScheduleTreeRoot, old: str, new: str) -> None:
     """
     Rename a container throughout the tree, keeping ``new``'s descriptor: it is
     the non-transient one, which is what makes the container a program output.
     """
     for node in root.preorder_traversal():
-        if node is root:
-            continue
-        for memlet in _own_memlets(node):
-            if memlet.data == old:
-                memlet.data = new
-        _rename_names(node, old, new)
+        if node is not root:
+            node.rename_container(old, new)
     del root.containers[old]
-
-
-def _rename_names(node: tn.ScheduleTreeNode, old: str, new: str) -> None:
-    """Rewrite a node's direct string references to a container."""
-    for attribute in _REWRITABLE_NAME_FIELDS:
-        value = getattr(node, attribute, None)
-        if isinstance(value, str):
-            if value == old:
-                setattr(node, attribute, new)
-        elif isinstance(value, list):
-            setattr(node, attribute, [new if item == old else item for item in value])
-        elif isinstance(value, set):
-            setattr(node, attribute, {new if item == old else item for item in value})
-        elif isinstance(value, dict):
-            setattr(node, attribute, {key: new if item == old else item for key, item in value.items()})

@@ -43,8 +43,7 @@ def serialize_thread_local_scopes(root: tn.ScheduleTreeRoot) -> None:
     thread_local = {
         name
         for name, descriptor in root.containers.items()
-        if getattr(descriptor, "storage", None) == dtypes.StorageType.CPU_ThreadLocal
-        and not isinstance(descriptor, data.Scalar)
+        if descriptor.storage == dtypes.StorageType.CPU_ThreadLocal and not isinstance(descriptor, data.Scalar)
     }
     if not thread_local:
         return

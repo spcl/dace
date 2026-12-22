@@ -15,11 +15,10 @@ compiled unsimplified, and there it counts as real work: the work/depth
 analysis charged ``3 * N**2 + 1`` for a program that does ``3 * N**2``.
 """
 
-import ast
 from typing import Any
 
-from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.sdfg.analysis.schedule_tree.passes.common import names_in_subtrees, names_read, names_written
 
 
 def drop_unread_symbolic_temporaries(root: tn.ScheduleTreeRoot, symbolic_values: dict[str, Any]) -> None:
@@ -45,7 +44,7 @@ def drop_unread_symbolic_temporaries(root: tn.ScheduleTreeRoot, symbolic_values:
     # Stopping after one pass left a write to a container nothing else mentioned,
     # which code generation emitted where the container was not even in scope.
     while candidates:
-        read = _read_names(root, candidates)
+        read = names_in_subtrees([root], names_read)
         removed = set()
         for name in candidates - read:
             writers = _sole_writers(root, name)
@@ -60,59 +59,7 @@ def drop_unread_symbolic_temporaries(root: tn.ScheduleTreeRoot, symbolic_values:
         candidates -= removed
 
 
-def _read_names(root: tn.ScheduleTreeRoot, candidates: set[str]) -> set[str]:
-    """
-    Which of ``candidates`` the tree reads anywhere: as the data of a memlet, as
-    a symbol inside one's subset, or by name in a code block a scope evaluates
-    (a loop header, a branch condition).
-
-    Subsets matter as much as memlet data. An indirect write spells its index
-    with the container's own name (``a(dyn) [0:20, k] = ...``), so a scalar can
-    be "read" without ever being an input memlet -- and deleting it there left
-    a subset naming something no longer in the program.
-
-    :param root: The lowered tree.
-    :param candidates: The container names to look for.
-    :return: The subset that is read.
-    """
-    read: set[str] = set()
-    for node in root.preorder_traversal():
-        if not isinstance(node, tn.ScheduleTreeScope):
-            # A scope's memlets are its children's, which the traversal reaches
-            # in turn; asking the scope would propagate them for nothing.
-            read.update(memlet.data for memlet in node.input_memlets())
-            for memlet in (*node.input_memlets(), *node.output_memlets()):
-                # The name a memlet WRITES is not a read of it; the symbols in
-                # its subset are, whichever direction the memlet goes.
-                symbols = {str(symbol) for symbol in memlet.free_symbols} - {memlet.data}
-                read.update(symbols & candidates)
-        for text in _code_strings(node):
-            read.update(_names_in(text) & candidates)
-    return read
-
-
-def _code_strings(node: tn.ScheduleTreeNode) -> list[str]:
-    """Every source string ``node`` carries that names things by identifier."""
-    texts = [value.as_string for value in vars(node).values() if isinstance(value, CodeBlock)]
-    loop = getattr(node, "loop", None)
-    if loop is not None:
-        for attribute in ("init_statement", "loop_condition", "update_statement"):
-            block = getattr(loop, attribute, None)
-            if isinstance(block, CodeBlock):
-                texts.append(block.as_string)
-    return texts
-
-
-def _names_in(text: str) -> set[str]:
-    """The identifiers appearing in a source string, or nothing if it will not parse."""
-    try:
-        tree = ast.parse(text, mode="exec")
-    except SyntaxError:
-        return set()
-    return {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
-
-
-def _sole_writers(root: tn.ScheduleTreeRoot, name: str):
+def _sole_writers(root: tn.ScheduleTreeRoot, name: str) -> list[tuple[tn.ScheduleTreeScope, tn.TaskletNode]] | None:
     """
     The (scope, node) pairs writing ``name``, or None when removing them would
     not be safe.
@@ -127,19 +74,12 @@ def _sole_writers(root: tn.ScheduleTreeRoot, name: str):
     """
     writers = []
     for node in root.preorder_traversal():
-        if isinstance(node, tn.ScheduleTreeScope):
-            continue
-        written = {memlet.data for memlet in node.output_memlets()}
+        written = names_written(node)
         if name not in written:
             continue
-        if not isinstance(node, tn.TaskletNode) or written != {name}:
+        if not isinstance(node, tn.TaskletNode) or written != {name} or node.has_side_effects(root):
             return None
-        tasklet = node.node
-        attached = (tasklet.code_global, tasklet.code_init, tasklet.code_exit)
-        if tasklet.side_effects or any(getattr(block, "as_string", block) for block in attached):
+        if any(code.as_string for code in (node.node.code_global, node.node.code_init, node.node.code_exit)):
             return None
-        scope = node.parent
-        if scope is None or node not in scope.children:
-            return None
-        writers.append((scope, node))
+        writers.append((node.parent, node))
     return writers or None

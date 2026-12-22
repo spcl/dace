@@ -10,13 +10,8 @@ from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 def _own_accesses(node: tn.ScheduleTreeNode) -> tuple[set[str], set[str]]:
     """Returns the containers that a node itself reads and writes, i.e., without the accesses of its children."""
-    if isinstance(node, (tn.IfScope, tn.ElifScope)):
-        return node.condition.get_free_symbols(), set()
-    if isinstance(node, tn.LoopScope):
-        statements = (node.loop.loop_condition, node.loop.init_statement, node.loop.update_statement)
-        return set().union(*(code.get_free_symbols() for code in statements if code is not None)), set()
     if isinstance(node, tn.ScheduleTreeScope):
-        return set(), set()
+        return set().union(*(code.get_free_symbols() for code in node.own_code_blocks)), set()
     reads = {memlet.data for memlet in node.input_memlets()}
     writes = {memlet.data for memlet in node.output_memlets()}
     if isinstance(node, (tn.ViewNode, tn.RefSetNode)):
