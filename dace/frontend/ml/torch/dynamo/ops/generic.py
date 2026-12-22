@@ -13,6 +13,7 @@ from typing import Any
 
 import sympy
 import torch
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 
 from dace import dtypes
 from dace.frontend.ml.torch.dynamo.context import (
@@ -29,36 +30,61 @@ from dace.frontend.ml.torch.dynamo.context import (
 from dace.libraries.torch import nodes as aten_nodes
 from dace.memlet import Memlet
 
+from . import register_lowering, resolve
+
 #: Distance (in elements) between the random streams of two random operators of one program
 RANDOM_STREAM_STRIDE = 1 << 40
 
 
 def lower_aten_op(ctx: LoweringContext, node: torch.fx.Node, *args, **kwargs) -> Value:
     """Lowers an ATen operator call to the library node registered for it (``ATenOp`` by default)."""
-    target = node.target
-    bound = _bind_arguments(target._schema, args, kwargs)
+    schema = node.target._schema
+    effects = [a.name for a in schema.arguments if a.alias_info is not None and a.alias_info.is_write]
+    if torch.Tag.nondeterministic_seeded in node.target.tags:
+        effects.append("random")
+    return _lower_call(ctx, node, str(node.target), _bind_arguments(schema, args, kwargs), effects)
+
+
+@register_lowering(*resolve("higher_order.auto_functionalized", "higher_order.auto_functionalized_v2"))
+def lower_functionalized(ctx, node, mutable_op, **kwargs):
+    if isinstance(mutable_op, ConstValue):
+        mutable_op = mutable_op.value
+    if not isinstance(mutable_op, torch._ops.OpOverload):
+        raise UnsupportedOpError(node.target, "expected a mutable operator overload")
+    target = f"{node.target}:{mutable_op}"
+    return _lower_call(ctx, node, target, kwargs, ["functionalized_write"])
+
+
+def _lower_call(ctx, node, target, bound, effects):
     in_memlets: dict[str, Memlet] = {}
     arguments: dict[str, Any] = {}
+    inputs: dict[str, Any] = {}
+    expressions = []
     for name, value in bound.items():
-        conn = sanitize_name(name)
-        if isinstance(value, TensorValue):
-            in_memlets[conn] = value.memlet()
-        elif _is_tensor_sequence(value):
-            for i, item in enumerate(_items(value)):
-                if isinstance(item, TensorValue):
-                    in_memlets[f"{conn}_{i}"] = item.memlet()
-        else:
-            arguments[name] = _to_json(ctx, value)
+        inputs[name] = _argument(ctx, value, sanitize_name(name), in_memlets, expressions)
+        if not isinstance(value, TensorValue) and not _is_tensor_sequence(value):
+            arguments[name] = inputs[name]
 
-    out_memlets, result = _outputs(ctx, node)
-    cls = aten_nodes.node_class(str(target))
-    libnode = cls(sanitize_name(node.name), target=str(target), arguments=arguments)
+    out_memlets, assignments = {}, []
+    result, result_tree = _output(ctx, node, node.meta.get("val"), "output", out_memlets, assignments)
+    cls = aten_nodes.node_class(target)
+    libnode = cls(sanitize_name(node.name), target=target, arguments=arguments)
+    libnode.input_tree = inputs
+    libnode.result_tree = {"value": result_tree}
+    libnode.expressions = expressions
+    libnode.effects = effects
+    for symbol in sorted(free_unbacked_symbols(node.meta.get("val")), key=str):
+        if not ctx.defines_unbacked(symbol.name) and symbol.name not in {s.name for s, _, _ in assignments}:
+            libnode.produced_extents.append(ctx.symtab.get(symbol))
+            ctx.opaque_extents.add(symbol.name)
     for conn in in_memlets:
         libnode.add_in_connector(conn)
     for conn in out_memlets:
         libnode.add_out_connector(conn)
     _configure(ctx, libnode)
     ctx.emit_library_call(libnode, in_memlets, out_memlets)
+    for symbol, value, dtype in assignments:
+        ctx.assign_symbol(symbol, f"{value.name}[0]", dtype)
     return result
 
 
@@ -85,32 +111,28 @@ def _bind_arguments(schema, args: Sequence[Any], kwargs: dict[str, Any]) -> dict
     return bound
 
 
-def _outputs(ctx: LoweringContext, node: torch.fx.Node) -> tuple[dict[str, Memlet], Value]:
-    """Output containers shaped like the FakeTensor result(s) of ``node``, by connector name."""
-    val = node.meta.get("val")
+def _output(ctx, node, val, connector, memlets, assignments):
     if isinstance(val, torch.Tensor):
-        out = ctx.add_tensor_like("t_" + node.name, val)
-        return {"output": out.memlet()}, out
+        out = ctx.add_tensor_like(f"t_{node.name}{connector.removeprefix('output')}", val)
+        memlets[connector] = out.memlet()
+        return out, {"tensor": connector}
     if isinstance(val, (tuple, list)):
-        memlets: dict[str, Memlet] = {}
-        items: list[Value] = []
-        for i, v in enumerate(val):
-            if isinstance(v, torch.Tensor):
-                out = ctx.add_tensor_like(f"t_{node.name}_{i}", v)
-                memlets[f"output_{i}"] = out.memlet()
-                items.append(out)
-            elif v is None:
-                items.append(None)
-            else:
-                raise UnsupportedOpError(node.target, f"result {i} is a {type(v).__name__}, not a tensor")
-        return memlets, TupleValue(items)
+        items = [_output(ctx, node, v, f"{connector}_{i}", memlets, assignments) for i, v in enumerate(val)]
+        return TupleValue([v for v, _ in items]), {type(val).__name__: [leaf for _, leaf in items]}
+    if val is None:
+        return None, None
+    for types, dtype, torch_dtype in (
+        ((bool, torch.SymBool), dtypes.bool_, torch.bool),
+        ((int, torch.SymInt), dtypes.int64, torch.int64),
+        ((float, torch.SymFloat), dtypes.float64, torch.float64),
+    ):
+        if isinstance(val, types):
+            symbol = ctx.unassigned_unbacked(val) or sympy.Symbol(ctx.new_name(f"{node.name}_{connector}_value"))
+            out = ctx.add_array(f"t_{node.name}_{connector}", (), torch_dtype)
+            memlets[connector] = out.memlet()
+            assignments.append((symbol, out, dtype))
+            return SymValue(ctx.symtab.define(symbol.name, dtype)), {"scalar": connector}
     raise UnsupportedOpError(node.target, f"the result is a {type(val).__name__}, not a tensor")
-
-
-def _items(value: Any) -> list[Any]:
-    if isinstance(value, TupleValue):
-        return list(value.items)
-    return list(value)
 
 
 def _is_tensor_sequence(value: Any) -> bool:
@@ -119,30 +141,36 @@ def _is_tensor_sequence(value: Any) -> bool:
     return isinstance(value, (list, tuple)) and any(isinstance(v, TensorValue) for v in value)
 
 
-def _to_json(ctx: LoweringContext, value: Any) -> Any:
-    """A JSON-compatible form of a non-tensor argument (symbolic values become strings)."""
+def _argument(ctx, value, connector, memlets, expressions):
+    """Encodes a schema argument and adds connectors for its tensor leaves."""
     if isinstance(value, ConstValue):
         value = value.value
+    if isinstance(value, TensorValue):
+        memlets[connector] = value.memlet()
+        return {"tensor": connector}
     if isinstance(value, SymValue):
-        return _symbol_string(value.expr)
+        value = value.expr
     if isinstance(value, TupleValue):
-        return [_to_json(ctx, v) for v in value.items]
+        value = value.items
     if isinstance(value, (list, tuple)):
-        return [_to_json(ctx, v) for v in value]
+        return [_argument(ctx, v, f"{connector}_{i}", memlets, expressions) for i, v in enumerate(value)]
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, (torch.SymInt, torch.SymFloat, torch.SymBool)):
-        return _symbol_string(ctx.symtab.to_dace(value))
+        value = ctx.symtab.to_dace(value)
     if isinstance(value, sympy.Basic):
-        return _symbol_string(value)
-    return str(value)  # dtypes, devices, layouts, memory formats
-
-
-def _symbol_string(expr: Any) -> Any:
-    if isinstance(expr, (bool, int, float)):
-        return expr
-    if isinstance(expr, sympy.Basic) and expr.is_Integer:
-        return int(expr)
-    if isinstance(expr, sympy.Basic) and expr.is_Float:
-        return float(expr)
-    return str(expr)
+        if value.is_Integer:
+            return int(value)
+        if value.is_Float:
+            return float(value)
+        index = len(expressions)
+        expressions.append(value)
+        return {"expression": index}
+    if isinstance(value, (torch.dtype, torch.device, torch.layout, torch.memory_format)):
+        return {"type": type(value).__name__, "value": str(value)}
+    if isinstance(value, dict):
+        return {
+            str(k): _argument(ctx, v, f"{connector}_{i}", memlets, expressions)
+            for i, (k, v) in enumerate(value.items())
+        }
+    raise UnsupportedOpError("argument", f"cannot represent {type(value).__name__} for {connector}")

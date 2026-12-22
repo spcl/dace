@@ -445,7 +445,10 @@ class GraphImporter:
             raise UnsupportedOpError(target, "no lowering registered")
         args = map_arg(node.args, lambda n: ctx.env[n])
         kwargs = map_arg(node.kwargs, lambda n: ctx.env[n])
-        return fn(ctx, node, *args, **kwargs)
+        result = fn(ctx, node, *args, **kwargs)
+        if result is NotImplemented and isinstance(target, torch._ops.OpOverload):
+            return ops.generic.lower_aten_op(ctx, node, *args, **kwargs)
+        return result
 
     # ------------------------------------------------------------------ outputs
     def _finalize_outputs(

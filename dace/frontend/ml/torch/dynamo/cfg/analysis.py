@@ -228,11 +228,26 @@ class CodeInfo:
                     work.append(s)
         self._depths, self._iterators = depths, iterators
 
-    def has_exception_handlers(self, indices: set[int]) -> bool:
+    def has_exception_handlers(self, indices: set[int], leaders: frozenset[int]) -> bool:
         """Whether any of the instructions is covered by an exception handler (``try``, ``with``) on 3.11+."""
         if sys.version_info < (3, 11):
             return any(self.instructions[i].opname in ("SETUP_FINALLY", "SETUP_WITH") for i in indices)
-        return any(self.instructions[i].exn_tab_entry is not None for i in indices)
+        checked = set()
+        for i in indices:
+            entry = self.instructions[i].exn_tab_entry
+            if entry is None or entry.target in checked:
+                continue
+            start, end, target = (self.indexof[op] for op in (entry.start, entry.end, entry.target))
+            # Inlined comprehensions restore local variables and reraise on failure.
+            # Keep their exception table within the bytecode continuation that traces the expression.
+            handler = [op.opname for op in self.instructions[target : target + len(self.code.co_varnames) + 4]]
+            if handler[:3] != ["SWAP", "POP_TOP", "SWAP"] or "RERAISE" not in handler:
+                return True
+            body = handler[3 : handler.index("RERAISE")]
+            if not body or any(op != "STORE_FAST" for op in body) or any(start <= j <= end for j in leaders):
+                return True
+            checked.add(entry.target)
+        return False
 
     def livevars(self, index: int) -> set[str]:
         """
@@ -245,12 +260,38 @@ class CodeInfo:
         return self._live.get(index, set())
 
     def _liveness(self) -> dict[int, set[str]]:
+        restored = {}
+        for i, inst in enumerate(self.instructions):
+            if inst.opname != "LOAD_FAST_AND_CLEAR":
+                continue
+            j = i + 1
+            while j < len(self.instructions) and self.instructions[j].opname == "LOAD_FAST_AND_CLEAR":
+                j += 1
+            if j + 1 >= len(self.instructions) or self.instructions[j].opname != "SWAP":
+                continue
+            entry = self.instructions[j + 1].exn_tab_entry
+            if entry is None or self.indexof[entry.start] != j + 1:
+                continue
+            # The normal exit stores the result and restores the saved outer locals.
+            first_save = i
+            while first_save > 0 and self.instructions[first_save - 1].opname == "LOAD_FAST_AND_CLEAR":
+                first_save -= 1
+            first_restore = self.indexof[entry.end] + 2
+            for k in range(first_restore, min(first_restore + j - first_save, len(self.instructions) - 1)):
+                restore = self.instructions[k]
+                if restore.opname != "STORE_FAST":
+                    break
+                if restore.argval == inst.argval:
+                    restored[i] = k + 1
+                    break
         uses: dict[int, tuple[set[str], set[str]]] = {}  # Instruction -> (reads before writes, writes)
         for i, inst in enumerate(self.instructions):
             reads, writes = set(), set()
             if (inst.opcode in dis.haslocal or inst.opcode in dis.hasfree) and isinstance(inst.argval, (str, tuple)):
                 names = inst.argval if isinstance(inst.argval, tuple) else (inst.argval,)
-                if inst.opname.startswith("STORE_FAST_LOAD_FAST"):  # Store the first, then load the second
+                if i in restored:
+                    writes.update(names)
+                elif inst.opname.startswith("STORE_FAST_LOAD_FAST"):  # Store the first, then load the second
                     writes.add(names[0])
                     reads.update(n for n in names[1:] if n != names[0])
                 elif "STORE" in inst.opname or inst.opname == "MAKE_CELL":
@@ -266,6 +307,8 @@ class CodeInfo:
                 reads, writes = uses[i]
                 out = set().union(*(live[s] for s in self.successors[i])) if self.successors[i] else set()
                 new = (out - writes) | reads
+                if i in restored:
+                    new |= writes & live[restored[i]]
                 if new != live[i]:
                     live[i] = new
                     changed = True

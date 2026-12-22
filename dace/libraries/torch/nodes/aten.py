@@ -17,6 +17,8 @@ This module does not import torch, so SDFGs containing these nodes load and expa
 import copy
 from typing import Any
 
+import sympy
+
 from dace import SDFG, SDFGState, library, nodes, properties, symbolic
 from dace.libraries import ml
 from dace.memlet import Memlet
@@ -64,14 +66,40 @@ class ATenNode(nodes.LibraryNode):
         from_json=lambda d, context=None: d,
         desc="Non-tensor arguments by schema name (numbers, booleans, strings, lists; symbolic values as strings)",
     )
+    input_tree = properties.Property(dtype=dict, default={}, desc="Schema arguments with connector references")
+    result_tree = properties.Property(dtype=dict, default={}, desc="Schema results with connector references")
+    expressions = properties.ListProperty(element_type=sympy.Basic, default=[], desc="Symbolic call arguments")
+    produced_extents = properties.ListProperty(
+        element_type=sympy.Basic, default=[], desc="Runtime-sized tensor extents produced by this operator"
+    )
+    effects = properties.ListProperty(element_type=str, default=[], desc="Arguments written or other operator effects")
 
     def __init__(self, name: str, target: str = "", arguments: dict[str, Any] | None = None, **kwargs):
         super().__init__(name, **kwargs)
         self.target = target
         self.arguments = dict(arguments or {})
 
+    @property
+    def free_symbols(self) -> set[str]:
+        return super().free_symbols | {str(s) for expr in self.expressions for s in expr.free_symbols}
+
+    @property
+    def resolved_arguments(self) -> dict[str, Any]:
+        """Non-tensor arguments for existing expansions."""
+        return {name: self._resolve(value) for name, value in self.arguments.items()}
+
+    def _resolve(self, value: Any) -> Any:
+        if isinstance(value, dict) and "expression" in value:
+            return self.expressions[value["expression"]]
+        if isinstance(value, list):
+            return [self._resolve(v) for v in value]
+        return value
+
+    def has_side_effects(self, sdfg) -> bool:
+        return bool(self.effects) or super().has_side_effects(sdfg)
+
     def expand(self, *args, **kwargs) -> str:
-        if not type(self).implementations:
+        if not type(self).implementations or self.produced_extents:
             raise NotImplementedError(
                 f"No DaCe implementation is registered for the ATen operator {self.target} (library node "
                 f"{type(self).__name__} '{self.name}'). Register an expansion with dace.library.register_expansion "
@@ -205,7 +233,7 @@ class Convolution(ATenNode):
 
 @delegate(Convolution, ml.Convolution)
 def _build_convolution(node: Convolution, sdfg: SDFG, state: SDFGState) -> list[nodes.LibraryNode]:
-    args = node.arguments
+    args = node.resolved_arguments
     nd = len(sdfg.arrays["weight"].shape) - 2
     conv = ml.Convolution(
         node.name,
@@ -252,7 +280,7 @@ class BatchNormalization(ATenNode):
 
 @delegate(BatchNormalization, ml.BatchNormalization)
 def _build_batch_normalization(node, sdfg, state):
-    args = node.arguments
+    args = node.resolved_arguments
     training = bool(args.get("training", False))
     bn = ml.BatchNormalization(
         node.name,
@@ -303,7 +331,7 @@ class ConvolutionBatchNormalization(ATenNode):
 
 @delegate(ConvolutionBatchNormalization, ml.ConvolutionBatchNormalization)
 def _build_convolution_batch_normalization(node, sdfg, state):
-    args = node.arguments
+    args = node.resolved_arguments
     nd = len(sdfg.arrays["weight"].shape) - 2
     conv = ml.ConvolutionBatchNormalization(
         node.name,
@@ -346,10 +374,14 @@ class NativeDropout(ATenNode):
     seed = properties.SymbolicProperty(default=0, desc="Seed (key) of the random stream")
     offset = properties.SymbolicProperty(default=0, desc="Offset of this node in the random stream")
 
+    def has_side_effects(self, sdfg) -> bool:
+        # The seed and offset make the expansion a pure dataflow operation.
+        return False
+
 
 @delegate(NativeDropout, ml.Dropout)
 def _build_native_dropout(node: NativeDropout, sdfg: SDFG, state: SDFGState) -> list[nodes.LibraryNode]:
-    train = node.arguments.get("train", True)
+    train = node.resolved_arguments.get("train", True)
     if train is not None and not train:
         desc = sdfg.arrays["input"]
         state.add_nedge(state.add_read("input"), state.add_write("output_0"), Memlet.from_array("input", desc))
@@ -362,7 +394,7 @@ def _build_native_dropout(node: NativeDropout, sdfg: SDFG, state: SDFGState) -> 
             )
         return []
     drop = ml.Dropout(node.name)
-    drop.p = as_symbolic(node.arguments.get("p", 0.5))
+    drop.p = as_symbolic(node.resolved_arguments.get("p", 0.5))
     drop.seed = node.seed
     drop.offset = node.offset
     connect(state, drop, {"input": "_x"}, {"output_0": "_y", "output_1": "_mask"})
@@ -398,7 +430,7 @@ class MaxPoolWithIndices(ATenNode):
 
 @delegate(MaxPoolWithIndices, ml.MaxPool)
 def _build_max_pool(node: MaxPoolWithIndices, sdfg: SDFG, state: SDFGState) -> list[nodes.LibraryNode]:
-    args = node.arguments
+    args = node.resolved_arguments
     nd = len(sdfg.arrays["self"].shape) - 2
     kernel, stride, pads = _pool_params(args, nd)
     pool = ml.MaxPool(
@@ -427,7 +459,7 @@ class AvgPool(ATenNode):
 
 @delegate(AvgPool, ml.AvgPool)
 def _build_avg_pool(node: AvgPool, sdfg: SDFG, state: SDFGState) -> list[nodes.LibraryNode]:
-    args = node.arguments
+    args = node.resolved_arguments
     nd = len(sdfg.arrays["self"].shape) - 2
     kernel, stride, pads = _pool_params(args, nd)
     divisor = args.get("divisor_override", None)
@@ -485,7 +517,7 @@ class ConvolutionBackward(ATenNode):
 def _build_convolution_backward(node: ConvolutionBackward, sdfg: SDFG, state: SDFGState) -> list[nodes.LibraryNode]:
     from dace.libraries.standard import Reduce
 
-    args = node.arguments
+    args = node.resolved_arguments
     if bool(args.get("transposed", False)):
         raise NotImplementedError("Transposed convolution backward is not implemented")
     arrays = sdfg.arrays

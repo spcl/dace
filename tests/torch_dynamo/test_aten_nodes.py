@@ -50,6 +50,95 @@ def test_unknown_operator_becomes_library_node():
         sdfg.expand_library_nodes()
 
 
+_schema_fixtures = torch.library.Library("dace_schema_test", "DEF")
+_schema_fixtures.define("pick(Tensor?[] values, SymInt extent) -> Tensor")
+_schema_fixtures.impl("pick", lambda values, extent: values[0].clone(), "CompositeExplicitAutograd")
+torch.library.register_fake("dace_schema_test::pick", lambda values, extent: torch.empty_like(values[0]))
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("optional", [False, True])
+def test_opaque_argument_trees_and_symbols(optional):
+    def f(x, y):
+        values = [x, None] if optional else [x]
+        return torch.ops.dace_schema_test.pick(values, y.shape[0])
+
+    program = capture(f, torch.ones(3, 4), torch.ones(5), dynamic_shapes={"y": {0: "extent"}})
+    sdfg = dace.SDFG.from_json(program.to_sdfg().to_json())
+    sdfg.validate()
+    sdfg.simplify()
+    sdfg.replace("extent", "renamed")
+    sdfg.validate()
+    (node,) = _library_nodes(sdfg, ATenOp)
+    assert node.input_tree["values"] == ([{"tensor": "values_0"}, None] if optional else [{"tensor": "values_0"}])
+    assert str(node.resolved_arguments["extent"]) == "renamed"
+    assert "renamed" in sdfg.free_symbols
+
+
+@pytest.mark.torch
+def test_dispatcher_partitions_with_native_neighbors():
+    def f(x):
+        return scaled_square(x + 1, 2.5).sin()
+
+    backend = DaceBackend()
+    compiled = torch.compile(f, backend=backend, fullgraph=True, dynamic=True)
+    for n in (3, 7):
+        x = torch.randn(n, 5)
+        torch.testing.assert_close(compiled(x), f(x))
+    assert backend.compile_count == 2
+    assert backend.torch_partitions == [("dace_test.scaled_square.default",)]
+
+
+@torch.library.custom_op("dace_test::add_in_place", mutates_args={"x"})
+def add_in_place(x: torch.Tensor) -> None:
+    x.add_(3)
+
+
+@add_in_place.register_fake
+def _(x):
+    return None
+
+
+@pytest.mark.torch
+def test_dispatcher_preserves_functionalized_mutation():
+    def f(x):
+        before = x * 2
+        add_in_place(x)
+        return before + x
+
+    x = torch.randn(4, 3)
+    p = capture(f, x)
+    sdfg = dace.SDFG.from_json(p.import_graph("functionalized_mutation").sdfg.to_json())
+    sdfg.validate()
+    assert any("add_in_place" in n.target and n.effects for n in _library_nodes(sdfg, ATenOp))
+    backend = DaceBackend()
+    compiled = torch.compile(f, backend=backend, fullgraph=True, dynamic=True)
+    ref = x.clone()
+    torch.testing.assert_close(compiled(x), f(ref))
+    torch.testing.assert_close(x, ref)
+    assert backend.compile_count > 0 and backend.torch_partitions
+
+
+@pytest.mark.torch
+def test_runtime_sized_opaque_output():
+    def f(x):
+        return torch.nonzero(x + 1)
+
+    x = torch.tensor([[-1, 0], [2, -1]], dtype=torch.float32)
+    with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+        sdfg = capture(f, x).import_graph("nonzero").sdfg
+        sdfg.validate()
+        deepcopy = dace.SDFG.from_json(sdfg.to_json())
+        (node,) = _library_nodes(deepcopy, ATenOp)
+        assert node.target == "aten.nonzero.default" and len(node.produced_extents) == 1
+        with pytest.raises(NotImplementedError, match="aten.nonzero.default"):
+            deepcopy.expand_library_nodes()
+        backend = DaceBackend()
+        compiled = torch.compile(f, backend=backend, fullgraph=True)
+        torch.testing.assert_close(compiled(x), f(x))
+        assert backend.compile_count == 1
+
+
 @pytest.mark.torch
 def test_convolution_node():
     """Convolutions are ``Convolution`` nodes carrying the operator arguments (no padding or maps in the SDFG)."""

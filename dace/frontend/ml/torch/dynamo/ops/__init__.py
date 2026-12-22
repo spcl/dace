@@ -5,6 +5,7 @@ Registry of ATen/HOP lowerings.
 A lowering has the signature ``lower(ctx: LoweringContext, node: torch.fx.Node, *args, **kwargs) -> Value``, where
 ``args``/``kwargs`` are the FX arguments with nodes replaced by their :mod:`context` values. The FX node gives access
 to ``node.meta['val']`` (FakeTensor/SymInt) which is the authoritative source for output shapes, strides, and dtypes.
+A lowering may return ``NotImplemented`` before modifying the context to leave an ATen overload opaque.
 """
 
 from typing import Any

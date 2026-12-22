@@ -151,6 +151,23 @@ def test_scan_symbolic_length(backend):
 
 
 @pytest.mark.torch
+@pytest.mark.parametrize("simplify", [False, True])
+def test_reverse_scan_carry_with_two_consumers(simplify):
+    from torch._higher_order_ops.scan import scan
+
+    def f(x, initial):
+        def combine(carry, item):
+            updated = carry + item
+            return updated, updated.clone()
+
+        return scan(combine, initial, x, reverse=True)
+
+    backend = DaceBackend(simplify=simplify)
+    _check(backend, f, [(torch.arange(12.0).reshape(4, 3), torch.zeros(3))])
+    assert len(_regions(backend, LoopRegion)) == 1
+
+
+@pytest.mark.torch
 def test_map_symbolic_length(backend):
     from torch._higher_order_ops.map import map as hmap
 

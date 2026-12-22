@@ -25,6 +25,7 @@ def compile(
     simplify: bool = True,
     auto_optimize: bool = False,
     fuse_activations: bool = False,
+    torch_fallback: bool = True,
     extra_decompositions=None,
     native_ops=None,
     save_sdfg: str | None = None,
@@ -83,6 +84,7 @@ def compile(
     :param auto_optimize: Whether to apply DaCe auto-optimization before compiling (lazy route).
     :param fuse_activations: Fuse inference convolution/batch-normalization pairs and fold their ReLU maps into
                              library nodes, using vendor fusion APIs where supported (off by default).
+    :param torch_fallback: Run operators without a DaCe expansion in PyTorch partitions (lazy route).
     :param extra_decompositions: Additional ATen operators to decompose before lowering.
     :param native_ops: ATen operators that must not be decomposed.
     :param save_sdfg: If set, directory in which generated SDFGs are saved (lazy route).
@@ -123,6 +125,7 @@ def compile(
         simplify=simplify,
         auto_optimize=auto_optimize,
         fuse_activations=fuse_activations,
+        torch_fallback=torch_fallback,
         extra_decompositions=extra_decompositions,
         native_ops=native_ops,
         save_sdfg=save_sdfg,

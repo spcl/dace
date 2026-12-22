@@ -20,6 +20,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from dace import data, dtypes
 from dace.autodiff import make_two_phase_backward_pass
 from dace.config import Config
+from dace.libraries.torch.nodes.aten import ATenNode
 
 from . import distributed
 from . import joint as jt
@@ -46,6 +47,7 @@ class DaceBackendOptions:
     auto_optimize: bool = False  #: Run ``dace.transformation.auto.auto_optimize`` before compiling
     extra_decompositions: Iterable | None = None  #: Additional operators to decompose
     native_ops: Iterable | None = None  #: Operators to keep intact (user-provided lowerings)
+    torch_fallback: bool = True  #: Run unexpanded operators through the dispatcher in torch.compile
     save_sdfg: str | None = None  #: Directory to save generated SDFGs into (for debugging)
     verbose: bool = False
     print_ops: bool = False  #: Print the post-decomposition operator histogram of each graph
@@ -113,6 +115,7 @@ class DaceBackend:
         self.compile_count = 0  #: Number of SDFGs compiled by this backend (test oracle for compile-once behavior)
         self.last_sdfg = None  #: The most recently generated SDFG (before compilation)
         self.last_result = None  #: The most recent :class:`~dace.frontend.ml.torch.dynamo.importer.ImportResult`
+        self.torch_partitions: list[tuple[str, ...]] = []
         self._name_counter: dict[str, int] = {}
         #: Sources, symbol names, and guards of the most recent Dynamo-level graph
         self.last_description: GraphDescription | None = None
@@ -193,7 +196,7 @@ class DaceBackend:
                     plan, self._graph_name(gm), description.symbol_names, input_names
                 )
                 return forward
-            except UnsupportedOpError as ex:
+            except (UnsupportedOpError, NotImplementedError) as ex:
                 warnings.warn(f"Compiling the forward and backward graphs separately: {ex}")
         return self._compile_graph(gm, example_inputs, self._graph_name(gm), description.symbol_names, input_names)
 
@@ -243,6 +246,24 @@ class DaceBackend:
             _print_op_histogram(gm)
         importer = GraphImporter(self.options)
         result = importer.import_graph(gm, example_inputs, name, symbol_names=symbol_names, input_names=input_names)
+        if self.options.torch_fallback:
+            opaque = {
+                node.name
+                for node, _ in result.sdfg.all_nodes_recursive()
+                if isinstance(node, ATenNode) and (not type(node).implementations or node.produced_extents)
+            }
+            if opaque:
+                from .partition import compile_partitions
+
+                if opaque - {node.name for node in gm.graph.nodes}:
+                    opaque.update(
+                        node.name for node in gm.graph.nodes if isinstance(node.target, torch._ops.HigherOrderOperator)
+                    )
+
+                def compile_region(region, inputs, index):
+                    return self._compile_graph(region, inputs, f"{name}_part{index}", symbol_names, None)
+
+                return compile_partitions(gm, opaque, compile_region, self.torch_partitions)
         csdfg = self._compile_sdfg(result.sdfg)
         self.last_result = result
         return CompiledGraph(csdfg, result.inputs, result.outputs, communicators=result.communicators)

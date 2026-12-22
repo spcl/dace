@@ -89,8 +89,9 @@ class ArrayElimination(ppl.Pass):
             removed_nodes |= self.remove_redundant_copies(sdfg, state, removable_data, access_nodes)
 
             # Update access set if all nodes were removed
-            for aname, anodes in access_nodes.items():
-                if len(set(anodes) - removed_nodes) == 0:
+            remaining_data = {node.data for node in state.data_nodes()}
+            for aname in access_nodes:
+                if aname not in remaining_data:
                     access_sets[aname].remove(state)
 
             if removed_nodes:

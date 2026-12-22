@@ -70,8 +70,8 @@ class NativeDropoutBackward(BackwardImplementation):
         result.given_grad_names[_OUTPUT] = _OUTPUT_GRAD
         result.required_grad_names[_INPUT] = _INPUT_GRAD
 
-        p = as_symbolic(forward_node.arguments.get("p", 0.5))
-        train = forward_node.arguments.get("train", True)
+        p = as_symbolic(forward_node.resolved_arguments.get("p", 0.5))
+        train = forward_node.resolved_arguments.get("train", True)
         is_identity = train is not None and not train
 
         symbol_mapping = butils.backward_symbol_mapping(nsdfg, context.backward_state)

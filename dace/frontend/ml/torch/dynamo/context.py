@@ -228,6 +228,7 @@ class LoweringContext:
         self.constants: dict[str, tuple[data.Data, Any]] = {}
         #: Dynamo's unbacked (data-dependent) symbols the program assigns, by Dynamo name
         self.assigned_symbols: dict[str, symbolic.symbol] = {}
+        self.opaque_extents: set[str] = set()
         self.random_streams = 0  #: Number of random operators emitted so far (each gets its own stream offset)
         #: Communicator arguments of the program: container name -> (process group name, implementation)
         self.communicators: dict[str, tuple[str, str]] = {}
@@ -337,7 +338,7 @@ class LoweringContext:
 
     def defines_unbacked(self, name: str) -> bool:
         """Whether the program assigns (or substitutes) Dynamo's unbacked symbol ``name``."""
-        return name in self.assigned_symbols or name in self.symtab.aliases
+        return name in self.assigned_symbols or name in self.symtab.aliases or name in self.opaque_extents
 
     def alias_unbacked(self, unbacked: sympy.Symbol, value: SymExpr) -> SymExpr:
         """Substitutes ``value`` (over other symbols) for an unbacked symbol, e.g., an extent computed from it."""

@@ -12,6 +12,7 @@ import torch  # noqa: E402
 import torch.nn as nn  # noqa: E402
 
 from dace.frontend.ml.torch.dynamo import DaceBackend  # noqa: E402
+from dace.frontend.ml.torch.dynamo.cfg.blocks import ControlFlowBackend  # noqa: E402
 
 
 @pytest.fixture(params=[True, False], ids=["joint", "separate"])
@@ -38,6 +39,50 @@ def test_static_specializations_backward_order(backend, order):
         output.backward(tangent)
         torch.testing.assert_close(x.grad, x.detach().cos() * tangent)
     assert backend.compile_count == 2 * _compiles(backend)
+
+
+@torch.library.custom_op("dace_test::gradient_square", mutates_args=())
+def gradient_square(x: torch.Tensor) -> torch.Tensor:
+    return x.square()
+
+
+@gradient_square.register_fake
+def _(x):
+    return torch.empty_like(x)
+
+
+def _square_setup(ctx, inputs, output):
+    ctx.save_for_backward(inputs[0])
+
+
+def _square_backward(ctx, grad):
+    return grad * 2 * ctx.saved_tensors[0]
+
+
+gradient_square.register_autograd(_square_backward, setup_context=_square_setup)
+
+
+@pytest.mark.torch
+def test_cfg_with_custom_gradient_uses_aot():
+    def f(x):
+        result = x + 1
+        for i in range(x.shape[0]):
+            result = gradient_square(result) + i
+        return result
+
+    backend = ControlFlowBackend()
+    compiled = torch.compile(f, backend=backend, dynamic=True, fullgraph=True)
+    aot_eager = torch.compile(f, backend="aot_eager", dynamic=True, fullgraph=True)
+    x = torch.rand(3, 4, dtype=torch.double, requires_grad=True)
+    ref = x.detach().clone().requires_grad_()
+    got, want = compiled(x), aot_eager(ref)
+    torch.testing.assert_close(got, want)
+    tangent = torch.randn_like(got)
+    got.backward(tangent)
+    want.backward(tangent)
+    torch.testing.assert_close(x.grad, ref.grad)
+    assert "aot" in backend.kinds() and "cfg" not in backend.kinds()
+    assert backend.last_sdfg is not None and "backward" in backend.last_sdfg.name
 
 
 def _check_gradients(backend, make_model, make_input, sizes):

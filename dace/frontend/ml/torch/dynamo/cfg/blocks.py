@@ -85,6 +85,10 @@ class CaptureFallback(Exception):
     """The control flow cannot be captured; Dynamo's stock behavior (a graph break) applies instead."""
 
 
+class NeedsAOTAutograd(CaptureFallback):
+    """A region needs to stay visible to PyTorch's autograd."""
+
+
 # ---------------------------------------------------------------------------------------------- values at boundaries
 #: Kinds of nodes of the structure (``spec``) of a variable's value: a leaf (a block input or a constant), a container
 #: of children, a range (the sequence of a loop: its bounds are the leaves), or a function defined in the frame
@@ -120,7 +124,7 @@ def _flatten(vt, cells: frozenset = frozenset()) -> tuple[Any, list] | None:
             leaves.extend(flat[1])
         kind = {ListVariable: LIST, TupleVariable: TUPLE, RangeVariable: RANGE}[type(vt)]
         return (kind, tuple(specs)), leaves
-    if type(vt) is ConstDictVariable and vt.user_cls is dict:
+    if type(vt) is ConstDictVariable and vt.python_type() is dict:
         entries, leaves = [], []
         for key, item in vt.items.items():
             key_vt = getattr(key, "vt", key)
@@ -169,7 +173,7 @@ def _unflatten(spec, leaves: Iterator) -> VariableTracker:
             None,
             TupleVariable([]),
         )
-    return ConstDictVariable({ConstantVariable.create(k): _unflatten(child, leaves) for k, child in spec[1]}, dict)
+    return ConstDictVariable({ConstantVariable.create(k): _unflatten(child, leaves) for k, child in spec[1]})
 
 
 def _build_value(tx, spec, leaves: Iterator) -> VariableTracker:
@@ -293,14 +297,14 @@ class Region:
         self.info = info
         self.symbolic_branches = symbolic_branches
         self.entry_targets: dict[Any, int] = dict(entry_targets)
-        self.leaders = info.leaders(list(entry_targets.values()))
-        region = info.region(list(entry_targets.values()))
+        entries = list(entry_targets.values())
+        region = info.region(entries)
         depths = info.stack_depths()
-        for leader in self.leaders:
-            # Only iterators of for loops may be on the stack; blocks start with placeholders for them
-            if depths.get(leader, -1) != info.iterators(leader):
-                raise CaptureFallback("a block would start with values on the stack")
-        if info.has_exception_handlers(region):
+        # Jumps internal to an expression or an unrolled comprehension can be traced in the current block.
+        self.leaders = frozenset(
+            leader for leader in info.leaders(entries) if depths.get(leader, -1) == info.iterators(leader)
+        )
+        if info.has_exception_handlers(region, self.leaders):
             raise CaptureFallback("the control flow is inside a try or with block")
         self.active: _Active | None = None
         self.blocks: list[BlockRecord] = []
@@ -537,6 +541,8 @@ class Region:
 
     def block_for(self, start: int, incoming: dict[str, Any]) -> tuple[int, bool]:
         """The block id for ``start`` given the incoming variable values; ``True`` if it still has to be traced."""
+        if start not in self.leaders:
+            raise CaptureFallback("a block would start with values on the stack")
         live = self.live(start, incoming)
         trees, objects = self.flatten_locals(live, incoming, clean=True)
         known = self.widen(start, trees)
@@ -772,6 +778,22 @@ class Region:
         elif predicate is not None:
             self._predicate_binding = self.bind_outer(predicate.as_proxy())
         self.trace(entry_values)
+        if torch.is_grad_enabled() and any(
+            proxy.node.meta["example_value"].requires_grad for proxy in self._outer_tensors
+        ):
+            from dace.frontend.ml.torch.dynamo import ops
+            from dace.libraries.torch.nodes.aten import node_class
+
+            for block in self.blocks:
+                for node in block.graph.nodes:
+                    target = node.target
+                    if (
+                        isinstance(target, torch._ops.OpOverload)
+                        and target.namespace not in ("aten", "prims")
+                        and ops.lookup(target) is None
+                        and not node_class(str(target)).implementations
+                    ):
+                        raise NeedsAOTAutograd(f"{target} needs PyTorch autograd")
         return self.emit()
 
 
@@ -1240,7 +1262,8 @@ def _capture_region(backend: "ControlFlowCapture", tx, inst, value, original: Ca
         # the next pass Dynamo's stock handler graph-breaks here
         backend.blacklist.add(key)
         message = (str(ex).splitlines() or [""])[0][:200]
-        backend.log("error", tx.f_code.co_name, f"{type(ex).__name__}: {message}")
+        kind = "aot" if isinstance(ex, NeedsAOTAutograd) else "error"
+        backend.log(kind, tx.f_code.co_name, f"{type(ex).__name__}: {message}")
         tx.speculation_log.clear()  # The next pass may diverge before this point (e.g., at a captured GET_ITER)
         raise RestartAnalysis(restart_reason=f"dace control-flow capture failed: {message}") from ex
     finally:
