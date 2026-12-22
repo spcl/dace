@@ -213,6 +213,35 @@ def test_a_symbolically_sized_register_array_is_moved_to_global_memory():
     sdfg.validate()
 
 
+def test_an_array_with_a_view_keeps_its_own_strides():
+    """The strides of a view are those of the array, which only the contiguous layout keeps."""
+    sdfg = dace.SDFG("viewed_scratch")
+    sdfg.add_array("A", [NZ, NZ, NZ], dace.float64, storage=GLOBAL)
+    sdfg.add_array("tmp", [NZ, NZ], dace.float64, transient=True, storage=GLOBAL)
+    sdfg.add_view("rows", [NZ, NZ], dace.float64, storage=GLOBAL)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", dict(i="0:NZ"), schedule=GPU_DEVICE)
+    scratch, view = state.add_access("tmp"), state.add_access("rows")
+    sequential = dict(schedule=SEQUENTIAL)
+    fill_entry, fill_exit = state.add_map("fill", dict(j="0:NZ", k="0:NZ"), **sequential)
+    fill = state.add_tasklet("fill", {}, {"o"}, "o = i + j * k")
+    state.add_nedge(entry, fill_entry, dace.Memlet())
+    state.add_nedge(fill_entry, fill, dace.Memlet())
+    state.add_memlet_path(fill, fill_exit, scratch, src_conn="o", memlet=dace.Memlet("tmp[j, k]"))
+    state.add_edge(scratch, None, view, "views", dace.Memlet("tmp[0:NZ, 0:NZ]"))
+    drain_entry, drain_exit = state.add_map("drain", dict(j="0:NZ", k="0:NZ"), **sequential)
+    drain = state.add_tasklet("drain", {"v"}, {"o"}, "o = v")
+    state.add_memlet_path(view, drain_entry, drain, dst_conn="v", memlet=dace.Memlet("rows[j, k]"))
+    state.add_memlet_path(
+        drain, drain_exit, exit_node, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i, j, k]")
+    )
+    sdfg.validate()
+
+    assert lift(sdfg) == 1
+    assert list(sdfg.arrays["tmp"].strides[-2:]) == list(sdfg.arrays["rows"].strides)
+    sdfg.validate()
+
+
 def test_a_default_storage_array_is_left_to_storage_inference():
     """``Default`` is not known to be per-thread; code generation resolves it before the pass runs."""
     sdfg = wrap_kernel_around_a_body_it_never_reaches()
@@ -999,6 +1028,7 @@ if __name__ == "__main__":
     test_a_small_transient_outliving_the_invocation_is_lifted_not_demoted(dace.AllocationLifetime.External)
     test_a_reference_is_not_moved()
     test_a_symbolically_sized_register_array_is_moved_to_global_memory()
+    test_an_array_with_a_view_keeps_its_own_strides()
     test_a_default_storage_array_is_left_to_storage_inference()
     test_transient_behind_a_nested_sdfg_is_lifted_through_the_boundary()
     test_a_tasklet_body_naming_a_lifted_buffer_gains_the_kernel_index()
