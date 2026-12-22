@@ -133,7 +133,7 @@ def test_production_folder_mode():
     assert sdfg_compiler.get_folder_mode(build_folder) == "production"
 
     lib_path = sdfg_compiler.get_binary_name(build_folder, sdfg_name=sdfg.name, folder_mode="production")
-    libstub_path = ctypes_bindings._get_stub_library_path(lib_path.name)
+    libstub_path = ctypes_bindings.get_stub_library_path(lib_path.name)
 
     expected_files = {
         "program.sdfgz": pathlib.Path.is_file,
@@ -206,8 +206,8 @@ def _test_build_with_scheme_one_and_then_switch_impl(
     if version1 == "production":
         assert lib1_path.parent == build_folder
         assert lib2_path.parent == build_folder
-        libstub1_path = ctypes_bindings._get_stub_library_path(lib1_path.name)
-        libstub2_path = ctypes_bindings._get_stub_library_path(lib2_path.name)
+        libstub1_path = ctypes_bindings.get_stub_library_path(lib1_path.name)
+        libstub2_path = ctypes_bindings.get_stub_library_path(lib2_path.name)
 
         expected_files = {
             "CACHEDIR.TAG": pathlib.Path.is_file,

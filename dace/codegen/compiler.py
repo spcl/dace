@@ -863,7 +863,7 @@ def configure_and_compile(
     # Get the names of the library files that were generated.
     #  Currently we are still in the `development` folder mode.
     lib_path = get_binary_name(object_folder=program_folder, sdfg_name=program_name, folder_mode="development")
-    libstub_path = ctypes_bindings._get_stub_library_path(lib_path)
+    libstub_path = ctypes_bindings.get_stub_library_path(lib_path)
 
     # In production mode, we are now deleting what we need and relocating it. Relocation must
     # OVERWRITE: a production folder may be rebuilt in place (same program recompiled into the

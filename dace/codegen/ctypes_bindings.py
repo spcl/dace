@@ -14,7 +14,7 @@ from dace.codegen import ctypes_compiled_sdfg as csd
 from dace.config import Config
 
 
-def _get_stub_library_path(sdfg_lib_path: pathlib.Path | str) -> pathlib.Path:
+def get_stub_library_path(sdfg_lib_path: pathlib.Path | str) -> pathlib.Path:
     """Returns the supposed location of the compiled stub library given the path of the compiled library."""
     # Base assumption of the function is that the stub is located right next to the sdfg so file.
     #  This allows us to not figuring out which folder mode is active.
@@ -47,7 +47,7 @@ def load_ctypes_compiled_sdfg(
     if not library_path.is_file():
         raise FileNotFoundError("Compiled SDFG library not found: " + library_path)
     libstub_path = (
-        _get_stub_library_path(library_path) if stub_library_path is None else pathlib.Path(stub_library_path).resolve()
+        get_stub_library_path(library_path) if stub_library_path is None else pathlib.Path(stub_library_path).resolve()
     )
     assert libstub_path.is_file()
 
