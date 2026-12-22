@@ -263,14 +263,13 @@ def _lower_range_loop(statement: ast.For, state: LoweringState) -> None:
         astutils.unparse(resolve_symbol_names(_fold_symbolic_temporaries(argument, state), state))
         for argument in statement.iter.args
     )
-    comparator = "<"
-    direction = symbolic.pystr_to_symbolic(step)
-    if (direction < 0) == True:
-        comparator = ">"
-    elif not isinstance(statement.iter.args[2], ast.Constant) and (direction > 0) != True:
+    is_forward = _is_forward(step, state)
+    comparator = ">" if is_forward is False else "<"
+    if is_forward is None:
         warnings.warn(
-            f'{state.context.filename}:{statement.lineno}: The program assumes that the step "{step}" of a loop is '
-            "positive. A symbol that is declared with ``negative=True`` creates a loop in the opposite direction."
+            f"Performance warning: {state.context.filename}:{statement.lineno}: The direction of a loop depends on the "
+            f'sign of its step "{step}", so that it cannot be parallelized. Add "assert {step} > 0" before the loop, or '
+            "declare a symbol with ``positive=True`` or ``negative=True``."
         )
 
     loop_variable = _iteration_symbol(source_name, state)
@@ -278,20 +277,35 @@ def _lower_range_loop(statement: ast.For, state: LoweringState) -> None:
     state.context.bind_symbol(source_name, dtype, symbol_name=loop_variable)
     loop = LoopRegion(
         f"for_{statement.lineno}",
-        condition_expr=f"{loop_variable} {comparator} {stop}",
+        condition_expr=(
+            f"({loop_variable} < {stop}) if ({step} > 0) else ({loop_variable} > {stop})"
+            if is_forward is None
+            else f"{loop_variable} {comparator} {stop}"
+        ),
         loop_var=loop_variable,
         initialize_expr=f"{loop_variable} = {start}",
         update_expr=f"{loop_variable} = {loop_variable} + {step}",
     )
-    bounds = _iteration_bounds(start, f"({stop}) {'-' if comparator == '<' else '+'} 1", step, state)
     # Iterations only exist if the range is not empty
-    is_not_empty = ast.parse(f"({start}) {comparator} ({stop})", mode="eval").body
+    if is_forward is None:
+        bounds, is_not_empty = (None, None), ast.Constant(value=True)
+    else:
+        bounds = _iteration_bounds(start, f"({stop}) {'-' if is_forward else '+'} 1", step, state)
+        is_not_empty = ast.parse(f"({start}) {comparator} ({stop})", mode="eval").body
     with (
         state.emitter.scope(tn.ForScope(loop=loop, children=[])),
         _active_symbols({loop_variable: bounds}, state),
         branch_facts.assume(is_not_empty, [], statement.body, state),
     ):
         loop_carried.lower_loop_body(statement.body, state)
+
+
+def _is_forward(step: str, state: LoweringState) -> bool | None:
+    """Whether the variable of a loop increases in every iteration, or None if the sign of the step is not known."""
+    value = symbolic.pystr_to_symbolic(step)
+    if (value > 0) == True or (value < 0) == True:
+        return bool(value > 0)
+    return state.context.is_nonnegative(value, 1)
 
 
 def _iteration_symbol(name: str, state: LoweringState) -> str:

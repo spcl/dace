@@ -491,7 +491,7 @@ def _type_hint_that_changes_value(a: Vector):
     [
         (_return_on_one_path, "does not return a value on every path"),
         (_unused_value_of_argument, 'The new value of "a" is not used'),
-        (_step_with_unknown_direction, "assumes that the step"),
+        (_step_with_unknown_direction, "depends on the sign of its step"),
         (_type_hint_that_changes_value, 'The type hint of "x" converts'),
     ],
 )
@@ -530,6 +530,6 @@ if __name__ == "__main__":
     test_return_arrays_of_different_types()
     test_warnings(_return_on_one_path, "does not return a value on every path")
     test_warnings(_unused_value_of_argument, 'The new value of "a" is not used')
-    test_warnings(_step_with_unknown_direction, "assumes that the step")
+    test_warnings(_step_with_unknown_direction, "depends on the sign of its step")
     test_warnings(_type_hint_that_changes_value, 'The type hint of "x" converts')
     test_no_warnings()

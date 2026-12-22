@@ -256,7 +256,9 @@ class ProgramContext:
         self.active_symbols: Ranges = {}
         #: Expressions that are never negative at the current point of the program, because of the branches around it
         #: (``i - 1`` in ``if i > 0``)
-        self.nonnegative_expressions: list[sympy.Expr] = []
+        self.nonnegative_expressions: list[sympy.Expr] = [
+            size for each in argtypes.values() for size in each.shape if isinstance(size, sympy.Expr) and size.args
+        ]
         #: Sizes of the arrays that the caller passes, which are never negative.
         self.size_symbols: set[str] = {name for each in argtypes.values() for name in _size_symbols(each)}
         #: Names that loops only assign before a ``break``, and whose value is used after the loop.
@@ -708,9 +710,15 @@ class ProgramContext:
             if binding is None or (binding.kind == "symbol" and binding.symbol == name):
                 continue
             # A variable of the program, which can have the same name as the symbol of a loop that it is defined in
-            if binding.kind != "container" or binding.container not in self.symbolic_scalar_values:
+            if binding.kind != "container":
                 return None
-            values[name] = self.symbolic_scalar_values[binding.container]
+            value = self.symbolic_scalar_values.get(binding.container)
+            if value is None:
+                # Conditions and assertions around this point may contain the sign of a scalar
+                if not any(binding.container in symbolic.symlist(known) for known in self.nonnegative_expressions):
+                    return None
+                value = symbolic.pystr_to_symbolic(binding.container)
+            values[name] = value
         index = symbolic.replace_symbols(index, symbolic.symbol_replacements(values))
         symbols = {name: self.symbols.get(name) for name in symbolic.symlist(index)}
         unsigned = {

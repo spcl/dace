@@ -38,9 +38,6 @@ from dace.frontend.python.nextgen.semantics.inferred import (
 )
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 
-#: Operators whose result is always boolean
-_BOOLEAN_OPS = (ast.Compare, ast.BoolOp)
-
 #: The attributes of arrays that are known at compile time. Others differ from NumPy (``strides``) or are internal
 DESCRIPTOR_PROPERTIES: dict[str, Any] = {
     "dtype": lambda descriptor: descriptor.dtype,
@@ -75,7 +72,7 @@ class InferenceService:
         if isinstance(node, ast.UnaryOp):
             operand = self.infer(node.operand)
             if isinstance(node.op, ast.Not):
-                return self._demote_to_bool(operand)
+                return self._infer_not(node, operand)
             if operand.kind == "constant":
                 try:
                     return Inferred(kind="constant", value=UNARY_OPERATORS[type(node.op)](operand.value))
@@ -497,11 +494,16 @@ class InferenceService:
 
         As in NumPy 2 (NEP 50), literals adopt the type of the other operands, unless their kind is higher.
         """
-        if isinstance(node, _BOOLEAN_OPS):
+        if isinstance(node, ast.Compare):
             return dtypes.bool_
-        result = self.binary_operation_dtype(node)
-        if result is not None:
-            return result
+        if isinstance(node, ast.BinOp):
+            result = self.binary_operation_dtype(node)
+            if result is not None:
+                return result
+        elif any(any(size != 1 for size in operand.descriptor.shape) for operand in operands if operand.is_data):
+            return (
+                dtypes.bool_
+            )  # NumPy does not support ``and`` and ``or`` of arrays: Computes the truth of each element
         # Operands that ``binary_operation_dtype`` does not support
         strong: list[dtypes.typeclass] = []
         weak_rank: int | None = None
@@ -514,6 +516,8 @@ class InferenceService:
             if dtype is not None:
                 strong.append(dtype)
         if not strong:
+            if weak_rank is None and isinstance(node, ast.BoolOp):
+                return dtypes.bool_
             if weak_rank is None:
                 raise UnsupportedFeatureError(
                     "Cannot determine operator result type", self.context.filename, category="type-inference"
@@ -524,10 +528,17 @@ class InferenceService:
             result = dtypes.result_type_of(result, WEAK_KIND_DEFAULTS[weak_rank])
         return result
 
-    def _demote_to_bool(self, operand: Inferred) -> Inferred:
+    def _infer_not(self, node: ast.UnaryOp, operand: Inferred) -> Inferred:
         if operand.is_data:
             descriptor = operand.descriptor
             if isinstance(descriptor, data.Array):
                 return Inferred(kind="data", descriptor=data.Array(dtypes.bool_, list(descriptor.shape)))
             return Inferred(kind="data", descriptor=data.Scalar(dtypes.bool_))
-        return operand
+        if operand.kind == "constant":
+            return Inferred(kind="constant", value=not operand.value)
+        if operand.kind == "symbolic":
+            is_number = not isinstance(operand.value, sympy.logic.boolalg.Boolean) or operand.value.is_Symbol
+            if is_number:
+                node = ast.Compare(left=node.operand, ops=[ast.Eq()], comparators=[ast.Constant(value=0)])
+            return Inferred(kind="symbolic", value=self._symbolic_expression(node), value_dtype=dtypes.bool_)
+        raise self.context.unsupported(f"Cannot evaluate {astutils.unparse(node)}", node, "type-inference")

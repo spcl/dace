@@ -265,6 +265,52 @@ def test_compile_time_values():
     _check(program, _vector(), np.ones((3, 5)))
 
 
+def test_not_of_compile_time_value():
+    is_disabled, five = False, 5
+
+    def constants(a: Vector):
+        a[0] = not is_disabled
+        a[1] = not five
+        if not is_disabled:
+            a[2] = 10
+        for i in range(2):
+            a[i + 2] += not i
+
+    _check(constants, _vector())
+
+    N = dace.symbol("N")
+
+    @dace.program
+    def symbols(a: dace.float64[N], result: dace.int64[5]):
+        result[0] = not N
+        result[1] = not (N > 3)
+        result[2] = not (N - 5)
+        if not N:
+            result[3] = 1
+        result[4] = 1 if not (N < 3 or N > 9) else 0
+
+    result = np.zeros(5, dtype=np.int64)
+    symbols(np.zeros(5), result)
+    assert result.tolist() == [0, 0, 1, 0, 1]
+
+
+def test_value_of_boolean_operators():
+    """``and`` and ``or`` return one of their operands."""
+
+    def program(n: dace.int64[4], x: dace.float64, k: dace.int64, flag: dace.bool, result: dace.float64[7]):
+        result[0] = n[0] or 5
+        result[1] = n[1] or n[2] or 7
+        result[2] = (x and k) or 9
+        result[3] = flag and k
+        result[4] = x > 1 and k
+        value = n[3] or x
+        result[5] = value
+        if (x or k) and k:
+            result[6] = 1
+
+    _check(program, np.array([3, 0, 0, 2]), 0.0, 3, True, np.zeros(7))
+
+
 def test_membership_in_condition():
 
     def program(a: Vector):
@@ -343,3 +389,5 @@ if __name__ == "__main__":
     test_undefined_name_in_tree()
     test_nodes_report_accesses_and_side_effects()
     test_division_in_condition()
+    test_not_of_compile_time_value()
+    test_value_of_boolean_operators()

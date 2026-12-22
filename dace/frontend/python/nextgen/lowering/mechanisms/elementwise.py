@@ -125,6 +125,8 @@ def _cast_operands(code: str, value: ast.expr, state: LoweringState) -> str:
     of the operation. This does not hold for ``std::complex``, which only supports operands of its own type, and for
     powers.
     """
+    if isinstance(value, ast.BoolOp):
+        return astutils.unparse(_select_operand(ast.parse(code, mode="eval").body, value, state))
     if not isinstance(value, (ast.BinOp, ast.Compare)):
         return code
     # ``True`` is a number in Python, but not in symbolic expressions, which passes create from the code of tasklets
@@ -162,6 +164,23 @@ def _cast_operands(code: str, value: ast.expr, state: LoweringState) -> str:
             continue
         setattr(rewritten, side, _cast(getattr(rewritten, side), cast))
     return astutils.unparse(ast.fix_missing_locations(rewritten))
+
+
+def _select_operand(code: ast.expr, value: ast.expr, state: LoweringState) -> ast.expr:
+    """
+    Replaces ``a or b`` by ``a if a else b`` in the code of a tasklet, unless both are boolean values. The operators
+    return one of the operands, whereas those in C++ always return boolean values.
+    """
+    if not isinstance(value, ast.BoolOp) or not isinstance(code, ast.BoolOp):
+        return code
+    code.values = [_select_operand(*operand, state) for operand in zip(code.values, value.values)]
+    if state.inference.dtype_of(state.inference.infer(value)) in (dtypes.bool, dtypes.bool_):
+        return code
+    result = code.values[-1]
+    for operand in reversed(code.values[:-1]):
+        body, orelse = (operand, result) if isinstance(value.op, ast.Or) else (result, operand)
+        result = ast.IfExp(test=operand, body=body, orelse=orelse)
+    return result
 
 
 def _cast(node: ast.expr, cast: str | None) -> ast.expr:
