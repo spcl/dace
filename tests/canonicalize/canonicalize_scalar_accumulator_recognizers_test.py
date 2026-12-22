@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Scalar accumulators match the reduction and counter recognizers like their symbol form."""
 
 import numpy as np
@@ -56,6 +57,36 @@ def guarded_cell_counter(m: dace.float64[N], start: dace.int64[N], cnt: dace.int
     cnt[0] = n
 
 
+@dace.program
+def guarded_counter_read_after_bump(m: dace.float64[N], start: dace.int64[N], cnt: dace.int64[1]):
+    n = 0
+    for i in range(N):
+        if m[i] > 0.0:
+            n = n + 1
+        start[i] = n
+    cnt[0] = n
+
+
+@dace.program
+def counter_read_after_bump(m: dace.float64[N], start: dace.int64[N], cnt: dace.int64[1]):
+    n = 0
+    for i in range(N):
+        n = n + 2
+        start[i] = n * 3
+    cnt[0] = n
+
+
+@dace.program
+def bumped_counter_staged_and_stored(m: dace.float64[N], start: dace.int64[N]):
+    n = 0
+    for i in range(N):
+        t = n
+        if m[i] > 0.0:
+            t = n + 1
+            n = t
+        start[i] = t
+
+
 def test_loop_to_reduce_lifts_a_guarded_scalar_tasklet_accumulator():
     """A transient Scalar or shape-[1] accumulator set by a tasklet under a guard becomes a max Reduce."""
     for kind in ("scalar", "array1"):
@@ -86,6 +117,36 @@ def test_lift_scans_lifts_a_guarded_scalar_counter_accumulator():
     assert cnt[0] == int(taken.sum())
 
 
+# Reproducer: a read after the scalar counter's update saw the exclusive value (start one step behind)
+def test_a_counter_read_after_its_bump_sees_the_inclusive_value():
+    size = 37
+    m = np.random.default_rng(0).uniform(-1.0, 1.0, size)
+    wanted = (
+        (guarded_counter_read_after_bump, np.cumsum(m > 0.0)),
+        (counter_read_after_bump, 6 * np.arange(1, size + 1)),
+    )
+    for program, want in wanted:
+        sdfg = program.to_sdfg(simplify=False)
+        canonicalize(sdfg, validate=True, peel_limit=4)
+        start, cnt = np.zeros(size, np.int64), np.zeros(1, np.int64)
+        sdfg(m=m, start=start, cnt=cnt, N=size)
+        assert np.array_equal(start, want)
+        assert cnt[0] == want[-1] // (3 if program is counter_read_after_bump else 1)
+
+
+# Reproducer: the lift dropped the scalar staging the update, and with it the store of the bumped value
+def test_a_scalar_staging_the_bump_is_kept_when_the_body_reads_it():
+    size = 37
+    m = np.random.default_rng(0).uniform(-1.0, 1.0, size)
+    sdfg = bumped_counter_staged_and_stored.to_sdfg(simplify=False)
+    canonicalize(sdfg, validate=True, peel_limit=4)
+    start = np.zeros(size, np.int64)
+    sdfg(m=m, start=start, N=size)
+    assert np.array_equal(start, np.cumsum(m > 0.0))
+
+
 if __name__ == "__main__":
     test_loop_to_reduce_lifts_a_guarded_scalar_tasklet_accumulator()
     test_lift_scans_lifts_a_guarded_scalar_counter_accumulator()
+    test_a_counter_read_after_its_bump_sees_the_inclusive_value()
+    test_a_scalar_staging_the_bump_is_kept_when_the_body_reads_it()

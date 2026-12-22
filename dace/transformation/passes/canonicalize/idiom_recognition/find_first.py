@@ -37,7 +37,7 @@ from dace.transformation.passes.analysis.loop_analysis import (
     symbol_used_outside,
 )
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import EARLY_EXIT
-from dace.transformation.passes.canonicalize.guard_values import guard_source
+from dace.transformation.passes.canonicalize.guard_values import guard_source, scalar_loads
 
 #: Recorded on every lifted node: the alternative the lift did not take.
 #: What the chunk loop of a lifted early exit adds to its class line: how its iterations run.
@@ -72,6 +72,8 @@ class Match:
         "inputs",
         "reads",
         "symbols",
+        "staged",
+        "spent",
     )
 
     loop: LoopRegion
@@ -86,6 +88,8 @@ class Match:
     inputs: dict[str, str]
     reads: dict[str, list[list[str]]]
     symbols: set[str]
+    staged: set[str]
+    spent: list[ControlFlowBlock]
 
     def __init__(self, loop: LoopRegion, chain: list[ControlFlowBlock], test: ConditionalBlock) -> None:
         self.loop = loop
@@ -104,6 +108,14 @@ class Match:
         #: Per array the test subscripts: each read's per-dimension index, written over ``INDEX_NAME``.
         self.reads = {}
         self.symbols = set()
+        #: The transient scalars the predicate reads as the element they were loaded from.
+        self.staged = set()
+        #: The blocks before the test that only load ``staged`` scalars: the search makes them unnecessary.
+        self.spent = []
+
+    def works(self) -> bool:
+        """Whether a block beside the test does work the lift must keep as a loop body."""
+        return any(does_work(b) for b in self.pre + self.post if b not in self.spent)
 
 
 def linear_chain(region: ControlFlowRegion) -> list[ControlFlowBlock] | None:
@@ -288,6 +300,7 @@ class PredicateBuilder(ast.NodeTransformer):
         desc = self.sdfg.arrays.get(node.id)
         source = guard_source(self.sdfg, node.id, self.match.test) if isinstance(desc, data.Scalar) else None
         if source is not None:
+            self.match.staged.add(node.id)
             return self.visit(ast.parse(source, mode="eval").body)
         if node.id in self.sdfg.arrays:
             desc = self.sdfg.arrays[node.id]
@@ -387,6 +400,7 @@ class FindFirstLift:
             return None
         if not self.reads_stay_in_bounds(sdfg, match):
             return None
+        match.spent = self.spent_loads(sdfg, match)
         return match
 
     def match_record(self, sdfg: SDFG, loop: LoopRegion) -> Match | None:
@@ -555,6 +569,32 @@ class FindFirstLift:
         match.predicate = ast.unparse(predicate)
         return INDEX_NAME in match.predicate
 
+    def spent_loads(self, sdfg: SDFG, match: Match) -> list[ControlFlowBlock]:
+        """The states before the test that only load scalars the predicate reads from their source, when nothing
+        outside the loop reads those scalars: the iterations below the hit have nothing left to do for them."""
+        use_sites, descriptor_symbols = symbol_use_sites(sdfg)
+        inside = {id(match.loop)}
+        inside.update(id(b) for b in match.loop.all_control_flow_blocks())
+        inside.update(id(e) for e in match.loop.all_interstate_edges())
+        spent: list[ControlFlowBlock] = []
+        for block in match.pre:
+            loaded = scalar_loads(block, sdfg) if isinstance(block, SDFGState) else None
+            if loaded is None or not loaded[0] or not loaded[0] <= match.staged:
+                continue
+            if any(
+                symbol_used_outside(name, inside, use_sites, descriptor_symbols)
+                or any(
+                    node.data == name
+                    for state in sdfg.states()
+                    if id(state) not in inside
+                    for node in state.data_nodes()
+                )
+                for name in loaded[0]
+            ):
+                continue
+            spent.append(block)
+        return spent
+
     def private_to_loop(self, sdfg: SDFG, match: Match) -> bool:
         """Whether the counter and every symbol an iteration assigns stay inside the loop."""
         use_sites, descriptor_symbols = symbol_use_sites(sdfg)
@@ -574,7 +614,7 @@ class FindFirstLift:
         parent = loop.parent_graph
         begin = get_init_assignment(loop)
         end = get_loop_end(loop) + 1
-        chunked = any(does_work(b) for b in match.pre + match.post) and self.chunk > 0
+        chunked = match.works() and self.chunk > 0
         if chunked:
             # Chunks in order: search a chunk, run the body below its hit while the chunk is still in cache.
             chunk = sdfg.find_new_symbol(f"{loop.label}_chunk")
@@ -613,7 +653,7 @@ class FindFirstLift:
         counter = loop.loop_variable
         first_data, _ = sdfg.add_scalar(f"{loop.label}_first", dtypes.int64, transient=True, find_new_name=True)
         first_sym = sdfg.find_new_symbol(f"{loop.label}_hit")
-        has_body = any(does_work(b) for b in match.pre + match.post)
+        has_body = match.works()
 
         search = container.add_state(
             f"{loop.label}_find_first", is_start_block=chunked or container.start_block is loop

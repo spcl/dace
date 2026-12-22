@@ -1003,7 +1003,7 @@ class SegmentLoop:
             ).body
         except SyntaxError:
             return None
-        if not isinstance(expr, ast.Compare) or not isinstance(expr.ops[0], ast.Eq):
+        if not isinstance(expr, ast.Compare) or [type(op) for op in expr.ops] != [ast.Eq]:
             return None
         if not isinstance(expr.left, ast.Subscript) or not isinstance(expr.comparators[0], ast.Constant):
             return None
