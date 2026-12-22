@@ -86,12 +86,12 @@ def declared(program) -> tuple[dace.SDFG, tuple[Premise, ...]]:
 
 
 def conflict_checks(sdfg: dace.SDFG) -> int:
-    return sum(isinstance(node, ScatterConflictCheck) for node, _ in sdfg.all_nodes_recursive())
+    return sum(isinstance(node, ScatterConflictCheck) for node, parent in sdfg.all_nodes_recursive())
 
 
 @pytest.mark.parametrize("program", [whole_range, two_dimensions])
 def test_a_map_over_the_whole_index_array_declares_it_injective(program):
-    _, premises = declared(program)
+    premises = declared(program)[1]
     assert premises == (WHOLE,)
     assert premises[0].source is PremiseSource.DECLARED
 
@@ -110,7 +110,7 @@ def test_a_store_that_may_repeat_an_index_declares_nothing(program):
 def test_a_map_in_a_branch_declares_inside_the_branch_only():
     sdfg, premises = declared(in_a_branch)
     assert premises == ()
-    (arm,) = [region for c in sdfg.nodes() if isinstance(c, ConditionalBlock) for _, region in c.branches]
+    (arm,) = [region for c in sdfg.nodes() if isinstance(c, ConditionalBlock) for condition, region in c.branches]
     assert sdfg.premise_repo.get("idx", at=arm) == (WHOLE,)
 
 

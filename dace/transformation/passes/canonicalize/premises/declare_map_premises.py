@@ -36,8 +36,9 @@ class DeclareMapPremises(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
-    def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many premises were recorded, or ``None``."""
+        del pipeline_results
         declared = 0
         for sd in sdfg.all_sdfgs_recursive():
             for state in sd.states():
