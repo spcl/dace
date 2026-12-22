@@ -11,7 +11,7 @@ from math import prod
 from dace import SDFG, Memlet, SDFGState, dtypes, library, nodes, properties, symbolic
 from dace import transformation as xf
 from dace.frontend.common import einsum
-from dace.libraries.blas import block
+from dace.libraries.blas import blas_helpers, block
 from dace.libraries.blas.blas_helpers import folds_by_beta
 from dace.libraries.blas.nodes.dot import Dot
 from dace.libraries.standard.environments.cuda import CUDA
@@ -233,7 +233,7 @@ class SpecializeEinsum(xf.ExpandTransformation):
                 sdfg.add_array(e.dst_conn, [1], desc.dtype, storage=desc.storage)
                 sdfg.add_symbol(sym, desc.dtype)
                 coeffs[which] = coeffs[which] * symbolic.symbol(sym)
-                coeff_assignments[sym] = f"{e.dst_conn}[0]"
+                coeff_assignments[sym] = e.dst_conn
                 continue
             inputs.append(e.dst_conn)
             size, isqdim = node.operand_window(e.dst_conn, e.data.src_subset)
@@ -266,7 +266,13 @@ class SpecializeEinsum(xf.ExpandTransformation):
 
         # Bind each promoted coefficient symbol from its scalar array before the einsum.
         if coeff_assignments:
-            sdfg.add_state_before(state, "einsum_coeffs", assignments=coeff_assignments)
+            before = sdfg.add_state_before(state, "einsum_coeffs", assignments=coeff_assignments)
+            (coeff_edge,) = sdfg.out_edges(before)
+            # An interstate edge reads on the host, so a device coefficient is copied there first
+            for sym, connector in coeff_assignments.items():
+                device = blas_helpers.on_device(sdfg.arrays[connector])
+                source = blas_helpers.host_scale(sdfg, connector) if device else f"{connector}[0]"
+                coeff_edge.data.assignments[sym] = source
 
         # Contraction properties (transpose, batch) specialize to their BLAS nodes before the generic
         # contraction path below. Whole-array Symm/Syrk/Syr2k are deliberately absent: that route cannot

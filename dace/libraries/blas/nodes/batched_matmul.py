@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numbers
 import warnings
 from copy import deepcopy as dc
@@ -13,19 +14,25 @@ from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
 from dace.libraries.blas import block, environments
 from dace.libraries.blas.blas_helpers import (
+    add_scale_scalars,
     check_access,
     check_one_device,
+    constant_pointer,
     cublas_host_scalar_mode,
     data_in_edges,
     data_out_edges,
+    device_scales,
     dtype_to_cudadatatype,
     folds_by_beta,
     get_gemm_opts,
+    host_scale,
+    on_device,
     packed_unit_extent,
     to_blastype,
     to_cublas_computetype,
+    wired_scales,
 )
-from dace.libraries.blas.nodes.gemm import _cblas_coeff, _coeff_conn_descs, _host_coeff
+from dace.libraries.blas.nodes.gemm import _cblas_coeff, _host_coeff, device_coeff
 from dace.libraries.blas.nodes.matmul import _get_batchmm_opts, _get_codegen_gemm_opts, _get_matmul_operands
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.sdfg.symbol_repo import declare_parent_symbols
@@ -224,9 +231,8 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
         _, array_a = sdfg.add_array("_a", shape_a, dtype_a, strides=strides_a, storage=outer_array_a.storage)
         _, array_b = sdfg.add_array("_b", shape_b, dtype_b, strides=strides_b, storage=outer_array_b.storage)
         _, array_c = sdfg.add_array("_c", shape_c, dtype_c, strides=cdata[-3], storage=cdesc.storage)
-        scalars = _coeff_conn_descs(node, parent_state, parent_sdfg)
-        for conn, desc in scalars.items():
-            sdfg.add_array(conn, [1], desc.dtype.base_type, storage=desc.storage)
+        scalars = wired_scales(node, parent_state, parent_sdfg)
+        add_scale_scalars(sdfg, node, parent_state, parent_sdfg)
         rt_alpha = "_alpha" in scalars
         rt_beta = "_beta" in scalars
         dtype_c_type = dace.dtype_to_typeclass(dtype_c)
@@ -348,9 +354,8 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
         if not (equal_valued(0, node.beta) or equal_valued(1, node.beta)):
             raise NotImplementedError("A gathered batched product takes beta 0 or 1")
         sdfg, subscripts = gathered_sdfg(node, parent_state, parent_sdfg, node.label + "_sdfg")
-        scalars = _coeff_conn_descs(node, parent_state, parent_sdfg)
-        for conn, desc in scalars.items():
-            sdfg.add_array(conn, [1], desc.dtype.base_type, storage=desc.storage)
+        scalars = wired_scales(node, parent_state, parent_sdfg)
+        add_scale_scalars(sdfg, node, parent_state, parent_sdfg)
         rt_alpha = "_alpha" in scalars
         rt_beta = "_beta" in scalars
         shape_a, shape_c = sdfg.arrays["_a"].shape, sdfg.arrays["_c"].shape
@@ -564,7 +569,7 @@ class ExpandBatchedMatMulMKL(ExpandTransformation):
             raise ValueError("Unsupported type for BLAS dot product: " + str(dtype))
         alpha = mkl_coeff(node.alpha)
         beta = mkl_coeff(node.beta)
-        scalars = _coeff_conn_descs(node, state, sdfg)
+        scalars = wired_scales(node, state, sdfg)
         decls = ""
         if "_alpha" in scalars:
             decls += _cblas_coeff("__bmm_alpha", "_alpha", node.alpha, scalars["_alpha"], dtype)
@@ -649,7 +654,7 @@ class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
         # is materialized into a local and passed by address; the real ?gemm calls take them by
         # value. beta scales C in place through the same pointer cblas already writes through, so
         # passing node.beta needs no separate C read here (mirrors the pure expansion).
-        scalars = _coeff_conn_descs(node, state, sdfg)
+        scalars = wired_scales(node, state, sdfg)
         decls = ""
         if dtype in (dace.float32, dace.float64):
             if scalars:
@@ -761,7 +766,7 @@ class ExpandBatchedMatMulLIBXSMM(ExpandTransformation):
         dtype = cdesc.dtype.base_type
         check_access(dtypes.ScheduleType.CPU_Multicore, adesc, bdesc, cdesc)
         func = to_blastype(dtype.type).lower() + "gemm"
-        scalars = _coeff_conn_descs(node, state, sdfg)
+        scalars = wired_scales(node, state, sdfg)
         decls = ""
         alpha, beta = f"{dtype.ctype}({node.alpha})", f"{dtype.ctype}({node.beta})"
         if scalars:
@@ -819,8 +824,6 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
 
     @classmethod
     def unsupported(cls, node, state, sdfg):
-        if any(desc.storage == dtypes.StorageType.GPU_Global for desc in _coeff_conn_descs(node, state, sdfg).values()):
-            return "a runtime coefficient must be on the host"
         if gathered_operands(node):
             nsdfg, _ = gathered_sdfg(node, state, sdfg, node.label + "_gathered")
             if not all(desc.storage == dtypes.StorageType.GPU_Global for desc in nsdfg.arrays.values()):
@@ -839,11 +842,9 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
     def gathered_expansion(cls, node, state, sdfg):
         """One ``<T>gemmBatched`` over device pointer arrays that a GPU map fills from the batch indices."""
         nsdfg, subscripts = gathered_sdfg(node, state, sdfg, node.label + "_gathered")
-        scalars = _coeff_conn_descs(node, state, sdfg)
-        for conn, desc in scalars.items():
-            sdesc = dc(desc)
-            sdesc.transient = False
-            nsdfg.add_datadesc(conn, sdesc)
+        scalars = wired_scales(node, state, sdfg)
+        add_scale_scalars(nsdfg, node, state, sdfg)
+        device_mode = device_scales(scalars, alpha=node.alpha, beta=node.beta)
         operands = ("_a", "_b", "_c")
         dtype = nsdfg.arrays["_c"].dtype.base_type
         batch = symstr(nsdfg.arrays["_c"].shape[0])
@@ -896,7 +897,12 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
 
         cdtype = cuda_ctype(dtype)
         routine = f"cublas{to_blastype(dtype.type)}gemmBatched"
-        if scalars:
+        if device_mode:
+            constants = {value: constant_pointer(dtype, value) for value in (0, 1)}
+            coeffs = ""
+            alpha = device_coeff("_alpha", node.alpha, scalars.get("_alpha"), "__in", cdtype, constants)
+            beta = device_coeff("_beta", node.beta, scalars.get("_beta"), "__in", cdtype, constants)
+        elif scalars:
             adecl, alpha = _host_coeff(
                 "__bmm_alpha", "_alpha", node.alpha, scalars.get("_alpha"), "__in", dtype, cdtype
             )
@@ -922,13 +928,16 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
         call_state = nsdfg.add_state_after(fill, node.label + "_call")
         pointer = dtypes.pointer(dtypes.pointer(dtype))
         call_inputs = {f"__in_ptr{name}": pointer for name in operands}
+        sources = {}
         for conn, desc in scalars.items():
-            call_inputs[f"__in{conn}"] = desc.dtype.base_type
+            sources[conn] = host_scale(nsdfg, conn) if on_device(desc) and not device_mode else conn
+            scale_dtype = desc.dtype.base_type
+            call_inputs[f"__in{conn}"] = dtypes.pointer(scale_dtype) if device_mode and on_device(desc) else scale_dtype
         call = call_state.add_tasklet(
             node.label + "_call",
             call_inputs,
             {"__c": dtypes.pointer(dtype)},
-            cls.environments[0].handle_setup_code(node) + cublas_host_scalar_mode(body),
+            cls.environments[0].handle_setup_code(node) + (body if device_mode else cublas_host_scalar_mode(body)),
             language=dtypes.Language.CPP,
         )
         for name in operands:
@@ -940,13 +949,13 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
                 f"__in_ptr{name}",
                 dace.Memlet.from_array(pointers, nsdfg.arrays[pointers]),
             )
-        for conn in scalars:
+        for conn, source in sources.items():
             call_state.add_edge(
-                call_state.add_read(conn),
+                call_state.add_read(source),
                 None,
                 call,
                 f"__in{conn}",
-                dace.Memlet.from_array(conn, nsdfg.arrays[conn]),
+                dace.Memlet.from_array(source, nsdfg.arrays[source]),
             )
         call_state.add_edge(
             call, "__c", call_state.add_write("_c"), None, dace.Memlet.from_array("_c", nsdfg.arrays["_c"])
@@ -991,16 +1000,24 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
 
         call_prefix = cls.environments[0].handle_setup_code(node)
         call_suffix = ""
-        scalars = _coeff_conn_descs(node, state, sdfg)
-        prefix = "_" if needs_copy else ""
+        scalars = wired_scales(node, state, sdfg)
+        device_mode = device_scales(scalars, alpha=node.alpha, beta=node.beta)
+        # A wired scale may have to be read back from the device, which takes a nested SDFG as staging does
+        wrapped = needs_copy or bool(scalars)
+        prefix = "_" if wrapped else ""
         # Alpha and beta go in as host values, under host pointer mode for this call: under device mode rocBLAS
         # copies both back to the host (a synchronizing copy each) to test for a quick return. cuBLAS reads and
         # writes C in place through the one pointer this call already takes, so a nonzero beta needs no separate C
         # connector here.
-        call_prefix += """dace::blas::CheckCublasError(
+        if not device_mode:
+            call_prefix += """dace::blas::CheckCublasError(
             cublasSetPointerMode(__dace_cublas_handle, CUBLAS_POINTER_MODE_HOST));
             """
-        if scalars:
+        if device_mode:
+            constants = {value: constant_pointer(dtype, value) for value in (0, 1)}
+            alpha = device_coeff("_alpha", node.alpha, scalars.get("_alpha"), prefix, cdtype, constants)
+            beta = device_coeff("_beta", node.beta, scalars.get("_beta"), prefix, cdtype, constants)
+        elif scalars:
             adecl, alpha = _host_coeff(
                 "__bmm_alpha", "_alpha", node.alpha, scalars.get("_alpha"), prefix, dtype, cdtype
             )
@@ -1020,13 +1037,14 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
             """
             beta = f"({cdtype} *)&beta"
             alpha = f"({cdtype} *)&alpha"
-        call_suffix += """
+        if not device_mode:
+            call_suffix += """
     dace::blas::CheckCublasError(cublasSetPointerMode(__dace_cublas_handle, CUBLAS_POINTER_MODE_DEVICE));
             """
 
         # Set up options for code formatting
         opt = _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, cdtype, func)
-        opt["array_prefix"] = "_" if needs_copy else ""
+        opt["array_prefix"] = prefix
 
         # Matrix multiplication
         if node.compute_type is None and node.accumulator_type is None and node.algorithm is None:
@@ -1077,7 +1095,7 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
         )
 
         # If buffers are not on the GPU, copy them
-        if needs_copy:
+        if wrapped:
             nsdfg = dace.SDFG("nested_batched_matmul")
             declare_parent_symbols(
                 nsdfg,
@@ -1095,7 +1113,9 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
             )
             tasklet_inputs = {"__a": dtypes.pointer(adesc.dtype), "__b": dtypes.pointer(bdesc.dtype)}
             for conn, desc in scalars.items():
-                tasklet_inputs["_" + conn] = desc.dtype.base_type
+                scale_dtype = desc.dtype.base_type
+                pointed = device_mode and on_device(desc)
+                tasklet_inputs["_" + conn] = dtypes.pointer(scale_dtype) if pointed else scale_dtype
             tasklet = dace.sdfg.nodes.Tasklet(
                 node.name,
                 tasklet_inputs,
@@ -1113,20 +1133,18 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
                 dcopy.lifetime = dtypes.AllocationLifetime.Scope
                 dcopy_gpu = dc(dcopy)
                 nsdfg.add_datadesc(name, dcopy)
-                dcopy_gpu.transient = True
-                dcopy_gpu.storage = dace.StorageType.GPU_Global
-                nsdfg.add_datadesc(name + "_gpu", dcopy_gpu)
-            for conn, desc in scalars.items():
-                sdesc = dc(desc)
-                sdesc.transient = False
-                nsdfg.add_datadesc(conn, sdesc)
+                if needs_copy:
+                    dcopy_gpu.transient = True
+                    dcopy_gpu.storage = dace.StorageType.GPU_Global
+                    nsdfg.add_datadesc(name + "_gpu", dcopy_gpu)
+            add_scale_scalars(nsdfg, node, state, sdfg)
 
             # A nonzero beta needs the host C staged into `_c_gpu` BEFORE the call -- unlike A/B, C is
             # not otherwise copied in, so a fresh GPU allocation would read uninitialized memory as
             # the prior value. A separate state (not a second edge into the same access node) avoids
             # a write/write conflict with the tasklet's own write below; `_c_gpu` has Scope lifetime,
             # so the value persists into the next state exactly like the pure expansion's init state.
-            if not equal_valued(0, node.beta):
+            if needs_copy and not equal_valued(0, node.beta):
                 copyin_state = nsdfg.add_state(node.label + "_c_copyin")
                 copyin_state.add_nedge(
                     copyin_state.add_read("_c"), copyin_state.add_access("_c_gpu"), dace.Memlet.from_array("_c", cdesc)
@@ -1134,27 +1152,24 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
                 nstate = nsdfg.add_state_after(copyin_state)
             else:
                 nstate = nsdfg.add_state()
-            a = nstate.add_read("_a")
-            ga = nstate.add_access("_a_gpu")
-            b = nstate.add_read("_b")
-            gb = nstate.add_access("_b_gpu")
-            c = nstate.add_write("_c")
-            gc = nstate.add_access("_c_gpu")
             nstate.add_node(tasklet)
-            nstate.add_nedge(a, ga, dace.Memlet.from_array("_a", adesc))
-            nstate.add_nedge(b, gb, dace.Memlet.from_array("_b", bdesc))
-            nstate.add_edge(ga, None, tasklet, "__a", dace.Memlet.from_array("_a_gpu", adesc))
-            nstate.add_edge(gb, None, tasklet, "__b", dace.Memlet.from_array("_b_gpu", bdesc))
-            nstate.add_edge(tasklet, "__c", gc, None, dace.Memlet.from_array("_c_gpu", cdesc))
-            nstate.add_nedge(gc, c, dace.Memlet.from_array("_c", cdesc))
-            for conn in scalars:
-                nstate.add_edge(
-                    nstate.add_read(conn),
-                    None,
-                    tasklet,
-                    "_" + conn,
-                    dace.Memlet.from_array(conn, nsdfg.arrays[conn]),
-                )
+            c = nstate.add_write("_c")
+            if needs_copy:
+                for name, desc, connector in (("_a", adesc, "__a"), ("_b", bdesc, "__b")):
+                    staged = nstate.add_access(name + "_gpu")
+                    nstate.add_nedge(nstate.add_read(name), staged, dace.Memlet.from_array(name, desc))
+                    nstate.add_edge(staged, None, tasklet, connector, dace.Memlet.from_array(name + "_gpu", desc))
+                gc = nstate.add_access("_c_gpu")
+                nstate.add_edge(tasklet, "__c", gc, None, dace.Memlet.from_array("_c_gpu", cdesc))
+                nstate.add_nedge(gc, c, dace.Memlet.from_array("_c", cdesc))
+            else:
+                for name, desc, connector in (("_a", adesc, "__a"), ("_b", bdesc, "__b")):
+                    nstate.add_edge(nstate.add_read(name), None, tasklet, connector, dace.Memlet.from_array(name, desc))
+                nstate.add_edge(tasklet, "__c", c, None, dace.Memlet.from_array("_c", cdesc))
+            for conn, desc in scalars.items():
+                source = host_scale(nsdfg, conn) if on_device(desc) and not device_mode else conn
+                memlet = dace.Memlet.from_array(source, nsdfg.arrays[source])
+                nstate.add_edge(nstate.add_read(source), None, tasklet, "_" + conn, memlet)
 
             return nsdfg
         # End of copy to GPU
@@ -1187,7 +1202,6 @@ class BatchedMatMul(dace.sdfg.nodes.LibraryNode):
     }
     transA = properties.Property(dtype=bool, category="Semantics", desc="Whether to transpose A before multiplying")
     transB = properties.Property(dtype=bool, category="Semantics", desc="Whether to transpose B before multiplying")
-    host_connectors = frozenset({"_alpha", "_beta"})
     coefficient_properties = {"_alpha": "alpha", "_beta": "beta"}
     composed_coefficients = frozenset({"_alpha", "_beta"})
     alpha = properties.Property(
