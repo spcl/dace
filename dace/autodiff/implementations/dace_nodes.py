@@ -350,7 +350,7 @@ class DaceNodeBackwardImplementations:
             Required gradient: dx (∂L/∂x)
             Generated code: ``dx_gradient = dy_gradient * (2*x + 2)``
         """
-        output_exprs, indexed_objects_map = ad_utils.code_to_exprs(code_str, tasklet, sdfg.symbols)
+        output_exprs, indexed_objects_map = ad_utils.code_to_exprs(code_str, tasklet, sdfg.symbols, forward_state)
 
         # for each output that an input is used in, there will be an entry for the expression of the
         # grad in this list in the final code snippet. When we generate the final code for the
@@ -423,7 +423,7 @@ class DaceNodeBackwardImplementations:
 
                 if diff_expr.atoms(sp.Derivative):
                     # the final result contains a call to sp.Derivative
-                    raise AutoDiffException(f"Unable to symbolically differentiate expression: {diff_expr.expr}")
+                    raise AutoDiffException(f"Unable to symbolically differentiate expression: {output_expr}")
 
                 if output_conn not in result.given_grad_names:
                     # pick a name for the input gradient

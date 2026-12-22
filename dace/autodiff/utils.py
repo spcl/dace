@@ -101,6 +101,8 @@ def connector_symbol(name: str, dtype: dtypes.typeclass | None = None) -> symbol
     ``integer=None`` where the dtype is unknown, so that ``symbol``'s int32 default does not
     assert an integer assumption the declaration never made.
     """
+    if dtype in (dtypes.float16, dtypes.float32, dtypes.float64):
+        return symbolic.symbol(name, dtype, real=True)
     if isinstance(dtype, dtypes.typeclass):
         return symbolic.symbol(name, dtype)
     return symbolic.symbol(name, integer=None)
@@ -415,7 +417,7 @@ def extract_indices(expression: str) -> dict[str, list[str]]:
 
 
 def code_to_exprs(
-    code: str, tasklet: nd.Tasklet, symbols: dict[str, dtypes.typeclass]
+    code: str, tasklet: nd.Tasklet, symbols: dict[str, dtypes.typeclass], state: SDFGState
 ) -> tuple[dict[str, sp.Expr], dict[str, list[str]]]:
     """Convert a python string to a set of (simplified) symbolic sympy expressions. Currently, this
     supports only code consisting of assignment statements.
@@ -423,6 +425,7 @@ def code_to_exprs(
     :param code: the code to convert
     :param tasklet: the tasklet the code belongs to; its connectors are the defined variables
     :param symbols: the SDFG symbols visible to the code, mapped to their dtypes
+    :param state: the forward state containing the tasklet
     :return: map from outputs to symbolic expressions, and the map of indexed objects to indices
     """
 
@@ -502,10 +505,12 @@ def symbolic_execution({}):
         temp_globals = {"dace": dace, SYMBOL_TABLE_GLOBAL: symbol_table}
         exec(code_fn, temp_globals)
 
-        # no idea why, but simply calling symbolic_execution doesn't work
-        results = temp_globals["symbolic_execution"](
-            *[connector_symbol(inp, tasklet.in_connectors[inp]) for inp in inputs]
-        )
+        # A tasklet's connector can still have the default void type before code generation.
+        input_types = tasklet.in_connectors.copy()
+        for edge in state.in_edges(tasklet):
+            if edge.dst_conn in input_types and input_types[edge.dst_conn].type is None and edge.data.data:
+                input_types[edge.dst_conn] = state.sdfg.arrays[edge.data.data].dtype
+        results = temp_globals["symbolic_execution"](*[connector_symbol(inp, input_types[inp]) for inp in inputs])
 
         # pystr_to_symbolic rather than sympify: it keeps `//` as int_floor and mints DaCe symbols.
         if len(outputs) > 1:
