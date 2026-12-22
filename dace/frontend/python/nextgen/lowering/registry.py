@@ -51,12 +51,12 @@ class LoweringState:
         #: the read expression reads). Reuse is only offered against this site.
         self.index_symbol_sites: dict[str, tuple[Any, int, frozenset[str]]] = {}
         #: Index expression -> container materialized for it
-        #: (``lowering.dispatch.materialize_array_indices``), valid for the
+        #: (``lowering.normalize.materialize_array_indices``), valid for the
         #: current statement only, so an array-valued index named on both sides
         #: of an accumulation is evaluated once.
         self.index_arrays: dict[str, str] = {}
         #: Source names bound to a symbol for the current statement only
-        #: (``lowering.dispatch._promote_scalar_arguments``), with the binding
+        #: (``lowering.call_dispatch._promote_scalar_arguments``), with the binding
         #: to put back afterwards. The symbol keeps the value the scalar had
         #: when the statement ran, which is what the statement needed; leaving
         #: the name pointing at it would make a LATER read miss a write that
@@ -196,11 +196,11 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
             else:
                 state.context.bindings[source_name] = previous
     except UnsupportedFeatureError as reason:
-        from dace.frontend.python.nextgen.lowering import dispatch  # Deferred: dispatch imports this module
-
         state.emitter.rollback(mark)
         state.forget_index_symbols_after(mark)
         state.context.restore(saved_bindings)
         # An error reaching this net without a raise-site category has the
         # highest bug suspicion: no rule anticipated it.
-        dispatch.fallback_to_callback(statement, state, reason, category="safety-net")
+        from dace.frontend.python.nextgen.lowering import fallback  # Avoid import loop
+
+        fallback.fallback_to_callback(statement, state, reason, category="safety-net")

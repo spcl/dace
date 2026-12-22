@@ -340,7 +340,7 @@ def broadcast_shapes(first: Sequence[Any], second: Sequence[Any]) -> tuple[Any, 
             #
             # DaceSyntaxError, not UnsupportedFeatureError: this is an invalid
             # program, not a gap in the frontend. An UnsupportedFeatureError is
-            # caught by ``dispatch.fallback_to_callback``, which would turn the
+            # caught by ``fallback.fallback_to_callback``, which would turn the
             # error into a silent Python callback -- and did, suppressing the
             # errors the neighbouring broadcast-error tests already relied on.
             raise DaceSyntaxError(
@@ -549,7 +549,7 @@ class InferenceService:
         the fully-qualified path written out directly, ...). This is the
         SINGLE normalization point: every qualname this method returns,
         regardless of which branch produced it, is already registry-facing --
-        callers (:meth:`infer_call`, ``lowering.dispatch``) must not re-derive
+        callers (:meth:`infer_call`, ``lowering.call_dispatch``) must not re-derive
         or re-normalize it themselves.
 
         :return: A 2-tuple of (qualified name, resolved object or None).
@@ -620,7 +620,7 @@ class InferenceService:
         method object instead).
 
         Shared by inference (:meth:`infer_call`) and lowering
-        (``dispatch._lower_registry_call``) so both stages agree on which
+        (``call_dispatch._lower_registry_call``) so both stages agree on which
         calls are ufunc invocations and which method they use.
 
         :return: A 2-tuple of (ufunc object, method name, or ``None`` for a
@@ -1043,7 +1043,7 @@ class InferenceService:
         Which slots need this is decided once, by
         :func:`~dace.frontend.python.nextgen.semantics.indexing.array_index_slots`,
         the same classification lowering uses to materialize the very same
-        expressions (``lowering.dispatch.materialize_array_indices``) -- the
+        expressions (``lowering.normalize.materialize_array_indices``) -- the
         two must agree exactly, so they no longer derive it separately. The
         substitution is positional for the same reason.
 

@@ -68,7 +68,7 @@ def _reject_deferred_size(shape, value: ast.expr, statement: ast.Return, state: 
     Refuse to return a container whose size is only known while the program
     runs -- the result of a boolean-mask gather (``B = A[mask]``), or a shape
     the program computed from data (``np.zeros((counts[0] + 1, ))``, whose size
-    is read back into a symbol by ``dispatch._promote_scalar_arguments``).
+    is read back into a symbol by ``call_dispatch._promote_scalar_arguments``).
 
     A compiled SDFG's calling convention needs every argument's memory --
     including the return value's -- to exist before the call, so a size

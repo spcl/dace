@@ -43,7 +43,7 @@ from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering import dispatch, replacement_calls
+from dace.frontend.python.nextgen.lowering import dispatch, fallback, normalize, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indirect_index_reads,
@@ -93,14 +93,14 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
     if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Attribute):
         # ``A.flat[idx] = ...``, ``A.T[idx] = ...``: writes to a view of the array
         original = ast.dump(astutils.as_load(target))
-        target = dispatch.rewrite_attribute_subscript_base(target, state, writable=True)
+        target = normalize.rewrite_attribute_subscript_base(target, state, writable=True)
         value = statement.value = _replace_expression(value, original, astutils.as_load(target))
 
     # A boolean-mask read in any OTHER position (nested in a computation, a
     # call argument, written into a subset) gathers into a container first, so
     # that everything downstream sees an ordinary symbolically-sized access
     # rather than a size nothing can type yet.
-    value = statement.value = dispatch.materialize_boolean_gathers(value, statement, state)
+    value = statement.value = normalize.materialize_boolean_gathers(value, statement, state)
 
     if isinstance(value, ast.Call):
         # A symbolic intrinsic (``ceiling(N / 32)``) is a compile-time value,
@@ -146,7 +146,7 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
         # lowering proceed normally. Attempted only after a failure, so no
         # attribute is materialized speculatively.
         rewritten = (
-            dispatch.rewrite_attribute_subscript_base(value, state, writable=_aliasing_required(statement))
+            normalize.rewrite_attribute_subscript_base(value, state, writable=_aliasing_required(statement))
             if isinstance(value, ast.Subscript)
             else value
         )
@@ -156,15 +156,15 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
             # during INFERENCE -- the parser renders the index as an applied
             # function it then cannot sympify (``ind(0, 0:3)``) -- so the
             # rewrite has to happen here as well as at the lowering paths.
-            rewritten = dispatch.materialize_array_indices(value, state)
+            rewritten = normalize.materialize_array_indices(value, state)
         if rewritten is value:
-            dispatch.fallback_to_callback(statement, state, reason)
+            fallback.fallback_to_callback(statement, state, reason)
             return
         value = statement.value = rewritten
         try:
             inferred = state.inference.infer(value)
         except UnsupportedFeatureError as retried:
-            dispatch.fallback_to_callback(statement, state, retried)
+            fallback.fallback_to_callback(statement, state, retried)
             return
     if (
         isinstance(target, ast.Name)
@@ -466,7 +466,7 @@ def _lower_name_assign(
     # matters: hoisting ``numpy.zeros((a.shape[0], ...))`` leaves the STATIC
     # size 2 in a temporary, and without it recorded the size is only
     # recoverable by reading the scalar back at run time
-    # (``dispatch._promote_scalar_arguments``) -- which is the right repair for
+    # (``call_dispatch._promote_scalar_arguments``) -- which is the right repair for
     # a size the program computes, but for a static one it would needlessly turn
     # a shape the caller can evaluate into one it cannot. A temporary whose
     # value is neither is promoted at the consuming call instead.
@@ -550,7 +550,7 @@ def _lower_boolean_gather_assign(
         state.context.bind(target.id, access.container)
         return True
     except UnsupportedFeatureError as reason:
-        dispatch.fallback_to_callback(statement, state, reason)
+        fallback.fallback_to_callback(statement, state, reason)
         return True
 
 
@@ -677,7 +677,7 @@ def _lower_subscript_assign(
         # writes wins is unspecified, not a hazard the frontend must guard.
         if lower_indirect_write(target, value, statement, state):
             return
-        dispatch.fallback_to_callback(statement, state, reason)
+        fallback.fallback_to_callback(statement, state, reason)
         return
     if target_access is None:
         _reject_unbound_target(target, statement, state)
@@ -689,7 +689,7 @@ def _lower_subscript_assign(
         # earlier fallback left ``__anf0`` a pyobject): the write has to run in
         # the interpreter too, or it lands in a container unrelated to whatever
         # the object refers to. The read side of the same propagation is
-        # ``dispatch._python_object_operand``.
+        # ``dispatch.python_object_operand``.
         raise state.context.unsupported(
             f'Assignment into an opaque Python object "{astutils.unparse(target)}"', statement, "pyobject-propagation"
         )
@@ -756,7 +756,7 @@ def _lower_advanced_index_write(
         # An array-valued index the parser only recognizes as a bare name
         # (``A[2:4, ind[1], 3] = ...``) is materialized first, so the write
         # forms match the read forms.
-        target = dispatch.materialize_array_indices(target, state)
+        target = normalize.materialize_array_indices(target, state)
         expr = state.inference.parse_access(target)
     except UnsupportedFeatureError:
         # Still only a PROBE: a target this parser cannot express
@@ -781,7 +781,7 @@ def _lower_advanced_index_write(
         # cannot be emitted inside the scatter's map: that map iterates the
         # TARGET's index space, not the source's. Gathering it first reduces
         # the statement to the split spelling that already lowered.
-        accumulated = dispatch.materialize_advanced_index_reads(accumulated, statement, state)
+        accumulated = normalize.materialize_advanced_index_reads(accumulated, statement, state)
 
         if advanced_indexing.has_boolean_index(expr, state.context):
             # A mask writes in place through a guarded update, so it needs
@@ -797,7 +797,7 @@ def _lower_advanced_index_write(
         advanced_indexing.emit_scatter(access, accumulated, statement, state, wcr=wcr)
         return True
     except UnsupportedFeatureError as reason:
-        dispatch.fallback_to_callback(statement, state, reason)
+        fallback.fallback_to_callback(statement, state, reason)
         return True
 
 

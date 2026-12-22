@@ -22,6 +22,7 @@ from dace.frontend.python import astutils, iterators
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, symbolic_expression
+from dace.frontend.python.nextgen.lowering import fallback
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     resolve_access,
@@ -51,7 +52,6 @@ def lower_if(statement: ast.If, state: LoweringState) -> None:
     merged soundly, the whole chain is rolled back and re-lowered as a single
     Python callback.
     """
-    from dace.frontend.python.nextgen.lowering import dispatch
 
     condition = _lower_condition(statement, state)
     if isinstance(condition, ast.Constant):
@@ -70,7 +70,7 @@ def lower_if(statement: ast.If, state: LoweringState) -> None:
         state.context.restore(before)
         for points, count in zip(state.loop_exits, exits):
             del points[count:]
-        dispatch.fallback_to_callback(statement, state, reason)
+        fallback.fallback_to_callback(statement, state, reason)
 
 
 def _lower_if_chain(
@@ -126,7 +126,6 @@ def _lower_condition(statement: ast.If, state: LoweringState) -> ast.expr:
     Prepares the condition of a branch for generated code. If only the interpreter can evaluate the condition, a
     callback that returns its truth value precedes the branch.
     """
-    from dace.frontend.python.nextgen.lowering import dispatch
 
     test = statement.test
     python_object = _python_object_in(test, state)
@@ -137,7 +136,7 @@ def _lower_condition(statement: ast.If, state: LoweringState) -> ast.expr:
         evaluation.annotation = ast.Constant(value=dtypes.bool)
         ast.fix_missing_locations(ast.copy_location(evaluation, statement))
         reason = f'the type of "{state.context.describe_expression(python_object)}" is not known'
-        dispatch.fallback_to_callback(evaluation, state, reason, "pyobject-propagation")
+        fallback.fallback_to_callback(evaluation, state, reason, "pyobject-propagation")
         test = ast.copy_location(ast.Name(id=name, ctx=ast.Load()), test)
     return _resolve_condition(test, state)
 
@@ -267,7 +266,6 @@ def lower_for(statement: ast.For, state: LoweringState) -> None:
 
 def _lower_iteration(statement: ast.For, state: LoweringState) -> None:
     """Lowers a loop over an iterable object, or runs it in Python (see :mod:`~...mechanisms.iteration`)."""
-    from dace.frontend.python.nextgen.lowering import dispatch
 
     mark = state.emitter.checkpoint()
     before = state.context.snapshot()
@@ -281,14 +279,13 @@ def _lower_iteration(statement: ast.For, state: LoweringState) -> None:
     except UnsupportedFeatureError as reason:
         state.emitter.rollback(mark)
         state.context.restore(before)
-        dispatch.fallback_to_callback(statement, state, reason)
+        fallback.fallback_to_callback(statement, state, reason)
 
 
 def _lower_loop(
     statement: ast.stmt, emit_loop: Callable[[LoweringState], None], state: LoweringState, owned_names: set[str]
 ) -> None:
     """Lowers a loop, or runs it in Python if that is not possible (see :mod:`~...mechanisms.loop_carried`)."""
-    from dace.frontend.python.nextgen.lowering import dispatch
 
     mark = state.emitter.checkpoint()
     before = state.context.snapshot()
@@ -297,7 +294,7 @@ def _lower_loop(
     except UnsupportedFeatureError as reason:
         state.emitter.rollback(mark)
         state.context.restore(before)
-        dispatch.fallback_to_callback(statement, state, reason)
+        fallback.fallback_to_callback(statement, state, reason)
 
 
 def _lower_while_loop(statement: ast.While, state: LoweringState) -> None:

@@ -3,7 +3,7 @@
 Lowering rules for canonical calls (assignment position and bare statements).
 
 Call routing lives in the type-directed dispatch seam
-(:func:`~dace.frontend.python.nextgen.lowering.dispatch.lower_call`): nested
+(:func:`~dace.frontend.python.nextgen.lowering.call_dispatch.lower_call`): nested
 ``@dace.program``/SDFG-convertible callees are inlined here, registry-known
 NumPy calls go to the mechanism modules, and everything else falls back to the
 callback path with full I/O specifications — the same totality guarantee as
@@ -30,6 +30,7 @@ from dace.frontend.python.common import (
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, sdfg_expression
+from dace.frontend.python.nextgen.lowering import call_dispatch, fallback, parse_cache
 from dace.frontend.python.nextgen.lowering.mechanisms import streams
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement, rule
 from dace.frontend.python.nextgen.lowering.rules.returns import always_returns
@@ -41,23 +42,21 @@ from dace.utils import find_new_name, prod
 
 def lower_call_assign(statement: ast.Assign, state: LoweringState) -> None:
     """Lower ``target = f(args...)`` through the call dispatch seam."""
-    from dace.frontend.python.nextgen.lowering import dispatch
 
-    dispatch.lower_call(statement.targets[0], statement.value, statement, state)
+    call_dispatch.lower_call(statement.targets[0], statement.value, statement, state)
 
 
 @rule(ast.Expr)
 def lower_expression_statement(statement: ast.Expr, state: LoweringState) -> None:
     """Lowers a call without a result, or a stream access (``stream << value``, ``stream >> array``)."""
-    from dace.frontend.python.nextgen.lowering import dispatch
 
     if isinstance(statement.value, ast.Call):
-        dispatch.lower_call(None, statement.value, statement, state)
+        call_dispatch.lower_call(None, statement.value, statement, state)
         return
     if cpa.is_stream_statement(statement):
         access = streams.access_statement(statement, state)
         if access is None:
-            dispatch.fallback_to_callback(statement, state, "Expression statement")
+            fallback.fallback_to_callback(statement, state, "Expression statement")
         else:
             lower_statement(access, state)
         return
@@ -91,7 +90,6 @@ def lower_nested_call(
     returns, unsupported arguments, unparseable callees) falls back to the
     callback path before any node is emitted.
     """
-    from dace.frontend.python.nextgen.lowering.dispatch import fallback_to_callback
     from dace.frontend.python.parser import DaceProgram  # Deferred to avoid an import cycle
     from dace.sdfg import SDFG
 
@@ -102,7 +100,7 @@ def lower_nested_call(
     if not isinstance(callee, DaceProgram) or not getattr(callee, "inline", True):
         sdfg = callee if isinstance(callee, SDFG) else _convertible_to_sdfg(callee, call, state)
         if sdfg is None:
-            fallback_to_callback(
+            fallback.fallback_to_callback(
                 statement,
                 state,
                 "SDFG-convertible callee could not produce an SDFG",
@@ -115,7 +113,9 @@ def lower_nested_call(
     _check_argument_sizes(call, callee, state)
 
     if callee.f in state.context.inline_stack:
-        fallback_to_callback(statement, state, "recursive @dace.program call", category="inline-fallback:recursion")
+        fallback.fallback_to_callback(
+            statement, state, "recursive @dace.program call", category="inline-fallback:recursion"
+        )
         return
 
     # Steps 1-3 (argument mapping, preprocessing, canonicalization) emit
@@ -126,7 +126,7 @@ def lower_nested_call(
             _prepare_callee(call, callee, state)
         )
     except Exception as reason:  # Unparseable callee, unsupported argument, ...
-        fallback_to_callback(
+        fallback.fallback_to_callback(
             statement,
             state,
             f'cannot inline call to "{callee.name}": {reason}',
@@ -135,7 +135,7 @@ def lower_nested_call(
         return
     unsupported = _unsupported_return_shape(callee_body)
     if unsupported is not None:
-        fallback_to_callback(
+        fallback.fallback_to_callback(
             statement,
             state,
             f'{unsupported} in nested dace program "{callee.name}"',
@@ -149,7 +149,7 @@ def lower_nested_call(
     # coincides with falling off the scope end everywhere.
     callee_body = _normalize_early_returns(callee_body)
     if _has_non_tail_return(callee_body):
-        fallback_to_callback(
+        fallback.fallback_to_callback(
             statement,
             state,
             f'early return that cannot be restructured in nested dace program "{callee.name}"',
@@ -750,7 +750,7 @@ def _parse_callee(
     callee_globals: dict[str, Any],
     injected_defaults: set,
     local_names: preprocessing.LocalNames,
-) -> "parse_cache.CalleeParse":
+) -> parse_cache.CalleeParse:
     """
     Preprocess and canonicalize a callee. Pure with respect to the caller's
     lowering state — it touches no context, emitter, or inference objects —
@@ -1151,11 +1151,10 @@ def _lower_sdfg_call(
     stays a black box; only its return containers are registered (as copies)
     so the caller can consume the results.
     """
-    from dace.frontend.python.nextgen.lowering.dispatch import fallback_to_callback
 
     def reject_result_binding() -> None:
         reason = "unsupported result binding for an SDFG call"
-        fallback_to_callback(statement, state, reason, category="inline-fallback:result-binding")
+        fallback.fallback_to_callback(statement, state, reason, category="inline-fallback:result-binding")
 
     arguments: dict[str, str] = {}
     argument_names, constant_names = _sdfg_positional_parameters(callee, sdfg)
