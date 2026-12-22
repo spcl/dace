@@ -15,7 +15,7 @@ map keeps its iteration distribution.
 
 import copy
 
-from dace import SDFG, Memlet, dtypes, subsets, symbolic
+from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
 from dace.frontend import operations
 from dace.libraries.tileops.nodes.tile_scatter import TileScatter
 from dace.sdfg import nodes
