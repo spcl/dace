@@ -45,6 +45,7 @@ from dace.transformation.passes.analysis.recurrence import (
     extreme_wcr,
     guarded_update,
 )
+from dace.transformation.passes.canonicalize import guard_values
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.induction_variable_substitution import staged_iedge_rhs
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
@@ -285,151 +286,33 @@ def substitute_scalar_names(expr: str, bindings: dict[str, str]) -> str | None:
     return ast.unparse(tree)
 
 
-def subset_index_text(subset: Any) -> str | None:
-    """Comma-separated index text when ``subset`` selects one element, else ``None``."""
-    if subset is None:
-        return None
-    try:
-        ranges = as_range(subset).ranges
-    except (TypeError, ValueError, KeyError):
-        return None
-    parts = []
-    for lo, hi, _ in ranges:
-        try:
-            if symbolic.simplify(as_expr(hi) - as_expr(lo)) != 0:
-                return None
-        except (TypeError, ValueError):
-            return None
-        parts.append(symbolic.symstr(lo))
-    return ", ".join(parts) if parts else None
-
-
 def state_scalar_writes(state: SDFGState, sdfg: SDFG) -> dict[str, str] | None:
-    """``{scalar: expr}`` for every scalar-like sink of ``state``, traced through pure dataflow to array subscripts."""
-    visited_nodes: set[int] = set()
-    visited_edges: set[int] = set()
-    memo: dict[int, str | None] = {}
-    active: set[int] = set()
+    """``{scalar: expr}`` for every scalar-like sink of ``state``, or ``None`` when the state does anything else.
 
-    def edge_source_value(edge: Any, src: nodes.AccessNode) -> str | None:
-        desc = sdfg.arrays.get(src.data)
-        if desc is None:
-            return None
-        visited_nodes.add(id(src))
-        if scalar_like(desc):
-            return access_value(src)
-        try:
-            sub = edge.data.get_src_subset(edge, state)
-        except (AttributeError, KeyError, ValueError):
-            return None
-        index = subset_index_text(sub)
-        return None if index is None else f"{src.data}[{index}]"
-
-    def tasklet_value(task: nodes.Tasklet) -> str | None:
-        if id(task) in memo:
-            return memo[id(task)]
-        if id(task) in active:
-            return None
-        active.add(id(task))
-        visited_nodes.add(id(task))
-        if task.side_effects or task.code.language != dtypes.Language.Python or len(task.out_connectors) != 1:
-            active.discard(id(task))
-            memo[id(task)] = None
-            return None
-        stmt = tasklet_assignment(task)
-        out_conn = next(iter(task.out_connectors))
-        if (
-            stmt is None
-            or len(stmt.targets) != 1
-            or not isinstance(stmt.targets[0], ast.Name)
-            or stmt.targets[0].id != out_conn
-        ):
-            active.discard(id(task))
-            memo[id(task)] = None
-            return None
-        conn_exprs: dict[str, str] = {}
-        for edge in state.in_edges(task):
-            if edge.dst_conn in conn_exprs or edge.data is None or edge.data.is_empty() or edge.data.wcr is not None:
-                active.discard(id(task))
-                memo[id(task)] = None
-                return None
-            if not isinstance(edge.src, nodes.AccessNode):
-                active.discard(id(task))
-                memo[id(task)] = None
-                return None
-            value = edge_source_value(edge, edge.src)
-            if value is None:
-                active.discard(id(task))
-                memo[id(task)] = None
-                return None
-            visited_edges.add(id(edge))
-            conn_exprs[edge.dst_conn] = value
-        if set(conn_exprs) != set(task.in_connectors or {}):
-            active.discard(id(task))
-            memo[id(task)] = None
-            return None
-        rewriter = ScalarNameSubstitution(conn_exprs)
-        expr = rewriter.visit(copy.deepcopy(stmt.value))
-        if not rewriter.ok:
-            active.discard(id(task))
-            memo[id(task)] = None
-            return None
-        ast.fix_missing_locations(expr)
-        result = ast.unparse(expr)
-        active.discard(id(task))
-        memo[id(task)] = result
-        return result
-
-    def access_value(node: nodes.AccessNode) -> str | None:
-        if id(node) in memo:
-            return memo[id(node)]
-        if id(node) in active:
-            return None
-        active.add(id(node))
-        visited_nodes.add(id(node))
-        ins = state.in_edges(node)
-        if not ins:
-            active.discard(id(node))
-            memo[id(node)] = node.data
-            return node.data
-        if len(ins) != 1:
-            active.discard(id(node))
-            memo[id(node)] = None
-            return None
-        edge = ins[0]
-        if edge.data is None or edge.data.is_empty() or edge.data.wcr is not None:
-            active.discard(id(node))
-            memo[id(node)] = None
-            return None
-        visited_edges.add(id(edge))
-        src = edge.src
-        if isinstance(src, nodes.Tasklet):
-            value = tasklet_value(src)
-        elif isinstance(src, nodes.AccessNode):
-            value = edge_source_value(edge, src)
-        else:
-            value = None
-        active.discard(id(node))
-        memo[id(node)] = value
-        return value
-
-    sinks = list(state.sink_nodes())
-    if not sinks:
+    :func:`~dace.transformation.passes.canonicalize.guard_values.guard_source` asks for one scalar at a later block;
+    this asks for all a state does, so a lift may drop the state."""
+    if any(edge.data.is_empty() for edge in state.edges()):
         return None
     writes: dict[str, str] = {}
-    for sink in sinks:
-        if not isinstance(sink, nodes.AccessNode) or sink.data in writes:
+    for node in state.nodes():
+        if isinstance(node, nodes.Tasklet):
+            if state.out_degree(node) == 0:
+                return None
+            continue
+        if not isinstance(node, nodes.AccessNode):
             return None
-        desc = sdfg.arrays.get(sink.data)
-        if desc is None or not scalar_like(desc):
+        if state.out_degree(node) > 0:
+            # A value on its way to a sink: ``written_value`` follows scalars
+            if state.in_degree(node) > 0 and not isinstance(sdfg.arrays[node.data], data.Scalar):
+                return None
+            continue
+        if node.data in writes or not scalar_like(sdfg.arrays[node.data]):
             return None
-        value = access_value(sink)
+        value = guard_values.written_value(state, node)
         if value is None:
             return None
-        writes[sink.data] = value
-    if visited_nodes != {id(node) for node in state.nodes()} or visited_edges != {id(edge) for edge in state.edges()}:
-        return None
-    return writes
+        writes[node.data] = value[0]
+    return writes or None
 
 
 def write_index_arrays(state: SDFGState, idx_buf: nodes.AccessNode, rhs_of: dict[str, str]) -> None:
@@ -600,21 +483,24 @@ class ArgReductionLift:
             stack.extend(edge.dst for edge in loop.out_edges(block))
         return False
 
-    def prep_scalar_bindings(self, loop: LoopRegion, sdfg: SDFG, cond_block: ConditionalBlock) -> dict[str, str]:
-        """Scalar guard temps written by the loop body's pre-guard state, as ``{name: expression}``."""
+    def prep_scalar_bindings(self, loop: LoopRegion, sdfg: SDFG, cond_block: ConditionalBlock) -> dict[str, str] | None:
+        """``{name: value at the guard}`` for the scalars the loop's own states write, or ``None`` when one has none."""
+        names = OrderedSet(
+            node.data
+            for state in loop.nodes()
+            if isinstance(state, SDFGState)
+            for node in state.data_nodes()
+            if is_written(state, node)
+        )
+        if not names:
+            return {}
+        writers = guard_values.scalar_writers(sdfg)
         bindings: dict[str, str] = {}
-        for block in loop.nodes():
-            if not isinstance(block, SDFGState) or len(block.nodes()) == 0:
-                continue
-            if not self.reaches_before(loop, block, cond_block):
-                return {}
-            writes = state_scalar_writes(block, sdfg)
-            if writes is None:
-                return {}
-            for name, expr in writes.items():
-                if name in bindings:
-                    return {}
-                bindings[name] = expr
+        for name in names:
+            value = guard_values.guard_source(sdfg, name, cond_block, writers)
+            if value is None:
+                return None
+            bindings[name] = value
         return bindings
 
     @staticmethod
@@ -722,10 +608,12 @@ class ArgReductionLift:
 
         # Classify carrier storage first.
         carrier_kind, carrier_subset = self._classify_carrier(carrier_name, sdfg)
-        if carrier_kind is None:
+        if carrier_kind is None or not self.carrier_holds(carrier_name, input_array, sdfg):
             return None
 
         prep = self.prep_scalar_bindings(loop, sdfg, cond_block)
+        if prep is None:
+            return None
         idx_carrier_name = None
         idx_offset: Any = 0
         if carrier_kind in ("scalar", "length_one_array"):
@@ -975,6 +863,8 @@ class ArgReductionLift:
         """Parse ``[f](arr[b + c*i]) OP carrier`` into operator, gather, carrier, transform and affine index parts."""
         cond_expr_str = cond_codeblock.as_string.strip()
         prep = self.prep_scalar_bindings(loop, sdfg, cond_block)
+        if prep is None:
+            return None
         if prep:
             text = substitute_scalar_names(self.condition_expression(loop, cond_block, cond_codeblock), prep)
             parsed = None if text is None else self.parse_scalar_comparison(text, loop, sdfg)
@@ -1094,6 +984,8 @@ class ArgReductionLift:
         if len(set(loop_vars)) != len(loop_vars):
             return None
         prep = self.prep_scalar_bindings(loops[-1], sdfg, cond_block)
+        if prep is None:
+            return None
         if prep:
             raw = self.condition_expression(loops[-1], cond_block, cond_codeblock)
             text = substitute_scalar_names(raw, prep)
@@ -1118,7 +1010,7 @@ class ArgReductionLift:
         # The nest tracks one index per loop: non-strict guards keep the last row-major occurrence.
         last_wins = self._resolve_last_wins(op_ast, True)
         op = GUARDED_FOLDS[op_ast]
-        if self._classify_carrier(carrier_name, sdfg)[0] is None:
+        if self._classify_carrier(carrier_name, sdfg)[0] is None or not self.carrier_holds(carrier_name, array, sdfg):
             return None
         idx_names = self._match_2d_true_branch(true_branch, carrier_name, gather_sym, array, loop_vars, sdfg, prep)
         if idx_names is None:
@@ -1595,6 +1487,13 @@ class ArgReductionLift:
             return "symbol", None
         return None, None
 
+    @staticmethod
+    def carrier_holds(carrier: str, array: str, sdfg: SDFG) -> bool:
+        """Whether ``carrier`` stores an element of ``array`` unchanged: the guard compares with the stored value, so
+        a rounded one lets a smaller element win."""
+        stored = sdfg.arrays[carrier].dtype if carrier in sdfg.arrays else sdfg.symbols[carrier]
+        return dtypes.result_type_of(stored, sdfg.arrays[array].dtype) == stored
+
     def _rhs_is_value_write(
         self,
         rhs_str: str,
@@ -2060,6 +1959,8 @@ class ArgReductionLift:
                     return None  # rebound in one iteration: order-dependent
                 bindings[lhs] = str(rhs)
         prep = self.prep_scalar_bindings(loop, sdfg, cond_block)
+        if prep is None:
+            return None
         for name, text in prep.items():
             if name in bindings or name == idx_carrier or name == loop.loop_variable:
                 return None
@@ -2667,7 +2568,10 @@ class ArgReductionLift:
         bindings = self._guard_bindings(innermost, names)
         if bindings is None:
             return None
-        for name, text in self.prep_scalar_bindings(innermost, sdfg, skeleton[2]).items():
+        prep = self.prep_scalar_bindings(innermost, sdfg, skeleton[2])
+        if prep is None:
+            return None
+        for name, text in prep.items():
             if name in bindings:
                 return None
             bindings[name] = text
