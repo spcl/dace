@@ -87,18 +87,18 @@ CASES = {
     ),
 }
 NODES = {
-    "axpy": lambda beta: blas.Axpy("axpy", a=1, n=N),
-    "scal": lambda beta: blas.Scal("scal"),
-    "ger": lambda beta: blas.Ger("ger"),
-    "gemv": lambda beta: blas.Gemv("gemv", beta=beta),
-    "symv": lambda beta: blas.Symv("symv", beta=beta),
-    "symm": lambda beta: blas.Symm("symm", beta=beta),
-    "syrk": lambda beta: blas.Syrk("syrk", beta=beta),
-    "syr2k": lambda beta: blas.Syr2k("syr2k", beta=beta),
-    "gemm": lambda beta: blas.Gemm("gemm", beta=beta),
-    "matmul": lambda beta: blas.MatMul("matmul"),
-    "batched_matmul": lambda beta: blas.BatchedMatMul("bmm"),
-    "einsum": lambda beta: blas.Einsum("einsum"),
+    "axpy": lambda: blas.Axpy("axpy", a=1, n=N),
+    "scal": lambda: blas.Scal("scal"),
+    "ger": lambda: blas.Ger("ger"),
+    "gemv": lambda: blas.Gemv("gemv"),
+    "symv": lambda: blas.Symv("symv"),
+    "symm": lambda: blas.Symm("symm"),
+    "syrk": lambda: blas.Syrk("syrk"),
+    "syr2k": lambda: blas.Syr2k("syr2k"),
+    "gemm": lambda: blas.Gemm("gemm"),
+    "matmul": lambda: blas.MatMul("matmul"),
+    "batched_matmul": lambda: blas.BatchedMatMul("bmm"),
+    "einsum": lambda: blas.Einsum("einsum"),
 }
 TAKES_BETA = ("gemv", "symv", "symm", "syrk", "syr2k", "gemm", "batched_matmul")
 
@@ -149,7 +149,10 @@ def build(kind: str, implementation: str, source: str, beta) -> dace.SDFG:
                 schedule=dace.ScheduleType.GPU_Device if source == "device" else dace.ScheduleType.Default,
                 external_edges=True,
             )
-    node = NODES[kind](0 if beta == "both" else beta)
+    node = NODES[kind]()
+    if kind in TAKES_BETA:
+        # A wired scalar multiplies the property of a composed coefficient and replaces the property of the others
+        node.beta = int("_beta" in node.composed_coefficients) if beta == "both" else beta
     node.implementation = None if kind in ("einsum", "matmul") else implementation
     if kind == "einsum":
         node.einsum_str = "ij,jk->ik"
