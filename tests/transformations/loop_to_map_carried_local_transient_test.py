@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LoopToMap`` and transients that live only inside the loop body.
 
 ``apply`` privatizes every such transient into the loop-body NestedSDFG, so ``can_be_applied``
@@ -466,6 +467,21 @@ def test_auto_optimize_lifts_a_loop_refilling_a_problem_sized_buffer_on_the_cpu(
     assert np.allclose(b, ref)
 
 
+def test_the_zero_fill_of_a_privatized_buffer_stays_where_its_element_is_read():
+    """``row[0]`` is read and only the fill writes it. Without the fill the values depend on what the heap holds."""
+    sdfg = refilled_problem_sized_scratch.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True, target="cpu")
+    writes = [
+        edge.data.get_dst_subset(edge, state)
+        for sd in sdfg.all_sdfgs_recursive()
+        for state in sd.states()
+        for node in state.data_nodes()
+        if node.data == "row"
+        for edge in state.in_edges(node)
+    ]
+    assert any(subset.min_element()[0] == 0 for subset in writes)
+
+
 def test_a_problem_sized_buffer_only_zero_filled_outside_the_loop_stays_shared_on_the_gpu():
     sdfg = refilled_problem_sized_scratch.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True, target="gpu")
@@ -518,3 +534,4 @@ if __name__ == "__main__":
     test_a_problem_sized_buffer_only_zero_filled_outside_the_loop_stays_shared_on_the_gpu()
     test_an_array_produced_outside_the_loop_and_read_in_it_stays_shared()
     test_a_zero_fill_the_loop_reads_before_writing_keeps_its_value()
+    test_the_zero_fill_of_a_privatized_buffer_stays_where_its_element_is_read()
