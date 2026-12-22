@@ -5,9 +5,10 @@ import copy
 
 import numpy as np
 import pytest
+import sympy
 
 import dace
-from dace import data, dtypes, symbolic
+from dace import data, dtypes, subsets, symbolic
 from dace.sdfg import nodes
 from dace.transformation.dataflow import MapFlattening, Vectorization
 from dace.transformation.passes.analysis.map_flattening_plan import plan_map_flattening
@@ -509,6 +510,37 @@ def test_structure_member():
     assert np.array_equal(B, A + 1)
 
 
+def test_structure_member_in_range():
+    """The number of iterations is a member of a structure, which is not known to be an integer."""
+    struct = data.Structure(dict(x=dace.float64[M, N], size=data.Scalar(dace.int64)), name="FlattenRangeStructure")
+    sdfg = dace.SDFG("flatten_structure_range")
+    sdfg.add_datadesc("S", struct)
+    sdfg.add_view("vx", [M, N], dace.float64)
+    state = sdfg.add_state()
+    view = state.add_access("vx")
+    state.add_edge(view, "views", state.add_write("S"), None, dace.Memlet.from_array("S.x", struct.members["x"]))
+    size = symbolic.pystr_to_symbolic("S.size + 0")  # An attribute, whereas "S.size" is an integer symbol of that name
+    assert isinstance(size, symbolic.Attr) and not size.is_integer
+    state.add_mapped_tasklet(
+        "compute",
+        dict(i=subsets.Range([(0, size - 1, 1)]), j="0:N"),
+        {},
+        "b = 1",
+        {"b": dace.Memlet("vx[i, j]")},
+        output_nodes={"vx": view},
+        external_edges=True,
+    )
+    assert sdfg.apply_transformations(MapFlattening) == 1
+    entry = _map_entry(sdfg)
+    assert entry.map.params == ["i_j"]
+    assert not entry.map.range.ranges[0][1].has(sympy.ceiling)  # Would be a floating point number in the generated code
+
+    x = np.zeros([4, 5])
+    argument = struct.dtype._typeclass.as_ctypes()(x=x.__array_interface__["data"][0], size=3)
+    sdfg(S=argument, M=4, N=5)
+    assert np.all(x[:3] == 1) and np.all(x[3:] == 0)
+
+
 def test_container_array():
     """An array of pointers to arrays, whose own dimensions are merged."""
     sdfg = dace.SDFG("flatten_container_array")
@@ -990,6 +1022,7 @@ if __name__ == "__main__":
     test_nested_maps()
     test_return_value()
     test_structure_member()
+    test_structure_member_in_range()
     test_container_array()
     test_reference()
     test_nested_sdfg_loop()

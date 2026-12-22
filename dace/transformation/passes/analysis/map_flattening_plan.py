@@ -676,7 +676,12 @@ def plan_map_flattening(
         plan.refusals[(param,)] = reason
     candidates = [p for p in params if p not in separate]
     bounds = dict(zip(params, map_range.ranges))
-    sizes = dict(zip(params, map_range.size()))
+    # ``Range.size`` rounds up, which remains in the expression if a bound is not known to be an integer (e.g., a member
+    # of a structure) and is then computed in floating point. There is nothing to round if the step is one.
+    sizes = {
+        param: end - begin + 1 if step == 1 else size
+        for (param, (begin, end, step)), size in zip(bounds.items(), map_range.size())
+    }
     for param in list(candidates):
         if any(isinstance(b, symbolic.SymExpr) for b in (*bounds[param], sizes[param])):
             plan.refusals[(param,)] = "its range is over-approximated"
