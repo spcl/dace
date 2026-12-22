@@ -301,6 +301,8 @@ def test_one_thread_adds_to_a_tile_and_a_barrier_settles_it_before_it_is_read(st
         code = "\n".join(
             obj.clean_code for obj in added_then_read_kernel("added_then_read", storage, copied).generate_code()
         )
+    # A store every thread runs whole would read lanes of the root that other threads still compute
+    assert "tile_threads_copy_O" in code and "tile_threads_copy_A_tile" in code
     added = code.index("reduce_atomic(acc ")
     read = code.index("acc_copy" if copied else "acc[0]", added)
     assert "for (int __wcr_first = __wcr_t; __wcr_first < 1;" in code[:added]

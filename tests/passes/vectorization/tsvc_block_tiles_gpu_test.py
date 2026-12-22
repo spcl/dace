@@ -14,6 +14,8 @@ from tests.corpus.tsvc import tsvc
 from tests.corpus.tsvc.tsvc_numpy import REFERENCES
 from tests.passes.vectorization.tsvc_canonicalize_vectorize_corpus_test import known_nonnegative
 
+#: The lanes one thread takes. A tile holds 128 times as many, and all tiles of a kernel share the memory of a block.
+WIDTH = 2
 KERNELS = [f"{name}_d_single" for name in ("s123", "s124", "s161", "s253", "s258", "s441", "s443")]
 
 
@@ -27,7 +29,7 @@ def test_a_kernel_in_block_tiles_matches_numpy(name: str):
     sdfg = tsvc.to_sdfg(kernel, tag="block_tiles", simplify=True)
     canonicalize(sdfg, target="gpu", peel_limit=4, nonnegative_symbols=known_nonnegative(sdfg))
     offload_to_gpu(sdfg)
-    VectorizeGPUMultiDim(VectorizeConfig(widths=(8,))).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(WIDTH,))).apply_pass(sdfg, {})
     assert any(isinstance(node, TileOp) for node, parent in sdfg.all_nodes_recursive())
     arrays, symbols = tsvc.make_inputs(kernel)
     want = {key: array.copy() for key, array in arrays.items()}
