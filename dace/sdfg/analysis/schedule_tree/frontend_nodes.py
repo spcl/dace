@@ -1,0 +1,498 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""
+Schedule tree to SDFG conversion of the nodes that only language frontends emit: Python callbacks, deferred replacement
+calls, calls to SDFGs, inlined program calls, and returns.
+"""
+
+import copy
+from collections.abc import Iterable
+from typing import Any
+
+from dace import data, dtypes, symbolic
+from dace.frontend.common import op_repository as oprepo
+from dace.frontend.python import nested_call
+from dace.memlet import Memlet
+from dace.sdfg import nodes
+from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.sdfg.replace import replace_datadesc_names
+from dace.sdfg.sdfg import SDFG, InterstateEdge
+from dace.sdfg.state import (
+    BreakBlock,
+    ContinueBlock,
+    ControlFlowBlock,
+    FunctionCallRegion,
+    ReturnBlock,
+    SDFGState,
+)
+
+PYTHON_STATE = "__pystate"  #: The container that serializes Python callbacks
+
+
+class FrontendNodeConverter(tn.ScheduleNodeVisitor):
+    """
+    Mixin of the schedule tree converter that converts frontend-only nodes, in terms of the converter's own primitives
+    for reading and writing containers, adding code nodes, and starting states.
+    """
+
+    def _start_new_state(self, sdfg: SDFG) -> SDFGState:
+        """Starts a state after everything converted so far, performing the pending symbol assignments before it."""
+        self.visit_StateBoundaryNode(tn.StateBoundaryNode(due_to_control_flow=True), sdfg)
+        return self._current_state
+
+    # Calls and returns
+
+    def visit_FunctionCallScope(self, node: tn.FunctionCallScope, sdfg: SDFG) -> None:
+        # The arguments already resolve to shared containers; the region keeps the call and its bindings visible
+        region = FunctionCallRegion(f"{node.call.callee_name}_{id(node)}", arguments=dict(node.call.arguments))
+        self._convert_grouping_region(region, node, "call", sdfg)
+
+    def visit_ReturnNode(self, node: tn.ReturnNode, sdfg: SDFG) -> None:
+        # Return values are already written to the return containers, so only the control flow exit remains
+        ancestor = node.parent
+        while ancestor is not None:
+            if isinstance(ancestor, tn.FunctionCallScope):
+                raise NotImplementedError("Returns from inlined nested programs are not supported.")
+            ancestor = ancestor.parent
+        if node.parent is self._ctx.root and node.parent.children[-1] is node:
+            return  # The program ends here in any case
+        self._insert_exit_block(ReturnBlock(f"return_{id(node)}"))
+
+    def visit_SDFGCallNode(self, node: tn.SDFGCallNode, sdfg: SDFG) -> None:
+        """
+        Converts an SDFG call to a nested SDFG. Arguments that name containers become connectors in the directions the
+        callee accesses them, all others are passed as symbols.
+        """
+        inner = copy.deepcopy(node.sdfg)
+        containers = self._ctx.root.containers
+        connections: dict[str, str] = {}  # Callee container -> caller container
+        symbol_mapping: dict[str, Any] = {}
+        for parameter, expression in node.call.arguments.items():
+            if expression in containers and parameter in inner.arrays:
+                connections[parameter] = expression
+            else:
+                symbol_mapping[parameter] = symbolic.pystr_to_symbolic(expression)
+
+        # The closure arrays of the callee are registered in the caller under the same name
+        for name, descriptor in inner.arrays.items():
+            if not descriptor.transient and not name.startswith("__return") and name in containers:
+                connections.setdefault(name, name)
+
+        explicit = dict(symbol_mapping)
+        for parameter, container in connections.items():
+            _bind_descriptor_symbols(inner.arrays[parameter], containers[container], symbol_mapping)
+        symbol_mapping.update(explicit)
+
+        returns = sorted(name for name in inner.arrays if name.startswith("__return"))
+        if len(returns) < len(node.return_targets):
+            raise NotImplementedError("SDFG call with more return targets than return containers in the callee.")
+
+        # An argument that is neither read nor written is connected as an input, to keep its connector
+        reads, writes = inner.read_and_write_sets()
+        inputs = {p: c for p, c in connections.items() if p in reads or p not in writes}
+        outputs = {p: c for p, c in connections.items() if p in writes}
+        outputs.update(zip(returns, node.return_targets))
+
+        call = nodes.NestedSDFG(
+            inner.label, inner, dict.fromkeys(inputs), dict.fromkeys(outputs), symbol_mapping=symbol_mapping
+        )
+        self._add_code_node(
+            call,
+            {p: Memlet.from_array(c, containers[c]) for p, c in inputs.items()},
+            {p: Memlet.from_array(c, containers[c]) for p, c in outputs.items()},
+            sdfg,
+        )
+        for symbol in inner.free_symbols:
+            symbol_mapping.setdefault(symbol, symbol)
+        call.symbol_mapping = symbol_mapping
+        self._sdfg_calls.append(call)
+
+    # Python callbacks
+
+    def visit_PythonCallbackNode(self, node: tn.PythonCallbackNode, sdfg: SDFG) -> None:
+        """
+        Converts a Python callback to a tasklet with side effects that calls a callback-typed symbol. The tasklets are
+        serialized through the ``__pystate`` container and by a state of their own.
+        """
+        name = node.outlined_function_name
+        if name is None:
+            raise NotImplementedError("Python callbacks without an outlined function cannot be converted.")
+
+        root = self._ctx.root
+        containers = root.containers
+        symbols = [symbol for symbol in node.symbol_names if symbol not in node.input_names]
+        input_types = [containers[container] for container in node.input_names]
+        input_types += [sdfg.symbols.get(symbol, dtypes.int64) for symbol in symbols]
+        output_types = [containers[container] for container in node.output_names]
+        return_type = output_types[0] if len(output_types) == 1 else (output_types or None)
+        callback_type = dtypes.callback(return_type, *input_types)
+        if name not in sdfg.symbols:
+            sdfg.add_symbol(name, callback_type)
+        sdfg.callback_mapping.setdefault(name, root.callback_mapping.get(name, name))
+        if PYTHON_STATE not in sdfg.arrays:
+            sdfg.add_scalar(PYTHON_STATE, dtypes.int32, transient=True)
+
+        returns_value = bool(output_types) and callback_type.is_scalar_function()
+
+        # Symbols are variables in the generated scope and are passed by name rather than through a connector
+        arguments = [f"__in_{container}" for container in node.input_names] + symbols
+        if returns_value:
+            code = f"__out_{node.output_names[0]} = {name}({', '.join(arguments)})"
+        else:
+            arguments += [f"__out_{container}" for container in node.output_names]
+            code = f"{name}({', '.join(arguments)})"
+
+        # Callbacks take arrays and all outputs by pointer, but one-element connectors are otherwise generated as values
+        def connector_type(container: str, is_output: bool) -> dtypes.typeclass | None:
+            descriptor = containers[container]
+            by_pointer = is_output or isinstance(descriptor, data.Array)
+            return dtypes.pointer(descriptor.dtype) if by_pointer and tuple(descriptor.shape) == (1,) else None
+
+        tasklet = nodes.Tasklet(
+            f"callback_{id(node)}",
+            {**{f"__in_{c}": connector_type(c, False) for c in node.input_names}, "__istate": dtypes.int32},
+            {
+                **{f"__out_{c}": connector_type(c, not returns_value) for c in node.output_names},
+                "__ostate": dtypes.int32,
+            },
+            code,
+            side_effects=True,
+        )
+        in_memlets = {f"__in_{c}": Memlet.from_array(c, containers[c]) for c in node.input_names}
+        in_memlets["__istate"] = Memlet(data=PYTHON_STATE, subset="0")
+        out_memlets = {f"__out_{c}": Memlet.from_array(c, containers[c]) for c in node.output_names}
+        out_memlets["__ostate"] = Memlet(data=PYTHON_STATE, subset="0")
+
+        self._start_new_state(sdfg)
+        self._add_code_node(tasklet, in_memlets, out_memlets, sdfg)
+        if self._dataflow_stack:
+            for connectors in self._dataflow_stack[-1][1].values():
+                connectors.discard(PYTHON_STATE)  # Every SDFG has its own
+        self._start_new_state(sdfg)
+
+    # Replacement calls
+
+    def visit_ReplacementCallNode(self, node: tn.ReplacementCallNode, sdfg: SDFG) -> None:
+        """
+        Expands a deferred call to a registered replacement (see ``op_repository.Replacements``) in new states, and
+        places its results in the target containers.
+        """
+        # State boundaries around replacement calls make every surrounding dataflow scope a nested SDFG
+        if self._dataflow_stack and not isinstance(self._dataflow_stack[-1][0], SDFG):
+            raise NotImplementedError("Replacement calls directly inside a dataflow scope are not supported.")
+
+        imported = {*node.data_arguments, *node.targets}
+        if node.receiver is not None and node.receiver_object is None:
+            imported.add(node.receiver)
+        for name in sorted(imported):
+            self._import_container(name, sdfg)
+        _release_handle_declaration(node.target, sdfg)
+
+        state = self._start_new_state(sdfg)
+        states_before = set(sdfg.states()) - {state}
+        shim = ReplacementVisitorShim(sdfg, state, node.target, node.target_preexisting)
+        result = _call_replacement(node, shim, sdfg, state)
+        if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], nested_call.NestedCall):
+            shim.last_block = result[0].last_state or shim.last_block
+            result = result[1]
+        created = [s for s in sdfg.states() if s not in states_before]
+        self._current_state = _end_of_chain(shim.last_block, set(created))
+
+        # Views the replacement made of its operands are part of the expansion; its result cannot be one, as writes
+        # through the result would have to reach the operand
+        if isinstance(result, list) and len(result) == 1 and not node.extra_targets:
+            result = result[0]
+        if isinstance(result, str) and result in shim.views:
+            raise NotImplementedError(f"Replacement '{node.qualname}' returns a view of its operand.")
+
+        if node.extra_targets:
+            if not isinstance(result, (list, tuple)) or len(result) != len(node.targets):
+                raise NotImplementedError(
+                    f"Replacement '{node.qualname}' returned {result!r} for {len(node.targets)} targets."
+                )
+            created += self._copy_results(zip(result, node.targets), sdfg)
+        elif isinstance(result, str) and result in sdfg.arrays:
+            if not node.target_is_standin and result != node.target and not self._adopt_result(result, node, sdfg):
+                created += self._copy_results([(result, node.target)], sdfg)
+        elif result is not None and result != []:
+            raise NotImplementedError(
+                f"Replacement '{node.qualname}' returned an unsupported result: {type(result).__name__}"
+            )
+
+        self._connect_expansion(created, shim.views, sdfg)
+        self._start_new_state(sdfg)
+
+    def _copy_results(self, results: Iterable[tuple[str, str]], sdfg: SDFG) -> list[SDFGState]:
+        """Copies containers to their targets, each in a new state, and returns these states."""
+        created = []
+        for result, target in results:
+            if result != target:
+                state = self._start_new_state(sdfg)
+                memlet = Memlet.from_array(result, sdfg.arrays[result])
+                state.add_nedge(state.add_read(result), state.add_write(target), memlet)
+                created.append(state)
+        return created
+
+    def _adopt_result(self, result: str, node: tn.ReplacementCallNode, sdfg: SDFG) -> bool:
+        """
+        Gives the result container of a replacement the name of the call's target, which avoids a copy between the two.
+
+        This applies to targets that the call declares and that nothing accesses yet. Return containers keep their
+        own transient flag, i.e., the replacement writes the output of the program directly.
+
+        :return: True if the result has the name of the target now, False if it must be copied.
+        """
+        target = node.target
+        if node.target_preexisting or target not in sdfg.arrays or result in sdfg.constants_prop:
+            return False
+        declared, produced = sdfg.arrays[target], sdfg.arrays[result]
+        if not produced.transient or not (declared.transient or target.startswith("__return")):
+            return False
+        if (type(declared), declared.dtype, declared.storage) != (type(produced), produced.dtype, produced.storage):
+            return False
+        if tuple(declared.shape) != tuple(produced.shape):
+            return False
+        if any(target in (access.data for access in state.data_nodes()) for state in sdfg.states()):
+            return False
+        if any(target in edge.data.free_symbols for edge in sdfg.all_interstate_edges()):
+            return False
+        if any({target, result} & {name, view.source} for name, view in self._views.items()):
+            return False
+        transient = declared.transient
+        sdfg.remove_data(target, validate=False)
+        replace_datadesc_names(sdfg, {result: target})
+        sdfg.arrays[target].transient = transient
+        return True
+
+    def _import_container(self, name: str, sdfg: SDFG) -> None:
+        """
+        Makes a container available in the nested SDFG that is being built, for replacements that look it up there.
+        Views are re-created along with their source, any other container becomes a connector if it is accessed (see
+        ``_connect_expansion``).
+        """
+        if name in sdfg.arrays:
+            return
+        if name in self._views:
+            self._import_container(self._views[name].source, sdfg)
+            sdfg.add_datadesc(name, self._views[name].view_desc.clone())
+            return
+        descriptor = self._parent_sdfg_with_array(name, sdfg).arrays[name].clone()
+        descriptor.transient = False
+        sdfg.add_datadesc(name, descriptor)
+
+    def _connect_expansion(self, states: list[SDFGState], views: dict[str, tuple[str, Memlet]], sdfg: SDFG) -> None:
+        """
+        Connects the states a replacement created to their surroundings: views to the containers they view, and
+        accessed containers from outside of the nested SDFG that is being built to its connectors.
+
+        :param states: The states the replacement created.
+        :param views: The views recorded by the replacement, as view name -> (source name, memlet).
+        :param sdfg: The SDFG that is currently being built.
+        """
+        views = {**{name: (view.source, view.memlet) for name, view in self._views.items()}, **views}
+        scope_node, to_connect = self._dataflow_stack[-1] if self._dataflow_stack else (None, None)
+        for state in states:
+            cache = self._ctx.access_cache.setdefault((state, id(self._ctx.current_scope)), {})
+            unprocessed = state.data_nodes()
+            while unprocessed:
+                access = unprocessed.pop()
+                if access.data in views:
+                    source = _add_view_source(state, access, *views[access.data])
+                    if source is not None:
+                        unprocessed.append(source)
+                    continue
+                cache[access.data] = access
+                if isinstance(scope_node, SDFG) and not sdfg.arrays[access.data].transient:
+                    if state.out_degree(access) > 0:
+                        to_connect["inputs"].add(access.data)
+                    if state.in_degree(access) > 0:
+                        to_connect["outputs"].add(access.data)
+
+
+class ReplacementVisitorShim:
+    """
+    Stands in for the ``ProgramVisitor`` that replacements receive, when they are expanded outside of the classic
+    Python frontend. It has the members replacements use for naming and allocating containers and for chaining states;
+    replacements that need anything else fail.
+    """
+
+    def __init__(self, sdfg: SDFG, state: SDFGState, target_name: str, target_preexisting: bool = False) -> None:
+        self.sdfg = sdfg
+        self.last_block: ControlFlowBlock = state  #: The last block of the expansion
+        self.variables: dict[str, str] = {}  #: Unused, the result is connected through the returned name
+        self.views: dict[str, tuple[str, Memlet]] = {}  #: Views made by the replacement -> (source name, memlet)
+        self.globals: dict[str, Any] = {}  #: Python objects that the replacement resolves by name
+        self.current_lineinfo = None
+        self._target_name = target_name
+        self._target_preexisting = target_preexisting
+
+    @property
+    def cfg_target(self):
+        return self.last_block.parent_graph
+
+    def get_target_name(self, output_index=None, default=None) -> str:
+        """
+        Returns a name for a new container. Return containers are never suggested, as finding a new name based on one
+        (``__return_0``) would declare another return value.
+        """
+        name = self._target_name
+        if name is not None and (name == "__return" or name.startswith("__return_")):
+            name = None
+        return name or default or self.sdfg.temp_data_name()
+
+    def get_assignment_destination(self) -> str | None:
+        """Returns the existing container that the result is assigned to, or None if the call declares a new one."""
+        if not self._target_preexisting or self._target_name not in self.sdfg.arrays:
+            return None
+        return self._target_name
+
+    def add_temp_transient(self, *args, output_index=None, **kwargs):
+        kwargs["find_new_name"] = True
+        return self.sdfg.add_transient(self.get_target_name(output_index), *args, **kwargs)
+
+    def _add_state(self, label=None) -> SDFGState:
+        state = self.cfg_target.add_state(label)
+        self.cfg_target.add_edge(self.last_block, state, InterstateEdge())
+        self.last_block = state
+        return state
+
+
+def _call_replacement(node: tn.ReplacementCallNode, shim: ReplacementVisitorShim, sdfg: SDFG, state: SDFGState) -> Any:
+    """
+    Looks up the replacement of a call in the registry of its family and calls it.
+
+    :return: The result of the replacement.
+    """
+    arguments, keywords = node.arguments, node.keyword_arguments
+    if node.ufunc_name is not None:
+        function = oprepo.Replacements.get_ufunc(node.ufunc_method)
+        if function is not None:
+            return function(shim, None, sdfg, state, node.ufunc_name, list(arguments), dict(keywords))
+    elif node.receiver is not None:
+        receiver = node.receiver_object
+        if receiver is None:
+            receiver = sdfg.arrays[node.receiver]
+        else:
+            shim.globals[node.receiver] = receiver
+        function = oprepo.Replacements.get_method(type(receiver), node.qualname)
+    elif node.qualname.startswith(oprepo.OPERATOR_QUALNAME_MARKER):
+        operands = [sdfg.arrays[a] if a in node.data_arguments else a for a in arguments]
+        operator = oprepo.decode_operator_qualname(node.qualname)
+        function = oprepo.Replacements.getop(*oprepo.operator_lookup_arguments(operator, operands))
+    elif oprepo.ATTRIBUTE_QUALNAME_MARKER in node.qualname:
+        attribute = node.qualname.partition(oprepo.ATTRIBUTE_QUALNAME_MARKER)[2]
+        function = oprepo.Replacements.get_attribute(type(sdfg.arrays[arguments[0]]), attribute)
+    else:
+        function = oprepo.Replacements.get(node.qualname)
+    if function is None:
+        raise NotImplementedError(f"No replacement is registered for '{node.qualname}'.")
+    return function(shim, sdfg, state, *arguments, **keywords)
+
+
+def _release_handle_declaration(target: str | None, sdfg: SDFG) -> None:
+    """
+    Removes the declaration of a target that stands for a handle the replacement itself creates under that name: an
+    unnamed distributed descriptor (e.g., a process grid) or an opaque Python object (e.g., a subarray).
+    """
+    descriptor = sdfg.arrays.get(target)
+    if isinstance(descriptor, data.DistributedDescriptor):
+        is_handle = not descriptor.name
+    else:
+        is_handle = isinstance(descriptor, data.Scalar) and isinstance(descriptor.dtype, dtypes.pyobject)
+    if is_handle:
+        sdfg.remove_data(target, validate=False)
+
+
+def _add_view_source(
+    state: SDFGState, view: nodes.AccessNode, source_name: str, memlet: Memlet
+) -> nodes.AccessNode | None:
+    """
+    Connects a view to the container it views, in the direction of the access to the view.
+
+    :return: The new access node of the viewed container, or None if the view is already connected.
+    """
+    if any(e.dst_conn == "views" for e in state.in_edges(view)) or any(
+        e.src_conn == "views" for e in state.out_edges(view)
+    ):
+        return None
+    source = state.add_access(source_name)
+    if state.in_degree(view) == 0:
+        state.add_edge(source, None, view, "views", copy.deepcopy(memlet))
+    elif state.out_degree(view) == 0:
+        state.add_edge(view, "views", source, None, copy.deepcopy(memlet))
+    else:
+        raise NotImplementedError(f"View '{view.data}' is both read and written by one replacement access.")
+    return source
+
+
+def _end_of_chain(block: ControlFlowBlock, created: set[SDFGState]) -> ControlFlowBlock:
+    """
+    Follows the chain of states a replacement created from a block to its end. Replacements that build several states
+    may return without reporting the last one.
+    """
+    while True:
+        successors = [e.dst for e in block.parent_graph.out_edges(block) if e.dst in created]
+        if len(successors) != 1:
+            return block
+        block = successors[0]
+
+
+def _bind_descriptor_symbols(declared: data.Data, actual: data.Data, symbol_mapping: dict[str, Any]) -> None:
+    """
+    Maps the symbols that a callee declares as extents or strides of an argument to the values of the passed container.
+    Symbols that two dimensions define differently keep their own name.
+
+    :param declared: The descriptor in the callee.
+    :param actual: The descriptor of the passed container.
+    :param symbol_mapping: The symbol mapping of the call, updated in-place.
+    """
+    if not isinstance(declared, data.Array) or not isinstance(actual, data.Array):
+        return
+    for inner, outer in (*zip(declared.shape, actual.shape), *zip(declared.strides, actual.strides)):
+        if isinstance(inner, symbolic.symbol) and symbol_mapping.setdefault(inner.name, outer) != outer:
+            symbol_mapping[inner.name] = symbolic.symbol(inner.name)
+
+
+# Finalization of the converted SDFG
+
+
+def disconnect_exit_blocks(sdfg: SDFG) -> None:
+    """
+    Removes the successors of break, continue, and return blocks, along with every block that is unreachable then.
+    Statements after an exit are converted into such successors, but would execute if the exit is lowered to a state.
+    """
+    for region in list(sdfg.all_control_flow_regions(recursive=True)):
+        exits = [b for b in region.nodes() if isinstance(b, (BreakBlock, ContinueBlock, ReturnBlock))]
+        edges = [edge for block in exits for edge in region.out_edges(block)]
+        if not edges:
+            continue
+        for edge in edges:
+            region.remove_edge(edge)
+        reachable = set(region.bfs_nodes(region.start_block))
+        region.remove_nodes_from([block for block in region.nodes() if block not in reachable])
+
+
+def lift_callback_symbols(sdfg: SDFG) -> None:
+    """Declares the callbacks of nested SDFGs in all SDFGs around them, as callbacks are arguments of the program."""
+    for nested in sdfg.all_sdfgs_recursive():
+        callbacks = {name: stype for name, stype in nested.symbols.items() if isinstance(stype, dtypes.callback)}
+        parent = nested.parent_sdfg
+        while callbacks and parent is not None:
+            for name, stype in callbacks.items():
+                if name not in parent.symbols:
+                    parent.add_symbol(name, stype)
+                parent.callback_mapping.setdefault(name, nested.callback_mapping.get(name, name))
+            parent = parent.parent_sdfg
+
+
+def serializable_constants(stree: tn.ScheduleTreeRoot) -> dict[str, tuple[data.Data, Any]]:
+    """
+    Returns the constants of a schedule tree that belong in an SDFG. Python objects, values under a dotted name, and
+    values that the frontend already substituted only serve the namespace of callbacks.
+    """
+    return {
+        name: (descriptor, value)
+        for name, (descriptor, value) in stree.constants.items()
+        if name.isidentifier()
+        and name not in stree.folded_constants
+        and not isinstance(descriptor.dtype, dtypes.pyobject)
+    }
