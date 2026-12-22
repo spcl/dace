@@ -231,16 +231,16 @@ def add_commit(
     )
 
 
-def lower_target(state: SDFGState, entry: nodes.MapEntry, name: str, rows: tuple[str, str] | None = None) -> None:
+def lower_target(state: SDFGState, entry: nodes.MapEntry, name: str) -> None:
     """Fold the writes of the map ``entry`` to ``name`` into a copy local to the body (:func:`add_copy`), committed
     after the map."""
     desc = state.sdfg.arrays[name]
     writes = [e for e in state.out_edges(state.exit_node(entry)) if e.data.data == name]
     commit_wcr = fold_wcr(state, writes[0])
-    private = add_copy(state, entry, name, commit_wcr, rows)
+    private = add_copy(state, entry, name, commit_wcr)
     # The map's own writes fold into the copy, which no other thread touches
-    folded, targets = redirect_writes(state, writes, private, desc, rows)
-    add_commit(state, folded, targets[0], commit_wcr, rows)
+    folded, targets = redirect_writes(state, writes, private, desc)
+    add_commit(state, folded, targets[0], commit_wcr)
     for target in targets:
         if target is not targets[0] and not state.degree(target):
             state.remove_node(target)

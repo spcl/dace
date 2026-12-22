@@ -19,7 +19,6 @@ than its iterations, else straight into the target with atomics::
 Both worksharing loops are ``schedule(static)`` over the same iterations, so a thread runs the same share in both.
 The threads may choose differently: every write to the target inside the region is an atomic of one operator, and
 nothing in the region reads it. The test is inside the loop body, as all threads must meet the same worksharing loops.
-A target some write of which the code generator may emit without an atomic keeps the copy unconditionally.
 """
 
 import copy
@@ -34,7 +33,6 @@ from dace.sdfg.construction_utils import copy_state_contents
 from dace.sdfg.state import SDFGState
 from dace.transformation import helpers
 from dace.transformation.passes.analysis import scatter_privatization
-from dace.transformation.passes.analysis.scatter_reductions import data_dependent_index
 from dace.transformation.passes.cpu_specialization import thread_private_scatter as tps
 from dace.transformation.passes.loop_specialization import version_block
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
@@ -232,11 +230,10 @@ def tile_lanes(state: SDFGState, entry: nodes.MapEntry) -> int:
     return max((node.widths[0] for node in inside if isinstance(node, TileScatter)), default=1)
 
 
-def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str], choose: bool) -> tuple[dict, str | None]:
+def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) -> tuple[dict, str]:
     """Ahead of ``state``, a copy of the map ``entry`` that finds the rows of each of ``targets`` the thread's share
-    writes; the edge into ``state`` sets per target the symbols ``(lo, n)``. With ``choose``, it also counts the share's
-    iterations and sets the returned flag: whether no target takes more rows than the share has iterations; where it
-    does not hold, ``n`` is 0."""
+    writes and counts its iterations; the edge into ``state`` sets per target the symbols ``(lo, n)`` and the returned
+    flag: whether no target takes more rows than the share has iterations. Where it does not hold, ``n`` is 0."""
     sdfg = state.sdfg
     bounds, rows, assignments, spans = {}, {}, {}, {}
     lanes = tile_lanes(state, entry)
@@ -249,16 +246,14 @@ def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str], ch
         sdfg.add_symbol(n_sym, ROW_TYPE)
         bounds[name], rows[name] = (lo, hi), (lo_sym, n_sym)
         spans[name] = f"max(0, {hi} - {lo} + 1)"
-    flag, few = None, ""
-    if choose:
-        count = sdfg.add_scalar("share_iterations", ROW_TYPE, transient=True, find_new_name=True)[0]
-        flag = sdfg.find_new_symbol("private_fold")
-        sdfg.add_symbol(flag, dtypes.int32)
-        few = " and ".join(f"({span} <= {count})" for span in spans.values())
-        assignments[flag] = few
+    count = sdfg.add_scalar("share_iterations", ROW_TYPE, transient=True, find_new_name=True)[0]
+    flag = sdfg.find_new_symbol("private_fold")
+    sdfg.add_symbol(flag, dtypes.int32)
+    few = " and ".join(f"({span} <= {count})" for span in spans.values())
+    assignments[flag] = few
     for name, (lo_sym, n_sym) in rows.items():
         assignments[lo_sym] = bounds[name][0]
-        assignments[n_sym] = f"(({spans[name]}) if ({few}) else 0)" if choose else spans[name]
+        assignments[n_sym] = f"(({spans[name]}) if ({few}) else 0)"
     cfg = state.parent_graph
     pre = cfg.add_state_before(
         state, f"{entry.map.label}_rows", is_start_block=cfg.start_block is state, assignments=assignments
@@ -273,18 +268,17 @@ def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str], ch
         bound_writes(pre, [edge for sink in sinks for edge in pre.in_edges(sink)], lo, hi)
         # Start at an empty span: no row is written until a write says so
         start_at(pre, pre_entry, f"{name}_no_rows", {lo: symbolic.symstr(sdfg.arrays[name].shape[0]), hi: "-1"})
-    if choose:
-        # Rows are compared with elements scattered, not with iterations of a tiled map
-        start_at(pre, pre_entry, "no_iterations", {count: "0"})
-        one = pre.add_tasklet("one_iteration", {}, {"__one"}, f"__one = {lanes}")
-        pre.add_nedge(pre_entry, one, Memlet())
-        pre.add_memlet_path(
-            one,
-            pre_exit,
-            pre.add_access(count),
-            src_conn="__one",
-            memlet=Memlet(data=count, subset="0", wcr=SUM_WCR, wcr_nonatomic=True),
-        )
+    # Rows are compared with elements scattered, not with iterations of a tiled map
+    start_at(pre, pre_entry, "no_iterations", {count: "0"})
+    one = pre.add_tasklet("one_iteration", {}, {"__one"}, f"__one = {lanes}")
+    pre.add_nedge(pre_entry, one, Memlet())
+    pre.add_memlet_path(
+        one,
+        pre_exit,
+        pre.add_access(count),
+        src_conn="__one",
+        memlet=Memlet(data=count, subset="0", wcr=SUM_WCR, wcr_nonatomic=True),
+    )
     # A worksharing loop of the team: the team opens the region
     pre_entry.map.omp_parallel_if = None
     pre_entry.map.omp_num_threads = 0
@@ -300,36 +294,6 @@ def start_at(state: SDFGState, entry: nodes.MapEntry, label: str, values: dict[s
         written = state.add_access(scalar)
         state.add_edge(start, f"__{i}", written, None, Memlet(data=scalar, subset="0"))
         state.add_nedge(written, entry, Memlet())
-
-
-def atomic_writes(node: nodes.NestedSDFG, conn: str) -> bool:
-    """Whether every write of ``node`` to ``conn`` names a row read from data, which is emitted as an atomic. An index
-    of the map's parameters alone may be emitted without one, which races with another thread's commit."""
-    inner = node.sdfg
-    found = False
-    for state in inner.states():
-        for access in state.data_nodes():
-            if access.data != conn:
-                continue
-            for edge in state.in_edges(access):
-                leaf = state.memlet_path(edge)[0]
-                found = True
-                if isinstance(leaf.src, nodes.NestedSDFG):
-                    if not atomic_writes(leaf.src, leaf.src_conn):
-                        return False
-                # A tile scatter emits its atomics itself
-                elif not isinstance(leaf.src, TileScatter) and not data_dependent_index(
-                    inner, leaf.data.subset, set(node.in_connectors)
-                ):
-                    return False
-    return found
-
-
-def may_fold_direct(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) -> bool:
-    """Whether the map ``entry`` may write ``targets`` themselves beside another thread's commit."""
-    roots = [e for e in state.in_edges(state.exit_node(entry)) if e.data.data in targets]
-    leaves = [leaf for root in roots for leaf in state.memlet_tree(root).leaves()]
-    return all(isinstance(leaf.src, nodes.NestedSDFG) and atomic_writes(leaf.src, leaf.src_conn) for leaf in leaves)
 
 
 def nest_body(state: SDFGState, entry: nodes.MapEntry) -> nodes.NestedSDFG:
@@ -390,21 +354,16 @@ def privatize_ranges(body: SDFG, targets: list[str], inputs: set[str], outputs: 
     entry.map.omp_simd = False
     # The pre-pass hands each thread the share it scans
     entry.map.omp_schedule = dtypes.OMPScheduleType.Static
-    choose = may_fold_direct(state, entry, targets)
-    rows, flag = add_pre_pass(state, entry, targets, choose)
-    if not choose:
-        for name in targets:
-            tps.lower_target(state, entry, name, rows[name])
-    else:
-        commits = {}
-        for name in targets:
-            write = next(e for e in state.out_edges(state.exit_node(entry)) if e.data.data == name)
-            commits[name] = (tps.fold_wcr(state, write), write.dst)
-        fold = nest_body(state, entry)
-        privates = {name: tps.add_copy(state, entry, name, commits[name][0], rows[name]) for name in targets}
-        version_fold(state, fold, privates, rows, flag)
-        for name, private in privates.items():
-            folded = next(n for n in state.data_nodes() if n.data == private and state.out_degree(n) == 0)
-            commit_wcr, target = commits[name]
-            tps.add_commit(state, folded, target, commit_wcr, rows[name])
+    rows, flag = add_pre_pass(state, entry, targets)
+    commits = {}
+    for name in targets:
+        write = next(e for e in state.out_edges(state.exit_node(entry)) if e.data.data == name)
+        commits[name] = (tps.fold_wcr(state, write), write.dst)
+    fold = nest_body(state, entry)
+    privates = {name: tps.add_copy(state, entry, name, commits[name][0], rows[name]) for name in targets}
+    version_fold(state, fold, privates, rows, flag)
+    for name, private in privates.items():
+        folded = next(n for n in state.data_nodes() if n.data == private and state.out_degree(n) == 0)
+        commit_wcr, target = commits[name]
+        tps.add_commit(state, folded, target, commit_wcr, rows[name])
     return tps.in_team(body.name, inner, entry, inputs, outputs)

@@ -109,16 +109,17 @@ def test_more_rows_than_the_iterations_of_a_thread_take_atomics(scatter):
     np.testing.assert_array_equal(bins, ABSORBING)
 
 
-def test_a_write_emitted_without_an_atomic_keeps_the_copy():
+def test_a_scattered_and_an_owned_write_of_one_row_both_count():
     sdfg = indirect_and_owned_sum.to_sdfg(simplify=True)
-    sdfg.name = "range_private_owned_write"
+    sdfg.name = "range_private_two_writes"
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry):
             node.map.schedule = dace.ScheduleType.CPU_Multicore
     with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
         assert privatize_cpu_scatters(sdfg)
     assert any("_range_private" in name for _, name, _ in sdfg.arrays_recursive())
-    assert not any(isinstance(block, ConditionalBlock) for block in sdfg.all_control_flow_blocks(recursive=True))
+    assert any(isinstance(block, ConditionalBlock) for block in sdfg.all_control_flow_blocks(recursive=True))
+    # As many rows as iterations of the whole map: every thread of a team takes atomics
     length = 1 << 16
     rng = np.random.default_rng(1)
     ip = rng.integers(0, length, length).astype(np.int64)
