@@ -54,6 +54,31 @@ def test_read_slice2():
     assert num_views_after == 0
 
 
+def _check_write_slices(shape: tuple[int, ...], indices: list[tuple[int | slice, ...]]) -> None:
+    """Checks that writing to slices with six elements through views becomes writing to the array itself."""
+    sdfg = dace.SDFG(f"write_{len(indices)}_slices")
+    sdfg.add_array("A", shape, dace.float32)
+    state = sdfg.add_state()
+    expected = np.zeros(shape, np.float32)
+    for i, index in enumerate(indices):
+        expected[index] = 3
+        subset = dace.subsets.Range([(e.start, e.stop - 1, 1) if isinstance(e, slice) else (e, e, 1) for e in index])
+        strides = [stride for stride, e in zip(sdfg.arrays["A"].strides, index) if isinstance(e, slice)]
+        sdfg.add_view(f"B{i}", [6], dace.float32, strides=strides)
+        view = state.add_access(f"B{i}")
+        memlet = dace.Memlet(f"B{i}[j]")
+        state.add_mapped_tasklet(
+            f"write{i}", {"j": "0:6"}, {}, "b = 3", {"b": memlet}, output_nodes={f"B{i}": view}, external_edges=True
+        )
+        state.add_edge(view, "views", state.add_write("A"), None, dace.Memlet(data="A", subset=subset))
+
+    assert sdfg.apply_transformations_repeated(RedundantWriteSlice) == len(indices)
+    assert _count_views(sdfg) == 0
+    a = np.zeros(shape, np.float32)
+    sdfg(A=a)
+    assert np.array_equal(a, expected)
+
+
 @dace.program
 def write_slice(A: dace.float32[10]):
     B = A[2:8]
@@ -61,15 +86,8 @@ def write_slice(A: dace.float32[10]):
 
 
 def test_write_slice():
-    sdfg = write_slice.to_sdfg(simplify=False)
-    num_views_before = _count_views(sdfg)
-    if num_views_before == 0:
-        warnings.warn(
-            "Incorrect number of Views detected. Please ensure that the test is compatible with this DaCe version."
-        )
-    sdfg.apply_transformations_repeated(RedundantWriteSlice)
-    num_views_after = _count_views(sdfg)
-    assert num_views_after == 0
+    assert _count_views(write_slice.to_sdfg(simplify=True)) == 0
+    _check_write_slices((10,), [np.s_[2:8,]])
 
 
 @dace.program
@@ -83,15 +101,8 @@ def write_slice2(A: dace.float32[10, 10, 10]):
 
 
 def test_write_slice2():
-    sdfg = write_slice2.to_sdfg(simplify=False)
-    num_views_before = _count_views(sdfg)
-    if num_views_before == 0:
-        warnings.warn(
-            "Incorrect number of Views detected. Please ensure that the test is compatible with this DaCe version."
-        )
-    sdfg.apply_transformations_repeated(RedundantWriteSlice)
-    num_views_after = _count_views(sdfg)
-    assert num_views_after == 0
+    assert _count_views(write_slice2.to_sdfg(simplify=True)) == 0
+    _check_write_slices((10, 10, 10), [np.s_[2:8, 3, 4], np.s_[5, 2:8, 6], np.s_[7, 8, 2:8]])
 
 
 @pytest.mark.parametrize("with_subset", (False, True))

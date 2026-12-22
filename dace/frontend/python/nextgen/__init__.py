@@ -25,6 +25,7 @@ from dace.frontend.python.nextgen.common import (
 )
 from dace.frontend.python.nextgen.lowering.emitter import TreeEmitter
 from dace.frontend.python.nextgen.lowering.mechanisms.dead_temporaries import drop_unread_symbolic_temporaries
+from dace.frontend.python.nextgen.lowering.mechanisms.iteration_symbols import unify_iteration_symbols
 from dace.frontend.python.nextgen.lowering.mechanisms.return_elision import elide_return_copies
 from dace.frontend.python.nextgen.lowering.mechanisms.thread_local import serialize_thread_local_scopes
 from dace.frontend.python.nextgen.lowering.parse_cache import warm_nested_parses
@@ -136,6 +137,8 @@ def build_schedule_tree(
     # done on the finished tree: an inline ``@ StorageType`` hint moves a
     # container's storage after the map filling it was already emitted.
     serialize_thread_local_scopes(root)
+
+    unify_iteration_symbols(root)
 
     # Stage 4: verification of the output contract
     verify_tree(root, context.tasklet_names)
