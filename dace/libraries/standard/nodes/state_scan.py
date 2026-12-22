@@ -22,7 +22,8 @@ states recording every state. A finite scan does ``(count + 1) * N`` steps again
 ``2 * N + bits + 1`` steps and ``bits^2 log N`` word operations.
 
 The ``CPU`` expansion picks its form at run time from the thread count: a form that does ``w * N`` steps beats one run
-of the step from ``_init`` only on more than ``w`` threads, so on fewer that one run is the scan.
+of the step from ``_init`` only on more than ``w`` threads, so on fewer, or over few iterations, that one run is the
+scan.
 """
 
 import copy
@@ -662,14 +663,14 @@ def speculate(
     fallback = ControlFlowRegion("table_scan", sdfg=sdfg)
     start = dace.SDFGState("speculation_entry", sdfg=sdfg)
     if on_team:
-        decide.add_branch(CodeBlock(more_threads_than(f"{text(node.count)} + 1")), fallback)
+        decide.add_branch(CodeBlock(pays_on_team(node, f"{text(node.count)} + 1")), fallback)
         one_run = ControlFlowRegion("one_run", sdfg=sdfg)
         sequential_scan(node, sdfg, one_run, tables, single)
         decide.add_branch(None, one_run)
         team = ConditionalBlock("speculate_on_a_team")
         attempt = ControlFlowRegion("speculation", sdfg=sdfg)
         chain(attempt, [guess, rounds])
-        team.add_branch(CodeBlock(more_threads_than("1")), attempt)
+        team.add_branch(CodeBlock(pays_on_team(node, "1")), attempt)
         chain(sdfg, [start, team, decide])
     else:
         decide.add_branch(None, fallback)
@@ -678,9 +679,14 @@ def speculate(
     return fallback
 
 
-def more_threads_than(work: str) -> str:
-    """Whether the team is larger than ``work``, the steps a parallel form does per step of the loop."""
-    return f"{symbolic.NUM_THREADS_SYMBOL} > {work}"
+def pays_on_team(node: "StateScan", work: str) -> str:
+    """Whether a parallel form that does ``work`` steps per step of the loop beats the loop: more threads than that have
+    a chunk to run, and there are iterations enough to pay for a region."""
+    # Avoid an import cycle
+    from dace.transformation.passes.canonicalize.libnode_parallelism import PARALLEL_MIN_WORK_PER_REGION
+
+    team = f"min({symbolic.NUM_THREADS_SYMBOL}, {used_chunks(node)})"
+    return f"{team} > {work} and {text(node.end - node.begin)} >= {PARALLEL_MIN_WORK_PER_REGION}"
 
 
 def declare_thread_count(sdfg: SDFG) -> None:
@@ -787,7 +793,7 @@ def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: d
             # every iteration runs twice: once for its block's constant and once for its state
             choice = ConditionalBlock("blocks_or_one_run")
             region = ControlFlowRegion("blocks", sdfg=sdfg)
-            choice.add_branch(CodeBlock(more_threads_than("2")), region)
+            choice.add_branch(CodeBlock(pays_on_team(node, "2")), region)
             one_run = ControlFlowRegion("one_run", sdfg=sdfg)
             sequential_scan(node, sdfg, one_run, tables, single)
             choice.add_branch(None, one_run)

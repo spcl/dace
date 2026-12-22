@@ -530,9 +530,11 @@ def test_the_block_count_does_not_change_the_states_a_scan_records(chunks):
     np.testing.assert_array_equal(actual, expected)
 
 
-def forms_at(sdfg: dace.SDFG, threads: int, changed: int) -> set[str]:
-    """The labels of the scan's maps a team of ``threads`` runs, with ``changed`` end states left moving."""
-    values = {dace.symbolic.NUM_THREADS_SYMBOL: threads, "__changed": changed, "NS": 4}
+def forms_at(sdfg: dace.SDFG, threads: int, changed: int, length: int = 100000) -> set[str]:
+    """The labels of the scan's maps a team of ``threads`` runs over ``length`` iterations, with ``changed`` end states
+    left moving."""
+    values = {dace.symbolic.NUM_THREADS_SYMBOL: threads, "__changed": changed, "NS": 4, "N": length}
+    values |= {"int_ceil": lambda a, b: -(-a // b), "min": min, "max": max}
 
     def visit(region) -> set[str]:
         found: set[str] = set()
@@ -572,6 +574,7 @@ def test_a_team_too_small_for_the_blocks_runs_the_step_once_from_the_first_state
     assert forms_at(finite, threads=5, changed=1) == speculation | {"sequential_scan"}
     assert forms_at(finite, threads=6, changed=1) == speculation | {"block_table", "compose", "block_states"}
     assert forms_at(affine, threads=2, changed=1) == {"sequential_scan"}
+    assert forms_at(finite, threads=16, changed=1, length=100) == {"sequential_scan"}
     assert "block_constant" in forms_at(affine, threads=3, changed=1)
 
 
@@ -608,6 +611,30 @@ def test_a_gf2_scan_is_exact_on_any_team(threads):
     compiled(data=data, crc=actual, polynomial=np.int64(0x8408), N=1500)
 
     assert actual[0] == reference_crc16(data, 0x8408)
+
+
+# Reproducer: the work guard counted the blocks and not their iterations, so a scan cut into fewer than 256 blocks (a
+# machine of fewer than 64 cores, or a stream under 65536 symbols) ran them all on one thread
+def test_the_blocks_of_a_scan_run_on_a_team_however_few_they_are():
+    from dace.transformation.passes.finalize import finalize
+
+    for program in (dfa, crc16):
+        sdfg = program.to_sdfg(simplify=True)
+        pipeline.canonicalize(sdfg)
+        finalize.finalize_for_target(sdfg, "cpu")
+        assert "N" in {str(sym) for sym in state_scans(sdfg)[0].chunks.free_symbols}
+
+        sdfg.expand_library_nodes()
+
+        blocks = [
+            node.map
+            for node, _ in sdfg.all_nodes_recursive()
+            if isinstance(node, dace.nodes.MapEntry) and node.map.label in ("block_guess", "block_constant", "fixup")
+        ]
+        assert blocks
+        assert {(entry.schedule, entry.omp_parallel_if) for entry in blocks} == {
+            (dace.ScheduleType.CPU_Multicore, None)
+        }
 
 
 # Reproducer: the chunk choice left a scan inside a parallel map at 256 chunks, each run from every state on one thread
