@@ -544,6 +544,48 @@ def finite_state(loop: LoopRegion, steps: list[StepSlice] | None = None) -> Fini
     return None
 
 
+def transition_table(loop: LoopRegion, found: FiniteState) -> tuple[str, int] | None:
+    """The table and its dimension when the whole step is ``state = table[..., state - base, ...]``, every other index
+    free of the state: each column along the dimension is then the function one input applies to the states."""
+    symbol = found.step.symbol
+    values: dict[str, str] = {}
+    for block in required(straight_chain(loop)):
+        if isinstance(block, SDFGState):
+            for edge in state_writes(block):
+                if edge.dst.data in found.step.values:
+                    return None  # a value computed in dataflow: only interstate steps are read here
+        elif defines(block, set(found.step.values)):
+            return None  # control flow decides the next state
+        for lhs, rhs in chain_edge_assignments(loop, block):
+            if lhs in values and lhs in found.step.values:
+                return None
+            values[lhs] = rhs
+    step = values.get(symbol, "")
+    while step in values and step != symbol:
+        step = values[step]
+    reads = subscripts(step)
+    if not reads or step.replace(" ", "") != f"{reads[0].array}[{','.join(reads[0].indices)}]".replace(" ", ""):
+        return None
+    reaching = set(reads[0].indices)
+    at = [dim for dim, index in enumerate(reads[0].indices) if symbol in names(index)]
+    if len(at) != 1 or reads[0].array not in found.step.tables:
+        return None
+    offset = unit_offset(reads[0].indices[at[0]], symbol)
+    if offset is None or sympy.simplify(offset + found.base) != 0:
+        return None
+    # the other indices, through the symbols they read
+    work = [name for index in reaching - {reads[0].indices[at[0]]} for name in names(index)]
+    seen: set[str] = set()
+    while work:
+        name = work.pop()
+        if name == symbol:
+            return None
+        if name not in seen:
+            seen.add(name)
+            work += names(values[name]) if name in values else []
+    return reads[0].array, at[0]
+
+
 def step_dataflow(state: SDFGState, values: frozenset[str]) -> set[nodes.Node]:
     """The nodes of ``state`` that compute one of ``values``: tasklets and copies writing it, and the access nodes
     they read and write."""

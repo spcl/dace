@@ -3,6 +3,7 @@
 """Scalar-carrier forms of the logical, masked, GF(2) state-scan and closed-form lifts."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace import SDFG, SDFGState, dtypes, nodes
@@ -91,6 +92,7 @@ def scalar_gf2_state(data: dace.uint8[N], out: dace.int64[1]):
     out[0] = c
 
 
+@pytest.mark.usefixtures("scan_on_every_team")
 def test_a_scalar_gf2_state_lifts_to_a_state_scan():
     sdfg = scalar_gf2_state.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu", validate=True)
