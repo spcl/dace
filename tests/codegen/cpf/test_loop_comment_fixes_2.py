@@ -18,6 +18,7 @@ from dace.cpf_lowering import LoopClass, Reason
 from dace.transformation.passes.analysis import smt_dependence
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
+from dace.transformation.passes.parallelization.contracts import versioning
 from tests.codegen.cpf.conftest import render_gpu
 
 N = dace.symbol("N")
@@ -25,12 +26,11 @@ M = dace.symbol("M")
 T = dace.symbol("T")
 
 
-def bench_c(program: dace.program, name: str, lift: bool = True) -> str:
-    """``program`` as the bench renders it for the CPU: canonicalized, finalized, LLM-friendly C; without ``lift``, a
-    guard's zero-stride arm stays the sequential loop and does not lift to a reduction."""
+def bench_c(program: dace.program, name: str) -> str:
+    """``program`` as the bench renders it for the CPU: canonicalized, finalized, LLM-friendly C."""
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = name
-    canonicalize(sdfg, validate=True, validate_all=False, target="cpu", lift=lift)
+    canonicalize(sdfg, validate=True, validate_all=False, target="cpu")
     finalize_for_target(sdfg, "cpu", validate=True)
     return render(sdfg, language="c", llm_friendly=True).code
 
@@ -153,8 +153,7 @@ def test_a_time_loop_names_the_flow_dependence_alike_on_cpu_and_gpu():
 
 
 def test_a_fallback_arm_that_sums_into_one_element_says_it_is_a_reduction():
-    """Finding 7: under default lifting the ``inc == 0`` arm lifts to a parallel reduction; when lifting is disabled,
-    the sequential fallback names the reduction explicitly."""
+    """Finding 7: the ``inc == 0`` arm lifts to a parallel reduction; one left a loop names the reduction."""
     inc = dace.symbol("inc")
 
     @dace.program
@@ -166,11 +165,8 @@ def test_a_fallback_arm_that_sums_into_one_element_says_it_is_a_reduction():
     assert "// reduction: + of b[0:N] over axis 0 into a[0]" in lifted, lifted
     assert "// sequential --" not in lifted, lifted
 
-    sdfg = strided.to_sdfg(simplify=True)
-    sdfg.name = "cpf_review2_guard_nolift"
-    canonicalize(sdfg, validate=True, validate_all=False, target="cpu", lift=False)
-    finalize_for_target(sdfg, "cpu", validate=True)
-    unlifted = render(sdfg, language="c", llm_friendly=True).code
+    with mock.patch.object(versioning, "lift_zero_stride_reduction", autospec=True, return_value=False):
+        unlifted = bench_c(strided, "cpf_review2_guard_nolift")
     (line,) = [line.strip() for line in unlifted.splitlines() if "// sequential --" in line]
     assert "(the loop then makes a sum into a[0]): a reduction, kept in order here because" in line, line
     assert line.endswith("parallel with reduction(+:a[0]) if a different rounding is acceptable"), line
@@ -359,9 +355,9 @@ def test_the_closing_line_names_fallback_arms_and_units_without_loops():
     @dace.program
     def strided_closing(a: dace.float64[N], b: dace.float64[N]):
         for i in range(N):
-            a[i * inc] = a[i * inc] + b[i]
+            a[i * inc] = 0.5 * a[i * inc] + b[i]
 
-    assert cpf_summary.CLOSING_WITH_FALLBACKS in bench_c(strided_closing, "cpf_review2_closing_guard", lift=False)
+    assert cpf_summary.CLOSING_WITH_FALLBACKS in bench_c(strided_closing, "cpf_review2_closing_guard")
     loop_free = bench_c(max_reduce, "cpf_review2_closing_library")
     assert cpf_summary.CLOSING_NO_LOOPS in loop_free and cpf_summary.CLOSING not in loop_free, loop_free
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A recurrence that only a split exposes is still lifted to a ``Scan``.
 
 The hybrid sparse kernel's body is ``if i < K: y[i] = s else: y[i] = s + y[i - 1]``: the lifting segment sees a
@@ -16,7 +17,6 @@ from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
-from tests.corpus.parallelism import cpu_params
 
 N, K, NNZ = (dace.symbol(name) for name in ("N", "K", "NNZ"))
 
@@ -53,7 +53,7 @@ def reference(row_ptr, col, val, x, y, K):
 def canonicalized(name: str) -> dace.SDFG:
     sdfg = hybrid_sparse.to_sdfg(simplify=True)
     sdfg.name = name
-    canonicalize(sdfg, validate=True, validate_all=False, **cpu_params())
+    canonicalize(sdfg, target="cpu", validate=True)
     return sdfg
 
 
@@ -89,7 +89,7 @@ def test_reduction_exposed_by_split_is_lifted_like_an_unsplit_one():
     stats = {}
     sdfg = split_reduction.to_sdfg(simplify=True)
     sdfg.name = "relift_split_reduction"
-    canonicalize(sdfg, validate=True, validate_all=False, **cpu_params(), stats=stats)
+    canonicalize(sdfg, target="cpu", validate=True, stats=stats)
     assert stats["outcomes"].get("lift:LiftReductions") == 1, stats
     compiled = finalize_for_target(copy.deepcopy(sdfg), "cpu").compile()
     rng = np.random.default_rng(1234)

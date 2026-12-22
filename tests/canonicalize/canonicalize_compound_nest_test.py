@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalize on compound nested-loop / nested-map kernels.
 
 The shape under test (paraphrased from the user's guidance, ICON-style):
@@ -47,6 +48,7 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.parallelization_prep import ShortLoopUnroll
 
 N = dace.symbol("N")
 
@@ -139,7 +141,9 @@ def test_compound_nest_loops():
     """The per-``i`` inner bounds never leak to SDFG scope, constant-extent inner nests unroll
     into three ``0:N`` maps, and execution matches the oracle for both guard values."""
     sdfg = compound_nest_loops.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, unroll_limit=10)
+    canonicalize(sdfg, stages=["ingest"])  # the bounds of the inner loops become expressions of ``i``
+    ShortLoopUnroll(unroll_limit=10).apply_pass(sdfg, {})
+    canonicalize(sdfg, validate=True)
     sdfg.validate()
     iters = iterator_names(sdfg)
     inspected = top_level_expressions(sdfg)
@@ -190,7 +194,9 @@ def test_compound_nest_maps():
     """The outer parallel ``i`` map distributes into three ``0:N`` top-level maps with no leaked
     per-``i`` bounds, and execution matches the oracle for both guard values."""
     sdfg = compound_nest_maps.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, unroll_limit=10)
+    canonicalize(sdfg, stages=["ingest", "normalize_statements"])  # the map becomes a loop, its nested body inlined
+    ShortLoopUnroll(unroll_limit=10).apply_pass(sdfg, {})
+    canonicalize(sdfg, validate=True)
     sdfg.validate()
     assert _nmaps(sdfg) == 3 and _nloops(sdfg) == 0, f"maps={_nmaps(sdfg)} loops={_nloops(sdfg)}"
     top_maps = [

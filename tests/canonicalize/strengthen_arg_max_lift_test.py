@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Strengthening test for LiftReductions tie-breaking on non-strict comparisons.
 
 The sequential source ``if a[i] OP x: x = a[i]; index = i`` picks a different one
@@ -274,7 +275,7 @@ def test_2d_index_tie_breaking_matches_sequential(op, strict):
 
     sdfg = argmax2d.to_sdfg(simplify=True)
     sdfg.name = f"argmax2d_{'strict' if strict else 'non_strict'}"
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     assert sum(1 for nd, _ in sdfg.all_nodes_recursive() if isinstance(nd, ArgReduce)) == 1, "2-D nest must lift"
     assert _num_loops(sdfg) == 0
 
@@ -672,7 +673,7 @@ def test_2d_non_strict_nest_lift_follows_the_loop_on_nan_data():
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     sdfg = _nest_ge.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     _assert_lifted_without_a_reversed_copy(sdfg, "last")
     csdfg = sdfg.compile()
     m = 7

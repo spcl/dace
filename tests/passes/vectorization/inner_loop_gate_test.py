@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The vectorizer tiles a map whose body loops only in step over the lanes.
 
 A sequential loop whose trip count and symbols are the same for every lane stays scalar control
@@ -258,7 +259,7 @@ def test_real_kernels_tile_exactly_their_lane_uniform_maps_and_stay_correct(name
 
     base, checker = mp.CORPORA["poly"][1](name)
     sd = copy.deepcopy(base)
-    mp.apply_config(sd, "canon+vec", mp.cpu_params(4))
+    mp.apply_config(sd, "canon+vec")
 
     maps, loops = REAL_KERNEL_SHAPES[name]
     assert map_shapes(sd) == maps

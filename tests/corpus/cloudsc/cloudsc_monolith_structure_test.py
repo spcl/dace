@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CloudSC monolith from Fortran, canonicalized, rendered as CPF and offloaded: the structure the pipeline leaves,
 checked and pinned.
 
@@ -33,6 +34,7 @@ from dace import dtypes, symbolic
 from dace.codegen.cpf import render
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.utils import specialize_symbols
 from dace.transformation.passes.analysis.loop_analysis import get_init_assignment, get_loop_end
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
@@ -133,7 +135,8 @@ def test_cloudsc_monolith_canonicalizes_classes_every_loop_and_offloads_to_one_c
     import dace_fortran  # Optional: only the dace-fortran workflow installs it
 
     sdfg = dace_fortran.build_sdfg(cloudsc_source().read_text(), entry="cloudscouter", name="cloudsc_structure")
-    canonicalize(sdfg, specialize_constants={"nclv": 5})
+    specialize_symbols(sdfg, {"nclv": 5})
+    canonicalize(sdfg)
 
     loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     assert Counter(loop_shape(loop) for loop in loops) == LOOPS, [loop.label for loop in loops]

@@ -77,7 +77,7 @@ def test_s1113_value_preserving_and_parallelizes():
     b = rng.random(64)
     ref = _ref_s1113(a0.copy(), b.copy())
 
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
 
     got = a0.copy()
     sdfg(a=got, b=b.copy(), N=64)
@@ -106,7 +106,7 @@ def test_boundary_broadcast_value_preserving():
     for i in range(48):
         ref[i] = ref[0] + b[i]
 
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     got = a0.copy()
     sdfg(a=got, b=b.copy(), N=48)
     assert np.allclose(got, ref)
@@ -131,7 +131,7 @@ def test_no_conflict_when_broadcast_is_other_array():
     b = rng.random(32)
     c = rng.random(32)
     ref = c[16] + b  # a[i] = c[N//2] + b[i], fully parallel
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     got = a0.copy()
     sdfg(a=got, b=b.copy(), c=c.copy(), N=32)
     assert np.allclose(got, ref)

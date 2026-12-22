@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``TileScatter`` broadcast source kinds.
 
 The base ``TileScatter`` reads a tile-shaped transient (``src_kind="Tile"``,
@@ -127,9 +128,8 @@ def test_tidy_branch_emits_zero_cpp_tasklets():
     sdfg = tidy_branch_program.to_sdfg()
     sdfg.name = "tidy_branch_tile_only"
     sdfg.validate()
-    # The vectorizer's input contract: canonical form. ``lift_copy`` off: the constant stores are the
-    # subject, not a memset library node.
-    canonicalize(sdfg, validate=True, lift_copy=False)
+    # The vectorizer's input contract: canonical form.
+    canonicalize(sdfg, validate=True)
 
     VectorizeCPUMultiDim(
         VectorizeConfig(

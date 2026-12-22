@@ -49,7 +49,6 @@ def cpu_canon(sdfg: dace.SDFG) -> dace.SDFG:
     canonicalize(
         sdfg,
         target="cpu",
-        interchange_carry_with_map=True,
         validate_all=False,
     )
     return sdfg
