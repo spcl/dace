@@ -30,7 +30,7 @@ from typing import Any
 import dace
 from dace import SDFG, dtypes, library, subsets, symbolic
 from dace.libraries.standard import block_reduce
-from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, schedule_dispatch
+from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, enclosing_maps, schedule_dispatch
 from dace.libraries.standard.helper import ALL_GPU_SCHEDULES, collapse_to_elements
 from dace.libraries.standard.pure_components import chain, counted_loop, tasklet_state
 from dace.memlet import Memlet
@@ -798,13 +798,15 @@ class ExpandCUDABlock(ExpandTransformation):
 
 @library.expansion
 class ExpandPure(ExpandTransformation):
-    """Sequential maps, for consumers that read the SDFG."""
+    """Sequential maps, for consumers that read the SDFG. Inside a map one thread runs the scan: one chunk, no scratch."""
 
     environments: list[type] = []
     runs_inside_kernel = True
 
     @staticmethod
     def expansion(node: "StateScan", state: dace.SDFGState, sdfg: SDFG) -> SDFG:  # type: ignore[override]  # narrows the node type
+        if enclosing_maps(node, state):
+            node.chunks = 1
         return scan_sdfg(node, state, sdfg, dtypes.ScheduleType.Sequential)
 
 
