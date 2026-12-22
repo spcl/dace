@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPF: rendering an SDFG as self-contained source.
 
 ``cpf(sdfg)`` returns C++ (or C with ``language='c'``) that a bare host compiler accepts, with no
@@ -41,6 +42,7 @@ from dace.libraries.linalg.environments import hptt, tblis
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.nodes import external_call
 from dace.libraries.standard.nodes.reduce import Reduce
+from dace.libraries.standard.nodes.scan import PARALLEL_SCAN_HINT, SEQUENTIAL_SCAN_HINT
 from dace.libraries.tileops.dispatch import FUNCTION_ISAS, ISA, isa_implementation, widest_function_isa
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.library import get_environment
@@ -650,12 +652,18 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
                 continue
             node, description, before = record
             origin = node.guid
+            created = [produced for produced in state.nodes() if produced.guid not in before]
             # Read the hint after expansion, which may have corrected it.
-            if node.specialization_hint:
-                description = f"{description}\n{node.specialization_hint}"
-            for produced in state.nodes():
-                if produced.guid in before:
-                    continue
+            hint = node.specialization_hint
+            if hint == PARALLEL_SCAN_HINT and any(
+                isinstance(produced, nodes.Tasklet)
+                and cpf_lowering.SEQUENTIAL_SCAN_ENTRY_CALL.search(produced.code.as_string)
+                for produced in created
+            ):
+                hint = SEQUENTIAL_SCAN_HINT
+            if hint:
+                description = f"{description}\n{hint}"
+            for produced in created:
                 for guid in subtree_guids(produced):
                     required(provenance).setdefault(guid, (origin, description))
 
@@ -1452,7 +1460,9 @@ def reason_table(code: str) -> list[str]:
         cls, text = found.groups()
         reason = cpf_lowering.reason_of(text)
         if reason is not None:
-            used.add((cls, reason.value.strip(), *cpf_lowering.REASON_LEGEND[reason]))
+            in_order = reason is cpf_lowering.Reason.SCAN and cls == LoopClass.SEQUENTIAL.value
+            legend = cpf_lowering.SEQUENTIAL_SCAN_LEGEND if in_order else cpf_lowering.REASON_LEGEND[reason]
+            used.add((cls, reason.value.strip(), *legend))
         spread = text.partition(cpf_lowering.SPREAD_OVER_THREADS)[2]
         for opening, legend in cpf_lowering.SPREAD_LEGEND.items():
             if spread.startswith(opening):

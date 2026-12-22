@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Gate scatter-conflict guards inside sequential loops behind a minimum-length threshold.
 
 When a dispatch-mode scatter guard sits inside a sequential ``LoopRegion`` whose fallback branch
@@ -16,6 +17,8 @@ per-iteration syncs on GPU).
 
 import copy
 from typing import Any
+
+from ordered_set import OrderedSet
 
 from dace import properties, symbolic
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
@@ -38,15 +41,25 @@ def conflict_check_length(state: SDFGState, check_node: ScatterConflictCheck) ->
     return None
 
 
+def conflict_results(state: SDFGState, check_node: ScatterConflictCheck) -> OrderedSet[str]:
+    """The containers holding what ``check_node`` computed: its outputs and the copies made of them in ``state``."""
+    found: OrderedSet[str] = OrderedSet()
+    pending = [edge.dst for edge in state.out_edges(check_node) if isinstance(edge.dst, nodes.AccessNode)]
+    while pending:
+        node = pending.pop()
+        found.add(node.data)
+        pending.extend(edge.dst for edge in state.out_edges(node) if isinstance(edge.dst, nodes.AccessNode))
+    return found
+
+
 def state_only_serves_conflict_check(sdfg: SDFG, check_state: SDFGState, check_node: ScatterConflictCheck) -> bool:
     """True iff every write in ``check_state`` targets only guard-private transients consumed by ``check_node``."""
     check_inputs = {
         edge.src.data for edge in check_state.in_edges(check_node) if isinstance(edge.src, nodes.AccessNode)
     }
-    check_outputs = {
-        edge.dst.data for edge in check_state.out_edges(check_node) if isinstance(edge.dst, nodes.AccessNode)
+    allowed_writes = conflict_results(check_state, check_node) | {
+        name for name in check_inputs if name.startswith("_scatter_joint_key_")
     }
-    allowed_writes = check_outputs | {name for name in check_inputs if name.startswith("_scatter_joint_key_")}
     for node in check_state.nodes():
         if isinstance(node, nodes.AccessNode) and check_state.in_degree(node) > 0:
             desc = sdfg.arrays.get(node.data)
@@ -107,7 +120,7 @@ def match_hoistable_guarded_loop(
         return None
     if region.out_degree(dispatcher) != 0:
         return None
-    if not out_edge.data.is_unconditional() or len(out_edge.data.assignments) != 1:
+    if not out_edge.data.is_unconditional() or out_edge.data.assignments:
         return None
     if len(dispatcher.branches) != 2:
         return None
@@ -118,9 +131,8 @@ def match_hoistable_guarded_loop(
     if branch_cond is None or else_cond is not None or not branch_has_parallel_map(seq_branch):
         return None
 
-    ((trap_sym, count_expr),) = out_edge.data.assignments.items()
-    del count_expr
-    if trap_sym not in {str(sym) for sym in branch_cond.get_free_symbols()}:
+    # A guard is data: the dispatcher reads the scalar the check's count is copied into
+    if not conflict_results(check_state, check_node) & branch_cond.get_free_symbols():
         return None
 
     expected_blocks = {check_state, dispatcher}

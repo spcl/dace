@@ -73,18 +73,16 @@ def ger_gpu_call(node, state, sdfg, environment, layout, res, x, y) -> SDFG:
     outer product of ``y`` and ``x``: the two vectors and the two dimensions swap."""
     gpu = blas_helpers.cublas_dtype(res.desc.dtype)
     routine = gpu.routine("geru" if res.desc.dtype.is_complex() else "ger")
-    scalars, arg = blas_helpers.cublas_scalar_pointers(
-        gpu, res.desc.dtype, **blas_helpers.scales(node, alpha=node.alpha)
-    )
+    scales = blas_helpers.cublas_scales(node, state, sdfg, gpu, res.desc.dtype, alpha=node.alpha)
     (m, n), (lda,) = res.shape, layout.leading
     first, second = (("__y", y), ("__x", x)) if layout.row_major else (("__x", x), ("__y", y))
     rows, cols = (n, m) if layout.row_major else (m, n)
     call = (
-        f"{routine}({blas_helpers.CUBLAS_HANDLE}, {sym2cpp(rows)}, {sym2cpp(cols)}, {arg['alpha']}, {gpu.pointer(first[0])}, {sym2cpp(first[1].strides[0])}, "
+        f"{routine}({blas_helpers.CUBLAS_HANDLE}, {sym2cpp(rows)}, {sym2cpp(cols)}, {scales.args['alpha']}, {gpu.pointer(first[0])}, {sym2cpp(first[1].strides[0])}, "
         f"{gpu.pointer(second[0])}, {sym2cpp(second[1].strides[0])}, {gpu.pointer('__res')}, {sym2cpp(lda)})"
     )
-    code = blas_helpers.cublas_call_code(environment, node, scalars, call)
-    return blas_helpers.in_place_call(node, state, sdfg, "_A", "_res", code)
+    code = blas_helpers.cublas_call_code(environment, node, scales, call)
+    return blas_helpers.in_place_call(node, state, sdfg, "_A", "_res", code, device_scales=scales.device)
 
 
 @library.expansion

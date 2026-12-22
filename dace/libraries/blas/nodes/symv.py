@@ -88,17 +88,19 @@ def symv_call(node, state, sdfg, environment=None) -> SDFG:
     if environment is not None:
         # A row-major symmetric matrix is its own transpose in column-major order, with the other triangle stored
         gpu = blas_helpers.cublas_dtype(a.desc.dtype)
-        values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
-        scalars, arg = blas_helpers.cublas_scalar_pointers(gpu, a.desc.dtype, **values)
+        scales = blas_helpers.cublas_scales(node, state, sdfg, gpu, a.desc.dtype, alpha=node.alpha, beta=node.beta)
+        arg = scales.args
         upper = node.uplo != layout.row_major
         call = (
             f"{gpu.routine('symv')}({blas_helpers.CUBLAS_HANDLE}, {blas_helpers.cublas_fill(upper)}, {sym2cpp(x.shape[0])}, {arg['alpha']}, "
             f"{gpu.pointer('__A')}, {sym2cpp(layout.leading[0])}, {gpu.pointer('__x')}, {sym2cpp(x.strides[0])}, {arg['beta']}, "
             f"{gpu.pointer('__yout')}, {sym2cpp(yout.strides[0])})"
         )
-        code = blas_helpers.cublas_call_code(environment, node, scalars, call)
+        code = blas_helpers.cublas_call_code(environment, node, scales, call)
         overwrites = blas_helpers.is_literal_scale(node, "beta", node.beta, 0)
-        return blas_helpers.in_place_call(node, state, sdfg, "_yin", "_yout", code, overwrites=overwrites)
+        return blas_helpers.in_place_call(
+            node, state, sdfg, "_yin", "_yout", code, overwrites=overwrites, device_scales=scales.device
+        )
     values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
     scalars, arg = blas_helpers.scalar_arguments(a.desc.dtype, **values)
     order = "CblasRowMajor" if layout.row_major else "CblasColMajor"
