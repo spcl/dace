@@ -15,6 +15,7 @@ from dace.sdfg.state import LoopRegion
 from dace.sdfg.symbol_repo import program_assumptions, readable_on_entry
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.scalar_to_symbol import ScalarToSymbolPromotion
 
 N = dace.symbol("N", dtype=dace.int64)
@@ -47,6 +48,23 @@ def test_a_broken_symbol_premise_raises_and_the_program_has_no_guard_state():
     compiled = sdfg.compile()
     compiled(a=2.0, x=x, y=y, N=16)
     assert np.allclose(y, ref)
+    with pytest.raises(ValueError, match="0 <= N .*does not hold for N=-1"):
+        compiled(a=2.0, x=x, y=y, N=-1)
+
+
+@pytest.mark.gpu
+def test_a_broken_symbol_premise_raises_before_a_kernel_is_launched():
+    import cupy
+
+    sdfg = axpy_sdfg()
+    sdfg.name = "axpy_gpu"
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu")
+    x, y = cupy.arange(16.0), cupy.ones(16)
+    compiled = sdfg.compile()
+    compiled(a=2.0, x=x, y=y, N=16)
+    assert np.array_equal(y.get(), 2.0 * np.arange(16.0) + 1.0)
     with pytest.raises(ValueError, match="0 <= N .*does not hold for N=-1"):
         compiled(a=2.0, x=x, y=y, N=-1)
 
@@ -188,6 +206,7 @@ def test_canonicalization_keeps_the_symbol_only_an_assumption_names():
 
 if __name__ == "__main__":
     test_a_broken_symbol_premise_raises_and_the_program_has_no_guard_state()
+    # test_a_broken_symbol_premise_raises_before_a_kernel_is_launched() needs a GPU
     test_a_symbol_read_only_by_a_branch_is_not_checked()
     test_a_positive_symbol_is_refused_at_zero()
     test_a_reparsed_map_bound_keeps_the_premise()
