@@ -75,3 +75,8 @@ def test_the_sdfg_does_not_depend_on_the_hashes(suite: str, kernel: str):
     stages = [[line for line in out.splitlines() if "ized " in line] for out, _ in outputs]
     assert len(stages[0]) == 3
     assert stages[0] == stages[1]
+
+
+if __name__ == "__main__":
+    test_the_sdfg_does_not_depend_on_the_hashes("poly", "jacobi_1d")
+    test_the_sdfg_does_not_depend_on_the_hashes("poly", "durbin")
