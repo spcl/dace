@@ -268,6 +268,35 @@ def test_the_huffman_step_keeps_the_branch_that_resets_the_node():
     assert {"nxt", "node"} <= sut.step.values
 
 
+@dace.program
+def gated_by_a_loaded_scalar(gate: dace.float64[NS], nxt: dace.int64[N], visited: dace.int64[N]):
+    k = 0
+    for i in range(N):
+        s = gate[k]
+        if s > 0:
+            k = nxt[i]
+        visited[i] = k
+
+
+def test_the_step_keeps_a_copy_whose_memlet_names_the_table():
+    """The step dropped ``gate[k] -> s``, as the memlet names ``gate``, and its guard read an ``s`` nothing declared."""
+    rng = np.random.default_rng(13)
+    gate, nxt = np.array([1.0, 1.0, -1.0, 1.0]), rng.integers(0, 4, 300)
+    nxt[:200] %= 2  # state 2 closes the gate for good
+    expected, k = np.zeros(300, np.int64), 0
+    for i in range(300):
+        k = nxt[i] if gate[k] > 0 else k
+        expected[i] = k
+    sdfg = gated_by_a_loaded_scalar.to_sdfg(simplify=False)
+    pipeline.canonicalize(sdfg)
+    actual = np.zeros(300, np.int64)
+
+    sdfg(gate=gate, nxt=nxt, visited=actual, N=300, NS=4)
+
+    assert len(state_scans(sdfg)) == 1
+    np.testing.assert_array_equal(actual, expected)
+
+
 def test_a_dfa_scan_leaves_a_map_and_counts_the_states_the_loop_counted():
     rng = np.random.default_rng(7)
     trans, symbols = automaton(rng, 16, 4, 3000)
