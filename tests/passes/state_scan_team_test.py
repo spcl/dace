@@ -11,10 +11,13 @@ import dace
 from dace.libraries.standard.nodes.state_scan import StateScan
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.transformation.passes.analysis.finite_state import finite_state, transition_table
 from dace.transformation.passes.canonicalize import pipeline
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 from dace.transformation.passes.finalize import finalize
 from tests.passes.loop_to_state_scan_test import (
+    NS,
+    N,
     automaton,
     batched_dfa,
     before_lifting,
@@ -114,6 +117,29 @@ def test_the_check_of_a_table_tells_whether_an_input_merges_two_states(columns, 
 @pytest.mark.parametrize("program", [kmp, crc16])
 def test_a_step_that_is_no_table_lookup_has_no_table_check(program):
     assert len(team_choices(versioned(program)[1])) == 1
+
+
+# Reproducer: the copy ``gate[k] -> s`` names ``gate`` in its memlet, so the column ``s`` passed for one free of the state
+def test_a_column_the_state_picks_through_a_copied_scalar_is_no_transition_table():
+    sdfg = dace.SDFG("state_picks_the_column")
+    sdfg.add_array("trans", [NS, 2], dace.int64)
+    sdfg.add_array("gate", [NS], dace.int64)
+    sdfg.add_array("visited", [N], dace.int64)
+    sdfg.add_scalar("s", dace.int64, transient=True)
+    for name in ("k", "column"):
+        sdfg.add_symbol(name, dace.int64)
+    loop = LoopRegion("walk", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_edge(sdfg.add_state(is_start_block=True), loop, dace.InterstateEdge(assignments={"k": "0"}))
+    load, picked, store = (loop.add_state(label, is_start_block=label == "load") for label in ("load", "pick", "store"))
+    load.add_nedge(load.add_read("gate"), load.add_write("s"), dace.Memlet("gate[k]"))
+    loop.add_edge(load, picked, dace.InterstateEdge(assignments={"column": "s"}))
+    loop.add_edge(picked, store, dace.InterstateEdge(assignments={"k": "trans[k, column]"}))
+    write = store.add_tasklet("write", {}, {"out"}, "out = k")
+    store.add_edge(write, "out", store.add_write("visited"), None, dace.Memlet("visited[i]"))
+    found = finite_state(loop)
+
+    assert found is not None and {"s", "column", "k"} <= found.step.values
+    assert transition_table(loop, found) is None
 
 
 @pytest.mark.parametrize("program", [dfa, kmp, crc16])

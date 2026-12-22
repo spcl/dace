@@ -550,7 +550,7 @@ def transition_table(loop: LoopRegion, found: FiniteState) -> tuple[str, int] | 
     for block in required(straight_chain(loop)):
         if isinstance(block, SDFGState):
             for edge in state_writes(block):
-                if edge.data.data in found.step.values:
+                if edge.dst.data in found.step.values:
                     return None  # a value computed in dataflow: only interstate steps are read here
         elif defines(block, set(found.step.values)):
             return None  # control flow decides the next state
