@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Sub-cases of ``MapFusionVertical`` refusals that are provably safe: an intermediate read again past the fused Map,
 and two Maps whose ranges spell one extent as ``py_floor(x, 2)`` and ``floor(x/2)``."""
 
@@ -178,6 +179,6 @@ def test_maps_over_different_floors_stay_apart():
 if __name__ == "__main__":
     test_an_intermediate_written_again_past_another_reader_fuses_under_relaxed_dataflow()
     test_an_intermediate_written_again_only_past_the_second_map_stays_refused()
-    test_floor_and_int_floor_spell_one_range()
+    test_floor_and_py_floor_spell_one_range()
     test_maps_over_one_extent_in_two_spellings_fuse()
     test_maps_over_different_floors_stay_apart()

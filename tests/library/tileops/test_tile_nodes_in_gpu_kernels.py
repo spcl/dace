@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``TileIota``, ``TileScan``, ``TileMMA`` and ``TileScatter`` inside a GPU kernel, in both groups a kernel runs: a
 ``THREAD`` node is one thread's register tile and lowers ``pure``, a ``BLOCK`` node spreads over the thread block."""
 
@@ -221,6 +222,16 @@ def test_offloading_keeps_every_tile_node_in_its_kernel():
         assert not is_device_wide_libnode(node, state) and not is_kernel_refused_libnode(node, state)
 
 
+# Reproducer: 64-lane tiles launched 128 threads, and the kernels took twice as long
+@pytest.mark.parametrize("program, threads", [(filled, W), (multiplied, BM * BN), (scanned, 128)])
+def test_a_kernel_launches_the_threads_its_widest_tile_node_needs(program, threads: int):
+    """A tile of 64 lanes needs 64 threads; a scan runs on the whole group."""
+    sdfg = gpu_sdfg(program.to_sdfg(), TileGroup.BLOCK, f"tile_threads_of_{program.name}")
+    with experimental_gpu_code():
+        code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
+    assert re.findall(r"LaunchKernel\(.*dim3\((\d+), 1, 1\)", code) == [str(threads)]
+
+
 def all_groups(test: Callable[[TileGroup], None]) -> None:
     for group in (TileGroup.THREAD, TileGroup.BLOCK):
         test(group)
@@ -234,3 +245,5 @@ if __name__ == "__main__":
     all_groups(test_mma_in_a_gpu_kernel)
     all_groups(test_scatter_with_conflicts_in_a_gpu_kernel)
     test_offloading_keeps_every_tile_node_in_its_kernel()
+    for kernel_program, launched in ((filled, W), (multiplied, BM * BN), (scanned, 128)):
+        test_a_kernel_launches_the_threads_its_widest_tile_node_needs(kernel_program, launched)

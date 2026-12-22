@@ -73,10 +73,6 @@ def axpy_unsupported(node, state, sdfg, library: str) -> str | None:
     """Why ``library``'s ``?axpy`` cannot compute ``node``, or None."""
     if is_single_element(node, sdfg, state):
         return f"{library} ?axpy takes a buffer, and a one-element operand is a scalar"
-    if library == "cuBLAS" and "_alpha" in node.in_connectors:
-        desc = sdfg.arrays[next(state.in_edges_by_connector(node, "_alpha")).data.data]
-        if desc.storage == dace.StorageType.GPU_Global:
-            return "cuBLAS ?axpy reads its wired scale on the host"
     x_outer = sdfg.arrays[next(state.in_edges_by_connector(node, "_x")).data.data]
     dtype = x_outer.dtype.base_type
     if not blas_helpers.blas_supports_type(dtype):
@@ -168,21 +164,17 @@ class ExpandAxpyCuBLAS(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
         ExpandAxpyCuBLAS.require_supported(node, parent_state, parent_sdfg)
-        x_outer = parent_sdfg.arrays[next(parent_state.in_edges_by_connector(node, "_x")).data.data]
-        dtype = x_outer.dtype.base_type
-        func = blas_helpers.cublas_type_metadata(dtype)[0]
-        sx, sy = _axpy_strides(node, parent_sdfg, parent_state)
-        n, a = node.n, blas_helpers.scale_text(node, "alpha", node.a)
-        code = environments.cublas.cuBLAS.handle_setup_code(node)
-        code += blas_helpers.cublas_host_scalar_mode(
-            f"""
-        {dtype.ctype} __alpha = {dtype.ctype}({a});
-        cublas{func}copy(__dace_cublas_handle, {n}, _y, {sy}, _res, {sy});
-        cublas{func}axpy(__dace_cublas_handle, {n}, &__alpha, _x, {sx}, _res, {sy});
-        """,
+        x, res = (blas_helpers.operand(node, parent_state, parent_sdfg, c) for c in ("_x", "_res"))
+        dtype = x.desc.dtype.base_type
+        gpu = blas_helpers.cublas_dtype(dtype)
+        scales = blas_helpers.cublas_scales(node, parent_state, parent_sdfg, gpu, dtype, alpha=node.a)
+        call = (
+            f"{gpu.routine('axpy')}({blas_helpers.CUBLAS_HANDLE}, {sym2cpp(node.n)}, {scales.args['alpha']}, "
+            f"{gpu.pointer('__x')}, {sym2cpp(x.strides[0])}, {gpu.pointer('__res')}, {sym2cpp(res.strides[0])})"
         )
-        return dace.sdfg.nodes.Tasklet(
-            node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
+        code = blas_helpers.cublas_call_code(environments.cublas.cuBLAS, node, scales, call)
+        return blas_helpers.in_place_call(
+            node, parent_state, parent_sdfg, "_y", "_res", code, device_scales=scales.device
         )
 
 

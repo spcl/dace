@@ -24,6 +24,7 @@ from ordered_set import OrderedSet
 
 import dace
 from dace import dtypes
+from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
 from dace.libraries.sort.nodes.scatter_conflict_check import INPUT_CONNECTOR_NAME as SCATTER_INPUT
 from dace.libraries.sort.nodes.scatter_conflict_check import OUTPUT_CONNECTOR_NAME as SCATTER_FLAG
 from dace.libraries.sort.nodes.scatter_conflict_check import SCRATCH_CONNECTOR_NAME as SCATTER_SCRATCH
@@ -38,6 +39,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDF
 from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.auto.auto_optimize import set_fast_implementations
+from dace.transformation.passes.analysis.analysis import has_wcr_in_edge
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.loop_specialization import SPECIALIZATION_FALLBACK_PIN
@@ -589,7 +591,9 @@ def where_with_a_device_reduced_fallback() -> dace.SDFG:
     sdfg.add_array("out", [64], dace.int32)
     sdfg.add_scalar("max_jv", dace.int32, transient=True)
     reduce_state = sdfg.add_state("reduce")
-    reduce = Reduce("max", wcr="lambda a, b: max(a, b)", axes=None, identity=None)
+    # ``np.max`` starts from the smallest value of its type; without an identity the fold starts from ``max_jv`` itself
+    identity = dtypes.min_value(dace.int32)
+    reduce = Reduce("max", wcr="lambda a, b: max(a, b)", axes=None, identity=identity)
     reduce_state.add_node(reduce)
     reduce_state.add_edge(reduce_state.add_read("jv"), None, reduce, "_in", dace.Memlet("jv[0:64]"))
     reduce_state.add_edge(reduce, "_out", reduce_state.add_write("max_jv"), None, dace.Memlet("max_jv[0]"))
@@ -643,6 +647,20 @@ def test_a_select_with_a_host_computed_fallback_runs_on_the_device():
     out = np.zeros(64)
     sdfg(fac=fac, nonsing=nonsing, x=1.5, out=out)
     assert np.array_equal(out, np.where(nonsing, fac, -1.5))
+
+
+def test_a_device_reduced_fallback_starts_from_the_identity_of_its_reduction():
+    """Nothing writes ``max_jv`` before the reduction, so a ``Reduce`` that folds onto its output would start from
+    whatever the fresh allocation holds."""
+    sdfg = where_with_a_device_reduced_fallback()
+    sdfg.apply_gpu_transformations()
+    ((reduced, state),) = [
+        (edge.dst, state)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, Reduce)
+        for edge in state.out_edges(node)
+    ]
+    assert not has_wcr_in_edge(state, reduced), f"the reduction reads {reduced.data}, which nothing wrote"
 
 
 @pytest.mark.gpu
@@ -1778,6 +1796,7 @@ if __name__ == "__main__":
         test_a_select_kernel_reads_its_single_element_fallback_from_the_device(build)
     test_a_vendor_coefficient_may_stay_on_the_host()
     test_a_select_with_a_host_computed_fallback_runs_on_the_device()
+    test_a_device_reduced_fallback_starts_from_the_identity_of_its_reduction()
     test_a_select_with_a_device_reduced_fallback_runs_on_the_device()
     test_an_interstate_read_does_not_hand_the_next_state_the_device_name()
     test_fusing_the_wrappers_does_not_validate_before_the_copies_exist()
@@ -1814,3 +1833,30 @@ if __name__ == "__main__":
     test_an_input_only_copy_routed_out_of_a_wrapped_region_reads_only_its_source()
     test_isolating_a_host_pinned_map_after_a_loop_requeues_only_states()
     test_a_host_pinned_result_is_copied_back_into_its_device_argument()
+
+
+def test_a_library_node_folding_onto_its_output_has_it_copied_in():
+    """A nonzero ``beta`` reads the prior value of an output no edge reads, so the host values go to the device."""
+    sdfg = dace.SDFG("folding_output_copy_in")
+    for name, shape in {"A": (2, 4, 3), "B": (2, 3, 5), "C": (2, 4, 5)}.items():
+        sdfg.add_array(name, shape, dace.float64)
+    state = sdfg.add_state("call")
+    node = BatchedMatMul("bmm")
+    node.beta = 0.5
+    state.add_node(node)
+    for name, connector in (("A", "_a"), ("B", "_b")):
+        memlet = dace.Memlet.from_array(name, sdfg.arrays[name])
+        state.add_edge(state.add_read(name), None, node, connector, memlet)
+    state.add_edge(node, "_c", state.add_write("C"), None, dace.Memlet.from_array("C", sdfg.arrays["C"]))
+
+    sdfg.apply_gpu_transformations(simplify=False)
+
+    copied_in = {
+        edge.src.data
+        for block in sdfg.states()
+        for edge in block.edges()
+        if isinstance(edge.src, nodes.AccessNode)
+        and isinstance(edge.dst, nodes.AccessNode)
+        and sdfg.arrays[edge.dst.data].storage == dtypes.StorageType.GPU_Global
+    }
+    assert copied_in == {"A", "B", "C"}

@@ -13,6 +13,9 @@ from dace.libraries.standard.nodes.state_scan import StateScan
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 
+#: The scan is under test here; ``state_scan_team_test`` tests when a loop runs it.
+pytestmark = pytest.mark.usefixtures("scan_on_every_team")
+
 M, N, NS, NA = (dace.symbol(name, dace.int64) for name in ("M", "N", "NS", "NA"))
 
 

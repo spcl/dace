@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """NumPy kernels through canonicalization and the CPU finalization, compared against NumPy: a transient the fixes
 remove, shrink, forward or bound goes, and one a counterexample needs stays."""
 
@@ -400,7 +401,7 @@ if __name__ == "__main__":
     test_a_copy_spelled_two_ways_leaves_no_buffer()
     test_a_snapshot_spelled_two_ways_keeps_its_buffer()
     test_a_shifted_copy_read_in_a_later_loop_is_forwarded()
-    test_a_loop_writing_the_source_keeps_the_shifted_copy()
+    test_a_loop_writing_the_source_computes_the_reference()
     test_a_shifted_copy_read_in_a_branch_is_forwarded()
     test_a_branch_writing_the_source_keeps_the_shifted_copy()
     test_a_row_scratch_keeps_no_full_extent_buffer()
@@ -408,3 +409,4 @@ if __name__ == "__main__":
     test_a_whole_view_spelled_int_floor_is_removed()
     test_a_view_one_row_short_reads_one_row_less()
     test_the_pipeline_leaves_no_unreferenced_transient()
+    # GPU: test_the_offload_bounds_a_data_read_extent_by_an_argument_extent()

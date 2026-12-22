@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests the scalar to symbol promotion functionality."""
 
 import re
@@ -1331,51 +1332,6 @@ def test_promoted_scalar_renames_symbolic_uses_in_nested_sdfg():
     assert list(h[8:11]) == [0, 1, 2]
 
 
-if __name__ == "__main__":
-    test_abs_complex_guard_compiles_and_runs()
-    test_complex_scalar_from_array_not_promotable()
-    test_mandelbrot2_complex_escape_pattern()
-    test_find_promotable()
-    test_promote_simple()
-    test_promote_simple_c()
-    test_promote_disconnect()
-    test_whole_statement_int_cast_promotes_and_keeps_cast()
-    test_midexpression_int_cast_not_promoted()
-    test_whole_statement_float_cast_not_promoted()
-    test_promote_copy()
-    test_promote_array_assignment()
-    test_promote_array_assignment_tasklet()
-    test_promote_loop()
-    test_promote_loops()
-    test_promote_indirection()
-    test_promote_indirection_c()
-    test_promote_output_indirection()
-    test_promote_indirection_impossible()
-    test_nested_promotion_connector(False)
-    test_nested_promotion_connector(True)
-    test_indirection_with_reindex(dace.Language.CPP)
-    test_indirection_with_reindex(dace.Language.Python)
-    test_multiple_boolop()
-    test_multidim_cpp()
-    test_dynamic_mapind()
-    test_ternary_expression(False)
-    test_ternary_expression(True)
-    test_double_index_bug()
-    test_reversed_order()
-    test_scalar_index_regression(False)
-    test_scalar_index_regression(True)
-    test_non_transient_promotion_is_read_only()
-    test_index_produced_in_the_same_state_is_not_promotable()
-    test_promote_widening_cast("out = dace.int64(i) - inp")
-    test_promote_widening_cast("out = dace.int64(i) - dace.int64(inp)")
-    test_do_not_promote_lossy_cast("out = dace.int16(inp) - i", dace.int32)
-    test_do_not_promote_lossy_cast("out = dace.int64(inp) - i", dace.uint32)
-    test_do_not_promote_lossy_cast("out = dace.int64(inp + 1) - i", dace.int32)
-    test_do_not_promote_lossy_cast("out = dace.int64(i) * dace.int64(inp)", dace.int32)
-    test_promote_widened_loop_index()
-    test_do_not_promote_unwritten_transient()
-
-
 def test_scalar_bound_to_a_view_is_not_promoted():
     """A View owns no storage: the binding edge is what gives it one. Promoting the scalar it is
     bound to rewrites that edge as a symbol-assignment tasklet, which is not a legal binding."""
@@ -1504,3 +1460,67 @@ def test_a_widened_loop_iterator_promotes_although_the_iterator_is_a_scope_symbo
     test_promote_read_only_argument_behind_ordering_edge()
     test_promoted_indirection_keeps_write_conflict_resolution()
     test_promoted_scalar_renames_symbolic_uses_in_nested_sdfg()
+
+
+if __name__ == "__main__":
+    test_abs_complex_guard_compiles_and_runs()
+    test_complex_scalar_from_array_not_promotable()
+    test_mandelbrot2_complex_escape_pattern()
+    test_find_promotable()
+    test_promote_simple()
+    test_promote_simple_c()
+    test_promote_disconnect()
+    test_whole_statement_lossless_int_cast_promotes_and_drops_cast()
+    test_whole_statement_narrowing_int_cast_not_promoted()
+    test_midexpression_int_cast_promoted_only_when_lossless()
+    test_whole_statement_float_cast_not_promoted()
+    test_promote_copy()
+    test_promote_array_assignment()
+    test_promote_array_assignment_tasklet()
+    test_promote_loop()
+    test_promote_loops()
+    test_promote_indirection()
+    test_promote_indirection_c()
+    test_promote_output_indirection()
+    test_promote_indirection_impossible()
+    test_nested_promotion_connector(False)
+    test_nested_promotion_connector(True)
+    test_indirection_with_reindex(dace.Language.CPP)
+    test_indirection_with_reindex(dace.Language.Python)
+    test_multiple_boolop()
+    test_multidim_cpp()
+    test_dynamic_mapind()
+    test_ternary_expression(False)
+    test_ternary_expression(True)
+    test_double_index_bug()
+    test_reversed_order()
+    test_scalar_index_regression(False)
+    test_scalar_index_regression(True)
+    test_non_transient_promotion_is_read_only()
+    test_index_produced_in_the_same_state_is_not_promotable()
+    test_promote_widening_cast("out = dace.int64(i) - inp")
+    test_promote_widening_cast("out = dace.int64(i) - dace.int64(inp)")
+    test_do_not_promote_lossy_cast("out = dace.int16(inp) - i", dace.int32)
+    test_do_not_promote_lossy_cast("out = dace.int64(inp) - i", dace.uint32)
+    test_do_not_promote_lossy_cast("out = dace.int64(inp + 1) - i", dace.int32)
+    test_do_not_promote_lossy_cast("out = dace.int64(i) * dace.int64(inp)", dace.int32)
+    test_promote_widened_loop_index()
+    test_do_not_promote_unwritten_transient()
+    test_a_register_scalar_copied_from_an_array_in_host_memory_is_promotable()
+    test_an_argument_only_a_memlet_subset_names_is_promoted()
+    test_promoted_transient_stays_out_of_the_signature()
+    test_promote_read_only_argument_behind_ordering_edge()
+    test_promoted_indirection_keeps_write_conflict_resolution()
+    test_promoted_scalar_renames_symbolic_uses_in_nested_sdfg()
+    test_scalar_bound_to_a_view_is_not_promoted()
+    for language, code, expected in (
+        (dace.Language.Python, "b = a[ii]", True),
+        (dace.Language.Python, "b = A[ii]", False),
+        (dace.Language.Python, "b = a + ii", False),
+        (dace.Language.CPP, "b = a[ii];", True),
+        (dace.Language.CPP, "b = A[ii];", False),
+        (dace.Language.CPP, "b = a + ii;", False),
+    ):
+        test_only_a_subscripted_connector_is_an_indirection_candidate(language, code, expected)
+    test_a_promoted_argument_stays_mapped_into_a_nested_sdfg_through_constant_propagation()
+    test_a_widened_loop_iterator_promotes_although_the_iterator_is_a_scope_symbol()

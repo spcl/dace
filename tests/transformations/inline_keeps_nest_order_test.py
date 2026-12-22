@@ -288,3 +288,31 @@ if __name__ == "__main__":
         test_a_row_passed_to_a_callee_map_named_like_the_loop_stays_that_row(simplify)
     test_a_nested_constant_does_not_take_over_a_parent_symbol()
     test_a_copy_the_scope_entry_feeds_is_not_ordered_behind_an_unrelated_input()
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2, 3, 4, 5), (5, 4, 3, 2, 1, 0), (2, 5, 0, 3, 1, 4), (4, 1, 3, 0, 5, 2)])
+def test_the_ordering_edges_follow_the_edges_of_the_nest(order: tuple[int, ...]):
+    """Six writes of ``A`` follow the nest that reads it. The edges ordering the read ahead of them come in the order of
+    the nest's out-edges in every run, as two compilations of one program must give one SDFG."""
+    inner = single_state(
+        "inner",
+        [("read", {"a": "A"}, "b = a", {"b": "B"})] + [(f"make{i}", {}, "o = 1", {"o": f"O{i}"}) for i in order],
+    )
+    sdfg = dace.SDFG("outer")
+    for name in inner.arrays:
+        sdfg.add_array(name, [1], dace.float64)
+    state = sdfg.add_state()
+    nest = state.add_nested_sdfg(inner, {"A"}, {"B", *(f"O{i}" for i in order)})
+    state.add_edge(state.add_read("A"), None, nest, "A", dace.Memlet("A[0]"))
+    state.add_edge(nest, "B", state.add_write("B"), None, dace.Memlet("B[0]"))
+    made = {i: state.add_access(f"O{i}") for i in range(len(order))}
+    for i in order:
+        state.add_edge(nest, f"O{i}", made[i], None, dace.Memlet(f"O{i}[0]"))
+        after = state.add_tasklet(f"write{i}", {"o"}, {"a"}, "a = o")
+        state.add_edge(made[i], None, after, "o", dace.Memlet(f"O{i}[0]"))
+        state.add_edge(after, "a", state.add_write("A"), None, dace.Memlet("A[0]"))
+
+    assert sdfg.apply_transformations(InlineSDFG) == 1
+
+    ordered = [e.dst.data for e in state.edges() if e.data.is_empty() and e.src is tasklet(state, "read")]
+    assert ordered == [f"O{i}" for i in order]

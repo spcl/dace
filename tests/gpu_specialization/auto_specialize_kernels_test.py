@@ -244,6 +244,54 @@ def test_a_kernel_the_vectorizer_leaves_scalar_stays_scalar_and_is_reported():
     sdfg.validate()
 
 
+def two_kernels_sharing_a_scalar(first_reads: bool = False) -> dace.SDFG:
+    """``out0 = (a + 1) * 2`` and ``out1 = (a + 1) * 2`` as two kernels whose per-element value has one name, as map
+    fusion leaves it. With ``first_reads`` the second kernel also reads the value before it writes it."""
+    sdfg = dace.SDFG(f"two_kernels_sharing_a_scalar_{int(first_reads)}")
+    device = dace.StorageType.GPU_Global
+    for name in ("a", "out0", "out1"):
+        sdfg.add_array(name, [NPROMA], dace.float64, storage=device)
+    sdfg.add_transient("value", [1], dace.float64, storage=device)
+    for k in range(2):
+        state = sdfg.add_state(f"kernel_{k}", is_start_block=k == 0)
+        if k:
+            sdfg.add_edge(previous, state, dace.InterstateEdge())
+        previous = state
+        entry, exit_ = state.add_map(f"kernel_{k}", {"i": f"0:{NPROMA}"}, schedule=dace.ScheduleType.GPU_Device)
+        value = state.add_access("value")
+        add = state.add_tasklet("add", {"x": None}, {"y": None}, "y = x + 1.0")
+        scale = state.add_tasklet("scale", {"x": None}, {"y": None}, "y = x * 2.0")
+        state.add_memlet_path(state.add_read("a"), entry, add, dst_conn="x", memlet=dace.Memlet("a[i]"))
+        state.add_edge(add, "y", value, None, dace.Memlet("value[0]"))
+        state.add_edge(value, None, scale, "x", dace.Memlet("value[0]"))
+        state.add_memlet_path(scale, exit_, state.add_write(f"out{k}"), src_conn="y", memlet=dace.Memlet(f"out{k}[i]"))
+        if first_reads and k:
+            stale = state.add_access("value")
+            state.add_edge(entry, None, stale, None, dace.Memlet())
+            add.add_in_connector("z")
+            add.code.as_string = "y = x + z"
+            state.add_edge(stale, None, add, "z", dace.Memlet("value[0]"))
+    return sdfg
+
+
+# Reproducer: nesting one kernel took the shared name for data that enters and leaves it, and InlineSDFG refused the
+# vectorized kernel (velocity tendencies, single_state_body_10_map)
+def test_two_kernels_sharing_the_name_of_a_per_element_scalar_both_vectorize():
+    sdfg = two_kernels_sharing_a_scalar()
+    report = AutoSpecializeKernels().apply_pass(sdfg, {})
+    assert report and all("vectorized, 2 elements" in line for line in report.values()), report
+    assert not any(
+        isinstance(n, dace.nodes.NestedSDFG) and n.label.endswith("_word") for n, parent in sdfg.all_nodes_recursive()
+    )
+    sdfg.validate()
+
+
+def test_a_kernel_whose_scalar_another_kernel_reads_unwritten_stays_scalar():
+    """Renaming the scalar of the first kernel would drop the value the second one reads."""
+    report = AutoSpecializeKernels().apply_pass(two_kernels_sharing_a_scalar(first_reads=True), {})
+    assert report and all("shares a temporary" in line for line in report.values()), report
+
+
 if __name__ == "__main__":
     for t in (dace.float64, dace.float32, dace.float16):
         test_each_thread_takes_one_16_byte_word_of_the_unit_stride_axis(t)
@@ -254,6 +302,8 @@ if __name__ == "__main__":
     test_a_kernel_out_of_scope_is_unchanged_and_reported(column_sum, "write-conflict-resolved output s")
     test_a_coarsened_kernel_is_reported()
     test_a_kernel_the_vectorizer_leaves_scalar_stays_scalar_and_is_reported()
+    test_two_kernels_sharing_the_name_of_a_per_element_scalar_both_vectorize()
+    test_a_kernel_whose_scalar_another_kernel_reads_unwritten_stays_scalar()
     test_finalize_vectorizes_by_default_and_the_switch_turns_it_off()
     test_a_masked_store_stays_ordered_after_the_copy_of_its_destination()
     for t in (dace.float64, dace.float32, dace.float16):

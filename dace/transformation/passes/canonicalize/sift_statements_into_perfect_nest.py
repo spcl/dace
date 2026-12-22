@@ -21,7 +21,8 @@ from dace.transformation.passes.analysis.loop_analysis import (
     loop_header_names,
     loop_jumps,
 )
-from dace.transformation.passes.canonicalize.guard_values import is_scalar_load
+from dace.transformation.passes.canonicalize.guard_values import scalar_loads
+from dace.transformation.passes.canonicalize.idiom_recognition.contraction import is_copy_tasklet
 from dace.transformation.passes.loop_fission import linear_blocks
 from dace.transformation.passes.move_if_into_loop import provably_nonempty
 
@@ -141,14 +142,18 @@ def _body_written_names(inner: LoopRegion) -> OrderedSet[str]:
 
 
 def reloadable(outer: LoopRegion, inner: LoopRegion, pre: list[SDFGState]) -> bool:
-    """Whether ``pre`` only loads array elements into scalars and ``inner`` changes neither the elements nor the
-    indices, so every iteration of ``inner`` may load them again."""
+    """Whether ``pre`` only copies values into scalars and neither ``pre`` nor ``inner`` changes what it reads, so
+    every iteration of ``inner`` may load them again. A computed value stays: it would be computed again."""
+    loads = [scalar_loads(b, outer.sdfg) for b in pre]
+    if not pre or None in loads:
+        return False
+    written = {name for names, reads in loads for name in names}
     chain = pre + [inner]
     edges = {(e.src, e.dst): e for e in outer.edges()}
     changed = _body_written_names(inner) | {inner.loop_variable}
     return (
-        bool(pre)
-        and all(is_scalar_load(b) for b in pre)
+        all(isinstance(n, nodes.AccessNode) or is_copy_tasklet(n) for b in pre for n in b.nodes())
+        and not any(name in written for names, reads in loads for name, subset in reads)
         and not any(changed & ({n.data for n in b.data_nodes()} | b.free_symbols) for b in pre)
         and not any(edges[(a, b)].data.assignments for a, b in zip(chain, chain[1:]))
     )

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The shared dead-store analysis finds every member's candidate, and the pass rewrites them.
 
 The analysis tests build the SDFG the way the member's own test builds it (the same program, the same
@@ -30,6 +31,7 @@ from dace.transformation.passes.canonicalize.dead_stores import (
     peeled_edges,
     scan_sink_stores,
 )
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 from dace.transformation.passes.simplify import SimplifyPass
 
 N = dace.symbol("N")
@@ -639,6 +641,25 @@ def test_scan_sink_stores_analyses_the_parent_once_for_many_outputs():
     assert reads.call_count == 2
 
 
+@dace.program
+def row_loops(a: dace.float64[N, M], b: dace.float64[N, M]):
+    for i in range(N):
+        for j in range(1, M):
+            a[i, j] = a[i, j - 1] + b[i, j]
+
+
+def test_one_analysis_derives_the_facts_of_each_sdfg_once():
+    sdfg = row_loops.to_sdfg(simplify=True)
+    ParallelizeLoops().apply_pass(sdfg, {})
+    tree = list(sdfg.all_sdfgs_recursive())
+    assert len(tree) > 1, "no nested SDFG, so nothing is asked twice"
+    derive = dace.SDFG.derive_facts
+    with mock.patch.object(dace.SDFG, "derive_facts", autospec=True, side_effect=derive) as counted:
+        assert EliminateDeadStores().apply_pass(sdfg, {}) is None
+    asked = [call.args[0] for call in counted.call_args_list]
+    assert len(asked) == len(set(asked)), [sd.label for sd in asked]
+
+
 if __name__ == "__main__":
     test_covered_write_is_dead_and_covering_writes_stay()
     test_partly_covered_write_stays()
@@ -667,3 +688,4 @@ if __name__ == "__main__":
     test_scan_store_moves_after_the_loop_and_values_hold()
     test_loop_carried_argument_store_peels_and_transient_stays()
     test_scan_sink_stores_analyses_the_parent_once_for_many_outputs()
+    test_one_analysis_derives_the_facts_of_each_sdfg_once()

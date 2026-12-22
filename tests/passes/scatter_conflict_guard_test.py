@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the scatter-conflict guard utility / pass.
 
 Covers the three TSVC scatter patterns (``s4113``, ``s491``, ``vas``), plus an
@@ -610,7 +611,7 @@ if __name__ == "__main__":
     test_guard_refuses_double_emit()
     test_tag_array_is_a_persistent_transient_sized_by_the_scatter_domain()
     test_generated_guard_has_no_raw_new_and_no_include_in_the_program_body()
-    test_generated_guard_or_reduce_pass_carries_simd()
+    test_runtime_or_reduce_pass_carries_simd()
     test_tag_array_omitted_when_no_scatter_target_is_visible()
     test_affine_identity_producer_elides_guard()
     test_strided_affine_producer_elides_guard()
@@ -619,3 +620,10 @@ if __name__ == "__main__":
     test_constant_permutation_idx_is_injective()
     test_constant_duplicate_idx_not_injective()
     test_duplicate_idx_aborts_the_process()
+    test_guard_splits_a_state_that_scatters_through_the_index_it_computes()
+    for names in ({"N"}, {"K"}, {"M"}, {"i"}, {"a"}, {"undeclared"}, {"N", "K"}, set()):
+        test_free_symbol_shortcut_agrees_with_the_walk(names)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        test_free_symbol_shortcut_answers_a_plain_parameter_without_walking(monkeypatch)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        test_guard_insertion_decides_the_tag_lifetime_without_walking_the_sdfg(monkeypatch)

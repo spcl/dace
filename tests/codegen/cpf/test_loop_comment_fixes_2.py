@@ -152,8 +152,9 @@ def test_a_time_loop_names_the_flow_dependence_alike_on_cpu_and_gpu():
         assert line.startswith(flow), line
 
 
-def test_a_sum_at_an_unknown_stride_is_an_atomic_map_without_a_fallback_arm():
-    """``a[i * inc] += b[i]`` holds for every ``inc``, 0 included, as one atomic map: no guard, no sequential arm."""
+def test_a_fallback_arm_that_sums_into_one_element_says_it_is_a_reduction():
+    """Finding 7: under default lifting the ``inc == 0`` arm lifts to a parallel reduction; when lifting is disabled,
+    the sequential fallback names the reduction explicitly."""
     inc = dace.symbol("inc")
 
     @dace.program
@@ -161,9 +162,18 @@ def test_a_sum_at_an_unknown_stride_is_an_atomic_map_without_a_fallback_arm():
         for i in range(N):
             a[i * inc] = a[i * inc] + b[i]
 
-    code = bench_c(strided, "cpf_review2_guard")
-    assert "// parallel -- reduction: + into a" in code and "#pragma omp atomic update" in code, code
-    assert "// sequential --" not in code and "if (inc" not in code, code
+    lifted = bench_c(strided, "cpf_review2_guard")
+    assert "// reduction: + of b[0:N] over axis 0 into a[0]" in lifted, lifted
+    assert "// sequential --" not in lifted, lifted
+
+    sdfg = strided.to_sdfg(simplify=True)
+    sdfg.name = "cpf_review2_guard_nolift"
+    canonicalize(sdfg, validate=True, validate_all=False, target="cpu", lift=False)
+    finalize_for_target(sdfg, "cpu", validate=True)
+    unlifted = render(sdfg, language="c", llm_friendly=True).code
+    (line,) = [line.strip() for line in unlifted.splitlines() if "// sequential --" in line]
+    assert "(the loop then makes a sum into a[0]): a reduction, kept in order here because" in line, line
+    assert line.endswith("parallel with reduction(+:a[0]) if a different rounding is acceptable"), line
 
 
 @dace.program
@@ -186,7 +196,7 @@ def test_a_gpu_fallback_arm_says_it_runs_on_the_host_and_what_it_copies():
     """Finding 8 (GPU): the fallback loop runs on the host between device copies, which its comment did not say."""
     host = render_gpu(scatter, "cpf_review2_scatter_gpu", "cuda").code
     (note,) = [line.strip() for line in host.splitlines() if "// runs on the host" in line]
-    assert note == "// runs on the host, after device-to-host copies of idx, a, b; then copies b back to the device"
+    assert note == "// runs on the host, after device-to-host copies of a, b, idx; then copies b back to the device"
 
 
 @pytest.mark.parametrize("dtype", [dace.float64, dace.complex128], ids=["real", "complex"])
@@ -349,7 +359,7 @@ def test_the_closing_line_names_fallback_arms_and_units_without_loops():
     @dace.program
     def strided_closing(a: dace.float64[N], b: dace.float64[N]):
         for i in range(N):
-            a[i * inc] = b[i]
+            a[i * inc] = a[i * inc] + b[i]
 
     assert cpf_summary.CLOSING_WITH_FALLBACKS in bench_c(strided_closing, "cpf_review2_closing_guard", lift=False)
     loop_free = bench_c(max_reduce, "cpf_review2_closing_library")
@@ -538,7 +548,7 @@ if __name__ == "__main__":
     test_a_kernel_library_loop_names_the_kernel_not_its_launch_bounds()
     test_a_simd_loop_says_vectorized_not_not_parallelized()
     test_a_time_loop_names_the_flow_dependence_alike_on_cpu_and_gpu()
-    test_a_sum_at_an_unknown_stride_is_an_atomic_map_without_a_fallback_arm()
+    test_a_fallback_arm_that_sums_into_one_element_says_it_is_a_reduction()
     test_a_scatter_guard_says_what_its_flag_is_and_names_the_scattered_element()
     test_a_gpu_fallback_arm_says_it_runs_on_the_host_and_what_it_copies()
     test_an_unprivatized_scatter_takes_atomics_not_an_array_section(dace.float64)
@@ -547,7 +557,7 @@ if __name__ == "__main__":
     test_a_fork_note_simplifies_its_trip_counts_and_bounds_a_moving_one()
     test_an_inline_fused_scan_names_the_scan_not_the_kernel_function()
     test_a_carried_counter_is_named_without_a_stray_space()
-    test_a_promoted_warp_tile_keeps_one_class_line_and_its_kernel_runs_a_block_per_tile()
+    test_a_lane_strided_wavefront_step_keeps_one_class_line_and_its_kernel_runs_a_block_per_tile()
     test_a_launch_per_trip_note_gives_its_grid_in_blocks_of_threads()
     test_a_copy_names_its_source_and_destination()
     test_a_chunked_early_exit_says_its_blocks_are_searched_in_parallel()
@@ -565,3 +575,4 @@ if __name__ == "__main__":
         test_every_reason_is_told_apart_and_has_a_legend_row(member)
     test_the_summary_names_a_scans_blocked_code_as_one_scan()
     test_a_parallel_loop_region_inside_a_parallel_map_says_why_it_runs_in_order()
+    test_a_kernel_whose_accumulation_each_block_owns_claims_no_atomic()

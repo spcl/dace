@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ConstantTables``: a table filled once with literals becomes an SDFG constant (any other write keeps it a container),
 and a constant lookup table reads as its values, so no index is read from data."""
 
@@ -417,9 +418,6 @@ if __name__ == "__main__":
     test_an_unrolled_copy_whose_table_guard_is_false_goes_with_its_out_of_bounds_index(True)
     test_a_nested_copy_whose_guard_folds_false_is_pruned_with_its_out_of_bounds_index()
     test_a_table_guard_read_through_a_copy_tasklet_folds()
-    test_a_table_filled_once_with_literals_becomes_a_constant()
-    for options in UNFOLDED_OPTIONS:
-        test_a_table_not_filled_once_with_literals_is_left_alone(options)
     test_a_face_scatter_through_a_corner_table_is_one_element_map()
     test_an_affine_table_reads_as_its_index_and_the_loop_stays_rolled()
     test_a_table_longer_than_the_unroll_limit_stays_read()

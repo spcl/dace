@@ -7,6 +7,9 @@ expression (find-first, segment checks) follows the scalar back through the pure
 """
 
 import ast
+from typing import Any
+
+from ordered_set import OrderedSet
 
 from dace import SDFG, data, dtypes, symbolic
 from dace.sdfg import nodes, type_inference
@@ -24,7 +27,35 @@ from dace.sdfg.state import (
     SDFGState,
     is_written,
 )
-from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis import loop_analysis, scopes
+
+#: Expression nodes a load may hold: nothing a skipped iteration could trip on (a division, a call).
+SAFE_LOAD_NODES = (
+    ast.Expression,
+    ast.Name,
+    ast.Constant,
+    ast.Subscript,
+    ast.Tuple,
+    ast.Load,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.Add,
+    ast.Sub,
+    ast.Mult,
+    ast.USub,
+    # Comparisons and boolean operators cannot trap.
+    ast.Compare,
+    ast.Eq,
+    ast.NotEq,
+    ast.Lt,
+    ast.LtE,
+    ast.Gt,
+    ast.GtE,
+    ast.BoolOp,
+    ast.And,
+    ast.Or,
+    ast.Not,
+)
 
 #: Per scalar, the states that write it and the access nodes they write it through.
 ScalarWriters = dict[str, list[tuple[SDFGState, nodes.AccessNode]]]
@@ -35,15 +66,16 @@ def keeps_value(source: dtypes.typeclass | None, target: dtypes.typeclass) -> bo
     return source == target or source == dtypes.bool_
 
 
-def scalar_value(state: SDFGState, node: nodes.AccessNode) -> str | None:
-    """The Python source of what ``state`` stores in the scalar ``node``: its one unconditional plain write."""
+def written_value(state: SDFGState, node: nodes.AccessNode) -> tuple[str, dtypes.typeclass | None] | None:
+    """The Python source of the one unconditional plain write to ``node`` and its type before the store converts it."""
     edges = [edge for edge in state.in_edges(node) if not edge.data.is_empty()]
     if len(edges) != 1 or edges[0].data.wcr is not None or edges[0].data.dynamic:
         return None
     sdfg = state.sdfg
-    edge, stored = edges[0], sdfg.arrays[node.data].dtype
+    edge = edges[0]
     if isinstance(edge.src, nodes.AccessNode):
-        return element_read(state, edge) if keeps_value(sdfg.arrays[edge.src.data].dtype, stored) else None
+        source = element_read(state, edge)
+        return None if source is None else (source, sdfg.arrays[edge.src.data].dtype)
     tasklet = edge.src
     if not isinstance(tasklet, nodes.Tasklet) or tasklet.has_side_effects(sdfg):
         return None
@@ -62,12 +94,22 @@ def scalar_value(state: SDFGState, node: nodes.AccessNode) -> str | None:
         types[read.dst_conn] = sdfg.arrays[read.src.data].dtype
     if set(tasklet.in_connectors) != set(values):
         return None
-    if not values and isinstance(stmt.value, ast.Constant):
-        if stored.type(stmt.value.value) != stmt.value.value:
-            return None
-    elif not keeps_value(type_inference.infer_expr_type(stmt.value, {**sdfg.symbols, **types}), stored):
+    types.update(scopes.enclosing_region_symbols(state, sdfg.symbols))
+    value_type = type_inference.infer_expr_type(stmt.value, types)
+    return ast.unparse(tutil.RenameNames(values).visit(stmt.value)), value_type
+
+
+def scalar_value(state: SDFGState, node: nodes.AccessNode) -> str | None:
+    """The Python source of what ``state`` stores in the scalar ``node``: a :func:`written_value` the store keeps."""
+    written = written_value(state, node)
+    if written is None:
         return None
-    return ast.unparse(tutil.RenameNames(values).visit(stmt.value))
+    source, value_type = written
+    stored = state.sdfg.arrays[node.data].dtype
+    value = ast.parse(source, mode="eval").body
+    if isinstance(value, ast.Constant):
+        return source if stored.type(value.value) == value.value else None
+    return source if keeps_value(value_type, stored) else None
 
 
 def element_read(state: SDFGState, edge: MultiConnectorEdge) -> str | None:
@@ -81,22 +123,39 @@ def element_read(state: SDFGState, edge: MultiConnectorEdge) -> str | None:
     return f"{source.data}[{', '.join(symbolic.symstr(begin) for begin, end, step in subset.ndrange())}]"
 
 
-def is_scalar_load(block: ControlFlowBlock) -> bool:
-    """Whether ``block`` is a state that only copies array elements into transient scalars (``m = a[i]``)."""
-    if not isinstance(block, SDFGState):
-        return False
-    arrays = block.sdfg.arrays
-    return all(isinstance(n, nodes.AccessNode) for n in block.nodes()) and all(
-        not edge.data.is_empty()
-        and edge.data.wcr is None
-        and isinstance(edge.src, nodes.AccessNode)
-        and isinstance(edge.dst, nodes.AccessNode)
-        and isinstance(arrays[edge.dst.data], data.Scalar)
-        and arrays[edge.dst.data].transient
-        and not isinstance(arrays[edge.src.data], data.Scalar)
-        and block.in_degree(edge.dst) == 1
-        for edge in block.edges()
-    )
+def scalar_loads(state: SDFGState, sdfg: SDFG) -> tuple[OrderedSet[str], list[tuple[str, Any]]] | None:
+    """The transient scalars ``state`` writes and the ``(container, subset)`` pairs it reads, when loading them is all
+    it does, so that running it again gives the same scalars: access nodes and tasklets of trap-free code only, no
+    accumulation and no read that moves data (a stream) or hides it (a view); else None."""
+    written: OrderedSet[str] = OrderedSet()
+    for node in state.nodes():
+        if isinstance(node, nodes.Tasklet):
+            if node.code.language != dtypes.Language.Python or any(
+                not isinstance(n, SAFE_LOAD_NODES + (ast.Module, ast.Assign, ast.Store))
+                for n in ast.walk(ast.parse(node.code.as_string))
+            ):
+                return None
+        elif not isinstance(node, nodes.AccessNode):
+            return None
+        elif is_written(state, node):
+            desc = sdfg.arrays[node.data]
+            if not desc.transient or not isinstance(desc, data.Scalar):
+                return None
+            written.add(node.data)
+    for edge in state.edges():
+        if edge.data.is_empty() or not isinstance(edge.src, nodes.AccessNode):
+            continue
+        carried = edge.src.data in written and not is_written(state, edge.src)
+        if carried or isinstance(sdfg.arrays[edge.src.data], (data.Stream, data.View)):
+            return None
+    if any(edge.data.wcr is not None for edge in state.edges()):
+        return None
+    reads = [
+        (e.src.data, e.data.get_src_subset(e, state))
+        for e in state.edges()
+        if isinstance(e.src, nodes.AccessNode) and e.src.data not in written and not e.data.is_empty()
+    ]
+    return written, reads
 
 
 def reach(start: ControlFlowBlock, forward: bool) -> set[ControlFlowBlock]:
@@ -211,6 +270,63 @@ def guard_source(sdfg: SDFG, name: str, before: ControlFlowBlock, writers: Scala
         return None
     changed = changed_between(state, before)
     return None if changed is None or read & changed else value
+
+
+def edge_value(loop: LoopRegion, name: str, before: ControlFlowBlock) -> str | None:
+    """The right-hand side the symbol ``name`` holds when ``before`` runs in an iteration of ``loop``, or ``None``: its
+    one assignment in the loop runs before every ``before``, and nothing it reads changes on the way."""
+    edges = [edge for edge in loop.all_interstate_edges() if name in edge.data.assignments]
+    if len(edges) != 1 or any(
+        isinstance(region, LoopRegion) and region.loop_variable == name for region in loop.all_control_flow_regions()
+    ):
+        return None
+    edge = edges[0]
+    region = edge.src.parent_graph
+    last = next((block for block in region_chain(before) if block.parent_graph is region), None)
+    if last is None or region.in_degree(edge.dst) != 1 or edge.dst is region.start_block:
+        return None
+    if not dominates(edge.dst, last):
+        return None
+    value = edge.data.assignments[name]
+    tree = ast.parse(value, mode="eval")
+    sdfg = loop.sdfg
+    stored = sdfg.symbols.get(name)
+    types = dict(scopes.enclosing_region_symbols(edge.src, sdfg.symbols))
+    types.update((container, desc.dtype) for container, desc in sdfg.arrays.items())
+    value_type = type_inference.infer_expr_type(tree.body, types)
+    if stored is not None and value_type not in dtypes.INTEGER_TYPES and not keeps_value(value_type, stored):
+        return None
+    changed = changed_between(edge.src, before)
+    read = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    return None if changed is None or read & changed else value
+
+
+def loop_input_expression(expr: str, loop: LoopRegion, before: ControlFlowBlock, keep: set[str]) -> str | None:
+    """``expr`` as ``before`` reads it in an iteration of ``loop``, over the loop variable and names the loop does not
+    change: every scalar the loop writes and symbol it assigns is replaced by its :func:`guard_source` or
+    :func:`edge_value`. ``None`` when one has no such value. The names in ``keep`` stay."""
+    sdfg = loop.sdfg
+    symbols = set(loop_analysis.assigned_symbols(loop)) - {loop.loop_variable}
+    written = {node.data for state in loop.states() for node in state.data_nodes() if is_written(state, node)}
+    changed = (symbols | written) - keep
+    writers: ScalarWriters | None = None
+    # Each round goes one definition back in the iteration, so the rounds end.
+    while True:
+        tree = ast.parse(expr, mode="eval")
+        names = sorted({node.id for node in ast.walk(tree) if isinstance(node, ast.Name)} & changed)
+        if not names:
+            return expr
+        values: dict[str, str] = {}
+        for name in names:
+            if name in symbols:
+                value = edge_value(loop, name, before)
+            else:
+                writers = scalar_writers(sdfg) if writers is None else writers
+                value = guard_source(sdfg, name, before, writers)
+            if value is None:
+                return None
+            values[name] = value
+        expr = ast.unparse(tutil.RenameNames(values).visit(tree))
 
 
 def loop_guard_values(sdfg: SDFG, loop: LoopRegion) -> dict[str, str]:

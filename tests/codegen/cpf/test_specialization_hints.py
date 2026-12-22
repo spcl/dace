@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPF states the device trade a canonicalizing pass declined to make.
 
 Canonicalization always picks the most parallel form. That form is not the fastest one on every
@@ -900,16 +901,16 @@ def test_a_row_recurrence_is_proven_through_its_row_copy():
 
 
 def test_a_guarded_loop_names_its_guard_on_both_arms():
-    """s171: ``a[i*inc]`` is injective, so the loop is parallel under ``inc != 0`` and lifts to a reduction under
-    ``inc == 0``; when lifting is disabled, both arms carry the guard comment."""
+    """``a[i*inc]`` is injective only under ``inc != 0`` and the scaled update is no reduction: the map runs under the
+    guard, the loop keeps the order in the other arm, and both say so."""
     inc = dace.symbol("inc")
 
     @dace.program
-    def s171(a: dace.float64[N], b: dace.float64[N]):
+    def scaled_strided(a: dace.float64[N], b: dace.float64[N]):
         for i in range(N):
-            a[i * inc] = a[i * inc] + b[i]
+            a[i * inc] = 0.5 * a[i * inc] + b[i]
 
-    sdfg = s171.to_sdfg(simplify=True)
+    sdfg = scaled_strided.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True, validate_all=False, target="cpu")
     maps = [
         n.specialization_hint.splitlines()[0]
@@ -922,14 +923,10 @@ def test_a_guarded_loop_names_its_guard_on_both_arms():
         )
         for line in maps
     ), maps
-    assert not loops_of(sdfg), "s171's inc == 0 arm lifts to Reduce when lifting is enabled"
-
-    nolift_sdfg = s171.to_sdfg(simplify=True)
-    canonicalize(nolift_sdfg, validate=True, validate_all=False, target="cpu", lift=False)
-    loops = [loop.specialization_hint.splitlines()[0] for loop in loops_of(nolift_sdfg)]
+    loops = [loop.specialization_hint.splitlines()[0] for loop in loops_of(sdfg)]
     assert any(
         re.match(
-            r"sequential -- the else arm of if \(inc != 0\), taken when inc == 0 \(the loop then makes a sum into a\[0\]\): a reduction, kept in order here because .*",
+            r"sequential -- the else arm of if \(inc != 0\), taken when inc == 0 \(the loop then writes a\[0\]\): ",
             line,
         )
         for line in loops
@@ -1338,7 +1335,7 @@ if __name__ == "__main__":
     test_a_loop_left_unlabelled_by_canonicalize_is_labelled_by_the_rendering()
     test_a_guarded_recurrence_is_not_proven_through_its_guard()
     test_an_inner_loop_carried_dependence_is_proven_in_one_outer_iteration()
-    test_a_time_loop_over_a_stencil_is_proven_and_names_the_skew_it_is_not_given()
+    test_a_time_loop_over_a_stencil_is_proven_and_names_no_skew_the_wavefront_pass_did_not_prove()
     test_a_read_ahead_dependence_is_named_war_not_raw()
     test_an_offset_that_bounds_the_loop_is_named_in_the_witness()
     test_no_carried_dependence_is_claimed_for_independent_elements()
@@ -1365,3 +1362,11 @@ if __name__ == "__main__":
     test_a_solver_example_writes_an_inner_iterator_as_its_range()
     test_a_wavefront_names_its_skew_on_the_diagonal_and_the_front()
     test_a_thread_team_is_not_labelled_a_loop_of_independent_iterations()
+    test_a_reduction_map_names_its_operator_and_accumulator_not_independence()
+    test_a_witness_skips_a_nested_argument_that_is_the_callers_scratch()
+    test_a_read_its_own_iteration_rewrites_is_no_raw()
+    test_a_symbol_carried_on_every_iteration_is_rendered_as_a_proof()
+    test_a_symbol_assigned_only_under_a_branch_proves_no_carried_dependence()
+    for guarded in (False, True):
+        test_a_counter_is_a_proven_carry_never_unknown(guarded)
+    test_the_none_rendering_has_no_loop_comment_and_the_same_code()

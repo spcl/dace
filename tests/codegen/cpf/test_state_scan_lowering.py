@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A host ``StateScan`` renders through its parallel ``CPU`` expansion, not the sequential ``pure`` one.
 
 Rendered ``pure``, the unit does the table form's extra work -- ``(count + 1) * N`` steps for a finite scan, ``2 * N``
@@ -23,6 +24,9 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 from tests.codegen.cpf.conftest import build_standalone, call_standalone
 from tests.corpus.automata.automata import kmp, reference_kmp
+
+#: The scan is under test here; ``state_scan_team_test`` tests when a loop runs it.
+pytestmark = pytest.mark.usefixtures("scan_on_every_team")
 
 N, NS, NA = (dace.symbol(name, dace.int64) for name in ("N", "NS", "NA"))
 

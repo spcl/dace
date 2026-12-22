@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import pytest
 import sympy
@@ -233,7 +234,7 @@ if __name__ == "__main__":
     test_shapes_equal_compares_by_name()
     test_refold_booleans_folds_literal_arms()
     test_and_or_of_two_symbolic_booleans_keep_both_operands()
-    test_floordiv_on_a_symbol_is_int_floor()
+    test_floordiv_on_a_symbol_is_py_floor()
     test_relax_int_floor_hands_the_solver_a_head_it_can_invert()
     test_a_floor_of_a_floor_by_an_integer_is_one_floor()
     test_a_strided_thread_block_extent_overapproximates_to_its_full_tile()
@@ -243,3 +244,14 @@ if __name__ == "__main__":
     test_boolean_function_derivative()
     test_simplify_comparison_with_ternary()
     test_memlet_propagation_with_ternary_map_range()
+    for text in ("N - 1 < M", "i + 2*j", "x ^ 2", "min(a, b)", "a\n+ b", "True", "3.5e-3"):
+        for evaluate in (None, True, False):
+            test_string_parse_on_the_shared_namespace_matches_sympify(text, evaluate)
+    test_string_parse_error_is_a_sympify_error()
+    test_parse_leaves_the_shared_namespace_unchanged()
+    for text in ("i + 1 < N", "Min(i, N - 1) + 2*j**2", "py_floor(N, 2) >= j"):
+        test_renaming_plain_symbols_matches_subs(text)
+    test_renaming_under_a_piecewise_matches_subs()
+    test_renaming_two_symbols_of_one_name_matches_subs()
+    for name in ("rf", "input", "conj", "N"):
+        test_a_container_named_like_a_parser_builtin_parses_as_a_subscript(name)

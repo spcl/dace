@@ -19,6 +19,7 @@ from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_for_loop import MapToForLoop, proven_beyond_loops
 from dace.transformation.dataflow.mapreduce import MapReduceFusion, MapWCRFusion
 from dace.transformation.dataflow.redundant_array import RedundantArray, RedundantMapReadCopy
+from dace.transformation.dataflow.sink_load_into_map import SinkLoadIntoMap
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
 from dace.transformation.interstate.loop_to_map import private_large_fills
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
@@ -601,15 +602,16 @@ def derive_parallelism(
     s += [
         (LIFT_SEMANTICS, IdiomRecognition(target, interchange_carry_with_map=interchange_carry_with_map, only=segments))
     ]
+    # Versioning that yields a map without atomics runs before the reducing lift, which would give the update
+    # atomics: whole segments on a disjointness check, whole columns on a per-column injectivity check, and a strided
+    # update on its stride (``a[i * inc] += b[i]`` is 7 to 10 times slower as an atomic map on one thread).
+    s += [(label, VersionUnderDisjointPremises())]
+    s += [(label, VersionUnderColumnPremises())]
+    s += [(label, VersionUnderConstraintPremises(lift_reductions=lift))]
     # The updates left are WCR maps, which need no conflict check, before the premises below version their loops.
     s += [(label, parallelize_lift())]
     # First lift nests scratch scalars as symbols so dependence tests read table lookups.
     s += [(label, PropagateAndPrune())]
-    # Per-column injective scatter: short corner loop outside, element loops map without atomics.
-    s += [(label, VersionUnderColumnPremises())]
-    s += [(label, VersionUnderConstraintPremises(lift_reductions=lift))]
-    # Segment updates versioned on a disjointness check.
-    s += [(label, VersionUnderDisjointPremises())]
     # CPU: scatter updates versioned on distinct slots before reductions; GPU: reductions first, guard the rest.
     guarded_scatters: Stages = [
         (label, PropagateSymbols()),
@@ -660,6 +662,8 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             # Map fusion needs shared states; consolidated edges fuse more states.
             ConsolidateEdges(),
             FuseStates(aggressive_merges=True, order_array_seeds=True),
+            # A guard operand loaded between the two maps of a nest rides into the inner one so the nest collapses.
+            PatternApplyOnceEverywhere([SinkLoadIntoMap()]),
             PatternApplyOnceEverywhere([MapCollapse()]),
             DetachDisjointReads(),
             # Free tasklets blocking fusion distribute first.

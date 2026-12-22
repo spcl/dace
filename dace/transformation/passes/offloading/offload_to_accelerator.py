@@ -42,6 +42,7 @@ from dace.transformation.interstate.map_loop_interchange import isolate_map
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes import FuseMaps
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.analysis import has_wcr_in_edge
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.canonicalize.guards import hoist_map_invariant_guards, move_guards_into_maps
 from dace.transformation.passes.canonicalize.require_structured_control_flow import require_structured_control_flow
@@ -402,11 +403,14 @@ class OffloadToAccelerator(ppl.Pass):
         return dead
 
     def read_anywhere(self, sdfg: SDFG, name: str) -> bool:
-        """Whether anything reads ``name`` through an access-node out-edge or an interstate edge
-        (condition/assignment)."""
+        """Whether anything reads ``name`` through an access-node out-edge, an interstate edge
+        (condition/assignment), or a write that folds onto the prior value (:func:`~.analysis.has_wcr_in_edge`)."""
         for nested in sdfg.all_sdfgs_recursive():
             for state in nested.states():
-                if any(node.data == name and state.out_degree(node) > 0 for node in state.data_nodes()):
+                if any(
+                    node.data == name and (state.out_degree(node) > 0 or has_wcr_in_edge(state, node))
+                    for node in state.data_nodes()
+                ):
                     return True
             if any(name in edge.data.used_arrays(nested.arrays) for edge in nested.all_interstate_edges()):
                 return True
@@ -2563,7 +2567,7 @@ class OffloadToAccelerator(ppl.Pass):
         # 2) create the copy map with correct names
         copy_map = {}
         name: str
-        for name in array_names:
+        for name in sorted(array_names):
             assert name in sdfg.arrays
 
             if is_array_stored_on_GPU(sdfg, name):  # original array is on GPU
