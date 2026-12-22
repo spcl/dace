@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The premises the parallel maps of a program declare: see :class:`DeclareMapPremises`."""
 
+from collections import Counter
 from collections.abc import Iterator
 from typing import Any
 
@@ -72,10 +73,9 @@ def stored_through(
     """The premises of the stores in ``body``, the nested SDFG of the map ``entry``, that run in every iteration."""
     inner = body.sdfg
     bound = interstate_bound_names(inner)
-    values: dict[str, list[str]] = {}
-    for edge in inner.all_interstate_edges():
-        for name, value in edge.data.assignments.items():
-            values.setdefault(name, []).append(value)
+    assigned = Counter(name for edge in inner.all_interstate_edges() for name in edge.data.assignments)
+    # The edges outside every branch and loop: all of them run where a store does
+    values = {name: value for edge in inner.edges() for name, value in edge.data.assignments.items()}
     for st in inner.states():
         if running_scope(st) is not inner:
             continue
@@ -87,10 +87,10 @@ def stored_through(
                 continue
             names = {str(s) for s in subset.free_symbols}
             loaded = sorted(names & bound)
-            if len(loaded) != 1 or len(values.get(loaded[0], ())) != 1:
+            if len(loaded) != 1 or loaded[0] not in values or assigned[loaded[0]] != 1:
                 continue
             beside = {param for name in names - {loaded[0]} for param in outer_names(body, name)}
-            found = declared_index(state, entry, body, values[loaded[0]][0], bound, beside)
+            found = declared_index(state, entry, body, values[loaded[0]], bound, beside)
             if found is not None:
                 yield found
 

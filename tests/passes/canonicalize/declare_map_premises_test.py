@@ -62,6 +62,15 @@ def slot_moves_with_the_map(x: dace.float64[M], v: dace.float64[N], idx: dace.in
 
 
 @dace.program
+def index_loaded_on_a_condition(x: dace.float64[M], v: dace.float64[N], idx: dace.int64[N]):
+    for i in dace.map[0:N]:
+        slot = i
+        if v[i] > 0:
+            slot = idx[i]
+        x[slot] = v[i]
+
+
+@dace.program
 def index_written_before(x: dace.float64[M], v: dace.float64[N], idx: dace.int64[N]):
     for i in dace.map[0:N]:
         idx[i] = i
@@ -102,7 +111,10 @@ def test_a_map_over_a_part_declares_only_the_entries_it_reads():
     assert dace.SDFG.from_json(sdfg.to_json()).data_assumptions("idx") == premises
 
 
-@pytest.mark.parametrize("program", [accumulating, masked, numpy_store, slot_moves_with_the_map, index_written_before])
+@pytest.mark.parametrize(
+    "program",
+    [accumulating, masked, numpy_store, slot_moves_with_the_map, index_loaded_on_a_condition, index_written_before],
+)
 def test_a_store_that_may_repeat_an_index_declares_nothing(program):
     assert declared(program)[1] == ()
 
@@ -149,7 +161,14 @@ if __name__ == "__main__":
     for case in (whole_range, two_dimensions):
         test_a_map_over_the_whole_index_array_declares_it_injective(case)
     test_a_map_over_a_part_declares_only_the_entries_it_reads()
-    for case in (accumulating, masked, numpy_store, slot_moves_with_the_map, index_written_before):
+    for case in (
+        accumulating,
+        masked,
+        numpy_store,
+        slot_moves_with_the_map,
+        index_loaded_on_a_condition,
+        index_written_before,
+    ):
         test_a_store_that_may_repeat_an_index_declares_nothing(case)
     test_a_map_in_a_branch_declares_inside_the_branch_only()
     for case in (whole_range, part_of_the_range, two_dimensions):
