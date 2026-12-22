@@ -1195,6 +1195,8 @@ def read_before_written(
         return OrderedSet()
 
     carried: OrderedSet[str] = OrderedSet()
+    # Read where a store of the iteration can, but need not, hold the element
+    undecided: OrderedSet[str] = OrderedSet()
     changes: dict[ControlFlowBlock, OrderedSet[str]] = {}
     moving = loop_varying_symbols(loop)
 
@@ -1275,6 +1277,8 @@ def read_before_written(
                     return False
             elif not any(same_slot(part, subset) for part in parts):
                 return False
+            else:
+                undecided.add(dn.data)
         return True
 
     resolver = SymbolResolver() if symbols is None else symbols
@@ -1490,6 +1494,11 @@ def read_before_written(
                 forget(guarded, changed_by(block))
 
     scan(loop, OrderedSet(), {})
+    carried.update(
+        name
+        for name in undecided - carried
+        if not stores_same_elements(loop, name, resolver) and not stores_what_it_reads(loop, name, resolver, ctx)
+    )
     return carried
 
 
@@ -1725,6 +1734,154 @@ def dead_fill(state: SDFGState, name: str) -> bool:
     if not all(all(e.data.is_empty() for e in state.out_edges(n)) for n in state.data_nodes() if n.data == name):
         return False
     return PRIVATE_LARGE_FILLS.get() or not problem_sized(state.sdfg, name)
+
+
+def swept_box(box: subsets.Range, name: str, bounds: tuple) -> subsets.Range | None:
+    """The union of ``box`` over ``name`` in ``bounds`` (first, last, step) if it is a box without gaps.
+
+    A ``box`` that does not move with ``name`` gives None: a sweep of no trips stores nothing.
+    """
+    first, last, step = bounds
+    if first is None or last is None or step != 1:
+        return None
+    moved = [k for k, axis in enumerate(box.ranges) if name in subsets.Range([axis]).free_symbols]
+    if len(moved) != 1:
+        return None
+    low, high, stride = map(sp.sympify, box.ranges[moved[0]])
+    symbol = next((s for s in low.free_symbols if str(s) == name), None)
+    if symbol is None or stride != 1:
+        return None
+    if any(symbolic.simplify(bound.subs(symbol, symbol + 1) - bound) != 1 for bound in (low, high)):
+        return None
+    ranges = list(box.ranges)
+    ranges[moved[0]] = (low.subs(symbol, first), high.subs(symbol, last), stride)
+    return subsets.Range(ranges)
+
+
+def iteration_box(
+    loop: LoopRegion,
+    state: SDFGState | None,
+    data: str,
+    subset: subsets.Subset | None,
+    facts: symbolic.Facts,
+) -> subsets.Subset | None:
+    """``subset`` widened over the inner loops of ``loop`` that enclose ``state``: all one iteration touches."""
+    if subset is None or state is None:
+        return subset
+    ranges: list[tuple[str, subsets.Range | None]] = []
+    region = state.parent_graph
+    while region is not None and region is not loop:
+        if isinstance(region, LoopRegion) and region.loop_variable:
+            bounds = [f(region) for f in (loop_analysis.get_init_assignment, loop_analysis.get_loop_end)]
+            stride = loop_analysis.get_loop_stride(region)
+            known = None not in bounds and stride is not None and step_direction(stride, facts) == 1
+            ranges.append((region.loop_variable, subsets.Range([(*bounds, stride)]) if known else None))
+        region = region.parent_graph
+    if not ranges:
+        return subset
+    cur = subset
+    for _ in range(len(ranges)):
+        changed = False
+        for name, rng in ranges:
+            if rng is None or name not in {str(s) for s in cur.free_symbols}:
+                continue
+            cur = propagate_subset(
+                [memlet.Memlet(data=data, subset=cur)], loop.sdfg.arrays[data], [name], rng, facts
+            ).subset
+            changed = True
+        if not changed:
+            break
+    return cur
+
+
+def stores_what_it_reads(
+    loop: LoopRegion, name: str, resolver: SymbolResolver, ctx: Optional["LiftContext"] = None
+) -> bool:
+    """Whether one iteration provably stores every element of ``name`` it reads, whatever ``name`` held before.
+
+    Only the elements are compared: that a read follows its store is :func:`read_before_written`'s to show.
+    """
+    blocks = list(loop.all_control_flow_blocks())
+    if any(isinstance(b, (BreakBlock, ContinueBlock, ReturnBlock)) for b in blocks):
+        return False
+    if name in control_flow_reads(loop, ctx):
+        return False
+    facts = resolver.facts_at(loop)
+    whole = subsets.Range.from_array(loop.sdfg.arrays[name])
+    stored: list[subsets.Subset] = []
+    read: list[subsets.Subset] = []
+    for state in blocks:
+        if not isinstance(state, SDFGState):
+            continue
+        for node in state.data_nodes():
+            if node.data != name:
+                continue
+            for edge in state.out_edges(node):
+                if edge.data.is_empty() or isinstance(edge.dst, nodes.ExitNode):
+                    continue
+                subset = edge.data.get_src_subset(edge, state)
+                if subset is None or state.entry_node(node) is not None:
+                    subset = whole
+                read.append(iteration_box(loop, state, name, subset, facts))
+            for edge in state.in_edges(node):
+                if not edge.data.is_empty():
+                    stored += stored_boxes(loop, state, edge)
+    return all(subsets_cover(stored, subset, facts) for subset in read)
+
+
+def stored_boxes(loop: LoopRegion, state: SDFGState, edge: gr.MultiConnectorEdge[memlet.Memlet]) -> list[subsets.Range]:
+    """What the write ``edge`` certainly stores in one iteration of ``loop``, as boxes without gaps."""
+    loops: list[tuple[str, tuple]] = []
+    region = state.parent_graph
+    while region is not loop:
+        if isinstance(region, LoopRegion) and region.loop_variable:
+            bounds = [f(region) for f in (loop_analysis.get_init_assignment, loop_analysis.get_loop_end)]
+            loops.append((region.loop_variable, (*bounds, loop_analysis.get_loop_stride(region))))
+        elif isinstance(region, (LoopRegion, ConditionalBlock)):
+            return []
+        region = region.parent_graph
+    boxes: list[subsets.Range] = []
+    for leaf in state.memlet_tree(edge).leaves():
+        memlet_, source = leaf.data, leaf.src
+        subset = memlet_.get_dst_subset(leaf, state)
+        # A nested SDFG names the whole container on its connector, whatever it stores; a view renames elements
+        if memlet_.dynamic or memlet_.wcr is not None or isinstance(source, nodes.NestedSDFG):
+            continue
+        if isinstance(source, nodes.AccessNode) and isinstance(source.desc(state.sdfg), dt.View):
+            continue
+        if not isinstance(subset, subsets.Range):
+            subset = None if subset is None else subsets.Range.from_indices(subset)
+        scopes: list[tuple[str, tuple]] = []
+        entry = state.entry_node(source)
+        while entry is not None and subset is not None:
+            if not isinstance(entry, nodes.MapEntry) or entry.map.range is None:
+                subset = None
+                break
+            scopes += reversed(list(zip(entry.map.params, entry.map.range.ranges)))
+            entry = state.entry_node(entry)
+        for name, bounds in [*scopes, *loops]:
+            subset = None if subset is None else swept_box(subset, name, bounds)
+        if subset is not None:
+            boxes.append(subset)
+    return boxes
+
+
+def stores_same_elements(loop: LoopRegion, name: str, resolver: SymbolResolver) -> bool:
+    """Whether no store of ``name`` in ``loop`` moves with the iteration, so what one leaves out all leave out."""
+    facts = resolver.facts_at(loop)
+    varying = loop_varying_symbols(loop) | {loop.loop_variable}
+    for state in loop.states():
+        for node in state.data_nodes():
+            if node.data != name:
+                continue
+            for edge in state.in_edges(node):
+                if edge.data.is_empty():
+                    continue
+                subset = edge.data.get_dst_subset(edge, state)
+                box = None if state.entry_node(node) is not None else iteration_box(loop, state, name, subset, facts)
+                if box is None or box.free_symbols & varying:
+                    return False
+    return True
 
 
 def split_loop_containers(sdfg: SDFG, loop_states: OrderedSet, ctx: "LiftContext") -> tuple[set[str], set[str]]:
@@ -2740,35 +2897,12 @@ class LoopLift:
         subset: subsets.Subset | None,
         facts: symbolic.Facts | None = None,
     ) -> subsets.Subset | None:
-        """``subset`` widened over the inner loops of :attr:`loop` that enclose ``state``: all one iteration touches."""
+        """:func:`iteration_box` of :attr:`loop`."""
         if subset is None or state is None:
             return subset
-        ranges: list[tuple[str, subsets.Range | None]] = []
-        region = state.parent_graph
-        while region is not None and region is not self.loop:
-            if isinstance(region, LoopRegion) and region.loop_variable:
-                if facts is None:
-                    facts = self.probe_resolver().facts_at(self.loop)
-                bounds = [f(region) for f in (loop_analysis.get_init_assignment, loop_analysis.get_loop_end)]
-                stride = loop_analysis.get_loop_stride(region)
-                known = None not in bounds and stride is not None and step_direction(stride, facts) == 1
-                ranges.append((region.loop_variable, subsets.Range([(*bounds, stride)]) if known else None))
-            region = region.parent_graph
-        if not ranges:
-            return subset
-        cur = subset
-        for _ in range(len(ranges)):
-            changed = False
-            for name, rng in ranges:
-                if rng is None or name not in {str(s) for s in cur.free_symbols}:
-                    continue
-                cur = propagate_subset(
-                    [memlet.Memlet(data=data, subset=cur)], self.loop.sdfg.arrays[data], [name], rng, facts
-                ).subset
-                changed = True
-            if not changed:
-                break
-        return cur
+        return iteration_box(
+            self.loop, state, data, subset, self.probe_resolver().facts_at(self.loop) if facts is None else facts
+        )
 
     def loop_box(self, data: str, subset: subsets.Subset, facts: symbolic.Facts) -> subsets.Subset:
         """``subset`` widened over the range of :attr:`loop`."""
@@ -3629,6 +3763,8 @@ class LoopLift:
         constant_set = {name for name in rw_set if name in sdfg.constants_prop and sdfg.arrays[name].transient}
         unique_set = set()
         filled: set[str] = set()
+        # Those the loop may read where it stores nothing: the private copy starts from what the fill left.
+        seeded: set[str] = set()
         outside_reads: set[str] | None = None
         for name in rw_set - constant_set:
             if not sdfg.arrays[name].transient:
@@ -3659,6 +3795,10 @@ class LoopLift:
                 found = bool(carried_local_transients(self.loop, {name}, lift_ctx))
                 if not found:
                     filled.add(name)
+                    if isinstance(sdfg.arrays[name], dt.Array) and not stores_what_it_reads(
+                        self.loop, name, self.probe_resolver(), lift_ctx
+                    ):
+                        seeded.add(name)
 
             iatl_name = name
             if name in view_to_data:
@@ -3720,17 +3860,33 @@ class LoopLift:
                 name = root_data_name
             nsdfg.arrays[name] = copy.deepcopy(sdfg.arrays[name])
 
+        # The outside value enters through its own connector and is copied ahead of the body.
+        outside_value: dict[str, str] = {}
+        if seeded := sorted(seeded & unique_set):
+            seed = nsdfg.add_state_before(nsdfg.start_block, "outside_value", is_start_block=True)
+            for name in seeded:
+                desc = copy.deepcopy(sdfg.arrays[name])
+                desc.transient = False
+                outside_value[name] = nsdfg.add_datadesc(f"{name}_outside", desc, find_new_name=True)
+                seed.add_nedge(
+                    seed.add_read(outside_value[name]), seed.add_write(name), memlet.Memlet.from_array(name, desc)
+                )
+
         # Relaxed fill copies go to per-iteration heap, not pinned thread stack.
         if any(name in filled and problem_sized(sdfg, name) for name in unique_set):
             for name in unique_set:
                 if type(nsdfg.arrays.get(name)) is dt.Array and problem_sized(sdfg, name):
                     nsdfg.arrays[name].storage = dtypes.StorageType.CPU_Heap
                     nsdfg.arrays[name].lifetime = dtypes.AllocationLifetime.State
+            # The outside buffer the copies start from is as large as they are.
+            for name in outside_value:
+                if problem_sized(sdfg, name) and sdfg.arrays[name].storage is dtypes.StorageType.Default:
+                    sdfg.arrays[name].storage = dtypes.StorageType.CPU_Heap
 
         # Add NestedSDFG node
         declare_lifted_symbols(nsdfg, sdfg, self.loop, lift_ctx)
         read_set, write_set = dict.fromkeys(sorted(read_set)), dict.fromkeys(sorted(write_set))
-        cnode = body.add_nested_sdfg(nsdfg, read_set, write_set)
+        cnode = body.add_nested_sdfg(nsdfg, dict.fromkeys([*read_set, *outside_value.values()]), write_set)
         passed_on: dict[str, dtypes.typeclass] = {}
         if sdfg.parent:
             # Only what the loop body uses: a mapped symbol it never reads is an unused mapping
@@ -3744,6 +3900,9 @@ class LoopLift:
         for name in read_set:
             r = body.add_read(name)
             body.add_edge(r, None, cnode, name, memlet.Memlet.from_array(name, sdfg.arrays[name]))
+        for name, connector in outside_value.items():
+            r = body.add_read(name)
+            body.add_edge(r, None, cnode, connector, memlet.Memlet.from_array(name, sdfg.arrays[name]))
         for name in write_set:
             w = body.add_write(name)
             body.add_edge(cnode, name, w, None, memlet.Memlet.from_array(name, sdfg.arrays[name]))
