@@ -194,9 +194,11 @@ def test_convert_noop_on_conforming():
     def double_window(A: dace.float64[N, N], B: dace.float64[N, N]):
         B[1 : 1 + M, 4 : 4 + M] = 2 * A[3 : 3 + M, 2 : 2 + M]
 
+    double_window_sdfg = double_window.to_sdfg(simplify=False)  # Calls of an SDFG are always nested
+
     @dace.program
     def conforming(A: dace.float64[N, N], B: dace.float64[N, N]):
-        double_window(A, B)
+        double_window_sdfg(A=A, B=B)
 
     sdfg = conforming.to_sdfg(simplify=False)
     assert any(isinstance(n, nodes.NestedSDFG) for s in sdfg.states() for n in s.nodes())
