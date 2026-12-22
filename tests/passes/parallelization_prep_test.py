@@ -10,6 +10,7 @@ import pytest
 
 import dace
 from dace import symbolic
+from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
@@ -183,12 +184,99 @@ def test_a_floored_symbolic_wrap_on_a_mapped_loop_is_left_alone():
     assert _json_digest(sdfg) == before
 
 
+def descending_wrap_loop(sdfg: dace.SDFG, label: str, start: str, target: str, modulus: str) -> LoopRegion:
+    """``for i in range(start, -1, -1): target[i % modulus] = B[i]``."""
+    loop = LoopRegion(label, "i >= 0", "i", f"i = {start}", "i = i - 1")
+    sdfg.add_node(loop, is_start_block=not sdfg.nodes())
+    state = loop.add_state("body", is_start_block=True)
+    tasklet = state.add_tasklet("copy", {"inp"}, {"out"}, "out = inp")
+    state.add_edge(state.add_access("B"), None, tasklet, "inp", dace.Memlet("B[i]"))
+    state.add_edge(tasklet, "out", state.add_access(target), None, dace.Memlet(f"{target}[i % {modulus}]"))
+    return loop
+
+
+def test_a_wrap_a_descending_loop_enters_first_is_peeled():
+    """``i`` runs from 12 to 0, so ``i % 12`` wraps in the first iteration: with the bounds taken as start and end
+    the wrap went unseen and the loop, which stores ``A[0]`` twice, stayed whole."""
+    sdfg = dace.SDFG("descending_wrap_peel")
+    sdfg.add_array("A", [12], dace.float64)
+    sdfg.add_array("B", [13], dace.float64)
+    loop = descending_wrap_loop(sdfg, "down", "12", "A", "12")
+    peel = ModuloBandSplit(peel_limit=4)
+    assert not loop_parallelizes(loop)
+    assert peel._has_wrapping_modulo(loop)
+    assert peel.apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert any(loop_parallelizes(l) for l in sdfg.all_control_flow_regions() if isinstance(l, LoopRegion))
+    b, got = np.arange(13.0) + 0.5, np.zeros(12)
+    sdfg(A=got, B=b)
+    assert np.array_equal(got, b[:12])
+
+
+def test_a_wrap_over_two_bands_does_not_map_in_either_direction():
+    """``i % N`` over ``2 * N`` iterations stores every element twice, whichever end the loop starts from."""
+    sdfg = dace.SDFG("wrap_two_bands")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [2 * N], dace.float64)
+    down = descending_wrap_loop(sdfg, "down", "2 * N - 1", "A", "N")
+    assert not loop_parallelizes(down)
+    down.init_statement, down.loop_condition, down.update_statement = map(
+        CodeBlock, ("i = 0", "i < 2 * N", "i = i + 1")
+    )
+    assert not loop_parallelizes(down)
+
+
+def test_a_wrap_shifted_by_an_inner_counter_does_not_map():
+    """``A[(i + j) % N]`` under an inner ``j`` loop: the shift differs between iterations, so ``i = 0, j = 1`` and
+    ``i = 1, j = 0`` store one element."""
+    sdfg = dace.SDFG("wrap_inner_shift")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    outer = LoopRegion("outer", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(outer, is_start_block=True)
+    inner = LoopRegion("inner", "j < 2", "j", "j = 0", "j = j + 1")
+    outer.add_node(inner, is_start_block=True)
+    state = inner.add_state("body", is_start_block=True)
+    tasklet = state.add_tasklet("copy", {"inp"}, {"out"}, "out = inp")
+    state.add_edge(state.add_access("B"), None, tasklet, "inp", dace.Memlet("B[i]"))
+    state.add_edge(tasklet, "out", state.add_access("A"), None, dace.Memlet("A[(i + j) % N]"))
+    assert not loop_parallelizes(outer)
+
+
+def test_a_split_keeps_the_wrap_of_a_descending_loop_beside_it():
+    """The cleanup after one loop's peel folds in-band modulos of the whole SDFG. It turned the two-band ``i % 12`` of
+    a loop running from ``23`` to 0 into ``i``, a store past the end of ``A``."""
+    sdfg = dace.SDFG("descending_wrap_beside")
+    sdfg.add_array("A", [12], dace.float64)
+    sdfg.add_array("B", [24], dace.float64)
+    sdfg.add_array("C", [12], dace.float64)
+    down = descending_wrap_loop(sdfg, "down", "23", "A", "12")
+    up = LoopRegion("up", "j < 13", "j", "j = 0", "j = j + 1")
+    sdfg.add_node(up)
+    sdfg.add_edge(down, up, dace.InterstateEdge())
+    state = up.add_state("body", is_start_block=True)
+    tasklet = state.add_tasklet("copy", {"inp"}, {"out"}, "out = inp")
+    state.add_edge(state.add_access("B"), None, tasklet, "inp", dace.Memlet("B[j]"))
+    state.add_edge(tasklet, "out", state.add_access("C"), None, dace.Memlet("C[j % 12]"))
+    sdfg.validate()
+    assert ModuloBandSplit(peel_limit=4).apply_pass(sdfg, {})
+    stores = [str(e.data.subset) for s in down.states() for e in s.edges() if e.data.data == "A"]
+    assert stores and all("%" in text or "Mod" in text for text in stores), stores
+    b, a, c = np.arange(24.0) + 0.5, np.zeros(12), np.zeros(12)
+    sdfg(A=a, B=b, C=c)
+    assert np.array_equal(a, b[:12])
+    assert np.array_equal(c, np.append(b[12], b[1:12]))
+
+
 def test_a_truncating_symbolic_wrap_splits_at_its_band_crossing_and_keeps_the_values():
-    """``CMod(i + K, N)`` refuses ``LoopToMap``; the split at ``N - K`` runs before the lift and keeps every ``K``."""
+    """``CMod(i + K, N)`` maps: two of the ``N`` iterations differ by less than ``N``, so their remainders differ. The
+    split at ``N - K`` still runs before the lift, as ``i + K`` may be negative, and keeps every ``K``."""
     sdfg, loop = cmod_loop_sdfg("cmod_split", "CMod(i + K, N)")
     peel = ModuloBandSplit(peel_limit=4)
     before = _json_digest(sdfg)
-    assert not loop_parallelizes(loop)
+    assert loop_parallelizes(loop)
     assert peel._best_modulo_peel_for(loop, sdfg) is None
     found = peel._best_modulo_split_for(loop, sdfg)
     assert _json_digest(sdfg) == before
@@ -303,6 +391,10 @@ if __name__ == "__main__":
         test_a_floored_modulo_on_a_mapped_loop_is_left_to_py_mod(program)
     test_a_negative_truncating_modulo_is_peeled_even_when_the_loop_maps()
     test_a_floored_symbolic_wrap_on_a_mapped_loop_is_left_alone()
+    test_a_wrap_a_descending_loop_enters_first_is_peeled()
+    test_a_wrap_over_two_bands_does_not_map_in_either_direction()
+    test_a_wrap_shifted_by_an_inner_counter_does_not_map()
+    test_a_split_keeps_the_wrap_of_a_descending_loop_beside_it()
     test_a_truncating_symbolic_wrap_splits_at_its_band_crossing_and_keeps_the_values()
     test_a_loop_whose_guarded_store_no_iteration_reads_maps_without_a_split()
     test_a_split_point_near_the_end_adds_no_iteration_to_a_short_loop()

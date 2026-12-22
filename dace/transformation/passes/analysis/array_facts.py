@@ -1830,7 +1830,7 @@ def loop_copies(loop: LoopRegion, written: Collection[str]) -> dict[str, tuple[S
         state, edge = edges[0]
         if edge.data.wcr is not None or state.entry_node(edge.src) is not None or enclosing_loops(state, loop):
             continue
-        value = scalar_value(state, edge, desc.dtype)
+        value = scalar_term(state, edge, desc.dtype)
         if value is None or {str(load.args[0]) for load in value.atoms(symbolic.Subscript)} & set(written):
             continue
         if set(map(str, value.free_symbols)) & set(written):
@@ -1840,7 +1840,7 @@ def loop_copies(loop: LoopRegion, written: Collection[str]) -> dict[str, tuple[S
     return found
 
 
-def scalar_value(state: SDFGState, edge: Any, dtype: dtypes.typeclass) -> Any | None:
+def scalar_term(state: SDFGState, edge: Any, dtype: dtypes.typeclass) -> Any | None:
     """What ``edge`` stores into a single-element container of ``dtype``: the element ``A[e]`` a copy reads, or the
     integer polynomial a tasklet computes from elements of ``dtype``. A float or a wider integer would be converted by
     the store, so the container would hold another value."""
