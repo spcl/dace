@@ -15,6 +15,7 @@ from dace.sdfg import SDFG, SDFGState, dealias, nodes
 from dace.sdfg import state as dstate
 from dace.sdfg import utils as dace_utils
 from dace.sdfg.state import LoopRegion
+from dace.transformation.dataflow.redundant_array import RemoveSliceView
 
 try:
     from dace.libraries.onnx.forward_implementation_abc import ONNXForward
@@ -307,6 +308,12 @@ class BackwardPassGenerator:
         while self._expand_nodes():
             # Nodes have been expanded again on the expanded graph; recalculate the forward graph
             self._find_subgraph_to_differentiate()
+
+        # The expansion of a node that uses a part of a container (``A[0:i]``) creates a view of the container in the
+        # nested SDFG. The backward pass cannot receive such a view, as opposed to the container itself.
+        for nested_sdfg in self.sdfg.all_sdfgs_recursive():
+            if nested_sdfg is not self.sdfg:
+                nested_sdfg.apply_transformations_repeated(RemoveSliceView, validate=False)
 
     def _reverse_states(self) -> None:
         """Go through all states of the forward SDFG, reverse them and add them to the backward SDFG."""

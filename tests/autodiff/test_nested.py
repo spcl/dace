@@ -10,6 +10,7 @@ from test_single_state import SDFGBackwardRunner, run_correctness
 
 import dace
 import dace.libraries.onnx as donnx
+from dace.autodiff import add_backward_pass
 from dace.transformation.interstate import StateFusion
 
 
@@ -179,8 +180,43 @@ def test_view_forwarding():
     )
 
 
+@pytest.mark.autodiff
+def test_part_of_overwritten_array():
+    """
+    A library node that uses a part of an array becomes a nested SDFG. The array is stored, as the loop overwrites it.
+    """
+    N = dace.symbol("N")
+
+    @dace.program
+    def back_substitution(A: dace.float64[N, N], x: dace.float64[N]):
+        for i in range(N - 2, -1, -1):
+            x[i] = x[i] - A[i, i + 1 :] @ x[i + 1 :]
+        return np.sum(x)
+
+    def reference(A, x):
+        x = x.copy()
+        for i in range(len(x) - 2, -1, -1):
+            x[i] = x[i] - A[i, i + 1 :] @ x[i + 1 :]
+        return np.sum(x)
+
+    size, epsilon = 5, 1e-6
+    A, x = np.random.rand(size, size), np.random.rand(size)
+    expected = np.zeros((size, size))
+    for index in np.ndindex(size, size):
+        change = np.zeros((size, size))
+        change[index] = epsilon
+        expected[index] = (reference(A + change, x) - reference(A - change, x)) / (2 * epsilon)
+
+    sdfg = back_substitution.to_sdfg()
+    add_backward_pass(sdfg, inputs=["A"], outputs=["__return"])
+    gradient = np.zeros((size, size))
+    sdfg(A=A.copy(), x=x.copy(), N=size, gradient_A=gradient, gradient___return=np.ones(1))
+    assert np.allclose(gradient, expected, atol=1e-6)
+
+
 if __name__ == "__main__":
     test_nested()
     test_nested_forwarding()
     test_triple_nested_forwarding()
     test_view_forwarding()
+    test_part_of_overwritten_array()
