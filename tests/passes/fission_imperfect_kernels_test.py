@@ -17,7 +17,7 @@ from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels imp
     imperfect_after_offload,
 )
 
-N, M = dace.symbol("N"), dace.symbol("M")
+N, M, K = dace.symbol("N"), dace.symbol("M"), dace.symbol("K")
 
 
 @dace.program
@@ -133,22 +133,59 @@ def kernel_entries(sdfg: dace.SDFG) -> list[nodes.MapEntry]:
     ]
 
 
-# Contiguous rows keep the fill with its sum. Column-major, a symbolic stride, and a stride that does not compare
-# with 1 at all (``S - K``, which raised UndecidableStride) are strided folds: the fill gets its own kernel.
-@pytest.mark.parametrize("strides, kernels", [(["M", "1"], 1), (["1", "N"], 2), (["1", "S"], 2), (["1", "S - K"], 2)])
-def test_the_zero_fill_leaves_the_kernel_iff_the_fold_is_strided(strides: list[str], kernels: int):
+# The fill stays with its sum when each thread folds it: contiguous rows, or a column-major array whose rows the
+# neighbouring threads read side by side. A stride that does not compare at all (``S - K``, which raised
+# UndecidableStride) gives the fill its own kernel, as a fold over two axes does.
+@pytest.mark.parametrize(
+    "strides, kernels",
+    [(["M", "1"], 1), (["1", "N"], 1), (["1", "S"], 1), (["1", "S - K"], 2)],
+)
+def test_the_zero_fill_leaves_the_kernel_iff_no_thread_can_fold(strides: list[str], kernels: int):
     assert len(kernel_entries(row_sums_sdfg(strides))) == kernels
+
+
+@dace.program
+def box_sums(q: dace.float64[N, M, M, K], w: dace.float64[N, M, M], out: dace.float64[N, K]):
+    src = q * w[:, :, :, None]
+    for k0 in range(N):
+        for k3 in range(K):
+            out[k0, k3] = 0
+            for j1 in range(M):
+                for j2 in range(M):
+                    out[k0, k3] = out[k0, k3] + src[k0, j1, j2, k3]
+
+
+def test_a_fold_over_two_axes_splits_the_fill_although_the_kernel_reads_contiguously():
+    sdfg = box_sums.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu", validate=True)
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu", validate=True)
+    assert len(kernel_entries(sdfg)) == 2
+
+
+@dace.program
+def block_sums_onto_five(a: dace.float64[N, M, K], s: dace.float64[N]):
+    for i in range(N):
+        s[i] = 5.0
+        for j in range(M):
+            for k in range(K):
+                s[i] += abs(a[i, j, k])
 
 
 @pytest.mark.gpu
 def test_a_split_fill_that_is_not_the_identity_is_added_onto():
     import cupy as cp
 
-    n, m = 300, 700
-    a = np.asfortranarray(np.random.default_rng(3).random((n, m)) - 0.5)
+    n, m, k = 300, 40, 70
+    a = np.random.default_rng(3).random((n, m, k)) - 0.5
+    sdfg = block_sums_onto_five.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu", validate=True)
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu", validate=True)
+    assert len(kernel_entries(sdfg)) == 2
     s = cp.zeros(n)
-    row_sums_sdfg(["1", "N"])(a=cp.asarray(a, order="F"), s=s, N=n, M=m, size=n * m)
-    np.testing.assert_allclose(cp.asnumpy(s), 5.0 + np.abs(a).sum(axis=1))
+    sdfg(a=cp.asarray(a), s=s, N=n, M=m, K=k)
+    np.testing.assert_allclose(cp.asnumpy(s), 5.0 + np.abs(a).sum(axis=(1, 2)))
 
 
 def add_fold_kernel(state: dace.SDFGState, name: str, fill: bool, nested: bool) -> nodes.MapEntry:
@@ -191,9 +228,8 @@ def test_a_strided_axis_nested_in_the_reduced_nest_splits_the_fill():
 def test_splitting_a_kernel_leaves_the_sequential_loop_of_another():
     sdfg = dace.SDFG("split_beside_a_kernel_with_a_loop")
     state = sdfg.add_state()
-    # Column-major, so the first kernel's fold is strided and it splits
-    add_fold_kernel(state, "x", fill=True, nested=False)
-    sdfg.arrays["x_a"].strides = [1, N]
+    # The first kernel folds over two axes, so it splits
+    add_fold_kernel(state, "x", fill=True, nested=True)
     other = add_fold_kernel(state, "y", fill=False, nested=False)
     sdfg.validate()
     assert FissionImperfectKernels().apply_pass(sdfg, {}) == 1
@@ -206,10 +242,11 @@ if __name__ == "__main__":
     test_row_work_beside_a_column_map_becomes_two_kernels()
     test_row_work_beside_a_column_map_computes_the_same_values()
     test_an_inner_map_fed_only_by_sunk_prep_stays_in_its_row_map()
-    test_the_zero_fill_leaves_the_kernel_iff_the_fold_is_strided(["M", "1"], 1)
-    test_the_zero_fill_leaves_the_kernel_iff_the_fold_is_strided(["1", "N"], 2)
-    test_the_zero_fill_leaves_the_kernel_iff_the_fold_is_strided(["1", "S"], 2)
-    test_the_zero_fill_leaves_the_kernel_iff_the_fold_is_strided(["1", "S - K"], 2)
+    test_the_zero_fill_leaves_the_kernel_iff_no_thread_can_fold(["M", "1"], 1)
+    test_the_zero_fill_leaves_the_kernel_iff_no_thread_can_fold(["1", "N"], 1)
+    test_the_zero_fill_leaves_the_kernel_iff_no_thread_can_fold(["1", "S"], 1)
+    test_the_zero_fill_leaves_the_kernel_iff_no_thread_can_fold(["1", "S - K"], 2)
+    test_a_fold_over_two_axes_splits_the_fill_although_the_kernel_reads_contiguously()
     test_a_split_fill_that_is_not_the_identity_is_added_onto()
     test_a_strided_axis_nested_in_the_reduced_nest_splits_the_fill()
     test_splitting_a_kernel_leaves_the_sequential_loop_of_another()

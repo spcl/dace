@@ -13,10 +13,11 @@ guard's ``y_index = y[i]``) first sinks into it, as ContiguousAxisToThreads sink
 kernel and an ``[N]`` buffer of its own.
 
 A zero-fill tasklet beside the reduction it seeds is decided after the offload, on the kernel's real arrays' strides
-(:func:`imperfect_after_offload`): the fill stays with the reduction iff every reduced axis has a unit-stride access
-in the inner body, so each thread folds the reduction in its own register loop; a strided axis splits the fill off so
-the reduced axes go to the block's lanes. A symbolic stride that is not provably 1, or does not compare with 1 at all,
-counts as strided: the split is correct at any stride.
+(:func:`imperfect_after_offload`): the fill stays with the reduction iff each thread can fold it in its own register
+loop. That holds when every reduced axis has a unit-stride access in the inner body, or when the fold has one axis
+that the kernel's own threads coalesce (a column-major row sum: adjacent threads read adjacent rows). Otherwise the
+fill splits off so the reduced axes go to the block's lanes. A symbolic stride that is not provably 1, or does not
+compare at all, counts as strided: the split is correct at any stride.
 """
 
 import copy
@@ -31,6 +32,7 @@ from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow import MapCollapse, MapFission
+from dace.transformation.passes.gpu_specialization.block_tile_kernels import coalesced_by_the_kernel
 from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import (
     rewire_forwarded,
     sink_node,
@@ -60,18 +62,18 @@ def reduced_params(body_nodes: list[nodes.Node]) -> list[str]:
     return params
 
 
-def unit_stride_fold(state: SDFGState, inner_entries: list[nodes.MapEntry]) -> bool:
-    """Every reduced parameter indexes an array at unit stride, so each thread folds it in its own register loop."""
-    for inner in inner_entries:
-        body = state.scope_subgraph(inner, include_entry=True, include_exit=True)
-        params = reduced_params(body.nodes())
-        scores = score_indexed_strides(body.edges(), state.sdfg, params)
-        try:
-            if any(stride_difference_sign(scores[p][0], 1) != 0 for p in params):
-                return False
-        except UndecidableStride:
-            return False
-    return True
+def fold_stays_in_threads(state: SDFGState, kernel: nodes.MapEntry, inner: nodes.MapEntry) -> bool:
+    """Whether each thread of ``kernel`` folds ``inner`` in its own register loop: every reduced parameter indexes an
+    array at unit stride, or the one reduced axis is coalesced by the kernel's own threads."""
+    body = state.scope_subgraph(inner, include_entry=True, include_exit=True)
+    params = reduced_params(body.nodes())
+    scores = score_indexed_strides(body.edges(), state.sdfg, params)
+    try:
+        if all(stride_difference_sign(scores[p][0], 1) == 0 for p in params):
+            return True
+    except UndecidableStride:
+        pass
+    return len(params) == 1 and coalesced_by_the_kernel(state, kernel, inner)
 
 
 def imperfect(state: SDFGState, entry: nodes.MapEntry) -> bool:
@@ -101,9 +103,8 @@ def imperfect(state: SDFGState, entry: nodes.MapEntry) -> bool:
 def imperfect_after_offload(state: SDFGState, entry: nodes.MapEntry) -> bool:
     """Whether offloaded kernel ``entry`` must split off its zero fill before the block fold.
 
-    Premise: a zero fill stays with the inner reduction iff every reduced parameter has a unit-stride access in the
-    inner body (the real GPU arrays' strides), so each thread folds the reduction in its own register loop. A fold
-    over a strided axis cannot stay a per-thread loop and splits off so the reduced axes take the block's lanes.
+    Premise: a zero fill stays with the inner reduction iff :func:`fold_stays_in_threads` holds for every inner map
+    on the real GPU arrays' strides. Any other fold splits off so the reduced axes take the block's lanes.
     """
     if state.entry_node(entry) is not None or entry.map.schedule not in dtypes.GPU_KERNEL_SCHEDULES:
         return False
@@ -123,7 +124,7 @@ def imperfect_after_offload(state: SDFGState, entry: nodes.MapEntry) -> bool:
     fills = [n for n in leaving if any(e.dst is exit_node and e.data.data in folded for e in state.out_edges(n))]
     if not fills:
         return True
-    return not (fills == leaving and unit_stride_fold(state, inner_entries))
+    return not (fills == leaving and all(fold_stays_in_threads(state, entry, inner) for inner in inner_entries))
 
 
 def reaches(state: SDFGState, start: nodes.Node, target: nodes.Node, members: set[nodes.Node]) -> bool:
