@@ -835,6 +835,8 @@ def scan_segments(
         or any(not isinstance(sdfg.arrays.get(array), dt.Array) for array in loads)
         or {str(x) for x in shift.free_symbols} & {store.itervar, *assigned}
         or {str(x) for x in store.value.free_symbols} & set(assigned)
+        # The widths were stored under the values their symbols had then
+        or {str(x) for x in store.value.free_symbols} & reassigned_since(state, preceding_chain(state)[0], widths)
         # A bare container name is a data read, which a fact cannot name as a symbol
         or ({str(x) for x in store.value.free_symbols} - loads) & set(sdfg.arrays)
     ):
@@ -1846,32 +1848,55 @@ def swept_box(
     return swept
 
 
-def resolved_range(loop: LoopRegion) -> tuple[Any, Any, Any] | None:
-    """``loop``'s range with each name its bounds read replaced by the value the nearest assignment on every path to
-    the loop gives it, while nothing between that assignment and the loop changes what the value reads."""
-    bounds = loop_analysis.loop_range(loop)
-    if bounds is None:
-        return None
+def entry_values(loop: LoopRegion) -> dict[str, Any]:
+    """The names assigned on the way to ``loop``, each with the value its nearest assignment on every path gives it,
+    while nothing between that assignment and the loop changes what the value reads."""
     chain, _ = preceding_chain(loop)
     values: dict[str, Any] = {}
     changed: set[str] = set()
     for block in [loop, *chain]:
-        for edge in block.parent_graph.in_edges(block):
+        entering = block.parent_graph.in_edges(block)
+        for edge in entering:
+            changed |= {name for name in edge.data.assignments if name not in values and len(entering) > 1}
             for name, text in edge.data.assignments.items():
                 if name in values or name in changed:
                     continue
                 value = symbolic.pystr_to_symbolic(text)
                 reads = {str(x) for x in value.free_symbols} | {str(a.args[0]) for a in value.atoms(symbolic.Subscript)}
-                if not reads & changed:
+                if not reads & (changed | set(edge.data.assignments)):
                     values[name] = value
             changed |= set(edge.data.assignments)
         if block is not loop:
             changed |= {dn.data for st in states_of(block) for dn in st.data_nodes() if is_written(st, dn)}
             if not isinstance(block, SDFGState):
                 changed |= set(assigned_in(block))
+    return values
+
+
+def resolved_range(loop: LoopRegion, values: dict[str, Any] | None = None) -> tuple[Any, Any, Any] | None:
+    """``loop``'s range with each name its bounds read replaced by its value on entry (``values``,
+    :func:`entry_values` by default)."""
+    bounds = loop_analysis.loop_range(loop)
+    if bounds is None:
+        return None
     start, end, step = bounds
-    mapping = {symbolic.symbol(n): v for n, v in values.items()}
+    mapping = {symbolic.symbol(n): v for n, v in (entry_values(loop) if values is None else values).items()}
     return start.subs(mapping), end.subs(mapping), step
+
+
+def reassigned_since(block: ControlFlowBlock, chain: list[ControlFlowBlock], name: str) -> set[str]:
+    """The symbols assigned between the nearest writer of the container ``name`` in ``chain``, the blocks before
+    ``block``, and ``block``: a fact derived from that writer means their values from before."""
+    found: set[str] = set()
+    for current in [block, *chain]:
+        if current is not block:
+            if writes(current, name):
+                break
+            if not isinstance(current, SDFGState):
+                found |= set(assigned_in(current))
+        for edge in current.parent_graph.in_edges(current):
+            found |= set(edge.data.assignments)
+    return found
 
 
 def read_bounds(
@@ -1949,7 +1974,8 @@ def conflict_free_under_facts(
     """
     if not smt_dependence.has_z3():
         return None
-    bounds = resolved_range(loop)
+    values = entry_values(loop)
+    bounds = resolved_range(loop, values)
     if bounds is None or runs_at_most_once(loop, bounds):
         return None
     reads, written = loop.read_and_write_sets()
@@ -1988,8 +2014,14 @@ def conflict_free_under_facts(
     read = sorted(arrays - tables.keys())
     nonneg = nonnegative_containers(sdfg) if read else None
     bounded = bounded_facts(sdfg) if read else None
+    # A fact is written in the symbols of its writer, ``bounds`` in their values: one reassigned since then is another
+    # value under the same name
+    chain, _ = preceding_chain(loop)
     facts = [
-        (array, fact) for array in read for fact in facts_at(sdfg, loop, [array], nonneg=nonneg, bounded=bounded)
+        (array, fact.replaced(values))
+        for array in read
+        for fact in facts_at(sdfg, loop, [array], nonneg=nonneg, bounded=bounded)
+        if not fact.names() & reassigned_since(loop, chain, array)
     ] + [(array, fact) for array, fact in assumed if array in arrays]
     start, end, step = bounds
     # Reductions of one operator combine in any order: only a plain store, or another operator, must stay clear of one
