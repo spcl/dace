@@ -2607,6 +2607,39 @@ def test_nanobind_interface_array_like_wrapper_arguments(nanobind_interface):
         csdfg(A="definitely not an array")
 
 
+def test_nanobind_interface_array_like_copying_wrapper_rejected():
+    """Only objects offering the NumPy array interface are unwrapped (zero-copy). An object that
+    ``dtypes.is_array()`` accepts through ``data_ptr()`` but whose ``__array__()`` hands out a
+    copy must keep raising the original dispatch error: converting it with ``np.asarray()`` made
+    the call succeed while the SDFG wrote into the copy, silently losing the output."""
+
+    @dace.program
+    def copying_wrapper_tester(A: dace.float64[4]):
+        A += 1.0
+
+    class CopyingWrapper:
+        def __init__(self):
+            self.buf = np.zeros(4)
+            self.shape = self.buf.shape
+
+        def data_ptr(self):
+            return self.buf.ctypes.data
+
+        def __array__(self, dtype=None, copy=None):
+            return self.buf.copy()
+
+    from dace import dtypes
+
+    with set_temporary("compiler", "interface", value="nanobind"):
+        csdfg = copying_wrapper_tester.to_sdfg().compile()
+    wrapper = CopyingWrapper()
+    assert dtypes.is_array(wrapper) and not hasattr(wrapper, "__array_interface__")
+    # The original error, describing the caller's object and not a converted array.
+    with pytest.raises(TypeError, match="CopyingWrapper"):
+        csdfg(A=wrapper)
+    assert np.all(wrapper.buf == 0.0)
+
+
 def test_nanobind_interface_positional_arguments_map_to_arg_names(nanobind_interface):
     """Positional arguments bind by ``arg_names`` (ctypes parity), never by
     the binding's parameter order: extras are dropped with a warning, a
@@ -2735,3 +2768,4 @@ if __name__ == "__main__":
     test_nanobind_interface_struct_parameters_by_reference()
     test_nanobind_interface_many_struct_parameters_compile()
     test_nanobind_interface_too_many_arguments_rejected()
+    test_nanobind_interface_array_like_copying_wrapper_rejected()

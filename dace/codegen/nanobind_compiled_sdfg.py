@@ -48,12 +48,21 @@ def _unwrap_array_likes(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[
     def _view(value):
         if isinstance(value, np.ndarray) or not dtypes.is_array(value):
             return None
-        elif dtypes.is_gpu_array(value):
+        if dtypes.is_gpu_array(value):
             import cupy
 
             return cupy.asarray(value)
-        # An array, but not a GPU array, thus a CPU array.
-        return np.asarray(value)
+        # Fills the gap nanobind leaves: objects that only offer the NumPy array interface. The
+        #  interface describes the object's own buffer, so the view is zero-copy. Other objects,
+        #  e.g. ones accepted by `dtypes.is_array()` through `data_ptr()`, are not converted:
+        #  `np.asarray()` would fall back to their `__array__()`, which may return a copy, and the
+        #  output written by the SDFG would be lost silently.
+        if hasattr(value, "__array_interface__"):
+            # `copy=False` raises if a copy can not be avoided (NumPy 2; NumPy 1 only copies if
+            #  needed, which never is the case here). `np.array()` because `np.asarray()` accepts
+            #  `copy` only since NumPy 2.
+            return np.array(value, copy=False)
+        return None
 
     changed = False
     new_args = []
