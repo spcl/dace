@@ -32,16 +32,6 @@ namespace dace {
               m_capacity_mask(IS_POWEROFTWO ? (capacity - 1) : capacity) {}
     };
 
-    template <typename T, bool IS_POW2>
-    gpuError_t FreeGPUArrayStreamView(GPUStream<T, IS_POW2> &stream) {
-        return cuda::free_all(stream.m_start, stream.m_end, stream.m_pending);
-    }
-
-    template <typename T, bool IS_POW2>
-    gpuError_t FreeGPUStream(GPUStream<T, IS_POW2> &stream) {
-        return cuda::free_all(stream.m_start, stream.m_end, stream.m_pending, stream.m_data);
-    }
-
     // Mirror of the device work queue (see cuda/stream.cuh), allocated by the GPU code
     template <typename T, bool BLOCK = false>
     class GPUQueue {
@@ -53,10 +43,22 @@ namespace dace {
         GPUQueue() : m_data(nullptr), m_seq(nullptr), m_counters(nullptr), m_mask(0) {}
     };
 
+#ifdef WITH_CUDA  // a CPU build has no GPU runtime header
+    template <typename T, bool IS_POW2>
+    gpuError_t FreeGPUArrayStreamView(GPUStream<T, IS_POW2> &stream) {
+        return cuda::free_all(stream.m_start, stream.m_end, stream.m_pending);
+    }
+
+    template <typename T, bool IS_POW2>
+    gpuError_t FreeGPUStream(GPUStream<T, IS_POW2> &stream) {
+        return cuda::free_all(stream.m_start, stream.m_end, stream.m_pending, stream.m_data);
+    }
+
     template <typename T>
     gpuError_t FreeGPUStream(GPUQueue<T> &queue) {
         return cuda::free_all(queue.m_data, queue.m_seq, queue.m_counters);
     }
+#endif
 }  // namespace dace
 #endif
 
