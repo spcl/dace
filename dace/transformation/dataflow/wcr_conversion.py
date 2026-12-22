@@ -66,6 +66,240 @@ def _enclosing_map_params(state: SDFGState, node: nodes.Node) -> list[str]:
     return params
 
 
+def other_write_hits(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge) -> bool:
+    """Whether another iteration of a map around the WCR write ``edge`` may write, through a different subset, an
+    element ``edge`` writes: without its WCR, ``edge`` would race with that write. All writes of the container inside
+    the outermost such map count, in every state and branch and through nested SDFGs; unproved means yes."""
+    top = outermost_map(sdfg, state, edge.src)
+    if top is None:
+        return False
+    top_state, top_entry = top
+    end = state.memlet_path(edge)[-1].dst
+    name = written_container(state, end) if isinstance(end, nodes.AccessNode) else edge.data.data
+    level = sdfg
+    # Parameters the names at ``level`` cannot say: no dimension pins them, so only one element or two apart pass
+    outside = set()
+    # The name of the container where the outermost map is; a transient a body allocates on each run is its own
+    while level is not top_state.sdfg and not private_to_a_run(level.arrays[name]):
+        graph = level.parent
+        outer = next(iter(graph.out_edges_by_connector(level.parent_nsdfg_node, name)), None)
+        if outer is None:
+            outside = {"outer_iteration"} if level.arrays[name].transient else set()
+            break
+        name, level = written_container(graph, graph.memlet_path(outer)[-1].dst), level.parent_sdfg
+    scope = ContainerWrites(level)
+    if outside:
+        # What the body is handed may differ from one run to the next
+        scope.varying.update(level.parent_nsdfg_node.symbol_mapping)
+    whole = [0] * len(level.arrays[name].shape)
+    if level is top_state.sdfg:
+        writes = scope.in_state(top_state, name, {}, whole, set(), set(top_state.scope_subgraph(top_entry).nodes()))
+    else:
+        writes = [w for st in level.states() for w in scope.in_state(st, name, {}, whole, outside)]
+    if len(writes) <= 1:
+        return False
+    mine = {id(leaf) for leaf in written_leaves(state, edge)}
+    matched = [write for write in writes if id(write[0]) in mine]
+    if not matched:
+        return True
+    # A write under no map of the private body it is in runs once per run: no other iteration to race with
+    matched = [write for write in matched if write[2]]
+    return any(
+        first is None
+        or second is None
+        or not (scope.same_element(first, second) or scope.meet_in_one_iteration_only(first, second, params))
+        for _, first, params in matched
+        for _, second, _ in writes
+    )
+
+
+def outermost_map(sdfg: SDFG, state: SDFGState, node: nodes.Node) -> tuple[SDFGState, nodes.MapEntry] | None:
+    """The outermost map around ``node``, through the nested SDFGs around ``sdfg``, and its state."""
+    found = None
+    while True:
+        entry = state.entry_node(node)
+        while entry is not None:
+            if isinstance(entry, nodes.MapEntry):
+                found = (state, entry)
+            entry = state.entry_node(entry)
+        if sdfg.parent_nsdfg_node is None:
+            return found
+        node, state, sdfg = sdfg.parent_nsdfg_node, sdfg.parent, sdfg.parent_sdfg
+
+
+def private_to_a_run(desc: data.Data) -> bool:
+    """Whether every run of its nested SDFG allocates a ``desc`` of its own: ``SDFG`` lifetime means the innermost
+    SDFG, only ``Global``, ``Persistent`` and ``External`` outlive the run."""
+    lifetimes = (dtypes.AllocationLifetime.Scope, dtypes.AllocationLifetime.State, dtypes.AllocationLifetime.SDFG)
+    return desc.transient and desc.lifetime in lifetimes
+
+
+def written_container(state: SDFGState, node: nodes.AccessNode) -> str:
+    """The container a write into ``node`` lands in: the viewed one for a View."""
+    if isinstance(node.desc(state.sdfg), data.View):
+        viewed = sdutil.get_last_view_node(state, node)
+        if viewed is not None:
+            return viewed.data
+    return node.data
+
+
+def links_a_view(state: SDFGState, path: list[MultiConnectorEdge]) -> bool:
+    """Whether the memlet ``path`` binds a View to what it views, which writes nothing."""
+    return any(
+        isinstance(end, nodes.AccessNode)
+        and isinstance(end.desc(state.sdfg), data.View)
+        and sdutil.get_view_edge(state, end) in path
+        for end in (path[0].src, path[-1].dst)
+    )
+
+
+def written_leaves(state: SDFGState, edge: MultiConnectorEdge) -> list[MultiConnectorEdge]:
+    """The writes of the memlet tree of ``edge``, those of a nested SDFG taken from its body."""
+    found = []
+    for leaf in state.memlet_tree(edge).leaves():
+        if not isinstance(leaf.src, nodes.NestedSDFG):
+            found.append(leaf)
+            continue
+        for st in leaf.src.sdfg.states():
+            for access in st.data_nodes():
+                if access.data == leaf.src_conn:
+                    for inner in st.in_edges(access):
+                        found.extend(written_leaves(st, inner))
+    return found
+
+
+class ContainerWrites:
+    """The writes of one container inside a scope, down through nested SDFGs, each as ``(edge, subset, params)`` in the
+    scope's names; a ``None`` subset is one the scope's names cannot say."""
+
+    def __init__(self, top: SDFG) -> None:
+        #: Names an iteration binds, at any level, and those of them more than one edge assigns.
+        self.varying: set[str] = set()
+        self.reassigned: set[str] = set()
+        self.bind(top, {})
+
+    def bind(self, sdfg: SDFG, rename: dict) -> None:
+        """Note the names ``sdfg`` itself binds, under their names in the scope."""
+        names = [p for st in sdfg.states() for n in st.nodes() if isinstance(n, nodes.MapEntry) for p in n.map.params]
+        names += [r.loop_variable for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
+        assigned = [name for e in sdfg.all_interstate_edges() for name in e.data.assignments]
+        self.varying.update(str(rename.get(name, name)) for name in names + assigned)
+        self.reassigned.update(str(rename.get(name, name)) for name in assigned if assigned.count(name) > 1)
+
+    def in_state(
+        self,
+        state: SDFGState,
+        name: str,
+        rename: dict,
+        window: list | None,
+        outer: set[str],
+        inside: set | None = None,
+    ) -> list:
+        """The writes of ``state`` to the local array ``name``, from the nodes ``inside`` if given.
+
+        :param rename: the scope's expression of every symbol of ``state``'s SDFG that is named otherwise there.
+        :param window: what to add to a local index for the scope's, per dimension, or ``None`` if unknown.
+        :param outer: the map parameters around ``state``'s SDFG, in the scope's names.
+        """
+        found = []
+        for edge in state.edges():
+            if edge.data.is_empty() or (inside is not None and edge.src not in inside):
+                continue
+            path = state.memlet_path(edge)
+            end = path[-1].dst
+            if path[0] is not edge or not isinstance(end, nodes.AccessNode) or links_a_view(state, path):
+                continue
+            if written_container(state, end) != name:
+                continue
+            if isinstance(edge.src, nodes.AccessNode) and edge.src.data == name:
+                continue
+            # A View's indices are not the container's: the subset is unknown in the scope's names
+            seen = window if end.data == name else None
+            params = set(outer)
+            entry = state.entry_node(edge.src)
+            while entry is not None:
+                if isinstance(entry, nodes.MapEntry):
+                    params.update(str(rename.get(p, p)) for p in entry.map.params)
+                entry = state.entry_node(entry)
+            if isinstance(edge.src, nodes.NestedSDFG):
+                found.extend(self.in_body(state, edge, end.data, rename, seen, params))
+                continue
+            subset = edge.data.get_dst_subset(edge, state)
+            if subset is not None and seen is not None and len(subset) == len(seen):
+                ranges = zip(subset.ndrange(), seen)
+                subset = subsets.Range(
+                    [(renamed(b, rename) + o, renamed(e, rename) + o, renamed(t, rename)) for (b, e, t), o in ranges]
+                )
+            else:
+                subset = None
+            found.append((edge, subset, params))
+        return found
+
+    def in_body(
+        self, state: SDFGState, edge: MultiConnectorEdge, name: str, rename: dict, window: list | None, params: set
+    ) -> list:
+        """The writes of the nested SDFG ``edge.src`` to the array behind ``edge``, which lands in ``name``."""
+        node, conn = edge.src, edge.src_conn
+        inner = node.sdfg
+        outer_desc, inner_desc = state.sdfg.arrays[name], inner.arrays[conn]
+        outer_window = edge.data.get_dst_subset(edge, state)
+        if window is None or outer_window is None or len(inner_desc.shape) != len(outer_desc.shape):
+            inner_window = None
+        elif inner_desc.shape == outer_desc.shape and inner_desc.strides == outer_desc.strides:
+            inner_window = window
+        else:
+            # A window of the outer array: local index 0 sits at its begin
+            inner_window = [o + renamed(b, rename) for o, (b, _, _) in zip(window, outer_window.ndrange())]
+        mapping = {key: renamed(value, rename) for key, value in node.symbol_mapping.items()}
+        # A name the body binds is its own: two bodies naming one alike bind two values
+        bound = {p for st in inner.states() for n in st.nodes() if isinstance(n, nodes.MapEntry) for p in n.map.params}
+        bound |= {r.loop_variable for r in inner.all_control_flow_regions() if isinstance(r, LoopRegion)}
+        bound |= {key for e in inner.all_interstate_edges() for key in e.data.assignments}
+        mapping.update({key: symbolic.pystr_to_symbolic(f"{key}__in{inner.cfg_id}") for key in bound})
+        self.bind(inner, mapping)
+        return [w for st in inner.states() for w in self.in_state(st, conn, mapping, inner_window, params)]
+
+    def same_element(self, first: subsets.Range, second: subsets.Range) -> bool:
+        """Whether the two subsets are one expression of one value."""
+        if len(first) != len(second):
+            return False
+        for a, b in zip(first.ndrange(), second.ndrange()):
+            for x, y in (symbolic.equalize_symbols(a[0], b[0]), symbolic.equalize_symbols(a[1], b[1])):
+                if sympy.simplify(x - y) != 0 or {s.name for s in x.free_symbols} & self.reassigned:
+                    return False
+        return True
+
+    def meet_in_one_iteration_only(self, first: subsets.Range, second: subsets.Range, params: set[str]) -> bool:
+        """Whether a write to ``first`` in one iteration of ``params`` and one to ``second`` in another never hit one
+        element."""
+        # Avoid an import loop: the canonicalization package imports this module.
+        from dace.transformation.passes.canonicalize.dependences import indices_disjoint
+
+        if len(first) != len(second):
+            return False
+        points = [
+            symbolic.equalize_symbols(a[0], b[0])
+            for a, b in zip(first.ndrange(), second.ndrange())
+            if a[0] == a[1] and b[0] == b[1]
+        ]
+        if any(indices_disjoint(x, y, params, self.varying - params) for x, y in points):
+            return True
+        # Else each parameter needs a dimension both index alike with it as the only varying name
+        pinned = set()
+        for x, y in points:
+            names = sorted({s.name for s in x.free_symbols} & (self.varying | params))
+            if sympy.simplify(x - y) == 0 and len(names) == 1 and not set(names) & self.reassigned:
+                if write_subset_is_injective(subsets.Range([(x, x, 1)]), names):
+                    pinned.add(names[0])
+        return bool(params) and params <= pinned
+
+
+def renamed(expr: Any, rename: dict) -> Any:
+    """``expr`` with every symbol of ``rename`` replaced, matched by name."""
+    expr = symbolic.pystr_to_symbolic(str(expr))
+    return expr.xreplace({s: rename[s.name] for s in expr.free_symbols if s.name in rename})
+
+
 def _index_syms_across_nesting(sdfg: SDFG, names: set) -> set:
     """Symbol names the write index ``names`` depends on, in ``sdfg`` and across parent symbol mappings.
 
@@ -1298,7 +1532,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
         sub = inner.data.subset
         if sub is None or inner.data.dynamic is True or outer.data.dynamic is True:
             return False
-        if sub.num_elements() != 1:
+        if sub.num_elements() != 1 or other_write_hits(sdfg, graph, outer):
             return False
         # Injective over enclosing maps: distinct lane -> distinct element, not a reduction.
         params = _enclosing_map_params(graph, self.tasklet)
@@ -1308,9 +1542,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
             return False
         # Parent-map guard: outer map params must vary the write index, or parallel iterations race.
         dst_desc = sdfg.arrays.get(self.output.data)
-        dst_scope_private = (
-            dst_desc is not None and dst_desc.transient and dst_desc.lifetime == dtypes.AllocationLifetime.Scope
-        )
+        dst_scope_private = dst_desc is not None and private_to_a_run(dst_desc)
         if sdfg.parent is not None and not dst_scope_private:
             outer_map_params = set()
             for scope in get_parent_map_and_loop_scopes(sdfg, self.tasklet, graph):
@@ -1347,7 +1579,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
         if edge.data.data != self.output.data:
             return False
         write = nested_connector_subset(self.nested, conn, writes=True, boundary_subset=edge.data.subset)
-        if write is None:
+        if write is None or other_write_hits(sdfg, graph, edge):
             return False
         # Injective over enclosing maps: distinct iteration -> distinct element, no reduction.
         # Avoid import loop: the vectorization package imports this module.
@@ -1428,9 +1660,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
         # schedules as parallel (only LoopRegions are ordered). A Scope-lifetime transient local to
         # this nested SDFG is per-invocation private, so it may revert regardless of outer params.
         dst_desc = sdfg.arrays.get(edge.dst.data) if isinstance(edge.dst, nodes.AccessNode) else None
-        dst_scope_private = (
-            dst_desc is not None and dst_desc.transient and dst_desc.lifetime == dtypes.AllocationLifetime.Scope
-        )
+        dst_scope_private = dst_desc is not None and private_to_a_run(dst_desc)
         if sdfg.parent is not None and not dst_scope_private:
             outer_map_params = set()
             for scope in get_parent_map_and_loop_scopes(sdfg, edge.src, graph):
@@ -1443,7 +1673,8 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
             if not outer_maps_vary_index(sdfg, edge.data.subset, edge.data.data, outer_map_params, params, ranges):
                 return False
 
-        return True
+        # The write alone is conflict-free; another write of the container must be so against it too
+        return not other_write_hits(sdfg, graph, edge)
 
     def clear_boundary_wcr(self, sdfg: SDFG, data: str) -> None:
         """Drop the reduction ``AugAssignToWCR`` stamped on enclosing nested-SDFG boundaries.
