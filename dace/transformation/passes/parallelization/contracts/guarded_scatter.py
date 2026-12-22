@@ -60,7 +60,12 @@ from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate.loop_to_map import Refusal, stores_may_meet
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.canonicalize.guard_values import loop_guard_values
-from dace.transformation.passes.loop_specialization import SCATTER_FALLBACK_PIN, label_arms, version_block
+from dace.transformation.passes.loop_specialization import (
+    SCATTER_FALLBACK_PIN,
+    label_arms,
+    own_map_transients,
+    version_block,
+)
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, parallelize_loop, probes_of
 from dace.transformation.passes.scatter_conflict_guard import (
     ScatterIndexSlice,
@@ -1964,6 +1969,7 @@ def _wrap_loop_in_dispatcher(
         for node in sequential_clone.nodes():
             if isinstance(node, nodes.NestedSDFG):
                 node.sdfg.parent_sdfg = parent.sdfg
+        own_map_transients(block, [sequential_clone])
 
     _, seq_branch, par_branch = version_block(
         block,
