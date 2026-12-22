@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Give every thread of a GPU kernel one 16-byte word of each unit-stride array it touches.
 
 After the offload a kernel runs one thread per iteration of its ``GPU_Device`` map, its last parameter
@@ -47,6 +48,7 @@ from dace.transformation.interstate import sdfg_nesting
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import label_loops_around
 from dace.transformation.passes.gpu_block_size_selection import map_is_tree_reduction, scope_contains_threadblock_map
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import is_kernel
+from dace.transformation.passes.privatize_transients import privatize_interior_transients
 from dace.transformation.passes.vectorization.utils.map_predicates import (
     NO_VECTORIZE_MARKER,
     is_vectorizable_map,
@@ -171,7 +173,10 @@ class AutoSpecializeKernels(ppl.Pass):
             else:
                 chosen.append((state, kernel, width, key))
         for state, kernel, width, key in chosen:
-            if vectorize(state, kernel, width, key):
+            # Fused maps may share the name of a per-element scalar, which nesting one kernel would take for its data
+            if not privatize_interior_transients(state.sdfg, state, kernel):
+                report[key] = "it shares a temporary with another scope, and a value may pass between them through it"
+            elif vectorize(state, kernel, width, key):
                 report[key] = f"vectorized, {width} elements per thread"
             else:
                 report[key] = "the vectorizer left its map scalar (a nested SDFG in its body could not be inlined)"

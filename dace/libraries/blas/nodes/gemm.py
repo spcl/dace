@@ -18,17 +18,22 @@ from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers, environments
 from dace.libraries.blas.blas_helpers import (
+    add_scale_scalars,
     blas_prefix,
     check_access,
     collapsed_matrix,
+    device_scales,
     dtype_to_cudadatatype,
     folds_by_beta,
+    host_scale,
     matrix_view,
+    on_device,
     packed_unit_extent,
     reject_overlapping_output,
     stepped_strides,
     to_blastype,
     to_cublas_computetype,
+    wired_scales,
 )
 from dace.libraries.blas.nodes.matmul import (
     _get_codegen_gemm_opts,
@@ -67,28 +72,11 @@ def _cast_to_dtype_str(value, dtype: dace.dtypes.typeclass) -> str:
         return f"dace.{dace.dtype_to_typeclass(dtype).to_string()}({value})"
 
 
-def _coeff_conn_descs(node: "Gemm", state: SDFGState, sdfg: SDFG) -> dict[str, dt.Data]:
-    """Descriptors of the wired runtime coefficient connectors (``_alpha`` / ``_beta``), keyed by
-    connector name.
-
-    A coefficient supplied at runtime (a symbol or a compile-time constant is *not* a connector)
-    arrives as a scalar the caller has placed either on the host (a CPU scalar, used with cuBLAS host
-    pointer mode) or on the device (a length-1 GPU array, used with device pointer mode). Mirrors
-    ``symm._scalar_conn_descs``.
-
-    :param node: The ``Gemm`` library node being expanded.
-    :param state: The state that contains ``node``.
-    :param sdfg: The SDFG that contains ``state``.
-    :return: A mapping from each wired coefficient connector name to its data descriptor.
-    """
-    return {e.dst_conn: sdfg.arrays[e.data.data] for e in state.in_edges(node) if e.dst_conn in ("_alpha", "_beta")}
-
-
 def _host_value_expr(conn: str) -> str:
     """C expression that reads the value of a host coefficient connector.
 
     A runtime coefficient is wired as a single-element access (``_alpha[0]``) of a host ``Scalar`` or
-    a host length-1 array. Either way the connector reaches the expansion by value (a scalar
+    a host length-1 array (a device one is copied into a host scalar first). Either way the connector reaches the expansion by value (a scalar
     reference, ``const T&``), so the connector name is the value and is used directly -- a ``[0]``
     subscript would be applied to a non-array reference and fails to compile.
 
@@ -136,7 +124,7 @@ def _host_coeff(
     return decl, f"({cdtype} *)&{var}"
 
 
-def _device_coeff(
+def device_coeff(
     conn: str, prop: Any, desc: dt.Data | None, arr_prefix: str, cdtype: str, constants: dict[float, str]
 ) -> str:
     """Render a device-pointer-mode coefficient for the GPU BLAS call.
@@ -309,13 +297,9 @@ class ExpandGemmPure(ExpandTransformation):
         )
         _, array_c = sdfg.add_array("_c", window_c, dtype_c, strides=strides_c, storage=outer_array_c.storage)
 
-        # Runtime coefficients: a wired ``_alpha`` / ``_beta`` scalar connector is added as a [1]
-        # input array and folded multiplicatively into the scaling tasklets (mirroring Symm). This
-        # keeps the reference lowering correct when alpha/beta arrive as runtime values rather than
-        # compile-time properties.
-        scalars = _coeff_conn_descs(node, parent_state, parent_sdfg)
-        for conn, desc in scalars.items():
-            sdfg.add_array(conn, [1], desc.dtype.base_type, storage=desc.storage)
+        # Runtime coefficients: wired ``_alpha`` / ``_beta`` compose with the properties
+        scalars = wired_scales(node, parent_state, parent_sdfg)
+        add_scale_scalars(sdfg, node, parent_state, parent_sdfg)
         rt_alpha = "_alpha" in scalars
         rt_beta = "_beta" in scalars
 
@@ -598,7 +582,7 @@ class ExpandGemmCUDABlock(ExpandTransformation):
         shape_a, shape_b, shape_c = (_matrix_operand(data)[2] for data in (adata, bdata, cdata))
         op_a = list(reversed(shape_a)) if node.transA else list(shape_a)
         op_b = list(reversed(shape_b)) if node.transB else list(shape_b)
-        if _coeff_conn_descs(node, state, sdfg):
+        if wired_scales(node, state, sdfg):
             return "a runtime coefficient is not read by the block lanes"
         if (
             len(op_a) != 2
@@ -819,7 +803,7 @@ class ExpandGemmOpenBLAS(ExpandTransformation):
         # compile-time property into a host local. Complex CBLAS takes coefficient pointers, real
         # takes values -- so the effective locals are declared whenever a coefficient is complex or
         # supplied at runtime, and passed accordingly.
-        scalars = _coeff_conn_descs(node, state, sdfg)
+        scalars = wired_scales(node, state, sdfg)
         is_complex = dtype in (dace.complex64, dace.complex128)
         code = ""
         if is_complex or scalars:
@@ -936,7 +920,7 @@ class ExpandGemmPlanned(ExpandTransformation):
         (_, adesc, _, _, _, _), (_, bdesc, _, _, _, _), _ = _get_matmul_operands(node, state, sdfg)
         dtype = adesc.dtype.base_type
         is_complex = dtype in (dace.complex64, dace.complex128)
-        scalars = _coeff_conn_descs(node, state, sdfg)
+        scalars = wired_scales(node, state, sdfg)
         prefix = to_blastype(dtype.type).lower()
         cdesc = sdfg.arrays[blas_helpers.data_out_edges(node, state)[0].data.data]
         check_access(dtypes.ScheduleType.CPU_Multicore, adesc, bdesc, cdesc)
@@ -1059,7 +1043,7 @@ class ExpandGemmLIBXSMM(ExpandTransformation):
             dtype.ctype,
             func,
         )
-        scalars = _coeff_conn_descs(node, state, sdfg)
+        scalars = wired_scales(node, state, sdfg)
         code = _cblas_coeff("__alpha", "_alpha", node.alpha, scalars.get("_alpha"), dtype) + _cblas_coeff(
             "__beta", "_beta", node.beta, scalars.get("_beta"), dtype
         )
@@ -1177,30 +1161,17 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
             0.0: f"__state->{cls.backend}blas_handle.Constants().{factort}Zero()",
         }
         handle = f"__dace_{cls.backend}blas_handle"
-        scalars = _coeff_conn_descs(node, state, sdfg)
+        scalars = wired_scales(node, state, sdfg)
+        device_mode = False
         if scalars:
-            # Runtime coefficient(s) wired as scalar connectors. The pointer mode is selected by
-            # WHERE the scalar lives -- a host CPU scalar uses host pointer mode (its value is read
-            # and a host address is passed), a GPU length-1 array uses device pointer mode (the
-            # device pointer is passed straight through). ``cublasSetPointerMode`` is handle-wide,
-            # so alpha and beta must share a memory space; a compile-time 0/1 partner rides along as
-            # the preallocated device constant under device mode, or as an inlined host value under
-            # host mode. A CPU scalar is never promoted to the GPU.
+            # Runtime coefficient(s): the pointer mode follows where they live (blas_helpers.device_scales)
             alpha_desc = scalars.get("_alpha")
             beta_desc = scalars.get("_beta")
-            device_mode = any(
-                d is not None and d.storage == dace.StorageType.GPU_Global for d in (alpha_desc, beta_desc)
-            )
-            host_mode = any(d is not None and d.storage != dace.StorageType.GPU_Global for d in (alpha_desc, beta_desc))
-            if device_mode and host_mode:
-                raise NotImplementedError(
-                    "Gemm GPU: alpha and beta runtime scalars must share a memory space (both host or "
-                    "both device); the cuBLAS pointer mode is handle-wide."
-                )
+            device_mode = device_scales(scalars, alpha=node.alpha, beta=node.beta)
             if device_mode:
                 call_prefix += f"{cls.set_pointer_mode}({handle}, {cls.pointer_device});\n"
-                alpha = _device_coeff("_alpha", node.alpha, alpha_desc, arr_prefix, cdtype, constants)
-                beta = _device_coeff("_beta", node.beta, beta_desc, arr_prefix, cdtype, constants)
+                alpha = device_coeff("_alpha", node.alpha, alpha_desc, arr_prefix, cdtype, constants)
+                beta = device_coeff("_beta", node.beta, beta_desc, arr_prefix, cdtype, constants)
             else:
                 call_prefix += f"{cls.set_pointer_mode}({handle}, {cls.pointer_host});\n"
                 adecl, alpha = _host_coeff("__alpha", "_alpha", node.alpha, alpha_desc, arr_prefix, dtype, cdtype)
@@ -1384,16 +1355,14 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
 
         # Runtime coefficient scalars pass straight to the tasklet -- no host<->device staging,
         # so a host scalar stays on the host and a device scalar stays on the device.
+        add_scale_scalars(nsdfg, node, state, sdfg)
         for conn, desc in scalars.items():
-            sdesc = dc(desc)
-            sdesc.transient = False
-            nsdfg.add_datadesc(conn, sdesc)
-            nstate.add_edge(nstate.add_read(conn), None, tasklet, "_conn" + conn, dace.Memlet.from_array(conn, sdesc))
-            if desc.storage == dace.StorageType.GPU_Global:
-                # Device pointer mode: the length-1 coefficient is handed to cuBLAS as a raw device
-                # pointer (dereferenced on the GPU). Type the connector as a pointer so it is a
-                # device-pointer pass-through, not a size-1 host dereference of GPU memory.
-                tasklet.in_connectors["_conn" + conn] = dtypes.pointer(sdesc.dtype)
+            source = host_scale(nsdfg, conn) if on_device(desc) and not device_mode else conn
+            memlet = dace.Memlet.from_array(source, nsdfg.arrays[source])
+            nstate.add_edge(nstate.add_read(source), None, tasklet, "_conn" + conn, memlet)
+            if on_device(desc) and device_mode:
+                # A device pointer pass-through: a by-value connector would dereference GPU memory on the host
+                tasklet.in_connectors["_conn" + conn] = dtypes.pointer(nsdfg.arrays[conn].dtype)
 
         # C read for beta != 0, through the distinct `_conn_cin` connector (staged when needed).
         if not equal_valued(0, node.beta):
@@ -1508,7 +1477,6 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
     }
     default_implementation = None
     #: The vendor calls read a runtime coefficient through a host or a device pointer alike.
-    host_or_device_connectors = frozenset({"_alpha", "_beta"})
     coefficient_properties = {"_alpha": "alpha", "_beta": "beta"}
     composed_coefficients = frozenset({"_alpha", "_beta"})
 

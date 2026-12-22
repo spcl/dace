@@ -24,6 +24,7 @@ from ordered_set import OrderedSet
 
 import dace
 from dace import dtypes
+from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
 from dace.libraries.sort.nodes.scatter_conflict_check import INPUT_CONNECTOR_NAME as SCATTER_INPUT
 from dace.libraries.sort.nodes.scatter_conflict_check import OUTPUT_CONNECTOR_NAME as SCATTER_FLAG
 from dace.libraries.sort.nodes.scatter_conflict_check import SCRATCH_CONNECTOR_NAME as SCATTER_SCRATCH
@@ -1832,3 +1833,30 @@ if __name__ == "__main__":
     test_an_input_only_copy_routed_out_of_a_wrapped_region_reads_only_its_source()
     test_isolating_a_host_pinned_map_after_a_loop_requeues_only_states()
     test_a_host_pinned_result_is_copied_back_into_its_device_argument()
+
+
+def test_a_library_node_folding_onto_its_output_has_it_copied_in():
+    """A nonzero ``beta`` reads the prior value of an output no edge reads, so the host values go to the device."""
+    sdfg = dace.SDFG("folding_output_copy_in")
+    for name, shape in {"A": (2, 4, 3), "B": (2, 3, 5), "C": (2, 4, 5)}.items():
+        sdfg.add_array(name, shape, dace.float64)
+    state = sdfg.add_state("call")
+    node = BatchedMatMul("bmm")
+    node.beta = 0.5
+    state.add_node(node)
+    for name, connector in (("A", "_a"), ("B", "_b")):
+        memlet = dace.Memlet.from_array(name, sdfg.arrays[name])
+        state.add_edge(state.add_read(name), None, node, connector, memlet)
+    state.add_edge(node, "_c", state.add_write("C"), None, dace.Memlet.from_array("C", sdfg.arrays["C"]))
+
+    sdfg.apply_gpu_transformations(simplify=False)
+
+    copied_in = {
+        edge.src.data
+        for block in sdfg.states()
+        for edge in block.edges()
+        if isinstance(edge.src, nodes.AccessNode)
+        and isinstance(edge.dst, nodes.AccessNode)
+        and sdfg.arrays[edge.dst.data].storage == dtypes.StorageType.GPU_Global
+    }
+    assert copied_in == {"A", "B", "C"}

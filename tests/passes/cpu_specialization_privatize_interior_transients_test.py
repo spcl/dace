@@ -1,9 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``privatize_interior_transients`` renames a shared transient along every edge of its memlet paths, not only the
 edges next to its access nodes."""
 
 import dace
-from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import privatize_interior_transients
+from dace.transformation.passes.privatize_transients import privatize_interior_transients
 
 
 def copy_into_an_inner_map() -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.MapEntry]:
