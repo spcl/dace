@@ -138,7 +138,7 @@ def build_schedule_tree(
     serialize_thread_local_scopes(root)
 
     # Stage 4: verification of the output contract
-    verify_tree(root)
+    verify_tree(root, context.tasklet_names)
 
     # The tree carries the source of every callback it emitted; turning that
     # into live callables here is what makes the tree (and the SDFG converted

@@ -1560,6 +1560,28 @@ class InferenceService:
             return symbolic.DEFAULT_SYMBOL_TYPE
         return dtypes.result_type_of(found[0], *found[1:]) if len(found) > 1 else found[0]
 
+    def compile_time_expression(self, node: ast.expr) -> ast.expr | None:
+        """
+        Finds the value of a name, attribute or subscript that is known at compile time, such as ``n`` after
+        ``n = len(A)``, or ``A.shape[0]``. Generated code cannot refer to such names.
+
+        :param node: The expression.
+        :return: An expression for the value that only uses repository names, or None if the value is not known or
+                 generated code cannot represent it.
+        """
+        if isinstance(node, ast.Name):
+            binding = self.context.resolve(node.id)
+            if binding is None or binding.kind not in ("constant", "symbol"):
+                return None
+        try:
+            inferred = self.infer(node)
+        except (UnsupportedFeatureError, DaceSyntaxError):
+            return None
+        if inferred.kind not in ("constant", "symbolic"):
+            return None
+        result = values.value_expression(inferred.value)
+        return None if result is None else ast.fix_missing_locations(ast.copy_location(result, node))
+
     def _symbolic_expression(self, node: ast.expr) -> Any:
         """
         Build the symbolic value of a purely symbolic/constant expression.
@@ -1570,6 +1592,13 @@ class InferenceService:
         compile-time values of names bound to one, and the registered
         (correctly typed) symbol objects for program symbols.
         """
+        node = astutils.copy_tree(node)
+        subscripts = {
+            id(child): self.compile_time_expression(child)
+            for child in ast.walk(node)
+            if isinstance(child, (ast.Subscript, ast.Attribute))
+        }
+        node = astutils.ReplaceNodes(subscripts).visit(node)
         expr = symbolic_expression(node)
         if not hasattr(expr, "free_symbols"):
             return expr

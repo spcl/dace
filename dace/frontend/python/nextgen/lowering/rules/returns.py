@@ -22,7 +22,7 @@ from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering import dispatch
-from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access
+from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access, resolve_symbol_names
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.memlet import Memlet
 from dace.sdfg import nodes
@@ -224,17 +224,7 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
         return_name = state.context.add_container(
             return_name, data.Array(state.context.return_dtype or dtype, [1]), transient=transient
         )
-    # A name that reaches here resolved to no container (``resolve_access``
-    # declined above), so unparsing it would leave the tasklet reading a name
-    # nothing defines. That is what canonicalization hands us for a hoisted
-    # return: ``return len(A)`` becomes ``__anf0 = len(A); return __anf0``, and
-    # the temporary binds to a compile-time value rather than to storage. The
-    # dangling name survives as a free symbol of the finished SDFG, where
-    # ``SDFG.arglist`` looks it up in ``symbols`` and raises ``KeyError``.
-    # Emit the value the name stands for instead.
-    expression = astutils.unparse(value)
-    if isinstance(value, ast.Name) and inferred.kind in ("symbolic", "constant") and inferred.value is not None:
-        expression = str(inferred.value)
+    expression = astutils.unparse(resolve_symbol_names(value, state))
     tasklet = nodes.Tasklet(f"return_{statement.lineno}", set(), {"__out"}, f"__out = {expression}")
     state.emitter.emit(
         tn.TaskletNode(

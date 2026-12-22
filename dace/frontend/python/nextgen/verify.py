@@ -1,106 +1,114 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Structural verification of frontend-produced schedule trees.
-
-Runs after lowering and checks the frontend-legal output contract:
-
-- every node type belongs to the closed frontend-legal set (in particular, no
-  ``StatementNode`` survives),
-- every memlet references a registered container,
-- parent links are consistent,
-- callback nodes reference registered containers and carry a reason.
+Verification of schedule trees that the frontend creates.
 """
+
+from collections.abc import Iterator
+from collections.abc import Set as AbstractSet
 
 from dace.frontend.python.nextgen.common import TreeVerificationError
 from dace.frontend.python.nextgen.lowering.emitter import FRONTEND_LEGAL_NODES
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
+#: Names that generated code defines in every program
+BUILTIN_NAMES = frozenset({"True", "False", "None", "NULL", "nullptr", "math", "dace", "numpy", "np", "__state"})
 
-def verify_tree(root: tn.ScheduleTreeRoot) -> None:
+
+def verify_tree(root: tn.ScheduleTreeRoot, external_names: AbstractSet[str] = frozenset()) -> None:
     """
-    Verify the frontend output contract of a schedule tree.
+    Checks that a schedule tree follows the output contract of the frontend:
 
-    :raises TreeVerificationError: On any violation. Violations indicate
-        frontend bugs, not user errors.
+    - all nodes have a type that the frontend may emit, and the right parent;
+    - memlets, copies, calls and callbacks refer to containers of the tree;
+    - every name in a condition, loop, map range, memlet subset or tasklet is defined;
+    - callbacks have a reason.
+
+    :param root: The tree to check.
+    :param external_names: Other names that code in the tree may use.
+    :raises TreeVerificationError: If the tree does not follow the contract. This is a bug in the frontend, rather than
+                                   an error in the program.
     """
     problems: list[str] = []
+    names = BUILTIN_NAMES | external_names | root.symbols.keys() | root.constants.keys() | root.callback_mapping.keys()
+    tree_nodes = list(root.preorder_traversal())
+    for node in tree_nodes:
+        names |= _defined_names(node)
 
-    def _known_container(name: str) -> bool:
-        # The repository is a NestedDict: dotted structure-member paths
-        # (``tracers.data``) resolve through the registered base Structure.
-        return name in root.containers
+    for node in tree_nodes:
+        where = type(node).__name__
+        if node is not root and type(node) not in FRONTEND_LEGAL_NODES:
+            problems.append(f"{where}: the frontend may not emit nodes of this type")
+        if isinstance(node, tn.ScheduleTreeScope):
+            problems.extend(
+                f"{type(child).__name__}: inconsistent parent" for child in node.children if child.parent is not node
+            )
+        if isinstance(node, tn.PythonCallbackNode) and not node.reason:
+            problems.append(f"{where}: no reason for the callback")
+        problems.extend(
+            f'{where}: "{name}" is not a container'
+            for name in _accessed_containers(node)
+            if name not in root.containers
+        )
+        problems.extend(
+            f'{where}: "{name}" is not defined'
+            for name in sorted(_used_names(node) - names)
+            if name not in root.containers
+        )
 
-    def _check_memlet(memlet, where: str) -> None:
-        if memlet is None:
-            return
-        if not _known_container(memlet.data):
-            problems.append(f'{where}: memlet references unknown container "{memlet.data}"')
-
-    def _walk(scope: tn.ScheduleTreeScope) -> None:
-        for child in scope.children:
-            if child.parent is not scope:
-                problems.append(f"{type(child).__name__}: inconsistent parent link")
-            if type(child) not in FRONTEND_LEGAL_NODES:
-                problems.append(f"Illegal node type in frontend output: {type(child).__name__}")
-            where = type(child).__name__
-            if isinstance(child, tn.TaskletNode):
-                for memlet in list(child.in_memlets.values()) + list(child.out_memlets.values()):
-                    _check_memlet(memlet, where)
-            elif isinstance(child, tn.CopyNode):
-                _check_memlet(child.memlet, where)
-                if not _known_container(child.target):
-                    problems.append(f'{where}: copy target "{child.target}" is not a registered container')
-            elif isinstance(child, (tn.ViewNode, tn.RefSetNode)):
-                _check_memlet(child.memlet, where)
-                if not _known_container(child.target):
-                    problems.append(f'{where}: target "{child.target}" is not a registered container')
-            elif isinstance(child, tn.DynScopeCopyNode):
-                # The target of a dynamic map-range copy is a symbol (fed
-                # into a map's range), not a data container.
-                _check_memlet(child.memlet, where)
-                if child.target not in root.symbols:
-                    problems.append(f'{where}: target "{child.target}" is not a registered symbol')
-            elif isinstance(child, tn.PythonCallbackNode):
-                if not child.reason:
-                    problems.append(f"{where}: callback node without a reason")
-                problems.extend(
-                    f'{where}: callback references unknown name "{name}"'
-                    for name in (*child.input_names, *child.output_names)
-                    if name not in root.containers and name not in root.symbols
-                )
-            elif isinstance(child, tn.ReplacementCallNode):
-                if not child.qualname:
-                    problems.append(f"{where}: replacement call without a qualified name")
-                problems.extend(
-                    f'{where}: target "{name}" is not a registered container'
-                    for name in child.targets
-                    if not _known_container(name)
-                )
-                problems.extend(
-                    f'{where}: replacement call references unknown container "{name}"'
-                    for name in child.data_arguments
-                    if not _known_container(name)
-                )
-                if (
-                    child.receiver is not None
-                    and child.receiver_object is None
-                    and child.receiver not in child.data_arguments
-                ):
-                    # An OBJECT receiver names a closure object rather than a
-                    # container, so it is deliberately absent from the data
-                    # arguments (see ``ReplacementCallNode.receiver_object``).
-                    problems.append(
-                        f'{where}: replacement receiver "{child.receiver}" is not a registered data argument'
-                    )
-            elif isinstance(child, tn.ReturnNode):
-                problems.extend(
-                    f'{where}: return references unknown container "{name}"'
-                    for name in child.values
-                    if name not in root.containers
-                )
-            if isinstance(child, tn.ScheduleTreeScope):
-                _walk(child)
-
-    _walk(root)
     if problems:
-        raise TreeVerificationError("Schedule tree verification failed (frontend bug):\n" + "\n".join(problems))
+        raise TreeVerificationError(
+            "The Python frontend created an invalid schedule tree. This is a bug, please report it:\n"
+            + "\n".join(problems)
+        )
+
+
+def _memlets(node: tn.ScheduleTreeNode) -> Iterator[Memlet]:
+    for memlet in (*node.own_input_memlets, *node.own_output_memlets):
+        if memlet is not None and not memlet.is_empty():
+            yield memlet
+
+
+def _accessed_containers(node: tn.ScheduleTreeNode) -> list[str]:
+    """The names of the containers that a node (without its children) reads and writes."""
+    if isinstance(node, tn.SDFGCallNode):  # Arguments can also be expressions
+        return node.return_targets
+    if isinstance(node, tn.ContainerAccessNode):
+        return node.read_containers + node.written_containers
+    result = [memlet.data for memlet in _memlets(node)]
+    if isinstance(node, (tn.CopyNode, tn.ViewNode, tn.RefSetNode)):
+        result.append(node.target)
+    return result
+
+
+def _defined_names(node: tn.ScheduleTreeNode) -> set[str]:
+    """The names of the symbols that a node defines."""
+    if isinstance(node, (tn.AssignNode, tn.DynScopeCopyNode)):
+        return {node.assigned_name}
+    if isinstance(node, tn.LoopScope) and node.loop.loop_variable:
+        return {node.loop.loop_variable}
+    if isinstance(node, tn.MapScope):
+        return set(node.node.map.params)
+    if isinstance(node, tn.ConsumeScope):
+        return {node.node.consume.pe_index}
+    return set()
+
+
+def _used_names(node: tn.ScheduleTreeNode) -> set[str]:
+    """The names that the expressions of a node (without its children) use."""
+    result: set[str] = set()
+    for code in node.own_code_blocks:
+        result |= code.get_free_symbols()
+    for memlet in _memlets(node):
+        result |= memlet.free_symbols
+    if isinstance(node, tn.TaskletNode):
+        result |= node.node.free_symbols - node.in_memlets.keys() - node.out_memlets.keys()
+    elif isinstance(node, tn.MapScope):
+        result |= {str(symbol) for symbol in node.node.map.range.free_symbols}
+    elif isinstance(node, tn.PythonCallbackNode):
+        result |= set(node.symbol_names)
+    elif isinstance(node, tn.SDFGCallNode):
+        for argument in node.call.arguments.values():
+            result |= CodeBlock(argument).get_free_symbols()
+    return result

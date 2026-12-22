@@ -9,13 +9,11 @@ container in the repository.
 """
 
 import ast
-from numbers import Number
 
 import numpy
 
-from dace import data, dtypes, subsets, symbolic
+from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics import values
@@ -84,31 +82,13 @@ def fold_descriptor_properties(value: ast.expr, state: LoweringState) -> ast.exp
     value is a typeclass rather than a number.
     """
 
-    def folded(node: ast.expr) -> ast.expr | None:
-        try:
-            inferred = state.inference.infer(node)
-        except UnsupportedFeatureError:
-            return None
-        if inferred.kind == "symbolic":
-            try:
-                # ``symstr`` spells the value in Python surface syntax; ``str`` would
-                # emit sympy's own ``__int_floor(a, b)`` for an ``a // b``.
-                replacement = ast.parse(symbolic.symstr(inferred.value), mode="eval").body
-            except SyntaxError:
-                return None
-        elif inferred.kind == "constant" and isinstance(inferred.value, Number):
-            replacement = ast.Constant(value=inferred.value)
-        else:
-            return None
-        return ast.fix_missing_locations(ast.copy_location(replacement, node))
-
     class _Folder(ast.NodeTransformer):
         def visit_Attribute(self, attribute_node: ast.Attribute) -> ast.AST:
-            return folded(attribute_node) or self.generic_visit(attribute_node)
+            return state.inference.compile_time_expression(attribute_node) or self.generic_visit(attribute_node)
 
         def visit_Subscript(self, subscript_node: ast.Subscript) -> ast.AST:
             if isinstance(subscript_node.value, ast.Attribute):
-                replacement = folded(subscript_node)
+                replacement = state.inference.compile_time_expression(subscript_node)
                 if replacement is not None:
                     return replacement
             return self.generic_visit(subscript_node)

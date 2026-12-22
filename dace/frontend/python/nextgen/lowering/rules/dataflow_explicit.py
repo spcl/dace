@@ -166,6 +166,7 @@ def lower_explicit_tasklet(
     )
     if statement.side_effects is not None:
         tasklet.side_effects = statement.side_effects
+    state.context.tasklet_names |= tasklet.free_symbols
     state.emitter.emit(tn.TaskletNode(node=tasklet, in_memlets=in_memlets, out_memlets=out_memlets))
 
 

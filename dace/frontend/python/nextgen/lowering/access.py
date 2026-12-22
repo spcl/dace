@@ -735,23 +735,30 @@ def index_elements(slice_node: ast.expr) -> list[ast.expr]:
 def resolve_symbol_names(node: ast.expr, state: LoweringState) -> ast.expr:
     """
     Return a copy of an expression with source-level names replaced by their
-    repository names, so emitted code blocks reference tree containers and
-    symbols directly.
+    repository names or compile-time values, so emitted code blocks reference
+    tree containers and symbols directly.
     """
-    result = astutils.copy_tree(node)
 
-    class _Renamer(ast.NodeTransformer):
-        def visit_Name(self, name_node: ast.Name) -> ast.Name:
+    class _Resolver(ast.NodeTransformer):
+        def visit_Name(self, name_node: ast.Name) -> ast.expr:
             binding = state.context.resolve(name_node.id)
             if binding is not None and binding.kind == "container":
                 name_node.id = binding.container
-            elif binding is not None and binding.kind == "symbol":
-                # A symbol's repository name may differ from the source name
-                # (see ``ProgramContext.bind_symbol``).
-                name_node.id = state.context.symbol_of(name_node.id).name
-            return name_node
+                return name_node
+            if binding is not None and binding.kind == "static":
+                elements = [
+                    self.visit(astutils.copy_tree(e)) for e in state.context.static_values[name_node.id].elements
+                ]
+                return ast.copy_location(ast.Tuple(elts=elements, ctx=ast.Load()), name_node)
+            return state.inference.compile_time_expression(name_node) or name_node
 
-    return ast.fix_missing_locations(_Renamer().visit(result))
+        def visit_Attribute(self, attribute_node: ast.Attribute) -> ast.expr:
+            return state.inference.compile_time_expression(attribute_node) or self.generic_visit(attribute_node)
+
+        def visit_Subscript(self, subscript_node: ast.Subscript) -> ast.expr:
+            return state.inference.compile_time_expression(subscript_node) or self.generic_visit(subscript_node)
+
+    return ast.fix_missing_locations(_Resolver().visit(astutils.copy_tree(node)))
 
 
 def resolve_condition_names(node: ast.expr, state: LoweringState) -> ast.expr:
@@ -776,8 +783,28 @@ def resolve_condition_names(node: ast.expr, state: LoweringState) -> ast.expr:
     :return: A copy of the expression with repository names substituted.
     """
     result = resolve_symbol_names(node, state)
+    if not any(isinstance(child, (ast.Name, ast.Call)) for child in ast.walk(result)):
+        try:
+            return ast.copy_location(ast.Constant(value=bool(astutils.evalnode(result, {}))), node)
+        except (SyntaxError, ValueError):
+            pass  # Not known at compile time
 
     class _Dereferencer(ast.NodeTransformer):
+        def visit_Compare(self, compare: ast.Compare) -> ast.AST:
+            """Replaces ``x in (a, b)`` with ``x == a or x == b``."""
+            self.generic_visit(compare)
+            if len(compare.ops) != 1 or not isinstance(compare.ops[0], (ast.In, ast.NotIn)):
+                return compare
+            elements = compare.comparators[0]
+            if not isinstance(elements, ast.Tuple) or not elements.elts:
+                return compare
+            is_in = isinstance(compare.ops[0], ast.In)
+            tests = [
+                ast.Compare(left=compare.left, ops=[ast.Eq() if is_in else ast.NotEq()], comparators=[element])
+                for element in elements.elts
+            ]
+            return tests[0] if len(tests) == 1 else ast.BoolOp(op=ast.Or() if is_in else ast.And(), values=tests)
+
         def visit_Subscript(self, subscript_node: ast.Subscript) -> ast.AST:
             # Only the index expression can hold a bare name to dereference;
             # the value slot is already an element access.
@@ -828,21 +855,34 @@ def substitute_data_operands(
                 access = resolve_access(subscript_node, state)
                 if access is not None:
                     return self._connector_for(subscript_node, access)
-            return self.generic_visit(subscript_node)
+            return state.inference.compile_time_expression(subscript_node) or self.generic_visit(subscript_node)
 
         def visit_Attribute(self, attribute_node: ast.Attribute) -> ast.AST:
             if isinstance(attribute_node.ctx, ast.Load):
                 access = resolve_access(attribute_node, state)
                 if access is not None:
                     return self._connector_for(attribute_node, access)
-            return self.generic_visit(attribute_node)
+            return state.inference.compile_time_expression(attribute_node) or self.generic_visit(attribute_node)
 
         def visit_Name(self, name_node: ast.Name) -> ast.AST:
             if isinstance(name_node.ctx, ast.Load):
                 access = resolve_access(name_node, state)
                 if access is not None:
                     return self._connector_for(name_node, access)
-            return name_node
+            value = state.inference.compile_time_expression(name_node)
+            if value is None and name_node.id not in state.context.symbols:
+                raise UnsupportedFeatureError(
+                    f'Generated code cannot use the value of "{name_node.id}"',
+                    state.context.filename,
+                    name_node,
+                    category="compile-time-value",
+                )
+            return value or name_node
+
+        def visit_Call(self, call: ast.Call) -> ast.AST:
+            call.args = [self.visit(argument) for argument in call.args]
+            call.keywords = [self.visit(keyword) for keyword in call.keywords]
+            return call
 
         def _indirect_subscript(self, node: ast.Subscript) -> ast.AST:
             base_access = resolve_access(node.value, state)

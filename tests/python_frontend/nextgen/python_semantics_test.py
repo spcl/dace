@@ -15,7 +15,9 @@ import pytest
 
 import dace
 from dace.frontend.python import nextgen
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.common import TreeVerificationError, UnsupportedFeatureError
+from dace.frontend.python.nextgen.verify import verify_tree
+from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 Vector = dace.float64[4]
@@ -245,6 +247,51 @@ def test_size_that_depends_on_a_loop():
     _check(program, _vector())
 
 
+def test_compile_time_values():
+
+    def program(a: Vector, b: dace.float64[3, 5]):
+        length = len(a)
+        rows, columns = b.shape
+        shape = b.shape
+        name = "abc"
+        a[0] = a[1] / length + len(b) + round(2.6)
+        a[1] = rows * columns + shape[1]
+        if len(a) > 3 and b.shape == (3, 5):
+            a[2] = 100
+        if name == "abc":
+            a[3] = 200
+        return length
+
+    _check(program, _vector(), np.ones((3, 5)))
+
+
+def test_membership_in_condition():
+
+    def program(a: Vector):
+        for i in range(4):
+            if a[i] in (1, 3):
+                a[i] = 10
+            elif a[i] not in (2, 5):
+                a[i] = 20
+
+    _check(program, _vector())
+
+
+def test_undefined_name_in_tree():
+    """A tree with a name that nothing defines is an error in the frontend, not in the C++ compiler."""
+
+    def program(a: Vector):
+        a[0] = 1
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        tree = nextgen.parse_program(dace.program(program))
+    tasklet = next(node for node in tree.preorder_traversal() if isinstance(node, tn.TaskletNode))
+    tasklet.node.code = CodeBlock(f"{next(iter(tasklet.out_memlets))} = missing")
+    with pytest.raises(TreeVerificationError, match='"missing" is not defined'):
+        verify_tree(tree)
+
+
 def test_nodes_report_accesses_and_side_effects():
     """Passes on schedule trees must not move or remove calls to Python."""
 
@@ -272,4 +319,7 @@ if __name__ == "__main__":
     test_fstring()
     test_object_from_inlined_function()
     test_size_that_depends_on_a_loop()
+    test_compile_time_values()
+    test_membership_in_condition()
+    test_undefined_name_in_tree()
     test_nodes_report_accesses_and_side_effects()

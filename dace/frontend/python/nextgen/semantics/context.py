@@ -338,6 +338,9 @@ class ProgramContext:
         #: (``data_sourced_scalar_names``); an index over one has nothing to fold.
         self.data_sourced_scalar_names: set[str] = set()
 
+        #: Names in explicit tasklets, which may refer to constants that are added to the SDFG later on
+        self.tasklet_names: set[str] = set()
+
         #: Source-level names whose compile-time value may be recorded in
         #: :attr:`symbolic_scalar_values`, for the body currently being lowered
         #: (see :func:`foldable_scalar_names`).

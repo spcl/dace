@@ -18,7 +18,12 @@ data (the ANF pass guarantees element expressions are pre-flattened).
 import ast
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
+import numpy
+import sympy
+
+from dace import dtypes, symbolic
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 
 
@@ -117,3 +122,24 @@ def fold_binop(
     raise UnsupportedFeatureError(
         f"Unsupported operation on a Python sequence: {type(node.op).__name__}", node=node, category="static-sequence"
     )
+
+
+def value_expression(value: Any) -> ast.expr | None:
+    """
+    Creates an expression for a compile-time value.
+
+    :param value: The value.
+    :return: An expression that generated code can use, or None if there is none for this type of value.
+    """
+    if isinstance(value, numpy.generic):
+        dtype = dtypes.dtype_to_typeclass(type(value)).to_string()
+        return ast.parse(f"dace.{dtype}({value.item()!r})", mode="eval").body
+    if isinstance(value, (str, int, float, complex)):
+        return ast.Constant(value=value)
+    if isinstance(value, (tuple, list)):
+        elements = [value_expression(element) for element in value]
+        return None if None in elements else ast.Tuple(elts=elements, ctx=ast.Load())
+    if symbolic.issymbolic(value) or isinstance(value, sympy.Basic):
+        # ``str`` would print internal functions, such as ``__int_floor(a, b)`` instead of ``a // b``
+        return ast.parse(symbolic.symstr(value), mode="eval").body
+    return None
