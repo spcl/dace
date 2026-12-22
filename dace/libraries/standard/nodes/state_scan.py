@@ -685,8 +685,9 @@ def pays_on_team(node: "StateScan", redone: bool, tables: bool = False) -> str:
 
     The scan alone is two: a GF(2) scan runs every iteration twice, and a speculative run costs a second step in its
     range check and the state it stores. ``redone``: the loop's other work needs the step again, which is a third.
-    ``tables``: the speculation fails, and the table form adds a run from each of the ``count`` states."""
-    work = f"{3 if redone else 2}" + (f" - ({text(node.count)}) - 1" if tables else "")
+    ``tables``: the speculation fails after ``count + 1`` rounds and the table form runs from each state, up to
+    ``2 * (count + 1)`` runs more of two steps each."""
+    work = f"{3 if redone else 2}" + (f" - 4 * ({text(node.count)} + 1)" if tables else "")
     threads = symbolic.NUM_THREADS_SYMBOL
     span = text(node.end - node.begin)
     return f"({threads} - {work}) * ({span}) > {threads} * {TEAM_OVERHEAD_STEPS}"

@@ -64,13 +64,13 @@ def test_a_loop_runs_its_scan_only_on_more_threads_than_the_scan_does_steps(prog
     assert not scans_at(choice, threads=16, length=1000)
 
 
-# Reproducer: a counter modulo 16 on 16 threads took 1.15 times the loop's time: a speculation that never meets, then the
-# step once more
+# Reproducer: counters modulo 16 and 4 on 16 threads took 1.21 and 1.10 times the loop's time: a speculation that never
+# meets, then the step once more or the tables
 def test_a_table_that_permutes_the_states_is_scanned_only_on_more_threads_than_its_tables_take_steps():
     choice, _ = versioned(dfa)
 
-    # 4 states: four runs for the tables, one that records the states, a range check and the counts after the scan
-    assert [scans_at(choice, threads, 10**8, merges=0) for threads in (4, 8, 9)] == [False, False, True]
+    # 4 states: five rounds and five runs for the tables at two steps each, and the three steps of any scan
+    assert [scans_at(choice, threads, 10**8, merges=0) for threads in (4, 23, 24)] == [False, False, True]
 
 
 @pytest.mark.parametrize(("columns", "merges"), [("counter", False), ("one_merging", True), ("all_merging", True)])
