@@ -101,6 +101,7 @@ def _collect_warm_tasks(
     state = SimpleNamespace(context=context, inference=InferenceService(context))
     tasks: list[tuple[Hashable, Callable[[], CalleeParse]]] = []
     seen: set[Hashable] = set()
+    repositories = [(names, set(names)) for names in (context.containers, context.symbols)]
     for call, callee in _dace_program_calls(body, context):
         if id(callee.f) in visited:
             continue
@@ -128,6 +129,10 @@ def _collect_warm_tasks(
                 ),
             )
         )
+    # Arguments with another shape have added views, which lowering adds again
+    for repository, previous in repositories:
+        for name in repository.keys() - previous:
+            del repository[name]
     return tasks
 
 
