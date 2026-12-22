@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``MaskedCopyLibraryNode`` loads and stores a tile under a mask, and refuses what it cannot copy."""
 
 import numpy as np
@@ -264,6 +265,20 @@ def test_a_copy_within_one_storage_reads_its_direction_off_the_transient_tile(
     assert is_load(sdfg.arrays["S"], sdfg.arrays["D"], "c") is loads
 
 
+# Reproducer: 'no masked copy from GPU_Shared to Default', a block tile stored before its array has a storage
+@pytest.mark.parametrize("source_transient,destination_transient,loads", [(False, True, True), (True, False, False)])
+@pytest.mark.parametrize("shared_source", [False, True])
+def test_a_copy_beside_shared_memory_reads_its_direction_off_the_transient_tile(
+    shared_source, source_transient, destination_transient, loads
+):
+    from dace.libraries.tileops.nodes.masked_copy import is_load
+
+    storages = (Storage.GPU_Shared, Storage.Default) if shared_source else (Storage.Default, Storage.GPU_Shared)
+    node, state, sdfg = wired_copy(*storages, source_transient, destination_transient)
+    node.validate(sdfg, state)
+    assert is_load(sdfg.arrays["S"], sdfg.arrays["D"], "c") is loads
+
+
 @pytest.mark.parametrize("storage", [Storage.Default, Storage.Register])
 @pytest.mark.parametrize("source_transient,destination_transient", [(False, False), (True, True)])
 def test_a_copy_within_one_storage_with_no_single_tile_is_refused_not_guessed(
@@ -315,6 +330,9 @@ if __name__ == "__main__":
             )
     for tile_window in ("contiguous", "strided"):
         test_a_masked_load_equals_the_tile_load_it_replaces(tile_window)
+    for from_shared in (False, True):
+        test_a_copy_beside_shared_memory_reads_its_direction_off_the_transient_tile(from_shared, False, True, True)
+        test_a_copy_beside_shared_memory_reads_its_direction_off_the_transient_tile(from_shared, True, False, False)
     test_a_masked_load_reads_a_lane_only_where_the_mask_is_on()
     test_a_masked_load_calls_the_tile_function_with_the_stride_of_its_window()
     for tile_masked in (False, True):

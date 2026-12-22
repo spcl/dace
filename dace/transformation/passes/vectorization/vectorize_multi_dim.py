@@ -144,7 +144,6 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     NO_VECTORIZE_MARKER,
     innermost_enclosing_map_label,
     is_gpu_resident_map,
-    mark_maps_no_vectorize,
     tile_widths_state,
 )
 from dace.transformation.passes.vectorization.utils.mask_scaffold import thread_symbols_into_nsdfg
@@ -433,27 +432,30 @@ class RunExpandNestedSDFGInputs(ppl.Pass):
         return bound
 
 
-def refuse_or_leave_scalar(sdfg: dace.SDFG, violations: list[tuple[str, tuple[str, ...]]], what: str) -> None:
+def refuse_or_leave_scalar(sdfg: dace.SDFG, violations: list[tuple[str, dace.nodes.Map | None]], what: str) -> None:
     """Decide a read-only gate's verdict before any tile pass mutates.
 
-    Violations confined to named maps leave exactly those maps scalar (marked in place, warned). A violation no map
-    holds cannot be confined, so the kernel is refused.
+    Violations inside maps leave exactly those maps scalar (marked in place, warned), never another map of the same
+    label: lowered loops share one. A violation no map holds cannot be confined, so the kernel is refused.
 
     :param sdfg: the SDFG the gate inspected.
-    :param violations: ``(message, map labels)`` per violation, those in already-marked maps included.
+    :param violations: ``(message, map)`` per violation, those in already-marked maps included.
     :param what: the gate's description of a violation.
-    :raises VectorizeUnsupported: when a violation names no map.
+    :raises VectorizeUnsupported: when a violation is in no map.
     """
     active = [
-        (message, labels)
-        for message, labels in violations
-        if not labels or not all(label.endswith(NO_VECTORIZE_MARKER) for label in labels)
+        (message, refused)
+        for message, refused in violations
+        if refused is None or not refused.label.endswith(NO_VECTORIZE_MARKER)
     ]
     if not active:
         return None
-    if any(not labels for _, labels in active):
+    maps = {id(refused): refused for _, refused in active if refused is not None}
+    if any(refused is None for _, refused in active):
         raise VectorizeUnsupported(f"{what}: {active[0][0]}")
-    marked = mark_maps_no_vectorize(sdfg, tuple(OrderedSet(label for _, labels in active for label in labels)))
+    marked = {refused.label for refused in maps.values()}
+    for refused in maps.values():
+        refused.label += NO_VECTORIZE_MARKER
     warnings.warn(
         f"VectorizeMultiDim: leaving map(s) {sorted(marked)} of {sdfg.name!r} un-tiled and tiling the rest: "
         f"{what}: {active[0][0]}"
@@ -524,17 +526,14 @@ class AssertNoUnsplattableAccesses(ppl.Pass):
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
         violations = [
-            (message, (label,))
-            for message, label in (
-                *jointly_indexed_violations(sdfg, self.widths),
-                *nested_gather_violations(sdfg, self.widths),
-                *pair_gather_violations(sdfg, self.widths),
-                *lane_id_const_assign_violations(sdfg, self.widths),
-                *invariant_reduction_addend_violations(sdfg, self.widths),
-                *unfoldable_reduction_violations(sdfg, self.widths),
-                *unlowerable_indexed_read_violations(sdfg, self.widths),
-                *lane_varying_guard_violations(sdfg, self.widths),
-            )
+            *jointly_indexed_violations(sdfg, self.widths),
+            *nested_gather_violations(sdfg, self.widths),
+            *pair_gather_violations(sdfg, self.widths),
+            *lane_id_const_assign_violations(sdfg, self.widths),
+            *invariant_reduction_addend_violations(sdfg, self.widths),
+            *unfoldable_reduction_violations(sdfg, self.widths),
+            *unlowerable_indexed_read_violations(sdfg, self.widths),
+            *lane_varying_guard_violations(sdfg, self.widths),
         ]
         return refuse_or_leave_scalar(sdfg, violations, "an access the tile cannot express")
 
@@ -556,8 +555,7 @@ class AssertNoBodyWCR(ppl.Pass):
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
         # A loose WCR sits in one map's body: refuse that map and tile the rest. Only a violation outside every map
         # refuses the kernel.
-        violations = [(message, (label,)) for message, label in map_body_wcr_violations(sdfg)]
-        violations += list(nested_sdfg_wcr_violations(sdfg))
+        violations = [*map_body_wcr_violations(sdfg), *nested_sdfg_wcr_violations(sdfg)]
         return refuse_or_leave_scalar(sdfg, violations, "loose WCR in the region to be tiled")
 
 

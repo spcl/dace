@@ -1096,7 +1096,7 @@ class ScalarToSymbolPromotion(passes.Pass):
 
         # Step 5: Data descriptor management
         new_local_symbols: set[str] = set()
-        for scalar in to_promote:
+        for scalar in [name for name in sdfg.arrays if name in to_promote]:
             desc = sdfg.arrays[scalar]
             # A scalar argument its caller declared nonnegative carries that fact on as a symbol
             declared = sdfg.parent_sdfg is None and any(fact.is_nonnegative() for fact in sdfg.premises(scalar))
