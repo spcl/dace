@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterator
@@ -374,10 +375,12 @@ def _determine_schedule_from_storage(state: SDFGState, node: nodes.Node) -> dtyp
         )
     else:
         # A library node's ``host_connectors`` are the ones its expansion writes from host code even
-        # when the rest of it runs on the device -- ArgReduce's CUB call answers into host scalars.
-        # Their storage says nothing about where the node runs, and counting it makes every such
-        # node read as conflicted, so a CUDA ArgReduce could not be compiled at all.
-        host = node.host_connectors if isinstance(node, nodes.LibraryNode) else frozenset()
+        # when the rest of it runs on the device -- ArgReduce's CUB call answers into host scalars --
+        # and its ``host_or_device_connectors`` are read from either memory. Their storage says nothing
+        # about where the node runs, and counting it makes the node read as conflicted.
+        host = frozenset()
+        if isinstance(node, nodes.LibraryNode):
+            host = node.host_connectors | node.host_or_device_connectors
         memlets = {
             e.data.data
             for e in state.all_edges(node)

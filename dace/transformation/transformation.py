@@ -29,14 +29,17 @@ import warnings
 from collections.abc import Callable
 from typing import Any, Generic, TypeVar
 
+from dace import data as dt
 from dace import serialize, symbolic
-from dace.dtypes import ScheduleType
+from dace.dtypes import ScheduleType, StorageType
+from dace.memlet import Memlet
 from dace.properties import DictProperty, Property, SetProperty, make_properties
 from dace.sdfg import SDFG, SDFGState, dealias, infer_types, propagation
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes as nd
 from dace.sdfg import state as st
 from dace.sdfg import utils as sdutil
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import share_out_past_leading_small_axes
@@ -928,6 +931,10 @@ class ExpandTransformation(PatternTransformation):
             infer_types.set_default_schedule_and_storage_types(expansion.sdfg, [*enclosing, node.schedule], True)
             share_out_no_small_axis(expansion.sdfg)
 
+        if isinstance(expansion, nd.NestedSDFG) and isinstance(node, nd.LibraryNode):
+            if not is_devicelevel_gpu(sdfg, state, expansion):
+                load_kernel_operands(expansion.sdfg, node.host_or_device_connectors)
+
         type(self).postprocessing(sdfg, state, expansion)
 
     def to_json(self, parent=None) -> dict[str, Any]:
@@ -958,6 +965,33 @@ class ExpandTransformation(PatternTransformation):
             ret, json_obj, context=context, ignore_properties={"transformation", "type", "classpath"}
         )
         return ret
+
+
+def load_kernel_operands(nsdfg: SDFG, connectors: frozenset[str]) -> None:
+    """Loads each host array on ``connectors`` (``LibraryNode.host_or_device_connectors``) that a GPU kernel of the
+    expansion ``nsdfg`` reads into a host scalar first: a kernel dereferences an array, and takes a scalar by value."""
+    for name in sorted(connectors):
+        desc = nsdfg.arrays.get(name)
+        if not isinstance(desc, dt.Array) or desc.storage == StorageType.GPU_Global:
+            continue
+        reads = [(state, node) for state in nsdfg.states() for node in state.data_nodes() if node.data == name]
+        if not any(
+            is_devicelevel_gpu(nsdfg, state, leaf.dst)
+            for state, node in reads
+            for edge in state.out_edges(node)
+            for leaf in state.memlet_tree(edge).leaves()
+        ):
+            continue
+        value, _ = nsdfg.add_scalar(f"{name}_value", desc.dtype, transient=True, find_new_name=True)
+        states = list(nsdfg.states())
+        load = nsdfg.add_state_before(nsdfg.start_block, f"{name}_load", is_start_block=True)
+        load.add_nedge(load.add_read(name), load.add_write(value), Memlet(f"{name}[0]"))
+        for state in states:
+            for edge in state.edges():
+                if edge.data.data == name:
+                    edge.data.data = value
+        for _, node in reads:
+            node.data = value
 
 
 @make_properties
