@@ -7,6 +7,7 @@ The containers, symbols and constants become part of the resulting schedule tree
 
 import ast
 import itertools
+import numbers
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -764,7 +765,7 @@ class ProgramContext:
             {
                 source_name: value
                 for source_name, value in self.constant_values.items()
-                if symbolic.issymbolic(value) or isinstance(value, int)
+                if symbolic.issymbolic(value) or isinstance(value, numbers.Integral)
             }
         )
         result.update({name: value for name, value in self.symbols.items() if name not in self.bindings})

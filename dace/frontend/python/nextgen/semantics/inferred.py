@@ -61,12 +61,15 @@ class Inferred:
     :param descriptor: The descriptor of ``'data'``.
     :param value: The value of ``'symbolic'``, ``'constant'`` and ``'static'``.
     :param descriptors: The descriptors of ``'data-tuple'``.
+    :param value_dtype: The type of ``'symbolic'`` if it is the result of an operator. An expression such as ``N / N``
+                        or ``N < 5`` does not contain its type.
     """
 
     kind: str
     descriptor: data.Data | None = None
     value: Any = None
     descriptors: tuple[data.Data, ...] | None = None
+    value_dtype: dtypes.typeclass | None = None
 
     @property
     def is_data(self) -> bool:
@@ -89,6 +92,8 @@ class Inferred:
     def dtype(self) -> dtypes.typeclass | None:
         if self.descriptor is not None:
             return self.descriptor.dtype
+        if self.value_dtype is not None:
+            return self.value_dtype
         if self.kind == "symbolic":
             try:
                 return symbolic.symtype(self.value)

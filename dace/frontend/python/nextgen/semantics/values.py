@@ -114,25 +114,25 @@ def fold_binop(
     )
 
 
-def fold_string_operation(node: ast.BinOp | ast.Compare, operands: list[Any]) -> Any:
+def evaluate_operator(node: ast.BinOp | ast.Compare, operands: list[Any]) -> Any:
     """
-    Evaluates an operator with strings, such as ``"a" + "b"`` or ``"a" in names``. Generated code cannot do so, as it
-    would use the addresses of the strings.
+    Evaluates an operator on values that are known at compile time, as Python does.
 
     :param node: The operation.
     :param operands: The values of the operands.
-    :raises UnsupportedFeatureError: If the operands do not support the operator.
+    :raises UnsupportedFeatureError: If Python raises an error, which the program then does when it runs.
     """
-    constants = [ast.Constant(value=operand) for operand in operands]
+    names = [f"operand{index}" for index in range(len(operands))]
+    expressions = [ast.Name(id=name, ctx=ast.Load()) for name in names]
     if isinstance(node, ast.BinOp):
-        operation = ast.BinOp(left=constants[0], op=node.op, right=constants[1])
+        operation = ast.BinOp(left=expressions[0], op=node.op, right=expressions[1])
     else:
-        operation = ast.Compare(left=constants[0], ops=node.ops, comparators=constants[1:])
-    expression = ast.fix_missing_locations(ast.Expression(operation))
+        operation = ast.Compare(left=expressions[0], ops=node.ops, comparators=expressions[1:])
+    code = compile(ast.fix_missing_locations(ast.Expression(operation)), "<operator>", "eval")
     try:
-        return eval(compile(expression, "<string operation>", "eval"), {"__builtins__": {}})
-    except (TypeError, ValueError) as error:
-        raise UnsupportedFeatureError(f"Unsupported operation on a string: {error}", node=node, category="string")
+        return eval(code, {"__builtins__": {}}, dict(zip(names, operands)))
+    except (TypeError, ValueError, ArithmeticError) as error:
+        raise UnsupportedFeatureError(f"Python cannot evaluate the operator: {error}", node=node, category="operator")
 
 
 def value_expression(value: Any) -> ast.expr | None:
@@ -144,8 +144,13 @@ def value_expression(value: Any) -> ast.expr | None:
     """
     if isinstance(value, numpy.generic):
         dtype = dtypes.dtype_to_typeclass(type(value)).to_string()
+        if isinstance(value, numpy.complexfloating):
+            return ast.parse(f"dace.{dtype}({value.real!s}, {value.imag!s})", mode="eval").body
         return ast.parse(f"dace.{dtype}({value.item()!r})", mode="eval").body
-    if isinstance(value, (str, int, float, complex)):
+    if isinstance(value, complex):
+        # Python prints this as a sum, which has operands of different types in generated code
+        return ast.parse(f"dace.complex128({value.real!r}, {value.imag!r})", mode="eval").body
+    if isinstance(value, (str, int, float)):
         return ast.Constant(value=value)
     if isinstance(value, (tuple, list)):
         elements = [value_expression(element) for element in value]

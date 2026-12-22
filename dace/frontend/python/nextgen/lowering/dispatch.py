@@ -72,6 +72,7 @@ def compute(
         return
     value = normalize.materialize_attribute_reads(value, state)
     value = normalize.materialize_process_grid_comparisons(value, state)
+    value = normalize.fold_constant_operators(value, state)
     value = normalize.fold_known_comparisons(value, state)
     value = normalize.fold_compile_time_boolops(value, state)
     value = static_values.materialize_operands(value, state)

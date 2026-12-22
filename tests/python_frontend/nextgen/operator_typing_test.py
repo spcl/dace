@@ -118,6 +118,29 @@ def test_a_bitwise_operator_rejects_floats():
         mask.to_schedule_tree()
 
 
+def test_complex_literals():
+    N = dace.symbol("N")
+
+    def program(result: dace.complex128[N], single: dace.complex64[2]):
+        result[0] = 2.0j * 3.5
+        result[1] = -2.0j * np.pi
+        result[2] = 1j + 1
+        result[3] = -(1 + 2j) / 3
+        result[4] = 2j * N
+        factor = -2.0j * np.pi
+        result[5] = factor / 3
+        single[:] = single * (1j + 1)
+
+    result, expected = np.zeros(6, np.complex128), np.zeros(6, np.complex128)
+    single, expected_single = np.full(2, 2, np.complex64), np.full(2, 2, np.complex64)
+    dace.program(program)(result, single)
+    factor = -2.0j * np.pi
+    expected[:] = [7.0j, factor, 1 + 1j, -(1 + 2j) / 3, 12j, factor / 3]
+    expected_single *= 1j + 1
+    assert np.allclose(result, expected)
+    assert np.array_equal(single, expected_single)
+
+
 if __name__ == "__main__":
     test_integer_true_division_is_float()
     test_a_ufunc_divides_the_same_way_as_the_operator()
@@ -126,3 +149,4 @@ if __name__ == "__main__":
     test_an_augmented_assignment_keeps_its_target()
     test_an_invalid_operand_type_is_reported_not_deferred()
     test_a_bitwise_operator_rejects_floats()
+    test_complex_literals()

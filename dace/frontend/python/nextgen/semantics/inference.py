@@ -82,7 +82,8 @@ class InferenceService:
                 except (KeyError, TypeError):
                     pass
             if operand.kind == "symbolic":
-                return Inferred(kind="symbolic", value=self._symbolic_expression(node))
+                expression = self._symbolic_expression(node)
+                return Inferred(kind="symbolic", value=expression, value_dtype=operand.value_dtype)
             return operand
         if isinstance(node, ast.Subscript):
             return self.accesses.infer_subscript(node)
@@ -179,7 +180,8 @@ class InferenceService:
                 # The value of a temporary is known if it is symbolic
                 symbolic_value = self.context.symbolic_scalar_values.get(binding.container)
                 if symbolic_value is not None:
-                    return Inferred(kind="symbolic", value=symbolic_value)
+                    dtype = self.context.containers[binding.container].dtype
+                    return Inferred(kind="symbolic", value=symbolic_value, value_dtype=dtype)
                 return Inferred(kind="data", descriptor=self.context.containers[binding.container])
             if binding.kind == "symbol":
                 return Inferred(kind="symbolic", value=self.context.symbol_of(node.id))
@@ -242,7 +244,7 @@ class InferenceService:
         The type of a result. Symbols have the type that the program declares, as the one in symbolic expressions may
         differ.
         """
-        if inferred.kind == "symbolic" or isinstance(inferred.value, sympy.Basic):
+        if inferred.value_dtype is None and (inferred.kind == "symbolic" or isinstance(inferred.value, sympy.Basic)):
             return self.symbolic_dtype(inferred.value)
         return inferred.dtype
 
@@ -302,6 +304,13 @@ class InferenceService:
             if isinstance(child, (ast.Subscript, ast.Attribute))
         }
         node = astutils.ReplaceNodes(subscripts).visit(node)
+        if not isinstance(node, ast.BoolOp):
+            # ``True`` is a number in Python, but not in symbolic expressions
+            constants = {id(child): child.value for child in ast.walk(node) if isinstance(child, ast.Constant)}
+            numbers_of_booleans = {
+                key: ast.Constant(value=int(value)) for key, value in constants.items() if isinstance(value, bool)
+            }
+            node = astutils.ReplaceNodes(numbers_of_booleans).visit(node)
         expr = symbolic_expression(node)
         if not hasattr(expr, "free_symbols"):
             return expr
@@ -357,25 +366,24 @@ class InferenceService:
         if any(op.is_pyobject for op in operands):
             return Inferred(kind="data", descriptor=data.Scalar(dtypes.pyobject()))
 
-        if not isinstance(node, ast.BoolOp) and any(isinstance(op.value, (str, bytes)) for op in operands):
-            if all(op.kind == "constant" for op in operands):
-                return Inferred(
-                    kind="constant", value=values.fold_string_operation(node, [op.value for op in operands])
-                )
-            if isinstance(node, ast.BinOp):
-                raise self.context.unsupported(
-                    f"Only Python can compute {astutils.unparse(node)}, which contains a string", node, "string"
-                )
+        if not isinstance(node, ast.BoolOp) and all(op.kind == "constant" for op in operands):
+            return Inferred(kind="constant", value=values.evaluate_operator(node, [op.value for op in operands]))
+        if isinstance(node, ast.BinOp) and any(isinstance(op.value, (str, bytes)) for op in operands):
+            raise self.context.unsupported(
+                f"Only Python can compute {astutils.unparse(node)}, which contains a string", node, "string"
+            )
 
-        boolean_result = isinstance(node, _BOOLEAN_OPS)
+        result_dtype = self._operation_dtype(node, operands)
         data_operands = [op for op in operands if op.is_data]
         if not data_operands:
             if isinstance(node, ast.BoolOp):
                 index = self._boolop_decider_index(node, operands)
                 if index is not None:
                     return operands[index]
-            # Purely symbolic/constant expression
-            return Inferred(kind="symbolic", value=self._symbolic_expression(node))
+            if not numpy.issubdtype(result_dtype.type, numpy.complexfloating):
+                return Inferred(kind="symbolic", value=self._symbolic_expression(node), value_dtype=result_dtype)
+            # Symbolic expressions represent real numbers
+            return Inferred(kind="data", descriptor=data.Scalar(result_dtype))
 
         # Operators that do not apply to each element, such as ``@``
         replacement = self.calls.resolve_replacement(node)
@@ -387,11 +395,6 @@ class InferenceService:
                 )
             return with_operand_storage(result, data_operands)
 
-        result_dtype = None
-        if isinstance(node, ast.BinOp) and not boolean_result:
-            result_dtype = self.binary_operation_dtype(node)
-        if result_dtype is None:
-            result_dtype = self._result_dtype(operands, boolean_result)
         shape: tuple[Any, ...] = ()
         for operand in data_operands:
             operand_shape = tuple(operand.descriptor.shape) if isinstance(operand.descriptor, data.Array) else ()
@@ -452,14 +455,15 @@ class InferenceService:
         """Whether an expression is the name of a Python number, which adopts the type of other operands."""
         return isinstance(expression, ast.Name) and expression.id in self.context.python_number_names
 
-    def binary_operand_values(self, node: ast.BinOp) -> list[Any] | None:
+    def binary_operand_values(self, node: ast.BinOp | ast.Compare) -> list[Any] | None:
         """
         The operands of a binary operator in the form that ``replacements.operators.result_type`` expects: descriptors
         for data, and values otherwise, since literals do not determine the type of the result. Returns None if there is
         another operand.
         """
         values: list[Any] = []
-        for expression, operand in ((node.left, self.infer(node.left)), (node.right, self.infer(node.right))):
+        right = node.right if isinstance(node, ast.BinOp) else node.comparators[0]
+        for expression, operand in ((node.left, self.infer(node.left)), (right, self.infer(right))):
             if operand.is_data and self.is_python_number(expression):
                 values.append(operand.descriptor.dtype.type(1).item())
             elif operand.is_data:
@@ -467,19 +471,23 @@ class InferenceService:
             elif operand.kind == "constant" and isinstance(operand.value, (numbers.Number, numpy.bool_)):
                 values.append(operand.value)
             elif operand.kind == "symbolic":
-                values.append(operand.value)
+                values.append(self.dtype_of(operand))
             else:
                 return None
         return values
 
-    def _result_dtype(self, operands: list[Inferred], boolean_result: bool) -> dtypes.typeclass:
+    def _operation_dtype(self, node: ast.expr, operands: list[Inferred]) -> dtypes.typeclass:
         """
-        The type of the result of an operator other than those that :meth:`binary_operation_dtype` supports.
+        The type of the result of an operator.
 
         As in NumPy 2 (NEP 50), literals adopt the type of the other operands, unless their kind is higher.
         """
-        if boolean_result:
+        if isinstance(node, _BOOLEAN_OPS):
             return dtypes.bool_
+        result = self.binary_operation_dtype(node)
+        if result is not None:
+            return result
+        # Operands that ``binary_operation_dtype`` does not support
         strong: list[dtypes.typeclass] = []
         weak_rank: int | None = None
         for operand in operands:

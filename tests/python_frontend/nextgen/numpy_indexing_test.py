@@ -579,6 +579,22 @@ def test_gather_and_scatter_on_a_two_dimensional_target():
     assert np.allclose(A, expected)
 
 
+def test_constant_expression_in_index():
+    def program(a: dace.float64[10], b: dace.float64[10]):
+        for i in range(10):
+            b[(3 - 3) + i] = a[10 - 1 - i]
+        for i in dace.map[0 : 10 - 1]:
+            b[i] += a[2 * 4 + 1 - i]
+
+    values = np.random.rand(10)
+    result, expected = np.zeros(10), np.zeros(10)
+    dace.program(program)(values, result)
+    for i in range(10):
+        expected[i] = values[9 - i]
+    expected[:9] += values[9:0:-1]
+    assert np.array_equal(result, expected)
+
+
 if __name__ == "__main__":
     test_slice_keeps_size_one_leading()
     test_slice_keeps_size_one_trailing()
@@ -624,3 +640,4 @@ if __name__ == "__main__":
     test_gather_and_scatter_with_overlapping_indices()
     test_gather_and_scatter_across_two_containers()
     test_gather_and_scatter_on_a_two_dimensional_target()
+    test_constant_expression_in_index()

@@ -18,6 +18,7 @@ from dace.frontend.python.nextgen.lowering import replacement_calls
 from dace.frontend.python.nextgen.lowering.access import DataAccess, promote_index_reads, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import advanced_indexing, elementwise
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
+from dace.frontend.python.nextgen.semantics import values
 from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, index_slots, substitute_slots
 from dace.memlet import Memlet
 from dace.sdfg import nodes
@@ -64,6 +65,18 @@ def fold_known_comparisons(node: ast.expr, state: LoweringState) -> ast.expr:
             return ast.copy_location(ast.Constant(value=inferred.value), compare_node)
 
     return ast.fix_missing_locations(_Folder().visit(astutils.copy_tree(node)))
+
+
+def fold_constant_operators(value: ast.expr, state: LoweringState) -> ast.expr:
+    """Replaces an operator by its result if that is known at compile time (``2 ** 3``)."""
+    if not isinstance(value, (ast.BinOp, ast.UnaryOp, ast.Compare)):
+        return value
+    try:
+        inferred = state.inference.infer(value)
+    except UnsupportedFeatureError:
+        return value
+    result = values.value_expression(inferred.value) if inferred.kind == "constant" else None
+    return value if result is None else ast.fix_missing_locations(ast.copy_location(result, value))
 
 
 def materialize_process_grid_comparisons(node: ast.expr, state: LoweringState) -> ast.expr:

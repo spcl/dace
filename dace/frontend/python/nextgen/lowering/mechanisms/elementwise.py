@@ -7,7 +7,9 @@ results or to a map with a tasklet for array results. Operands are broadcast as 
 import ast
 import re
 
-from dace import data, dtypes, subsets, symbolic
+import numpy
+
+from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
 from dace.frontend.python.common import InvalidProgram
 from dace.frontend.python.nextgen.lowering.access import (
@@ -19,7 +21,6 @@ from dace.frontend.python.nextgen.lowering.access import (
 from dace.frontend.python.nextgen.lowering.mechanisms import overlap
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.inferred import broadcast_shapes
-from dace.frontend.python.replacements.utils import sym_type
 from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -118,22 +119,37 @@ def operand_casts(operand_values: list, operator: str | None) -> list[str | None
 
 def _cast_operands(code: str, value: ast.expr, state: LoweringState) -> str:
     """
-    Applies :func:`operand_casts` to the tasklet code of a binary operator.
+    Applies :func:`operand_casts` to the tasklet code of a binary operator or comparison.
 
     Literals and symbols do not need a cast if C++ converts them itself, i.e., if another operand already has the type
     of the operation. This does not hold for ``std::complex``, which only supports operands of its own type, and for
     powers.
     """
-    if not isinstance(value, ast.BinOp):
+    if not isinstance(value, (ast.BinOp, ast.Compare)):
+        return code
+    # ``True`` is a number in Python, but not in symbolic expressions, which passes create from the code of tasklets
+    rewritten = ast.parse(code, mode="eval").body
+    booleans = {
+        id(node): ast.Constant(value=int(node.value))
+        for node in ast.walk(rewritten)
+        if isinstance(node, ast.Constant) and isinstance(node.value, bool)
+    }
+    rewritten = astutils.ReplaceNodes(booleans).visit(rewritten)
+    code = astutils.unparse(ast.fix_missing_locations(rewritten)) if booleans else code
+    if type(rewritten) is not type(value) or (isinstance(value, ast.Compare) and len(value.ops) != 1):
         return code
     operand_values = state.inference.binary_operand_values(value)
     if operand_values is None:
         return code
+    if isinstance(value, ast.Compare):
+        if not _comparison_needs_casts(operand_values, value, state):
+            return code
+        left_cast, right_cast = operand_casts(operand_values, "Add")  # To the common type of both operands
+        rewritten.left = _cast(rewritten.left, left_cast)
+        rewritten.comparators[0] = _cast(rewritten.comparators[0], right_cast)
+        return astutils.unparse(ast.fix_missing_locations(rewritten))
     casts = operand_casts(operand_values, type(value.op).__name__)
     if casts is None:
-        return code
-    rewritten = ast.parse(code, mode="eval").body
-    if not isinstance(rewritten, ast.BinOp):
         return code
     operation_dtype = state.inference.binary_operation_dtype(value)
     promotes = operation_dtype not in (dtypes.complex64, dtypes.complex128) and any(
@@ -142,11 +158,36 @@ def _cast_operands(code: str, value: ast.expr, state: LoweringState) -> str:
     # Cast each side as a whole: In an indirect read (``__in0[__in1]``), casting the names would cast the index as well
     for operand, side, cast in zip(operand_values, ("left", "right"), casts):
         is_inline = not isinstance(operand, data.Data) and not state.inference.is_python_number(getattr(value, side))
-        if cast is None or (promotes and is_inline and not isinstance(value.op, ast.Pow)):
+        if promotes and is_inline and not isinstance(value.op, ast.Pow):
             continue
-        function = ast.parse(cast, mode="eval").body
-        setattr(rewritten, side, ast.Call(func=function, args=[getattr(rewritten, side)], keywords=[]))
+        setattr(rewritten, side, _cast(getattr(rewritten, side), cast))
     return astutils.unparse(ast.fix_missing_locations(rewritten))
+
+
+def _cast(node: ast.expr, cast: str | None) -> ast.expr:
+    """Applies a cast to the code of an operand, unless there is none."""
+    return node if cast is None else ast.Call(func=ast.parse(cast, mode="eval").body, args=[node], keywords=[])
+
+
+def _comparison_needs_casts(operands: list, value: ast.Compare, state: LoweringState) -> bool:
+    """
+    Whether C++ compares operands differently than NumPy: complex numbers of different types cannot be compared, and
+    negative numbers become large unsigned numbers.
+
+    :raises UnsupportedFeatureError: If the operator orders complex numbers, which C++ does not support.
+    """
+    kinds = set()
+    for operand in operands:
+        dtype = operand.dtype if isinstance(operand, data.Data) else operand
+        if isinstance(dtype, dtypes.typeclass):
+            kinds.add(numpy.dtype(dtype.type).kind)
+        else:  # The value of a literal
+            kinds.add(
+                numpy.min_scalar_type(operand).kind if isinstance(operand, int) else numpy.asarray(operand).dtype.kind
+            )
+    if "c" in kinds and not isinstance(value.ops[0], (ast.Eq, ast.NotEq)):
+        raise state.context.unsupported("C++ cannot order complex numbers", value, "operator")
+    return "c" in kinds or {"i", "u"} <= kinds
 
 
 def _carries_dtype(operand, dtype: dtypes.typeclass | None) -> bool:
@@ -155,9 +196,7 @@ def _carries_dtype(operand, dtype: dtypes.typeclass | None) -> bool:
         return False
     if isinstance(operand, data.Data):
         return operand.dtype == dtype
-    if symbolic.issymbolic(operand):
-        return sym_type(operand) == dtype
-    return False
+    return operand == dtype  # The type of a symbolic operand
 
 
 def emit_ufunc(

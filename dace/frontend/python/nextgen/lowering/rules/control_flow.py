@@ -69,7 +69,7 @@ def lower_if(statement: ast.If, state: LoweringState) -> None:
         branch_scopes, branch_ends = _lower_if_chain(statement, condition, before, state)
         state.context.restore(before)
         merge_branches(before, branch_ends, branch_scopes, statement, state)
-        last = statement.body[-1]
+        last = statement.body[-1] if statement.body else None  # Ignored statements leave an empty body
         raises = isinstance(last, cpa.OpaqueStmt) and last.always_raises  # For example, an ``assert`` statement
         if raises or (branch_scopes[0].children and isinstance(branch_scopes[0].children[-1], _EXITS)):
             branch_facts.assume_false_from_here(condition, state)
