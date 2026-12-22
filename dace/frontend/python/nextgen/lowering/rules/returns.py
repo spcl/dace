@@ -21,7 +21,7 @@ from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.common import FrontendError
-from dace.frontend.python.nextgen.lowering import dispatch
+from dace.frontend.python.nextgen.lowering import dispatch, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access, resolve_symbol_names
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.memlet import Memlet
@@ -145,13 +145,7 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
     if isinstance(value, (ast.Name, ast.Subscript)):
         access = resolve_access(value, state)
     elif isinstance(value, ast.Attribute):
-        # Registry ATTRIBUTE-family reads (``return A.T``/``.real``/
-        # ``.imag``/``.flat``): ``resolve_access`` only resolves structure
-        # members for a bare attribute, so materialize through the same
-        # dedicated path ``rules.assign.lower_attribute_assign`` uses.
-        base = resolve_access(value.value, state)
-        if base is not None:
-            access = dispatch.resolve_attribute_data(base, value.attr, state)
+        access = resolve_access(value, state) or replacement_calls.read_attribute(value, state)
     if access is not None:
         # The returned container takes the access's NumPy result shape, so a
         # size-1 dimension the subscript asked for survives (``return A[0:1]``

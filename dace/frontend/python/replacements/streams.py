@@ -181,30 +181,3 @@ def _drain(state: SDFGState, stream: str, desc: data.Stream, name: str, destinat
         state.add_write(name),
         Memlet(data=stream, subset=subsets.Range.from_array(desc), other_subset=subsets.Range.from_array(destination)),
     )
-
-
-# -------------------------------------------------------------------- #
-#  Descriptor inference for streams (schedule-tree frontend)            #
-# -------------------------------------------------------------------- #
-
-from dace.frontend.common.op_repository import infers_method_descriptor  # noqa: E402
-
-
-@infers_method_descriptor("Stream", "push")
-def _infer_stream_push(self_desc: data.Data, value: Any = None, count: Any = None, **_kw):
-    del value, count
-    if not isinstance(self_desc, data.Stream):
-        return None
-    return ()
-
-
-@infers_method_descriptor("Stream", "pop")
-def _infer_stream_pop(self_desc: data.Data, count: Any = None, **_kw):
-    if not isinstance(self_desc, data.Stream):
-        return None
-    num_elements = count if count is not None else self_desc.buffer_size
-    if not isinstance(num_elements, (Number, sp.Basic)) and not symbolic.issymbolic(num_elements):
-        return None
-    if num_elements == 0:
-        return None
-    return data.Array(self_desc.dtype, [num_elements], transient=True)

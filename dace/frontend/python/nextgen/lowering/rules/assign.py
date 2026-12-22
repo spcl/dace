@@ -40,7 +40,7 @@ from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering import dispatch
+from dace.frontend.python.nextgen.lowering import dispatch, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indirect_index_reads,
@@ -337,14 +337,12 @@ def _lower_name_assign(
         _lower_reference_set(target.id, reference, value, inferred, statement, state)
         return
 
-    # Registry ATTRIBUTE-family reads (``b = A.T``/``.real``/``.imag``/
-    # ``.flat``) that need an actual data operation: tried before the
-    # generic Name/Attribute aliasing path below (which only recognizes
-    # structure members), the same placement principle as
-    # ``dispatch._lower_reshape_call`` being tried before generic call
-    # dispatch.
-    if isinstance(value, ast.Attribute) and dispatch.lower_attribute_assign(target, value, state):
-        return
+    # Attributes that contain data (``b = A.T``)
+    if isinstance(value, ast.Attribute):
+        access = replacement_calls.read_attribute(value, state)
+        if access is not None:
+            state.context.bind(target.id, access.container)
+            return
 
     if isinstance(value, (ast.Name, ast.Attribute)):
         source_access = resolve_access(value, state)
@@ -410,7 +408,8 @@ def _lower_name_assign(
             # A reversed traversal (``A[::-1]``) is not a view: the subset is
             # forward and the direction lives in the index expression, so it
             # has to go through the copying map below.
-            _lower_view_binding(target, access, state)
+            view = replacement_calls.create_view(target.id, access, state)
+            state.context.bind(target.id, view.container)
             return
 
     if _aliasing_required(statement):
@@ -878,40 +877,6 @@ def _lower_advanced_index_write(
     except UnsupportedFeatureError as reason:
         dispatch.fallback_to_callback(statement, state, reason)
         return True
-
-
-def _lower_view_binding(target: ast.Name, access: DataAccess, state: LoweringState) -> None:
-    """Bind a slice read as a view container with its NumPy result shape."""
-    shape = access.numpy_shape
-    strides = None
-    if isinstance(access.descriptor, data.Array):
-        if access.plan is None:
-            selected = [size != 1 for size in access.subset.size()]
-            strides = [
-                access.descriptor.strides[i] * step
-                for i, (keep, (_, _, step)) in enumerate(zip(selected, access.subset.ranges))
-                if keep
-            ]
-        else:
-            # Shape and strides come off the SAME layout, so a newaxis lands at
-            # the same position in both. A newaxis-inserted dimension has no
-            # corresponding source stride -- it only ever has one valid index
-            # (0), so any value is safe; 0 matches NumPy's own convention for a
-            # size-1 broadcast/newaxis axis.
-            per_axis = [stride * step for stride, (_, _, step) in zip(access.descriptor.strides, access.subset.ranges)]
-            strides = access.plan.place(per_axis, newaxis=0)
-    view_descriptor = data.ArrayView(access.descriptor.dtype, shape, strides=strides)
-    view_name = state.context.add_container(target.id, view_descriptor)
-    state.context.bind(target.id, view_name)
-    state.emitter.emit(
-        tn.ViewNode(
-            target=view_name,
-            source=access.container,
-            memlet=Memlet(data=access.container, subset=access.subset),
-            src_desc=access.descriptor,
-            view_desc=view_descriptor,
-        )
-    )
 
 
 @rule(ast.AnnAssign)

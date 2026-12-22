@@ -15,7 +15,7 @@ Also covered here: an opaque HANDLE one replacement produces and another
 consumes by name (``dace.comm.Subarray`` into ``dace.comm.Redistribute``).
 Those are Python-object-typed like a fallback result, but they are exactly
 what the next replacement takes, and the registry state they install
-(``sdfg.subarrays``) has to exist in the build-time viability trial too.
+has to exist when the frontend determines the type of the consumer's result.
 
 ``mpi4py`` is imported inside each test rather than at module scope: an
 environment can carry an ``mpi4py`` package whose ``MPI`` extension module is
@@ -133,10 +133,7 @@ def test_nonblocking_requests_through_a_communicator():
 @pytest.mark.mpi
 def test_replacement_handle_is_consumed_by_the_next_replacement():
     """``dace.comm.Subarray`` produces an opaque handle that
-    ``dace.comm.Redistribute`` takes by name. The build-time viability trial
-    replays the producer so its ``sdfg.subarrays`` entry exists, and the real
-    expansion releases the frontend's placeholder so the producer installs the
-    handle under the name the consumer looks up."""
+    ``dace.comm.Redistribute`` takes by name."""
 
     @dace.program
     def matrix_2d_2d(A: dace.int32[4 * P, 16]):

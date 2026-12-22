@@ -172,7 +172,7 @@ def test_pretyped_callback_target_stays_typed():
 
 def test_annotated_callback_target_typed():
     # Classic-parity: `y: dace.float64 = call(...)` types the callback result
-    # even when descriptor inference is unavailable.
+    # of an unknown function.
 
     def read_box(box):
         return box["value"]

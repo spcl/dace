@@ -91,6 +91,64 @@ def infer_array_creation_descriptor(
     return descriptor
 
 
+def _dynamic_literal_scalar_dtype(
+    obj: Any, arrays: Mapping[str, data.Data], symbols: Mapping[str, Any]
+) -> dtypes.typeclass | None:
+    if isinstance(obj, np.generic):
+        return dtypes.typeclass(obj.dtype.type)
+    if isinstance(obj, bool):
+        return dtypes.bool
+    if isinstance(obj, (int, float, complex)):
+        return dtypes.typeclass(type(obj))
+    if symbolic.issymbolic(obj):
+        return sym_type(obj)
+    if isinstance(obj, str):
+        if obj in arrays:
+            desc = arrays[obj]
+            if isinstance(desc, data.Scalar):
+                return desc.dtype
+            if isinstance(desc, data.Array) and tuple(desc.shape) == (1,):
+                return desc.dtype
+            return None
+        if obj in symbols:
+            return symbols[obj]
+        try:
+            parsed = symbolic.pystr_to_symbolic(obj)
+        except Exception:
+            return None
+        if symbolic.issymbolic(parsed):
+            return sym_type(parsed)
+    return None
+
+
+def _infer_dynamic_literal_shape_dtype(
+    obj: Any, arrays: Mapping[str, data.Data], symbols: Mapping[str, Any]
+) -> tuple[tuple[int, ...], dtypes.typeclass] | None:
+    if isinstance(obj, (list, tuple)):
+        child_shapes: list[tuple[int, ...]] = []
+        child_dtype: dtypes.typeclass | None = None
+        for element in obj:
+            shape_dtype = _infer_dynamic_literal_shape_dtype(element, arrays, symbols)
+            if shape_dtype is None:
+                return None
+            element_shape, element_dtype = shape_dtype
+            child_shapes.append(element_shape)
+            child_dtype = element_dtype if child_dtype is None else dtypes.result_type_of(child_dtype, element_dtype)
+
+        if not child_shapes:
+            return ((0,), dtypes.float64)
+
+        first_shape = child_shapes[0]
+        if any(shape != first_shape for shape in child_shapes[1:]):
+            return None
+        return ((len(obj),) + first_shape, child_dtype)
+
+    dtype = _dynamic_literal_scalar_dtype(obj, arrays, symbols)
+    if dtype is None:
+        return None
+    return (tuple(), dtype)
+
+
 def infer_dynamic_literal_descriptor(
     obj: Any,
     arrays: Mapping[str, data.Data],
@@ -191,64 +249,6 @@ def _is_entire_literal_constant(obj: Any) -> bool:
     return isinstance(obj, (np.generic, bool, int, float, complex))
 
 
-def _infer_dynamic_literal_shape_dtype(
-    obj: Any, arrays: Mapping[str, data.Data], symbols: Mapping[str, Any]
-) -> tuple[tuple[int, ...], dtypes.typeclass] | None:
-    if isinstance(obj, (list, tuple)):
-        child_shapes: list[tuple[int, ...]] = []
-        child_dtype: dtypes.typeclass | None = None
-        for element in obj:
-            shape_dtype = _infer_dynamic_literal_shape_dtype(element, arrays, symbols)
-            if shape_dtype is None:
-                return None
-            element_shape, element_dtype = shape_dtype
-            child_shapes.append(element_shape)
-            child_dtype = element_dtype if child_dtype is None else dtypes.result_type_of(child_dtype, element_dtype)
-
-        if not child_shapes:
-            return ((0,), dtypes.float64)
-
-        first_shape = child_shapes[0]
-        if any(shape != first_shape for shape in child_shapes[1:]):
-            return None
-        return ((len(obj),) + first_shape, child_dtype)
-
-    dtype = _dynamic_literal_scalar_dtype(obj, arrays, symbols)
-    if dtype is None:
-        return None
-    return (tuple(), dtype)
-
-
-def _dynamic_literal_scalar_dtype(
-    obj: Any, arrays: Mapping[str, data.Data], symbols: Mapping[str, Any]
-) -> dtypes.typeclass | None:
-    if isinstance(obj, np.generic):
-        return dtypes.typeclass(obj.dtype.type)
-    if isinstance(obj, bool):
-        return dtypes.bool
-    if isinstance(obj, (int, float, complex)):
-        return dtypes.typeclass(type(obj))
-    if symbolic.issymbolic(obj):
-        return sym_type(obj)
-    if isinstance(obj, str):
-        if obj in arrays:
-            desc = arrays[obj]
-            if isinstance(desc, data.Scalar):
-                return desc.dtype
-            if isinstance(desc, data.Array) and tuple(desc.shape) == (1,):
-                return desc.dtype
-            return None
-        if obj in symbols:
-            return symbols[obj]
-        try:
-            parsed = symbolic.pystr_to_symbolic(obj)
-        except Exception:
-            return None
-        if symbolic.issymbolic(parsed):
-            return sym_type(parsed)
-    return None
-
-
 def _literal_code(value: Any) -> str:
     if isinstance(value, np.generic):
         return repr(value.item())
@@ -257,133 +257,6 @@ def _literal_code(value: Any) -> str:
     if symbolic.issymbolic(value):
         return symbolic.symstr(value)
     return repr(value)
-
-
-@oprepo.infers_descriptor("dace.define_local")
-@oprepo.infers_descriptor("dace.ndarray")
-@oprepo.infers_descriptor("numpy.ndarray")
-@oprepo.infers_descriptor("numpy.empty")
-def _infer_local_array_descriptor(
-    input_descs,
-    shape: Shape,
-    dtype: dtypes.typeclass | None = None,
-    strides: Shape | None = None,
-    storage: dtypes.StorageType = dtypes.StorageType.Default,
-    lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Scope,
-    **_kw,
-):
-    del input_descs
-    out_shape = _normalize_allocator_shape(shape)
-    if out_shape is None:
-        return None
-    if dtype is None:
-        dtype = dtypes.float64  # numpy.empty/ndarray default
-    if not isinstance(dtype, dtypes.typeclass):
-        try:
-            dtype = dtypes.dtype_to_typeclass(dtype)
-        except (TypeError, ValueError):
-            return None
-    if strides is not None:
-        # ``strides=`` is part of the DESCRIPTOR, not of the contents, so it
-        # has to be inferred: a caller that allocates from this descriptor and
-        # then only initializes the contents (which is what the schedule-tree
-        # frontends do for creation calls) would otherwise silently drop it.
-        if not isinstance(strides, (list, tuple)):
-            strides = [strides]
-        strides = [int(stride) if isinstance(stride, Integral) else stride for stride in strides]
-        if len(strides) != len(out_shape):
-            return None
-    return data.Array(dtype, out_shape, transient=True, strides=strides, storage=storage, lifetime=lifetime)
-
-
-@oprepo.infers_descriptor("dace.define_local_scalar")
-def _infer_local_scalar_descriptor(
-    input_descs,
-    dtype: dtypes.typeclass,
-    storage: dtypes.StorageType = dtypes.StorageType.Default,
-    lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Scope,
-    **_kw,
-):
-    del input_descs
-    if dtype is None:
-        return None
-    if not isinstance(dtype, dtypes.typeclass):
-        try:
-            dtype = dtypes.dtype_to_typeclass(dtype)
-        except (TypeError, ValueError):
-            return None
-    return data.Scalar(dtype, transient=True, storage=storage, lifetime=lifetime)
-
-
-@oprepo.infers_descriptor("dace.define_local_structure")
-def _infer_local_structure_descriptor(input_descs, dtype: data.Structure, **_kw):
-    del input_descs
-    if dtype is None:
-        return None
-    descriptor = dcpy(dtype)
-    descriptor.transient = True
-    return descriptor
-
-
-def _normalize_inferred_dtype(dtype: dtypes.typeclass) -> dtypes.typeclass | None:
-    if dtype is None:
-        return None
-    if isinstance(dtype, dtypes.typeclass):
-        return dtype
-    try:
-        return dtypes.dtype_to_typeclass(dtype)
-    except (TypeError, ValueError):
-        return None
-
-
-@oprepo.infers_descriptor("dace.define_stream")
-def _infer_stream_descriptor(input_descs, dtype: dtypes.typeclass, buffer_size: Size = 1, **_kw):
-    out_dtype = _normalize_inferred_dtype(dtype)
-    if out_dtype is None:
-        return None
-    return data.Stream(out_dtype, buffer_size, transient=True)
-
-
-@oprepo.infers_descriptor("dace.define_streamarray")
-@oprepo.infers_descriptor("dace.stream")
-def _infer_streamarray_descriptor(input_descs, shape: Shape, dtype: dtypes.typeclass, buffer_size: Size = 1, **_kw):
-    out_shape = _normalize_allocator_shape(shape)
-    out_dtype = _normalize_inferred_dtype(dtype)
-    if out_shape is None or out_dtype is None:
-        return None
-    return data.Stream(out_dtype, buffer_size, shape=out_shape, transient=True)
-
-
-@oprepo.infers_descriptor("numpy.asarray")
-@oprepo.infers_descriptor("numpy.array")
-@oprepo.infers_descriptor("dace.array")
-def _infer_literal_array_descriptor(
-    input_descs,
-    obj: Any,
-    dtype: dtypes.typeclass = None,
-    copy: bool = True,
-    order: StringLiteral = StringLiteral("K"),
-    subok: bool = False,
-    ndmin: int = 0,
-    like: Any = None,
-    **_kw,
-):
-    # A data operand arrives as its container NAME (the inference calling
-    # convention), so resolve it before asking what ``numpy.array`` of it is --
-    # otherwise ``numpy.array(A)`` types as an array of the string "A".
-    if isinstance(obj, str) and obj in input_descs:
-        obj = input_descs[obj]
-    descriptor = infer_array_creation_descriptor(
-        obj, dtype=dtype, copy=copy, order=order, subok=subok, ndmin=ndmin, like=like
-    )
-    if descriptor is None and like is None:
-        # A literal whose ELEMENTS are runtime values (``numpy.array([A[0],
-        # B[i]])``) cannot be evaluated to get its shape and dtype; they come
-        # from the element descriptors instead, exactly as the implementation
-        # derives them from the SDFG (``populate_dynamic_literal_array`` then
-        # fills the container one element at a time).
-        descriptor = infer_dynamic_literal_descriptor(obj, input_descs, dtype=dtype, ndmin=ndmin)
-    return descriptor
 
 
 def promote_size_scalars_in_shape(pv: ProgramVisitor, sdfg: SDFG, shape: Shape) -> Shape:
@@ -565,7 +438,9 @@ def _define_literal_ex(
 
 
 @oprepo.replaces("numpy.empty")
-def _numpy_empty(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, shape: Shape, dtype: dtypes.typeclass):
+def _numpy_empty(
+    pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, shape: Shape, dtype: dtypes.typeclass = dtypes.float64
+):
     """Creates an unitialized array of the specificied shape and dtype."""
     return _define_local(pv, sdfg, state, shape, dtype)
 

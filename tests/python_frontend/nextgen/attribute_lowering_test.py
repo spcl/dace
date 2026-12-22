@@ -52,23 +52,21 @@ def test_attribute_as_one_operand():
     assert np.allclose(c, a.T + b)
 
 
-def test_attribute_inside_a_dataflow_scope_degrades():
-    """
-    Materializing the attribute means emitting a deferred replacement call,
-    which is not a legal node inside a map scope. The statement becomes a
-    callback there rather than generated code containing the attribute access.
-    """
+def test_attribute_inside_a_dataflow_scope():
 
     @dace.program
     def in_scope(a: dace.float64[4, 4], c: dace.float64[4]):
         for i in dace.map[0:4]:
             c[i] = a.T[i, 0]
 
-    tree = nextgen.parse_program(in_scope, np.random.rand(4, 4), np.zeros(4))
-    assert len(_callbacks(tree)) == 1
+    a, c = np.random.rand(4, 4), np.zeros(4)
+    tree = nextgen.parse_program(in_scope, a, c)
+    assert not _callbacks(tree)
+    tree.as_sdfg()(a=a, c=c)
+    assert np.allclose(c, a.T[:, 0])
 
 
 if __name__ == "__main__":
     test_attribute_into_a_subscript_target()
     test_attribute_as_one_operand()
-    test_attribute_inside_a_dataflow_scope_degrades()
+    test_attribute_inside_a_dataflow_scope()

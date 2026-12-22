@@ -21,6 +21,7 @@ from dace.frontend.python.nextgen.canonical.name_flow import name_flow, tasklet_
 from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics import structures as structure_support
+from dace.frontend.python.nextgen.semantics.replacement_results import ReplacementResults
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.sdfg import NestedDict
 
@@ -346,15 +347,8 @@ class ProgramContext:
         #: (see :func:`foldable_scalar_names`).
         self.foldable_scalar_names: set[str] = set()
 
-        #: Containers holding an opaque HANDLE a registry replacement produced
-        #: (an MPI subarray from ``dace.comm.Subarray``, a redistribution from
-        #: ``dace.comm.Redistribute``). These are Python-object-typed like an
-        #: interpreter fallback's result, but unlike one they are exactly what
-        #: other replacements consume by name, so argument resolution passes
-        #: them through instead of refusing them. Keyed by repository container
-        #: name (the value records how to replay the producing call); never
-        #: rolled back, since a container name is never reused.
-        self.replacement_handles: dict[str, Any] = {}
+        #: Results of library functions
+        self.replacement_results = ReplacementResults(self.containers)
 
         #: Per-parse cache of preprocessed+canonicalized callees, shared by
         #: all call sites (including nested inline scopes, which reuse this
@@ -446,10 +440,8 @@ class ProgramContext:
         Replace an existing container's descriptor in place, keeping the name,
         every binding to it, and its ``transient`` flag.
 
-        Used for a method replacement that changes what its receiver IS rather
-        than producing a new container (``x.requires_grad_()`` turns ``x`` into
-        a :class:`~dace.data.ml.ParameterArray`), which the registry reports
-        through ``infers_method_self_descriptor``.
+        Used for a method that changes what its receiver is (``x.requires_grad_()``
+        turns ``x`` into a :class:`~dace.data.ml.ParameterArray`).
 
         The ``transient`` flag is deliberately taken from the container that is
         already registered rather than from the new descriptor: whether a

@@ -130,10 +130,7 @@ def test_unused_second_output():
     assert np.allclose(np.asarray(result).ravel(), a[:4] * 2.0)
 
 
-def test_bare_statement_still_falls_back():
-    """A multi-output call with no assignment target discards every result, so
-    there is nothing to bind: it stays a callback rather than being lowered to
-    dataflow nobody reads."""
+def test_unused_results():
 
     @dace.program
     def prog(a: dace.float64[8]):
@@ -141,7 +138,9 @@ def test_bare_statement_still_falls_back():
         return a * 2.0
 
     tree = nextgen.parse_program(prog, np.zeros(8))
-    assert _nodes_of_type(tree, tn.PythonCallbackNode)
+    assert not _nodes_of_type(tree, tn.PythonCallbackNode)
+    a = np.random.rand(8)
+    assert np.allclose(tree.as_sdfg()(a=a), a * 2)
 
 
 if __name__ == "__main__":
@@ -150,4 +149,4 @@ if __name__ == "__main__":
     for _name in ["split", "hsplit", "divmod", "frexp", "modf"]:
         test_multi_output_execution(_name)
     test_unused_second_output()
-    test_bare_statement_still_falls_back()
+    test_unused_results()

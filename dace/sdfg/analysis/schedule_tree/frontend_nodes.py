@@ -5,12 +5,13 @@ calls, calls to SDFGs, inlined program calls, and returns.
 """
 
 import copy
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from dace import data, dtypes, symbolic
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import nested_call
+from dace.frontend.python.common import DaceSyntaxError
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -195,7 +196,7 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
         state = self._start_new_state(sdfg)
         states_before = set(sdfg.states()) - {state}
         shim = ReplacementVisitorShim(sdfg, state, node.target, node.target_preexisting)
-        result = _call_replacement(node, shim, sdfg, state)
+        result = call_replacement(node, shim, sdfg, state)
         if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], nested_call.NestedCall):
             shim.last_block = result[0].last_state or shim.last_block
             result = result[1]
@@ -218,7 +219,7 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
         elif isinstance(result, str) and result in sdfg.arrays:
             if not node.target_is_standin and result != node.target and not self._adopt_result(result, node, sdfg):
                 created += self._copy_results([(result, node.target)], sdfg)
-        elif result is not None and result != []:
+        elif result is not None and result != [] and not node.target_is_standin:
             raise NotImplementedError(
                 f"Replacement '{node.qualname}' returned an unsupported result: {type(result).__name__}"
             )
@@ -361,36 +362,50 @@ class ReplacementVisitorShim:
         return state
 
 
-def _call_replacement(node: tn.ReplacementCallNode, shim: ReplacementVisitorShim, sdfg: SDFG, state: SDFGState) -> Any:
+def find_replacement(call: tn.ReplacementCallNode, descriptors: Mapping[str, data.Data]) -> Callable | None:
     """
-    Looks up the replacement of a call in the registry of its family and calls it.
+    Looks up the replacement of a call in the registry of its family.
+
+    :param call: The call.
+    :param descriptors: The descriptors of the arguments (at least).
+    :return: The replacement, or None if there is none for the types of the arguments.
+    """
+    if call.ufunc_name is not None:
+        return oprepo.Replacements.get_ufunc(call.ufunc_method)
+    if call.receiver is not None:
+        receiver = descriptors[call.receiver] if call.receiver_object is None else call.receiver_object
+        return oprepo.Replacements.get_method(type(receiver), call.qualname)
+    if call.qualname.startswith(oprepo.OPERATOR_QUALNAME_MARKER):
+        operands = [
+            descriptors[argument] if isinstance(argument, str) and argument in call.data_arguments else argument
+            for argument in call.arguments
+        ]
+        operator = oprepo.decode_operator_qualname(call.qualname)
+        return oprepo.Replacements.getop(*oprepo.operator_lookup_arguments(operator, operands))
+    if oprepo.ATTRIBUTE_QUALNAME_MARKER in call.qualname:
+        attribute = call.qualname.partition(oprepo.ATTRIBUTE_QUALNAME_MARKER)[2]
+        return oprepo.Replacements.get_attribute(type(descriptors[call.arguments[0]]), attribute)
+    return oprepo.Replacements.get(call.qualname)
+
+
+def call_replacement(call: tn.ReplacementCallNode, shim: ReplacementVisitorShim, sdfg: SDFG, state: SDFGState) -> Any:
+    """
+    Runs the replacement of a call.
 
     :return: The result of the replacement.
     """
-    arguments, keywords = node.arguments, node.keyword_arguments
-    if node.ufunc_name is not None:
-        function = oprepo.Replacements.get_ufunc(node.ufunc_method)
-        if function is not None:
-            return function(shim, None, sdfg, state, node.ufunc_name, list(arguments), dict(keywords))
-    elif node.receiver is not None:
-        receiver = node.receiver_object
-        if receiver is None:
-            receiver = sdfg.arrays[node.receiver]
-        else:
-            shim.globals[node.receiver] = receiver
-        function = oprepo.Replacements.get_method(type(receiver), node.qualname)
-    elif node.qualname.startswith(oprepo.OPERATOR_QUALNAME_MARKER):
-        operands = [sdfg.arrays[a] if a in node.data_arguments else a for a in arguments]
-        operator = oprepo.decode_operator_qualname(node.qualname)
-        function = oprepo.Replacements.getop(*oprepo.operator_lookup_arguments(operator, operands))
-    elif oprepo.ATTRIBUTE_QUALNAME_MARKER in node.qualname:
-        attribute = node.qualname.partition(oprepo.ATTRIBUTE_QUALNAME_MARKER)[2]
-        function = oprepo.Replacements.get_attribute(type(sdfg.arrays[arguments[0]]), attribute)
-    else:
-        function = oprepo.Replacements.get(node.qualname)
+    function = find_replacement(call, sdfg.arrays)
     if function is None:
-        raise NotImplementedError(f"No replacement is registered for '{node.qualname}'.")
-    return function(shim, sdfg, state, *arguments, **keywords)
+        raise NotImplementedError(f"No replacement is registered for '{call.qualname}'.")
+    if call.receiver_object is not None:
+        shim.globals[call.receiver] = call.receiver_object
+    try:
+        if call.ufunc_name is not None:
+            arguments = list(call.arguments)
+            return function(shim, None, sdfg, state, call.ufunc_name, arguments, dict(call.keyword_arguments))
+        return function(shim, sdfg, state, *call.arguments, **call.keyword_arguments)
+    except DaceSyntaxError as error:  # The error message uses members of the visitor that the shim does not have
+        raise DaceSyntaxError(None, error.node, error.message) from error
 
 
 def _release_handle_declaration(target: str | None, sdfg: SDFG) -> None:

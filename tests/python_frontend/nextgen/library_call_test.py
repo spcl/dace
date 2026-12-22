@@ -53,22 +53,15 @@ def _scale_op(pv, sdfg, state, data: str, output: str, factor: float):
     return None
 
 
-def _scale_op_descriptor(input_descs, **_kwargs):
-    return ()  # Zero-output: the call writes into its own ``output=`` operand
-
-
 @contextlib.contextmanager
 def _registered():
     """Register the stand-in library for the duration of one test. The
-    registry is global, so a leftover entry would show up in unrelated runs
-    (``schedule_tree/registry_parity_test.py`` enumerates it)."""
+    registry is global, so a leftover entry would show up in unrelated runs."""
     oprepo.replaces("nextgen_fake_library.ScaleOp")(_scale_op)
-    oprepo.infers_descriptor("nextgen_fake_library.ScaleOp")(_scale_op_descriptor)
     try:
         yield
     finally:
         del oprepo.Replacements._rep["nextgen_fake_library.ScaleOp"]
-        del oprepo.Replacements._dtype_rep["nextgen_fake_library.ScaleOp"]
 
 
 def _nodes_of_type(tree, node_type):

@@ -395,8 +395,7 @@ def is_call_argument(node: ast.AST) -> bool:
     Lambdas are arguments, never operands — they are the combiner of a
     reduction intrinsic (``dace.reduce(lambda a, b: a + b, ...)``,
     ``dace.elementwise``), which both frontends pass to the replacement
-    registry as source text (the classic frontend's ``visit_Lambda`` unparses
-    it; see ``semantics.inference.call_arguments``). They cannot be hoisted to
+    registry as source text. They cannot be hoisted to
     a temporary the way other compound arguments are, since there is no
     container to hold a Python function.
     """

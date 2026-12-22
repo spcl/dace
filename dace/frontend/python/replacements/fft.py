@@ -330,30 +330,3 @@ def numpy_fftfreq(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, n, d=1.0):
 @oprepo.replaces("numpy.fft.rfftfreq")
 def numpy_rfftfreq(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, n, d=1.0):
     return add_fft_frequencies(pv, sdfg, state, n, d, half_spectrum=True)
-
-
-# -------------------------------------------------------------------- #
-#  Descriptor inference for FFT (schedule-tree frontend)               #
-# -------------------------------------------------------------------- #
-
-from dace.frontend.common.op_repository import infers_descriptor
-from dace.frontend.python.replacements.type_inference import _get_desc
-
-
-def infer_fft1d_descriptor(input_descs, a, n, axis) -> data.Array | None:
-    """The result of a full-spectrum, one-dimensional transform (see :func:`add_fft_node`)."""
-    from dace.libraries.fft.algorithms.dft import complex_of  # Avoid import loops
-
-    desc = _get_desc(input_descs, a)
-    if not isinstance(desc, data.Array):
-        return None
-    shape = list(desc.shape)
-    if n is not None:
-        shape[axis] = scalar_argument(n)
-    return data.Array(complex_of(desc.dtype), shape, transient=True)
-
-
-@infers_descriptor("numpy.fft.fft")
-@infers_descriptor("numpy.fft.ifft")
-def _infer_fft(input_descs, a, n=None, axis=-1, norm=BACKWARD):
-    return infer_fft1d_descriptor(input_descs, a, n, axis)

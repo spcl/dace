@@ -1233,16 +1233,8 @@ class ANFTransform(_BodyTransformer):
         normalization beyond the grammar: a ``UnaryOp`` over a non-constant
         operand is hoisted to a temporary.
 
-        ``UnaryOp(op, atom)`` IS a canonical atom, so the grammar admits
-        ``numpy.exp(-alpha)`` — but the registry adapter that types a call
-        (``semantics.inference.call_arguments``) passes data operands to the
-        descriptor-inference registry BY CONTAINER NAME, and a negated operand
-        has no name. Leaving it inline therefore makes every registry call
-        with such an argument look unregistered, and it falls back to the
-        interpreter. Naming it here reduces the call to the ``b = -alpha;
-        numpy.exp(b)`` form that already lowers. Constant operands stay inline
-        (they fold to compile-time values, and hoisting them would turn a
-        constant argument into a container one).
+        ``UnaryOp(op, atom)`` is a canonical atom, but replacements take data operands by container name, so
+        ``numpy.exp(-alpha)`` becomes ``b = -alpha; numpy.exp(b)``. Constant operands are compile-time values and stay.
         """
         if isinstance(argument, ast.Lambda):
             return argument  # A canonical call argument on its own (see cpa.is_call_argument)

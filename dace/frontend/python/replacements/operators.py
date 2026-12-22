@@ -7,7 +7,6 @@ import itertools
 import warnings
 from collections.abc import Sequence
 from numbers import Number
-from typing import Any
 
 import numpy as np
 import sympy as sp
@@ -15,7 +14,6 @@ import sympy as sp
 import dace  # noqa: F401 (used during evaluation of data types, e.g. casting in replaced op)
 from dace import SDFG, Memlet, SDFGState, data, dtypes, subsets, symbolic
 from dace.frontend.common import op_repository as oprepo
-from dace.frontend.common.op_repository import infers_descriptor, infers_operator_descriptor
 from dace.frontend.python import astutils
 from dace.frontend.python.common import InvalidOperandTypes, ListLiteral, StringLiteral, TupleLiteral
 from dace.frontend.python.replacements.utils import (
@@ -1180,110 +1178,15 @@ def make_modulo_call(name: str):
     def modulo_call(
         pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, left: str | Number | sp.Basic, right: str | Number | sp.Basic
     ):
-        ((left, left_type),) = pv._gettype(left)
-        ((right, right_type),) = pv._gettype(right)
-        func = oprepo.Replacements.getop(left_type, name, otherclass=right_type)
-        if func is None:
-            raise SyntaxError(f"{name} is not defined for types {left_type} and {right_type}")
-        return func(pv, sdfg, state, left, right)
-
-    @infers_descriptor(name)
-    def _infer_modulo_call(input_descriptors: dict[str, data.Data], left, right) -> data.Data | None:
         operands = [
-            input_descriptors.get(operand, operand) if isinstance(operand, str) else operand
-            for operand in (left, right)
+            sdfg.arrays.get(operand, operand) if isinstance(operand, str) else operand for operand in (left, right)
         ]
-        return _elementwise_binary_descriptor(*operands, name)
+        func = oprepo.Replacements.getop(*oprepo.operator_lookup_arguments(name, operands))
+        if func is None:
+            raise SyntaxError(f"{name} is not defined for operands {left} and {right}")
+        return func(pv, sdfg, state, left, right)
 
 
 for name in MODULO_CALLS:
     _makebinop(name, name)
     make_modulo_call(name)
-
-
-def _operand_shape(operand) -> list[Any]:
-    if isinstance(operand, data.Scalar):
-        return []
-    if isinstance(operand, data.Data):
-        return list(operand.shape)
-    return []
-
-
-def _elementwise_binary_descriptor(left_desc, right_desc, operator: str) -> data.Data | None:
-    try:
-        result_dtype, _casting = result_type([left_desc, right_desc], operator)
-    except Exception:
-        return None
-
-    if not isinstance(result_dtype, dtypes.typeclass):
-        return None
-
-    left_shape = _operand_shape(left_desc)
-    right_shape = _operand_shape(right_desc)
-
-    try:
-        out_shape, _ranges, _out_idx, _left_idx, _right_idx = broadcast_together(left_shape, right_shape)
-    except Exception:
-        return None
-
-    if len(out_shape) == 0:
-        return data.Scalar(result_dtype, transient=True)
-    return data.Array(result_dtype, list(out_shape), transient=True)
-
-
-def _elementwise_unary_descriptor(operand_desc, operator: str) -> data.Data | None:
-    try:
-        result_dtype, _casting = result_type([operand_desc], operator)
-    except Exception:
-        return None
-
-    if not isinstance(result_dtype, dtypes.typeclass):
-        return None
-
-    if not isinstance(operand_desc, data.Data) or isinstance(operand_desc, data.Scalar):
-        return data.Scalar(result_dtype, transient=True)
-    return data.Array(result_dtype, list(operand_desc.shape), transient=True)
-
-
-def _register_unary_operator_descriptor(opname: str) -> None:
-
-    @infers_operator_descriptor(opname)
-    def _infer(operand_desc):
-        return _elementwise_unary_descriptor(operand_desc, opname)
-
-
-def _register_binary_operator_descriptor(opname: str) -> None:
-
-    @infers_operator_descriptor(opname)
-    def _infer(left_desc, right_desc):
-        return _elementwise_binary_descriptor(left_desc, right_desc, opname)
-
-
-for _descriptor_op in (
-    "Add",
-    "Sub",
-    "Mult",
-    "Div",
-    "FloorDiv",
-    "Mod",
-    "Pow",
-    "LShift",
-    "RShift",
-    "BitOr",
-    "BitXor",
-    "BitAnd",
-    "And",
-    "Or",
-    "Eq",
-    "NotEq",
-    "Lt",
-    "LtE",
-    "Gt",
-    "GtE",
-    "Is",
-    "IsNot",
-):
-    _register_binary_operator_descriptor(_descriptor_op)
-
-for _descriptor_unary_op in ("UAdd", "USub", "Not", "Invert"):
-    _register_unary_operator_descriptor(_descriptor_unary_op)

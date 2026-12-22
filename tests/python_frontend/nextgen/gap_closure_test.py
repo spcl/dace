@@ -326,9 +326,7 @@ def test_python_object_array_field_is_not_opaque():
 def test_ufunc_over_a_constant_folded_closure_expression():
     """``numpy.power(x, nord + 1)`` over closure constants: the exponent folds
     to a SYMBOL-FREE symbolic value, which is a sympy number and not the
-    Python one the registry's operand typing expects
-    (``ufunc._sample_operand_value`` samples it into an object-dtype NumPy
-    result with no typeclass, so descriptor inference returns None)."""
+    Python one the registry's operand typing expects."""
     d4_bg = 0.15
     nord = 2
 
@@ -346,9 +344,7 @@ def test_ufunc_over_a_constant_folded_closure_expression():
 
 def test_ufunc_keyword_form_over_a_constant_folded_closure_expression():
     """The same fold, in the keyword form that lowers through deferred
-    replacement expansion rather than the elementwise mechanism: the trial
-    expansion types its operands through ``operators.result_type``, which
-    rejects a sympy number outright."""
+    replacement expansion rather than the elementwise mechanism."""
     d4_bg = 0.15
     nord = 2
 

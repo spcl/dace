@@ -1,19 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Tests for the general frontend view path (``dispatch._lower_view_call``): a
-registry call whose RESULT is a view of one of its own data arguments binds a
-``ViewNode``, because a view binding is frontend state a deferred
-``ReplacementCallNode`` cannot represent.
-
-The path is not keyed to any call name -- it trial-runs the replacement and
-takes what it produced -- so the tests cover both the dtype-reinterpreting
-``A.view(dtype)`` and a view-returning method registered here at runtime,
-which must lower with no frontend change at all.
-
-These check EXECUTION and write-through: a view that lowers to a fresh
-container instead of an alias is callback-free and silently wrong, which is
-exactly what the tests under ``tests/numpy`` (they compile the CLASSIC
-frontend's SDFG) cannot see.
+Tests for registered functions that return a view of an argument, such as ``A.view(dtype)``. Writes to the result must
+change the argument.
 """
 
 import numpy as np
@@ -99,7 +87,7 @@ def test_symbolic_reinterpretation_divides_with_int_floor():
 def test_invalid_reinterpretation_is_reported():
     """A reinterpretation NumPy rejects (float32 storage is not divisible into
     float64 elements) is not a view this path can build -- and no other path
-    can build it either, so the trial's :class:`InvalidProgram` propagates
+    can build it either, so the replacement's :class:`InvalidProgram` propagates
     instead of degrading the statement to a callback. Falling back would only
     move the same error to run time, inside a callback that cannot raise
     through the C boundary."""
@@ -114,27 +102,21 @@ def test_invalid_reinterpretation_is_reported():
 
 
 @pytest.mark.parametrize("shape", [(2, 4), (2, 2)])
-def test_view_disagreeing_with_its_window_falls_back(shape):
-    """A view that provably does not hold the bytes of the subset it aliases
-    is refused even when the replacement builds one: ``numpy.reshape`` does not
-    check the element count, so an 8- or 4-element view of a 6-element array
-    would read out of bounds / leave part of the window unreachable. NumPy
-    raises for both, and the callback preserves that."""
+def test_reshape_to_another_size(shape):
 
     @dace.program
     def mismatched_reshape(A: dace.float64[6]):
         b = np.reshape(A, shape)
         return b + 1.0
 
-    tree = nextgen.parse_program(mismatched_reshape, np.zeros(6))
-    assert not _nodes_of_type(tree, tn.ViewNode)
-    assert _nodes_of_type(tree, tn.PythonCallbackNode)
+    with pytest.raises(InvalidProgram, match="Cannot reshape"):
+        nextgen.parse_program(mismatched_reshape, np.zeros(6))
 
 
 def test_newly_registered_view_replacement_needs_no_frontend_change():
     """Nothing in the path is keyed to a call name: a method registered here,
     returning a view of its receiver, lowers as a view binding on the strength
-    of what the trial run produced."""
+    of what it returns."""
 
     def _firsthalf(pv, sdfg, state, arr: str) -> str:
         descriptor = sdfg.arrays[arr]
@@ -170,6 +152,6 @@ if __name__ == "__main__":
     test_reinterpret_larger_writes_through()
     test_symbolic_reinterpretation_divides_with_int_floor()
     test_invalid_reinterpretation_is_reported()
-    test_view_disagreeing_with_its_window_falls_back((2, 4))
-    test_view_disagreeing_with_its_window_falls_back((2, 2))
+    test_reshape_to_another_size((2, 4))
+    test_reshape_to_another_size((2, 2))
     test_newly_registered_view_replacement_needs_no_frontend_change()

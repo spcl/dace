@@ -102,6 +102,18 @@ def test_argmax_dim(A: dace.float32[M, N, N, M]):
     return A.argmax(1)
 
 
+def test_argmax_into_existing_array():
+
+    @dace.program
+    def argmax_into_existing_array(A: dace.float64[4, 6], B: dace.int32[4]):
+        A.argmax(1, out=B)
+        B += 1
+
+    A, B = np.random.rand(4, 6), np.zeros(4, np.int32)
+    argmax_into_existing_array(A, B)
+    assert np.array_equal(B, A.argmax(1) + 1)
+
+
 @compare_numpy_output()
 def test_min(A: dace.float32[M, N, N, M]):
     return A.min()
@@ -180,3 +192,4 @@ if __name__ == "__main__":
     test_prod()
     test_all()
     test_any()
+    test_argmax_into_existing_array()

@@ -4,7 +4,6 @@ import pytest
 from common import compare_numpy_output
 
 import dace
-from dace.frontend.python.replacements.array_creation import _infer_arange
 
 # M = dace.symbol('M')
 # N = dace.symbol('N')
@@ -223,18 +222,17 @@ def test_arange_6():
 
 def test_arange_symbolic_stop():
     K = dace.symbol("K")
-    desc = _infer_arange({}, K, dtype=np.int32)
-    assert isinstance(desc, dace.data.Array)
-    assert tuple(desc.shape) == (K,)
-    assert desc.dtype == dace.int32
+
+    @dace.program
+    def arange_symbolic(A: dace.int32[K]):
+        A[:] = np.arange(K, dtype=np.int32)
+
+    A = np.zeros(7, dtype=np.int32)
+    arange_symbolic(A)
+    assert np.array_equal(A, np.arange(7))
 
 
 def test_arange_scalar_stop():
-    desc = _infer_arange({"n": dace.data.Scalar(dace.int32)}, "n", dtype=np.int32)
-    assert isinstance(desc, dace.data.Array)
-    assert str(desc.shape[0]).startswith("__sym_n")
-    assert desc.dtype == dace.int32
-
     @dace.program
     def arange_scalar(n: dace.int32):
         return np.sum(np.arange(n, dtype=np.int32))
@@ -245,11 +243,6 @@ def test_arange_scalar_stop():
 
 
 def test_arange_data_scalar_stop():
-    desc = _infer_arange({"A[0]": dace.data.Scalar(dace.int32)}, "A[0]", dtype=np.int32)
-    assert isinstance(desc, dace.data.Array)
-    assert str(desc.shape[0]).startswith("__sym_A_0_")
-    assert desc.dtype == dace.int32
-
     @dace.program
     def arange_data_scalar(A: dace.int32[1]):
         return np.sum(np.arange(A[0], dtype=np.int32))

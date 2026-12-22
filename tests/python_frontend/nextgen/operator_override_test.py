@@ -121,22 +121,26 @@ def test_batched_matmul_with_unprovable_batch_dimensions():
     assert np.allclose(np.asarray(result), a @ b)
 
 
-def test_storage_cast_operator_is_an_override_too():
-    """``A @ StorageType.X`` is the same ``@``, overridden for a different
-    right-hand class. Nothing about it is matmul-specific, and the general rule
-    picks it up without naming it."""
+def test_storage_cast_operator():
+    """``A @ StorageType.X`` is the same operator, with another meaning."""
 
-    @dace.program
-    def prog(a: dace.float64[8], out: dace.float64[8]):
-        b = a @ dace.StorageType.CPU_Heap
-        out[:] = b + 1
+    def cast(storage: dace.StorageType):
+
+        @dace.program
+        def prog(a: dace.float64[8], out: dace.float64[8]):
+            b = a @ storage
+            out[:] = b + 1
+
+        return prog
 
     a, out = np.arange(8, dtype=np.float64), np.zeros(8)
-    tree = nextgen.parse_program(prog, a, out)
+    tree = nextgen.parse_program(cast(dace.StorageType.GPU_Global), a, out)
     assert not _nodes_of_type(tree, tn.PythonCallbackNode)
-    calls = _nodes_of_type(tree, tn.ReplacementCallNode)
-    assert len(calls) == 1 and calls[0].qualname.endswith("MatMult")
-    tree.as_sdfg().compile()(a=a, out=out)
+    assert tree.containers["b"].storage == dace.StorageType.GPU_Global
+    assert tree.containers["a"].storage == dace.StorageType.Default
+
+    tree = nextgen.parse_program(cast(dace.StorageType.CPU_Heap), a, out)
+    tree.as_sdfg()(a=a, out=out)
     assert np.allclose(out, a + 1)
 
 
@@ -180,6 +184,6 @@ if __name__ == "__main__":
     test_matmul_of_a_transpose_operand()
     test_matmul_of_a_partial_operand()
     test_batched_matmul_with_unprovable_batch_dimensions()
-    test_storage_cast_operator_is_an_override_too()
+    test_storage_cast_operator()
     test_elementwise_operators_keep_the_fast_path()
     test_override_criterion_is_the_registry_marker()

@@ -1,22 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Tests for PROGRAM-DEPENDENT registry replacements
-(``op_repository.program_dependent``): implementations that read or rewrite the
-SDFG built so far, rather than only the containers named in their own call.
+Tests for replacements that use other parts of the program than their arguments (``op_repository.infers_result``).
 
-The next-generation frontend normally decides whether a replacement can be
-deferred to a ``ReplacementCallNode`` by TRIAL-RUNNING it on a scratch SDFG
-holding just that call's data arguments. A program-dependent replacement can
-only ever fail that trial -- the scratch carries none of the program's history
--- so the mark exempts it and the registry's descriptor inference types the
-result instead.
-
-The autodiff family (``dace/frontend/python/replacements/torch_autodiff.py``)
-is the motivating case: ``torch.autograd.backward`` runs a dependency analysis
-over everything parsed up to its call site, ``x.requires_grad_()`` changes what
-``x`` IS, and ``x.grad`` names a buffer the ``backward`` expansion created.
-Those tests need PyTorch; the family registered here reproduces the same three
-shapes with no optional dependency, over the very same dependency analysis.
+The frontend runs other replacements on a temporary SDFG to find out what they return. The automatic differentiation
+functions, such as ``torch.autograd.backward``, cannot run on their own. The functions that are registered here behave in
+the same way, but do not require PyTorch.
 """
 
 import contextlib
@@ -78,22 +66,7 @@ def _track(pv, sdfg: dace.SDFG, state: dace.SDFGState, self: str) -> None:
     _make_tracked(sdfg, self)
 
 
-def _infer_track(input_desc, **_kwargs):
-    return ()
-
-
-def _infer_track_self(self_desc, **_kwargs):
-    result = copy.deepcopy(self_desc)
-    result.__class__ = TrackedArray
-    result.buffer = None
-    # Deliberately wrong about storage class, exactly as the autodiff entry is:
-    # the frontend must keep the container's own ``transient`` flag, or a
-    # tracked ARGUMENT stops being an argument.
-    result.transient = True
-    return result
-
-
-@oprepo.program_dependent
+@oprepo.infers_result(lambda descriptors, tensor: ())
 def _snapshot(pv, sdfg: dace.SDFG, state: dace.SDFGState, tensor: str) -> None:
     """
     Copy ``tensor`` into the companion buffer of every tracked array it was
@@ -102,7 +75,7 @@ def _snapshot(pv, sdfg: dace.SDFG, state: dace.SDFGState, tensor: str) -> None:
     Program-dependent through and through: the dependency analysis reads the
     dataflow parsed so far, and on a scratch SDFG holding only ``tensor``
     itself it does not even have an entry for it (which is exactly how
-    ``torch.autograd.backward`` fails a trial run).
+    ``torch.autograd.backward`` fails there).
     """
     for source in dependency_analysis(sdfg)[tensor]:
         if not isinstance(sdfg.arrays[source], TrackedArray):
@@ -111,46 +84,29 @@ def _snapshot(pv, sdfg: dace.SDFG, state: dace.SDFGState, tensor: str) -> None:
         state.add_nedge(state.add_read(tensor), state.add_write(buffer), Memlet.from_array(tensor, sdfg.arrays[tensor]))
 
 
-def _infer_snapshot(input_descs, tensor, **_kwargs):
-    return ()
+def _infer_snapshot_attribute(descriptors, arr: str) -> dace.data.Data:
+    return dace.data.Array(descriptors[arr].dtype, descriptors[arr].shape, transient=True)
 
 
-@oprepo.program_dependent
+@oprepo.infers_result(_infer_snapshot_attribute)
 def _snapshot_attribute(pv, sdfg: dace.SDFG, state: dace.SDFGState, arr: str) -> str:
     """The companion buffer's name -- which exists only once ``_snapshot`` has
-    run, so no scratch trial can produce it."""
+    run, so it cannot run on a temporary SDFG."""
     return sdfg.arrays[arr].buffer
-
-
-def _infer_snapshot_attribute(self_desc):
-    result = copy.deepcopy(self_desc)
-    result.__class__ = dace.data.Array
-    result.transient = True
-    return result
 
 
 @contextlib.contextmanager
 def _registered():
-    """Install the family for the duration of one test. The registry is global,
-    and a leftover entry shows up as an unpaired registration in
-    ``schedule_tree/registry_parity_test.py``."""
+    """Registers the functions for the duration of one test."""
     oprepo.replaces_method("Array", "track_")(_track)
-    oprepo.infers_method_descriptor("Array", "track_")(_infer_track)
-    oprepo.infers_method_self_descriptor("Array", "track_")(_infer_track_self)
     oprepo.replaces("nextgen_test_trackops.snapshot")(_snapshot)
-    oprepo.infers_descriptor("nextgen_test_trackops.snapshot")(_infer_snapshot)
     oprepo.replaces_attribute("TrackedArray", "snapshot")(_snapshot_attribute)
-    oprepo.infers_attribute_descriptor("TrackedArray", "snapshot")(_infer_snapshot_attribute)
     try:
         yield
     finally:
         del oprepo.Replacements._method_rep[("Array", "track_")]
-        del oprepo.Replacements._dtype_method_rep[("Array", "track_")]
-        del oprepo.Replacements._dtype_method_self_rep[("Array", "track_")]
         del oprepo.Replacements._rep["nextgen_test_trackops.snapshot"]
-        del oprepo.Replacements._dtype_rep["nextgen_test_trackops.snapshot"]
         del oprepo.Replacements._attr_rep[("TrackedArray", "snapshot")]
-        del oprepo.Replacements._dtype_attr_rep[("TrackedArray", "snapshot")]
 
 
 def _nodes_of_type(tree, node_type):
@@ -159,7 +115,7 @@ def _nodes_of_type(tree, node_type):
 
 def test_program_dependent_call_defers_instead_of_falling_back():
     """The whole family lowers with no interpreter fallback, even though every
-    one of its trial runs on a scratch SDFG raises."""
+    one of its functions fails on a temporary SDFG."""
 
     @dace.program
     def snapshot_program(x: dace.float64[6]):
@@ -197,10 +153,7 @@ def test_program_dependent_family_executes():
 
 
 def test_self_descriptor_side_effect_retypes_the_receiver():
-    """``x.track_()`` changes what ``x`` IS. Without applying the registry's
-    ``infers_method_self_descriptor`` entry to the container repository, the
-    following ``x.snapshot`` has no attribute entry to resolve through and the
-    program degrades to a callback."""
+    """``x.track_()`` changes the class of ``x``, which has the attribute ``x.snapshot`` only from there on."""
 
     @dace.program
     def snapshot_program(x: dace.float64[6]):
@@ -213,8 +166,6 @@ def test_self_descriptor_side_effect_retypes_the_receiver():
         tree = nextgen.parse_program(snapshot_program, np.zeros(6))
 
     assert isinstance(tree.containers["x"], TrackedArray)
-    # An argument that gains a companion buffer is still an argument: the
-    # inference entry's ``transient = True`` must not reach the repository.
     assert "x" in tree.arg_names
     assert not tree.containers["x"].transient
 
@@ -235,25 +186,8 @@ def test_untracked_receiver_still_falls_back():
     assert not _nodes_of_type(tree, tn.ReplacementCallNode)
 
 
-def test_program_dependent_marker_is_off_by_default():
-    """An unmarked replacement stays subject to the trial -- the conservative
-    answer that keeps a build-time callback from becoming a hard error at
-    SDFG-construction time."""
-
-    def _plain(pv, sdfg, state, arr):
-        return arr
-
-    assert not oprepo.is_program_dependent(_plain)
-    assert not oprepo.is_program_dependent(None)
-    assert oprepo.is_program_dependent(_snapshot)
-    with _registered():
-        assert "snapshot" in oprepo.Replacements.program_dependent_attributes()
-    assert "snapshot" not in oprepo.Replacements.program_dependent_attributes()
-
-
 if __name__ == "__main__":
     test_program_dependent_call_defers_instead_of_falling_back()
     test_program_dependent_family_executes()
     test_self_descriptor_side_effect_retypes_the_receiver()
     test_untracked_receiver_still_falls_back()
-    test_program_dependent_marker_is_off_by_default()

@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Tests for registry-driven call lowering in the next-generation frontend:
-descriptor inference through the replacement registry, NumPy ufunc/creation/
+types from the replacement registry, NumPy ufunc/creation/
 reduction mechanisms, and callback fallback for unknown calls.
 """
 
@@ -17,12 +17,6 @@ N = dace.symbol("N")
 
 def _nodes_of_type(root: tn.ScheduleTreeRoot, node_type):
     return [node for node in root.preorder_traversal() if isinstance(node, node_type)]
-
-
-def test_registry_is_populated():
-    from dace.frontend.common import op_repository as oprepo
-
-    assert oprepo.Replacements._dtype_rep, "descriptor-inference registry is empty"
 
 
 def test_np_zeros_descriptor_and_fill():
@@ -244,7 +238,6 @@ def test_unknown_call_falls_back():
 
 
 if __name__ == "__main__":
-    test_registry_is_populated()
     test_np_zeros_descriptor_and_fill()
     test_np_full_value()
     test_np_empty_allocates_only()

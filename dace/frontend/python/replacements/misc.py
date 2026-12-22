@@ -8,7 +8,6 @@ import dace  # noqa
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils
 from dace.frontend.python.common import StringLiteral
-from dace.frontend.python.replacements.type_inference import _get_desc
 from dace.frontend.python.replacements.utils import ProgramVisitor
 from dace import Memlet, SDFG, SDFGState, data, dtypes, symbolic
 from dace.frontend.python.common import DaceSyntaxError
@@ -23,11 +22,6 @@ from numbers import Number
 @oprepo.replaces("slice")
 def _slice(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, *args, **kwargs):
     return (slice(*args, **kwargs),)
-
-
-@oprepo.infers_descriptor("slice")
-def _infer_slice(input_descs, *args, **kwargs):
-    return (data.Scalar(dtypes.pyobject(), transient=True),)
 
 
 @oprepo.replaces_method("Stream", "append")
@@ -179,16 +173,6 @@ def _cast_storage(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: st
     return arr
 
 
-@oprepo.infers_operator_descriptor("MatMult", "Array", "StorageType")
-def _infer_cast_storage(arr_desc, stype: dtypes.StorageType):
-    if not isinstance(stype, dtypes.StorageType):
-        return None
-    result = arr_desc.clone()
-    result.storage = stype
-    result.transient = True
-    return result
-
-
 @oprepo.replaces("dace.elementwise")
 def elementwise(
     pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, func: StringLiteral | str, in_array: str, out_array=None
@@ -201,7 +185,11 @@ def elementwise(
     restype = sdfg.arrays[in_array].dtype
 
     if out_array is None:
-        out_array, outarr = pv.add_temp_transient(inparr.shape, restype, inparr.storage)
+        if isinstance(inparr, data.Scalar):
+            name = pv.get_target_name()
+            out_array, outarr = sdfg.add_scalar(name, restype, inparr.storage, transient=True, find_new_name=True)
+        else:
+            out_array, outarr = pv.add_temp_transient(inparr.shape, restype, inparr.storage)
     else:
         outarr = sdfg.arrays[out_array]
 
@@ -236,18 +224,3 @@ def elementwise(
         )
 
     return out_array
-
-
-@oprepo.infers_descriptor("dace.elementwise")
-def _infer_elementwise(input_descs, func: StringLiteral | str, in_array: str, out_array=None, **_kw):
-    if out_array is not None:
-        # Writing into a caller-provided output: a pure side-effect call with
-        # nothing to bind, the same convention ``dace.reduce``'s inference
-        # uses for its own ``out_array`` form.
-        return ()
-    desc = _get_desc(input_descs, in_array)
-    if not isinstance(desc, data.Data):
-        return None
-    result = desc.clone()
-    result.transient = True
-    return result

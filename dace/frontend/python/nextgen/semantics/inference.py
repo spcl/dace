@@ -19,11 +19,12 @@ import numbers
 import types
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 import numpy
 
 from dace import data, dtypes, symbolic
+from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError, InvalidProgram
 from dace.frontend.python.iterators import UNARY_OPERATORS
@@ -32,14 +33,16 @@ from dace.frontend.python.nextgen.common import (
     UnsupportedFeatureError,
     normalize_qualname,
     registry_argument_value,
-    supported_data_attribute,
     symbolic_expression,
 )
 from dace.frontend.python.nextgen.semantics import values
 from dace.frontend.python.nextgen.semantics.context import ProgramContext
 from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, reverse_normalized, substitute_slots
+from dace.frontend.python.nextgen.semantics.replacement_results import ResolvedCall
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.frontend.python.preprocessing import ModuloConverter
+from dace.sdfg.analysis.schedule_tree import frontend_nodes
+from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Comparison and boolean operators always produce booleans.
 _BOOLEAN_OPS = (ast.Compare, ast.BoolOp)
@@ -106,43 +109,20 @@ def _with_operand_storage(result: "Inferred", data_operands: list["Inferred"]) -
     return result
 
 
-def _attribute_value(descriptor: data.Data, attr_name: str) -> Any:
-    """
-    Evaluate an ATTRIBUTE-family replacement that computes a compile-time
-    value rather than data (``A.size``), returning None when there is no such
-    entry or it produces something else.
+#: Keyword arguments that the ufunc replacements support. NumPy has others, which would be ignored.
+_UFUNC_KEYWORDS = frozenset({"out", "where", "axis", "keepdims", "initial", "dtype"})
 
-    The replacement is run on a scratch SDFG, the same trial-before-commit
-    shape ``lowering.dispatch._run_attribute_trial`` uses for the attributes
-    that do produce data; here the trial is what distinguishes the two, since
-    a value-valued entry is exactly one that returns no data name and builds
-    no dataflow. Everything downstream is already generic over compile-time
-    values (``mechanisms.static_values.fold_descriptor_properties`` folds
-    whatever inference reports), so registering a new such attribute needs no
-    frontend change.
-    """
-    from dace.frontend.common import op_repository as oprepo  # Deferred: registry population
-    from dace.sdfg.analysis.schedule_tree.frontend_nodes import ReplacementVisitorShim
-    from dace.sdfg.sdfg import SDFG
 
-    function = oprepo.Replacements.get_attribute(type(descriptor), attr_name)
-    if function is None:
-        return None
-    scratch = SDFG("__attribute_value")
-    scratch_descriptor = copy.deepcopy(descriptor)
-    scratch_descriptor.transient = False
-    scratch.add_datadesc("__attr_base", scratch_descriptor)
-    scratch_state = scratch.add_state()
-    shim = ReplacementVisitorShim(scratch, scratch_state, "__attr_value")
-    try:
-        result = function(shim, scratch, scratch_state, "__attr_base")
-    except Exception:
-        return None
-    if shim.views or scratch_state.number_of_nodes() > 0 or len(scratch.nodes()) > 1:
-        return None  # Produced dataflow: a data attribute, handled above
-    if isinstance(result, (int, float, complex)) or symbolic.issymbolic(result):
-        return result
-    return None
+def _own_descriptor(descriptor: data.Data) -> data.Data:
+    """Returns the descriptor of a new container for the result of a replacement, which can be a view of an argument."""
+    if isinstance(descriptor, data.ArrayView):
+        return data.Array(descriptor.dtype, descriptor.shape, storage=descriptor.storage, transient=True)
+    result = copy.deepcopy(descriptor)
+    if isinstance(result, data.DistributedDescriptor):
+        result.name = ""  # Declares the variable; the replacement creates the actual descriptor under that name
+    else:
+        result.transient = True
+    return result
 
 
 def is_none_literal(node: ast.expr) -> bool:
@@ -161,11 +141,8 @@ class Inferred:
                  :class:`~dace.frontend.python.nextgen.semantics.values.StaticSequence`),
                  ``'data-tuple'`` (a call producing SEVERAL containers, e.g.
                  ``numpy.split``/``numpy.divmod``; the descriptors are in
-                 ``descriptors``), or ``'none'`` (a call whose registry
-                 descriptor inference confirmed a zero-output/pure-side-effect
-                 signature, e.g. ``A.fill(0)`` — distinct from
-                 :func:`infer_call` returning Python ``None`` for "no registry
-                 entry matched").
+                 ``descriptors``), or ``'none'`` (a supported call that returns
+                 nothing, e.g. ``A.fill(0)``).
     :param descriptor: Result data descriptor for ``'data'`` expressions.
     :param value: The symbolic expression, constant, or static sequence otherwise.
     :param descriptors: Result descriptors, in result order, for
@@ -320,13 +297,8 @@ def _dtype_kind_rank(dtype: dtypes.typeclass) -> int:
 
 
 def _registered_qualname(name: str | None) -> bool:
-    """Whether the replacement registry has an entry under this exact name,
-    in either the implementation or the descriptor-inference keyspace."""
-    from dace.frontend.common import op_repository as oprepo  # Deferred: registry population needs replacements
-
-    if name is None:
-        return False
-    return oprepo.Replacements.get(name) is not None or oprepo.Replacements.get_descriptor_inference(name) is not None
+    """Whether the replacement registry has a function with this name."""
+    return name is not None and oprepo.Replacements.get(name) is not None
 
 
 def broadcast_shapes(first: Sequence[Any], second: Sequence[Any]) -> tuple[Any, ...]:
@@ -384,37 +356,6 @@ def _definitely_unequal(dim_a: Any, dim_b: Any) -> bool:
 def _padded(shape: Sequence[Any], other: Sequence[Any]) -> list[Any]:
     pad = max(len(other) - len(shape), 0)
     return [None] * pad + list(shape)
-
-
-def registry_operator_operands(node: ast.expr, operands: Sequence["Inferred"]) -> tuple[str, list[Any]] | None:
-    """
-    The (AST operator name, operand values) an operator expression presents to
-    the replacement registry, or None when the expression is not one the
-    registry can be asked about.
-
-    Registry operator rules are keyed on the AST operator name and the operand
-    classes, and receive descriptors for data operands and plain values for
-    compile-time ones. Comparison chains and boolean operators are excluded:
-    they have no single operand pair to key on.
-
-    Shared by inference and lowering so both stages agree on which expressions
-    the registry owns.
-    """
-    if isinstance(node, ast.BinOp) and len(operands) == 2:
-        optype = type(node.op).__name__
-    elif isinstance(node, ast.UnaryOp) and len(operands) == 1:
-        optype = type(node.op).__name__
-    else:
-        return None
-    values = []
-    for operand in operands:
-        if operand.is_data:
-            values.append(operand.descriptor)
-        elif operand.kind in ("constant", "symbolic"):
-            values.append(operand.value)
-        else:
-            return None  # A compile-time sequence or an opaque object
-    return optype, values
 
 
 class InferenceService:
@@ -604,7 +545,11 @@ class InferenceService:
         # constants) directly into the AST as constant nodes with a qualname.
         if isinstance(func, ast.Constant) and not is_literal_constant(func.value):
             resolved = func.value
-            return normalize_qualname(_qualified_object_name(resolved, getattr(func, "qualname", None))), resolved
+            candidates = [
+                _qualified_object_name(resolved, None),
+                getattr(func, "qualname", None) or astutils.rname(func),
+            ]
+            return self._registered_name(candidates, resolved), resolved
 
         parts: list[str] = []
         node = func
@@ -623,29 +568,31 @@ class InferenceService:
                 break
             resolved = getattr(resolved, attribute, None)
 
-        candidates: list[str] = []
-        if resolved is not None:
-            qualified = _qualified_object_name(resolved, None)
-            if qualified is not None:
-                candidates.append(normalize_qualname(qualified))
+        candidates = [_qualified_object_name(resolved, None)]
         if len(parts) > 1 and isinstance(root, types.ModuleType):
-            # The call-site path with the module alias resolved
-            # (``donnx.ONNXGather`` -> ``dace.libraries.onnx.ONNXGather``).
-            candidates.append(normalize_qualname(f"{root.__name__}.{'.'.join(parts[1:])}"))
-        candidates.append(normalize_qualname(".".join(parts)))
-        # Prefer whichever spelling the registry actually knows. A library that
-        # registers its replacements under a package's PUBLIC path while the
-        # objects themselves live in a private submodule (the ONNX op registry
-        # keys ``dace.libraries.onnx.ONNXGather`` for a class whose
-        # ``__module__.__name__`` is ``dace.libraries.onnx.nodes.
-        # onnx_op_registry.ONNXGather_13``) is reachable only through the
-        # module-path candidate. Asking the registry keeps this from being one
-        # more entry in :data:`_QUALNAME_MODULE_REWRITES`, which can only
-        # describe rewrites known in advance.
-        for candidate in candidates:
-            if _registered_qualname(candidate):
-                return candidate, resolved
-        return candidates[0], resolved
+            candidates.append(f"{root.__name__}.{'.'.join(parts[1:])}")  # The public name of the object
+        candidates.append(".".join(parts))
+        return self._registered_name(candidates, resolved), resolved
+
+    def _registered_name(self, candidates: list[str | None], resolved: Any | None) -> str:
+        """
+        Selects the name of a callee that the replacement registry contains.
+
+        :param candidates: The possible names, in order of precedence. The last one is the name in the program.
+        :param resolved: The callee, if it is known.
+        :return: The first name in the registry, or the first name if there is none.
+        """
+        names = [normalize_qualname(name) for name in candidates if name is not None]
+        for name in names[:-1]:
+            if _registered_qualname(name):
+                return name
+        # A function of the program can have the name of a built-in replacement, such as ``log``
+        implementation = oprepo.Replacements.get(names[-1])
+        if implementation is not None:
+            defined_by_program = isinstance(resolved, types.FunctionType) and "." not in names[-1]
+            if not (defined_by_program and implementation.__module__.startswith("dace.")):
+                return names[-1]
+        return names[0]
 
     #: Ufunc methods with dedicated registry entries (``get_ufunc(method)``).
     _UFUNC_METHODS = ("reduce", "accumulate", "outer")
@@ -689,66 +636,14 @@ class InferenceService:
         :return: The inferred result, or None if no registry entry matched
                  (the caller decides how to fall back).
         """
-        from dace.frontend.common import op_repository as oprepo  # Deferred: registry population needs replacements
-
-        arguments = self.call_arguments(node)
-        if arguments is None:
-            return None
-        input_descs, args, kwargs = arguments
-
-        # Method calls on data containers (a.sum(), a.copy(), ...)
-        if isinstance(node.func, ast.Attribute):
-            base = self.bound_descriptor_of(node.func.value)
-            if base is not None:
-                infer_fn = oprepo.Replacements.get_method_descriptor_inference(type(base), node.func.attr)
-                if infer_fn is not None:
-                    return self._registry_inference(infer_fn, base, *args, **kwargs)
-                # No method-family inference for this (type, method) pair:
-                # fall through to ufunc/free-function inference below rather
-                # than hard-aborting the whole call (the base being data
-                # doesn't rule out `node.func` resolving some other way, e.g.
-                # a qualified free function embedded via a constant callee).
-            receiver_object = self.constant_object(node.func.value)
-            if receiver_object is not None:
-                infer_fn = oprepo.Replacements.get_method_descriptor_inference(type(receiver_object), node.func.attr)
-                if infer_fn is not None:
-                    return self._registry_inference(infer_fn, receiver_object, *args, **kwargs)
-
+        # Symbolic intrinsics (``ceiling(N / 32)`` as a map bound) are resolved by the symbolic parser: nothing in the
+        # program defines them, and over symbolic arguments the call is a symbolic expression
         qualname, callee = self.resolve_callee(node.func)
-
-        # Symbolic intrinsics (``ceiling(N / 32)`` as a map bound). These names
-        # are resolved by the symbolic parser, not by the program: nothing
-        # defines them, so the callee is unresolvable and no registry entry
-        # exists. Over purely symbolic arguments such a call IS a symbolic
-        # expression, and typing it as one is what keeps it out of the
-        # interpreter -- canonicalization hoists a compound map bound into its
-        # own statement, which would otherwise become a callback and poison
-        # the loop it bounds.
         symbolic_intrinsic = self._symbolic_intrinsic(node, qualname, callee)
         if symbolic_intrinsic is not None:
             return symbolic_intrinsic
-
-        # NumPy universal functions (np.add, np.sin, ...), direct or through
-        # one of their reduce/accumulate/outer methods (np.add.reduce(...)).
-        ufunc_form = self.resolve_ufunc_call(node)
-        if ufunc_form is not None:
-            ufunc, ufunc_method = ufunc_form
-            infer_fn = oprepo.Replacements.get_ufunc_descriptor_inference(ufunc_method)
-            if infer_fn is None:
-                return None
-            return self._registry_inference(infer_fn, input_descs, ufunc.__name__, *args, **kwargs)
-
-        # Free functions by qualified name (numpy.zeros, numpy.sum, ...).
-        # Fall back to the source-level name: the qualname preprocessing
-        # attaches to embedded callee constants, or the textual call name.
-        infer_fn = oprepo.Replacements.get_descriptor_inference(qualname)
-        if infer_fn is None:
-            textual_name = getattr(node.func, "qualname", None) or astutils.rname(node.func)
-            if textual_name != qualname:
-                infer_fn = oprepo.Replacements.get_descriptor_inference(textual_name)
-        if infer_fn is None:
-            return None
-        return self._registry_inference(infer_fn, input_descs, *args, **kwargs)
+        call = self.resolve_replacement(node)
+        return None if call is None else self.replacement_type(call)
 
     def _is_replacement_handle(self, node: ast.expr) -> bool:
         """Whether an argument names a container holding an opaque handle a
@@ -841,75 +736,173 @@ class InferenceService:
         except Exception:
             return None
 
-    def call_arguments(self, node: ast.Call) -> tuple[dict[str, data.Data], list[Any], dict[str, Any]] | None:
+    def resolve_replacement(self, node: ast.expr) -> ResolvedCall | None:
         """
-        Resolve canonical call arguments to the replacement registry's
-        inference convention: data operands are passed by name with their
-        descriptors collected separately; constants, symbols, and static
-        sequences are passed by value.
+        Resolves a call, operator, or attribute to a function in the replacement registry.
 
-        :return: A 3-tuple of (input descriptors by name, positional argument
-                 values, keyword argument values), or None if any argument
-                 cannot be represented (e.g., references an opaque object).
+        Containers are passed to replacements by name, and compile-time values as they are. Any other operand that
+        contains data (``numpy.dot(x, y[0])``) is given a name of its own, and becomes a container when the call is
+        lowered.
+
+        :param node: A canonical call, unary or binary operator, or attribute.
+        :return: The call, or None if no replacement is registered for it or an argument cannot be passed to one.
         """
-        input_descs: dict[str, data.Data] = {}
+        call = ResolvedCall(tn.ReplacementCallNode(), {})
+        if isinstance(node, ast.Call):
+            resolved = self._resolve_replacement_call(node, call)
+        elif isinstance(node, ast.Attribute):
+            resolved = self._resolve_replacement_attribute(node, call)
+        else:
+            resolved = self._resolve_replacement_operator(node, call)
+        return call if resolved else None
 
-        def convert(argument: ast.expr) -> tuple[bool, Any]:
-            if isinstance(argument, ast.Lambda):
-                # The combiner of a reduction intrinsic (``dace.reduce(lambda
-                # a, b: a + b, ...)``). Both frontends hand these to the
-                # registry as SOURCE TEXT -- the classic frontend's
-                # ``visit_Lambda`` unparses the node, and the implementations
-                # (and the WCR properties they build) parse the string back --
-                # so a lambda has no descriptor and never reaches ``infer``.
-                return True, astutils.unparse(argument)
+    def _resolve_replacement_call(self, node: ast.Call, call: ResolvedCall) -> bool:
+        """Resolves a function, method, or ufunc call. See :meth:`resolve_replacement`."""
+        ufunc_form = self.resolve_ufunc_call(node)
+        if ufunc_form is not None:
+            ufunc, method = ufunc_form
+            call.node.ufunc_name, call.node.ufunc_method = ufunc.__name__, method
+            call.node.qualname = f"numpy.{ufunc.__name__}" + (f".{method}" if method else "")
+            if {keyword.arg for keyword in node.keywords} - _UFUNC_KEYWORDS:
+                return False
+        elif not self._resolve_method(node, call):
+            qualname, _ = self.resolve_callee(node.func)
+            if not _registered_qualname(qualname):
+                return False
+            call.node.qualname = qualname
+
+        try:
+            call.node.arguments += [self._replacement_argument(argument, call) for argument in node.args]
+            for keyword in node.keywords:
+                if keyword.arg is None:
+                    return False
+                call.node.keyword_arguments[keyword.arg] = self._replacement_argument(keyword.value, call)
+        except UnsupportedFeatureError:
+            return False
+        return True
+
+    def _resolve_method(self, node: ast.Call, call: ResolvedCall) -> bool:
+        """
+        Resolves the receiver of a method call (``A.sum()``), which is the first argument of the replacement. This is
+        a container, or an object that is known at compile time (such as an MPI communicator).
+        """
+        if not isinstance(node.func, ast.Attribute):
+            return False
+        receiver, name = node.func.value, node.func.attr
+        descriptor = self.bound_descriptor_of(receiver)
+        if descriptor is not None:
+            if oprepo.Replacements.get_method(type(descriptor), name) is None:
+                return False
+            call.node.receiver = self._replacement_argument(receiver, call)
+        else:
+            receiver_object = self.constant_object(receiver)
+            if receiver_object is None or oprepo.Replacements.get_method(type(receiver_object), name) is None:
+                return False
+            call.node.receiver, call.node.receiver_object = astutils.rname(receiver), receiver_object
+        call.node.qualname = name
+        call.node.arguments = [call.node.receiver]
+        return True
+
+    def _resolve_replacement_attribute(self, node: ast.Attribute, call: ResolvedCall) -> bool:
+        """Resolves an attribute of a container (``A.T``). See :meth:`resolve_replacement`."""
+        descriptor = self.bound_descriptor_of(node.value)
+        if descriptor is None or oprepo.Replacements.get_attribute(type(descriptor), node.attr) is None:
+            return False
+        call.node.qualname = oprepo.attribute_qualname(type(descriptor).__name__, node.attr)
+        call.node.arguments = [self._replacement_argument(node.value, call)]
+        return True
+
+    def _resolve_replacement_operator(self, node: ast.expr, call: ResolvedCall) -> bool:
+        """
+        Resolves an operator that has a meaning of its own for its operand types, such as ``@``. Operators that apply to
+        each element are not replacements. See :meth:`resolve_replacement`.
+        """
+        if not isinstance(node, (ast.BinOp, ast.UnaryOp)):
+            return False
+        operator = type(node.op).__name__
+        operands = [node.left, node.right] if isinstance(node, ast.BinOp) else [node.operand]
+        try:
+            inferred = [self.infer(operand) for operand in operands]
+        except UnsupportedFeatureError:
+            return False
+        if any(operand.kind not in ("data", "constant", "symbolic") for operand in inferred):
+            return False
+        values = [operand.descriptor if operand.is_data else operand.value for operand in inferred]
+        implementation = oprepo.Replacements.getop(*oprepo.operator_lookup_arguments(operator, values))
+        if implementation is None or oprepo.is_elementwise_operator(implementation):
+            return False
+        call.node.qualname = oprepo.operator_qualname(operator)
+        call.node.arguments = [self._replacement_argument(operand, call) for operand in operands]
+        return True
+
+    def _replacement_argument(self, expression: ast.expr, call: ResolvedCall) -> Any:
+        """
+        Converts an argument to the form that replacements expect.
+
+        :param expression: The argument.
+        :param call: The call, to which operands are added.
+        :raises UnsupportedFeatureError: If the argument cannot be passed to a replacement.
+        """
+        if isinstance(expression, ast.Lambda):
+            return astutils.unparse(expression)
+        inferred = self.infer(expression)
+        if inferred.kind in ("constant", "symbolic"):
+            return registry_argument_value(inferred.value)
+        if inferred.kind == "static":
+            elements = [self._replacement_argument(element, call) for element in inferred.value.elements]
+            return tuple(elements) if inferred.value.kind == "tuple" else elements
+        if inferred.is_data:
+            binding = self.context.resolve(expression.id) if isinstance(expression, ast.Name) else None
+            if binding is not None and binding.kind == "container":
+                name = binding.container
+            else:
+                name = f"__operand{len(call.expressions)}"
+                call.expressions[name] = expression
+            if not inferred.is_pyobject or name in self.context.replacement_results.handles:
+                call.node.data_arguments.add(name)
+                call.descriptors[name] = inferred.descriptor
+                return name
+        raise self.context.unsupported(
+            f"Unsupported argument for a library function: {astutils.unparse(expression)}", expression, "type-inference"
+        )
+
+    def replacement_type(self, call: ResolvedCall) -> Inferred | None:
+        """
+        Infers the result of a replacement.
+
+        :param call: The call.
+        :return: The result, or None if the replacement does not support its arguments.
+        :raises InvalidProgram: If the call is not valid in Python either.
+        """
+        node, descriptors = call.node, call.descriptors
+        infer_result = oprepo.result_inference(frontend_nodes.find_replacement(node, descriptors))
+        if infer_result is not None:
+            arguments, keywords = node.arguments, node.keyword_arguments
             try:
-                inferred = self.infer(argument)
-            except UnsupportedFeatureError:
-                return False, None
-            if inferred.is_pyobject and not self._is_replacement_handle(argument):
-                return False, None
-            if inferred.is_data:
-                try:
-                    name = astutils.rname(argument)
-                except TypeError:
-                    # Data-valued compound expression (e.g. UnaryOp over an
-                    # array) — cannot be passed to the registry by name
-                    return False, None
-                input_descs[name] = inferred.descriptor
-                return True, name
-            if inferred.kind in ("constant", "symbolic"):
-                return True, registry_argument_value(inferred.value)
-            if inferred.kind == "static":
-                # A static sequence's elements may themselves be data
-                # containers (e.g. the ``(A, B)`` in ``numpy.concatenate((A,
-                # B))``): each is passed through by name, exactly like a
-                # top-level data argument, matching the classic frontend's
-                # convention of passing lists of container names here.
-                elements = []
-                for element in inferred.value.elements:
-                    ok, value = convert(element)
-                    if not ok:
-                        return False, None
-                    elements.append(value)
-                return True, tuple(elements) if inferred.value.kind == "tuple" else elements
-            return False, None
-
-        args: list[Any] = []
-        for argument in node.args:
-            ok, value = convert(argument)
-            if not ok:
+                if node.ufunc_name is not None:
+                    outputs = infer_result(descriptors, node.ufunc_name, arguments, keywords)
+                else:
+                    outputs = infer_result(descriptors, *arguments, **keywords)
+            except InvalidProgram:
+                raise
+            except Exception:  # Unsupported arguments are reported with any kind of exception
                 return None
-            args.append(value)
-        kwargs: dict[str, Any] = {}
-        for keyword in node.keywords:
-            if keyword.arg is None:
+            if outputs is None:
                 return None
-            ok, value = convert(keyword.value)
-            if not ok:
+            outputs = [outputs] if isinstance(outputs, data.Data) else list(outputs)
+        else:
+            result = self.context.replacement_results.run(node, descriptors)
+            if result is None:
                 return None
-            kwargs[keyword.arg] = value
-        return input_descs, args, kwargs
+            if result.is_compile_time_value:
+                kind = "symbolic" if symbolic.issymbolic(result.value) else "constant"
+                return Inferred(kind=kind, value=result.value)
+            outputs = [_own_descriptor(descriptor) for descriptor in result.descriptors]
+        if not outputs:
+            return Inferred(kind="none")
+        if len(outputs) == 1:
+            return Inferred(kind="data", descriptor=outputs[0])
+        return Inferred(kind="data-tuple", descriptors=tuple(outputs))
 
     def _global_value(self, name: str) -> Any | None:
         """Resolve a root name against the program globals, tolerating the
@@ -946,39 +939,6 @@ class InferenceService:
                 return None
             if inferred.is_data:
                 return inferred.descriptor
-        return None
-
-    def _registry_inference(self, infer_fn: Any, *args: Any, **kwargs: Any) -> Inferred | None:
-        """Invoke a registry inference function defensively and normalize its
-        result. An empty tuple/list is the registry convention for a confirmed
-        zero-output/pure-side-effect signature (e.g.
-        ``infers_method_descriptor('Array', 'fill')`` — see
-        ``array_creation.py``), distinguished here (``kind='none'``) from
-        "no registry entry matched" (``None``), which callers must not
-        conflate: one is a typed call with nothing to assign, the other is an
-        untyped call that should fall back to a callback. Several descriptors
-        are a multi-output call (``numpy.split``, ``numpy.divmod``) and come
-        back as ``kind='data-tuple'``."""
-        try:
-            result = infer_fn(*args, **kwargs)
-        except InvalidProgram:
-            # Not an untyped call: a call NumPy rejects too (``numpy.fabs`` of
-            # a complex array). Reporting it untyped sends it to a callback,
-            # which raises the same error at run time across the C callback
-            # boundary -- where it cannot propagate, so the program keeps
-            # going with an unwritten result. Report it now instead.
-            raise
-        except Exception:
-            return None
-        if isinstance(result, data.Data):
-            return Inferred(kind="data", descriptor=result)
-        if isinstance(result, (tuple, list)):
-            if len(result) == 1 and isinstance(result[0], data.Data):
-                return Inferred(kind="data", descriptor=result[0])
-            if len(result) == 0:
-                return Inferred(kind="none")
-            if all(isinstance(element, data.Data) for element in result):
-                return Inferred(kind="data-tuple", descriptors=tuple(result))
         return None
 
     def parse_access(self, node: ast.Name | ast.Subscript) -> MemletExpr:
@@ -1358,35 +1318,11 @@ class InferenceService:
                     value = query(descriptor)
                     if value is not None:
                         return Inferred(kind="constant", value=value)
-                # Registry-backed attributes needing an actual data operation
-                # (``.T``/``.real``/``.imag``/``.flat``): typed through the
-                # ATTRIBUTE family of the replacement registry so
-                # ``lowering.dispatch``'s dedicated frontend paths (mirroring
-                # the reshape view precedent, ``dispatch._lower_reshape_call``)
-                # can materialize them. Scoped to the attributes that HAVE
-                # such a path (``common.supported_data_attribute``) -- see its
-                # docstring for why a registered attribute outside that set
-                # must keep failing inference here rather than typing
-                # successfully with no matching lowering path.
-                if supported_data_attribute(node.attr):
-                    from dace.frontend.common import op_repository as oprepo  # Deferred: registry population
-
-                    infer_fn = oprepo.Replacements.get_attribute_descriptor_inference(type(descriptor), node.attr)
-                    if infer_fn is not None:
-                        try:
-                            result = infer_fn(descriptor)
-                        except Exception:
-                            result = None
-                        if isinstance(result, (tuple, list)) and len(result) == 1:
-                            result = result[0]
-                        if isinstance(result, data.Data):
-                            return Inferred(kind="data", descriptor=result)
-                # Registry-backed attributes computing a compile-time *value*
-                # rather than data (``A.size``): asked of the registry entry
-                # itself, so a newly registered one needs no change here.
-                value = _attribute_value(descriptor, node.attr)
-                if value is not None:
-                    return Inferred(kind="symbolic" if symbolic.issymbolic(value) else "constant", value=value)
+        call = self.resolve_replacement(node)
+        if call is not None:
+            inferred = self.replacement_type(call)
+            if inferred is not None:
+                return inferred
         _, resolved = self.resolve_callee(node)
         if resolved is not None:
             if isinstance(resolved, symbolic.symbol):
@@ -1648,9 +1584,14 @@ class InferenceService:
         # contraction rather than a broadcast) answer for themselves. Without
         # this, ``(24, 12) @ (12, 48)`` broadcasts to (24, 12) and lowers as an
         # elementwise multiply -- the wrong answer, silently.
-        registry_result = self._infer_registry_operator(node, operands)
-        if registry_result is not None:
-            return _with_operand_storage(registry_result, data_operands)
+        replacement = self.resolve_replacement(node)
+        if replacement is not None:
+            result = self.replacement_type(replacement)
+            if result is None or not result.is_data:
+                raise self.context.unsupported(
+                    f"Cannot determine the result of {astutils.unparse(node)}", node, "type-inference"
+                )
+            return _with_operand_storage(result, data_operands)
 
         result_dtype = None
         if isinstance(node, ast.BinOp) and not boolean_result:
@@ -1721,46 +1662,6 @@ class InferenceService:
             if truthy is decides:
                 return index
         return len(operands) - 1
-
-    def _infer_registry_operator(self, node: ast.expr, operands: list["Inferred"]) -> Optional["Inferred"]:
-        """
-        The result of an operator the replacement registry OVERRIDES for these
-        operand types, or None when it does not — the broadcast rule below
-        answers those.
-
-        An operator counts as overridden when the implementation registered for
-        its operand classes is not the stock elementwise one (see
-        ``op_repository.ELEMENTWISE_OPERATOR_ATTRIBUTE``). Python operators are
-        dunder methods, so an override may do anything: contract (``@``), move
-        storage (``A @ StorageType.GPU_Global``), reduce, reshape. Nothing here
-        may assume the result has the broadcast shape of the operands, so the
-        registry's own inference is asked for it.
-        """
-        from dace.frontend.common import op_repository as oprepo  # Deferred: registry population
-
-        resolved = registry_operator_operands(node, operands)
-        if resolved is None:
-            return None
-        optype, values = resolved
-        implementation = oprepo.Replacements.getop(*oprepo.operator_lookup_arguments(optype, values))
-        if implementation is None or oprepo.is_elementwise_operator(implementation):
-            return None
-        infer_fn = oprepo.Replacements.get_operator_descriptor_inference(optype, *values)
-        result = None
-        if infer_fn is not None:
-            try:
-                result = infer_fn(*values)
-            except InvalidProgram:
-                raise  # See :meth:`_registry_inference`
-            except Exception:
-                result = None
-        if not isinstance(result, data.Data):
-            # The registry owns this operator's meaning here and could not type
-            # it, so nothing else may guess: the statement goes to a callback.
-            raise self.context.unsupported(
-                f'Cannot determine the result of "{optype}" on these operands', node, "type-inference"
-            )
-        return Inferred(kind="data", descriptor=result)
 
     def binary_operation_dtype(self, node: ast.BinOp) -> dtypes.typeclass | None:
         """

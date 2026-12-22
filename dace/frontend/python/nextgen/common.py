@@ -79,51 +79,6 @@ def symbolic_expression(node: ast.expr) -> sympy.Basic:
     return symbolic.pystr_to_symbolic(sdfg_expression(node))
 
 
-#: Data-descriptor attributes (``A.T``, ``A.real``, ...) whose replacement-
-#: registry ATTRIBUTE-family entries (``Replacements.get_attribute`` /
-#: ``get_attribute_descriptor_inference``, see
-#: ``dace.frontend.common.op_repository``) the next-generation frontend has
-#: dedicated lowering for (``lowering.dispatch.resolve_attribute_data``).
-#:
-#: Shared between ``semantics.inference`` and ``lowering.dispatch`` so the two
-#: stay in lockstep: inference must only report a ``'data'`` result for an
-#: attribute name in this set, because dispatch is only guaranteed to handle
-#: those names before an expression reaches the generic elementwise
-#: computation mechanism. A registry attribute with inference support but no
-#: matching lowering path would otherwise be typed successfully and then have
-#: its (unresolved) attribute access substituted verbatim into generated
-#: tasklet code instead of degrading cleanly to a callback.
-SUPPORTED_DATA_ATTRIBUTES = frozenset({"T", "real", "imag", "flat"})
-
-
-def supported_data_attribute(attr_name: str) -> bool:
-    """
-    Whether an attribute read on a data container has a lowering path, i.e.
-    whether inference may report a ``'data'`` result for it (see
-    :data:`SUPPORTED_DATA_ATTRIBUTES` for what rides on that agreement).
-
-    Beyond the fixed set, a registered attribute qualifies when its
-    implementation is marked PROGRAM-DEPENDENT
-    (``op_repository.is_program_dependent``): those take the deferred
-    :class:`~...treenodes.ReplacementCallNode` path in
-    ``lowering.dispatch._materialize_attribute_replacement`` unconditionally,
-    so the lowering path they need exists by construction and the library
-    registering them needs no change here (``ParameterArray.grad`` is the
-    motivating case).
-
-    The question is asked by NAME, ahead of resolving what the base is: a name
-    that gets this far but whose descriptor class has no registry entry
-    (``.grad`` on a plain ``Array``) is turned down by the class-keyed lookup
-    downstream and degrades to a callback, exactly as an unregistered
-    attribute does.
-    """
-    if attr_name in SUPPORTED_DATA_ATTRIBUTES:
-        return True
-    from dace.frontend.common import op_repository as oprepo  # Deferred: registry population needs replacements
-
-    return attr_name in oprepo.Replacements.program_dependent_attributes()
-
-
 #: Real module paths under which a registry-facing name is actually defined,
 #: rewritten to the shorter form used as replacement-registry keys (e.g. a
 #: callee resolved to its real module ``dace.frontend.python.wrappers.ndarray``
@@ -140,15 +95,6 @@ def normalize_qualname(name: str | None) -> str | None:
     """
     Collapse a resolved qualified name to the registry-facing form used as
     keys in :class:`~dace.frontend.common.op_repository.Replacements`.
-
-    Single shared normalization point for the next-generation frontend: every
-    site that turns a callee expression into a qualified name
-    (:meth:`~dace.frontend.python.nextgen.semantics.inference.InferenceService.resolve_callee`
-    is the only one) should route through this function, rather than each
-    downstream consumer (descriptor inference, call-lowering dispatch)
-    hand-rolling its own retry against a
-    ``getattr(call.func, 'qualname', None) or astutils.rname(call.func)``
-    fallback for the same ``_QUALNAME_MODULE_REWRITES``-shaped mismatch.
 
     :param name: A qualified name, or None.
     :return: ``name`` rewritten to its registry-facing form (unchanged if it
@@ -169,20 +115,8 @@ def registry_argument_value(value: Any) -> Any:
     expects, converting a symbol-free symbolic expression to the equivalent
     Python number.
 
-    Inference evaluates compile-time arithmetic symbolically, so an argument
-    the user wrote as a constant expression over closure values
-    (``numpy.power(x, nord + 1)``) reaches the registry as a *sympy* number
-    rather than a Python one. The registry's helpers type an argument either
-    as a Python/NumPy number or as a symbolic expression -- and a sympy
-    number is neither, since ``dace.symbolic.issymbolic`` is False for it
-    (nothing in it is free) while it still registers as a ``numbers.Number``.
-    It therefore takes the plain-number path in
-    ``replacements.operators.result_type`` and
-    ``replacements.ufunc._sample_operand_value``, where NumPy evaluates it
-    into an object-dtype result that has no typeclass, failing descriptor
-    inference and the trial expansion -- and the call degrades to a callback.
-    The Python number handed over instead is exactly what the classic
-    frontend passes for the same source expression.
+    Compile-time arithmetic is evaluated symbolically, so a constant expression over closure values, such as
+    ``order + 1``, is a sympy number. The replacements only distinguish Python numbers and symbolic expressions.
 
     Symbolic expressions with free symbols (real shape/bound quantities) pass
     through untouched: those the registry does handle.

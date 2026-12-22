@@ -1,16 +1,17 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Tests for deferred replacement expansion: calls with both a registered
-replacement and a descriptor inference entry emit a
+Tests for deferred replacement expansion: calls with a registered replacement emit a
 :class:`~dace.sdfg.analysis.schedule_tree.treenodes.ReplacementCallNode`,
 which ``tree_to_sdfg`` expands through the classic replacement implementation
 (reusing it instead of reimplementing each call as tree emission).
 """
 
 import numpy as np
+import pytest
 
 import dace
 from dace.frontend.python import nextgen
+from dace.frontend.python.common import InvalidProgram
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
@@ -108,7 +109,7 @@ def test_scalar_axis_defers_to_the_replacement():
 def test_ufunc_reduce_method_structure():
     """``numpy.add.reduce(...)`` -- an ast.Attribute call whose base resolves
     to a numpy.ufunc -- routes through the ufunc registry keyspace
-    (get_ufunc('reduce')/get_ufunc_descriptor_inference('reduce')) via a
+    (get_ufunc('reduce')) via a
     ReplacementCallNode tagged with ufunc_name/ufunc_method, rather than
     going untyped as a plain "reduce" free-function call."""
 
@@ -256,25 +257,15 @@ def test_hstack_list_of_containers_execution():
     assert np.allclose(func(A=A, B=B), np.hstack([A, B]))
 
 
-def test_nonviable_replacement_falls_back():
-    """A well-formed, statically-resolvable ``numpy.reshape`` now takes the
-    dedicated frontend view path (:func:`dispatch._lower_reshape_call`)
-    rather than deferred replacement expansion — see
-    ``test_reshape_view_execution`` below. An element-count mismatch isn't a
-    view the dedicated path can construct, so it falls through to the
-    general registry-call path: ``numpy.reshape`` has both registrations
-    there too, but the replacement records a view binding, which deferred
-    expansion cannot honor. The build-time viability trial rejects it and
-    the call stays a callback (never an expansion-time crash)."""
+def test_reshape_to_another_size():
 
     @dace.program
     def prog(A: dace.float64[6]):
-        b = np.reshape(A, (2, 4))  # 8 != 6: not a valid reshape
+        b = np.reshape(A, (2, 4))
         return b + 1.0
 
-    tree = nextgen.parse_program(prog)
-    assert not _nodes_of_type(tree, tn.ReplacementCallNode)
-    assert _nodes_of_type(tree, tn.PythonCallbackNode)
+    with pytest.raises(InvalidProgram, match="Cannot reshape"):
+        nextgen.parse_program(prog)
 
 
 def test_reshape_view_execution():
@@ -306,10 +297,7 @@ def test_reshape_view_execution():
 
 def test_fill_bare_statement_execution():
     """A bare-statement, zero-output method call (``A.fill(value)``, no
-    assignment target) lowers through deferred replacement expansion instead
-    of falling back to a callback: the descriptor inference registry already
-    types it as zero-output (``()``), and dispatch now reaches that same
-    zero-output path when there's no assignment target to gate on."""
+    assignment target) lowers through deferred replacement expansion."""
 
     @dace.program
     def prog(A: dace.float64[10]):
@@ -328,20 +316,18 @@ def test_fill_bare_statement_execution():
     assert np.allclose(A, np.full(10, 2.0))
 
 
-def test_call_with_target_still_requires_target():
-    """A call typed as ordinarily data-valued (not zero-output) still
-    requires a real assignment target -- the ``target is None`` relaxation
-    is scoped to the zero-output form only, so an unused, data-valued call
-    result keeps falling back to a callback rather than silently lowering
-    with a discarded result."""
+def test_unused_result():
 
     @dace.program
     def prog(A: dace.float64[4, 5, 6]):
-        np.sum(A, axis=(0, 2))  # result discarded, no assignment
+        np.sum(A, axis=(0, 2))
+        A[0, 0, 0] = 1
 
+    A = np.zeros((4, 5, 6))
     tree = nextgen.parse_program(prog)
-    assert not _nodes_of_type(tree, tn.ReplacementCallNode)
-    assert _nodes_of_type(tree, tn.PythonCallbackNode)
+    assert not _nodes_of_type(tree, tn.PythonCallbackNode)
+    tree.as_sdfg()(A=A)
+    assert A[0, 0, 0] == 1
 
 
 # --- Expansion inside a dataflow scope (a map body becomes a nested SDFG)
@@ -421,10 +407,10 @@ if __name__ == "__main__":
     test_concatenate_sequence_of_containers_structure()
     test_concatenate_sequence_of_containers_execution()
     test_hstack_list_of_containers_execution()
-    test_nonviable_replacement_falls_back()
+    test_reshape_to_another_size()
     test_reshape_view_execution()
     test_fill_bare_statement_execution()
-    test_call_with_target_still_requires_target()
+    test_unused_result()
     test_replacement_in_map_execution()
     test_reduce_in_map_execution()
     test_reduce_with_output_argument_in_map_execution()
