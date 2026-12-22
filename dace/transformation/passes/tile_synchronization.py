@@ -32,7 +32,7 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.helper import EXPERIMENTAL_GPU_SCHEDULES
-from dace.libraries.standard.nodes.sync import Sync, SyncScope
+from dace.libraries.standard.nodes.sync import Sync, SyncScope, enclosing_kernel
 from dace.libraries.tileops.dispatch import TileGroup
 from dace.libraries.tileops.expansions import TILE_THREADS_MAP, BlockLayout, block_layout, share_tiles
 from dace.libraries.tileops.nodes.tile_op import TileOp
@@ -158,9 +158,8 @@ class InsertTileSync(ppl.Pass):
                         # The tiles get their final storage first: which writes conflict depends on it
                         for tile_node, parent in block_nodes:
                             share_tiles(tile_node, parent)
-                        threads = max(tile_node.group_threads() for tile_node, parent in block_nodes)
                         for wcr_state, scope in list(shared_wcr_scopes(state, node, shared_data(state.sdfg))):
-                            run_on_one_thread(wcr_state, scope, threads)
+                            run_on_one_thread(wcr_state, scope, block_threads(*block_nodes[0]))
                         # Tiles that only warps share need only their warp to wait
                         walk.scope_of_kernel = SyncScope.WARP if groups == {TileGroup.WARP} else SyncScope.BLOCK
                         walk.scope(state, node, Tokens())
@@ -273,6 +272,31 @@ def kernel_nodes(state: SDFGState, kernel: nodes.MapEntry):
         yield node, state
         if isinstance(node, nodes.NestedSDFG):
             yield from node.sdfg.all_nodes_recursive()
+
+
+def threads_needed(node: TileOp, state: SDFGState) -> int:
+    """The threads the ``block`` lowering of ``node`` gives work: the group for a collective, else those of its
+    layout."""
+    if node.block_collective(state, state.sdfg) is not None:
+        return node.group_threads()
+    return block_layout(node, state).threads
+
+
+def block_threads(node: TileOp, state: SDFGState) -> int:
+    """The threads every thread map of the kernel around the block-level ``node`` ranges over: the most any tile node
+    of the kernel needs, since threads that only idle still take the place of other blocks. The first of these maps
+    holds the number for the nodes that expand after it."""
+    kernel = enclosing_kernel(state.sdfg, state, node)
+    if kernel is None:
+        return threads_needed(node, state)
+    threads = 1
+    for inner, inner_state in kernel_nodes(*kernel):
+        if isinstance(inner, nodes.MapEntry) and inner.map.label.startswith((TILE_THREADS_MAP, WCR_THREAD_MAP)):
+            if inner.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+                return int(inner.map.range.num_elements())
+        elif is_block_tile_node(inner):
+            threads = max(threads, threads_needed(inner, inner_state))
+    return threads
 
 
 @dataclasses.dataclass

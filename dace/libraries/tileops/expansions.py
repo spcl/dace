@@ -68,8 +68,9 @@ class ExpandTileBlock(ExpandTransformation):
     """A ``BLOCK`` node in a GPU kernel: a thread-block map whose thread ``t`` runs its share of the output elements
     (:func:`block_layout`).
 
-    The map ranges over every thread of the group, so all the nodes of a kernel declare one block size: a thread past
-    the shares runs no lane, and a node that runs on one thread runs on thread 0.
+    The map ranges over the threads the kernel launches
+    (:func:`~dace.transformation.passes.tile_synchronization.block_threads`), so all its nodes declare one block size:
+    a thread past the shares of a node runs no lane, and a node that runs on one thread runs on thread 0.
 
     The register tiles the node touches move to shared memory, where every thread of the block sees them. The barriers
     between the nodes come from :class:`~dace.transformation.passes.tile_synchronization.InsertTileSync`. The lanes
@@ -83,6 +84,9 @@ class ExpandTileBlock(ExpandTransformation):
     def expansion(cls, node: nodes.LibraryNode, parent_state: dace.SDFGState, parent_sdfg: dace.SDFG) -> dace.SDFG:
         if node.group is TileGroup.WARP:
             raise NotImplementedError(f"{node.label}: a WARP group has no lowering yet, use BLOCK or THREAD")
+        # Avoid import loop
+        from dace.transformation.passes.tile_synchronization import block_threads
+
         layout = block_layout(node, parent_state)
         bounds = LaneBounds(tuple(node.widths), tuple(node.lane_bounds)) if node.lane_bounds else None
         lowering = TileLowering(bounds=bounds)
@@ -113,7 +117,7 @@ class ExpandTileBlock(ExpandTransformation):
         state = nsdfg.add_state(is_start_block=True)
         entry, exit_node = state.add_map(
             f"{TILE_THREADS_MAP}{node.label}",
-            {THREAD_INDEX: f"0:{node.group_threads()}"},
+            {THREAD_INDEX: f"0:{block_threads(node, parent_state)}"},
             schedule=dtypes.ScheduleType.GPU_ThreadBlock,
         )
         state.add_node(tasklet)
