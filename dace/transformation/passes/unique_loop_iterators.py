@@ -191,7 +191,17 @@ def rename_iterators(cfg: ControlFlowRegion, repl: dict[str, str]) -> None:
     be distinct iterators of ``cfg``'s tree (no loop rebinding another's name), as after :class:`UniqueLoopIterators`.
     """
     cfg.replace_meta_accesses(repl)
+    # A container may share an iterator's name; ``replace_dict`` renames both, and only the iterator changes
+    containers = set() if isinstance(cfg, dace.SDFG) else repl.keys() & cfg.sdfg.arrays.keys()
+    uses = [
+        (use, use.data)
+        for state in (cfg.states() if containers else ())
+        for use in [*state.data_nodes(), *(edge.data for edge in state.edges())]
+        if use.data in containers
+    ]
     cfg.replace_dict(repl)
+    for use, data in uses:
+        use.data = data
     if not isinstance(cfg, dace.SDFG):  # ``SDFG.replace_dict`` renames its own descriptors and the repository's facts
         # A premise a region inside records (a checked arm's) may name an enclosing iterator
         scopes = cfg.sdfg.premise_repo.scopes

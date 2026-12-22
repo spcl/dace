@@ -610,6 +610,26 @@ def test_a_name_the_generated_code_cannot_declare_is_suffixed(name: str, renamed
         assert np.array_equal(out, np.arange(100, 104))
 
 
+def test_a_container_named_like_the_iterator_keeps_its_name():
+    """The rename took the container's accesses along, and no such array existed (KeyError)."""
+    sdfg = dace.SDFG("container_named_like_the_iterator")
+    sdfg.add_array("i", [4], dace.int64)
+    sdfg.add_array("out", [4], dace.int64)
+    loop = LoopRegion("loop", "i < 4", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    tasklet = body.add_tasklet("t", {"v"}, {"o"}, "o = v + 1")
+    body.add_edge(body.add_read("i"), None, tasklet, "v", dace.Memlet("i[i]"))
+    body.add_edge(tasklet, "o", body.add_write("out"), None, dace.Memlet("out[i]"))
+
+    assert UniqueLoopIterators().apply_pass(sdfg, {}) == {"i_1"}
+    sdfg.validate()
+
+    out = np.zeros(4, np.int64)
+    sdfg(i=np.arange(10, 14), out=out)
+    np.testing.assert_array_equal(out, np.arange(11, 15))
+
+
 if __name__ == "__main__":
     test_nested_sdfg_symbol_mapping()
     test_loop_var_reconstruction()
@@ -634,3 +654,4 @@ if __name__ == "__main__":
     test_a_name_the_generated_code_cannot_declare_is_suffixed("double", "double_1")
     test_a_name_the_generated_code_cannot_declare_is_suffixed("range", "range_1")
     test_a_name_the_generated_code_cannot_declare_is_suffixed("__state", "state_1")
+    test_a_container_named_like_the_iterator_keeps_its_name()
