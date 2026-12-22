@@ -75,6 +75,7 @@ from dace.transformation.passes.analysis.recurrence import (
     value_walk,
 )
 from dace.transformation.passes.buffer_expansion import BufferExpansion
+from dace.transformation.passes.canonicalize.guards import scalar_loads
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import (
     candidate_loops,
     index_loops,
@@ -98,7 +99,10 @@ from dace.transformation.passes.parallelization.parallelize_loops import (
     rescuing_buffers,
 )
 from dace.transformation.passes.scalar_fission import (
+    Accesses,
     AccessIndex,
+    MustDefinition,
+    RegionShapes,
     ScalarFission,
     rename_access,
     rename_into_nested_sdfgs,
@@ -4659,7 +4663,8 @@ class LiftScans(ppl.Pass):
             own = next((s for s in form.free_symbols if str(s) == cursor), None)
             closed[name] = form if own is None else form.subs(own, closed[cursor])
         probe = LoopLift()
-        while not loop_parallelizes(loop, probe, closed_forms=closed):
+        private = self.loaded_scalars(required(loop.sdfg), loop, levels)
+        while not loop_parallelizes(loop, probe, assume_private=private, closed_forms=closed):
             refusal = probe.last_refusal
             name = None if refusal is None else refusal.container
             if (
@@ -4673,6 +4678,28 @@ class LiftScans(ppl.Pass):
                 return None
             probe.assume_wcr = probe.assume_wcr | {name}
         return probe.assume_wcr
+
+    @staticmethod
+    def loaded_scalars(sdfg: SDFG, loop: LoopRegion, levels: tuple[NestLevel, ...]) -> frozenset[str]:
+        """The scalars the preambles load (``a_k_index = a_k[i]``) that are private to an iteration of ``loop``: every
+        read follows a write of the same iteration, and nothing outside the loop reads or writes them."""
+        loaded: OrderedSet[str] = OrderedSet()
+        for level in levels:
+            for block in level.preamble:
+                if isinstance(block, SDFGState) and block.number_of_nodes():
+                    found = scalar_loads(block, sdfg)
+                    loaded.update(() if found is None else found[0])
+        index, shapes = AccessIndex(sdfg), RegionShapes()
+        headers = {
+            name for level in levels for name in loop_analysis.control_reads(level.loop, nested=False, edges=False)
+        }
+        return frozenset(
+            name
+            for name in loaded
+            if name not in headers
+            and not loop_analysis.read_outside(sdfg, loop, {name}, {name})
+            and not MustDefinition(Accesses(name), index, shapes).exposed(loop)
+        )
 
     def preamble_states(self, levels: tuple[NestLevel, ...]) -> list[SDFGState]:
         """The states of every level's preamble: what phase 1 runs as well as phase 3."""

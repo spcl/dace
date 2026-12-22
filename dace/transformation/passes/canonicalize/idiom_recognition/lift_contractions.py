@@ -741,6 +741,8 @@ class Product(NamedTuple):
     result: nodes.AccessNode
     # Guard bindings inlined before cloning, fully resolved: later scalar demotion cannot rewrite the guard.
     bindings: dict[str, str]
+    # The scalars the nest's load states fill: each copy of the nest fills its own.
+    loaded: OrderedSet[str]
 
 
 def gathered_operand(state: SDFGState, node: nodes.LibraryNode, conn: str) -> GatheredOperand | None:
@@ -1029,7 +1031,7 @@ def match_gathered_product(nest: LoopRegion) -> Product | None:
     inside = set(branch.states())
     if any(n.data == result.data for st in sdfg.states() if st not in inside for n in st.data_nodes()):
         return None
-    return Product(nest, branch, state, node, operands, alpha, result, bindings)
+    return Product(nest, branch, state, node, operands, alpha, result, bindings, loaded)
 
 
 def append_into(branch: ControlFlowRegion, state: SDFGState, cursor: str) -> None:
@@ -1070,10 +1072,10 @@ def drop_after(branch: ControlFlowRegion, state: SDFGState) -> None:
 def clone(
     product: Product, parent: ControlFlowRegion, role: str
 ) -> tuple[LoopRegion, ControlFlowRegion, SDFGState, dict[str, str]]:
-    """Deepcopy ``product.nest`` into ``parent`` with its loop iterators and binding symbols freshened.
+    """Deepcopy ``product.nest`` into ``parent`` with its loop iterators, binding symbols and loaded scalars freshened.
 
-    The count and fill copies re-bind the nest's counters under fresh names
-    declared in the parent SDFG: with the originals shared, every copy assigns the same symbol.
+    The count and fill copies re-bind the nest's counters and refill its scalars under fresh names
+    declared in the parent SDFG: with the originals shared, every copy assigns the same symbol or scalar.
     Symbols the nest only reads (bound outside it) keep their
     names. Returns the rename map so the fill copy's index stores read the fresh names.
     """
@@ -1105,6 +1107,8 @@ def clone(
             # would silently miscompile a float/bool scoped symbol, so the refusal is let through.
             dtype = resolver.resolve_dtype(name, sdfg)
             sdfg.add_symbol(fresh, dtype)
+    for name in product.loaded:
+        repl[name] = sdfg.add_datadesc(name, sdfg.arrays[name].clone(), find_new_name=True)
     if repl:
         for region in nest.all_control_flow_regions(recursive=True):
             region.replace_meta_accesses(repl)
