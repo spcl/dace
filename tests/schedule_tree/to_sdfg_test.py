@@ -7,7 +7,6 @@ import copy
 
 import numpy as np
 import pytest
-from dace.properties import CodeBlock
 
 import dace
 from dace import data
@@ -18,10 +17,18 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutils
 from dace.sdfg.analysis.schedule_tree import tree_to_sdfg as t2s
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
+from dace.sdfg.state import (
+    BreakBlock,
+    ConditionalBlock,
+    ContinueBlock,
+    LoopRegion,
+    ReturnBlock,
+    SDFGState,
+    UnstructuredControlFlow,
+)
 
 
-def test_state_boundaries_none():
+def test_state_boundaries_none() -> None:
     # Manually create a schedule tree
     stree = tn.ScheduleTreeRoot(
         name="tester",
@@ -1655,6 +1662,700 @@ def test_create_refset():
     assert B[0] == A[1] + 1
 
 
+def test_multiple_copy_nodes() -> None:
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={
+            "A": data.Array(dace.float64, [20]),
+        },
+        children=[
+            tn.CopyNode("A", dace.Memlet("A[0] -> [10]")),
+            tn.CopyNode("A", dace.Memlet("A[1] -> [11]")),
+            tn.CopyNode("A", dace.Memlet("A[2] -> [12]")),
+        ],
+    )
+
+    sdfg = stree.as_sdfg(validate=True)
+
+    states = list(sdfg.states())
+    assert len(states) == 1, "expect one state"
+
+    nodes = states[0].nodes()
+    assert len(nodes) == 4, "expect four access nodes"
+    for node in nodes:
+        assert isinstance(node, dace.nodes.AccessNode)
+        assert node.data == "A"
+
+
+def _view_node(target: str, memlet: str, source_desc: data.Data, shape: list[int]) -> tn.ViewNode:
+    """
+    Creates a view node of the given shape that views the subset described by ``memlet``.
+    """
+    view_memlet = dace.Memlet(memlet)
+    return tn.ViewNode(
+        target=target,
+        source=view_memlet.data,
+        memlet=view_memlet,
+        src_desc=source_desc,
+        view_desc=data.ArrayView(source_desc.dtype, shape, transient=True),
+    )
+
+
+def test_state_boundaries_view_alias() -> None:
+    A = data.Array(dace.float64, [20])
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={"A": A, "B": data.ArrayView(dace.float64, [10], transient=True)},
+        children=[
+            _view_node("B", "A[5:15]", A, [10]),
+            tn.TaskletNode(nodes.Tasklet("bla", {}, {"out"}, "out = 1"), {}, {"out": dace.Memlet("B[0]")}),
+            tn.TaskletNode(nodes.Tasklet("bla2", {}, {"out"}, "out = 2"), {}, {"out": dace.Memlet("A[5]")}),
+        ],
+    )
+
+    # The view itself does not write, but the write to A aliases the write to B
+    stree = t2s._insert_state_boundaries_to_tree(stree)
+    assert [tn.ViewNode, tn.TaskletNode, tn.StateBoundaryNode, tn.TaskletNode] == [type(n) for n in stree.children]
+
+
+def test_create_view() -> None:
+    A = data.Array(dace.float64, [20])
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={
+            "A": A,
+            "B": data.ArrayView(dace.float64, [10], transient=True),
+            "C": data.Array(dace.float64, [1]),
+        },
+        children=[
+            _view_node("B", "A[5:15]", A, [10]),
+            tn.TaskletNode(nodes.Tasklet("write", {}, {"out"}, "out = 1"), {}, {"out": dace.Memlet("B[1]")}),
+            tn.TaskletNode(
+                nodes.Tasklet("read", {"inp"}, {"out"}, "out = inp + 1"),
+                {"inp": dace.Memlet("B[1]")},
+                {"out": dace.Memlet("C[0]")},
+            ),
+        ],
+    )
+
+    sdfg = stree.as_sdfg(simplify=False)
+
+    state = sdfg.start_block
+    views = [n for n in state.data_nodes() if n.data == "B"]
+    assert len(views) == 2
+    for view in views:
+        view_edge = sdutils.get_view_edge(state, view)
+        assert view_edge is not None
+        assert view_edge.data.data == "A"
+        assert "views" in (view_edge.src_conn, view_edge.dst_conn)
+
+    a = np.random.rand(20)
+    c = np.random.rand(1)
+    sdfg(A=a, C=c)
+    assert a[6] == 1
+    assert c[0] == 2
+
+
+def test_create_view_in_map_with_state_boundary() -> None:
+    A = data.Array(dace.float64, [30])
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={
+            "A": A,
+            "B": data.ArrayView(dace.float64, [20], transient=True),
+            "x": data.Array(dace.float64, [20]),
+        },
+        children=[
+            _view_node("B", "A[5:25]", A, [20]),
+            tn.MapScope(
+                node=nodes.MapEntry(nodes.Map("map_i", "i", sbs.Range.from_string("0:20"))),
+                children=[
+                    tn.TaskletNode(nodes.Tasklet("first", {}, {"out"}, "out = 1"), {}, {"out": dace.Memlet("B[i]")}),
+                    tn.TaskletNode(nodes.Tasklet("second", {}, {"out"}, "out = i"), {}, {"out": dace.Memlet("B[i]")}),
+                    tn.TaskletNode(
+                        nodes.Tasklet("read", {"inp"}, {"out"}, "out = inp + 1"),
+                        {"inp": dace.Memlet("B[i]")},
+                        {"out": dace.Memlet("x[i]")},
+                    ),
+                ],
+            ),
+        ],
+    )
+
+    sdfg = stree.as_sdfg(simplify=False)
+
+    # The write-after-write in the map body is placed into a nested SDFG, in which the view is re-created
+    nsdfgs = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG)]
+    assert len(nsdfgs) == 1
+    assert isinstance(nsdfgs[0].sdfg.arrays["B"], data.View)
+    assert "B" not in nsdfgs[0].in_connectors and "B" not in nsdfgs[0].out_connectors
+
+    a = np.random.rand(30)
+    x = np.random.rand(20)
+    expected = a.copy()
+    expected[5:25] = np.arange(20)
+    sdfg(A=a, x=x)
+    assert np.allclose(a, expected)
+    assert np.allclose(x, np.arange(20) + 1)
+
+
+def test_create_dynamic_map_range() -> None:
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={
+            "bounds": data.Array(dace.int64, [2]),
+            "A": data.Array(dace.float64, [20]),
+        },
+        children=[
+            tn.DynScopeCopyNode("begin", dace.Memlet("bounds[0]")),
+            tn.DynScopeCopyNode("end", dace.Memlet("bounds[1]")),
+            tn.MapScope(
+                node=nodes.MapEntry(nodes.Map("map_i", "i", sbs.Range.from_string("begin:end"))),
+                children=[
+                    tn.TaskletNode(nodes.Tasklet("assign", {}, {"out"}, "out = i"), {}, {"out": dace.Memlet("A[i]")})
+                ],
+            ),
+        ],
+    )
+
+    sdfg = stree.as_sdfg(simplify=False)
+
+    map_entry = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+    assert {"begin", "end"} <= set(map_entry.in_connectors.keys())
+
+    a = np.zeros(20)
+    sdfg(bounds=np.array([3, 7], dtype=np.int64), A=a)
+    expected = np.zeros(20)
+    expected[3:7] = np.arange(3, 7)
+    assert np.allclose(a, expected)
+
+
+@pytest.mark.parametrize("control_block", ("break", "continue"))
+def test_create_loop_control_block(control_block: str) -> None:
+    control_node = tn.BreakNode() if control_block == "break" else tn.ContinueNode()
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={"A": data.Array(dace.float64, [10])},
+        symbols={"i": dace.int64},
+        children=[
+            tn.ForScope(
+                loop=LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1"),
+                children=[
+                    tn.IfScope(condition=CodeBlock("i == 5"), children=[control_node]),
+                    tn.TaskletNode(
+                        nodes.Tasklet("increment", {"inp"}, {"out"}, "out = inp + 1"),
+                        {"inp": dace.Memlet("A[i]")},
+                        {"out": dace.Memlet("A[i]")},
+                    ),
+                ],
+            )
+        ],
+    )
+
+    sdfg = stree.as_sdfg(simplify=False)
+
+    block_type = BreakBlock if control_block == "break" else ContinueBlock
+    assert any(isinstance(n, block_type) for n, _ in sdfg.all_nodes_recursive())
+
+    a = np.zeros(10)
+    sdfg(A=a)
+    expected = np.ones(10)
+    if control_block == "break":
+        expected[5:] = 0
+    else:
+        expected[5] = 0
+    assert np.allclose(a, expected)
+
+
+@pytest.mark.parametrize("value", (7, 3, -1))
+def test_create_if_elif_else_values(value: int) -> None:
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={"A": data.Array(dace.float64, [1])},
+        symbols={"n": dace.int64},
+        children=[
+            tn.IfScope(
+                condition=CodeBlock("n > 5"),
+                children=[
+                    tn.TaskletNode(nodes.Tasklet("first", {}, {"out"}, "out = 1"), {}, {"out": dace.Memlet("A[0]")})
+                ],
+            ),
+            tn.ElifScope(
+                condition=CodeBlock("n > 2"),
+                children=[
+                    tn.TaskletNode(nodes.Tasklet("second", {}, {"out"}, "out = 2"), {}, {"out": dace.Memlet("A[0]")})
+                ],
+            ),
+            tn.ElseScope(
+                children=[
+                    tn.TaskletNode(nodes.Tasklet("third", {}, {"out"}, "out = 3"), {}, {"out": dace.Memlet("A[0]")})
+                ]
+            ),
+        ],
+    )
+
+    sdfg = stree.as_sdfg()
+
+    a = np.zeros(1)
+    sdfg(A=a, n=value)
+    assert a[0] == {7: 1, 3: 2, -1: 3}[value]
+
+
+def _write_node(value: str, memlet: str) -> tn.TaskletNode:
+    """
+    Creates a tasklet node that writes ``value`` to the given memlet.
+    """
+    return tn.TaskletNode(nodes.Tasklet("write", {}, {"out"}, f"out = {value}"), {}, {"out": dace.Memlet(memlet)})
+
+
+def _node_types(sdfg: dace.SDFG) -> set[type]:
+    """
+    Returns the types of all nodes and control flow blocks in the SDFG and its nested SDFGs.
+    """
+    return {type(n) for n, _ in sdfg.all_nodes_recursive()}
+
+
+def test_goto_exit_in_loop() -> None:
+    # The exit cannot be restructured out of the loop, so it becomes a return block
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={
+            "A": data.Array(dace.float64, [10]),
+            "B": data.Array(dace.float64, [1]),
+        },
+        symbols={"i": dace.int64},
+        children=[
+            tn.ForScope(
+                loop=LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1"),
+                children=[
+                    tn.IfScope(condition=CodeBlock("i == 5"), children=[tn.GotoNode(target=None)]),
+                    _write_node("i", "A[i]"),
+                ],
+            ),
+            _write_node("1", "B[0]"),
+        ],
+    )
+
+    sdfg = stree.as_sdfg(simplify=False)
+    assert ReturnBlock in _node_types(sdfg)
+
+    a = np.zeros(10)
+    b = np.zeros(1)
+    sdfg(A=a, B=b)
+    assert np.allclose(a, [0, 1, 2, 3, 4, 0, 0, 0, 0, 0])
+    assert b[0] == 0
+
+
+@pytest.mark.parametrize("value", (10, 0))
+def test_forward_goto_structured(value: int) -> None:
+    # The statements after the if/else chain only run in the else branch, and the write after the goto is unreachable
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={"A": data.Array(dace.float64, [3])},
+        symbols={"n": dace.int64},
+        children=[
+            tn.IfScope(
+                condition=CodeBlock("n > 5"),
+                children=[_write_node("1", "A[0]"), tn.GotoNode(target="end"), _write_node("99", "A[0]")],
+            ),
+            tn.ElseScope(children=[_write_node("2", "A[0]")]),
+            _write_node("3", "A[1]"),
+            tn.StateLabel(state="end"),
+            _write_node("4", "A[2]"),
+        ],
+    )
+
+    sdfg = stree.as_sdfg(simplify=False)
+    node_types = _node_types(sdfg)
+    assert ReturnBlock not in node_types
+    assert nodes.NestedSDFG not in node_types
+    assert not any(isinstance(n, nodes.Tasklet) and "99" in n.code.as_string for n, _ in sdfg.all_nodes_recursive())
+
+    a = np.zeros(3)
+    sdfg(A=a, n=value)
+    assert np.allclose(a, [1, 0, 4] if value > 5 else [2, 3, 4])
+
+
+def test_forward_goto_at_sdfg_end() -> None:
+    # Jumping to the end of the program is equivalent to returning
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={"A": data.Array(dace.float64, [10])},
+        symbols={"i": dace.int64},
+        children=[
+            tn.ForScope(
+                loop=LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1"),
+                children=[
+                    tn.IfScope(condition=CodeBlock("i == 3"), children=[tn.GotoNode(target="end")]),
+                    _write_node("i", "A[i]"),
+                ],
+            ),
+            tn.StateLabel(state="end"),
+        ],
+    )
+
+    sdfg = stree.as_sdfg(simplify=False)
+    node_types = _node_types(sdfg)
+    assert ReturnBlock in node_types
+    assert nodes.NestedSDFG not in node_types
+
+    a = np.zeros(10)
+    sdfg(A=a)
+    assert np.allclose(a, [0, 1, 2, 0, 0, 0, 0, 0, 0, 0])
+
+
+@pytest.mark.parametrize("value", (10, 3, 0))
+def test_forward_goto_nested_sdfg(value: int) -> None:
+    # Two branches fall through to the statements after the chain, which would have to be duplicated. Instead, the
+    # statements up to the label are nested, and the goto returns from the nested SDFG.
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={"A": data.Array(dace.float64, [3])},
+        symbols={"n": dace.int64},
+        children=[
+            tn.IfScope(condition=CodeBlock("n > 5"), children=[tn.GotoNode(target="end")]),
+            tn.ElifScope(condition=CodeBlock("n > 2"), children=[_write_node("2", "A[0]")]),
+            _write_node("3", "A[1]"),
+            tn.StateLabel(state="end"),
+            _write_node("4", "A[2]"),
+        ],
+    )
+
+    sdfg = stree.as_sdfg(simplify=False)
+    nested = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG)]
+    assert len(nested) == 1
+    assert any(isinstance(block, ReturnBlock) for block in nested[0].sdfg.all_control_flow_blocks(recursive=True))
+
+    a = np.zeros(3)
+    sdfg(A=a, n=value)
+    assert np.allclose(a, {10: [0, 0, 4], 3: [2, 3, 4], 0: [0, 3, 4]}[value])
+
+
+@pytest.mark.parametrize("target", ("missing", "backward"))
+def test_invalid_goto(target: str) -> None:
+    children = [_write_node("1", "A[0]"), tn.GotoNode(target=target)]
+    if target == "backward":
+        children.insert(0, tn.StateLabel(state="backward"))
+    stree = tn.ScheduleTreeRoot(name="tester", containers={"A": data.Array(dace.float64, [1])}, children=children)
+
+    with pytest.raises(ValueError):
+        stree.as_sdfg(simplify=False)
+
+
+def test_gblock_goto_loop() -> None:
+    # A loop written with forward and backward gotos, with assignments on transitions
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={
+            "A": data.Array(dace.float64, [10]),
+            "B": data.Array(dace.float64, [1]),
+        },
+        symbols={"i": dace.int64},
+        children=[
+            tn.GBlock(
+                children=[
+                    tn.StateLabel(state="start"),
+                    tn.AssignNode("i", CodeBlock("0"), dace.InterstateEdge(assignments={"i": "0"})),
+                    tn.GotoNode(target="check"),
+                    tn.StateLabel(state="check"),
+                    tn.StateIfScope(condition=CodeBlock("i >= 5"), children=[tn.GotoNode(target="done")]),
+                    _write_node("i", "A[i]"),
+                    tn.AssignNode("i", CodeBlock("i + 1"), dace.InterstateEdge(assignments={"i": "i + 1"})),
+                    tn.GotoNode(target="check"),
+                    tn.StateLabel(state="done"),
+                    _write_node("1", "B[0]"),
+                ]
+            ),
+        ],
+    )
+
+    sdfg = stree.as_sdfg(simplify=False)
+    assert UnstructuredControlFlow in _node_types(sdfg)
+
+    a = np.zeros(10)
+    b = np.zeros(1)
+    sdfg(A=a, B=b)
+    assert np.allclose(a, [0, 1, 2, 3, 4, 0, 0, 0, 0, 0])
+    assert b[0] == 1
+
+
+@pytest.mark.parametrize("value", (7, 3, 0))
+def test_gblock_conditional_gotos(value: int) -> None:
+    # Two conditional gotos out of one segment, followed by statements that only run if neither is taken. Falling off
+    # the end of a segment exits the general block.
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={"A": data.Array(dace.float64, [2])},
+        symbols={"n": dace.int64},
+        children=[
+            tn.GBlock(
+                children=[
+                    tn.StateLabel(state="entry"),
+                    tn.StateIfScope(condition=CodeBlock("n > 5"), children=[tn.GotoNode(target="big")]),
+                    tn.StateIfScope(condition=CodeBlock("n > 2"), children=[tn.GotoNode(target="medium")]),
+                    _write_node("3", "A[0]"),
+                    tn.StateLabel(state="big"),
+                    _write_node("1", "A[0]"),
+                    tn.StateLabel(state="medium"),
+                    _write_node("2", "A[0]"),
+                ]
+            ),
+            tn.TaskletNode(
+                nodes.Tasklet("after", {"inp"}, {"out"}, "out = inp + 10"),
+                {"inp": dace.Memlet("A[0]")},
+                {"out": dace.Memlet("A[1]")},
+            ),
+        ],
+    )
+
+    sdfg = stree.as_sdfg(simplify=False)
+
+    a = np.zeros(2)
+    sdfg(A=a, n=value)
+    expected = {7: 1, 3: 2, 0: 3}[value]
+    assert np.allclose(a, [expected, expected + 10])
+
+
+def test_gblock_goto_to_loop() -> None:
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={"A": data.Array(dace.float64, [10])},
+        symbols={"i": dace.int64},
+        children=[
+            tn.GBlock(
+                children=[
+                    tn.StateLabel(state="entry"),
+                    tn.GotoNode(target="loop"),
+                    tn.StateLabel(state="unreachable"),
+                    _write_node("99", "A[9]"),
+                    tn.StateLabel(state="loop"),
+                    tn.ForScope(
+                        loop=LoopRegion("loop", "i < 5", "i", "i = 0", "i = i + 1"), children=[_write_node("i", "A[i]")]
+                    ),
+                ]
+            ),
+        ],
+    )
+
+    sdfg = stree.as_sdfg(simplify=False)
+
+    a = np.zeros(10)
+    sdfg(A=a)
+    assert np.allclose(a, [0, 1, 2, 3, 4, 0, 0, 0, 0, 0])
+
+
+def test_state_boundaries_read_modify_write() -> None:
+    # A node that reads and writes the same data does not race with itself
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={"A": data.Array(dace.float64, [20])},
+        children=[
+            tn.MapScope(
+                node=nodes.MapEntry(nodes.Map("map_i", "i", sbs.Range.from_string("0:20"))),
+                children=[
+                    tn.TaskletNode(
+                        nodes.Tasklet("increment", {"inp"}, {"out"}, "out = inp + 1"),
+                        {"inp": dace.Memlet("A[i]")},
+                        {"out": dace.Memlet("A[i]")},
+                    )
+                ],
+            ),
+        ],
+    )
+
+    stree = t2s._insert_state_boundaries_to_tree(stree)
+    assert not any(isinstance(n, tn.StateBoundaryNode) for n in stree.preorder_traversal())
+
+    sdfg = stree.as_sdfg(simplify=False)
+    assert nodes.NestedSDFG not in _node_types(sdfg)
+    a = np.random.rand(20)
+    expected = a + 1
+    sdfg(A=a)
+    assert np.allclose(a, expected)
+
+
+@pytest.mark.parametrize("scope", ("if", "elif", "else", "loop"))
+def test_trailing_assignment_in_body(scope: str) -> None:
+    # Assignments at the end of a body are performed in that body, even without a state boundary after them
+    assign = tn.AssignNode("k", CodeBlock("k + 10"), dace.InterstateEdge(assignments={"k": "k + 10"}))
+    if scope == "loop":
+        body = [tn.ForScope(loop=LoopRegion("loop", "i < 3", "i", "i = 0", "i = i + 1"), children=[assign])]
+    else:
+        conditions = {"if": ("n > 5", "n > 2"), "elif": ("n > 50", "n > 2"), "else": ("n > 50", "n > 20")}[scope]
+        branches = [[], [], []]
+        branches[("if", "elif", "else").index(scope)] = [assign]
+        body = [
+            tn.IfScope(condition=CodeBlock(conditions[0]), children=branches[0]),
+            tn.ElifScope(condition=CodeBlock(conditions[1]), children=branches[1]),
+            tn.ElseScope(children=branches[2]),
+        ]
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={"A": data.Array(dace.float64, [1])},
+        symbols={"i": dace.int64, "k": dace.int64, "n": dace.int64},
+        children=[
+            tn.AssignNode("k", CodeBlock("0"), dace.InterstateEdge(assignments={"k": "0"})),
+            tn.StateBoundaryNode(),
+            *body,
+            tn.StateBoundaryNode(True),
+            _write_node("k", "A[0]"),
+        ],
+    )
+
+    # Convert without inserting state boundaries after assignments
+    sdfg = dace.SDFG("tester")
+    sdfg._arrays.update(copy.deepcopy(stree.containers))
+    sdfg.symbols.update(stree.symbols)
+    t2s._StreeToSDFG().visit(stree, sdfg=sdfg)
+    sdfg.validate()
+
+    # With n=10, the body with the assignment is executed. With n=1, only the else branch is.
+    for n, expected in ((10, 10), (1, 10 if scope == "else" else 0)):
+        a = np.zeros(1)
+        sdfg(A=a, n=n)
+        assert a[0] == (30 if scope == "loop" else expected)
+
+
+@pytest.mark.parametrize("in_place", (False, True))
+def test_from_schedule_tree_in_place(in_place: bool) -> None:
+    # A write-after-write makes the conversion insert a state boundary into the tree
+    stree = tn.ScheduleTreeRoot(
+        name="tester",
+        containers={"A": data.Array(dace.float64, [20])},
+        children=[
+            tn.TaskletNode(nodes.Tasklet("bla", {}, {"out"}, "out = 1"), {}, {"out": dace.Memlet("A[1]")}),
+            tn.TaskletNode(nodes.Tasklet("bla2", {}, {"out"}, "out = 2"), {}, {"out": dace.Memlet("A[1]")}),
+        ],
+    )
+    before = stree.as_string()
+    children = list(stree.children)
+
+    sdfg = stree.as_sdfg(simplify=False, in_place=in_place)
+    sdfg.validate()
+
+    if in_place:
+        assert any(isinstance(n, tn.StateBoundaryNode) for n in stree.children)
+    else:
+        assert stree.as_string() == before
+        assert len(stree.children) == len(children)
+        assert all(a is b for a, b in zip(stree.children, children))
+
+
+def test_sibling_maps_without_inputs():
+    """Every map without inputs is connected to the map around it, not only the first one."""
+
+    def write(name: str) -> tn.MapScope:
+        tasklet = tn.TaskletNode(nodes.Tasklet(name, {}, {"out"}, "out = 1"), {}, {"out": dace.Memlet(f"{name}[i, j]")})
+        entry = nodes.MapEntry(nodes.Map(name, ["j"], sbs.Range([(0, 9, 1)])))
+        return tn.MapScope(node=entry, children=[tasklet])
+
+    outer = nodes.MapEntry(nodes.Map("outer", ["i"], sbs.Range([(0, 9, 1)])))
+    stree = tn.ScheduleTreeRoot(
+        name="sibling_maps",
+        containers={name: data.Array(dace.float64, [10, 10]) for name in ("A", "B")},
+        children=[tn.MapScope(node=outer, children=[write("A"), write("B")])],
+    )
+    sdfg = stree.as_sdfg()
+    A, B = np.zeros((10, 10)), np.zeros((10, 10))
+    sdfg(A=A, B=B)
+    assert np.all(A == 1) and np.all(B == 1)
+
+
+def test_copy_through_map():
+    """A copy between two containers outside of a map does not connect the entry of the map to its exit."""
+    copy_node = tn.CopyNode(target="B", memlet=dace.Memlet(data="A", subset="4:9", other_subset="5*i:5*i + 5"))
+    entry = nodes.MapEntry(nodes.Map("copy", ["i"], sbs.Range([(0, 1, 1)])))
+    stree = tn.ScheduleTreeRoot(
+        name="copy_through_map",
+        containers={name: data.Array(dace.float64, [10]) for name in ("A", "B")},
+        children=[tn.MapScope(node=entry, children=[copy_node])],
+    )
+    sdfg = stree.as_sdfg()
+    A, B = np.random.rand(10), np.zeros(10)
+    sdfg(A=A, B=B)
+    assert np.array_equal(B, np.concatenate([A[4:9], A[4:9]]))
+
+
+def _assignment(target: str, code: str, inputs: dict[str, dace.Memlet] | None = None) -> tn.TaskletNode:
+    """A tasklet that writes the element ``target``."""
+    inputs = inputs or {}
+    return tn.TaskletNode(
+        nodes.Tasklet("assign", set(inputs), {"out"}, f"out = {code}"), inputs, {"out": dace.Memlet(target)}
+    )
+
+
+def _map(param: str, size: int | str, children: list[tn.ScheduleTreeNode]) -> tn.MapScope:
+    entry = nodes.MapEntry(nodes.Map(f"map_{param}", [param], sbs.Range.from_string(f"0:{size}")))
+    return tn.MapScope(node=entry, children=children)
+
+
+def test_view_in_condition():
+    """Conditions are evaluated between states, where views are not bound, and read the viewed container."""
+    A = data.Array(dace.int64, [4, 4])
+    row, last = (data.ArrayView(dace.int64, [size], transient=True) for size in (4, 2))
+    stree = tn.ScheduleTreeRoot(
+        name="view_in_condition",
+        containers={"A": A, "row": row, "last": last, "B": data.Array(dace.int64, [1])},
+        children=[
+            tn.ViewNode(target="row", source="A", memlet=dace.Memlet("A[1, 0:4]"), src_desc=A, view_desc=row),
+            tn.ViewNode(target="last", source="row", memlet=dace.Memlet("row[2:4]"), src_desc=row, view_desc=last),
+            tn.IfScope(condition=CodeBlock("last[1] > 5"), children=[_assignment("B[0]", "1")]),
+            tn.ElseScope(children=[_assignment("B[0]", "2")]),
+        ],
+    )
+    sdfg = stree.as_sdfg()
+    for value, expected in ((9, 1), (3, 2)):
+        A, B = np.zeros((4, 4), dtype=np.int64), np.zeros(1, dtype=np.int64)
+        A[1, 3] = value
+        sdfg(A=A, B=B)
+        assert B[0] == expected
+
+
+def test_multiple_writes_to_container_in_map():
+    """Every write of a map body leaves the map on its own, instead of as a copy of the container onto itself."""
+    N = dace.symbol("N")
+    stree = tn.ScheduleTreeRoot(
+        name="multiple_writes",
+        containers={"A": data.Array(dace.int64, [N, 3])},
+        symbols={"N": dace.int64},
+        children=[_map("i", "N", [_assignment(f"A[i, {j}]", f"i + {j}") for j in range(3)])],
+    )
+    sdfg = stree.as_sdfg()
+    exits = [(state, node) for node, state in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapExit)]
+    assert all(isinstance(e.src, nodes.Tasklet) for state, node in exits for e in state.in_edges(node))
+    A = np.zeros((50, 3), dtype=np.int64)
+    sdfg(A=A, N=50)
+    assert np.array_equal(A, np.arange(50)[:, None] + np.arange(3))
+
+
+def test_buffer_written_by_inner_map_is_local_to_iteration():
+    """A transient that an inner map fills in every iteration of a parallel map is not shared between iterations."""
+    stree = tn.ScheduleTreeRoot(
+        name="iteration_buffer",
+        containers={
+            "A": data.Array(dace.int64, [50, 8]),
+            "buffer": data.Array(dace.int64, [8], transient=True),
+        },
+        children=[
+            _map(
+                "i",
+                50,
+                [
+                    _map("j", 8, [_assignment("buffer[j]", "i * j")]),
+                    _map("j", 8, [_assignment("A[i, j]", "inp + 1", {"inp": dace.Memlet("buffer[j]")})]),
+                ],
+            )
+        ],
+    )
+    sdfg = stree.as_sdfg(simplify=False)
+    exits = [(state, node) for node, state in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapExit)]
+    outer = [(state, node) for state, node in exits if node.map.params == ["i"]]
+    assert all(e.data.data != "buffer" for state, node in outer for e in state.out_edges(node))
+    A = np.zeros((50, 8), dtype=np.int64)
+    sdfg(A=A)
+    assert np.array_equal(A, np.arange(50)[:, None] * np.arange(8) + 1)
+
+
 if __name__ == "__main__":
     test_state_boundaries_none()
     test_state_boundaries_waw()
@@ -1705,3 +2406,40 @@ if __name__ == "__main__":
     test_edge_assignment_read_after_write()
     test_create_view_read()
     test_create_refset()
+    test_assign_nodes_force_state_transition()
+    test_assign_nodes_multiple_force_one_transition()
+    test_assign_nodes_avoid_duplicate_boundaries()
+    test_multiple_copy_nodes()
+    test_state_boundaries_view_alias()
+    test_create_view()
+    test_create_view_in_map_with_state_boundary()
+    test_create_dynamic_map_range()
+    test_create_loop_control_block("break")
+    test_create_loop_control_block("continue")
+    test_create_if_elif_else_values(7)
+    test_create_if_elif_else_values(3)
+    test_create_if_elif_else_values(-1)
+    test_goto_exit_in_loop()
+    test_forward_goto_structured(10)
+    test_forward_goto_structured(0)
+    test_forward_goto_at_sdfg_end()
+    test_forward_goto_nested_sdfg(10)
+    test_forward_goto_nested_sdfg(3)
+    test_forward_goto_nested_sdfg(0)
+    test_invalid_goto("missing")
+    test_invalid_goto("backward")
+    test_gblock_goto_loop()
+    test_gblock_conditional_gotos(7)
+    test_gblock_conditional_gotos(3)
+    test_gblock_conditional_gotos(0)
+    test_gblock_goto_to_loop()
+    test_state_boundaries_read_modify_write()
+    for scope in ("if", "elif", "else", "loop"):
+        test_trailing_assignment_in_body(scope)
+    test_from_schedule_tree_in_place(False)
+    test_from_schedule_tree_in_place(True)
+    test_sibling_maps_without_inputs()
+    test_copy_through_map()
+    test_view_in_condition()
+    test_multiple_writes_to_container_in_map()
+    test_buffer_written_by_inner_map_is_local_to_iteration()

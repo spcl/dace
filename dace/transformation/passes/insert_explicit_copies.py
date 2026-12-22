@@ -200,10 +200,8 @@ class InsertExplicitCopies(ppl.Pass):
             src_name = src_node.data
             dst_name = dst_node.data
 
-            # A self-copy (``p[:, -1] = p[:, -2]``) has ``data`` on BOTH endpoints, so the
-            # memlet path cannot say which side is which. ``Memlet`` settles that itself --
-            # ``_is_data_src`` defaults to "``subset`` is the source" for exactly this case --
-            # and reading it the other way round emitted every self-copy backwards.
+            # The memlet path maps ``data`` to an endpoint; in a self-copy, where both match, ``_is_data_src``
+            # decides, exactly as in copy-edge codegen.
             src_subset = memlet.get_src_subset(edge, state)
             dst_subset = memlet.get_dst_subset(edge, state)
 
@@ -317,7 +315,9 @@ class InsertExplicitCopies(ppl.Pass):
             inner_subset = outer_memlet.get_dst_subset(edge, state)
         else:
             inner_subset = outer_memlet.get_src_subset(edge, state)
-        if inner_subset is None or outer_memlet.other_subset is None:
+        if outer.data == inner_node.data and outer_memlet.other_subset is None:
+            inner_subset = copy.deepcopy(outer_subset)  # The same elements, passed through the scope
+        elif inner_subset is None or outer_memlet.other_subset is None:
             inner_subset = _derive_matching_dst_subset(outer_subset, inner_desc)
         else:
             inner_subset = copy.deepcopy(inner_subset)

@@ -961,7 +961,7 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
                     memlet=Memlet.from_array(memlet_data, sdfg.arrays[memlet_data]),
                 )
 
-        if isinstance(outer_map_entry, nodes.EntryNode) and self._current_state.out_degree(outer_map_entry) < 1:
+        if isinstance(outer_map_entry, nodes.EntryNode) and self._current_state.in_degree(map_entry) == 0:
             self._current_state.add_nedge(outer_map_entry, map_entry, Memlet())
 
         # scope exit
@@ -1056,7 +1056,11 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
                 )
 
             if isinstance(outer_map_entry, nodes.EntryNode):
-                outer_to_connect[name] = (access_node, Memlet.from_array(name, data_descriptor))
+                if name in self._flat_scope_locals[-1]:
+                    # The value does not leave the outer scope
+                    outer_to_connect[f"local_{id(access_node)}"] = (access_node, Memlet())
+                else:
+                    outer_to_connect[name] = (access_node, Memlet.from_array(name, data_descriptor))
             else:
                 assert isinstance(outer_map_entry, SDFG) or outer_map_entry is None
 
@@ -1500,6 +1504,9 @@ def from_schedule_tree(
 
     # Restructure or nest the targets of forward gotos, such that they can be lowered to return blocks
     _lower_forward_gotos(stree)
+
+    # Views only exist within states, code between states reads the viewed containers
+    stpasses.inline_views_in_control_flow(stree)
 
     zeroed = set(stree.zero_initialized)
 

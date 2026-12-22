@@ -1891,6 +1891,15 @@ class RemoveSliceView(pm.SingleStateTransformation):
             subset = view_edge.data.get_dst_subset(view_edge, state)
             is_src = False
 
+        # Without the view, a copy through a scope would connect the entry of the scope to its exit
+        if any(
+            isinstance(view_edge.src, nodes.EntryNode) and isinstance(e.dst, nodes.ExitNode)
+            if is_src
+            else isinstance(e.src, nodes.EntryNode) and isinstance(view_edge.dst, nodes.ExitNode)
+            for e in non_view_edges
+        ):
+            return False
+
         if subset is None:
             # `subset = None` means the entire viewed data container is used
             subset = subsets.Range.from_array(viewed.desc(sdfg))
