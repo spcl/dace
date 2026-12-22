@@ -20,6 +20,7 @@ from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_fusion_helper import index_pairs, same_range
 from dace.transformation.interstate.loop_fusion import LoopFusion
 from dace.transformation.passes import analysis as ap
+from dace.transformation.passes.analysis.owner_axes import injective_scatter_params
 from dace.transformation.passes.canonicalize.guarded_fusion import adjacent_identical
 from dace.transformation.passes.fuse_maps import FuseMaps
 from dace.transformation.passes.pattern_matching import PatternApplyOnceEverywhere
@@ -138,6 +139,8 @@ def shared_axes_candidates(
                 if len(oe.dst.map.params) != len(producer.map.params):
                     axes = shared_axes(producer.map, oe.dst.map, {c: p for p, c in pairs.items()})
                     split_axes = shared_axes(oe.dst.map, producer.map, pairs)
+                    if split_axes is not None and moves_scatter_inside(state, oe.dst, split_axes):
+                        split_axes = None
                 if (
                     axes is None
                     and reads_no_data(state, producer)
@@ -159,6 +162,17 @@ def shared_axes_candidates(
                 elif split_axes is not None and inner_axis is not None:
                     inner_axis.append((producer, node, oe.dst, split_axes))
     return sorted(found, key=lambda candidate: candidate[4])
+
+
+def moves_scatter_inside(state: SDFGState, entry: nodes.MapEntry, shared: list[str]) -> bool:
+    """Whether running the ``shared`` axes of ``entry`` outside puts the axis a scatter is distinct along
+    (``rhoc[nl[ig]] += aux[na, ig]`` along ``ig``) under axes it only accumulates over."""
+    for edge in state.in_edges(state.exit_node(entry)):
+        if not edge.data.is_empty() and edge.data.wcr is not None and edge.data.dynamic:
+            owners = injective_scatter_params(state, entry, edge)
+            if owners and owners.isdisjoint(shared):
+                return True
+    return False
 
 
 def only_summed_over(state: SDFGState, entry: nodes.MapEntry, shared: list[str]) -> bool:
