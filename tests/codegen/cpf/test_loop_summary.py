@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The header of a rendered unit sums up its loop comments and says whether every loop is proven.
 
 It is read back from the comments, the audited facts, and adds no analysis: the parallel loops, the reductions and
@@ -535,7 +536,7 @@ if __name__ == "__main__":
     test_the_legend_explains_only_the_classes_the_unit_uses()
     test_only_unknown_loops_are_open()
     test_a_loop_over_a_few_fixed_iterations_gets_a_real_class()
-    test_an_unproven_loop_over_a_few_fixed_iterations_is_sequential_and_settled()
+    test_an_unproven_loop_over_a_few_fixed_iterations_is_unknown_and_open()
     test_a_versioned_loop_counts_as_proven_and_lists_its_guarded_arm()
     test_a_unit_whose_only_loop_is_a_helper_is_proven()
     test_a_unit_without_a_versioned_loop_has_no_guarded_line()

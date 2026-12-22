@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import os
 import subprocess
@@ -387,6 +388,9 @@ def test_float16_cpu_pow():
 
 
 if __name__ == "__main__":
+    import pathlib
+    import tempfile
+
     test_float16_cpu_roundtrip_matches_numpy()
     test_float16_cpu_random_roundtrip_matches_numpy()
     test_float16_openmp_reduction_sum_is_exact()
@@ -394,5 +398,16 @@ if __name__ == "__main__":
     test_float16_openmp_reduction_product_is_exact()
     test_float16_openmp_reduction_minmax("min", "lambda a, b: min(a, b)", np.float16(np.inf), np.min)
     test_float16_openmp_reduction_minmax("max", "lambda a, b: max(a, b)", np.float16(-np.inf), np.max)
-    test_float16_openmp_reduction_scales_with_threads()
+    with tempfile.TemporaryDirectory() as directory:
+        test_float16_openmp_reduction_thread_counts(pathlib.Path(directory))
     test_float16_cpu_pow()
+    for func_name, np_func in (("sqrt", np.sqrt), ("exp", np.exp), ("log", np.log)):
+        test_float16_math_dispatches_through_fp32(func_name, np_func)
+    for dtype, npdtype in ((dace.float16, np.float16), (dace.float32, np.float32)):
+        test_openmp_reduction_div_matches_sequential(dtype, npdtype)
+    test_float16_openmp_reduction_logical("and", "lambda a, b: a and b", np.float16(1), np.logical_and.reduce)
+    test_float16_openmp_reduction_logical("or", "lambda a, b: a or b", np.float16(0), np.logical_or.reduce)
+    for wcr in ("lambda a, b: a & b", "lambda a, b: a | b", "lambda a, b: a ^ b"):
+        for dtype in (dace.float16, dace.float32, dace.float64):
+            test_openmp_bitwise_reduction_on_float_is_refused(wcr, dtype)
+    test_openmp_bitwise_reduction_on_integers_still_works()
