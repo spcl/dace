@@ -679,13 +679,14 @@ def speculate(
     return fallback
 
 
-def pays_on_team(node: "StateScan", redone: bool) -> str:
+def pays_on_team(node: "StateScan", redone: bool, tables: bool = False) -> str:
     """Whether the scan and the map after it beat the loop: the premise :class:`LiftScans` versions a loop under on a
     CPU. The team does ``work`` steps per step of the loop, and the scan costs :data:`TEAM_OVERHEAD_STEPS` besides.
 
     The scan alone is two: a GF(2) scan runs every iteration twice, and a speculative run costs a second step in its
-    range check and the state it stores. ``redone``: the loop's other work needs the step again, which is a third."""
-    work = 3 if redone else 2
+    range check and the state it stores. ``redone``: the loop's other work needs the step again, which is a third.
+    ``tables``: the speculation fails, and the table form adds a run from each of the ``count`` states."""
+    work = f"{3 if redone else 2}" + (f" - ({text(node.count)}) - 1" if tables else "")
     threads = symbolic.NUM_THREADS_SYMBOL
     span = text(node.end - node.begin)
     return f"({threads} - {work}) * ({span}) > {threads} * {TEAM_OVERHEAD_STEPS}"

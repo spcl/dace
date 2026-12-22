@@ -72,21 +72,24 @@ def inside_map(state: SDFGState, node: StateScan) -> bool:
 
 def refuse_team(state: SDFGState) -> bool:
     """Make the run-time test of the thread count around ``state`` (:func:`pays_on_team`) fail, as the count it reads is
-    the machine's and one thread gets here; returns whether there is one."""
-    block = state
-    while block is not state.sdfg:
-        conditional = block.parent_graph.parent_graph if block.parent_graph is not state.sdfg else None
-        if isinstance(conditional, ConditionalBlock):
-            for index, (test, branch) in enumerate(conditional.branches):
-                if (
-                    branch is block.parent_graph
-                    and test is not None
-                    and (symbolic.NUM_THREADS_SYMBOL in test.get_free_symbols())
-                ):
-                    conditional.branches[index] = [CodeBlock("False"), branch]
-                    return True
-        block = block.parent_graph
+    the machine's and one thread gets here; returns whether there is one. The check of the table in front of it
+    (``add_merge_check``) runs under the same test and fails with it."""
+    region = state.parent_graph
+    while region is not state.sdfg:
+        choice = region.parent_graph
+        if isinstance(choice, ConditionalBlock) and tests_team(choice):
+            for block in choice.parent_graph.nodes():
+                if isinstance(block, ConditionalBlock) and tests_team(block):
+                    block.branches[0][0] = CodeBlock("False")  # type: ignore[index]  # stored as a list
+            return True
+        region = choice
     return False
+
+
+def tests_team(choice: ConditionalBlock) -> bool:
+    """Whether the first test of ``choice`` reads the thread count."""
+    test = choice.branches[0][0]
+    return test is not None and symbolic.NUM_THREADS_SYMBOL in test.get_free_symbols()
 
 
 class ChooseStateScanChunks(ppl.Pass):

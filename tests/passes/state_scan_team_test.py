@@ -9,6 +9,7 @@ import pytest
 
 import dace
 from dace.libraries.standard.nodes.state_scan import StateScan
+from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize import pipeline
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
@@ -43,13 +44,15 @@ def versioned(program) -> tuple[ConditionalBlock, dace.SDFG]:
     """``program`` after the lift on a CPU, and the test it put around the scan."""
     sdfg = before_lifting(program)
     LiftScans().apply_pass(sdfg, {})
-    (choice,) = team_choices(sdfg)
+    choice = team_choices(sdfg)[-1]
     return choice, sdfg
 
 
-def scans_at(choice: ConditionalBlock, threads: int, length: int) -> bool:
+def scans_at(choice: ConditionalBlock, threads: int, length: int, merges: int = 1) -> bool:
     test = choice.branches[0][0].as_string
-    return bool(eval(test, {}, {dace.symbolic.NUM_THREADS_SYMBOL: threads, "N": length, "NS": 4}))
+    return bool(
+        eval(test, {}, {dace.symbolic.NUM_THREADS_SYMBOL: threads, "N": length, "NS": 4, "trans_merges": merges})
+    )
 
 
 # Reproducer: on one thread a KMP search took 2.3 times and a DFA 2.1 times the loop's time, on two threads 2.0 and 1.6
@@ -59,6 +62,44 @@ def test_a_loop_runs_its_scan_only_on_more_threads_than_the_scan_does_steps(prog
 
     assert [scans_at(choice, threads, 10**8) for threads in (1, work, work + 1, 16)] == [False, False, True, True]
     assert not scans_at(choice, threads=16, length=1000)
+
+
+# Reproducer: a counter modulo 16 on 16 threads took 1.15 times the loop's time: a speculation that never meets, then the
+# step once more
+def test_a_table_that_permutes_the_states_is_scanned_only_on_more_threads_than_its_tables_take_steps():
+    choice, _ = versioned(dfa)
+
+    # 4 states: four runs for the tables, one that records the states, a range check and the counts after the scan
+    assert [scans_at(choice, threads, 10**8, merges=0) for threads in (4, 8, 9)] == [False, False, True]
+
+
+@pytest.mark.parametrize(("columns", "merges"), [("counter", False), ("one_merging", True), ("all_merging", True)])
+def test_the_check_of_a_table_tells_whether_an_input_merges_two_states(columns, merges):
+    trans = (np.arange(16)[:, None] + np.arange(4)) % 16
+    if columns == "one_merging":
+        trans[3, 2] = trans[4, 2]
+    elif columns == "all_merging":
+        trans[:] = 0
+    sdfg = before_lifting(dfa)
+    LiftScans().apply_pass(sdfg, {})
+    check, choice = team_choices(sdfg)
+    # the check runs on any team, and its result leaves through ``counts``
+    check.branches[0] = [CodeBlock("True"), check.branches[0][1]]
+    sdfg.remove_node(choice)
+    report = sdfg.add_state("report")
+    sdfg.add_edge(check, report, dace.InterstateEdge())
+    write = report.add_tasklet("write", {}, {"out"}, "out = trans_merges")
+    report.add_edge(write, "out", report.add_write("counts"), None, dace.Memlet("counts[0]"))
+    counts = np.zeros(16, np.int64)
+
+    sdfg(trans=trans, symbols=np.zeros(8, np.int64), counts=counts, N=8, NS=16, NA=4)
+
+    assert (counts[0] > 0) == merges
+
+
+@pytest.mark.parametrize("program", [kmp, crc16])
+def test_a_step_that_is_no_table_lookup_has_no_table_check(program):
+    assert len(team_choices(versioned(program)[1])) == 1
 
 
 @pytest.mark.parametrize("program", [dfa, kmp, crc16])
@@ -138,6 +179,7 @@ def test_a_loop_inside_a_parallel_map_stays_the_loop():
     actual = np.zeros(30, np.int64)
 
     assert not state_scans(sdfg)
+    assert "omp_get_max_threads" not in "".join(unit.clean_code for unit in sdfg.generate_code())
     assert "state_states" not in "".join(unit.clean_code for unit in sdfg.generate_code())
     sdfg(trans=trans, symbols=rows, final=actual, R=30, N=700)
 
