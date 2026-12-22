@@ -3,36 +3,46 @@
 """The range-private lowering of a CPU :class:`~dace.libraries.standard.nodes.scatter_reduce.ScatterReduce` body.
 
 The thread-private lowering gives each thread a copy of the whole target. Here each thread first finds the rows its
-share of the map writes, then folds into a copy of only those rows::
+share of the map writes and counts its iterations, then folds into a copy of only those rows, if they are no more
+than its iterations, else straight into the target with atomics::
 
     CPU_Persistent map (one team), nested:
-        lo = rows; hi = -1
-        CPU_Multicore map (``omp for``, static): lo = min(lo, row); hi = max(hi, row)   # the body, writing no value
-        -> lo_sym = lo, n_sym = max(0, hi - lo + 1)
+        lo = rows; hi = -1; count = 0
+        CPU_Multicore map (``omp for``, static): lo = min(lo, row); hi = max(hi, row); count += 1   # no value written
+        -> private = rows of [lo, hi] <= count, lo_sym = lo, n_sym = hi - lo + 1 if private else 0
         Sequential map: copy[lo_sym:lo_sym + n_sym] = identity
-        CPU_Multicore map (``omp for``, static): copy[...] (op)= v        # the copy's offset keeps the row indices
+        CPU_Multicore map (``omp for``, static):
+            if private: copy[...] (op)= v        # the copy's offset keeps the row indices
+            else: A[...] (op)= v                 # one atomic per write
         Sequential map: A[lo_sym:lo_sym + n_sym] (op)= copy[...]           # one atomic per element
 
 Both worksharing loops are ``schedule(static)`` over the same iterations, so a thread runs the same share in both.
+The threads may choose differently: every write to the target inside the region is an atomic of one operator, and
+nothing in the region reads it. The test is inside the loop body, as all threads must meet the same worksharing loops.
+A target some write of which the code generator may emit without an atomic keeps the copy unconditionally.
 """
 
 import copy
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, Memlet, data, dtypes, symbolic
+from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
 from dace.frontend import operations
 from dace.sdfg import nodes
 from dace.sdfg.construction_utils import copy_state_contents
 from dace.sdfg.state import SDFGState
+from dace.transformation import helpers
 from dace.transformation.passes.analysis import scatter_privatization
+from dace.transformation.passes.analysis.scatter_reductions import data_dependent_index
 from dace.transformation.passes.cpu_specialization import thread_private_scatter as tps
+from dace.transformation.passes.loop_specialization import version_block
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 
 #: The type of the row bounds a thread finds.
 ROW_TYPE = dtypes.int64
 MIN_WCR = "lambda a, b: min(a, b)"
 MAX_WCR = "lambda a, b: max(a, b)"
+SUM_WCR = "lambda a, b: a + b"
 
 
 def contiguous_rows(desc: data.Data) -> bool:
@@ -190,11 +200,13 @@ def prune(state: SDFGState) -> None:
                 state.remove_node(node)
 
 
-def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) -> dict[str, tuple[str, str]]:
+def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str], choose: bool) -> tuple[dict, str | None]:
     """Ahead of ``state``, a copy of the map ``entry`` that finds the rows of each of ``targets`` the thread's share
-    writes; returns per target the symbols ``(lo, n)`` the edge into ``state`` sets."""
+    writes; the edge into ``state`` sets per target the symbols ``(lo, n)``. With ``choose``, it also counts the share's
+    iterations and sets the returned flag: whether no target takes more rows than the share has iterations; where it
+    does not hold, ``n`` is 0."""
     sdfg = state.sdfg
-    bounds, rows, assignments = {}, {}, {}
+    bounds, rows, assignments, spans = {}, {}, {}, {}
     for name in targets:
         lo = sdfg.add_scalar(f"{name}_lo", ROW_TYPE, transient=True, find_new_name=True)[0]
         hi = sdfg.add_scalar(f"{name}_hi", ROW_TYPE, transient=True, find_new_name=True)[0]
@@ -203,7 +215,17 @@ def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) ->
         n_sym = sdfg.find_new_symbol(f"{name}_rows")
         sdfg.add_symbol(n_sym, ROW_TYPE)
         bounds[name], rows[name] = (lo, hi), (lo_sym, n_sym)
-        assignments.update({lo_sym: lo, n_sym: f"max(0, {hi} - {lo} + 1)"})
+        spans[name] = f"max(0, {hi} - {lo} + 1)"
+    flag, few = None, ""
+    if choose:
+        count = sdfg.add_scalar("share_iterations", ROW_TYPE, transient=True, find_new_name=True)[0]
+        flag = sdfg.find_new_symbol("private_fold")
+        sdfg.add_symbol(flag, dtypes.int32)
+        few = " and ".join(f"({span} <= {count})" for span in spans.values())
+        assignments[flag] = few
+    for name, (lo_sym, n_sym) in rows.items():
+        assignments[lo_sym] = bounds[name][0]
+        assignments[n_sym] = f"(({spans[name]}) if ({few}) else 0)" if choose else spans[name]
     cfg = state.parent_graph
     pre = cfg.add_state_before(
         state, f"{entry.map.label}_rows", is_start_block=cfg.start_block is state, assignments=assignments
@@ -217,22 +239,111 @@ def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) ->
         sinks = list(dict.fromkeys(e.dst for e in pre.out_edges(pre_exit) if e.data.data == name))
         bound_writes(pre, [edge for sink in sinks for edge in pre.in_edges(sink)], lo, hi)
         # Start at an empty span: no row is written until a write says so
-        start = pre.add_tasklet(
-            f"{name}_no_rows", {}, {"__lo", "__hi"}, f"__lo = {symbolic.symstr(sdfg.arrays[name].shape[0])}\n__hi = -1"
+        start_at(pre, pre_entry, f"{name}_no_rows", {lo: symbolic.symstr(sdfg.arrays[name].shape[0]), hi: "-1"})
+    if choose:
+        start_at(pre, pre_entry, "no_iterations", {count: "0"})
+        one = pre.add_tasklet("one_iteration", {}, {"__one"}, "__one = 1")
+        pre.add_nedge(pre_entry, one, Memlet())
+        pre.add_memlet_path(
+            one,
+            pre_exit,
+            pre.add_access(count),
+            src_conn="__one",
+            memlet=Memlet(data=count, subset="0", wcr=SUM_WCR, wcr_nonatomic=True),
         )
-        for conn, bound in (("__lo", lo), ("__hi", hi)):
-            written = pre.add_access(bound)
-            pre.add_edge(start, conn, written, None, Memlet(data=bound, subset="0"))
-            pre.add_nedge(written, pre_entry, Memlet())
     # A worksharing loop of the team: the team opens the region
     pre_entry.map.omp_parallel_if = None
     pre_entry.map.omp_num_threads = 0
-    return rows
+    return rows, flag
+
+
+def start_at(state: SDFGState, entry: nodes.MapEntry, label: str, values: dict[str, str]) -> None:
+    """Set each scalar of ``values`` to its value ahead of the map ``entry``."""
+    outputs = {f"__{i}" for i in range(len(values))}
+    code = "\n".join(f"__{i} = {value}" for i, value in enumerate(values.values()))
+    start = state.add_tasklet(label, {}, outputs, code)
+    for i, scalar in enumerate(values):
+        written = state.add_access(scalar)
+        state.add_edge(start, f"__{i}", written, None, Memlet(data=scalar, subset="0"))
+        state.add_nedge(written, entry, Memlet())
+
+
+def atomic_writes(node: nodes.NestedSDFG, conn: str) -> bool:
+    """Whether every write of ``node`` to ``conn`` names a row read from data, which is emitted as an atomic. An index
+    of the map's parameters alone may be emitted without one, which races with another thread's commit."""
+    inner = node.sdfg
+    found = False
+    for state in inner.states():
+        for access in state.data_nodes():
+            if access.data != conn:
+                continue
+            for edge in state.in_edges(access):
+                leaf = state.memlet_path(edge)[0]
+                found = True
+                if isinstance(leaf.src, nodes.NestedSDFG):
+                    if not atomic_writes(leaf.src, leaf.src_conn):
+                        return False
+                elif not data_dependent_index(inner, leaf.data.subset, set(node.in_connectors)):
+                    return False
+    return found
+
+
+def may_fold_direct(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) -> bool:
+    """Whether the map ``entry`` may write ``targets`` themselves beside another thread's commit."""
+    roots = [e for e in state.in_edges(state.exit_node(entry)) if e.data.data in targets]
+    leaves = [leaf for root in roots for leaf in state.memlet_tree(root).leaves()]
+    return all(isinstance(leaf.src, nodes.NestedSDFG) and atomic_writes(leaf.src, leaf.src_conn) for leaf in leaves)
+
+
+def nest_body(state: SDFGState, entry: nodes.MapEntry) -> nodes.NestedSDFG:
+    """The body of the map ``entry`` as one nested SDFG."""
+    body = state.scope_subgraph(entry, include_entry=False, include_exit=False)
+    return helpers.nest_state_subgraph(state.sdfg, state, body, name=f"{entry.map.label}_fold")
+
+
+def version_fold(
+    state: SDFGState,
+    fold: nodes.NestedSDFG,
+    privates: dict[str, str],
+    rows: dict[str, tuple[str, str]],
+    flag: str,
+) -> None:
+    """Inside ``fold``, the body of a map, fold into the copies ``privates`` where ``flag`` holds, else into the targets
+    themselves; the copies leave ``fold`` and the map as the targets do."""
+    sdfg = state.sdfg
+    inner = fold.sdfg
+    for symbol in (flag, *(s for pair in rows.values() for s in pair)):
+        if symbol not in inner.symbols:
+            inner.add_symbol(symbol, sdfg.symbols[symbol])
+        fold.symbol_mapping[symbol] = symbol
+    direct = inner.start_block
+    private_state = SDFGState(f"{direct.label}_private", inner)
+    copy_state_contents(direct, private_state)
+    for node in private_state.nodes():
+        if isinstance(node, nodes.NestedSDFG):
+            tps.rename_nested(node, "_private")
+    exit_node = next(e.dst for e in state.out_edges(fold) if isinstance(e.dst, nodes.MapExit))
+    for name, private in privates.items():
+        conn = next(e.src_conn for e in state.out_edges(fold) if e.data.data == name)
+        desc = copy.deepcopy(sdfg.arrays[private])
+        desc.transient = False
+        inner.add_datadesc(private, desc)
+        writes = [e for e in private_state.edges() if isinstance(e.dst, nodes.AccessNode) and e.dst.data == conn]
+        folded, targets = tps.redirect_writes(private_state, writes, private, inner.arrays[conn], rows[name])
+        private_state.remove_nodes_from([t for t in dict.fromkeys(targets) if not private_state.degree(t)])
+        lo, count = (symbolic.pystr_to_symbolic(r) for r in rows[name])
+        span = subsets.Range([(lo, lo + count - 1, 1), *[(0, s - 1, 1) for s in desc.shape[1:]]])
+        fold.add_out_connector(private)
+        state.add_memlet_path(
+            fold, exit_node, state.add_access(private), src_conn=private, memlet=Memlet(data=private, subset=span)
+        )
+    version_block(direct, "private_or_atomic", (flag, private_state, "private_copy"), (None, direct, "atomics"))
 
 
 def privatize_ranges(body: SDFG, targets: list[str], inputs: set[str], outputs: set[str]) -> SDFG:
-    """``body`` with each of ``targets`` folded into a copy per thread of only the rows the thread writes, nested in
-    a unit ``CPU_Persistent`` map; ``inputs`` and ``outputs`` are the arrays of the node holding ``body``."""
+    """``body`` with each of ``targets`` folded into a copy per thread of only the rows the thread writes, or with
+    atomics where those rows outnumber the thread's iterations, nested in a unit ``CPU_Persistent`` map; ``inputs`` and
+    ``outputs`` are the arrays of the node holding ``body``."""
     reason = range_unsupported(body, targets)
     if reason is not None:
         raise NotImplementedError(f"ScatterReduce {body.name} cannot take range_private: {reason}")
@@ -242,7 +353,21 @@ def privatize_ranges(body: SDFG, targets: list[str], inputs: set[str], outputs: 
     entry.map.omp_simd = False
     # The pre-pass hands each thread the share it scans
     entry.map.omp_schedule = dtypes.OMPScheduleType.Static
-    rows = add_pre_pass(state, entry, targets)
-    for name in targets:
-        tps.lower_target(state, entry, name, rows[name])
+    choose = may_fold_direct(state, entry, targets)
+    rows, flag = add_pre_pass(state, entry, targets, choose)
+    if not choose:
+        for name in targets:
+            tps.lower_target(state, entry, name, rows[name])
+    else:
+        commits = {}
+        for name in targets:
+            write = next(e for e in state.out_edges(state.exit_node(entry)) if e.data.data == name)
+            commits[name] = (tps.fold_wcr(state, write), write.dst)
+        fold = nest_body(state, entry)
+        privates = {name: tps.add_copy(state, entry, name, commits[name][0], rows[name]) for name in targets}
+        version_fold(state, fold, privates, rows, flag)
+        for name, private in privates.items():
+            folded = next(n for n in state.data_nodes() if n.data == private and state.out_degree(n) == 0)
+            commit_wcr, target = commits[name]
+            tps.add_commit(state, folded, target, commit_wcr, rows[name])
     return tps.in_team(body.name, inner, entry, inputs, outputs)
