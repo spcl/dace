@@ -18,6 +18,7 @@ from dace.sdfg.analysis.injectivity import guarded_nonzero_symbols, write_subset
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.state import LoopRegion, SymbolResolver, is_written, numeric_expression
+from dace.sdfg.type_inference import infer_expr_type
 from dace.transformation import transformation
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 
@@ -775,7 +776,9 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
         # The tasklet then computes the increment alone, stored in the accumulator's type before the WCR applies it
         acc = sdfg.arrays[self.input.data].dtype
         reads = [sdfg.arrays[e.data.data].dtype for e in graph.in_edges(self.tasklet) if not e.data.is_empty()]
-        if any(dtypes.result_type_of(acc, read) != acc for read in reads):
+        wider = any(dtypes.result_type_of(acc, read) != acc for read in reads)
+        integers = all(dtype in dtypes.INTEGER_TYPES and dtype != dtypes.bool_ for dtype in [acc, *reads])
+        if wider and not (integers and expr_index in (0, 1)):
             return False
         if expr_index == 2:
             return self._can_be_applied_rmw_copy(graph, sdfg)
@@ -832,7 +835,15 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
             if not permissive and len(outedge.data.subset.free_symbols & set(me.map.params)) == len(me.map.params):
                 return False
 
-        return AugAssignToWCR.update(tasklet, inedges, outedge) is not None
+        found = AugAssignToWCR.update(tasklet, inedges, outedge)
+        if found is None or not integers:
+            return found is not None
+        # Integers wrap: a sum, difference or product has the same low bits whether its integer increment is cut to the
+        # accumulator's type before or after. One that is not an integer (``y * 0.5``) would lose its fraction first
+        types = dict(sdfg.symbols)
+        types |= {e.dst_conn: sdfg.arrays[e.data.data].dtype for e in graph.in_edges(tasklet) if not e.data.is_empty()}
+        increment = infer_expr_type(ast.unparse(found[2]), types)
+        return increment in dtypes.INTEGER_TYPES and (not wider or found[0] in ("+", "-", "*"))
 
     def apply(self, state: SDFGState, sdfg: SDFG):
         if self.expr_index == 2:
