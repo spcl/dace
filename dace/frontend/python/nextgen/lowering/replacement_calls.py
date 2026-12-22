@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Lowering of library functions through the replacement registry (:class:`~dace.frontend.common.op_repository.Replacements`).
+Lowering of library functions through the replacement registry
+(:class:`~dace.frontend.common.op_repository.Replacements`).
 
 Calls, operators, and attributes that refer to a replacement become a
 :class:`~dace.sdfg.analysis.schedule_tree.treenodes.ReplacementCallNode`, which is expanded when the schedule tree is
@@ -18,7 +19,7 @@ from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python.nextgen.lowering.access import DataAccess, nondegenerate_shape, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
-from dace.frontend.python.nextgen.semantics.inference import Inferred
+from dace.frontend.python.nextgen.semantics.inferred import Inferred
 from dace.frontend.python.nextgen.semantics.replacement_results import ReplacementResult, ResolvedCall
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.memlet import Memlet
@@ -43,7 +44,7 @@ def lower_replacement(
     :param state: The lowering state.
     :return: False if there is no replacement for the call or its arguments.
     """
-    call = state.inference.resolve_replacement(value)
+    call = state.inference.calls.resolve_replacement(value)
     result = _prepare(call, statement, state) if call is not None else None
     if result is None:
         return False
@@ -96,7 +97,7 @@ def read_attribute(value: ast.Attribute, state: LoweringState, writable: bool = 
     """
     if writable and value.attr == "T":
         return _create_transposed_view(value.value, state)
-    call = state.inference.resolve_replacement(value)
+    call = state.inference.calls.resolve_replacement(value)
     result = _prepare(call, None, state) if call is not None else None
     if result is None or len(result.descriptors) != 1 or (writable and not result.is_view):
         return None
@@ -104,7 +105,7 @@ def read_attribute(value: ast.Attribute, state: LoweringState, writable: bool = 
     if result.is_view:
         container = _create_result_view(name, result, state)
     else:
-        inferred = state.inference.replacement_type(call)
+        inferred = state.inference.calls.replacement_type(call)
         container = call.node.target = state.context.add_container(name, inferred.descriptor)
         _emit(call.node, result, state)
     if container is None:
@@ -124,7 +125,7 @@ def _prepare(call: ResolvedCall, statement: ast.stmt | None, state: LoweringStat
     implementation = frontend_nodes.find_replacement(call.node, call.descriptors)
     if oprepo.result_inference(implementation) is not None and call.node.ufunc_name is None:
         # The replacement uses other parts of the program, so it only runs once they exist
-        inferred = state.inference.replacement_type(call)
+        inferred = state.inference.calls.replacement_type(call)
         if inferred is None:
             return None
         outputs = [inferred.descriptor] if inferred.is_data else list(inferred.descriptors or ())

@@ -23,7 +23,7 @@ from dace.frontend.python.nextgen.lowering.access import (
 )
 from dace.frontend.python.nextgen.lowering.mechanisms import overlap
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
-from dace.frontend.python.nextgen.semantics.inference import broadcast_shapes
+from dace.frontend.python.nextgen.semantics.inferred import broadcast_shapes
 from dace.frontend.python.replacements.utils import sym_type
 from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn

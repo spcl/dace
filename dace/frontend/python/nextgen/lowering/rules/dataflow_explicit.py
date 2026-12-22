@@ -43,15 +43,15 @@ from dace.frontend.python.nextgen.lowering.access import (
     substitute_index_reads,
 )
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
-from dace.frontend.python.nextgen.semantics.inference import _LocationShim
+from dace.frontend.python.nextgen.semantics.accesses import LocationShim
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
-def _shim(state: LoweringState) -> _LocationShim:
-    return _LocationShim(state.context.filename)
+def _shim(state: LoweringState) -> LocationShim:
+    return LocationShim(state.context.filename)
 
 
 @rule(ExplicitTasklet)

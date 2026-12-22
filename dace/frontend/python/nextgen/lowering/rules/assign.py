@@ -56,7 +56,7 @@ from dace.frontend.python.nextgen.lowering.mechanisms import conflict, overlap, 
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.context import Binding
-from dace.frontend.python.nextgen.semantics.inference import Inferred, is_none_literal
+from dace.frontend.python.nextgen.semantics.inferred import Inferred, is_none_literal
 from dace.frontend.python.nextgen.semantics.joins import promoted_scalar_type
 from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -107,7 +107,7 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
         # not dataflow: nothing implements it at runtime, so it binds as the
         # value it denotes and never becomes a container.
         if isinstance(target, ast.Name):
-            intrinsic = state.inference.symbolic_intrinsic_value(value)
+            intrinsic = state.inference.calls.symbolic_intrinsic_value(value)
             if intrinsic is not None:
                 state.context.bind_constant(target.id, intrinsic)
                 return
@@ -538,7 +538,7 @@ def _lower_boolean_gather_assign(
         base = resolve_access(value.value, state)
         if base is None:
             return False
-        expr = state.inference.parse_access(value)
+        expr = state.inference.accesses.parse_access(value)
         if not expr.arrdims or not advanced_indexing.has_boolean_index(expr, state.context):
             return False
         mask_container = advanced_indexing.resolve_single_boolean_mask(
@@ -757,7 +757,7 @@ def _lower_advanced_index_write(
         # (``A[2:4, ind[1], 3] = ...``) is materialized first, so the write
         # forms match the read forms.
         target = normalize.materialize_array_indices(target, state)
-        expr = state.inference.parse_access(target)
+        expr = state.inference.accesses.parse_access(target)
     except UnsupportedFeatureError:
         # Still only a PROBE: a target this parser cannot express
         # (``B[i, A.indices[idx]] = ...``, whose index reads a structure

@@ -213,9 +213,9 @@ def _is_readonly_call(call: ast.Call, state: LoweringState) -> bool:
         callee = _global_value(call.func.id, state)
         if callee is None:
             callee = vars(builtins).get(call.func.id)
-        name, _ = state.inference.resolve_callee(ast.Constant(value=callee))
+        name, _ = state.inference.calls.resolve_callee(ast.Constant(value=callee))
     else:
-        name, callee = state.inference.resolve_callee(call.func)
+        name, callee = state.inference.calls.resolve_callee(call.func)
     if is_readonly(callee):
         return True
     try:
@@ -302,7 +302,7 @@ class _CallbackInputs:
 
     def _add_value(self, name: str, value: Any) -> None:
         """Adds a name that refers to a compile-time value, which can be an expression."""
-        from dace.frontend.python.nextgen.semantics.inference import is_literal_constant  # Avoid import loop
+        from dace.frontend.python.nextgen.semantics.inferred import is_literal_constant  # Avoid import loop
 
         if isinstance(value, ast.expr):
             self._add_names_of(value)
@@ -362,7 +362,7 @@ def _return_hint_descriptor(value: ast.expr, state: LoweringState) -> data.Data 
     if not isinstance(value, ast.Call):
         return None
     try:
-        _, callee = state.inference.resolve_callee(value.func)
+        _, callee = state.inference.calls.resolve_callee(value.func)
     except Exception:
         return None
     if callee is next and value.args:
@@ -375,7 +375,7 @@ def _record_object_type(container: str, statement: OpaqueStmt, state: LoweringSt
     value = statement.original.value if isinstance(statement.original, (ast.Assign, ast.AnnAssign)) else None
     if not isinstance(value, ast.Call):
         return
-    _, callee = state.inference.resolve_callee(value.func)
+    _, callee = state.inference.calls.resolve_callee(value.func)
     if callee is iter and value.args:
         hint = iteration.object_hint(value.args[0], state)
     else:
@@ -519,7 +519,7 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
       subscript NumPy uses for it (``a['x']``).
     """
     from dace.frontend.python.nextgen.canonical.cpa import ExplicitTasklet, OpaqueStmt
-    from dace.frontend.python.nextgen.semantics.inference import is_literal_constant
+    from dace.frontend.python.nextgen.semantics.inferred import is_literal_constant
 
     class _Restorer(ast.NodeTransformer):
         def visit_Attribute(self, node: ast.Attribute) -> ast.expr:

@@ -18,7 +18,8 @@ def parse_function_argument(
     context: "ProgramContext", callback: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> tuple[SDFG, dict[str, str]]:
     """
-    Creates the SDFG of a function argument. See :meth:`~dace.frontend.python.newast.ProgramVisitor.parse_sdfg_callback`.
+    Creates the SDFG of a function argument. See
+    :meth:`~dace.frontend.python.newast.ProgramVisitor.parse_sdfg_callback`.
 
     :param context: The context of the program.
     :param callback: The function: a Python function, lambda expression, SDFG, or convertible object.

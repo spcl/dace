@@ -2,8 +2,8 @@
 """
 Selects how a call is lowered, from its callee and the types of its arguments.
 
-Calls to DaCe programs are inlined, and functions with a replacement use the mechanism that fits them best: operations on
-each element, the creation of arrays, or the replacement itself. All other calls run in the Python interpreter.
+Calls to DaCe programs are inlined, and functions with a replacement use the mechanism that fits them best: operations
+on each element, the creation of arrays, or the replacement itself. All other calls run in the Python interpreter.
 """
 
 import ast
@@ -29,7 +29,7 @@ from dace.frontend.python.nextgen.lowering.mechanisms import (
     streams,
 )
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
-from dace.frontend.python.nextgen.semantics.inference import Inferred
+from dace.frontend.python.nextgen.semantics.inferred import Inferred
 from dace.frontend.python.nextgen.semantics.values import value_expression
 
 #: Builtin functions of scalars that are also NumPy universal functions, and their number of arguments
@@ -45,11 +45,11 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
     """
     from dace.frontend.python.nextgen.lowering.rules import calls  # Deferred: rules import this module
 
-    qualname, callee = state.inference.resolve_callee(call.func)
+    qualname, callee = state.inference.calls.resolve_callee(call.func)
     if _is_forced_callback(call, qualname, callee):
         if isinstance(target, ast.Name) and getattr(statement, "annotation", None) is None:
             # The compiled function has a known type, which the program can continue to use
-            result = state.inference.infer_call(call)
+            result = state.inference.calls.infer_call(call)
             if result is not None and result.is_data:
                 statement.annotation = ast.Constant(value=result.descriptor)
         reason = f'"frontend.force_callbacks" contains "{state.context.describe_expression(call.func)}"'
@@ -142,7 +142,7 @@ def _promote_scalar_arguments(call: ast.Call, state: LoweringState) -> Inferred 
         state.context.bind_symbol(name, access.descriptor.dtype, symbol_name=symbol_name)
         promoted = True
 
-    inferred = state.inference.infer_call(call) if promoted else None
+    inferred = state.inference.calls.infer_call(call) if promoted else None
     if inferred is not None and not _undefined_result_symbols(inferred, state):
         return inferred
     state.emitter.rollback(mark)
@@ -159,8 +159,8 @@ def _undefined_result_symbols(inferred: Inferred, state: LoweringState) -> set[s
     """
     The symbols in the shape of a result that nothing defines.
 
-    A replacement may name a symbol after a scalar whose value it needs, such as ``stop`` in ``numpy.arange(stop)``. Unless
-    the program assigns the symbol, it would become an argument of the program.
+    A replacement may name a symbol after a scalar whose value it needs, such as ``stop`` in ``numpy.arange(stop)``.
+    Unless the program assigns the symbol, it would become an argument of the program.
     """
     descriptors: tuple[data.Data, ...] = ()
     if inferred.is_data_tuple:
@@ -220,7 +220,7 @@ def _lower_registry_call(
 
     :return: False if there is neither.
     """
-    inferred = state.inference.infer_call(call)
+    inferred = state.inference.calls.infer_call(call)
     if inferred is None or _undefined_result_symbols(inferred, state):
         inferred = _promote_scalar_arguments(call, state)
     if inferred is None:
@@ -259,7 +259,7 @@ def _lower_registry_call(
 
     # Universal functions are operations on each element, unless they are called through a method
     # (``numpy.add.reduce``) or with arguments such as ``where=``, which replacements implement
-    ufunc_form = state.inference.resolve_ufunc_call(call)
+    ufunc_form = state.inference.calls.resolve_ufunc_call(call)
     if ufunc_form is not None:
         ufunc, ufunc_method = ufunc_form
         if (
@@ -311,7 +311,7 @@ def _out_keyword_access(call: ast.Call, state: LoweringState) -> DataAccess | No
     for keyword in call.keywords:
         if keyword.arg == "out":
             return resolve_access(keyword.value, state)
-    ufunc_form = state.inference.resolve_ufunc_call(call)
+    ufunc_form = state.inference.calls.resolve_ufunc_call(call)
     if ufunc_form is not None:
         ufunc, ufunc_method = ufunc_form
         if ufunc_method is None and len(call.args) > ufunc.nin:

@@ -92,12 +92,12 @@ def test_library_call_through_the_public_module_path():
 def test_callee_qualname_prefers_the_registered_spelling():
     """The resolution itself: the object's canonical name is not registered, so
     the alias-resolved module path is what ``resolve_callee`` reports."""
-    from dace.frontend.python.nextgen.semantics import inference
+    from dace.frontend.python.nextgen.semantics import calls
 
     canonical = f"{ScaleOp_13.__module__}.{ScaleOp_13.__name__}"
     with _registered():
-        assert not inference._registered_qualname(canonical)
-        assert inference._registered_qualname("nextgen_fake_library.ScaleOp")
+        assert not calls.is_registered(canonical)
+        assert calls.is_registered("nextgen_fake_library.ScaleOp")
 
 
 def test_unregistered_library_call_still_degrades():

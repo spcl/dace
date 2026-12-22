@@ -166,7 +166,7 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
                 node,
                 "data-dependent-subscript",
             )
-        expr = state.inference.parse_access(node)
+        expr = state.inference.accesses.parse_access(node)
         subset = substitute_symbolic_scalars(expr.subset, state.context)
         if expr.arrdims:
             raise state.context.unsupported(

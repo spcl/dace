@@ -2,8 +2,9 @@
 """
 Results of functions from the replacement registry (:class:`~dace.frontend.common.op_repository.Replacements`).
 
-A replacement is the only description of what a library function does: the frontend finds out the type of its result, and
-whether the call can be lowered at all, by running the implementation on a temporary SDFG that contains the arguments.
+A replacement is the only description of what a library function does: the frontend finds out the type of its result,
+and whether the call can be lowered at all, by running the implementation on a temporary SDFG that contains the
+arguments.
 """
 
 import ast
@@ -26,7 +27,8 @@ from dace.sdfg.sdfg import SDFG
 class ReplacementResult:
     """The outcome of running a replacement."""
 
-    #: The returned value: a container name, several names, or a value known at compile time. None if nothing is returned.
+    #: The returned value: a container name, several names, or a value known at compile time. None if nothing is
+    #: returned.
     value: Any
     #: The descriptors of the returned containers. Empty if the value is not a container.
     descriptors: list[data.Data] = field(default_factory=list)
@@ -161,7 +163,9 @@ def _run(
     containers: Mapping[str, data.Data],
     parse_function: Callable[..., tuple[SDFG, dict[str, str]]],
 ) -> ReplacementResult | None:
-    """Runs a replacement, after the calls that created the opaque objects it uses. See :meth:`ReplacementResults.run`."""
+    """
+    Runs a replacement, after the calls that created the opaque objects it uses. See :meth:`ReplacementResults.run`.
+    """
     sdfg = SDFG("replacement")
     arguments = set(call.data_arguments).union(*(producer.data_arguments for producer in producers.values()))
     for name in sorted(arguments - producers.keys()):

@@ -63,7 +63,7 @@ def compute(
         return
     value = normalize.materialize_advanced_indices(value, statement, state)
     # Operators that do not apply to each element, such as ``@``
-    if isinstance(value, (ast.BinOp, ast.UnaryOp)) and state.inference.resolve_replacement(value) is not None:
+    if isinstance(value, (ast.BinOp, ast.UnaryOp)) and state.inference.calls.resolve_replacement(value) is not None:
         inferred = state.inference.infer(value)
         if not replacement_calls.lower_replacement(target, value, inferred, statement, state):
             raise state.context.unsupported(

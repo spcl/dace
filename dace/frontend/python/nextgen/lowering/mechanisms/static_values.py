@@ -54,7 +54,7 @@ def materialize(sequence: StaticSequence, state: LoweringState, name_hint: str =
 
 def materialize_call_arguments(call: ast.Call, state: LoweringState) -> ast.Call:
     """Stores lists of run-time values (``numpy.array([a[0], a[1]])``) in arrays if a function treats them as such."""
-    qualname, _ = state.inference.resolve_callee(call.func)
+    qualname, _ = state.inference.calls.resolve_callee(call.func)
     if qualname not in _ARRAY_FUNCTIONS or not call.args or not isinstance(call.args[0], ast.Name):
         return call
     sequence = state.context.static_value_of(call.args[0].id)

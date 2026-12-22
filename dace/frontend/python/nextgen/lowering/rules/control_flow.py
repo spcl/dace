@@ -32,7 +32,7 @@ from dace.frontend.python.nextgen.lowering.access import (
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, iteration, loop_carried, static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
-from dace.frontend.python.nextgen.semantics.inference import is_fractional
+from dace.frontend.python.nextgen.semantics.inferred import is_fractional
 from dace.frontend.python.nextgen.semantics.joins import merge_branches
 from dace.frontend.python.nextgen.verify import BUILTIN_NAMES
 from dace.memlet import Memlet
@@ -112,7 +112,9 @@ def _lower_if_chain(
 
 
 def _python_object_in(test: ast.expr, state: LoweringState) -> str | None:
-    """The first name in a condition that refers to a Python object, which only the interpreter can evaluate, or None."""
+    """
+    The first name in a condition that refers to a Python object, which only the interpreter can evaluate, or None.
+    """
     for node in ast.walk(test):
         binding = state.context.resolve(node.id) if isinstance(node, ast.Name) else None
         descriptor = state.context.containers.get(binding.container) if binding is not None else None
@@ -349,8 +351,8 @@ def _lower_range_loop(statement: ast.For, state: LoweringState) -> None:
 
 def _iteration_symbol(name: str, state: LoweringState) -> str:
     """
-    The symbol of a loop or map with the given variable name. It is different if a container has the same name (``i = 1``
-    before the loop), which SDFGs do not support, or an enclosing loop, whose value would change.
+    The symbol of a loop or map with the given variable name. It is different if a container has the same name (``i =
+    1`` before the loop), which SDFGs do not support, or an enclosing loop, whose value would change.
     """
     if name in state.context.containers or name in state.context.active_symbols:
         return state.context.fresh_name(f"{name}_")

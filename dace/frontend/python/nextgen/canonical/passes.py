@@ -1306,7 +1306,9 @@ class KeepLoopVariables:
 
 
 def _assigned_outside_loop_headers(body: list[ast.stmt]) -> set[str]:
-    """The names that statements assign, except for the variables of loops, for which generated code uses new symbols."""
+    """
+    The names that statements assign, except for the variables of loops, for which generated code uses new symbols.
+    """
     nodes = [node for statement in body for node in ast.walk(statement)]
     headers = {id(name) for node in nodes if isinstance(node, ast.For) for name in ast.walk(node.target)}
     return {

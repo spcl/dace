@@ -57,8 +57,8 @@ def fallback_to_callback(
 
 def _fallback_return(statement: ast.Return, state: LoweringState, reason: str) -> None:
     """
-    Computes the value of a ``return`` statement in the interpreter. The callback assigns it to the return containers, as it
-    cannot return from the program itself.
+    Computes the value of a ``return`` statement in the interpreter. The callback assigns it to the return containers,
+    as it cannot return from the program itself.
     """
     from dace.frontend.python.nextgen.lowering.rules.callbacks import lower_opaque
 

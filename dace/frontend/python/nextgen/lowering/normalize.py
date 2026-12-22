@@ -3,8 +3,8 @@
 Rewrites the operands of an expression that mechanisms cannot read directly.
 
 Mechanisms expect expressions over the names of containers and symbols. Operands that need a computation of their own,
-such as attributes (``A.T``), selected elements (``A[indices]``, ``A[mask]``), and ``and``/``or`` of compile-time values,
-are computed first, and the expression refers to the results.
+such as attributes (``A.T``), selected elements (``A[indices]``, ``A[mask]``), and ``and``/``or`` of compile-time
+values, are computed first, and the expression refers to the results.
 """
 
 import ast
@@ -31,8 +31,8 @@ def fold_compile_time_boolops(value: ast.expr, state: LoweringState) -> ast.expr
     """
     Replaces each ``and``/``or`` of compile-time values with the operand that decides it.
 
-    In Python, ``N or False`` has the value of ``N``, whereas the C++ operator would yield 1. Operands that contain data use
-    the logical operator of each element.
+    In Python, ``N or False`` has the value of ``N``, whereas the C++ operator would yield 1. Operands that contain data
+    use the logical operator of each element.
     """
 
     class _Folder(ast.NodeTransformer):
@@ -97,7 +97,7 @@ def advanced_index_access(value: ast.expr, state: LoweringState):
     if base is None:
         return None
     value = materialize_array_indices(value, state)
-    expr = state.inference.parse_access(value)
+    expr = state.inference.accesses.parse_access(value)
     if not expr.arrdims:
         return None
     return advanced_indexing.analyze(value, expr, base.container, base.descriptor, state.context, state.inference)
@@ -209,8 +209,8 @@ def _mentions_a_boolean_container(slice_node: ast.expr, state: LoweringState) ->
 
 def _boolean_gather_container(node: ast.Subscript, statement: ast.stmt, state: LoweringState) -> str | None:
     """
-    Selects elements by a mask into a new container. Returns None if the subscript does not contain a mask, or contains one
-    that is not supported, which is reported where the subscript is used.
+    Selects elements by a mask into a new container. Returns None if the subscript does not contain a mask, or contains
+    one that is not supported, which is reported where the subscript is used.
     """
     if not isinstance(node.value, (ast.Name, ast.Attribute)):
         return None
@@ -220,7 +220,7 @@ def _boolean_gather_container(node: ast.Subscript, statement: ast.stmt, state: L
         base = resolve_access(node.value, state)
         if base is None:
             return None
-        expr = state.inference.parse_access(materialize_array_indices(node, state))
+        expr = state.inference.accesses.parse_access(materialize_array_indices(node, state))
         if not expr.arrdims or not advanced_indexing.has_boolean_index(expr, state.context):
             return None
         mask_container = advanced_indexing.resolve_single_boolean_mask(
@@ -251,7 +251,8 @@ def materialize_advanced_indices(
     """
     Replaces each subscript with array indices in an expression with a new container.
 
-    :param include_top_level: Whether to also replace the expression itself, which could be written to the target directly.
+    :param include_top_level: Whether to also replace the expression itself, which could be written to the target
+    directly.
     """
     if isinstance(value, ast.Subscript) and not include_top_level:
         return value

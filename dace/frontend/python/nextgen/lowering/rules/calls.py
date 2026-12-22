@@ -843,7 +843,8 @@ def _unsupported_return_shape(body: list[ast.stmt]) -> str | None:
 
 def _replace_returns_in_loops(body: list[ast.stmt], state: LoweringState) -> list[ast.stmt]:
     """
-    Replaces ``return`` in loops by ``break``: the loop stores the result, and the statement after it returns the result.
+    Replaces ``return`` in loops by ``break``: the loop stores the result, and the statement after it returns the
+    result.
 
     :param body: The canonical body of a callee, which is changed in place.
     :param state: The lowering state.
