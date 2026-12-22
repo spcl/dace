@@ -55,6 +55,12 @@ def indirect_sum_beside_a_store(ip: dace.int64[N], src: dace.float64[N], bins: d
 
 
 @dace.program
+def indirect_sum_map(ip: dace.int64[N], src: dace.float64[N], bins: dace.float64[M]):
+    for i in dace.map[0:N]:
+        bins[ip[i]] += src[i]
+
+
+@dace.program
 def rows_of_updates(ip: dace.int64[N, 64], src: dace.float64[N, 64], bins: dace.float64[M]):
     for i in dace.map[0:N]:
         scale = src[i, 0]
@@ -230,7 +236,7 @@ def test_the_pre_pass_reads_the_indices_alone():
 
 def test_a_small_target_larger_than_the_share_of_a_thread_takes_atomics():
     """The whole target stays under the size limit, but a copy per thread costs more than the updates."""
-    sdfg = lowered(indirect_sum, "range_private_small_target")
+    sdfg = lowered(indirect_sum_map, "range_private_small_target")
     length, size = 1 << 12, 1 << 16
     ip = np.where(np.arange(length) % 2 == 0, 0, size - 1).astype(np.int64)
     bins = np.full(size, ABSORBING)
