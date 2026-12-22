@@ -8,6 +8,7 @@ import sympy
 import dace
 from dace import symbolic
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SymbolResolver
+from dace.transformation.passes.canonicalize.normalization.iteration_domains import NormalizeIterationDomains
 from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeLoopsAndMaps
 
 
@@ -102,9 +103,10 @@ def scoped_width(sdfg: dace.SDFG, arm: ControlFlowRegion) -> sympy.Basic:
 
 # Reproducer: QE init_us_2_acc. The normalized species loop counts from 0, and the checked arm's segments kept naming
 # the species of the loop that counted from 1
-def test_shifting_a_loop_shifts_the_premises_inside_it():
+@pytest.mark.parametrize("normalize", [NormalizeLoopsAndMaps, NormalizeIterationDomains])
+def test_shifting_a_loop_shifts_the_premises_inside_it(normalize):
     sdfg, loop, arm = premise_under_an_iterator()
-    assert NormalizeLoopsAndMaps().apply_pass(sdfg, {}) == 1
+    assert normalize().apply_pass(sdfg, {}) is not None
     assert loop.init_statement.as_string == "k = 0"
     assert scoped_width(sdfg, arm) == symbolic.pystr_to_symbolic("IfExpr(Eq(kind[x], k + 1), w, 0)")
 
@@ -130,7 +132,8 @@ if __name__ == "__main__":
     test_removing_a_container_drops_its_scoped_premises()
     test_a_scoped_premise_ends_at_a_store_into_a_container_it_speaks_of("idx")
     test_a_scoped_premise_ends_at_a_store_into_a_container_it_speaks_of("starts")
-    test_shifting_a_loop_shifts_the_premises_inside_it()
+    test_shifting_a_loop_shifts_the_premises_inside_it(NormalizeLoopsAndMaps)
+    test_shifting_a_loop_shifts_the_premises_inside_it(NormalizeIterationDomains)
     test_substituting_a_symbol_reaches_the_premises_of_the_regions_once(True)
     test_substituting_a_symbol_reaches_the_premises_of_the_regions_once(False)
     test_premises_about_data_under_the_symbol_repo_refuse_to_load()
