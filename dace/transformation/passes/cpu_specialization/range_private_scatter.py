@@ -28,6 +28,7 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
 from dace.frontend import operations
+from dace.libraries.tileops.nodes.tile_scatter import TileScatter
 from dace.sdfg import nodes
 from dace.sdfg.construction_utils import copy_state_contents
 from dace.sdfg.state import SDFGState
@@ -98,7 +99,9 @@ def bound_writes(state: SDFGState, roots: list, lo: str, hi: str) -> None:
     lo_node, hi_node = state.add_access(lo), state.add_access(hi)
     for leaf in leaves:
         exits = [edge.dst for edge in state.memlet_path(leaf)[:-1]]
-        if isinstance(leaf.src, nodes.NestedSDFG) and tps.all_rows(leaf.data, state.sdfg.arrays[leaf.data.data]):
+        if isinstance(leaf.src, TileScatter):
+            sources = scatter_bounds(state, leaf.src, lo_node, hi_node)
+        elif isinstance(leaf.src, nodes.NestedSDFG) and tps.all_rows(leaf.data, state.sdfg.arrays[leaf.data.data]):
             inner_lo, inner_hi = bound_nested(leaf.src, leaf.src_conn)
             sources = [(leaf.src, inner_lo, lo_node, MIN_WCR), (leaf.src, inner_hi, hi_node, MAX_WCR)]
         else:
@@ -128,6 +131,26 @@ def bound_writes(state: SDFGState, roots: list, lo: str, hi: str) -> None:
     for entry, parent in parents:
         if parent is not None and entry in state.nodes() and state.in_degree(entry) == 0:
             state.add_nedge(parent, entry, Memlet())
+
+
+def scatter_bounds(
+    state: SDFGState, scatter: TileScatter, lo_node: nodes.AccessNode, hi_node: nodes.AccessNode
+) -> list:
+    """The first and the last row the unmasked lanes of ``scatter`` name, as the sources of the writes of the bounds."""
+    lanes = range(scatter.widths[0])
+    reads = {e.dst_conn: e for e in state.in_edges(scatter) if e.dst_conn in ("_idx_0", "_mask")}
+    values = {
+        "__lo": ("min", dtypes.max_value(ROW_TYPE)),
+        "__hi": ("max", dtypes.min_value(ROW_TYPE)),
+    }
+    lines = []
+    for conn, (pick, none) in values.items():
+        lane = "_idx_0[{0}] if _mask[{0}] else " + str(none) if "_mask" in reads else "_idx_0[{0}]"
+        lines.append(f"{conn} = {pick}({', '.join(f'({lane.format(i)})' for i in lanes)})")
+    rows = state.add_tasklet(f"{scatter.label}_rows", set(reads), set(values), "\n".join(lines))
+    for conn, edge in reads.items():
+        state.add_edge(edge.src, edge.src_conn, rows, conn, copy.deepcopy(edge.data))
+    return [(rows, "__lo", lo_node, MIN_WCR), (rows, "__hi", hi_node, MAX_WCR)]
 
 
 def bound_nested(node: nodes.NestedSDFG, conn: str) -> tuple[str, str]:
@@ -179,7 +202,7 @@ def prune(state: SDFGState) -> None:
         dead = [
             n
             for n in state.nodes()
-            if (isinstance(n, (nodes.Tasklet, nodes.NestedSDFG)) and state.out_degree(n) == 0)
+            if (isinstance(n, (nodes.CodeNode)) and state.out_degree(n) == 0)
             or (isinstance(n, nodes.AccessNode) and state.degree(n) == 0)
             or (
                 isinstance(n, nodes.AccessNode)
@@ -200,6 +223,15 @@ def prune(state: SDFGState) -> None:
                 state.remove_node(node)
 
 
+def tile_lanes(state: SDFGState, entry: nodes.MapEntry) -> int:
+    """The elements one iteration of the map ``entry`` scatters: the lanes of a tile scatter in its body, else one."""
+    inside = list(state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes())
+    for node in list(inside):
+        if isinstance(node, nodes.NestedSDFG):
+            inside += [inner for inner, _ in node.sdfg.all_nodes_recursive()]
+    return max((node.widths[0] for node in inside if isinstance(node, TileScatter)), default=1)
+
+
 def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str], choose: bool) -> tuple[dict, str | None]:
     """Ahead of ``state``, a copy of the map ``entry`` that finds the rows of each of ``targets`` the thread's share
     writes; the edge into ``state`` sets per target the symbols ``(lo, n)``. With ``choose``, it also counts the share's
@@ -207,6 +239,7 @@ def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str], ch
     does not hold, ``n`` is 0."""
     sdfg = state.sdfg
     bounds, rows, assignments, spans = {}, {}, {}, {}
+    lanes = tile_lanes(state, entry)
     for name in targets:
         lo = sdfg.add_scalar(f"{name}_lo", ROW_TYPE, transient=True, find_new_name=True)[0]
         hi = sdfg.add_scalar(f"{name}_hi", ROW_TYPE, transient=True, find_new_name=True)[0]
@@ -241,8 +274,9 @@ def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str], ch
         # Start at an empty span: no row is written until a write says so
         start_at(pre, pre_entry, f"{name}_no_rows", {lo: symbolic.symstr(sdfg.arrays[name].shape[0]), hi: "-1"})
     if choose:
+        # Rows are compared with elements scattered, not with iterations of a tiled map
         start_at(pre, pre_entry, "no_iterations", {count: "0"})
-        one = pre.add_tasklet("one_iteration", {}, {"__one"}, "__one = 1")
+        one = pre.add_tasklet("one_iteration", {}, {"__one"}, f"__one = {lanes}")
         pre.add_nedge(pre_entry, one, Memlet())
         pre.add_memlet_path(
             one,
@@ -283,7 +317,10 @@ def atomic_writes(node: nodes.NestedSDFG, conn: str) -> bool:
                 if isinstance(leaf.src, nodes.NestedSDFG):
                     if not atomic_writes(leaf.src, leaf.src_conn):
                         return False
-                elif not data_dependent_index(inner, leaf.data.subset, set(node.in_connectors)):
+                # A tile scatter emits its atomics itself
+                elif not isinstance(leaf.src, TileScatter) and not data_dependent_index(
+                    inner, leaf.data.subset, set(node.in_connectors)
+                ):
                     return False
     return found
 

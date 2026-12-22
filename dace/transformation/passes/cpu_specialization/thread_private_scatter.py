@@ -17,6 +17,7 @@ import copy
 
 from dace import SDFG, Memlet, dtypes, subsets, symbolic
 from dace.frontend import operations
+from dace.libraries.tileops.nodes.tile_scatter import TileScatter
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation.interstate.move_loop_into_map import wrap_code_node_in_unit_map
@@ -114,6 +115,10 @@ def retype_nested(node: nodes.NestedSDFG, conn: str, private, desc, rows: tuple[
             if edge.data.data != conn:
                 continue
             span_rows(edge.data, desc, lo, count)
+            # A tile scatter holds its own fold, and the copy is the thread's alone
+            if isinstance(edge.src, TileScatter):
+                edge.src.nonatomic = True
+                edge.data.wcr_nonatomic = True
             if isinstance(edge.src, nodes.NestedSDFG) and edge.src_conn is not None:
                 retype_nested(edge.src, edge.src_conn, private, desc, rows)
             if isinstance(edge.dst, nodes.NestedSDFG) and edge.dst_conn is not None:

@@ -9,11 +9,16 @@ import numpy as np
 import pytest
 
 import dace
+from dace.libraries.tileops.dispatch import detect_host_isa
+from dace.libraries.tileops.nodes.tile_scatter import TileScatter
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.analysis import scatter_privatization
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
+from dace.transformation.passes.vectorization.config import VectorizeConfig
+from dace.transformation.passes.vectorization.enums import BranchMode, RemainderStrategy
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -29,30 +34,47 @@ def indirect_sum(ip: dace.int64[N], src: dace.float64[N], bins: dace.float64[M])
 
 
 @dace.program
+def guarded_sum(ip: dace.int64[N], src: dace.float64[N], bins: dace.float64[M]):
+    for i in range(N):
+        if src[i] > 0:
+            bins[ip[i]] += src[i]
+
+
+@dace.program
 def indirect_and_owned_sum(ip: dace.int64[N], src: dace.float64[N], bins: dace.float64[N]):
     for i in dace.map[0:N]:
         bins[ip[i]] += src[i]
         bins[i] += src[i]
 
 
-def compiled(program, name: str):
+def compiled(program, name: str, vectorized: bool = False):
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = name
     canonicalize(sdfg, validate=True, target="cpu")
+    if vectorized:
+        config = VectorizeConfig(
+            widths=(8,),
+            target_isa=detect_host_isa(),
+            remainder_strategy=RemainderStrategy.MASKED_TAIL,
+            branch_mode=BranchMode.MERGE,
+        )
+        VectorizeCPUMultiDim(config).apply_pass(sdfg, {})
     with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
         finalize_for_target(sdfg, "cpu")
     sdfg.validate()
     return sdfg
 
 
-@pytest.fixture(scope="module")
-def scatter():
-    sdfg = compiled(indirect_sum, "range_private_choice")
+@pytest.fixture(scope="module", params=[False, True], ids=["canonical", "vectorized"])
+def scatter(request):
+    sdfg = compiled(indirect_sum, f"range_private_choice_{int(request.param)}", vectorized=request.param)
     assert any(isinstance(block, ConditionalBlock) for block in sdfg.all_control_flow_blocks(recursive=True))
+    scatters = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, TileScatter)]
+    assert any(node.nonatomic for node in scatters) == request.param
     return sdfg.compile()
 
 
-@pytest.mark.parametrize("length", [0, 1, 7, 4096])
+@pytest.mark.parametrize("length", [0, 1, 7, 4096, 4099])
 @pytest.mark.parametrize("pattern", ["permutation", "repeats", "few_bins", "sorted"])
 def test_the_values_are_those_of_the_sequential_loop(scatter, length: int, pattern: str):
     rng = np.random.default_rng(length)
@@ -105,4 +127,45 @@ def test_a_write_emitted_without_an_atomic_keeps_the_copy():
     expected = src.copy()
     np.add.at(expected, ip, src)
     sdfg(ip=ip, src=src, bins=bins, N=length)
+    np.testing.assert_array_equal(bins, expected)
+
+
+@pytest.mark.parametrize("vectorized", [False, True], ids=["canonical", "vectorized"])
+@pytest.mark.parametrize("bins_used", [4, 4096], ids=["few_bins", "all_bins"])
+def test_a_guarded_scatter_adds_only_where_the_guard_holds(vectorized: bool, bins_used: int):
+    sdfg = compiled(guarded_sum, f"range_private_guarded_{int(vectorized)}_{bins_used}", vectorized=vectorized)
+    scatters = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, TileScatter)]
+    assert any(node.nonatomic for node in scatters) == vectorized
+    length = 4099
+    rng = np.random.default_rng(bins_used)
+    ip = rng.integers(0, bins_used, length).astype(np.int64) + (4096 - bins_used)
+    src = rng.integers(-99, 100, length).astype(np.float64)
+    bins = np.ones(4096)
+    expected = bins.copy()
+    np.add.at(expected, ip[src > 0], src[src > 0])
+    sdfg(ip=ip, src=src, bins=bins, N=length, M=4096)
+    np.testing.assert_array_equal(bins, expected)
+
+
+@pytest.mark.parametrize("length", [1, 7, 4099])
+def test_a_masked_tile_finds_its_rows_and_adds_only_its_lanes(length: int):
+    sdfg = indirect_sum.to_sdfg(simplify=True)
+    sdfg.name = f"range_private_masked_{length}"
+    canonicalize(sdfg, validate=True, target="cpu")
+    config = VectorizeConfig(
+        widths=(8,), target_isa=detect_host_isa(), remainder_strategy=RemainderStrategy.MASKED_TAIL
+    )
+    VectorizeCPUMultiDim(config).apply_pass(sdfg, {})
+    # Before the CPU schedules are decided the masked tail is a parallel map too, so it takes a copy as well
+    with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+        assert privatize_cpu_scatters(sdfg) == 2
+    scatters = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, TileScatter)]
+    assert any(node.nonatomic and node.has_mask for node in scatters)
+    rng = np.random.default_rng(length)
+    ip = rng.integers(0, 4, length).astype(np.int64)
+    src = rng.integers(1, 100, length).astype(np.float64)
+    bins = np.ones(4)
+    expected = bins.copy()
+    np.add.at(expected, ip, src)
+    sdfg(ip=ip, src=src, bins=bins, N=length, M=4)
     np.testing.assert_array_equal(bins, expected)
