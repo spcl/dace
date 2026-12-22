@@ -152,6 +152,45 @@ def data_sourced_scalar_names(body: list[ast.stmt]) -> set[str]:
     return sourced
 
 
+def python_number_names(body: list[ast.stmt]) -> set[str]:
+    """
+    The names that only refer to Python numbers, i.e., literals and results of operations on them.
+
+    In NumPy, such a number adopts the type of the other operand of an operator, as opposed to a NumPy scalar:
+    ``factor = 0.5; array * factor`` has the type of ``array``.
+
+    :param body: The canonical statements to analyze.
+    :return: The names, whose assigned values are all Python numbers.
+    """
+    values: dict[str, list[ast.expr]] = {}
+    other_writes: set[str] = set()
+    for statement in body:
+        assigned: set[ast.AST] = set()
+        for node in ast.walk(statement):  # Visits a statement before its targets
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                values.setdefault(node.targets[0].id, []).append(node.value)
+                assigned.add(node.targets[0])
+            elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load) and node not in assigned:
+                other_writes.add(node.id)
+            elif isinstance(node, cpa.ExplicitTasklet):
+                other_writes.update(tasklet_connections(node).modified)
+
+    result = values.keys() - other_writes
+
+    def is_number(value: ast.expr) -> bool:
+        if isinstance(value, ast.Constant):
+            return type(value.value) in (int, float, complex)
+        if isinstance(value, ast.Name):
+            return value.id in result
+        if isinstance(value, ast.UnaryOp):
+            return not isinstance(value.op, ast.Not) and is_number(value.operand)
+        return isinstance(value, ast.BinOp) and is_number(value.left) and is_number(value.right)
+
+    while others := {name for name in result if not all(map(is_number, values[name]))}:
+        result -= others
+    return result
+
+
 def foldable_scalar_names(body: list[ast.stmt]) -> set[str]:
     """
     The source-level names of a canonical body whose compile-time value may be
@@ -376,6 +415,9 @@ class ProgramContext:
         #: :attr:`symbolic_scalar_values`, for the body currently being lowered
         #: (see :func:`foldable_scalar_names`).
         self.foldable_scalar_names: set[str] = set()
+
+        #: Names that refer to Python numbers (see :func:`python_number_names`).
+        self.python_number_names: set[str] = set()
 
         #: Results of library functions
         self.replacement_results = ReplacementResults(self.containers, partial(parse_function_argument, self))
@@ -694,6 +736,7 @@ class ProgramContext:
             self.expression_sources,
             self.return_dtype,
             self.foldable_scalar_names,
+            self.python_number_names,
             self.assigned_source_names,
             self.data_sourced_scalar_names,
         )
@@ -713,6 +756,7 @@ class ProgramContext:
         self.return_names = []
         self.return_dtype = return_dtype
         self.foldable_scalar_names = foldable_scalar_names(body) if body is not None else set()
+        self.python_number_names = python_number_names(body) if body is not None else set()
         self.assigned_source_names = assigned_source_names(body) if body is not None else set()
         self.data_sourced_scalar_names = data_sourced_scalar_names(body) if body is not None else set()
         try:
@@ -729,6 +773,7 @@ class ProgramContext:
                 self.expression_sources,
                 self.return_dtype,
                 self.foldable_scalar_names,
+                self.python_number_names,
                 self.assigned_source_names,
                 self.data_sourced_scalar_names,
             ) = saved

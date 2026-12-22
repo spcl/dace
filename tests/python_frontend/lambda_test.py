@@ -30,6 +30,7 @@ def test_inline_lambda_tasklet():
     assert np.allclose(A, B + C)
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_inline_lambda_scalar():
 
     @dace.program
@@ -45,6 +46,7 @@ def test_inline_lambda_scalar():
     assert np.allclose(A, B + C)
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_inline_lambda_array():
 
     @dace.program
@@ -87,6 +89,7 @@ def test_lambda_call_jit():
     assert np.allclose(A, B + C)
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_lambda_nested_call():
 
     @dace.program

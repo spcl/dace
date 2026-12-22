@@ -21,11 +21,8 @@ from dace.frontend.python.replacements.utils import (
     broadcast_together,
     cast_str,
     np_result_type,
-    representative_num,
     sym_type,
 )
-
-numpy_version = np.lib.NumpyVersion(np.__version__)
 
 # Modulo functions a program calls like builtins (semantics in ``symbolic.MODULO_FUNCTIONS``)
 MODULO_CALLS = ("PyMod", "FtnMod", "FtnModulo")
@@ -176,8 +173,8 @@ def _is_op_boolean(op: str):
 def result_type(
     arguments: Sequence[str | Number | symbolic.symbol | sp.Basic], operator: str = None
 ) -> tuple[list[dtypes.typeclass] | dtypes.typeclass | str, ...]:
-    """The type of the result of ``operator`` on ``arguments``, and the casts of the arguments to it. A Python integer
-    adopts the type of the other operands (as in NumPy), unless it does not fit it: it is then a 64-bit operand (as a
+    """The type of the result of ``operator`` on ``arguments``, and the casts of the arguments to it. The type is the one
+    in NumPy 2, regardless of the installed version: a Python number adopts the type of the other operands, unless it does not fit it: it is then a 64-bit operand (as a
     C++ literal), rather than a value cast to a narrower type."""
     restype, casting = _result_type(arguments, operator)
     if isinstance(restype, dtypes.typeclass) and np.issubdtype(restype.type, np.integer):
@@ -193,41 +190,40 @@ def result_type(
     return restype, casting
 
 
+def _floating_type(dtype: dtypes.typeclass) -> dtypes.typeclass:
+    """The smallest floating-point type that represents all values of an integer type, as in functions of NumPy."""
+    return {1: dtypes.float16, 2: dtypes.float32}.get(dtype.bytes, dtypes.float64)
+
+
+def _computation_type(dtype: dtypes.typeclass) -> str:
+    """The cast of operands to compute a result of the given type. Functions do not compute in half precision."""
+    return cast_str(dtypes.float32 if dtype == dtypes.float16 else dtype)
+
+
 def _result_type(
     arguments: Sequence[str | Number | symbolic.symbol | sp.Basic], operator: str = None
 ) -> tuple[list[dtypes.typeclass] | dtypes.typeclass | str, ...]:
 
     datatypes = []
-    dtypes_for_result = []
-    dtypes_for_result_np2 = []
+    operand_types = []  # Python numbers are passed to NumPy as they are, because they adopt the type of other operands
     for arg in arguments:
-        if isinstance(arg, (data.Array, data.Stream)):
+        if isinstance(arg, data.Data):
             datatypes.append(arg.dtype)
-            dtypes_for_result.append(arg.dtype.type)
-            dtypes_for_result_np2.append(arg.dtype.type)
-        elif isinstance(arg, data.Scalar):
-            datatypes.append(arg.dtype)
-            dtypes_for_result.append(representative_num(arg.dtype))
-            dtypes_for_result_np2.append(arg.dtype.type)
+            operand_types.append(arg.dtype.type)
         elif isinstance(arg, (Number, np.bool_)):
             datatypes.append(dtypes.dtype_to_typeclass(type(arg)))
-            dtypes_for_result.append(arg)
-            dtypes_for_result_np2.append(arg)
+            operand_types.append(arg)
         elif symbolic.issymbolic(arg):
             datatypes.append(sym_type(arg))
-            dtypes_for_result.append(representative_num(sym_type(arg)))
-            dtypes_for_result_np2.append(sym_type(arg).type)
+            operand_types.append(sym_type(arg).type)
         elif isinstance(arg, dtypes.typeclass):
             datatypes.append(arg)
-            dtypes_for_result.append(representative_num(arg))
-            dtypes_for_result_np2.append(arg.type)
+            operand_types.append(arg.type)
         else:
             raise TypeError(f"Type {type(arg)} of argument {arg} is not supported")
 
     complex_types = {dtypes.complex64, dtypes.complex128, np.complex64, np.complex128}
     float_types = {dtypes.float16, dtypes.float32, dtypes.float64, np.float16, np.float32, np.float64}
-    signed_types = {dtypes.int8, dtypes.int16, dtypes.int32, dtypes.int64, np.int8, np.int16, np.int32, np.int64}
-    # unsigned_types = {np.uint8, np.uint16, np.uint32, np.uint64}
 
     coarse_types = []
     for dtype in datatypes:
@@ -235,18 +231,14 @@ def _result_type(
             coarse_types.append(3)  # complex
         elif dtype in float_types:
             coarse_types.append(2)  # float
-        elif dtype in signed_types:
-            coarse_types.append(1)  # signed integer, bool
         else:
-            coarse_types.append(0)  # unsigned integer
+            coarse_types.append(1)  # integer, bool
 
     casting = [None] * len(arguments)
 
     if len(arguments) == 1:  # Unary operators
         if not operator:
             restype = datatypes[0]
-        elif operator == "USub" and coarse_types[0] == 0:
-            restype = eval(f"dtypes.int{8 * datatypes[0].bytes}")
         elif operator == "Abs" and coarse_types[0] == 3:
             restype = eval(f"dtypes.float{4 * datatypes[0].bytes}")
         elif (
@@ -254,30 +246,26 @@ def _result_type(
             and coarse_types[0] == 3
         ):
             raise InvalidOperandTypes(f"ufunc '{operator}' not supported for complex input")
-        elif operator in ("Ceil", "Floor", "Trunc") and coarse_types[0] < 2 and numpy_version < "2.1.0":
-            restype = dtypes.float64
-            casting[0] = cast_str(restype)
         elif (
-            operator
-            in ("Fabs", "Rint", "Exp", "Log", "Sqrt", "Cbrt", "Trigonometric", "Angles", "FpBoolean", "Spacing", "Modf")
+            operator in ("Fabs", "Rint", "Exp", "Log", "Sqrt", "Cbrt", "Trigonometric", "Angles", "Spacing", "Modf")
             and coarse_types[0] < 2
         ):
-            restype = dtypes.float64
-            casting[0] = cast_str(restype)
+            restype = _floating_type(datatypes[0])
+            casting[0] = _computation_type(restype)
         elif operator in ("Frexp"):
             if coarse_types[0] == 3:
                 raise InvalidOperandTypes(f"ufunc '{operator}' not supported for complex input")
             restype = [None, dtypes.int32]
             if coarse_types[0] < 2:
-                restype[0] = dtypes.float64
-                casting[0] = cast_str(restype[0])
+                restype[0] = _floating_type(datatypes[0])
+                casting[0] = _computation_type(restype[0])
             else:
                 restype[0] = datatypes[0]
         elif _is_op_bitwise(operator) and coarse_types[0] > 1:
             raise InvalidOperandTypes(f"unsupported operand type for {operator}: '{datatypes[0]}'")
         elif _is_op_boolean(operator):
             restype = dtypes.bool_
-            if operator == "SignBit" and coarse_types[0] < 2:
+            if operator in ("SignBit", "FpBoolean") and coarse_types[0] < 2:
                 casting[0] = cast_str(dtypes.float64)
         else:
             restype = datatypes[0]
@@ -287,111 +275,51 @@ def _result_type(
         type2 = coarse_types[1]
         dtype1 = datatypes[0]
         dtype2 = datatypes[1]
-        max_bytes = max(dtype1.bytes, dtype2.bytes)
+        is_integer = max(type1, type2) < 2
         left_cast = None
         right_cast = None
 
-        if _is_op_arithmetic(operator):
-            # Float/True division between integers
-            if operator == "Div" and max(type1, type2) < 2:
-                # NOTE: Leaving this here in case we implement a C/C++ flag
-                # if type1 == type2 and type1 == 0:  # Unsigned integers
-                #     restype = eval('dtypes.uint{}'.format(8 * max_bytes))
-                # else:
-                #     restype = eval('dtypes.int{}'.format(8 * max_bytes))
-                restype = dtypes.float64
-            # Floor division with at least one complex argument
-            # NOTE: NumPy allows this operation
-            # elif operator == 'FloorDiv' and max(type1, type2) == 3:
-            #     raise TypeError("can't take floor of complex number")
-            # Floor division with at least one float argument
-            elif operator == "FloorDiv" and max(type1, type2) == 2:
-                if type1 == type2:
-                    restype = eval(f"dtypes.float{8 * max_bytes}")
-                else:
-                    restype = dtypes.float64
-            # Floor division between integers
-            elif operator == "FloorDiv" and max(type1, type2) < 2:
-                if type1 == type2 and type1 == 0:  # Unsigned integers
-                    restype = eval(f"dtypes.uint{8 * max_bytes}")
-                else:
-                    restype = eval(f"dtypes.int{8 * max_bytes}")
-            # Multiplication between integers
-            elif operator == "Mult" and max(type1, type2) < 2:
-                if type1 == 0 or type2 == 0:  # Unsigned integers
-                    restype = eval(f"dtypes.uint{8 * max_bytes}")
-                else:
-                    restype = eval(f"dtypes.int{8 * max_bytes}")
-            # Power with base integer and exponent signed integer
-            elif operator == "Pow" and max(type1, type2) < 2 and dtype2 in signed_types:
-                restype = dtypes.float64
-            elif operator == "FloatPow":
-                # Float power with integers or floats
-                if max(type1, type2) < 3:
-                    restype = dtypes.float64
-                # Float power with complex numbers
-                else:
-                    restype = dtypes.complex128
-            elif operator in ("Heaviside", "Arctan2", "Hypot") and max(type1, type2) == 3:
-                raise InvalidOperandTypes(f"ufunc '{operator}' not supported for complex input")
-            elif operator in ("Heaviside", "Arctan2", "Hypot") and max(type1, type2) < 2:
-                restype = dtypes.float64
-            # All other arithmetic operators and cases of the above operators
-            elif numpy_version >= "2.0.0":
-                restype = np_result_type(dtypes_for_result_np2)
-            else:
-                restype = np_result_type(dtypes_for_result)
-
-            if dtype1 != restype:
-                left_cast = cast_str(restype)
-            if dtype2 != restype:
-                right_cast = cast_str(restype)
-
-        elif _is_op_bitwise(operator):
-            type1 = coarse_types[0]
-            type2 = coarse_types[1]
-            dtype1 = datatypes[0]
-            dtype2 = datatypes[1]
-
-            # Only integers may be arguments of bitwise and shifting operations
-            if max(type1, type2) > 1:
-                raise InvalidOperandTypes(f"unsupported operand type(s) for {operator}: '{dtype1}' and '{dtype2}'")
-            restype = np_result_type(dtypes_for_result)
-            if dtype1 != restype:
-                left_cast = cast_str(restype)
-            if dtype2 != restype:
-                right_cast = cast_str(restype)
-
-        elif _is_op_boolean(operator):
+        if _is_op_boolean(operator):
             restype = dtypes.bool_
 
-        elif operator in ("Gcd", "Lcm"):
-            if max(type1, type2) > 1:
+        elif operator != "Ldexp":
+            if operator in ("Heaviside", "Arctan2", "Hypot") and max(type1, type2) == 3:
+                raise InvalidOperandTypes(f"ufunc '{operator}' not supported for complex input")
+            if operator in ("CopySign", "NextAfter") and max(type1, type2) > 2:
                 raise InvalidOperandTypes(f"unsupported operand type(s) for {operator}: '{dtype1}' and '{dtype2}'")
-            restype = np_result_type(dtypes_for_result)
-            if dtype1 != restype:
-                left_cast = cast_str(restype)
-            if dtype2 != restype:
-                right_cast = cast_str(restype)
+            if (_is_op_bitwise(operator) or operator in ("Gcd", "Lcm")) and not is_integer:
+                raise InvalidOperandTypes(f"unsupported operand type(s) for {operator}: '{dtype1}' and '{dtype2}'")
 
-        elif operator and operator in ("CopySign", "NextAfter"):
-            if max(type1, type2) > 2:
-                raise InvalidOperandTypes(f"unsupported operand type(s) for {operator}: '{dtype1}' and '{dtype2}'")
-            if max(type1, type2) < 2:
+            restype = np_result_type(operand_types)
+            if operator == "FloatPow":
+                restype = dtypes.complex128 if max(type1, type2) == 3 else dtypes.float64
+            elif operator == "Div" and is_integer:
                 restype = dtypes.float64
-            else:
-                restype = np_result_type(dtypes_for_result)
-            if dtype1 != restype:
-                left_cast = cast_str(restype)
-            if dtype2 != restype:
-                right_cast = cast_str(restype)
+            elif operator in ("Heaviside", "Arctan2", "Hypot", "CopySign", "NextAfter", "LogAddExp") and is_integer:
+                restype = _floating_type(max(dtype1, dtype2, key=lambda dtype: dtype.bytes))
+            elif operator in ("FloorDiv", "Mod", "Pow", "LShift", "RShift", *MODULO_CALLS) and restype == dtypes.bool_:
+                restype = dtypes.int8
 
-        elif operator and operator in ("Ldexp"):
+            exponent = arguments[1] if operator == "Pow" and is_integer else None
+            if isinstance(exponent, Number) and exponent < 0:
+                restype = dtypes.float64  # NumPy raises an error, but the power of a Python integer is a fraction
+
+            if dtype1 != restype:
+                left_cast = _computation_type(restype)
+            if dtype2 != restype:
+                right_cast = _computation_type(restype)
+            if exponent is not None and restype != dtypes.float64:
+                # The runtime computes a power with an unsigned exponent in the type of the base
+                right_cast = None if isinstance(exponent, Number) else cast_str(dtypes.uint32)
+                if isinstance(arguments[0], Number):
+                    left_cast = cast_str(restype)  # Literals of a tasklet have another type in C++
+
+        else:  # Ldexp
             if max(type1, type2) > 2 or type2 > 1:
                 raise InvalidOperandTypes(f"unsupported operand type(s) for {operator}: '{dtype1}' and '{dtype2}'")
             if type1 < 2:
-                restype = dtypes.float64
-                left_cast = cast_str(restype)
+                restype = _floating_type(dtype1)
+                left_cast = _computation_type(restype)
             else:
                 restype = dtype1
             if dtype2 != dtypes.int32:
@@ -401,29 +329,11 @@ def _result_type(
                         f"Second input to {operator} is of type {dtype2}, which cannot be safely cast to {dtypes.int32}"
                     )
 
-        else:  # Other binary operators
-            restype = np_result_type(dtypes_for_result)
-            if dtype1 != restype:
-                left_cast = cast_str(restype)
-            if dtype2 != restype:
-                right_cast = cast_str(restype)
-
         casting = [left_cast, right_cast]
 
     else:  # Operators with 3 or more arguments
-        restype = np_result_type(dtypes_for_result)
-        coarse_result_type = None
-        if result_type in complex_types:
-            coarse_result_type = 3  # complex
-        elif result_type in float_types:
-            coarse_result_type = 2  # float
-        elif result_type in signed_types:
-            coarse_result_type = 1  # signed integer, bool
-        else:
-            coarse_result_type = 0  # unsigned integer
-        for i, t in enumerate(coarse_types):
-            if t != coarse_result_type:
-                casting[i] = cast_str(restype)
+        restype = np_result_type(operand_types)
+        casting = [cast_str(restype) if dtype != restype else None for dtype in datatypes]
 
     return restype, casting
 

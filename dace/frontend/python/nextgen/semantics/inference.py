@@ -1736,6 +1736,10 @@ class InferenceService:
             return None
         return restype if isinstance(restype, dtypes.typeclass) else None
 
+    def is_python_number(self, expression: ast.expr) -> bool:
+        """Whether an expression is the name of a Python number, which adopts the type of other operands."""
+        return isinstance(expression, ast.Name) and expression.id in self.context.python_number_names
+
     def binary_operand_values(self, node: ast.BinOp) -> list[Any] | None:
         """
         A binary operator's operands in the form
@@ -1749,8 +1753,10 @@ class InferenceService:
         ``i += 1`` counter to a differently-typed container.
         """
         values: list[Any] = []
-        for operand in (self.infer(node.left), self.infer(node.right)):
-            if operand.is_data:
+        for expression, operand in ((node.left, self.infer(node.left)), (node.right, self.infer(node.right))):
+            if operand.is_data and self.is_python_number(expression):
+                values.append(operand.descriptor.dtype.type(1).item())
+            elif operand.is_data:
                 values.append(operand.descriptor)
             elif operand.kind == "constant" and isinstance(operand.value, (numbers.Number, numpy.bool_)):
                 values.append(operand.value)

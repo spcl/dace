@@ -172,7 +172,8 @@ def _cast_operands(code: str, value: ast.expr, operands: list[tuple[str, DataAcc
     # substitutes as ``__in0[__in1]``, and casting the names inside it would
     # cast the index rather than the value it selects.
     for operand, side, cast in zip(operand_values, ("left", "right"), casts):
-        if cast is None or (promotes and not isinstance(operand, data.Data)):
+        is_inline = not isinstance(operand, data.Data) and not state.inference.is_python_number(getattr(value, side))
+        if cast is None or (promotes and is_inline and not isinstance(value.op, ast.Pow)):
             continue
         function = ast.parse(cast, mode="eval").body
         setattr(rewritten, side, ast.Call(func=function, args=[getattr(rewritten, side)], keywords=[]))

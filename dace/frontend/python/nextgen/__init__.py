@@ -37,6 +37,7 @@ from dace.frontend.python.nextgen.semantics.context import (
     assigned_source_names,
     data_sourced_scalar_names,
     foldable_scalar_names,
+    python_number_names,
 )
 from dace.frontend.python.nextgen.verify import verify_tree
 
@@ -93,6 +94,7 @@ def build_schedule_tree(
     context = ProgramContext(name, parsed_ast.filename, argtypes, parsed_ast.program_globals, constants or {})
     context.closure = closure or context.closure
     context.foldable_scalar_names = foldable_scalar_names(program.body)
+    context.python_number_names = python_number_names(program.body)
     context.assigned_source_names = assigned_source_names(program.body)
     context.data_sourced_scalar_names = data_sourced_scalar_names(program.body)
     context.callback_callables.update(

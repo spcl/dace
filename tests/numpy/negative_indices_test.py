@@ -1,5 +1,6 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 import numpy as np
+import pytest
 
 import dace
 
@@ -20,6 +21,7 @@ def runtime_negative_index(A: dace.int64[10], i: dace.int64):
     return A[i]
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_runtime_negative_index():
     A = np.random.randint(0, 100, size=10, dtype=np.int64)
 

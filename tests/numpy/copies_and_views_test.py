@@ -325,6 +325,7 @@ def _reversed_range(src: dace.int64[8]):
     return src[6:2:-1]
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 @pytest.mark.parametrize(
     "function",
     [

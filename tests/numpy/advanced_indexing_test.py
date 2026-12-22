@@ -196,6 +196,7 @@ def test_index_intarr_nd():
     assert np.allclose(expected, res)
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_index_boolarr_rhs():
     """
     A boolean mask on the right-hand side selects however many elements happen
@@ -224,6 +225,7 @@ def test_index_boolarr_rhs():
         return_masked.to_sdfg()
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_index_multiboolarr():
     """Two boolean masks selecting along both axes at once.
 
@@ -449,6 +451,7 @@ def test_multidim_tuple_multidim_index():
         indexing_test.to_sdfg()
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_multidim_tuple_multidim_index_write():
     with pytest.raises(IndexError, match="could not be broadcast together"):
 
@@ -498,6 +501,7 @@ def test_combining_basic_and_advanced_indexing():
     assert np.allclose(res, ref)
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_combining_basic_and_advanced_indexing_write():
 
     @dace.program

@@ -9,7 +9,7 @@ from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils, parser
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nested_call import NestedCall
-from dace.frontend.python.replacements.ufunc import _binary_ufunc_reduction, implement_ufunc_reduce
+from dace.frontend.python.replacements.ufunc import _binary_ufunc_reduction, implement_ufunc_reduce, reduction_type
 from dace.frontend.python.replacements.utils import ProgramVisitor, normalize_axes
 from dace import dtypes, nodes, subsets, symbolic, Memlet, SDFG, SDFGState
 
@@ -89,10 +89,12 @@ def reduce(
     out_array=None,
     axis=None,
     identity=None,
+    result_type: dtypes.typeclass = None,
 ):
     redfunction = _reduction_expression(pv, redfunction)
     if out_array is None:
         inarr = in_array
+        result_type = result_type or sdfg.arrays[inarr].dtype
         # Convert axes to tuple
         if axis is not None and not isinstance(axis, (tuple, list)):
             axis = (axis,)
@@ -119,10 +121,10 @@ def reduce(
         if len(output_shape) == 1 and output_shape[0] == 1:
             outarr = pv.get_target_name()
             outarr, arr = sdfg.add_scalar(
-                outarr, sdfg.arrays[inarr].dtype, sdfg.arrays[inarr].storage, transient=True, find_new_name=True
+                outarr, result_type, sdfg.arrays[inarr].storage, transient=True, find_new_name=True
             )
         else:
-            outarr, arr = pv.add_temp_transient(output_shape, sdfg.arrays[inarr].dtype, sdfg.arrays[inarr].storage)
+            outarr, arr = pv.add_temp_transient(output_shape, result_type, sdfg.arrays[inarr].storage)
         output_memlet = Memlet.from_array(outarr, arr)
     else:
         inarr = in_array
@@ -156,37 +158,39 @@ def reduce(
 
 @oprepo.replaces("numpy.sum")
 def _sum(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
-    return reduce(pv, sdfg, state, "lambda x, y: x + y", a, axis=axis, identity=0)
+    result_type = reduction_type("add", sdfg.arrays[a].dtype)
+    return reduce(pv, sdfg, state, "lambda x, y: x + y", a, axis=axis, identity=0, result_type=result_type)
 
 
 @oprepo.replaces("sum")
 def _sum_array(pv: "ProgramVisitor", sdfg: SDFG, state: SDFGState, a: str):
-    # sum(numpy_array) is equivalent to np.sum(numpy_array, axis=0)
-    return reduce(pv, sdfg, state, "lambda x, y: x + y", a, axis=0, identity=0)
+    # sum(numpy_array) is equivalent to np.sum(numpy_array, axis=0),
+    # but adding Python's 0 only changes the type of boolean values
+    dtype = sdfg.arrays[a].dtype
+    result_type = reduction_type("add", dtype) if dtype in (dtypes.bool, dtypes.bool_) else dtype
+    return reduce(pv, sdfg, state, "lambda x, y: x + y", a, axis=0, identity=0, result_type=result_type)
 
 
 @oprepo.replaces("numpy.any")
 def _any(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
-    return reduce(pv, sdfg, state, "lambda x, y: x or y", a, axis=axis, identity=0)
+    result_type = reduction_type("logical_or", sdfg.arrays[a].dtype)
+    return reduce(pv, sdfg, state, "lambda x, y: x or y", a, axis=axis, identity=0, result_type=result_type)
 
 
 @oprepo.replaces("numpy.all")
 def _all(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
-    return reduce(pv, sdfg, state, "lambda x, y: x and y", a, axis=axis, identity=1)
+    result_type = reduction_type("logical_and", sdfg.arrays[a].dtype)
+    return reduce(pv, sdfg, state, "lambda x, y: x and y", a, axis=axis, identity=1, result_type=result_type)
 
 
 @oprepo.replaces("numpy.mean")
-def _mean(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
+def mean(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, **kwargs):
     from dace.frontend.python.replacements.misc import elementwise  # Avoid import loop
 
     nest = NestedCall(pv, sdfg, state)
 
     dtype = sdfg.arrays[a].dtype
-    if dtype in (dtypes.bool, dtypes.bool_):  # The sum would be a logical "or"
-        converted, _ = sdfg.add_temp_transient_like(sdfg.arrays[a], dtype=dtypes.int64)
-        a = nest(elementwise)("lambda x: x", a, converted)
-
-    sum = nest(_sum)(a, axis=axis)
+    sum = implement_ufunc_reduce(pv, None, sdfg, nest.add_state(), "add", [a], dict(axis=axis, **kwargs))[0]
 
     if axis is None:
         div_amount = functools.reduce(lambda x, y: x * y, (d for d in sdfg.arrays[a].shape))
@@ -320,14 +324,14 @@ def _pymin(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str | Number | s
 
 @oprepo.replaces("numpy.argmax")
 def _argmax(
-    pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis: int | None = None, result_type=dtypes.int32
+    pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis: int | None = None, result_type=dtypes.int64
 ):
     return _argminmax(pv, sdfg, state, a, axis, func="max", result_type=result_type)
 
 
 @oprepo.replaces("numpy.argmin")
 def _argmin(
-    pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis: int | None = None, result_type=dtypes.int32
+    pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis: int | None = None, result_type=dtypes.int64
 ):
     return _argminmax(pv, sdfg, state, a, axis, func="min", result_type=result_type)
 
@@ -339,7 +343,7 @@ def _argminmax(
     a: str,
     axis: int | None,
     func: str,
-    result_type: dtypes.typeclass = dtypes.int32,
+    result_type: dtypes.typeclass = dtypes.int64,
     return_both: bool = False,
 ):
     from dace.frontend.python.replacements.array_manipulation import flat  # Avoid import loop

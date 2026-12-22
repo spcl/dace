@@ -99,7 +99,7 @@ def test_return_both():
     _, (outval, outidx) = _argminmax(pv, sdfg, state, "IN", 1, "min", return_both=True)
 
     IN = np.random.rand(10, 5, 3)
-    OUT_IDX = np.zeros((10, 3), dtype=np.int32)
+    OUT_IDX = np.zeros((10, 3), dtype=np.int64)
     OUT_VAL = np.zeros((10, 3), dtype=np.float64)
 
     sdfg.arrays[outval].transient = False
@@ -107,25 +107,25 @@ def test_return_both():
 
     sdfg(**{"IN": IN.copy(), outval: OUT_VAL, outidx: OUT_IDX})
 
-    np.allclose(OUT_IDX, np.argmin(IN.copy(), axis=1))
-    np.allclose(OUT_VAL, np.min(IN.copy(), axis=1))
+    assert np.array_equal(OUT_IDX, np.argmin(IN.copy(), axis=1))
+    assert np.allclose(OUT_VAL, np.min(IN.copy(), axis=1))
 
 
 def test_argmin_result_type():
 
     @dace.program
     def test_argmin_result(A: dace.float64[10, 5, 3]):
-        return np.argmin(A, axis=1, result_type=dace.int64)
+        return np.argmin(A, axis=1, result_type=dace.int32)
 
     res = test_argmin_result(np.random.rand(10, 5, 3))
-    assert res.dtype == np.int64
+    assert res.dtype == np.int32
 
     @dace.program
     def test_argmin_result(A: dace.float64[10, 5, 3]):
         return np.argmin(A, axis=1)
 
     res = test_argmin_result(np.random.rand(10, 5, 3))
-    assert res.dtype == np.int32
+    assert res.dtype == np.int64
 
 
 @compare_numpy_output()

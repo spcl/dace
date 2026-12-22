@@ -210,11 +210,6 @@ def cholesky(a):
     return np.linalg.cholesky(a)
 
 
-def _other_type(function: Callable, argument: np.ndarray):
-    """Marks a function that has a smaller integer type than in NumPy 2."""
-    return pytest.param(function, argument, marks=pytest.mark.xfail(strict=True, reason="32-bit instead of 64-bit"))
-
-
 @pytest.mark.parametrize(
     "function, argument",
     [
@@ -231,9 +226,9 @@ def _other_type(function: Callable, argument: np.ndarray):
         *((function, SQUARE) for function in (inverse, cholesky)),
         *((function, VECTOR) for function in (dot_product, outer_ufunc, clip, flip)),
         *((function, INTEGERS) for function in (add_scalar, mean, exponential, roll, less)),
-        _other_type(index_of_maximum, VECTOR),
-        _other_type(index_of_maximum_of_axis, MATRIX),
-        _other_type(accumulate_ufunc, INTEGERS),
+        *((function, INTEGERS) for function in (total, accumulate_ufunc)),
+        (index_of_maximum, VECTOR),
+        (index_of_maximum_of_axis, MATRIX),
     ],
 )
 def test_same_type_and_shape_as_numpy(function, argument):

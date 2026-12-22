@@ -1,5 +1,6 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 import numpy as np
+import pytest
 from common import compare_numpy_output
 
 import dace
@@ -160,6 +161,7 @@ def ufunc_add_where_list(A: dace.int32[2], B: dace.int32[2]):
     return np.add(A, B, where=[True, False])
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_ufunc_add_where_list():
     """
     A 'where' mask given as a Python list has no native lowering, so the

@@ -44,6 +44,7 @@ def test_batch_matmul():
     assert np.allclose(einsumtest(A, B), A @ B)
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_opteinsum_sym():
 
     @dace.program
