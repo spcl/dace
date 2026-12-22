@@ -9,7 +9,7 @@ import pytest
 import dace
 from dace import dtypes
 from dace.sdfg import nodes
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels import (
@@ -133,15 +133,80 @@ def kernel_entries(sdfg: dace.SDFG) -> list[nodes.MapEntry]:
     ]
 
 
-# The fill stays with its sum when each thread folds it: contiguous rows, or a column-major array whose rows the
-# neighbouring threads read side by side. A stride that does not compare at all (``S - K``, which raised
-# UndecidableStride) gives the fill its own kernel, as a fold over two axes does.
-@pytest.mark.parametrize(
-    "strides, kernels",
-    [(["M", "1"], 1), (["1", "N"], 1), (["1", "S"], 1), (["1", "S - K"], 2)],
-)
+# The fill stays with its sum when each thread folds it at unit stride. A stride that does not compare at all
+# (``S - K``, which raised UndecidableStride) gives the fill its own kernel, as a fold over two axes does.
+@pytest.mark.parametrize("strides, kernels", [(["M", "1"], 1), (["1", "S - K"], 2)])
 def test_the_zero_fill_leaves_the_kernel_iff_no_thread_can_fold(strides: list[str], kernels: int):
     assert len(kernel_entries(row_sums_sdfg(strides))) == kernels
+
+
+def arm_kernels(sdfg: dace.SDFG) -> list[tuple[str | None, int]]:
+    """``(condition, kernels)`` of every arm of the one conditional in ``sdfg``."""
+    (conditional,) = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
+    return [
+        (None if test is None else test.as_string, len(kernel_entries_of(branch)))
+        for test, branch in conditional.branches
+    ]
+
+
+def kernel_entries_of(region: ControlFlowRegion) -> list[nodes.MapEntry]:
+    return [
+        n
+        for state in region.all_states()
+        for n in state.nodes()
+        if isinstance(n, nodes.MapEntry) and n.map.schedule == dtypes.ScheduleType.GPU_Device
+    ]
+
+
+# A column-major row sum: adjacent threads read adjacent rows, so the fill stays with enough rows and splits off with
+# few. A symbolic row count decides at run time
+@pytest.mark.parametrize("strides", [["1", "N"], ["1", "S"]])
+def test_a_coalesced_row_sum_is_versioned_on_its_thread_count(strides: list[str]):
+    sdfg = row_sums_sdfg(strides)
+    assert arm_kernels(sdfg) == [("(N) >= 16384", 1), (None, 2)]
+    assert FissionImperfectKernels().apply_pass(sdfg, {}) is None
+    assert len(arm_kernels(sdfg)) == 2
+
+
+@pytest.mark.parametrize("rows, kernels", [(64, 2), (16383, 2), (16384, 1), (65536, 1)])
+def test_a_constant_thread_count_needs_no_conditional(rows: int, kernels: int):
+    sdfg = dace.SDFG("coalesced_fold_of_constant_rows")
+    state = sdfg.add_state()
+    add_column_major_row_sum(state, rows)
+    FissionImperfectKernels().apply_pass(sdfg, {})
+    assert not any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks())
+    assert len(kernel_entries(sdfg)) == kernels
+
+
+def add_column_major_row_sum(state: dace.SDFGState, rows: int) -> None:
+    """An offloaded kernel over ``rows`` rows, each zeroed and summed along a column-major array."""
+    sdfg = state.sdfg
+    sdfg.add_array("a", [rows, M], dace.float64, strides=[1, rows], storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("s", [rows], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    outer, outer_exit = state.add_map("rows", {"i": f"0:{rows}"}, schedule=dtypes.ScheduleType.GPU_Device)
+    inner, inner_exit = state.add_map("cols", {"j": "0:M"}, schedule=dtypes.ScheduleType.Sequential)
+    body = state.add_tasklet("body", {"v": None}, {"o": None}, "o = v")
+    zero = state.add_tasklet("zero", {}, {"o": None}, "o = 0.0")
+    out = state.add_write("s")
+    state.add_memlet_path(state.add_read("a"), outer, inner, body, dst_conn="v", memlet=dace.Memlet("a[i, j]"))
+    state.add_memlet_path(
+        body, inner_exit, outer_exit, out, src_conn="o", memlet=dace.Memlet("s[i]", wcr="lambda x, y: x + y")
+    )
+    state.add_nedge(outer, zero, dace.Memlet())
+    state.add_memlet_path(zero, outer_exit, out, src_conn="o", memlet=dace.Memlet("s[i]"))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("n", [37, 20000])
+def test_both_arms_of_a_versioned_row_sum_compute_the_same_values(n: int):
+    import cupy as cp
+
+    m = 50
+    a = np.asfortranarray(np.random.default_rng(5).random((n, m)) - 0.5)
+    sdfg = row_sums_sdfg(["1", "N"])
+    s = cp.zeros(n)
+    sdfg(a=cp.asarray(a, order="F"), s=s, N=n, M=m, size=n * m)
+    np.testing.assert_allclose(cp.asnumpy(s), 5.0 + np.abs(a).sum(axis=1))
 
 
 @dace.program
@@ -243,8 +308,12 @@ if __name__ == "__main__":
     test_row_work_beside_a_column_map_computes_the_same_values()
     test_an_inner_map_fed_only_by_sunk_prep_stays_in_its_row_map()
     test_the_zero_fill_leaves_the_kernel_iff_no_thread_can_fold(["M", "1"], 1)
-    test_the_zero_fill_leaves_the_kernel_iff_no_thread_can_fold(["1", "N"], 1)
-    test_the_zero_fill_leaves_the_kernel_iff_no_thread_can_fold(["1", "S"], 1)
+    test_a_coalesced_row_sum_is_versioned_on_its_thread_count(["1", "N"])
+    test_a_coalesced_row_sum_is_versioned_on_its_thread_count(["1", "S"])
+    for rows, kernels in [(64, 2), (16383, 2), (16384, 1), (65536, 1)]:
+        test_a_constant_thread_count_needs_no_conditional(rows, kernels)
+    test_both_arms_of_a_versioned_row_sum_compute_the_same_values(37)
+    test_both_arms_of_a_versioned_row_sum_compute_the_same_values(20000)
     test_the_zero_fill_leaves_the_kernel_iff_no_thread_can_fold(["1", "S - K"], 2)
     test_a_fold_over_two_axes_splits_the_fill_although_the_kernel_reads_contiguously()
     test_a_split_fill_that_is_not_the_identity_is_added_onto()
