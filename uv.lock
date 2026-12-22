@@ -729,8 +729,7 @@ gpu = [
     { name = "cupy-cuda13x" },
     { name = "cutensor-cu13" },
 ]
-ml = [
-    { name = "ninja" },
+legacy-ml = [
     { name = "onnx" },
     { name = "onnxruntime", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "onnxruntime", version = "1.29.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
@@ -739,6 +738,7 @@ ml = [
     { name = "protobuf" },
     { name = "torch" },
 ]
+ml = [{ name = "torch" }]
 mpi = [
     { name = "mpi4py" },
     { name = "pytest-mpi" },
@@ -828,18 +828,17 @@ requires-dist = [
     { name = "mpi4py", marker = "extra == 'mpi'" },
     { name = "networkx", specifier = ">=2.5" },
     { name = "ninja" },
-    { name = "ninja", marker = "extra == 'ml'" },
     { name = "numpy" },
-    { name = "onnx", marker = "extra == 'ml'" },
-    { name = "onnxruntime", marker = "extra == 'ml'" },
-    { name = "onnxscript", marker = "extra == 'ml'" },
-    { name = "onnxsim", marker = "extra == 'ml'" },
+    { name = "onnx", marker = "extra == 'legacy-ml'" },
+    { name = "onnxruntime", marker = "extra == 'legacy-ml'" },
+    { name = "onnxscript", marker = "extra == 'legacy-ml'" },
+    { name = "onnxsim", marker = "extra == 'legacy-ml'" },
     { name = "openai", marker = "extra == 'agent'", specifier = ">=1.66" },
     { name = "openai", marker = "extra == 'agent-openai'", specifier = ">=1.66" },
     { name = "ordered-set", specifier = ">=4.0.0" },
     { name = "packaging" },
     { name = "ply" },
-    { name = "protobuf", marker = "extra == 'ml'" },
+    { name = "protobuf", marker = "extra == 'legacy-ml'" },
     { name = "pydantic", marker = "extra == 'agent'", specifier = ">=2" },
     { name = "pydantic", marker = "extra == 'agent-anthropic'", specifier = ">=2" },
     { name = "pydantic", marker = "extra == 'agent-openai'", specifier = ">=2" },
@@ -848,10 +847,11 @@ requires-dist = [
     { name = "pyyaml" },
     { name = "scikit-build" },
     { name = "sympy", specifier = ">=1.9" },
-    { name = "torch", marker = "extra == 'ml'" },
+    { name = "torch", marker = "extra == 'legacy-ml'", specifier = ">=2.13" },
+    { name = "torch", marker = "extra == 'ml'", specifier = ">=2.13" },
     { name = "typing-extensions" },
 ]
-provides-extras = ["ml", "mpi", "gpu", "agent-anthropic", "agent-openai", "agent"]
+provides-extras = ["ml", "legacy-ml", "mpi", "gpu", "agent-anthropic", "agent-openai", "agent"]
 
 [package.metadata.requires-dev]
 dev = [

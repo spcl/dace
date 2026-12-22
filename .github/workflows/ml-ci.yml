@@ -40,7 +40,7 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y libyaml-dev cmake
         sudo apt-get install -y libblas-dev libopenblas-dev liblapacke-dev
-        uv sync --group ml-testing --extra ml
+        uv sync --group testing --extra ml
         curl -Os https://uploader.codecov.io/latest/linux/codecov
         chmod +x codecov
 
@@ -58,7 +58,8 @@ jobs:
         else
             export DACE_optimizer_automatic_simplification=${{ matrix.simplify }}
         fi
-        pytest --cov-report=xml --cov=dace --tb=short --timeout_method thread --timeout=600 -v -m "(torch or onnx or autodiff) and not gpu"
+        pytest tests/torch_dynamo tests/autodiff --ignore=tests/autodiff/torch_backward \
+          --cov-report=xml --cov=dace --tb=short --timeout_method thread --timeout=600 -v -m "not gpu and not mpi"
         ./codecov
 
     - uses: codecov/codecov-action@v6

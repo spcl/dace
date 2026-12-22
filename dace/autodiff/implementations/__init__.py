@@ -29,18 +29,6 @@ Implementation Categories
 import dace.autodiff.implementations.dace_reduction_nodes
 from dace.autodiff.implementations.dace_nodes import DaceNodeBackwardImplementations
 
-# ONNX ops are optional
-try:
-    import dace.autodiff.implementations.onnx_ops
-except ImportError:
-    pass
-
-# PyTorch ops are optional
-try:
-    import dace.autodiff.implementations.pytorch_ops
-except ImportError:
-    pass
-
 # ATen library nodes of the TorchDynamo frontend (e.g. NativeDropout) are optional
 try:
     import dace.autodiff.implementations.torch_aten_nodes

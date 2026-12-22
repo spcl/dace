@@ -8,7 +8,7 @@ pytest.importorskip("torch", reason="PyTorch not installed. Please install with:
 import torch
 
 import dace
-from dace.ml import DaceModule
+from dace.frontend.ml.torch.module import DaceModule
 from tests.utils import tensors_close, torch_tensors_close
 
 

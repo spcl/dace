@@ -132,6 +132,8 @@ def to_sdfg(
     :param kwargs: Keyword argument descriptors.
     :return: The simplified, validated SDFG (not compiled).
     """
+    if isinstance(model, torch.export.ExportedProgram):
+        model = model.module()
     _warn_if_training(model)
     program = _capture_from_descriptors(
         model,
@@ -208,6 +210,8 @@ def compile(
     control_flow: bool = False,
     symbolic_branches: bool = False,
     capture_loops: str = "symbolic",
+    extra_decompositions=None,
+    native_ops=None,
     **kwargs,
 ) -> CompiledModule:
     """
@@ -230,6 +234,8 @@ def compile(
         control_flow=control_flow,
         symbolic_branches=symbolic_branches,
         capture_loops=capture_loops,
+        extra_decompositions=extra_decompositions,
+        native_ops=native_ops,
         _retain_callable=True,
     )
     _check_inputs(program, model)

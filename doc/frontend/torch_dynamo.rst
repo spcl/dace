@@ -10,8 +10,7 @@ symbols, so the compiled program is reused for every input shape and layout that
 
 .. note::
 
-    This frontend requires PyTorch 2.13 or newer (``pip install dace[ml]``). It is independent of the ONNX-based
-    :class:`~dace.frontend.ml.torch.module.DaceModule` and does not require ``onnx``.
+    Install the frontend with ``pip install dace[ml]``. It requires PyTorch 2.13 or newer.
 
 Usage
 -----
@@ -28,8 +27,8 @@ Usage
         y = compiled(torch.randn(8, 128))       # compiles the SDFG
         y = compiled(torch.randn(13, 128))      # reuses it: the batch size is a symbol
 
-``dace.ml.compile`` can also be used as a decorator on functions. Importing ``dace.ml`` registers the backend under
-the name ``'dace'``, so ``torch.compile(fn, backend='dace', dynamic=True)`` works as well. Options (simplification,
+``dace.ml.compile`` can also be used as a decorator on functions. The installed backend is discoverable as
+``torch.compile(fn, backend='dace', dynamic=True)``. Options (simplification,
 auto-optimization, activation fusion, decomposition overrides, saving the generated SDFGs) are keyword arguments of
 :func:`dace.frontend.ml.torch.dynamo.compile`; the backend instance used for a compiled object is available as
 ``compiled._dace_backend`` and exposes ``last_sdfg`` and ``compile_count``. :func:`dace.ml.sdfg_of` returns the most
@@ -66,8 +65,19 @@ callable that runs on torch tensors (binding the module's current parameters at 
     y = compiled(torch.randn(8, 3, 224, 224))     # one compiled SDFG serves every batch size
     compiled.save('model.sdfgz')
 
-See ``samples/ml/inference_torch_compile.py`` for both routes (``torch.compile`` and ahead of time) on a torchvision
-model.
+Descriptor callables check the captured shapes, strides and symbol relationships before execution, and preserve
+the callable's Python arguments and results. Standalone SDFG export rejects shape specializations that require
+that callable to enforce them.
+
+``dace.ml.compile`` also accepts a ``torch.export.ExportedProgram``, including one loaded with ``torch.export.load``.
+The exported program supplies its parameters, buffers, input constraints and Python call signature.
+
+``dace.ml.DaceModule(module)`` and ``@dace.ml.module`` use the same backend. They retain the original parameters
+and buffers, and accept ``inputs_to_skip`` as a list of names in the module's forward signature. Pass
+``backward=False`` to run the wrapped module without recording gradients. The earlier wrapper is available from
+``dace.frontend.ml.torch.module`` for callers still using its format-specific options.
+Use ``append_post_import_hook`` to transform an imported graph and ``append_post_compile_hook`` to inspect the
+compiled graph. The same hooks receive forward and backward graphs as AOTAutograd compiles them.
 
 Random operators (training-mode dropout) seed themselves from the symbol ``dace_random_seed``, which every route draws
 from torch's generator on each call, so ``torch.manual_seed`` reproduces a run and nothing has to be configured. For a
@@ -193,19 +203,15 @@ How programs are lowered
   counting loops; loops that exit depending on tensor values cannot be differentiated yet.
 * **Outputs.** Output tensors are allocated by torch with the strides torch expects, and the SDFG writes into them
   directly; inputs are passed by pointer without copies.
-* **Training.** When gradients are required, AOTAutograd traces a joint forward and backward graph. By default the
-  backend compiles it into a single SDFG with a forward and a backward phase (selected by the ``aot_phase`` symbol),
-  so that one compiled library serves both calls. The values the forward saves for the backward are chosen by an
-  AOTAutograd partition function (``partitioner=``; by default values are saved rather than recomputed, and
-  ``torch._functorch.partitioners.min_cut_rematerialization_partition`` recomputes cheap operators instead). Saved
-  values are returned to PyTorch between the two calls, so several forward calls may precede their backward calls.
-  ``joint=False`` compiles separate forward and backward SDFGs.
+* **Training.** AOTAutograd separates the forward and backward graphs, and DaCe compiles each to an SDFG.
+  PyTorch retains the saved values between calls, so several forward calls may precede their backward calls.
+  ``DaceBackend(joint=True)`` can combine compatible partitions into one SDFG with two phases.
 
   .. code-block:: python
 
       model = torch.compile(model, backend='dace', dynamic=True)
       loss = criterion(model(x), y)
-      loss.backward()   # runs the backward phase of the same SDFG
+      loss.backward()
 
 * **Training inside programs.** A ``@dace.program`` that uses modules and returns a scalar loss can be differentiated
   with DaCe's automatic differentiation instead (``dace.autodiff``, which also differentiates control flow such as

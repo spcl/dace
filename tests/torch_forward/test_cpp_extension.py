@@ -8,9 +8,9 @@ import torch
 import torch.utils.cpp_extension
 from torch import nn
 
-import dace
 from dace.codegen import compiler, targets
 from dace.codegen.codeobject import CodeObject
+from dace.frontend.ml.torch.interface import module as legacy_module
 from dace.libraries.torch import PyTorch
 from tests.utils import torch_tensors_close
 
@@ -97,7 +97,7 @@ def test_extension():
 @pytest.mark.torch
 def test_module_with_constant():
 
-    @dace.ml.module(sdfg_name="test_module_with_constant")
+    @legacy_module(sdfg_name="test_module_with_constant")
     class Module(nn.Module):
         def forward(self, x):
             return x + 1

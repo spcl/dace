@@ -10,7 +10,7 @@ from torch import nn, optim
 from transformers import BertConfig
 from transformers.models.bert.modeling_bert import BertLayer
 
-from dace.ml import DaceModule
+from dace.frontend.ml.torch.module import DaceModule
 from tests.utils import torch_tensors_close
 
 # DaCe and PyTorch round a float32 matmul differently, so a ReLU input closer to zero than the rounding noise (~1e-6)

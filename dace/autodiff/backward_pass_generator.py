@@ -6,37 +6,28 @@ import sympy as sp
 
 # DaCe imports
 import dace
-import dace.transformation.transformation as xf
-from dace import data as dt
-from dace import dtypes, symbolic
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-from dace.sdfg import SDFG, SDFGState, dealias, nodes
-from dace.sdfg import state as dstate
-from dace.sdfg import utils as dace_utils
-from dace.sdfg.state import LoopRegion
-
-try:
-    from dace.libraries.onnx.forward_implementation_abc import ONNXForward
-    from dace.libraries.onnx.nodes.onnx_op import ONNXOp
-
-    ONNX_AVAILABLE = True
-except ImportError:
-    ONNXForward = None
-    ONNXOp = None
-    ONNX_AVAILABLE = False
 
 # Autodiff imports
 import dace.autodiff.utils as ad_utils
+import dace.transformation.transformation as xf
+from dace import data as dt
+from dace import dtypes, symbolic
 from dace.autodiff.base_abc import (
     AutoDiffException,
     BackwardContext,
     BackwardResult,
     ExpansionTemplate,
     find_backward_implementation,
+    is_onnx_node,
 )
 from dace.autodiff.data_forwarding.manager import DataForwardingManager
 from dace.autodiff.implementations.dace_nodes import DaceNodeBackwardImplementations
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
+from dace.sdfg import SDFG, SDFGState, dealias, nodes
+from dace.sdfg import state as dstate
+from dace.sdfg import utils as dace_utils
+from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
 
 
@@ -795,7 +786,7 @@ class BackwardPassGenerator:
             if isinstance(node, nodes.AccessNode):
                 out_edges = state.out_edges(node)
                 if out_edges and all(
-                    ONNX_AVAILABLE and isinstance(edge.dst, ONNXOp) and edge.dst_conn in attribute_to_remove
+                    is_onnx_node(edge.dst) and edge.dst_conn in attribute_to_remove
                     for edge in out_edges
                 ):
                     nodes_list.remove(node)
@@ -1340,7 +1331,10 @@ class BackwardPassGenerator:
                     continue
 
                 # Only check others if we didn't break out of the above loop
-                if ONNX_AVAILABLE and isinstance(node, ONNXOp):
+                onnx = is_onnx_node(node)
+                if onnx:
+                    from dace.libraries.onnx.forward_implementation_abc import ONNXForward
+
                     impls = ONNXForward.registered_implementations(node.schema.name)
 
                     # Order the implementations so that implementations containing "pure" are tried first
@@ -1358,7 +1352,7 @@ class BackwardPassGenerator:
                 # This could later on be changed to check if the expansion is differentiable and if not, move
                 # on to the next expansion. For now we will just apply the first one that matches, prioritizing ones that
                 # have "pure" in the name
-                if isinstance(node, nodes.LibraryNode) and not (ONNX_AVAILABLE and isinstance(node, ONNXOp)):
+                if isinstance(node, nodes.LibraryNode) and not onnx:
                     # Try to select an expansion
                     if hasattr(node, "implementations"):
                         implementations = node.implementations

@@ -615,4 +615,4 @@ else:
         """Stub class for DaceModule when PyTorch and ONNX are not installed."""
 
         def __init__(self, *args, **kwargs):
-            raise ImportError("DaceModule requires PyTorch and ONNX. Install with: pip install dace[ml]")
+            raise ImportError("The legacy DaceModule requires dace[legacy-ml]")

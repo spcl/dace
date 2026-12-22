@@ -8,6 +8,8 @@ from typing import Any
 
 import torch
 
+from dace import data, symbolic
+
 from . import shapes
 from .backend import CAPTURE_CONFIG, DaceBackend
 from .capture import without_conv_backend_guards
@@ -104,7 +106,11 @@ def compile(
     """
     if "onnx_fallback" in torch_compile_kwargs:
         raise TypeError("onnx_fallback was removed from the PyTorch frontend")
-    if descriptors:
+    if isinstance(model, torch.export.ExportedProgram):
+        model = model.module()
+    if descriptors or any(
+        isinstance(value, (data.Data, symbolic.symbol, torch.Tensor)) for value in torch_compile_kwargs.values()
+    ):
         if model is None:
             raise TypeError("dace.ml.compile needs a model when descriptor arguments are given")
         return export_compile(
@@ -118,6 +124,9 @@ def compile(
             control_flow=control_flow,
             symbolic_branches=symbolic_branches,
             capture_loops=capture_loops,
+            extra_decompositions=extra_decompositions,
+            native_ops=native_ops,
+            **torch_compile_kwargs,
         )
 
     options = dict(

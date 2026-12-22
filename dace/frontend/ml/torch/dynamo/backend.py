@@ -9,6 +9,7 @@ import os
 import warnings
 from collections import Counter
 from collections.abc import Callable, Iterable
+from importlib.metadata import entry_points
 from typing import Any
 
 import torch
@@ -116,6 +117,8 @@ class DaceBackend:
         self.last_sdfg = None  #: The most recently generated SDFG (before compilation)
         self.last_result = None  #: The most recent :class:`~dace.frontend.ml.torch.dynamo.importer.ImportResult`
         self.torch_partitions: list[tuple[str, ...]] = []
+        self.post_import_hooks: dict[str, Callable] = {}
+        self.post_compile_hooks: dict[str, Callable] = {}
         self._name_counter: dict[str, int] = {}
         #: Sources, symbol names, and guards of the most recent Dynamo-level graph
         self.last_description: GraphDescription | None = None
@@ -311,6 +314,8 @@ class DaceBackend:
 
     def _compile_sdfg(self, sdfg) -> Any:
         self.last_sdfg = sdfg
+        for hook in self.post_import_hooks.values():
+            hook(sdfg)
         if self.options.save_sdfg:
             os.makedirs(self.options.save_sdfg, exist_ok=True)
             sdfg.save(os.path.join(self.options.save_sdfg, sdfg.name + ".sdfgz"))
@@ -320,6 +325,8 @@ class DaceBackend:
 
             aopt.auto_optimize(sdfg, sdfg_device(sdfg))
         csdfg = distributed.compile_sdfg(sdfg, self.options.distributed_compilation)
+        for hook in self.post_compile_hooks.values():
+            hook(csdfg)
         self.compile_count += 1
         return csdfg
 
@@ -383,9 +390,7 @@ def _print_op_histogram(gm: torch.fx.GraphModule) -> None:
 #: Default backend instance, registered with Dynamo under the name ``'dace'``.
 dace_backend = DaceBackend()
 
-try:
+if not entry_points(group="torch_dynamo_backends", name="dace"):
     from torch._dynamo import register_backend as _register_backend
 
     _register_backend(compiler_fn=dace_backend, name="dace")
-except Exception:  # pragma: no cover - registration is best-effort (e.g., already registered via entry point)
-    pass
