@@ -264,9 +264,11 @@ def stored(state: SDFGState, edge: Any, reads: bool = False) -> tuple[Any, str |
             for conn, m in feeds.items()
         }
         return symbolic.replace_symbols(symbolic.pystr_to_symbolic(text), loads), None
-    if len(node.in_connectors) != 1 or text != next(iter(node.in_connectors)):
+    conn = next(iter(node.in_connectors))
+    # ``0 + x``, what a lift leaves of a sum that starts at 0, stores ``x`` too
+    if len(node.in_connectors) != 1 or symbolic.pystr_to_symbolic(text) != symbolic.symbol(conn):
         return None
-    sources = [e for e in state.in_edges(node) if e.dst_conn == text]
+    sources = [e for e in state.in_edges(node) if e.dst_conn == conn]
     if len(sources) != 1 or sources[0].data.subset.num_elements() != 1:
         return None
     return None, sources[0].data.data
