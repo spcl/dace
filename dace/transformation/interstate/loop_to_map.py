@@ -961,8 +961,11 @@ def destination_memlet(e: Any, state: SDFGState, dn: nodes.AccessNode, closed_fo
 
 
 def write_guard(state: SDFGState, loop: Any, itersym: sp.Symbol, varying: set[str]) -> sp.Basic:
-    """Branch conditions under ``loop`` that are loop-invariant."""
+    """Branch conditions under ``loop`` that are loop-invariant: none names data or a symbol the loop changes."""
     held = cfg_analysis.collect_enclosing_conditions(state, stop=loop)
+    if held == sp.true:
+        return held
+    varying = (varying | loop.read_and_write_sets()[1]) - {str(itersym)}
     # A conjunction may be sympy's ``And`` or DaCe's ``AND`` function: take the conjuncts of either
     todo, kept = [held], []
     while todo:
@@ -970,7 +973,7 @@ def write_guard(state: SDFGState, loop: Any, itersym: sp.Symbol, varying: set[st
         if isinstance(c, sp.And) or type(c).__name__ == "AND":
             todo += c.args
         elif c != sp.true and not (
-            c.atoms(symbolic.Subscript, sp.Indexed) or {str(x) for x in c.free_symbols} & (varying - {str(itersym)})
+            c.atoms(symbolic.Subscript, sp.Indexed) or {str(x) for x in c.free_symbols} & varying
         ):
             kept.append(c)
     return symbolic.pystr_to_symbolic(" and ".join(f"({c})" for c in kept)) if kept else sp.true

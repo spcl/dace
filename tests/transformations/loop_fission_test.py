@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for LoopFission (loop distribution), the LoopRegion equivalent of
 MapFission. Mirrors the map-fission frontend kernels with ``dace.map``
 replaced by ``range`` so the frontend emits loops. Every test checks
@@ -937,46 +938,6 @@ def test_loop_fission_refuses_constant_slot_intra_iter_carry():
     sdfg(a=sa, aa=saa, bb=bb.copy(), LEN_2D=n)
     assert np.allclose(sa, ra), "a diverges -- LoopFission split the intra-iter constant-slot carry"
     assert np.allclose(saa, raa), "aa diverges -- LoopFission split the intra-iter constant-slot carry"
-
-
-if __name__ == "__main__":
-    test_loop_fission_two()
-    test_loop_fission_three()
-    test_loop_fission_single_is_noop()
-    test_loop_fission_dependent_kept_together_modified_splits_per_iter()
-    test_loop_fission_loop_carried_is_noop()
-    test_loop_fission_strided()
-    test_loop_fission_offset_strided()
-    test_loop_fission_symbolic_strided()
-    test_loop_fission_many_set_cpy()
-    test_loop_fission_perfect_nesting()
-    test_loop_fission_nested_dependent_inner_loops_not_split()
-    test_loop_fission_nested_cycle_not_split()
-    test_loop_fission_tsvc_carried_dep_not_split(tsvc_s211, "abcde")
-    test_loop_fission_tsvc_carried_dep_not_split(tsvc_s1213, "abcd")
-    test_loop_fission_tsvc_carried_dep_not_split(tsvc_s111, "ab")
-    test_loop_fission_tsvc_s222_correct_split()
-    test_loop_fission_tsvc_s221_splits_per_iter_a_chain()
-    test_loop_fission_recurrence_plus_independent_splits()
-    test_loop_fission_conditional_body_splits_per_statement()
-    test_loop_fission_conditional_recurrences_split_with_guard_copies()
-    test_loop_fission_conditional_guard_reading_written_array_not_split()
-    test_a_guard_reading_a_scalar_the_loop_body_writes_is_not_split_off()
-    test_loop_fission_same_array_two_writes_kept_together()
-    test_loop_fission_per_iter_rmw_kept_together()
-    test_loop_fission_three_independent_writes()
-    test_loop_fission_mixed_dep_and_independent_partitions()
-    test_loop_fission_reverse_iteration_splits()
-    test_loop_fission_pointwise_and_carried_recurrence_split()
-    test_loop_fission_eight_independent_writes_max_fission()
-    test_loop_fission_cross_iter_same_array_kept_together()
-    test_loop_fission_refuses_constant_slot_intra_iter_carry()
-    test_unfissionable_loop_is_left_untouched()
-    test_unfissionable_per_iter_bridge_is_value_preserving()
-    test_carried_transient_chain_stays_together()
-    test_dependence_aware_grouping_disjoint_same_data()
-    test_fission_splits_only_the_loop_it_is_given()
-    test_fission_of_a_loop_that_does_not_split_leaves_the_graph_unchanged()
 
 
 @dace.program

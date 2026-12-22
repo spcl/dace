@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The fusion fixes of 2026-11-18 through the whole CPU recipe: ``canonicalize`` then ``finalize_for_target``.
 
 Each fix has a kernel it fuses and the strongest kernel it must not fuse. Fused means the full-size intermediate is
@@ -278,7 +279,7 @@ if __name__ == "__main__":
     test_a_row_and_column_read_keeps_the_square_intermediate()
     test_a_transposed_read_of_a_square_intermediate_fuses_through_the_pipeline()
     test_reading_both_orientations_keeps_the_square_intermediate()
-    test_row_sums_reduce_inside_the_map_that_scales_them()
+    test_row_sums_stay_a_separate_reduction()
     test_a_total_sum_completes_before_the_map_that_reads_it()
     test_an_intermediate_updated_after_its_reader_fuses_into_one_map()
     test_an_intermediate_overwritten_after_its_reader_keeps_its_values()

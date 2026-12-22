@@ -123,8 +123,83 @@ def test_canonicalize_rounds_keep_the_counter_scalar():
     assert C[0] == 2
 
 
+def offset_store_sdfg(name: str, definition: str, offset: str) -> dace.SDFG:
+    """``k = <definition>`` in a state, then ``B[j] = 1`` with ``j = <offset>`` bound on the edge."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_symbol("j", dace.int64)
+    sdfg.add_symbol("m", dace.int64)
+    sdfg.add_array("A", [1], dace.int64)
+    sdfg.add_array("B", [8], dace.float64)
+    sdfg.add_scalar("k", dace.int64, transient=True)
+    load = sdfg.add_state("load", is_start_block=True)
+    reads = "inp" in definition
+    define = load.add_tasklet("define", {"inp"} if reads else {}, {"o"}, f"o = {definition}")
+    if reads:
+        load.add_edge(load.add_read("A"), None, define, "inp", dace.Memlet("A[0]"))
+    load.add_edge(define, "o", load.add_write("k"), None, dace.Memlet("k[0]"))
+    store = sdfg.add_state("store")
+    sdfg.add_edge(load, store, dace.InterstateEdge(assignments={"j": offset}))
+    one = store.add_tasklet("one", {}, {"o"}, "o = 1.0")
+    store.add_edge(one, "o", store.add_write("B"), None, dace.Memlet("B[j]"))
+    sdfg.validate()
+    return sdfg
+
+
+def promoted(sdfg: dace.SDFG) -> set[str]:
+    promote = ScalarToSymbolPromotion()
+    promote.structural_only = True
+    return promote.apply_pass(sdfg, {}) or set()
+
+
+def test_a_loaded_scalar_an_index_is_computed_from_stays_data():
+    sdfg = offset_store_sdfg("loaded_offset", "inp", "k + 1")
+    assert promoted(sdfg) == set()
+    B = np.zeros(8)
+    sdfg(A=np.array([4], dtype=np.int64), B=B, m=0)
+    assert np.flatnonzero(B).tolist() == [5]
+
+
+def test_a_scalar_an_index_is_a_copy_of_is_the_index():
+    sdfg = offset_store_sdfg("copied_index", "inp", "k")
+    assert promoted(sdfg) == {"k"}
+    assert DemoteNonStructuralSymbols().apply_pass(sdfg, {}) is None
+    B = np.zeros(8)
+    sdfg(A=np.array([4], dtype=np.int64), B=B, m=0)
+    assert np.flatnonzero(B).tolist() == [4]
+
+
+def test_an_intermediate_symbols_alone_compute_is_promoted():
+    sdfg = offset_store_sdfg("symbolic_offset", "m * 2", "k + 1")
+    assert promoted(sdfg) == {"k"}
+    B = np.zeros(8)
+    sdfg(A=np.zeros(1, dtype=np.int64), B=B, m=3)
+    assert np.flatnonzero(B).tolist() == [7]
+
+
+def test_a_nested_scalar_is_judged_by_its_own_sdfg():
+    """The parent's ``k`` is symbolic, the nested SDFG's ``k`` is loaded: only the parent's is promoted."""
+    sdfg = offset_store_sdfg("outer_k", "m * 2", "k + 1")
+    inner = offset_store_sdfg("inner_k", "inp", "k + 1")
+    call = sdfg.add_state_after(sdfg.sink_nodes()[0], "call")
+    node = call.add_nested_sdfg(inner, {"A"}, {"B"}, {"m": "m"})
+    call.add_edge(call.add_read("A"), None, node, "A", dace.Memlet("A[0]"))
+    call.add_edge(node, "B", call.add_write("B"), None, dace.Memlet("B[0:8]"))
+    sdfg.validate()
+    assert structural_scalars(sdfg, {"k"}) == {"k"}
+    assert structural_scalars(inner, {"k"}) == set()
+    assert promoted(sdfg) == {"k"}
+    assert "k" in inner.arrays and "k" not in inner.symbols
+    B = np.zeros(8)
+    sdfg(A=np.array([4], dtype=np.int64), B=B, m=3)
+    assert np.flatnonzero(B).tolist() == [5, 7]
+
+
 if __name__ == "__main__":
     test_loop_carried_scalar_is_not_promoted_back()
     test_an_index_counter_is_structural_and_stays_a_symbol()
     test_assigned_once_scalar_still_promotes()
     test_canonicalize_rounds_keep_the_counter_scalar()
+    test_a_loaded_scalar_an_index_is_computed_from_stays_data()
+    test_a_scalar_an_index_is_a_copy_of_is_the_index()
+    test_an_intermediate_symbols_alone_compute_is_promoted()
+    test_a_nested_scalar_is_judged_by_its_own_sdfg()

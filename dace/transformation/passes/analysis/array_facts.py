@@ -2195,7 +2195,8 @@ def conflict_free_under_facts(
     exprs = [e for box, guard in stores + seen for e in [*(x for lh in box for x in lh), guard] if e is not None]
     exprs += list(bounds[:2])
     arrays = {str(a.args[0]) for e in exprs for a in e.atoms(symbolic.Subscript)}
-    if arrays & set(written):
+    # A name the loop writes has another value in the other iteration, a scalar one like an array
+    if (arrays | {str(x) for e in exprs for x in e.free_symbols}) & set(written):
         return None
     # A table of compile-time constants (``ConstantTables``) is read as it is, not as an array with facts
     tables = {n: table for n in sorted(arrays) if (table := constant_table(sdfg, n)) is not None}
