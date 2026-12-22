@@ -9,13 +9,15 @@ import numpy as np
 import pytest
 
 import dace
+from dace.libraries.tileops import TileScatter
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
+from dace.transformation.passes.finalize.finalize import offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
 from dace.transformation.passes.vectorization.inline_held_index_loads import InlineHeldIndexLoads
-from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim, VectorizeGPUMultiDim
 
 N = dace.symbol("N")
 SIZE = 21
@@ -131,6 +133,25 @@ def test_two_branches_storing_at_different_loaded_indices_keep_their_values(rema
     check_vectorized(index_body("k"), f"staged_different_{remainder.name.lower()}", SIZE, remainder)
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("else_index", [None, "j"])
+def test_a_store_at_an_index_a_scalar_holds_scatters_on_the_device(else_index: str | None):
+    """A plain store and a two-branch store, over more iterations than one block tile holds."""
+    import cupy
+
+    sdfg = mapped(index_body(else_index), f"staged_device_{else_index}")
+    offload_to_gpu(sdfg)
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(8,))).apply_pass(sdfg, {})
+    assert any(isinstance(n, TileScatter) for n, parent in sdfg.all_nodes_recursive())
+    size = 3001
+    rng = np.random.default_rng(3)
+    idx, x = rng.permutation(size).astype(np.int64), rng.random(size) - 0.5
+    want, out = np.zeros(2 * size), cupy.zeros(2 * size)
+    want[idx] = 2 * x if else_index is None else np.where(x > 0, 2 * x, x - 1)
+    sdfg(idx=cupy.asarray(idx), x=cupy.asarray(x), out=out, N=size)
+    assert np.array_equal(out.get(), want)
+
+
 def test_a_load_whose_source_is_rewritten_before_the_edge_is_not_inlined():
     for rewritten, index in ((False, "idx[i]"), (True, "s + 1")):
         body = index_body(None, rewritten=rewritten)
@@ -162,3 +183,5 @@ if __name__ == "__main__":
         test_two_branches_storing_at_different_loaded_indices_keep_their_values(strategy)
     test_a_load_whose_source_is_rewritten_before_the_edge_is_not_inlined()
     test_a_load_from_a_view_is_not_inlined_into_an_interstate_assignment()
+    for index_name in (None, "j"):
+        test_a_store_at_an_index_a_scalar_holds_scatters_on_the_device(index_name)
