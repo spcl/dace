@@ -38,6 +38,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDF
 from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.auto.auto_optimize import set_fast_implementations
+from dace.transformation.passes.analysis.analysis import has_wcr_in_edge
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.loop_specialization import SPECIALIZATION_FALLBACK_PIN
@@ -589,7 +590,9 @@ def where_with_a_device_reduced_fallback() -> dace.SDFG:
     sdfg.add_array("out", [64], dace.int32)
     sdfg.add_scalar("max_jv", dace.int32, transient=True)
     reduce_state = sdfg.add_state("reduce")
-    reduce = Reduce("max", wcr="lambda a, b: max(a, b)", axes=None, identity=None)
+    # ``np.max`` starts from the smallest value of its type; without an identity the fold starts from ``max_jv`` itself
+    identity = dtypes.min_value(dace.int32)
+    reduce = Reduce("max", wcr="lambda a, b: max(a, b)", axes=None, identity=identity)
     reduce_state.add_node(reduce)
     reduce_state.add_edge(reduce_state.add_read("jv"), None, reduce, "_in", dace.Memlet("jv[0:64]"))
     reduce_state.add_edge(reduce, "_out", reduce_state.add_write("max_jv"), None, dace.Memlet("max_jv[0]"))
@@ -643,6 +646,20 @@ def test_a_select_with_a_host_computed_fallback_runs_on_the_device():
     out = np.zeros(64)
     sdfg(fac=fac, nonsing=nonsing, x=1.5, out=out)
     assert np.array_equal(out, np.where(nonsing, fac, -1.5))
+
+
+def test_a_device_reduced_fallback_starts_from_the_identity_of_its_reduction():
+    """Nothing writes ``max_jv`` before the reduction, so a ``Reduce`` that folds onto its output would start from
+    whatever the fresh allocation holds."""
+    sdfg = where_with_a_device_reduced_fallback()
+    sdfg.apply_gpu_transformations()
+    ((reduced, state),) = [
+        (edge.dst, state)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, Reduce)
+        for edge in state.out_edges(node)
+    ]
+    assert not has_wcr_in_edge(state, reduced), f"the reduction reads {reduced.data}, which nothing wrote"
 
 
 @pytest.mark.gpu
@@ -1778,6 +1795,7 @@ if __name__ == "__main__":
         test_a_select_kernel_reads_its_single_element_fallback_from_the_device(build)
     test_a_vendor_coefficient_may_stay_on_the_host()
     test_a_select_with_a_host_computed_fallback_runs_on_the_device()
+    test_a_device_reduced_fallback_starts_from_the_identity_of_its_reduction()
     test_a_select_with_a_device_reduced_fallback_runs_on_the_device()
     test_an_interstate_read_does_not_hand_the_next_state_the_device_name()
     test_fusing_the_wrappers_does_not_validate_before_the_copies_exist()

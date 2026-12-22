@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LiftContractions``' rank-k row lifts the hand-written polybench ``syrk`` / ``syr2k`` nests to ``Syrk`` / ``Syr2k``
 BLAS nodes and is a strict no-op on every other shape.
 
@@ -62,6 +63,18 @@ def runtime_coefficient(value, scale: int = 1) -> bool:
     """Whether a lifted coefficient is ``scale`` times the symbol a runtime ``alpha[0]`` / ``beta[0]`` was read into."""
     expr = dace.symbolic.pystr_to_symbolic(str(value))
     return bool(expr.free_symbols) and expr.as_coeff_Mul()[0] == scale
+
+
+def wired_source(state, node, name):
+    """The program input the scalar wired into ``node``'s ``_alpha`` / ``_beta`` connector is computed from, or
+    ``None`` when nothing is wired: canonicalization demotes a coefficient that is no structural symbol to a scalar."""
+    edges = [e for e in state.in_edges(node) if e.dst_conn == f"_{name}"]
+    if not edges:
+        return None
+    (edge,) = edges
+    sources = {e.src.data for e in state.edge_bfs(edge.src, reverse=True) if state.in_degree(e.src) == 0}
+    (source,) = sources or {edge.src.data}
+    return source
 
 
 def assert_matches_baseline(kernel, arrays, psize, sdfg):
@@ -552,11 +565,12 @@ def test_orientation_and_scaling_variants_lift(variant):
     ((state, node),) = lifted(sdfg, variant.cls)
     assert lifted(sdfg, Syr2k if variant.cls is Syrk else Syrk) == []
     assert (node.uplo, node.transA) == (variant.uplo == "U", variant.trans == "T")
-    for value, want in ((node.alpha, variant.alpha), (node.beta, variant.beta)):
+    for name, value, want in (("alpha", node.alpha, variant.alpha), ("beta", node.beta, variant.beta)):
         if want in RUNTIME:
-            assert runtime_coefficient(value, COEFFICIENT_VALUES[want])
+            # The sign of a negated coefficient sits in the wired value: the comparison with numpy below checks it
+            assert wired_source(state, node, name) == name and float(value) == 1
         else:
-            assert float(value) == COEFFICIENT_VALUES[want]
+            assert wired_source(state, node, name) is None and float(value) == COEFFICIENT_VALUES[want]
     wired = inputs_of(state, node)
     assert wired["_A"] == "A" and wired.get("_B") == (None if variant.cls is Syrk else "B") and wired["_Cin"] == "C"
 

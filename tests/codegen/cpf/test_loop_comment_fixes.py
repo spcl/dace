@@ -206,13 +206,13 @@ def test_the_closing_line_does_not_steer_away_from_fork_placement():
 
 
 def guarded_stride_code() -> str:
-    """s171 with lifting off: the ``inc == 0`` arm stays the sequential loop (lifted, it is a parallel reduction)."""
+    """A strided update that is no reduction: only ``inc != 0`` makes ``i * inc`` a different element per iteration."""
     inc = dace.symbol("inc")
 
     @dace.program
     def strided(a: dace.float64[N], b: dace.float64[N]):
         for i in range(N):
-            a[i * inc] = a[i * inc] + b[i]
+            a[i * inc] = 0.5 * a[i * inc] + b[i]
 
     sdfg = strided.to_sdfg(simplify=True)
     sdfg.name = "cpf_comment_guard"
@@ -221,11 +221,11 @@ def guarded_stride_code() -> str:
 
 
 def test_a_guarded_loop_names_its_test_once_and_says_what_the_fallback_is():
-    """s171: no doubled parentheses around the operands, and the fallback arm says it sums into ``a[0]``."""
+    """No doubled parentheses around the operands, and the fallback arm says every iteration writes ``a[0]``."""
     parallel, fallback = class_lines(guarded_stride_code())
     assert parallel.startswith("// parallel -- guarded by if (inc != 0) (one test per call): "), parallel
     assert fallback.startswith(
-        "// sequential -- the else arm of if (inc != 0), taken when inc == 0 (the loop then makes a sum into a[0]): "
+        "// sequential -- the else arm of if (inc != 0), taken when inc == 0 (the loop then writes a[0]): "
     ), fallback
 
 

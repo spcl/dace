@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lift every parallelizable loop of an SDFG to a Map, outermost-first."""
 
 import contextlib
@@ -681,13 +682,15 @@ def reduce_accumulations(
     return False
 
 
-def rescuing_reductions(loop: LoopRegion, session: ProbeSession | None = None) -> frozenset[str] | None:
+def rescuing_reductions(
+    loop: LoopRegion, session: ProbeSession | None = None, refusal: LoopRefusal | None = None
+) -> frozenset[str] | None:
     """The containers whose updates, as reductions, make ``loop`` a map: each one only read by its own update
-    (:func:`rescuing_wcr`)."""
+    (:func:`rescuing_wcr`). ``refusal`` is the loop's recorded refusal, when the caller already probed it."""
     # avoid an import cycle: loop_to_reduce imports this module
     from dace.transformation.passes.loop_to_reduce import only_read_modify_written
 
-    return rescuing_wcr(loop, lambda r: only_read_modify_written(loop, r.container), session)
+    return rescuing_wcr(loop, lambda r: only_read_modify_written(loop, r.container), session, refusal)
 
 
 def reduce_at_boundary(state: SDFGState, entry: nodes.MapEntry) -> int:
@@ -842,20 +845,27 @@ def revert_updates(loop: LoopRegion, before: set[int]) -> None:
 
 
 def rescuing_wcr(
-    loop: LoopRegion, admits: Callable[[LoopRefusal], bool], session: ProbeSession | None = None
+    loop: LoopRegion,
+    admits: Callable[[LoopRefusal], bool],
+    session: ProbeSession | None = None,
+    refusal: LoopRefusal | None = None,
 ) -> frozenset[str] | None:
     """The containers whose read-modify-writes, as WCR writes (:attr:`LoopLift.assume_wcr`), make :func:`loop_parallelizes`
     take ``loop``: each one a refusal on a dependence a WCR removes, that ``admits``. ``None`` when ``loop`` lifts as
     it stands or no such set lifts it. Changes nothing.
 
-    :param session: the probes of the caller's unchanged graph, which the verdicts are asked of when given."""
+    :param session: the probes of the caller's unchanged graph, which the verdicts are asked of when given.
+    :param refusal: the recorded refusal of the plain probe, when the caller already ran it."""
     xform = LoopLift()
 
     def parallelizes(loop: LoopRegion, xform: LoopLift) -> bool:
         return loop_parallelizes(loop, xform, session=session)
 
-    if parallelizes(loop, xform):
-        return None
+    if refusal is None:
+        if parallelizes(loop, xform):
+            return None
+    else:
+        xform.last_refusal = refusal
     while True:
         refusal = xform.last_refusal
         if (

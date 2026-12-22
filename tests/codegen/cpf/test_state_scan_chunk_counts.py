@@ -1,4 +1,5 @@
 # Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A FINITE ``StateScan`` stays exact at any chunk count, symbolic or constant, and whatever the history its automaton
 keeps. Speculation is the bounded-history fast path: a chunk run from a guess meets the true run once both have read
 the last ``W`` symbols, so a fix-up round reruns at most ``W`` iterations per chunk. A history longer than a chunk
@@ -13,6 +14,9 @@ from dace.libraries.standard.nodes.state_scan import StateScan
 from tests.codegen.cpf.conftest import build_standalone, call_standalone
 from tests.codegen.cpf.test_state_scan_lowering import canonical, dfa, kmp_failure, reference_dfa
 from tests.corpus.automata.automata import kmp, reference_kmp
+
+#: The scan is under test here; ``state_scan_team_test`` tests when a loop runs it.
+pytestmark = pytest.mark.usefixtures("scan_on_every_team")
 
 CHUNKS = dace.symbol("CHUNKS", dace.int64, positive=True)
 

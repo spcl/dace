@@ -7,6 +7,9 @@ expression (find-first, segment checks) follows the scalar back through the pure
 """
 
 import ast
+from typing import Any
+
+from ordered_set import OrderedSet
 
 from dace import SDFG, data, dtypes, symbolic
 from dace.sdfg import nodes, type_inference
@@ -25,6 +28,34 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.transformation.passes.analysis import loop_analysis
+
+#: Expression nodes a load may hold: nothing a skipped iteration could trip on (a division, a call).
+SAFE_LOAD_NODES = (
+    ast.Expression,
+    ast.Name,
+    ast.Constant,
+    ast.Subscript,
+    ast.Tuple,
+    ast.Load,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.Add,
+    ast.Sub,
+    ast.Mult,
+    ast.USub,
+    # Comparisons and boolean operators cannot trap.
+    ast.Compare,
+    ast.Eq,
+    ast.NotEq,
+    ast.Lt,
+    ast.LtE,
+    ast.Gt,
+    ast.GtE,
+    ast.BoolOp,
+    ast.And,
+    ast.Or,
+    ast.Not,
+)
 
 #: Per scalar, the states that write it and the access nodes they write it through.
 ScalarWriters = dict[str, list[tuple[SDFGState, nodes.AccessNode]]]
@@ -81,22 +112,39 @@ def element_read(state: SDFGState, edge: MultiConnectorEdge) -> str | None:
     return f"{source.data}[{', '.join(symbolic.symstr(begin) for begin, end, step in subset.ndrange())}]"
 
 
-def is_scalar_load(block: ControlFlowBlock) -> bool:
-    """Whether ``block`` is a state that only copies array elements into transient scalars (``m = a[i]``)."""
-    if not isinstance(block, SDFGState):
-        return False
-    arrays = block.sdfg.arrays
-    return all(isinstance(n, nodes.AccessNode) for n in block.nodes()) and all(
-        not edge.data.is_empty()
-        and edge.data.wcr is None
-        and isinstance(edge.src, nodes.AccessNode)
-        and isinstance(edge.dst, nodes.AccessNode)
-        and isinstance(arrays[edge.dst.data], data.Scalar)
-        and arrays[edge.dst.data].transient
-        and not isinstance(arrays[edge.src.data], data.Scalar)
-        and block.in_degree(edge.dst) == 1
-        for edge in block.edges()
-    )
+def scalar_loads(state: SDFGState, sdfg: SDFG) -> tuple[OrderedSet[str], list[tuple[str, Any]]] | None:
+    """The transient scalars ``state`` writes and the ``(container, subset)`` pairs it reads, when loading them is all
+    it does, so that running it again gives the same scalars: access nodes and tasklets of trap-free code only, no
+    accumulation and no read that moves data (a stream) or hides it (a view); else None."""
+    written: OrderedSet[str] = OrderedSet()
+    for node in state.nodes():
+        if isinstance(node, nodes.Tasklet):
+            if node.code.language != dtypes.Language.Python or any(
+                not isinstance(n, SAFE_LOAD_NODES + (ast.Module, ast.Assign, ast.Store))
+                for n in ast.walk(ast.parse(node.code.as_string))
+            ):
+                return None
+        elif not isinstance(node, nodes.AccessNode):
+            return None
+        elif is_written(state, node):
+            desc = sdfg.arrays[node.data]
+            if not desc.transient or not isinstance(desc, data.Scalar):
+                return None
+            written.add(node.data)
+    for edge in state.edges():
+        if edge.data.is_empty() or not isinstance(edge.src, nodes.AccessNode):
+            continue
+        carried = edge.src.data in written and not is_written(state, edge.src)
+        if carried or isinstance(sdfg.arrays[edge.src.data], (data.Stream, data.View)):
+            return None
+    if any(edge.data.wcr is not None for edge in state.edges()):
+        return None
+    reads = [
+        (e.src.data, e.data.get_src_subset(e, state))
+        for e in state.edges()
+        if isinstance(e.src, nodes.AccessNode) and e.src.data not in written and not e.data.is_empty()
+    ]
+    return written, reads
 
 
 def reach(start: ControlFlowBlock, forward: bool) -> set[ControlFlowBlock]:

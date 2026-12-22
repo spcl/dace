@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A compaction over a loop nest keeps its mask and rank buffers to the outer levels: an iteration space-long mask
 (dbcsr's block pairs, 1e11 of them) does not fit the device."""
 
@@ -130,6 +131,25 @@ def test_a_backedge_does_not_bind_the_first_execution_of_a_region_start():
     assert not any(isinstance(node, BatchedMatMul) for node, parent_state in sdfg.all_nodes_recursive())
 
 
+def test_gathered_products_compact_over_the_outer_level_only():
+    """The count and the fill copy of the nest each load their own guard scalars, so both compact. Runs on the host."""
+    sdfg = pair_products.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu", validate=True)
+    buffers = compaction_buffers(sdfg)
+    assert buffers and all(shape == (NA,) for shape in buffers.values()), buffers
+    rng = np.random.default_rng(11)
+    na, nb, bs, nr = 12, 10, 3, 4
+    a_k, b_k = rng.integers(0, 3, na).astype(np.int32), rng.integers(0, 3, nb).astype(np.int32)
+    a_row = rng.integers(0, nr, na).astype(np.int32)
+    a_blocks, b_blocks = rng.standard_normal((na, bs, bs)), rng.standard_normal((nb, bs, bs))
+    want, got = np.zeros((nr, bs, nb, bs)), np.zeros((nr, bs, nb, bs))
+    for ia, ib in zip(*np.nonzero(a_k[:, None] == b_k[None, :])):
+        want[a_row[ia], :, ib, :] += a_blocks[ia] @ b_blocks[ib]
+    args = dict(a_k=a_k, a_row=a_row, b_k=b_k, a_blocks=a_blocks, b_blocks=b_blocks)
+    sdfg(**args, C=got, NA=na, NB=nb, BS=bs, NR=nr)
+    np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-12)
+
+
 @pytest.mark.gpu
 def test_gpu_gathered_products_compact_over_the_outer_level_only():
     import cupy
@@ -180,4 +200,5 @@ if __name__ == "__main__":
     test_a_backedge_does_not_bind_the_first_execution_of_a_region_start()
     test_a_bound_symbol_declared_nowhere_refuses_rather_than_guessing_int64()
     test_the_count_and_fill_clones_inherit_their_bound_symbols_declared_dtypes()
+    test_gathered_products_compact_over_the_outer_level_only()
     test_gpu_gathered_products_compact_over_the_outer_level_only()

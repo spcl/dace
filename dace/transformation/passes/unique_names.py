@@ -20,6 +20,7 @@ from dace.sdfg.replace import replace_dict
 from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import LoopRegion, SDFGState, StateSubgraphView
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.interstate.multistate_inline import scope_bindings
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -38,12 +39,6 @@ def sdfg_names(sdfg: SDFG) -> set[str]:
     """The names ``sdfg`` binds for its whole body: containers, constants, symbols and loop iterators."""
     loops = {r.loop_variable for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable}
     return {*sdfg.arrays, *sdfg.constants_prop, *sdfg.symbols, *interstate_bound_names(sdfg), *loops}
-
-
-def scope_bindings(entry: nodes.EntryNode) -> list[str]:
-    """The names a scope entry binds: map parameters and dynamic range connectors."""
-    params = entry.map.params if isinstance(entry, nodes.MapEntry) else [entry.consume.pe_index]
-    return [*params, *(conn for conn in entry.in_connectors if not conn.startswith("IN_"))]
 
 
 def enclosing_bindings(scope: dict, node: nodes.Node) -> set[str]:

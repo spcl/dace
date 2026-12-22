@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Inline multi-state SDFGs."""
 
 import itertools
@@ -13,7 +14,7 @@ from dace.properties import CodeBlock, make_properties
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.replace import replace_datadesc_names, replace_properties_dict
+from dace.sdfg.replace import replace_datadesc_names, replace_dict, replace_properties_dict
 from dace.sdfg.sdfg import is_scope_bound_name
 from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion, ReturnBlock, cfg_tree_list
 from dace.sdfg.symbol_repo import move_scopes, scope_bound_names
@@ -89,6 +90,62 @@ def outer_names(sdfg: SDFG) -> tuple[dict[str, Any], set[str], set[str]]:
         if own:
             assigned_in_region(region, assignments, symbols)
     return symbols, assignments, labels
+
+
+def names_bound_at(state: SDFGState, node: nodes.Node) -> set[str]:
+    """The names that mean something at ``node``: the symbols of its SDFG, what the loops and interstate edges of the
+    regions around ``state`` bind, and what the scopes around ``node`` bind."""
+    names = {str(symbol) for symbol in state.sdfg.symbols}
+    region = state.parent_graph
+    while region is not None:
+        assigned_in_region(region, names)
+        region = None if isinstance(region, SDFG) else region.parent_graph
+    scope = state.scope_dict()
+    entry = scope[node]
+    while entry is not None:
+        names.update(scope_bindings(entry))
+        entry = scope[entry]
+    return names
+
+
+def scope_bindings(entry: nodes.EntryNode) -> list[str]:
+    """The names ``entry`` binds in its scope: map parameters and dynamic range connectors."""
+    params = entry.map.params if isinstance(entry, nodes.MapEntry) else [entry.consume.pe_index]
+    return [*params, *(conn for conn in entry.in_connectors if not conn.startswith("IN_"))]
+
+
+def rename_shadowing_scopes(state: SDFGState, nsdfg_node: nodes.NestedSDFG) -> None:
+    """Rename what the scopes of a nested SDFG bind under a name that already means something where the SDFG is inlined.
+
+    ``for i: f(A[i], i)`` with a ``Map i`` in ``f`` would otherwise become a map inside the loop that hides the loop's
+    ``i``: a value or a memlet naming the loop's ``i`` that any later pass moves into the map would read the map's.
+
+    :param state: The state holding ``nsdfg_node``.
+    :param nsdfg_node: The nested SDFG about to be inlined.
+    """
+    nsdfg = nsdfg_node.sdfg
+    entries = [(st, n) for st in nsdfg.states() for n in st.nodes() if isinstance(n, nodes.EntryNode)]
+    inner = {name for _, entry in entries for name in scope_bindings(entry)}
+    if not inner:
+        return
+    outer = names_bound_at(state, nsdfg_node)
+    if inner.isdisjoint(outer):
+        return
+    taken = {*outer, *inner, *state.sdfg.arrays, *nsdfg.arrays, *(str(symbol) for symbol in nsdfg.symbols)}
+    for region in nsdfg.all_control_flow_regions():
+        assigned_in_region(region, taken)
+    for nested_state, entry in entries:
+        renames: dict[str, str] = {}
+        for name in scope_bindings(entry):
+            if name in outer:
+                renames[name] = utils.find_new_name(name, taken)
+                taken.add(renames[name])
+        if not renames:
+            continue
+        entry.in_connectors = {renames.get(conn, conn): dtype for conn, dtype in entry.in_connectors.items()}
+        for edge in nested_state.in_edges(entry):
+            edge.dst_conn = renames.get(edge.dst_conn, edge.dst_conn)
+        replace_dict(nested_state.scope_subgraph(entry), renames)
 
 
 def assigned_in_region(
@@ -267,6 +324,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         # Says nothing the caller's state machine needs.
         for blk in _trailing_returns(nsdfg):
             nsdfg.remove_node(blk)
+        rename_shadowing_scopes(outer_state, nsdfg_node)
 
         #######################################################
         # Collect and update top-level SDFG metadata

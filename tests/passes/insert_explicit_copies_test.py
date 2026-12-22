@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the ``InsertExplicitCopies`` pass."""
 
 import copy as _copy
@@ -1827,12 +1828,13 @@ if __name__ == "__main__":
     test_polybench_fdtd2d()
     test_polybench_correlation()
     test_polybench_covariance()
-    test_iec_skips_dtype_converting_copy()
+    test_iec_lifts_a_dtype_converting_copy()
     test_iec_skips_reference_set_edge()
     test_iec_skips_reference_set_edge_through_map()
     test_iec_staging_keeps_memlet_named_inner_subset()
     test_iec_symbolic_reshape_targets_the_whole_destination()
-    test_iec_skips_wcr_staging_edge()
+    test_iec_skips_multi_element_wcr_staging_edge()
+    test_iec_lifts_single_element_wcr_staging_edge()
     test_iec_keeps_the_ordering_edge_on_the_node_that_writes()
     test_a_copy_competing_with_another_write_is_lifted_and_ordered_before_it()
     test_a_stage_in_copy_competing_with_a_write_is_lifted_and_ordered_before_it()
@@ -1860,3 +1862,5 @@ if __name__ == "__main__":
         test_insert_cross_storage_transfer(sdfg_name, src_name, src_storage, dst_name, dst_storage, size)
     test_freeing_a_copy_connector_name_renames_the_nested_connector_too()
     test_a_one_element_copy_is_an_assignment_tasklet()
+    test_insert_self_copy_subset_is_src_side()
+    test_a_stage_in_of_a_container_into_itself_is_not_a_copy()
