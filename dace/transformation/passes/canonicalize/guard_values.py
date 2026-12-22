@@ -261,7 +261,7 @@ def loop_input_expression(expr: str, loop: LoopRegion, before: ControlFlowBlock,
     symbols = set(loop_analysis.assigned_symbols(loop)) - {loop.loop_variable}
     written = {node.data for state in loop.states() for node in state.data_nodes() if is_written(state, node)}
     changed = (symbols | written) - keep
-    writers = scalar_writers(sdfg)
+    writers: ScalarWriters | None = None
     # Each round goes one definition back in the iteration, so the rounds end.
     while True:
         tree = ast.parse(expr, mode="eval")
@@ -270,7 +270,11 @@ def loop_input_expression(expr: str, loop: LoopRegion, before: ControlFlowBlock,
             return expr
         values: dict[str, str] = {}
         for name in names:
-            value = edge_value(loop, name, before) if name in symbols else guard_source(sdfg, name, before, writers)
+            if name in symbols:
+                value = edge_value(loop, name, before)
+            else:
+                writers = scalar_writers(sdfg) if writers is None else writers
+                value = guard_source(sdfg, name, before, writers)
             if value is None:
                 return None
             values[name] = value
