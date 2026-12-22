@@ -414,8 +414,10 @@ def index_bound(
             guarded = [
                 read
                 for inner in straight_chain(branch) or []
-                for lhs, rhs in chain_edge_assignments(branch, inner)
-                for read in table_reads(rhs, symbol, shapes)
+                for read in [
+                    *(state_table_reads(inner, symbol, shapes) if isinstance(inner, SDFGState) else ()),
+                    *(r for _, rhs in chain_edge_assignments(branch, inner) for r in table_reads(rhs, symbol, shapes)),
+                ]
             ]
         elif block is not skipped and assigns(block, symbol):
             break
