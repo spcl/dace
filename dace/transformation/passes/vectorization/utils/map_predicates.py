@@ -234,15 +234,21 @@ def mark_maps_no_vectorize(sdfg: dace.SDFG, labels: tuple[str, ...]) -> set[str]
     return marked
 
 
-def innermost_enclosing_map_label(sdfg: dace.SDFG) -> tuple[str, ...]:
-    """Label of the innermost map around nested SDFG ``sdfg``, or ``()`` when none."""
+def innermost_enclosing_map(sdfg: dace.SDFG) -> dace.nodes.Map | None:
+    """The innermost map around nested SDFG ``sdfg``."""
     while sdfg.parent_nsdfg_node is not None:
         state = sdfg.parent
         entry = state.entry_node(sdfg.parent_nsdfg_node)
         if isinstance(entry, dace.nodes.MapEntry):
-            return (entry.map.label,)
+            return entry.map
         sdfg = state.sdfg
-    return ()
+    return None
+
+
+def innermost_enclosing_map_label(sdfg: dace.SDFG) -> tuple[str, ...]:
+    """Label of the innermost map around nested SDFG ``sdfg``, or ``()`` when none."""
+    enclosing = innermost_enclosing_map(sdfg)
+    return () if enclosing is None else (enclosing.label,)
 
 
 def clamped_to_one_iteration(lb: sympy.Basic | int | str, ub: sympy.Basic | int | str) -> bool:

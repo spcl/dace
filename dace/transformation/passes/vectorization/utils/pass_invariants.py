@@ -24,7 +24,7 @@ from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG
+from dace.sdfg.nodes import AccessNode, Map, MapEntry, MapExit, NestedSDFG
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.subsets import as_range
 from dace.symbolic import as_expr
@@ -33,7 +33,7 @@ from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.vectorization.utils.map_predicates import (
     NO_VECTORIZE_MARKER,
     TileWidthsState,
-    innermost_enclosing_map_label,
+    innermost_enclosing_map,
     is_innermost_map,
     is_scatter_add,
     map_body_has_tiled_param_dependent_branch,
@@ -247,8 +247,8 @@ def logical_binops_are_bool(scope: SDFG | SDFGState) -> str | None:
     return None
 
 
-def map_body_wcr_violations(scope: SDFG | SDFGState) -> Iterator[tuple[str, str]]:
-    """Every unsafe map-body WCR as ``(message, map label)``."""
+def map_body_wcr_violations(scope: SDFG | SDFGState) -> Iterator[tuple[str, Map]]:
+    """Every unsafe map-body WCR as ``(message, map)``."""
     for sd, state in _iter_states(scope):
         for node in state.nodes():
             if not isinstance(node, MapEntry):
@@ -284,7 +284,7 @@ def map_body_wcr_violations(scope: SDFG | SDFGState) -> Iterator[tuple[str, str]
                         f"``{edge.data.wcr}`` inside a map body (convert it to an explicit "
                         f"read-modify-write via WCRToAugAssign before vectorizing)"
                     )
-                yield message, node.map.label
+                yield message, node.map
 
 
 def innermost_tile_maps(
@@ -360,9 +360,9 @@ def tile_body_accesses(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[TileAcce
                 yield TileAccessSite(owner, owner_state, edge, name, subset, stored, entry, iter_vars, defs)
 
 
-def jointly_indexed_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
+def jointly_indexed_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, Map]]:
     """Every access of an innermost tile map that indexes one array dim jointly by several of the tile iter-vars,
-    as ``(message, map label)``: the lane set is a strided box over one dim, which a per-dim tile window cannot
+    as ``(message, map)``: the lane set is a strided box over one dim, which a per-dim tile window cannot
     express (:func:`refuse_linearized_multi_var_dim` raises on the same shape once tiling has begun)."""
     for access in tile_body_accesses(sdfg, widths):
         joint = jointly_indexed_dims(access.classified())
@@ -370,23 +370,23 @@ def jointly_indexed_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[
             yield (
                 f"{access} dim {joint[0]} is indexed jointly by several of the tile iter-vars {access.iter_vars} "
                 f"(a linearized multi-dimensional access)",
-                access.entry.map.label,
+                access.entry.map,
             )
 
 
-def pair_gather_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
+def pair_gather_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, Map]]:
     """Every gather or scatter of an innermost tile map that takes a whole complex float pair
-    (``vc[i, i, 0:2]``), as ``(message, map label)``: a pair tile moves as a copy of its window only, so
+    (``vc[i, i, 0:2]``), as ``(message, map)``: a pair tile moves as a copy of its window only, so
     :class:`InsertTileLoadStore` would take the pair dim as a lane dim."""
     for access in tile_body_accesses(sdfg, widths):
         if PerDimKind.GATHER in access.kinds() and pair_window(access.sdfg.arrays[access.name], access.subset):
             kind = "scatter" if access.stored else "gather"
-            yield f"{access}: a {kind} of the float pairs", access.entry.map.label
+            yield f"{access}: a {kind} of the float pairs", access.entry.map
 
 
-def nested_gather_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
+def nested_gather_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, Map]]:
     """Every gather or scatter of an innermost tile map whose index is read through an index that is itself a gather
-    (``psic[nl[igk[i]]]``), as ``(message, map label)``: the index tile of the inner read has no tile-op lowering."""
+    (``psic[nl[igk[i]]]``), as ``(message, map)``: the index tile of the inner read has no tile-op lowering."""
     for access in tile_body_accesses(sdfg, widths):
         for d, kind in enumerate(access.kinds()):
             if kind != PerDimKind.GATHER:
@@ -399,13 +399,13 @@ def nested_gather_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tu
                     yield (
                         f"{access}: the {kind_of_index} index {read} of dim {d} is itself a gather, which no tile op "
                         f"lowers",
-                        access.entry.map.label,
+                        access.entry.map,
                     )
 
 
-def scatter_copy_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
+def scatter_copy_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, Map]]:
     """Every direct copy of an innermost tile map from one array into an indirect element of another
-    (``b[i] -> a[idx[i]]``), as ``(message, map label)``: only the store of a computed tile lowers to a scatter."""
+    (``b[i] -> a[idx[i]]``), as ``(message, map)``: only the store of a computed tile lowers to a scatter."""
     for access in tile_body_accesses(sdfg, widths):
         ends = (access.edge.src, access.edge.dst)
         if (
@@ -413,7 +413,7 @@ def scatter_copy_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tup
             and all(isinstance(end, AccessNode) and not access.sdfg.arrays[end.data].transient for end in ends)
             and PerDimKind.GATHER in access.kinds()
         ):
-            yield f"{access}: a copy into an indirect element, which no tile op stores", access.entry.map.label
+            yield f"{access}: a copy into an indirect element, which no tile op stores", access.entry.map
 
 
 def _reduction_chain_origin(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> MultiConnectorEdge[Memlet] | None:
@@ -524,8 +524,8 @@ def boundary_carries_same_wcr(sd: SDFG, edge: MultiConnectorEdge[Memlet]) -> boo
 
 def nested_sdfg_wcr_violations(
     scope: SDFG | SDFGState, allow_boundary_duplicates: bool = False
-) -> Iterator[tuple[str, tuple[str, ...]]]:
-    """Every unsafe nested-SDFG WCR as ``(message, map labels)``."""
+) -> Iterator[tuple[str, Map | None]]:
+    """Every unsafe nested-SDFG WCR as ``(message, innermost map around it)``."""
     for sd, state in _iter_states(scope):
         if sd.parent_nsdfg_node is None:
             continue
@@ -542,8 +542,7 @@ def nested_sdfg_wcr_violations(
                 f"NSDFG -> MapExit boundary; convert in-place RMW via WCRToAugAssign before tiling)"
             )
             inner = state.entry_node(edge.dst) or state.entry_node(edge.src)
-            maps = (inner.map.label,) if isinstance(inner, MapEntry) else innermost_enclosing_map_label(sd)
-            yield message, maps
+            yield message, inner.map if isinstance(inner, MapEntry) else innermost_enclosing_map(sd)
 
 
 # K-dim pipeline invariants (require widths / K context).

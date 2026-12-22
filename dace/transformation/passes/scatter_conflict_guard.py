@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Runtime guard: abort if a scatter index array has duplicates.
 
 Permissive ``LoopToMap`` lifts an indirect write ``out[idx[i]] = ...`` into a parallel
@@ -259,10 +260,10 @@ def insert_scatter_guard(
               conflict-free; the duplicate-count symbol name
               (``__scatter_guard_check_<count>``) when ``emit_trap=False`` and a guard was
               emitted. Callers in the latter mode dispatch on ``sym > 0``; a ``None`` return
-              there means "no dispatch needed -- proven safe, lift unconditionally".
+              there means "no dispatch needed -- proven safe, lift unconditionally". A guard that
+              already checks the same window at the same point is reused (:func:`placed_guard`).
     :raises ValueError: If ``idx_name`` is not an integer Array in ``sdfg.arrays`` (1-D unless
-        ``index_slice`` is given), or if a guard already exists for it (its
-        ``_scatter_guard_count_`` scalar is present).
+        ``index_slice`` is given).
     """
     region = sdfg if region is None else region
 
@@ -286,18 +287,14 @@ def insert_scatter_guard(
     if index_slice is None and elide_if_injective and scatter_index_is_provably_injective(sdfg, idx_name):
         return None
 
-    count_name = f"{_COUNT_PREFIX}{idx_name}"
-    if count_name in sdfg.arrays:
-        raise ValueError(
-            f"insert_scatter_guard: a guard for '{idx_name}' already exists "
-            f"(scalar '{count_name}' is present). Refusing to emit duplicate guards."
-        )
-
     # Capture the original CFG entry + definer states BEFORE adding the guard states, whose
     # new states would otherwise pollute the source-node set both queries depend on.
     def_states = {
         top_level_block(state, region) for state in _find_definition_states(sdfg, idx_name) & set(region.states())
     }
+    placed = placed_guard(region, idx_name, guard_window(desc, index_slice), def_states, emit_trap)
+    if placed is not None:
+        return None if emit_trap else placed
     def_states = split_definitions_from_readers(region, idx_name, def_states)
     original_start = region.start_block
 
@@ -306,6 +303,58 @@ def insert_scatter_guard(
     )
     _splice_guard_into_cfg(region, idx_name, check_state, trap_state, count_name, trap_sym, def_states, original_start)
     return None if emit_trap else trap_sym
+
+
+def guard_window(desc: data.Array, index_slice: ScatterIndexSlice | None) -> subsets.Range:
+    """The elements of the index array ``desc`` a guard compares: all of it, or the window ``index_slice`` names."""
+    if index_slice is None:
+        return subsets.Range([(0, desc.shape[0] - 1, 1)])
+    ranges = []
+    for d in range(len(desc.shape)):
+        if d == index_slice.dim:
+            end = f"({index_slice.offset}) + (({index_slice.extent}) - 1) * ({index_slice.stride})"
+            ranges.append((index_slice.offset, end, index_slice.stride))
+        else:
+            ranges.append((index_slice.fixed[d], index_slice.fixed[d], 1))
+    return subsets.Range(ranges)
+
+
+def placed_guard(
+    region: SDFG, idx_name: str, window: subsets.Range, def_states: set[ControlFlowBlock], trapping: bool
+) -> str | None:
+    """The count symbol of a guard that already checks ``window`` of ``idx_name`` where a new one would go: in the
+    chain of states behind the last of ``def_states``, or at the start of ``region``. The chain ends at the first block
+    that can hold a scatter, since a guard behind that one binds its count too late for it. With ``trapping``, only a
+    guard that aborts counts."""
+    if def_states:
+        order = list(region.bfs_nodes(region.start_block))
+        after = region.out_edges(max(def_states, key=order.index))
+        block = after[0].dst if len(after) == 1 else None
+    else:
+        block = region.start_block
+    while isinstance(block, SDFGState) and not any(isinstance(n, nodes.NestedSDFG) for n in block.nodes()):
+        after = region.out_edges(block)
+        if len(after) != 1:
+            return None
+        for check in block.nodes():
+            if not isinstance(check, ScatterConflictCheck) or check.rows != 1:
+                continue
+            read = next(iter(block.in_edges_by_connector(check, ScatterConflictCheck.INPUT_CONNECTOR_NAME))).data
+            count = next(iter(block.out_edges_by_connector(check, ScatterConflictCheck.OUTPUT_CONNECTOR_NAME))).data
+            if read.data != idx_name or read.subset != window:
+                continue
+            symbol = next((lhs for lhs, rhs in after[0].data.assignments.items() if rhs == count.data), None)
+            if symbol is not None and not (trapping and not aborts_on(after[0].dst, symbol)):
+                return symbol
+        block = after[0].dst
+    return None
+
+
+def aborts_on(block: ControlFlowBlock, symbol: str) -> bool:
+    """Whether ``block`` is the trap state of the guard that counts into ``symbol``."""
+    return isinstance(block, SDFGState) and any(
+        tutil.is_abort_guard(n) and symbol in n.code.as_string for n in block.nodes()
+    )
 
 
 def split_definitions_from_readers(
@@ -381,17 +430,7 @@ def build_guard_states(
     """
     region = sdfg if region is None else region
     desc = sdfg.arrays[idx_name]
-    if index_slice is None:
-        idx_subset = subsets.Range([(0, desc.shape[0] - 1, 1)])
-    else:
-        ranges = []
-        for d in range(len(desc.shape)):
-            if d == index_slice.dim:
-                end = f"({index_slice.offset}) + (({index_slice.extent}) - 1) * ({index_slice.stride})"
-                ranges.append((index_slice.offset, end, index_slice.stride))
-            else:
-                ranges.append((index_slice.fixed[d], index_slice.fixed[d], 1))
-        idx_subset = subsets.Range(ranges)
+    idx_subset = guard_window(desc, index_slice)
     count_name = sdfg.add_scalar(f"{_COUNT_PREFIX}{idx_name}", dtypes.int64, transient=True, find_new_name=True)[0]
     trap_sym = f"__scatter_guard_check_{count_name}"
     sdfg.add_symbol(trap_sym, dtypes.int64)

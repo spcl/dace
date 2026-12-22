@@ -1,15 +1,18 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Premise kinds: Python ``holds`` agrees with the Lean definitions (``golden.json``), the registry resolves and
 rejects names, and ``assume`` records the facts canonicalization reads."""
 
 import json
 import pathlib
+from unittest import mock
 
 import numpy as np
 import pytest
 
 import dace
 from dace import premises, symbolic
+from dace.premises import spec as premise_spec
 
 GOLDEN = json.loads((pathlib.Path(__file__).with_name("golden.json")).read_text())
 
@@ -112,6 +115,49 @@ def test_assume_records_the_facts_canonicalization_reads():
     )
 
 
+def test_bounded_checks_bounds_that_name_an_input():
+    premise = premises.use("bounded", "a", low=0, high="N-1")
+    assert premise.holds({"a": np.array([0, 3]), "N": 4})
+    assert not premise.holds({"a": np.array([0, 3]), "N": 3})
+
+
+def test_every_builtin_states_its_sentence():
+    required = {"low": 0, "high": "N - 1", "expr": "K < N"}
+    for name in premises.Builtin:
+        spec = premises.lookup(name.value)
+        count = len(spec.roles) if spec.subject is premises.Subject.ARRAYS else 1
+        args = {key: required[key] for key, default in spec.params.items() if default is None}
+        premise = premises.use(name.value, *("abc"[:count]), **args)
+        assert "{" not in premise.prompt(), name
+        with pytest.raises(premises.PremiseViolation, match=f"premise {name.value} of"):
+            with mock.patch.object(premises.PremiseUse, "holds", autospec=True, return_value=False):
+                premises.check([premise], {})
+
+
+@pytest.mark.parametrize("entry", [{"injective": {}, "nonnegative": {}}, {}])
+def test_an_entry_names_exactly_one_kind(entry):
+    with pytest.raises(ValueError, match="exactly one kind"):
+        premises.parse({"a": [entry]})
+
+
+@pytest.mark.parametrize("kind, args", [("small", {}), ("relation", {"expr": "n < 4"})])
+def test_a_symbol_premise_on_a_scalar_argument_asks_for_a_symbol(kind, args):
+    sdfg = dace.SDFG("scalar_premise")
+    sdfg.add_scalar("n", dace.int32)
+    with pytest.raises(ValueError, match="dace.symbol"):
+        premises.assume([premises.use(kind, "n", **args)], sdfg)
+
+
+def test_a_failing_plugin_is_reported_every_time():
+    point = mock.Mock()
+    point.load.side_effect = ImportError("broken plugin")
+    with mock.patch.object(premise_spec, "PLUGINS_LOADED", False):
+        with mock.patch.object(premise_spec, "entry_points", autospec=True, return_value=[point]):
+            for attempt in range(2):
+                with pytest.raises(ImportError, match="broken plugin"):
+                    premises.registered()
+
+
 N = dace.symbol("N")
 K = dace.symbol("K")
 
@@ -143,6 +189,13 @@ if __name__ == "__main__":
     test_relations_parse_and_check("K << N", {"K": 3, "N": 64}, True)
     test_relations_parse_and_check("K << N", {"K": 3, "N": 63}, False)
     test_arguments_and_subjects_are_validated()
+    test_bounded_checks_bounds_that_name_an_input()
+    test_every_builtin_states_its_sentence()
+    test_an_entry_names_exactly_one_kind({"injective": {}, "nonnegative": {}})
+    test_an_entry_names_exactly_one_kind({})
+    test_a_symbol_premise_on_a_scalar_argument_asks_for_a_symbol("small", {})
+    test_a_symbol_premise_on_a_scalar_argument_asks_for_a_symbol("relation", {"expr": "n < 4"})
+    test_a_failing_plugin_is_reported_every_time()
     test_shaping_makes_or_breaks_a_premise()
     test_assume_records_the_facts_canonicalization_reads()
     test_a_program_assumes_its_premises()

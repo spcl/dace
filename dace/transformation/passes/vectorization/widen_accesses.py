@@ -19,7 +19,7 @@ from dace import properties, subsets, symbolic
 from dace.memlet import Memlet
 from dace.sdfg import SDFG
 from dace.sdfg.graph import Edge, MultiConnectorEdge
-from dace.sdfg.nodes import AccessNode, NestedSDFG, Tasklet
+from dace.sdfg.nodes import AccessNode, Map, NestedSDFG, Tasklet
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, SDFGState
 from dace.subsets import as_range
@@ -60,9 +60,9 @@ from dace.transformation.passes.vectorization.utils.tile_access import (
 )
 
 
-def lane_varying_guard_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
+def lane_varying_guard_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, Map]]:
     """Every ``ConditionalBlock`` of an innermost tile map's body whose guard reads data that varies per lane, as
-    ``(message, map label)``: branch lowering left it, so widening would turn the guard into a lane buffer that a scalar
+    ``(message, map)``: branch lowering left it, so widening would turn the guard into a lane buffer that a scalar
     ``if`` decides once for all lanes. A guard on the map parameters alone is not data and stays for the mask."""
     analysis = WidenAccesses(widths)
     for owner, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
@@ -102,7 +102,7 @@ def lane_varying_guard_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterat
                         yield (
                             f"{block.sdfg.name}.{block.label}: a lane-varying guard over ``{varying[0]}`` survived "
                             f"branch lowering -- widened, one scalar ``if`` would decide it for every lane",
-                            entry.map.label,
+                            entry.map,
                         )
 
 

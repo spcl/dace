@@ -1873,6 +1873,8 @@ def isolate_inner_map(st: SDFGState, me: nodes.MapEntry, ns: nodes.NestedSDFG, c
 
     subgraph = st.scope_subgraph(me, include_entry=True, include_exit=True)
     wrapper = nest_state_subgraph(st.sdfg, st, subgraph, name=f"{me.map.label}_guard_scope")
+    # Nesting names whole containers; an iteration of the enclosing map must keep saying which elements it owns
+    propagate_memlets_nested_sdfg(st.sdfg, st, wrapper)
 
     # Lift guard definitions into wrapper CFG so the condition is not left body-defined.
     inner_ns = next(
