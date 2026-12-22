@@ -152,7 +152,8 @@ def arm_kernels(sdfg: dace.SDFG) -> list[tuple[str | None, int]]:
 def kernel_entries_of(region: ControlFlowRegion) -> list[nodes.MapEntry]:
     return [
         n
-        for state in region.all_states()
+        for state in region.all_control_flow_blocks()
+        if isinstance(state, dace.SDFGState)
         for n in state.nodes()
         if isinstance(n, nodes.MapEntry) and n.map.schedule == dtypes.ScheduleType.GPU_Device
     ]
@@ -163,7 +164,7 @@ def kernel_entries_of(region: ControlFlowRegion) -> list[nodes.MapEntry]:
 @pytest.mark.parametrize("strides", [["1", "N"], ["1", "S"]])
 def test_a_coalesced_row_sum_is_versioned_on_its_thread_count(strides: list[str]):
     sdfg = row_sums_sdfg(strides)
-    assert arm_kernels(sdfg) == [("(N) >= 16384", 1), (None, 2)]
+    assert arm_kernels(sdfg) == [("(N >= 16384)", 1), (None, 2)]
     assert FissionImperfectKernels().apply_pass(sdfg, {}) is None
     assert len(arm_kernels(sdfg)) == 2
 

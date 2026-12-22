@@ -29,6 +29,7 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, dtypes, properties, symbolic
+from dace.properties import CodeBlock
 from dace.sdfg import nodes, propagation
 from dace.sdfg.state import ConditionalBlock, SDFGState
 from dace.sdfg.utils import data_in_edges
@@ -155,11 +156,12 @@ def stays_by_coalescing(state: SDFGState, entry: nodes.MapEntry) -> bool:
 
 def proven_by_a_branch(state: SDFGState, condition: str) -> bool:
     """Whether ``state`` sits in an arm of a conditional that tests ``condition``."""
+    spelled = CodeBlock(condition).as_string  # as a branch stores it
     region = state.parent_graph
     while not isinstance(region, SDFG):
         parent = region.parent_graph
         if isinstance(parent, ConditionalBlock) and any(
-            branch is region and test is not None and test.as_string == condition for test, branch in parent.branches
+            branch is region and test is not None and test.as_string == spelled for test, branch in parent.branches
         ):
             return True
         region = parent
