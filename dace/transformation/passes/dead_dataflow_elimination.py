@@ -257,8 +257,11 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         # * Dead tasklets may not contain any callbacks
         # * Library nodes being dead depend on configuration (and side-effects)
 
-        # Check that all successors are dead
-        if any(succ not in dead_nodes for succ in state.successors(node)):
+        # Check that all successors are dead. An empty memlet to a scope exit only marks the end of the scope
+        if any(
+            e.dst not in dead_nodes and not (isinstance(e.dst, nodes.ExitNode) and e.data.is_empty())
+            for e in state.out_edges(node)
+        ):
             return False
 
         # Determine on a case-by-case basis
@@ -267,8 +270,8 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
             if self.skip_library_nodes:
                 return False
             return not node.has_side_effects(sdfg)
-        elif isinstance(node, nodes.Tasklet):
-            # If a tasklet has any callbacks, mark as "live" due to potential side effects
+        elif isinstance(node, nodes.CodeNode):
+            # If a tasklet or nested SDFG has any callbacks, mark as "live" due to potential side effects
             return not node.has_side_effects(sdfg)
 
         elif isinstance(node, nodes.AccessNode):
