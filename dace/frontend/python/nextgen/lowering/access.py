@@ -27,10 +27,7 @@ from dace.frontend.python.nextgen.semantics.indexing import (
     whole_container_plan,
 )
 from dace.memlet import Memlet
-from dace.properties import CodeBlock
-from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.sdfg import InterstateEdge
 
 
 @dataclass
@@ -456,12 +453,7 @@ def _index_symbol(read: ast.expr, node: ast.AST, state: LoweringState) -> str:
     # A structure member arrives as a dotted repository path, which is not a
     # legal symbol name.
     symbol_name = state.context.fresh_name(f"__idx_{access.container.lstrip('_').replace('.', '_')}_")
-    state.context.symbols[symbol_name] = symbolic.symbol(symbol_name, dtype)
-    state.emitter.emit(
-        tn.AssignNode(
-            name=symbol_name, value=CodeBlock(expression), edge=InterstateEdge(assignments={symbol_name: expression})
-        )
-    )
+    state.emitter.define_symbol(symbol_name, expression, dtype)
     state.record_index_symbol(expression, symbol_name, (access.container,))
     return symbol_name
 
@@ -1064,10 +1056,8 @@ def lower_indirect_write(
     out_memlet = Memlet(data=base_access.container, subset=write_subset, wcr=wcr)
     out_memlet.volume = 1
     out_memlet.dynamic = True
-    out_memlets = {"__arr": out_memlet}
-    line = getattr(statement, "lineno", 0)
-    tasklet = nodes.Tasklet(f"indirect_write_{line}", set(in_memlets), {"__arr"}, f"{index_code} = {code}")
-    state.emitter.emit(tn.TaskletNode(node=tasklet, in_memlets=in_memlets, out_memlets=out_memlets))
+    label = f"indirect_write_{getattr(statement, 'lineno', 0)}"
+    state.emitter.emit_tasklet(label, f"{index_code} = {code}", in_memlets, {"__arr": out_memlet})
     return True
 
 

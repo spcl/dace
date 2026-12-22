@@ -575,13 +575,11 @@ def lower_explicit_consume(statement: ExplicitConsume, state: LoweringState) -> 
             element_descriptor = data.Scalar(stream_access.descriptor.dtype)
             element_container = state.context.add_container(statement.element, element_descriptor)
             state.context.bind(statement.element, element_container)
-            pop = nodes.Tasklet(f"{statement.label}_pop", {"__stream"}, {"__out"}, "__out = __stream")
-            state.emitter.emit(
-                tn.TaskletNode(
-                    node=pop,
-                    in_memlets={"__stream": copy.deepcopy(element_memlet)},
-                    out_memlets={"__out": Memlet(data=element_container, subset="0")},
-                )
+            state.emitter.emit_tasklet(
+                f"{statement.label}_pop",
+                "__out = __stream",
+                {"__stream": copy.deepcopy(element_memlet)},
+                {"__out": Memlet(data=element_container, subset="0")},
             )
             state.lower_body(statement.statements)
         else:

@@ -26,7 +26,6 @@ from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.inference import broadcast_shapes
 from dace.frontend.python.replacements.utils import sym_type
 from dace.memlet import Memlet
-from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
@@ -353,23 +352,16 @@ def emit_elementwise(
 
     if not iterating:
         # Scalar result: single tasklet
-        tasklet = nodes.Tasklet(
-            f"assign_{line}", {connector for connector, _ in operands}, {"__out"}, f"__out = {code}"
-        )
         in_memlets = {connector: Memlet(data=access.container, subset=access.subset) for connector, access in operands}
         out_memlets = {"__out": Memlet(data=target.container, subset=target.subset, wcr=wcr)}
-        state.emitter.emit(tn.TaskletNode(node=tasklet, in_memlets=in_memlets, out_memlets=out_memlets))
+        state.emitter.emit_tasklet(f"assign_{line}", f"__out = {code}", in_memlets, out_memlets)
         return
 
     # Array result: elementwise map over the dimensions that actually iterate
     operands = [(connector, _staged_scalar(access, statement, state)) for connector, access in operands]
     if wcr is None:
         operands = [(connector, overlap.read_before_write(access, target, state)) for connector, access in operands]
-    map_range = subsets.Range([(0, size - 1, 1) for _, size in iterating])
-    map_label = state.context.fresh_map_label(line)
-    map_node = nodes.MapEntry(nodes.Map(map_label, [param for param, _ in iterating], map_range))
-    tasklet = nodes.Tasklet(f"assign_{line}", {connector for connector, _ in operands}, {"__out"}, f"__out = {code}")
-
+    ranges = {param: (0, size - 1, 1) for param, size in iterating}
     in_memlets = {}
     for connector, access in operands:
         if access.indirect or access.is_scalar_access:
@@ -377,6 +369,11 @@ def emit_elementwise(
         else:
             in_memlets[connector] = Memlet(data=access.container, subset=indexed_subset(access, params, result_shape))
     out_memlets = {"__out": Memlet(data=target.container, subset=indexed_subset(target, params, result_shape), wcr=wcr)}
-
-    with state.emitter.scope(tn.MapScope(node=map_node, children=[])):
-        state.emitter.emit(tn.TaskletNode(node=tasklet, in_memlets=in_memlets, out_memlets=out_memlets))
+    state.emitter.emit_mapped_tasklet(
+        f"assign_{line}",
+        ranges,
+        f"__out = {code}",
+        in_memlets,
+        out_memlets,
+        map_label=state.context.fresh_map_label(line),
+    )

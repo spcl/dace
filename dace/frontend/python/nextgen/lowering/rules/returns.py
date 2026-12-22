@@ -345,12 +345,6 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
         descriptor = data.Scalar(dtype) if transient else data.Array(dtype, [1])
         return_name = _add_return_container(return_name, descriptor, state)
     expression = astutils.unparse(resolve_symbol_names(value, state))
-    tasklet = nodes.Tasklet(f"return_{statement.lineno}", set(), {"__out"}, f"__out = {expression}")
-    state.emitter.emit(
-        tn.TaskletNode(
-            node=tasklet,
-            in_memlets={},
-            out_memlets={"__out": Memlet(data=return_name, subset=subsets.Range([(0, 0, 1)]))},
-        )
-    )
+    target = Memlet(data=return_name, subset=subsets.Range([(0, 0, 1)]))
+    state.emitter.emit_tasklet(f"return_{statement.lineno}", f"__out = {expression}", {}, {"__out": target})
     return return_name

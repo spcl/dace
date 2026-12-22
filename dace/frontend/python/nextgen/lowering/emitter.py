@@ -10,16 +10,18 @@ specified :class:`PythonCallbackNode`. Attempting to emit anything else is an
 immediate frontend bug, not a runtime warning.
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from typing import Any
 
-from dace import dtypes
+from dace import dtypes, subsets, symbolic
 from dace.frontend.python.nextgen.common import TreeVerificationError
 from dace.frontend.python.preprocessing import ModuloConverter
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.sdfg.sdfg import InterstateEdge
 
 #: Schedule tree node types the frontend is allowed to produce.
 FRONTEND_LEGAL_NODES: frozenset[type[tn.ScheduleTreeNode]] = frozenset(
@@ -140,6 +142,62 @@ class TreeEmitter:
             yield scope_node
         finally:
             self._scope_stack.pop()
+
+    def emit_tasklet(
+        self, label: str, code: str, in_memlets: dict[str, Memlet], out_memlets: dict[str, Memlet]
+    ) -> tn.ScheduleTreeNode:
+        """Emits a tasklet whose connectors are the keys of the given memlets."""
+        tasklet = nodes.Tasklet(label, set(in_memlets), set(out_memlets), code)
+        return self.emit(tn.TaskletNode(node=tasklet, in_memlets=in_memlets, out_memlets=out_memlets))
+
+    def emit_mapped_tasklet(
+        self,
+        label: str,
+        ranges: Mapping[str, tuple[Any, Any, Any]],
+        code: str,
+        in_memlets: dict[str, Memlet],
+        out_memlets: dict[str, Memlet],
+        map_label: str | None = None,
+    ) -> None:
+        """
+        Emits a map that contains one tasklet.
+
+        :param label: The name of the tasklet.
+        :param ranges: The range of each map parameter.
+        :param code: The code of the tasklet.
+        :param in_memlets: The input memlets of the tasklet by connector.
+        :param out_memlets: The output memlets of the tasklet by connector.
+        :param map_label: The name of the map, which is the name of the tasklet by default.
+        """
+        map_ = nodes.Map(map_label or label, list(ranges), subsets.Range(list(ranges.values())))
+        with self.scope(tn.MapScope(node=nodes.MapEntry(map_), children=[])):
+            self.emit_tasklet(label, code, in_memlets, out_memlets)
+
+    def emit_view(self, target: str, source: str, memlet: Memlet | None = None) -> None:
+        """
+        Emits a view.
+
+        :param target: The name of the view.
+        :param source: The name of the container that it refers to.
+        :param memlet: The part of the container that it refers to, or None for all of it.
+        """
+        source_descriptor, view_descriptor = self.root.containers[source], self.root.containers[target]
+        if memlet is None:
+            memlet = Memlet.from_array(source, source_descriptor)
+        self.emit(tn.ViewNode(target, source, memlet, src_desc=source_descriptor, view_desc=view_descriptor))
+
+    def define_symbol(self, name: str, expression: str, dtype: dtypes.typeclass | None = None) -> None:
+        """
+        Assigns a symbol, which can be used in shapes and ranges, from an expression that is evaluated at this point.
+
+        :param name: The name of the symbol.
+        :param expression: The expression, which can read containers.
+        :param dtype: The type of the symbol, or None if the program already contains it.
+        """
+        if dtype is not None:
+            self.root.symbols[name] = symbolic.symbol(name, dtype)
+        edge = InterstateEdge(assignments={name: expression})
+        self.emit(tn.AssignNode(name=name, value=CodeBlock(expression), edge=edge))
 
     def checkpoint(self) -> int:
         """A rollback mark for the current scope (see :meth:`rollback`)."""

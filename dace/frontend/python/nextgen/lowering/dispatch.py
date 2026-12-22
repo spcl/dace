@@ -76,9 +76,7 @@ from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, i
 from dace.frontend.python.nextgen.semantics.inference import Inferred
 from dace.frontend.python.nextgen.semantics.values import value_expression
 from dace.memlet import Memlet
-from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.sdfg import InterstateEdge
 
 #: Builtin functions over SCALAR operands that are elementwise ufuncs, mapped
 #: to the ufunc implementing them, with the argument count that form takes.
@@ -627,17 +625,12 @@ def _promote_scalar_arguments(call: ast.Call, state: LoweringState) -> Inferred 
         symbol_name = state.reusable_index_symbol(read)
         if symbol_name is None:
             symbol_name = state.context.fresh_name(f"__sym_{name.lstrip('_')}_")
-            state.context.symbols[symbol_name] = symbolic.symbol(symbol_name, access.descriptor.dtype)
             # Its value is read out of a container while the program runs, so a
             # container sized by it cannot cross the program boundary -- see
             # ``rules.returns._reject_deferred_size``, which reports the
             # description rather than the generated symbol name.
             state.context.deferred_symbols[symbol_name] = f'the value of "{state.context.describe_expression(read)}"'
-            state.emitter.emit(
-                tn.AssignNode(
-                    name=symbol_name, value=CodeBlock(read), edge=InterstateEdge(assignments={symbol_name: read})
-                )
-            )
+            state.emitter.define_symbol(symbol_name, read, access.descriptor.dtype)
             state.record_index_symbol(read, symbol_name, (access.container,))
             defined.append((read, symbol_name))
         state.promoted_scalars.append((name, state.context.bindings.get(name)))

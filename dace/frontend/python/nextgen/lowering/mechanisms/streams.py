@@ -19,11 +19,10 @@ produces for ``b >> ostream(-1)``.
 
 import ast
 
-from dace import data, dtypes, nodes, subsets, symbolic
+from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python.nextgen.lowering.access import resolve_access
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.memlet import Memlet
-from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
 def access_statement(statement: ast.Expr, state: LoweringState) -> ast.stmt | None:
@@ -82,13 +81,7 @@ def lower_stream_push(call: ast.Call, statement: ast.stmt, state: LoweringState)
         return False
 
     line = getattr(statement, "lineno", 0)
-    tasklet = nodes.Tasklet(f"push_{line}", {"__inp"}, {"__out"}, "__out = __inp")
+    in_memlet = Memlet(data=value.container, subset=value.subset)
     out_memlet = Memlet(data=receiver.container, subset=subsets.Range.from_array(receiver.descriptor), dynamic=True)
-    state.emitter.emit(
-        tn.TaskletNode(
-            node=tasklet,
-            in_memlets={"__inp": Memlet(data=value.container, subset=value.subset)},
-            out_memlets={"__out": out_memlet},
-        )
-    )
+    state.emitter.emit_tasklet(f"push_{line}", "__out = __inp", {"__inp": in_memlet}, {"__out": out_memlet})
     return True

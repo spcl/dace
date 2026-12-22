@@ -35,9 +35,7 @@ from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_
 from dace.frontend.python.nextgen.lowering.rules.returns import always_returns
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.memlet import Memlet
-from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.sdfg import InterstateEdge
 from dace.utils import find_new_name, prod
 
 
@@ -176,23 +174,9 @@ def lower_nested_call(
             assignment = source_container
         else:
             assignment = f"{source_container}[0]"
-        state.emitter.emit(
-            tn.AssignNode(
-                name=symbol_name,
-                value=CodeBlock(assignment),
-                edge=InterstateEdge(assignments={symbol_name: assignment}),
-            )
-        )
-    for view_container, source_container, source_descriptor, view_descriptor in pending_views:
-        state.emitter.emit(
-            tn.ViewNode(
-                target=view_container,
-                source=source_container,
-                memlet=Memlet(data=source_container, subset=subsets.Range.from_array(source_descriptor)),
-                src_desc=source_descriptor,
-                view_desc=view_descriptor,
-            )
-        )
+        state.emitter.define_symbol(symbol_name, assignment)
+    for view_container, source_container in pending_views:
+        state.emitter.emit_view(view_container, source_container)
 
     return_prefix = state.context.fresh_name(f"__call_{callee.name}_ret")
     scope = tn.FunctionCallScope(
@@ -237,7 +221,7 @@ def _annotated_return_dtype(callee: Any) -> dtypes.typeclass | None:
 
 def _prepare_callee(
     call: ast.Call, callee: Any, state: LoweringState
-) -> tuple[list[ast.stmt], dict[str, str], dict[str, Any], dict[str, str], list[tuple[str, str, data.Data, data.Data]]]:
+) -> tuple[list[ast.stmt], dict[str, str], dict[str, Any], dict[str, str], list[tuple[str, str]]]:
     """
     Map call arguments to callee parameters, then fetch (or produce) the
     callee's preprocessed and canonicalized parse through the per-program
@@ -258,7 +242,7 @@ def _prepare_callee(
              lowering mutates it, parameter-to-container bindings, resolved
              callee globals, argument label mapping, a list of pending
              argument-reinterpretation views as (view container, source
-             container, source descriptor, view descriptor) tuples, and a list
+             container) tuples, and a list
              of pending symbol definitions as (symbol name, source container)
              pairs — see ``_map_symbol_keywords``).
     """
@@ -452,7 +436,7 @@ def _map_arguments(
     dict[str, str],
     set,
     tuple,
-    list[tuple[str, str, data.Data, data.Data]],
+    list[tuple[str, str]],
     list[tuple[str, str]],
     preprocessing.LocalNames,
 ]:
@@ -509,7 +493,7 @@ def _map_arguments(
     argtypes: dict[str, data.Data] = {}
     parameter_bindings: dict[str, str] = {}
     argument_labels: dict[str, str] = {}
-    pending_views: list[tuple[str, str, data.Data, data.Data]] = []
+    pending_views: list[tuple[str, str]] = []
     specialization = []
     shape_symbols: dict[str, Any] = {}
     for parameter in parameter_names:
@@ -542,7 +526,7 @@ def _map_arguments(
             )
             if view_descriptor is not None:
                 view_container = state.context.add_container(f"{container}_view", view_descriptor)
-                pending_views.append((view_container, container, caller_descriptor, view_descriptor))
+                pending_views.append((view_container, container))
                 container = view_container
                 argtypes[parameter] = view_descriptor
             else:

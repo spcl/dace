@@ -74,8 +74,6 @@ from dace.frontend.python.nextgen.lowering.mechanisms.conflict import WCR_OPERAT
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import SOURCE, IndexPlan, build_plan
 from dace.memlet import Memlet
-from dace.properties import CodeBlock
-from dace.sdfg import InterstateEdge, nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
@@ -263,24 +261,14 @@ def emit_gather(target: DataAccess, access: AdvancedIndex, statement: ast.stmt, 
     target container."""
     line = getattr(statement, "lineno", 0)
     connectors = [f"__inp{i}" for i in range(len(access.index_memlets))]
+    label = f"advanced_index_{line}"
     code = f"__out = __arr[{', '.join(index_expressions(access))}]"
 
     in_memlets = {"__arr": Memlet(data=access.container, subset=access.base_subset, volume=1)}
     in_memlets.update(zip(connectors, access.index_memlets))
 
-    parameters = list(access.map_ranges)
-    map_node = nodes.MapEntry(
-        nodes.Map(
-            f"advanced_index_{line}",
-            parameters,
-            subsets.Range([access.map_ranges[parameter] for parameter in parameters]),
-        )
-    )
-    tasklet = nodes.Tasklet(f"advanced_index_{line}", set(in_memlets), {"__out"}, code)
     out_memlet = Memlet(data=target.container, subset=_target_subset(target, access), volume=1)
-
-    with state.emitter.scope(tn.MapScope(node=map_node, children=[])):
-        state.emitter.emit(tn.TaskletNode(node=tasklet, in_memlets=in_memlets, out_memlets={"__out": out_memlet}))
+    state.emitter.emit_mapped_tasklet(label, access.map_ranges, code, in_memlets, {"__out": out_memlet})
 
 
 def emit_scatter(
@@ -316,18 +304,8 @@ def emit_scatter(
     out_memlets = {"__arr": Memlet(data=access.container, subset=access.base_subset, volume=1, wcr=wcr)}
     tasklet_code = f"__arr[{', '.join(index_expressions(access))}] = {code}"
 
-    parameters = list(access.map_ranges)
-    map_node = nodes.MapEntry(
-        nodes.Map(
-            f"advanced_scatter_{line}",
-            parameters,
-            subsets.Range([access.map_ranges[parameter] for parameter in parameters]),
-        )
-    )
-    tasklet = nodes.Tasklet(f"advanced_scatter_{line}", set(in_memlets), set(out_memlets), tasklet_code)
-
-    with state.emitter.scope(tn.MapScope(node=map_node, children=[])):
-        state.emitter.emit(tn.TaskletNode(node=tasklet, in_memlets=in_memlets, out_memlets=out_memlets))
+    label = f"advanced_scatter_{line}"
+    state.emitter.emit_mapped_tasklet(label, access.map_ranges, tasklet_code, in_memlets, out_memlets)
 
 
 def emit_masked_write(
@@ -395,21 +373,13 @@ def emit_masked_write(
     operator = getattr(statement, "augmented_op", None)
     symbol = WCR_OPERATORS.get(type(operator)) if operator is not None else None
     updated = f"__in {symbol} ({code})" if symbol is not None else f"({code})"
-    tasklet = nodes.Tasklet(
-        f"masked_write_{line}", set(in_memlets), {"__out"}, f"__out = {updated} if __mask else __in"
+    state.emitter.emit_mapped_tasklet(
+        f"masked_write_{line}",
+        {parameter: (0, size - 1, 1) for parameter, size in zip(parameters, target_shape)},
+        f"__out = {updated} if __mask else __in",
+        in_memlets,
+        {"__out": Memlet(data=container, subset=element, volume=1)},
     )
-
-    map_node = nodes.MapEntry(
-        nodes.Map(f"masked_write_{line}", parameters, subsets.Range([(0, size - 1, 1) for size in target_shape]))
-    )
-    with state.emitter.scope(tn.MapScope(node=map_node, children=[])):
-        state.emitter.emit(
-            tn.TaskletNode(
-                node=tasklet,
-                in_memlets=in_memlets,
-                out_memlets={"__out": Memlet(data=container, subset=element, volume=1)},
-            )
-        )
 
 
 def substitute_masked_operands(value: ast.expr, state: LoweringState):
@@ -531,51 +501,25 @@ def emit_boolean_gather(
     # back to the expression the user wrote.
     count_description = f'the number of elements "{state.context.describe_expression(mask_container)}" selects'
 
+    base = DataAccess(base_container, base_region, base_descriptor)
+    mask = DataAccess(mask_container, mask_region, state.context.containers[mask_container])
+
     if strategy == "exact":
-        _emit_boolean_count(
-            base_container, mask_container, nnz_container, base_region, mask_region, source_size, line, state
-        )
+        _emit_boolean_filter(f"boolean_count_{line}", base, mask, state, count=nnz_container)
         count_symbol = _resolve_symbol_from_scalar(nnz_container, f"nnz{line}", count_description, state)
         result_container = state.context.add_container(target_name, data.Array(dtype, [count_symbol]))
-        _emit_boolean_compact(
-            base_container,
-            mask_container,
-            result_container,
-            base_region,
-            mask_region,
-            source_size,
-            count_symbol,
-            line,
-            state,
-        )
+        _emit_boolean_filter(f"boolean_compact_{line}", base, mask, state, selected=(result_container, count_symbol))
     else:
         buf_container = state.context.add_container(f"__buf_{line}", data.Array(dtype, [source_size]), transient=True)
-        _emit_boolean_count_and_fill(
-            base_container,
-            mask_container,
-            buf_container,
-            nnz_container,
-            base_region,
-            mask_region,
-            source_size,
-            line,
-            state,
+        _emit_boolean_filter(
+            f"boolean_filter_{line}", base, mask, state, selected=(buf_container, source_size), count=nnz_container
         )
         count_symbol = _resolve_symbol_from_scalar(nnz_container, f"nnz{line}", count_description, state)
         result_container = state.context.add_container(
             target_name, data.ArrayView(dtype, [count_symbol]), transient=True
         )
-        view_descriptor = state.context.containers[result_container]
-        buf_descriptor = state.context.containers[buf_container]
-        state.emitter.emit(
-            tn.ViewNode(
-                target=result_container,
-                source=buf_container,
-                memlet=Memlet(data=buf_container, subset=subsets.Range([(0, count_symbol - 1, 1)])),
-                src_desc=buf_descriptor,
-                view_desc=view_descriptor,
-            )
-        )
+        memlet = Memlet(data=buf_container, subset=subsets.Range([(0, count_symbol - 1, 1)]))
+        state.emitter.emit_view(result_container, buf_container, memlet)
 
     descriptor = state.context.containers[result_container]
     return DataAccess(result_container, subsets.Range.from_array(descriptor), descriptor)
@@ -590,14 +534,8 @@ def _emit_zero_init(container: str, state: LoweringState) -> None:
     happened to already be on the heap (found the hard way, see
     ``tests/sdfg/deferred_symbol_boolean_filter_test.py``'s module docstring).
     """
-    tasklet = nodes.Tasklet("zero_init", set(), {"z"}, "z = 0")
-    state.emitter.emit(
-        tn.TaskletNode(
-            node=tasklet,
-            in_memlets={},
-            out_memlets={"z": Memlet(data=container, subset=subsets.Range([(0, 0, 1)]), volume=1)},
-        )
-    )
+    target = Memlet(data=container, subset=subsets.Range([(0, 0, 1)]), volume=1)
+    state.emitter.emit_tasklet("zero_init", "z = 0", {}, {"z": target})
 
 
 def _resolve_symbol_from_scalar(
@@ -620,16 +558,11 @@ def _resolve_symbol_from_scalar(
     :return: The freshly minted symbol.
     """
     name = state.context.fresh_name(f"__{hint}")
-    symbol = symbolic.symbol(name, dtypes.int64)
-    state.context.symbols[name] = symbol
     # Its value exists only once the program is running, which is what makes a
     # container sized by it unusable across the program boundary.
     state.context.deferred_symbols[name] = description
-    assignment = f"{scalar_container}[0]"
-    state.emitter.emit(
-        tn.AssignNode(name=name, value=CodeBlock(assignment), edge=InterstateEdge(assignments={name: assignment}))
-    )
-    return symbol
+    state.emitter.define_symbol(name, f"{scalar_container}[0]", dtypes.int64)
+    return state.context.symbols[name]
 
 
 def _flat_index_subset(region: subsets.Range, parameter: symbolic.symbol) -> subsets.Range:
@@ -664,129 +597,46 @@ def _flat_index_subset(region: subsets.Range, parameter: symbolic.symbol) -> sub
     return subsets.Range(ranges)
 
 
-def _boolean_filter_map(
-    base_container: str,
-    mask_container: str,
-    base_region: subsets.Range,
-    mask_region: subsets.Range,
-    source_size,
-    name: str,
-):
-    """The shared map header (a flat index ``i`` over ``[0, source_size)``) and
-    its two source-read memlets, for both the count-only and count+fill maps."""
+def _emit_boolean_filter(
+    label: str,
+    base: DataAccess,
+    mask: DataAccess,
+    state: LoweringState,
+    selected: tuple[str, Any] | None = None,
+    count: str | None = None,
+) -> None:
+    """
+    Emits a map over all elements of a mask, which collects the selected elements, counts them, or both.
+
+    :param label: The name of the map.
+    :param base: The region to select elements from.
+    :param mask: The mask, which has as many elements as the region.
+    :param state: The active lowering state.
+    :param selected: The array that receives the selected elements, and its size.
+    :param count: The container that receives the number of selected elements, which must contain zero.
+    """
     parameter = symbolic.symbol("i")
-    # Two distinct subset objects -- SDFG validation rejects two memlets
-    # sharing one (same footgun documented on ``emit_masked_write``'s ``__in``
-    # memlet above).
-    # Underscore-prefixed connector names: a bare ``a``/``m`` collides with a
-    # program parameter of the same name, which SDFG validation rejects.
-    in_memlets = {
-        "__a": Memlet(data=base_container, subset=_flat_index_subset(base_region, parameter), volume=1),
-        "__m": Memlet(data=mask_container, subset=_flat_index_subset(mask_region, parameter), volume=1),
-    }
-    map_node = nodes.MapEntry(nodes.Map(name, ["i"], subsets.Range([(0, source_size - 1, 1)])))
-    return map_node, in_memlets
-
-
-def _emit_boolean_count(
-    base_container: str,
-    mask_container: str,
-    nnz_container: str,
-    base_region: subsets.Range,
-    mask_region: subsets.Range,
-    source_size,
-    line: int,
-    state: LoweringState,
-) -> None:
-    """'exact' strategy, pass 1: a pure count, no per-element writes at all."""
-    map_node, in_memlets = _boolean_filter_map(
-        base_container, mask_container, base_region, mask_region, source_size, f"boolean_count_{line}"
-    )
-    in_memlets = {"__m": in_memlets["__m"]}  # the count doesn't need to read A at all
-    tasklet = nodes.Tasklet(f"boolean_count_{line}", {"__m"}, {"__osz"}, "__osz = 1 if __m else 0")
-    out_memlets = {
-        "__osz": Memlet(
-            data=nnz_container, subset=subsets.Range([(0, 0, 1)]), dynamic=True, volume=0, wcr="lambda x, y: x + y"
-        )
-    }
-    with state.emitter.scope(tn.MapScope(node=map_node, children=[])):
-        state.emitter.emit(tn.TaskletNode(node=tasklet, in_memlets=in_memlets, out_memlets=out_memlets))
-
-
-def _emit_boolean_count_and_fill(
-    base_container: str,
-    mask_container: str,
-    buf_container: str,
-    nnz_container: str,
-    base_region: subsets.Range,
-    mask_region: subsets.Range,
-    source_size,
-    line: int,
-    state: LoweringState,
-) -> None:
-    """'view' strategy: one pass, fused count + compaction push into an
-    upper-bound-sized backing buffer."""
-    dtype = state.context.containers[base_container].dtype
-    stream_container = state.context.add_container(f"__stream_{line}", data.Stream(dtype, 1), transient=True)
-    map_node, in_memlets = _boolean_filter_map(
-        base_container, mask_container, base_region, mask_region, source_size, f"boolean_filter_{line}"
-    )
-    tasklet = nodes.Tasklet(
-        f"boolean_filter_{line}", {"__a", "__m"}, {"__b", "__osz"}, "if __m:\n    __b = __a\n__osz = 1 if __m else 0"
-    )
-    out_memlets = {
-        "__b": Memlet(data=stream_container, subset=subsets.Range([(0, 0, 1)]), dynamic=True, volume=0),
-        "__osz": Memlet(
-            data=nnz_container, subset=subsets.Range([(0, 0, 1)]), dynamic=True, volume=0, wcr="lambda x, y: x + y"
-        ),
-    }
-    with state.emitter.scope(tn.MapScope(node=map_node, children=[])):
-        state.emitter.emit(tn.TaskletNode(node=tasklet, in_memlets=in_memlets, out_memlets=out_memlets))
-    state.emitter.emit(
-        tn.CopyNode(
-            target=buf_container,
-            memlet=Memlet(
-                data=stream_container,
-                subset=subsets.Range([(0, 0, 1)]),
-                other_subset=subsets.Range([(0, source_size - 1, 1)]),
-            ),
-        )
-    )
-
-
-def _emit_boolean_compact(
-    base_container: str,
-    mask_container: str,
-    result_container: str,
-    base_region: subsets.Range,
-    mask_region: subsets.Range,
-    source_size,
-    count_symbol: symbolic.symbol,
-    line: int,
-    state: LoweringState,
-) -> None:
-    """'exact' strategy, pass 2: compact directly into the exactly-sized
-    result array (its stream never needs to hold more than ``count_symbol``
-    elements, since that many is exactly how many the mask selects)."""
-    dtype = state.context.containers[base_container].dtype
-    stream_container = state.context.add_container(f"__stream_{line}", data.Stream(dtype, 1), transient=True)
-    map_node, in_memlets = _boolean_filter_map(
-        base_container, mask_container, base_region, mask_region, source_size, f"boolean_compact_{line}"
-    )
-    tasklet = nodes.Tasklet(f"boolean_compact_{line}", {"__a", "__m"}, {"__b"}, "if __m:\n    __b = __a")
-    out_memlets = {"__b": Memlet(data=stream_container, subset=subsets.Range([(0, 0, 1)]), dynamic=True, volume=0)}
-    with state.emitter.scope(tn.MapScope(node=map_node, children=[])):
-        state.emitter.emit(tn.TaskletNode(node=tasklet, in_memlets=in_memlets, out_memlets=out_memlets))
-    state.emitter.emit(
-        tn.CopyNode(
-            target=result_container,
-            memlet=Memlet(
-                data=stream_container,
-                subset=subsets.Range([(0, 0, 1)]),
-                other_subset=subsets.Range([(0, count_symbol - 1, 1)]),
-            ),
-        )
-    )
+    element = subsets.Range([(0, 0, 1)])
+    size = data._prod(base.subset.size())
+    # A connector named "a" or "m" could conflict with a parameter of the program
+    in_memlets = {"__m": Memlet(data=mask.container, subset=_flat_index_subset(mask.subset, parameter), volume=1)}
+    out_memlets, code = {}, []
+    if selected is not None:
+        stream_descriptor = data.Stream(base.descriptor.dtype, 1)
+        stream = state.context.add_container(f"__stream_{label}", stream_descriptor, transient=True)
+        in_memlets["__a"] = Memlet(data=base.container, subset=_flat_index_subset(base.subset, parameter), volume=1)
+        out_memlets["__b"] = Memlet(data=stream, subset=element, dynamic=True, volume=0)
+        code.append("if __m:\n    __b = __a")
+    if count is not None:
+        sum_ = "lambda x, y: x + y"
+        out_memlets["__osz"] = Memlet(data=count, subset=copy.deepcopy(element), dynamic=True, volume=0, wcr=sum_)
+        code.append("__osz = 1 if __m else 0")
+    state.emitter.emit_mapped_tasklet(label, {"i": (0, size - 1, 1)}, "\n".join(code), in_memlets, out_memlets)
+    if selected is not None:
+        target, target_size = selected
+        written = subsets.Range([(0, target_size - 1, 1)])
+        memlet = Memlet(data=stream, subset=copy.deepcopy(element), other_subset=written)
+        state.emitter.emit(tn.CopyNode(target=target, memlet=memlet))
 
 
 def _value_subset(operand: DataAccess, access: AdvancedIndex) -> subsets.Range:

@@ -203,7 +203,7 @@ def create_view(name: str, access: DataAccess, state: LoweringState) -> DataAcce
     descriptor = data.ArrayView(access.descriptor.dtype, access.numpy_shape or [1], strides=strides or None)
     container = state.context.add_container(name, descriptor)
     memlet = Memlet(data=access.container, subset=access.subset)
-    _emit_view(container, access.container, memlet, state)
+    state.emitter.emit_view(container, access.container, memlet)
     return DataAccess(container, subsets.Range.from_array(descriptor), descriptor)
 
 
@@ -241,23 +241,9 @@ def create_component_view(value: ast.expr, state: LoweringState) -> DataAccess |
 def _create_whole_view(name: str, source: DataAccess, view: data.ArrayView, state: LoweringState) -> DataAccess:
     """Defines a view of an entire array."""
     container = state.context.add_container(name, view)
-    _emit_view(container, source.container, Memlet(data=source.container, subset=source.subset), state)
+    state.emitter.emit_view(container, source.container, Memlet(data=source.container, subset=source.subset))
     state.context.bind(container, container)
     return DataAccess(container, subsets.Range.from_array(view), view)
-
-
-def _emit_view(container: str, source: str, memlet: Memlet, state: LoweringState) -> None:
-    """Emits the definition of a view."""
-    containers = state.context.containers
-    state.emitter.emit(
-        tn.ViewNode(
-            target=container,
-            source=source,
-            memlet=memlet,
-            src_desc=containers[source],
-            view_desc=containers[container],
-        )
-    )
 
 
 def _create_result_view(name: str, result: ReplacementResult, state: LoweringState) -> str | None:
@@ -266,7 +252,7 @@ def _create_result_view(name: str, result: ReplacementResult, state: LoweringSta
         return None
     ((source, memlet),) = result.views.values()
     container = state.context.add_container(name, copy.deepcopy(result.descriptors[0]))
-    _emit_view(container, source, copy.deepcopy(memlet), state)
+    state.emitter.emit_view(container, source, copy.deepcopy(memlet))
     return container
 
 

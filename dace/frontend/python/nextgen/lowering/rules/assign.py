@@ -59,9 +59,7 @@ from dace.frontend.python.nextgen.semantics.context import Binding
 from dace.frontend.python.nextgen.semantics.inference import Inferred, is_none_literal
 from dace.frontend.python.nextgen.semantics.joins import promoted_scalar_type
 from dace.memlet import Memlet
-from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.sdfg import InterstateEdge
 
 
 def _aliasing_required(statement: ast.stmt) -> bool:
@@ -248,10 +246,7 @@ def _bind_as_null_test(name: str, value: ast.expr, state: LoweringState) -> bool
     operator = "is not" if isinstance(value.ops[0], ast.IsNot) else "is"
     test = f"{binding.container} {operator} None"
     symbol_name = state.context.fresh_name(f"__null_{name.lstrip('_')}_")
-    state.context.symbols[symbol_name] = symbolic.symbol(symbol_name, dtypes.bool_)
-    state.emitter.emit(
-        tn.AssignNode(name=symbol_name, value=CodeBlock(test), edge=InterstateEdge(assignments={symbol_name: test}))
-    )
+    state.emitter.define_symbol(symbol_name, test, dtypes.bool_)
     state.context.bind_symbol(name, dtypes.bool_, symbol_name=symbol_name)
     return True
 
@@ -305,10 +300,7 @@ def _bind_index_symbol(name: str, value: ast.expr, inferred: Inferred, state: Lo
     if read is None:
         return False
     symbol_name = state.context.fresh_name(f"__idx_{name.lstrip('_')}_")
-    state.context.symbols[symbol_name] = symbolic.symbol(symbol_name, access.descriptor.dtype)
-    state.emitter.emit(
-        tn.AssignNode(name=symbol_name, value=CodeBlock(read), edge=InterstateEdge(assignments={symbol_name: read}))
-    )
+    state.emitter.define_symbol(symbol_name, read, access.descriptor.dtype)
     state.context.bind_symbol(name, access.descriptor.dtype, symbol_name=symbol_name)
     return True
 
