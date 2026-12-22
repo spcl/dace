@@ -417,6 +417,20 @@ def test_nounroll():
         assert np.allclose(A, ref)
 
 
+def test_unroll_name_of_keyword():
+    """The name of an argument is not a use of a variable with the same name."""
+
+    @dace.program
+    def program(A: dace.float64[4, 5], result: dace.float64[2]):
+        for axis in dace.unroll(range(2)):
+            result[axis] = np.sum(np.max(A, axis=axis))
+
+    A = np.random.rand(4, 5)
+    result = np.zeros(2)
+    program(A, result)
+    assert np.allclose(result, [A.max(axis=0).sum(), A.max(axis=1).sum()])
+
+
 if __name__ == "__main__":
     test_native_unroll()
     test_dace_unroll()
@@ -438,3 +452,4 @@ if __name__ == "__main__":
     test_arrays_values()
     test_objects()
     test_nounroll()
+    test_unroll_name_of_keyword()

@@ -804,6 +804,8 @@ class ASTFindReplace(ast.NodeTransformer):
             if isinstance(val, ast.AST):
                 # Copied, so that replacing several uses of a name does not share nodes between them
                 new_node = ast.copy_location(copy_tree(val), node)
+                if "ctx" in new_node._fields:
+                    new_node.ctx = node.ctx
             else:
                 # Symbolic expressions as Python (``str`` writes some operators, such as shifts, as function calls)
                 text = symbolic.symstr(val) if isinstance(val, sympy.Basic) else str(val)
@@ -811,17 +813,6 @@ class ASTFindReplace(ast.NodeTransformer):
             self.replace_count += 1
             return new_node
 
-        return self.generic_visit(node)
-
-    def visit_keyword(self, node: ast.keyword):
-        if node.arg in self.trigger_names:
-            raise NameFound(node.arg)
-        if node.arg in self.repldict:
-            val = self.repldict[node.arg]
-            if isinstance(val, ast.AST):
-                val = unparse(val)
-            node.arg = val
-            self.replace_count += 1
         return self.generic_visit(node)
 
 
