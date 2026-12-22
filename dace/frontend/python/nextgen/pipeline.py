@@ -24,7 +24,7 @@ verifies it once at the end of the stage.
 import ast
 from typing import Protocol, runtime_checkable
 
-from dace.frontend.python.nextgen.canonical.cpa import verify_canonical
+from dace.frontend.python.nextgen.canonical.cpa import ExplicitConsume, verify_canonical
 
 
 @runtime_checkable
@@ -88,5 +88,11 @@ class CanonicalizationPipeline:
             if self.debug:
                 ast.fix_missing_locations(tree)
         ast.fix_missing_locations(tree)
+        for node in ast.walk(tree):
+            # The passes do not transform the contents of explicit scopes
+            if isinstance(node, ExplicitConsume) and node.scope_body:
+                body = ast.copy_location(ast.parse(f"def {node.label}(): pass").body[0], node)
+                body.body = node.statements
+                node.statements = self.run(body, context).body
         verify_canonical(tree, filename=context.filename, global_vars=context.global_vars)
         return tree

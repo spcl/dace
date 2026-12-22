@@ -22,7 +22,7 @@ import pytest
 
 import dace
 from dace.frontend.python import nextgen
-from dace.frontend.python.nextgen.common import FrontendError
+from dace.frontend.python.common import DaceSyntaxError
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 M = dace.symbol("M")
@@ -384,7 +384,7 @@ def test_masked_read_lowers_but_cannot_be_returned():
     def program(A: dace.float64[20, 30], mask: dace.bool[20, 30]):
         return A[mask] + 1.0
 
-    with pytest.raises(FrontendError, match="only known while the program runs"):
+    with pytest.raises(DaceSyntaxError, match="only known while the program runs"):
         nextgen.parse_program(program)
 
 
@@ -402,7 +402,7 @@ def test_refusal_names_the_source_expression_not_the_temporary():
     def program(A: dace.float64[20, 30]):
         return A[A > 15]
 
-    with pytest.raises(FrontendError) as raised:
+    with pytest.raises(DaceSyntaxError) as raised:
         nextgen.parse_program(program)
     message = str(raised.value)
     assert 'Cannot return "A[A > 15]"' in message
@@ -413,7 +413,7 @@ def test_refusal_names_the_source_expression_not_the_temporary():
     def nested(A: dace.float64[20, 30]):
         return np.sum(A[A > 15]) + A[A > 15]
 
-    with pytest.raises(FrontendError) as raised:
+    with pytest.raises(DaceSyntaxError) as raised:
         nextgen.parse_program(nested)
     # Two levels of hoisting deep: the outer temporary's recorded expression
     # mentions the inner ones, which resolve in turn.
@@ -436,7 +436,7 @@ def test_refusal_inside_an_inlined_callee_names_the_callee_source():
     def program(A: dace.float64[20, 30]):
         return selector(A)
 
-    with pytest.raises(FrontendError) as raised:
+    with pytest.raises(DaceSyntaxError) as raised:
         nextgen.parse_program(program)
     message = str(raised.value)
     assert 'Cannot return "selector(A)"' in message

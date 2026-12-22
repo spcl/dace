@@ -1291,6 +1291,7 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
             callbacks=callbacks,
             arg_names=[name for name in self.argnames if name in argtypes],
             closure_arrays=closure_arrays,
+            closure=closure,
             debug=debug,
         )
 

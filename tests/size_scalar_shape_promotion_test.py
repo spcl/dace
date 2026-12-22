@@ -147,7 +147,10 @@ def test_a_size_promoted_in_one_branch_is_not_reused_in_a_sibling():
 
 
 def test_every_promotion_is_its_own_symbol():
-    """Two reads of a size are unrelated extents, so combining them is refused at parse time, not aliased."""
+    """
+    Two reads of a size are unrelated extents, so combining them is refused at parse time, not aliased. The new
+    frontend compiles programs that do not return the result, which is correct as the size does not change.
+    """
 
     @dace.program
     def two_creations(n: dace.int64):
@@ -157,6 +160,26 @@ def test_every_promotion_is_its_own_symbol():
     def creation_and_slice(n: dace.int64, psi: dace.float64[N, N]):
         tg = np.zeros((N, n), dtype=np.float64)
         tg[:, :] = psi[:, :n]
+
+    if dace.Config.get_bool("frontend", "use_nextgen"):
+
+        @dace.program
+        def sum_of_two_creations(n: dace.int64, out: dace.float64[1]):
+            out[0] = np.sum(np.ones(n, dtype=np.int64) + np.ones(n, dtype=np.int64))
+
+        @dace.program
+        def sum_of_slice(n: dace.int64, psi: dace.float64[N, N], out: dace.float64[1]):
+            tg = np.zeros((N, n), dtype=np.float64)
+            tg[:, :] = psi[:, :n]
+            out[0] = np.sum(tg)
+
+        out = np.zeros(1)
+        sum_of_two_creations(np.int64(7), out)
+        assert out[0] == 14.0
+        psi = np.arange(25, dtype=np.float64).reshape(5, 5).copy()
+        sum_of_slice(np.int64(3), psi, out)
+        assert out[0] == np.sum(psi[:, :3])
+        return
 
     for program in (two_creations, creation_and_slice):
         with pytest.raises(IndexError, match="broadcast"):
@@ -213,7 +236,12 @@ def test_a_returned_array_sized_by_a_promoted_size_is_refused():
     def returned_by_a_callee(n: dace.int64, out: dace.float64[1]):
         out[0] = np.sum(returned_creation(n))
 
-    for program in (returned_creation, returned_local, returned_by_a_callee):
+    refused = [returned_creation, returned_local, returned_by_a_callee]
+    if dace.Config.get_bool("frontend", "use_nextgen"):  # The caller contains the code of the callee
+        out = np.zeros(1)
+        refused.pop()(np.int64(6), out)
+        assert out[0] == 6.0
+    for program in refused:
         with pytest.raises(DaceSyntaxError, match="Data-dependent shape"):
             program.to_sdfg(simplify=False)
 

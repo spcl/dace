@@ -59,10 +59,25 @@ def assignment_to_components(c: dace.complex128[4]):
     c.imag[:] += 1
 
 
+def index_from_views(k: dace.int64[4, 4], a: dace.float64[8]):
+    """Positions of the elements of views, which generated code reads outside of SDFG states."""
+    part, column = k[1:3, 1:], k[::2, 1]
+    a[: part[0, 1]] = 5
+    a[column[0] : column[1]] += 1
+    a[k.T[1, 1]] += 2
+
+
+def index_from_reshaped_array(k: dace.int64[4, 4], a: dace.float64[8]):
+    reshaped = k.reshape(2, 8)
+    a[: reshaped[0, 3]] = 5
+    a[reshaped[0, 1] : reshaped[1, 0]] += 1
+
+
 _ARGUMENTS = {
     "a": lambda: np.arange(1.0, 9.0),
     "b": lambda: np.arange(1.0, 9.0) * 3,
     "c": lambda: np.arange(4) + 1j,
+    "k": lambda: np.arange(16).reshape(4, 4).copy(),
     "m": lambda: np.arange(32.0).reshape(4, 8).copy(),
     "n": lambda: 5,
 }
@@ -77,6 +92,8 @@ PROGRAMS = [
     length_of_row,
     assignment_to_transpose,
     assignment_to_components,
+    index_from_views,
+    index_from_reshaped_array,
 ]
 
 

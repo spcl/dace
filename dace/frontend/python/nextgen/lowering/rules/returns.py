@@ -20,7 +20,6 @@ import ast
 from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
-from dace.frontend.python.nextgen.common import FrontendError
 from dace.frontend.python.nextgen.lowering import dispatch, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access, resolve_symbol_names
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
@@ -68,7 +67,7 @@ def _reject_deferred_size(shape, value: ast.expr, statement: ast.Return, state: 
     a property of the boundary, not of the producer: the same container is
     fully usable inside the program (``np.sum(A[mask])`` lowers and runs).
 
-    Raised as a hard :class:`FrontendError` rather than an
+    Raised as a hard :class:`DaceSyntaxError` rather than an
     :class:`UnsupportedFeatureError`, deliberately: the usual degradation to a
     Python callback cannot help here either, since the callback would still
     have to write a ``__return`` of a size the caller could not allocate. What
@@ -95,13 +94,13 @@ def _reject_deferred_size(shape, value: ast.expr, statement: ast.Return, state: 
     if not deferred:
         return
     sizes = list(dict.fromkeys(state.context.deferred_symbols[name] or name for name in deferred))
-    raise FrontendError(
-        f'Cannot return "{state.context.describe_expression(value)}": data-dependent-shaped return values are not '
-        f"supported. Its size ({', '.join(sizes)}) is only known while the program runs, and a compiled program's "
-        "caller must allocate the return value before the call. Reduce it inside the program "
-        "(``return np.sum(A[mask])``), or write into a caller-allocated output.",
-        state.context.filename,
+    raise DaceSyntaxError(
+        None,
         statement,
+        f'Cannot return "{state.context.describe_expression(value)}": data-dependent-shaped return values are not '
+        f"supported. Data-dependent shape: its size ({', '.join(sizes)}) is only known while the program runs, and a "
+        "compiled program's caller must allocate the return value before the call. Reduce it inside the program "
+        "(``return np.sum(A[mask])``), or write into a caller-allocated output.",
     )
 
 

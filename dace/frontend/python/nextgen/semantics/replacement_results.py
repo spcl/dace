@@ -9,12 +9,12 @@ whether the call can be lowered at all, by running the implementation on a tempo
 import ast
 import copy
 from collections import ChainMap
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from dace import data
-from dace.frontend.python import nested_call
+from dace.frontend.python import astutils, nested_call
 from dace.frontend.python.common import InvalidProgram
 from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import frontend_nodes
@@ -38,6 +38,8 @@ class ReplacementResult:
     retyped: dict[str, data.Data] = field(default_factory=dict)
     #: The arguments that the replacement writes.
     written: set[str] = field(default_factory=set)
+    #: The SDFGs of functions among the arguments (see ``ReplacementCallNode.callback_graphs``).
+    callback_graphs: list[tuple[SDFG, dict[str, str]]] = field(default_factory=list)
 
     @property
     def is_view(self) -> bool:
@@ -81,11 +83,15 @@ class ResolvedCall:
 class ReplacementResults:
     """Runs replacements on temporary SDFGs, and remembers their results."""
 
-    def __init__(self, containers: Mapping[str, data.Data]) -> None:
+    def __init__(
+        self, containers: Mapping[str, data.Data], parse_function: Callable[..., tuple[SDFG, dict[str, str]]]
+    ) -> None:
         """
         :param containers: The containers of the program.
+        :param parse_function: Creates the SDFG of a function among the arguments.
         """
         self._containers = containers
+        self._parse_function = parse_function
         self._results: dict[tuple, ReplacementResult | None] = {}
         #: The last error of each function that did not support its arguments.
         self.errors: dict[str, Exception] = {}
@@ -104,14 +110,20 @@ class ReplacementResults:
         """
         producers = self._producers(call.data_arguments)
         key = None
-        if not producers and call.receiver_object is None:
+        has_source = any(isinstance(argument, astutils.LambdaSource) for argument in _all_arguments(call))
+        if not producers and call.receiver_object is None and not has_source:
             operands = [(name, repr(descriptors[name].to_json())) for name in sorted(call.data_arguments)]
             constants = repr((call.arguments, sorted(call.keyword_arguments.items())))
             key = (call.qualname, call.ufunc_name, call.ufunc_method, call.receiver, constants, *operands)
             if key in self._results:
-                return self._results[key]
+                result = self._results[key]
+                if result is not None:
+                    _add_callback_graphs(call, result)
+                return result
         try:
-            result = _run(call, producers, ChainMap(descriptors, self._containers))
+            result = _run(call, producers, ChainMap(descriptors, self._containers), self._parse_function)
+            if result is not None:
+                _add_callback_graphs(call, result)
         except InvalidProgram:
             raise
         except Exception as error:  # Replacements report unsupported arguments with any kind of exception
@@ -133,8 +145,21 @@ class ReplacementResults:
         return {name: call for name, call in self.handles.items() if name in required}
 
 
+def _all_arguments(call: tn.ReplacementCallNode) -> list[Any]:
+    return [*call.arguments, *call.keyword_arguments.values()]
+
+
+def _add_callback_graphs(call: tn.ReplacementCallNode, result: ReplacementResult) -> None:
+    """Adds the SDFGs of function arguments, and the containers that they read, to a call."""
+    call.callback_graphs = result.callback_graphs
+    call.data_arguments = call.data_arguments.union(*(captures.values() for _, captures in result.callback_graphs))
+
+
 def _run(
-    call: tn.ReplacementCallNode, producers: Mapping[str, tn.ReplacementCallNode], containers: Mapping[str, data.Data]
+    call: tn.ReplacementCallNode,
+    producers: Mapping[str, tn.ReplacementCallNode],
+    containers: Mapping[str, data.Data],
+    parse_function: Callable[..., tuple[SDFG, dict[str, str]]],
 ) -> ReplacementResult | None:
     """Runs a replacement, after the calls that created the opaque objects it uses. See :meth:`ReplacementResults.run`."""
     sdfg = SDFG("replacement")
@@ -151,6 +176,19 @@ def _run(
         state = shim.last_block
     nodes_before = sdfg.number_of_nodes() + state.number_of_nodes()
     shim = frontend_nodes.ReplacementVisitorShim(sdfg, state, "result")
+    callback_graphs = []
+
+    def parse(callback: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[SDFG, dict[str, str]]:
+        graph, captures = parse_function(callback, args, kwargs)
+        for name in captures.values():
+            if name not in sdfg.arrays:
+                descriptor = copy.deepcopy(containers[name])
+                descriptor.transient = False
+                sdfg.add_datadesc(name, descriptor)
+        callback_graphs.append((copy.deepcopy(graph), dict(captures)))
+        return graph, captures
+
+    shim.parse_function = parse
     value = frontend_nodes.call_replacement(call, shim, sdfg, state)
 
     if isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], nested_call.NestedCall):
@@ -175,4 +213,4 @@ def _run(
         for access in block.data_nodes()
         if access.data in call.data_arguments and block.in_degree(access) > 0
     }
-    return ReplacementResult(value, descriptors, shim.views, has_dataflow, retyped, written)
+    return ReplacementResult(value, descriptors, shim.views, has_dataflow, retyped, written, callback_graphs)

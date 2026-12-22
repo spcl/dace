@@ -15,7 +15,7 @@ from dace import data
 from dace.cli.progress import OptionalProgressBar
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.frontend.python import preprocessing
-from dace.frontend.python.common import interpreter_callable
+from dace.frontend.python.common import SDFGClosure, interpreter_callable
 from dace.frontend.python.nextgen.canonical.passes import default_passes
 from dace.frontend.python.nextgen.common import (
     CanonicalViolationError,
@@ -53,6 +53,7 @@ def build_schedule_tree(
     callbacks: dict[str, Any] | None = None,
     arg_names: Sequence[str] | None = None,
     closure_arrays: dict[str, tuple[str, data.Data, int | None]] | None = None,
+    closure: SDFGClosure | None = None,
     debug: bool = False,
 ) -> tn.ScheduleTreeRoot:
     """
@@ -76,6 +77,7 @@ def build_schedule_tree(
                            (source qualified name, descriptor, identity of the
                            resolved array object or None). Registered as
                            non-transient containers.
+    :param closure: The closure of the program, for functions that it passes to library functions.
     :param debug: If True, runs extra verification between pipeline passes.
     :return: A verified :class:`ScheduleTreeRoot`.
     """
@@ -88,6 +90,7 @@ def build_schedule_tree(
 
     # Stage 2: semantic context (single repository, shared with the tree root)
     context = ProgramContext(name, parsed_ast.filename, argtypes, parsed_ast.program_globals, constants or {})
+    context.closure = closure or context.closure
     context.foldable_scalar_names = foldable_scalar_names(program.body)
     context.assigned_source_names = assigned_source_names(program.body)
     context.data_sourced_scalar_names = data_sourced_scalar_names(program.body)

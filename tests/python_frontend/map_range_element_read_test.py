@@ -70,6 +70,8 @@ def test_range_reads_variables():
         for node in state.data_nodes():
             if any(memlet.data == node.data for memlet in inputs.values()):
                 for edge in state.in_edges(node):
+                    if isinstance(edge.src, dace.nodes.Tasklet):  # The element may be copied by a tasklet
+                        (edge,) = state.in_edges(edge.src)
                     assert edge.data.data == "indptr", edge.data
                     copied.add(str(edge.data.subset))
     assert copied == {"i", "i + 1"}, copied

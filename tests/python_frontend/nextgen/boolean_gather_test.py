@@ -50,7 +50,7 @@ import pytest
 import dace
 from dace.config import Config
 from dace.frontend.python import nextgen
-from dace.frontend.python.nextgen.common import FrontendError
+from dace.frontend.python.common import DaceSyntaxError
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 N = dace.symbol("N")
@@ -281,7 +281,7 @@ def test_returning_a_mask_gather_is_refused_with_the_reason():
         B = A[mask]
         return B
 
-    with pytest.raises(FrontendError, match="only known while the program runs"):
+    with pytest.raises(DaceSyntaxError, match="only known while the program runs"):
         nextgen.parse_program(program)
 
 

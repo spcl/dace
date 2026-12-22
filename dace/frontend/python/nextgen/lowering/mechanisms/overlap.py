@@ -60,6 +60,7 @@ def copy_to_temporary(access: DataAccess, state: LoweringState) -> DataAccess:
 def _source(access: DataAccess, state: LoweringState) -> tuple[str, subsets.Subset]:
     """The container and elements that an access refers to, where views refer to all elements they were created from."""
     container, subset = access.container, access.subset
-    while container in state.emitter.view_sources:
-        container, subset = state.emitter.view_sources[container]
+    while container in state.emitter.views:
+        view = state.emitter.views[container]
+        container, subset = view.data, view.subset
     return container, subset

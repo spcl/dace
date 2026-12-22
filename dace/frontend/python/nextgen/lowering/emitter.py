@@ -13,9 +13,10 @@ immediate frontend bug, not a runtime warning.
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from dace import dtypes, subsets
+from dace import dtypes
 from dace.frontend.python.nextgen.common import TreeVerificationError
 from dace.frontend.python.preprocessing import ModuloConverter
+from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -88,8 +89,7 @@ class TreeEmitter:
     def __init__(self, root: tn.ScheduleTreeRoot):
         self.root = root
         self._scope_stack: list[tn.ScheduleTreeScope] = [root]
-        #: The container and the subset that each view was created from
-        self.view_sources: dict[str, tuple[str, subsets.Subset]] = {}
+        self.views: dict[str, Memlet] = {}  #: The part of another container that each view refers to
 
     @property
     def current_scope(self) -> tn.ScheduleTreeScope:
@@ -126,9 +126,9 @@ class TreeEmitter:
                 "explicit Python callbacks."
             )
         _to_sdfg_semantics(node)
-        self.current_scope.add_child(node)
         if isinstance(node, tn.ViewNode):
-            self.view_sources[node.target] = (node.source, node.memlet.subset)
+            self.views[node.target] = node.memlet
+        self.current_scope.add_child(node)
         return node
 
     @contextmanager

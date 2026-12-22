@@ -73,11 +73,12 @@ def lower_replacement(
 
     access = target_access(target, inferred, statement, state)
     whole = str(access.subset) == str(subsets.Range.from_array(state.context.containers[access.container]))
-    if whole and _fills(inferred.descriptor, access.subset):
+    converts = inferred.descriptor is not None and inferred.descriptor.dtype != access.descriptor.dtype
+    if whole and not converts and _fills(inferred.descriptor, access.subset):
         node.target = access.container
         node.target_preexisting = isinstance(target, (ast.Subscript, ast.Attribute))
         _emit(node, result, state)
-    else:  # Replacements write entire containers
+    else:  # Replacements write entire containers of the type of the result
         node.target = state.context.add_container("__replacement", copy.deepcopy(inferred.descriptor))
         _emit(node, result, state)
         _copy_result(node.target, access, statement, state)
@@ -356,7 +357,7 @@ def _copy_result(container: str, target: DataAccess, statement: ast.stmt, state:
     """Copies a result to a part of another container, or to every element if the result is a scalar."""
     descriptor = state.context.containers[container]
     access = DataAccess(container, subsets.Range.from_array(descriptor), descriptor)
-    if _fills(descriptor, target.subset):
+    if _fills(descriptor, target.subset) and descriptor.dtype == target.descriptor.dtype:
         memlet = Memlet(data=container, subset=access.subset, other_subset=target.subset)
         state.emitter.emit(tn.CopyNode(target=target.container, memlet=memlet))
     else:

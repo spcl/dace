@@ -12,15 +12,18 @@ import ast
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from dace import data, dtypes, symbolic
+from dace.frontend.python.common import SDFGClosure
 from dace.frontend.python.nextgen import provenance
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow, tasklet_connections
 from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics import structures as structure_support
+from dace.frontend.python.nextgen.semantics.callback_graphs import parse_function_argument
 from dace.frontend.python.nextgen.semantics.replacement_results import ReplacementResults
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.sdfg import NestedDict
@@ -373,7 +376,10 @@ class ProgramContext:
         self.foldable_scalar_names: set[str] = set()
 
         #: Results of library functions
-        self.replacement_results = ReplacementResults(self.containers)
+        self.replacement_results = ReplacementResults(self.containers, partial(parse_function_argument, self))
+
+        #: The closure of the outermost program
+        self.closure = SDFGClosure()
 
         #: Per-parse cache of preprocessed+canonicalized callees, shared by
         #: all call sites (including nested inline scopes, which reuse this

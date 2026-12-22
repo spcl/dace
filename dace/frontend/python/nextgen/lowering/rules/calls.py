@@ -21,7 +21,12 @@ import sympy
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils, preprocessing
-from dace.frontend.python.common import closure_array_identities, closure_constant_descriptor, interpreter_callable
+from dace.frontend.python.common import (
+    DaceSyntaxError,
+    closure_array_identities,
+    closure_constant_descriptor,
+    interpreter_callable,
+)
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, sdfg_expression
@@ -107,6 +112,8 @@ def lower_nested_call(
             return
         _lower_sdfg_call(target, call, sdfg, statement, state, callee)
         return
+
+    _check_argument_sizes(call, callee, state)
 
     if callee.f in state.context.inline_stack:
         fallback_to_callback(statement, state, "recursive @dace.program call", category="inline-fallback:recursion")
@@ -366,11 +373,34 @@ def _declared_parameter_descriptor(callee: Any, parameter: str) -> data.Data | N
     return annotation if isinstance(annotation, data.Data) else None
 
 
+def _check_argument_sizes(call: ast.Call, callee: Any, state: LoweringState) -> None:
+    """
+    Checks that no array argument has fewer elements than the callee declares. Other differences in shape are allowed.
+
+    :raises DaceSyntaxError: If an argument is too small.
+    """
+    for parameter, argument in [*zip(callee.argnames, call.args), *((node.arg, node.value) for node in call.keywords)]:
+        declared = _declared_parameter_descriptor(callee, parameter)
+        given = state.inference.infer(argument).descriptor
+        if not isinstance(declared, data.Array) or not isinstance(given, data.Array):
+            continue
+        declared_size, given_size = prod(declared.shape), prod(given.shape)
+        # Symbols of the callee are defined by the argument
+        if not symbolic.issymbolic(declared_size) and (declared_size > given_size) == True:
+            raise DaceSyntaxError(
+                None,
+                call,
+                f'Argument "{parameter}" in call to "{callee.name}" is declared with {declared_size} elements '
+                f"(shape {tuple(declared.shape)}), but the given argument only has {given_size} elements "
+                f"(shape {tuple(given.shape)})",
+            )
+
+
 def _reshape_view_descriptor(caller_descriptor: data.Data, declared: data.Data | None) -> data.Data | None:
     """
     A fresh view descriptor reinterpreting ``caller_descriptor`` with the
-    callee's own declared parameter shape, when it differs but preserves the
-    logical element count (the product of ``shape``, not ``total_size`` —
+    callee's own declared parameter shape, when it differs but does not exceed
+    the logical element count (the product of ``shape``, not ``total_size`` —
     the latter is the allocated footprint including stride padding, which a
     strided source view like a nested slice legitimately has larger than its
     element count) and dtype.
@@ -397,11 +427,16 @@ def _reshape_view_descriptor(caller_descriptor: data.Data, declared: data.Data |
     if caller_descriptor.dtype != declared.dtype:
         return None
     try:
-        if bool(prod(caller_descriptor.shape) != prod(declared.shape)):
+        given_size, declared_size = prod(caller_descriptor.shape), prod(declared.shape)
+        # The callee can access the first elements of a larger array
+        is_part = not symbolic.issymbolic(declared_size) and (given_size > declared_size) == True
+        if not is_part and bool(given_size != declared_size):
             return None
     except Exception:
         return None  # Symbolic sizes that cannot prove equality: no reinterpretation
-    return data.ArrayView(declared.dtype, list(declared.shape))
+    has_same_dimensions = is_part and len(caller_descriptor.shape) == len(declared.shape)
+    strides = list(caller_descriptor.strides) if has_same_dimensions else None
+    return data.ArrayView(declared.dtype, list(declared.shape), strides=strides)
 
 
 def _map_arguments(

@@ -10,6 +10,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import numpy
+
 from dace import data, dtypes, subsets, symbolic
 from dace.config import Config
 from dace.frontend.python import astutils
@@ -434,7 +436,7 @@ def _index_symbol(read: ast.expr, node: ast.AST, state: LoweringState) -> str:
     if isinstance(read, ast.Subscript):
         read = promote_index_reads(read, state, force_elements=True)
     access = resolve_access(read, state)
-    expression = scalar_read_expression(access) if access is not None else None
+    expression = scalar_read_expression(access, state) if access is not None else None
     if expression is None or data_dependent_container_names(access.subset, state.context) != (set(), set()):
         raise state.context.unsupported(
             f'Subscript index reads "{astutils.unparse(read)}", which is not a single element of known position',
@@ -462,7 +464,7 @@ def _index_symbol(read: ast.expr, node: ast.AST, state: LoweringState) -> str:
     return symbol_name
 
 
-def scalar_read_expression(access: DataAccess) -> str | None:
+def scalar_read_expression(access: DataAccess, state: LoweringState) -> str | None:
     """A single-element access rendered for an interstate assignment
     (``bounds[0]``), or None if the access is not one element.
 
@@ -470,7 +472,8 @@ def scalar_read_expression(access: DataAccess) -> str | None:
     not as a pointer, so subscripting it does not compile (the same
     array-versus-scalar distinction the classic frontend draws when it defines
     a symbol from a container -- see ``newast.ProgramVisitor.
-    _parse_sdfg_call``).
+    _parse_sdfg_call``). Views only exist inside of SDFG states, so their
+    elements are read from the container behind them, or copied to a new scalar.
     """
     if isinstance(access.descriptor, data.Scalar):
         return access.container
@@ -479,7 +482,44 @@ def scalar_read_expression(access: DataAccess) -> str | None:
             return None
     except TypeError:
         return None
-    return f"{access.container}[{', '.join(str(begin) for begin, _, _ in access.subset.ranges)}]"
+    container, index = access.container, access.subset.min_element()
+    while container in state.emitter.views:
+        memlet = state.emitter.views[container]
+        view, viewed = state.context.containers[container], state.context.containers[memlet.data]
+        container, index = memlet.data, _index_behind_view(index, view, viewed, memlet.subset)
+        if index is None:  # For example, a reshaped array: a state has to read the element
+            element = state.context.add_container("__element", data.Scalar(access.descriptor.dtype), transient=True)
+            state.emitter.emit(tn.CopyNode(target=element, memlet=Memlet(data=access.container, subset=access.subset)))
+            return element
+    return f"{container}[{', '.join(str(begin) for begin in index)}]"
+
+
+def _index_behind_view(
+    index: Sequence[Any], view: data.Data, viewed: data.Data, subset: subsets.Subset
+) -> list[Any] | None:
+    """
+    Finds an element of a view in the container that it refers to.
+
+    :param index: The index of the element in the view.
+    :param view: The descriptor of the view.
+    :param viewed: The descriptor of the container.
+    :param subset: The elements of the container that the view contains.
+    :return: The index in the container, or None if the view is not a slice of it, such as a reshaped array.
+    """
+    if not isinstance(view, data.Array) or not isinstance(viewed, data.Array) or not isinstance(subset, subsets.Range):
+        return None
+    result = subset.min_element()
+    sizes = subset.size()
+    dimensions = [i for i, size in enumerate(sizes) if size != 1]
+    view_dimensions = [i for i, size in enumerate(view.shape) if size != 1]
+    if len(dimensions) != len(view_dimensions):
+        return None
+    for i, j in zip(dimensions, view_dimensions):
+        _, _, step = subset.ranges[i]
+        if sizes[i] != view.shape[j] or viewed.strides[i] * step != view.strides[j]:
+            return None
+        result[i] += index[j] * step
+    return result
 
 
 def substitute_symbolic_scalars(subset, context):
@@ -866,6 +906,15 @@ def substitute_data_operands(
                     f'Generated code cannot use the value of "{name_node.id}"', name_node, "compile-time-value"
                 )
             return value or name_node
+
+        def visit_Constant(self, constant: ast.Constant) -> ast.AST:
+            # The replacements import this package
+            from dace.frontend.python.replacements.operators import constant_code
+
+            if not isinstance(constant.value, numpy.floating):
+                return constant
+            code = ast.parse(constant_code(constant.value), mode="eval").body
+            return code if isinstance(code, ast.Call) else constant
 
         def visit_Call(self, call: ast.Call) -> ast.AST:
             call.args = [self.visit(argument) for argument in call.args]

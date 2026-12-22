@@ -1063,3 +1063,15 @@ def parse_function_arguments(node: ast.Call, argnames: list[str]) -> dict[str, a
     for kw in node.keywords:
         result[kw.arg] = kw.value
     return result
+
+
+class LambdaSource(str):
+    """Lambda source for existing replacements, with the preprocessed AST for graph consumers."""
+
+    def __new__(cls, node: ast.Lambda):
+        obj = super().__new__(cls, unparse(node))
+        obj.node = node
+        return obj
+
+    def __reduce__(self):
+        return type(self), (self.node,)

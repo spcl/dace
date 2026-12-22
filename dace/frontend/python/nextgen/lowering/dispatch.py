@@ -599,7 +599,7 @@ def _promote_scalar_arguments(call: ast.Call, state: LoweringState) -> Inferred 
     defined: list[tuple[str, str]] = []
     promoted = False
     for name, access in candidates:
-        read = scalar_read_expression(access)
+        read = scalar_read_expression(access, state)
         if read is None:
             continue
         symbol_name = state.reusable_index_symbol(read)
@@ -687,7 +687,7 @@ def _promotable_scalar_arguments(call: ast.Call, state: LoweringState) -> list[t
             # the value straight off the name, so there is nothing to promote.
             return
         descriptor = state.context.containers[binding.container]
-        if not isinstance(descriptor, data.Scalar):
+        if not isinstance(descriptor, data.Scalar) and tuple(descriptor.shape) != (1,):
             return
         try:
             integral = numpy.issubdtype(descriptor.dtype.type, numpy.integer)

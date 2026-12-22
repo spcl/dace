@@ -5,7 +5,7 @@ calls, calls to SDFGs, inlined program calls, and returns.
 """
 
 import copy
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any
 
 from dace import data, dtypes, symbolic
@@ -328,6 +328,9 @@ class ReplacementVisitorShim:
         self.views: dict[str, tuple[str, Memlet]] = {}  #: Views made by the replacement -> (source name, memlet)
         self.globals: dict[str, Any] = {}  #: Python objects that the replacement resolves by name
         self.current_lineinfo = None
+        #: Creates the SDFG of a function argument. If None, uses the graphs that were created before.
+        self.parse_function: Callable[..., tuple[SDFG, dict[str, str]]] | None = None
+        self.callback_graphs: Iterator[tuple[SDFG, dict[str, str]]] = iter(())
         self._target_name = target_name
         self._target_preexisting = target_preexisting
 
@@ -350,6 +353,16 @@ class ReplacementVisitorShim:
         if not self._target_preexisting or self._target_name not in self.sdfg.arrays:
             return None
         return self._target_name
+
+    def parse_sdfg_callback(self, callback: Any, *args, **kwargs) -> tuple[SDFG, dict[str, str]]:
+        """See :meth:`~dace.frontend.python.newast.ProgramVisitor.parse_sdfg_callback`."""
+        if self.parse_function is not None:
+            return self.parse_function(callback, args, kwargs)
+        graph, captures = next(self.callback_graphs)
+        return copy.deepcopy(graph), dict(captures)
+
+    def _has_sdfg(self, value: Any) -> bool:
+        return isinstance(value, SDFG) or hasattr(value, "__sdfg__")
 
     def add_temp_transient(self, *args, output_index=None, **kwargs):
         kwargs["find_new_name"] = True
@@ -397,6 +410,7 @@ def call_replacement(call: tn.ReplacementCallNode, shim: ReplacementVisitorShim,
     function = find_replacement(call, sdfg.arrays)
     if function is None:
         raise NotImplementedError(f"No replacement is registered for '{call.qualname}'.")
+    shim.callback_graphs = iter(call.callback_graphs)
     if call.receiver_object is not None:
         shim.globals[call.receiver] = call.receiver_object
     try:

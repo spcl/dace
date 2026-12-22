@@ -32,6 +32,7 @@ from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
 from dace.frontend.python.nextgen.semantics.inference import is_fractional
 from dace.frontend.python.nextgen.semantics.joins import merge_branches
+from dace.frontend.python.nextgen.verify import BUILTIN_NAMES
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
@@ -139,7 +140,24 @@ def _resolve_condition(test: ast.expr, state: LoweringState) -> ast.expr:
     """Replaces the names in a condition, and evaluates what is known at compile time."""
     test = elementwise.replace_boolean_inversion(test, state)
     test = _fold_symbolic_temporaries(test, state, keep_fractions=True)
-    return resolve_condition_names(_fold_process_grid_validity(_fold_none_identity(test, state), state), state)
+    test = resolve_condition_names(_fold_process_grid_validity(_fold_none_identity(test, state), state), state)
+    _check_names(test, state)
+    return test
+
+
+def _check_names(expression: ast.expr, state: LoweringState) -> None:
+    """Raises an error if an expression for generated code uses a name that the program does not define."""
+    context = state.context
+    defined = (context.containers, context.symbols, context.constants, context.globals, context.callback_callables)
+    functions = {id(node.func) for node in ast.walk(expression) if isinstance(node, ast.Call)}
+    for node in ast.walk(expression):
+        if not isinstance(node, ast.Name) or id(node) in functions or node.id in BUILTIN_NAMES:
+            continue
+        if any(node.id in names for names in defined):
+            continue
+        if node.id in context.bindings:  # For example, None
+            raise context.unsupported(f'Generated code cannot use the value of "{node.id}"', node, "condition-value")
+        raise DaceSyntaxError(None, node, f'Name "{node.id}" is not defined')
 
 
 def _is_process_grid(node: ast.expr, state: LoweringState) -> bool:

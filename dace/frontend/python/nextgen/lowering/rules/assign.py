@@ -300,7 +300,7 @@ def _bind_index_symbol(name: str, value: ast.expr, inferred: Inferred, state: Lo
         return False
     if access is None:
         return False
-    read = scalar_read_expression(access)
+    read = scalar_read_expression(access, state)
     if read is None:
         return False
     symbol_name = state.context.fresh_name(f"__idx_{name.lstrip('_')}_")

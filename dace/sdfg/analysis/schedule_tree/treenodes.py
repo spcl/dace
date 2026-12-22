@@ -1671,6 +1671,9 @@ class ReplacementCallNode(ContainerAccessNode):
                               returns ``B``) would otherwise be followed by a
                               spurious ``B -> A`` copy, which is also
                               ill-typed whenever the two differ in dtype.
+    :param callback_graphs: The SDFGs of functions among the arguments, in the order in which the replacement asks for
+                            them. Each comes with the containers that it reads in addition to its arguments, as a
+                            mapping from names in the SDFG to repository containers.
     """
 
     qualname: str = ""
@@ -1685,6 +1688,7 @@ class ReplacementCallNode(ContainerAccessNode):
     extra_targets: list[str] = field(default_factory=list)
     target_preexisting: bool = False
     target_is_standin: bool = False
+    callback_graphs: list[tuple[SDFG, dict[str, str]]] = field(default_factory=list)
 
     @property
     def targets(self) -> list[str]:

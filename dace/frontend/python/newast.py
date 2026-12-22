@@ -226,18 +226,6 @@ def _is_equivalent(first: data.Data, second: data.Data):
     return True
 
 
-class _LambdaSource(str):
-    """Lambda source for existing replacements, with the preprocessed AST for graph consumers."""
-
-    def __new__(cls, node: ast.Lambda):
-        obj = super().__new__(cls, astutils.unparse(node))
-        obj.node = node
-        return obj
-
-    def __reduce__(self):
-        return type(self), (self.node,)
-
-
 def parse_dace_program(
     name: str,
     preprocessed_ast: ast.AST,
@@ -4216,7 +4204,7 @@ class ProgramVisitor(ExtNodeVisitor):
         """
         from dace.frontend.python.parser import DaceProgram  # parser imports newast
 
-        if isinstance(callback, _LambdaSource):
+        if isinstance(callback, astutils.LambdaSource):
             callback = astutils.lambda_to_function(callback.node, "lambda_callback")
         captures = {}
         if isinstance(callback, ast.FunctionDef):
@@ -5580,7 +5568,7 @@ class ProgramVisitor(ExtNodeVisitor):
 
     def visit_Lambda(self, node: ast.Lambda):
         # Return a string representation of the function
-        return _LambdaSource(node)
+        return astutils.LambdaSource(node)
 
     def visit_TypeAlias(self, node: TypeAlias):
         raise NotImplementedError("Type aliases are not supported in DaCe")

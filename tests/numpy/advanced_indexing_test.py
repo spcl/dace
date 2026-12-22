@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.frontend.python.nextgen.common import FrontendError
+from dace.frontend.python.common import DaceSyntaxError
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -220,7 +220,7 @@ def test_index_boolarr_rhs():
     def return_masked(A: dace.float64[20, 30]):
         return A[A > 15]
 
-    with pytest.raises(FrontendError, match="data-dependent-shaped return values"):
+    with pytest.raises(DaceSyntaxError, match="data-dependent-shaped return values"):
         return_masked.to_sdfg()
 
 

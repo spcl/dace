@@ -1704,7 +1704,8 @@ class ANFTransform(_BodyTransformer):
             return node
         if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) and cpa.is_dataref(node.value):
             node.slice = self._flatten_index(node.slice, hoisted)
-            if not cpa.is_bounded_index_operand(node):
+            is_view = isinstance(node.value, ast.Attribute) and node.value.attr in ("T", "real", "imag")
+            if is_view or not cpa.is_bounded_index_operand(node):
                 # Deeper than the one level of indirection an index admits
                 # (``A[x[x[i]]]``): name the inner read, which is exactly the
                 # hoisting the grammar's depth cutoff assumes happens here.

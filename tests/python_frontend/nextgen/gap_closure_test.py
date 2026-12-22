@@ -15,7 +15,7 @@ import pytest
 
 import dace
 from dace.frontend.python import nextgen
-from dace.frontend.python.nextgen.common import FrontendError
+from dace.frontend.python.common import DaceSyntaxError
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import from_schedule_tree
 
@@ -129,7 +129,7 @@ def test_returning_a_data_dependent_shape_is_refused():
         b[0] = 1.0
         return b
 
-    with pytest.raises(FrontendError, match="data-dependent-shaped return values are not supported"):
+    with pytest.raises(DaceSyntaxError, match="data-dependent-shaped return values are not supported"):
         nextgen.parse_program(returns_computed_size, np.array([3, 0, 0, 0]))
 
 

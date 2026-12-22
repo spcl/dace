@@ -857,7 +857,7 @@ class InferenceService:
         :raises UnsupportedFeatureError: If the argument cannot be passed to a replacement.
         """
         if isinstance(expression, ast.Lambda):
-            return astutils.unparse(expression)
+            return astutils.LambdaSource(expression)
         inferred = self.infer(expression)
         if inferred.kind in ("constant", "symbolic"):
             return registry_argument_value(inferred.value)
