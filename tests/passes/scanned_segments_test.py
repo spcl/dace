@@ -95,6 +95,58 @@ def test_widths_of_a_symbol_reassigned_before_the_scan_are_no_fact():
     assert array_facts.scan_segments(array_facts.preceding_chain(rows)[0], start, "start") is None
 
 
+def counted_in_a_body(width: str) -> tuple[dace.SDFG, dace.SDFGState]:
+    """``width[j] = step + max(0, nh[j])`` (``width``) by a nested SDFG in a map over ``j``, whose connectors are the
+    whole containers while the memlets into it name element ``j``, and ``step`` a constant 1 stored before it."""
+    sdfg = dace.SDFG("counted_in_a_body")
+    for name in ("M", "j"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("nh", ["M"], dace.int64)
+    sdfg.add_array("width", ["M"], dace.int64)
+    sdfg.add_scalar("step", dace.int64, transient=True)
+    state = sdfg.add_state("counted", is_start_block=True)
+    body = dace.SDFG("body")
+    for name in ("M", "j"):
+        body.add_symbol(name, dace.int64)
+    body.add_array("nh", ["M"], dace.int64)
+    body.add_array("width", ["M"], dace.int64)
+    body.add_scalar("step", dace.int64)
+    inside = body.add_state("inside", is_start_block=True)
+    tasklet = inside.add_tasklet("width", {"s", "m"}, {"o"}, f"o = {width}")
+    inside.add_edge(inside.add_read("step"), None, tasklet, "s", dace.Memlet("step[0]"))
+    inside.add_edge(inside.add_read("nh"), None, tasklet, "m", dace.Memlet("nh[j]"))
+    inside.add_edge(tasklet, "o", inside.add_write("width"), None, dace.Memlet("width[j]"))
+    node = state.add_nested_sdfg(body, {"nh", "step"}, {"width"}, {"M": "M", "j": "j"})
+    entry, leave = state.add_map("counted", {"j": "0:M"})
+    step = state.add_access("step")
+    state.add_edge(state.add_tasklet("one", {}, {"o"}, "o = 1"), "o", step, None, dace.Memlet("step[0]"))
+    state.add_memlet_path(step, entry, node, dst_conn="step", memlet=dace.Memlet("step[0]"))
+    state.add_memlet_path(state.add_read("nh"), entry, node, dst_conn="nh", memlet=dace.Memlet("nh[j]"))
+    state.add_memlet_path(node, leave, state.add_write("width"), src_conn="width", memlet=dace.Memlet("width[j]"))
+    return sdfg, state
+
+
+# Reproducer: the memlet into a connector was added to the index the body reads: ``nh[2*j]`` for ``nh[j]``
+def test_a_connector_of_the_containers_shape_is_read_at_the_containers_index():
+    _, state = counted_in_a_body("s + Max(0, m)")
+    store = array_facts.iteration_store(state, "width", reads=True)
+    assert (str(store.index), str(store.value)) == ("j", "step[0] + Max(0, nh[j])")
+
+
+# Reproducer: the element a copy stores was read off the source's side of its memlet
+def test_a_copy_stores_the_element_its_memlet_names_on_the_target():
+    sdfg = dace.SDFG("copied")
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_scalar("total", dace.int64)
+    sdfg.add_array("offsets", ["M + 1"], dace.int64)
+    loop = LoopRegion("species", "j < M", "j", "j = 0", "j = j + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("copy", is_start_block=True)
+    state.add_nedge(state.add_read("total"), state.add_write("offsets"), dace.Memlet("total[0] -> [j + 1]"))
+    store = array_facts.iteration_store(loop, "offsets")
+    assert (str(store.index), store.source) == ("j + 1", "total")
+
+
 # Reproducer: the fact took the widths past the ones the loop stores for its closed form too
 def test_a_scan_of_more_widths_than_are_stored_is_no_fact():
     for summed, known in (("n", True), ("NH", False)):
@@ -109,4 +161,6 @@ if __name__ == "__main__":
     test_segments_and_loop_range_are_read_under_the_same_names()
     test_segments_of_a_symbol_reassigned_since_the_scan_are_no_fact()
     test_widths_of_a_symbol_reassigned_before_the_scan_are_no_fact()
+    test_a_connector_of_the_containers_shape_is_read_at_the_containers_index()
+    test_a_copy_stores_the_element_its_memlet_names_on_the_target()
     test_a_scan_of_more_widths_than_are_stored_is_no_fact()

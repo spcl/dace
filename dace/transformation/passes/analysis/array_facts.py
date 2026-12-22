@@ -278,7 +278,10 @@ def nested_store(
     if len(edges) != 1:
         return None
     state, edge = edges[0]
-    if state.entry_node(edge.src) is not None or edge.data.subset.num_elements() != 1 or edge.data.wcr is not None:
+    target = accessed(edge, conn)
+    if state.entry_node(edge.src) is not None or edge.data.wcr is not None:
+        return None
+    if target is None or target.num_elements() != 1:
         return None
     if enclosing_loops(state, node.sdfg):
         return None
@@ -286,7 +289,7 @@ def nested_store(
     if what is None or what[0] is None:
         return None
     mapping = {symbolic.symbol(k): symbolic.pystr_to_symbolic(str(v)) for k, v in node.symbol_mapping.items()}
-    index = symbolic.pystr_to_symbolic(str(edge.data.subset[0][0]))
+    index = symbolic.pystr_to_symbolic(str(target[0][0]))
     value = what[0]
     loads = value.atoms(symbolic.Subscript)
     names = {str(s) for s in index.free_symbols | value.free_symbols} - {str(load.args[0]) for load in loads}
@@ -302,7 +305,9 @@ def nested_store(
 
 
 def outer_element(outer: SDFGState, node: nodes.NestedSDFG, load: Any, mapping: dict[Any, Any]) -> Any | None:
-    """The element of the caller's container that ``load``, a read of a connector of ``node``, reads."""
+    """The element of the caller's container that ``load``, a read of a connector of ``node``, reads. A connector of the
+    container's own shape is the whole container, so the memlet into it is no offset; a smaller one is the window the
+    memlet starts."""
     conn = str(load.args[0])
     edges = [e for e in outer.in_edges(node) if e.dst_conn == conn]
     if len(edges) != 1 or edges[0].data.is_empty() or any(writes(state, conn) for state in node.sdfg.states()):
@@ -315,6 +320,11 @@ def outer_element(outer: SDFGState, node: nodes.NestedSDFG, load: Any, mapping: 
         return None
     if any(symbolic.simplify(a - b) != 0 for a, b in zip(strides, desc.strides, strict=True)):
         return None
+    if len(inner.shape) == len(desc.shape) and all(
+        symbolic.simplify(symbolic.pystr_to_symbolic(str(a)).subs(mapping) - b) == 0
+        for a, b in zip(inner.shape, desc.shape, strict=True)
+    ):
+        begins = [sympy.Integer(0)] * len(begins)
     index = [symbolic.simplify(b + i.subs(mapping)) for b, i in zip(begins, load.args[1:], strict=True)]
     return symbolic.pystr_to_symbolic(f"{memlet.data}[{', '.join(str(i) for i in index)}]")
 
@@ -351,12 +361,13 @@ def iteration_store(block: ControlFlowBlock, name: str, reads: bool = False) -> 
         bounds = loop_analysis.loop_range(block)
         if bounds is None or enclosing_loops(state, block) or state.entry_node(edge.src) is not None:
             return None
-        if edge.data.subset.num_elements() != 1:
+        target = accessed(edge, name)
+        if target is None or target.num_elements() != 1:
             return None
         what = stored(state, edge, reads)
         if what is None:
             return None
-        index = symbolic.pystr_to_symbolic(str(edge.data.subset[0][0]))
+        index = symbolic.pystr_to_symbolic(str(target[0][0]))
         return Store(block.loop_variable, bounds, index, what[0], what[1], runs_once(state, block))
     if not isinstance(block, SDFGState) or not isinstance(edge.src, nodes.MapExit):
         return None
@@ -372,12 +383,13 @@ def iteration_store(block: ControlFlowBlock, name: str, reads: bool = False) -> 
             return None
         index, value, once = found
         return Store(param, bounds, index, value, None, once)
-    if inner.data.subset.num_elements() != 1:
+    target = accessed(inner, name)
+    if target is None or target.num_elements() != 1:
         return None
     what = stored(state, inner, reads)
     if what is None:
         return None
-    index = symbolic.pystr_to_symbolic(str(inner.data.subset[0][0]))
+    index = symbolic.pystr_to_symbolic(str(target[0][0]))
     return Store(param, bounds, index, what[0], what[1], True)
 
 
