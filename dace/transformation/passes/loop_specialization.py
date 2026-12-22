@@ -19,6 +19,7 @@ import dataclasses
 from collections.abc import Callable, Sequence
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import dtypes, symbolic
 from dace.cpf_lowering import LoopClass, Reason
@@ -29,6 +30,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
+from dace.transformation.passes.canonicalize.split_local_transients import KEEP_LIFETIMES, rename_in_state
 from dace.transformation.passes.unique_loop_iterators import (
     LOOP_ITERATOR_PREFIX,
     first_free_id,
@@ -278,6 +280,28 @@ def version_block(
         conditional.add_branch(condition, region)
         regions.append(region)
     return conditional, *regions
+
+
+def own_map_transients(st: SDFGState, copies: list[SDFGState]) -> None:
+    """Give each of ``copies`` of ``st`` its own instance of every transient only the map scopes of ``st`` hold. A
+    transient two states name is allocated outside both maps, where the threads of a map share it."""
+    sdfg, scopes = st.sdfg, st.scope_dict()
+    held: OrderedSet[str] = OrderedSet()
+    outside: OrderedSet[str] = OrderedSet()
+    for node in st.data_nodes():
+        (outside if scopes[node] is None else held).add(node.data)
+    held = OrderedSet(
+        name
+        for name in held - outside
+        if sdfg.arrays[name].transient and sdfg.arrays[name].lifetime not in KEEP_LIFETIMES
+    )
+    # A name another state holds is not made private here: that state may write the value these maps read. Splitting it
+    # needs a proof that each map writes it first, which is what SplitLocalTransients does.
+    if held:
+        held -= {node.data for state in sdfg.states() if state is not st for node in state.data_nodes()}
+    for state in copies:
+        for name in held:
+            rename_in_state(state, name, sdfg.add_datadesc(name, copy.deepcopy(sdfg.arrays[name]), find_new_name=True))
 
 
 def specialize_loop_under_condition(
