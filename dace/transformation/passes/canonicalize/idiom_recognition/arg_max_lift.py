@@ -2170,19 +2170,6 @@ class ArgReductionLift:
                 bindings[lhs] = str(rhs)
         return bindings
 
-    @staticmethod
-    def keeps_loaded_values(staged: dict[str, str], sdfg: SDFG) -> bool:
-        """Whether every staged scalar is transient and holds the element it loads without a conversion."""
-        for name, text in staged.items():
-            value = ast.parse(text, mode="eval").body
-            head = value.value if isinstance(value, ast.Subscript) else value
-            if not sdfg.arrays[name].transient:
-                return False
-            if isinstance(head, ast.Name) and head.id in sdfg.arrays:
-                if sdfg.arrays[head.id].dtype != sdfg.arrays[name].dtype:
-                    return False
-        return True
-
     def _box_extents(self, nest: list[LoopRegion], varying: set[str]) -> list[tuple[Any, Any]] | None:
         """The ``(start, end)`` of each unit-stride loop of the nest, when no bound moves with the nest."""
         extents: list[tuple[Any, Any]] = []
@@ -2215,7 +2202,7 @@ class ArgReductionLift:
         # Bindings in front of the guard: symbols on the edges, scalars in the states.
         bindings = self._guard_bindings(nest[-1], names)
         staged = self.prep_scalar_bindings(nest[-1], sdfg, cond_block)
-        if bindings is None or not self.keeps_loaded_values(staged, sdfg):
+        if bindings is None or staged is None:
             return None
         bindings.update(staged)
         varying = set(names) | set(bindings)

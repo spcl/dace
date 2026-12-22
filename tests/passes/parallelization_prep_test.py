@@ -227,6 +227,24 @@ def test_a_wrap_over_two_bands_does_not_map_in_either_direction():
     assert not loop_parallelizes(down)
 
 
+def test_a_wrap_shifted_by_an_inner_counter_does_not_map():
+    """``A[(i + j) % N]`` under an inner ``j`` loop: the shift differs between iterations, so ``i = 0, j = 1`` and
+    ``i = 1, j = 0`` store one element."""
+    sdfg = dace.SDFG("wrap_inner_shift")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    outer = LoopRegion("outer", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(outer, is_start_block=True)
+    inner = LoopRegion("inner", "j < 2", "j", "j = 0", "j = j + 1")
+    outer.add_node(inner, is_start_block=True)
+    state = inner.add_state("body", is_start_block=True)
+    tasklet = state.add_tasklet("copy", {"inp"}, {"out"}, "out = inp")
+    state.add_edge(state.add_access("B"), None, tasklet, "inp", dace.Memlet("B[i]"))
+    state.add_edge(tasklet, "out", state.add_access("A"), None, dace.Memlet("A[(i + j) % N]"))
+    assert not loop_parallelizes(outer)
+
+
 def test_a_split_keeps_the_wrap_of_a_descending_loop_beside_it():
     """The cleanup after one loop's peel folds in-band modulos of the whole SDFG. It turned the two-band ``i % 12`` of
     a loop running from ``23`` to 0 into ``i``, a store past the end of ``A``."""
@@ -375,6 +393,7 @@ if __name__ == "__main__":
     test_a_floored_symbolic_wrap_on_a_mapped_loop_is_left_alone()
     test_a_wrap_a_descending_loop_enters_first_is_peeled()
     test_a_wrap_over_two_bands_does_not_map_in_either_direction()
+    test_a_wrap_shifted_by_an_inner_counter_does_not_map()
     test_a_split_keeps_the_wrap_of_a_descending_loop_beside_it()
     test_a_truncating_symbolic_wrap_splits_at_its_band_crossing_and_keeps_the_values()
     test_a_loop_whose_guarded_store_no_iteration_reads_maps_without_a_split()
