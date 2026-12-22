@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import copy
 import dataclasses
@@ -446,7 +447,8 @@ def _get_vars(ssa_line: str) -> tuple[list[str], list[str]]:
         .union({"True", "False"})
     )
 
-    return [lhs], list(dace.symbolic.symbols_in_code(rhs, symbols_to_ignore=function_names))
+    names = dace.symbolic.symbols_in_code(rhs, symbols_to_ignore=function_names)
+    return [lhs], sorted(names, key=lambda name: (rhs.find(name), name))
 
 
 def _ssa_lhs_is_bool(ssa_line: str) -> bool:

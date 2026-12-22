@@ -2563,7 +2563,7 @@ class OffloadToAccelerator(ppl.Pass):
         # 2) create the copy map with correct names
         copy_map = {}
         name: str
-        for name in array_names:
+        for name in sorted(array_names):
             assert name in sdfg.arrays
 
             if is_array_stored_on_GPU(sdfg, name):  # original array is on GPU

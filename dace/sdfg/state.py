@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains classes of a single SDFG state and dataflow subgraphs."""
 
 import abc
@@ -2378,10 +2379,10 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
 
             # Free symbols without an entry are the parent's symbols of the same name
             symbol_mapping = dict(symbol_mapping or {})
-            for fs in sdfg.free_symbols - bound_inside:
+            for fs in sorted(sdfg.free_symbols - bound_inside):
                 symbol_mapping.setdefault(fs, fs)
             # A declared symbol a constant pins (``specialize``) is not free, but still the parent's symbol
-            for cst in sdfg.symbols.keys() & sdfg.constants_prop.keys():
+            for cst in [name for name in sdfg.symbols if name in sdfg.constants_prop]:
                 symbol_mapping.setdefault(cst, cst)
             s.symbol_mapping = symbol_mapping
 
