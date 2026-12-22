@@ -12,14 +12,10 @@ import copy
 
 from dace import data, dtypes
 from dace.frontend.python import astutils
-from dace.frontend.python.nextgen.common import (
-    UnsupportedFeatureError,
-)
+from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering import replacement_calls
-from dace.frontend.python.nextgen.lowering.access import (
-    DataAccess,
-    resolve_access,
-)
+from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import advanced_indexing, elementwise
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, index_slots, substitute_slots
@@ -44,6 +40,29 @@ def fold_compile_time_boolops(value: ast.expr, state: LoweringState) -> ast.expr
             return folded if decider is None else decider
 
     return ast.fix_missing_locations(_Folder().visit(astutils.copy_tree(value)))
+
+
+def fold_known_comparisons(node: ast.expr, state: LoweringState) -> ast.expr:
+    """
+    Evaluates the comparisons with ``None`` and between strings in an expression that are known at compile time. Only a
+    pointer that can be null, such as an optional array argument, is compared with ``None`` in generated code.
+
+    :param node: The expression, in canonical form.
+    :param state: The active lowering state.
+    :return: A copy of the expression.
+    """
+
+    class _Folder(ast.NodeTransformer):
+        def visit_Compare(self, compare_node: ast.Compare) -> ast.AST:
+            try:
+                inferred = state.inference.infer(compare_node)
+            except (UnsupportedFeatureError, DaceSyntaxError):
+                return compare_node
+            if inferred.kind != "constant" or not isinstance(inferred.value, bool):
+                return compare_node
+            return ast.copy_location(ast.Constant(value=inferred.value), compare_node)
+
+    return ast.fix_missing_locations(_Folder().visit(astutils.copy_tree(node)))
 
 
 def materialize_attribute_reads(value: ast.expr, state: LoweringState) -> ast.expr:

@@ -16,9 +16,9 @@ Canonicalization passes, which reduce a preprocessed Python AST to the Canonical
 import ast
 import builtins
 import copy
-import operator
 
 from dace.frontend.python import astutils, iterators
+from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen import provenance
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.cpa import (
@@ -629,14 +629,34 @@ class DesugarStatements(_BodyTransformer):
     - ``else`` clauses of loops become explicit flags.
     - Docstrings and ``...`` statements are removed, and ``return None`` becomes ``return``.
     - ``del a, b`` becomes ``del a; del b``.
+    - ``global`` declarations are removed. Programs cannot assign global variables.
     """
 
     name = "desugar-statements"
 
+    def apply(self, tree: ast.FunctionDef, context) -> ast.FunctionDef:
+        self._check_declarations(tree)
+        return super().apply(tree, context)
+
+    @staticmethod
+    def _check_declarations(tree: ast.FunctionDef) -> None:
+        """
+        Raises an error if the program assigns a global variable, or if a nested function assigns a variable of the
+        program. Neither of them would see the new value.
+        """
+        bound = name_flow(tree.body).bound
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Global, ast.Nonlocal)) and not bound.isdisjoint(node.names):
+                names = ", ".join(name for name in node.names if name in bound)
+                what = "global variables" if isinstance(node, ast.Global) else "its variables in a nested function"
+                raise DaceSyntaxError(
+                    None, node, f'A DaCe program cannot assign {what} ("{names}"). Return the new value instead'
+                )
+
     def transform_statement(self, statement: ast.stmt) -> ast.stmt | list[ast.stmt] | None:
         if isinstance(statement, CANONICAL_LEAVES):
             return statement
-        if _is_docstring(statement) or _is_ellipsis(statement):
+        if _is_docstring(statement) or _is_ellipsis(statement) or isinstance(statement, ast.Global):
             return None
         if isinstance(statement, ast.Assign) and len(statement.targets) > 1:
             first, *rest = statement.targets
@@ -874,62 +894,6 @@ def _reference_key(expression: ast.AST) -> str | None:
 def _reads_reference(expression: ast.AST, key: str) -> bool:
     """Whether any subexpression reads the storage identified by ``key``."""
     return any(_reference_key(node) == key for node in ast.walk(expression))
-
-
-_STRING_COMPARISONS = {
-    ast.Eq: operator.eq,
-    ast.NotEq: operator.ne,
-    ast.Lt: operator.lt,
-    ast.LtE: operator.le,
-    ast.Gt: operator.gt,
-    ast.GtE: operator.ge,
-    ast.In: lambda left, right: left in right,
-    ast.NotIn: lambda left, right: left not in right,
-}
-
-
-class FoldStringComparisons(_BodyTransformer):
-    """Evaluates comparisons between string literals (``"foo" < "bar"``), as C++ would compare their addresses."""
-
-    name = "fold-string-comparisons"
-
-    def apply(self, tree: ast.FunctionDef, context) -> ast.FunctionDef:
-        self.context = context
-        _StringComparisonFolder().visit(tree)
-        return tree
-
-
-class _StringComparisonFolder(ast.NodeTransformer):
-    def visit_Compare(self, node: ast.Compare) -> ast.expr:
-        self.generic_visit(node)
-        operands = [node.left] + list(node.comparators)
-        if not all(isinstance(operand, ast.Constant) for operand in operands):
-            return node
-        # Comparisons of numbers generate correct code already
-        if not any(isinstance(operand.value, (str, bytes)) for operand in operands):
-            return node
-        result = _compare_constants(operands, node.ops)
-        if result is None:
-            return node
-        return _located(ast.Constant(value=result), node)
-
-
-def _compare_constants(operands: list[ast.Constant], ops: list[ast.cmpop]) -> bool | None:
-    """Evaluates a chained comparison of literals, or returns None if Python does not support it."""
-    left = operands[0].value
-    for op, comparator in zip(ops, operands[1:]):
-        compare = _STRING_COMPARISONS.get(type(op))
-        if compare is None:
-            return None
-        right = comparator.value
-        try:
-            if not compare(left, right):
-                return False
-        except TypeError:
-            # Python rejects the comparison (``"a" < 1``): Leave the error to later stages
-            return None
-        left = right
-    return True
 
 
 class FoldSliceCalls(_BodyTransformer):
@@ -1733,7 +1697,6 @@ def default_passes() -> list[_BodyTransformer]:
         FoldSliceCalls(),
         DesugarMatch(),
         SplitComparisonChains(),
-        FoldStringComparisons(),
         InlineGeneratorExpressions(),
         DesugarStatements(),
         InlineRanges(),

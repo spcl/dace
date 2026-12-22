@@ -15,11 +15,14 @@ import pytest
 
 import dace
 from dace.frontend.python import nextgen
+from dace.frontend.python.common import DaceSyntaxError
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Side-effect sink for callbacks under test (module-level so the callbacks
 #: resolve it as a global, like real user code does).
 RECORD = []
+
+SCALE = 2.0
 
 
 def _callbacks(tree):
@@ -275,6 +278,97 @@ def test_tasklet_in_callback():
     assert np.all(A == 1)
 
 
+def test_elements_of_python_objects():
+    """Callbacks can read single elements of an object whose type is not known."""
+
+    @dace.program
+    def program(A: dace.float64[20]):
+        ordered = sorted([3.0, 1.0, 2.0])
+        words = "4 5 6".split()
+        squares = {i: i * i for i in range(4)}
+        A[0] = ordered[0]
+        A[1] = float(words[1])
+        A[2] = squares[3]
+
+    A = np.zeros(20)
+    program(A)
+    assert A[0] == 1 and A[1] == 5 and A[2] == 9
+
+
+def test_nonlocal_assignment():
+    """The callback that calls a nested function would not see the variable of the program."""
+
+    @dace.program
+    def program(A: dace.float64[20]):
+        x = 1.0
+
+        def function():
+            nonlocal x
+            x = 2.0
+
+        function()
+        A[0] = x
+
+    with pytest.raises(DaceSyntaxError, match="nested function"):
+        program.to_schedule_tree()
+
+
+def test_global_variables():
+    """A program can read global variables, but it cannot assign them."""
+
+    @dace.program
+    def reads(A: dace.float64[20]):
+        global SCALE
+        A[0] = SCALE
+
+    @dace.program
+    def writes(A: dace.float64[20]):
+        global SCALE
+        SCALE = 3.0
+        A[0] = SCALE
+
+    A = np.zeros(20)
+    reads(A)
+    assert A[0] == SCALE
+    assert not _callbacks(reads.to_schedule_tree())
+    with pytest.raises(DaceSyntaxError, match="global variables"):
+        writes.to_schedule_tree()
+
+
+@pytest.mark.parametrize("name", ("ab", "aab"))
+def test_string_operations(name):
+    @dace.program
+    def program(A: dace.float64[20], name: dace.compiletime):
+        prefix = "a"
+        text = prefix + "b"
+        repeated = prefix * 2 + "b"
+        if text == name:
+            A[0] = 1
+        if repeated == name:
+            A[1] = 1
+        if "a%d" % 3 == "a3" and prefix in name:
+            A[2] = 1
+
+    A = np.zeros(20)
+    program(A, name)
+    assert A[0] == (name == "ab") and A[1] == (name == "aab") and A[2] == 1
+    assert not _callbacks(program.to_schedule_tree(A, name))
+
+
+def test_string_in_loop():
+    @dace.program
+    def program(A: dace.float64[20]):
+        text = "a"
+        for i in range(3):
+            text = text + "b"
+        if text == "abbb":
+            A[0] = 1
+
+    A = np.zeros(20)
+    program(A)
+    assert A[0] == 1
+
+
 if __name__ == "__main__":
     test_tree_carries_its_callbacks()
     test_converted_sdfg_carries_its_callbacks()
@@ -292,3 +386,9 @@ if __name__ == "__main__":
     test_named_region_in_callback()
     test_merged_statements_in_callback()
     test_tasklet_in_callback()
+    test_elements_of_python_objects()
+    test_nonlocal_assignment()
+    test_global_variables()
+    test_string_operations("ab")
+    test_string_operations("aab")
+    test_string_in_loop()

@@ -3,8 +3,8 @@
 Error messages for uses of opaque Python objects that cannot be lowered.
 
 The result of a callback without a declared type is a Python object (``pyobject``), which only other callbacks can use.
-A subscript of it needs a shape and type in generated code, so the frontend raises an error that explains how to declare
-the type.
+They can read its elements (``a[0]``), but the shape of a slice (``a[:20]``) is part of the program. The frontend raises
+an error that explains how to declare the type.
 """
 
 import ast
@@ -15,21 +15,24 @@ from dace.frontend.python.nextgen.lowering.registry import LoweringState
 
 
 def sliced_opaque_names(expression: ast.expr, state: LoweringState) -> list[str]:
-    """Finds the names of opaque Python objects that an expression subscripts (``a[:20]``), in sorted order."""
+    """Finds the names of opaque Python objects that an expression slices (``a[:20]``), in sorted order."""
     return sorted(
         {
             node.value.id
             for node in ast.walk(expression)
-            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and _is_opaque(node.value.id, state)
+            if isinstance(node, ast.Subscript)
+            and any(isinstance(part, ast.Slice) for part in ast.walk(node.slice))
+            and isinstance(node.value, ast.Name)
+            and _is_opaque(node.value.id, state)
         }
     )
 
 
 def reject_opaque_slice(expression: ast.expr, statement: ast.stmt, state: LoweringState) -> None:
     """
-    Raises an error if an expression contains a subscript of an opaque Python object.
+    Raises an error if an expression contains a slice of an opaque Python object.
 
-    :raises DaceSyntaxError: If the expression subscripts an opaque Python object.
+    :raises DaceSyntaxError: If the expression slices an opaque Python object.
     """
     names = sliced_opaque_names(expression, state)
     if not names:

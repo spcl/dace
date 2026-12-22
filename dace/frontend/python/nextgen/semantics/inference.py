@@ -357,6 +357,16 @@ class InferenceService:
         if any(op.is_pyobject for op in operands):
             return Inferred(kind="data", descriptor=data.Scalar(dtypes.pyobject()))
 
+        if not isinstance(node, ast.BoolOp) and any(isinstance(op.value, (str, bytes)) for op in operands):
+            if all(op.kind == "constant" for op in operands):
+                return Inferred(
+                    kind="constant", value=values.fold_string_operation(node, [op.value for op in operands])
+                )
+            if isinstance(node, ast.BinOp):
+                raise self.context.unsupported(
+                    f"Only Python can compute {astutils.unparse(node)}, which contains a string", node, "string"
+                )
+
         boolean_result = isinstance(node, _BOOLEAN_OPS)
         data_operands = [op for op in operands if op.is_data]
         if not data_operands:

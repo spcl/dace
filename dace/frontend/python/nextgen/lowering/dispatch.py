@@ -40,7 +40,6 @@ def lower_computation(
         value = static_values.fold_static_subscripts(value, state)
         python_object = python_object_operand(value, state)
         if python_object is not None:
-            # Subscripting an opaque object would only defer a Python ``TypeError``
             opaque_values.reject_opaque_slice(value, statement, state)
             reason = f'the type of "{state.context.describe_expression(python_object)}" is not known'
             fallback.fallback_to_callback(statement, state, reason, category="pyobject-propagation")
@@ -71,6 +70,7 @@ def compute(
             )
         return
     value = normalize.materialize_attribute_reads(value, state)
+    value = normalize.fold_known_comparisons(value, state)
     value = normalize.fold_compile_time_boolops(value, state)
     value = static_values.materialize_operands(value, state)
     elementwise.emit_computation(target, value, statement, state, wcr=wcr)

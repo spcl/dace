@@ -22,7 +22,7 @@ from dace.frontend.python import astutils, iterators
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, symbolic_expression
-from dace.frontend.python.nextgen.lowering import fallback
+from dace.frontend.python.nextgen.lowering import fallback, normalize
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     resolve_access,
@@ -147,7 +147,9 @@ def _resolve_condition(test: ast.expr, state: LoweringState) -> ast.expr:
     """Replaces the names in a condition, and evaluates what is known at compile time."""
     test = elementwise.replace_boolean_inversion(test, state)
     test = _fold_symbolic_temporaries(test, state, keep_fractions=True)
-    test = resolve_condition_names(_fold_process_grid_validity(_fold_none_identity(test, state), state), state)
+    test = resolve_condition_names(
+        _fold_process_grid_validity(normalize.fold_known_comparisons(test, state), state), state
+    )
     _check_names(test, state)
     return test
 
@@ -206,41 +208,6 @@ def _fold_process_grid_validity(node: ast.expr, state: LoweringState) -> ast.exp
             if not names_null or not any(_is_process_grid(operand, state) for operand in operands):
                 return self.generic_visit(compare_node)
             return ast.copy_location(ast.Constant(value=isinstance(compare_node.ops[0], ast.NotEq)), compare_node)
-
-    return ast.fix_missing_locations(_Folder().visit(astutils.copy_tree(node)))
-
-
-def _fold_none_identity(node: ast.expr, state: LoweringState) -> ast.expr:
-    """
-    Settle ``x is None`` / ``x is not None`` inside a condition wherever the
-    frontend can already see the answer.
-
-    Identity with ``None`` is only a run-time question for a nullable
-    POINTER: an optional array argument really can arrive null, and that test
-    has to reach generated code as ``bias == nullptr``. A scalar crosses the
-    ABI by value, where the same comparison is not even legal C++ -- and a
-    scalar argument that really was ``None`` never gets this far, since
-    preprocessing substitutes the constant. Inference draws that line
-    (``TypeInference._identity_with_none``); fold what it settles and leave
-    the rest for the state machine to evaluate.
-
-    :param node: The condition expression, in canonical form.
-    :param state: The lowering state to infer with.
-    :return: A copy of the expression with settled identity tests folded.
-    """
-
-    class _Folder(ast.NodeTransformer):
-        def visit_Compare(self, compare_node: ast.Compare) -> ast.AST:
-            if not any(isinstance(op, (ast.Is, ast.IsNot)) for op in compare_node.ops):
-                return self.generic_visit(compare_node)
-            try:
-                inferred = state.inference.infer(compare_node)
-            except (UnsupportedFeatureError, DaceSyntaxError):
-                # Undecidable here: it stays a run-time null test.
-                return compare_node
-            if inferred.kind != "constant" or not isinstance(inferred.value, bool):
-                return compare_node
-            return ast.copy_location(ast.Constant(value=inferred.value), compare_node)
 
     return ast.fix_missing_locations(_Folder().visit(astutils.copy_tree(node)))
 

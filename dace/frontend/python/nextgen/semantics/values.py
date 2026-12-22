@@ -113,6 +113,27 @@ def fold_binop(
     )
 
 
+def fold_string_operation(node: ast.BinOp | ast.Compare, operands: list[Any]) -> Any:
+    """
+    Evaluates an operator with strings, such as ``"a" + "b"`` or ``"a" in names``. Generated code cannot do so, as it
+    would use the addresses of the strings.
+
+    :param node: The operation.
+    :param operands: The values of the operands.
+    :raises UnsupportedFeatureError: If the operands do not support the operator.
+    """
+    constants = [ast.Constant(value=operand) for operand in operands]
+    if isinstance(node, ast.BinOp):
+        operation = ast.BinOp(left=constants[0], op=node.op, right=constants[1])
+    else:
+        operation = ast.Compare(left=constants[0], ops=node.ops, comparators=constants[1:])
+    expression = ast.fix_missing_locations(ast.Expression(operation))
+    try:
+        return eval(compile(expression, "<string operation>", "eval"), {"__builtins__": {}})
+    except (TypeError, ValueError) as error:
+        raise UnsupportedFeatureError(f"Unsupported operation on a string: {error}", node=node, category="string")
+
+
 def value_expression(value: Any) -> ast.expr | None:
     """
     Creates an expression for a compile-time value.

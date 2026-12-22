@@ -10,7 +10,8 @@ Prerequisites
 Scope
 -----
 
-This document describes DaCe's core Python language parser, implemented by the :class:`~dace.frontend.python.newast.ProgramVisitor` class.
+This document describes the parser of the classic Python frontend, which is used if the :ref:`configuration entry <config>`
+``frontend.use_nextgen`` is set to ``False``. See :doc:`pipeline` for the default frontend. The parser is implemented by the :class:`~dace.frontend.python.newast.ProgramVisitor` class.
 The :class:`~dace.frontend.python.newast.ProgramVisitor` supports a restricted subset of Python's features that can be expressed directly as SDFG elements.
 A larger subset of the Python language is supported either through code preprocessing and/or in JIT mode.
 
