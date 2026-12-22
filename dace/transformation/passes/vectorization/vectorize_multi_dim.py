@@ -1371,7 +1371,8 @@ class VectorizeGPUMultiDim(VectorizeMultiDim):
         trial.reset_cfg_list()
         kernels = gpu_kernels(trial)
         for index, entry in enumerate(kernels):
-            # The remainder split makes several maps of one kernel, each under a label that extends its own
+            # The remainder split makes several maps of one kernel, all new nodes with new maps: only the label, which
+            # each extends, says which kernel it was
             entry[2].map.label = f"kernel{index}_{entry[2].map.label}"
         with warnings.catch_warnings():
             # The program itself warns again
@@ -1399,9 +1400,14 @@ class VectorizeGPUMultiDim(VectorizeMultiDim):
         for (owner, state, kernel), lanes in zip(gpu_kernels(sdfg), fitting, strict=True):
             label = kernel.map.label
             if not privatize_interior_transients(owner, state, kernel):
-                raise VectorizeUnsupported(
-                    f"kernel {label!r} needs lanes of its own, but shares a temporary with another scope", maps=(label,)
+                # Nested alone, it would take the temporary for data of the other scope
+                kernel.map.label += NO_VECTORIZE_MARKER
+                warnings.warn(
+                    f"VectorizeGPUMultiDim: leaving kernel {label!r} un-tiled and tiling the rest: the kernels take "
+                    f"lanes of their own, and a value may pass between it and another scope through a temporary",
+                    stacklevel=2,
                 )
+                continue
             if lanes is None:
                 config = dataclasses.replace(self._requested, tile_group=TileGroup.THREAD)
             else:
@@ -1438,8 +1444,9 @@ def block_tile_bytes(state: dace.SDFGState, kernel: dace.nodes.MapEntry) -> int:
 def vectorize_alone(
     state: dace.SDFGState, kernel: dace.nodes.MapEntry, vectorizer: VectorizeMultiDim, name: str
 ) -> dace.nodes.NestedSDFG:
-    """Run ``vectorizer`` on ``kernel`` alone, in a nested SDFG called ``name``: it normalizes every map and WCR of the SDFG it runs
-    on.
+    """Run ``vectorizer`` on ``kernel`` alone, in a nested SDFG called ``name``.
+
+    The vectorizer normalizes every map and WCR of the SDFG it runs on, so no other kernel changes.
 
     :returns: The nested SDFG node, for the caller to inline."""
     scope = state.scope_subgraph(kernel)

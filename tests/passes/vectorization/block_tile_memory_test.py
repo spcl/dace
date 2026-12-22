@@ -75,6 +75,57 @@ def test_a_kernel_with_no_room_for_two_lanes_takes_one_thread_tiles():
     assert {group for group, lanes in short_tiles} == {TileGroup.BLOCK} and short_bytes <= limit
 
 
+def chain(state: dace.SDFGState, label: str, output: str, steps: int, first: str) -> None:
+    """``output[i] = a[i] + steps``, one tasklet and one scalar for each step, the first scalar called ``first``."""
+    entry, exit_node = state.add_map(label, {"i": "0:N"})
+    before: tuple = ()
+    for step in range(steps):
+        tasklet = state.add_tasklet(f"{label}_{step}", {"v"}, {"o"}, "o = v + 1.0")
+        if step == 0:
+            state.add_memlet_path(state.add_read("a"), entry, tasklet, dst_conn="v", memlet=dace.Memlet("a[i]"))
+        else:
+            state.add_edge(before[0], None, tasklet, "v", dace.Memlet(f"{before[1]}[0]"))
+        if step == steps - 1:
+            write = state.add_write(output)
+            state.add_memlet_path(tasklet, exit_node, write, src_conn="o", memlet=dace.Memlet(f"{output}[i]"))
+            break
+        name = first if step == 0 else f"{label}_value_{step}"
+        if name not in state.sdfg.arrays:
+            state.sdfg.add_scalar(name, dace.float64, transient=True)
+        value = state.add_access(name)
+        state.add_edge(tasklet, "o", value, None, dace.Memlet(f"{name}[0]"))
+        before = (value, name)
+
+
+def test_a_kernel_that_cannot_be_nested_alone_stays_scalar_and_the_rest_is_tiled():
+    """The long kernel and the host both use the scalar ``shared``, and the host reads it in a state that does not write
+    it, so nothing proves that the value does not come from the kernel."""
+    sdfg = dace.SDFG("tiles_of_a_shared_temporary")
+    for array in "acd":
+        sdfg.add_array(array, [N], dace.float64)
+    first = sdfg.add_state()
+    chain(first, "short", "c", 2, "own")
+    chain(sdfg.add_state_after(first), "long", "d", 9, "shared")
+    offload_to_gpu(sdfg)
+    sdfg.add_array("e", [1], dace.float64, storage=dace.StorageType.CPU_Heap)
+    use = sdfg.add_state_before(first)
+    double = use.add_tasklet("double", {"v"}, {"o"}, "o = v * 2.0")
+    use.add_edge(use.add_read("shared"), None, double, "v", dace.Memlet("shared[0]"))
+    use.add_edge(double, "o", use.add_write("e"), None, dace.Memlet("e[0]"))
+    fill = sdfg.add_state_before(use)
+    five = fill.add_tasklet("five", {}, {"o"}, "o = 5.0")
+    fill.add_edge(five, "o", fill.add_write("shared"), None, dace.Memlet("shared[0]"))
+    with (
+        dace.config.set_temporary("compiler", "cuda", "max_shared_memory", value=40 * KIB),
+        pytest.warns(UserWarning, match="leaving kernel.*long.*un-tiled"),
+    ):
+        VectorizeGPUMultiDim(VectorizeConfig(widths=(8,))).apply_pass(sdfg, {})
+    sdfg.validate()
+    (long_bytes, long_tiles), (short_bytes, short_tiles) = tiles_of_kernels(sdfg)
+    assert not long_tiles and {group for group, lanes in short_tiles} == {TileGroup.BLOCK}
+    assert short_bytes <= 40 * KIB
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("limit", [99 * KIB, 40 * KIB, 12 * KIB])
 def test_kernels_with_lanes_of_their_own_match_numpy(limit: int):
@@ -101,5 +152,6 @@ def test_kernels_with_lanes_of_their_own_match_numpy(limit: int):
 if __name__ == "__main__":
     test_only_the_kernel_whose_tiles_do_not_fit_takes_fewer_lanes()
     test_a_kernel_with_no_room_for_two_lanes_takes_one_thread_tiles()
+    test_a_kernel_that_cannot_be_nested_alone_stays_scalar_and_the_rest_is_tiled()
     for memory in (99 * KIB, 40 * KIB, 12 * KIB):
         test_kernels_with_lanes_of_their_own_match_numpy(memory)
