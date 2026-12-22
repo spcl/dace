@@ -281,7 +281,7 @@ def test_two_kernels_sharing_the_name_of_a_per_element_scalar_both_vectorize():
     report = AutoSpecializeKernels().apply_pass(sdfg, {})
     assert report and all("vectorized, 2 elements" in line for line in report.values()), report
     assert not any(
-        isinstance(n, dace.nodes.NestedSDFG) and n.label.endswith("_word") for n, _ in sdfg.all_nodes_recursive()
+        isinstance(n, dace.nodes.NestedSDFG) and n.label.endswith("_word") for n, parent in sdfg.all_nodes_recursive()
     )
     sdfg.validate()
 
