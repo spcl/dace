@@ -16,6 +16,7 @@ from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils, iterators
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical import cpa
+from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, symbolic_expression
 from dace.frontend.python.nextgen.lowering import fallback, normalize
 from dace.frontend.python.nextgen.lowering.access import (
@@ -205,11 +206,11 @@ def lower_while(statement: ast.While, state: LoweringState) -> None:
 @rule(ast.For)
 def lower_for(statement: ast.For, state: LoweringState) -> None:
     if cpa.is_range_iterator(statement.iter, state.context.globals):
-        # The loop variable keeps its value after a loop, and is assigned in every iteration. The parameters of a map do
-        # not exist after the map, so they are not included below.
+        # The loop variable keeps its value after a loop, and is assigned in every iteration
         _lower_loop(statement, lambda s: _lower_range_loop(statement, s), state, {statement.target.id})
     elif cpa.is_dace_map_iterator(statement.iter, state.context.globals):
-        _lower_loop(statement, lambda s: _lower_map_loop(statement, s), state, set())
+        parameters = name_flow(statement.target).bound
+        _lower_loop(statement, lambda s: _lower_map_loop(statement, s), state, parameters)
     else:
         _lower_iteration(statement, state)
 
@@ -295,7 +296,7 @@ def _lower_range_loop(statement: ast.For, state: LoweringState) -> None:
 
 def _iteration_symbol(name: str, state: LoweringState) -> str:
     """
-    Returns the symbol for the variable of a loop. It has another name if a container has the same name (``i = 1``
+    Returns the symbol for the variable of a loop or map. It has another name if a container has the same name (``i = 1``
     before the loop), which SDFGs do not support, or an enclosing loop, whose value would change.
     """
     if name in state.context.containers or name in state.context.active_symbols:
@@ -334,10 +335,7 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
         )
     shadowed = {param: state.context.bindings.get(param) for param in params}
     known_types = _known_types(state)
-    map_symbols = [
-        param if param not in state.context.active_symbols else state.context.fresh_name(f"{param}_")
-        for param in params
-    ]
+    map_symbols = [_iteration_symbol(param, state) for param in params]
     for param, name, (begin, end, _) in zip(params, map_symbols, ranges):
         dtype = infer_iteration_symbol_type(begin, end, symbols=known_types)
         state.context.bind_symbol(param, dtype, symbol_name=name)

@@ -144,8 +144,9 @@ def _prepare(call: ResolvedCall, statement: ast.stmt | None, state: LoweringStat
             access = _compute_operand(expression, call.descriptors[name], statement, state)
         if access is None:
             return None
-        if str(access.subset) != str(subsets.Range.from_array(containers[access.container])):
-            access = create_view("__operand", access, state) if aliased else _copy_operand(access, state)
+        if access.reversed_axes or str(access.subset) != str(subsets.Range.from_array(containers[access.container])):
+            aliased = aliased and not access.reversed_axes
+            access = create_view("__operand", access, state) if aliased else _copy_operand(access, statement, state)
         call.substitute(name, access.container)
         call.descriptors[access.container] = containers[access.container]
     call.expressions.clear()
@@ -175,14 +176,12 @@ def _compute_operand(
     return access
 
 
-def _copy_operand(access: DataAccess, state: LoweringState) -> DataAccess:
+def _copy_operand(access: DataAccess, statement: ast.stmt | None, state: LoweringState) -> DataAccess:
     """Copies a part of a container to a new container."""
-    descriptor = data.Array(access.descriptor.dtype, nondegenerate_shape(access.subset) or [1])
-    container = state.context.add_container("__operand", descriptor)
-    subset = subsets.Range.from_array(descriptor)
-    memlet = Memlet(data=access.container, subset=access.subset, other_subset=subset)
-    state.emitter.emit(tn.CopyNode(target=container, memlet=memlet))
-    return DataAccess(container, subset, descriptor)
+    descriptor = data.Array(access.descriptor.dtype, access.numpy_shape or [1])
+    result = DataAccess.whole(state.context.add_container("__operand", descriptor), descriptor)
+    elementwise.emit_copy(result, access, statement, state)
+    return result
 
 
 def create_view(name: str, access: DataAccess, state: LoweringState) -> DataAccess:
@@ -344,7 +343,6 @@ def _copy_result(container: str, target: DataAccess, statement: ast.stmt, state:
     descriptor = state.context.containers[container]
     access = DataAccess.whole(container, descriptor)
     if _fills(descriptor, target.subset) and descriptor.dtype == target.descriptor.dtype:
-        memlet = Memlet(data=container, subset=access.subset, other_subset=target.subset)
-        state.emitter.emit(tn.CopyNode(target=target.container, memlet=memlet))
+        elementwise.emit_copy(target, access, statement, state)
     else:
         elementwise.emit_elementwise(target, "__in", [("__in", access)], statement, state)

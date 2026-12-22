@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from dace import dtypes, subsets, symbolic
+from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.common import TreeVerificationError
 from dace.frontend.python.preprocessing import ModuloConverter
 from dace.memlet import Memlet
@@ -83,6 +84,9 @@ class TreeEmitter:
         self.root = root
         self._scope_stack: list[tn.ScheduleTreeScope] = [root]
         self.views: dict[str, Memlet] = {}  #: The part of another container that each view refers to
+        #: Copies of parts of other containers that are views in NumPy, but that DaCe cannot represent as a view
+        self.reversed_copies: dict[str, str] = {}
+        self._outdated_copies: set[str] = set()
 
     @property
     def current_scope(self) -> tn.ScheduleTreeScope:
@@ -118,7 +122,31 @@ class TreeEmitter:
         if isinstance(node, tn.ViewNode):
             self.views[node.target] = node.memlet
         self.current_scope.add_child(node)
+        if self.reversed_copies:
+            self._check_reversed_copies(node)
         return node
+
+    def add_reversed_copy(self, container: str, source: str) -> None:
+        """
+        Declares that a container has the elements of a reversed slice (``b = a[::-1]``). It is a view in NumPy, so that
+        the program is rejected if it modifies one of the containers and uses the other one later.
+        """
+        self.reversed_copies[container] = source
+        self._outdated_copies.discard(container)
+
+    def _check_reversed_copies(self, node: tn.ScheduleTreeNode) -> None:
+        read = {memlet.data for memlet in node.input_memlets(self.root)}
+        written = {memlet.data for memlet in node.output_memlets(self.root)}
+        invalid = (read & self._outdated_copies) | (written & self.reversed_copies.keys())
+        if invalid:
+            container = min(invalid)
+            raise DaceSyntaxError(
+                None,
+                None,
+                f'"{container}" is a reversed view of "{self.reversed_copies[container]}", which cannot be modified in '
+                "a DaCe program. Copy the array explicitly (a[::-1].copy()), or write to the original array",
+            )
+        self._outdated_copies |= {name for name, source in self.reversed_copies.items() if source in written}
 
     @contextmanager
     def scope(self, scope_node: tn.ScheduleTreeScope) -> Iterator[tn.ScheduleTreeScope]:

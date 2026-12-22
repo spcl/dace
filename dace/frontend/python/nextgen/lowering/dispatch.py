@@ -23,6 +23,7 @@ from dace.frontend.python.nextgen.lowering.mechanisms import (
     advanced_indexing,
     elementwise,
     opaque_values,
+    overlap,
     static_values,
 )
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
@@ -84,7 +85,13 @@ def _lower_advanced_index(target: DataAccess, value: ast.expr, statement: ast.st
     access = normalize.advanced_index_access(value, state)
     if access is None:
         return False
-    advanced_indexing.emit_gather(target, access, statement, state)
+    used = [access.container, *(memlet.data for memlet in access.index_memlets)]
+    if any(overlap.may_overlap(DataAccess.whole(name, state.context.containers[name]), target, state) for name in used):
+        # All elements must be read before the first one is written (``a[:] = a[indices]``)
+        temporary = normalize.materialize_advanced_index_reads(value, statement, state)
+        elementwise.emit_computation(target, temporary, statement, state)
+    else:
+        advanced_indexing.emit_gather(target, access, statement, state)
     return True
 
 

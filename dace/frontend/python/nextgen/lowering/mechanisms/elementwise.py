@@ -256,6 +256,15 @@ def _staged_scalar(access: DataAccess, state: LoweringState) -> DataAccess:
     return DataAccess(container=staged, subset=subsets.Range([(0, 0, 1)]), descriptor=state.context.containers[staged])
 
 
+def emit_copy(target: DataAccess, source: DataAccess, statement: ast.stmt | None, state: LoweringState) -> None:
+    """Copies the elements of an access to another one of the same shape, which can have the opposite direction."""
+    if source.reversed_axes or target.reversed_axes:
+        emit_elementwise(target, "__inp", [("__inp", source)], statement, state)
+        return
+    memlet = Memlet(data=source.container, subset=source.subset, other_subset=target.subset)
+    state.emitter.emit(tn.CopyNode(target=target.container, memlet=memlet))
+
+
 def emit_elementwise(
     target: DataAccess,
     expression: str,

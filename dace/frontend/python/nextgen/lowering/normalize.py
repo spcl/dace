@@ -19,8 +19,6 @@ from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_acc
 from dace.frontend.python.nextgen.lowering.mechanisms import advanced_indexing, elementwise
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, index_slots, substitute_slots
-from dace.memlet import Memlet
-from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
 def fold_compile_time_boolops(value: ast.expr, state: LoweringState) -> ast.expr:
@@ -115,11 +113,7 @@ def advanced_index_access(value: ast.expr, state: LoweringState):
     base = resolve_access(value.value, state)
     if base is None:
         return None
-    value = materialize_array_indices(value, state)
-    expr = state.inference.accesses.parse_access(value)
-    if not expr.arrdims:
-        return None
-    return advanced_indexing.analyze(value, expr, base.container, base.descriptor, state.context, state.inference)
+    return advanced_indexing.analyze(materialize_array_indices(value, state), base, state)
 
 
 def materialize_array_indices(node: ast.Subscript, state: LoweringState) -> ast.Subscript:
@@ -183,7 +177,7 @@ def _array_index_container(element: ast.expr, node: ast.Subscript, state: Loweri
     state.context.bind(container, container)
     target = DataAccess.whole(container, descriptor)
     if access is not None:
-        state.emitter.emit(tn.CopyNode(target=container, memlet=Memlet(data=access.container, subset=access.subset)))
+        elementwise.emit_copy(target, access, node, state)
     else:
         elementwise.emit_computation(target, element, node, state)
     state.index_arrays[key] = container
@@ -283,8 +277,7 @@ def materialize_advanced_indices(
         access = advanced_index_access(node, state)
         if access is None:
             continue
-        shape = [size for size in access.output_shape if size != 1]
-        descriptor = data.Array(access.descriptor.dtype, shape) if shape else data.Scalar(access.descriptor.dtype)
+        descriptor = data.Array(access.descriptor.dtype, access.output_shape)
         container = state.context.add_container("__advidx", descriptor)
         state.context.bind(container, container)
         temporary = DataAccess.whole(container, descriptor)

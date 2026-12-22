@@ -15,7 +15,7 @@ from typing import Any
 
 import sympy
 
-from dace import data, dtypes, subsets, symbolic
+from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils, preprocessing
 from dace.frontend.python.common import (
     DaceSyntaxError,
@@ -27,11 +27,11 @@ from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, sdfg_expression
 from dace.frontend.python.nextgen.lowering import call_dispatch, fallback, parse_cache
-from dace.frontend.python.nextgen.lowering.mechanisms import streams
+from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access
+from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, streams
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement, rule
 from dace.frontend.python.nextgen.lowering.rules.returns import always_returns
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
-from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.utils import find_new_name, prod
 
@@ -844,21 +844,10 @@ def _bind_call_results(target: ast.expr | None, returned: list[str], statement: 
         return
 
     if isinstance(target, ast.Subscript) and len(returned) == 1:
-        from dace.frontend.python.nextgen.lowering.access import resolve_access
-
         target_access = resolve_access(target, state)
         source_descriptor = state.context.containers[returned[0]]
         if target_access is not None:
-            state.emitter.emit(
-                tn.CopyNode(
-                    target=target_access.container,
-                    memlet=Memlet(
-                        data=returned[0],
-                        subset=subsets.Range.from_array(source_descriptor),
-                        other_subset=target_access.subset,
-                    ),
-                )
-            )
+            elementwise.emit_copy(target_access, DataAccess.whole(returned[0], source_descriptor), statement, state)
             return
 
     raise state.context.unsupported(
@@ -964,10 +953,8 @@ def _lower_sdfg_call(
             arguments[keyword.arg] = _sdfg_call_argument(keyword.value, state)
 
     return_targets: list[str] = []
-    result_copy: tn.CopyNode | None = None
+    copied_result: tuple[DataAccess, DataAccess] | None = None
     if target is not None:
-        from dace.frontend.python.nextgen.lowering.access import resolve_access
-
         return_descriptors = {
             name: descriptor for name, descriptor in sdfg.arrays.items() if name.startswith("__return")
         }
@@ -985,12 +972,7 @@ def _lower_sdfg_call(
                 reject_result_binding()
                 return
             container = state.context.add_container(f"__{sdfg.name}_result", descriptor)
-            result_copy = tn.CopyNode(
-                target=target_access.container,
-                memlet=Memlet(
-                    data=container, subset=subsets.Range.from_array(descriptor), other_subset=target_access.subset
-                ),
-            )
+            copied_result = target_access, DataAccess.whole(container, descriptor)
         else:
             reject_result_binding()
             return
@@ -1003,5 +985,5 @@ def _lower_sdfg_call(
             return_targets=return_targets,
         )
     )
-    if result_copy is not None:
-        state.emitter.emit(result_copy)
+    if copied_result is not None:
+        elementwise.emit_copy(*copied_result, statement, state)

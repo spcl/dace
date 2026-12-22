@@ -38,10 +38,7 @@ proven independently of the frontend in
   may not read back) -- correctness tests call the compiled SDFG directly,
   supplying ``B``/``M`` themselves.
 
-Every content-correctness test compares SORTED results: the underlying
-compaction runs inside an OpenMP-parallel map, so source order is not
-preserved (also matching ``filter.py``, whose own regression test sorts
-before comparing).
+The elements must be in the order of the source, as in NumPy. The masks are large enough for several threads.
 """
 
 import numpy as np
@@ -110,7 +107,7 @@ def test_boolean_gather_no_callback(strategy):
         (3, 137, 1.0),
         (4, 1, 1.0),
         (5, 1, 0.0),
-        (6, 500, 0.9),
+        (6, 50000, 0.9),
     ],
 )
 def test_boolean_gather_matches_numpy(strategy, seed, n, fraction):
@@ -129,10 +126,7 @@ def test_boolean_gather_matches_numpy(strategy, seed, n, fraction):
     expected = A[mask]
     out = np.zeros(n, dtype=np.float64)
     tree.as_sdfg()(A=A, mask=mask, out=out, N=n)
-    if m:
-        assert np.allclose(np.sort(out[:m]), np.sort(expected))
-    else:
-        assert m == 0  # nothing meaningful was written; only the count matters
+    assert np.array_equal(out[:m], expected)
 
 
 @pytest.mark.parametrize("strategy", ["view", "exact"])
@@ -289,7 +283,7 @@ if __name__ == "__main__":
     test_boolean_gather_no_callback("view")
     test_boolean_gather_no_callback("exact")
     for strategy in ("view", "exact"):
-        for case in [(1, 137, 0.4), (2, 137, 0.0), (3, 137, 1.0), (4, 1, 1.0), (5, 1, 0.0), (6, 500, 0.9)]:
+        for case in [(1, 137, 0.4), (2, 137, 0.0), (3, 137, 1.0), (4, 1, 1.0), (5, 1, 0.0), (6, 50000, 0.9)]:
             test_boolean_gather_matches_numpy(strategy, *case)
         test_boolean_gather_unused_result_is_eliminated_cleanly(strategy)
     for strategy in ("view", "exact"):

@@ -33,7 +33,13 @@ from dace.frontend.python.nextgen.lowering.access import (
     resolve_access,
     scalar_read_expression,
 )
-from dace.frontend.python.nextgen.lowering.mechanisms import conflict, overlap, static_values
+from dace.frontend.python.nextgen.lowering.mechanisms import (
+    advanced_indexing,
+    conflict,
+    elementwise,
+    overlap,
+    static_values,
+)
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.context import Binding
@@ -307,6 +313,9 @@ def _lower_name_assign(
             view = replacement_calls.create_view(target.id, access, state)
             state.context.bind(target.id, view.container)
             return
+        reversed_source = access.container if access is not None and access.reversed_axes else None
+    else:
+        reversed_source = None
 
     if _aliasing_required(statement):
         # All paths below create a new container, so that the write to the original container would be lost
@@ -339,7 +348,11 @@ def _lower_name_assign(
         value_of_temporary = _compile_time_scalar_value(inferred)
         if value_of_temporary is not None:
             state.context.symbolic_scalar_values[target_access.container] = value_of_temporary
+    if getattr(statement, "augmented_op", None) is None:
+        state.emitter.reversed_copies.pop(target_access.container, None)
     dispatch.lower_computation(target_access, value, statement, state)
+    if reversed_source is not None:
+        state.emitter.add_reversed_copy(target_access.container, reversed_source)
 
 
 def _rename_previous(value: ast.expr, name: str, previous: Binding, state: LoweringState) -> ast.expr:
@@ -371,8 +384,6 @@ def _lower_boolean_gather_assign(
 
     :return: False if the value has another form.
     """
-    from dace.frontend.python.nextgen.lowering.mechanisms import advanced_indexing
-
     if not isinstance(value.value, (ast.Name, ast.Attribute)):
         return False
     try:
@@ -508,22 +519,12 @@ def _lower_subscript_assign(
             source_access is not None
             and not source_access.is_scalar_access
             and not target_access.is_scalar_access
-            and not source_access.reversed_axes
-            and not target_access.reversed_axes
             and source_access.descriptor.dtype == target_access.descriptor.dtype
             and nondegenerate_shape(source_access.subset) == nondegenerate_shape(target_access.subset)
         ):
-            # Other cases, i.e., reversed traversals and type conversions, need the elementwise map below
             if overlap.may_overlap(source_access, target_access, state):
                 source_access = overlap.copy_to_temporary(source_access, state)
-            state.emitter.emit(
-                tn.CopyNode(
-                    target=target_access.container,
-                    memlet=Memlet(
-                        data=source_access.container, subset=source_access.subset, other_subset=target_access.subset
-                    ),
-                )
-            )
+            elementwise.emit_copy(target_access, source_access, statement, state)
             return
 
     dispatch.lower_computation(target_access, value, statement, state)
@@ -538,13 +539,11 @@ def _lower_advanced_index_write(
 
     :return: False if the target does not use an array as an index.
     """
-    from dace.frontend.python.nextgen.lowering.mechanisms import advanced_indexing
-
     if not isinstance(target.value, (ast.Name, ast.Attribute)):
         return False
     try:
         base = resolve_access(target.value, state)
-        if base is None:
+        if base is None or isinstance(base.descriptor.dtype, dtypes.pyobject):
             return False
         # The parser only recognizes index arrays that are names, unlike in ``A[2:4, ind[1], 3]``
         target = normalize.materialize_array_indices(target, state)
@@ -571,9 +570,7 @@ def _lower_advanced_index_write(
                 target, expr, base.container, base.descriptor, accumulated, statement, state
             )
             return True
-        access = advanced_indexing.analyze(
-            target, expr, base.container, base.descriptor, state.context, state.inference
-        )
+        access = advanced_indexing.analyze(target, base, state)
         wcr = f"lambda x, y: x {symbol} y" if symbol is not None else None
         advanced_indexing.emit_scatter(access, accumulated, statement, state, wcr=wcr)
         return True
