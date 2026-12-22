@@ -62,7 +62,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import CONTRACTION_TYPES
-from dace.transformation.passes.canonicalize.guards import scalar_loads
+from dace.transformation.passes.canonicalize.guard_values import scalar_loads
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops, index_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.contraction import (
     PART_CODES,

@@ -21,6 +21,7 @@ from dace import SDFG, ControlFlowRegion, InterstateEdge
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.transformation.passes.canonicalize.guard_values import scalar_loads
 from dace.transformation.passes.canonicalize.guards import (
     UNKNOWN_CONDITION,
     ArmKind,
@@ -30,7 +31,6 @@ from dace.transformation.passes.canonicalize.guards import (
     guard_facts,
     guarded_chains,
     move_guard_match,
-    scalar_loads,
     split_off_first_map,
 )
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop

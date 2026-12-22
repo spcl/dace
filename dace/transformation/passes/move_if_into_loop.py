@@ -57,7 +57,7 @@ from dace.transformation.interstate.block_fusion import splice_empty_state
 from dace.transformation.interstate.state_fusion import keep_start_block
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import upward_exposed_reads
-from dace.transformation.passes.canonicalize.guards import scalar_loads
+from dace.transformation.passes.canonicalize.guard_values import scalar_loads
 from dace.transformation.passes.loop_fission import linear_blocks
 
 
@@ -407,7 +407,7 @@ def sinkable_loads(cb: ConditionalBlock, region: ControlFlowRegion, loop: LoopRe
 
     A guard's data operand is a scalar a load state sets before ``cb``, so the load stays on the parent loop's chain
     and keeps that loop at two blocks, as :func:`sinkable_prep` does for a symbol. The same premises let the chain
-    follow the guard: only trap-free scalar loads (:func:`~dace.transformation.passes.canonicalize.guards.scalar_loads`),
+    follow the guard: only trap-free scalar loads (:func:`~dace.transformation.passes.canonicalize.guard_values.scalar_loads`),
     no assignment on the chain, nothing outside the guard reads the scalars, the moved body never writes them, the
     loads name no symbol the loop or the body binds, and the elements read are never written by the body. Then a load repeated at the top
     of every iteration yields the value the single load did. All or nothing.

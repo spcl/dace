@@ -37,8 +37,7 @@ from dace.transformation.passes.analysis.loop_analysis import (
     symbol_used_outside,
 )
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import EARLY_EXIT
-from dace.transformation.passes.canonicalize.guard_values import guard_source
-from dace.transformation.passes.canonicalize.guards import scalar_loads
+from dace.transformation.passes.canonicalize.guard_values import guard_source, scalar_loads
 
 #: Recorded on every lifted node: the alternative the lift did not take.
 #: What the chunk loop of a lifted early exit adds to its class line: how its iterations run.

@@ -19,7 +19,7 @@ import sympy
 from ordered_set import OrderedSet
 
 from dace import SDFG, InterstateEdge, dtypes, graphlib, subsets, symbolic
-from dace.data import Scalar, Stream, View
+from dace.data import Scalar
 from dace.memlet import Memlet
 from dace.properties import CodeBlock, ListProperty, Property, make_properties
 from dace.sdfg import nodes
@@ -67,6 +67,7 @@ from dace.transformation.interstate.move_if_into_map import (
 from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp, decide_known_guards
 from dace.transformation.interstate.state_fusion import keep_start_block
 from dace.transformation.passes.analysis.analysis import names_read_by_text
+from dace.transformation.passes.canonicalize.guard_values import SAFE_LOAD_NODES, scalar_loads
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import move_blocks
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
@@ -986,70 +987,6 @@ def merge_consecutive(first: ConditionalBlock, second: ConditionalBlock, verdict
     region.remove_node(second)
     rehome_claimed_block(first, region.sdfg)
     return True
-
-
-#: Expression nodes a hoisted load may hold: nothing a skipped iteration could trip on (a division, a call).
-SAFE_LOAD_NODES = (
-    ast.Expression,
-    ast.Name,
-    ast.Constant,
-    ast.Subscript,
-    ast.Tuple,
-    ast.Load,
-    ast.BinOp,
-    ast.UnaryOp,
-    ast.Add,
-    ast.Sub,
-    ast.Mult,
-    ast.USub,
-    # Comparisons and boolean operators cannot trap.
-    ast.Compare,
-    ast.Eq,
-    ast.NotEq,
-    ast.Lt,
-    ast.LtE,
-    ast.Gt,
-    ast.GtE,
-    ast.BoolOp,
-    ast.And,
-    ast.Or,
-    ast.Not,
-)
-
-
-def scalar_loads(state: SDFGState, sdfg: SDFG) -> tuple[OrderedSet[str], list[tuple[str, Any]]] | None:
-    """The transient scalars ``state`` writes and the ``(container, subset)`` pairs it reads, when loading them is all
-    it does, so that running it again gives the same scalars: access nodes and tasklets of trap-free code only, no
-    accumulation and no read that moves data (a stream) or hides it (a view); else None."""
-    written: OrderedSet[str] = OrderedSet()
-    for node in state.nodes():
-        if isinstance(node, nodes.Tasklet):
-            if node.code.language != dtypes.Language.Python or any(
-                not isinstance(n, SAFE_LOAD_NODES + (ast.Module, ast.Assign, ast.Store))
-                for n in ast.walk(ast.parse(node.code.as_string))
-            ):
-                return None
-        elif not isinstance(node, nodes.AccessNode):
-            return None
-        elif is_written(state, node):
-            desc = sdfg.arrays[node.data]
-            if not desc.transient or not isinstance(desc, Scalar):
-                return None
-            written.add(node.data)
-    for edge in state.edges():
-        if edge.data.is_empty() or not isinstance(edge.src, nodes.AccessNode):
-            continue
-        carried = edge.src.data in written and not is_written(state, edge.src)
-        if carried or isinstance(sdfg.arrays[edge.src.data], (Stream, View)):
-            return None
-    if any(edge.data.wcr is not None for edge in state.edges()):
-        return None
-    reads = [
-        (e.src.data, e.data.get_src_subset(e, state))
-        for e in state.edges()
-        if isinstance(e.src, nodes.AccessNode) and e.src.data not in written and not e.data.is_empty()
-    ]
-    return written, reads
 
 
 def hoist_loads(outer: ConditionalBlock, inner: ConditionalBlock) -> bool:
