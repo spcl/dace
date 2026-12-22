@@ -482,6 +482,15 @@ def _is_docstring(statement: ast.stmt) -> bool:
     return isinstance(statement.value.value, str)
 
 
+def _is_ellipsis(statement: ast.stmt) -> bool:
+    """Whether a statement is ``...``, which does nothing."""
+    return (
+        isinstance(statement, ast.Expr)
+        and isinstance(statement.value, ast.Constant)
+        and statement.value.value is Ellipsis
+    )
+
+
 def _is_inlinable_lambda(node: ast.Lambda) -> bool:
     """Whether a lambda takes only plain positional parameters."""
     arguments = node.args
@@ -593,7 +602,7 @@ class DesugarStatements(_BodyTransformer):
       canonical ``AnnAssign`` nodes so the hint (e.g. a Reference type) is
       applied when the name is first assigned.
     - ``for``/``while`` ``else`` clauses become explicit did-break flags.
-    - Docstring expression statements are removed.
+    - Docstrings and ``...`` statements are removed, and ``return None`` becomes ``return``.
     """
 
     name = "desugar-statements"
@@ -601,7 +610,7 @@ class DesugarStatements(_BodyTransformer):
     def transform_statement(self, statement: ast.stmt) -> ast.stmt | list[ast.stmt] | None:
         if isinstance(statement, CANONICAL_LEAVES):
             return statement
-        if _is_docstring(statement):
+        if _is_docstring(statement) or _is_ellipsis(statement):
             return None
         if isinstance(statement, ast.Assign) and len(statement.targets) > 1:
             first, *rest = statement.targets
@@ -643,6 +652,9 @@ class DesugarStatements(_BodyTransformer):
             return assign
         if isinstance(statement, (ast.For, ast.While)) and statement.orelse:
             return self._desugar_loop_else(statement)
+        if isinstance(statement, ast.Return) and isinstance(statement.value, ast.Constant):
+            if statement.value.value is None:
+                statement.value = None
         return self._recurse(statement)
 
     def _desugar_tuple_swap(self, statement: ast.Assign) -> list[ast.stmt] | None:
@@ -1162,7 +1174,7 @@ class KeepLoopVariables:
         if not change:
             return before
         self._visit_body(loop.body, before, before, change=True)
-        needed = targets & (after | bound)
+        needed = targets & (after | _assigned_outside_loop_headers(loop.body))
         # The parameters of maps only exist inside the map
         if needed and iterators.iteration_object(loop.iter, self.context.global_vars) is None:
             for target in ast.walk(loop.target):
@@ -1173,6 +1185,17 @@ class KeepLoopVariables:
                         loop.body = [rename.visit(statement) for statement in loop.body]
                     loop.body.insert(0, _assign(name, _name_load(target.id, loop), loop))
         return before
+
+
+def _assigned_outside_loop_headers(body: list[ast.stmt]) -> set[str]:
+    """The names that statements assign, except for the variables of loops, for which generated code uses new symbols."""
+    nodes = [node for statement in body for node in ast.walk(statement)]
+    headers = {id(name) for node in nodes if isinstance(node, ast.For) for name in ast.walk(node.target)}
+    return {
+        node.id
+        for node in nodes
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load) and id(node) not in headers
+    }
 
 
 class InlineRanges:

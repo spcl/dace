@@ -375,7 +375,7 @@ def _names_a_symbol(name: str, state: LoweringState) -> bool:
     binding = state.context.resolve(name)
     if binding is not None:
         return binding.kind == "symbol"
-    return name in state.context.symbols or name in state.context.symbol_aliases
+    return name in state.context.symbols
 
 
 def _reject_symbol_memlet_target(target: ast.expr, state: LoweringState, statement: ast.stmt) -> None:

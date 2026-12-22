@@ -12,6 +12,7 @@ any other opaque statement.
 
 import ast
 import copy
+import functools
 import inspect
 import types
 from typing import Any
@@ -19,9 +20,10 @@ from typing import Any
 import sympy
 
 from dace import data, dtypes, subsets, symbolic
-from dace.frontend.python import astutils
+from dace.frontend.python import astutils, preprocessing
 from dace.frontend.python.common import closure_array_identities, closure_constant_descriptor, interpreter_callable
-from dace.frontend.python.nextgen.canonical.cpa import is_stream_statement
+from dace.frontend.python.nextgen.canonical import cpa
+from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, sdfg_expression
 from dace.frontend.python.nextgen.lowering.mechanisms import streams
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement, rule
@@ -30,7 +32,7 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.sdfg import InterstateEdge
-from dace.utils import prod
+from dace.utils import find_new_name, prod
 
 
 def lower_call_assign(statement: ast.Assign, state: LoweringState) -> None:
@@ -48,7 +50,7 @@ def lower_expression_statement(statement: ast.Expr, state: LoweringState) -> Non
     if isinstance(statement.value, ast.Call):
         dispatch.lower_call(None, statement.value, statement, state)
         return
-    if is_stream_statement(statement):
+    if cpa.is_stream_statement(statement):
         access = streams.access_statement(statement, state)
         if access is None:
             dispatch.fallback_to_callback(statement, state, "Expression statement")
@@ -135,6 +137,7 @@ def lower_nested_call(
         )
         return
 
+    callee_body = _replace_returns_in_loops(callee_body, state)
     # Restructure early returns into tail positions (statements following a
     # returning branch move into the other branch), so exiting the callee
     # coincides with falling off the scope end everywhere.
@@ -260,6 +263,7 @@ def _prepare_callee(
         spec_key,
         pending_views,
         pending_symbols,
+        names,
     ) = _map_arguments(call, callee, state)
 
     # Cache key: callee identity (function AND bound object — two instances
@@ -268,7 +272,7 @@ def _prepare_callee(
     # specialization key) plus the argument specialization.
     key = (id(callee), callee.resolve_functions, id(callee.methodobj), spec_key)
     parse = state.context.parse_cache.get_or_parse(
-        key, lambda: _parse_callee(callee, argtypes, callee_globals, injected_defaults)
+        key, lambda: _parse_callee(callee, argtypes, callee_globals, injected_defaults, names)
     )
 
     # Merge closure metadata into the shared repository/root. Idempotent
@@ -303,7 +307,7 @@ def _prepare_callee(
             reused = next(
                 (name for name, value in state.context.callback_callables.items() if value == callable_object), None
             )
-            renamed = reused or data.find_new_name(callback_name, state.context.callback_callables)
+            renamed = reused or find_new_name(callback_name, state.context.callback_callables)
             callback_renames[callback_name] = renamed
             callback_name = renamed
         state.emitter.root.callback_mapping.setdefault(callback_name, original)
@@ -410,13 +414,15 @@ def _map_arguments(
     set,
     tuple,
     list[tuple[str, str, data.Data, data.Data]],
+    list[tuple[str, str]],
+    preprocessing.LocalNames,
 ]:
     """
     Map call arguments to callee parameters against the caller's context.
     Cheap and caller-state-dependent (runs on every call site, unlike the
     cached parse).
 
-    :return: A 7-tuple of (argument descriptors by parameter, callee globals
+    :return: A 9-tuple of (argument descriptors by parameter, callee globals
              with specialized values, parameter-to-container bindings,
              argument label mapping, injected default-argument names, the
              hashable specialization key for the parse cache, and a list of
@@ -424,7 +430,10 @@ def _map_arguments(
              ``_reshape_view_descriptor`` — as (view container, source
              container, source descriptor, view descriptor) tuples; their
              container is registered here but emission is deferred to the
-             caller, which commits to inlining only after later checks pass).
+             caller, which commits to inlining only after later checks pass,
+             pending symbol definitions (see ``_map_symbol_keywords``), and
+             the new names of the callee's variables, which the other results
+             already use).
     """
     parameter_names = list(callee.argnames)
     if len(call.args) > len(parameter_names):
@@ -452,7 +461,7 @@ def _map_arguments(
             continue
         provided[keyword.arg] = keyword.value
 
-    callee_globals = dict(callee.global_vars)
+    callee_globals = callee.current_global_vars()
     # Bound methods: "self" is resolved through the closure, not an argument
     # (mirrors parse_program's bound-method handling in nextgen/__init__.py)
     if callee.methodobj is not None and callee.objname is not None:
@@ -523,16 +532,56 @@ def _map_arguments(
         callee_globals[name] = value
         specialization.append((name, "symbol", repr(value)))
     pending_symbols = _map_symbol_keywords(symbol_keywords, callee, callee_globals, specialization, call, state)
+
+    values = [callee_globals[name] for name in (*parameter_names, *shape_symbols) if name in callee_globals]
+    used_symbols = {name for value in values if symbolic.issymbolic(value) for name in symbolic.symlist(value)}
+    used_symbols |= {str(symbol) for descriptor in argtypes.values() for symbol in descriptor.free_symbols}
+    names = _callee_names(callee, used_symbols.union(state.context.active_symbols))
+    specialization.append(("names", repr(names)))
+    for parameter in parameter_names:
+        if parameter in callee_globals:
+            callee_globals[names.parameter(parameter)] = callee_globals.pop(parameter)
     return (
-        argtypes,
+        {names.parameter(name): descriptor for name, descriptor in argtypes.items()},
         callee_globals,
-        parameter_bindings,
+        {names.parameter(name): container for name, container in parameter_bindings.items()},
         argument_labels,
-        injected_defaults,
+        {names.parameter(name) for name in injected_defaults},
         tuple(specialization),
         pending_views,
         pending_symbols,
+        names,
     )
+
+
+def _callee_names(callee: Any, used_symbols: set[str]) -> preprocessing.LocalNames:
+    """
+    Finds new names for local variables of a callee that would be confused with a symbol of the caller, and for
+    parameters that the callee assigns, because the assignment does not change the argument of the caller.
+    """
+    code = callee.f.__code__
+    local_variables = {*code.co_varnames, *code.co_cellvars}
+    taken = used_symbols | local_variables | callee.global_vars.keys()
+    renamed: dict[str, str] = {}
+    for name in sorted(local_variables & used_symbols):
+        renamed[name] = find_new_name(name, taken)
+        taken.add(renamed[name])
+    assigned: dict[str, str] = {}
+    for name in _assigned_parameters(callee.f):
+        assigned[name] = find_new_name(f"__argument_{name}", taken)
+        taken.add(assigned[name])
+    return preprocessing.LocalNames(renamed, assigned)
+
+
+@functools.lru_cache(maxsize=1024)
+def _assigned_parameters(function: types.FunctionType) -> tuple[str, ...]:
+    """The parameters that a function assigns another value to."""
+    try:
+        tree = astutils.function_to_ast(function)[0].body[0]
+    except (OSError, TypeError):  # No source code
+        return ()
+    parameters = {node.arg for node in (*tree.args.posonlyargs, *tree.args.args, *tree.args.kwonlyargs)}
+    return tuple(sorted(parameters & name_flow(tree.body).bound))
 
 
 #: Marker for a callee symbol two arguments pin to different sizes; it stays
@@ -685,14 +734,17 @@ def _map_symbol_keywords(
 
 
 def _parse_callee(
-    callee: Any, argtypes: dict[str, data.Data], callee_globals: dict[str, Any], injected_defaults: set
+    callee: Any,
+    argtypes: dict[str, data.Data],
+    callee_globals: dict[str, Any],
+    injected_defaults: set,
+    local_names: preprocessing.LocalNames,
 ) -> "parse_cache.CalleeParse":
     """
     Preprocess and canonicalize a callee. Pure with respect to the caller's
     lowering state — it touches no context, emitter, or inference objects —
     so results are cacheable (and, later, parallelizable).
     """
-    from dace.frontend.python import preprocessing  # Deferred to keep rule import light
     from dace.frontend.python.nextgen.canonical.passes import default_passes
     from dace.frontend.python.nextgen.lowering import parse_cache
     from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
@@ -707,6 +759,8 @@ def _parse_callee(
         resolve_functions=callee.resolve_functions,
         default_args=injected_defaults,
         preserve_fstrings=True,
+        native_iterators=True,
+        local_names=local_names,
     )
 
     program_ast = parsed_ast.preprocessed_ast
@@ -777,6 +831,87 @@ def _unsupported_return_shape(body: list[ast.stmt]) -> str | None:
     if arities and 0 not in arities and not _always_returns(body):
         return "control may fall through without returning"
     return None
+
+
+def _replace_returns_in_loops(body: list[ast.stmt], state: LoweringState) -> list[ast.stmt]:
+    """
+    Replaces ``return`` in loops by ``break``: the loop stores the result, and the statement after it returns the result.
+
+    :param body: The canonical body of a callee, which is changed in place.
+    :param state: The lowering state.
+    :return: The new body.
+    """
+    result: list[ast.stmt] = []
+    for statement in body:
+        if isinstance(statement, ast.If):
+            statement.body = _replace_returns_in_loops(statement.body, state)
+            statement.orelse = _replace_returns_in_loops(statement.orelse, state)
+        is_loop = isinstance(statement, ast.While)
+        if isinstance(statement, ast.For):
+            is_loop = not cpa.is_dace_map_iterator(statement.iter, state.context.globals)
+        returns = [node for node in ast.walk(statement) if isinstance(node, ast.Return)]
+        if not is_loop or not returns:
+            result.append(statement)
+            continue
+
+        found = state.context.fresh_name("__returned")
+        value = returns[0].value
+        elements = value.elts if isinstance(value, ast.Tuple) else [value] if value is not None else []
+        names = [state.context.fresh_name("__result") for _ in elements]
+        state.context.loop_results.update(names)
+        statement.body = _LoopReturnReplacer(found, names).replace(statement.body)
+        loads: list[ast.expr] = [ast.Name(name, ast.Load()) for name in names]
+        if value is not None:
+            value = ast.Tuple(loads, ast.Load()) if isinstance(value, ast.Tuple) else loads[0]
+        start = ast.Assign(targets=[ast.Name(found, ast.Store())], value=ast.Constant(False))
+        stop = ast.If(test=ast.Name(found, ast.Load()), body=[ast.Return(value)], orelse=[])
+        for node in (start, stop):
+            ast.fix_missing_locations(ast.copy_location(node, statement))
+        result += [start, statement, stop]
+    return result
+
+
+class _LoopReturnReplacer(ast.NodeTransformer):
+    """Replaces ``return`` in the body of a loop (see :func:`_replace_returns_in_loops`)."""
+
+    def __init__(self, found: str, names: list[str]):
+        """
+        :param found: The name of a boolean variable that is set before leaving the loop.
+        :param names: The names of variables that store the result.
+        """
+        self.found = found
+        self.names = names
+
+    def replace(self, body: list[ast.stmt]) -> list[ast.stmt]:
+        """Transforms a list of statements."""
+        result: list[ast.stmt] = []
+        for statement in body:
+            transformed = self.visit(statement)
+            result += transformed if isinstance(transformed, list) else [transformed]
+        return result
+
+    def visit_Return(self, node: ast.Return) -> list[ast.stmt]:
+        elements = node.value.elts if isinstance(node.value, ast.Tuple) else [node.value]
+        assignments = [
+            ast.Assign(targets=[ast.Name(name, ast.Store())], value=element)
+            for name, element in zip(self.names, elements)
+        ]
+        found = ast.Assign(targets=[ast.Name(self.found, ast.Store())], value=ast.Constant(True))
+        return [
+            ast.fix_missing_locations(ast.copy_location(statement, node))
+            for statement in (*assignments, found, ast.Break())
+        ]
+
+    def _visit_loop(self, node: ast.For | ast.While) -> list[ast.stmt]:
+        has_return = any(isinstance(child, ast.Return) for child in ast.walk(node))
+        self.generic_visit(node)
+        if not has_return:
+            return [node]
+        stop = ast.If(test=ast.Name(self.found, ast.Load()), body=[ast.Break()], orelse=[])
+        return [node, ast.fix_missing_locations(ast.copy_location(stop, node))]
+
+    visit_For = _visit_loop
+    visit_While = _visit_loop
 
 
 def _normalize_early_returns(body: list[ast.stmt]) -> list[ast.stmt]:
@@ -864,8 +999,11 @@ def _bind_call_results(target: ast.expr | None, returned: list[str], statement: 
     assignment target. Runs after :meth:`inline_scope` exits, in the caller's
     binding scope; the repository container names remain valid.
     """
-    if target is None or not returned:
-        return  # Bare call or no return value: results are discarded
+    if target is None:
+        return
+    if not returned and isinstance(target, ast.Name):
+        state.context.bind_constant(target.id, None)
+        return
 
     # The return containers become caller-visible under their repository names
     for name in returned:

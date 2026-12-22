@@ -58,7 +58,7 @@ def lower_loop(
             emit_loop(state)
         finally:
             exits = state.loop_exits.pop()
-        names = [name for name in _rebound_names(before, exits) if name not in owned_names]
+        names = [name for name in _rebound_names(before, exits, state.context.loop_results) if name not in owned_names]
         containers = {name: _container_for(name, before, exits, statement, state) for name in names}
         missing = [name for name, container in containers.items() if container is not None]
         if not missing:
@@ -87,13 +87,17 @@ def emit_loop_exit(node: tn.BreakNode | tn.ContinueNode, state: LoweringState) -
         state.loop_exits[-1].append(LoopExit(state.emitter.current_scope, node, state.context.snapshot()))
 
 
-def _rebound_names(before: BindingSnapshot, exits: list[LoopExit]) -> list[str]:
-    """Names that do not have the same meaning before the loop and wherever an iteration ends."""
+def _rebound_names(before: BindingSnapshot, exits: list[LoopExit], loop_results: set[str]) -> list[str]:
+    """
+    Names that do not have the same meaning before the loop and wherever an iteration ends.
+
+    :param loop_results: Names that are also included if they are not defined before the loop, and only at some ends.
+    """
     result = []
     ends = [point.names for point in exits]
     for name in sorted(set(before.bindings).union(*(end.bindings for end in ends))):
         defined = [names for names in (before, *ends) if name in names.bindings]
-        is_unbound = name in before.bindings and len(defined) <= len(ends)
+        is_unbound = (name in before.bindings or name in loop_results) and len(defined) <= len(ends)
         if is_unbound or not all(defined[0].same_meaning(name, names) for names in defined):
             result.append(name)
     return result
@@ -149,7 +153,7 @@ def _value_descriptor(name: str, names: BindingSnapshot, state: LoweringState) -
     if binding.kind == "container":
         return state.context.containers[binding.container]
     if binding.kind == "symbol":
-        return data.Scalar(state.context.symbol_of(name).dtype)
+        return data.Scalar(state.context.symbols[binding.symbol].dtype)
     if binding.kind == "constant":
         value = names.constant_values[name]
         if value is None:

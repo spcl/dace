@@ -2824,6 +2824,43 @@ class ModuloConverter(ast.NodeTransformer):
         return ast.copy_location(call, node)
 
 
+@dataclass
+class LocalNames:
+    """
+    New names for the local variables of a function, which avoid conflicts with names of the code that calls it.
+    """
+
+    #: The new name of each local variable or parameter to rename
+    renamed: dict[str, str]
+    #: Names of parameters that the function assigns, which become local variables that are initialized with the parameter
+    assigned: dict[str, str]
+
+    def parameter(self, name: str) -> str:
+        """The new name of a parameter."""
+        return self.assigned.get(name, self.renamed.get(name, name))
+
+    def apply(self, function: ast.FunctionDef) -> None:
+        """Renames the variables of a function in place."""
+        arguments = function.args
+        for argument in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs):
+            argument.arg = self.parameter(argument.arg)
+        for statement in function.body:
+            for node in ast.walk(statement):
+                if isinstance(node, ast.Name):
+                    node.id = self.renamed.get(node.id, node.id)
+                elif isinstance(node, ast.arg):
+                    node.arg = self.renamed.get(node.arg, node.arg)
+        copies = [
+            ast.Assign(
+                targets=[ast.Name(self.renamed.get(name, name), ast.Store())], value=ast.Name(parameter, ast.Load())
+            )
+            for name, parameter in self.assigned.items()
+        ]
+        for statement in copies:
+            ast.fix_missing_locations(ast.copy_location(statement, function.body[0]))
+        function.body[:0] = copies
+
+
 def preprocess_dace_program(
     f: Callable[..., Any],
     argtypes: dict[str, data.Data],
@@ -2841,6 +2878,7 @@ def preprocess_dace_program(
     preserve_uninlinable_context_managers: bool = False,
     preserve_call_expansions: bool = False,
     native_iterators: bool = False,
+    local_names: "LocalNames | None" = None,
 ) -> tuple[PreprocessedAST, SDFGClosure]:
     """
     Preprocesses a ``@dace.program`` and all its nested functions, returning
@@ -2882,9 +2920,13 @@ def preprocess_dace_program(
                               frontends can represent them explicitly.
     :param native_iterators: If True, inline generator functions, and keep loops over ``enumerate``, ``zip`` and
                              ``reversed`` of ranges instead of unrolling them.
+    :param local_names: If given, renames local variables and parameters of the function. ``argtypes``, ``global_vars``
+                        and ``default_args`` must use the new names.
     :return: A 2-tuple of the AST and its reduced (used) closure.
     """
     src_ast, src_file, src_line, src = astutils.function_to_ast(f)
+    if local_names is not None:
+        local_names.apply(src_ast.body[0])
 
     # Resolve data structures
     src_ast = StructTransformer(global_vars).visit(src_ast)

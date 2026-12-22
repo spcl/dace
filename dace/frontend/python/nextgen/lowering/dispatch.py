@@ -631,7 +631,6 @@ def _promote_scalar_arguments(call: ast.Call, state: LoweringState) -> Inferred 
     for read, symbol_name in defined:
         state.forget_index_symbol(read)
         state.context.symbols.pop(symbol_name, None)
-        state.context.symbol_aliases.pop(symbol_name, None)
         state.context.deferred_symbols.pop(symbol_name, None)
     return None
 

@@ -163,6 +163,8 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
             source = access.descriptor
             if transient and isinstance(source.dtype, dtypes.pyobject):
                 descriptor = data.Scalar(source.dtype)  # An object, rather than an array that contains it
+            elif transient and not access.numpy_shape:
+                descriptor = data.Scalar(source.dtype)
             elif isinstance(source, data.Array) and list(source.shape) == list(shape):
                 # A whole-array return keeps the source's LAYOUT: ``return A``
                 # hands back A itself in Python, strides included, so a
@@ -198,7 +200,9 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
         _reject_disagreeing_shape(return_name, shape, value, statement, state)
         if return_name not in state.context.containers:
             dtype = state.context.return_dtype or source.dtype
-            return_name = state.context.add_container(return_name, data.Array(dtype, shape), transient=transient)
+            is_scalar = transient and not isinstance(source, data.Array)
+            descriptor = data.Scalar(dtype) if is_scalar else data.Array(dtype, shape)
+            return_name = state.context.add_container(return_name, descriptor, transient=transient)
         descriptor = state.context.containers[return_name]
         dispatch.lower_computation(
             DataAccess(return_name, subsets.Range.from_array(descriptor), descriptor), value, statement, state
@@ -218,9 +222,9 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
         # back, over the one inferred from the returned expression: ``return 5``
         # under ``-> dace.int32`` is an int32, not the literal's own type. The
         # tasklet below performs the conversion.
-        return_name = state.context.add_container(
-            return_name, data.Array(state.context.return_dtype or dtype, [1]), transient=transient
-        )
+        dtype = state.context.return_dtype or dtype
+        descriptor = data.Scalar(dtype) if transient else data.Array(dtype, [1])
+        return_name = state.context.add_container(return_name, descriptor, transient=transient)
     expression = astutils.unparse(resolve_symbol_names(value, state))
     tasklet = nodes.Tasklet(f"return_{statement.lineno}", set(), {"__out"}, f"__out = {expression}")
     state.emitter.emit(

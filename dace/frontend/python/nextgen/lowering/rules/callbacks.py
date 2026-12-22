@@ -17,6 +17,7 @@ Arrays are passed by reference and the called functions may modify them, unless 
 
 import ast
 import builtins
+import types
 import warnings
 from typing import Any
 
@@ -41,6 +42,9 @@ READONLY_FUNCTIONS = frozenset(
 MODIFYING_FUNCTIONS = frozenset(
     {"copyto", "fill_diagonal", "place", "put", "put_along_axis", "putmask", "shuffle", "asarray", "ravel"}
 )
+
+#: Names in explicit dataflow, which has a different meaning if Python runs it
+_EXPLICIT_DATAFLOW = frozenset({"tasklet", "consume", "mapscope", "consumescope"})
 
 
 @rule(OpaqueStmt)
@@ -394,6 +398,18 @@ def _report_untyped_result(name: str, statement: OpaqueStmt, state: LoweringStat
     warnings.warn(message)
 
 
+def _python_function(value: object) -> object:
+    """
+    The original function of a DaCe program, which callbacks call instead of the compiled program: it accepts any
+    argument, and does not need to be compiled. Other objects, and programs that Python cannot run, are not changed.
+    """
+    from dace.frontend.python.parser import DaceProgram  # Avoid import loop
+
+    if not isinstance(value, DaceProgram) or not _EXPLICIT_DATAFLOW.isdisjoint(value.f.__code__.co_names):
+        return value
+    return value.f if value.methodobj is None else types.MethodType(value.f, value.methodobj)
+
+
 def _constant_reference(value: object, state: LoweringState, name: str | None = None) -> str:
     """
     Registers an object as a constant of the program, which callbacks can use.
@@ -403,6 +419,7 @@ def _constant_reference(value: object, state: LoweringState, name: str | None = 
     :param name: The preferred name, which is used if it does not refer to another object.
     :return: The name of the constant.
     """
+    value = _python_function(value)
     constants = state.context.constants
     if name is not None and (name not in constants or constants[name][1] is value):
         constants.setdefault(name, (data.Scalar(dtypes.pyobject()), value))

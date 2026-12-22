@@ -619,6 +619,10 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
             closure = self.closure_resolver(constants, specified)
             self._set_closure(closure, self.default_args.keys() - specified)
 
+    def current_global_vars(self) -> dict[str, Any]:
+        """Returns the names that the function can use now, which may be defined after the program itself."""
+        return {**self.global_vars, **_get_locals_and_globals(self.f)}
+
     @staticmethod
     def _as_callback(value):
         if inspect.isfunction(value):

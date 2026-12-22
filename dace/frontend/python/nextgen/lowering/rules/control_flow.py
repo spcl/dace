@@ -11,7 +11,8 @@ for frontend-produced and SDFG-derived schedule trees.
 
 import ast
 import numbers
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 
 import numpy
 
@@ -308,12 +309,7 @@ def _lower_range_loop(statement: ast.For, state: LoweringState) -> None:
     except TypeError:
         pass
 
-    # A loop variable that shadows a CONTAINER of the same name (``i = -1``
-    # before the loop) needs a symbol name of its own: an SDFG rejects a symbol
-    # and a data descriptor sharing one.
-    loop_variable = source_name
-    if source_name in state.context.containers:
-        loop_variable = state.context.fresh_name(f"{source_name}_")
+    loop_variable = _iteration_symbol(source_name, state)
     state.context.bind_symbol(source_name, _index_dtype(statement.iter.args, state), symbol_name=loop_variable)
     loop = LoopRegion(
         f"for_{statement.lineno}",
@@ -322,8 +318,29 @@ def _lower_range_loop(statement: ast.For, state: LoweringState) -> None:
         initialize_expr=f"{loop_variable} = {start}",
         update_expr=f"{loop_variable} = {loop_variable} + {step}",
     )
-    with state.emitter.scope(tn.ForScope(loop=loop, children=[])):
+    with state.emitter.scope(tn.ForScope(loop=loop, children=[])), _active_symbols([loop_variable], state):
         loop_carried.lower_loop_body(statement.body, state)
+
+
+def _iteration_symbol(name: str, state: LoweringState) -> str:
+    """
+    The symbol of a loop or map with the given variable name. It is different if a container has the same name (``i = 1``
+    before the loop), which SDFGs do not support, or an enclosing loop, whose value would change.
+    """
+    if name in state.context.containers or name in state.context.active_symbols:
+        return state.context.fresh_name(f"{name}_")
+    return name
+
+
+@contextmanager
+def _active_symbols(names: list[str], state: LoweringState) -> Iterator[None]:
+    """Marks symbols as used by the current loop or map."""
+    previous = state.context.active_symbols
+    state.context.active_symbols = [*previous, *names]
+    try:
+        yield
+    finally:
+        state.context.active_symbols = previous
 
 
 def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
@@ -344,8 +361,13 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
     shadowed = {param: state.context.bindings.get(param) for param in params}
     known_types = {name: symbol.dtype for name, symbol in state.context.symbols.items()}
     known_types.update({name: descriptor.dtype for name, descriptor in state.context.containers.items()})
-    for param, (begin, end, _) in zip(params, ranges):
-        state.context.bind_symbol(param, infer_iteration_symbol_type(begin, end, symbols=known_types))
+    map_symbols = [
+        param if param not in state.context.active_symbols else state.context.fresh_name(f"{param}_")
+        for param in params
+    ]
+    for param, name, (begin, end, _) in zip(params, map_symbols, ranges):
+        dtype = infer_iteration_symbol_type(begin, end, symbols=known_types)
+        state.context.bind_symbol(param, dtype, symbol_name=name)
     # Dynamic-range inputs (data-dependent bounds) are emitted as siblings
     # immediately preceding the map scope, matching how SDFG-derived schedule
     # trees place them (see sdfg_to_tree.py) rather than as children inside
@@ -354,11 +376,11 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
     # places them right before the map.
     for dynamic_input in dynamic_inputs:
         state.emitter.emit(dynamic_input)
-    map_ = nodes.Map(state.context.fresh_map_label(statement.lineno), params, subsets.Range(ranges))
+    map_ = nodes.Map(state.context.fresh_map_label(statement.lineno), map_symbols, subsets.Range(ranges))
     if schedule is not None:
         map_.schedule = schedule
     map_node = nodes.MapEntry(map_)
-    with state.emitter.scope(tn.MapScope(node=map_node, children=[])):
+    with state.emitter.scope(tn.MapScope(node=map_node, children=[])), _active_symbols(map_symbols, state):
         loop_carried.lower_loop_body(statement.body, state)
     # A map parameter is scoped to the map: it exists as a symbol only inside
     # the scope. Leaving the binding in place made the name look loop-carried

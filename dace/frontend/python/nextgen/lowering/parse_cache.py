@@ -142,7 +142,7 @@ def _collect_warm_tasks(
         if id(callee.f) in visited:
             continue
         try:
-            argtypes, callee_globals, _, _, injected_defaults, spec_key, _, _ = calls._map_arguments(
+            argtypes, callee_globals, _, _, injected_defaults, spec_key, _, _, names = calls._map_arguments(
                 call, callee, state
             )
         except Exception:
@@ -155,7 +155,13 @@ def _collect_warm_tasks(
             (
                 key,
                 _warm_thunk(
-                    callee, argtypes, callee_globals, injected_defaults, context.parse_cache, visited | {id(callee.f)}
+                    callee,
+                    argtypes,
+                    callee_globals,
+                    injected_defaults,
+                    names,
+                    context.parse_cache,
+                    visited | {id(callee.f)},
                 ),
             )
         )
@@ -167,6 +173,7 @@ def _warm_thunk(
     argtypes: dict[str, Any],
     callee_globals: dict[str, Any],
     injected_defaults: set,
+    local_names: Any,
     cache: CalleeParseCache,
     visited: set[int],
 ) -> Callable[[], CalleeParse]:
@@ -180,7 +187,7 @@ def _warm_thunk(
         from dace.frontend.python.nextgen.lowering.rules import calls
         from dace.frontend.python.nextgen.semantics.context import ProgramContext
 
-        result = calls._parse_callee(callee, argtypes, callee_globals, injected_defaults)
+        result = calls._parse_callee(callee, argtypes, callee_globals, injected_defaults, local_names)
         child_context = ProgramContext(callee.name, result.filename, argtypes, result.program_globals, {})
         for child_key, child_thunk in _collect_warm_tasks(result.canonical_body, child_context, visited):
             _run_warm_task(cache, child_key, child_thunk)

@@ -62,6 +62,7 @@ class Binding:
     :param container: For container bindings, the repository name the source
                       name currently refers to (may differ from the source
                       name after rebinding).
+    :param symbol: For symbol bindings, the repository name of the symbol, which may differ from the source name.
     :param version: Rebinding counter for SSA-lite versioning. A source name
                     that is assigned a second, differently-shaped value gets a
                     new repository container with a bumped version suffix
@@ -78,6 +79,7 @@ class Binding:
 
     kind: str
     container: str | None = None
+    symbol: str | None = None
     version: int = 0
     declared: bool = False
     literal: bool = False
@@ -254,11 +256,11 @@ class ProgramContext:
         #: elements ``A > 15`` selects"), which is what a diagnostic shows: the
         #: symbol's own generated name says nothing to the reader.
         self.deferred_symbols: dict[str, str] = {}
-        #: Source name -> repository symbol name, for the rare symbol whose
-        #: repository name differs (see :meth:`bind_symbol`). The repository
-        #: itself is keyed by the symbol's own name, since it IS the tree's
-        #: symbol table.
-        self.symbol_aliases: dict[str, str] = {}
+        #: Symbols of the loops and maps around the current statement, including those that call the current function.
+        #: Other loops must not use the same symbols.
+        self.active_symbols: list[str] = []
+        #: Names that loops only assign before a ``break``, and whose value is used after the loop.
+        self.loop_results: set[str] = set()
         #: Compile-time constants as (descriptor, value) tuples, shared with the tree root.
         self.constants: dict[str, tuple[data.Data, Any]] = dict(constants)
 
@@ -509,16 +511,12 @@ class ProgramContext:
         """
         symbol_value = symbolic.symbol(symbol_name or source_name, dtype)
         self.symbols[symbol_value.name] = symbol_value
-        if symbol_value.name != source_name:
-            self.symbol_aliases[source_name] = symbol_value.name
-        else:
-            self.symbol_aliases.pop(source_name, None)
-        self.bindings[source_name] = Binding(kind="symbol")
+        self.bindings[source_name] = Binding(kind="symbol", symbol=symbol_value.name)
         return symbol_value
 
     def symbol_of(self, source_name: str) -> Any:
         """The symbol object a symbol-bound source name refers to."""
-        return self.symbols[self.symbol_aliases.get(source_name, source_name)]
+        return self.symbols[self.bindings[source_name].symbol]
 
     def bind_static(self, source_name: str, value: StaticSequence) -> None:
         """Bind a source-level name to a compile-time Python sequence value."""
@@ -675,6 +673,8 @@ class ProgramContext:
             self.expression_sources,
             self.return_dtype,
             self.foldable_scalar_names,
+            self.assigned_source_names,
+            self.data_sourced_scalar_names,
         )
         self.inline_stack.append(function)
         # A callee was canonicalized by its own pipeline run, whose temporary
@@ -692,6 +692,8 @@ class ProgramContext:
         self.return_names = []
         self.return_dtype = return_dtype
         self.foldable_scalar_names = foldable_scalar_names(body) if body is not None else set()
+        self.assigned_source_names = assigned_source_names(body) if body is not None else set()
+        self.data_sourced_scalar_names = data_sourced_scalar_names(body) if body is not None else set()
         try:
             yield self.return_names
         finally:
@@ -706,6 +708,8 @@ class ProgramContext:
                 self.expression_sources,
                 self.return_dtype,
                 self.foldable_scalar_names,
+                self.assigned_source_names,
+                self.data_sourced_scalar_names,
             ) = saved
 
     def unsupported(
@@ -807,8 +811,6 @@ class ProgramContext:
                 if symbolic.issymbolic(value) or isinstance(value, int)
             }
         )
-        result.update(self.symbols)
-        for source_name, symbol_name in self.symbol_aliases.items():
-            if symbol_name in self.symbols:
-                result[source_name] = self.symbols[symbol_name]
+        result.update({name: value for name, value in self.symbols.items() if name not in self.bindings})
+        result.update({name: self.symbol_of(name) for name, each in self.bindings.items() if each.kind == "symbol"})
         return result
