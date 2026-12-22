@@ -469,6 +469,9 @@ def resolved(expr: sp.Basic, bindings: dict[str, sp.Basic], assigned: set[str]) 
         pending = {s: bindings[s.name] for s in expr.free_symbols if s.name in bindings}
         if not pending:
             break
+        flags = array_facts.truth_values({s.name: value for s, value in pending.items()})
+        if flags and (expr := array_facts.compared_flags(expr, flags)) is None:
+            return None
         expr = expr.xreplace(pending)
     return None if {s.name for s in expr.free_symbols} & assigned else expr
 

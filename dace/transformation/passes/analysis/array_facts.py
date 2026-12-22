@@ -1805,6 +1805,34 @@ def sympy_logic(value: Any) -> Any:
     return value.replace(symbolic.AND, sympy.And).replace(symbolic.OR, sympy.Or)
 
 
+def truth_values(bindings: dict[str, Any]) -> dict[str, Any]:
+    """The ``bindings`` whose value is a truth value (``on = kind[i] == 1``), in sympy's logic."""
+    logic = {name: sympy_logic(value) for name, value in bindings.items()}
+    return {
+        name: value
+        for name, value in logic.items()
+        if isinstance(value, sympy.logic.boolalg.Boolean) and not value.is_Symbol
+    }
+
+
+def compared_flags(expr: Any, flags: dict[str, Any]) -> Any | None:
+    """``expr`` with every test ``flag == 0`` or ``flag == 1`` (or ``!=``) of a name of ``flags``, which holds a truth
+    value, as that value or its negation; ``None`` if a flag is used as a number elsewhere. sympy keeps truth values and
+    numbers apart: it folds ``Eq(x > 0, 1)`` to False."""
+    for test in expr.atoms(sympy.Eq, sympy.Ne):
+        for flag, number in (test.args, test.args[::-1]):
+            if flag.is_Symbol and str(flag) in flags and number in (0, 1):
+                holds = flags[str(flag)]
+                expr = expr.xreplace({test: holds if (number == 1) == isinstance(test, sympy.Eq) else sympy.Not(holds)})
+    as_number = (
+        name
+        for node in sympy.preorder_traversal(expr)
+        if not isinstance(node, sympy.logic.boolalg.BooleanFunction | symbolic.AND | symbolic.OR)
+        for name in (node.args[1:] if isinstance(node, symbolic.IfExpr) else node.args)
+    )
+    return None if any(name.is_Symbol and str(name) in flags for name in as_number) else expr
+
+
 def bound_expression(expr: Any, bindings: dict[str, Any], assigned: Counter) -> Any | None:
     """``expr`` with every name the loop assigns once replaced by its value, until only the iterator and names the
     loop does not assign remain; ``None`` if a name the loop assigns more than once is left."""
@@ -1813,6 +1841,9 @@ def bound_expression(expr: Any, bindings: dict[str, Any], assigned: Counter) -> 
         pending = {n: sympy_logic(bindings[n]) for n in names if n in bindings}
         if not pending:
             break
+        flags = truth_values(pending)
+        if flags and (expr := compared_flags(expr, flags)) is None:
+            return None
         try:
             expr = expr.subs({symbolic.symbol(n): v for n, v in pending.items()})
         except TypeError:
