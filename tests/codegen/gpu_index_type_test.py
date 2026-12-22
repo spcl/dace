@@ -106,8 +106,6 @@ def _spmv(step: int = 1) -> dace.SDFG:
 
 def _persistent(sdfg: dace.SDFG) -> dace.SDFG:
     """Makes the outermost maps of ``sdfg`` persistent kernels, and the maps they contain device maps."""
-    for desc in sdfg.arrays.values():
-        desc.storage = dace.StorageType.GPU_Global
     for state in sdfg.states():
         for node in state.nodes():
             if not isinstance(node, nodes.MapEntry):
@@ -209,7 +207,9 @@ def test_nested_sdfg_receives_wide_index():
 
 
 def test_persistent_map():
-    code = _cuda_code(_persistent(persistent_offset_indices.to_sdfg(simplify=False)))
+    sdfg = persistent_offset_indices.to_sdfg(simplify=False)
+    sdfg.arrays["out"].storage = dace.StorageType.GPU_Global
+    code = _cuda_code(_persistent(sdfg))
     header = _declaration(code, "i")
     assert header == "for (int64_t i = (O + (static_cast<int64_t>(blockIdx.x) * 32 + threadIdx.x));", header
     assert "i += static_cast<int64_t>(gridDim.x) * 32" in code

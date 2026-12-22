@@ -378,7 +378,14 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
     # These nodes belong directly before the map, as in schedule trees that are created from SDFGs
     for dynamic_input in dynamic_inputs:
         state.emitter.emit(dynamic_input)
-    map_ = nodes.Map(state.context.fresh_map_label(statement.lineno), map_symbols, subsets.Range(ranges))
+    label = state.context.fresh_map_label(statement.lineno)
+    if (
+        len(statement.body) == 1
+        and isinstance(statement.body[0], cpa.ExplicitTasklet)
+        and not statement.body[0].original
+    ):
+        label = statement.body[0].label  # The name of a ``@dace.map`` function
+    map_ = nodes.Map(label, map_symbols, subsets.Range(ranges))
     if schedule is not None:
         map_.schedule = schedule
     map_node = nodes.MapEntry(map_)

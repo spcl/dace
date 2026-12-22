@@ -237,8 +237,7 @@ _OVERFLOWING_QUEUE = textwrap.dedent("""
             S.append(x)
 
     sdfg = overflowing.to_sdfg(simplify=True)
-    for desc in sdfg.arrays.values():
-        desc.storage = dace.StorageType.GPU_Global
+    sdfg.arrays["S"].storage = dace.StorageType.GPU_Global
     for state in sdfg.states():
         for node, scope in state.scope_dict().items():
             if scope is None and isinstance(node, dace.nodes.MapEntry):

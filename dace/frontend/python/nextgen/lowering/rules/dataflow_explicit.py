@@ -62,6 +62,9 @@ def lower_explicit_tasklet(
         if binop is not None:
             indirect = indirect_index_reads(binop.right, state)
             source = binop.right
+            if isinstance(binop.left, ast.Name) and astutils.rname(source) in defined:
+                # Connectors are local names of the tasklet, even if there is a container with the same name
+                defined = {name: value for name, value in defined.items() if name != binop.left.id}
             if not indirect and isinstance(source, ast.Subscript):
                 # The bounds of slices must be symbols (``x[rows[i]:rows[i] + 2]``), as the memlet parser would treat a
                 # data read as a function call
