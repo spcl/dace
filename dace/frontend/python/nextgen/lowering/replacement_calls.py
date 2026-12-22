@@ -11,6 +11,7 @@ are views of an argument (``numpy.reshape``) become views in the schedule tree i
 
 import ast
 import copy
+from collections.abc import Sequence
 
 import numpy
 
@@ -44,6 +45,12 @@ def lower_replacement(
     :param state: The lowering state.
     :return: False if there is no replacement for the call or its arguments.
     """
+    if isinstance(target, ast.Name):
+        view = create_transposed_view(target.id, value, state)
+        if view is not None:
+            state.context.bind(target.id, view.container)
+            return True
+
     call = state.inference.calls.resolve_replacement(value)
     result = _prepare(call, statement, state) if call is not None else None
     if result is None:
@@ -95,8 +102,8 @@ def read_attribute(value: ast.Attribute, state: LoweringState, writable: bool = 
     :param writable: Whether the result is written, which requires a view of the original container.
     :return: The container with the value of the attribute, or None if this is not such an attribute.
     """
-    if writable and value.attr == "T":
-        return _create_transposed_view(value.value, state)
+    if value.attr == "T":
+        return _create_transposed_view("__attribute_T", value.value, None, state)
     call = state.inference.calls.resolve_replacement(value)
     result = _prepare(call, None, state) if call is not None else None
     if result is None or len(result.descriptors) != 1 or (writable and not result.is_view):
@@ -207,15 +214,48 @@ def create_view(name: str, access: DataAccess, state: LoweringState) -> DataAcce
     return DataAccess.whole(container, descriptor)
 
 
-def _create_transposed_view(value: ast.expr, state: LoweringState) -> DataAccess | None:
-    """Creates a view of an array with its dimensions in reverse order, or returns None if it is not an array."""
-    source = resolve_access(value, state)
+def create_transposed_view(name: str, value: ast.expr, state: LoweringState) -> DataAccess | None:
+    """
+    Creates a view for ``A.T``, ``A.transpose(...)``, or ``numpy.transpose(A, ...)``, which refer to the elements of the
+    array in NumPy.
+
+    :param name: The variable that will refer to the view.
+    :param value: The expression.
+    :param state: The lowering state.
+    :return: An access to the view, or None if this is another expression, or if the axes are not known.
+    """
+    call = state.inference.calls.resolve_replacement(value) if isinstance(value, (ast.Attribute, ast.Call)) else None
+    if call is None or call.node.qualname.split("@")[-1] not in ("T", "transpose", "numpy.transpose"):
+        return None
+    array, *axes = call.node.arguments
+    axes = call.node.keyword_arguments.get("axes", axes)
+    if len(axes or ()) == 1 and not isinstance(axes[0], int):
+        axes = axes[0]
+    source = call.expressions.get(array, ast.Name(id=array, ctx=ast.Load()))
+    return _create_transposed_view(name, source, axes, state)
+
+
+def _create_transposed_view(
+    name: str, value: ast.expr, axes: Sequence[int] | None, state: LoweringState
+) -> DataAccess | None:
+    """
+    Creates a view of an array with another order of dimensions.
+
+    :param name: The name of the view, which is changed if it is in use.
+    :param value: The array.
+    :param axes: The dimensions of the array in the order of the view, or nothing to reverse the order.
+    :param state: The lowering state.
+    :return: An access to the view, or None if the value is not an entire array or has other dimensions.
+    """
+    source = create_transposed_view(name, value, state) or resolve_access(value, state)
     if source is None or type(source.descriptor) not in (data.Array, data.ArrayView, data.ArrayReference):
         return None
-    shape, strides = source.descriptor.shape[::-1], source.descriptor.strides[::-1]
-    return _create_whole_view(
-        "__attribute_T", source, data.ArrayView(source.descriptor.dtype, shape, strides=strides), state
-    )
+    dimensions = len(source.descriptor.shape)
+    axes = axes or range(dimensions)[::-1]
+    if sorted(axes) != list(range(dimensions)):
+        return None
+    shape, strides = [source.descriptor.shape[i] for i in axes], [source.descriptor.strides[i] for i in axes]
+    return _create_whole_view(name, source, data.ArrayView(source.descriptor.dtype, shape, strides=strides), state)
 
 
 def create_component_view(value: ast.expr, state: LoweringState) -> DataAccess | None:

@@ -155,6 +155,7 @@ def test_starred_target():
     assert e[0] == np.float32(6) * np.float32(np.pi)
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_starred_target_unpacking():
     """A starred target used inside the program, rather than returned."""
 
@@ -187,6 +188,7 @@ def attribute_reference(a: mystruct[1]):
     a.b[0] = 6
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_attribute_reference():
     a = np.ndarray((1,), dtype=np.dtype(mystruct.as_ctypes()))
     attribute_reference(a=a)

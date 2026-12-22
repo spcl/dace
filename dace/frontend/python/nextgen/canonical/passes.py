@@ -1164,21 +1164,11 @@ class _RangeInliner(ast.NodeTransformer):
         return node
 
 
-#: The expression fields that ANF changes. Bodies are not included, as they change after the last possible failure.
-_ANF_REWRITTEN_FIELDS = {
-    ast.Assign: ("value", "targets"),
-    ast.Expr: ("value",),
-    ast.If: ("test",),
-    ast.For: ("iter",),
-    ast.Return: ("value",),
-}
-
-
 def _expression_snapshot(statement: ast.stmt) -> list[tuple[str, ast.AST]]:
     """Copies the expression fields that ANF rewrites in place."""
     return [
         (field, astutils.copy_tree(getattr(statement, field)))
-        for field in _ANF_REWRITTEN_FIELDS.get(type(statement), ())
+        for field in cpa.EXPRESSION_FIELDS.get(type(statement), ())
         if getattr(statement, field, None) is not None
     ]
 
@@ -1596,7 +1586,7 @@ def _check_named_expressions(statement: ast.stmt) -> None:
     Checks that ``(name := value)`` can become an assignment before the statement, i.e., that no other part of the
     statement reads the previous value of the name.
     """
-    fields = _ANF_REWRITTEN_FIELDS.get(type(statement), ())
+    fields = cpa.EXPRESSION_FIELDS.get(type(statement), ())
     nodes = [
         node
         for name, field in ast.iter_fields(statement)

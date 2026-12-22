@@ -22,7 +22,7 @@ import sympy
 
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
-from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.common import DaceSyntaxError, InvalidOperandTypes
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering import dispatch, fallback, normalize, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import (
@@ -503,6 +503,8 @@ def _lower_subscript_assign(
         raise state.context.unsupported(
             f'Assignment to unknown container "{astutils.unparse(target)}"', statement, "undefined-name"
         )
+    if _updates_in_place(statement) and target_access.numpy_shape:
+        _check_type_of_update(target_access.descriptor, state.inference.infer(value), statement)
     if isinstance(target_access.descriptor.dtype, dtypes.pyobject):
         # The interpreter has to write into an opaque Python object, as only the interpreter knows what it refers to
         raise state.context.unsupported(
@@ -762,6 +764,8 @@ def prepare_name_target(
 
     if binding is not None and binding.kind == "container" and _updates_in_place(statement):
         existing = state.context.containers[binding.container]
+        if isinstance(existing, data.Array):
+            _check_type_of_update(existing, inferred, statement)
         if isinstance(existing, data.Array) and _writable_as(existing, result_descriptor):
             # Python defines ``B **= A`` as an update in place that keeps the type of ``B``. The name also cannot refer
             # to a new container, as the statement still reads the previous one.
@@ -776,6 +780,24 @@ def prepare_name_target(
 def _updates_in_place(statement: ast.Assign) -> bool:
     """Whether an assignment to a name was an augmented assignment, as opposed to ``x = x + 1``."""
     return getattr(statement, "augmented_op", None) is not None and not hasattr(statement, "accumulator_side")
+
+
+def _check_type_of_update(existing: data.Data, inferred: Inferred, statement: ast.Assign) -> None:
+    """
+    Checks that an array can contain the result of an augmented assignment, which does not change its type in NumPy.
+
+    :raises InvalidOperandTypes: If it cannot, for example in ``indices += 0.5``.
+    """
+    if inferred.descriptor is None or not isinstance(inferred.descriptor.dtype, dtypes.typeclass):
+        return
+    result, target = inferred.descriptor.dtype, existing.dtype
+    if not all(issubclass(each.type, numpy.generic) for each in (result, target)):
+        return
+    if not numpy.can_cast(result.type, target.type, casting="same_kind"):
+        raise InvalidOperandTypes(
+            f'Cannot store the result of "{astutils.unparse(statement.value)}" ({result}) in an array of type {target}. '
+            "Use an array of another type, or convert the result."
+        )
 
 
 def _is_shared_array(name: str, statement: ast.Assign, state: LoweringState) -> bool:

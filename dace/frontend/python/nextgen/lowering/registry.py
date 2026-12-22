@@ -142,6 +142,7 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
         state.progress.next()
     # Must precede the rule, which may need the source expression for an error message
     provenance.adopt_statement_source(statement, state.context.expression_sources)
+    statement = state.inference.accesses.replace_index_objects(statement)
     mark = state.emitter.checkpoint()
     saved_bindings = state.context.snapshot()
     state.index_arrays = {}

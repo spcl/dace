@@ -74,6 +74,7 @@ def test_dace_unroll_break():
         unrolled = lu.visit(src_ast)
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_dace_unroll_generator():
     """
     Tests that dace does not unroll arbitrary generators by default, but does
@@ -161,6 +162,7 @@ def test_auto_unroll_dictionary_method():
     assert a[0] == 6
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_ndarray_generator():
     """Iterating an ndarray without dace.unroll creates a loop."""
 

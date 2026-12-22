@@ -13,13 +13,13 @@ from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import InvalidProgram
 from dace.frontend.python.memlet_parser import MemletExpr, ParseMemlet
-from dace.frontend.python.nextgen.common import (
-    UnsupportedFeatureError,
-)
+from dace.frontend.python.nextgen.canonical import cpa
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.semantics import values
 from dace.frontend.python.nextgen.semantics.indexing import (
     array_index_slots,
     build_plan,
+    index_slots,
     reverse_normalized,
     substitute_slots,
 )
@@ -133,15 +133,14 @@ class AccessInference:
         if not inferred.is_data or inferred.descriptor is None:
             return None
         descriptor = inferred.descriptor
-        shape = [size for size in descriptor.shape if size != 1]
-        if not shape:
+        if all(size == 1 for size in descriptor.shape):
             return None
         dtype = descriptor.dtype
         if not isinstance(dtype, dtypes.typeclass):
             return None
         if dtype not in dtypes.INTEGER_TYPES and dtype not in (dtypes.bool, dtypes.bool_):
             return None
-        return data.Array(dtype, shape)
+        return data.Array(dtype, list(descriptor.shape))
 
     def _restore_index_sequences(self, node: ast.Name | ast.Subscript) -> ast.Name | ast.Subscript:
         """
@@ -150,7 +149,6 @@ class AccessInference:
         """
         if not isinstance(node, ast.Subscript):
             return node
-        node = self._restore_slice_objects(node)
         replacements: dict[str, ast.expr] = {}
         for name in {n.id for n in ast.walk(node.slice) if isinstance(n, ast.Name)}:
             binding = self.context.resolve(name)
@@ -179,52 +177,60 @@ class AccessInference:
         restored.slice = _Substituter().visit(restored.slice)
         return ast.copy_location(restored, node)
 
-    def _restore_slice_objects(self, node: ast.Subscript) -> ast.Subscript:
-        """Replaces names and constants whose value is a ``slice`` object (``A[i, s]``) by slices."""
+    def replace_index_objects(self, statement: ast.stmt) -> ast.stmt:
+        """
+        Replaces names in subscripts whose compile-time value is a tuple or ``slice`` object (``position = (1, 2)`` and
+        ``A[position]``) by the indices that they contain.
 
-        def as_slice_node(value: Any) -> ast.Slice | None:
-            if isinstance(value, tuple) and len(value) == 1 and isinstance(value[0], slice):
-                # ``A[(s,)]`` is the same as ``A[s]``
-                value = value[0]
-            if not isinstance(value, slice):
-                return None
-            return ast.Slice(
-                lower=None if value.start is None else ast.Constant(value=value.start),
-                upper=None if value.stop is None else ast.Constant(value=value.stop),
-                step=None if value.step is None else ast.Constant(value=value.step),
-            )
+        :param statement: The statement, which does not change. The bodies of loops and branches are not considered.
+        :return: The statement, or a copy of it if there are such names.
+        """
+        if all(self._expanded_index(node.slice) is None for node in cpa.subscripts(statement)):
+            return statement
+        statement = cpa.copy_expressions(statement)
+        for node in cpa.subscripts(statement):
+            node.slice = self._expanded_index(node.slice) or node.slice
+        return statement
 
-        names = {n.id for n in ast.walk(node.slice) if isinstance(n, ast.Name)}
-        replacements: dict[str, ast.expr] = {}
-        for name in names:
-            replaced = as_slice_node(self.inference.constant_value(ast.Name(id=name, ctx=ast.Load())))
-            if replaced is not None:
-                replacements[name] = replaced
-        has_constant_slice = any(
-            isinstance(n, ast.Constant) and as_slice_node(n.value) is not None for n in ast.walk(node.slice)
-        )
-        if not replacements and not has_constant_slice:
-            return node
+    def _expanded_index(self, index: ast.expr) -> ast.expr | None:
+        """The index with the contents of its tuple and ``slice`` objects, or None if there are none."""
+        content = self._index_object(index)
+        if isinstance(content, ast.Slice):
+            return content
+        elements = index_slots(content or index)
+        # A tuple in another tuple is an index array
+        contents = [self._index_object(element) for element in elements]
+        slices = [each if isinstance(each, ast.Slice) else None for each in contents]
+        if content is None and not any(slices):
+            return None
+        return ast.Tuple(elts=[each or element for each, element in zip(slices, elements)], ctx=ast.Load())
 
-        class _SliceSubstituter(ast.NodeTransformer):
-            def visit_Name(self, name_node: ast.Name) -> ast.AST:
-                if name_node.id not in replacements:
-                    return name_node
-                return astutils.copy_tree(replacements[name_node.id])
+    def _index_object(self, element: ast.expr) -> ast.Slice | ast.Tuple | None:
+        """The contents of a tuple or ``slice`` object in an index, or None if the element is something else."""
+        if isinstance(element, ast.Tuple):
+            content = self._index_tuple(element.elts)
+            return content if isinstance(content, ast.Slice) else None
+        if not isinstance(element, (ast.Name, ast.Constant)):
+            return None
+        if isinstance(element, ast.Name):
+            sequence = self.context.static_values.get(element.id)
+            if sequence is not None and sequence.kind == "tuple":
+                return self._index_tuple([astutils.copy_tree(each) for each in sequence.elements])
+        value = self.inference.constant_value(element)
+        if isinstance(value, tuple):
+            return self._index_tuple([ast.Constant(value=each) for each in value])
+        if not isinstance(value, slice):
+            return None
+        parts = (value.start, value.stop, value.step)
+        return ast.Slice(*(None if part is None else ast.Constant(value=part) for part in parts))
 
-            def visit_Constant(self, constant_node: ast.Constant) -> ast.AST:
-                replaced = as_slice_node(constant_node.value)
-                return constant_node if replaced is None else replaced
-
-            def visit_Tuple(self, tuple_node: ast.Tuple) -> ast.AST:
-                tuple_node = self.generic_visit(tuple_node)
-                if len(tuple_node.elts) == 1 and isinstance(tuple_node.elts[0], ast.Slice):
-                    return tuple_node.elts[0]
-                return tuple_node
-
-        restored = astutils.copy_tree(node)
-        restored.slice = _SliceSubstituter().visit(restored.slice)
-        return ast.fix_missing_locations(ast.copy_location(restored, node))
+    def _index_tuple(self, elements: list[ast.expr]) -> ast.Slice | ast.Tuple:
+        """Creates a tuple, or a slice if it is the only element: Preprocessing puts ``slice`` objects in tuples."""
+        if len(elements) == 1:
+            content = self._index_object(elements[0])
+            if isinstance(content, ast.Slice):
+                return content
+        return ast.Tuple(elts=elements, ctx=ast.Load())
 
     def infer_subscript(self, node: ast.Subscript) -> Inferred:
         base = self.inference.infer(node.value)

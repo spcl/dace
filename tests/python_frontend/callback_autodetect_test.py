@@ -226,6 +226,7 @@ def tasklet_callback(A: dace.float64[N, N], B: dace.float64[N, N]):
             b = sq(a)
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_callback_tasklet():
     A = np.random.rand(24, 24)
     B = np.random.rand(24, 24)
@@ -389,6 +390,7 @@ def test_callback_samename():
 
 
 # Cannot run test without cupy
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 @pytest.mark.gpu
 def test_gpu_callback():
     import cupy as cp
@@ -961,6 +963,7 @@ def test_pyobject_return():
     assert obj.q == 2
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_pyobject_return_reference():
     """Results are Python objects that must not be deleted while the program still uses them."""
     value = object()
@@ -1061,11 +1064,13 @@ def test_custom_generator_with_break():
     expected[:20] = np.arange(20, 0, -1)
 
     with pytest.warns(
-        UserWarning, match='Automatically creating callback to the Python interpreter from function "reverse_range"'
+        UserWarning,
+        match=r'Automatically creating callback to (the )?Python interpreter from (function|method) "reverse_range"',
     ):
         with pytest.warns(UserWarning, match='Cannot infer return type of function call "reverse_range"'):
             with pytest.warns(
-                UserWarning, match='Automatically creating callback to the Python interpreter from function "my_next"'
+                UserWarning,
+                match=r'Automatically creating callback to (the )?Python interpreter from (function|method) "my_next"',
             ):
                 tester(aa)
     assert np.allclose(aa, expected)
@@ -1147,6 +1152,7 @@ def test_annotated_callback_result_slice():
     assert np.allclose(callback_slice(arr.copy()), arr * 3)
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_callback_return_hint_in_condition():
     """A return type hint on the callee elucidates the result just as well as
     an annotation on the binding, and needs no change at the call site."""

@@ -47,9 +47,11 @@ Only the syntax determines whether a statement is opaque. Whether a canonical ``
 """
 
 import ast
+import copy
 from collections.abc import Iterable
 from typing import Any, NamedTuple
 
+from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.common import CanonicalViolationError
 
 
@@ -234,6 +236,35 @@ class ExplicitConsume(ast.stmt):
         self.original = original
         if location is not None:
             ast.copy_location(self, location)
+
+
+#: The fields of statements that contain expressions, but not the statements of a body
+EXPRESSION_FIELDS = {
+    ast.Assign: ("value", "targets"),
+    ast.Expr: ("value",),
+    ast.If: ("test",),
+    ast.For: ("iter",),
+    ast.Return: ("value",),
+}
+
+
+def subscripts(statement: ast.stmt) -> list[ast.Subscript]:
+    """Returns the subscripts in the :data:`EXPRESSION_FIELDS` of a statement."""
+    fields = [getattr(statement, name) for name in EXPRESSION_FIELDS.get(type(statement), ())]
+    expressions = [each for field in fields for each in (field if isinstance(field, list) else [field])]
+    return [node for each in expressions if each for node in ast.walk(each) if isinstance(node, ast.Subscript)]
+
+
+def copy_expressions(statement: ast.stmt) -> ast.stmt:
+    """Copies a statement and its :data:`EXPRESSION_FIELDS`, but not the statements of its body."""
+    result = copy.copy(statement)
+    for name in EXPRESSION_FIELDS.get(type(statement), ()):
+        value = getattr(statement, name)
+        if isinstance(value, list):
+            setattr(result, name, [astutils.copy_tree(each) for each in value])
+        elif value is not None:
+            setattr(result, name, astutils.copy_tree(value))
+    return result
 
 
 #: Canonical statement markers whose contents no canonicalization pass may touch.

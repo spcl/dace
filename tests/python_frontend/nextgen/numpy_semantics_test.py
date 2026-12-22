@@ -24,9 +24,7 @@ def _matrix() -> np.ndarray:
 
 
 def _tree(function: Callable, *arguments: np.ndarray) -> tn.ScheduleTreeRoot:
-    program = dace.program(function)
-    program.use_nextgen = True
-    return program.to_schedule_tree(*arguments)
+    return dace.program(function).to_schedule_tree(*arguments)
 
 
 def _check(function: Callable, *arguments: np.ndarray) -> None:
@@ -209,7 +207,7 @@ def test_boolean_inversion_in_condition() -> None:
 
 
 def test_symbolic_expression_types() -> None:
-    @dace.program(use_nextgen=True)
+    @dace.program
     def program(a: dace.float64[N]):
         inverse = 1.0 / N
         half = N / 2
