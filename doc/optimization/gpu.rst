@@ -181,7 +181,7 @@ Note that if you are using CuPy, install its appropriate HIP/ROCm version.
 Distributing thread-blocks over chiplets
 ----------------------------------------
 
-Multi-chiplet AMD GPUs, such as the MI300 series, are partitioned into chiplets (XCDs), each with its own L2 cache.
+Multi-chiplet AMD GPUs are partitioned into chiplets (XCDs), each with its own L2 cache.
 Thread-blocks are dispatched to them in a round-robin fashion, so consecutive blocks of a kernel land on different
 chiplets and the data they share has to be replicated in every L2 cache.
 

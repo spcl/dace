@@ -965,7 +965,7 @@ def unparse_tasklet(
             mlir_out_type = mlir_out[1].ctype
             mlir_out_name = mlir_out[0]
 
-            # MLIR tools such as mlir-opt and mlir-translate as well as the LLVM compiler "lc" will be required to compile the MLIR tasklet
+            # Compiling the MLIR tasklet requires mlir-opt, mlir-translate, and llc.
             function_stream.write(
                 'extern "C" ' + mlir_out_type + " mlir_entry" + mlir_func_uid + "(" + mlir_in_typed + ");\n\n"
             )
