@@ -44,7 +44,7 @@ from dace.sdfg.state import (
     block_writes,
     is_written,
 )
-from dace.sdfg.tasklet_utils import tasklet_assignment
+from dace.sdfg.tasklet_utils import RenameNames, tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import read_only_outward
 from dace.transformation.interstate import loop_to_map
@@ -52,6 +52,7 @@ from dace.transformation.interstate.condition_fusion import ConditionFusion
 from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import innermost_loop
+from dace.transformation.passes.canonicalize.guard_values import guard_source
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
 from dace.transformation.passes.loop_specialization import (
     SPECIALIZATION_FALLBACK_PIN,
@@ -990,39 +991,25 @@ class SegmentLoop:
         return True
 
     def cleared_flag_test(self, block: ConditionalBlock, condition, members) -> str | None:
-        """The flag array ``F`` when ``condition`` is ``f == 0`` and ``f`` is loaded from ``F[x]`` for a member."""
+        """The flag array ``F`` when ``condition`` is ``F[x] == 0`` for a member ``x``, the load read through the
+        scalar a state fills from ``F[x]``."""
         if condition is None:
             return None
         try:
             expr = ast.parse(condition.as_string, mode="eval").body
+            scalars = {n.id: guard_source(self.sdfg, n.id, block) for n in ast.walk(expr) if isinstance(n, ast.Name)}
+            expr = ast.parse(
+                ast.unparse(RenameNames({k: v for k, v in scalars.items() if v}).visit(expr)), mode="eval"
+            ).body
         except SyntaxError:
             return None
-        if not isinstance(expr, ast.Compare) or not isinstance(expr.ops[0], ast.Eq):
+        if not isinstance(expr, ast.Compare) or [type(op) for op in expr.ops] != [ast.Eq]:
             return None
-        if not isinstance(expr.left, ast.Name) or not isinstance(expr.comparators[0], ast.Constant):
+        if not isinstance(expr.left, ast.Subscript) or not isinstance(expr.comparators[0], ast.Constant):
             return None
-        if expr.comparators[0].value != 0:
+        if expr.comparators[0].value != 0 or not isinstance(expr.left.value, ast.Name):
             return None
-        scalar = expr.left.id
-        # The load may ride an interstate assignment (``f = F[x]``) instead of a copy into a scalar array.
-        values = self.assignments.get(scalar, [])
-        loaded = [load(value) for value in values]
-        if values and all(item is not None and item[1] in members and item[0] == loaded[0][0] for item in loaded):
-            return loaded[0][0]
-        for state in self.states():
-            for node in state.data_nodes():
-                if node.data != scalar:
-                    continue
-                for in_edge in state.in_edges(node):
-                    writer = in_edge.src
-                    if isinstance(writer, nodes.AccessNode):  # a copy ``F[x] -> f``
-                        loaded = in_edge.data.get_src_subset(in_edge, state)
-                        if loaded is not None and str(loaded[0][0]) in members:
-                            return writer.data
-                    for read in state.in_edges(writer) if isinstance(writer, nodes.Tasklet) else []:
-                        if read.data.data and str(read.data.subset[0][0]) in members:
-                            return read.data.data
-        return None
+        return expr.left.value.id if ast.unparse(expr.left.slice) in members else None
 
     def arm_sets(self, arm: ControlFlowRegion, flag: str, members: set[str]) -> bool:
         """Whether ``arm`` writes a nonzero constant to ``flag[x]`` for a member ``x``."""

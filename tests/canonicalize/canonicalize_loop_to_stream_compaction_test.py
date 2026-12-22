@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans`.
 
 Covers the TSVC conditional-append kernels ``s341`` / ``s342`` / ``s343``, two synthetic
@@ -52,8 +53,9 @@ M = dace.symbol("M", dtype=dace.int64)
 
 
 def lifted(sdfg: dace.SDFG) -> bool:
-    """True iff the compaction lift fired -- it is the only source of these transients."""
-    return any(name.startswith(MASK_PREFIX) for name in sdfg.arrays)
+    """True iff the compaction lift fired -- it is the only source of these transients. The rank is the one that
+    survives CPU specialization when FuseScanChains folds the mask map into the scan."""
+    return any(name.startswith((MASK_PREFIX, IDX_PREFIX)) for name in sdfg.arrays)
 
 
 def num_maps(sdfg: dace.SDFG) -> int:
@@ -66,6 +68,10 @@ def num_loops(sdfg: dace.SDFG) -> int:
 
 def omp_parallel_for(sdfg: dace.SDFG) -> int:
     return sum(part.clean_code.count("#pragma omp parallel for") for part in sdfg.generate_code())
+
+
+def omp_parallel_regions(sdfg: dace.SDFG) -> int:
+    return sum(part.clean_code.count("#pragma omp parallel") for part in sdfg.generate_code())
 
 
 def nest_claimed(sdfg: dace.SDFG, levels: int) -> bool:
@@ -222,7 +228,8 @@ def test_s342_cursor_on_the_read_side():
     sdfg = build(s342_kernel)
     assert lifted(sdfg)
     assert num_loops(sdfg) == 0
-    assert omp_parallel_for(sdfg) >= 2
+    # No live-out cursor leaves the mask one reader: FuseScanChains runs phase 1 inside the parallel scan region
+    assert omp_parallel_regions(sdfg) >= 2
 
     rng = np.random.default_rng(1342)
     for n in (1, 17, 128):
@@ -630,7 +637,25 @@ def two_cursors(a: dace.float64[N], b: dace.float64[N], d: dace.float64[N], e: d
 
 def test_refuse_multiple_cursors():
     """One mask counts one guard; two appends in one loop need two ranks."""
-    assert not lifted(build(two_cursors))
+    sdfg = two_cursors.to_sdfg(simplify=True)
+    (loop,) = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable]
+    assert LiftScans().match_loop(loop, sdfg) is None
+
+
+def test_two_cursors_fission_into_two_compactions():
+    """Loop fission gives each append its own loop, and each lifts with its own rank."""
+    sdfg = build(two_cursors)
+    assert num_loops(sdfg) == 0
+    assert sum(1 for name in sdfg.arrays if name.startswith((MASK_PREFIX, IDX_PREFIX))) >= 2
+    rng = np.random.default_rng(631)
+    for n in (1, 17, 128):
+        b, e = rng.standard_normal(n), rng.standard_normal(n)
+        want_a, want_d = np.zeros(n), np.zeros(n)
+        oracle_s341(want_a, b)
+        oracle_s341(want_d, e)
+        got_a, got_d = np.zeros(n), np.zeros(n)
+        sdfg(a=got_a, b=b.copy(), d=got_d, e=e.copy(), N=n)
+        assert np.array_equal(got_a, want_a) and np.array_equal(got_d, want_d)
 
 
 @dace.program
@@ -1074,6 +1099,26 @@ def test_a_cursor_bump_under_a_nested_guard_lifts_with_both_guards_in_its_mask()
         assert np.array_equal(got[:want_cnt], want[:want_cnt])
 
 
+@dace.program
+def tail_guard_append(a: dace.float64[N_GUARD], out: dace.int64[N_GUARD + 1], cnt: dace.int64[1]):
+    pos = 0
+    for k in range(N_GUARD + 1):
+        if k < N_GUARD:
+            if a[k] > 0.5:
+                out[pos] = k
+                pos = pos + 1
+    cnt[0] = pos
+
+
+def test_an_inner_guard_load_the_outer_guard_keeps_in_bounds_is_not_hoisted():
+    """``a[k]`` is out of bounds at ``k == N``: the load stays under ``k < N`` and the two guards stay nested."""
+    sdfg = up_to_stream_compaction(tail_guard_append)
+    assert any(
+        isinstance(block, ConditionalBlock) and isinstance(block.parent_graph.parent_graph, ConditionalBlock)
+        for block in sdfg.all_control_flow_blocks(recursive=True)
+    )
+
+
 N_ITER = dace.symbol("N_ITER", dtype=dace.int64)
 
 
@@ -1485,6 +1530,7 @@ if __name__ == "__main__":
     test_refuse_in_place_compaction_through_a_scalar()
     test_refuse_in_place_compaction_through_an_array_to_array_copy()
     test_refuse_multiple_cursors()
+    test_two_cursors_fission_into_two_compactions()
     test_refuse_cond_depends_on_earlier_writes_to_target()
     test_refuse_guard_read_against_offset_body_write()
     test_refuse_body_carried_dependence()

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :func:`carried_values` and :func:`classify`: one test program per reduction member, one per row."""
 
 import dataclasses
@@ -25,6 +26,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
 )
 from dace.transformation.passes.canonicalize.idiom_recognition.find_first import LiftFindFirst
 from dace.transformation.passes.canonicalize.idiom_recognition.masked import MaskGuards
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 
 N = dace.symbol("N")
@@ -622,6 +624,31 @@ def test_lift_ignores_scans_and_copies():
         assert num_wcr(sdfg) == 0
 
 
+@dace.program
+def or_carrier_with_observer(c: dace.bool_[N], seen: dace.int64[N], out: dace.bool_[1]):
+    flag = np.zeros(1, dtype=np.bool_)
+    flag[0] = False
+    for i in range(N):
+        if flag[0]:
+            seen[i] = 1
+        flag[0] = flag[0] or c[i]
+    out[0] = flag[0]
+
+
+# Reproducer: an or-carrier whose value a branch condition also reads (through a second alias) became a WCR and the
+# loop was parallelized, so ``seen`` lost its prefix-or dependence.
+def test_or_carrier_observed_by_a_condition_stays_sequential():
+    sdfg = or_carrier_with_observer.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True)
+    c = np.zeros(17, dtype=np.bool_)
+    c[[3, 11]] = True
+    seen = np.zeros(17, dtype=np.int64)
+    out = np.zeros(1, dtype=np.bool_)
+    sdfg(c=c, seen=seen, out=out, N=17)
+    assert np.array_equal(seen, (np.cumsum(c) - c > 0).astype(np.int64))
+    assert out[0]
+
+
 if __name__ == "__main__":
     test_scalar_sum_is_carried_without_guard()
     test_copy_chain_resolves_to_the_accumulator()
@@ -660,6 +687,7 @@ if __name__ == "__main__":
     test_lift_find_first()
     test_lift_guarded_slice_is_array()
     test_lift_ignores_scans_and_copies()
+    test_or_carrier_observed_by_a_condition_stays_sequential()
 
 
 # Reproducer: dace-fortran CI (run 48865387291) crashed in LiftReductions with "expecting bool or Boolean, not

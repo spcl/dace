@@ -1,5 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for LoopToReduce."""
+
+import numpy as np
 
 import dace
 from dace import memlet as mm
@@ -389,6 +392,51 @@ def test_any_pattern_symbol_bridge_via_tmp_scalar():
         raise AssertionError("no interstate edge assigning tmp_call_13 from the bridge")
 
 
+def build_guard_on_a_loop_written_array(name: str) -> dace.SDFG:
+    """``m = max(m, tmp[i])`` guarded by ``tmp[i] > m`` where the loop's preamble writes ``tmp[i] = 2 * A[i]``."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.add_array("tmp", [N], dace.float64, transient=True)
+    sdfg.add_scalar("m", dace.float64, transient=True)
+    pre = sdfg.add_state("pre", is_start_block=True)
+    seed = pre.add_tasklet("seed", {}, {"o"}, "o = -1.0e300")
+    pre.add_edge(seed, "o", pre.add_write("m"), None, mm.Memlet("m[0]"))
+    loop = LoopRegion("loop", condition_expr="i < N", loop_var="i", initialize_expr="i = 0", update_expr="i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(pre, loop, dace.InterstateEdge())
+    prep = loop.add_state("prep", is_start_block=True)
+    double = prep.add_tasklet("double", {"v"}, {"o"}, "o = 2.0 * v")
+    prep.add_edge(prep.add_read("A"), None, double, "v", mm.Memlet("A[i]"))
+    prep.add_edge(double, "o", prep.add_write("tmp"), None, mm.Memlet("tmp[i]"))
+    cb = ConditionalBlock("guard")
+    loop.add_node(cb)
+    loop.add_edge(prep, cb, dace.InterstateEdge())
+    branch = ControlFlowRegion("branch", sdfg=sdfg)
+    cb.add_branch(CodeBlock("tmp[i] > m"), branch)
+    body = branch.add_state("body", is_start_block=True)
+    take = body.add_tasklet("take", {"v"}, {"o"}, "o = v")
+    body.add_edge(body.add_read("tmp"), None, take, "v", mm.Memlet("tmp[i]"))
+    body.add_edge(take, "o", body.add_write("m"), None, mm.Memlet("m[0]"))
+    post = sdfg.add_state("post")
+    sdfg.add_edge(loop, post, dace.InterstateEdge())
+    store = post.add_tasklet("store", {"v"}, {"o"}, "o = v")
+    post.add_edge(post.add_read("m"), None, store, "v", mm.Memlet("m[0]"))
+    post.add_edge(store, "o", post.add_write("out"), None, mm.Memlet("out[0]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: scalar_conditional_reduction reduced over an array the loop body writes (0f597d68aa)
+def test_conditional_max_over_a_loop_written_array_is_not_lifted():
+    sdfg = build_guard_on_a_loop_written_array("l2r_guard_on_loop_written_array")
+    LoopToReduce().apply_pass(sdfg, {})
+    a = np.array([1.0, 5.0, 2.0, 7.0, 3.0])
+    out = np.zeros(1)
+    sdfg(A=a, out=out, N=a.size)
+    assert out[0] == 2.0 * a.max()
+
+
 if __name__ == "__main__":
     test_sdfg_api_sum_reduction_is_lifted()
     test_frontend_augassign_length1_array_is_lifted()
@@ -406,3 +454,4 @@ if __name__ == "__main__":
     test_any_pattern_lifts_to_or_in_permissive()
     test_all_pattern_lifts_to_and_in_permissive()
     test_any_pattern_symbol_bridge_via_tmp_scalar()
+    test_conditional_max_over_a_loop_written_array_is_not_lifted()

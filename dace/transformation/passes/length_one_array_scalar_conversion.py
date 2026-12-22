@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Passes that move data between length-1 ``Array`` and ``Scalar`` form.
 
 ``ConvertLengthOneArraysToScalars`` rewrites every length-1 ``Array`` (shape ``(1,)``) to a true
@@ -497,14 +498,15 @@ class ConvertLengthOneArraysToScalars(ppl.Pass):
     def _blocked_descriptors(self, sdfg: SDFG) -> set[str]:
         """Descriptor names that must stay ``Array`` regardless of shape.
 
-        Two reasons, decided in one walk over the access nodes:
+        Four reasons, decided in one walk over the access nodes:
 
         * a ``View`` cannot carry the ``views`` alias edge, so a length-1 array that BACKS a view
           must stay an aliasable source;
         * a neighbor generates code we cannot rewrite from ``buf[0]`` to ``buf``: an unexpanded
           library node, a non-Python (C++) tasklet, or a GPU-scheduled map that uses the buffer as a
           multi-thread collective;
-        * a nested SDFG takes a higher-rank single-element array through a connector.
+        * a nested SDFG takes a higher-rank single-element array through a connector;
+        * a device array may alias: a device ``Scalar`` is a pointer too, but cannot say so.
 
         For GPU maps we only block the *input* side (edges into a ``MapEntry``) and the *partial* side
         (edges from an inside node into a ``MapExit``). A ``MapExit``-to-outside edge is a normal map
@@ -523,6 +525,9 @@ class ConvertLengthOneArraysToScalars(ppl.Pass):
                         if isinstance(other, nodes.AccessNode):
                             blocked.add(other.data)
                 if not isinstance(arr, dace.data.Array):
+                    continue
+                if arr.may_alias and arr.storage == dtypes.StorageType.GPU_Global:
+                    blocked.add(node.data)
                     continue
                 for edge in itertools.chain(state.in_edges(node), state.out_edges(node)):
                     nb = edge.src if edge.dst is node else edge.dst

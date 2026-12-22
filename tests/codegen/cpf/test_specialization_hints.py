@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPF states the device trade a canonicalizing pass declined to make.
 
 Canonicalization always picks the most parallel form. That form is not the fastest one on every
@@ -900,16 +901,16 @@ def test_a_row_recurrence_is_proven_through_its_row_copy():
 
 
 def test_a_guarded_loop_names_its_guard_on_both_arms():
-    """s171: ``a[i*inc]`` is injective, so the loop is parallel under ``inc != 0`` and lifts to a reduction under
-    ``inc == 0``; when lifting is disabled, both arms carry the guard comment."""
+    """``a[i*inc]`` is injective only under ``inc != 0`` and the scaled update is no reduction: the map runs under the
+    guard, the loop keeps the order in the other arm, and both say so."""
     inc = dace.symbol("inc")
 
     @dace.program
-    def s171(a: dace.float64[N], b: dace.float64[N]):
+    def scaled_strided(a: dace.float64[N], b: dace.float64[N]):
         for i in range(N):
-            a[i * inc] = a[i * inc] + b[i]
+            a[i * inc] = 0.5 * a[i * inc] + b[i]
 
-    sdfg = s171.to_sdfg(simplify=True)
+    sdfg = scaled_strided.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True, validate_all=False, target="cpu")
     maps = [
         n.specialization_hint.splitlines()[0]
@@ -922,14 +923,10 @@ def test_a_guarded_loop_names_its_guard_on_both_arms():
         )
         for line in maps
     ), maps
-    assert not loops_of(sdfg), "s171's inc == 0 arm lifts to Reduce when lifting is enabled"
-
-    nolift_sdfg = s171.to_sdfg(simplify=True)
-    canonicalize(nolift_sdfg, validate=True, validate_all=False, target="cpu", lift=False)
-    loops = [loop.specialization_hint.splitlines()[0] for loop in loops_of(nolift_sdfg)]
+    loops = [loop.specialization_hint.splitlines()[0] for loop in loops_of(sdfg)]
     assert any(
         re.match(
-            r"sequential -- the else arm of if \(inc != 0\), taken when inc == 0 \(the loop then makes a sum into a\[0\]\): a reduction, kept in order here because .*",
+            r"sequential -- the else arm of if \(inc != 0\), taken when inc == 0 \(the loop then writes a\[0\]\): ",
             line,
         )
         for line in loops

@@ -1,4 +1,5 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 pytest configuration file.
 """
@@ -6,7 +7,9 @@ pytest configuration file.
 import importlib.metadata
 import os
 import platform
+import re
 import shutil
+import subprocess
 
 # Disable hwloc's GL/X11 topology backend before anything imports ``mpi4py``.
 # ``from mpi4py import MPI`` auto-calls ``MPI_Init``; OpenMPI 5.x asks hwloc to
@@ -326,15 +329,28 @@ def has_module(name: str) -> bool:
     return any(True for _ in importlib.metadata.distributions(name=name))
 
 
+def nvcc_takes_tile_code() -> bool:
+    """Whether the nvcc on PATH compiles CUDA Tile C++ (``--enable-tile``), which CUDA 13.3 introduced."""
+    if shutil.which("nvcc") is None:
+        return False
+    release = re.search(
+        r"release (\d+)\.(\d+)", subprocess.run(["nvcc", "--version"], capture_output=True, text=True).stdout
+    )
+    return release is not None and (int(release[1]), int(release[2])) >= (13, 3)
+
+
 #: Markers a host may lack the means for, each with the check. Called once per session, at collection.
 _MARKER_NEEDS = {
     "ai": lambda: "ANTHROPIC_API_KEY" in os.environ,
     "arm_cross": lambda: platform.machine() == "aarch64" or shutil.which("aarch64-linux-gnu-g++") is not None,
+    "cuda_tile": nvcc_takes_tile_code,
+    "cutile": lambda: has_module("cuda-tile"),
     "mlir": lambda: shutil.which("mlir-opt") is not None,
     "scalapack": lambda: int(os.environ.get("OMPI_COMM_WORLD_SIZE", "1")) > 1,
     "sve": lambda: platform.machine() == "aarch64",
     "tensorflow": lambda: has_module("tensorflow"),
     "tilelang": lambda: has_module("tilelang"),
+    "triton": lambda: has_module("triton"),
 }
 
 

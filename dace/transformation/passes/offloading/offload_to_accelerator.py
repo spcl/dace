@@ -157,9 +157,6 @@ def few_trips(loop: LoopRegion, facts: symbolic.Facts) -> bool:
     return len(names) == 2 and all(names) and all(data_derived(loop.sdfg, used) for used in names)
 
 
-#: Copy-analysis rounds :meth:`OffloadToAccelerator.place_and_copy` runs before it refuses the SDFG.
-PLACEMENT_ROUNDS = 3
-
 #: Storage of a container that lives in the scope that allocates it, a register or a thread block's shared memory.
 SCOPE_LOCAL_STORAGE = (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register)
 
@@ -716,9 +713,9 @@ class OffloadToAccelerator(ppl.Pass):
             self.cache_scopes(sdfg)
         self.initialize_device_tables_on_the_device(sdfg)
 
-        # At most three rounds: the first wraps hybrid host work into kernels and converts the scalars it finds,
-        # the second converts what the new kernels write, the third must change nothing.
-        for _ in range(PLACEMENT_ROUNDS):
+        # A round converts a name it has not tried (``attempted`` only grows) or wraps host work into kernels, which
+        # exposes the containers they write: at most two changes per container, then a round that changes nothing.
+        for _ in range(2 * len(sdfg.arrays) + 1):
             # step 2: copy analysis -> IR stores analysis results
             self._hybrid_states: OrderedSet[SDFGState] = OrderedSet()
             sdfgIR = self.sdfg_to_IR(sdfg)
@@ -794,8 +791,8 @@ class OffloadToAccelerator(ppl.Pass):
 
         else:
             raise RuntimeError(
-                f"Offloading did not settle in {PLACEMENT_ROUNDS} rounds: the hybrid-state resolution and the "
-                "scalar/len-1 assignment still changed the graph"
+                "Offloading did not settle: the hybrid-state resolution and the scalar/len-1 assignment kept changing "
+                "the graph for more rounds than there are containers to move"
             )
 
         def assert_no_scalars(node: OffloadingIRNode):

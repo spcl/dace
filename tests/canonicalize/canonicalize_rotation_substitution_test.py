@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A loop-carried ROTATION becomes a shifted array read, and the loop becomes parallel.
 
 A carried scalar overwritten every iteration with a loop-varying array element is a one-element
@@ -15,6 +16,8 @@ together or neither means anything.
 
 The shapes this rewrite must REFUSE live in ``canonicalize_rotation_false_positive_test.py``.
 """
+
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -220,6 +223,14 @@ def test_peel_limit_zero_disables_the_rewrite():
     before = _structure(sdfg)
     assert LoopCarriedRotationSubstitution(peel_limit=0).apply_pass(sdfg, {}) is None
     assert _structure(sdfg) == before, "the pass mutated the SDFG with no peel budget"
+
+
+def test_a_scan_that_rewrites_nothing_derives_the_facts_once():
+    sdfg = accumulate.to_sdfg(simplify=True)
+    derive = dace.SDFG.derive_facts
+    with mock.patch.object(dace.SDFG, "derive_facts", autospec=True, side_effect=derive) as counted:
+        assert LoopCarriedRotationSubstitution().apply_pass(sdfg, {}) is None
+    assert counted.call_count == 1
 
 
 if __name__ == "__main__":

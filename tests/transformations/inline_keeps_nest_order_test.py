@@ -1,12 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """InlineSDFG keeps the order a nested SDFG enforced as a unit: a later write to a container the nest read must still
 come after that read once the nest is spliced in."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace.sdfg import nodes
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
+
+N = dace.symbol("N")
 
 
 def single_state(name: str, tasklets: list[tuple[str, dict[str, str], str, dict[str, str]]]) -> dace.SDFG:
@@ -147,7 +151,54 @@ def test_a_mapped_value_is_not_captured_by_an_inner_map():
     state.add_memlet_path(state.add_read("A"), entry, nest, dst_conn="a", memlet=dace.Memlet("A[0:3, 0:3]"))
     state.add_memlet_path(nest, exit_node, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[0:3, 0:3]"))
 
-    assert sdfg.apply_transformations_repeated(InlineSDFG) == 0
+    assert sdfg.apply_transformations_repeated(InlineSDFG) == 1
+    assert [n.map.params for n in state.nodes() if isinstance(n, dace.nodes.MapEntry)] == [["i"], ["i_0"]]
+    A, B = np.arange(9.0).reshape(3, 3), np.zeros((3, 3))
+    sdfg(A=A, B=B)
+    assert np.array_equal(A, B)
+
+
+@dace.program
+def shift_by(a: dace.float64[N], k: dace.int64):
+    for i in dace.map[0:N]:
+        a[i] = a[i] * 2 + k
+
+
+@dace.program
+def calls_with_its_iterator(a: dace.float64[N]):
+    for i in range(3):
+        shift_by(a, i)
+
+
+@dace.program
+def fill_row(row: dace.float64[N]):
+    for i in dace.map[0:N]:
+        row[i] = i
+
+
+@dace.program
+def calls_with_a_row(A: dace.float64[3, N]):
+    for i in range(3):
+        fill_row(A[i])
+
+
+@pytest.mark.parametrize("simplify", [False, True])
+def test_a_callee_map_named_like_the_callers_loop_keeps_the_loop_value(simplify):
+    """Reproducer: simplification moved the loop's ``i`` (as ``k``) into the callee's ``Map i``, which captured it."""
+    a = np.arange(5.0)
+    expected = a.copy()
+    for i in range(3):
+        expected = expected * 2 + i
+    calls_with_its_iterator.to_sdfg(simplify=simplify)(a=a, N=5)
+    assert np.array_equal(a, expected)
+
+
+@pytest.mark.parametrize("simplify", [False, True])
+def test_a_row_passed_to_a_callee_map_named_like_the_loop_stays_that_row(simplify):
+    """Reproducer: the window ``A[i, :]`` composed into the callee's ``Map i`` became ``A[i, i]``."""
+    A = np.zeros((3, 5))
+    calls_with_a_row.to_sdfg(simplify=simplify)(A=A, N=5)
+    assert np.array_equal(A, np.tile(np.arange(5.0), (3, 1)))
 
 
 def test_a_nested_constant_does_not_take_over_a_parent_symbol():
@@ -232,5 +283,8 @@ if __name__ == "__main__":
     test_the_inlined_program_reads_the_old_value()
     test_a_map_in_the_nest_runs_before_a_copy_of_what_it_wrote()
     test_a_mapped_value_is_not_captured_by_an_inner_map()
+    for simplify in (False, True):
+        test_a_callee_map_named_like_the_callers_loop_keeps_the_loop_value(simplify)
+        test_a_row_passed_to_a_callee_map_named_like_the_loop_stays_that_row(simplify)
     test_a_nested_constant_does_not_take_over_a_parent_symbol()
     test_a_copy_the_scope_entry_feeds_is_not_ordered_behind_an_unrelated_input()

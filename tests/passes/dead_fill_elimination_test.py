@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """EliminateDeadStores (Fill case): a memset whose array the next map overwrites element for element, unread, is
 dropped."""
 
@@ -534,26 +535,35 @@ def test_a_fill_a_recurrence_stops_short_of_stays_whole():
     assert np.allclose(out, a[1:6].sum(axis=0))
 
 
-if __name__ == "__main__":
-    test_two_output_fill_all_reads_overwritten_is_dropped()
-    test_two_output_fill_one_read_not_overwritten_is_kept()
-    test_fill_a_constant_column_overwrite_covers_every_read_of_is_dropped()
-    test_nested_row_slice_fill_overwrite_covers_every_read_of_is_dropped()
-    test_fill_another_column_reads_is_kept()
-    test_overwritten_memset_is_dropped()
-    test_memset_kept_when_the_map_misses_elements()
-    test_memset_kept_under_an_indirect_write()
-    test_memset_kept_when_the_map_reads_it()
-    test_memset_a_later_loop_overwrites_slice_by_slice_is_dropped()
-    test_memset_kept_when_the_loop_skips_a_slice()
-    test_memset_kept_when_read_before_the_loop()
-    test_memset_kept_when_the_loop_is_guarded_without_else()
-    test_memset_every_branch_overwrites_is_dropped()
-    test_memset_in_a_branch_overwritten_after_it_is_dropped()
-    test_fill_a_shifted_overwrite_covers_every_read_of_is_dropped()
-    test_zeros_map_a_shifted_overwrite_covers_every_read_of_is_dropped()
-    test_zeros_map_a_shifted_map_overwrites_in_its_state_is_dropped()
-    test_fill_kept_when_a_read_reaches_one_element_past_the_overwrite()
+def test_zeros_rows_written_whole_by_a_column_map_shrink_to_the_row_left():
+    """The row axis carries no map parameter: the memlets shrink and the map keeps its range."""
+    sdfg = dace.SDFG("zeros_rows_then_prefix_copy")
+    sdfg.add_array("c", [N, 4], dace.float64)
+    sdfg.add_array("out", [N + 1, 4], dace.float64)
+    sdfg.add_transient("sink", [N + 1, 4], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("zeros", {"j": "0:4"})
+    fill = FillLibraryNode("memset_column", value=0)
+    state.add_node(fill)
+    state.add_nedge(entry, fill, dace.Memlet())
+    zeroed = state.add_access("sink")
+    state.add_memlet_path(
+        fill, exit_node, zeroed, src_conn=FillLibraryNode.OUTPUT_CONNECTOR_NAME, memlet=dace.Memlet("sink[0:N + 1, j]")
+    )
+    c = state.add_read("c")
+    state.add_nedge(zeroed, c, dace.Memlet())
+    written = state.add_access("sink")
+    state.add_nedge(c, written, dace.Memlet(data="c", subset="0:N, 0:4", other_subset="0:N, 0:4"))
+    state.add_nedge(written, state.add_write("out"), dace.Memlet("sink[0:N + 1, 0:4]"))
+
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
+    assert zeroing_map_ranges(sdfg) == ["0:4"]
+    assert filled_subsets(sdfg) == ["N, j"]
+    sdfg.validate()
+    values = np.random.rand(9, 4)
+    out = np.full((10, 4), np.nan)
+    sdfg(c=values, out=out, N=9)
+    assert np.array_equal(out, np.concatenate([values, np.zeros((1, 4))]))
 
 
 def zeros_then_prefix_copy(prefix: str, shift: int = 0) -> dace.SDFG:
@@ -618,11 +628,37 @@ def test_zeros_a_shifted_map_shrinks_its_own_range_to_the_row_left():
     assert np.array_equal(out, np.concatenate([c, np.zeros((1, 4))]))
 
 
+def test_zeros_an_inner_map_writes_whole_along_the_uncovered_axis_stay_whole():
+    """Reproducer: velocity_tendencies zeroes ``z_w_con_c`` in a map over blocks whose body writes ``0:nlevp1`` whole.
+    The copy leaves the last level, an axis no map parameter indexes, and narrowing raised ``StopIteration``."""
+    sdfg = dace.SDFG("zeros_by_whole_row")
+    sdfg.add_array("c", [4, N], dace.float64)
+    sdfg.add_array("out", [4, N + 1], dace.float64)
+    sdfg.add_transient("sink", [4, N + 1], dace.float64)
+    state = sdfg.add_state()
+    rows, rows_end = state.add_map("rows", {"j": "0:4"})
+    row, row_end = state.add_map("row", {"i": "0:N + 1"})
+    zero = state.add_tasklet("zero", {}, {"__o"}, "__o = 0.0")
+    zeroed, c, written = state.add_access("sink"), state.add_read("c"), state.add_access("sink")
+    state.add_nedge(rows, row, dace.Memlet())
+    state.add_nedge(row, zero, dace.Memlet())
+    state.add_memlet_path(zero, row_end, rows_end, zeroed, src_conn="__o", memlet=dace.Memlet("sink[j, i]"))
+    state.add_nedge(zeroed, c, dace.Memlet())
+    state.add_nedge(c, written, dace.Memlet(data="c", subset="0:4, 0:N", other_subset="0:4, 0:N"))
+    state.add_nedge(written, state.add_write("out"), dace.Memlet("sink[0:4, 0:N + 1]"))
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
+    assert sorted(zeroing_map_ranges(sdfg)) == ["0:4", "0:N + 1"]
+    sdfg.validate()
+    values = np.random.rand(4, 9)
+    out = np.full((4, 10), np.nan)
+    sdfg(c=values, out=out, N=9)
+    assert np.array_equal(out, np.concatenate([values, np.zeros((4, 1))], axis=1))
+
+
 def test_zeros_a_copy_leaves_a_middle_row_of_stay_whole():
     sdfg = zeros_then_prefix_copy("1:N")
     assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert zeroing_map_ranges(sdfg) == ["0:N + 1, 0:4"]
-    test_interstate_read_after_the_fill_keeps_it()
 
 
 def memset_then_prefix_copy(prefix: str, source: str = "0:N") -> dace.SDFG:
@@ -778,3 +814,41 @@ def test_zeros_map_a_same_array_copy_covers_nothing_and_keeps_it():
     out = np.full(9, np.nan)
     sdfg(out=out, N=9)
     assert np.array_equal(out, np.zeros(9))
+
+
+if __name__ == "__main__":
+    test_overwritten_memset_is_dropped()
+    test_memset_kept_when_the_map_misses_elements()
+    test_memset_kept_under_an_indirect_write()
+    test_memset_kept_when_the_map_reads_it()
+    test_memset_a_later_loop_overwrites_slice_by_slice_is_dropped()
+    test_memset_kept_when_the_loop_skips_a_slice()
+    test_memset_kept_when_read_before_the_loop()
+    test_memset_kept_when_the_loop_is_guarded_without_else()
+    test_memset_every_branch_overwrites_is_dropped()
+    test_memset_in_a_branch_overwritten_after_it_is_dropped()
+    test_interstate_read_after_the_fill_keeps_it()
+    test_fill_a_shifted_overwrite_covers_every_read_of_is_dropped()
+    test_zeros_map_a_shifted_overwrite_covers_every_read_of_is_dropped()
+    test_zeros_map_a_shifted_map_overwrites_in_its_state_is_dropped()
+    test_fill_kept_when_a_read_reaches_one_element_past_the_overwrite()
+    test_fill_a_constant_column_overwrite_covers_every_read_of_is_dropped()
+    test_nested_row_slice_fill_overwrite_covers_every_read_of_is_dropped()
+    test_fill_another_column_reads_is_kept()
+    test_two_output_fill_all_reads_overwritten_is_dropped()
+    test_two_output_fill_one_read_not_overwritten_is_kept()
+    test_a_fill_a_row_recurrence_overwrites_shrinks_to_its_first_row()
+    test_a_fill_a_recurrence_reads_at_the_written_row_stays_whole()
+    test_a_fill_a_recurrence_stops_short_of_stays_whole()
+    test_zeros_a_copy_overwrites_but_its_last_row_shrink_to_that_row()
+    test_zeros_a_copy_overwrites_but_its_first_row_shrink_to_that_row()
+    test_zeros_a_shifted_map_shrinks_its_own_range_to_the_row_left()
+    test_zeros_an_inner_map_writes_whole_along_the_uncovered_axis_stay_whole()
+    test_zeros_a_copy_leaves_a_middle_row_of_stay_whole()
+    test_memset_a_copy_overwrites_but_its_last_row_shrinks_to_that_row()
+    test_memset_a_copy_leaves_a_middle_row_of_stays_whole()
+    test_memset_of_an_argument_overwritten_whole_is_dropped()
+    test_memset_of_an_argument_kept_where_the_overwrite_misses_elements()
+    test_memset_of_an_argument_overwritten_whole_inside_a_nested_sdfg_is_dropped()
+    test_zeros_map_a_same_array_copy_covers_nothing_and_keeps_it()
+    test_zeros_rows_written_whole_by_a_column_map_shrink_to_the_row_left()
