@@ -1554,8 +1554,14 @@ class _ShortCircuitHazard(Exception):
 def _is_simple_arithmetic(expr: ast.expr) -> bool:
     """Whether an expression can be evaluated at any time, as it cannot fail and has no side effects."""
     allowed = (ast.Name, ast.Constant, ast.UnaryOp, ast.Compare, ast.BoolOp, ast.expr_context, ast.unaryop, ast.cmpop)
-    allowed += (ast.boolop, ast.Add, ast.Sub, ast.Mult, ast.BinOp)
-    return all(isinstance(node, allowed) for node in ast.walk(expr))
+    allowed += (ast.boolop, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.BinOp)
+    return all(isinstance(node, allowed) and not _may_divide_by_zero(node) for node in ast.walk(expr))
+
+
+def _may_divide_by_zero(node: ast.AST) -> bool:
+    if not isinstance(node, ast.BinOp) or not isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+        return False
+    return not isinstance(node.right, ast.Constant) or not node.right.value
 
 
 def _reads_element(node: ast.AST) -> bool:

@@ -305,6 +305,25 @@ def test_nodes_report_accesses_and_side_effects():
     assert "a" in {memlet.data for memlet in callback.own_output_memlets}
 
 
+def test_division_in_condition():
+    """A division by a constant cannot fail, so that a condition needs no additional branch."""
+
+    def constant(a: Vector):
+        for i in range(4):
+            if a[i] > 1 and i % 2 == 0:
+                a[i] = -1
+
+    def variable(a: Vector, divisor: dace.int64):
+        for i in range(4):
+            if divisor != 0 and i % divisor == 0:
+                a[i] = -1
+
+    for function, args, branches in ((constant, (), 1), (variable, (2,), 2), (variable, (0,), 2)):
+        _check(function, _vector(), *args)
+        tree = nextgen.parse_program(dace.program(function))
+        assert sum(isinstance(node, tn.IfScope) for node in tree.preorder_traversal()) == branches
+
+
 if __name__ == "__main__":
     test_callback_modifies_array_between_uses()
     test_callback_modifies_view()
@@ -323,3 +342,4 @@ if __name__ == "__main__":
     test_membership_in_condition()
     test_undefined_name_in_tree()
     test_nodes_report_accesses_and_side_effects()
+    test_division_in_condition()
