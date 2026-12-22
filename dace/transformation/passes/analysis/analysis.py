@@ -514,7 +514,8 @@ class AccessSets(ppl.Pass):
 @transformation.explicit_cf_compatible
 class FindAccessStates(ppl.Pass):
     """
-    For each data descriptor, creates a set of states in which access nodes of that data are used.
+    For each data descriptor, creates a set of states in which access nodes of that data are used, or in which control
+    flow (interstate edges, and the conditions of loops and branches) reads it.
     """
 
     CATEGORY: str = "Analysis"
@@ -544,6 +545,12 @@ class FindAccessStates(ppl.Pass):
                 fsyms = sorted(e.data.free_symbols & anames)
                 for access in fsyms:
                     result[access].update((e.src, e.dst))
+
+            # Conditions of loops and branches belong to all states of the region
+            for region in sdfg.all_control_flow_regions():
+                if isinstance(region, (LoopRegion, ConditionalBlock)):
+                    for memlet in region.get_meta_read_memlets(include_scalars=True):
+                        result[memlet.data].update(region.states())
 
             top_result[sdfg.cfg_id] = result
         return top_result

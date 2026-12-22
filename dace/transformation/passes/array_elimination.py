@@ -10,6 +10,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.analysis import cfg
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.sdfg.validation import InvalidSDFGNodeError
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -69,6 +70,14 @@ class ArrayElimination(ppl.Pass):
             if isinstance(state.memlet_path(edge)[0].src, nodes.AccessNode)
         }
 
+        # Conditions of loops and branches read data without an access node that could be replaced
+        read_in_conditions: set[str] = {
+            memlet.data
+            for region in sdfg.all_control_flow_regions()
+            if isinstance(region, (LoopRegion, ConditionalBlock))
+            for memlet in region.get_meta_read_memlets(include_scalars=True)
+        }
+
         # Traverse SDFG backwards
         try:
             state_order = list(cfg.blockorder_topological_sort(sdfg, recursive=True, ignore_nonstate_blocks=True))
@@ -95,7 +104,7 @@ class ArrayElimination(ppl.Pass):
 
             # Remove redundant copies and views
             removed_nodes |= self.remove_redundant_copies(
-                sdfg, state, removable_data - referenced, access_nodes, referenced
+                sdfg, state, removable_data - referenced - read_in_conditions, access_nodes, referenced
             )
 
             # Update access set if all nodes were removed

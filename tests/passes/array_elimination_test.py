@@ -1,7 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
+import pytest
+
 import dace
 from dace.sdfg import utils as sdutil
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.array_elimination import ArrayElimination
 
@@ -92,8 +95,36 @@ def test_copy_with_references() -> None:
     assert "copied" in sdfg.arrays
 
 
+@pytest.mark.parametrize("use_loop", (False, True))
+def test_array_in_condition(use_loop):
+    """A copy that only the condition of a branch or loop reads is not redundant."""
+    sdfg = dace.SDFG("array_in_condition")
+    sdfg.add_array("mask", [4, 5], dace.bool_)
+    sdfg.add_array("result", [1], dace.float64)
+    sdfg.add_transient("row", [5], dace.bool_)
+    state = sdfg.add_state(is_start_block=True)
+    state.add_nedge(state.add_read("mask"), state.add_write("row"), dace.Memlet("mask[1, 0:5] -> [0:5]"))
+    if use_loop:
+        body = region = LoopRegion("loop", "row[i]", "i", "i = 0", "i = i + 1")
+    else:
+        region = ConditionalBlock("branch")
+        body = ControlFlowRegion("body", sdfg=sdfg)
+        region.add_branch(dace.properties.CodeBlock("row[2]"), body)
+    sdfg.add_node(region)
+    sdfg.add_edge(state, region, dace.InterstateEdge())
+    write = body.add_state(is_start_block=True)
+    tasklet = write.add_tasklet("write", {}, {"out"}, "out = 1")
+    write.add_edge(tasklet, "out", write.add_write("result"), None, dace.Memlet("result[0]"))
+
+    Pipeline([ArrayElimination()]).apply_pass(sdfg, {})
+    assert "row" in sdfg.arrays
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_redundant_simple()
     test_merge_simple()
     test_remove_unused_scalars()
     test_copy_with_references()
+    test_array_in_condition(False)
+    test_array_in_condition(True)
