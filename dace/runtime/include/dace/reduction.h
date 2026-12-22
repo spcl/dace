@@ -830,6 +830,7 @@ namespace dace {
         __match_all_sync(0xffffffffu, reinterpret_cast<unsigned long long>(ptr), &same);
         return same != 0;
 #else
+        (void)ptr;
         return false;
 #endif
     }

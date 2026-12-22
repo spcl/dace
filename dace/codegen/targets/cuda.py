@@ -54,6 +54,10 @@ from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
 from dace.transformation.passes import analysis as ap
 from dace.transformation.passes import gpu_shared_memory, move_array_out_of_kernel
 from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
+from dace.transformation.passes.shared_memory_synchronization import (
+    DefaultSharedMemorySync,
+    publishes_to_later_work,
+)
 
 if TYPE_CHECKING:
     from dace.codegen.targets.cpu import CPUCodeGen
@@ -107,13 +111,22 @@ def _expr(val):
 
 
 #: Connectors through which memory engine copies and waits use an mbarrier in ``GPU_Shared`` memory
-MBARRIER_CONNECTORS = ("_tma_bar", "_bar")
+MBARRIER_CONNECTORS = ("_tma_bar", "_tma_bar_out", "_bar")
 
 
-def only_feeds_mbarrier_operations(state: SDFGState, node: nodes.AccessNode) -> bool:
-    """Whether every read of ``node`` is the mbarrier of a memory engine copy or wait, which synchronize through the
-    barrier itself and need no ``__syncthreads()`` before them."""
-    return all(state.memlet_path(e)[-1].dst_conn in MBARRIER_CONNECTORS for e in state.out_edges(node))
+def synchronized_by_mbarrier(state: SDFGState, node: nodes.AccessNode) -> bool:
+    """Whether memory engine operations (copies, waits, and what initializes or invalidates their mbarriers) order the
+    first access of ``node`` in ``state``: they synchronize through the mbarrier and need no ``__syncthreads()`` before
+    them. The first access is what writes the node or runs before it, or else its reads."""
+    before = state.in_edges(node)
+    if before:
+        return all(
+            isinstance(e.src, nodes.Tasklet)
+            and any(c in MBARRIER_CONNECTORS for c in (*e.src.in_connectors, *e.src.out_connectors))
+            for e in before
+        )
+    reads = state.out_edges(node)
+    return bool(reads) and all(state.memlet_path(e)[-1].dst_conn in MBARRIER_CONNECTORS for e in reads)
 
 
 def _stream_aliases(sdfg: SDFG, name: str) -> tuple[list[dt.Stream], bool]:
@@ -2056,7 +2069,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                 if (
                     isinstance(node, nodes.AccessNode)
                     and node.desc(sdfg).storage == dtypes.StorageType.GPU_Shared
-                    and not (state.out_degree(node) > 0 and only_feeds_mbarrier_operations(state, node))
+                    and not synchronized_by_mbarrier(state, node)
                 ):
                     if not self._scope_has_collaborative_copy:
                         callsite_stream.write("__syncthreads();", cfg, state.block_id)
@@ -2158,7 +2171,12 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         # condition or assignments of a transition, may read what other threads wrote, also in global memory (e.g., one
         # thread updates a counter after all threads wrote their part, or all threads read a flag one thread set)
         if self._toplevel_schedule == dtypes.ScheduleType.GPU_Device and any(
-            isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+            isinstance(node, nodes.MapEntry)
+            and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+            and (
+                DefaultSharedMemorySync().map_writes_to_smem(node, state)
+                or publishes_to_later_work(state, node, state.exit_node(node))
+            )
             for node in state.nodes()
         ):
             callsite_stream.write("__syncthreads();", cfg, state.block_id)
