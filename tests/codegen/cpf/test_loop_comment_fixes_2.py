@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """One reproducer per wrong or missing fact the second usability review found in the CPF loop comments.
 
 Each test renders a few-line program the way the bench does and checks the line the finding is about."""
@@ -93,7 +94,7 @@ def test_a_kernel_whose_accumulation_each_block_owns_claims_no_atomic():
     ]
     strided = lines[at]
     # The comment heads the strided loop: only its accumulator's load sits between them
-    assert any(line.startswith("for (int64_t k = j; k < M; k += 256)") for line in lines[at + 1 : at + 4]), lines[at:]
+    assert any(line.startswith("for (int64_t j = k; j < M; j += 256)") for line in lines[at + 1 : at + 4]), lines[at:]
     assert strided.startswith("// parallel -- reduction: + into"), strided
     assert "lane-strided" in strided and "a block reduction then combines the lanes' partials" in strided, strided
     assert "not parallelized" not in strided, strided

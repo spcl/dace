@@ -160,8 +160,13 @@ def loop_name_conflicts(
     loop: LoopRegion, old: str, counts: Counter, non_symbol: set[str], symbol_sites: dict[str, list[dace.SDFG]]
 ) -> bool:
     """Whether ``old`` is not unique for ``loop`` in its SDFG, its nested SDFGs and among all loops, or cannot name a
-    variable of the generated code: a C or Python keyword or library name, or a name in the ``__`` space."""
-    if old in dtypes.C_RESERVED_NAMES or old in dtypes.PYTHON_RESERVED_NAMES or old.startswith("__"):
+    variable of the generated code: a C or Python keyword or library name, or a name the code generator declares."""
+    if (
+        old in dtypes.C_RESERVED_NAMES
+        or old in dtypes.PYTHON_RESERVED_NAMES
+        or old == "__state"
+        or old.startswith("__dace")
+    ):
         return True
     if counts[old] > 1 or old in non_symbol:
         return True
@@ -289,7 +294,8 @@ class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for inst
 
     A source name is unique when no other loop, map parameter, symbol, container, constant, assignment or mapped
     symbol in its SDFG or nested SDFGs uses a distinct binding of that name. A C or Python keyword or library name and
-    a ``__`` name are suffixed too: the generated code cannot declare them. Suffixed names count from 1 and never start
+    the names the code generator declares (``__state``,
+    ``__dace*``) are suffixed too. Suffixed names count from 1 and never start
     with an underscore.
 
     Where a block after a loop reads the original iterator name, that name is assigned the iterator's exit value. We
