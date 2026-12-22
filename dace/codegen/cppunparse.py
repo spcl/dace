@@ -94,6 +94,23 @@ _py2c_nameconst = {True: "true", False: "false", None: "nullptr"}
 _py2c_reserved = {"True": "true", "False": "false", "None": "nullptr", "inf": "INFINITY", "nan": "NAN"}
 
 
+def _integer_constant(node: ast.AST) -> int | None:
+    """Returns the value of an expression of integer constants, or None if it is something else."""
+    if isinstance(node, ast.Constant):
+        return node.value if type(node.value) is int else None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        value = _integer_constant(node.operand)
+        return -value if value is not None else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+        left, right = _integer_constant(node.left), _integer_constant(node.right)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        return left + right if isinstance(node.op, ast.Add) else left - right
+    return None
+
+
 def interleave(inter, f, seq, **kwargs):
     """
     Call f on each item in seq, calling inter() in between.
@@ -729,12 +746,7 @@ class CPPUnparser:
         # Handle large integer values
         if isinstance(t_n, int):
             bits = t_n.bit_length()
-            if bits == 32:  # Integer, potentially unsigned
-                if t_n >= 0:  # unsigned
-                    repr_n += "U"
-                else:  # signed, 64-bit
-                    repr_n += "LL"
-            elif 32 < bits <= 63:
+            if 32 <= bits <= 63:
                 repr_n += "LL"
             elif bits == 64 and t_n >= 0:
                 repr_n += "ULL"
@@ -869,6 +881,11 @@ class CPPUnparser:
     funcops = {"FloorDiv": (",", "py_floor"), "MatMult": (",", "dace::gemm")}
 
     def _BinOp(self, t):
+        # The value of an operation on constants may not fit into their type in C++
+        constant = _integer_constant(t)
+        if constant is not None and constant.bit_length() > 31:
+            self.dispatch(ast.Constant(value=constant))
+            return
         # A complex constant (``1 + 2j``). C++ cannot add an integer to a complex number
         if isinstance(t.op, (ast.Add, ast.Sub)) and isinstance(t.right, ast.Constant):
             if isinstance(t.right.value, complex) and isinstance(t.left, (ast.Constant, ast.UnaryOp)):

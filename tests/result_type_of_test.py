@@ -72,5 +72,11 @@ def test_float64_with_complex64_is_the_regression():
     assert dtypes.result_type_of(dace.complex64, dace.float64) == dace.complex128
 
 
+@pytest.mark.parametrize("other", [dace.int8, dace.int64, dace.uint32, dace.float32, dace.complex64])
+def test_bool_becomes_the_other_type(other):
+    assert dtypes.result_type_of(dace.bool_, other) == other
+    assert dtypes.result_type_of(other, dace.bool_) == other
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

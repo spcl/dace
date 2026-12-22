@@ -1216,15 +1216,9 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                     if cfr.loop_variable in global_symbols:
                         interstate_symbols[cfr.loop_variable] = global_symbols[cfr.loop_variable]
                     else:
-                        l_end = loop_analysis.get_loop_end(cfr)
-                        l_start = loop_analysis.get_init_assignment(cfr)
-                        l_step = loop_analysis.get_loop_stride(cfr)
-                        sym_type = dtypes.result_type_of(
-                            infer_expr_type(l_start, global_symbols),
-                            infer_expr_type(l_step, global_symbols),
-                            infer_expr_type(l_end, global_symbols),
+                        interstate_symbols[cfr.loop_variable] = loop_analysis.get_loop_variable_type(
+                            cfr, global_symbols
                         )
-                        interstate_symbols[cfr.loop_variable] = sym_type
                 if not cfr.loop_variable in global_symbols:
                     global_symbols[cfr.loop_variable] = interstate_symbols[cfr.loop_variable]
                 # Further loop-carried symbols defined by the init statement (e.g. address cursors)

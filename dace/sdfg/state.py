@@ -4238,12 +4238,7 @@ class LoopRegion(ControlFlowRegion):
             self._new_symbols_value = {}
             # As the key, the inferred type only depends on the data containers named in the header
             alltypes = collections.ChainMap({n: arrays[n].dtype for n in names if n in arrays}, symbols)
-            l_end = loop_analysis.get_loop_end(self)
-            l_start = loop_analysis.get_init_assignment(self)
-            l_step = loop_analysis.get_loop_stride(self)
-            inferred_type = dtypes.result_type_of(
-                infer_expr_type(l_start, alltypes), infer_expr_type(l_step, alltypes), infer_expr_type(l_end, alltypes)
-            )
+            inferred_type = loop_analysis.get_loop_variable_type(self, alltypes)
             init_rhs = loop_analysis.get_init_assignment(self)
             if self.loop_variable not in symbolic.free_symbols_and_functions(init_rhs):
                 self._new_symbols_value = {self.loop_variable: inferred_type}
