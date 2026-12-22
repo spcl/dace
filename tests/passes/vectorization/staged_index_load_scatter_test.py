@@ -133,6 +133,47 @@ def test_two_branches_storing_at_different_loaded_indices_keep_their_values(rema
     check_vectorized(index_body("k"), f"staged_different_{remainder.name.lower()}", SIZE, remainder)
 
 
+def held_guard_body() -> dace.SDFG:
+    """``g = x[i]; j = idx[i]``, then ``out[j] = 2 x[i]`` when ``g > 0`` and ``out[j] = x[i] - 1`` otherwise."""
+    body = dace.SDFG("body")
+    for name in ("i", "j", "N"):
+        body.add_symbol(name, dace.int64)
+    body.add_array("idx", [N], dace.int64)
+    body.add_array("x", [N], dace.float64)
+    body.add_array("out", [2 * N], dace.float64)
+    body.add_scalar("g", dace.float64, transient=True)
+    load = body.add_state("load", is_start_block=True)
+    load.add_nedge(load.add_read("x"), load.add_write("g"), dace.Memlet("x[i]"))
+    branch = ConditionalBlock("branch")
+    body.add_node(branch)
+    body.add_edge(load, branch, dace.InterstateEdge(assignments={"j": "idx[i]"}))
+    for label, condition, code in (
+        ("then", CodeBlock("g > 0.0"), "o = v * 2.0"),
+        ("otherwise", None, "o = v - 1.0"),
+    ):
+        region = ControlFlowRegion(label, sdfg=body)
+        branch.add_branch(condition, region)
+        store(region.add_state(f"{label}_store", is_start_block=True), "j", code)
+    return body
+
+
+# Reproducer: 'SharedMemoryCollective ... declares thread-block sizes [(128, 1, 1), (1, 1, 1)]'
+def test_a_scatter_beside_a_tile_copy_declares_the_block_size_of_its_kernel():
+    """The scatter stores on one thread, and the copy of ``x`` into the tile of ``g`` runs on the whole block."""
+    sdfg = mapped(held_guard_body(), "staged_guard_device")
+    offload_to_gpu(sdfg)
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(8,))).apply_pass(sdfg, {})
+    assert any(isinstance(n, TileScatter) for n, parent in sdfg.all_nodes_recursive())
+    sdfg.expand_library_nodes()
+    sizes = {
+        n.map.range.num_elements()
+        for n, parent in sdfg.all_nodes_recursive()
+        if isinstance(n, nodes.MapEntry) and n.map.schedule == dace.ScheduleType.GPU_ThreadBlock
+    }
+    assert sizes == {128}
+    sdfg.generate_code()
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("else_index", [None, "j"])
 def test_a_store_at_an_index_a_scalar_holds_scatters_on_the_device(else_index: str | None):
@@ -183,5 +224,6 @@ if __name__ == "__main__":
         test_two_branches_storing_at_different_loaded_indices_keep_their_values(strategy)
     test_a_load_whose_source_is_rewritten_before_the_edge_is_not_inlined()
     test_a_load_from_a_view_is_not_inlined_into_an_interstate_assignment()
+    test_a_scatter_beside_a_tile_copy_declares_the_block_size_of_its_kernel()
     for index_name in (None, "j"):
         test_a_store_at_an_index_a_scalar_holds_scatters_on_the_device(index_name)

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The kinds of expansion of a tile node.
 
 DaCe ties an expansion class to the one node it expands, so a node declares its own subclass of each backend; the
@@ -17,6 +18,7 @@ from dace.libraries.tileops.dispatch import TileGroup, lane_implementation
 from dace.libraries.tileops.isa import CHUNK_OFFSET
 from dace.libraries.tileops.lanes import SEQUENTIAL, LaneBounds, LaneDistribution, TileLowering
 from dace.memlet import Memlet
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.transformation.transformation import ExpandTransformation
 
@@ -66,6 +68,9 @@ class ExpandTileBlock(ExpandTransformation):
     """A ``BLOCK`` node in a GPU kernel: a thread-block map whose thread ``t`` runs its share of the output elements
     (:func:`block_layout`).
 
+    The map ranges over every thread of the group, so all the nodes of a kernel declare one block size: a thread past
+    the shares runs no lane, and a node that runs on one thread runs on thread 0.
+
     The register tiles the node touches move to shared memory, where every thread of the block sees them. The barriers
     between the nodes come from :class:`~dace.transformation.passes.tile_synchronization.InsertTileSync`. The lanes
     past the ``lane_bounds`` of the node, which a tile at the end of its map has, are skipped.
@@ -97,11 +102,10 @@ class ExpandTileBlock(ExpandTransformation):
             edge for edge in (*parent_state.in_edges(node), *parent_state.out_edges(node)) if not edge.data.is_empty()
         ]
         # A node run on one thread that writes only scalars writes each thread's own register: every thread runs it
-        outputs_are_scalars = all(
-            isinstance(parent_sdfg.arrays[edge.data.data], data.Scalar) for edge in edges if edge.src is node
-        )
-        if threads == 1 and outputs_are_scalars and any(edge.src is node for edge in edges):
-            threads = node.group_threads()
+        written = [parent_sdfg.arrays[edge.data.data] for edge in edges if edge.src is node]
+        writes_registers = bool(written) and all(isinstance(desc, data.Scalar) for desc in written)
+        if threads == 1 and not writes_registers:
+            tasklet.code = CodeBlock(f"if ({THREAD_INDEX} == 0) {{\n{tasklet.code.as_string}\n}}", dtypes.Language.CPP)
         for edge in edges:
             share_tile(parent_sdfg.arrays[edge.data.data])
 
@@ -110,7 +114,7 @@ class ExpandTileBlock(ExpandTransformation):
         state = nsdfg.add_state(is_start_block=True)
         entry, exit_node = state.add_map(
             f"{TILE_THREADS_MAP}{node.label}",
-            {THREAD_INDEX: f"0:{threads}"},
+            {THREAD_INDEX: f"0:{node.group_threads()}"},
             schedule=dtypes.ScheduleType.GPU_ThreadBlock,
         )
         state.add_node(tasklet)
