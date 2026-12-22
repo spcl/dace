@@ -972,6 +972,8 @@ def sympy_to_dace(exprs, symbol_map=None):
                     try:
                         repl[atom] = symbol_map[atom.name]
                     except KeyError:
+                        if isinstance(atom, symbol):
+                            continue
                         # Symbol is not in map, create a DaCe symbol with same assumptions
                         repl[atom] = symbol(atom.name, **atom.assumptions0)
             exprs[i] = expr.subs(repl)
@@ -2617,6 +2619,18 @@ def _rewrite_typed_complex(m: re.Match) -> str:
     return f"dace.{dtype}(complex({re_val}, {sign}{m.group('im')}))"
 
 
+def _parsed_equality(relation: type[sympy.Rel], left: Any, right: Any) -> sympy.Basic:
+    """
+    Creates ``left == right`` or ``left != right`` while parsing a string. Names without a known type become integer
+    symbols, for which SymPy decides that ``x == 2.5`` is false, although ``x`` can be a floating-point container.
+    """
+    operands = sympy.Tuple(left, right)
+    if any(not number.is_Integer for number in operands.atoms(sympy.Number)):
+        untyped = [each for each in operands.free_symbols if not isinstance(each, symbol)]
+        operands = operands.xreplace({each: symbol(each.name, dtypes.float64) for each in untyped})
+    return relation(*operands)
+
+
 _PYSTR2SYM_locals = {
     "abs": sympy.Abs,
     "min": sympy.Min,
@@ -2625,7 +2639,9 @@ _PYSTR2SYM_locals = {
     "False": sympy.false,
     "GtE": sympy.Ge,
     "LtE": sympy.Le,
-    "NotEq": sympy.Ne,
+    "Eq": lambda left, right: _parsed_equality(sympy.Eq, left, right),
+    "Ne": lambda left, right: _parsed_equality(sympy.Ne, left, right),
+    "NotEq": lambda left, right: _parsed_equality(sympy.Ne, left, right),
     "floor": sympy.floor,
     "ceil": sympy.ceiling,
     "round": ROUND,

@@ -71,6 +71,9 @@ class AttributedCallDetector(ast.NodeVisitor):
         if isinstance(node.func, ast.Attribute):
             # Special case: calling attributed functions on constants (e.g., dace.int64(2))
             if len(node.args) == 1 and astutils.is_constant(node.args[0]) and astutils.rname(node.func.value) == "dace":
+                dtype = getattr(dtypes, node.func.attr, None)
+                # C++ cannot mix complex types, so that the type is not lost as in other constants
+                self.detected |= isinstance(dtype, dtypes.typeclass) and dtype.is_complex()
                 return self.generic_visit(node)
             # Special case: widening a signed integer name (e.g., dace.int64(i) for an int32 symbol i). Only one
             # widening cast is allowed, so that the remaining operands already carry the wider type.

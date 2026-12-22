@@ -301,12 +301,34 @@ _CTYPES = {
     numpy.complex128: "dace::complex128",
 }
 
+
+class _ComplexStructure(ctypes.Structure):
+    """
+    A complex number as an argument of a C function, which is passed as a structure of its real and imaginary part. The
+    complex types of ``ctypes`` need Python 3.14.
+    """
+
+    def __init__(self, value: complex = 0) -> None:
+        super().__init__(value.real, value.imag)
+
+    def __complex__(self) -> complex:
+        return complex(self.real, self.imag)
+
+
+class _Complex64(_ComplexStructure):
+    _fields_ = [("real", ctypes.c_float), ("imag", ctypes.c_float)]
+
+
+class _Complex128(_ComplexStructure):
+    _fields_ = [("real", ctypes.c_double), ("imag", ctypes.c_double)]
+
+
 # Translation of types to ctypes types
 _FFI_CTYPES = {
     None: ctypes.c_void_p,
     int: ctypes.c_int,
     float: ctypes.c_float,
-    complex: ctypes.c_uint64,
+    complex: _Complex64,
     bool: ctypes.c_bool,
     numpy.bool_: ctypes.c_bool,
     numpy.int8: ctypes.c_int8,
@@ -322,8 +344,8 @@ _FFI_CTYPES = {
     numpy.float16: ctypes.c_uint16,
     numpy.float32: ctypes.c_float,
     numpy.float64: ctypes.c_double,
-    numpy.complex64: ctypes.c_uint64,
-    numpy.complex128: ctypes.c_longdouble,
+    numpy.complex64: _Complex64,
+    numpy.complex128: _Complex128,
     # Low-precision types: marshalled as their raw integer storage.
     ml_dtypes.bfloat16: ctypes.c_uint16,
     ml_dtypes.float8_e4m3fn: ctypes.c_uint8,
@@ -1036,12 +1058,15 @@ class callback(typeclass):
         """
         Returns True if the callback is a function that returns a scalar
         value (or nothing). Scalar functions are the only ones that can be
-        used within a `dace.tasklet` explicitly.
+        used within a `dace.tasklet` explicitly. Functions that ``ctypes``
+        creates cannot return complex numbers.
         """
         from dace import data
 
         if len(self.return_types) == 0 or self.return_types == [None]:
             return True
+        if len(self.return_types) == 1 and self.return_types[0].dtype.is_complex():
+            return False
         return len(self.return_types) == 1 and isinstance(self.return_types[0], (typeclass, data.Scalar))
 
     def cfunc_return_type(self) -> typeclass:
@@ -1132,6 +1157,8 @@ class callback(typeclass):
                 inp_converters.append(_string_converter)
             elif isinstance(arg, data.Scalar) and isinstance(arg.dtype, pointer):
                 inp_converters.append(_pointer_converter)
+            elif isinstance(arg, data.Scalar) and issubclass(arg.dtype.as_ctypes(), _ComplexStructure):
+                inp_converters.append(lambda a, *args, dtype=arg.dtype: dtype.type(complex(a)))
             else:
                 inp_converters.append(_identity)
 

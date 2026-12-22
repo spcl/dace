@@ -175,6 +175,25 @@ def test_if_test_call():
     assert if_test_call(1, 2)[0] == if_test_call.f(1, 2)
 
 
+def test_equal_to_fraction():
+    """Whether a floating-point value equals a fraction is only known at run time."""
+
+    @dace.program
+    def equal_to_fraction(x: dace.float64, result: dace.float64[3]):
+        y = x + 1
+        if y == 2.5:
+            result[0] = 1
+        if y != 2.5:
+            result[1] = 1
+        if 0.5 == x:
+            result[2] = 1
+
+    for x, expected in ((1.5, [1, 0, 0]), (0.5, [0, 1, 1]), (3.0, [0, 1, 0])):
+        result = np.zeros(3)
+        equal_to_fraction(x, result)
+        assert np.array_equal(result, expected)
+
+
 if __name__ == "__main__":
     test_simple_if()
     test_call_if()
@@ -184,3 +203,4 @@ if __name__ == "__main__":
     test_if_return_both()
     test_if_return_chain()
     test_if_test_call()
+    test_equal_to_fraction()

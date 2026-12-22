@@ -355,6 +355,14 @@ def test_max_roundtrip_keeps_integer_assumptions():
     assert rt.is_integer
 
 
+def test_equality_with_fraction():
+    """The names in a string can refer to floating-point containers, although symbols are integers by default."""
+    for expression in ("x == 2.5", "2.5 != x", "x == y + 0.5"):
+        parsed = symbolic.pystr_to_symbolic(expression)
+        assert "x" in symbolic.symlist(parsed)
+        assert symbolic.pystr_to_symbolic(symbolic.symstr(parsed)) == parsed
+
+
 if __name__ == "__main__":
     test_operator_roundtrip_renders_operator()
     test_ternary_roundtrip()
@@ -386,3 +394,4 @@ if __name__ == "__main__":
     test_symbolic_expression_serialization_preserves_integerness()
     test_symbolic_roundtrip_preserves_integerness()
     test_max_roundtrip_keeps_integer_assumptions()
+    test_equality_with_fraction()

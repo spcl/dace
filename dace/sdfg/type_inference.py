@@ -484,11 +484,9 @@ def _BinOp(t, symbols, inferred_symbols):
         return dtypes.result_type_of(type_left, type_right)
     # Special case for integer power
     elif t.op.__class__.__name__ == "Pow":
-        if isinstance(t.right, ast.Constant) and int(t.right.value) == t.right.value and t.right.value >= 0:
-            if t.right.value != 0:
-                type_left = _dispatch(t.left, symbols, inferred_symbols)
-                for i in range(int(t.right.value) - 1):
-                    _dispatch(t.left, symbols, inferred_symbols)
+        power = t.right.value if isinstance(t.right, ast.Constant) else None
+        if power is not None and not isinstance(power, complex) and int(power) == power and power >= 0:
+            type_left = _dispatch(t.left, symbols, inferred_symbols)
             return dtypes.result_type_of(type_left, dtypes.typeclass(np.uint32))
         else:
             type_left = _dispatch(t.left, symbols, inferred_symbols)

@@ -32,18 +32,13 @@ def test_find_promotable():
                     inp << scal
                     out >> m(1, lambda a, b: a + b)
                     out = inp
-            j += 1
             i += j
+            j += 1
 
     sdfg: dace.SDFG = testprog1.to_sdfg(simplify=False)
     scalars = scalar_to_symbol.find_promotable_scalars(sdfg)
+    assert "i" in scalars
     assert "j" in scalars
-    # 'i' is not promotable here: 'i += j' reads the node 'j += 1' just wrote,
-    # in the same state. A promoted scalar is assigned on an interstate edge,
-    # which cannot see a value produced part-way through a state, so the pass
-    # declines -- correctly. Frontends that place the two updates in separate
-    # states do promote it; that is a scheduling difference, not a rule.
-    assert "i" not in scalars
 
 
 def test_promote_simple():

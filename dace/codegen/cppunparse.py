@@ -869,6 +869,11 @@ class CPPUnparser:
     funcops = {"FloorDiv": (",", "py_floor"), "MatMult": (",", "dace::gemm")}
 
     def _BinOp(self, t):
+        # A complex constant (``1 + 2j``). C++ cannot add an integer to a complex number
+        if isinstance(t.op, (ast.Add, ast.Sub)) and isinstance(t.right, ast.Constant):
+            if isinstance(t.right.value, complex) and isinstance(t.left, (ast.Constant, ast.UnaryOp)):
+                self.dispatch(ast.Constant(value=ast.literal_eval(t)))
+                return
         # Operations that require a function call
         if t.op.__class__.__name__ in self.funcops:
             separator, func = self.funcops[t.op.__class__.__name__]
@@ -890,6 +895,8 @@ class CPPUnparser:
                     if isinstance(t.right.operand, ast.Constant):
                         power = -(t.right.operand.value)
 
+                if isinstance(power, complex):
+                    power = None
                 if power is not None and int(power) == power:
                     negative = power < 0
                     power = int(-power if negative else power)
