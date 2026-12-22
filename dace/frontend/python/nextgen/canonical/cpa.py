@@ -13,12 +13,14 @@ Canonical statement grammar::
     stmt := Assign(target, flat)         # single target: Name | Attribute(Name) | Subscript(dataref, idx)
           | AnnAssign(Name, T)           # bare declaration (no value): descriptor hint
           | Expr(Call)                   # call statement (flat call)
-          | If(atomexpr, [stmt], [stmt])
-          | While(atomexpr, [stmt])      # test is atomic (complex tests are pre-hoisted)
+          | Expr(BinOp(atom, << | >>, atomexpr))            # stream access
+          | If(test, [stmt], [stmt])
+          | While(test, [stmt])          # other tests are evaluated in the loop body
           | For(Name, range(atom, atom, atom), [stmt])
           | For([Name...], <dace.map expression>, [stmt])    # any expression evaluating to a
                                                              # map generator, e.g.
                                                              # dace.map[...] @ ScheduleType
+          | For(target, iterable, [stmt])                    # target may contain nested tuples
           | Return(atom | Tuple[atom] | None)
           | Break | Continue | Pass
           | ExplicitTasklet              # explicit-dataflow tasklet (opaque body)
@@ -26,13 +28,16 @@ Canonical statement grammar::
           | NamedRegionStmt([stmt])      # labeled statement grouping (dace.named)
           | OpaqueStmt                   # explicit interpreter-fallback marker
 
-    flat  := atomexpr
+    iterable := atom | range(atom, atom, atom) | f(iterable...)    # f is enumerate, zip, reversed or iter
+
+    flat  := test
            | Call(callable-ref, [atom...], keywords with atom values)
 
     atomexpr := operand
               | BinOp(operand, op, operand)
               | Compare(operand, [op], [operand])
-              | BoolOp([operand...])
+
+    test := atomexpr | BoolOp([test...]) | UnaryOp(Not, test)
 
     operand := atom | Subscript(dataref, idx) | UnaryOp(op, operand)
 
@@ -61,9 +66,23 @@ falls back to the same callback outlining path.
 
 import ast
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, NamedTuple
 
 from dace.frontend.python.nextgen.common import CanonicalViolationError
+
+
+class CollectedItems(NamedTuple):
+    """
+    The canonical form of a list comprehension: a loop that computes one item in each iteration.
+
+    :param name: The name of the list.
+    :param item: The name that the loop assigns the item to.
+    :param statements: Statements, the last of which is the loop.
+    """
+
+    name: str
+    item: str
+    statements: list[ast.stmt]
 
 
 class OpaqueStmt(ast.stmt):
@@ -80,6 +99,9 @@ class OpaqueStmt(ast.stmt):
     :param outputs: Names written by the statement run.
     :param originals: All original statements of the run, in order. Defaults
                       to ``[original]``.
+    :param native: Canonical statements that create the elements of a list
+                   (see :class:`CollectedItems`), which are used instead of the
+                   interpreter if they can be lowered.
     """
 
     _fields = ()
@@ -91,6 +113,7 @@ class OpaqueStmt(ast.stmt):
         inputs: set[str] | None = None,
         outputs: set[str] | None = None,
         originals: list[ast.stmt] | None = None,
+        native: "CollectedItems | None" = None,
     ):
         # All parameters default so ``copy.deepcopy`` can reconstruct the node
         # (``ast.AST.__reduce__`` rebuilds with no arguments, then restores
@@ -101,6 +124,7 @@ class OpaqueStmt(ast.stmt):
         self.inputs = inputs if inputs is not None else set()
         self.outputs = outputs if outputs is not None else set()
         self.originals = list(originals) if originals is not None else ([original] if original is not None else [])
+        self.native = native
         if original is not None:
             ast.copy_location(self, original)
 
@@ -297,9 +321,16 @@ def is_atomexpr(node: ast.AST) -> bool:
         return is_operand(node.left) and is_operand(node.right)
     if isinstance(node, ast.Compare):
         return is_operand(node.left) and all(is_operand(c) for c in node.comparators)
-    if isinstance(node, ast.BoolOp):
-        return all(is_operand(v) for v in node.values)
     return False
+
+
+def is_test(node: ast.AST) -> bool:
+    """Check whether an expression is a canonical condition: a combination of atomic expressions."""
+    if isinstance(node, ast.BoolOp):
+        return all(is_test(value) for value in node.values)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return is_test(node.operand)
+    return is_atomexpr(node)
 
 
 def is_bounded_index_operand(node: ast.AST) -> bool:
@@ -374,7 +405,7 @@ def is_index(node: ast.AST) -> bool:
 
 def is_flat(node: ast.AST) -> bool:
     """Check whether an expression is a canonical assignment right-hand side."""
-    if is_atomexpr(node):
+    if is_test(node):
         return True
     if isinstance(node, (ast.List, ast.Tuple)) and not isinstance(getattr(node, "ctx", ast.Load()), ast.Store):
         # Sequence literals of atoms are compile-time values in the semantic layer
@@ -454,6 +485,45 @@ def is_range_iterator(node: ast.AST, global_vars: dict[str, Any] | None = None) 
     )
 
 
+def is_stream_statement(node: ast.stmt) -> bool:
+    """Check whether a statement has the form of a stream access (``stream << value``, ``stream >> array``)."""
+    if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.BinOp):
+        return False
+    return isinstance(node.value.op, (ast.LShift, ast.RShift)) and is_flat(node.value)
+
+
+def is_iterable(node: ast.AST, global_vars: dict[str, Any] | None = None) -> bool:
+    """
+    Check whether an expression is a canonical iterable object: an atom, or a call to a built-in function such as
+    ``enumerate`` with iterable arguments.
+
+    :param node: The expression.
+    :param global_vars: The program's global namespace.
+    """
+    from dace.frontend.python import iterators  # Deferred to avoid an import cycle during package initialization
+
+    function = iterators.iteration_function(node, global_vars)
+    if function is None:
+        return is_atom(node)
+    if function is range:
+        return is_range_iterator(node, global_vars)
+    return all(is_iterable(argument, global_vars) for argument in node.args) and all(
+        keyword.arg is not None and is_atom(keyword.value) for keyword in node.keywords
+    )
+
+
+def exits_loop(body: Iterable[ast.stmt]) -> bool:
+    """Check whether statements contain a ``break`` or ``continue`` of the loop around them."""
+    for statement in body:
+        if isinstance(statement, (ast.Break, ast.Continue)):
+            return True
+        if isinstance(statement, (ast.For, ast.While)):
+            continue
+        if any(exits_loop([child]) for child in ast.iter_child_nodes(statement) if isinstance(child, ast.stmt)):
+            return True
+    return False
+
+
 def is_return_value(node: ast.AST) -> bool:
     """Check whether an expression is a canonical return value: an atom or a tuple of atoms."""
     if isinstance(node, ast.Tuple):
@@ -484,10 +554,10 @@ def _violations_in_statement(node: ast.stmt, global_vars: dict[str, Any] | None 
         if node.value is not None or not isinstance(node.target, ast.Name):
             yield f"Non-canonical annotated assignment: {ast.dump(node)[:80]}"
     elif isinstance(node, ast.If):
-        if not is_atomexpr(node.test):
+        if not is_test(node.test):
             yield f"Non-canonical if-test: {ast.dump(node.test)[:80]}"
     elif isinstance(node, ast.While):
-        if not is_atomexpr(node.test):
+        if not is_test(node.test):
             yield f"Non-canonical while-test: {ast.dump(node.test)[:80]}"
         if node.orelse:
             yield "while-else must be desugared before verification"
@@ -499,6 +569,14 @@ def _violations_in_statement(node: ast.stmt, global_vars: dict[str, Any] | None 
             targets = node.target.elts if isinstance(node.target, ast.Tuple) else [node.target]
             if not all(isinstance(t, ast.Name) for t in targets):
                 yield "dace.map loop targets must be names"
+        elif is_iterable(node.iter, global_vars):
+            targets = [node.target]
+            while targets:
+                target = targets.pop()
+                if isinstance(target, (ast.Tuple, ast.List)):
+                    targets.extend(target.elts)
+                elif not is_assign_target(target):
+                    yield f"Non-canonical loop target: {ast.dump(target)[:80]}"
         else:
             yield f"Non-canonical for-iterator: {ast.dump(node.iter)[:80]}"
         if node.orelse:
@@ -509,7 +587,8 @@ def _violations_in_statement(node: ast.stmt, global_vars: dict[str, Any] | None 
     elif isinstance(node, ast.Expr):
         # Call statements are canonical (nested programs, library calls);
         # other bare expressions are not.
-        if not (isinstance(node.value, ast.Call) and is_flat(node.value)):
+        is_call = isinstance(node.value, ast.Call) and is_flat(node.value)
+        if not is_call and not is_stream_statement(node):
             yield f"Non-canonical expression statement: {ast.dump(node.value)[:80]}"
     elif isinstance(node, (ast.Break, ast.Continue, ast.Pass, NamedRegionStmt)):
         return

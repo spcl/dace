@@ -31,9 +31,12 @@ a single post-join state:
 
 import copy
 
-from dace import data
-from dace.frontend.python.nextgen.semantics.context import Binding, BindingSnapshot
+import numpy
+
+from dace import data, dtypes
+from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
 from dace.memlet import Memlet
+from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.subsets import Range
 
@@ -86,6 +89,7 @@ def merge_branches(
         # Per-path effective (binding, static value): paths that never rebound
         # the name keep its pre-chain binding.
         effective = []
+        definitions = [end if name in end.bindings else before for end in branch_ends]
         for end in branch_ends:
             binding = end.bindings.get(name, before_binding)
             static = None
@@ -96,9 +100,9 @@ def merge_branches(
         if not defined:
             continue
 
-        reference_binding, reference_static = defined[0]
-        if all(_same_binding(binding, reference_binding, static, reference_static) for binding, static in defined):
-            _reinstate(name, reference_binding, reference_static, state)
+        definitions = [snapshot for snapshot in definitions if name in snapshot.bindings]
+        if all(definitions[0].same_meaning(name, snapshot) for snapshot in definitions):
+            _reinstate(name, definitions[0], state)
             continue
 
         kinds = {binding.kind for binding, _ in defined}
@@ -128,7 +132,8 @@ def merge_branches(
                 path_containers.append(access.container)
 
         descriptors = [state.context.containers[container] for container in path_containers if container is not None]
-        merged_descriptor = _merged_descriptor(name, descriptors, statement, state)
+        literals = [binding.literal for binding, _ in defined]
+        merged_descriptor = _merged_descriptor(name, descriptors, literals, statement, state)
         # Arrays are mutable: the merged name must alias the branch's actual
         # container so post-join writes reach it — a runtime reference set,
         # not a copy. Scalars are immutable, so a value copy is exact.
@@ -143,24 +148,7 @@ def merge_branches(
             scope = branch_scopes[index]
             if scope is None:
                 scope = _implicit_else(branch_scopes, index, state)
-            source_descriptor = state.context.containers[container]
-            if reference_merge:
-                merge_node = tn.RefSetNode(
-                    target=merged,
-                    memlet=Memlet(data=container, subset=Range.from_array(source_descriptor)),
-                    src_desc=source_descriptor,
-                    ref_desc=copy.deepcopy(merged_descriptor),
-                )
-            else:
-                merge_node = tn.CopyNode(
-                    target=merged,
-                    memlet=Memlet(
-                        data=container,
-                        subset=Range.from_array(source_descriptor),
-                        other_subset=Range.from_array(merged_descriptor),
-                    ),
-                )
-            scope.add_child(merge_node)
+            scope.add_child(assignment_node(merged, container, state.context.containers))
         state.context.bind(name, merged)
 
 
@@ -176,32 +164,79 @@ def _path_returns(scope: tn.ScheduleTreeScope | None) -> bool:
     """
     if scope is None or not scope.children:
         return False
-    return isinstance(scope.children[-1], tn.ReturnNode)
+    return isinstance(scope.children[-1], (tn.ReturnNode, tn.BreakNode, tn.ContinueNode))
 
 
-def _same_binding(a: Binding, b: Binding, a_static, b_static) -> bool:
-    """Whether two bindings denote the same meaning (φ-free join)."""
-    if a.kind != b.kind:
-        return False
-    if a.kind == "container":
-        return a.container == b.container
-    if a.kind == "static":
-        return a_static is b_static
-    return True
-
-
-def _reinstate(name: str, binding: Binding, static, state) -> None:
+def _reinstate(name: str, names: BindingSnapshot, state) -> None:
     """Adopt an agreed-upon binding (e.g., a conditional definition) into the
     restored post-chain context."""
-    state.context.bindings[name] = binding
-    if binding.kind == "static" and static is not None:
-        state.context.static_values[name] = static
+    state.context.bindings[name] = names.bindings[name]
+    if name in names.static_values:
+        state.context.static_values[name] = names.static_values[name]
+    if name in names.constant_values:
+        state.context.constant_values[name] = names.constant_values[name]
 
 
-def _merged_descriptor(name: str, descriptors: list[data.Data], statement, state) -> data.Data:
-    """A fresh descriptor for the merged container, requiring dtype and shape
-    agreement across all paths."""
+def assignment_node(target: str, source: str, containers: dict[str, data.Data]) -> tn.ScheduleTreeNode:
+    """
+    Creates a node that assigns one container to another.
+
+    :param target: The name of the container to write. If it is a reference, the node changes what it refers to.
+    :param source: The name of the container to read.
+    :param containers: The descriptors of all containers.
+    """
+    descriptor, source_descriptor = containers[target], containers[source]
+    memlet = Memlet(data=source, subset=Range.from_array(source_descriptor))
+    if isinstance(descriptor, data.Reference):
+        return tn.RefSetNode(target, memlet, source_descriptor, copy.deepcopy(descriptor))
+    if descriptor.dtype != source_descriptor.dtype:  # Copies do not convert values
+        tasklet = nodes.Tasklet(f"convert_{source}", {"value"}, {"result"}, "result = value")
+        result = Memlet(data=target, subset=Range.from_array(descriptor))
+        return tn.TaskletNode(tasklet, {"value": memlet}, {"result": result})
+    memlet.other_subset = Range.from_array(descriptor)
+    return tn.CopyNode(target=target, memlet=memlet)
+
+
+def promoted_scalar_type(descriptors: list[data.Data], literals: list[bool]) -> dtypes.typeclass | None:
+    """
+    The type that can hold the values of several scalars, or None if there is none.
+
+    :param descriptors: Descriptors of the scalars.
+    :param literals: For each descriptor, whether it contains the value of a Python literal. As in NumPy, the kind of
+                     a literal matters, but not its size.
+    """
+    dtype = descriptors[0].dtype
+    if all(descriptor.dtype == dtype for descriptor in descriptors):
+        return dtype
+    if any(
+        isinstance(descriptor.dtype, (dtypes.pyobject, dtypes.vector, dtypes.pointer)) for descriptor in descriptors
+    ):
+        return None
+    operands = [
+        descriptor.dtype.type(0).item() if literal else descriptor.dtype.type
+        for descriptor, literal in zip(descriptors, literals)
+    ]
+    try:
+        return dtypes.dtype_to_typeclass(numpy.result_type(*operands).type)
+    except (AttributeError, KeyError, TypeError):
+        return None
+
+
+def _merged_descriptor(name: str, descriptors: list[data.Data], literals: list[bool], statement, state) -> data.Data:
+    """
+    A fresh descriptor for the merged container, requiring dtype and shape agreement across all paths. Scalars of
+    different types are promoted instead.
+
+    :param literals: For each descriptor, whether it contains the value of a Python literal.
+    """
     first = descriptors[0]
+    if all(isinstance(descriptor, data.Scalar) for descriptor in descriptors):
+        dtype = promoted_scalar_type(descriptors, literals)
+        if dtype is None:
+            raise state.context.unsupported(
+                f'Cannot merge conditional rebinding of "{name}": dtype mismatch', statement, "join-merge"
+            )
+        return data.Scalar(dtype)
     for descriptor in descriptors[1:]:
         if descriptor.dtype != first.dtype:
             raise state.context.unsupported(
@@ -215,8 +250,6 @@ def _merged_descriptor(name: str, descriptors: list[data.Data], statement, state
             raise state.context.unsupported(
                 f'Cannot merge conditional rebinding of "{name}" through views', statement, "join-merge"
             )
-    if isinstance(first, data.Scalar):
-        return data.Scalar(first.dtype)
     return data.Array(first.dtype, list(first.shape))
 
 

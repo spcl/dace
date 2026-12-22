@@ -6,6 +6,8 @@ through a Reference re-pointed per branch (scalars merge by value copy),
 unsound joins rolled back to callbacks, and the loop-entry stability rule.
 """
 
+import numpy as np
+
 import dace
 from dace.frontend.python import nextgen
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -216,7 +218,7 @@ def test_while_body_unstable_falls_back():
     assert any("loop" in callback.reason for callback in callbacks)
 
 
-def test_for_alias_rebind_falls_back():
+def test_for_alias_rebind_is_reference():
 
     @dace.program
     def alias_in_loop(A: dace.float64[N], B: dace.float64[N]):
@@ -226,9 +228,12 @@ def test_for_alias_rebind_falls_back():
         B[0] = x[0]
 
     tree = nextgen.parse_program(alias_in_loop)
-    assert not _nodes_of_type(tree, tn.ForScope)
-    callbacks = _nodes_of_type(tree, tn.PythonCallbackNode)
-    assert any("loop-carried" in callback.reason for callback in callbacks)
+    assert _nodes_of_type(tree, tn.ForScope)
+    assert not _nodes_of_type(tree, tn.PythonCallbackNode)
+
+    A, B = np.full(20, 3.0), np.full(20, 5.0)
+    alias_in_loop(A, B)
+    assert B[0] == 3.0 and np.all(B[1:] == 5.0) and np.all(A == 3.0)
 
 
 def test_elif_chain_merges():
@@ -290,6 +295,6 @@ if __name__ == "__main__":
     test_conditional_definition_kept()
     test_while_body_stable_rebind_ok()
     test_while_body_unstable_falls_back()
-    test_for_alias_rebind_falls_back()
+    test_for_alias_rebind_is_reference()
     test_elif_chain_merges()
     test_constant_written_into_an_existing_container_merges()

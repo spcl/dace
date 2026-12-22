@@ -17,7 +17,6 @@ Arrays are passed by reference and the called functions may modify them, unless 
 
 import ast
 import builtins
-import copy
 import warnings
 from typing import Any
 
@@ -27,7 +26,9 @@ from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
+from dace.frontend.python.nextgen.lowering.mechanisms import iteration
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
+from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, item_hint, return_hint
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -44,6 +45,8 @@ MODIFYING_FUNCTIONS = frozenset(
 
 @rule(OpaqueStmt)
 def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
+    if statement.native is not None and iteration.collect_items(statement.native, state):
+        return
     _warn_about_the_callback(statement, state)
     statements = [_reconstitute_source(original, state) for original in statement.originals]
     flow = name_flow(statements)
@@ -105,6 +108,7 @@ def _add_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
     # Only the result of a call can be typed by the user, through an annotation or a return type hint
     if not is_typed and _callee_name(statement) is not None:
         state.context.untyped_call_results.add(container)
+        _record_object_type(container, statement, state)
 
 
 def _merge(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode) -> bool:
@@ -311,20 +315,23 @@ def _return_hint_descriptor(value: ast.expr, state: LoweringState) -> data.Data 
         _, callee = state.inference.resolve_callee(value.func)
     except Exception:
         return None
-    hint = getattr(callee, "__annotations__", {}).get("return") if callee is not None else None
-    if hint is None:
-        return None
-    try:
-        descriptor = data.create_datadescriptor(hint)
-    except Exception:
-        return None
-    if (
-        not isinstance(descriptor, data.Data)
-        or descriptor.dtype is None
-        or isinstance(descriptor.dtype, dtypes.pyobject)
-    ):
-        return None
-    return copy.deepcopy(descriptor)
+    if callee is next and value.args:
+        return hint_descriptor(item_hint(iteration.object_hint(value.args[0], state)))
+    return hint_descriptor(return_hint(callee))
+
+
+def _record_object_type(container: str, statement: OpaqueStmt, state: LoweringState) -> None:
+    """Records the type of a container with the result of a call, if it is known."""
+    value = statement.original.value if isinstance(statement.original, (ast.Assign, ast.AnnAssign)) else None
+    if not isinstance(value, ast.Call):
+        return
+    _, callee = state.inference.resolve_callee(value.func)
+    if callee is iter and value.args:
+        hint = iteration.object_hint(value.args[0], state)
+    else:
+        hint = callee if isinstance(callee, type) else return_hint(callee)
+    if hint is not None:
+        state.context.object_types[container] = hint
 
 
 def _callee_name(statement: OpaqueStmt) -> str | None:

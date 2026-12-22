@@ -614,6 +614,15 @@ def subscript_indices(node: ast.Subscript) -> list[ast.expr]:
     return list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
 
 
+def as_load(expression: ast.AST) -> ast.AST:
+    """Returns a copy of an expression, such as an assignment target, that reads it."""
+    result = copy_tree(expression)
+    for node in ast.walk(result):
+        if isinstance(getattr(node, "ctx", None), ast.expr_context):
+            node.ctx = ast.Load()
+    return result
+
+
 def copy_tree(node: ast.AST) -> ast.AST:
     """
     Copies an entire AST without copying the non-AST parts (e.g., constant values).

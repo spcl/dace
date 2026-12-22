@@ -39,6 +39,18 @@ class BindingSnapshot:
     static_values: dict[str, StaticSequence]
     constant_values: dict[str, Any]
 
+    def same_meaning(self, name: str, other: "BindingSnapshot") -> bool:
+        """Whether a name that is bound in both snapshots refers to the same container or value."""
+        first, second = self.bindings[name], other.bindings[name]
+        if (first.kind, first.container) != (second.kind, second.container):
+            return False
+        if first.kind == "static":
+            return self.static_values.get(name) is other.static_values.get(name)
+        if first.kind == "constant":
+            values = self.constant_values.get(name), other.constant_values.get(name)
+            return values[0] is values[1] or (symbolic.issymbolic(values[0]) and values[0] == values[1])
+        return True
+
 
 @dataclass
 class Binding:
@@ -58,12 +70,18 @@ class Binding:
                      container's descriptor. Declared names are not re-typed by
                      the values later assigned to them: the declaration is the
                      type, and assignments convert into it.
+    :param literal: Whether the container only holds the value of a Python literal, whose type adapts to other values
+                    of the name (``x = 0 if test else a[i]`` has the type of ``a``).
+    :param loop_carried: Whether the container was created to hold the values of the name in all iterations of a loop
+                         (see :mod:`~dace.frontend.python.nextgen.lowering.mechanisms.loop_carried`).
     """
 
     kind: str
     container: str | None = None
     version: int = 0
     declared: bool = False
+    literal: bool = False
+    loop_carried: bool = False
 
 
 def _settle_optional(descriptor: data.Data) -> None:
@@ -177,8 +195,10 @@ def foldable_scalar_names(body: list[ast.stmt]) -> set[str]:
                 # not the one an assignment recorded.
                 reassigned.update(connections.modified)
                 continue
-            for _, value in ast.iter_fields(statement):
-                if isinstance(value, list) and any(isinstance(item, ast.stmt) for item in value):
+            for field, value in ast.iter_fields(statement):
+                if isinstance(statement, ast.For) and field == "target":
+                    record(value, block + (id(statement),))  # Has a new value in each iteration
+                elif isinstance(value, list) and any(isinstance(item, ast.stmt) for item in value):
                     visit([item for item in value if isinstance(item, ast.stmt)], block + (id(statement),))
                 elif isinstance(value, ast.AST):
                     record(value, block)
@@ -270,6 +290,9 @@ class ProgramContext:
         #: the interpreter. See
         #: :mod:`~dace.frontend.python.nextgen.lowering.mechanisms.opaque_values`.
         self.untyped_call_results: set[str] = set()
+
+        #: The types of containers with Python objects, as far as they are known: a class, or a type hint.
+        self.object_types: dict[str, Any] = {}
 
         #: Source-name binding table.
         self.bindings: dict[str, Binding] = {}

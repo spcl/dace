@@ -1487,10 +1487,16 @@ class LoopUnroller(ast.NodeTransformer):
         range,
     ]
 
-    def __init__(self, globals: dict[str, Any], filename: str, closure_resolver: GlobalResolver):
+    def __init__(
+        self, globals: dict[str, Any], filename: str, closure_resolver: GlobalResolver, keep_ranges: bool = False
+    ):
+        """
+        :param keep_ranges: If True, does not unroll ``enumerate``, ``zip`` and ``reversed`` of ranges implicitly.
+        """
         super().__init__()
         self.globals = globals
         self.filename = filename
+        self.keep_ranges = keep_ranges
         self.threshold = int(Config.get("frontend", "unroll_threshold"))
         self.resolver = closure_resolver
 
@@ -1588,6 +1594,11 @@ class LoopUnroller(ast.NodeTransformer):
             except SyntaxError:
                 pass
 
+        if self.keep_ranges:
+            source = niter.generators[0].iter if isinstance(niter, ast.GeneratorExp) else niter
+            if iterators.is_position_based(source, self.globals):
+                implicit = False
+
         # Loop will not be unrolled
         if not implicit and not explicitly_requested:
             return node
@@ -1614,7 +1625,9 @@ class LoopUnroller(ast.NodeTransformer):
             # Check if the generator is compile-time constant
             try:
                 generator = astutils.evalnode(niter, self.globals)
-            except SyntaxError:
+                if self.keep_ranges and isinstance(niter, ast.GeneratorExp):
+                    generator = list(generator)
+            except (NameError, SyntaxError):
                 # Cannot evaluate generator at compile time
                 return node
 
@@ -2827,6 +2840,7 @@ def preprocess_dace_program(
     preserve_fstrings: bool = False,
     preserve_uninlinable_context_managers: bool = False,
     preserve_call_expansions: bool = False,
+    native_iterators: bool = False,
 ) -> tuple[PreprocessedAST, SDFGClosure]:
     """
     Preprocesses a ``@dace.program`` and all its nested functions, returning
@@ -2866,6 +2880,8 @@ def preprocess_dace_program(
     :param preserve_call_expansions: If True, leave calls that use ``**``
                               argument expansion in the AST so downstream
                               frontends can represent them explicitly.
+    :param native_iterators: If True, inline generator functions, and keep loops over ``enumerate``, ``zip`` and
+                             ``reversed`` of ranges instead of unrolling them.
     :return: A 2-tuple of the AST and its reduced (used) closure.
     """
     src_ast, src_file, src_line, src = astutils.function_to_ast(f)
@@ -2873,6 +2889,12 @@ def preprocess_dace_program(
     # Resolve data structures
     src_ast = StructTransformer(global_vars).visit(src_ast)
     src_ast = TypeAliasResolver(src_file).visit(src_ast)
+
+    if native_iterators:
+        # The canonicalization of the new frontend imports this module
+        from dace.frontend.python.nextgen.canonical.generators import GeneratorInliner
+
+        src_ast = GeneratorInliner(global_vars, modules).visit(src_ast)
 
     src_ast = ModuleResolver(modules).visit(src_ast)
     src_ast = ConsumeLoopConverter().visit(src_ast)
@@ -2963,7 +2985,7 @@ def preprocess_dace_program(
             DisallowedAssignmentChecker(src_file, preserve_call_expansions=preserve_call_expansions).visit(src_ast)
             if normalize_generic_for_loops:
                 src_ast = ComprehensionDesugarer().visit(src_ast)
-            src_ast = LoopUnroller(resolved, src_file, closure_resolver).visit(src_ast)
+            src_ast = LoopUnroller(resolved, src_file, closure_resolver, keep_ranges=native_iterators).visit(src_ast)
             if normalize_generic_for_loops:
                 src_ast = IteratorForLoopNormalizer(resolved, argtypes, closure_resolver).visit(src_ast)
             src_ast = ExpressionInliner(resolved, src_file, closure_resolver).visit(src_ast)

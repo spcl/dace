@@ -43,6 +43,10 @@ def lower_return(statement: ast.Return, state: LoweringState) -> None:
     # would flatten it to a bare array.
     is_tuple = isinstance(statement.value, (ast.Tuple, ast.List))
     values = statement.value.elts if is_tuple else [statement.value]
+    if isinstance(statement.value, ast.Name):
+        sequence = state.context.static_value_of(statement.value.id)
+        if sequence is not None and state.inference.has_runtime_elements(sequence):
+            is_tuple, values = True, sequence.elements
     names: list[str] = []
     for index, value in enumerate(values):
         base_name = f"__return_{index}" if is_tuple else "__return"

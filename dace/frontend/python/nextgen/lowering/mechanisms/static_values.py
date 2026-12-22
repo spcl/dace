@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Materialization mechanism for compile-time Python values.
+Materialization mechanism for Python sequences.
 
 Static sequences (see :mod:`~dace.frontend.python.nextgen.semantics.values`)
 stay in the binding layer until an operation forces them into the dataflow
@@ -15,21 +15,34 @@ import numpy
 from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.lowering.access import DataAccess
-from dace.frontend.python.nextgen.lowering.registry import LoweringState
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
 from dace.frontend.python.nextgen.semantics import values
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 
+#: Functions that convert their first argument to an array
+_ARRAY_FUNCTIONS = {
+    f"numpy.{name}"
+    for name in ("array", "asarray", "ascontiguousarray", "sum", "prod", "mean", "min", "max", "argmin", "argmax")
+}
 
-def materialize(sequence: StaticSequence, state: LoweringState, name_hint: str = "__const") -> DataAccess:
-    """
-    Materialize a static sequence of compile-time constants as a constant
-    container in the repository.
 
-    :raises UnsupportedFeatureError: If any element is not a compile-time
-        constant (materializing sequences with runtime elements is a planned
-        extension that requires per-element initialization).
-    :return: A full-range access of the new constant container.
+def materialize(sequence: StaticSequence, state: LoweringState, name_hint: str = "__constant") -> DataAccess:
     """
+    Materialize a static sequence: compile-time constants as a constant
+    container in the repository, and other values in a transient array.
+
+    :raises UnsupportedFeatureError: If the elements do not form an array.
+    :return: A full-range access of the new container.
+    """
+    if state.inference.has_runtime_elements(sequence):
+        descriptor = state.inference.sequence_descriptor(sequence)
+        name = state.context.add_container(name_hint, descriptor)
+        state.context.bind(name, name)
+        for i, element in enumerate(sequence.elements):
+            target = ast.Subscript(ast.Name(name, ast.Load()), ast.Constant(i), ast.Store())
+            assignment = ast.Assign(targets=[target], value=astutils.copy_tree(element))
+            lower_statement(ast.fix_missing_locations(ast.copy_location(assignment, element)), state)
+        return DataAccess(name, subsets.Range.from_array(descriptor), descriptor)
     array = numpy.array(state.inference.sequence_constants(sequence))
     descriptor = data.Array(dtypes.dtype_to_typeclass(array.dtype.type), list(array.shape))
     container_name = state.context.add_constant_container(name_hint, descriptor, array)
@@ -37,6 +50,19 @@ def materialize(sequence: StaticSequence, state: LoweringState, name_hint: str =
     # constant like any other container.
     state.context.bind(container_name, container_name)
     return DataAccess(container_name, subsets.Range.from_array(descriptor), descriptor)
+
+
+def materialize_call_arguments(call: ast.Call, state: LoweringState) -> ast.Call:
+    """Stores lists of run-time values (``numpy.array([a[0], a[1]])``) in arrays if a function treats them as such."""
+    qualname, _ = state.inference.resolve_callee(call.func)
+    if qualname not in _ARRAY_FUNCTIONS or not call.args or not isinstance(call.args[0], ast.Name):
+        return call
+    sequence = state.context.static_value_of(call.args[0].id)
+    if sequence is None or not state.inference.has_runtime_elements(sequence):
+        return call
+    result = astutils.copy_tree(call)
+    result.args[0].id = materialize(sequence, state, name_hint="__list").container
+    return result
 
 
 def fold_static_subscripts(value: ast.expr, state: LoweringState) -> ast.expr:

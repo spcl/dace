@@ -84,21 +84,21 @@ def test_chained_flat_target_writes_through():
     assert np.allclose(A, expected)
 
 
-def test_computed_attribute_base_stays_in_one_callback():
-    """``A.T[0:2][0] = 5.0``: the transpose is COMPUTED (a fresh array), so the
-    base cannot be named without discarding the write. Both statements must end
-    up in the same callback, where the interpreter's own ``A.T`` view writes
-    through as NumPy does."""
+def test_transposed_base():
+    """``A.T[0:2][0] = 5.0``: the transpose is a view of the array, so the assignment changes the array."""
 
     @dace.program
     def transposed(A: dace.float64[4, 4]):
         A.T[0:2][0] = 5.0
 
     tree = nextgen.parse_program(transposed, np.zeros((4, 4)))
-    callbacks = _nodes_of_type(tree, tn.PythonCallbackNode)
-    assert len(callbacks) == 1
-    code = callbacks[0].code.as_string
-    assert "A.T[0:2]" in code and "= 5.0" in code
+    assert not _nodes_of_type(tree, tn.PythonCallbackNode)
+
+    A = np.zeros((4, 4))
+    expected = np.zeros((4, 4))
+    expected[:, 0] = 5.0
+    transposed(A)
+    assert np.allclose(A, expected)
 
 
 def test_gather_base_target_stays_in_one_callback():
@@ -123,5 +123,5 @@ if __name__ == "__main__":
     test_chained_slice_target_writes_through()
     test_chained_integer_index_target_writes_through()
     test_chained_flat_target_writes_through()
-    test_computed_attribute_base_stays_in_one_callback()
+    test_transposed_base()
     test_gather_base_target_stays_in_one_callback()

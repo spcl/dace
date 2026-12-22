@@ -1164,6 +1164,8 @@ class callback(typeclass):
                 result = pyfunc(*inputs)
                 if refs is not None and (converts_value or returns_object):
                     refs.append(result)  # Keep reference so that garbage collection does not free object
+                if isinstance(result, numpy.bool_):
+                    result = bool(result)  # Not convertible to integers
                 return ret_converters[0](result, symbols) if converts_value else result
 
             outputs = [convert(a, symbols) for convert, a in zip(ret_converters, arguments[first_output:])]

@@ -146,8 +146,33 @@ def iteration_callable(node: ast.AST, global_vars: dict[str, Any] | None = None)
     """
     if not isinstance(node, ast.Call):
         return None
-    function = _closure_value(node.func, global_vars if global_vars is not None else {})
+    function = closure_value(node.func, global_vars if global_vars is not None else {})
     return function if any(function is candidate for candidate in callable_constructs()) else None
+
+
+#: Built-in functions that create an iterable object from positions, or from other iterable objects.
+ITERATION_FUNCTIONS = (range, enumerate, zip, reversed, iter)
+
+
+def iteration_function(node: ast.AST, global_vars: dict[str, Any] | None = None) -> Callable[..., Any] | None:
+    """
+    The function of :data:`ITERATION_FUNCTIONS` that an expression calls, or None if it is something else.
+
+    :param node: The expression.
+    :param global_vars: The program's global namespace.
+    """
+    if not isinstance(node, ast.Call):
+        return None
+    function = closure_value(node.func, global_vars if global_vars is not None else {})
+    return next((candidate for candidate in ITERATION_FUNCTIONS if function is candidate), None)
+
+
+def is_position_based(node: ast.AST, global_vars: dict[str, Any] | None = None) -> bool:
+    """Whether an expression consists of functions such as ``enumerate`` that are only applied to ranges."""
+    function = iteration_function(node, global_vars)
+    if function is range:
+        return True
+    return function is not None and all(is_position_based(argument, global_vars) for argument in node.args)
 
 
 def evaluate(node: ast.expr, global_vars: dict[str, Any]) -> Any:
@@ -177,7 +202,7 @@ def evaluate(node: ast.expr, global_vars: dict[str, Any]) -> Any:
         if function is None or not is_construct(operand):
             return UNRESOLVED
         return _apply(function, operand)
-    return _closure_value(node, global_vars)
+    return closure_value(node, global_vars)
 
 
 def _apply(function: Callable[..., Any], *arguments: Any) -> Any:
@@ -193,7 +218,7 @@ def _apply(function: Callable[..., Any], *arguments: Any) -> Any:
         return UNRESOLVED
 
 
-def _closure_value(node: ast.expr, global_vars: dict[str, Any]) -> Any:
+def closure_value(node: ast.expr, global_vars: dict[str, Any]) -> Any:
     """
     Evaluate a leaf of the header (the construct's root, or an operand such as
     ``dace.ScheduleType.GPU_Device``) against the program's closure.

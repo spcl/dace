@@ -62,11 +62,17 @@ class LoweringState:
         #: the name pointing at it would make a LATER read miss a write that
         #: no assignment statement performed (a callee writing the scalar).
         self.promoted_scalars: list[tuple[str, Any]] = []
+        #: For each loop around the current statement, the points at which an iteration ends
+        #: (``mechanisms.loop_carried.LoopExit``).
+        self.loop_exits: list[list[Any]] = []
 
     def lower_body(self, body) -> None:
         """Lower a list of canonical statements into the current scope."""
         for statement in body:
             lower_statement(statement, self)
+            nodes = self.emitter.current_scope.children
+            if nodes and isinstance(nodes[-1], (tn.ReturnNode, tn.BreakNode, tn.ContinueNode)):
+                return  # The remaining statements never run
 
     def record_index_symbol(self, expression: str, symbol_name: str, sources: Iterable[str]) -> None:
         """

@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy
+import sympy
 
 from dace import data, dtypes, symbolic
 from dace.frontend.common import op_repository as oprepo
@@ -1251,8 +1252,32 @@ class InferenceService:
             return None
         return inferred.value if inferred.kind == "static" else None
 
+    def has_runtime_elements(self, sequence: StaticSequence) -> bool:
+        """Whether a sequence contains values that are not known at compile time."""
+        try:
+            self.sequence_constants(sequence)
+            return False
+        except UnsupportedFeatureError:
+            return True
+
     def sequence_descriptor(self, sequence: StaticSequence) -> data.Array:
-        """The constant-array descriptor a static sequence materializes to."""
+        """
+        The descriptor of the array that a static sequence materializes to.
+
+        :raises UnsupportedFeatureError: If the elements do not form an array.
+        """
+        if self.has_runtime_elements(sequence):
+            elements = [self.infer(element) for element in sequence.elements]
+            shapes = [
+                tuple(each.descriptor.shape) if each.is_data and isinstance(each.descriptor, data.Array) else ()
+                for each in elements
+            ]
+            element_types = [self.dtype_of(each) for each in elements]
+            if None in element_types or any(shape != shapes[0] for shape in shapes):
+                raise self.context.unsupported(
+                    "The elements of a sequence have different shapes or unknown types", None, "static-sequence"
+                )
+            return data.Array(dtypes.result_type_of(*element_types), [len(elements), *shapes[0]])
         array = numpy.array(self.sequence_constants(sequence))
         return data.Array(dtypes.dtype_to_typeclass(array.dtype.type), list(array.shape))
 
@@ -1436,7 +1461,7 @@ class InferenceService:
         identity ignores the dace dtype attribute, so the objects embedded in
         an expression may carry stale defaults from the process-wide cache.
         """
-        if inferred.kind == "symbolic":
+        if inferred.kind == "symbolic" or isinstance(inferred.value, sympy.Basic):
             return self.symbolic_dtype(inferred.value)
         return inferred.dtype
 

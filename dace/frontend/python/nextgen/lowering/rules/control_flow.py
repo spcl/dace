@@ -11,6 +11,7 @@ for frontend-produced and SDFG-derived schedule trees.
 
 import ast
 import numbers
+from collections.abc import Callable
 
 import numpy
 
@@ -25,7 +26,7 @@ from dace.frontend.python.nextgen.lowering.access import (
     resolve_condition_names,
     resolve_symbol_names,
 )
-from dace.frontend.python.nextgen.lowering.mechanisms import opaque_values, static_values
+from dace.frontend.python.nextgen.lowering.mechanisms import iteration, loop_carried, static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
 from dace.frontend.python.nextgen.semantics.joins import merge_branches
@@ -48,20 +49,28 @@ def lower_if(statement: ast.If, state: LoweringState) -> None:
     """
     from dace.frontend.python.nextgen.lowering import dispatch
 
+    condition = _lower_condition(statement, state)
+    if isinstance(condition, ast.Constant):
+        state.lower_body(statement.body if condition.value else statement.orelse)
+        return
+
     mark = state.emitter.checkpoint()
     before = state.context.snapshot()
+    exits = [len(points) for points in state.loop_exits]
     try:
-        branch_scopes, branch_ends = _lower_if_chain(statement, before, state)
+        branch_scopes, branch_ends = _lower_if_chain(statement, condition, before, state)
         state.context.restore(before)
         merge_branches(before, branch_ends, branch_scopes, statement, state)
     except UnsupportedFeatureError as reason:
         state.emitter.rollback(mark)
         state.context.restore(before)
+        for points, count in zip(state.loop_exits, exits):
+            del points[count:]
         dispatch.fallback_to_callback(statement, state, reason)
 
 
 def _lower_if_chain(
-    statement: ast.If, before: BindingSnapshot, state: LoweringState
+    statement: ast.If, condition: ast.expr, before: BindingSnapshot, state: LoweringState
 ) -> tuple[list[tn.ScheduleTreeScope | None], list[BindingSnapshot]]:
     """
     Emit the scopes of an if/elif/else chain, lowering every branch from the
@@ -79,29 +88,16 @@ def _lower_if_chain(
         branch_ends.append(state.context.snapshot())
         state.context.restore(before)
 
-    opaque_values.reject_opaque_condition(statement.test, statement, state)
-    condition = CodeBlock(
-        astutils.unparse(
-            resolve_condition_names(
-                _fold_process_grid_validity(_fold_none_identity(statement.test, state), state), state
-            )
-        )
-    )
-    _lower_branch(tn.IfScope(condition=condition, children=[]), statement.body)
+    _lower_branch(tn.IfScope(condition=CodeBlock(astutils.unparse(condition)), children=[]), statement.body)
 
     orelse = statement.orelse
-    while len(orelse) == 1 and isinstance(orelse[0], ast.If):
-        elif_statement = orelse[0]
-        opaque_values.reject_opaque_condition(elif_statement.test, elif_statement, state)
-        condition = CodeBlock(
-            astutils.unparse(
-                resolve_condition_names(
-                    _fold_process_grid_validity(_fold_none_identity(elif_statement.test, state), state), state
-                )
-            )
-        )
-        _lower_branch(tn.ElifScope(condition=condition, children=[]), elif_statement.body)
-        orelse = elif_statement.orelse
+    while len(orelse) == 1 and isinstance(orelse[0], ast.If) and not _needs_python(orelse[0].test, state):
+        condition = _lower_condition(orelse[0], state)
+        if isinstance(condition, ast.Constant):
+            orelse = orelse[0].body if condition.value else orelse[0].orelse
+            continue
+        _lower_branch(tn.ElifScope(condition=CodeBlock(astutils.unparse(condition)), children=[]), orelse[0].body)
+        orelse = orelse[0].orelse
 
     if orelse:
         _lower_branch(tn.ElseScope(children=[]), orelse)
@@ -109,6 +105,38 @@ def _lower_if_chain(
         branch_scopes.append(None)
         branch_ends.append(before)
     return branch_scopes, branch_ends
+
+
+def _needs_python(test: ast.expr, state: LoweringState) -> bool:
+    """Whether only the interpreter can evaluate a condition, because it reads Python objects."""
+    bindings = [state.context.resolve(node.id) for node in ast.walk(test) if isinstance(node, ast.Name)]
+    descriptors = [state.context.containers.get(binding.container) for binding in bindings if binding is not None]
+    return any(isinstance(descriptor.dtype, dtypes.pyobject) for descriptor in descriptors if descriptor is not None)
+
+
+def _lower_condition(statement: ast.If, state: LoweringState) -> ast.expr:
+    """
+    Prepares the condition of a branch for generated code. If only the interpreter can evaluate the condition, a
+    callback that returns its truth value precedes the branch.
+    """
+    from dace.frontend.python.nextgen.lowering import dispatch
+
+    test = statement.test
+    if _needs_python(test, state):
+        name = state.context.fresh_name("__condition")
+        value = ast.Call(func=ast.Name(id="bool", ctx=ast.Load()), args=[test], keywords=[])
+        evaluation = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value)
+        evaluation.annotation = ast.Constant(value=dtypes.bool)
+        ast.fix_missing_locations(ast.copy_location(evaluation, statement))
+        dispatch.fallback_to_callback(evaluation, state, "condition reads Python objects", "pyobject-propagation")
+        test = ast.copy_location(ast.Name(id=name, ctx=ast.Load()), test)
+    return _resolve_condition(test, state)
+
+
+def _resolve_condition(test: ast.expr, state: LoweringState) -> ast.expr:
+    """Replaces the names in a condition, and evaluates what is known at compile time."""
+    test = _fold_symbolic_temporaries(test, state)
+    return resolve_condition_names(_fold_process_grid_validity(_fold_none_identity(test, state), state), state)
 
 
 def _is_process_grid(node: ast.expr, state: LoweringState) -> bool:
@@ -191,19 +219,7 @@ def _fold_none_identity(node: ast.expr, state: LoweringState) -> ast.expr:
 
 @rule(ast.While)
 def lower_while(statement: ast.While, state: LoweringState) -> None:
-
-    def _emit(state: LoweringState) -> None:
-        opaque_values.reject_opaque_condition(statement.test, statement, state)
-        condition = astutils.unparse(
-            resolve_condition_names(
-                _fold_process_grid_validity(_fold_none_identity(statement.test, state), state), state
-            )
-        )
-        loop = LoopRegion(f"while_{statement.lineno}", condition_expr=condition)
-        with state.emitter.scope(tn.WhileScope(loop=loop, children=[])):
-            state.lower_body(statement.body)
-
-    _lower_loop_with_stability_check(statement, _emit, state)
+    _lower_loop(statement, lambda s: _lower_while_loop(statement, s), state, set())
 
 
 @rule(ast.For)
@@ -215,129 +231,60 @@ def lower_for(statement: ast.For, state: LoweringState) -> None:
         # 10``). A dace.map's parameter gets no such exemption -- it is scoped
         # to the map body, so a name that outlives the scope really would need
         # a merge.
-        _lower_loop_with_stability_check(
-            statement, lambda s: _lower_range_loop(statement, s), state, owned_names=(statement.target.id,)
-        )
+        _lower_loop(statement, lambda s: _lower_range_loop(statement, s), state, {statement.target.id})
     elif cpa.is_dace_map_iterator(statement.iter, state.context.globals):
-        _lower_loop_with_stability_check(statement, lambda s: _lower_map_loop(statement, s), state)
+        _lower_loop(statement, lambda s: _lower_map_loop(statement, s), state, set())
     else:
-        raise state.context.unsupported(
-            f"Non-canonical for-iterator reached lowering: {astutils.unparse(statement.iter)}", statement
-        )
+        _lower_iteration(statement, state)
 
 
-def _lower_loop_with_stability_check(
-    statement: ast.stmt, emit_loop, state: LoweringState, owned_names: tuple[str, ...] = ()
-) -> None:
-    """
-    Lower a loop and enforce the loop-entry stability rule: any name bound
-    before the loop whose binding the body changed (a different container,
-    kind, or static value) would need a φ at the loop head, which the binding
-    design intentionally avoids — the loop rolls back and re-lowers as a
-    single Python callback instead. In-place rebinding through the same
-    container (the common case for scalars) passes.
-
-    One class of instability is repaired rather than rejected: a name bound to
-    a COMPILE-TIME VALUE before the loop that the body materializes into a
-    container (``i = numpy.int32(1)`` … ``while …: i += 1``). Nothing about
-    that needs a merge — the name simply has to be a container by the time the
-    loop starts — so the promotion is emitted ahead of the loop and the body
-    re-lowered once against it (:func:`_promote_and_retry`).
-    """
+def _lower_iteration(statement: ast.For, state: LoweringState) -> None:
+    """Lowers a loop over an iterable object, or runs it in Python (see :mod:`~...mechanisms.iteration`)."""
     from dace.frontend.python.nextgen.lowering import dispatch
 
     mark = state.emitter.checkpoint()
     before = state.context.snapshot()
     try:
-        emit_loop(state)
+        setup, loop = iteration.simplify_loop(statement, state)
+        state.lower_body(setup)
+        if isinstance(loop, ast.For):
+            loop_carried.lower_loop(loop, lambda s: _lower_range_loop(loop, s), state, {loop.target.id})
+        elif loop is not None:
+            loop_carried.lower_loop(loop, lambda s: _lower_while_loop(loop, s), state, set())
     except UnsupportedFeatureError as reason:
         state.emitter.rollback(mark)
         state.context.restore(before)
         dispatch.fallback_to_callback(statement, state, reason)
-        return
-    reason = _loop_instability(before, state, owned_names)
-    if reason is None:
-        return
-    promotable = _promotable_names(before, state)
-    state.emitter.rollback(mark)
-    state.context.restore(before)
-    if promotable and _promote_and_retry(promotable, statement, emit_loop, state, owned_names):
-        return
-    state.emitter.rollback(mark)
-    state.context.restore(before)
-    dispatch.fallback_to_callback(statement, state, reason, category="loop-stability")
 
 
-def _promotable_names(before: BindingSnapshot, state: LoweringState) -> list[str]:
-    """
-    Names the loop body turned from a compile-time VALUE into a container.
+def _lower_loop(
+    statement: ast.stmt, emit_loop: Callable[[LoweringState], None], state: LoweringState, owned_names: set[str]
+) -> None:
+    """Lowers a loop, or runs it in Python if that is not possible (see :mod:`~...mechanisms.loop_carried`)."""
+    from dace.frontend.python.nextgen.lowering import dispatch
 
-    These are the instabilities a promotion before the loop repairs: the value
-    is the same either way, so binding it to a container up front costs only
-    the constant-folding of its pre-loop reads — and the alternative is running
-    the whole loop in the interpreter. Every other instability (a container
-    rebound to a differently-shaped one, a name unbound) genuinely needs a
-    merge and is left alone.
-    """
-    promotable = []
-    for name, binding in before.bindings.items():
-        current = state.context.bindings.get(name)
-        if (
-            binding.kind == "constant"
-            and current is not None
-            and current.kind == "container"
-            and name in before.constant_values
-        ):
-            promotable.append(name)
-    return promotable
-
-
-def _promote_and_retry(
-    names: list[str], statement: ast.stmt, emit_loop, state: LoweringState, owned_names: tuple[str, ...] = ()
-) -> bool:
-    """
-    Bind each name in ``names`` to a container holding its compile-time value,
-    then lower the loop again. Returns True if the retry is stable; the caller
-    rolls everything back and falls back otherwise.
-    """
-    from dace.frontend.python.nextgen.lowering.registry import lower_statement
-
-    for name in names:
-        value = state.context.constant_values[name]
-        assignment = ast.copy_location(
-            ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=ast.Constant(value=value)), statement
-        )
-        ast.fix_missing_locations(assignment)
-        try:
-            lower_statement(assignment, state)
-        except UnsupportedFeatureError:
-            return False
-        if state.context.bindings[name].kind != "container":
-            return False  # Not representable as a container (e.g. an enum value)
-    promoted = state.context.snapshot()
+    mark = state.emitter.checkpoint()
+    before = state.context.snapshot()
     try:
-        emit_loop(state)
-    except UnsupportedFeatureError:
-        return False
-    return _loop_instability(promoted, state, owned_names) is None
+        loop_carried.lower_loop(statement, emit_loop, state, owned_names)
+    except UnsupportedFeatureError as reason:
+        state.emitter.rollback(mark)
+        state.context.restore(before)
+        dispatch.fallback_to_callback(statement, state, reason)
 
 
-def _loop_instability(before: BindingSnapshot, state: LoweringState, owned_names: tuple[str, ...] = ()) -> str | None:
-    """The reason a loop body is binding-unstable, or None if it is stable.
-    Names first bound inside the body are loop-local and always stable, and so
-    are ``owned_names`` -- names the loop itself binds (its iteration
-    variable)."""
-    for name, binding in before.bindings.items():
-        if name in owned_names:
-            continue
-        current = state.context.bindings.get(name)
-        if current is None:
-            return f'loop body unbinds "{name}"'
-        if (current.kind, current.container) != (binding.kind, binding.container):
-            return f'loop-carried rebinding of "{name}" requires a merge at the loop head'
-        if binding.kind == "static" and (state.context.static_values.get(name) is not before.static_values.get(name)):
-            return f'loop-carried compile-time value change of "{name}"'
-    return None
+def _lower_while_loop(statement: ast.While, state: LoweringState) -> None:
+    test, body = statement.test, statement.body
+    if _needs_python(test, state):
+        stop = ast.If(test=ast.UnaryOp(op=ast.Not(), operand=test), body=[ast.Break()], orelse=[])
+        test, body = (
+            ast.Constant(value=True),
+            [ast.fix_missing_locations(ast.copy_location(stop, statement)), *body],
+        )
+    condition = _resolve_condition(test, state)
+    loop = LoopRegion(f"while_{statement.lineno}", condition_expr=astutils.unparse(condition))
+    with state.emitter.scope(tn.WhileScope(loop=loop, children=[])):
+        loop_carried.lower_loop_body(body, state)
 
 
 def _lower_range_loop(statement: ast.For, state: LoweringState) -> None:
@@ -374,7 +321,7 @@ def _lower_range_loop(statement: ast.For, state: LoweringState) -> None:
         update_expr=f"{loop_variable} = {loop_variable} + {step}",
     )
     with state.emitter.scope(tn.ForScope(loop=loop, children=[])):
-        state.lower_body(statement.body)
+        loop_carried.lower_loop_body(statement.body, state)
 
 
 def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
@@ -410,7 +357,7 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
         map_.schedule = schedule
     map_node = nodes.MapEntry(map_)
     with state.emitter.scope(tn.MapScope(node=map_node, children=[])):
-        state.lower_body(statement.body)
+        loop_carried.lower_loop_body(statement.body, state)
     # A map parameter is scoped to the map: it exists as a symbol only inside
     # the scope. Leaving the binding in place made the name look loop-carried
     # to a LATER scope that reuses it (``for i in dace.map[...]`` twice, the
@@ -660,13 +607,13 @@ def _reject_in_dataflow_scope(keyword: str, statement: ast.stmt, state: Lowering
 @rule(ast.Break)
 def lower_break(statement: ast.Break, state: LoweringState) -> None:
     _reject_in_dataflow_scope("break", statement, state)
-    state.emitter.emit(tn.BreakNode())
+    loop_carried.emit_loop_exit(tn.BreakNode(), state)
 
 
 @rule(ast.Continue)
 def lower_continue(statement: ast.Continue, state: LoweringState) -> None:
     _reject_in_dataflow_scope("continue", statement, state)
-    state.emitter.emit(tn.ContinueNode())
+    loop_carried.emit_loop_exit(tn.ContinueNode(), state)
 
 
 @rule(ast.Pass)

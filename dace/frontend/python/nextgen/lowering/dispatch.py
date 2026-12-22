@@ -519,10 +519,18 @@ def rewrite_attribute_subscript_base(subscript: ast.Subscript, state: LoweringSt
     """
     if not isinstance(subscript.value, ast.Attribute):
         return subscript
-    access = replacement_calls.read_attribute(subscript.value, state, writable)
+    result = copy.copy(subscript)
+    attribute = subscript.value.attr
+    if writable and attribute in ("real", "imag"):
+        access = replacement_calls.create_component_view(subscript.value.value, state)
+        indices = subscript.slice.elts if isinstance(subscript.slice, ast.Tuple) else [subscript.slice]
+        component = ast.Constant(0 if attribute == "real" else 1)
+        result.slice = ast.Tuple([*indices, ast.Constant(Ellipsis), component], ast.Load())
+        ast.fix_missing_locations(ast.copy_location(result.slice, subscript.slice))
+    else:
+        access = replacement_calls.read_attribute(subscript.value, state, writable)
     if access is None:
         return subscript
-    result = copy.copy(subscript)
     result.value = ast.copy_location(ast.Name(id=access.container, ctx=ast.Load()), subscript.value)
     return result
 

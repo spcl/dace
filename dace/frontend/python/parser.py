@@ -1230,6 +1230,7 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
             resolve_functions=self.resolve_functions,
             default_args=unspecified_default_args.keys(),
             preserve_fstrings=preserve_fstrings,
+            native_iterators=preserve_fstrings,
         )
 
         if update_program_state:

@@ -11,6 +11,8 @@ are views of an argument (``numpy.reshape``) become views in the schedule tree i
 import ast
 import copy
 
+import numpy
+
 from dace import data, dtypes, subsets
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python.nextgen.lowering.access import DataAccess, nondegenerate_shape, resolve_access
@@ -91,6 +93,8 @@ def read_attribute(value: ast.Attribute, state: LoweringState, writable: bool = 
     :param writable: Whether the result is written, which requires a view of the original container.
     :return: The container with the value of the attribute, or None if this is not such an attribute.
     """
+    if writable and value.attr == "T":
+        return _create_transposed_view(value.value, state)
     call = state.inference.resolve_replacement(value)
     result = _prepare(call, None, state) if call is not None else None
     if result is None or len(result.descriptors) != 1 or (writable and not result.is_view):
@@ -200,6 +204,45 @@ def create_view(name: str, access: DataAccess, state: LoweringState) -> DataAcce
     memlet = Memlet(data=access.container, subset=access.subset)
     _emit_view(container, access.container, memlet, state)
     return DataAccess(container, subsets.Range.from_array(descriptor), descriptor)
+
+
+def _create_transposed_view(value: ast.expr, state: LoweringState) -> DataAccess | None:
+    """Creates a view of an array with its dimensions in reverse order, or returns None if it is not an array."""
+    source = resolve_access(value, state)
+    if source is None or type(source.descriptor) not in (data.Array, data.ArrayView, data.ArrayReference):
+        return None
+    shape, strides = source.descriptor.shape[::-1], source.descriptor.strides[::-1]
+    return _create_whole_view(
+        "__attribute_T", source, data.ArrayView(source.descriptor.dtype, shape, strides=strides), state
+    )
+
+
+def create_component_view(value: ast.expr, state: LoweringState) -> DataAccess | None:
+    """
+    Creates a view of a complex array as real numbers, with a last dimension for the real and imaginary parts.
+
+    :param value: The array.
+    :param state: The lowering state.
+    :return: An access to the view, or None if the value is not a complex array.
+    """
+    source = resolve_access(value, state)
+    if source is None or type(source.descriptor) not in (data.Array, data.ArrayView, data.ArrayReference):
+        return None
+    if not numpy.issubdtype(source.descriptor.dtype.type, numpy.complexfloating):
+        return None
+    dtype = dtypes.dtype_to_typeclass(source.descriptor.dtype.type(0).real.dtype.type)
+    strides = [*(2 * stride for stride in source.descriptor.strides), 1]
+    return _create_whole_view(
+        "__components", source, data.ArrayView(dtype, [*source.descriptor.shape, 2], strides=strides), state
+    )
+
+
+def _create_whole_view(name: str, source: DataAccess, view: data.ArrayView, state: LoweringState) -> DataAccess:
+    """Defines a view of an entire array."""
+    container = state.context.add_container(name, view)
+    _emit_view(container, source.container, Memlet(data=source.container, subset=source.subset), state)
+    state.context.bind(container, container)
+    return DataAccess(container, subsets.Range.from_array(view), view)
 
 
 def _emit_view(container: str, source: str, memlet: Memlet, state: LoweringState) -> None:

@@ -104,8 +104,8 @@ def _undefined_temporaries(tree) -> set:
 
 def test_abandoned_flattening_leaves_no_dangling_temporary():
     """
-    A statement ANF starts flattening and then abandons (a short-circuit
-    position it cannot hoist through) must be handed to the interpreter
+    A statement ANF starts flattening and then abandons (a name whose previous
+    value it reads as well) must be handed to the interpreter
     EXACTLY as written.
 
     Flattening rewrites subexpressions in place while collecting the hoisted
@@ -118,11 +118,11 @@ def test_abandoned_flattening_leaves_no_dangling_temporary():
     def short_circuit(A: dace.float64[10], c: dace.bool):
         b = 1.0
         d = 2.0
-        A[1] = _helper(A[0]) + (b if c else d)
+        A[1] = _helper(A[0]) + d + (d := b)
 
     tree = nextgen.parse_program(short_circuit)
     callbacks = _callbacks(tree)
-    assert callbacks, "the conditional expression is expected to stay opaque"
+    assert callbacks, "the assignment expression is expected to stay opaque"
     assert not any("__anf" in node.reason for node in callbacks), [node.reason for node in callbacks]
     assert not _undefined_temporaries(tree)
 
@@ -138,11 +138,12 @@ def test_abandoned_target_flattening_leaves_no_dangling_temporary():
 
     @dace.program
     def short_circuit_target(A: dace.float64[10, 10], c: dace.bool):
-        A[:, 1:5][1 if c else 2] = 5.0
+        k = 1
+        A[:, 1:5][k * (k := 2)] = 5.0
 
     tree = nextgen.parse_program(short_circuit_target)
     callbacks = _callbacks(tree)
-    assert callbacks, "the conditional index is expected to stay opaque"
+    assert callbacks, "the index is expected to stay opaque"
     assert not any("__anf" in node.reason for node in callbacks), [node.reason for node in callbacks]
     assert not _undefined_temporaries(tree)
 

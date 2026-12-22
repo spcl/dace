@@ -21,8 +21,10 @@ import sympy
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import closure_array_identities, closure_constant_descriptor, interpreter_callable
+from dace.frontend.python.nextgen.canonical.cpa import is_stream_statement
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, sdfg_expression
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
+from dace.frontend.python.nextgen.lowering.mechanisms import streams
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement, rule
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -39,17 +41,21 @@ def lower_call_assign(statement: ast.Assign, state: LoweringState) -> None:
 
 
 @rule(ast.Expr)
-def lower_expr(statement: ast.Expr, state: LoweringState) -> None:
-    """
-    Lower a bare call statement ``f(args...)`` (the only canonical bare
-    expression form) through the call dispatch seam, with no target.
-    """
+def lower_expression_statement(statement: ast.Expr, state: LoweringState) -> None:
+    """Lowers a call without a result, or a stream access (``stream << value``, ``stream >> array``)."""
     from dace.frontend.python.nextgen.lowering import dispatch
 
     if isinstance(statement.value, ast.Call):
         dispatch.lower_call(None, statement.value, statement, state)
         return
-    dispatch.fallback_to_callback(statement, state, "bare expression statement", category="opaque-syntax:Expr")
+    if is_stream_statement(statement):
+        access = streams.access_statement(statement, state)
+        if access is None:
+            dispatch.fallback_to_callback(statement, state, "Expression statement")
+        else:
+            lower_statement(access, state)
+        return
+    raise UnsupportedFeatureError("Unsupported expression statement", node=statement, category="opaque-syntax:Expr")
 
 
 def is_sdfg_convertible(callee: Any) -> bool:

@@ -31,10 +31,12 @@ a planned optimization pass, not a correctness requirement.
 import ast
 import builtins
 import copy
+import dataclasses
 import numbers
 from typing import Any
 
 import numpy
+import sympy
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
@@ -52,7 +54,9 @@ from dace.frontend.python.nextgen.lowering.access import (
 from dace.frontend.python.nextgen.lowering.mechanisms import conflict, static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics import structures as structure_support
+from dace.frontend.python.nextgen.semantics.context import Binding
 from dace.frontend.python.nextgen.semantics.inference import Inferred, is_none_literal
+from dace.frontend.python.nextgen.semantics.joins import promoted_scalar_type
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -71,6 +75,7 @@ def _aliasing_required(statement: ast.stmt) -> bool:
 
 @rule(ast.Assign)
 def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
+    statement = copy.copy(statement)  # The body of a loop may be lowered repeatedly
     target = statement.targets[0]
     value = statement.value
 
@@ -85,6 +90,12 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
         # CONTENTS, and typing it as one is what made it an elementwise map.
         if _bind_as_null_test(target.id, value, state):
             return
+
+    if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Attribute):
+        # ``A.flat[idx] = ...``, ``A.T[idx] = ...``: writes to a view of the array
+        original = ast.dump(astutils.as_load(target))
+        target = dispatch.rewrite_attribute_subscript_base(target, state, writable=True)
+        value = statement.value = _replace_expression(value, original, astutils.as_load(target))
 
     # A boolean-mask read in any OTHER position (nested in a computation, a
     # call argument, written into a subset) gathers into a container first, so
@@ -103,6 +114,7 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
                 return
         from dace.frontend.python.nextgen.lowering.rules import calls
 
+        statement.value = static_values.materialize_call_arguments(value, state)
         calls.lower_call_assign(statement, state)
         return
 
@@ -180,6 +192,18 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
         raise state.context.unsupported(
             f"Unsupported assignment target: {astutils.unparse(target)}", statement, "assign-target"
         )
+
+
+def _replace_expression(value: ast.expr, original: str, replacement: ast.expr) -> ast.expr:
+    """Replaces all expressions with the given ``ast.dump`` value."""
+
+    class _Replacer(ast.NodeTransformer):
+        def visit(self, node: ast.AST) -> ast.AST:
+            if isinstance(node, ast.Subscript) and ast.dump(node) == original:
+                return astutils.copy_tree(replacement)
+            return self.generic_visit(node)
+
+    return _Replacer().visit(astutils.copy_tree(value))
 
 
 def _bind_as_null_test(name: str, value: ast.expr, state: LoweringState) -> bool:
@@ -428,7 +452,16 @@ def _lower_name_assign(
         state.context.bind_constant(target.id, inferred.value)
         return
 
+    previous = state.context.resolve(target.id)
     target_access = prepare_name_target(target, inferred, state, statement)
+    if (
+        previous is not None
+        and previous.kind == "container"
+        and previous.container != target_access.container
+        and any(isinstance(node, ast.Name) and node.id == target.id for node in ast.walk(value))
+    ):
+        # The value reads the previous container of the name (``x = x + 0.5`` with an integer x)
+        value = _rename_previous(value, target.id, previous, state)
     # Compile-time values stay visible to inference (e.g. as computed shape
     # arguments) alongside the materialized scalar, and let a subset carry the
     # arithmetic rather than reading the scalar back through an indirection
@@ -456,6 +489,18 @@ def _lower_name_assign(
         if value_of_temporary is not None:
             state.context.symbolic_scalar_values[target_access.container] = value_of_temporary
     dispatch.lower_computation(target_access, value, statement, state)
+
+
+def _rename_previous(value: ast.expr, name: str, previous: Binding, state: LoweringState) -> ast.expr:
+    """Copies an expression, in which a name that now has another meaning keeps its previous meaning."""
+    old_name = state.context.fresh_name(f"__previous_{name}")
+    state.context.bindings[old_name] = previous
+
+    class Renamer(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.Name:
+            return ast.copy_location(ast.Name(old_name, node.ctx), node) if node.id == name else node
+
+    return Renamer().visit(astutils.copy_tree(value))
 
 
 def _compile_time_scalar_value(inferred: Inferred) -> Any | None:
@@ -689,13 +734,6 @@ def _reject_unbound_target(target: ast.expr, statement: ast.stmt, state: Lowerin
 def _lower_subscript_assign(
     target: ast.Subscript, value: ast.expr, statement: ast.Assign, state: LoweringState
 ) -> None:
-    # ``A.flat[idx] = ...`` on a contiguous array: rewrite the base to the
-    # materialized flat-view container (see
-    # ``dispatch.rewrite_attribute_subscript_base``) so the ordinary machinery
-    # below, which only resolves a plain-name or structure-member base,
-    # can write through it -- NumPy's flatiter aliases the source, so this
-    # must reach ``A``, not a disposable copy.
-    target = dispatch.rewrite_attribute_subscript_base(target, state, writable=True)
     if _lower_advanced_index_write(target, value, statement, state):
         return
     # A data-dependent target has to be recognized from the AST BEFORE
@@ -1043,9 +1081,16 @@ def prepare_name_target(
 
     if binding is not None and binding.kind == "container":
         existing = state.context.containers[binding.container]
-        if _compatible(existing, result_descriptor):
+        if _compatible(existing, result_descriptor) and not _is_shared_array(target.id, statement, state):
+            if binding.literal and inferred.kind != "constant":
+                state.context.bindings[target.id] = dataclasses.replace(binding, literal=False)
             return DataAccess(binding.container, subsets.Range.from_array(existing), existing)
-        if inferred.kind in ("constant", "symbolic") and _writable_as(existing, result_descriptor):
+        if isinstance(existing, data.Scalar) and isinstance(result_descriptor, data.Scalar):
+            literals = [binding.literal, _is_literal(inferred)]
+            if binding.loop_carried:
+                if existing.dtype == promoted_scalar_type([existing, result_descriptor], literals):
+                    return DataAccess(binding.container, subsets.Range.from_array(existing), existing)
+        elif inferred.kind in ("constant", "symbolic") and _writable_as(existing, result_descriptor):
             # A compile-time SCALAR written into a name that already holds a
             # container converts into it (``b = dace.ndarray(...)`` … ``b = 0``
             # fills ``b``), which is what the classic frontend does and what
@@ -1055,9 +1100,9 @@ def prepare_name_target(
             # and its dtype, and the whole chain fell back.
             return DataAccess(binding.container, subsets.Range.from_array(existing), existing)
 
-    if binding is not None and binding.kind == "container" and getattr(statement, "augmented_op", None) is not None:
+    if binding is not None and binding.kind == "container" and _updates_in_place(statement):
         existing = state.context.containers[binding.container]
-        if _writable_as(existing, result_descriptor):
+        if isinstance(existing, data.Array) and _writable_as(existing, result_descriptor):
             # An augmented assignment READS its target in the same statement,
             # so the name cannot be rebound: the read resolves to whichever
             # container the name ends up bound to, and a fresh one holds
@@ -1068,7 +1113,34 @@ def prepare_name_target(
 
     container_name = state.context.add_container(target.id, result_descriptor)
     state.context.bind(target.id, container_name)
+    state.context.bindings[target.id].literal = _is_literal(inferred)
     return DataAccess(container_name, subsets.Range.from_array(result_descriptor), result_descriptor)
+
+
+def _updates_in_place(statement: ast.Assign) -> bool:
+    """Whether an assignment to a name was an augmented assignment, as opposed to ``x = x + 1``."""
+    return getattr(statement, "augmented_op", None) is not None and not hasattr(statement, "accumulator_side")
+
+
+def _is_shared_array(name: str, statement: ast.Assign, state: LoweringState) -> bool:
+    """
+    Whether an array is visible outside of the program, or another name refers to it, so that assigning a new value to a
+    name must not overwrite it.
+    """
+    if _updates_in_place(statement):
+        return False
+    container = state.context.bindings[name].container
+    descriptor = state.context.containers[container]
+    if isinstance(descriptor, data.Scalar):
+        return False
+    if not descriptor.transient:
+        return True
+    return any(other != name and binding.container == container for other, binding in state.context.bindings.items())
+
+
+def _is_literal(inferred: Inferred) -> bool:
+    """Whether a value is the value of a Python literal, as opposed to an instance of a NumPy type."""
+    return inferred.kind == "constant" and type(inferred.value) in (bool, int, float, complex)
 
 
 def _result_descriptor(inferred: Inferred, state: LoweringState, statement: ast.Assign) -> data.Data:
@@ -1104,7 +1176,8 @@ def _result_descriptor(inferred: Inferred, state: LoweringState, statement: ast.
     dtype = state.inference.dtype_of(inferred)
     if dtype is None:
         if inferred.kind == "symbolic":
-            dtype = dtypes.int64
+            is_boolean = isinstance(inferred.value, (bool, sympy.logic.boolalg.Boolean))
+            dtype = dtypes.bool if is_boolean else dtypes.int64
         else:
             try:
                 dtype = dtypes.typeclass(type(inferred.value))
@@ -1120,6 +1193,8 @@ def _result_descriptor(inferred: Inferred, state: LoweringState, statement: ast.
 
 def _representable_constant(value) -> bool:
     """Whether a constant value's type has a C container representation."""
+    if value is None:
+        return False
     try:
         dtypes.typeclass(type(value))
         return True

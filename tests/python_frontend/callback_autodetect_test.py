@@ -1063,6 +1063,11 @@ def test_disallowed_callback_in_condition():
         else:
             return arr
 
+    if dace.Config.get_bool("frontend", "use_nextgen"):
+        assert np.allclose(callback_in_condition(np.full(20, 41.0)), 42.0)
+        assert np.allclose(callback_in_condition(np.full(20, 42.0)), 42.0)
+        return
+
     with pytest.raises(DaceSyntaxError, match="Trying to operate on a callback"):
         with pytest.warns(match="Automatically creating callback"):
             callback_in_condition.to_sdfg()
