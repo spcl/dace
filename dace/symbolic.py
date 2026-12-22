@@ -2679,6 +2679,23 @@ _PYSTR2SYM_locals = {
 _PYSTR2SYM_locals.update(_sympy_clash)
 
 
+#: Names in an expression that are neither called nor keyword arguments
+_VARIABLE_NAME = re.compile(r"(?<![\w.])[A-Za-z_]\w*\b(?!\s*(?:\(|=[^=]))")
+
+
+def _parsing_names(expr: str) -> dict[str, Any]:
+    """
+    The names that SymPy should use to parse an expression. Variables can have the same name as a function of SymPy, such
+    as ``shape``, ``field`` or ``limit``.
+    """
+    variables = {
+        name: symbol(name)
+        for name in _VARIABLE_NAME.findall(expr)
+        if name not in _PYSTR2SYM_locals and callable(getattr(sympy, name, None))
+    }
+    return {**_PYSTR2SYM_locals, **variables} if variables else _PYSTR2SYM_locals
+
+
 def symbol_replacements(
     symbol_mapping: dict[str | sympy.Basic, Any] | None,
 ) -> dict[str, sympy.Basic] | None:
@@ -2775,7 +2792,8 @@ def _pystr_to_symbolic_uncached(expr, symbol_map=None, simplify=None) -> sympy.B
             expr = unparse(PythonOpToSympyConverter().visit(ast.parse(expr).body[0]))
 
     # TODO: support SymExpr over-approximated expressions
-    result = sympy.sympify(expr, _PYSTR2SYM_locals, evaluate=simplify)
+    names = _parsing_names(expr) if isinstance(expr, str) else _PYSTR2SYM_locals
+    result = sympy.sympify(expr, names, evaluate=simplify)
     if isinstance(result, bool):
         # SymPy parses the literals ``True``/``False`` to Python bools; keep them as
         # SymPy booleans so they stay distinct from the integers ``1``/``0``.
