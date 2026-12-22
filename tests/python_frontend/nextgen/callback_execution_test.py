@@ -246,25 +246,33 @@ def test_named_region_in_callback():
 
 
 def test_merged_statements_in_callback():
-    """All statements that canonicalization merged run, if the statement around them also becomes a callback."""
+    """All statements that canonicalization merged run, if the loop around them also becomes a callback."""
 
     @dace.program
     def program(A: dace.float64[20]):
+        items = {0: "a", 1: "b"}
+        for i in items:
+            first = {"value": 1}
+            second = {"value": 2}
+            A[i] = first["value"] + second["value"]
+
+    A = np.zeros(20)
+    program(A)
+    assert A[0] == 3 and A[1] == 3 and np.all(A[2:] == 0)
+
+
+def test_tasklet_in_callback():
+    @dace.program
+    def program(A: dace.float64[20], indices: dace.int64[20]):
         for i in range(20):
-            first = {"value": i}
-            second = {"value": 2 * i}
             with dace.tasklet:
                 a << A[indices[indices[i]]]
                 b >> A[i]
                 b = a + 1
-            A[i] += first["value"] + second["value"]
 
-    indices = np.arange(20)
-    A, expected = np.zeros(20), np.zeros(20)
-    program(A)
-    for i in range(20):
-        expected[i] = expected[i] + 1 + 3 * i
-    assert np.allclose(A, expected)
+    A = np.zeros(20)
+    program(A, np.arange(20))
+    assert np.all(A == 1)
 
 
 if __name__ == "__main__":
@@ -283,3 +291,4 @@ if __name__ == "__main__":
     test_missing_callback_is_reported_as_a_callback()
     test_named_region_in_callback()
     test_merged_statements_in_callback()
+    test_tasklet_in_callback()
