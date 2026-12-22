@@ -848,6 +848,10 @@ class InlineSDFG(transformation.SingleStateTransformation):
         parent_connectors |= inlined_connectors
         # Mapping from nested transient name to top-level name
         transients: dict[str, str] = {}
+        # Each run of a nested SDFG inside a scope has its own state- and SDFG-lifetime transients. In the parent those
+        # lifetimes lie outside the scope, where all its iterations share one buffer.
+        in_scope = state.entry_node(nsdfg_node) is not None
+        per_run = (dtypes.AllocationLifetime.State, dtypes.AllocationLifetime.SDFG)
         # One connector walk for every name minted below: until the nested nodes move out, this adds
         # descriptors and constants only, which the view reads live.
         used_names = sdutil.UsedNamesAndConnectors(sdfg)
@@ -862,6 +866,8 @@ class InlineSDFG(transformation.SingleStateTransformation):
                     # Connector-aware: a nested name like a copy expansion's `_cpy_in` lifted into a
                     # graph that still holds unexpanded library nodes must dodge their connectors.
                     new_name = find_new_name(new_name.replace(".", "_"), used_names)
+                    if in_scope and datadesc.lifetime in per_run:
+                        datadesc.lifetime = dtypes.AllocationLifetime.Scope
                     name = sdfg.add_datadesc(new_name, datadesc)
                     transients[node.data] = name
 
