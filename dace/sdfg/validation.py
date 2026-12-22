@@ -491,8 +491,25 @@ def _is_negative_index(index: symbolic.SymbolicType | int, offset: symbolic.Symb
     return ((index + offset) < 0) == True
 
 
-def negative_under_facts(subset: sbs.Subset, offsets: Any, facts: Callable[[], symbolic.Facts]) -> bool:
-    """Whether a symbolic lower bound of ``subset`` is provably negative under the facts: an index never wraps.
+def in_branch(state: "dace.sdfg.SDFGState") -> bool:
+    """Whether ``state`` is inside a branch of a conditional, of its own SDFG or of one around it."""
+    # Avoid import loop
+    from dace.sdfg.state import ConditionalBlock
+
+    region = state
+    while region is not None:
+        if isinstance(region.parent_graph, ConditionalBlock):
+            return True
+        region = region.sdfg.parent if region.parent_graph is region.sdfg else region.parent_graph
+    return False
+
+
+def negative_under_facts(
+    state: "dace.sdfg.SDFGState", subset: sbs.Subset, offsets: Any, facts: Callable[[], symbolic.Facts]
+) -> bool:
+    """Whether a symbolic lower bound of ``subset`` in ``state`` is provably negative under the facts: an index never
+    wraps. A proof inside a branch may rest on its condition, and a valid run may never enter the branch (the
+    ``k >= 1`` arm a pass makes for ``c[i - k]``), so nothing in a branch is rejected.
 
     Only a bound that leads with a minus sign is asked (``-k``, ``3 - i``): the facts cost more than the rest of the
     validation, and an ascending stencil offset such as ``i - 1`` is the common case.
@@ -503,6 +520,7 @@ def negative_under_facts(subset: sbs.Subset, offsets: Any, facts: Callable[[], s
             isinstance(bound, sympy.Expr)
             and bound.free_symbols
             and bound.could_extract_minus_sign()
+            and not in_branch(state)
             and symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, bound, sympy.Integer(0)), facts())
         ):
             return True
@@ -1251,6 +1269,7 @@ def validate_state(
                 if any(
                     itertools.starmap(_is_negative_index, zip(e.data.subset.min_element(), arr.offset))  # type: ignore[union-attr]  # Array offset
                 ) or negative_under_facts(
+                    state,
                     e.data.subset,
                     arr.offset,  # type: ignore[union-attr]  # Array offset
                     lambda: resolver.facts_at(state, subset_node),
@@ -1289,6 +1308,7 @@ def validate_state(
                 if any(
                     itertools.starmap(_is_negative_index, zip(e.data.other_subset.min_element(), arr.offset))  # type: ignore[union-attr]  # Array offset
                 ) or negative_under_facts(
+                    state,
                     e.data.other_subset,
                     arr.offset,  # type: ignore[union-attr]  # Array offset
                     lambda: resolver.facts_at(state, other_subset_node),

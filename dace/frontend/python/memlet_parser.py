@@ -144,7 +144,7 @@ def _fill_missing_slices(das, ast_ndslice, array, indices):
             dim = ast.Name(id=dim, ctx=ast.Load())
 
         if isinstance(dim, tuple):
-            extent = array.shape[indices[idx]]
+            extent = array.shape[idx]
             rb = _parse_dim_atom(das, dim[0] or 0)
             stop = _parse_dim_atom(das, extent if dim[1] is None else dim[1])
             rs = _parse_dim_atom(das, dim[2] or 1)
@@ -226,10 +226,10 @@ def _fill_missing_slices(das, ast_ndslice, array, indices):
             idx += 1
             new_idx += 1
         else:
-            r = from_the_end(pyexpr_to_symbolic(das, dim), array.shape[indices[idx]])
+            r = from_the_end(pyexpr_to_symbolic(das, dim), array.shape[idx])
             if is_negative_constant(r):
                 raise IndexError(
-                    f"index {astutils.unparse(dim)} is out of bounds for an axis of size {array.shape[indices[idx]]}"
+                    f"index {astutils.unparse(dim)} is out of bounds for an axis of size {array.shape[idx]}"
                 )
             ndslice[idx] = r
             idx += 1

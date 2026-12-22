@@ -7,9 +7,11 @@ import pytest
 
 import dace
 from dace.frontend.python.common import DaceSyntaxError
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N", dace.int64)
 K = dace.symbol("K", dace.int64)
+M = dace.symbol("M", dace.int64)
 
 
 def subsets_of(sdfg: dace.SDFG, name: str) -> list[str]:
@@ -203,6 +205,38 @@ def test_an_index_of_unknown_sign_never_wraps():
     assert not [s for s in subsets_of(sdfg, "a") if "N" in s]
 
 
+@dace.program
+def chained(a: dace.float64[N, M], b: dace.float64[N]):
+    for i in range(N):
+        b[i] = a[i][-2]
+        a[i][-1] = 1.0
+
+
+def test_a_chained_subscript_counts_from_the_end_of_its_own_axis():
+    a = np.arange(15.0).reshape(3, 5).copy()
+    b, expected = np.zeros(3), a.copy()
+    expected[:, -1] = 1.0
+    chained(a=a, b=b, N=3, M=5)
+    assert np.array_equal(b, expected[:, -2]) and np.array_equal(a, expected)
+
+
+@dace.program
+def shifted_back(c: dace.float64[N], k: dace.int64):
+    for i in range(N):
+        c[i] = c[i - k] + 1.0
+
+
+# Reproducer: canonicalize runs the loop in parallel under ``k >= 1``, where the first read is ``c[-k]``, and validation
+# rejected the program although a run with ``k == 0`` never enters that branch
+def test_a_bound_negative_only_under_a_branch_condition_is_no_error():
+    sdfg = shifted_back.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    sdfg.validate()
+    c = np.arange(6.0)
+    sdfg(c=c, k=0, N=6)
+    assert np.array_equal(c, np.arange(6.0) + 1.0)
+
+
 if __name__ == "__main__":
     test_index_read_and_write_counts_from_the_end()
     test_slices_at_both_ends()
@@ -217,3 +251,5 @@ if __name__ == "__main__":
     test_a_slice_bound_beyond_the_start_clamps()
     test_an_index_beyond_the_start_is_rejected()
     test_an_index_of_unknown_sign_never_wraps()
+    test_a_chained_subscript_counts_from_the_end_of_its_own_axis()
+    test_a_bound_negative_only_under_a_branch_condition_is_no_error()
