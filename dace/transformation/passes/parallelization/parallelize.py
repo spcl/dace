@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``Parallelize``: lift every loop that parallelizes, then rescue the refused ones, each by the pass for its refusal.
 
 :class:`~.parallelize_loops.ParallelizeLoops` leaves ``{loop: LoopRefusal}`` in the pipeline results
@@ -46,7 +47,7 @@ class Parallelize(ppl.Pipeline):
         if constraints:
             passes.append(VersionUnderConstraintPremises())
         if scatters:
-            passes.append(ScatterToGuardedMaps(emit_unparallelized_else_branch=True))
+            passes.append(ScatterToGuardedMaps())
         super().__init__(passes)
 
     def apply_pass(self, sdfg, pipeline_results):

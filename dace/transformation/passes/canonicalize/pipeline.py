@@ -594,8 +594,6 @@ def derive_parallelism(target: str, validate: bool = False, wavefront: bool = Tr
         (
             label,
             ScatterToGuardedMaps(
-                emit_unparallelized_else_branch=True,
-                check_key_rows=True,
                 version_updates=target == "cpu",
             ),
         ),
