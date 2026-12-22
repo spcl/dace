@@ -15,7 +15,7 @@ call: no value crosses iterations, calls or scopes. ``privatize_refusal`` return
 import copy
 import dataclasses
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
 from ordered_set import OrderedSet
@@ -340,7 +340,12 @@ def apply_privatization(sdfg: SDFG, plan: Privatization) -> None:
     )
 
 
-def privatize_interior_transients(owner: SDFG, state: SDFGState, entry: nodes.MapEntry) -> bool:
+def privatize_interior_transients(
+    owner: SDFG,
+    state: SDFGState,
+    entry: nodes.MapEntry,
+    data_storages: Collection[dtypes.StorageType] = (),
+) -> bool:
     """Give every transient the inside of ``entry``'s scope shares with another scope a descriptor of its own, so
     a parallel schedule allocates it per iteration; ``False`` (and nothing renamed) if one of them is read there
     before the scope writes it, or elsewhere at an access nothing writes.
@@ -351,11 +356,17 @@ def privatize_interior_transients(owner: SDFG, state: SDFGState, entry: nodes.Ma
     (``cloudsc_monolith``'s peeled level, ``__map_fusion_zmfdn_0``). A copy that every use in the scope writes
     before reading carries no value in from the other scope, and one that every other use writes too carries none
     out, so renaming it there is exact.
+
+    :param data_storages: A container in one of these storages is data every scope shares by design, no per-iteration
+        temporary, and is left alone.
     """
     interior = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
     names: dict[str, list[nodes.AccessNode]] = {}
     for node in interior:
-        if isinstance(node, nodes.AccessNode) and owner.arrays[node.data].transient:
+        if not isinstance(node, nodes.AccessNode):
+            continue
+        desc = owner.arrays[node.data]
+        if desc.transient and desc.storage not in data_storages:
             names.setdefault(node.data, []).append(node)
     inside = {id(node) for node in interior}
     shared = []

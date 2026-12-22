@@ -1397,7 +1397,7 @@ class VectorizeGPUMultiDim(VectorizeMultiDim):
         chosen: dict[str, int] = {}
         for (owner, state, kernel), lanes in zip(gpu_kernels(sdfg), fitting, strict=True):
             label = kernel.map.label
-            if not privatize_interior_transients(owner, state, kernel):
+            if not privatize_interior_transients(owner, state, kernel, (dace.StorageType.GPU_Global,)):
                 # Nested alone, it would take the temporary for data of the other scope
                 kernel.map.label += NO_VECTORIZE_MARKER
                 warnings.warn(

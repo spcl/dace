@@ -11,10 +11,12 @@ import dace
 from dace.libraries.tileops.dispatch import TileGroup
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.transformation.gpu_helpers import gpu_kernels
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import offload_to_gpu
 from dace.transformation.passes.tile_synchronization import kernel_nodes
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim, block_tile_bytes
+from tests.corpus.polybench import polybench
 
 N = dace.symbol("N")
 KIB = 1024
@@ -126,6 +128,39 @@ def test_a_kernel_that_cannot_be_nested_alone_stays_scalar_and_the_rest_is_tiled
     assert short_bytes <= 40 * KIB
 
 
+def adi_in_block_tiles(name: str) -> dace.SDFG:
+    """Polybench ``adi``: some of its kernels exceed the shared memory at two lanes, and all of them access arrays in
+    global memory inside the map that other kernels use too."""
+    (kernel,) = polybench.collect(name="adi")
+    sdfg = polybench.fresh_sdfg(kernel)
+    sdfg.name = name
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,))).apply_pass(sdfg, {})
+    return sdfg
+
+
+def test_an_array_in_global_memory_that_kernels_share_does_not_keep_a_kernel_scalar():
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        sdfg = adi_in_block_tiles("adi_tiles")
+    assert any("exceed" in str(entry.message) for entry in seen)
+    assert not [str(entry.message) for entry in seen if "un-tiled" in str(entry.message)]
+    assert all(shapes for size, shapes in tiles_of_kernels(sdfg))
+
+
+@pytest.mark.gpu
+def test_adi_with_lanes_of_its_own_for_each_kernel_matches_its_reference():
+    import cupy
+
+    (kernel,) = polybench.collect(name="adi")
+    arrays, sizes = polybench.make_inputs(kernel)
+    device = {name: cupy.asarray(array) for name, array in arrays.items()}
+    adi_in_block_tiles("adi_tiles_on_a_device")(**device, **sizes)
+    got = {name: array.get() for name, array in device.items()}
+    assert polybench.outputs_match(polybench.reference(kernel, arrays, sizes), got)
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("limit", [99 * KIB, 40 * KIB, 12 * KIB])
 def test_kernels_with_lanes_of_their_own_match_numpy(limit: int):
@@ -153,5 +188,7 @@ if __name__ == "__main__":
     test_only_the_kernel_whose_tiles_do_not_fit_takes_fewer_lanes()
     test_a_kernel_with_no_room_for_two_lanes_takes_one_thread_tiles()
     test_a_kernel_that_cannot_be_nested_alone_stays_scalar_and_the_rest_is_tiled()
+    test_an_array_in_global_memory_that_kernels_share_does_not_keep_a_kernel_scalar()
+    test_adi_with_lanes_of_its_own_for_each_kernel_matches_its_reference()
     for memory in (99 * KIB, 40 * KIB, 12 * KIB):
         test_kernels_with_lanes_of_their_own_match_numpy(memory)
