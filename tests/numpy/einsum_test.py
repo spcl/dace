@@ -353,6 +353,59 @@ def test_c_transposed():
     assert np.allclose(c, c_expected)
 
 
+Matrix = dace.float64[3, 3]
+Matrices = dace.float64[2, 3, 3]
+
+
+@pytest.mark.parametrize(
+    "function",
+    (
+        lambda A, T: np.einsum("ii", A),
+        lambda A, T: np.einsum("ii->i", A),
+        lambda A, T: np.einsum("ji", A),
+        lambda A, T: np.einsum("ij,ji", A, A),
+        lambda A, T: np.einsum("ij,jk->ki", A, A),
+        lambda A, T: np.einsum("bij,bji->b", T, T),
+        lambda A, T: np.einsum("bij,jk->ikb", T, A),
+    ),
+)
+def test_same_array_and_implicit_output(function):
+
+    def einsumtest(A: Matrix, T: Matrices):
+        return function(A, T)
+
+    A, T = np.random.rand(3, 3), np.random.rand(2, 3, 3)
+    result, expected = dace.program(einsumtest)(A, T), function(A, T)
+    assert result.shape == (np.shape(expected) or (1,))
+    assert np.allclose(result, expected)
+
+
+def test_einsum_in_loop():
+
+    @dace.program
+    def einsumtest(A: dace.float64[3, 3], T: dace.float64[2, 3, 3], out: dace.float64[2]):
+        for i in range(2):
+            out[i] = np.einsum("ij,ji->", A, T[i])
+
+    A, T = np.random.rand(3, 3), np.random.rand(2, 3, 3)
+    out, expected = np.zeros(2), np.zeros(2)
+    einsumtest(A, T, out)
+    einsumtest.f(A, T, expected)
+    assert np.allclose(out, expected)
+
+
+def test_types_of_different_inputs():
+
+    @dace.program
+    def einsumtest(A: dace.float32[3, 4], B: dace.float64[4, 3]):
+        return np.einsum("ij,jk->ik", A, B)
+
+    A, B = np.random.rand(3, 4).astype(np.float32), np.random.rand(4, 3)
+    result = einsumtest(A, B)
+    assert result.dtype == np.float64
+    assert np.allclose(result, A @ B, rtol=1e-12)
+
+
 if __name__ == "__main__":
     test_general_einsum()
     test_matmul()
@@ -370,3 +423,5 @@ if __name__ == "__main__":
     test_lift_einsum_alpha_beta(False)
     test_lift_einsum_alpha_beta(True)
     test_c_transposed()
+    test_einsum_in_loop()
+    test_types_of_different_inputs()

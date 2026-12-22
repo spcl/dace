@@ -2404,10 +2404,13 @@ class SDFG(ControlFlowRegion):
 
     def add_temp_transient_like(self, desc: dt.Array | dt.Scalar, dtype=None, debuginfo=None, name=None):
         """Convenience function to add a transient array with a temporary name to the data
-        descriptor store."""
+        descriptor store. If the given descriptor is a view, the new array has the shape of the view, but not the
+        strides, which describe the viewed container."""
         debuginfo = debuginfo or desc.debuginfo
         dtype = dtype or desc.dtype
-        newdesc = desc.clone()
+        newdesc = dt.view_as_container(desc.clone())
+        if isinstance(desc, dt.ArrayView):
+            newdesc.set_shape(desc.shape)
         newdesc.dtype = dtype
         newdesc.transient = True
         newdesc.debuginfo = debuginfo

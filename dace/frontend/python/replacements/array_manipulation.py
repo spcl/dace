@@ -289,6 +289,57 @@ def broadcast_to(
     return out
 
 
+def _reshaped_strides(
+    desc: data.Data, shape: Sequence[symbolic.SymbolicType], fortran_order: bool
+) -> list[symbolic.SymbolicType] | None:
+    """
+    Computes the strides with which another shape refers to the same elements of a container.
+
+    :param desc: The descriptor of the container.
+    :param shape: The new shape, which has the same number of elements.
+    :param fortran_order: Whether the first dimension of both shapes changes fastest, instead of the last one.
+    :return: The strides, or None if there are none, or if they are not known because of symbolic sizes.
+    """
+    if not isinstance(desc, data.Array):
+        return [1] * len(shape)
+    old = [(size, stride) for size, stride in zip(desc.shape, desc.strides) if size != 1]
+    new = list(shape)
+    if fortran_order:
+        old.reverse()
+        new.reverse()
+
+    strides = []
+    if not old or all(
+        _equal(stride, data._prod(size for size, _ in old[i + 1 :])) for i, (_, stride) in enumerate(old)
+    ):
+        strides = [data._prod(new[i + 1 :]) for i in range(len(new))]
+    else:
+        # Each group of dimensions that has as many elements as a group of new ones must be contiguous
+        while len(strides) < len(new):
+            begin = len(strides)
+            end = begin + 1
+            group, old = old[:1], old[1:]
+            while not _equal(data._prod(new[begin:end]), data._prod(size for size, _ in group)):
+                difference = symbolic.simplify(data._prod(size for size, _ in group) - data._prod(new[begin:end]))
+                if (difference > 0) == True and end < len(new):
+                    end += 1
+                elif (difference < 0) == True and old:
+                    group, old = [*group, old[0]], old[1:]
+                else:
+                    return None
+            if any(not _equal(outer[1], inner[0] * inner[1]) for outer, inner in zip(group, group[1:])):
+                return None
+            stride = group[-1][1] if group else 1
+            strides.extend(stride * data._prod(new[i + 1 : end]) for i in range(begin, end))
+    if fortran_order:
+        strides.reverse()
+    return strides
+
+
+def _equal(first: symbolic.SymbolicType, second: symbolic.SymbolicType) -> bool:
+    return symbolic.simplify(first - second) == 0
+
+
 @oprepo.replaces("numpy.reshape")
 def reshape(
     pv: ProgramVisitor,
@@ -301,6 +352,7 @@ def reshape(
 ) -> str:
     if isinstance(arr, (list, tuple)) and len(arr) == 1:
         arr = arr[0]
+    source = arr
     desc = sdfg.arrays[arr]
 
     # "order" determines stride orders
@@ -324,10 +376,27 @@ def reshape(
     if difference.is_number and difference != 0:
         raise InvalidProgram(f"Cannot reshape an array of shape {desc.shape} to {newshape}")
     if strides is None:
-        if fortran_strides:
-            strides = [data._prod(newshape[:i]) for i in range(len(newshape))]
-        else:
-            strides = [data._prod(newshape[i + 1 :]) for i in range(len(newshape))]
+        strides = _reshaped_strides(desc, newshape, fortran_strides)
+    if strides is None:
+        # The elements are not in the order of the new shape, so that NumPy returns a copy as well
+        arr, packed = sdfg.add_transient(
+            f"{arr}_packed",
+            desc.shape,
+            desc.dtype,
+            storage=desc.storage,
+            strides=desc._get_packed_fortran_strides() if fortran_strides else None,
+            find_new_name=True,
+        )
+        whole = subsets.Range.from_array(desc)
+        state.add_edge(
+            state.add_read(source),
+            None,
+            state.add_write(arr),
+            None,
+            Memlet(data=source, subset=whole, other_subset=copy.deepcopy(whole)),
+        )
+        desc = packed
+        strides = _reshaped_strides(desc, newshape, fortran_strides)
 
     newarr, newdesc = sdfg.add_view(
         arr,
@@ -780,8 +849,24 @@ def _vstack(
     return _concat(visitor, sdfg, state, tup, axis=0, out=None, dtype=dtype, casting=casting)
 
 
-@oprepo.replaces("numpy.hstack")
 @oprepo.replaces("numpy.column_stack")
+def _column_stack(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, tup: tuple[Any]):
+    if not isinstance(tup, (tuple, list)):
+        raise ValueError("List of arrays is not iterable, cannot compile stack call")
+    for i, array in enumerate(tup):
+        if array not in sdfg.arrays:
+            raise TypeError(f"Index {i} is not an array")
+    # One-dimensional arrays are columns
+    columns = [
+        reshape(visitor, sdfg, state, array, [sdfg.arrays[array].shape[0], 1])
+        if len(sdfg.arrays[array].shape) == 1
+        else array
+        for array in tup
+    ]
+    return _concat(visitor, sdfg, state, columns, axis=1)
+
+
+@oprepo.replaces("numpy.hstack")
 def _hstack(
     visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, tup: tuple[Any], *, dtype=None, casting: str = "same_kind"
 ):
