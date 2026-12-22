@@ -86,8 +86,7 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
         return
 
     # For data-dependent targets (``hist[bin] += 1``), the graph does not show whether iterations write to the same
-    # element, so the conflict resolution must be created here. ``ResolveWriteConflicts`` handles all other
-    # accumulations.
+    # element. ``ResolveWriteConflicts`` handles all other accumulations.
     wcr = conflict.accumulation_wcr(statement, state)
     if wcr is not None and _lower_indirect_accumulation(target, statement, wcr, state):
         return
@@ -197,10 +196,8 @@ def _index_temporary(statement: ast.stmt) -> bool:
 
 def _bind_index_symbol(name: str, value: ast.expr, inferred: Inferred, state: LoweringState) -> bool:
     """
-    Binds a temporary from an index to a symbol or symbolic expression, as memlets cannot contain data names.
-
-    Compile-time values such as ``i + 1`` are bound directly, so that sizes can be simplified. Values that are read from
-    data (``n = bounds[0]`` for ``A[:n]``) define a symbol through an interstate assignment.
+    Binds a temporary from an index to a symbolic expression (``i + 1``), or to a new symbol if the value is read from
+    data (``n = bounds[0]`` for ``A[:n]``), as memlets cannot contain data names.
 
     :return: True if the name was bound, in which case there is nothing else to lower.
     """
@@ -332,9 +329,8 @@ def _lower_name_assign(
     ):
         # The value reads the previous container of the name (``x = x + 0.5`` with an integer x)
         value = _rename_previous(value, target.id, previous, state)
-    # Record compile-time values, so that inference can use them in shapes and subsets (``C[k]`` after
-    # ``k = i * N + j``) instead of reading the scalar. This is safe for names that are assigned once: temporaries of
-    # canonicalization, and names in ``foldable_scalar_names``.
+    # Record compile-time values for use in shapes and subsets (``C[k]`` after ``k = i * N + j``). This is only correct
+    # for temporaries and names in ``foldable_scalar_names``, which are assigned once.
     if (
         target.id.startswith("__anf")
         or target.id.startswith("__unpack")
@@ -403,10 +399,8 @@ def _lower_member_assign(
     target: ast.Attribute, value: ast.expr, inferred: Inferred, statement: ast.Assign, state: LoweringState
 ) -> None:
     """
-    Lowers an assignment to a structure member (``structure.member = ...``).
-
-    If the member is a :class:`~dace.data.Reference`, the assignment changes what it points to. The storage of other
-    members is part of the structure, so the value is written into it.
+    Lowers an assignment to a structure member (``structure.member = ...``). If the member is a
+    :class:`~dace.data.Reference`, the assignment changes what it points to. Otherwise, the value is written into it.
     """
     label = astutils.unparse(target)
     access = resolve_access(target, state)
@@ -423,10 +417,8 @@ def _lower_member_assign(
 
 def _reject_new_object_field(target: ast.Attribute, label: str, statement: ast.stmt, state: LoweringState) -> None:
     """
-    Raises an error for assignments that create a new attribute on a Python object (``self.new_field = B``).
-
-    The fields of an object are captured when the program is parsed, so the caller would not see the new field. Existing
-    attributes that cannot be lowered are an unsupported feature instead, which the caller of this function reports.
+    Raises an error for assignments that create a new attribute on a Python object (``self.new_field = B``), as the
+    caller would not see it. Other attributes that cannot be lowered are reported by the caller of this function.
 
     :raises DaceSyntaxError: If the object does not have the attribute.
     """
@@ -450,9 +442,7 @@ def _reject_new_object_field(target: ast.Attribute, label: str, statement: ast.s
 
 def _reject_unbound_target(target: ast.expr, statement: ast.stmt, state: LoweringState) -> None:
     """
-    Raises an error for an indexed assignment to an undefined name (``A[...] = B``).
-
-    A callback cannot replace this error, as exceptions do not propagate from callbacks. Names of other values, such as
+    Raises an error for an indexed assignment to an undefined name (``A[...] = B``). Names of other values, such as
     compile-time lists, are valid but unsupported here.
 
     :raises DaceSyntaxError: If the name of the base is undefined.
@@ -543,10 +533,8 @@ def _lower_advanced_index_write(
     target: ast.Subscript, value: ast.expr, statement: ast.Assign, state: LoweringState
 ) -> bool:
     """
-    Lowers a write through NumPy advanced indexing (``A[indices] = B``).
-
-    Accumulations always use conflict resolution, because an index array may contain the same element twice
-    (``A[[0, 0]] += 1``).
+    Lowers a write through NumPy advanced indexing (``A[indices] = B``). Accumulations always use conflict resolution,
+    because an index array may contain the same element twice (``A[[0, 0]] += 1``).
 
     :return: False if the target does not use an array as an index.
     """

@@ -1,11 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Semantic context for the next-generation Python frontend.
+State of a program during lowering: its containers, symbols and constants, and what each name refers to.
 
-A single :class:`ProgramContext` instance threads through the entire lowering
-stage. It owns the descriptor repository (which *is* the resulting tree's
-``containers``/``symbols``/``constants`` — descriptors are registered once and
-never cloned), the name-binding table, and the demand-driven inference service.
+The containers, symbols and constants become part of the resulting schedule tree, without copies of the descriptors.
 """
 
 import ast
@@ -32,10 +29,8 @@ from dace.sdfg.sdfg import NestedDict
 @dataclass
 class BindingSnapshot:
     """
-    A restorable view of the name-binding state (bindings and compile-time
-    static values). The container repository is deliberately *not* part of a
-    snapshot: containers registered on a discarded path become orphans, which
-    are harmless.
+    The meaning of all names at one point of the program, which can be restored. Containers are not included, so those
+    that were created on a discarded path stay in the repository, which is harmless.
     """
 
     bindings: dict[str, "Binding"]
@@ -58,26 +53,19 @@ class BindingSnapshot:
 @dataclass
 class Binding:
     """
-    Associates a source-level name with its current meaning.
+    The current meaning of a name in the program.
 
-    :param kind: One of ``'container'``, ``'symbol'``, ``'constant'``,
-                 ``'static'`` (compile-time Python value), ``'callback'``.
-    :param container: For container bindings, the repository name the source
-                      name currently refers to (may differ from the source
-                      name after rebinding).
-    :param symbol: For symbol bindings, the repository name of the symbol, which may differ from the source name.
-    :param version: Rebinding counter for SSA-lite versioning. A source name
-                    that is assigned a second, differently-shaped value gets a
-                    new repository container with a bumped version suffix
-                    instead of mutating the original descriptor.
-    :param declared: Whether a type annotation (``b: dace.float64``) fixed this
-                     container's descriptor. Declared names are not re-typed by
-                     the values later assigned to them: the declaration is the
-                     type, and assignments convert into it.
-    :param literal: Whether the container only holds the value of a Python literal, whose type adapts to other values
-                    of the name (``x = 0 if test else a[i]`` has the type of ``a``).
+    :param kind: One of ``'container'``, ``'symbol'``, ``'constant'`` (compile-time value), or ``'static'``
+        (compile-time sequence).
+    :param container: For containers, the name in the repository, which may differ from the name in the program.
+    :param symbol: For symbols, the name in the repository, which may differ from the name in the program.
+    :param version: Counts how often the name was bound.
+    :param declared: Whether a type annotation (``b: dace.float64``) declares the type. Later assignments convert their
+        values to this type instead of changing it.
+    :param literal: Whether the container only holds the value of a Python literal, whose type adapts to other values of
+        the name (``x = 0 if test else a[i]`` has the type of ``a``).
     :param loop_carried: Whether the container was created to hold the values of the name in all iterations of a loop
-                         (see :mod:`~dace.frontend.python.nextgen.lowering.mechanisms.loop_carried`).
+        (see :mod:`~dace.frontend.python.nextgen.lowering.mechanisms.loop_carried`).
     """
 
     kind: str
@@ -91,16 +79,10 @@ class Binding:
 
 def _settle_optional(descriptor: data.Data) -> None:
     """
-    Record that a transient is never optional.
+    Marks transient containers as not optional. Descriptors only do so if they are created as transient, whereas the
+    frontend sets ``transient`` later. ``OptionalArrayInference`` would treat such a container as possibly null.
 
-    A descriptor decides this in its constructor, from the ``transient``
-    argument it was built with. The repository builds descriptors first and
-    sets ``transient`` afterwards, once it knows whether the container is a
-    temporary, so the flag would stay at its "unknown" default -- and
-    ``OptionalArrayInference`` reports "maybe null" for storage the program
-    itself allocates.
-
-    :param descriptor: The descriptor whose ``transient`` was just set.
+    :param descriptor: The descriptor whose ``transient`` was set.
     """
     if descriptor.transient and getattr(descriptor, "optional", False) is None:
         descriptor.optional = False
@@ -108,38 +90,22 @@ def _settle_optional(descriptor: data.Data) -> None:
 
 def assigned_source_names(body: list[ast.stmt]) -> set[str]:
     """
-    Every source-level name a canonical body can write.
+    Finds all names that canonical statements may write, including the outputs of explicit tasklets. An argument that is
+    not among them has the same value in the whole program.
 
-    Used to tell an INVARIANT scalar from one the program updates. A parameter
-    the body never assigns holds one value for the whole run, which is what lets
-    a subscript over it become a symbol instead of an indirection.
-
-    Deliberately over-approximates: a name written anywhere, on any path, in any
-    nested block, counts. Both store contexts and an explicit tasklet's
-    ``connector >> container`` outputs are collected, the latter because a
-    tasklet's body is opaque to :func:`ast.iter_fields`.
-
-    :param body: The canonical statements to analyze.
-    :return: The names that may be written.
+    :param body: The canonical statements.
     """
     return name_flow(body).writes
 
 
 def data_sourced_scalar_names(body: list[ast.stmt]) -> set[str]:
     """
-    Source-level names assigned straight from an element of a container.
+    Finds the names that are assigned from a subscript (``N = d[0]``) in canonical statements.
 
-    ``N = d[0]`` reads a number only the run knows, so an index over ``N`` has
-    nothing better to become than a symbol defined from that read. ``l = i + k``
-    is arithmetic over other scalars, which the scalar-promotion and
-    constant-propagation passes fold into the subset that uses it -- defining a
-    symbol from it first would freeze the chain half-way.
+    Indices with such a name need a symbol with its value. Results of computations (``l = i + k``) are not included, as
+    simplification can replace them in the subset itself.
 
-    Only a direct subscript counts, and only at statement level: anything else
-    is an expression whose parts those passes can still see through.
-
-    :param body: The canonical statements to analyze.
-    :return: The names assigned directly from a subscript.
+    :param body: The canonical statements.
     """
     sourced: set[str] = set()
     for statement in body:
@@ -193,24 +159,15 @@ def python_number_names(body: list[ast.stmt]) -> set[str]:
 
 def foldable_scalar_names(body: list[ast.stmt]) -> set[str]:
     """
-    The source-level names of a canonical body whose compile-time value may be
-    recorded alongside the scalar container they materialize into.
+    Finds the names whose compile-time value may be used in place of their scalar container.
 
-    Recording a value is only sound while it cannot go stale, which needs two
-    properties that a plain ``name = <symbolic expression>`` does not have on
-    its own -- ANF temporaries have both by construction, source names have to
-    be checked:
+    The value must be the same wherever the name is read, so each of these names
 
-    - the name is assigned exactly ONCE, so no later assignment can invalidate
-      the recorded expression. A loop-carried ``x = x + 1`` is the case that
-      matters: the loop body is lowered once, so a value recorded from ``x =
-      0`` would be substituted into every iteration's reads;
-    - every read sits inside the block holding the assignment, so an expression
-      over a loop or map parameter cannot outlive the scope that defines the
-      parameter (``for i in ...: y = i * 2`` with ``y`` read after the loop).
+    - is assigned once. In a loop with ``x = x + 1``, the value of ``x = 0`` before the loop would be wrong.
+    - is only read in the block that contains the assignment. The value can depend on the parameter of a loop
+      (``for i in ...: y = i * 2``), which does not exist after the loop.
 
-    :param body: The canonical statements to analyze.
-    :return: The set of names that satisfy both properties.
+    :param body: The canonical statements.
     """
     assignment_blocks: dict[str, tuple[int, ...]] = {}
     reassigned: set[str] = set()
@@ -233,10 +190,7 @@ def foldable_scalar_names(body: list[ast.stmt]) -> set[str]:
                 connections = tasklet_connections(statement)
                 for name in connections.reads:
                     read_blocks.setdefault(name, []).append(block)
-                # A tasklet's write is not an assignment we can reason about --
-                # it is the second one for a name the program also assigns, and
-                # the sole one for a name it does not. Either way the value is
-                # not the one an assignment recorded.
+                # The value that a tasklet writes is unknown
                 reassigned.update(connections.modified)
                 continue
             for field, value in ast.iter_fields(statement):
@@ -262,11 +216,8 @@ def foldable_scalar_names(body: list[ast.stmt]) -> set[str]:
 
 class ProgramContext:
     """
-    Mutable semantic state shared by all lowering rules.
-
-    The repository dictionaries handed to this class are the *same objects*
-    later attached to the ``ScheduleTreeRoot`` — registration is by reference,
-    with no descriptor cloning.
+    State that all lowering rules share. The schedule tree receives the containers, symbols and constants of this
+    object.
     """
 
     def __init__(
@@ -281,22 +232,12 @@ class ProgramContext:
         self.filename = filename
         self.globals = global_vars
 
-        #: Descriptor repository (attached directly to the tree root). A
-        #: NestedDict so dotted structure-member paths (``tracers.data``)
-        #: resolve through the base Structure, matching ``SDFG.arrays``.
+        #: Data descriptors by name. In a NestedDict, dotted paths (``structure.member``) refer to the members of
+        #: structures, as in ``SDFG.arrays``.
         self.containers: dict[str, data.Data] = NestedDict()
         self.symbols: dict[str, Any] = {}
-        #: Symbols whose value is only computed while the program RUNS (the
-        #: element count of a boolean-mask gather, see
-        #: ``mechanisms.advanced_indexing._resolve_symbol_from_scalar``). A
-        #: container sized by one of these is perfectly usable inside the
-        #: program and unusable at its boundary, where the caller has to
-        #: allocate before the call; :mod:`~...lowering.rules.returns` checks
-        #: this to refuse such a return with the real reason instead of letting
-        #: it fail as an unevaluatable shape at call time. Each symbol maps to
-        #: a short description of the quantity it holds ("the number of
-        #: elements ``A > 15`` selects"), which is what a diagnostic shows: the
-        #: symbol's own generated name says nothing to the reader.
+        #: Symbols whose value is only known while the program runs, with a description of the value for error messages
+        #: ("the number of elements ``A > 15`` selects"). The caller cannot allocate return values with such a size.
         self.deferred_symbols: dict[str, str] = {}
         #: Symbols of the loops and maps around the current statement, including those that call the current function.
         #: Other loops must not use the same symbols.
@@ -306,57 +247,33 @@ class ProgramContext:
         #: Compile-time constants as (descriptor, value) tuples, shared with the tree root.
         self.constants: dict[str, tuple[data.Data, Any]] = dict(constants)
 
-        #: Names among :attr:`constants` whose value inference substitutes at
-        #: every use, so generated code never mentions them. They still reach
-        #: the tree root -- a callback's namespace is built from ALL constants,
-        #: and a statement running in the interpreter may well name one -- but
-        #: carrying them into the SDFG's constant repository would emit a dead
-        #: ``constexpr`` for a ``dace.compiletime`` argument that was supposed
-        #: to fold away. Kept separate from the values because a tree produced
-        #: from an existing SDFG (``sdfg_to_tree``) has genuine scalar
-        #: constants its tasklets DO reference by name, and those must survive.
+        #: Constants that inference replaces by their value, such as ``dace.compiletime`` arguments. Callbacks may still
+        #: use them, but the SDFG does not need to define them.
         self.folded_constants: set[str] = set(constants)
 
-        #: Python callables of the callbacks preprocessing DETECTED, keyed by
-        #: the sanitized name it rewrote the call to (``LOG.append`` becomes
-        #: ``LOG_append``). Statements that end up in the interpreter reference
-        #: these names, so a callback node's execution namespace has to contain
-        #: them; they are not program globals under that name, and no other
-        #: stage can recover the callable from the name alone.
+        #: Python functions that preprocessing found, by the name that replaces them in the program (``LOG.append``
+        #: becomes ``LOG_append``). Callbacks need them to run statements that contain these names.
         self.callback_callables: dict[str, Any] = {}
 
-        #: Containers holding the result of a CALL whose return type could not
-        #: be inferred and which no annotation declared. They are ``pyobject``
-        #: like any other opaque value, but unlike a dict literal or a binding
-        #: the join merge gave up on, the user can fix them -- by annotating
-        #: the binding or hinting the callee's return type -- so a use that
-        #: needs a real type is reported against them rather than deferred to
-        #: the interpreter. See
-        #: :mod:`~dace.frontend.python.nextgen.lowering.mechanisms.opaque_values`.
+        #: Containers with the result of a call whose type is unknown. The user can declare the type, so some uses raise
+        #: an error instead of creating a callback (see
+        #: :mod:`~dace.frontend.python.nextgen.lowering.mechanisms.opaque_values`).
         self.untyped_call_results: set[str] = set()
 
         #: The types of containers with Python objects, as far as they are known: a class, or a type hint.
         self.object_types: dict[str, Any] = {}
 
-        #: Source-name binding table.
+        #: The meaning of each name in the program.
         self.bindings: dict[str, Binding] = {}
 
-        #: Compile-time Python sequence values for 'static' bindings.
+        #: Values of names with a 'static' binding.
         self.static_values: dict[str, StaticSequence] = {}
 
-        #: Compile-time Python values for 'constant' bindings (opaque
-        #: compile-time objects such as enum classes that cannot materialize
-        #: as containers).
+        #: Values of names with a 'constant' binding, which can be any Python object (e.g., an enumeration class).
         self.constant_values: dict[str, Any] = {}
 
-        #: The expression each generated temporary replaced, by temporary name.
-        #: Filled from the records canonicalization left on the AST as each
-        #: statement is lowered (see
-        #: :mod:`dace.frontend.python.nextgen.provenance`), so it always holds
-        #: the temporaries of the body being lowered. Read through
-        #: :meth:`describe_expression`, never directly: a diagnostic that names
-        #: a container would otherwise name the temporary an expression was
-        #: hoisted into rather than what the user wrote.
+        #: The expression that each temporary of the current function replaces (see
+        #: :mod:`dace.frontend.python.nextgen.provenance`). Use :meth:`describe_expression` to read it.
         self.expression_sources: dict[str, ast.AST] = {}
 
         #: Names of generated return containers, in return-value order.
@@ -364,56 +281,40 @@ class ProgramContext:
         #: Return containers whose type is not declared, so that another ``return`` can change it
         self.untyped_returns: set[str] = set()
 
-        #: Closure-array containers by source qualified name, so an external
-        #: array referenced from multiple (nested) programs maps to a single
-        #: repository container. Only a fallback for references that arrive
-        #: without a resolved object; see :meth:`register_closure_array`.
+        #: Containers of closure arrays by qualified name, for references without a known array object (see
+        #: :meth:`register_closure_array`).
         self.closure_containers: dict[str, str] = {}
 
-        #: Closure-array containers by resolved array object identity, the
-        #: authoritative key: two objects can share both the qualified name and
-        #: the mangled reference name (``self.q`` on two different objects).
+        #: Containers of closure arrays by ``id`` of the array object. Names are not unique, e.g., ``self.q`` in two
+        #: objects.
         self.closure_identities: dict[int, str] = {}
 
-        #: Prefix applied to materialized return containers (empty at top level,
-        #: set by :meth:`inline_scope` while lowering an inlined callee).
+        #: Prefix of the names of return containers, which is empty except in inlined functions.
         self.return_prefix: str = ""
 
-        #: Element type declared by the callee's ``-> dtype`` return annotation,
-        #: while lowering an inlined callee that has one (None otherwise). The
-        #: top-level program's annotation arrives through ``argtypes`` instead,
-        #: as a pre-registered ``__return`` container.
+        #: Element type from the return type annotation of the current inlined function, if any. The annotation of the
+        #: program itself is part of ``argtypes``.
         self.return_dtype: dtypes.typeclass | None = None
 
         #: Stack of function objects currently being inlined (recursion detection).
         self.inline_stack: list[Any] = []
 
-        #: Cache of resolved structure-member descriptors by dotted repository
-        #: path, so repeated accesses to the same member share one descriptor
-        #: object (member resolution clones by contract).
+        #: Descriptors of structure members by dotted path, so that all accesses to a member share one object.
         self._member_descriptors: dict[str, data.Data] = {}
 
-        #: Compile-time symbolic values of materialized scalars, keyed by
-        #: repository container name. Lets registry-call arguments (e.g.
-        #: computed symbolic shapes) pass the symbolic expression by value
-        #: instead of rejecting the data container, and lets a subset carry the
-        #: arithmetic instead of an indirection. Recorded for ANF temps (which
-        #: are written exactly once and used immediately) and for the source
-        #: names :func:`foldable_scalar_names` clears.
+        #: Compile-time symbolic values of scalars, by container name. They replace the scalar in shapes and subsets.
+        #: This includes temporaries of canonicalization and the names in :attr:`foldable_scalar_names`.
         self.symbolic_scalar_values: dict[str, Any] = {}
-        #: Source names the program may write (``assigned_source_names``); a scalar
-        #: parameter outside this set holds one value for the whole run.
+        #: Names that the current function may write (see :func:`assigned_source_names`).
         self.assigned_source_names: set[str] = set()
-        #: Source names assigned straight from a container element
-        #: (``data_sourced_scalar_names``); an index over one has nothing to fold.
+        #: Names that are assigned from a container element (see :func:`data_sourced_scalar_names`).
         self.data_sourced_scalar_names: set[str] = set()
 
         #: Names in explicit tasklets, which may refer to constants that are added to the SDFG later on
         self.tasklet_names: set[str] = set()
 
-        #: Source-level names whose compile-time value may be recorded in
-        #: :attr:`symbolic_scalar_values`, for the body currently being lowered
-        #: (see :func:`foldable_scalar_names`).
+        #: Names whose compile-time value may be recorded in :attr:`symbolic_scalar_values` (see
+        #: :func:`foldable_scalar_names`).
         self.foldable_scalar_names: set[str] = set()
 
         #: Names that refer to Python numbers (see :func:`python_number_names`).
@@ -425,9 +326,7 @@ class ProgramContext:
         #: The closure of the outermost program
         self.closure = SDFGClosure()
 
-        #: Per-parse cache of preprocessed+canonicalized callees, shared by
-        #: all call sites (including nested inline scopes, which reuse this
-        #: context object).
+        #: Preprocessed and canonicalized callees, which all calls share.
         self.parse_cache = CalleeParseCache()
 
         self._name_counter = 0
@@ -442,9 +341,7 @@ class ProgramContext:
             if isinstance(value, symbolic.symbol):
                 self.symbols.setdefault(value.name, value)
 
-    # ------------------------------------------------------------------ #
-    # Name and descriptor management
-    # ------------------------------------------------------------------ #
+    # Names and descriptors
 
     def fresh_name(self, prefix: str = "__tmp") -> str:
         """Allocate a repository-unique container or symbol name."""
@@ -456,18 +353,10 @@ class ProgramContext:
 
     def fresh_map_label(self, line: int) -> str:
         """
-        Allocate a distinct label for a map scope originating at a source line.
+        Creates a label for a map from a source line: ``map_<line>`` for the first map of a line, and
+        ``map_<line>_<index>`` for others, as one statement can create several maps.
 
-        The line alone does not identify a map: one statement can expand to
-        several map scopes (``b[:] = a * 2 + 1`` is two), and every one of them
-        then carried the same label. Labels need not be unique, but identical
-        ones make a dump unreadable and leave no way -- for a test or a person
-        -- to say which map is meant. So the first map on a line keeps the bare
-        ``map_<line>`` and each further one gets a counting suffix, the same
-        idiom SSA-split containers already use (``pc_0``, ``pc_1``).
-
-        :param line: Source line the map originates at.
-        :return: The label to give the map node.
+        :param line: The line of the statement.
         """
         base = f"map_{line}"
         index = self._map_label_counters.get(base)
@@ -479,26 +368,18 @@ class ProgramContext:
 
     def describe_expression(self, value: ast.AST | str) -> str:
         """
-        Render an expression node (or a container name) as the source text the
-        user wrote, resolving the temporaries canonicalization hoisted it into.
+        Returns the source code of an expression or container as written by the user, i.e., without generated
+        temporaries. Error messages should use this method.
 
-        Every diagnostic that names an expression should go through this rather
-        than unparsing the canonical node directly: after A-normal form that
-        node is often a generated name (``__anf1``), which no reader can trace
-        back to ``A[A > 15]``. Falls back to the plain unparse when nothing was
-        recorded, so it is always safe to call in an error path.
-
-        :param value: An expression node, or the name of a container.
-        :return: Single-line source text describing the expression.
+        :param value: An expression, or the name of a container.
         """
         return provenance.describe_expression(value, self.expression_sources)
 
     def add_container(self, name: str, descriptor: data.Data, transient: bool = True) -> str:
         """
-        Register a descriptor in the repository, uniquifying the name if
-        necessary. The descriptor object is stored as-is (no cloning).
+        Adds a descriptor to the repository, without copying it. The name changes if it already exists.
 
-        :return: The actual repository name used.
+        :return: The name in the repository.
         """
         descriptor.transient = transient
         _settle_optional(descriptor)
@@ -512,18 +393,9 @@ class ProgramContext:
 
     def retype_container(self, name: str, descriptor: data.Data) -> None:
         """
-        Replace an existing container's descriptor in place, keeping the name,
-        every binding to it, and its ``transient`` flag.
-
-        Used for a method that changes what its receiver is (``x.requires_grad_()``
-        turns ``x`` into a :class:`~dace.data.ml.ParameterArray`).
-
-        The ``transient`` flag is deliberately taken from the container that is
-        already registered rather than from the new descriptor: whether a
-        container is program-visible storage or a temporary is the frontend's
-        own bookkeeping — an argument that gains a gradient is still an
-        argument — and the classic frontend's in-place conversion
-        (``ParameterArray.make_parameter``) leaves it alone for the same reason.
+        Replaces the descriptor of a container that changes its type (``x.requires_grad_()`` turns ``x`` into a
+        :class:`~dace.data.ml.ParameterArray`). The name, its bindings, and the ``transient`` property do not change, so
+        an argument is still an argument.
         """
         existing = self.containers[name]
         descriptor.transient = existing.transient
@@ -533,10 +405,10 @@ class ProgramContext:
             self.symbols.setdefault(free_symbol.name, free_symbol)
 
     def bind(self, source_name: str, container_name: str, declared: bool = False) -> None:
-        """Bind (or rebind) a source-level name to a repository container.
+        """
+        Makes a name refer to a container.
 
-        :param declared: Set when a type annotation fixes the descriptor of the
-                         bound container (see :class:`Binding`).
+        :param declared: Whether a type annotation declares the type of the container (see :class:`Binding`).
         """
         existing = self.bindings.get(source_name)
         version = existing.version + 1 if existing is not None else 0
@@ -548,16 +420,12 @@ class ProgramContext:
         self, source_name: str, dtype: dtypes.typeclass = dtypes.int64, symbol_name: str | None = None
     ) -> symbolic.symbol:
         """
-        Bind a source-level name as a typed symbol (e.g., a loop index).
+        Makes a name refer to a new symbol (e.g., for a loop index).
 
-        :param symbol_name: The repository name of the symbol, when it has to
-            differ from the source name -- a loop variable that shadows an
-            existing CONTAINER of the same name needs its own (an SDFG rejects
-            a symbol and a data descriptor sharing a name). Every consumer
-            reaches the symbol through this binding, so the indirection is
-            invisible: :meth:`defined_view` hands the memlet parser the symbol
-            OBJECT under the source name, and ``resolve_symbol_names`` rewrites
-            emitted code to the symbol's own name.
+        :param source_name: The name in the program.
+        :param dtype: The type of the symbol.
+        :param symbol_name: The name of the symbol, if it differs. An SDFG cannot contain a symbol and a container with
+            the same name.
         """
         symbol_value = symbolic.symbol(symbol_name or source_name, dtype)
         self.symbols[symbol_value.name] = symbol_value
@@ -576,8 +444,7 @@ class ProgramContext:
         self.static_values[source_name] = value
 
     def bind_constant(self, source_name: str, value: Any) -> None:
-        """Bind a source-level name to an arbitrary compile-time Python value
-        (no container is materialized)."""
+        """Makes a name refer to a compile-time Python value, without a container."""
         existing = self.bindings.get(source_name)
         version = existing.version + 1 if existing is not None else 0
         self.bindings[source_name] = Binding(kind="constant", version=version)
@@ -607,39 +474,21 @@ class ProgramContext:
         self, name: str, qualified_name: str, descriptor: data.Data, identity: int | None = None
     ) -> str:
         """
-        Register an external (closure) array so every reference to the same
-        external array — including from inlined callees — shares one repository
+        Adds an external array that a program or inlined function uses. All references to the same array share a
         container.
 
-        References are deduplicated by ``identity``: the ``id()`` of the array
-        object preprocessing resolved, taken from the closure's own
-        ``array_mapping``. Neither of the two names is a reliable substitute.
-        Two different objects reached through the same field expression share
-        the qualified name (``self.q`` in both ``ObjA`` and ``ObjB``) and, once
-        inlined, also share the mangled reference name ``__g_self_q``, so
-        name-based deduplication collapses them onto one container and the
-        callee silently reads the caller's array (``test_nested_objects``,
-        ``preparse_test::test_nested_objects_same_name``). Conversely, the same
-        array reaches nested closures under names that need not match at all.
-        Qualified names are still the fallback for references that arrive
-        without a resolved object.
+        Arrays are identified by the array object, because names are not reliable: ``self.q`` can refer to different
+        arrays in two objects, and nested functions can use different names for the same array. References without a
+        known object use the qualified name instead.
 
-        Preprocessing injects top-level closure arrays into the argument
-        types, so the container may already exist under this exact
-        descriptor; in that case it is adopted rather than re-registered.
+        The container is not transient, unless ``__descriptor__`` of the object returns a transient descriptor for an
+        array that only the program uses.
 
-        A closure array is normally non-transient: it is storage the caller owns
-        and passes in. An object may nevertheless declare its field transient
-        through ``__descriptor__``, meaning the array is the program's own
-        scratch space and must not become a program argument, so the
-        descriptor's own flag is honoured rather than overwritten.
-
-        :param name: The mangled reference name the preprocessed AST uses.
-        :param qualified_name: The Python expression the array was resolved
-                               from, e.g. ``self.q``.
-        :param descriptor: The array's data descriptor.
-        :param identity: ``id()`` of the resolved array object, if known.
-        :return: The repository container name.
+        :param name: The name in the preprocessed AST.
+        :param qualified_name: The Python expression of the array, e.g. ``self.q``.
+        :param descriptor: The data descriptor of the array.
+        :param identity: The ``id()`` of the array object, if it is known.
+        :return: The name of the container.
         """
         transient = bool(getattr(descriptor, "transient", False))
 
@@ -651,9 +500,7 @@ class ProgramContext:
         if self.containers.get(name) is descriptor:
             actual_name = name
         elif identity is None and name in self.closure_containers.values():
-            # The same external array reaches nested closures under different
-            # qualified names; the mangled reference name encodes the source
-            # expression and is stable across closures.
+            # Without a known object, the name in the AST identifies the array, as qualified names can differ
             actual_name = name
         else:
             actual_name = self.add_container(name, descriptor, transient=transient)
@@ -665,18 +512,15 @@ class ProgramContext:
 
     def add_constant_container(self, name: str, descriptor: data.Data, value: Any) -> str:
         """
-        Register a compile-time constant with an accompanying (transient)
-        container descriptor, for materialized static values.
+        Adds a compile-time constant and its container.
 
-        :return: The actual repository name used.
+        :return: The name in the repository.
         """
         actual_name = self.add_container(name, descriptor, transient=True)
         self.constants[actual_name] = (descriptor, value)
         return actual_name
 
-    # ------------------------------------------------------------------ #
-    # Branch-scoped binding state
-    # ------------------------------------------------------------------ #
+    # Meaning of names in branches
 
     def snapshot(self) -> BindingSnapshot:
         """Capture the current binding state (shallow copies)."""
@@ -687,15 +531,12 @@ class ProgramContext:
         )
 
     def restore(self, saved: BindingSnapshot) -> None:
-        """Restore a previously captured binding state. The snapshot itself
-        stays intact, so it can be restored multiple times."""
+        """Restores a snapshot, which can be used several times."""
         self.bindings = dict(saved.bindings)
         self.static_values = dict(saved.static_values)
         self.constant_values = dict(saved.constant_values)
 
-    # ------------------------------------------------------------------ #
-    # Nested-program inlining support
-    # ------------------------------------------------------------------ #
+    # Inlined functions
 
     @contextmanager
     def inline_scope(
@@ -708,23 +549,16 @@ class ProgramContext:
         body: list[ast.stmt] | None = None,
     ) -> Iterator[list[str]]:
         """
-        Establish a fresh binding scope for lowering an inlined callee into
-        the shared repository. Saves and restores the caller's bindings,
-        static values, globals, and return handling; seeds the callee's
-        parameter bindings; and tracks the inline stack for recursion
-        detection.
+        Replaces the names and other state of the caller by those of an inlined function, until the context manager
+        exits.
 
-        :param function: The callee function object (for recursion detection).
-        :param parameter_bindings: Mapping from callee parameter names to
-                                   repository container names.
-        :param callee_globals: The callee's resolved global variables.
-        :param return_prefix: Prefix for materialized callee return containers.
-        :param return_dtype: Element type declared by the callee's return
-                             annotation, if it has one.
-        :param body: The callee's canonical body, analyzed for the names whose
-                     compile-time value may be recorded.
-        :yield: The callee's ``return_names`` list, populated as return
-                statements are lowered (read it before the scope exits).
+        :param function: The Python function, for the detection of recursion.
+        :param parameter_bindings: The container of each parameter.
+        :param callee_globals: The global variables of the function.
+        :param return_prefix: The prefix for the names of return containers.
+        :param return_dtype: The element type in the return type annotation, if any.
+        :param body: The canonical body of the function. :yield: The names of the return containers. The list is filled
+            while the body is lowered.
         """
         saved = (
             self.bindings,
@@ -741,10 +575,7 @@ class ProgramContext:
             self.data_sourced_scalar_names,
         )
         self.inline_stack.append(function)
-        # A callee was canonicalized by its own pipeline run, whose temporary
-        # names restart from zero: the caller's map would answer a callee's
-        # ``__anf0`` with the caller's unrelated expression. The callee refills
-        # it from its own body as that body is lowered.
+        # The names of temporaries are only unique within a function
         self.expression_sources = {}
         self.bindings = {
             name: Binding(kind="container", container=container) for name, container in parameter_bindings.items()
@@ -797,22 +628,15 @@ class ProgramContext:
 
     def member_access_of(self, source_name: str, member: str) -> tuple[str, data.Data] | None:
         """
-        Resolve a structure member access (``source_name.member``) when the
-        source name is bound to a container with members (a
-        :class:`~dace.data.Structure`).
+        Resolves the member of a structure (``source_name.member``).
 
-        :return: A 2-tuple of (dotted repository data path, member descriptor),
-                 or None if the name is not bound to a structure or the member
-                 does not exist. The member descriptor is cached per path so
-                 repeated accesses share one object.
+        :return: A tuple of the dotted path and the descriptor of the member, or None if it does not exist. The
+            descriptor is the same object for every access.
         """
         binding = self.bindings.get(source_name)
         if binding is None or binding.kind != "container":
             return None
-        # NOTE: binding.container may itself be a dotted structure-member path
-        # (a name aliased to a nested structure member); NestedDict.get() does
-        # not resolve dotted keys (only __getitem__/__contains__ do), so use
-        # 'in'/'[]' here rather than dict.get().
+        # The container can be a dotted path, which ``NestedDict.get`` does not support
         if binding.container not in self.containers:
             return None
         base_descriptor = self.containers[binding.container]
@@ -828,9 +652,9 @@ class ProgramContext:
 
     def container_of(self, source_name: str, node: ast.AST | None = None) -> str:
         """
-        Return the repository container name a source-level name refers to.
+        Returns the name of the container that a name refers to.
 
-        :raises FrontendError: If the name is not bound to a container.
+        :raises FrontendError: If the name does not refer to a container.
         """
         binding = self.bindings.get(source_name)
         if binding is None or binding.kind != "container" or binding.container not in self.containers:
@@ -839,11 +663,8 @@ class ProgramContext:
 
     def defined_view(self) -> dict[str, Any]:
         """
-        A flat name-to-value view of everything visible for expression parsing:
-        container descriptors under their *source* names, symbols, and
-        symbolic globals. Structure members appear under their dotted source
-        names (``tracers.data``) so the shared memlet parser can parse member
-        subscripts. Used by the shared memlet parser.
+        Returns the meaning of all names for the memlet parser: descriptors, symbols, and symbolic values. Members of
+        structures have dotted names (``structure.member``).
         """
         result: dict[str, Any] = {}
         for source_name, binding in self.bindings.items():
@@ -856,9 +677,8 @@ class ProgramContext:
                         member = self.member_access_of(source_name, member_name)
                         if member is not None:
                             result[f"{source_name}.{member_name}"] = member[1]
-        # Names bound to a compile-time SYMBOLIC value (an index hoisted out of
-        # a subscript, see ``rules.assign._bind_index_symbol``) resolve to the
-        # expression itself.
+        # Names with a compile-time symbolic value (see ``rules.assign._bind_index_symbol``) become the expression
+        # itself
         result.update(
             {
                 source_name: value

@@ -1,12 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Lowering rules for canonical control flow: ``if``/``elif``/``else``,
-``while``, range loops, ``dace.map`` loops, ``break``/``continue``/``pass``.
-
-Loops and maps are emitted with *real* :class:`~dace.sdfg.state.LoopRegion`
-and :class:`~dace.sdfg.nodes.MapEntry` objects (not stringly-typed frontend
-metadata), so memlet propagation and downstream analysis behave identically
-for frontend-produced and SDFG-derived schedule trees.
+Lowering rules for canonical control flow: ``if``, ``while`` and ``for`` statements, ``dace.map`` loops, ``break``,
+``continue``, ``pass``, and named regions.
 """
 
 import ast
@@ -46,11 +41,9 @@ from dace.sdfg.type_inference import infer_iteration_symbol_type
 @rule(ast.If)
 def lower_if(statement: ast.If, state: LoweringState) -> None:
     """
-    Lower an if/elif/else chain with branch-scoped bindings: each branch is
-    lowered from the pre-chain binding state, and the branch-end states are
-    merged at the join (see :mod:`~...semantics.joins`). If the join cannot be
-    merged soundly, the whole chain is rolled back and re-lowered as a single
-    Python callback.
+    Lowers a chain of ``if``/``elif``/``else`` branches. Each branch starts with the meaning of names before the chain,
+    and the results are merged afterwards (see :mod:`~dace.frontend.python.nextgen.semantics.joins`). If this is not
+    possible, the whole chain becomes a callback.
     """
 
     condition = _lower_condition(statement, state)
@@ -77,10 +70,10 @@ def _lower_if_chain(
     statement: ast.If, condition: ast.expr, before: BindingSnapshot, state: LoweringState
 ) -> tuple[list[tn.ScheduleTreeScope | None], list[BindingSnapshot]]:
     """
-    Emit the scopes of an if/elif/else chain, lowering every branch from the
-    ``before`` binding state, and collect (scope, end-state) per path. A chain
-    without ``else`` contributes an implicit fall-through path (scope None,
-    end state ``before``).
+    Emits the scopes of a chain of branches.
+
+    :return: The scope of each branch, and the meaning of names at its end. A missing ``else`` branch is represented by
+        None and ``before``.
     """
     branch_scopes: list[tn.ScheduleTreeScope | None] = []
     branch_ends: list[BindingSnapshot] = []
@@ -181,22 +174,14 @@ def _is_process_grid(node: ast.expr, state: LoweringState) -> bool:
 
 def _fold_process_grid_validity(node: ast.expr, state: LoweringState) -> ast.expr:
     """
-    Settle ``pgrid != MPI.COMM_NULL`` for a process grid the program created.
+    Replaces comparisons of a process grid with ``MPI.COMM_NULL`` by the result for a valid grid.
 
-    ``Create_cart`` hands back a HANDLE to a process-grid descriptor, not data:
-    a rank the grid left out has no value to read back, and the descriptor's
-    shape is the grid's, not a subset to index -- so treating the comparison as
-    a data read subscripts the handle and prints ``MPI.COMM_NULL`` straight into
-    the generated C++.
+    A process grid is not data that generated code can compare. The branch therefore also runs on ranks outside of the
+    grid, where the code for distributed arrays does nothing, as it checks ``<grid>_valid`` itself.
 
-    The question it asks -- "is this grid valid on this rank" -- is answered in
-    the generated code instead: every MPI node guards itself with
-    ``{pgrid}_valid``, so the branch is entered unconditionally and does nothing
-    on a rank outside the grid.
-
-    :param node: The condition expression, in canonical form.
-    :param state: The lowering state to resolve names with.
-    :return: A copy of the expression with such comparisons folded.
+    :param node: The canonical condition.
+    :param state: The lowering state.
+    :return: The converted copy of the condition.
     """
 
     class _Folder(ast.NodeTransformer):
@@ -220,12 +205,8 @@ def lower_while(statement: ast.While, state: LoweringState) -> None:
 @rule(ast.For)
 def lower_for(statement: ast.For, state: LoweringState) -> None:
     if cpa.is_range_iterator(statement.iter, state.context.globals):
-        # The iteration variable is the loop's OWN binding, not a carried one:
-        # a sequential loop rebinds it to its symbol, and Python leaves that
-        # value visible afterwards (``i = -1; for i in range(N): ...; if i >
-        # 10``). A dace.map's parameter gets no such exemption -- it is scoped
-        # to the map body, so a name that outlives the scope really would need
-        # a merge.
+        # The loop variable keeps its value after a loop, and is assigned in every iteration. The parameters of a map do
+        # not exist after the map, so they are not included below.
         _lower_loop(statement, lambda s: _lower_range_loop(statement, s), state, {statement.target.id})
     elif cpa.is_dace_map_iterator(statement.iter, state.context.globals):
         _lower_loop(statement, lambda s: _lower_map_loop(statement, s), state, set())
@@ -282,12 +263,8 @@ def _lower_while_loop(statement: ast.While, state: LoweringState) -> None:
 
 def _lower_range_loop(statement: ast.For, state: LoweringState) -> None:
     source_name = statement.target.id
-    # Canonicalization hoists a compound range argument (``range(2 * N)`` becomes
-    # ``__anf0 = 2 * N; range(__anf0)``), so fold such temporaries back to their
-    # symbolic value before the bound is unparsed -- otherwise the loop condition
-    # names a container, and every analysis that reads the bound (work/depth,
-    # scalar promotion) sees an opaque free symbol instead of ``2 * N``. A bound
-    # the program computes at run time does not fold and keeps its data read.
+    # Use the value of temporaries (``__anf0 = 2 * N`` for ``range(2 * N)``), so that analyses can read the bounds.
+    # Otherwise, the condition would refer to a container.
     start, stop, step = (
         astutils.unparse(resolve_symbol_names(_fold_symbolic_temporaries(argument, state), state))
         for argument in statement.iter.args
@@ -318,8 +295,8 @@ def _lower_range_loop(statement: ast.For, state: LoweringState) -> None:
 
 def _iteration_symbol(name: str, state: LoweringState) -> str:
     """
-    The symbol of a loop or map with the given variable name. It is different if a container has the same name (``i =
-    1`` before the loop), which SDFGs do not support, or an enclosing loop, whose value would change.
+    Returns the symbol for the variable of a loop. It has another name if a container has the same name (``i = 1``
+    before the loop), which SDFGs do not support, or an enclosing loop, whose value would change.
     """
     if name in state.context.containers or name in state.context.active_symbols:
         return state.context.fresh_name(f"{name}_")
@@ -364,12 +341,7 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
     for param, name, (begin, end, _) in zip(params, map_symbols, ranges):
         dtype = infer_iteration_symbol_type(begin, end, symbols=known_types)
         state.context.bind_symbol(param, dtype, symbol_name=name)
-    # Dynamic-range inputs (data-dependent bounds) are emitted as siblings
-    # immediately preceding the map scope, matching how SDFG-derived schedule
-    # trees place them (see sdfg_to_tree.py) rather than as children inside
-    # the scope: the scope emitter appends the scope node itself to the
-    # *current* (enclosing) scope before entering it, so emitting these first
-    # places them right before the map.
+    # These nodes belong directly before the map, as in schedule trees that are created from SDFGs
     for dynamic_input in dynamic_inputs:
         state.emitter.emit(dynamic_input)
     map_ = nodes.Map(state.context.fresh_map_label(statement.lineno), map_symbols, subsets.Range(ranges))
@@ -378,12 +350,7 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
     map_node = nodes.MapEntry(map_)
     with state.emitter.scope(tn.MapScope(node=map_node, children=[])), _active_symbols(map_symbols, state):
         loop_carried.lower_loop_body(statement.body, state)
-    # A map parameter is scoped to the map: it exists as a symbol only inside
-    # the scope. Leaving the binding in place made the name look loop-carried
-    # to a LATER scope that reuses it (``for i in dace.map[...]`` twice, the
-    # second body assigning ``i = 1``), which rolled that whole scope back to a
-    # callback. Restoring what the name meant before the map also un-shadows
-    # any outer binding it hid.
+    # Parameters only exist in the map, so the names have their previous meaning again
     for param, previous in shadowed.items():
         if previous is None:
             state.context.bindings.pop(param, None)
@@ -394,23 +361,20 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
 def _parse_map_ranges(
     rng: ast.expr, location: ast.expr, state: LoweringState, dynamic_inputs: list[tn.DynScopeCopyNode]
 ) -> list[tuple]:
-    """Parse the range of a ``dace.map[start:stop:step, ...]`` generator into inclusive-end symbolic ranges.
+    """
+    Converts the ranges of a ``dace.map[start:stop:step, ...]`` expression to symbolic ranges, which include their end.
 
-    :param rng: The generator's range, still an AST: evaluating the header
-                (see :mod:`~dace.frontend.python.iterators`) leaves
-                subscript indices unevaluated, precisely so that the symbolic
-                and data-dependent bounds below survive to here.
-    :param location: The header node, for error reporting.
-    :param dynamic_inputs: Collects a :class:`~dace.sdfg.analysis.schedule_tree.treenodes.DynScopeCopyNode`
-                           for every data-dependent bound encountered (see :func:`_dynamic_bound`).
+    :param rng: The AST of the ranges.
+    :param location: The map expression, for error messages.
+    :param dynamic_inputs: The list to which nodes for bounds that are read from data are added (see
+        :func:`_dynamic_bound`).
     """
     dimensions = rng.elts if isinstance(rng, ast.Tuple) else [rng]
     ranges = []
     for dimension in dimensions:
         if not isinstance(dimension, ast.Slice):
-            # A non-slice dimension (``dace.map[10]``) is an index, which the
-            # classic frontend reads as the single-iteration range ``10:10:1``
-            # (see ``newast.ProgramVisitor._parse_index_as_range``).
+            # An index (``dace.map[10]``) is a range with one iteration, as in
+            # ``newast.ProgramVisitor._parse_index_as_range``
             index = _bound(dimension, None, state, dynamic_inputs)
             ranges.append((index, index, 1))
             continue
@@ -425,32 +389,19 @@ def _parse_map_ranges(
 
 def _bound(node, default, state: LoweringState, dynamic_inputs: list[tn.DynScopeCopyNode]):
     """
-    Resolve a single ``dace.map`` range bound to a symbolic expression.
-
-    A bound that reads a data container — a scalar name, a scalar structure
-    member, or a scalar array element like ``A_row[i]`` (index expressions
-    are canonical in place, not hoisted) — becomes a fresh dynamic-map-range
-    symbol fed by a :class:`DynScopeCopyNode`: see :func:`_dynamic_bound`.
-    Purely symbolic expressions (``i + 1``) resolve symbolically. Compound
-    expressions that mix data reads with arithmetic (``tmp + 1``) have each
-    read promoted first, by :func:`_promote_bound_reads`.
+    Converts a bound of a ``dace.map`` range to a symbolic expression. Each value that is read from data (``A_row[i]``,
+    or ``tmp`` in ``tmp + 1``) becomes a new symbol (see :func:`_dynamic_bound`).
     """
     if node is None:
         return default
-    # ``A.shape[0]`` as a bound is a compile-time value, not a data read: fold
-    # it before anything resolves ``A.shape`` as the container ``A``.
+    # Sizes such as ``A.shape[0]`` are compile-time values, but would be lowered as reads of ``A``
     node = static_values.fold_descriptor_properties(node, state)
     if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
-        # An ANF temporary that HOLDS a compile-time value (``__anf0 =
-        # ceiling(N / 32)``) is a symbolic bound, not a data-dependent one:
-        # its materialized scalar is an artifact of hoisting the expression
-        # out of the header, and reading it back at runtime would turn a
-        # static range into a dynamic one.
+        # Temporaries with a compile-time value (``__anf0 = ceiling(N / 32)``) do not have to be read while the program
+        # runs
         inferred = state.inference.infer(node)
         if inferred.kind == "symbolic":
             return inferred.value
-        # May raise UnsupportedFeatureError (e.g. a data-dependent index
-        # inside the bound itself), falling the whole loop back to a callback.
         access = resolve_access(node, state)
         if access is not None:
             return _dynamic_bound(node, access, state, dynamic_inputs)
@@ -460,8 +411,7 @@ def _bound(node, default, state: LoweringState, dynamic_inputs: list[tn.DynScope
     try:
         return symbolic_expression(node)
     except Exception:
-        # Not symbolizable (e.g. references a value only the interpreter
-        # knows); the loop falls back to a callback.
+        # For example, a value that only the interpreter knows
         raise state.context.unsupported(
             f'Cannot parse loop bound "{astutils.unparse(node)}" symbolically', node, "dynamic-bound"
         )
@@ -469,21 +419,11 @@ def _bound(node, default, state: LoweringState, dynamic_inputs: list[tn.DynScope
 
 def _fold_symbolic_temporaries(node: ast.expr, state: LoweringState, keep_fractions: bool = False) -> ast.expr:
     """
-    Replace every name INSIDE a compound ``dace.map`` bound that stands for a
-    compile-time symbolic value with that value.
+    Replaces names with a compile-time symbolic or integer value in the bounds of a loop or map, or in a condition, by
+    this value.
 
-    :func:`_bound` already does this for a bound that *is* such a name. But
-    canonicalization also hoists PARTS of a bound: ``dace.map[0:M * N * K]``
-    becomes ``__anf0 = M * N`` followed by the range ``0:2 * __anf0``, and there
-    the temporary sits inside a ``BinOp``. Nothing then substitutes it, so
-    :func:`~dace.symbolic.pystr_to_symbolic` turns ``__anf0`` into a free symbol
-    that no container and no symbol declares. It survives into the finished
-    SDFG, where ``SDFG.arglist`` looks it up in ``symbols`` and raises
-    ``KeyError: '__anf0'``.
-
-    A name that resolves to data is left alone -- :func:`_promote_bound_reads`
-    runs next and turns it into a dynamic-map-range symbol, which is the correct
-    treatment for a bound the program computes at run time.
+    Canonicalization stores parts of expressions in temporaries: ``dace.map[0:2 * M * N]`` can become ``__anf0 = 2 * M``
+    and ``0:__anf0 * N``, where ``__anf0`` is not a symbol. Names that refer to other data do not change.
 
     :param keep_fractions: If True, keeps the names of values such as ``i / 4``, as generated code divides integers.
     """
@@ -500,20 +440,15 @@ def _fold_symbolic_temporaries(node: ast.expr, state: LoweringState, keep_fracti
             value = inferred.value
             if keep_fractions and is_fractional(value):
                 return name_node
-            # A bound is a symbolic expression or an integer. A bool is neither
-            # (Python makes it an integer, but nothing that reads a bound wants
-            # ``True``), and a float would silently change the iteration space.
+            # Boolean and floating-point values are not valid as bounds
             if not symbolic.issymbolic(value):
                 if not isinstance(value, numbers.Integral) or isinstance(value, (bool, numpy.bool_)):
                     return name_node
             try:
-                # ``symstr``, not ``str``: sympy prints ``S1 // 2`` as its own
-                # ``__int_floor(S1, 2)``, which is not Python surface syntax and
-                # reaches the generated loop header verbatim.
+                # ``str`` would print functions that are not valid Python, such as ``__int_floor(S1, 2)`` for
+                # ``S1 // 2``
                 return ast.parse(symbolic.symstr(value), mode="eval").body
             except SyntaxError:
-                # A value with no Python surface syntax: leave the name for the
-                # ordinary paths to resolve or reject.
                 return name_node
 
     return ast.fix_missing_locations(_Folder().visit(result))
@@ -521,17 +456,8 @@ def _fold_symbolic_temporaries(node: ast.expr, state: LoweringState, keep_fracti
 
 def _promote_bound_reads(node: ast.expr, state: LoweringState, dynamic_inputs: list[tn.DynScopeCopyNode]) -> ast.expr:
     """
-    Replace every data read inside a compound ``dace.map`` bound (``tmp + 1``,
-    ``A_row[i] * 2``) with the dynamic-map-range symbol carrying its value.
-
-    Without this the read survives into
-    :func:`~dace.symbolic.pystr_to_symbolic`, which turns any identifier into a
-    free symbol -- including a container's name, which nothing declares. The
-    range then generated a loop over an undeclared variable, and the C++
-    compiler was the first thing to notice.
-
-    Reads that resolve to the same element share one symbol and one copy, so a
-    bound like ``tmp:tmp + 1`` reads ``tmp`` once.
+    Replaces every data read in a compound ``dace.map`` bound (``tmp + 1``, ``A_row[i] * 2``) by a symbol with its
+    value. The symbolic expression would otherwise contain the names of containers, which are not defined as symbols.
     """
 
     class _Promoter(ast.NodeTransformer):
@@ -545,8 +471,7 @@ def _promote_bound_reads(node: ast.expr, state: LoweringState, dynamic_inputs: l
             return self._promote(node)
 
         def _promote(self, node: ast.expr) -> ast.expr:
-            # Left whole, deliberately: a data read is promoted as one access,
-            # never by descending into the index expression of a subscript.
+            # A subscript is one read, so its index is not visited
             if state.inference.infer(node).kind == "symbolic":
                 return node
             try:
@@ -565,15 +490,11 @@ def _dynamic_bound(
     node: ast.expr, access: DataAccess, state: LoweringState, dynamic_inputs: list[tn.DynScopeCopyNode]
 ) -> symbolic.symbol:
     """
-    Turn a data-dependent ``dace.map`` bound (a scalar integer data access —
-    a scalar container or a single array element like ``A_row[i]``) into a
-    fresh symbol fed by a dynamic map-range input, recording a
-    :class:`~dace.sdfg.analysis.schedule_tree.treenodes.DynScopeCopyNode`
-    for the caller to emit right before the map scope.
+    Creates a symbol for a ``dace.map`` bound that is read from data (an integer scalar, or an element such as
+    ``A_row[i]``), and the node that copies the value to it before the map.
 
-    :raises UnsupportedFeatureError: If the access is not a single integer
-        element (e.g. a whole array, a sub-range, or a floating-point
-        scalar) -- those forms are not supported as dynamic map-range inputs.
+    :param dynamic_inputs: The list to which the node is added. The caller emits it.
+    :raises UnsupportedFeatureError: If the access is not a single integer.
     """
     if not access.is_scalar_access or access.descriptor.dtype not in dtypes.INTEGER_TYPES:
         raise state.context.unsupported(
@@ -583,14 +504,12 @@ def _dynamic_bound(
             "dynamic-bound",
         )
     memlet = Memlet(data=access.container, subset=access.subset)
-    # The same element read twice in one map header (``tmp:tmp + 1``) is one
-    # value: reuse the symbol rather than copying it in again.
+    # Bounds that read the same element (``tmp:tmp + 1``) share a symbol
     for existing in dynamic_inputs:
         if existing.memlet.data == memlet.data and existing.memlet.subset == memlet.subset:
             return symbolic.symbol(existing.target, access.descriptor.dtype)
     symbol_name = state.context.fresh_name("__dyn")
-    # A repository-only symbol: registered directly in the symbol table (which
-    # *is* the tree root's symbol table), without a source-level name binding.
+    # The symbol has no name in the program
     state.context.symbols[symbol_name] = symbolic.symbol(symbol_name, access.descriptor.dtype)
     dynamic_inputs.append(tn.DynScopeCopyNode(target=symbol_name, memlet=memlet))
     return symbolic.symbol(symbol_name, access.descriptor.dtype)
@@ -605,15 +524,8 @@ def _known_types(state: LoweringState) -> dict[str, dtypes.typeclass]:
 
 def _reject_in_dataflow_scope(keyword: str, statement: ast.stmt, state: LoweringState) -> None:
     """
-    Refuse ``break``/``continue`` whose nearest enclosing scope is a dataflow
-    scope (``dace.map``, ``dace.consume``) rather than a loop.
-
-    A map's iterations are independent and may run in any order or in
-    parallel, so there is no "rest of the loop" to abandon. Emitted anyway,
-    the node had no loop to bind to and was simply dropped: the map ran its
-    full range, and every iteration the guard was meant to skip executed. That
-    silently computes the wrong answer whenever the writes stay in bounds --
-    the stable frontend rejects the same program.
+    Raises an error for ``break`` and ``continue`` directly in a map or consume scope, whose iterations are independent
+    and may run in parallel.
     """
     scope = state.emitter.current_scope
     while scope is not None:
@@ -650,14 +562,6 @@ def lower_pass(statement: ast.Pass, state: LoweringState) -> None:
 
 @rule(cpa.NamedRegionStmt)
 def lower_named_region(statement: cpa.NamedRegionStmt, state: LoweringState) -> None:
-    """
-    Lower ``with dace.named("label"):`` to a
-    :class:`~...treenodes.NamedRegionScope`.
-
-    The label groups statements without changing what they mean, so the body
-    lowers into the scope exactly as it would outside one -- no binding scope
-    of its own (Python's ``with`` introduces none either), and names assigned
-    inside stay visible after it.
-    """
+    """Lowers ``with dace.named("label"):`` to a named scope. Names that are assigned in it stay visible afterwards."""
     with state.emitter.scope(tn.NamedRegionScope(label=statement.label, children=[])):
         state.lower_body(statement.body)

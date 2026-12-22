@@ -67,10 +67,8 @@ def _assign(target_name: str, value: ast.expr, template: ast.AST) -> ast.Assign:
 
 def _is_python_callback_callee(callee: ast.expr, global_vars: dict) -> bool:
     """
-    Whether a call target resolves to a plain Python function, which becomes an interpreter callback.
-
-    Such a call returns an opaque object, so that its result cannot be unpacked by index like that of a NumPy function
-    or a ``@dace.program``.
+    Whether a call target is a plain Python function, which becomes a callback. Its result is an opaque object that
+    cannot be unpacked by index.
     """
     import types
 
@@ -189,10 +187,9 @@ class RecognizeExplicitDataflow(_BodyTransformer):
         self, function: ast.FunctionDef, decorator: ast.expr
     ) -> tuple[list[str], list[ast.expr]] | None:
         """
-        Extracts the parameter names and range slices of a ``@dace.map`` or ``@dace.mapscope`` function, which are
-        either arguments of the decorator (``@dace.map(_[0:N, 0:M])``) or annotations (``def f(i: _[0:N], j: _[0:M])``).
-
-        :return: The names and slices, or None if their numbers do not match.
+        Returns the parameter names and ranges of a ``@dace.map`` or ``@dace.mapscope`` function, which are given in the
+        decorator (``@dace.map(_[0:N, 0:M])``) or as annotations (``def f(i: _[0:N], j: _[0:M])``), or None if they do
+        not match.
         """
         dimension_slices: list[ast.expr] = []
         if isinstance(decorator, ast.Call) and decorator.args:
@@ -256,10 +253,9 @@ class RecognizeExplicitDataflow(_BodyTransformer):
 
     def _desugar_consume_function(self, function: ast.FunctionDef, decorator: ast.expr, scope_body: bool) -> ast.stmt:
         """
-        Turns a ``@dace.consume`` or ``@dace.consumescope`` function into an :class:`ExplicitConsume` marker.
-
-        The decorator needs at least a stream and the number of processing elements, and the function takes the element
-        and the index of the processing element. Malformed forms do not change.
+        Turns a ``@dace.consume`` or ``@dace.consumescope`` function into an :class:`ExplicitConsume` marker, if the
+        decorator has at least two arguments (stream and number of processing elements) and the function has two
+        parameters.
         """
         if not isinstance(decorator, ast.Call) or len(decorator.args) < 2 or len(function.args.args) != 2:
             return function
@@ -283,10 +279,10 @@ class RecognizeExplicitDataflow(_BodyTransformer):
 
 def _refers_to(node: ast.expr, qualified_name: str, global_vars: dict) -> bool:
     """
-    Checks whether an expression resolves to a DaCe built-in (e.g., ``dace.tasklet``) instead of only having its name.
+    Whether an expression refers to a DaCe built-in (e.g., ``dace.tasklet``), as opposed to an object with the same
+    name.
 
-    ``dace.mapscope`` and ``dace.consumescope`` are not attributes of the module and only exist as syntax. For those,
-    the expression has to be an attribute of the ``dace`` module.
+    ``dace.mapscope`` and ``dace.consumescope`` only exist as syntax, so they must be written as attributes of ``dace``.
     """
     import dace  # Avoid import loop
 
@@ -336,9 +332,8 @@ class InlineLambdas(_BodyTransformer):
     """
     Replaces calls to a locally bound lambda with its body: ``f = lambda a, b: a + b`` and ``f(B, C)`` become ``B + C``.
 
-    Lambdas are not canonical, so calls to them would otherwise become callbacks, which dataflow scopes do not support.
-    A lambda is only inlined if its name is assigned once and it only has plain positional parameters. The binding is
-    removed if nothing else reads the name.
+    Other calls to lambdas become callbacks, which dataflow scopes do not support. The name must be assigned once, and
+    the lambda must only have plain positional parameters. Bindings that are not used anymore are removed.
     """
 
     name = "inline-lambdas"
@@ -702,9 +697,8 @@ class DesugarStatements(_BodyTransformer):
         """
         Unpacks a tuple-to-tuple assignment (``a, b = c, d``) into temporaries, followed by one assignment per target.
 
-        One starred target (``b, *c, d = w, x, y, z``) receives a list of the remaining values. Starred values are not
-        supported, as their length is only known at runtime. Nested targets (``b, (c, d) = x, (y, z)``) become
-        assignments such as ``(c, d) = __unpack1``, which the caller transforms again.
+        One starred target receives a list of the remaining values. Starred values are not supported, as their length is
+        unknown. Nested targets become assignments such as ``(c, d) = __unpack1``, which the caller transforms again.
 
         :return: The new statements, or None if the statement has another form.
         """
@@ -757,12 +751,10 @@ class DesugarStatements(_BodyTransformer):
 
     def _desugar_sequence_unpack(self, statement: ast.Assign) -> list[ast.stmt] | None:
         """
-        Unpacks an assignment from a single value (``b, c = a``) into reads along its first axis
-        (``b = a[0]; c = a[1]``).
+        Unpacks a single value (``b, c = a``) into reads along its first axis (``b = a[0]; c = a[1]``). Calls to plain
+        Python functions do not change and become one callback with several outputs.
 
-        The number of targets is not checked, since shapes are unknown here. A mismatch leads to an index that is out of
-        range in a later stage. Calls to plain Python functions stay as they are and become one callback with several
-        outputs.
+        If there are too many targets, lowering reports an index that is out of range, since shapes are unknown here.
 
         :return: The new statements, or None if the statement has another form.
         """
@@ -836,15 +828,13 @@ class DesugarStatements(_BodyTransformer):
 
 class DetectAccumulations(_BodyTransformer):
     """
-    Annotates assignments that accumulate into their own target, such as ``b = b + x``. The statements do not change.
-
-    Lowering uses the annotation where the dataflow graph does not show which element is written, as in
-    ``hist[bin] = hist[bin] + 1``. All other write conflicts are found in the graph.
+    Annotates assignments that accumulate into their own target, such as ``b = b + x``, without changing them. Lowering
+    needs this if the dataflow graph does not show which element is written, as in ``hist[bin] = hist[bin] + 1``.
 
     The pass must run before :class:`ANFTransform`, which can move the read of the target to another statement, and
-    before :class:`DesugarStatements`, which creates statements of the same form and annotates them itself. It sets:
+    before :class:`DesugarStatements`, which annotates the statements that it creates itself. It sets:
 
-    - ``augmented_op``: The operator, as :class:`DesugarStatements` does for ``b += x``.
+    - ``augmented_op``: The operator.
     - ``accumulator_side``: ``'left'`` for ``b = b OP x``, or ``'right'`` for ``b = x OP b`` with a commutative
       operator. The other operand is the accumulated value.
     """
@@ -1031,9 +1021,8 @@ class NormalizeLoops(_BodyTransformer):
 
 class KeepLoopVariables:
     """
-    Assigns the variables of loops to a name if their value matters after the loop, or if the loop changes them, because
-    the variable determines the next iteration in generated code: ``for i in range(N): f(i)`` becomes
-    ``for j in range(N): i = j; f(j)``.
+    Assigns the variables of loops to a name (``for j in range(N): i = j; f(j)``) if their value matters after the loop,
+    or if the loop changes them, as generated code computes the next iteration from the variable.
     """
 
     name = "keep-loop-variables"
@@ -1205,9 +1194,8 @@ class ANFTransform(_BodyTransformer):
     Converts expressions to A-normal form: Compound subexpressions are assigned to new temporaries, such that all
     remaining expressions match the flat grammar of the CPA.
 
-    Expressions that Python only evaluates under a condition (the branches of ``a if test else b``, and ``b`` in
-    ``a and b``) become assignments in the branches of an ``if`` statement. Statements that do not have a canonical form
-    are left intact for :class:`MarkOpaque`.
+    Expressions that Python only evaluates under a condition (``a if test else b``, and ``b`` in ``a and b``) are
+    assigned in the branches of an ``if`` statement. Statements without a canonical form do not change.
     """
 
     name = "anf"
@@ -1258,10 +1246,8 @@ class ANFTransform(_BodyTransformer):
 
     def _hoist(self, expr: ast.expr, hoisted: list[ast.stmt]) -> ast.Name:
         """
-        Assigns an expression to a new temporary and returns its name node.
-
-        Records the source of the expression on both name nodes, so that messages can show what the user wrote (see
-        :mod:`dace.frontend.python.nextgen.provenance`).
+        Assigns an expression to a new temporary and returns its name, on which the source of the expression is recorded
+        for messages (see :mod:`dace.frontend.python.nextgen.provenance`).
         """
         temp = self.context.fresh_name("__anf")
         assignment = _assign(temp, expr, expr)
@@ -1478,9 +1464,8 @@ class ANFTransform(_BodyTransformer):
             return self._as_dataref(target, hoisted)
         if isinstance(target, ast.Subscript):
             if not cpa.is_dataref(target.value):
-                # Name the base of a chained target (``A[:, 1:5][:, 0:2] = ...``). The write only reaches ``A`` if the
-                # temporary is a view, which depends on types that are not known yet. Lowering checks this requirement
-                # and uses a callback if the base would be a copy (``(A + B)[0] = 5``).
+                # Name the base of a chained target (``A[:, 1:5][:, 0:2] = ...``). This is only correct if the base is a
+                # view, which lowering checks once types are known.
                 already_hoisted = len(hoisted)
                 target.value = self._flatten(target.value, hoisted, level="atom")
                 for lifted in hoisted[already_hoisted:]:
@@ -1490,11 +1475,9 @@ class ANFTransform(_BodyTransformer):
 
     def _as_dataref(self, node: ast.expr, hoisted: list[ast.stmt]) -> ast.expr:
         """
-        Reduces a chain of attributes (``outer.inner.leaf``) to a name or a single attribute of a name, by assigning the
-        intermediate objects to temporaries (``__anf0 = outer.inner`` and ``__anf0.leaf``).
-
-        The base of a computed value (``(a @ b).T``) is assigned to a temporary as well. Chains that start at an
-        embedded constant are valid atoms and do not change.
+        Reduces a chain of attributes (``outer.inner.leaf``) to a name or an attribute of a name (``__anf0.leaf``), by
+        assigning the intermediate objects to temporaries. The same applies to the base of a computed value
+        (``(a @ b).T``).
         """
         if cpa.is_dataref(node) or not isinstance(node, ast.Attribute):
             return node
@@ -1514,10 +1497,8 @@ class ANFTransform(_BodyTransformer):
 
     def _flatten_index(self, index: ast.expr, hoisted: list[ast.stmt]) -> ast.expr:
         """
-        Flattens a subscript index, and marks the temporaries that are created for it.
-
-        Values in ranges have to be symbols instead of scalars, and lowering cannot tell from ``__anf0 = i + 1`` where
-        the value is used.
+        Flattens a subscript index, and marks the temporaries that are created for it, since values in ranges have to be
+        symbols instead of scalars.
         """
         already_hoisted = len(hoisted)
         result = self._flatten_index_parts(index, hoisted)

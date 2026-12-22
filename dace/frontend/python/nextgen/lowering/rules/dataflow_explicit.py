@@ -1,29 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Lowering rule for explicit-dataflow tasklets: ``with dace.tasklet:`` blocks,
-``@dace.tasklet`` functions, and the tasklet bodies of ``@dace.map`` functions
-(recognized during canonicalization as
-:class:`~dace.frontend.python.nextgen.canonical.cpa.ExplicitTasklet` markers).
+Lowering rules for explicit dataflow: tasklets (``with dace.tasklet:`` blocks, ``@dace.tasklet`` functions, and the
+bodies of ``@dace.map`` functions) and consume scopes.
 
-The memlet syntax (``local << A[i]`` for inputs, ``local >> B[i]`` and
-``local >> B(1, lambda a, b: a + b)[i]`` for outputs) is parsed with the
-shared :func:`~dace.frontend.python.memlet_parser.parse_memlet`, porting the
-semantics of the stable frontend's ``TaskletTransformer``. A top-level string
-statement provides intrinsic (C++) tasklet code.
+Inputs are given as ``local << A[i]``, and outputs as ``local >> B[i]`` or ``local >> B(1, lambda a, b: a + b)[i]``. A
+string contains code in another language (C++ by default).
 
-Unlike general Python statements, malformed explicit-dataflow *structure*
-(duplicate connectors, multiple intrinsic bodies, unknown languages) raises
-frontend errors instead of falling back to callbacks: this is dace-specific
-syntax, so a violation is a user error (matching the stable frontend's
-``TaskletTransformer`` contract), not an unsupported-language feature. Memlet
-*parse* failures fall back, however: the referenced name may be unavailable
-only because its producer fell back to an interpreter callback, and the
-replayed ``with dace.tasklet:`` block re-raises genuine syntax errors.
-
-Global-scope, initialization, and finalization code attach to the tasklet
-through ``with dace.tasklet(code_global=..., code_init=..., code_exit=...)``
-keyword arguments and land on the emitted :class:`~dace.sdfg.nodes.Tasklet`'s
-``code_global``/``code_init``/``code_exit`` properties.
+An invalid structure, such as two connectors with the same name, is an error of the user. Memlets that cannot be parsed
+create a callback instead, as they may refer to a container that is only available in the interpreter.
 """
 
 import ast
@@ -59,9 +43,9 @@ def lower_explicit_tasklet(
     statement: ExplicitTasklet, state: LoweringState, extra_inputs: dict[str, Memlet] | None = None
 ) -> None:
     """
-    :param extra_inputs: Additional input connectors injected by an enclosing
-                         construct (e.g. the popped stream element of a
-                         consume scope), merged into the tasklet's inputs.
+    Lowers an explicit tasklet.
+
+    :param extra_inputs: Additional input connectors, e.g., for the element of a consume scope.
     """
     in_memlets: dict[str, Memlet] = dict(extra_inputs or {})
     out_memlets: dict[str, Memlet] = {}
@@ -77,11 +61,8 @@ def lower_explicit_tasklet(
             indirect = indirect_index_reads(binop.right, state)
             source = binop.right
             if not indirect and isinstance(source, ast.Subscript):
-                # A data read in a slice BOUND (``x[rows[i]:rows[i] + 2]``) is
-                # a range bound, not indirection, so it belongs on the symbol
-                # side -- the same rule the assignment paths apply through
-                # ``resolve_access``. Left to the memlet parser it becomes an
-                # un-evaluated ``rows(i)`` inside the subset.
+                # The bounds of slices must be symbols (``x[rows[i]:rows[i] + 2]``), as the memlet parser would treat a
+                # data read as a function call
                 source = promote_index_reads(source, state)
                 if source is not binop.right:
                     defined = state.context.defined_view()  # The promotion added symbols
@@ -128,7 +109,7 @@ def lower_explicit_tasklet(
             and isinstance(body_statement.value, ast.Constant)
             and isinstance(body_statement.value.value, str)
         ):
-            # Intrinsic implementation (defaults to C++, as in the stable frontend)
+            # C++ code by default
             if intrinsic_code is not None:
                 raise FrontendError(
                     "Cannot provide more than one intrinsic implementation for a tasklet",
@@ -171,20 +152,13 @@ def _restore_tasklet_callbacks(
     code_statement: ast.stmt, in_memlets: dict[str, Memlet], out_memlets: dict[str, Memlet], state: LoweringState
 ) -> ast.stmt:
     """
-    Rewrite calls to detected Python functions inside explicit tasklet code
-    back into calls through the callback ABI.
+    Converts the calls to Python functions in tasklet code to calls to callbacks.
 
-    Preprocessing replaces a call to a plain Python function with the resolved
-    object itself, embedded as a constant. Outside a tasklet the callback rules
-    put the source form back; inside one the code goes straight to the code
-    generator, where the object's ``repr`` is not valid syntax. Here the callee
-    becomes a named callback symbol, which code generation emits as an ordinary
-    call and the runtime binds to the original function.
+    Preprocessing replaces such a function by a constant with the object, which is not valid in generated code. The
+    callback needs the types of all arguments and of the result, so only ``<output connector> = f(<args>)`` is
+    supported, where the arguments are input connectors or literals.
 
-    A tasklet's connectors carry the types the callback ABI needs, so only the
-    directly typeable form is handled: ``<out connector> = f(<args>)``, whose
-    arguments are input connectors or literals. Anything else raises rather
-    than emitting an untyped callback, whose C signature would be wrong.
+    :raises UnsupportedFeatureError: If the call has another form.
     """
     calls = [
         node for node in ast.walk(code_statement) if isinstance(node, ast.Call) and _callback_name(node.func, state)
@@ -238,14 +212,15 @@ def _restore_tasklet_callbacks(
 
 
 def _callback_name(callee: ast.expr, state: LoweringState) -> str | None:
-    """The callback symbol a resolved-object callee stands for, or None."""
+    """
+    Returns the callback name of a function that preprocessing embedded as a constant, or None for other expressions.
+    """
     if not isinstance(callee, ast.Constant):
         return None
     qualname = getattr(callee, "qualname", None)
     if qualname is None:
         return None
-    # A callable detected in callee position carries the whole call expression
-    # as its qualified name ("sq(a)"), not just the callee.
+    # The qualified name can be the source code of the whole call (``f(a)``)
     try:
         expression = ast.parse(qualname, mode="eval").body
     except SyntaxError:
@@ -275,20 +250,17 @@ def _lower_indirect_memlet(
     statement: ast.stmt,
 ) -> None:
     """
-    Lower a tasklet memlet with a data-dependent index (``in_x << x[A_col[j]]``)
-    as an indirection: each inner data read becomes a synthetic ``__ind<N>``
-    input connector, the outer array becomes a full-array connector
-    ``<conn>__arr``, and the actual element access moves into the tasklet code
-    (``in_x = in_x__arr[__ind0]`` prepended for inputs, the mirrored store
-    appended for outputs). The original connector name turns into a plain
-    tasklet local. Write-conflict-resolution forms (``b(1, lambda ...)[...]``)
-    cannot be indirected this way and fall back.
+    Lowers a memlet whose index depends on data (``in_x << x[A_col[j]]``). The tasklet receives the whole array
+    (``in_x__arr``) and an input connector ``__ind<N>`` for each value that the index reads, and accesses the element
+    itself: ``in_x = in_x__arr[__ind0]`` at the start for inputs, or an assignment to the array at the end for outputs.
+
+    :raises UnsupportedFeatureError: If the memlet has a volume or conflict resolution function, or if a container is
+        unknown or a Python object.
     """
     if not isinstance(connector_expression, ast.Name):
         raise state.context.unsupported("Indirect memlets require a plain connector name", statement, "indirect-memlet")
     if not isinstance(array_expression.value, (ast.Name, ast.Attribute)):
-        # e.g. a WCR/volume call form b(1, lambda a, b: ...)[...] — the
-        # write-conflict semantics cannot move into the tasklet code.
+        # For example, ``b(1, lambda x, y: x + y)[...]``, whose conflict resolution cannot be part of the tasklet code
         raise state.context.unsupported(
             "Indirect memlets do not support write-conflict or volume annotations", statement, "indirect-memlet"
         )
@@ -309,7 +281,6 @@ def _lower_indirect_memlet(
     connector = connector_expression.id
     _check_connector(connector + "__arr", in_memlets, out_memlets, state, statement)
 
-    # Synthetic affine input connectors for the inner reads
     index_names: dict[str, str] = {}
     for read in reads:
         access = resolve_access(read, state)
@@ -322,7 +293,6 @@ def _lower_indirect_memlet(
         in_memlets[synthetic] = Memlet(data=access.container, subset=access.subset)
         index_names[astutils.unparse(read)] = synthetic
 
-    # The element access moves into the tasklet code over a full-array connector
     index_code = astutils.unparse(substitute_index_reads(array_expression.slice, index_names))
     if is_input:
         in_memlets[connector + "__arr"] = Memlet(data=array_access.container, subset=array_access.subset)
@@ -347,12 +317,10 @@ def _parse_tasklet_memlet(
     statement: ast.stmt,
 ):
     """
-    Parse a tasklet memlet statement through the shared memlet parser. Parse
-    failures become :class:`UnsupportedFeatureError` (falling back to a
-    callback) rather than hard errors: the referenced name may be unavailable
-    only because an earlier statement fell back (e.g. its producer became an
-    interpreter callback), and genuinely malformed memlets surface when the
-    callback replays the ``with dace.tasklet:`` block in the interpreter.
+    Parses a memlet of a tasklet.
+
+    :raises UnsupportedFeatureError: If this fails, which creates a callback. The container may only be available in the
+        interpreter, and an invalid memlet raises an error there as well.
     """
     try:
         return parse_memlet(_shim(state), memlet_expression, connector_expression, defined)
@@ -364,13 +332,8 @@ def _parse_tasklet_memlet(
 
 def _names_a_symbol(name: str, state: LoweringState) -> bool:
     """
-    Whether a source-level name denotes a symbol rather than storage.
-
-    A map parameter and a name rebound to a symbol carry a binding, but a
-    PROGRAM symbol (the ``N`` of ``A: dace.int64[N]``) is registered straight
-    into the symbol repository when the container's free symbols are collected
-    and never gets one -- so the binding table alone misses exactly the case
-    the tasklet rules need to reject.
+    Whether a name refers to a symbol instead of a container. Symbols of the program, such as ``N`` in
+    ``A: dace.int64[N]``, are not part of the name bindings.
     """
     binding = state.context.resolve(name)
     if binding is not None:
@@ -379,13 +342,7 @@ def _names_a_symbol(name: str, state: LoweringState) -> bool:
 
 
 def _reject_symbol_memlet_target(target: ast.expr, state: LoweringState, statement: ast.stmt) -> None:
-    """
-    Reject ``local >> N`` where ``N`` is a symbol rather than a container.
-
-    A symbol is a compile-time quantity with no storage behind it, so there is
-    nowhere for the memlet to write. The stable frontend refuses this in
-    ``TaskletTransformer`` with the same wording.
-    """
+    """Raises an error for ``local >> N`` with a symbol ``N``, which cannot be written."""
     name = target
     while isinstance(name, ast.Subscript):
         name = name.value
@@ -396,14 +353,7 @@ def _reject_symbol_memlet_target(target: ast.expr, state: LoweringState, stateme
 
 
 def _stored_names(target: ast.expr) -> Iterator[ast.Name]:
-    """
-    The names an assignment target actually stores into.
-
-    Not every name under a target is one: ``b[i] = ...`` stores into ``b`` and
-    READS ``i``. Walking the whole target reported the index too, so an
-    explicit tasklet writing an element of an array connector at the map
-    parameter was rejected for "storing into" that parameter.
-    """
+    """The names that an assignment target writes, which does not include indices (``i`` in ``b[i]``)."""
     if isinstance(target, ast.Name):
         yield target
     elif isinstance(target, (ast.Tuple, ast.List)):
@@ -417,22 +367,8 @@ def _validate_tasklet_body(
     code_statements: list[ast.stmt], in_memlets: dict[str, Memlet], out_memlets: dict[str, Memlet], state: LoweringState
 ) -> None:
     """
-    Reject a tasklet body that names a data container directly, assigns to a
-    symbol, or calls an array-returning Python callback.
-
-    Inside an explicit tasklet every data access must arrive through a memlet
-    (``local << A[i]``). A bare container name has no connector behind it, so
-    the emitted tasklet reads a name nothing defines: the container becomes a
-    free symbol of the tasklet and the generated code either fails to compile
-    or reads a raw pointer where an element is expected. Assigning to a symbol
-    is refused for the same reason :func:`_reject_symbol_memlet_target` refuses
-    it as a memlet target -- a symbol has no storage.
-
-    Reading a symbol is fine and stays legal: map parameters and program symbols
-    are exactly what a tasklet body is expected to compute with.
-
-    Both rules come from the stable frontend's ``TaskletTransformer``
-    (``newast.py``), which nextgen otherwise ports in full.
+    Raises an error if the code of a tasklet uses a container without a memlet, assigns to a symbol, or calls a Python
+    function that returns an array. Symbols can be read.
     """
     connectors = set(in_memlets) | set(out_memlets)
 
@@ -469,11 +405,7 @@ def _validate_tasklet_body(
                     "connector name instead",
                 )
 
-    # An array-returning callback is called through an out-pointer, which a
-    # tasklet has nowhere to put: the value would have to land in a container,
-    # and a tasklet only writes through its connectors. Emitted anyway, the
-    # call site passed no arguments at all and the generated C++ did not
-    # compile.
+    # Callbacks write arrays to a pointer, which a tasklet does not have
     for statement in code_statements:
         for node in ast.walk(statement):
             if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
@@ -523,8 +455,7 @@ def _to_repository(memlet: Memlet, state: LoweringState, statement: ast.stmt) ->
             f'Tasklet memlet references unknown container "{memlet.data}"', statement, "memlet-parse"
         )
     if isinstance(state.context.containers[binding.container].dtype, dtypes.pyobject):
-        # The producer of this name fell back to the interpreter; its typed
-        # form is unavailable, so the tasklet must replay there too.
+        # The interpreter created this container, so the tasklet has to run there as well
         raise state.context.unsupported(
             f'Tasklet memlet references interpreter-only container "{memlet.data}"', statement, "pyobject-propagation"
         )
@@ -535,16 +466,9 @@ def _to_repository(memlet: Memlet, state: LoweringState, statement: ast.stmt) ->
 @rule(ExplicitConsume)
 def lower_explicit_consume(statement: ExplicitConsume, state: LoweringState) -> None:
     """
-    Lower an explicit consume scope to a :class:`~dace.sdfg.analysis.schedule_tree.treenodes.ConsumeScope`
-    with a real :class:`~dace.sdfg.nodes.ConsumeEntry`. The popped stream
-    element enters the body as a dynamic (volume ``-1``) read of the stream:
-    directly as a tasklet input connector for the ``@dace.consume`` (tasklet)
-    form, or through a scalar element container written by a leading pop
-    tasklet for the ``@dace.consumescope`` (statement-body) form. The
-    processing-element index binds as a symbol.
-
-    NOTE: ``tree_to_sdfg`` does not lower ``ConsumeScope`` yet — consume
-    programs build correct schedule trees but cannot convert to SDFGs.
+    Lowers a consume scope. The current element is read from the stream with a dynamic memlet, either by the tasklet of
+    a ``@dace.consume`` function itself, or by a tasklet that writes it to a scalar in a ``@dace.consumescope``
+    function. The index of the processing element becomes a symbol.
     """
     stream_access = resolve_access(statement.stream, state) if statement.stream is not None else None
     if stream_access is None or not isinstance(stream_access.descriptor, data.Stream):
@@ -570,8 +494,6 @@ def lower_explicit_consume(statement: ExplicitConsume, state: LoweringState) -> 
 
     with state.emitter.scope(tn.ConsumeScope(node=nodes.ConsumeEntry(consume_node), children=[])):
         if statement.scope_body:
-            # Statement body: the popped element materializes in a scalar
-            # container written by a leading pop tasklet.
             element_descriptor = data.Scalar(stream_access.descriptor.dtype)
             element_container = state.context.add_container(statement.element, element_descriptor)
             state.context.bind(statement.element, element_container)
@@ -583,7 +505,6 @@ def lower_explicit_consume(statement: ExplicitConsume, state: LoweringState) -> 
             )
             state.lower_body(statement.statements)
         else:
-            # Tasklet body: the element is a direct tasklet input connector.
             tasklet = ExplicitTasklet(label=statement.label, statements=statement.statements, location=statement)
             lower_explicit_tasklet(tasklet, state, extra_inputs={statement.element: element_memlet})
 

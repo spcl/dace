@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Shared helpers for resolving canonical data accesses into repository
-containers, subsets, and connector-substituted tasklet code.
+Resolution of canonical data accesses to containers and subsets, and replacement of data accesses in tasklet code by
+connectors.
 """
 
 import ast
@@ -37,35 +37,24 @@ class DataAccess:
     container: str  #: Repository container name
     subset: subsets.Range  #: Accessed subset (in container index space)
     descriptor: data.Data
-    #: The resolved NumPy index model of the subscript this access came from
-    #: (see :mod:`~dace.frontend.python.nextgen.semantics.indexing`). Left off
-    #: for a whole-container access, where :meth:`__post_init__` fills in the
-    #: plan that says so -- every axis survives.
+    #: The meaning of each index of the subscript. If it is not given, all axes of the container are kept (see
+    #: :meth:`__post_init__`).
     plan: IndexPlan | None = None
-    #: True when this access is a full-array pointer connector synthesized for
-    #: an indirect (data-dependent-index) read: its subset must not be
-    #: broadcast/indexed against an iteration space — the tasklet code indexes
-    #: it directly (e.g. ``__in0[__ind1]``).
+    #: Whether this is the pointer to an array that tasklet code indexes itself (``__in0[__in1]``), so that the subset
+    #: must not be indexed by map parameters
     indirect: bool = False
-    #: Source axes the subscript traverses from the top down (``A[::-1]``). A
-    #: memlet subset cannot express a reversal, so the subset stays forward and
-    #: the direction is applied where the index is formed
-    #: (:func:`indexed_subset`).
+    #: Source axes that are traversed in reverse (``A[::-1]``). The subset stays forward, as subsets do not support
+    #: this, and :func:`indexed_subset` applies the direction.
     reversed_axes: frozenset[int] = frozenset()
-    #: True when the index form could not be modeled against the container's
-    #: rank (more elements than axes, several ``Ellipsis``). Shape questions
-    #: then fall back to squeezing every size-1 dimension, which is a guess --
-    #: hence :attr:`unmodeled_new_axes`.
+    #: Whether the index does not match the dimensions of the container (e.g., it has too many elements). The shape is
+    #: then a guess, in which dimensions of size 1 are removed.
     unmodeled: bool = False
-    #: True when the shared parser reported ``newaxis`` insertions on an
-    #: :attr:`unmodeled` index. Squeezing and inserting against the same
-    #: assumed shape can silently produce a wrong result, so consumers must
-    #: refuse rather than guess (see ``rules.assign._lower_name_assign``).
+    #: Whether an :attr:`unmodeled` index inserts new axes. The guessed shape can be wrong in this case, so users of the
+    #: access must raise an error.
     unmodeled_new_axes: bool = False
 
     def __post_init__(self) -> None:
         if self.plan is None and not self.unmodeled:
-            # A whole-container access: every axis of the descriptor survives.
             self.plan = container_plan(self.descriptor)
 
     @classmethod
@@ -80,49 +69,37 @@ class DataAccess:
     @property
     def numpy_shape(self) -> list:
         """
-        The NumPy-semantic result shape of this access: slice-formed
-        dimensions survive at their size **including size 1** (``a[0:1, :]``
-        is ``(1, 10)``), integer-indexed dimensions are dropped (``a[0:20, 1]``
-        is ``(20,)``), and ``newaxis`` positions are inserted as size-1
-        dimensions. Empty for scalar element accesses with no newaxes.
+        The shape of the access in NumPy: Slices keep their dimension, even with size 1 (``a[0:1, :]`` is ``(1, 10)``),
+        integers remove it, and ``newaxis`` inserts a dimension of size 1.
         """
         if self.plan is None or self.plan.ndim != len(self.subset.ranges):
-            # Unmodeled, or a subset whose rank does not line up with the plan:
-            # all that can be said is which dimensions are degenerate.
+            # The subset does not match the index, so only the dimensions with more than one element are known
             return nondegenerate_shape(self.subset)
         return self.plan.result_shape(self.subset.size())
 
 
 def container_plan(descriptor: data.Data) -> IndexPlan:
     """
-    The index plan of a whole-container access.
-
-    A dace ``Scalar`` is a rank-0 value in NumPy terms even though its
-    descriptor carries a ``(1,)`` shape, so it contributes no result axis --
-    otherwise assigning a scalar into an element target reads as a rank-1
-    operand broadcast into a rank-0 result.
+    Creates the index plan of an access to a whole container. A ``Scalar`` has no dimensions in NumPy, although the
+    shape of its descriptor is ``(1,)``.
     """
     return whole_container_plan(0 if isinstance(descriptor, data.Scalar) else len(descriptor.shape))
 
 
 def nondegenerate_shape(subset: subsets.Range) -> list:
     """
-    The shape of a subset with size-1 dimensions squeezed out.
-
-    This is the *fallback* for an index form that could not be modeled, and
-    the rank-matching helper for broadcasting — not the NumPy result shape.
-    For that, use :attr:`DataAccess.numpy_shape`, which keeps a size-1
-    dimension that the subscript wrote as a slice.
+    The shape of a subset without dimensions of size 1. The shape in NumPy (:attr:`DataAccess.numpy_shape`) can differ.
     """
     return [s for s in subset.size() if s != 1]
 
 
 def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
     """
-    Resolve a canonical data reference (``Name``, structure member
-    ``Attribute(Name)``, or a ``Subscript`` over either) to a repository data
-    access. Returns None if the expression does not refer to a data container
-    (e.g., a symbol or constant).
+    Resolves a name, structure member, or subscript of either to an access.
+
+    :return: The access, or None if the expression does not refer to a container (e.g., a symbol or constant).
+    :raises UnsupportedFeatureError: If an index depends on data, or is an array.
+    :raises DaceSyntaxError: If an index is out of range.
     """
     if isinstance(node, ast.Name):
         binding = state.context.resolve(node.id)
@@ -153,14 +130,8 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
         node, reversed_axes = reverse_normalized(node, base_descriptor.shape, state.inference.constant_int)
         member_reads = _member_index_reads(node, state)
         if member_reads:
-            # ``B[i, A.indices[idx]]``: indirection through a STRUCTURE MEMBER.
-            # The plain-array spelling reaches the same conclusion below (the
-            # parser renders ``indices[idx]`` as an applied function and
-            # ``data_dependent_container_names`` recognizes it), but a member
-            # read parses as an attribute of a symbol, which sympy then cannot
-            # apply at all. Reporting it here keeps both spellings on the
-            # tasklet indirection path instead of ending one of them in a
-            # memlet-parse failure.
+            # An index that reads a structure member (``B[i, A.indices[idx]]``). The memlet parser would raise another
+            # error, as it treats the member as an attribute of a symbol.
             raise state.context.unsupported(
                 f"Data-dependent subscript index (reads {', '.join(sorted(member_reads))}) is not supported here",
                 node,
@@ -174,9 +145,7 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
             )
         _, array_reads = data_dependent_container_names(subset, state.context)
         if array_reads:
-            # An array element read left in an ELEMENT position of an
-            # otherwise element-only subscript (x[A_col[j]]): genuine
-            # indirection, lowered by the tasklet paths, not here.
+            # An index that reads an array (``x[A_col[j]]``) can only be evaluated in a tasklet
             raise state.context.unsupported(
                 f"Data-dependent subscript index (reads {', '.join(sorted(array_reads))}) is not supported here",
                 node,
@@ -207,12 +176,7 @@ def _reject_out_of_range(node: ast.Subscript, subset: subsets.Range, descriptor:
     (``A[-1]`` on ``float64[5]`` arrives as ``A[4]``), so a negative bound here
     is genuinely below the array rather than a Python-style wrap.
 
-    Without this the frontend emits the out-of-range memlet and the failure
-    surfaces from SDFG validation as ``Memlet subset out-of-bounds``, naming a
-    generated temporary instead of the user's expression -- and, when the
-    program is never validated, not at all. It is what makes ``b, c, d = a``
-    for a two-element leading axis a reportable error: canonicalization
-    desugars it to ``d = __unpackN[2]``, which this rejects.
+    SDFG validation would find these accesses as well, but its message does not contain the expression of the user.
 
     :raises DaceSyntaxError: If a constant bound lies outside the container.
     """
@@ -223,7 +187,7 @@ def _reject_out_of_range(node: ast.Subscript, subset: subsets.Range, descriptor:
         if extent is None:
             continue
         start, end = _constant_bound(bounds[0]), _constant_bound(bounds[1])
-        # DaCe ranges are inclusive, so ``end`` addresses an element.
+        # Ranges include their end
         if (start is not None and start < 0) or (end is not None and end >= extent):
             raise DaceSyntaxError(
                 None,
@@ -234,8 +198,7 @@ def _reject_out_of_range(node: ast.Subscript, subset: subsets.Range, descriptor:
 
 
 def _constant_bound(value: Any) -> int | None:
-    """The integer a subset bound or shape entry denotes, or None if it is
-    symbolic."""
+    """The integer that a bound or size represents, or None if it is symbolic."""
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -244,12 +207,8 @@ def _constant_bound(value: Any) -> int | None:
 
 def _member_index_reads(node: ast.Subscript, state: LoweringState) -> list[str]:
     """
-    The source texts of structure-member data reads sitting in this
-    subscript's index (the ``A.indices[idx]`` in ``B[i, A.indices[idx]]``).
-
-    Detection is AST-based and deliberately runs before the memlet parse: a
-    member read reaches sympy as an attribute of a symbol, which raises rather
-    than producing the applied function a plain array read would.
+    Finds the reads of structure members in an index (``A.indices[idx]`` in ``B[i, A.indices[idx]]``) and returns their
+    source code. This must run before the memlet parser, which does not support them.
     """
     return [
         astutils.unparse(read)
@@ -260,15 +219,10 @@ def _member_index_reads(node: ast.Subscript, state: LoweringState) -> list[str]:
 
 def keeps_range(node: ast.Subscript, state: LoweringState, ndim: int | None = None) -> bool:
     """
-    Whether a subscript's result still spans a range in some dimension, which
-    is what decides whether indirection can express it at all (indirection
-    lowers a whole-ELEMENT read).
+    Whether a subscript selects a range in some dimension: with a slice, ``Ellipsis``, or fewer indices than dimensions.
+    Such an access cannot be an indirect access in a tasklet, which only reads single elements.
 
-    A range need not be written as a slice: indexing fewer dimensions than the
-    array has leaves the rest whole (``G[k, E, neigh[a, b]]`` on a 5-D ``G``),
-    and ``Ellipsis`` stands for however many of those there are.
-
-    :param ndim: The base container's rank, when the caller already knows it.
+    :param ndim: The number of dimensions of the container, if it is known.
     """
     elements = index_elements(node.slice)
     if any(isinstance(element, ast.Slice) for element in elements):
@@ -280,7 +234,7 @@ def keeps_range(node: ast.Subscript, state: LoweringState, ndim: int | None = No
         if base is None:
             return False
         ndim = len(base.subset.ranges)
-    # ``newaxis`` consumes no source dimension.
+    # ``newaxis`` does not use a dimension
     indexed = [element for element in elements if not (isinstance(element, ast.Constant) and element.value is None)]
     return len(indexed) < ndim
 
@@ -289,48 +243,22 @@ def promote_index_reads(
     node: ast.Subscript, state: LoweringState, force_elements: bool = False, ndim: int | None = None
 ) -> ast.Subscript:
     """
-    Rewrite the data reads inside a subscript's index that belong on the SYMBOL
-    side into symbols defined from them, each by an interstate assignment
-    (:class:`~...treenodes.AssignNode`) emitted just before the access -- the
-    same mechanism dynamic map bounds use.
+    Defines symbols for the data that an index reads, and replaces the reads by these symbols. This applies to:
 
-    ``doc/extensions/symbolic.rst`` puts a quantity consumed in a range on the
-    symbol side, and that is decided by the index FORM, not by the extent it
-    happens to produce:
+    - The bounds of slices, including those of a single element (``A[n:n + 1]``), as ranges can only contain symbols.
+    - Other indices if the subscript contains a range (``A[col[i], 0:5]``, see :func:`keeps_range`), since tasklets can
+      only read single elements indirectly.
+    - Scalars with the same value in the whole program (see :func:`_invariant_scalar_index`).
 
-    - every SLICE BOUND is a range bound, including one that spans a single
-      element (``A[n:n + 1]``). Left as data, a container name in a range
-      prints where the code generator expects a symbol, and lowering it as
-      indirection instead is worse still: the source goes behind a pointer
-      connector and the slice stays in the tasklet code
-      (``__out = __in0[0:__in1] + 1.0``), from which the code generator drops
-      the subscript entirely and emits pointer arithmetic;
-    - an ELEMENT position too, but only when the subscript still spans a range
-      somewhere (``A[col[i], 0:5]``, and equally ``G[k, E, neigh[a, b]]`` on a
-      5-D ``G``, where the unindexed dimensions stay whole -- see
-      :func:`keeps_range`). Indirection lowers a whole-element read, so a
-      subscript that keeps a range cannot use it at all -- that shape reached
-      SDFG construction as ``__in0[__in1, 0:5]`` and failed there.
+    Any other index that reads data (``x[A_col[j]]``) does not change and is evaluated in a tasklet.
 
-    An element position in an otherwise element-only subscript (``A[n]``,
-    ``x[A_col[j]]``) is left alone: that IS indirection, which the tasklet
-    paths lower by reading the index as data (with the conflict resolution an
-    indirect write needs).
+    The symbols are defined by interstate assignments before the access and reused if possible, so that both sides of
+    ``O[0:n] = A[0:n] + 1.0`` have the same size (see ``LoweringState.reusable_index_symbol``).
 
-    Symbols are cached (``LoweringState.index_symbols``), keyed by the read they
-    are defined from, so a target and the operands of one statement share a
-    single definition -- ``O[0:n] = A[0:n] + 1.0`` needs its two subsets to
-    agree on one symbol, not on two symbols that merely hold equal values. Reuse
-    is offered past the defining statement only while the value provably cannot
-    have changed (``LoweringState.reusable_index_symbol``), which is what makes
-    the ANF temporaries of one source expression agree as well.
-
-    :param force_elements: Promote element positions unconditionally. Set when
-        the subscript is itself becoming an interstate assignment's right-hand
-        side (``O[0:ends[k]]`` defines a symbol from ``ends[k]``, so ``k`` has
-        to be a symbol there too -- an interstate edge cannot read data).
-    :raises UnsupportedFeatureError: If a read that has to be promoted is not
-        of integer type, which is a genuine feature gap.
+    :param force_elements: Replaces the reads in all indices, because the subscript itself defines a symbol (``ends[k]``
+        in ``O[0:ends[k]]``), and interstate edges cannot use data as an index.
+    :param ndim: The number of dimensions of the container, if it is known.
+    :raises UnsupportedFeatureError: If a value that has to become a symbol is not a single integer.
     """
     elements = index_elements(node.slice)
     ranged = force_elements or keeps_range(node, state, ndim)
@@ -359,14 +287,9 @@ def _invariant_scalar_read(read: ast.expr, state: LoweringState) -> bool:
     if not isinstance(read, ast.Name):
         return False
     if read.id in state.context.assigned_source_names:
-        # Assigned somewhere, so invariant only if it is assigned EXACTLY once
-        # with every read inside the assigning block -- what
-        # ``foldable_scalar_names`` establishes -- and only if the value comes
-        # straight from a container element. ``N = d[0]`` then holds one value
-        # for every index that reads it, exactly like a parameter does, and has
-        # nothing better to become. ``l = i + k`` is arithmetic the promotion
-        # and constant-propagation passes fold into the subset themselves, and
-        # defining a symbol from it first freezes that chain half-way.
+        # A name that is assigned once has one value for all reads. This only includes values that come directly from a
+        # container (``N = d[0]``), as simplification can replace the results of computations (``l = i + k``) in the
+        # subset itself.
         if read.id not in state.context.foldable_scalar_names:
             return False
         if read.id not in state.context.data_sourced_scalar_names:
@@ -383,26 +306,14 @@ def _invariant_scalar_read(read: ast.expr, state: LoweringState) -> bool:
 
 def _invariant_scalar_index(element: ast.expr, state: LoweringState) -> bool:
     """
-    Whether an element index reads only scalars that hold a single value for the
-    whole run -- a parameter the program never assigns, or a name it assigns once
-    before every use.
+    Whether an index only reads integer scalars that never change: arguments that the program does not assign, or names
+    that it assigns once before every use.
 
-    ``A[i, j, l] = A[i, j, k] + A[i, j, l]`` with a scalar argument ``l`` is an
-    element-only subscript, which normally lowers as indirection: the index goes
-    into a tasklet connector and the array is read WHOLE, because the position is
-    not known to the memlet. That whole-array read hides the access pattern from
-    every analysis downstream -- ``LoopToMap`` cannot prove the iterations
-    independent and refuses the loop.
+    With a symbol for the scalar argument ``l``, the subset of ``A[i, j, l]`` is exact. A tasklet that evaluates the
+    index would read the whole array instead, which prevents transformations such as ``LoopToMap``.
 
-    Such a scalar costs a single interstate assignment to define a symbol from,
-    which makes the subset exact; that is what the classic frontend does. The
-    index may be compound (``a[i - 1 + N]``) as long as EVERY data read in it
-    qualifies -- one that does not really is data-dependent and belongs in
-    indirection.
-
-    :param element: One element position of a subscript's index.
-    :param state: The lowering state to resolve names in.
-    :return: True if the index should be promoted to a symbol.
+    :param element: The index of one dimension, which can be compound (``i - 1 + N``).
+    :param state: The lowering state.
     """
     if Config.get_bool("frontend", "runtime_negative_indices"):
         # A subset cannot wrap a negative index; ``wrap_negative_indices`` does that
@@ -414,12 +325,10 @@ def _invariant_scalar_index(element: ast.expr, state: LoweringState) -> bool:
 
 def _index_symbol(read: ast.expr, node: ast.AST, state: LoweringState) -> str:
     """
-    The symbol defined from a single data read in an index position, reusing
-    this statement's definition of the same read if there is one.
+    Returns the symbol for a value that an index reads, which is defined if there is no reusable one.
 
-    The read becomes an interstate assignment's right-hand side, which can name
-    symbols but not data, so its own indices are promoted first (``ends[k]``
-    with a scalar ``k`` defines its symbol from ``ends[__idx_k_0]``).
+    Interstate edges cannot use data as an index, so the indices of the read become symbols first: With a scalar ``k``,
+    ``ends[k]`` is read as ``ends[__idx_k_0]``.
     """
     if isinstance(read, ast.Subscript):
         read = promote_index_reads(read, state, force_elements=True)
@@ -439,8 +348,7 @@ def _index_symbol(read: ast.expr, node: ast.AST, state: LoweringState) -> str:
         raise state.context.unsupported(
             f'Subscript index depends on non-integer data "{access.container}"', node, "data-dependent-subscript"
         )
-    # A structure member arrives as a dotted repository path, which is not a
-    # legal symbol name.
+    # The names of structure members contain dots, which are not valid in symbols
     symbol_name = state.context.fresh_name(f"__idx_{access.container.lstrip('_').replace('.', '_')}_")
     state.emitter.define_symbol(symbol_name, expression, dtype)
     state.record_index_symbol(expression, symbol_name, (access.container,))
@@ -448,15 +356,12 @@ def _index_symbol(read: ast.expr, node: ast.AST, state: LoweringState) -> str:
 
 
 def scalar_read_expression(access: DataAccess, state: LoweringState) -> str | None:
-    """A single-element access rendered for an interstate assignment
-    (``bounds[0]``), or None if the access is not one element.
+    """
+    Returns the expression that reads a single element in an interstate assignment (``bounds[0]``), or None if the
+    access has several elements.
 
-    A :class:`~dace.data.Scalar` is named on its own: it generates as a value,
-    not as a pointer, so subscripting it does not compile (the same
-    array-versus-scalar distinction the classic frontend draws when it defines
-    a symbol from a container -- see ``newast.ProgramVisitor.
-    _parse_sdfg_call``). Views only exist inside of SDFG states, so their
-    elements are read from the container behind them, or copied to a new scalar.
+    Scalars are only named, since they are values in generated code and cannot be indexed. Views only exist inside of
+    SDFG states, so their elements are read from the container behind them, or copied to a new scalar.
     """
     if isinstance(access.descriptor, data.Scalar):
         return access.container
@@ -507,25 +412,11 @@ def _index_behind_view(
 
 def substitute_symbolic_scalars(subset, context):
     """
-    Put back the symbolic VALUE of any materialized scalar a subset references.
+    Replaces scalars with a known symbolic value in a subset by this value.
 
-    Canonicalization hoists a compound index expression into a temporary
-    (``O[i * 96:(i + 1) * 96]`` becomes ``__anf0 = i + 1; O[i * 96:__anf0 *
-    96]``), and that temporary is materialized as a scalar container. In a
-    subset the container NAME is meaningless -- it reads as a data-dependent
-    index, which inside a dataflow scope is refused outright, and even outside
-    one it keeps sizes like ``__anf0 * 96 - i * 96`` from folding to 96.
-
-    A source name the program indexes with (``jC = i * C2 + j`` … ``C[jC]``)
-    reaches the same place from the other direction: without its value the
-    subscript becomes an indirection through a scalar connector, which is both
-    slower and opaque to the map transformations.
-
-    The scalars that hold a compile-time symbolic value record it
-    (``ProgramContext.symbolic_scalar_values``, written for ANF temps and for
-    the source names ``foldable_scalar_names`` clears, precisely so the value
-    survives materialization), so substituting it back recovers the expression
-    the source wrote.
+    Canonicalization stores parts of an index in temporaries: ``O[i * 96:(i + 1) * 96]`` becomes ``__anf0 = i + 1`` and
+    ``O[i * 96:__anf0 * 96]``. With the value of ``__anf0``, the size simplifies to 96, and the subset does not depend
+    on data. The same applies to names in the program, such as ``idx = i * N + j`` in ``C[idx]``.
     """
     if not context.symbolic_scalar_values:
         return subset
@@ -542,25 +433,12 @@ def substitute_symbolic_scalars(subset, context):
 
 def data_dependent_container_names(subset: subsets.Range, context) -> tuple[set, set]:
     """
-    Names referenced by a subset's index expressions that are themselves
-    bound to data containers (rather than symbols), split into scalar
-    containers and array reads -- e.g. the ``A_col`` in ``x[A_col[j]]``.
+    Finds the names in a subset that refer to containers instead of symbols.
 
-    The shared memlet parser (``dace.frontend.python.memlet_parser``)
-    represents an inner subscript it cannot evaluate as a compile-time
-    constant as an un-evaluated applied sympy function (e.g. ``A_col(j)``),
-    so the true free symbols of the subset (``subsets.Range.free_symbols``,
-    built from ``sympy.Expr.free_symbols``) do not include ``A_col`` -- only
-    ``dace.symbolic.free_symbols_and_functions`` reports both the real
-    symbols and any function heads.
+    Array reads in an index, such as ``A_col[j]`` in ``x[A_col[j]]``, are function calls (``A_col(j)``) in the symbolic
+    expressions of the memlet parser, and thus not part of ``subsets.Range.free_symbols``.
 
-    Used as a soundness guard: array reads in an index are genuine
-    indirection and only the explicit-tasklet rule implements them (see
-    ``lowering/rules/dataflow_explicit.py``); scalar containers are
-    legitimate at control-flow level (scalar-to-symbol promotion applies)
-    but not inside dataflow scopes.
-
-    :return: A 2-tuple of (scalar container names, array read names).
+    :return: A tuple of the names of scalars and the names of arrays.
     """
     names = set()
     for dim in subset.ranges:
@@ -581,8 +459,7 @@ def data_dependent_container_names(subset: subsets.Range, context) -> tuple[set,
 
 
 def _member_access(node: ast.Attribute, state: LoweringState) -> DataAccess | None:
-    """Resolve a whole structure-member access (``tracers.data``) to its
-    dotted repository data path."""
+    """Resolves a structure member (``structure.member``) to an access to the whole member."""
     if not isinstance(node.value, ast.Name):
         return None
     member = state.context.member_access_of(node.value.id, node.attr)
@@ -638,38 +515,16 @@ def _wrap_one_index(element: ast.expr, extent: Any) -> ast.expr:
 
 def indirect_index_reads(array_expression: ast.expr, state: LoweringState) -> list[ast.expr]:
     """
-    The outermost data-access subexpressions inside a subscript's index (e.g.
-    the ``A_col[j]`` in ``x[A_col[j]]``), or an empty list when the index is
-    data-independent. Detection is AST-based and must run BEFORE
-    :func:`resolve_access`: the shared memlet parser silently represents an
-    inner data subscript it cannot evaluate as an applied sympy function, so a
-    parse would not fail — it would produce a subset that references runtime
-    data as if it were symbolic.
+    Finds the data reads in the index of an indirect access, such as ``A_col[j]`` in ``x[A_col[j]]``, which has to be
+    evaluated in a tasklet.
 
-    Used by both the explicit-tasklet memlet rule and the elementwise
-    computation mechanism to detect and lower genuine indirection
-    (``x[A_col[j]]``) as a full-array connector plus synthetic index
-    connectors, rather than falling back to the interpreter.
+    This must run before :func:`resolve_access`, which does not support such an index. The result is empty in two other
+    cases:
 
-    Indirection lowers a whole-ELEMENT read, so a subscript that keeps a range
-    (``A[0:n]``, ``A[col[i], 0:5]``) has none: its data-dependent indices
-    belong on the symbol side and are promoted there by
-    :func:`promote_index_reads`. Reporting them here instead put the source
-    behind a pointer connector and left the slice in the tasklet code
-    (``__out = __in0[0:__in1] + 1.0``), from which the code generator drops the
-    subscript entirely and emits ``__in0_0 + 1.0`` -- pointer arithmetic where
-    an element was meant, caught only by the C++ compiler.
-
-    Only *scalar* index reads count. A whole-array index (``A[indices]``) is
-    NumPy advanced indexing — a different feature, with its own broadcasting
-    and result-shape rules — and is left to :func:`resolve_access`, which
-    rejects it as ``arrdims``. Treating it as indirection produces a tree that
-    passes the callback-discrepancy check but cannot be converted to a valid
-    SDFG: the index array inherits the *base* array's subset, so ``A[indices]``
-    with ``A: float64[20]`` and ``indices: int32[3]`` emits ``indices[0:20]``,
-    an out-of-bounds memlet. Verified for ``A[indices, 4]``,
-    ``A[rows, columns]`` and ``A[indices, 2:7:2, [15, 10, 1]]`` — all three
-    fail SDFG construction, two of them while scoring as successes.
+    - If the subscript selects a range (``A[col[i], 0:5]``), :func:`promote_index_reads` defines symbols for the
+      indices.
+    - Whole arrays as an index (``A[indices]``) are not indirect accesses but NumPy advanced indexing (see
+      :mod:`~dace.frontend.python.nextgen.lowering.mechanisms.advanced_indexing`).
     """
     if not isinstance(array_expression, ast.Subscript):
         return []
@@ -679,10 +534,7 @@ def indirect_index_reads(array_expression: ast.expr, state: LoweringState) -> li
     reads: list[ast.expr] = []
     seen: set = set()
     for element in elements:
-        # A scalar parameter the program never writes belongs on the symbol side
-        # for the same reason a range bound does: it is one value for the whole
-        # run, so ``promote_index_reads`` can make the subset exact instead of
-        # hiding the position behind an indirection connector.
+        # ``promote_index_reads`` defines a symbol for such a scalar
         if _invariant_scalar_index(element, state):
             continue
         for read in scalar_data_reads(element, state):
@@ -694,12 +546,7 @@ def indirect_index_reads(array_expression: ast.expr, state: LoweringState) -> li
 
 
 def scalar_data_reads(expression: ast.expr, state: LoweringState) -> list[ast.expr]:
-    """
-    The outermost single-element data reads inside an expression, in order of
-    first appearance and deduplicated by source text. Shared by
-    :func:`indirect_index_reads` (which lowers them as tasklet connectors) and
-    :func:`promote_index_reads` (which defines symbols from them).
-    """
+    """Finds the outermost reads of single elements in an expression, in order and without duplicates."""
     reads: list[ast.expr] = []
     seen: set = set()
 
@@ -711,10 +558,7 @@ def scalar_data_reads(expression: ast.expr, state: LoweringState) -> list[ast.ex
             if access is None or not access.is_scalar_access:
                 return False
             if access.container in state.context.symbolic_scalar_values:
-                # A scalar that also carries a compile-time symbolic value is
-                # not a data read: ``substitute_symbolic_scalars`` puts the
-                # value back into the subset, so the index is symbol-side and
-                # needs neither an indirection connector nor a defined symbol.
+                # ``substitute_symbolic_scalars`` replaces this scalar by its value
                 return False
             key = astutils.unparse(node)
             if key not in seen:
@@ -738,19 +582,17 @@ def scalar_data_reads(expression: ast.expr, state: LoweringState) -> list[ast.ex
 
 
 def index_elements(slice_node: ast.expr) -> list[ast.expr]:
-    """The per-dimension elements of a subscript index, as a flat list.
-
-    Kept as the lowering-side spelling of
-    :func:`~dace.frontend.python.nextgen.semantics.indexing.index_slots`, which
-    owns the definition."""
+    """
+    Returns the elements of a subscript index as a list (see
+    :func:`~dace.frontend.python.nextgen.semantics.indexing.index_slots`).
+    """
     return index_slots(slice_node)
 
 
 def resolve_symbol_names(node: ast.expr, state: LoweringState) -> ast.expr:
     """
-    Return a copy of an expression with source-level names replaced by their
-    repository names or compile-time values, so emitted code blocks reference
-    tree containers and symbols directly.
+    Copies an expression, and replaces the names of the program by the names of containers and symbols, or by their
+    compile-time values.
     """
 
     class _Resolver(ast.NodeTransformer):
@@ -777,24 +619,14 @@ def resolve_symbol_names(node: ast.expr, state: LoweringState) -> ast.expr:
 
 def resolve_condition_names(node: ast.expr, state: LoweringState) -> ast.expr:
     """
-    Resolve names in a control-flow condition, reading the VALUE of a bare
-    one-element container rather than naming the container itself.
+    Converts a condition for generated code (see :func:`resolve_symbol_names`), and evaluates it if it is constant.
 
-    A condition is unparsed into a code block the state machine evaluates
-    directly, where a container name generates its C *pointer*. ``if flag:``
-    on a one-element container therefore tested an address, which is never
-    null, and the branch was always taken. This is what a call in condition
-    position reduces to -- ``if simple_condition(i):`` becomes a bare name once
-    canonicalization has bound the call to its return container -- so
-    subscript such a name to make the condition read the value.
+    Arrays with one element are indexed, since their name is a pointer in generated code, which would always be true.
+    Larger arrays do not change.
 
-    Containers with more than one element are left alone: truth of a whole
-    array is not a condition the SDFG can evaluate, and the caller's
-    :class:`~...common.UnsupportedFeatureError` fallback handles it.
-
-    :param node: The condition expression, in canonical form.
-    :param state: The lowering state holding the container repository.
-    :return: A copy of the expression with repository names substituted.
+    :param node: The canonical condition.
+    :param state: The lowering state.
+    :return: The converted copy of the condition.
     """
     result = resolve_symbol_names(node, state)
     if not any(isinstance(child, (ast.Name, ast.Call)) for child in ast.walk(result)):
@@ -820,14 +652,13 @@ def resolve_condition_names(node: ast.expr, state: LoweringState) -> ast.expr:
             return tests[0] if len(tests) == 1 else ast.BoolOp(op=ast.Or() if is_in else ast.And(), values=tests)
 
         def visit_Subscript(self, subscript_node: ast.Subscript) -> ast.AST:
-            # Only the index expression can hold a bare name to dereference;
-            # the value slot is already an element access.
+            # The value is accessed by an element already, so only the index can contain such names
             subscript_node.slice = self.visit(subscript_node.slice)
             return subscript_node
 
         def visit_Name(self, name_node: ast.Name) -> ast.AST:
             descriptor = state.context.containers.get(name_node.id)
-            # A Scalar already generates as a value, not as a pointer.
+            # Scalars are values in generated code, not pointers
             if descriptor is None or isinstance(descriptor, data.Scalar):
                 return name_node
             if data._prod(descriptor.shape) != 1:
@@ -842,18 +673,12 @@ def substitute_data_operands(
     expr: ast.expr, state: LoweringState, connector_prefix: str = "__in"
 ) -> tuple[str, list[tuple[str, DataAccess]]]:
     """
-    Replace every data access in a canonical (flat) expression with a fresh
-    tasklet connector name.
+    Replaces every data access in a canonical flat expression with a tasklet connector.
 
-    Indirect (data-dependent-index) reads such as ``x[A_col[j]]`` lower as a
-    full-array pointer connector plus synthetic index connectors, with the
-    element access moved into the rewritten code (``__in0[__in1]``) — the same
-    scheme as the explicit-tasklet memlet rule
-    (:mod:`~dace.frontend.python.nextgen.lowering.rules.dataflow_explicit`),
-    applied here to ordinary (non-tasklet-syntax) computations.
+    Indirect reads such as ``x[A_col[j]]`` use a connector for the whole array and one for each index, and the tasklet
+    reads the element (``__in0[__in1]``).
 
-    :return: A 2-tuple of (rewritten expression source, list of
-             (connector, access) pairs in order of first appearance).
+    :return: A tuple of the new source code, and pairs of connector and access in order of appearance.
     """
     operands: list[tuple[str, DataAccess]] = []
     seen: dict = {}
@@ -926,9 +751,7 @@ def substitute_data_operands(
             connector = seen[base_key]
             index_node = self.visit(astutils.copy_tree(node.slice))
             index_node = wrap_negative_indices(index_node, base_access.subset.size())
-            # Built as an AST rather than round-tripped through source: an
-            # unparsed index tuple carries parentheses, and ``base[(i, 1:3)]``
-            # is not valid Python even though ``base[i, 1:3]`` is.
+            # The source code of an index tuple contains parentheses, and ``base[(i, 1:3)]`` is not valid in Python
             replacement = ast.Subscript(value=ast.Name(id=connector, ctx=ast.Load()), slice=index_node, ctx=ast.Load())
             return ast.fix_missing_locations(ast.copy_location(replacement, node))
 
@@ -946,12 +769,8 @@ def substitute_data_operands(
 
 def substitute_index_reads(index_expression: ast.expr, index_names: dict[str, str]) -> ast.expr:
     """
-    Replace collected data reads in an index expression with their synthetic
-    connector names (matched by unparsed source text). Shared between the
-    explicit-tasklet indirect-memlet rule
-    (:mod:`~dace.frontend.python.nextgen.lowering.rules.dataflow_explicit`)
-    and :func:`lower_indirect_write` below -- both move a data-dependent
-    index's element access into tasklet code the same way.
+    Copies an index expression, and replaces the given data reads (by source code) with the names of connectors or
+    symbols.
     """
     result = astutils.copy_tree(index_expression)
 
@@ -969,37 +788,13 @@ def lower_indirect_write(
     target: ast.Subscript, value: ast.expr, statement: ast.stmt, state: LoweringState, wcr: str | None = None
 ) -> bool:
     """
-    Lower a write into a subscript whose index is data-dependent
-    (``hist[bin] += 1``, ``hist[bin] = x``) inside a dataflow scope, as a
-    genuine indirect write: the base array becomes a full-array OUTPUT
-    connector, each data-dependent index subexpression becomes a synthetic
-    input connector, and the element write moves into the tasklet code
-    (``__arr[__ind0, ...] = <value>``) -- the mirror of this module's own
-    READ-side indirection (:func:`substitute_data_operands`'s
-    ``_indirect_subscript``), and the same shape
-    ``rules/dataflow_explicit.py::_lower_indirect_memlet`` already implements
-    for explicit-tasklet syntax (``local >> A[A_col[j]]``), ported here for
-    ordinary assignment statements, which have no such syntax to hook into.
+    Lowers a write to an element whose index depends on data (``hist[bin] = x``) to a tasklet that writes to a pointer
+    (``__arr[__ind0] = ...``), with an input connector for each value that the index reads.
 
-    Returns False when the target's index is not actually data-dependent (no
-    indirect reads found), so the caller falls through to the ordinary
-    paths -- which, for that case, correctly resolve the target directly.
-
-    :param wcr: Conflict-resolution lambda for an accumulating write
-                (``hist[bin] += 1``). An indirect write takes WCR
-                UNCONDITIONALLY when accumulating -- a stronger rule than
-                ``conflict.accumulation_wcr`` applies to a plain (direct)
-                target: the index expression may name the same element from
-                two different map iterations, and no subset inspection can
-                rule that out (the same reasoning
-                ``advanced_indexing.emit_scatter`` already applies to
-                accumulating advanced-index writes). A plain (non-accumulating)
-                overwrite needs no WCR: like NumPy's own fancy-index
-                assignment, which of several colliding writes wins is
-                unspecified, not a correctness hazard the frontend must guard.
-    :raises UnsupportedFeatureError: If the base container or an index read is
-        unknown or interpreter-only (a pyobject scalar from an earlier
-        callback fallback, which cannot participate in dataflow).
+    :param wcr: Conflict resolution function for accumulations (``hist[bin] += 1``). Other writes do not need one, since
+        NumPy does not specify which of several writes to the same element remains.
+    :return: False if the index does not depend on data.
+    :raises UnsupportedFeatureError: If the array or an index is unknown or a Python object.
     """
     if not isinstance(target.value, (ast.Name, ast.Attribute)):
         return False
@@ -1037,11 +832,8 @@ def lower_indirect_write(
     for connector, operand in operands:
         in_memlets[connector] = Memlet(data=operand.container, subset=operand.subset)
 
-    # One element is written, however wide the subset has to be: a
-    # data-dependent index is only known to land SOMEWHERE in its dimension, so
-    # the subset covers the whole extent while the volume stays 1. Leaving the
-    # volume to follow the subset counted a full row per iteration, which
-    # propagated outward as M*N**2 accesses to an M-by-N array.
+    # The subset covers all elements that the index may refer to, but only one of them is written. Without an explicit
+    # volume, memlet propagation would count the whole subset in every iteration.
     out_memlet = Memlet(data=base_access.container, subset=write_subset, wcr=wcr)
     out_memlet.volume = 1
     out_memlet.dynamic = True
@@ -1054,30 +846,12 @@ def _indirect_write_subset(
     target: ast.Subscript, reads: list[ast.expr], base_access: DataAccess, state: LoweringState
 ) -> subsets.Range:
     """
-    The subset an indirect write actually touches.
+    Returns the elements that an indirect write may modify: the whole dimension where the index depends on data, and a
+    single element for other indices (``0``, ``i + 1``).
 
-    Indirection only lowers whole-ELEMENT accesses -- a subscript that keeps a
-    range has no indirect reads at all (see :func:`indirect_index_reads`) -- so
-    every dimension here carries a scalar index, and each one is either
-    data-dependent or known at compile time:
+    The subset must not be larger than necessary, as it means that these elements are defined after the write.
 
-    * data-dependent (``ind``): the write may land anywhere along that
-      dimension, so it takes the dimension's full extent;
-    * otherwise (``0``, ``i + 1``): exactly that element.
-
-    Taking the whole container instead, as this used to, over-approximates the
-    WRITE set: ``a[0, ind, 0] = 1`` on ``a: float64[1, 2, 3]`` claimed to write
-    all of ``a[0, 0:2, 0:3]`` when it only ever touches ``a[0, 0:2, 0]``. An
-    over-broad write memlet is not merely imprecise -- it tells later passes
-    that elements are defined which the tasklet never assigns.
-
-    It also makes the connector's shape fall out correctly on its own:
-    :meth:`~dace.subsets.Range.data_dims` then drops exactly the constant-index
-    dimensions, which is NumPy's own rule that an integer index removes a
-    dimension while a slice keeps it.
-
-    :return: The precise write subset, or the base access's own subset when the
-             index cannot be read dimension-by-dimension.
+    :return: The subset, or the whole container if the indices do not match its dimensions or are not symbolic.
     """
     shape = list(base_access.descriptor.shape)
     elements = list(target.slice.elts) if isinstance(target.slice, ast.Tuple) else [target.slice]
@@ -1100,17 +874,10 @@ def _indirect_write_subset(
 
 def _squeeze_index_to_memlet(index: ast.expr, subset: subsets.Range) -> ast.expr:
     """
-    Drop index expressions for the dimensions a tasklet's memlet squeezes away.
+    Removes the indices of dimensions in which a memlet has size 1, as they do not exist in the connector of a tasklet.
+    For example, ``a[0, ind, 0]`` is written as ``__arr[__ind0]``.
 
-    Inside a tasklet a connector presents only its memlet's NON-degenerate
-    dimensions -- the count :meth:`~dace.subsets.Range.data_dims` reports, and
-    the count ``dace.sdfg.tasklet_validation`` checks the subscript against.
-    With the precise write subset from :func:`_indirect_write_subset` those are
-    exactly the data-dependent dimensions, so a write to ``a[0, ind, 0]``
-    indexes its connector as ``__arr[__ind0]``.
-
-    The degeneracy test is written exactly as ``data_dims`` writes it, so the
-    two cannot drift apart.
+    The condition must match :meth:`~dace.subsets.Range.data_dims`, which tasklet validation uses.
     """
     elements = list(index.elts) if isinstance(index, ast.Tuple) else [index]
     ranges = subset.ranges
@@ -1124,21 +891,15 @@ def _squeeze_index_to_memlet(index: ast.expr, subset: subsets.Range) -> ast.expr
 
 def indexed_subset(access: DataAccess, params: list[str]) -> subsets.Range:
     """
-    Compute the per-element subset of an access inside a map over the broadcast
-    result, applying NumPy broadcasting: the access's NumPy shape is
-    right-aligned against the result, a size-1 dimension is pinned (the same
-    element is read across the broadcast extent), and a dimension the subscript
-    dropped is pinned at its own start.
+    Computes the element of an access that one iteration of a map over the result uses.
 
-    Alignment goes through the access's :class:`~...semantics.indexing.IndexPlan`
-    rather than through its subset, because the subset cannot express a
-    ``newaxis``: ``A[:, None]`` and ``A[None, :]`` have the *same* rank-1
-    subset over ``A`` and differ only in where their axes land in the result.
-    Aligning by subset shape made both read ``A[__i1]``, which produced the
-    wrong values for every outer-product-shaped expression.
+    As in NumPy, dimensions are aligned to the right, and dimensions of size 1 are repeated. The index plan determines
+    the alignment instead of the subset, which is the same for ``A[:, None]`` and ``A[None, :]``.
 
-    :param access: The access (its subset defines extents and offsets).
-    :param params: Map parameter names, one per result dimension.
+    :param access: The access.
+    :param params: The map parameter for each dimension of the result, or None for dimensions that are not iterated.
+    :raises UnsupportedFeatureError: If the access has more dimensions than the result, except for leading ones of size
+        1.
     """
     shape = access.numpy_shape
     excess = len(shape) - len(params)
@@ -1151,8 +912,7 @@ def indexed_subset(access: DataAccess, params: list[str]) -> subsets.Range:
     ranges: list[tuple | None] = [None] * len(access.subset.ranges)
     offset = len(params) - len(shape)  # Right-alignment against the result
     if access.plan is None:
-        # Unmodeled index form: fall back to aligning nondegenerate dimensions,
-        # which is what the squeezed shape supports.
+        # The meaning of the index is unknown, so align the dimensions with more than one element
         nondegenerate = [dim for dim, size in enumerate(access.subset.size()) if size != 1]
         placement = {dim: offset + position for position, dim in enumerate(nondegenerate)}
     else:
@@ -1166,12 +926,10 @@ def indexed_subset(access: DataAccess, params: list[str]) -> subsets.Range:
     for axis, (start, end, step) in enumerate(access.subset.ranges):
         slot = placement.get(axis)
         if slot is None or slot < 0 or sizes[axis] == 1 or params[slot] is None:
-            # Dropped by the subscript, a leading singleton beyond the result
-            # rank, a broadcast singleton, or a result dimension that does not
-            # iterate (``params`` entry is None): pinned.
+            # The axis is not part of the result, has a single element, or is not iterated
             index = start
         elif axis in access.reversed_axes:
-            # ``A[::-1]``: the subset is the forward range, walked from the top.
+            # ``A[::-1]`` starts at the end of the forward range
             param = symbolic.pystr_to_symbolic(params[slot])
             index = end - param * step
         else:

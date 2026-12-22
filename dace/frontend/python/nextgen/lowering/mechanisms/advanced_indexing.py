@@ -1,57 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-NumPy advanced (array-valued) indexing.
+NumPy advanced indexing, in which arrays are used as an index: ``A[indices]``, ``A[rows, columns]``, or
+``A[ind, 2:7:2, [15, 10, 1]]``. In contrast to an index that reads a single element (``x[A_col[j]]``, see
+:func:`~dace.frontend.python.nextgen.lowering.access.indirect_index_reads`), the index arrays are broadcast, and
+:mod:`~dace.frontend.python.nextgen.semantics.indexing` determines the shape of the result.
 
-``A[indices]``, ``A[rows, columns]``, ``A[ind, 2:7:2, [15, 10, 1]]`` — a
-subscript in which one or more dimensions are indexed by an *array* rather than
-by a scalar or a slice. This is a distinct feature from scalar indirection
-(``x[A_col[j]]``, see :func:`~...lowering.access.indirect_index_reads`), which
-reads a single element to index with; here the index is a whole array, the
-index arrays broadcast against each other, and the result shape follows NumPy's
-own rules rather than the subset's.
+Reads and writes become a map over the result with the tasklet ``__out = __arr[__inp0, __inp1, ...]``, or the
+corresponding assignment to ``__arr``. The memlet of ``__arr`` contains the whole dimension for each index array, and
+one element of other dimensions. Every index array has a connector that reads one element.
 
-The shared memlet parser already recognizes the form and reports it as
-``MemletExpr.arrdims`` (a ``{dimension: index array}`` mapping); everything
-below turns that into dataflow.
-
-Lowering shape, matching the classic frontend
-(``newast.py::_array_indirection_subgraph``): one map over the *result* index
-space, with
-
-- a pointer connector on the base array whose subset pins every basic-indexed
-  dimension to one element and leaves every advanced-indexed dimension whole,
-- one element-read connector per index array, subset by the broadcast index
-  parameters, and
-- a tasklet ``__out = __arr[__inp0, __inp1, ...]`` that performs the gather.
-
-Result-shape rules implemented here (all from NumPy, verified against classic):
-
-- advanced-indexed dimensions collapse to the *broadcast* shape of the index
-  arrays, inserted at the position of the advanced chunk;
-- if the advanced indices are **not contiguous** in the subscript, the
-  broadcast shape moves to the *front* of the result instead;
-- scalar-indexed dimensions count as advanced once any advanced index is
-  present, which is why ``A[ind, 4]`` differs in shape from ``A[ind, 4:5]``;
-- ``None``/``newaxis`` inserts a singleton, before or after the advanced chunk
-  depending on the same contiguity rule.
-
-Boolean-mask *writes* (``A[mask] = ...``) lower as a guarded update over the
-full array -- no allocation needed, since positions are static even though the
-written *count* is data-dependent (see :func:`emit_masked_write`).
-
-Boolean-mask *reads* (``B = A[mask]``) are different: the result itself is
-data-dependent in size. :func:`emit_boolean_gather` supports the bare
-top-level form (``B = A[mask]``, the whole assignment) by minting a fresh SDFG
-symbol from a runtime-computed element count and using it to size the result
--- see ``tests/sdfg/deferred_symbol_boolean_filter_test.py`` for the
-underlying mechanism, proven independently of this frontend, including the
-two configurable strategies (``frontend.boolean_index_strategy``) and a
-load-bearing pitfall (the WCR accumulator needs an explicit zero-init) found
-while building it. A boolean-mask read nested inside a larger expression, or
-combined with another index, still falls back to a callback exactly as before
--- matching classic (``newast.py::_add_read_slice``: "Boolean array indexing
-is only supported for assignment targets") for everything except this one
-new, narrowly-scoped case.
+Boolean masks are different, as the number of selected elements is only known while the program runs: Writes visit all
+elements (:func:`emit_masked_write`), and reads count the elements to create a container (:func:`emit_boolean_gather`).
 """
 
 import ast
@@ -110,18 +69,15 @@ class AdvancedIndex:
 
 
 def index_arrays(expr: MemletExpr) -> dict[int, Any]:
-    """The ``{dimension: index array}`` mapping of an access, empty if the
-    access uses no advanced indexing."""
+    """The index array of each dimension that has one."""
     return expr.arrdims or {}
 
 
 def has_boolean_index(expr: MemletExpr, context, index_types: dict[str, data.Data] | None = None) -> bool:
-    """Whether any index array is a boolean mask, which selects elements by
-    predicate and therefore has a data-dependent result size.
+    """
+    Whether any index array is a boolean mask, so that the size of the result depends on data.
 
-    :param index_types: Descriptors of index-expression placeholders, for a
-                        parse that has not been materialized yet (see
-                        :meth:`InferenceService.parse_access_typed`).
+    :param index_types: Descriptors of index expressions that are not stored in a container yet.
     """
     for index in index_arrays(expr).values():
         if _index_dtype(index, context, index_types) == dtypes.bool:
@@ -131,12 +87,9 @@ def has_boolean_index(expr: MemletExpr, context, index_types: dict[str, data.Dat
 
 def _plan_for(expr: MemletExpr, node: ast.expr) -> IndexPlan:
     """
-    The index model of an advanced-indexing access.
+    Returns the meaning of each index of the access.
 
-    :raises UnsupportedFeatureError: If the index cannot be modeled against the
-        base rank -- previously this fell back to a range-based heuristic that
-        could not tell a naturally size-1 dimension from an integer-indexed
-        one, and silently produced the wrong shape.
+    :raises UnsupportedFeatureError: If the index does not match the dimensions of the container.
     """
     plan = build_plan(node.slice, len(expr.subset.ranges), frozenset(index_arrays(expr)))
     if plan is None:
@@ -152,10 +105,7 @@ def output_shape(
     expr: MemletExpr, context, inference, node: ast.expr, index_types: dict[str, data.Data] | None = None
 ) -> list[Any]:
     """
-    The NumPy result shape of an advanced-indexing access.
-
-    Kept separate from :func:`analyze` because inference needs the shape to
-    allocate the result container before any node is emitted.
+    Returns the shape of the result in NumPy. Inference needs it to create the container before :func:`analyze` runs.
     """
     broadcast = _broadcast_index_shape(expr, context, inference, node, index_types)
     return _plan_for(expr, node).result_shape(expr.subset.size(), broadcast)
@@ -165,11 +115,9 @@ def analyze(
     node: ast.Subscript, expr: MemletExpr, container: str, descriptor: data.Data, context, inference
 ) -> AdvancedIndex:
     """
-    Resolve an advanced-indexing access into the map ranges, memlets and result
-    shape needed to emit it.
+    Computes the map ranges, memlets, and result shape of an access.
 
-    :raises UnsupportedFeatureError: If an index array is a boolean mask, or
-                                     cannot be resolved to a container.
+    :raises UnsupportedFeatureError: If an index array is a boolean mask, or cannot be resolved to a container.
     """
     if has_boolean_index(expr, context):
         raise context.unsupported(
@@ -179,8 +127,7 @@ def analyze(
         )
 
     ndrange = expr.subset.ndrange()
-    # One map parameter per non-degenerate basic dimension; the advanced
-    # dimensions get their parameters from the index broadcast instead.
+    # One map parameter for each dimension with more than one element. Those of index arrays are replaced below.
     iteration = [
         (symbolic.symbol(f"__i{i}"), symbolic.symbol(f"__i{i}"), 1) if start != end else (0, 0, 1)
         for i, (start, end, _) in enumerate(ndrange)
@@ -201,9 +148,7 @@ def analyze(
         map_ranges[parameter] = (0, size - 1, 1)
     advanced_ndrange = [(symbolic.symbol(parameter), symbolic.symbol(parameter), 1) for parameter in parameters]
 
-    # Result shape and result subset are laid out from the SAME plan, so the
-    # subset written into the result cannot disagree with the shape allocated
-    # for it -- the class of mismatch that made ``A[ind, None, 4]`` crash.
+    # The shape and subset of the result must be created from the same plan, so that they agree
     result_shape = plan.result_shape(expr.subset.size(), broadcast)
     output_ndrange = plan.place(iteration, advanced_ndrange, newaxis=(0, 0, 1))
 
@@ -257,8 +202,7 @@ def index_expressions(access: AdvancedIndex) -> list[str]:
 
 
 def emit_gather(target: DataAccess, access: AdvancedIndex, statement: ast.stmt, state: LoweringState) -> None:
-    """Emit the map-with-tasklet that gathers an advanced-indexing read into a
-    target container."""
+    """Emits a map that reads the elements of an access into a target container."""
     line = getattr(statement, "lineno", 0)
     connectors = [f"__inp{i}" for i in range(len(access.index_memlets))]
     label = f"advanced_index_{line}"
@@ -275,18 +219,10 @@ def emit_scatter(
     access: AdvancedIndex, value: ast.expr, statement: ast.stmt, state: LoweringState, wcr: str | None = None
 ) -> None:
     """
-    Emit the map-with-tasklet that scatters a value into an advanced-indexing
-    write target (``A[indices] = B``, ``A[1:2, indices, 3:4] = 2``).
+    Emits a map that writes a value to the elements of an access (``A[indices] = B``, ``A[1:2, indices, 3:4] = 2``).
 
-    The mirror of :func:`emit_gather`: the base array becomes an *output*
-    pointer connector and the element access moves into the tasklet code, the
-    same shape the explicit-tasklet rule uses for indirect writes
-    (``rules/dataflow_explicit.py``).
-
-    :param wcr: Conflict-resolution lambda for the write. Required whenever two
-                index entries can name the same element -- an accumulation
-                (``A[indices] += 1``) with a repeated index would otherwise lose
-                updates.
+    :param wcr: Conflict resolution function, which accumulations (``A[indices] += 1``) need because an index array can
+        contain the same element twice.
     """
     from dace.frontend.python.nextgen.lowering.access import substitute_data_operands
 
@@ -318,23 +254,13 @@ def emit_masked_write(
     state: LoweringState,
 ) -> None:
     """
-    Emit a boolean-mask write (``A[mask] = 2``, ``A[A > 15] += 5``).
+    Emits a write with a boolean mask (``A[mask] = 2``, ``A[A > 15] += 5``).
 
-    A mask selects elements by predicate, so the *count* of written elements is
-    data-dependent — but their *positions* are not: every candidate element is
-    visited exactly once. The write therefore lowers as a map over the full
-    array with a guarded update, ``__out = <new value> if __mask else __in``,
-    with no conflict resolution needed (distinct iterations write distinct
-    elements) and no dynamic allocation (nothing is gathered).
+    The map visits every element once and either updates it or writes its previous value
+    (``__out = <new value> if __mask else __in``), so it does not need conflict resolution.
 
-    Unlike the mask *read* path (:func:`emit_boolean_gather`), no allocation
-    is needed here even though the count is data-dependent: positions are
-    static (every candidate element is visited exactly once), only the
-    number that end up written varies.
-
-    :raises UnsupportedFeatureError: If the mask is combined with an integer
-        index array, if the mask shape does not cover the target, or if the
-        assigned value is not elementwise-uniform over the mask.
+    :raises UnsupportedFeatureError: If the mask is combined with other index arrays or has another shape than the
+        target, or if the value is an array.
     """
     mask_container = resolve_single_boolean_mask(node, expr, container, state.context, state.inference)
     target_shape = list(expr.subset.size())
@@ -354,8 +280,7 @@ def emit_masked_write(
     code, operands = substitute_masked_operands(value, state)
     in_memlets: dict[str, Memlet] = {
         "__mask": Memlet(data=mask_container, subset=mask_subset, volume=1),
-        # Copied, not shared: the read and the write of the updated element are
-        # distinct memlets and SDFG validation rejects a shared subset object.
+        # Copied, as two memlets cannot share a subset object
         "__in": Memlet(data=container, subset=copy.deepcopy(element), volume=1),
     }
     for connector, operand in operands:
@@ -383,8 +308,7 @@ def emit_masked_write(
 
 
 def substitute_masked_operands(value: ast.expr, state: LoweringState):
-    """The assigned expression with its data reads replaced by connectors, for
-    a masked write."""
+    """Replaces the data reads in the value of a masked write by connectors."""
     from dace.frontend.python.nextgen.lowering.access import substitute_data_operands
 
     return substitute_data_operands(value, state, connector_prefix="__val")
@@ -392,14 +316,10 @@ def substitute_masked_operands(value: ast.expr, state: LoweringState):
 
 def resolve_single_boolean_mask(node: ast.Subscript, expr: MemletExpr, container: str, context, inference) -> str:
     """
-    The single boolean-mask container an access uses, when the *whole* index
-    is exactly one full-coverage boolean mask -- no other index arrays, no
-    partial coverage. Shared by mask writes (:func:`emit_masked_write`) and
-    mask reads (:func:`emit_boolean_gather`).
+    Returns the container of the boolean mask in an access, which must be the only index array and have the shape of the
+    elements that the other indices select.
 
-    :raises UnsupportedFeatureError: If combined with an integer index array,
-        if more than one boolean mask is present, or if the mask's shape does
-        not cover the indexed region.
+    :raises UnsupportedFeatureError: If the access has another form.
     """
     index_map = index_arrays(expr)
     masks = [index for index in index_map.values() if _index_dtype(index, context) == dtypes.bool]
@@ -412,11 +332,8 @@ def resolve_single_boolean_mask(node: ast.Subscript, expr: MemletExpr, container
     mask_container = _index_container(masks[0], next(iter(index_map)), container, context, inference, node)
     mask_shape = list(context.containers[mask_container].shape)
     target_shape = list(expr.subset.size())
-    # Dimensions the subscript pinned to one element (``A[0, mask]``) select a
-    # region the mask still covers exactly, element for element; what must
-    # agree is the region the mask spans, not the rank of the subscript. A mask
-    # that covers only PART of the selected region (a 1-D mask against
-    # ``A[:, mask]``, whose NumPy result is 2-D) does not, and is still refused.
+    # The mask does not contain the dimensions with an integer index (``A[0, mask]``), so ignore dimensions of size 1.
+    # Masks for a part of the selected dimensions (``A[:, mask]``) are not supported.
     if [size for size in mask_shape if size != 1] != [size for size in target_shape if size != 1]:
         raise context.unsupported(
             f"Boolean mask of shape {tuple(mask_shape)} does not cover the indexed "
@@ -437,57 +354,27 @@ def emit_boolean_gather(
     base_subset: subsets.Range | None = None,
 ) -> DataAccess:
     """
-    Lower ``B = A[mask]`` (a full-coverage boolean-mask read): a
-    data-dependent-size gather.
+    Lowers a read with a boolean mask (``A[mask]``) to a new container with the selected elements.
 
-    Only the bare top-level assignment reaches here (see
-    ``rules.assign._lower_boolean_gather_assign``); the general advanced-index
-    read path (:func:`analyze`/:func:`emit_gather`) still rejects a boolean
-    mask everywhere else (nested in an expression, combined with another
-    index), matching classic.
+    A symbol with the number of selected elements is the size of the container. The configuration entry
+    ``frontend.boolean_index_strategy`` determines how it is created:
 
-    Two configurable strategies (``frontend.boolean_index_strategy``), both
-    verified independently of this frontend in
-    ``tests/sdfg/deferred_symbol_boolean_filter_test.py``:
+    - ``'view'`` (default) counts and collects the elements in one map. The result is a view of the first elements of a
+      buffer with the size of the source.
+    - ``'exact'`` counts the elements first, and collects them in an array of the exact size in a second map.
 
-    - ``'view'`` (default) -- ONE pass over ``A``/``mask``: a stream push,
-      fused with a WCR sum computing the count, into an upper-bound
-      (source-sized) backing buffer; the result is a :class:`~...treenodes.ViewNode`
-      over the buffer's first ``M`` elements. Cheaper in compute, wastes
-      ``N - M`` elements of backing memory.
-    - ``'exact'`` -- TWO passes: a pure count-only reduction resolves ``M``
-      first (no per-element writes at all), then a compaction pass whose
-      stream drains directly into an exactly ``M``-sized array. Costs a
-      second read of ``mask``, never over-allocates.
-
-    Both mint a fresh SDFG symbol from the runtime-computed count via a plain
-    interstate-edge assignment (:class:`~...treenodes.AssignNode`) -- the same
-    "frontend mints a symbol, registers it directly in the repository's symbol
-    table" shape ``lowering.rules.control_flow._dynamic_bound`` already uses
-    for dynamic map bounds, generalized here to an ordinary (non-map-range)
-    symbol. The WCR accumulator is explicitly zeroed first: its initial memory
-    is uninitialized garbage, not zero -- omitting this produces a build that
-    compiles cleanly and often *appears* to work, then segfaults
-    non-deterministically (see the referenced test's module docstring).
-
-    ``B`` is registered as an ordinary (transient) local container in both
-    strategies, exactly like any other computed intermediate -- NOT forced
-    non-transient, even though that would make it directly callable from
-    outside the compiled program (as the referenced test does by hand): a
-    compiled SDFG's calling convention needs every argument's memory to
-    already exist before the call, which is impossible for a size only
-    known mid-call, so an always-external ``B`` would silently demand a
-    caller-supplied ``M``/``B`` for a plain local variable that may never
-    leave the program. If ``B`` is genuinely the program's *return* value,
-    the same boundary limitation applies regardless of this function --
-    unsupported for now, tracked as future work (a two-kernel count-then-fill
-    dispatch pattern), not specific to either strategy here.
+    :param target_name: The preferred name of the new container.
+    :param base_container: The container to read.
+    :param base_descriptor: The descriptor of the container.
+    :param mask_container: The container of the mask.
+    :param statement: The statement that contains the read.
+    :param state: The active lowering state.
+    :param base_subset: The region that the mask refers to (for ``A[0, mask]``), or None for the whole container.
+    :return: An access to the new container.
     """
     from dace.config import Config
 
     dtype = base_descriptor.dtype
-    # The region the mask selects from: the whole container by default, or the
-    # sub-region a partially-indexed subscript pinned (``A[0, mask]``).
     base_region = base_subset if base_subset is not None else subsets.Range.from_array(base_descriptor)
     mask_region = subsets.Range.from_array(state.context.containers[mask_container])
     source_size = data._prod(base_region.size())
@@ -496,9 +383,7 @@ def emit_boolean_gather(
 
     nnz_container = state.context.add_container(f"__nnz_{line}", data.Array(dtypes.uint32, [1]), transient=True)
     _emit_zero_init(nnz_container, state)
-    # What the count IS, for diagnostics about containers this symbol sizes:
-    # the mask is itself usually a canonicalization temporary, so resolve it
-    # back to the expression the user wrote.
+    # The mask is often a temporary, so error messages about the size need the expression of the user
     count_description = f'the number of elements "{state.context.describe_expression(mask_container)}" selects'
 
     base = DataAccess(base_container, base_region, base_descriptor)
@@ -526,14 +411,7 @@ def emit_boolean_gather(
 
 
 def _emit_zero_init(container: str, state: LoweringState) -> None:
-    """
-    Zero a freshly-allocated scalar-shaped accumulator before a WCR reduction
-    runs into it. Its allocated memory is NOT zero-initialized by default --
-    skipping this produces a build that compiles cleanly and typically
-    *appears* to work, then segfaults non-deterministically depending on what
-    happened to already be on the heap (found the hard way, see
-    ``tests/sdfg/deferred_symbol_boolean_filter_test.py``'s module docstring).
-    """
+    """Sets a new accumulator to zero, as the memory of containers is not initialized."""
     target = Memlet(data=container, subset=subsets.Range([(0, 0, 1)]), volume=1)
     state.emitter.emit_tasklet("zero_init", "z = 0", {}, {"z": target})
 
@@ -542,24 +420,16 @@ def _resolve_symbol_from_scalar(
     scalar_container: str, hint: str, description: str, state: LoweringState
 ) -> symbolic.symbol:
     """
-    Mint a fresh SDFG symbol and resolve its value from a scalar container
-    computed earlier in this same lowering, via a plain interstate-edge
-    assignment. Registered directly in the repository's symbol table, the
-    same shape ``lowering.rules.control_flow._dynamic_bound`` uses for
-    dynamic map bounds (``__dynN``) -- this is an ordinary, non-map-range
-    symbol instead, usable in any later container's shape.
+    Defines a new symbol with the value of a scalar container. It can be used in the shapes of containers.
 
-    :param scalar_container: Container holding the runtime value.
-    :param hint: Name hint for the generated symbol.
-    :param description: Human-readable description of the quantity the symbol
-                        holds, shown by diagnostics about containers sized by
-                        it (the generated name means nothing to a reader).
+    :param scalar_container: The container with the value.
+    :param hint: A part of the symbol name.
+    :param description: Describes the value in error messages about containers with this size.
     :param state: The active lowering state.
-    :return: The freshly minted symbol.
+    :return: The symbol.
     """
     name = state.context.fresh_name(f"__{hint}")
-    # Its value exists only once the program is running, which is what makes a
-    # container sized by it unusable across the program boundary.
+    # The caller of the program cannot allocate containers with this size
     state.context.deferred_symbols[name] = description
     state.emitter.define_symbol(name, f"{scalar_container}[0]", dtypes.int64)
     return state.context.symbols[name]
@@ -567,21 +437,11 @@ def _resolve_symbol_from_scalar(
 
 def _flat_index_subset(region: subsets.Range, parameter: symbolic.symbol) -> subsets.Range:
     """
-    Index a region of any rank by a single FLAT counter, in C order.
+    Returns the element of a region with the given index in C order, which is the order of the elements in ``A[mask]``
+    for any number of dimensions.
 
-    ``A[mask]`` reads the selected elements in C order regardless of ``A``'s
-    rank, so the filter below walks one counter over the region's element count
-    and unravels it here. Keeping the map one-dimensional whatever the rank
-    means the traversal -- and therefore the order elements reach the stream,
-    which IS the result order -- is the same for every input.
-
-    Unravelling against a REGION rather than a whole container is what lets a
-    mask cover a sub-region (``A[0, mask]``): each pinned dimension contributes
-    its fixed offset and a single position.
-
-    The slowest axis needs no modulus (the counter never reaches the region's
-    element count), which makes this exactly ``[(i, i, 1)]`` again for a whole
-    1-D source.
+    :param region: The region, which can be a part of a container (``A[0, mask]``).
+    :param parameter: The index, which must be smaller than the number of elements.
     """
     sizes = list(region.size())
     ranges: list[tuple[Any, Any, int]] = []
@@ -641,9 +501,8 @@ def _emit_boolean_filter(
 
 def _value_subset(operand: DataAccess, access: AdvancedIndex) -> subsets.Range:
     """
-    Index a right-hand-side operand by the result index space, NumPy-broadcast
-    against it (``A[indices] = B`` with ``B`` one rank short repeats ``B`` over
-    the indexed axis).
+    Returns the element of an operand that one iteration writes to ``A[indices] = B``. Operands with fewer dimensions
+    are repeated as in NumPy.
     """
     parameters = [symbolic.symbol(parameter) for parameter in access.output_subset.free_symbols]
     result = list(access.output_subset.ranges)
@@ -664,23 +523,14 @@ def _value_subset(operand: DataAccess, access: AdvancedIndex) -> subsets.Range:
 
 def _target_subset(target: DataAccess, access: AdvancedIndex) -> subsets.Range:
     """
-    Map the access's result subset onto the write target.
+    Returns the element of the target that one iteration writes. The target can be a part of a container
+    (``B[0:3] = A[ind]``).
 
-    The target's own subset is authoritative for placement (``B[0:3] = A[ind]``
-    writes into ``B`` at an offset), so the result ranges are offset by the
-    target's start in each surviving dimension.
-
-    Both sides are laid out by an :class:`~...semantics.indexing.IndexPlan`, so
-    result axis *i* of the access lands on result axis *i* of the target.
-    Matching them by walking the target's subset and skipping degenerate
-    dimensions instead got this wrong as soon as the result contained a
-    ``newaxis``: the size-1 entry was skipped on the target side but still
-    consumed a position on the access side, shifting every axis after it.
+    The index plans determine which dimensions match, because the subset of the target does not contain new axes.
     """
     result = list(access.output_subset.ranges)
     if target.plan is None:
-        # Unmodeled target: the previous positional matching over
-        # non-degenerate dimensions is all that is available.
+        # The meaning of the index is unknown, so match the dimensions with more than one element
         ranges, result_index = [], 0
         for start, end, step in target.subset.ranges:
             if start == end:
@@ -694,7 +544,7 @@ def _target_subset(target: DataAccess, access: AdvancedIndex) -> subsets.Range:
         return subsets.Range(ranges)
 
     layout = target.plan.result_layout()
-    # Right-align, as NumPy does when the value has fewer axes than the target.
+    # As in NumPy, a value with fewer dimensions than the target is aligned to the right
     alignment = len(layout) - len(result)
     ranges: list[tuple | None] = [None] * len(target.subset.ranges)
     for position, entry in enumerate(layout):
@@ -717,8 +567,7 @@ def _target_subset(target: DataAccess, access: AdvancedIndex) -> subsets.Range:
 def _broadcast_index_shape(
     expr: MemletExpr, context, inference, node: ast.expr, index_types: dict[str, data.Data] | None = None
 ) -> tuple[Any, ...]:
-    """The shape all index arrays broadcast to, which becomes the advanced
-    chunk of the result."""
+    """Returns the common shape of all index arrays after broadcasting."""
     from dace.frontend.python.replacements.utils import broadcast_together
 
     result: tuple[Any, ...] | None = None
@@ -732,9 +581,8 @@ def _broadcast_index_shape(
 
 def _broadcast_subset(shape: Sequence[Any], parameters: Sequence[str]) -> subsets.Range:
     """
-    Subset an index array by the broadcast map parameters, right-aligned per
-    NumPy broadcasting: a missing or singleton dimension is pinned to 0 so the
-    same element is read across the broadcast extent.
+    Returns the element of an index array that one iteration reads. As in NumPy, dimensions are aligned to the right,
+    and those of size 1 are repeated.
     """
     ranges = []
     offset = len(parameters) - len(shape)
@@ -750,8 +598,7 @@ def _broadcast_subset(shape: Sequence[Any], parameters: Sequence[str]) -> subset
 def _index_shape(
     index: Any, context, inference, node: ast.expr, index_types: dict[str, data.Data] | None = None
 ) -> Sequence[Any]:
-    """The shape of an index array, whether it is a registered container or a
-    literal sequence in the subscript."""
+    """Returns the shape of an index array, which is a container or a sequence in the subscript."""
     if isinstance(index, str):
         descriptor = _index_descriptor(index, context, index_types)
         if descriptor is not None:
@@ -780,28 +627,19 @@ def _index_descriptor(name: str, context, index_types: dict[str, data.Data] | No
         return context.containers.get(binding.container)
     if name in context.containers:
         return context.containers[name]
-    # An array-valued index EXPRESSION inference gave a placeholder name for
-    # typing. It has a shape and a dtype but no storage, which is all the shape
-    # rules here need; the emitting paths only ever see the real container
-    # lowering materializes for it. The placeholders belong to the single parse
-    # that introduced them and are passed in, not held on the context.
+    # Index expressions that inference has not stored in a container yet have a temporary name
     return (index_types or {}).get(name)
 
 
 def _index_container(index: Any, dimension: int, container: str, context, inference, node: ast.expr) -> str:
-    """
-    The registered container holding an index array, materializing a literal
-    sequence (``A[[1, 10, 15]]``, ``A[:, (1, 2, 3)]``) into a constant one.
-    """
+    """Returns the container of an index array. Sequences in the subscript (``A[[1, 10, 15]]``) become constants."""
     if isinstance(index, str):
         binding = context.resolve(index)
         if binding is not None and binding.kind == "container":
             return binding.container
         if index in context.containers:
             return index
-        # A literal index sequence in the subscript (``A[:, (1, 2, 3)]``) is
-        # hoisted by ANF into a name bound to a compile-time Python sequence,
-        # so the parser reports the temporary's *name* rather than the values.
+        # Canonicalization assigns sequences in a subscript (``A[:, (1, 2, 3)]``) to a name
         literal = _static_index_sequence(index, context, inference)
         if literal is None:
             raise context.unsupported(f'Index array "{index}" is not a known container', node, "advanced-indexing")
@@ -812,14 +650,13 @@ def _index_container(index: Any, dimension: int, container: str, context, infere
 
 
 def _constant_index_container(literal: numpy.ndarray, dimension: int, container: str, context) -> str:
-    """Register a compile-time index array as a constant container."""
+    """Adds a constant container for an index array that is known at compile time."""
     descriptor = data.Array(dtypes.dtype_to_typeclass(literal.dtype.type), list(literal.shape), transient=True)
     return context.add_constant_container(f"__ind{dimension}_{container}", descriptor, literal)
 
 
 def _static_index_sequence(name: str, context, inference) -> numpy.ndarray | None:
-    """The constant array behind a name bound to a compile-time Python
-    sequence, or None if the name is not such a binding."""
+    """Returns the values of a name that refers to a compile-time sequence of integers, or None for other names."""
     binding = context.resolve(name)
     if binding is None or binding.kind != "static":
         return None
@@ -836,7 +673,7 @@ def _static_index_sequence(name: str, context, inference) -> numpy.ndarray | Non
 
 
 def _literal_index_array(index: Any, inference, node: ast.expr) -> numpy.ndarray:
-    """A literal index sequence in the subscript, resolved to a constant array."""
+    """Converts a sequence of integers in the subscript to an array."""
     values = []
     for element in index:
         if isinstance(element, Number):
