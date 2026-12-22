@@ -93,8 +93,30 @@ def test_a_conditional_guard_overwrite_is_not_bound_to_the_first_stage():
     assert np.allclose(a, [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 
 
+@dace.program
+def exit_on_a_flag_set_in_a_branch(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N], out: dace.float64[N]):
+    flag = False
+    for i in range(N):
+        if c[i] > 0.3:
+            flag = a[i] > b[i]
+        if flag:
+            break
+        out[i] = 1.0
+
+
+# Reproducer: the predicate took the value one tasklet computes for a flag only some iterations set
+def test_a_flag_set_in_a_branch_keeps_its_last_value():
+    sdfg = exit_on_a_flag_set_in_a_branch.to_sdfg(simplify=False)
+    canonicalize(sdfg, validate=True)
+    a, b, c = np.array([2.0, 0.0, 2.0, 0.0]), np.ones(4), np.array([0.0, 1.0, 1.0, 1.0])
+    out = np.zeros(4)
+    sdfg(a=a, b=b, c=c, out=out, N=4)
+    assert out.tolist() == [1.0, 1.0, 0.0, 0.0]
+
+
 if __name__ == "__main__":
     for hit in (None, 0, 17, 63):
         test_a_break_on_a_staged_guard_lifts_to_find_first_and_keeps_the_values(hit)
     test_a_guard_scalar_written_twice_binds_its_last_write()
     test_a_conditional_guard_overwrite_is_not_bound_to_the_first_stage()
+    test_a_flag_set_in_a_branch_keeps_its_last_value()
