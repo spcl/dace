@@ -499,10 +499,36 @@ def dead_part_of_fill_map(
         if dead is None and not others:
             left = recurrence_leaves(state, zeroed.data, desc)
             dead = None if left is None else (zeroed, left)
-        if dead is None or (len(out_edges) > 1 and dead[1][0] != -1):
+        if dead is None:
+            return None
+        axis = dead[1][0]
+        if axis != -1 and (len(out_edges) > 1 or not fill_map_narrows(state, entry, axis)):
             return None
         result = dead
     return result
+
+
+def fill_map_param(state: SDFGState, entry: nodes.MapEntry, axis: int) -> tuple[int, Any] | None:
+    """``(position, offset)`` of the parameter ``p`` of ``entry`` that writes element ``p + offset`` of ``axis``, or
+    ``None`` when the map's own parameters do not walk the axis that way (a map nested in it does)."""
+    begin, end, _ = state.in_edges(state.exit_node(entry))[0].data.subset.ranges[axis]
+    index = symbolic.pystr_to_symbolic(begin)
+    params = [s for s in index.free_symbols if str(s) in entry.map.params]
+    if len(params) != 1 or not symbolic.provably_equal(begin, end):
+        return None
+    offset = symbolic.simplify(index - params[0])
+    return None if params[0] in offset.free_symbols else (entry.map.params.index(str(params[0])), offset)
+
+
+def fill_map_narrows(state: SDFGState, entry: nodes.MapEntry, axis: int) -> bool:
+    """Whether :func:`narrow_fill_map` can shrink ``axis``: a parameter walks it, or a fill node in the map writes it
+    whole. A map nested in the scope that walks it would keep writing every element."""
+    if fill_map_param(state, entry, axis) is not None:
+        return True
+    write = state.in_edges(state.exit_node(entry))[0]
+    bounds = [symbolic.pystr_to_symbolic(b) for b in write.data.subset.ranges[axis][:2]]
+    walked = any(str(s) in entry.map.params for bound in bounds for s in bound.free_symbols)
+    return isinstance(write.src, FillLibraryNode) and not walked
 
 
 def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.AccessNode, left: Kept) -> None:
@@ -518,20 +544,15 @@ def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.Acces
         state.remove_nodes_from([*scope, *outputs])
         state.remove_nodes_from([n for n in sources if isinstance(n, nodes.AccessNode) and state.degree(n) == 0])
         return
-    exit_node = state.exit_node(entry)
-    inner = next(iter(state.in_edges(exit_node)))
-    index = symbolic.pystr_to_symbolic(inner.data.subset.ranges[axis][0])
-    matching = [s for s in index.free_symbols if str(s) in entry.map.params]
-    outer = state.out_edges(exit_node)[0]
-    if matching:
-        param = matching[0]
-        offset = symbolic.simplify(index - param)
-        entry.map.range[entry.map.params.index(str(param))] = (kept[0] - offset, kept[1] - offset, 1)
+    walked = fill_map_param(state, entry, axis)
+    if walked is not None:
+        position, offset = walked
+        entry.map.range[position] = (kept[0] - offset, kept[1] - offset, 1)
     else:
-        ranges = list(inner.data.subset.ranges)
-        ranges[axis] = kept
-        inner.data.subset = subsets.Range(ranges)
+        inner = state.in_edges(state.exit_node(entry))[0]
+        inner.data.subset[axis] = kept
         inner.data.volume = inner.data.subset.num_elements()
+    outer = state.out_edges(state.exit_node(entry))[0]
     outer.data.subset[axis] = kept
     outer.data.volume = outer.data.subset.num_elements()
 
