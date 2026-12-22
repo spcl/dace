@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Emit a runtime guard that aborts if an assumption canonicalization relied on is violated by the values passed at the
 SDFG boundary, and record the caller's nonnegativity declarations as facts."""
 
@@ -48,7 +49,7 @@ def declare_nonnegative_symbols(sdfg: SDFG, names: Iterable[str]) -> None:
             name in root.arrays and not root.arrays[name].transient and root.arrays[name].dtype in SIGNED_INTEGER_DTYPES
         ):
             # A scalar promoted to a symbol later carries the fact on (ScalarToSymbolPromotion)
-            root.add_data_assumption(name, symbolic.Premise(symbolic.PremiseKind.BOUND, sympy.Integer(0)))
+            root.add_premise(name, symbolic.Premise(symbolic.FactKind.BOUND, sympy.Integer(0)))
 
 
 def sized_symbols(sdfg: SDFG) -> list[sympy.Symbol]:

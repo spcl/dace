@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LiftScans (COUNTER row): a loop-carried counter ``c = c + s(i)`` becomes an exclusive scan of its increments.
 
 The lifts run through the whole canonicalize pipeline and are checked against NumPy; each refusal applies the pass alone
@@ -355,7 +356,7 @@ def test_the_scanned_counter_states_the_segments_each_iteration_owns():
         found += [f for loop in loops_after for f in array_facts.facts_at(sd, loop, ranks) if f.element]
     assert found, "no segment fact on the counter's ranks"
     for fact in found:
-        assert fact.kind is dace.symbolic.PremiseKind.ORDER
+        assert fact.kind is dace.symbolic.FactKind.ORDER
         widths = [dace.symbolic.replace_symbols(fact.width, {fact.element: x}) for x in range(3)]
         assert widths == [3, 5, 7], widths
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The row loop of a level-scheduled sparse triangular solve is versioned: a doall when the levels hold enough rows
 and the schedule is valid (declared, or checked once at run time), else the sequential loop (sptrsv_level)."""
 
@@ -122,9 +123,9 @@ def solve(sdfg: dace.SDFG, args: dict[str, np.ndarray]) -> np.ndarray:
 # Reproducer: level-schedule premise kind (scifix-levels)
 def test_a_declared_level_schedule_is_two_facts_on_the_order_and_the_pattern():
     sdfg = dace.program(facts={"level_schedule": [SCHEDULE]})(sptrsv_level).to_sdfg(simplify=False)
-    kind = symbolic.PremiseKind.LEVEL_SCHEDULE
-    assert [f.segments for f in sdfg.data_assumptions("perm") if f.kind is kind] == ["level_ptr"]
-    assert [f.segments for f in sdfg.data_assumptions("L_indices") if f.kind is kind] == ["L_indptr"]
+    kind = symbolic.FactKind.LEVEL_SCHEDULE
+    assert [f.segments for f in sdfg.premises("perm") if f.kind is kind] == ["level_ptr"]
+    assert [f.segments for f in sdfg.premises("L_indices") if f.kind is kind] == ["L_indptr"]
     with pytest.raises(KeyError):
         dace.program(facts={"level_schedule": [("L_indptr", "L_indices", "order", "level_ptr")]})(sptrsv_level).to_sdfg(
             simplify=False

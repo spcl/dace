@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Folds into the rows of a ragged segment ``[offsets[b], offsets[b + 1])``, ``offsets`` declared nondecreasing: each
 iteration of the parallel map over ``b`` owns its segment, so the CPU form folds with plain updates, not atomics."""
 
@@ -30,7 +31,7 @@ def canonical_cpu(nondecreasing: bool) -> dace.SDFG:
     ragged_rows.facts = {}
     if nondecreasing:
         zero, last = symbolic.pystr_to_symbolic("0"), symbolic.pystr_to_symbolic("NB")
-        ragged_rows.facts = {"offsets": [symbolic.Premise(symbolic.PremiseKind.ORDER, zero, last)]}
+        ragged_rows.facts = {"offsets": [symbolic.Premise(symbolic.FactKind.ORDER, zero, last)]}
     sdfg = ragged_rows.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu")
     finalize_for_target(sdfg, "cpu")

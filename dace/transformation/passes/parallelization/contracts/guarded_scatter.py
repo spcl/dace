@@ -1888,9 +1888,7 @@ def joint_guard_premises(
                 symbolic.simplify(end_expr + 1 - symbolic.pystr_to_symbolic(str(desc.shape[0]))) != 0 for desc in descs
             ):
                 continue
-            fact = symbolic.Premise(
-                symbolic.PremiseKind.DISTINCT, group=symbolic.DistinctGroup.COLOR, segments=arrays[1]
-            )
+            fact = symbolic.Premise(symbolic.FactKind.DISTINCT, group=symbolic.DistinctGroup.COLOR, segments=arrays[1])
             if (arrays[0], fact) not in premises:
                 premises.append((arrays[0], fact))
     return premises
@@ -1905,7 +1903,7 @@ def index_guard_premises(loop: LoopRegion, owner: SDFG, dup_count_syms: dict) ->
         desc = owner.arrays.get(idx_name)
         if desc is None or len(desc.shape) != 1:
             continue
-        found.append((idx_name, symbolic.Premise(symbolic.PremiseKind.DISTINCT)))
+        found.append((idx_name, symbolic.Premise(symbolic.FactKind.DISTINCT)))
     return found
 
 

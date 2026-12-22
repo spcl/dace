@@ -118,8 +118,8 @@ def test_an_unsigned_argument_array_is_nonnegative_and_a_signed_one_is_not():
     sdfg.add_array("T", [4], dace.uint32, transient=True)
     sdfg.add_state()
     assert InferPremises().apply_pass(sdfg, {}) == {"InferDtypeBounds": 1}
-    assert [f.kind for f in sdfg.data_assumptions("U")] == [dace.symbolic.PremiseKind.BOUND]
-    assert sdfg.data_assumptions("S") == () and sdfg.data_assumptions("T") == ()
+    assert [f.kind for f in sdfg.premises("U")] == [dace.symbolic.FactKind.BOUND]
+    assert sdfg.premises("S") == () and sdfg.premises("T") == ()
     assert InferPremises().apply_pass(sdfg, {}) is None
 
 
@@ -131,10 +131,10 @@ def test_an_unsigned_dtype_bound_is_inferred_and_survives_a_rerun():
     state.add_edge(state.add_read("U"), None, state.add_write("T"), None, dace.Memlet("U[0:4]"))
     for attempt in range(2):
         InferPremises().apply_pass(sdfg, {})
-        (fact,) = sdfg.data_assumptions("U")
+        (fact,) = sdfg.premises("U")
         assert fact.source is dace.symbolic.PremiseSource.INFERRED and fact.origin == "unsigned dtype"
         # What is derived from it rests on no declaration
-        (derived,) = sdfg.data_assumptions("T")
+        (derived,) = sdfg.premises("T")
         assert derived.origin == "every store is nonnegative"
 
 
@@ -158,8 +158,8 @@ def test_sign_facts_record_nonnegative_squares():
     sdfg = squared.to_sdfg(simplify=False)
     assert InferPremises().apply_pass(sdfg, {}) == {"InferSignFacts": 5}
     for name in ("t", "u"):
-        (fact,) = sdfg.data_assumptions(name)
-        assert (fact.kind, fact.lo, fact.hi, fact.strict) == (dace.symbolic.PremiseKind.BOUND, 0, None, False)
+        (fact,) = sdfg.premises(name)
+        assert (fact.kind, fact.lo, fact.hi, fact.strict) == (dace.symbolic.FactKind.BOUND, 0, None, False)
         assert fact.source is dace.symbolic.PremiseSource.INFERRED
         assert premise_from_json(premise_to_json(fact)) == fact
         assert premise_to_json(fact)["source"] == "INFERRED"
@@ -170,7 +170,7 @@ def test_sign_facts_record_nonnegative_squares():
 def test_sign_facts_ignore_complex_squares():
     sdfg = complex_squared.to_sdfg(simplify=False)
     assert InferPremises().apply_pass(sdfg, {}) is None
-    assert sdfg.data_assumptions("t") == ()
+    assert sdfg.premises("t") == ()
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Value-range premises (scifix2-ranges): the POSITIVE fact and int32 copies of swept index
 arrays (NarrowIndexArrays)."""
 
@@ -8,12 +9,12 @@ import sympy
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.premise_repo import premise_from_json, premise_to_json
-from dace.symbolic import DistinctGroup, Premise, PremiseKind
+from dace.symbolic import DistinctGroup, FactKind, Premise
 from dace.transformation.passes.cpu_specialization.narrow_index_arrays import NarrowIndexArrays
 
 N = dace.symbol("N")
 NNZ = dace.symbol("NNZ")
-INT32 = Premise(PremiseKind.BOUND, sympy.Integer(0), sympy.Integer(2**31 - 1))
+INT32 = Premise(FactKind.BOUND, sympy.Integer(0), sympy.Integer(2**31 - 1))
 
 
 def tasklet_code(sdfg: dace.SDFG) -> list[str]:
@@ -30,8 +31,8 @@ def hints(sdfg: dace.SDFG) -> list[str]:
 
 #: A CSR pattern: nondecreasing row pointers, and columns distinct within each row
 CSR = {
-    "ptr": Premise(PremiseKind.ORDER, sympy.Integer(0), N),
-    "idx": [INT32, Premise(PremiseKind.DISTINCT, group=DistinctGroup.SEGMENT, segments="ptr")],
+    "ptr": Premise(FactKind.ORDER, sympy.Integer(0), N),
+    "idx": [INT32, Premise(FactKind.DISTINCT, group=DistinctGroup.SEGMENT, segments="ptr")],
 }
 
 
@@ -70,10 +71,10 @@ def gather_three_times(idx: dace.int64[NNZ], x: dace.float64[N], y: dace.float64
 def test_positive_fact_is_elementwise_and_serializes() -> None:
     sdfg = dace.SDFG("positive_fact")
     sdfg.add_array("A", [N, 3], dace.float64)
-    sdfg.add_data_assumption("A", Premise(PremiseKind.BOUND, sympy.Integer(0), strict=True))
+    sdfg.add_premise("A", Premise(FactKind.BOUND, sympy.Integer(0), strict=True))
     sdfg.add_state()
     sdfg.validate()
-    (fact,) = sdfg.data_assumptions("A")
+    (fact,) = sdfg.premises("A")
     assert premise_from_json(premise_to_json(fact)) == fact
     assert fact.text("A") == "A positive"
 
@@ -117,7 +118,7 @@ def test_copy_is_skipped_below_the_break_even() -> None:
     assert NarrowIndexArrays().apply_pass(gather_once.to_sdfg(simplify=True), {}) is None
     assert NarrowIndexArrays().apply_pass(gather_three_times.to_sdfg(simplify=True), {}) is None
     unbounded = csr_sweeps.to_sdfg(simplify=True)
-    unbounded.set_data_assumptions("idx", [])
+    unbounded.set_premises("idx", [])
     assert NarrowIndexArrays().apply_pass(unbounded, {}) is None
 
 

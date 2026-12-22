@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """DaCe Python parsing functionality and entry point to Python frontend."""
 
 import ast
@@ -224,7 +225,7 @@ FactsSpec = Mapping[str, symbolic.Premise | Sequence[symbolic.Premise] | Sequenc
 
 
 def register_data_facts(sdfg: SDFG, facts: FactsSpec) -> None:
-    """Assumes ``facts`` of the containers ``sdfg`` takes (:meth:`SDFG.add_data_assumption`). A CSR pattern is stated
+    """Assumes ``facts`` of the containers ``sdfg`` takes (:meth:`SDFG.add_premise`). A CSR pattern is stated
     with premises instead (``nondecreasing`` row pointers, ``segment_injective`` columns). A ``"level_schedule"`` entry gives each ``(row_ptr, col_idx, order, level_ptr)`` group the two ``LEVEL_SCHEDULE``
     facts: ``order`` cut at ``level_ptr`` is a valid level schedule of that CSR pattern.
 
@@ -233,13 +234,13 @@ def register_data_facts(sdfg: SDFG, facts: FactsSpec) -> None:
     """
     for name, value in facts.items():
         if name == "level_schedule" and name not in sdfg.arrays:
-            kind = symbolic.PremiseKind.LEVEL_SCHEDULE
+            kind = symbolic.FactKind.LEVEL_SCHEDULE
             for row_ptr, col_idx, order, level_ptr in [value] if isinstance(value[0], str) else value:
-                sdfg.add_data_assumption(order, symbolic.Premise(kind, segments=level_ptr))
-                sdfg.add_data_assumption(col_idx, symbolic.Premise(kind, segments=row_ptr))
+                sdfg.add_premise(order, symbolic.Premise(kind, segments=level_ptr))
+                sdfg.add_premise(col_idx, symbolic.Premise(kind, segments=row_ptr))
             continue
         for fact in [value] if isinstance(value, symbolic.Premise) else value:
-            sdfg.add_data_assumption(name, fact)
+            sdfg.add_premise(name, fact)
 
 
 class DaceProgram(pycommon.SDFGConvertible):

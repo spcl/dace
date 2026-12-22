@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The lanes of a block-tiled kernel stride the whole flattened space of a collapsed inner map, not its last axis."""
 
 import numpy as np
@@ -27,7 +28,7 @@ def ragged_heads(offsets: dace.int64[NB + 1], x: dace.float64[T, H], out: dace.f
 
 def canonical_ragged_heads() -> dace.SDFG:
     zero, last = symbolic.pystr_to_symbolic("0"), symbolic.pystr_to_symbolic("NB")
-    ragged_heads.facts = {"offsets": [symbolic.Premise(symbolic.PremiseKind.ORDER, zero, last)]}
+    ragged_heads.facts = {"offsets": [symbolic.Premise(symbolic.FactKind.ORDER, zero, last)]}
     sdfg = ragged_heads.to_sdfg(simplify=True)
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)

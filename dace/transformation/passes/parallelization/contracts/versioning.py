@@ -86,7 +86,7 @@ if TYPE_CHECKING:
 
 #: A fact about a container the dependence check may assume, with its container.
 Fact = array_facts.Fact
-#: The premise kinds (:class:`dace.symbolic_facts.PremiseKind`).
+#: The premise kinds (:class:`dace.symbolic_facts.FactKind`).
 FactKind = array_facts.FactKind
 
 
@@ -218,7 +218,7 @@ def assume_in_arm(region: ControlFlowRegion, table: str, fact: symbolic.Premise)
                 continue
             if any(str(node.symbol_mapping.get(n, "")) != n for n in declared.names()):
                 continue
-            inner.add_data_assumption(edges[0].dst_conn, declared)
+            inner.add_premise(edges[0].dst_conn, declared)
 
 
 class FootprintCase(NamedTuple):
@@ -603,9 +603,7 @@ def column_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
     for state in par_loop.nodes():
         for node in state.nodes() if isinstance(state, SDFGState) else ():
             if isinstance(node, nodes.NestedSDFG) and idx in node.in_connectors:
-                node.sdfg.add_data_assumption(
-                    idx, symbolic.Premise(FactKind.DISTINCT, group=symbolic.DistinctGroup.COLUMN)
-                )
+                node.sdfg.add_premise(idx, symbolic.Premise(FactKind.DISTINCT, group=symbolic.DistinctGroup.COLUMN))
     return True
 
 
@@ -1136,7 +1134,7 @@ def declared_monotone(loop: LoopRegion, proof: Proof) -> frozenset[str]:
     found = []
     for pointer in sorted({proof.pointer} | proof.secondary):
         for fact in array_facts.declared_facts(loop, pointer):
-            if fact.kind is not symbolic.PremiseKind.ORDER or fact.width != 0 or fact.lo is None or fact.hi is None:
+            if fact.kind is not symbolic.FactKind.ORDER or fact.width != 0 or fact.lo is None or fact.hi is None:
                 continue
             hi, n = symbolic.equalize_symbols_across(fact.hi, count)
             if symbolic.simplify(fact.lo) == 0 and symbolic.simplify(hi - n).is_nonnegative:
@@ -1804,7 +1802,7 @@ def premise(loop: LoopRegion, weight: Weight) -> bool:
     """Whether a ``ZERO_TAIL`` fact on entry to ``loop`` covers the last axis of the weight array."""
     shape = loop.sdfg.arrays[weight.array].shape
     return any(
-        fact.kind is symbolic.PremiseKind.ZERO_TAIL
+        fact.kind is symbolic.FactKind.ZERO_TAIL
         and fact.lo is not None
         and fact.hi is not None
         and symbolic.equal_valued(fact.lo, 0)
@@ -2145,11 +2143,11 @@ class LevelLoop:
 def level_declared(loop: LoopRegion, schedule: Schedule, resolver: SymbolResolver) -> bool:
     """Whether the program declares ``schedule`` valid: ``order``/``levels`` and ``indices``/``indptr`` carry the
     program's only two ``LEVEL_SCHEDULE`` facts."""
-    kind = symbolic.PremiseKind.LEVEL_SCHEDULE
+    kind = symbolic.FactKind.LEVEL_SCHEDULE
     order = [f.segments for f in resolver.data_facts_at(loop, schedule.order) if f.kind is kind]
     indices = [f.segments for f in resolver.data_facts_at(loop, schedule.indices) if f.kind is kind]
     sdfg = loop.sdfg
-    every = [f for name in sdfg.arrays for f in sdfg.data_assumptions(name) if f.kind is kind]
+    every = [f for name in sdfg.arrays for f in sdfg.premises(name) if f.kind is kind]
     return order == [schedule.levels] and indices == [schedule.indptr] and len(every) == 2
 
 
@@ -2671,8 +2669,7 @@ def declared(sdfg: SDFG, tables: list[str]) -> bool:
     """Whether ``tables`` (block table first) are declared a symmetric adjacency."""
     blocks = tables[0] if len(tables) == 2 else None
     return any(
-        f.kind is symbolic.PremiseKind.SYMMETRIC_ADJACENCY and f.segments == blocks
-        for f in sdfg.data_assumptions(tables[-1])
+        f.kind is symbolic.FactKind.SYMMETRIC_ADJACENCY and f.segments == blocks for f in sdfg.premises(tables[-1])
     )
 
 

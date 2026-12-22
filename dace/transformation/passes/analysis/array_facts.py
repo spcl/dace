@@ -64,8 +64,8 @@ SUBSTITUTION_DEPTH = 8
 #: The bound variable of :func:`bounded_sum`, a name no program symbol has.
 BOUND = "__s0"
 
-#: The kinds are the IR's (:class:`~dace.symbolic_facts.PremiseKind`), so declared and derived facts are one thing.
-FactKind = symbolic.PremiseKind
+#: The kinds are the IR's (:class:`~dace.symbolic_facts.FactKind`), so declared and derived facts are one thing.
+FactKind = symbolic.FactKind
 
 
 #: An inferred fact with the container it holds of: the former ``ArrayFact.array`` is the tuple's first element.

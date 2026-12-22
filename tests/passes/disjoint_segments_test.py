@@ -61,10 +61,10 @@ def test_disjoint_segments_needs_a_vector_and_serializes_its_width():
     sdfg = dace.program(segment_update).to_sdfg(simplify=False)
     fact = symbolic.disjoint_segments(0, N - 1, W)
     with pytest.raises(symbolic.InconsistentAssumptionsError, match="one-dimensional"):
-        sdfg.add_data_assumption("x", fact)
-    sdfg.add_data_assumption("offs", fact)
+        sdfg.add_premise("x", fact)
+    sdfg.add_premise("offs", fact)
     loaded = dace.SDFG.from_json(sdfg.to_json())
-    assert loaded.data_assumptions("offs") == (fact,)
+    assert loaded.premises("offs") == (fact,)
     assert fact.text("offs") == "offs starts ascending disjoint segments of width W on [0, N - 1]"
 
 
@@ -159,7 +159,7 @@ def test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once():
     (conditional,) = conditionals(sdfg)
     fast, fallback = (branch for unused, branch in conditional.branches)
     fast_facts = SymbolResolver().data_facts_at(next(iter(fast.all_control_flow_blocks())), "offs")
-    assert len(fast_facts) == 1 and fast_facts[0].kind is symbolic.PremiseKind.ORDER
+    assert len(fast_facts) == 1 and fast_facts[0].kind is symbolic.FactKind.ORDER
     assert fast_facts[0].source is symbolic.PremiseSource.CHECKED
     assert not SymbolResolver().data_facts_at(next(iter(fallback.all_control_flow_blocks())), "offs")
     # The scoped CHECKED claim survives a JSON round trip (the region owner serializes).
@@ -167,7 +167,7 @@ def test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once():
     (loaded_conditional,) = conditionals(loaded)
     loaded_fast = loaded_conditional.branches[0][1]
     loaded_facts = SymbolResolver().data_facts_at(next(iter(loaded_fast.all_control_flow_blocks())), "offs")
-    assert len(loaded_facts) == 1 and loaded_facts[0].kind is symbolic.PremiseKind.ORDER
+    assert len(loaded_facts) == 1 and loaded_facts[0].kind is symbolic.FactKind.ORDER
     assert loaded_facts[0].source is symbolic.PremiseSource.CHECKED
     assert loaded_facts[0] == fast_facts[0]
 
@@ -185,8 +185,8 @@ def test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once():
     fast_arm = only.branches[0][1]
     for block in fast_arm.all_control_flow_blocks():
         seen = SymbolResolver().data_facts_at(block, "A")
-        assert any(f.kind is symbolic.PremiseKind.ORDER for f in seen)
-        assert all(f.source is symbolic.PremiseSource.CHECKED for f in seen if f.kind is symbolic.PremiseKind.ORDER)
+        assert any(f.kind is symbolic.FactKind.ORDER for f in seen)
+        assert all(f.source is symbolic.PremiseSource.CHECKED for f in seen if f.kind is symbolic.FactKind.ORDER)
     slow_arm = only.branches[1][1]
     for block in slow_arm.all_control_flow_blocks():
         assert not SymbolResolver().data_facts_at(block, "A")
@@ -197,7 +197,7 @@ def test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once():
     loaded_fast_arm = loaded_only.branches[0][1]
     for block in loaded_fast_arm.all_control_flow_blocks():
         seen = SymbolResolver().data_facts_at(block, "A")
-        assert any(f.kind is symbolic.PremiseKind.ORDER and f.source is symbolic.PremiseSource.CHECKED for f in seen)
+        assert any(f.kind is symbolic.FactKind.ORDER and f.source is symbolic.PremiseSource.CHECKED for f in seen)
 
 
 if __name__ == "__main__":

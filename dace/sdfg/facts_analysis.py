@@ -539,13 +539,13 @@ class FactsAnalysis(SymbolResolver):
         sdfg = block.sdfg
         inferred = tuple(
             fact
-            for fact in sdfg.data_assumptions(name)
+            for fact in sdfg.premises(name)
             if fact.source is symbolic.PremiseSource.INFERRED and is_sign_premise(fact)
         )
         if not self.reaches_entry_unwritten(block, name):
             found = list(inferred)
         else:
-            found = list(sdfg.data_assumptions(name))
+            found = list(sdfg.premises(name))
         for fact in self.scoped_data_facts(block, name):
             self.keep_stronger(found, fact)
         node, state = sdfg.parent_nsdfg_node, sdfg.parent
@@ -573,7 +573,7 @@ class FactsAnalysis(SymbolResolver):
             if not fact.names() <= inverse.keys() or fact.partners is not None:
                 continue
             if elementwise:
-                if fact.kind is not symbolic.PremiseKind.BOUND or fact.segments is not None:
+                if fact.kind is not symbolic.FactKind.BOUND or fact.segments is not None:
                     continue
                 if written and fact.source is not symbolic.PremiseSource.INFERRED:
                     continue

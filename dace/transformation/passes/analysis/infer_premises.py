@@ -162,12 +162,10 @@ def infer_dtype_bounds(sdfg: SDFG) -> int:
     """Declare a nonnegative ``BOUND`` on every unsigned argument array of ``sdfg`` (the root); returns how many were new."""
     added = 0
     for name, desc in sdfg.arrays.items():
-        fact = symbolic.Premise(symbolic.PremiseKind.BOUND, sympy.Integer(0))
-        if desc.transient or desc.dtype not in UNSIGNED_TYPES or fact in sdfg.data_assumptions(name):
+        fact = symbolic.Premise(symbolic.FactKind.BOUND, sympy.Integer(0))
+        if desc.transient or desc.dtype not in UNSIGNED_TYPES or fact in sdfg.premises(name):
             continue
-        sdfg.add_data_assumption(
-            name, dataclasses.replace(fact, source=symbolic.PremiseSource.INFERRED, origin=DTYPE_ORIGIN)
-        )
+        sdfg.add_premise(name, dataclasses.replace(fact, source=symbolic.PremiseSource.INFERRED, origin=DTYPE_ORIGIN))
         added += 1
     return added
 
@@ -181,12 +179,12 @@ SIGN_FROM_DECLARED_ORIGIN = "every store is nonnegative from declared premises"
 
 def is_sign_premise(fact: symbolic.Premise) -> bool:
     """Whether ``fact`` is a sign premise :func:`infer_sign_facts` records: a ``BOUND`` from zero with no upper end."""
-    return fact.kind is symbolic.PremiseKind.BOUND and fact.lo == 0 and fact.hi is None
+    return fact.kind is symbolic.FactKind.BOUND and fact.lo == 0 and fact.hi is None
 
 
 def recorded_signs(sdfg: SDFG) -> set[str]:
     """The containers with a recorded nonnegative premise (declared or already inferred)."""
-    return {name for name in sdfg.arrays if any(fact.is_nonnegative() for fact in sdfg.data_assumptions(name))}
+    return {name for name in sdfg.arrays if any(fact.is_nonnegative() for fact in sdfg.premises(name))}
 
 
 def proven_alone(facts: Collection[symbolic.Premise]) -> bool:
@@ -209,7 +207,7 @@ def infer_sign_facts(sdfg: SDFG) -> int:
     resolver = facts_analysis.FactsAnalysis()
     for subsdfg in sdfg.all_sdfgs_recursive():
         assumed = recorded_signs(subsdfg) - array_facts.written_containers(subsdfg)
-        seeds = {name for name in recorded_signs(subsdfg) if proven_alone(subsdfg.data_assumptions(name))}
+        seeds = {name for name in recorded_signs(subsdfg) if proven_alone(subsdfg.premises(name))}
         if subsdfg is not sdfg:
             node = subsdfg.parent_nsdfg_node
             state = subsdfg.parent
@@ -245,17 +243,17 @@ def infer_sign_facts(sdfg: SDFG) -> int:
             origin = SIGN_ORIGIN if name in bare else SIGN_FROM_DECLARED_ORIGIN
             existing = [
                 fact
-                for fact in subsdfg.data_assumptions(name)
+                for fact in subsdfg.premises(name)
                 if is_sign_premise(fact) and not fact.strict and fact.source is symbolic.PremiseSource.INFERRED
             ]
             if any(fact.origin == origin for fact in existing):
                 continue
             for fact in existing:
                 subsdfg.premise_repo.data[name].discard(fact)
-            subsdfg.add_data_assumption(
+            subsdfg.add_premise(
                 name,
                 symbolic.Premise(
-                    symbolic.PremiseKind.BOUND,
+                    symbolic.FactKind.BOUND,
                     sympy.Integer(0),
                     source=symbolic.PremiseSource.INFERRED,
                     origin=origin,

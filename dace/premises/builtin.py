@@ -109,9 +109,7 @@ def sign_assume(kind: symbolic.RelationKind, strict: bool):
     def assume(premise: PremiseUse, sdfg: SDFG) -> None:
         name = premise.subjects[0]
         if is_array(sdfg, name):
-            sdfg.add_data_assumption(
-                name, symbolic.Premise(symbolic.PremiseKind.BOUND, sympy.Integer(0), strict=strict)
-            )
+            sdfg.add_premise(name, symbolic.Premise(symbolic.FactKind.BOUND, sympy.Integer(0), strict=strict))
         else:
             sdfg.add_symbol_relation(symbolic.Relation(kind, sympy.Integer(0), symbolic.symbol(name)))
 
@@ -149,8 +147,8 @@ def nondecreasing_assume(premise: PremiseUse, sdfg: SDFG) -> None:
     name = premise.subjects[0]
     # DaCe states the order of one-dimensional containers only; of a higher rank the premise is stated and checked
     if len(sdfg.arrays[name].shape) == 1:
-        fact = symbolic.Premise(symbolic.PremiseKind.ORDER, sympy.Integer(0), extent_minus_one(sdfg, name))
-        sdfg.add_data_assumption(name, fact)
+        fact = symbolic.Premise(symbolic.FactKind.ORDER, sympy.Integer(0), extent_minus_one(sdfg, name))
+        sdfg.add_premise(name, fact)
 
 
 def rows_nondecreasing(premise: PremiseUse, inputs: Mapping[str, object]) -> bool:
@@ -204,8 +202,8 @@ register(
         "the entries of `{0}` are pairwise distinct",
         lambda premise, inputs: np.unique(array(premise, inputs)).size == array(premise, inputs).size,
         shape=injective_shape,
-        assume=lambda premise, sdfg: sdfg.add_data_assumption(
-            premise.subjects[0], symbolic.Premise(symbolic.PremiseKind.DISTINCT)
+        assume=lambda premise, sdfg: sdfg.add_premise(
+            premise.subjects[0], symbolic.Premise(symbolic.FactKind.DISTINCT)
         ),
     )
 )
@@ -222,7 +220,7 @@ register(
             if violate
             else rng.permutation(array(premise, inputs).size).astype(array(premise, inputs).dtype),
         ),
-        assume=lambda premise, sdfg: sdfg.add_data_assumption(
+        assume=lambda premise, sdfg: sdfg.add_premise(
             premise.subjects[0], symbolic.permutation(sympy.Integer(0), extent_minus_one(sdfg, premise.subjects[0]))
         ),
     )
@@ -233,7 +231,7 @@ register(
 
 def bounded_assume(premise: PremiseUse, sdfg: SDFG) -> None:
     lo, hi = (symbolic.pystr_to_symbolic(str(premise.args[side])) for side in ("low", "high"))
-    sdfg.add_data_assumption(premise.subjects[0], symbolic.Premise(symbolic.PremiseKind.BOUND, lo, hi))
+    sdfg.add_premise(premise.subjects[0], symbolic.Premise(symbolic.FactKind.BOUND, lo, hi))
 
 
 def bounded_holds(premise: PremiseUse, inputs: Mapping[str, object]) -> bool:
@@ -272,10 +270,10 @@ register(
         "the entries of `{0}` are pairwise distinct within each segment [{1}[r], {1}[r + 1])",
         segment_injective_holds,
         roles=("indices", "segments"),
-        assume=lambda premise, sdfg: sdfg.add_data_assumption(
+        assume=lambda premise, sdfg: sdfg.add_premise(
             premise.subjects[0],
             symbolic.Premise(
-                symbolic.PremiseKind.DISTINCT, segments=premise.subjects[1], group=symbolic.DistinctGroup.SEGMENT
+                symbolic.FactKind.DISTINCT, segments=premise.subjects[1], group=symbolic.DistinctGroup.SEGMENT
             ),
         ),
     )

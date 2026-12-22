@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The facts z3 may assume in LoopToMap's dependence queries (``parallelization.facts.SolverFacts``): symbol facts at the
 loop, and array facts of the index arrays a subset reads through a per-iteration binding. Each positive lifts only
 with the fact; each negative removes one premise."""
@@ -10,7 +11,7 @@ import sympy
 import dace
 from dace import symbolic
 from dace.sdfg.state import LoopRegion
-from dace.symbolic_facts import Premise, PremiseKind
+from dace.symbolic_facts import FactKind, Premise
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.analysis import array_facts, smt_dependence
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
@@ -104,7 +105,7 @@ def test_a_relation_on_a_symbol_the_body_reassigns_is_not_assumed():
 def test_a_declared_permutation_makes_loop_to_map_prove_a_store_through_a_bound_index():
     sdfg = store_through_bound_index.to_sdfg(simplify=True)
     assert not loop_to_map_probe(sdfg).accepted, "without the fact the store may repeat"
-    sdfg.add_data_assumption("perm", symbolic.permutation(0, M - 1))
+    sdfg.add_premise("perm", symbolic.permutation(0, M - 1))
     probe = loop_to_map_probe(sdfg)
     assert probe.accepted, probe.last_refusal
     assert [array_facts.describe(array, fact) for array, fact in probe.solver_facts.used] == [
@@ -120,7 +121,7 @@ def test_a_declared_permutation_makes_loop_to_map_prove_a_store_through_a_bound_
 
 def test_a_fact_about_an_index_array_the_loop_rewrites_is_not_assumed():
     sdfg = store_through_rewritten_index.to_sdfg(simplify=True)
-    sdfg.add_data_assumption("perm", symbolic.permutation(0, M - 1))
+    sdfg.add_premise("perm", symbolic.permutation(0, M - 1))
     probe = loop_to_map_probe(sdfg)
     assert not probe.accepted
     assert not probe.solver_facts.used
@@ -130,7 +131,7 @@ def test_a_fact_about_an_index_array_the_loop_rewrites_is_not_assumed():
 def test_break_anti_dependence_snapshots_a_read_ahead_only_under_a_nonnegative_index(declared):
     sdfg = read_ahead_through_index.to_sdfg(simplify=True)
     if declared:
-        sdfg.add_data_assumption("idx", Premise(PremiseKind.BOUND, sympy.Integer(0)))
+        sdfg.add_premise("idx", Premise(FactKind.BOUND, sympy.Integer(0)))
     renamed = BreakAntiDependence().apply_pass(sdfg, {})
     assert (renamed == 1) is declared, "a[i + 1 + idx[i]] reads ahead only when idx >= 0"
     if not declared:

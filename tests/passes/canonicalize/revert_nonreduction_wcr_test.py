@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests ``RevertNonReductionWCR``, the traversal half of ``WCRToAugAssign``.
 
 The pass replaced ``PatternApplyOnceEverywhere([WCRToAugAssign()])`` at every canonicalization
@@ -345,7 +346,7 @@ def _canonical_accumulation(fact):
 
     sdfg = accumulate_through_index.to_sdfg(simplify=True)
     if fact is not None:
-        sdfg.add_data_assumption("idx", fact)
+        sdfg.add_premise("idx", fact)
     canonicalize(sdfg, validate=True, target="cpu")
     return sdfg
 

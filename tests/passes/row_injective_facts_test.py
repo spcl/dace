@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ROW_INJECTIVE``: the entries of each row of an index table are distinct, while two rows may share values (QE's
 per-k-point G-to-grid maps ``nlk``). Declared, it proves a scatter through one row conflict-free, read in place or
 through a whole copy of the row; undeclared, ``ScatterToGuardedMaps`` checks every row once at the entry."""
@@ -7,14 +8,14 @@ import numpy as np
 
 import dace
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.symbolic import DistinctGroup, Premise, PremiseKind
+from dace.symbolic import DistinctGroup, FactKind, Premise
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 R = dace.symbol("R")
 C = dace.symbol("C")
 N = dace.symbol("N")
-ROW = Premise(PremiseKind.DISTINCT, group=DistinctGroup.ROW)
+ROW = Premise(FactKind.DISTINCT, group=DistinctGroup.ROW)
 
 
 def loop_variables(sdfg: dace.SDFG) -> set[str]:
@@ -54,8 +55,8 @@ def parallelized(function, facts: dict) -> dace.SDFG:
 
 def test_a_row_injective_fact_holds_of_a_two_dimensional_table_and_serializes():
     sdfg = dace.program(facts={"idx": ROW})(scatter_rows).to_sdfg(simplify=True)
-    assert sdfg.data_assumptions("idx") == (ROW,)
-    assert dace.SDFG.from_json(sdfg.to_json()).data_assumptions("idx") == (ROW,)
+    assert sdfg.premises("idx") == (ROW,)
+    assert dace.SDFG.from_json(sdfg.to_json()).premises("idx") == (ROW,)
 
 
 def test_a_scatter_through_one_row_maps_its_inner_loop_and_keeps_the_outer_one():

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``SYMMETRIC_LAST_TWO_AXES``: a pair index table with ``T[..., p, q] == T[..., q, p]`` (QE's ``ijtoh``). A sum over
 ``(i, j)`` that reads ``X[T[j, i], g]`` folds onto ``j >= i``: declared, in place; undeclared, behind one entry check
 of the table; a table that is not symmetric takes the original loops."""
@@ -8,13 +9,13 @@ import pytest
 
 import dace
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.symbolic import InconsistentAssumptionsError, Premise, PremiseKind
+from dace.symbolic import FactKind, InconsistentAssumptionsError, Premise
 from dace.transformation.passes.canonicalize import pipeline
 
 N = dace.symbol("N")
 G = dace.symbol("G")
 P = dace.symbol("P")
-SYMMETRIC = Premise(PremiseKind.SYMMETRIC_LAST_TWO_AXES)
+SYMMETRIC = Premise(FactKind.SYMMETRIC_LAST_TWO_AXES)
 
 
 def bilinear(
@@ -114,14 +115,14 @@ def data(n: int = 5, g: int = 7, symmetric: bool = True) -> dict[str, np.ndarray
 
 def test_a_symmetric_fact_needs_two_equal_last_axes_and_serializes():
     sdfg = dace.program(facts={"T": [SYMMETRIC]})(bilinear).to_sdfg(simplify=True)
-    assert sdfg.data_assumptions("T") == (SYMMETRIC,)
-    assert dace.SDFG.from_json(sdfg.to_json()).data_assumptions("T") == (SYMMETRIC,)
+    assert sdfg.premises("T") == (SYMMETRIC,)
+    assert dace.SDFG.from_json(sdfg.to_json()).premises("T") == (SYMMETRIC,)
     assert SYMMETRIC.text("T") == "T symmetric in its last two axes"
     with pytest.raises(InconsistentAssumptionsError):
-        sdfg.add_data_assumption("b", SYMMETRIC)
+        sdfg.add_premise("b", SYMMETRIC)
     sdfg.add_array("R", [3, 4], dace.int64)
     with pytest.raises(InconsistentAssumptionsError):
-        sdfg.add_data_assumption("R", SYMMETRIC)
+        sdfg.add_premise("R", SYMMETRIC)
 
 
 def test_a_declared_symmetric_table_folds_the_bilinear_pair_sum():

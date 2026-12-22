@@ -240,9 +240,9 @@ def test_a_declared_nondecreasing_pointer_drops_its_entry_check():
     nfa_frontier manifest's facts) need no monotone check; the confinement checks stay."""
     sdfg = frontier_walk.to_sdfg(simplify=False)
     for pointer in ("comp_ptr", "start_ptr"):
-        sdfg.add_data_assumption(
+        sdfg.add_premise(
             pointer,
-            dace.symbolic.Premise(dace.symbolic.PremiseKind.ORDER, dace.symbolic.pystr_to_symbolic(0), C),
+            dace.symbolic.Premise(dace.symbolic.FactKind.ORDER, dace.symbolic.pystr_to_symbolic(0), C),
         )
     canonicalize(sdfg, target="cpu")
     (entry,) = segment_maps(sdfg)

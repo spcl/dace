@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A scatter through an index array declared ``INJECTIVE`` is distinct along the axis that loads the index: the CPU
 axes split shares that axis out as a plain parallel loop and walks the reduced axes in order inside, without atomics
 or private copies (Quantum ESPRESSO ``addusxx_g``, ``rhoc[nl[ig]] += aux[na, ig]``)."""
@@ -18,7 +19,7 @@ NAT = dace.symbol("NAT", dtype=dace.int64, positive=True)
 NTYP = dace.symbol("NTYP", dtype=dace.int64, positive=True)
 NH = dace.symbol("NH", dtype=dace.int64, positive=True)
 
-FACTS = {"nl": [symbolic.Premise(symbolic.PremiseKind.DISTINCT)]}
+FACTS = {"nl": [symbolic.Premise(symbolic.FactKind.DISTINCT)]}
 
 
 def g_outer(rhoc: dace.float64[NNR], aux: dace.float64[NAT, NGMS], nl: dace.int64[NGMS]):

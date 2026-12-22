@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``COLUMN_INJECTIVE``: each column of an index table holds distinct entries, while two columns may share values
 (LULESH's ``nodelist``: corner ``c`` of every element is a distinct node). The scatter ``for e: for c: f[idx[e, c]]
 += v[e, c]`` then runs its corner loop outside and maps each corner's element loop without atomics: declared, or
@@ -9,7 +10,7 @@ import pytest
 
 import dace
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.symbolic import DistinctGroup, Premise, PremiseKind
+from dace.symbolic import DistinctGroup, FactKind, Premise
 from dace.transformation.interstate.move_loop_into_map import MoveLoopIntoMap
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
@@ -18,7 +19,7 @@ from dace.transformation.passes.parallelization.parallelize_loops import Paralle
 
 E = dace.symbol("E")
 N = dace.symbol("N")
-COLUMN = Premise(PremiseKind.DISTINCT, group=DistinctGroup.COLUMN)
+COLUMN = Premise(FactKind.DISTINCT, group=DistinctGroup.COLUMN)
 STAGES = ["ingest", "lift_semantics", "normalize_statements", "cleanup", "derive_parallelism"]
 
 
@@ -80,8 +81,8 @@ def run(sdfg: dace.SDFG, nodelist: np.ndarray, n: int) -> np.ndarray:
 
 def test_a_column_injective_fact_holds_of_a_two_dimensional_table_and_serializes():
     sdfg = dace.program(facts={"nodelist": COLUMN})(corner_scatter).to_sdfg(simplify=True)
-    assert sdfg.data_assumptions("nodelist") == (COLUMN,)
-    assert dace.SDFG.from_json(sdfg.to_json()).data_assumptions("nodelist") == (COLUMN,)
+    assert sdfg.premises("nodelist") == (COLUMN,)
+    assert dace.SDFG.from_json(sdfg.to_json()).premises("nodelist") == (COLUMN,)
     assert COLUMN.text("nodelist") == "nodelist injective within each column"
 
 

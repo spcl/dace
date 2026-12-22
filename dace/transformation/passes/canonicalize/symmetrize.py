@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lift triangular symmetrization nests to ``Symmetrize``; fold index-pair sums over a table symmetric in its last two axes onto ``j >= i``.
 
 The fold needs declared or runtime-checked symmetry; reassociation agrees to rounding, not bitwise."""
@@ -28,7 +29,7 @@ from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges
 from dace.subsets import Subset
 from dace.symbolic import as_basic, as_expr
-from dace.symbolic_facts import PremiseKind
+from dace.symbolic_facts import FactKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
@@ -1033,7 +1034,7 @@ def fold_pair_sums(sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         if not attached(host):
             continue
         facts = SymbolResolver().data_facts_at(host, fold.table)
-        if any(f.kind is PremiseKind.SYMMETRIC_LAST_TWO_AXES for f in facts):
+        if any(f.kind is FactKind.SYMMETRIC_LAST_TWO_AXES for f in facts):
             rewrite(fold, "declared")
         else:
 
