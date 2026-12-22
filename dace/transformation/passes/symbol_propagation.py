@@ -173,6 +173,15 @@ def loop_bound_symbols(loop: LoopRegion) -> set[str]:
     return bound
 
 
+def without_rebound(table: dict[str, Any], rebound: set[str]) -> dict[str, Any]:
+    """A copy of a symbol table without the values of symbols that change, and without the values that name them: with
+    ``k = j + 1``, a loop over ``j`` changes ``j + 1`` but not ``k``."""
+    return {
+        sym: None if value is None or sym in rebound or free_symbol_names(value) & rebound else value
+        for sym, value in table.items()
+    }
+
+
 def nested_sdfg_shape_symbols(state: SDFGState) -> set[str]:
     """Symbols in the descriptors of the containers connected to the nested SDFGs of ``state``."""
     names: set[str] = set()
@@ -500,10 +509,7 @@ class SymbolPropagation(ppl.Pass):
                 new_in_syms = in_syms[parent]
 
             if isinstance(parent, LoopRegion):
-                new_in_syms = dict(new_in_syms)
-                for sym in loop_bound_symbols(parent):
-                    if sym in new_in_syms:
-                        new_in_syms[sym] = None
+                new_in_syms = without_rebound(new_in_syms, loop_bound_symbols(parent))
 
         return new_in_syms
 
@@ -516,11 +522,7 @@ class SymbolPropagation(ppl.Pass):
         out_syms: dict[ControlFlowBlock, dict[str, Any]],
     ) -> dict[str, Any]:
         if isinstance(cfg_blk, LoopRegion):
-            new_out_syms = dict(in_syms[cfg_blk])
-            for sym in loop_bound_symbols(cfg_blk):
-                if sym in new_out_syms:
-                    new_out_syms[sym] = None
-            return new_out_syms
+            return without_rebound(in_syms[cfg_blk], loop_bound_symbols(cfg_blk))
 
         elif isinstance(cfg_blk, ConditionalBlock):
             new_out_syms = dict(out_syms[cfg_blk.sub_regions()[0]])
@@ -580,9 +582,11 @@ class SymbolPropagation(ppl.Pass):
         max_iters = len(new_in_syms) + len(new_out_syms) + 2
 
         # Folding a loop-carried value into ``while udiff > 0.001`` spins forever.
-        loop_carried: set[str] = set()
+        loop_syms: dict[str, Any] = {}
         if isinstance(cfg_blk, LoopRegion):
-            loop_carried = loop_bound_symbols(cfg_blk)
+            loop_syms = {
+                s: v for s, v in without_rebound(new_in_syms, loop_bound_symbols(cfg_blk)).items() if v is not None
+            }
 
         # A state reaches data through connectors only, so a container name written into tasklet
         # code or a subset stops being a read: the connector is pruned, ``used_symbols`` reports a
@@ -608,9 +612,7 @@ class SymbolPropagation(ppl.Pass):
             # tasklet by prepending ``auto i = ...;``, and a second round prepends it again.
             if isinstance(cfg_blk, LoopRegion):
                 meta_read = meta_read_symbols(cfg_blk)
-                cfg_blk.replace_meta_accesses(
-                    {s: v for s, v in new_in_syms.items() if s in meta_read and s not in loop_carried}
-                )
+                cfg_blk.replace_meta_accesses({s: v for s, v in loop_syms.items() if s in meta_read})
             elif isinstance(cfg_blk, ConditionalBlock):
                 meta_read = meta_read_symbols(cfg_blk)
                 cfg_blk.replace_meta_accesses({s: v for s, v in new_in_syms.items() if s in meta_read})

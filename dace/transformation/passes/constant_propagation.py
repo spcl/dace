@@ -346,8 +346,9 @@ class ConstantPropagation(ppl.Pass):
         assignments_within = set()
         for e in loop.all_interstate_edges():
             assignments_within.update(e.data.assignments.keys())
-        if loop.loop_variable is not None:
-            assignments_within.add(loop.loop_variable)
+        for region in (loop, *loop.all_control_flow_regions()):
+            if isinstance(region, LoopRegion) and region.loop_variable:
+                assignments_within.add(region.loop_variable)
         return assignments_within
 
     def _collect_constants_for_region(
@@ -462,10 +463,10 @@ class ConstantPropagation(ppl.Pass):
 
                 if isinstance(block, LoopRegion):
                     # Any constants before a loop that may be overwritten inside the loop cannot be assumed as constants
-                    # for the loop itself.
+                    # for the loop itself. Neither can expressions that contain a symbol that is overwritten.
                     assigned_in_loop = self._assignments_in_loop(block)
-                    for k in assignments.keys():
-                        if k in assigned_in_loop:
+                    for k, v in assignments.items():
+                        if k in assigned_in_loop or _free_symbols(v) & assigned_in_loop:
                             assignments[k] = _UnknownValue
 
                 if block not in in_const_dict:
