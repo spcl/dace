@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalization maps a loop over a SMALL axis it proves independent; specialization decides it gets no threads.
 
 ``nblks`` is declared ``SMALL`` (a handful of blocks, much smaller than ``nproma``). Every path that turns a loop into
@@ -133,10 +134,10 @@ def sibling_chain_reference(A: np.ndarray) -> np.ndarray:
     return A
 
 
-def test_a_small_sibling_does_not_hold_back_its_large_doall_sibling():
-    """Both siblings are DOALL: the chain is no wavefront, and neither sibling holds it back for ``WavefrontSkew``."""
+def test_a_small_sibling_and_its_large_doall_sibling_both_map():
+    """Both siblings are DOALL and become maps."""
     sdfg = sibling_chain_with_a_block_prefix.to_sdfg(simplify=True)
-    ParallelizeLoops(hold_sibling_chains=True).apply_pass(sdfg, {})
+    ParallelizeLoops().apply_pass(sdfg, {})
     sdfg.validate()
     ranges = [str(entry.map.range) for entry, _ in maps(sdfg)]
     assert any("nblks" in r and "nproma" in r for r in ranges), ranges
@@ -284,7 +285,7 @@ if __name__ == "__main__":
     test_parallelize_loops_maps_an_inner_block_loop()
     test_a_proven_lift_maps_a_small_loop()
     test_a_proven_lift_of_a_large_loop_still_lifts()
-    test_a_small_sibling_does_not_hold_back_its_large_doall_sibling()
+    test_a_small_sibling_and_its_large_doall_sibling_both_map()
     test_wavefront_skew_refuses_a_nest_with_a_small_axis()
     test_canonicalize_maps_a_block_axis_it_proves_independent()
     test_the_cpu_target_never_shares_out_a_block_axis()

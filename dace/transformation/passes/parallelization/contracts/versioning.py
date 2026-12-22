@@ -3179,14 +3179,17 @@ def rewrite_callback(
     return parallelize
 
 
-def lift_declared(sdfg: SDFG, declared: Callable[[LoopRegion], bool]) -> list[LoopRegion]:
-    """Lift in place, without a check, every sequential loop of ``sdfg`` that ``declared`` lifts; return those loops."""
+def lift_declared(
+    sdfg: SDFG, declared: Callable[[LoopRegion], bool], among: Callable[[LoopRegion], bool] | None = None
+) -> list[LoopRegion]:
+    """Lift in place, without a check, every sequential loop of ``sdfg`` (that ``among`` admits) that ``declared``
+    lifts; return those loops."""
     lifted: list[LoopRegion] = []
     for sd in sdfg.all_sdfgs_recursive():
         for region in list(sd.all_control_flow_regions()):
             if not (isinstance(region, LoopRegion) and region.loop_variable and not region.pinned_by):
                 continue
-            if attached(region, sd) and declared(region):
+            if attached(region, sd) and (among is None or among(region)) and declared(region):
                 lifted.append(region)
     return lifted
 
@@ -3202,10 +3205,17 @@ def check_key(contract: Contract, assumed: list[Fact]) -> tuple[str, str]:
     )
 
 
-def version_loops(sdfg: SDFG, contract: Contract, context: ContractContext, settled: Sequence[LoopRegion] = ()) -> int:
+def version_loops(
+    sdfg: SDFG,
+    contract: Contract,
+    context: ContractContext,
+    settled: Sequence[LoopRegion] = (),
+    among: Callable[[LoopRegion], bool] | None = None,
+) -> int:
     """
     Version loops proven parallel under ``contract``; share hoisted checks per container and
-    return how many loops were versioned; ``settled`` loops a declared lift already handled are skipped.
+    return how many loops were versioned; ``settled`` loops a declared lift already handled are skipped, and so are
+    those ``among`` does not admit.
     """
     versioned = 0
     # (contract, facts) -> emitted checks with dominating hosts, shared per container.
@@ -3220,6 +3230,8 @@ def version_loops(sdfg: SDFG, contract: Contract, context: ContractContext, sett
                 continue
             # A pinned fallback reaches only the constraint row (its carried distance re-versions it).
             if loop.pinned_by and contract is not CONSTRAINT_ROW:
+                continue
+            if among is not None and not among(loop):
                 continue
             assumed = contract.hypothesis(loop, context)
             if assumed is None or contract.check is None:
@@ -3278,22 +3290,27 @@ class PremisePass(ppl.Pass):
     def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
         return set()
 
-    def context(self, pipeline_results: dict[str, Any]) -> ContractContext:
-        """The walk's context: one probe session over this run's ``ParallelizeLoops`` record."""
-        # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
-        from dace.transformation.passes.parallelization.parallelize_loops import probes_of
-
-        return ContractContext(probes_of(pipeline_results))
+    def context(self, session: "ProbeSession") -> ContractContext:
+        """The context of one walk that asks its probes of ``session``."""
+        return ContractContext(session)
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many loops were versioned or lifted, or ``None`` if none were."""
-        context = self.context(pipeline_results)
+        # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+        from dace.transformation.passes.parallelization.parallelize_loops import probes_of
+
+        return self.version(sdfg, probes_of(pipeline_results)) or None
+
+    def version(self, sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], bool] | None = None) -> int:
+        """Version or lift the loops of ``sdfg`` (those ``among`` admits, when given) that are parallel under the
+        premise; return how many."""
+        context = self.context(session)
         # Declared nests need no check: the row's declared lift runs first, and the session forgets what it changed.
-        lifted = lift_declared(sdfg, self.contract.declared) if self.contract.declared is not None else []
+        lifted = [] if self.contract.declared is None else lift_declared(sdfg, self.contract.declared, among)
         if lifted:
-            context.session.forget(sdfg)
-        # A declared lift is final: a cut loop keeps its premise, so the checked walk must not version it again
-        return len(lifted) + version_loops(sdfg, self.contract, context, settled=lifted) or None
+            session.forget(sdfg)
+        # A declared lift is final: a lifted loop keeps its premise, so the checked walk must not version it again
+        return len(lifted) + version_loops(sdfg, self.contract, context, settled=lifted, among=among)
 
 
 @properties.make_properties
@@ -3322,12 +3339,11 @@ class VersionUnderTailPremises(PremisePass):
     """Stop each loop whose iterations add a multiple of a weight at the first zero of that weight, found by binary
     search, when the weight is declared to end in zeros."""
 
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """:returns: how many loops were cut, or ``None`` if none were."""
-        cut = len(lift_declared(sdfg, tail_declared))
+    def version(self, sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], bool] | None = None) -> int:
+        cut = len(lift_declared(sdfg, tail_declared, among))
         if cut:
-            self.context(pipeline_results).session.forget(sdfg)
-        return cut or None
+            session.forget(sdfg)
+        return cut
 
 
 @properties.make_properties
@@ -3364,7 +3380,6 @@ class VersionUnderConstraintPremises(PremisePass):
         self.assume_constraints = assume_constraints
         self.lift_reductions = lift_reductions
 
-    def context(self, pipeline_results: dict[str, Any]) -> ContractContext:
+    def context(self, session: "ProbeSession") -> ContractContext:
         """The walk's context with this pass's ``assume_constraints`` and ``lift_reductions``."""
-        base = super().context(pipeline_results)
-        return ContractContext(base.session, assume=self.assume_constraints, lift_reductions=self.lift_reductions)
+        return ContractContext(session, assume=self.assume_constraints, lift_reductions=self.lift_reductions)

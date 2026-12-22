@@ -415,16 +415,6 @@ def dead_dataflow_units() -> list[ppl.Pass]:
     ]
 
 
-def parallelize_lift(reduce_updates: bool = True) -> ParallelizeLoops:
-    """The one ParallelizeLoops configuration: LoopToMap on every loop it accepts, sibling chains held for
-    ``WavefrontSkew``; a loop refused on a scratch buffer lifts with the buffer expanded per iteration, and with
-    ``reduce_updates`` one refused only on in-place updates lifts with the updates as WCR at the map boundary."""
-    parallelize = ParallelizeLoops(propagate=False, hold_sibling_chains=True)
-    parallelize.expand_buffers = True
-    parallelize.reduce_updates = reduce_updates
-    return parallelize
-
-
 def statement_round(target: str = "cpu", peel_limit: int = 4) -> list[ppl.Pass]:
     """One round of statement normalization: IV substitution, split, privatize, invariant motion, WCR normalization,
     dead dataflow."""
@@ -593,9 +583,6 @@ def derive_parallelism(
     # Symbol units tidy what a split, rotation or peel left; on an untouched graph they leave it as it is.
     if peel_limit > 0:
         s += [(label, ModuloBandSplit(peel_limit, segments=segments, validate=validate))]
-    # An update stays in place until the peel split its loop and the segment lift below made it a Reduce.
-    s += [(label, parallelize_lift(reduce_updates=False))]
-    if peel_limit > 0:
         s += [(label, LoopPeelingPass(peel_limit, segments=segments, validate=validate))]
     s += [(label, unit) for unit in dead_dataflow_units()]
     s += [(label, PrivatizeScalarsAndArrays())]
@@ -605,17 +592,15 @@ def derive_parallelism(
     s += [
         (LIFT_SEMANTICS, IdiomRecognition(target, interchange_carry_with_map=interchange_carry_with_map, only=segments))
     ]
-    # Versioning that yields a map without atomics runs before the reducing lift, which would give the update
-    # atomics: whole segments on a disjointness check, whole columns on a per-column injectivity check, and a strided
-    # update on its stride (``a[i * inc] += b[i]`` is 7 to 10 times slower as an atomic map on one thread).
+    # Lift what the splits and the segment lifts above left, then version the loops refused on another write or read:
+    # whole segments on a disjointness check, columns on an injectivity check, the rest on an algebraic constraint.
+    s += [(label, ParallelizeLoops(propagate=False))]
     s += [(label, VersionUnderDisjointPremises())]
     s += [(label, VersionUnderColumnPremises())]
     s += [(label, VersionUnderConstraintPremises(lift_reductions=lift))]
-    # The updates left are WCR maps, which need no conflict check, before the premises below version their loops.
-    s += [(label, parallelize_lift())]
     # First lift nests scratch scalars as symbols so dependence tests read table lookups.
     s += [(label, PropagateAndPrune())]
-    # CPU: scatter updates versioned on distinct slots before reductions; GPU: reductions first, guard the rest.
+    # A plain scatter lifts behind a check that its slots are distinct; on GPU after every other lift was tried.
     guarded_scatters: Stages = [
         (label, PropagateSymbols()),
         (
@@ -623,7 +608,6 @@ def derive_parallelism(
             ScatterToGuardedMaps(
                 emit_unparallelized_else_branch=True,
                 check_key_rows=True,
-                version_updates=target == "cpu",
             ),
         ),
     ]
@@ -632,7 +616,7 @@ def derive_parallelism(
     # Accumulators become reduction loops, then derive again.
     s += [
         (label, CollapseAccumulatorChains()),
-        (label, parallelize_lift()),
+        (label, ParallelizeLoops(propagate=False)),
         (label, PrivatizeScalarsAndArrays()),
     ]
     # Inlined bodies expose in-place accumulations.
@@ -640,7 +624,7 @@ def derive_parallelism(
     s += [(label, StructuralCleanup())]
     # A map the program declares reducing keeps its WCR: it moves to the map boundary, as a lift's does.
     s += [(label, NormalizeWCR())]
-    s += [(label, parallelize_lift()), (label, PrivatizeScalarsAndArrays())]
+    s += [(label, ParallelizeLoops(propagate=False)), (label, PrivatizeScalarsAndArrays())]
     if target != "cpu":
         s += guarded_scatters
     # Segment loops lift behind the guard checking their confinement facts.
@@ -653,7 +637,7 @@ def derive_parallelism(
     s += [*_inline_single_state(label)]
     s += [(label, EliminateTrivialTasklets())]
     s += [(label, ppl.Pipeline([FuseScopes(perform_map_fusion=False)]))]
-    s += [(label, Parallelize(target=target, hold_sibling_chains=False, wavefront=wavefront))]
+    s += [(label, Parallelize(target=target, wavefront=wavefront))]
     return s
 
 

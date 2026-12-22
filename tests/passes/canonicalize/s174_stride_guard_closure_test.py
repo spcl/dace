@@ -31,9 +31,10 @@ import copy
 import numpy as np
 
 import dace
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import nodes as nd
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 from tests.corpus.parallelism import cpu_params, guarded_fallback_loops
@@ -125,8 +126,12 @@ def test_an_unprovable_stride_guard_is_kept():
 
 
 def test_s171_symbolic_stride_guard_is_kept():
-    """``s171`` (``a[i * inc] += b[i]``) has a stride guard whose predicate is NOT statically provable, so the guarded
-    fallback survives: it keeps the plain map free of atomics. Lifting is off, or the ``inc == 0`` arm would be a
-    Reduce and leave no fallback loop to count."""
-    sdfg, _ = _canonicalized("s171_d_single", "guardclose_kept", lift=False)
-    assert guarded_fallback_loops(sdfg) == 1, "s171 unprovable stride guard was wrongly dropped"
+    """``s171`` (``a[i * inc] += b[i]``) has a stride guard whose predicate is NOT statically provable, so the guard
+    survives: ``inc != 0`` keeps the plain map free of atomics, and at ``inc == 0`` the update is a Reduce."""
+    sdfg, _ = _canonicalized("s171_d_single", "guardclose_kept")
+    (guard,) = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
+    (condition, plain), (otherwise, fallback) = guard.branches
+    assert condition.as_string == "(inc != 0)" and otherwise is None, "s171 unprovable stride guard was wrongly dropped"
+    assert any(isinstance(n, nd.MapEntry) for n, _ in plain.all_nodes_recursive())
+    assert not any(e.data.wcr for state in plain.states() for e in state.edges()), "the guarded map needs atomics"
+    assert any(isinstance(n, Reduce) for n, _ in fallback.all_nodes_recursive())

@@ -124,26 +124,16 @@ class ScatterToGuardedMaps(ppl.Pass):
         "sequential inside the parallel rows, with no check.",
     )
 
-    version_updates = properties.Property(
-        dtype=bool,
-        default=True,
-        desc="When True, a top-level scatter UPDATE (``A[idx[i]] += v``) is versioned on the check too: distinct "
-        "slots take a plain map, a repeated one the reduction. When False it is left to the reduction passes "
-        "(the GPU form: atomics, no entry check).",
-    )
-
     def __init__(
         self,
         emit_unparallelized_else_branch: bool = True,
         assume_no_conflicts: bool = False,
         check_key_rows: bool = True,
-        version_updates: bool = True,
     ):
         super().__init__()
         self.emit_unparallelized_else_branch = emit_unparallelized_else_branch
         self.assume_no_conflicts = assume_no_conflicts
         self.check_key_rows = check_key_rows
-        self.version_updates = version_updates
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -174,7 +164,7 @@ class ScatterToGuardedMaps(ppl.Pass):
                 loop
                 for loop in scatter_loops
                 if not writes_own_index(loop, _owning_sdfg(sdfg, loop))
-                and needs_contract(sdfg, loop, joint_writes, session, self.version_updates)
+                and needs_contract(sdfg, loop, joint_writes, session)
             ]
         if not self.check_key_rows:
             rowed = {id(loop) for loop, write in joint_writes if key_has_rows(sdfg, loop, write)}
@@ -365,13 +355,11 @@ def needs_contract(
     loop: LoopRegion,
     joint_writes: list,
     session: ProbeSession,
-    version_updates: bool = True,
 ) -> bool:
     """Whether ``loop`` is parallel exactly under the scatter contract: refused as it stands (a loop already
     parallel needs no runtime check), and lifted once only its scatter targets' conflicts are waived (any other
     carried dependence, such as a compaction counter, keeps it sequential). A refusal for another reason than a
-    scatter conflict ends the question, wherever the ``session`` got the verdict. Without
-    ``version_updates`` an update loop is left to the reduction passes."""
+    scatter conflict ends the question, wherever the ``session`` got the verdict."""
     owner = _owning_sdfg(root, loop)
     verdict = session.verdict(loop)
     if verdict.accepted or (verdict.refusal is not None and verdict.refusal.kind not in SCATTER_REFUSALS):
@@ -385,7 +373,7 @@ def needs_contract(
 
     # An update's unchecked form is already parallel (a reduction): its check pays only where it runs once, outside
     # every enclosing loop and map
-    if updates_only(loop, targets) and (not version_updates or get_parent_map_and_loop_scopes(root, loop, None)):
+    if updates_only(loop, targets) and get_parent_map_and_loop_scopes(root, loop, None):
         return False
     reads = own_slot_reads(loop, owner, targets, bindings)
     return not stores_may_meet(loop, targets, apart) and session.verdict(loop, frozenset(targets), reads).accepted
