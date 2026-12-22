@@ -11,7 +11,7 @@ import itertools
 import re
 import sys
 import warnings
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from collections.abc import Set as AbstractSet
 from typing import (
     TYPE_CHECKING,
@@ -1101,7 +1101,6 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
 
         # Add scalar arguments from free symbols
         defined_syms = defined_syms or self.defined_symbols()
-        # A container a tasklet names in its code is a used symbol too; one with an access node here was decided above
         scalar_args.update(
             {
                 k: dt.Scalar(defined_syms[k]) if k in defined_syms else sdfg.arrays[k]
@@ -1506,8 +1505,7 @@ class ControlFlowBlock(BlockGraphView, abc.ABC):
         result = cls.__new__(cls)
         memo[id(self)] = result
         for k, v in self.__dict__.items():
-            # Skip derivative attributes and GUID
-            if k in ("_parent_graph", "_sdfg", "_cfg_list", "guid"):
+            if k in ("_parent_graph", "_sdfg", "_cfg_list", "guid"):  # Skip derivative attributes and GUID
                 continue
             setattr(result, k, copy_graph_field(self, k, v, memo))
 
@@ -2259,8 +2257,8 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
     def add_tasklet(
         self,
         name: str,
-        inputs: AbstractSet[str] | Mapping[str, dtypes.typeclass | None],
-        outputs: AbstractSet[str] | Mapping[str, dtypes.typeclass | None],
+        inputs: set[str] | dict[str, dtypes.typeclass],
+        outputs: set[str] | dict[str, dtypes.typeclass],
         code: str,
         language: dtypes.Language = dtypes.Language.Python,
         state_fields: list[str] | None = None,
@@ -4016,8 +4014,7 @@ class AbstractControlFlowRegion(
                         parent.add_edge(node, end_state, dace.InterstateEdge(condition="False"))
                     else:
                         parent.add_edge(node, end_state, dace.InterstateEdge())
-            # Remove the original control flow region (self) from the parent graph. The CFG list follows
-            # every block move and the removal in place.
+            # Remove the original control flow region (self) from the parent graph.
             parent.remove_node(self)
 
             return True, end_state
@@ -4052,11 +4049,6 @@ class AbstractControlFlowRegion(
             raise TypeError("Expected ControlFlowBlock, got " + str(type(dst)))
         if not isinstance(data, dace.sdfg.InterstateEdge):
             raise TypeError("Expected InterstateEdge, got " + str(type(data)))
-        # Only the DERIVED entry (`_cached_start_block`, resolved from the source nodes) goes stale
-        # when `dst` gains a predecessor -- drop it and let `start_block` re-resolve. An EXPLICIT pin
-        # (`_start_block`) is never touched: an entry with an incoming edge is the normal shape of any
-        # cyclic region, whose back-edge necessarily targets the entry, so treating the new edge as
-        # evidence the pin is wrong would discard the only thing that disambiguates such a region.
         if dst is self._cached_start_block:
             self._cached_start_block = None
         if data.assignments:
@@ -4169,7 +4161,7 @@ class AbstractControlFlowRegion(
 
     def add_state_before(
         self,
-        state: ControlFlowBlock,
+        state: SDFGState,
         label=None,
         is_start_block=False,
         condition: CodeBlock | None = None,
@@ -4179,7 +4171,7 @@ class AbstractControlFlowRegion(
     ) -> SDFGState:
         """Adds a new SDFG state before an existing state, reconnecting predecessors to it instead.
 
-        :param state: The block to prepend the new state before.
+        :param state: The state to prepend the new state before.
         :param label: State label.
         :param is_start_block: If True, resets scope block starting state to this state.
         :param condition: Transition condition of the newly created edge between state and the new state.
@@ -4197,7 +4189,7 @@ class AbstractControlFlowRegion(
 
     def add_state_after(
         self,
-        state: ControlFlowBlock,
+        state: SDFGState,
         label=None,
         is_start_block=False,
         condition: CodeBlock | None = None,
@@ -4207,7 +4199,7 @@ class AbstractControlFlowRegion(
     ) -> SDFGState:
         """Adds a new SDFG state after an existing state, reconnecting it to the successors instead.
 
-        :param state: The block to append the new state after.
+        :param state: The state to append the new state after.
         :param label: State label.
         :param is_start_block: If True, resets scope block starting state to this state.
         :param condition: Transition condition of the newly created edge between state and the new state.
@@ -5384,9 +5376,9 @@ class ConditionalBlock(AbstractControlFlowRegion):
 
         partially_defined = set() if partially_defined is None else partially_defined
 
-        # Only one branch runs, and every condition is tested before it: each starts from the entry set.
+        # Only one branch runs: each starts from the entry set.
         entry_defined, entry_partial = set(defined_syms), set(partially_defined)
-        # Assigned on every path through the block; without an else arm, the path that skips every branch
+        # Assigned on every path through the block; without an else arm, also on the path that skips every branch
         conditions = tuple(condition.as_string for condition, _ in self._branches if condition is not None)
         has_else = len(conditions) < len(self._branches) or last_condition_negates_the_others(conditions)
         must_defined: set[str] | None = None if has_else else entry_defined - entry_partial
@@ -5410,8 +5402,9 @@ class ConditionalBlock(AbstractControlFlowRegion):
             used_before_assignment |= b_used_before_assignment
             definite = b_defined_symbols - branch_partial
             must_defined = definite if must_defined is None else must_defined & definite
-        partially_defined |= defined_syms - (must_defined or set())
-        partially_defined -= must_defined or set()
+        must_defined = must_defined or set()
+        partially_defined |= defined_syms - must_defined
+        partially_defined -= must_defined
 
         defined_syms -= used_before_assignment
         free_syms -= defined_syms

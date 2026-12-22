@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lower an SDFG to the form the Python emitter takes."""
 
 from dace import SDFG, Memlet, data, dtypes
@@ -95,6 +96,14 @@ def demote_kernel_scalars(sdfg: SDFG) -> None:
             desc.storage = dtypes.StorageType.Register
 
 
+def place_kernel_constants(sdfg: SDFG) -> None:
+    """Put the array constants only kernels read in GPU memory: a tile kernel has no array literal, and takes them as
+    arguments."""
+    for name in kernel_only_containers(sdfg):
+        if name in sdfg.constants_prop and isinstance(sdfg.arrays[name], data.Array):
+            sdfg.arrays[name].storage = dtypes.StorageType.GPU_Global
+
+
 def prepare(sdfg: SDFG) -> None:
     """Expand, raise, flatten and rename ``sdfg`` in place so every name of it lives in one Python namespace."""
     expand_library_nodes(sdfg)
@@ -111,6 +120,7 @@ def prepare(sdfg: SDFG) -> None:
         infer_types.infer_connector_types(sdfg)
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
     demote_kernel_scalars(sdfg)
+    place_kernel_constants(sdfg)
     InlineTaskletConnectors().apply_pass(sdfg, {})
     # A nested connector the body no longer reads or writes would still bind its container, a dead load in a kernel
     sdfg.apply_transformations_repeated([PruneConnectors], validate=False)

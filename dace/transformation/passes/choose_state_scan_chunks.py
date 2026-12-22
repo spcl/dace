@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """How many chunks a :class:`~dace.libraries.standard.nodes.state_scan.StateScan` cuts its iterations into, decided
 for the target like an OpenMP schedule.
 
@@ -15,6 +16,7 @@ import sympy
 from dace import SDFG, SDFGState, dtypes, symbolic
 from dace.libraries.standard.nodes.state_scan import GPU_BLOCK_THREADS, StateScan, StateScanKind
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.canonicalize.libnode_parallelism import libnode_is_sequential
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
 from dace.transformation.passes.gpu_specialization.resident_blocks import device_limits
 
@@ -66,7 +68,7 @@ def inside_map(state: SDFGState, node: StateScan) -> bool:
 
 
 class ChooseStateScanChunks(ppl.Pass):
-    """Set the chunk count of every top-level ``StateScan`` from the target machine."""
+    """Set the chunk count of every ``StateScan``: one inside a parallel scope, from the target machine at top level."""
 
     CATEGORY: str = "Optimization Preparation"
 
@@ -87,12 +89,15 @@ class ChooseStateScanChunks(ppl.Pass):
         for node, state in sdfg.all_nodes_recursive():
             if not isinstance(node, StateScan) or not isinstance(state, SDFGState):
                 continue
-            # a scan inside a parallel scope already shares the machine; a block scan sizes itself
-            if inside_map(state, node):
-                continue
             device = dtypes.DeviceType.CPU
             if self.device == dtypes.DeviceType.GPU and node.schedule in dtypes.GPU_SCHEDULES:
                 device = dtypes.DeviceType.GPU
+            # one thread runs a scan inside a parallel scope: in one chunk. A block scan sizes itself
+            on_gpu = self.device == dtypes.DeviceType.GPU
+            if inside_map(state, node) if on_gpu else libnode_is_sequential(node, state, sdfg):
+                node.chunks = 1
+                chosen += 1
+                continue
             if device not in targets:
                 targets[device] = machine_chunks(device)
             target = targets[device]

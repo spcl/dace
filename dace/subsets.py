@@ -3,7 +3,6 @@ import itertools
 import warnings
 from collections.abc import Sequence
 from functools import reduce
-from typing import Any
 
 import sympy as sp
 
@@ -29,16 +28,6 @@ def bounding_box_covers(subset_a: "Subset", subset_b: "Subset", facts: symbolic.
         (rb == orb or symbolic.provably_le(rb, orb, facts)) and (re == ore or symbolic.provably_le(ore, re, facts))
         for rb, re, orb, ore in bounds
     )
-
-
-def _hashable_bound(bound):
-    """``bound`` with every symbol reduced to a bare same-named one, so instances of a name hash alike."""
-    if not isinstance(bound, sp.Basic):
-        return bound
-    free = bound.free_symbols
-    if not free:
-        return bound
-    return bound.xreplace({s: sp.Symbol(s.name) for s in free})
 
 
 class Subset:
@@ -92,14 +81,6 @@ class Subset:
         raise NotImplementedError
 
     def offset_new(self, other, negative, indices=None, offset_end=True):
-        raise NotImplementedError
-
-    def num_elements(self) -> symbolic.SymbolicType:
-        """Returns the number of elements of this subset."""
-        raise NotImplementedError
-
-    def replace(self, repl_dict: dict[str, Any]) -> None:
-        """Substitutes the symbols of this subset in place."""
         raise NotImplementedError
 
     def at(self, i, strides):
@@ -201,15 +182,6 @@ def symbolic_range_tuple(value):
     if len(value) not in (3, 4):
         raise ValueError("Expected 3-tuple or 4-tuple")
     return tuple(tuple_to_symexpr(v) for v in value)
-
-
-def equalize_range_entry(
-    bounds: tuple[symbolic.SymbolicType, ...] | symbolic.SymbolicType,
-) -> tuple[symbolic.SymbolicType, ...] | symbolic.SymbolicType:
-    """``symbolic.equalize_symbol`` on one range entry: a ``(begin, end, step)`` tuple or a single index."""
-    if isinstance(bounds, tuple):
-        return tuple(symbolic.equalize_symbol(entry) for entry in bounds)
-    return symbolic.equalize_symbol(bounds)
 
 
 def contiguous_run_length(
@@ -315,19 +287,7 @@ class Range(Subset):
         return result
 
     def __hash__(self):
-        # Symbols reduced to bare names, matching __eq__: two Ranges that compare equal must hash
-        # equal, or they miss each other in every dict and set they are keyed by. Equalizing inside
-        # one expression is not enough -- the two instances live in DIFFERENT objects here.
-        # The reduction rebuilds every bound, so the hash is kept while the bounds are the same objects (sympy
-        # expressions are immutable; ``ranges`` is reassigned or edited in place): LoopToMap's read_before_written
-        # copies sets of accesses per block, and rehashing them was 87% of CloudSC's optimize
-        bounds = tuple(b for r in self.ranges for b in r)
-        cached = self.__dict__.get("hash_cache")
-        if cached is not None and len(cached[0]) == len(bounds) and all(a is b for a, b in zip(cached[0], bounds)):
-            return cached[1]
-        value = hash(tuple(tuple(_hashable_bound(b) for b in r) for r in self.ranges))
-        self.hash_cache = (bounds, value)
-        return value
+        return hash(tuple(r for r in self.ranges))
 
     def __add__(self, other):
         return Range(
@@ -488,8 +448,8 @@ class Range(Subset):
         for i in indices:
             rb, re, rs = self.ranges[i]
             if offset_end:
-                re = symbolic.equalize_symbol(re + mult * off[i])
-            self.ranges[i] = (symbolic.equalize_symbol(rb + mult * off[i]), re, rs)
+                re = re + mult * off[i]
+            self.ranges[i] = (rb + mult * off[i], re, rs)
 
     def offset_new(self, other, negative, indices=None, offset_end=True):
         if other is None:
@@ -506,10 +466,8 @@ class Range(Subset):
         return Range(
             [
                 (
-                    symbolic.equalize_symbol(self.ranges[i][0] + mult * off[i]),
-                    self.ranges[i][1]
-                    if not offset_end
-                    else symbolic.equalize_symbol(self.ranges[i][1] + mult * off[i]),
+                    self.ranges[i][0] + mult * off[i],
+                    self.ranges[i][1] if not offset_end else (self.ranges[i][1] + mult * off[i]),
                     self.ranges[i][2],
                 )
                 for i in indices
@@ -775,23 +733,13 @@ class Range(Subset):
         return self.ranges.__setitem__(key, coerce(key, value))
 
     def __eq__(self, other):
-        # By NAME, not by sympy identity. A name denotes one value in an SDFG, but a bound rebuilt
-        # by a pass and one reparsed from a string are distinct sympy objects, so raw '==' called
-        # two spellings of `0:N` different -- while covers() and intersects() called them the same.
         if not isinstance(other, Range):
             return False
         if len(self.ranges) != len(other.ranges):
             return False
-        for mine, theirs in zip(self.ranges, other.ranges):
-            for a, b in zip(mine, theirs):
-                # Equalize, then compare STRUCTURALLY. A simplify-based test would call
-                # structurally different bounds equal, and no structural __hash__ could agree.
-                # Bounds are not always sympy: a raw int reaches here and equalizing would raise.
-                if isinstance(a, sp.Basic) and isinstance(b, sp.Basic):
-                    a, b = symbolic.equalize_symbols_across(a, b)
-                if a != b:
-                    return False
-        return True
+        return all(
+            (rb == orb and re == ore and rs == ors) for (rb, re, rs), (orb, ore, ors) in zip(self.ranges, other.ranges)
+        )
 
     def __ne__(self, other):
         return not self.__eq__(other)
@@ -842,11 +790,7 @@ class Range(Subset):
             )
 
         if isinstance(other, Range):
-            # Through ``equalize_symbol`` for the same reason ``offset`` does: composition adds a
-            # bound of this subset to one of ``other``, and the two can carry different mints of one
-            # name -- a map parameter's and a string-parsed memlet's. SymPy compares assumptions, so
-            # ``i + (M - i - 1)`` keeps both atoms instead of folding to ``M - 1``.
-            return Range(list(map(equalize_range_entry, new_subset)))
+            return Range(new_subset)
         else:
             raise NotImplementedError
 

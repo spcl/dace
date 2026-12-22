@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The block-private lowerings of a :class:`~dace.libraries.standard.nodes.scatter_reduce.ScatterReduce` body.
 
 The body is a GPU kernel whose map exit folds into a scatter target with a WCR::
@@ -253,9 +254,15 @@ def lower(shape: KernelShape, name: str, slices: int | None, per_warp: bool = Fa
     buffer = add_copy(sdfg, name, slices, per_warp)
     lead = [] if slices is None else [warp_index(lanes, dims) if per_warp else block_index(kernel)]
     storage = dtypes.StorageType.GPU_Shared if per_warp else dtypes.StorageType.GPU_Global
-    # A block fills and commits its whole buffer when the warps share it, else only its own slice
-    buffer_desc = sdfg.arrays[buffer]
-    walked, walked_lead = (buffer_desc.total_size, []) if per_warp else (total, lead)
+    # A block fills and commits the slice of every warp when they share the buffer, else only its own slice. The walk
+    # covers the target's elements only: a slice of a symbolic extent is larger, at the capacity
+    walked = slices * total if per_warp else total
+
+    def walked_element(k: str) -> subsets.Range:
+        if not per_warp:
+            return element_subset(k, desc, lead)
+        warp = symbolic.pystr_to_symbolic(f"int_floor({k}, {symbolic.symstr(total)})")
+        return element_subset(f"(({k}) % ({symbolic.symstr(total)}))", desc, [warp])
 
     # The kernel's own writes fold into the buffer, a global one through a view of the block's slice, which is
     # shaped like the target so the writers (tasklets, nested SDFGs) address it as they did the target
@@ -289,7 +296,7 @@ def lower(shape: KernelShape, name: str, slices: int | None, per_warp: bool = Fa
         block_exit,
         initialized,
         src_conn="__out",
-        memlet=Memlet(data=buffer, subset=element_subset(k, buffer_desc if per_warp else desc, walked_lead)),
+        memlet=Memlet(data=buffer, subset=walked_element(k)),
     )
     state.add_nedge(kernel, block, Memlet())
     state.add_edge(initialized, None, init_sync, None, Memlet())
@@ -305,7 +312,7 @@ def lower(shape: KernelShape, name: str, slices: int | None, per_warp: bool = Fa
         walk,
         move,
         dst_conn="__inp",
-        memlet=Memlet(data=buffer, subset=element_subset(k, buffer_desc if per_warp else desc, walked_lead)),
+        memlet=Memlet(data=buffer, subset=walked_element(k)),
     )
     (final,) = {e.dst_conn for e in writes}
     element = f"({k}) % ({symbolic.symstr(total)})" if per_warp else k
@@ -324,6 +331,18 @@ def lower(shape: KernelShape, name: str, slices: int | None, per_warp: bool = Fa
     for edge in writes:
         if slices is None:
             state.add_edge(edge.src, edge.src_conn, committed, None, edge.data)
+        elif per_warp:
+            # The slice is picked by the lane's warp, so its view sits inside the thread-block map
+            for written in list(state.in_edges_by_connector(lanes_exit, "IN_" + edge.src_conn[len("OUT_") :])):
+                view = state.add_access(folded)
+                state.add_edge(written.src, written.src_conn, view, None, written.data)
+                slice_of = [(i, i, 1) for i in lead] + [(0, extent - 1, 1) for extent in desc.shape]
+                state.add_edge(
+                    view, None, lanes_exit, written.dst_conn, Memlet(data=buffer, subset=subsets.Range(slice_of))
+                )
+                state.remove_edge(written)
+            whole = subsets.Range.from_array(sdfg.arrays[buffer])
+            state.add_edge(edge.src, edge.src_conn, committed, None, Memlet(data=buffer, subset=whole))
         else:
             view = state.add_access(folded)
             state.add_edge(edge.src, edge.src_conn, view, None, edge.data)

@@ -67,6 +67,7 @@ from dace.transformation.interstate.move_if_into_map import (
 from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp, decide_known_guards
 from dace.transformation.interstate.state_fusion import keep_start_block
 from dace.transformation.passes.analysis.analysis import names_read_by_text
+from dace.transformation.passes.canonicalize.guard_values import is_scalar_load
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import move_blocks
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
@@ -1018,14 +1019,20 @@ SAFE_LOAD_NODES = (
 
 
 def hoist_loads(outer: ConditionalBlock, inner: ConditionalBlock) -> bool:
-    """Move symbol loads between outer and inner tests above the outer guard."""
+    """Move symbol and scalar loads between outer and inner tests above the outer guard."""
     branch = inner.parent_graph
     order = linear_blocks(branch, allow_assignments=True)
-    if order is None or order[-1] is not inner or any(b.number_of_nodes() for b in order[:-1]):
+    if (
+        order is None
+        or order[-1] is not inner
+        or not all(b.number_of_nodes() == 0 or is_scalar_load(b) for b in order[:-1])
+    ):
         return False
     sdfg = outer.sdfg
     loads = [branch.edges_between(a, b)[0].data for a, b in zip(order, order[1:])]
-    names = {lhs for load in loads for lhs in load.assignments}
+    loaded = [b for b in order[:-1] if b.number_of_nodes()]
+    scalars = {n.data for b in loaded for n in b.data_nodes() if b.in_degree(n)}
+    names = {lhs for load in loads for lhs in load.assignments} | scalars
     if names & {str(s) for s in single_guard(outer)[0].get_free_symbols()}:
         return False
     if any(
@@ -1036,22 +1043,31 @@ def hoist_loads(outer: ConditionalBlock, inner: ConditionalBlock) -> bool:
     ):
         return False
     reads = [m for load in loads for m in load.get_read_memlets(sdfg.arrays)]
+    reads += [Memlet(data=e.src.data, subset=e.data.get_src_subset(e, b)) for b in loaded for e in b.edges()]
     if {m.data for m in reads} & changed_by(outer):
         return False
     inside = set(outer.all_control_flow_blocks(recursive=True))
     if any(
         edge.src not in inside and names & (edge.data.assignments.keys() | edge.data.free_symbols)
         for edge in sdfg.all_interstate_edges(recursive=True)
-    ) or any(names & state.free_symbols for state in sdfg.states() if state not in inside):
+    ) or any(
+        names & (state.free_symbols | {n.data for n in state.data_nodes()})
+        for state in sdfg.states()
+        if state not in inside
+    ):
         return False
     facts = SymbolResolver().facts_at(outer.parent_graph)
     if not all(subset_in_bounds(m.subset, sdfg.arrays[m.data], facts) for m in reads):
         return False
     region = outer.parent_graph
-    for load in loads:
-        region.add_state_before(
+    for block, load in zip(order, loads):
+        hoisted = region.add_state_before(
             outer, f"{outer.label}_load", is_start_block=region.start_block is outer, assignments=load.assignments
         )
+        if block.number_of_nodes():
+            hoisted.add_nodes_from(block.nodes())
+            for edge in block.edges():
+                hoisted.add_edge(edge.src, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
     for block in order[:-1]:
         branch.remove_node(block)
     return True

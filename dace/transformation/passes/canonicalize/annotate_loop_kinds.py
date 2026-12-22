@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Name every loop in the canonical form, so the standalone rendering says what each one is."""
 
 import copy
@@ -9,6 +10,8 @@ from typing import Any, NamedTuple
 import numpy as np
 import sympy
 from ordered_set import OrderedSet
+from sympy.core.relational import Relational
+from sympy.logic.boolalg import BooleanFunction
 
 from dace import SDFG, data, dtypes, symbolic, symbolic_facts
 from dace.cpf_lowering import LoopClass, Reason
@@ -410,8 +413,9 @@ class Access(NamedTuple):
     array: str
     write: bool
     index: tuple[sympy.Expr, ...]
-    #: A write that accumulates (WCR): it conflicts with reads and plain writes, not with another accumulation.
-    accumulates: bool = False
+    #: The operator of a write that accumulates (WCR): it conflicts with every access but an accumulation by the same
+    #: operator, since ``a += x`` and ``a *= y`` do not commute.
+    accumulates: dtypes.ReductionType | None = None
 
 
 class Body(NamedTuple):
@@ -474,6 +478,7 @@ def edge_accesses(
         sides = [(memlet.data, memlet.subset, True)]
     else:
         return []
+    operator = detect_reduction_type(memlet.wcr) if memlet.wcr is not None else None
     found = []
     for name, subset, write in sides:
         if name not in arrays:
@@ -481,7 +486,7 @@ def edge_accesses(
         outer, offset = arrays[name]
         index = point_index(subset, mapping, offset)
         if index is not None:
-            found.append(Access(outer, write, index, memlet.wcr is not None))
+            found.append(Access(outer, write, index, operator))
     return found
 
 
@@ -833,6 +838,9 @@ def in_loop_terms(text: str, arrays: ArrayBindings, mapping: dict[str, sympy.Exp
     if not isinstance(expr, sympy.Basic):
         return sympy.sympify(expr)
     names = {s: mapping[s.name] for s in expr.free_symbols if s.name in mapping}
+    truths = {s for s, value in names.items() if isinstance(value, (Relational, BooleanFunction))}
+    if any(truths.intersection(node.args) for node in expr.atoms(sympy.Add, sympy.Mul, sympy.Pow)):
+        return None  # a truth value counted as a number has no term
     elements = {}
     for element in expr.atoms(symbolic.Subscript):
         name = str(element.args[0])
@@ -993,7 +1001,8 @@ def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = 
         for w in sites
         if w.access.write
         for o in sites
-        if o.access.array == w.access.array and not (w.access.accumulates and o.access.accumulates)
+        if o.access.array == w.access.array
+        and (w.access.accumulates is None or w.access.accumulates != o.access.accumulates)
     ]
     # Reads first, the write's own elements first among them (the iterators' names differ between sites), then by the
     # elements: the witness must not follow the order a pass left the edges in

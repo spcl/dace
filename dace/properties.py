@@ -39,11 +39,11 @@ def _is_symbolic_converter(converter) -> bool:
 def _is_symbolic_type(tp) -> bool:
     if tp is symbolic.SymExpr:
         return True
-    return isinstance(tp, type) and issubclass(tp, symbolic.SymbolicBasic)
+    return isinstance(tp, type) and issubclass(tp, sympy.Basic)
 
 
 def _coerce_symbolic_property_value(value):
-    if isinstance(value, (symbolic.SymExpr, symbolic.SymbolicBasic)):
+    if isinstance(value, (symbolic.SymExpr, sympy.Basic)):
         return value
     return pystr_to_symbolic(value, simplify=False)
 
@@ -1339,11 +1339,11 @@ class SymbolicProperty(Property):
         return None
 
     def __set__(self, obj, val):
-        if val is not None and not isinstance(val, (symbolic.SymbolicExpr, Boolean, Number, np.bool_, str)):
+        if val is not None and not isinstance(val, (sympy.Expr, Boolean, Number, np.bool_, str)):
             raise TypeError(f"Property {self.attr_name} must be a literal or symbolic expression, got: {type(val)}")
         # A sympy number is a ``Number`` too, and re-parsing it through ``str`` ROUNDS it to 15
         # significant digits -- loading an SDFG whose factor is 1/21 stored back a different double.
-        if isinstance(val, (Number, str)) and not isinstance(val, symbolic.SymbolicExpr):
+        if isinstance(val, (Number, str)) and not isinstance(val, sympy.Expr):
             val = SymbolicProperty.from_string(str(val))
 
         super().__set__(obj, val)

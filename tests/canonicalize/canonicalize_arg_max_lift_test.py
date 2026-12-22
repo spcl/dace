@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the arg-reduction phase of :class:`~dace.transformation.passes.canonicalize.idiom_recognition.carried.LiftReductions`.
 
 Covers TSVC s314 (max), s316 (min), and refusals on the v1 out-of-scope shapes
@@ -2308,6 +2309,83 @@ def test_a_live_prep_scalar_keeps_the_loop():
     out, idx, tmp = np.zeros(1), np.zeros(1, dtype=np.int64), np.zeros(1)
     sdfg(a=a, out=out, idx=idx, tmp_out=tmp, N=a.size)
     assert out[0] == 7.0 and idx[0] == 3 and tmp[0] == 10.0
+
+
+@dace.program
+def first_negative(d: dace.float64[N], pos: dace.int64[1]):
+    p = -1
+    for i in range(N):
+        if d[i] < 0.0 and p < 0:
+            p = i
+    pos[0] = p
+
+
+# Reproducer: the guard's read of the carrier was wired as a value from before the loop, which made it the last index
+def test_a_guard_that_reads_the_index_carrier_keeps_the_first_index():
+    sdfg = first_negative.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    for hits, expected in ([2, 5], 2), ([], -1), ([0], 0):
+        d, pos = np.ones(8), np.zeros(1, dtype=np.int64)
+        d[hits] = -1.0
+        sdfg(d=d, pos=pos, N=d.size)
+        assert pos[0] == expected, (hits, pos[0])
+
+
+# Reproducer: ArgMaxLift dropped a pre-guard state writing a caller-visible length-1 array (97ab6cdd1b)
+def test_a_pre_guard_write_to_an_argument_keeps_the_loop():
+    @dace.program
+    def argmax_with_last(a: dace.float64[N], out: dace.float64[1], idx: dace.int64[1], last: dace.float64[1]):
+        maxv = a[0]
+        index = 0
+        for i in range(1, N):
+            last[0] = a[i]
+            if a[i] > maxv:
+                maxv = a[i]
+                index = i
+        out[0] = maxv
+        idx[0] = index
+
+    for simplify in (True, False):
+        sdfg = argmax_with_last.to_sdfg(simplify=simplify)
+        sdfg.name += f"_{simplify}"
+        canonicalize(sdfg, target="cpu", validate=True)
+        a = np.array([1.0, 5.0, 2.0, 7.0, 3.0])
+        out, idx, last = np.zeros(1), np.zeros(1, dtype=np.int64), np.full(1, -9.0)
+        sdfg(a=a, out=out, idx=idx, last=last, N=a.size)
+        assert out[0] == a.max() and idx[0] == np.argmax(a) and last[0] == a[-1]
+
+
+# Reproducer: ArgMaxLift seeded from a pre-loop scalar whose source array is overwritten before the loop (d4721af59c)
+def test_a_seed_read_from_an_array_overwritten_before_the_loop_is_refused():
+    @dace.program
+    def seed_overwritten(a: dace.float64[N], out: dace.float64[1], idx: dace.int64[1]):
+        maxv = a[0]
+        index = 0
+        for i in range(1, N):
+            if a[i] > maxv:
+                maxv = a[i]
+                index = i
+        out[0] = maxv
+        idx[0] = index
+
+    sdfg = seed_overwritten.to_sdfg(simplify=True)
+    canonicalize(sdfg, stages=["ingest", "normalize_statements"])
+    loop = next(b for b in sdfg.nodes() if isinstance(b, LoopRegion))
+    into = sdfg.in_edges(loop)[0]
+    clobber = sdfg.add_state("clobber")
+    sdfg.remove_edge(into)
+    sdfg.add_edge(into.src, clobber, dace.InterstateEdge(assignments=into.data.assignments))
+    sdfg.add_edge(clobber, loop, dace.InterstateEdge())
+    store = clobber.add_tasklet("clobber", {}, {"o"}, "o = 100.0")
+    clobber.add_edge(store, "o", clobber.add_write("a"), None, dace.Memlet("a[0]"))
+    sdfg.validate()
+    LiftReductions().apply_arg_reductions(sdfg, {})
+    # The seed reads a[0] before the clobber stores 100 there.
+    a = np.array([1.0, 5.0, 2.0, 7.0, 3.0])
+    want_value, want_index = a.max(), np.argmax(a)
+    out, idx = np.zeros(1), np.zeros(1, dtype=np.int64)
+    sdfg(a=a, out=out, idx=idx, N=a.size)
+    assert out[0] == want_value and idx[0] == want_index
 
 
 if __name__ == "__main__":

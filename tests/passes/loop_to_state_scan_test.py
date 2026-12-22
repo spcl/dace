@@ -1,12 +1,15 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans` (FINITE_STATE row) and the finite-state analysis."""
+
+import ctypes
 
 import numpy as np
 import pytest
 
 import dace
 from dace.libraries.standard.nodes.state_scan import StateScan, StateScanKind
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.analysis.carried_state import gf2_state
 from dace.transformation.passes.analysis.finite_state import finite_state
 from dace.transformation.passes.canonicalize import pipeline
@@ -120,6 +123,23 @@ def unbounded(values: dace.int64[N], out: dace.int64[1]):
     state = 0
     for i in range(N):
         state = state + values[i]
+    out[0] = state
+
+
+@dace.program
+def anded_state_bits(values: dace.int64[N], out: dace.int64[1]):
+    state = 0x5A
+    for i in range(N):
+        state = (state & (state >> 1)) ^ values[i]
+    out[0] = state
+
+
+@dace.program
+def gated_and_of_state_bits(values: dace.int64[N], out: dace.int64[1], polynomial: dace.int64):
+    state = 0x5A
+    for i in range(N):
+        state = state ^ values[i]
+        state = (state & (state >> 1)) if polynomial == 3 else state
     out[0] = state
 
 
@@ -422,18 +442,22 @@ def test_a_dfa_scan_offloaded_to_the_gpu_counts_the_states_the_loop_counted():
 
 
 def test_a_crc_register_is_proven_gf2_affine_with_the_polynomial_as_a_parameter():
-    sdfg = before_lifting(crc16)
-    sut = gf2_state(top_loop(sdfg))
+    sut = gf2_state(top_loop(before_lifting(crc16)))
 
     assert sut is not None
     assert (sut.step.symbol, sut.bits) == ("c", 64)
-    # The read-only scalar argument is a symbol of the program: a parameter of the step, no value it carries
-    assert "polynomial" in sdfg.symbols and "polynomial" not in sut.step.values
+    # A read-only scalar argument names no shape, range or access, so it is data: an input of the step
+    assert "polynomial" in sut.step.tables and "polynomial" not in sut.step.values
 
 
 @pytest.mark.parametrize("program", [squared, unbounded, dfa])
 def test_a_step_squaring_adding_or_looking_up_its_state_is_not_gf2_affine(program):
     assert gf2_state(top_loop(before_lifting(program))) is None
+
+
+def test_a_step_anding_two_state_bits_is_not_gf2_affine():
+    assert gf2_state(top_loop(before_lifting(anded_state_bits))) is None
+    assert gf2_state(top_loop(before_lifting(gated_and_of_state_bits))) is None
 
 
 @pytest.mark.parametrize("length", [0, 1, 7, 1600, 5000])
@@ -506,6 +530,134 @@ def test_the_block_count_does_not_change_the_states_a_scan_records(chunks):
     np.testing.assert_array_equal(actual, expected)
 
 
+def forms_at(sdfg: dace.SDFG, threads: int, changed: int, length: int = 100000) -> set[str]:
+    """The labels of the scan's maps a team of ``threads`` runs over ``length`` iterations, with ``changed`` end states
+    left moving."""
+    values = {dace.symbolic.NUM_THREADS_SYMBOL: threads, "__changed": changed, "NS": 4, "N": length}
+    values |= {"int_ceil": lambda a, b: -(-a // b), "min": min, "max": max}
+
+    def visit(region) -> set[str]:
+        found: set[str] = set()
+        for block in region.nodes():
+            if isinstance(block, ConditionalBlock):
+                taken = next(
+                    (body for test, body in block.branches if test is None or eval(test.as_string, {}, values)), None
+                )
+                found |= visit(taken) if taken is not None else set()
+            elif isinstance(block, dace.SDFGState):
+                found |= {n.map.label for n in block.nodes() if isinstance(n, dace.nodes.MapEntry)}
+            else:
+                found |= visit(block)
+        return found
+
+    (expansion,) = [
+        n.sdfg
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, dace.nodes.NestedSDFG) and "scan" in n.sdfg.name and n.sdfg.parent_sdfg is sdfg
+    ]
+    return visit(expansion)
+
+
+# Reproducer: one thread ran the speculation (KMP: 201 ms against the loop's 52 ms) or, when that failed, every table
+# run (a counter: 30 times the loop), and one or two threads ran each step of a GF(2) scan twice
+def test_a_team_too_small_for_the_blocks_runs_the_step_once_from_the_first_state():
+    finite, affine = before_lifting(dfa), before_lifting(crc16)
+    for sdfg in (finite, affine):
+        LiftScans().apply_pass(sdfg, {})
+        state_scans(sdfg)[0].implementation = "CPU"
+        sdfg.expand_library_nodes(recursive=False)
+
+    assert forms_at(finite, threads=1, changed=1) == {"sequential_scan"}
+    speculation = {"block_guess", "fixup", "advance_map", "any_moved"}
+    assert forms_at(finite, threads=2, changed=0) == speculation | {"final"}
+    # 4 states: the tables take 5 steps per step of the loop
+    assert forms_at(finite, threads=5, changed=1) == speculation | {"sequential_scan"}
+    assert forms_at(finite, threads=6, changed=1) == speculation | {"block_table", "compose", "block_states"}
+    assert forms_at(affine, threads=2, changed=1) == {"sequential_scan"}
+    assert forms_at(finite, threads=16, changed=1, length=100) == {"sequential_scan"}
+    assert "block_constant" in forms_at(affine, threads=3, changed=1)
+
+
+@pytest.mark.parametrize("threads", [1, 2, 3, 8])
+@pytest.mark.parametrize("states", [4, 16])
+@pytest.mark.parametrize("forgets", [True, False])
+def test_a_finite_scan_is_exact_on_any_team(threads, states, forgets):
+    rng = np.random.default_rng(states)
+    trans, symbols = automaton(rng, states, 4, 3000)
+    if not forgets:
+        trans = (np.arange(states)[:, None] + np.arange(4)) % states
+    expected = np.zeros(states, np.int64)
+    reference_dfa(trans, symbols, expected)
+    sdfg = before_lifting(dfa)
+    LiftScans().apply_pass(sdfg, {})
+    compiled = sdfg.compile()
+    ctypes.CDLL("libgomp.so.1").omp_set_num_threads(threads)
+    actual = np.zeros(states, np.int64)
+
+    compiled(trans=trans, symbols=symbols, counts=actual, N=3000, NS=states, NA=4)
+
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("threads", [1, 2, 3])
+def test_a_gf2_scan_is_exact_on_any_team(threads):
+    data = np.random.default_rng(threads).integers(0, 256, 1500).astype(np.uint8)
+    sdfg = before_lifting(crc16)
+    LiftScans().apply_pass(sdfg, {})
+    compiled = sdfg.compile()
+    ctypes.CDLL("libgomp.so.1").omp_set_num_threads(threads)
+    actual = np.zeros(1, np.int64)
+
+    compiled(data=data, crc=actual, polynomial=np.int64(0x8408), N=1500)
+
+    assert actual[0] == reference_crc16(data, 0x8408)
+
+
+# Reproducer: the work guard counted the blocks and not their iterations, so a scan cut into fewer than 256 blocks (a
+# machine of fewer than 64 cores, or a stream under 65536 symbols) ran them all on one thread
+def test_the_blocks_of_a_scan_run_on_a_team_however_few_they_are():
+    from dace.transformation.passes.finalize import finalize
+
+    for program in (dfa, crc16):
+        sdfg = program.to_sdfg(simplify=True)
+        pipeline.canonicalize(sdfg)
+        finalize.finalize_for_target(sdfg, "cpu")
+        assert "N" in {str(sym) for sym in state_scans(sdfg)[0].chunks.free_symbols}
+
+        sdfg.expand_library_nodes()
+
+        blocks = [
+            node.map
+            for node, _ in sdfg.all_nodes_recursive()
+            if isinstance(node, dace.nodes.MapEntry) and node.map.label in ("block_guess", "block_constant", "fixup")
+        ]
+        assert blocks
+        assert {(entry.schedule, entry.omp_parallel_if) for entry in blocks} == {
+            (dace.ScheduleType.CPU_Multicore, None)
+        }
+
+
+# Reproducer: the chunk choice left a scan inside a parallel map at 256 chunks, each run from every state on one thread
+def test_a_scan_inside_a_parallel_map_runs_in_one_chunk():
+    from dace.transformation.passes.finalize import finalize
+
+    rng = np.random.default_rng(9)
+    trans, rows = rng.integers(0, 8, (8, 4)), rng.integers(0, 4, (30, 700))
+    expected = np.zeros(30, np.int64)
+    for row, symbols in enumerate(rows):
+        for symbol in symbols:
+            expected[row] = trans[expected[row], symbol]
+    sdfg = batched_dfa.to_sdfg(simplify=True)
+    pipeline.canonicalize(sdfg)
+    finalize.finalize_for_target(sdfg, "cpu")
+    actual = np.zeros(30, np.int64)
+
+    assert [node.chunks for node in state_scans(sdfg)] == [1]
+    sdfg(trans=trans, symbols=rows, final=actual, R=30, N=700)
+
+    np.testing.assert_array_equal(actual, expected)
+
+
 def test_a_state_scan_survives_serialization_with_its_step():
     sdfg = before_lifting(crc16)
     LiftScans().apply_pass(sdfg, {})
@@ -514,8 +666,7 @@ def test_a_state_scan_survives_serialization_with_its_step():
 
     node = state_scans(sut)[0]
     assert (node.kind, node.bits, node.state) == (StateScanKind.GF2_AFFINE, 64, "c")
-    # The read-only scalar argument ``polynomial`` is a symbol of the program, so of the step too
-    assert node.step is not None and "polynomial" in node.step.symbols
+    assert node.step is not None and "polynomial" in node.step.arrays
     sut.validate()
 
 
@@ -531,6 +682,52 @@ def test_a_gf2_scan_whose_last_block_is_short_still_equals_the_bytewise_crc(chun
     sdfg(data=data, crc=actual, polynomial=np.int64(0x8408), N=length)
 
     assert actual[0] == reference_crc16(data, 0x8408)
+
+
+@dace.program
+def last_state(trans: dace.int64[NS, NA], symbols: dace.int64[N], final: dace.int64[1]):
+    state = 0
+    for i in range(N):
+        state = trans[state, symbols[i]]
+    final[0] = state
+
+
+@pytest.mark.parametrize("implementation", ["CPU", "pure"])
+def test_a_table_entry_of_an_unreachable_state_may_hold_anything(implementation):
+    """The blocks run from every state, the ones the program never reaches included: a missing transition of state 3
+    is no index to continue from."""
+    trans = np.array([[0, 1], [2, 0], [1, 2], [10**12, -(10**12)]], np.int64)
+    symbols = np.random.default_rng(2).integers(0, 2, 3000)
+    state = 0
+    for symbol in symbols:
+        state = trans[state, symbol]
+    sdfg = before_lifting(last_state)
+    LiftScans().apply_pass(sdfg, {})
+    (node,) = state_scans(sdfg)
+    node.implementation = implementation
+    actual = np.zeros(1, np.int64)
+
+    sdfg(trans=trans, symbols=symbols, final=actual, N=3000, NS=4, NA=2)
+
+    assert actual[0] == state
+
+
+@pytest.mark.parametrize("implementation", ["CPU", "pure"])
+@pytest.mark.parametrize("length", [0, 5, 3000])
+def test_the_state_after_the_last_iteration_may_leave_the_range(implementation, length):
+    """No iteration indexes a table with the last state, so it may be one past the table: an end-of-input state."""
+    trans = np.array([[0, 1, 4], [2, 0, 4], [1, 3, 4], [3, 2, 4]], np.int64)
+    symbols = np.random.default_rng(4).integers(0, 2, length)
+    symbols[-1:] = 2
+    sdfg = before_lifting(last_state)
+    LiftScans().apply_pass(sdfg, {})
+    (node,) = state_scans(sdfg)
+    node.implementation = implementation
+    actual = np.zeros(1, np.int64)
+
+    sdfg(trans=trans, symbols=symbols, final=actual, N=length, NS=4, NA=3)
+
+    assert actual[0] == (4 if length else 0)
 
 
 R = dace.symbol("R", dace.int64)

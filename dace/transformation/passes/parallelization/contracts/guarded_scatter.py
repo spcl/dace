@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end pass: detect scatter loops, guard their index arrays, parallelize.
 
 A *scatter loop* is a ``LoopRegion`` writing a non-transient array at an index of the
@@ -58,6 +59,7 @@ from dace.transformation.dataflow.wcr_conversion import read_only_outward
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate.loop_to_map import Refusal, stores_may_meet
 from dace.transformation.passes.analysis import array_facts, loop_analysis
+from dace.transformation.passes.canonicalize.guard_values import loop_guard_values
 from dace.transformation.passes.loop_specialization import SCATTER_FALLBACK_PIN, label_arms, version_block
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, parallelize_loop, probes_of
 from dace.transformation.passes.scatter_conflict_guard import (
@@ -1502,22 +1504,19 @@ def _collect_indirect_bindings(region: LoopRegion, sdfg: SDFG) -> dict[str, tupl
     frontend's scatter lowering, and extending the recognition surface risks
     misclassifying non-scatter interstate computations.
     """
-    bindings: dict[str, tuple[str, list[ast.AST]]] = {}
     loop_var = region.loop_variable
+    # A scalar the body fills from ``arr[f(loop_var)]`` binds like the symbol it was demoted from.
+    staged = loop_guard_values(sdfg, region)
+    bindings: dict[str, tuple[str, list[ast.AST]]] = {}
+    for name, value in staged.items():
+        resolved = _resolve_indirect_source(value, loop_var, sdfg)
+        if resolved is not None:
+            bindings[name] = resolved
     for e in region.all_interstate_edges():
         for lhs, rhs in (e.data.assignments or {}).items():
-            resolved = _resolve_indirect_source(rhs, loop_var, sdfg)
-            if resolved is None:
-                resolved = resolve_staged_scalar_source(str(rhs), region, sdfg)
+            resolved = _resolve_indirect_source(staged.get(str(rhs), rhs), loop_var, sdfg)
             if resolved is not None:
                 bindings[lhs] = resolved
-    # A scalar the body fills from ``arr[f(loop_var)]`` binds like the symbol it was demoted from.
-    for state in region.states():
-        for node in state.data_nodes():
-            if node.data not in bindings and is_written(state, node):
-                resolved = resolve_staged_scalar_source(node.data, region, sdfg)
-                if resolved is not None:
-                    bindings[node.data] = resolved
     return bindings
 
 
@@ -1553,63 +1552,6 @@ def chained_bindings(
             if value_is_injective_affine(astutils.unparse(tree.slice), inner[0]):
                 chained[lhs] = (tree.value.id, inner[0])
     return chained
-
-
-def resolve_staged_scalar_source(rhs: str, region: LoopRegion, sdfg: SDFG) -> tuple[str, list[ast.AST]] | None:
-    """``(arr, dim_nodes)`` when ``rhs`` names a scalar the body filled from ``arr[f(loop_var)]``.
-
-    A multi-dimensional scatter does not reach the interstate edge in one piece: the frontend copies
-    ``Xi_0[j]`` into a scalar transient in one state and binds the symbol to that scalar on the edge
-    out of it (``__sym_N__slice_0 := N__slice_0``). Reading the edge alone therefore shows a bare
-    name, and the subscript that makes it a scatter sits one hop upstream -- this follows that hop.
-    """
-    try:
-        tree = ast.parse(rhs, mode="eval").body
-    except (SyntaxError, ValueError, TypeError):
-        return None
-    if not isinstance(tree, ast.Name):
-        return None
-    desc = sdfg.arrays.get(tree.id)
-    if not isinstance(desc, data.Scalar):
-        return None
-    loop_var = region.loop_variable
-    for state in region.states():
-        for node in state.data_nodes():
-            if node.data != tree.id:
-                continue
-            for e in state.in_edges(node):
-                e = _through_copy_tasklet(state, e)
-                if e.data is None or e.data.is_empty() or not isinstance(e.src, nodes.AccessNode):
-                    continue
-                src_subset = e.data.src_subset if e.data.src_subset is not None else e.data.subset
-                if src_subset is None or loop_var not in {str(s) for s in src_subset.free_symbols}:
-                    continue
-                dims = point_index_expressions(src_subset)
-                if dims is None:
-                    continue
-                return e.src.data, [ast.parse(d, mode="eval").body for d in dims]
-    return None
-
-
-def _through_copy_tasklet(state: SDFGState, edge: MultiConnectorEdge[mm.Memlet]) -> MultiConnectorEdge[mm.Memlet]:
-    """The edge feeding ``edge``'s tasklet when that tasklet only copies its one input (``out = in``, as a demoted
-    symbol's assignment ``s = arr[i]`` is staged), else ``edge`` itself."""
-    src = edge.src
-    if not isinstance(src, nodes.Tasklet) or src.language is not dtypes.Language.Python or state.in_degree(src) != 1:
-        return edge
-    (inner,) = state.in_edges(src)
-    code = src.code.code
-    stmt = code[0] if isinstance(code, list) and len(code) == 1 else None
-    if (
-        isinstance(stmt, ast.Assign)
-        and len(stmt.targets) == 1
-        and isinstance(stmt.targets[0], ast.Name)
-        and stmt.targets[0].id == edge.src_conn
-        and isinstance(stmt.value, ast.Name)
-        and stmt.value.id == inner.dst_conn
-    ):
-        return inner
-    return edge
 
 
 def _owning_sdfg(root: SDFG, loop: LoopRegion) -> SDFG:

@@ -17,8 +17,9 @@ WHAT IS PROVEN. Every iteration reads ``state`` as an index into a dimension of 
 on the straight-line prefix of its body, before anything assigns ``state``. A program whose accesses stay in bounds
 therefore has ``0 <= index(state) < E`` at every iteration, including the first, whose ``state`` is the value the
 loop is entered with. z3 proves that this constraint confines ``state`` to ``count`` values starting at ``base``,
-for every value of the program's other symbols. The in-bounds precondition is the program's own: a run that reads
-out of bounds has no defined result to preserve.
+for every value of the program's other symbols, and the tightest of these bounds is the range. The in-bounds
+precondition is the program's own: a run that reads out of bounds has no defined result to preserve. It says nothing
+about the state after the last iteration, nor about the end states of start states the program never reaches.
 
 WHAT THE STEP IS. The assignments ``state`` depends on, through data and through the conditions that guard them,
 form the step ``state' = f(state, i)``. The step may read only arrays the loop does not write, so running it on
@@ -34,9 +35,11 @@ from typing import Any
 
 import sympy
 
-from dace import SDFG, dtypes, symbolic
+from dace import SDFG, dtypes, subsets, symbolic
+from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg import nodes
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.analysis.array_facts import scalar_like
@@ -119,10 +122,10 @@ def assignments_in(region: ControlFlowRegion) -> list[tuple[str, str]]:
 
 
 def assigns(block: ControlFlowBlock, symbol: str) -> bool:
-    """Whether ``block`` assigns ``symbol`` on an edge inside it."""
-    if not isinstance(block, ControlFlowRegion):
-        return False
-    return any(lhs == symbol for lhs, rhs in assignments_in(block))
+    """Whether ``block`` assigns ``symbol``, on an edge inside it or through its dataflow."""
+    if isinstance(block, SDFGState):
+        return any(lhs == symbol for lhs, reads in state_definitions(block))
+    return isinstance(block, ControlFlowRegion) and any(lhs == symbol for lhs, reads in definitions(block))
 
 
 def carried_symbols(loop: LoopRegion, chain: list[ControlFlowBlock]) -> list[str]:
@@ -138,20 +141,42 @@ def carried_symbols(loop: LoopRegion, chain: list[ControlFlowBlock]) -> list[str
     return list(dict.fromkeys(carried))
 
 
+def replayed(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
+    """Whether :func:`step_dataflow` can run the write ``edge`` alone: a plain store of a tasklet or a copy outside
+    every map. A WCR store also reads its target."""
+    return (
+        isinstance(edge.src, (nodes.Tasklet, nodes.AccessNode))
+        and edge.data.wcr is None
+        and state.entry_node(edge.src) is None
+    )
+
+
+def state_writes(state: SDFGState) -> list[MultiConnectorEdge[Memlet]]:
+    """The edges that write a container of ``state``."""
+    return [edge for node in state.data_nodes() for edge in state.in_edges(node) if not edge.data.is_empty()]
+
+
+def state_definitions(state: SDFGState) -> list[tuple[str, set[str]]]:
+    """Every container ``state`` writes with the names the write reads, the symbols of its indices included."""
+    found = []
+    for edge in state_writes(state):
+        reads = set(map(str, edge.data.free_symbols))
+        if isinstance(edge.src, nodes.AccessNode):
+            reads.add(edge.src.data)
+        elif isinstance(edge.src, nodes.Tasklet):
+            reads |= set(edge.src.free_symbols)
+            for read in state.in_edges(edge.src):
+                if not read.data.is_empty():
+                    reads |= {read.data.data, *map(str, read.data.free_symbols)}
+        found.append((edge.dst.data, reads))
+    return found
+
+
 def definitions(region: ControlFlowRegion) -> list[tuple[str, set[str]]]:
-    """Every value ``region`` defines with the names it reads: interstate assignments, tasklet writes and copies."""
+    """Every value ``region`` defines with the names it reads: interstate assignments and dataflow writes."""
     found = [(lhs, names(rhs)) for lhs, rhs in assignments_in(region)]
     for state in (block for block in region.all_control_flow_blocks() if isinstance(block, SDFGState)):
-        for node in state.nodes():
-            if isinstance(node, nodes.Tasklet):
-                reads = {edge.data.data for edge in state.in_edges(node) if not edge.data.is_empty()}
-                reads |= set(node.free_symbols)
-                found += [(edge.data.data, reads) for edge in state.out_edges(node) if not edge.data.is_empty()]
-        found += [
-            (edge.dst.data, {edge.src.data})
-            for edge in state.edges()
-            if isinstance(edge.src, nodes.AccessNode) and isinstance(edge.dst, nodes.AccessNode)
-        ]
+        found += state_definitions(state)
     return found
 
 
@@ -181,7 +206,7 @@ def guarded_assignments(region: ControlFlowRegion, needed: set[str]) -> set[str]
 def step_slice(loop: LoopRegion, symbol: str) -> tuple[frozenset[str], frozenset[str]] | None:
     """The values ``symbol`` depends on inside ``loop``, through definitions and the guards around them, and the
     containers it reads that the loop does not define. ``None`` when it depends on a non-scalar container the loop
-    writes, which the step could not recompute alone."""
+    writes or on a write :func:`replayed` refuses, which the step could not recompute alone."""
     containers = loop.sdfg.arrays
     found = definitions(loop)
     defined = {lhs for lhs, reads in found}
@@ -198,6 +223,11 @@ def step_slice(loop: LoopRegion, symbol: str) -> tuple[frozenset[str], frozenset
         needed = grown
     if any(name in containers and not scalar_like(containers[name]) for name in needed):
         return None
+    for state in loop.all_control_flow_blocks():
+        if isinstance(state, SDFGState) and any(
+            edge.dst.data in needed and not replayed(state, edge) for edge in state_writes(state)
+        ):
+            return None
     return frozenset(needed), frozenset(name for name in reads - defined if name in containers)
 
 
@@ -222,9 +252,7 @@ def proves_range(
 ) -> bool:
     """z3: ``0 <= index < extent`` confines ``symbol`` to ``[base, base + count)`` for every other symbol. With
     ``guard``, ``index`` is read where ``guard`` holds and ``otherwise`` where it fails."""
-    if not smt_dependence.has_z3():
-        return False
-    z3 = smt_dependence.z3
+    z3 = required(smt_dependence.z3)
     cache: dict[str, Any] = {}
     arrays: dict[str, Any] = {}
 
@@ -268,31 +296,111 @@ def short_circuit_guard(
     return condition.as_string if entered == symbolic.pystr_to_symbolic(condition.as_string) else None
 
 
-def table_reads(
-    text: str, symbol: str, shapes: dict[str, tuple[Any, ...]]
-) -> list[tuple[str, sympy.Basic, sympy.Basic]]:
-    """Each index of a table read in ``text`` that is ``symbol`` plus an offset, with that offset and its extent."""
+@dataclass(frozen=True, slots=True)
+class TableRead:
+    """A read of ``table`` at ``index``, which is the state plus ``offset``, in a dimension of size ``extent``."""
+
+    table: str
+    index: str
+    offset: sympy.Basic
+    extent: sympy.Basic
+
+
+def state_index_read(table: str, index: str, extent: sympy.Basic, symbol: str) -> TableRead | None:
+    """The read of ``table`` at ``index`` when that is ``symbol`` plus an offset, else ``None``."""
+    offset = unit_offset(index, symbol) if symbol in names(index) else None
+    return None if offset is None else TableRead(table, index, offset, extent)
+
+
+def table_reads(text: str, symbol: str, shapes: dict[str, tuple[Any, ...]]) -> list[TableRead]:
+    """Each table read in ``text`` that is indexed by ``symbol`` plus an offset."""
+    found = [
+        state_index_read(read.array, index, extent, symbol)
+        for read in subscripts(text)
+        if len(read.indices) == len(shapes.get(read.array, ()))
+        for index, extent in zip(read.indices, shapes[read.array])
+    ]
+    return [read for read in found if read is not None]
+
+
+def state_table_reads(state: SDFGState, symbol: str, shapes: dict[str, tuple[Any, ...]]) -> list[TableRead]:
+    """Each element ``state`` reads on every run, by a tasklet or a copy, at ``symbol`` plus an offset. A read into a
+    map, a nested SDFG or a dynamic memlet may not happen, so it bounds nothing."""
     found = []
-    for read in subscripts(text):
-        if read.array not in shapes or len(read.indices) != len(shapes[read.array]):
+    for edge in state.edges():
+        if not isinstance(edge.src, nodes.AccessNode) or not isinstance(edge.dst, (nodes.Tasklet, nodes.AccessNode)):
             continue
-        for dim, index in enumerate(read.indices):
-            if symbol in names(index):
-                offset = unit_offset(index, symbol)
-                if offset is not None:
-                    found.append((index, offset, shapes[read.array][dim]))
-    return found
+        if edge.data.is_empty() or edge.data.dynamic or state.entry_node(edge.src) is not None:
+            continue
+        subset = edge.data.get_src_subset(edge, state)
+        shape = shapes.get(edge.src.data, ())
+        if not isinstance(subset, subsets.Range) or len(subset.ranges) != len(shape):
+            continue
+        found += [
+            state_index_read(edge.src.data, symbolic.symstr(low, cpp_mode=False), extent, symbol)
+            for (low, high, _), extent in zip(subset.ranges, shape)
+            if low == high
+        ]
+    return [read for read in found if read is not None]
+
+
+def lies_within(inner: tuple[sympy.Basic, sympy.Basic], outer: tuple[sympy.Basic, sympy.Basic]) -> bool:
+    """z3: the non-empty range ``inner`` of ``(base, count)`` lies in the range ``outer``."""
+    if inner == outer:
+        return True
+    cache: dict[str, Any] = {}
+    arrays: dict[str, Any] = {}
+    terms = [smt_dependence._sympy_to_z3(sympy.sympify(part), cache, arrays) for part in (*inner, *outer)]
+    if any(term is None for term in terms):
+        return False
+    low, size, outer_low, outer_size = terms
+    inside = required(smt_dependence.z3).And(outer_low <= low, low + size <= outer_low + outer_size)
+    return smt_dependence.prove_unsat(size > 0, inside) is True
+
+
+def tightest(bounds: list[tuple[sympy.Basic, sympy.Basic]]) -> tuple[sympy.Basic, sympy.Basic] | None:
+    """The one of ``bounds`` proven to lie within all of them."""
+    return next((inner for inner in bounds if all(lies_within(inner, outer) for outer in bounds)), None)
 
 
 def index_bound(
-    loop: LoopRegion, chain: list[ControlFlowBlock], symbol: str, shapes: dict[str, tuple[Any, ...]]
+    loop: LoopRegion, chain: list[ControlFlowBlock], step: StepSlice, shapes: dict[str, tuple[Any, ...]]
 ) -> tuple[sympy.Basic, sympy.Basic] | None:
-    """``(base, count)`` from the first read that indexes a table with ``symbol`` on the body's straight-line prefix,
-    before anything assigns ``symbol``. A read under a short-circuit ``if`` counts with a read on the path where its
-    condition fails, which skips the ``while`` loop after it (:func:`short_circuit_guard`)."""
+    """``(base, count)`` from the reads that index a table with the state on the body's straight-line prefix, before
+    anything assigns the state. A read under a short-circuit ``if`` counts with a read on the path where its
+    condition fails, which skips the ``while`` loop after it (:func:`short_circuit_guard`).
+
+    The scan runs the step from every state of the range, so the range must fit every table the step reads there."""
+    symbol = step.symbol
     guard: str | None = None
-    guarded: list[tuple[str, sympy.Basic, sympy.Basic]] = []
+    guarded: list[TableRead] = []
     skipped: ControlFlowBlock | None = None
+    varying = {lhs for lhs, reads in definitions(loop)} | {
+        region.loop_variable
+        for region in loop.all_control_flow_regions()
+        if isinstance(region, LoopRegion) and region.loop_variable
+    }
+    of_step: list[tuple[sympy.Basic, sympy.Basic]] = []
+    of_others: list[tuple[sympy.Basic, sympy.Basic]] = []
+
+    def add_bounds(reads: list[TableRead]) -> None:
+        for read in reads:
+            named = {str(name) for name in read.offset.free_symbols}
+            if named & (varying | shapes.keys()) or symbolic.arrays(read.offset):
+                continue  # the range is one for the whole loop
+            low, extent = -read.offset, read.extent
+            tables = {read.table}
+            if guard is None:
+                proven = proves_range(read.index, extent, symbol, low, extent)
+            else:
+                partner = next((r for r in guarded if (r.offset, r.extent) == (read.offset, extent)), None)
+                proven = partner is not None and proves_range(
+                    partner.index, extent, symbol, low, extent, guard, read.index
+                )
+                tables |= {partner.table} if partner is not None else set()
+            if proven:
+                (of_step if tables & step.tables else of_others).append((low, extent))
+
     for position, block in enumerate(chain):
         follower = chain[position + 1] if position + 1 < len(chain) else None
         found = short_circuit_guard(loop, block, follower) if guard is None else None
@@ -300,23 +408,30 @@ def index_bound(
             assert isinstance(block, ConditionalBlock)
             branch = block.branches[0][1]
             if assigns(branch, symbol):
-                return None
+                break
             guard, skipped = found, follower
-            guarded = [read for assigned, rhs in assignments_in(branch) for read in table_reads(rhs, symbol, shapes)]
+            # A read under a further condition of the branch may not happen
+            guarded = [
+                read
+                for inner in straight_chain(branch) or []
+                for lhs, rhs in chain_edge_assignments(branch, inner)
+                for read in table_reads(rhs, symbol, shapes)
+            ]
         elif block is not skipped and assigns(block, symbol):
-            return None
-        for lhs, rhs in chain_edge_assignments(loop, block):
-            for index, offset, extent in table_reads(rhs, symbol, shapes):
-                if guard is None and proves_range(index, extent, symbol, -offset, extent):
-                    return -offset, extent
-                for inner, inner_offset, inner_extent in guarded if guard is not None else []:
-                    if (inner_offset, inner_extent) == (offset, extent) and proves_range(
-                        inner, extent, symbol, -offset, extent, guard, index
-                    ):
-                        return -offset, extent
+            break
+        if isinstance(block, SDFGState):
+            add_bounds(state_table_reads(block, symbol, shapes))
+        edges = chain_edge_assignments(loop, block)
+        for lhs, rhs in edges:
+            add_bounds(table_reads(rhs, symbol, shapes))
             if lhs == symbol:
-                return None
-    return None
+                break
+        if any(lhs == symbol for lhs, rhs in edges):
+            break
+    if of_step:
+        bound = tightest(of_step)
+        return bound if bound is None else tightest([bound, *of_others]) or bound
+    return tightest(of_others) or (of_others[0] if of_others else None)
 
 
 def state_io(state: SDFGState) -> tuple[set[str], set[str]]:
@@ -341,56 +456,55 @@ def state_io(state: SDFGState) -> tuple[set[str], set[str]]:
     return reads, writes
 
 
+def scalars_named(block: ControlFlowBlock, text: str) -> set[str]:
+    """The scalar containers ``text``, code of ``block``, reads."""
+    arrays = block.sdfg.arrays
+    return {name for name in names(text) if name in arrays and scalar_like(arrays[name])}
+
+
 def block_io(block: ControlFlowBlock) -> tuple[set[str], set[str]]:
     """``(reads from outside, definitely written)`` scalar containers of one control-flow block."""
     if isinstance(block, SDFGState):
         return state_io(block)
+    reads: set[str] = set()
     if isinstance(block, ConditionalBlock):
-        reads: set[str] = set()
-        arrays = block.sdfg.arrays
-        branches: list[tuple[set[str], set[str]]] = []
-        for condition, branch in block.branches:
+        for condition, _ in block.branches:
             if condition is not None:
-                reads.update(
-                    name for name in names(condition.as_string) if name in arrays and scalar_like(arrays[name])
-                )
-            branches.append(chain_io(list(branch.nodes())))
-        branch_reads = set().union(*(found[0] for found in branches)) if branches else set()
-        if any(condition is None for condition, _ in block.branches):
-            definite = set.intersection(*(found[1] for found in branches)) if branches else set()
-        else:
-            definite = set()
-        return reads | branch_reads, definite
+                reads |= scalars_named(block, condition.as_string)
+        branches = [region_io(branch) for _, branch in block.branches]
+        exhaustive = any(condition is None for condition, _ in block.branches)
+        written = set.intersection(*(writes for _, writes in branches)) if exhaustive else set()
+        return reads.union(*(exposed for exposed, _ in branches)), written
     if isinstance(block, LoopRegion):
-        chain = straight_chain(block)
-        if chain is None:
-            return set(), set()
-        return chain_io(chain)
+        for code in (block.init_statement, block.loop_condition, block.update_statement):
+            reads |= scalars_named(block, code.as_string) if code is not None else set()
+        return reads | region_io(block)[0], set()  # it may run no iteration
     if isinstance(block, ControlFlowRegion):
-        return chain_io(list(block.nodes()))
+        return region_io(block)
     return set(), set()
 
 
-def chain_io(blocks: list[ControlFlowBlock]) -> tuple[set[str], set[str]]:
-    """``(reads from outside, definitely written)`` of a sequence of blocks in execution order."""
-    defined: set[str] = set()
+def region_io(region: ControlFlowRegion) -> tuple[set[str], set[str]]:
+    """``(reads from outside, definitely written)`` scalar containers of ``region``, edges included. Blocks that do not
+    run one after the other write nothing definitely."""
+    chain = straight_chain(region)
     exposed: set[str] = set()
     written: set[str] = set()
-    for block in blocks:
+    for block in region.nodes() if chain is None else chain:
         reads, writes = block_io(block)
-        exposed |= reads - defined
-        written |= writes
-        defined |= writes
+        exposed |= reads - written
+        written |= writes if chain is not None else set()
+        for edge in region.out_edges(block):
+            code = [edge.data.condition.as_string, *edge.data.assignments.values()]
+            exposed |= set().union(*(scalars_named(region, text) for text in code)) - written
     return exposed, written
 
 
-def carried_scalars(loop: LoopRegion, chain: list[ControlFlowBlock]) -> list[str]:
+def carried_scalars(loop: LoopRegion) -> list[str]:
     """The scalar containers the body reads from an earlier iteration and writes itself, in name order."""
-    exposed, _ = chain_io(chain)
+    exposed, _ = region_io(loop)
     written = {lhs for lhs, _ in definitions(loop)}
-    return sorted(
-        name for name in exposed & written if name in loop.sdfg.arrays and scalar_like(loop.sdfg.arrays[name])
-    )
+    return sorted(exposed & written)
 
 
 def step_slices(loop: LoopRegion) -> list[StepSlice]:
@@ -403,7 +517,7 @@ def step_slices(loop: LoopRegion) -> list[StepSlice]:
     chain = straight_chain(loop)
     if chain is None:
         return []
-    carried = list(dict.fromkeys([*carried_symbols(loop, chain), *carried_scalars(loop, chain)]))
+    carried = list(dict.fromkeys([*carried_symbols(loop, chain), *carried_scalars(loop)]))
     found = []
     for symbol in carried:
         sliced = step_slice(loop, symbol)
@@ -414,11 +528,15 @@ def step_slices(loop: LoopRegion) -> list[StepSlice]:
 
 def finite_state(loop: LoopRegion, steps: list[StepSlice] | None = None) -> FiniteState | None:
     """The finite carried state of ``loop``, or ``None`` when no carried symbol has a step and a table bound."""
+    if not smt_dependence.has_z3():
+        return None
     chain = straight_chain(loop)
     shapes = {name: tuple(desc.shape) for name, desc in loop.sdfg.arrays.items()}
     for step in step_slices(loop) if steps is None else steps:
+        if step.symbol in shapes:
+            continue  # the scan enumerates a symbol: an index is structural, so promotion makes it one
         with canon_stats.timed("z3", loop):
-            bound = index_bound(loop, required(chain), step.symbol, shapes)
+            bound = index_bound(loop, required(chain), step, shapes)
         if bound is not None:
             return FiniteState(step, bound[0], bound[1])
     return None

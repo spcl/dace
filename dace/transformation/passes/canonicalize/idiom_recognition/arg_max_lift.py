@@ -22,6 +22,7 @@ from dace.libraries.standard.nodes.reduce import Reduce
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.state import (
+    AbstractControlFlowRegion,
     BreakBlock,
     ConditionalBlock,
     ControlFlowBlock,
@@ -617,12 +618,15 @@ class ArgReductionLift:
         return bindings
 
     @staticmethod
-    def scalar_read_outside(loop: LoopRegion, sdfg: SDFG, names: set[str]) -> bool:
-        """Whether anything outside ``loop`` reads one of ``names``."""
+    def scalar_read_outside(
+        region: AbstractControlFlowRegion, sdfg: SDFG, names: set[str], entry_edges: list[Any] | None = None
+    ) -> bool:
+        """Whether anything outside ``region`` and ``entry_edges`` reads one of ``names``."""
         if not names:
             return False
-        inside = {id(block) for block in loop.all_control_flow_blocks(recursive=True)} | {id(loop)}
-        inside_edges = {id(edge) for edge in loop.all_interstate_edges(recursive=True)}
+        inside = {id(block) for block in region.all_control_flow_blocks(recursive=True)} | {id(region)}
+        inside_edges = {id(edge) for edge in region.all_interstate_edges(recursive=True)}
+        inside_edges.update(id(edge) for edge in entry_edges or [])
         for edge in sdfg.all_interstate_edges(recursive=True):
             if id(edge) not in inside_edges and edge.data.read_symbols() & names:
                 return True
@@ -673,10 +677,11 @@ class ArgReductionLift:
                 if not self.reaches_before(loop, state, cond_block):
                     return None
                 writes = state_scalar_writes(state, resolved)
-                if writes is None:
+                if writes is None or any(not resolved.arrays[name].transient for name in writes):
                     return None
                 prep_names.update(writes)
-            if self.scalar_read_outside(loop, resolved, prep_names):
+            # The lift drops the pre-guard states: only the guard and its true branch may read what they write.
+            if self.scalar_read_outside(cond_block, resolved, prep_names, loop.in_edges(cond_block)):
                 return None
 
         non_else = [(c, br) for c, br in cond_block.branches if c is not None]
@@ -1725,7 +1730,8 @@ class ArgReductionLift:
             seen.add(e.src)
             if isinstance(e.src, SDFGState):
                 for array, rhs in (state_scalar_writes(e.src, sdfg) or {}).items():
-                    if array not in preloop and array not in overwritten:
+                    live = array not in overwritten and overwritten.isdisjoint(re.findall(r"\w+", rhs))
+                    if array not in preloop and live:
                         preloop[array] = rhs  # a scalar written by a pure state binds like an assignment
             overwritten.update(e.src.read_and_write_sets()[1])
             if isinstance(e.src, ControlFlowRegion):
@@ -2131,7 +2137,8 @@ class ArgReductionLift:
 
         wiring = GuardReadWiring(sdfg, loop)
         tree = wiring.visit(tree)
-        if wiring.refused:
+        # A guard that reads the carrier (``and p < 0``) closes after its first hit: no last index
+        if wiring.refused or any(memlet.data == idx_carrier for _, memlet in wiring.reads.values()):
             return None
         connectors = OrderedSet(conn for conn, memlet in wiring.reads.values())
         for node in ast.walk(tree):

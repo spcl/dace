@@ -6,13 +6,12 @@ import itertools
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import TYPE_CHECKING, Any, Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
 import networkx as nx
 from ordered_set import OrderedSet
 
 import dace.serialize
-from dace import graphlib
 from dace.dtypes import deduplicate
 
 
@@ -410,11 +409,10 @@ class Graph(Generic[NodeT, EdgeT]):
         :param as_edges: If True, returns list of edges instead of nodes.
         """
         if as_edges:
-            for path in graphlib.all_simple_paths(self._nx, source_node, dest_node):
-                path = list(path)
-                yield [Edge(u, v, self._nx.edges[u, v]["data"]) for u, v in zip(path[:-1], path[1:])]
+            for path in map(nx.utils.pairwise, nx.all_simple_paths(self._nx, source_node, dest_node)):
+                yield [Edge(e[0], e[1], self._nx.edges[e]["data"]) for e in path]
         else:
-            yield from graphlib.all_simple_paths(self._nx, source_node, dest_node)
+            yield from nx.all_simple_paths(self._nx, source_node, dest_node)
 
     def all_nodes_between(self, begin: NodeT, end: NodeT) -> Sequence[NodeT]:
         """Finds all nodes between begin and end.
@@ -553,7 +551,7 @@ class SubgraphView(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
 class DiGraph(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
     def __init__(self):
         super().__init__()
-        self._nx = graphlib.DiGraph()
+        self._nx = nx.DiGraph()
 
     def nodes(self):
         return self._nx.nodes()
@@ -605,20 +603,20 @@ class DiGraph(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
         return [e for e in self.out_edges(source) if e.dst == destination]
 
     def find_cycles(self):
-        return graphlib.simple_cycles(self._nx)
+        return nx.simple_cycles(self._nx)
 
     def has_cycles(self) -> bool:
         try:
-            graphlib.find_cycle(self._nx, self.source_nodes())
+            nx.find_cycle(self._nx, self.source_nodes())
             return True
-        except graphlib.NetworkXNoCycle:
+        except nx.NetworkXNoCycle:
             return False
 
 
 class MultiDiGraph(DiGraph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
     def __init__(self):
         super().__init__()
-        self._nx = graphlib.MultiDiGraph()
+        self._nx = nx.MultiDiGraph()
 
     @staticmethod
     def _from_nx(edge) -> MultiEdge[EdgeT]:
@@ -793,25 +791,23 @@ class OrderedDiGraph(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
         return False
 
     def find_cycles(self):
-        return graphlib.simple_cycles(self._nx)
+        return nx.simple_cycles(self._nx)
 
     def has_cycles(self) -> bool:
         try:
             sources = self.source_nodes()
             if len(sources) == 0:
-                graphlib.find_cycle(self._nx)
+                nx.find_cycle(self._nx)
             else:
-                graphlib.find_cycle(self._nx, sources)
+                nx.find_cycle(self._nx, sources)
             return True
-        except graphlib.NetworkXNoCycle:
+        except nx.NetworkXNoCycle:
             return False
 
     def edges_between(self, source: NodeT, destination: NodeT) -> list[Edge[EdgeT]]:
         if (source, destination) in self._edges:
             return [self._edges[(source, destination)]]
-        # ``self._nodes``, not ``self.nodes()``: the latter materializes every node into a list and
-        # linear-scans it. On a multigraph the fast path above can never hit (edges hash by identity),
-        # so every call reached this line -- 1.27us at 10 nodes, 79.7us at 4000.
+        # Perf: a dict lookup instead of a scan of the materialized node list
         if source not in self._nodes:
             return []
         return [e for e in self.out_edges(source) if e.dst == destination]
@@ -855,10 +851,6 @@ class OrderedMultiDiGraph(OrderedDiGraph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
     def contains_edge(self, edge: Edge[EdgeT]) -> bool:
         """Whether ``edge``, this exact object, is an edge of the graph; O(1)."""
         return edge in self._edges
-
-    if TYPE_CHECKING:
-        # Type-only: the runtime edges are MultiEdge objects; no override, so no extra call per query.
-        def edges(self) -> list[MultiEdge[EdgeT]]: ...
 
     def in_edges(self, node) -> list[MultiEdge[EdgeT]]:
         return super().in_edges(node)
@@ -915,14 +907,6 @@ class OrderedMultiDiConnectorGraph(OrderedMultiDiGraph[NodeT, EdgeT], Generic[No
             e.reverse()
         for n, (in_edges, out_edges) in self._nodes.items():
             self._nodes[n] = (out_edges, in_edges)
-
-    if TYPE_CHECKING:
-        # Type-only: the runtime edges are MultiConnectorEdge objects; no override, so no extra call per query.
-        # fmt: off
-        def edges(self) -> list[MultiConnectorEdge[EdgeT]]: ...
-        def all_edges(self, *nodes: NodeT) -> Iterable[MultiConnectorEdge[EdgeT]]: ...
-        def edge_bfs(self, node: NodeT | Sequence[NodeT], reverse: bool = False) -> Iterable[MultiConnectorEdge[EdgeT]]: ...
-        # fmt: on
 
     def in_edges(self, node) -> list[MultiConnectorEdge[EdgeT]]:
         return super().in_edges(node)

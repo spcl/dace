@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 
 from ordered_set import OrderedSet
@@ -86,14 +87,8 @@ def link_early_returns(IR: OffloadingIRNode) -> None:
             node.append_node(required(IR.close))
 
 
-# Scope Dict
-# is expensive to generate, should be cached
-
-# Checking Common Conditions
-
 #: Connectors the Python frontend wires to ``__pystate`` around a callback, to block reordering.
 PYSTATE_CONNECTORS = frozenset({"__istate", "__ostate"})
-PYSTATE = "__pystate"
 
 
 def callback_symbol_names(sdfg: SDFG) -> OrderedSet:
@@ -106,7 +101,7 @@ def callback_symbol_names(sdfg: SDFG) -> OrderedSet:
     return names
 
 
-def is_callback_tasklet(node: nodes.Node, sdfg: SDFG, callback_names: OrderedSet | None = None) -> bool:
+def is_callback_tasklet(node: nodes.Node, callback_names: OrderedSet) -> bool:
     """A tasklet that calls back into Python, so it can only run on the host.
 
     Neither kind of callback can be offloaded: a Python callback needs the interpreter, and a GPU
@@ -114,32 +109,30 @@ def is_callback_tasklet(node: nodes.Node, sdfg: SDFG, callback_names: OrderedSet
     absent -- the frontend wires ``__pystate`` through ``__istate``/``__ostate`` to pin the
     ordering, and the callee itself is a ``dace.callback`` symbol the tasklet's code names.
 
-    :param callback_names: :func:`callback_symbol_names` of ``sdfg``, when the caller asks per node.
+    :param callback_names: :func:`callback_symbol_names` of the SDFG holding ``node``.
     """
     if not isinstance(node, nodes.Tasklet):
         return False
     if PYSTATE_CONNECTORS & (OrderedSet(node.in_connectors) | OrderedSet(node.out_connectors)):
         return True
-    names = callback_symbol_names(sdfg) if callback_names is None else callback_names
-    if not names:
+    if not callback_names:
         return False
     code = node.code.as_string or ""
-    return any(name in code for name in names)
+    return any(name in code for name in callback_names)
 
 
 def scope_holds_callback(
     state: SDFGState,
     entry: nodes.MapEntry | None,
     scope_children: dict[nodes.Node | None, list[nodes.Node]],
-    sdfg: SDFG,
-    callback_names: OrderedSet | None = None,
+    callback_names: OrderedSet,
 ) -> bool:
-    """``entry``'s scope contains a callback, at any depth, so the scope is host code."""
-    names = callback_symbol_names(sdfg) if callback_names is None else callback_names
+    """``entry``'s scope contains a callback, at any depth, so the scope is host code; ``callback_names`` is
+    :func:`callback_symbol_names` of ``state``'s SDFG."""
     for node in scope_children.get(entry, ()):
-        if is_callback_tasklet(node, sdfg, names):
+        if is_callback_tasklet(node, callback_names):
             return True
-        if isinstance(node, nodes.MapEntry) and scope_holds_callback(state, node, scope_children, sdfg, names):
+        if isinstance(node, nodes.MapEntry) and scope_holds_callback(state, node, scope_children, callback_names):
             return True
         if isinstance(node, nodes.NestedSDFG) and sdfg_holds_callback(node.sdfg):
             return True
@@ -148,9 +141,10 @@ def scope_holds_callback(
 
 def sdfg_holds_callback(sdfg: SDFG) -> bool:
     for scope in sdfg.all_sdfgs_recursive():
+        names = callback_symbol_names(scope)
         for state in scope.states():
             for node in state.nodes():
-                if is_callback_tasklet(node, scope):
+                if is_callback_tasklet(node, names):
                     return True
     return False
 

@@ -1,11 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``NestedMapFission`` — duplicate a parent map around each inner child.
 
 Single-state transformation applied at a top-level ``MapEntry``. The
 base match requires:
 
 - The ``MapEntry``'s body contains exactly one ``NestedSDFG``.
-- That ``NestedSDFG`` has exactly one state.
+- That ``NestedSDFG`` is exactly one state, with no control flow around it.
 - That state has K >= 2 top-level children -- either ``MapEntry`` nodes
   or ``Tasklet`` nodes outside any map scope.
 
@@ -155,7 +156,8 @@ class NestedMapFission(xf.SingleStateTransformation):
             return False
         nsdfg = nsdfgs[0]
         inner = nsdfg.sdfg
-        if len(list(inner.states())) != 1:
+        # The copies hold one state each: a loop or branch around the body would be dropped with it
+        if len(inner.nodes()) != 1 or not isinstance(inner.nodes()[0], SDFGState):
             return False
 
         # Every body node other than the single NestedSDFG and the AccessNodes

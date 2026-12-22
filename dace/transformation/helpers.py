@@ -269,7 +269,8 @@ def nest_sdfg_subgraph(
                 if isinstance(node, nodes.NestedSDFG):
                     node.sdfg.parent_sdfg = nsdfg
 
-        # Mark transitions to inner return blocks by setting the added return transient.
+        # Annotate any transitions to return blocks in the inner, nested SDFG by first setting the added transient
+        # scalar to 1 / true to detect that the inner SDFG returned.
         if len(return_blocks) > 0:
             for blk in nsdfg.all_control_flow_blocks():
                 if blk in return_blocks:
@@ -1541,11 +1542,12 @@ def is_symbol_unused(sdfg: SDFG, sym: str) -> bool:
 
 
 def are_subsets_contiguous(
-    subset_a: subsets.Subset, subset_b: subsets.Subset, facts: symbolic.Facts, dim: int = None
+    subset_a: subsets.Subset, subset_b: subsets.Subset, facts: symbolic.Facts, dim: int | None = None
 ) -> bool:
 
     if dim is not None:
-        # Check contiguity only in the requested dimension.
+        # A version that only checks for contiguity in certain
+        # dimension (e.g., to prioritize stride-1 range)
         if not isinstance(subset_a, subsets.Range) or not isinstance(subset_b, subsets.Range):
             raise NotImplementedError("Contiguous subset check only implemented for ranges")
 
@@ -1576,9 +1578,15 @@ def are_subsets_contiguous(
 
 
 def find_contiguous_subsets(
-    subset_list: list[subsets.Subset], facts: symbolic.Facts, dim: int = None
+    subset_list: list[subsets.Subset], facts: symbolic.Facts, dim: int | None = None
 ) -> set[subsets.Subset]:
-    """Largest contiguous subsets, optionally only in dimension ``dim``."""
+    """
+    Finds the set of largest contiguous subsets in a list of subsets.
+
+    :param subsets: Iterable of subset objects.
+    :param dim: Check for contiguity only for the specified dimension.
+    :return: A list of contiguous subsets.
+    """
     # Currently O(n^3) worst case. TODO: improve
     subset_set = set(subset_list)
     while True:
@@ -1697,7 +1705,15 @@ def permute_map(map_entry: nodes.MapEntry, perm: list[int]):
 def extract_map_dims(
     sdfg: SDFG, map_entry: nodes.MapEntry, dims: list[int]
 ) -> tuple[nodes.MapEntry, nodes.MapEntry | None]:
-    """Extract map dimensions into an outer map and return (extracted, remainder)."""
+    """
+    Helper function that extracts specific map dimensions into an outer map.
+
+    :param sdfg: The SDFG where the map resides.
+    :param map_entry: Map entry node to extract.
+    :param dims: A list of dimension indices to extract.
+    :return: A 2-tuple containing the extracted map and the remainder map.
+    :note: If all dimensions are extracted, the remainder map is None.
+    """
     # Avoid import loop
     from dace.transformation.dataflow import MapCollapse, MapExpansion
 
@@ -1818,8 +1834,20 @@ def share_out_past_leading_small_axes(
 
 
 def scope_tree_recursive(state: SDFGState, entry: nodes.EntryNode | None = None) -> ScopeTree:
-    """Scope tree including scopes inside nested SDFGs; adds ``state`` to each ScopeTree."""
-    # Copy the cached ScopeTree with ScopeTree.copy() (not deepcopy, which would clone scope nodes).
+    """
+    Returns a scope tree that includes scopes from nested SDFGs.
+
+    :param state: The state that contains the root of the scope tree.
+    :param entry: A scope entry node to set as root, otherwise the state is
+                  the root if None is given.
+
+    :note: This function adds a `state` attribute to the `ScopeTree` objects, it refers to
+        the state to which the scope was found.
+    """
+    # We have to make a copy because we modify the `ScopeTree` objects that are returned and they
+    #  are cached. We can not use `deepcopy()` here because this would also copy scope nodes,
+    #  which we do not want. Thus we call `ScopeTree.copy()` which only copies the `ScopeTree`s
+    #  inside `children` but everything else is just assigned.
     stree = copy.copy(state.scope_tree()[entry])
     stree.state = state  # Annotate state in tree
 
@@ -2027,9 +2055,20 @@ def redirect_edge(
 def make_map_internal_write_external(
     sdfg: SDFG, state: SDFGState, map_exit: nodes.MapExit, access: nodes.AccessNode, sink: nodes.AccessNode
 ):
-    """Redirect writes of ``access`` inside map to outside ``sink`` and replace with a transient when possible."""
+    """
+    Any writes to the Access node `access` that occur inside the Map with exit node `map_exit` are redirected to the
+    Access node `sink` that is outside the Map. This method will remove, if possible, `access` and replace it with a
+    transient.
 
-    # Scalar without WCR is thread-local; abort.
+    :param sdfg: The SDFG in which the Access node resides.
+    :param state: The State in which the Access node resides.
+    :param map_exit: The exit node of the Map.
+    :param access: The Access node being written inside the Map.
+    :param sink: The Access node to be written outside the Map.
+    """
+
+    # Special case for scalars: if there is no write conflict resolution, then abort, since it is implied that the
+    # scalar is thread-local.
     if isinstance(access.desc(sdfg), data.Scalar):
         if any(e.data.wcr is None for e in state.in_edges(access)):
             return
@@ -2050,7 +2089,7 @@ def make_map_internal_write_external(
         else:
             in_union = subsets.union(in_union, subset, facts)
 
-    # If no input subset depends on map params, array is thread-local; abort.
+    # If none of the input subsets depend on the map parameters, then abort, since the array is thread-local.
     if not map_dependency:
         return
 
@@ -2065,7 +2104,7 @@ def make_map_internal_write_external(
                 covers_out = False
                 break
 
-    # If union covers access's output edges, replace access with a transient.
+    # If the union covers the output edges of `access`, then we can remove `access` and replace it with a transient.
     if covers_out:
         shape = in_union.size()
         if shape == [1]:
@@ -2478,7 +2517,16 @@ def _is_structure_view(obj) -> bool:
 
 
 def move_branch_cfg_up_discard_conditions(if_block: ConditionalBlock, body_to_take: ControlFlowRegion):
-    """Splice selected branch body into parent CFG and rewire conditional edges."""
+    """
+    Move a branch of a ``ConditionalBlock`` up into its parent CFG, replacing the
+    conditional with the selected branch body and discarding the condition check
+    and every other branch. Incoming and outgoing edges of the conditional are
+    rewired to the spliced branch's start and end nodes.
+
+    :param if_block: The conditional block to dissolve.
+    :param body_to_take: The branch body whose nodes and edges are spliced into
+        ``if_block.parent_graph`` in place of ``if_block``.
+    """
     bodies = {b for _, b in if_block.branches}
     assert body_to_take in bodies
     assert isinstance(if_block, ConditionalBlock)

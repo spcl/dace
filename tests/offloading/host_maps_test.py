@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Maps the offloading keeps on the HOST, and the things it must never offload at all.
 
 Structural tests: they assert which schedule each map came out with, so they do not need a GPU. The ``gpu`` tests run
@@ -25,7 +26,7 @@ from dace.transformation.passes.offloading.offload_to_accelerator import (
     OffloadToAccelerator,
     in_sequential_specialization_arm,
 )
-from dace.transformation.passes.offloading.offloading_helpers import is_callback_tasklet
+from dace.transformation.passes.offloading.offloading_helpers import callback_symbol_names, is_callback_tasklet
 from dace.transformation.passes.parallelization.wavefront.skew import WAVEFRONT_PIN
 
 NB = dace.symbol("NB")
@@ -191,7 +192,7 @@ def test_a_frontend_callback_is_never_offloaded():
     callbacks = [
         node
         for node, parent in sdfg.all_nodes_recursive()
-        if isinstance(node, nodes.Tasklet) and is_callback_tasklet(node, sdfg)
+        if isinstance(node, nodes.Tasklet) and is_callback_tasklet(node, callback_symbol_names(sdfg))
     ]
     assert callbacks, "the detector must recognise a frontend-generated callback"
 

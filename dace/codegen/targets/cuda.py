@@ -1,17 +1,18 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ctypes
 import functools
 import warnings
 from io import StringIO
 from typing import TYPE_CHECKING
 
+import networkx as nx
 import sympy
 from ordered_set import OrderedSet
 
 import dace
 from dace import Memlet, dtypes, registry, subsets, symbolic
 from dace import data as dt
-from dace import graphlib as nx
 from dace.codegen import common, compiler_family, cppunparse
 from dace.codegen.codeobject import CodeObject
 from dace.codegen.common import update_persistent_desc
@@ -30,7 +31,7 @@ from dace.codegen.targets.cpp import (
 )
 from dace.config import Config
 from dace.frontend import operations
-from dace.libraries.standard.nodes.sync import SyncScope, sync_code
+from dace.libraries.standard.nodes.sync import SyncScope, has_grid_sync, sync_code
 from dace.sdfg import (
     SDFG,
     ScopeSubgraphView,
@@ -1145,9 +1146,9 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         dataname = self.ptr(node.data, nodedesc, sdfg)
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
             if is_array_stream_view(sdfg, dfg, node):
-                callsite_stream.write(f"dace::FreeGPUArrayStreamView({dataname});", cfg, state_id, node)
+                callsite_stream.write(f"DACE_GPU_CHECK(dace::FreeGPUArrayStreamView({dataname}));", cfg, state_id, node)
             else:
-                callsite_stream.write(f"dace::FreeGPUStream({dataname});", cfg, state_id, node)
+                callsite_stream.write(f"DACE_GPU_CHECK(dace::FreeGPUStream({dataname}));", cfg, state_id, node)
 
     def deallocate_array(
         self,
@@ -1371,7 +1372,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                         "callback and use it (e.g. cupy ExternalStream).",
                         UserWarning,
                     )
-                    for n in nx.weakly_connected_component(state.nx, node):
+                    for n in nx.node_connected_component(state.nx.to_undirected(as_view=True), node):
                         n._cuda_stream = "nullptr"
 
     def _emit_copy(
@@ -2132,7 +2133,9 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
 
                 callsite_stream.write("}  // subgraph end", cfg, state.block_id)
 
-            if can_sync:
+            # A lowered kernel (NestedGPUDeviceMapLowering) synchronizes through its own Sync nodes: a second barrier here
+            # would sit inside the guard of a single-thread state, where the other threads never reach it
+            if can_sync and not has_grid_sync(self._kernel_state, self._kernel_map):
                 callsite_stream.write(sync_code(SyncScope.GRID, self.backend), cfg, state.block_id)
 
             # done here, code is generated
