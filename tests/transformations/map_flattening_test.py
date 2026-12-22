@@ -606,6 +606,40 @@ def test_nested_sdfg_loop():
     assert not {"row", "i", "j"} & (node.symbol_mapping.keys() | node.sdfg.symbols.keys())
 
 
+def test_nested_sdfg_symbol_assumptions():
+    """Descriptors in a nested SDFG remain equivalent if their symbols have assumptions."""
+    # If the symbols are not consistent, the outcome depends on their order in a set, i.e., on their names
+    for suffix in range(16):
+        height, width = (dace.symbol(f"{name}{suffix}", positive=True) for name in ("H", "W"))
+        array = data.Array(dace.float64, [height, width])
+        sdfg = dace.SDFG("flatten_nested_assumptions")
+        sdfg.add_datadesc("A", copy.deepcopy(array))
+        sdfg.add_datadesc("B", copy.deepcopy(array))
+        state = sdfg.add_state()
+        nsdfg = dace.SDFG("nested")
+        nsdfg.add_datadesc("A", copy.deepcopy(array))
+        nsdfg.add_datadesc("B", copy.deepcopy(array))
+        nsdfg.add_symbol("i", dace.int64)
+        nsdfg.add_symbol("j", dace.int64)
+        body = nsdfg.add_state()
+        tasklet = body.add_tasklet("compute", {"a"}, {"b"}, "b = a + 1")
+        body.add_edge(body.add_read("A"), None, tasklet, "a", dace.Memlet("A[i, j]"))
+        body.add_edge(tasklet, "b", body.add_write("B"), None, dace.Memlet("B[i, j]"))
+        entry, exit_node = state.add_map("map", {"i": f"0:H{suffix}", "j": f"0:W{suffix}"})
+        mapping = {name: name for name in ("i", "j", f"H{suffix}", f"W{suffix}")}
+        node = state.add_nested_sdfg(nsdfg, {"A"}, {"B"}, mapping)
+        state.add_memlet_path(state.add_read("A"), entry, node, dst_conn="A", memlet=dace.Memlet.from_array("A", array))
+        state.add_memlet_path(
+            node, exit_node, state.add_write("B"), src_conn="B", memlet=dace.Memlet.from_array("B", array)
+        )
+        sdfg.validate()
+
+        assert sdfg.apply_transformations(MapFlattening) == 1
+        sdfg.validate()
+        for name in ("A", "B"):
+            assert node.sdfg.arrays[name].shape == (height * width,)
+
+
 def test_nested_sdfg_control_flow():
     """Containers are read in interstate edges and conditions."""
 
@@ -959,6 +993,7 @@ if __name__ == "__main__":
     test_container_array()
     test_reference()
     test_nested_sdfg_loop()
+    test_nested_sdfg_symbol_assumptions()
     test_nested_sdfg_control_flow()
     test_two_levels_of_nested_sdfgs()
     for use in ("tasklet", "condition", "assignment", "indirection"):

@@ -893,11 +893,14 @@ def flattened_descriptor(
     """
     frame = frame or SymbolFrame()
     shape = dict(enumerate(desc.shape))
+    # The factors may use symbols of the same name but with other assumptions. Descriptors on both sides of a nested SDFG
+    # only remain equivalent if each uses the symbols of the descriptor it is created from.
+    own_symbols = symbolic.symlist((*desc.shape, *desc.strides))
     for m in merged:
         extent = sum((frame.to_inner(factor) * (shape[d] - 1) for d, factor in m.factors.items()), sympy.Integer(1))
         for d in m.factors:
             del shape[d]
-        shape[m.base] = sympy.expand(symbolic.equalize_symbol(sympy.sympify(extent)))
+        shape[m.base] = sympy.expand(symbolic.replace_symbols(sympy.sympify(extent), own_symbols))
     kept = sorted(shape)
     result = copy.deepcopy(desc)
     result.set_shape(
