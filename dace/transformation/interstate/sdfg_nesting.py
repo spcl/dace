@@ -35,21 +35,22 @@ def remove_emptied_map_scopes(state: SDFGState, entry: nodes.Node | None, exit_n
 
     Inlining a node-less nested SDFG out of nested maps leaves such a scope. With no path from the entry to the
     exit every later scope walk fails, so the scope dict cannot be used here: the exit is matched by its map and
-    the enclosing entry is read off the incoming edges. Edge-path cleanup may already have dropped the entry of
-    an emptied scope; its exit then has to go too. When the entry still has content but the nested node was the
+    the enclosing entry is read off the incoming edges. Edge-path cleanup may already have dropped the entry or the
+    exit of an emptied scope; the other one then has to go too. When the entry still has content but the nested node was the
     sole feeder of its exit, an empty entry-to-exit edge restores the path instead of dropping the scope.
     """
     while isinstance(entry, nodes.MapEntry) and entry in state.nodes() and state.out_degree(entry) == 0:
         exit_node = exit_node if exit_node is not None and exit_node in state.nodes() else None
         if exit_node is None:
             exit_node = next(
-                node for node in state.nodes() if isinstance(node, nodes.MapExit) and node.map is entry.map
+                (node for node in state.nodes() if isinstance(node, nodes.MapExit) and node.map is entry.map), None
             )
-        if state.in_degree(exit_node) != 0:
+        if exit_node is not None and state.in_degree(exit_node) != 0:
             return
         parent = next((edge.src for edge in state.in_edges(entry) if isinstance(edge.src, nodes.MapEntry)), None)
         state.remove_node(entry)
-        state.remove_node(exit_node)
+        if exit_node is not None:
+            state.remove_node(exit_node)
         entry = parent
         exit_node = None
     if exit_node is not None and exit_node in state.nodes():

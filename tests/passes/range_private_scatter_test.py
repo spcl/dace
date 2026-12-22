@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The ``range_private`` lowering of the ``ScatterReduce`` library node on the CPU: a parallel scatter
 ``out[f(i, idx)] (op)= v`` keeps, per thread of an OpenMP team, a transient holding only the rows that thread writes.
 A pre-pass over a copy of the map finds the first and last row of the thread, the map folds into the transient, and
@@ -26,7 +27,10 @@ from dace.transformation.passes.analysis import scatter_privatization
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.range_private_scatter import contiguous_rows
 from dace.transformation.passes.finalize.finalize import finalize_for_target
-from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import cpu_scatter_targets
+from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import (
+    cpu_scatter_targets,
+    privatize_cpu_scatters,
+)
 
 N = dace.symbol("N", dace.int64, positive=True)
 M = dace.symbol("M", dace.int64, positive=True)
@@ -662,6 +666,55 @@ def test_an_index_a_sequential_loop_computes_per_iteration_is_a_scatter_target()
     assert cpu_scatter_targets(state, outer_entry) == ["out"]
 
 
+def test_two_ordered_folds_of_one_nest_are_both_bounded():
+    """warpx_esirkepov_deposition: an empty memlet orders the second fold of a nest after the first. The pre-pass kept
+    the first access node for that edge, a container the nest had no connector for any more."""
+    body = dace.SDFG("deposit")
+    body.add_array("ix", [N], dace.int64)
+    body.add_array("v", [N], dace.float64)
+    body.add_array("acc", [M], dace.float64)
+    head, write = body.add_state("head", is_start_block=True), body.add_state("write")
+    body.add_edge(head, write, dace.InterstateEdge(assignments={"a": "ix[i]"}))
+    first = None
+    for label, offset in (("near", 0), ("far", 3)):
+        entry, exit_node = write.add_map(label, {"j": "0:2"}, schedule=dace.ScheduleType.Sequential)
+        fold = write.add_tasklet(label, {"w"}, {"o"}, "o = w")
+        sink = write.add_access("acc")
+        write.add_memlet_path(write.add_access("v"), entry, fold, dst_conn="w", memlet=dace.Memlet("v[i]"))
+        memlet = dace.Memlet(f"acc[a + j + {offset}]", wcr="lambda x, y: x + y")
+        write.add_memlet_path(fold, exit_node, sink, src_conn="o", memlet=memlet)
+        if first is not None:
+            write.add_nedge(first, entry, dace.Memlet())
+        first = sink
+    sdfg = dace.SDFG(f"rp_ordered_folds_{os.getpid()}")
+    sdfg.add_array("idx", [N], dace.int64)
+    sdfg.add_array("val", [N], dace.float64)
+    sdfg.add_array("out", [M], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("particles", {"i": "0:N"}, schedule=dace.ScheduleType.CPU_Multicore)
+    nest = state.add_nested_sdfg(body, {"ix", "v"}, {"acc"}, symbol_mapping={"N": "N", "M": "M", "i": "i"})
+    for name, conn in (("idx", "ix"), ("val", "v")):
+        memlet = dace.Memlet(f"{name}[0:N]")
+        state.add_memlet_path(state.add_access(name), entry, nest, dst_conn=conn, memlet=memlet)
+    memlet = dace.Memlet("out[0:M]", wcr="lambda x, y: x + y", dynamic=True)
+    state.add_memlet_path(nest, exit_node, state.add_access("out"), src_conn="acc", memlet=memlet)
+    sdfg.validate()
+    with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+        privatize_cpu_scatters(sdfg)
+    assert range_copies(sdfg)
+    for node, unused_state in sdfg.all_nodes_recursive():
+        if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.CPU_Persistent:
+            node.map.omp_num_threads = THREADS
+    idx = _indices("random", NV, MV - 4)
+    val = np.random.default_rng(1).random(NV)
+    out = np.random.default_rng(2).random(MV)
+    ref = out.copy()
+    for offset in (0, 1, 3, 4):
+        np.add.at(ref, idx + offset, val)
+    _run(sdfg, idx=idx, val=val, out=out, N=NV, M=MV)
+    assert np.allclose(out, ref, rtol=1e-12, atol=1e-12)
+
+
 if __name__ == "__main__":
     for p, m in [("sorted", MV), ("random", MV), ("reversed", MV), ("equal", MV), ("extremes", MV), ("random", 100003)]:
         test_float_sum_matches_add_at(p, m)
@@ -695,3 +748,4 @@ if __name__ == "__main__":
     test_an_index_read_through_a_view_of_the_map_state_is_sliced()
     test_a_row_stride_spelled_as_a_power_is_contiguous()
     test_an_index_a_sequential_loop_computes_per_iteration_is_a_scatter_target()
+    test_two_ordered_folds_of_one_nest_are_both_bounded()
