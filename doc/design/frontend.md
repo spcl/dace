@@ -61,6 +61,19 @@ The Python frontend preprocessing pipeline in `preprocessing.py` includes:
 4. **Limited Optimization**: No shared high-level optimization infrastructure
 5. **Inconsistent Pipeline**: Python uses ad-hoc preprocessing without a shared structured IR pipeline
 
+### 1.4 Negative Subscripts
+
+Python's negative indexing exists only in the Python frontend, and only for constants. When the memlet parser reads a
+subscript, it rewrites each negative constant index or slice bound into an explicit one against that dimension's
+extent: `a[-2]` becomes `a[N-2]`, `a[:-1]` becomes `a[0:N-1]`, `a[-3:]` becomes `a[N-3:N]`. Reads, assignments,
+augmented assignments, views and constant index lists all go through this rewrite. As in Python, a slice bound below
+`-N` clamps to the start, and an index below `-N` is an `IndexError` at parse time. Negative steps keep their reading.
+
+The SDFG has no wraparound. An index with a symbol in it (`a[-k]`, `a[i-1]`) keeps its spelling whatever its sign,
+and a negative value at run time is out of bounds. Validation rejects a subset whose lower bound leads with a minus
+sign and that the facts prove negative. Other bounds are not asked, since a facts query per stencil offset is costly.
+Passes and code generation never emulate Python indexing. A `%` the program wrote is ordinary arithmetic.
+
 ## 2. Proposed Architecture
 
 ### 2.1 Architecture Overview

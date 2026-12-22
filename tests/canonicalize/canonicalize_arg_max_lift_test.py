@@ -2311,6 +2311,26 @@ def test_a_live_prep_scalar_keeps_the_loop():
     assert out[0] == 7.0 and idx[0] == 3 and tmp[0] == 10.0
 
 
+@dace.program
+def first_negative(d: dace.float64[N], pos: dace.int64[1]):
+    p = -1
+    for i in range(N):
+        if d[i] < 0.0 and p < 0:
+            p = i
+    pos[0] = p
+
+
+# Reproducer: the guard's read of the carrier was wired as a value from before the loop, which made it the last index
+def test_a_guard_that_reads_the_index_carrier_keeps_the_first_index():
+    sdfg = first_negative.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    for hits, expected in ([2, 5], 2), ([], -1), ([0], 0):
+        d, pos = np.ones(8), np.zeros(1, dtype=np.int64)
+        d[hits] = -1.0
+        sdfg(d=d, pos=pos, N=d.size)
+        assert pos[0] == expected, (hits, pos[0])
+
+
 # Reproducer: ArgMaxLift dropped a pre-guard state writing a caller-visible length-1 array (97ab6cdd1b)
 def test_a_pre_guard_write_to_an_argument_keeps_the_loop():
     @dace.program

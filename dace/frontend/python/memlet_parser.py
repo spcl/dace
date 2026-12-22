@@ -1,7 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import copy
-from collections.abc import Callable
+import numbers
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,11 +12,7 @@ from dace.frontend.python.astutils import rname
 from dace.frontend.python.common import DaceSyntaxError
 from dace.memlet import Memlet
 from dace.symbolic import (
-    Facts,
-    Relation,
-    RelationKind,
     SymbolicType,
-    holds,
     issymbolic,
     pystr_to_symbolic,
     shapes_equal,
@@ -92,12 +89,39 @@ def _parse_dim_atom(das, atom):
     return result
 
 
-def counts_from_the_end(index: Any, facts: Callable[[], Facts]) -> bool:
-    """Whether a subscript is negative under the facts."""
-    return (index < 0) == True or (issymbolic(index) and holds(Relation(RelationKind.LT, index, 0), facts()))
+def is_negative_constant(index: Any) -> bool:
+    """Whether a subscript is a constant below zero. An index with a symbol in it has no sign at parse time."""
+    return not issymbolic(index) and (index < 0) == True
 
 
-def _fill_missing_slices(das, ast_ndslice, array, indices, facts):
+def from_the_end(index: Any, extent: Any) -> Any:
+    """Python's reading of a negative constant index or slice bound: it counts back from ``extent``.
+
+    The one place negative subscripts become explicit. The SDFG has no wraparound: any other index keeps its
+    spelling, and a negative value at run time is out of bounds.
+    """
+    return index + extent if is_negative_constant(index) else index
+
+
+def slice_bound(bound: Any, extent: Any) -> Any:
+    """A constant slice start or stop as Python reads it: negative counts from the end, below ``-extent`` clamps to 0."""
+    bound = from_the_end(bound, extent)
+    return 0 if is_negative_constant(bound) else bound
+
+
+def index_list_entry(entry: Any, extent: Any) -> Any:
+    """A constant negative entry of an index list, made explicit; any other entry is returned as written."""
+    if not (isinstance(entry, numbers.Integral) and entry < 0):
+        return entry
+    index = from_the_end(entry, extent)
+    if issymbolic(index):
+        raise NotImplementedError(f"index list entry {entry} counts from the end of the symbolic extent {extent}")
+    if index < 0:
+        raise IndexError(f"index {entry} is out of bounds for an axis of size {extent}")
+    return index
+
+
+def _fill_missing_slices(das, ast_ndslice, array, indices):
     # Filling ndslice with default values from array dimensions
     # if ranges not specified (e.g., of the form "A[:]")
     ndslice = [None] * len(array.shape)
@@ -114,24 +138,24 @@ def _fill_missing_slices(das, ast_ndslice, array, indices, facts):
     )
 
     for dim in ast_ndslice:
-        if isinstance(dim, (str, list, slice)):
+        if isinstance(dim, slice):
+            dim = (dim.start, dim.stop, dim.step)
+        elif isinstance(dim, (str, list)):
             dim = ast.Name(id=dim, ctx=ast.Load())
 
         if isinstance(dim, tuple):
+            extent = array.shape[idx]
             rb = _parse_dim_atom(das, dim[0] or 0)
-            re = _parse_dim_atom(das, dim[1] or array.shape[indices[idx]]) - 1
+            stop = _parse_dim_atom(das, extent if dim[1] is None else dim[1])
             rs = _parse_dim_atom(das, dim[2] or 1)
-            # NOTE: try/except for cases where rb/re are not symbols/numbers
+            # NOTE: try/except for cases where rb/stop are not symbols/numbers
             try:
-                if counts_from_the_end(rb, facts):
-                    rb += array.shape[indices[idx]]
+                if is_negative_constant(rs):  # a negative step keeps its historical reading
+                    rb, re = from_the_end(rb, extent), from_the_end(stop - 1, extent)
+                else:
+                    rb, re = slice_bound(rb, extent), slice_bound(stop, extent) - 1
             except (TypeError, ValueError):
-                pass
-            try:
-                if counts_from_the_end(re, facts):
-                    re += array.shape[indices[idx]]
-            except (TypeError, ValueError):
-                pass
+                re = stop - 1
             ndslice[idx] = (rb, re, rs)
             offsets.append(idx)
             idx += 1
@@ -157,21 +181,7 @@ def _fill_missing_slices(das, ast_ndslice, array, indices, facts):
         elif isinstance(dim, ast.Name) and isinstance(dim.id, (list, tuple)):
             # List/tuple literal
             ndslice[idx] = (0, array.shape[idx] - 1, 1)
-            arrdims[indices[idx]] = dim.id
-            idx += 1
-            new_idx += 1
-        elif isinstance(dim, ast.Name) and isinstance(dim.id, slice):
-            # slice literal
-            rb, re, rs = dim.id.start, dim.id.stop, dim.id.step
-            if rb is None:
-                rb = 0
-            if re is None:
-                re = array.shape[indices[idx]]
-            if rs is None:
-                rs = 1
-
-            ndslice[idx] = (rb, re - 1, rs)
-            offsets.append(idx)  # a slice keeps its axis, even length-1
+            arrdims[indices[idx]] = [index_list_entry(i, array.shape[idx]) for i in dim.id]
             idx += 1
             new_idx += 1
         elif isinstance(dim, ast.Name) and dim.id in das and isinstance(das[dim.id], data.Array):
@@ -216,9 +226,11 @@ def _fill_missing_slices(das, ast_ndslice, array, indices, facts):
             idx += 1
             new_idx += 1
         else:
-            r = pyexpr_to_symbolic(das, dim)
-            if counts_from_the_end(r, facts):
-                r += array.shape[indices[idx]]
+            r = from_the_end(pyexpr_to_symbolic(das, dim), array.shape[idx])
+            if is_negative_constant(r):
+                raise IndexError(
+                    f"index {astutils.unparse(dim)} is out of bounds for an axis of size {array.shape[idx]}"
+                )
             ndslice[idx] = r
             idx += 1
             new_idx += 1
@@ -238,7 +250,6 @@ def parse_memlet_subset(
     node: ast.Name | ast.Subscript,
     das: dict[str, Any],
     parsed_slice: Any = None,
-    facts: Callable[[], Facts] = Facts.none,
 ) -> tuple[subsets.Range, list[int], dict[int, str], list[int]]:
     """
     Parses an AST subset and returns access range, as well as new dimensions to
@@ -248,7 +259,6 @@ def parse_memlet_subset(
                   e.g., negative indices or empty shapes).
     :param node: AST node representing whole array or subset thereof.
     :param das: Dictionary of defined arrays and symbols mapped to their values.
-    :param facts: Facts visible at the access, used for symbolic negative-index reasoning.
     :return: A 4-tuple of (subset, list of new axis indices, index-to-array-dimension correspondence,
              list of subset dimensions that came from a slice/full range and must not be squeezed,
              empty when that provenance was not tracked).
@@ -275,7 +285,7 @@ def parse_memlet_subset(
             narray.shape = [s for i, s in enumerate(array.shape) if i in offsets]
 
             # Loop over the N dimensions
-            ndslice, offsets, new_extra_dims, arrdims = _fill_missing_slices(das, ast_ndslice, narray, offsets, facts)
+            ndslice, offsets, new_extra_dims, arrdims = _fill_missing_slices(das, ast_ndslice, narray, offsets)
             if new_extra_dims and idx != (len(ast_ndslices) - 1):
                 raise NotImplementedError("New axes only implemented for last slice")
             if arrdims and len(ast_ndslices) != 1:
@@ -334,7 +344,7 @@ def ParseMemlet(
             write_conflict_resolution = node.value.args[1]
 
     try:
-        subset, new_axes, arrdims, slice_dims = parse_memlet_subset(array, node, das, parsed_slice, visitor.facts)
+        subset, new_axes, arrdims, slice_dims = parse_memlet_subset(array, node, das, parsed_slice)
     except IndexError as reason:
         # the raising site names the construct it rejected; reporting only the rank sends a reader
         # looking at dimensionality when the cause is a boolean mask's position or its shape

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression: ``LoopToScan`` must close the ``stride >= 1`` guard on TSVC ``s174`` by
 lifting to a bare ``Map`` -- never by lifting to an unconditional ``Scan``.
 
@@ -21,7 +22,7 @@ must be a bare ``Map``, which is simply empty at ``M == 0``.
 
 ``test_s174_zero_trip_count_does_not_abort`` is the load-bearing one: it pins the ``M == 0``
 boundary the guard used to cover, and fails (SIGABRT) on an unconditional-``Scan`` closure.
-``test_s171_symbolic_stride_guard_is_kept`` pins the other direction -- a stride guard whose
+``test_an_unprovable_stride_guard_is_kept`` pins the other direction -- a stride guard whose
 predicate is NOT provable must survive untouched.
 """
 
@@ -29,6 +30,7 @@ import copy
 
 import numpy as np
 
+import dace
 from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import LoopRegion
@@ -97,10 +99,33 @@ def test_s174_zero_trip_count_does_not_abort():
     assert code == 0, f"zero-trip M=0 run failed (exit {code})"
 
 
-def test_s171_symbolic_stride_guard_is_kept():
-    """The counterpart soundness bound: ``s171`` (``a[i * inc] = ...``) has a stride guard whose
-    predicate is NOT statically provable, so the guarded fallback must SURVIVE. Closing it would
-    be a miscompile, so this pins that the discharge stays narrow. Lifting is off: the ``inc == 0`` arm would
-    otherwise lift to a Reduce and leave no fallback loop to count."""
-    sdfg, _ = _canonicalized("s171_d_single", "guardclose_kept", lift=False)
-    assert guarded_fallback_loops(sdfg) == 1, "s171 unprovable stride guard was wrongly dropped"
+N = dace.symbol("N")
+INC = dace.symbol("INC")
+
+
+@dace.program
+def scaled_strided_update(a: dace.float64[4 * N], b: dace.float64[N]):
+    for i in range(N):
+        a[i * INC] = 0.5 * a[i * INC] + b[i]
+
+
+def test_an_unprovable_stride_guard_is_kept():
+    """The counterpart soundness bound: ``INC != 0`` is NOT statically provable and the update is no reduction, so the
+    guarded fallback must SURVIVE. Closing it would be a miscompile at ``INC == 0``."""
+    sdfg = scaled_strided_update.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True, validate_all=False, **cpu_params(4), lift=False)
+    assert guarded_fallback_loops(sdfg) == 1, "unprovable stride guard was wrongly dropped"
+    for inc in (0, 3):
+        a, b = np.arange(32.0), np.arange(1.0, 9.0)
+        expected = a.copy()
+        for i in range(8):
+            expected[i * inc] = 0.5 * expected[i * inc] + b[i]
+        sdfg(a=a, b=b, N=8, INC=inc)
+        assert np.array_equal(a, expected), inc
+
+
+def test_s171_needs_no_guard_as_a_reduction():
+    """``a[i * inc] += b[i]`` is a sum into whatever element each iteration names, right for every stride."""
+    sdfg, _ = _canonicalized("s171_d_single", "guardclose_reduction", lift=False)
+    assert guarded_fallback_loops(sdfg) == 0
+    assert _structure(sdfg)[:2] == (0, 1)

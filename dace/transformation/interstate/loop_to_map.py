@@ -962,8 +962,11 @@ def destination_memlet(e: Any, state: SDFGState, dn: nodes.AccessNode, closed_fo
 
 
 def write_guard(state: SDFGState, loop: Any, itersym: sp.Symbol, varying: set[str]) -> sp.Basic:
-    """Branch conditions under ``loop`` that are loop-invariant."""
+    """Branch conditions under ``loop`` that are loop-invariant: none names data or a symbol the loop changes."""
     held = cfg_analysis.collect_enclosing_conditions(state, stop=loop)
+    if held == sp.true:
+        return held
+    varying = (varying | loop.read_and_write_sets()[1]) - {str(itersym)}
     # A conjunction may be sympy's ``And`` or DaCe's ``AND`` function: take the conjuncts of either
     todo, kept = [held], []
     while todo:
@@ -971,7 +974,7 @@ def write_guard(state: SDFGState, loop: Any, itersym: sp.Symbol, varying: set[st
         if isinstance(c, sp.And) or type(c).__name__ == "AND":
             todo += c.args
         elif c != sp.true and not (
-            c.atoms(symbolic.Subscript, sp.Indexed) or {str(x) for x in c.free_symbols} & (varying - {str(itersym)})
+            c.atoms(symbolic.Subscript, sp.Indexed) or {str(x) for x in c.free_symbols} & varying
         ):
             kept.append(c)
     return symbolic.pystr_to_symbolic(" and ".join(f"({c})" for c in kept)) if kept else sp.true
@@ -2743,7 +2746,20 @@ class LoopLift:
         subset: subsets.Subset | None,
         facts: symbolic.Facts | None = None,
     ) -> subsets.Subset | None:
-        """``subset`` widened over the inner loops of :attr:`loop` that enclose ``state``."""
+        """:meth:`iteration_box` of a subset that does not name the loop's own iterator. One that does stays points:
+        the guarded solver check wants them, with the inner counters free per side."""
+        if subset is None or self.loop.loop_variable in {str(s) for s in subset.free_symbols}:
+            return subset
+        return self.iteration_box(state, data, subset, facts)
+
+    def iteration_box(
+        self,
+        state: SDFGState | None,
+        data: str,
+        subset: subsets.Subset | None,
+        facts: symbolic.Facts | None = None,
+    ) -> subsets.Subset | None:
+        """``subset`` widened over the inner loops of :attr:`loop` that enclose ``state``: all one iteration touches."""
         if subset is None or state is None:
             return subset
         ranges: list[tuple[str, subsets.Range | None]] = []
@@ -2772,6 +2788,13 @@ class LoopLift:
             if not changed:
                 break
         return cur
+
+    def loop_box(self, data: str, subset: subsets.Subset, facts: symbolic.Facts) -> subsets.Subset:
+        """``subset`` widened over the range of :attr:`loop`."""
+        bounds = [f(self.loop) for f in (loop_analysis.get_init_assignment, loop_analysis.get_loop_end)]
+        rng = subsets.Range([(*bounds, loop_analysis.get_loop_stride(self.loop))])
+        moved = memlet.Memlet(data=data, subset=subset)
+        return propagate_subset([moved], self.loop.sdfg.arrays[data], [self.loop.loop_variable], rng, facts).subset
 
     def waives(self, name: str, permissive: bool) -> bool:
         """Whether dependence test waives conflicts for ``name`` under probe options."""
@@ -3026,6 +3049,8 @@ class LoopLift:
         write_memlets: dict[str, list[memlet.Memlet]] = defaultdict(list)
         # The branch condition each plain write runs under, by ``id`` of its memlet in ``write_memlets``
         write_guards: dict[int, sp.Basic] = {}
+        # The state of each write memlet, by identity
+        write_states: dict[int, SDFGState] = {}
         rmw_writes, rmw_reads, _ = rmw_edges(loop_states, self.assume_wcr & other_access_nodes)
 
         itersym = symbolic.pystr_to_symbolic(itervar)
@@ -3047,6 +3072,7 @@ class LoopLift:
                             accumulated = copy.copy(destination_memlet(e, state, dn, closed_forms))
                             accumulated.wcr = update_wcr(state, e)
                             write_memlets[dn.data].append(accumulated)
+                            write_states[id(accumulated)] = state
                             continue
                         # Nested-SDFG bounding box accesses are checked alone.
                         for access in exact_accesses(state, e, self.probe_resolver()) or [None]:
@@ -3065,6 +3091,7 @@ class LoopLift:
                                         wcr=access.wcr,
                                     )
                                 )
+                                write_states[id(write_memlets[dn.data][-1])] = state
                                 continue
                             stored = in_closed_form(
                                 e.data.get_dst_subset(e, state) if exact is None else exact, closed_forms
@@ -3122,6 +3149,7 @@ class LoopLift:
                                 written.dst_subset = stored
                             write_memlets[dn.data].append(written)
                             write_guards[id(written)] = write_guard(state, self.loop, itersym, set())
+                            write_states[id(written)] = state
 
         # Carried reads must be loop-invariant or match the writes' ``a*i+b``; other offsets race across iterations.
         for state in loop_states:
@@ -3252,6 +3280,7 @@ class LoopLift:
                                 src_subset,
                                 varying,
                                 write_guards,
+                                write_states,
                             ):
                                 if facts is not None:
                                     facts.refusal_witness = ("read", data)
@@ -3274,7 +3303,19 @@ class LoopLift:
         for mmlt in [memlet_in_closed_form(m, closed_forms) for m in isread_set]:
             if mmlt.data in write_memlets and mmlt.data not in self.contract_reads:
                 if not self.test_read_memlet(
-                    sdfg, None, None, itersym, itervar, start, end, step, write_memlets, mmlt, mmlt.subset, varying
+                    sdfg,
+                    None,
+                    None,
+                    itersym,
+                    itervar,
+                    start,
+                    end,
+                    step,
+                    write_memlets,
+                    mmlt,
+                    mmlt.subset,
+                    varying,
+                    write_states=write_states,
                 ):
                     return refuse(
                         Refusal.CARRIED_DEPENDENCE,
@@ -3321,6 +3362,7 @@ class LoopLift:
         # Only states in the access index can hold ``name``; other states defer to full analysis.
         varying = loop_varying_symbols(self.loop)
         writes: list[memlet.Memlet] = []
+        write_states: dict[int, SDFGState] = {}
         holders = set(ctx.access_states.get(name, ()))
         accesses = [(st, dn) for st in loop_states if st in holders for dn in st.data_nodes() if dn.data == name]
         for st, dn in accesses:
@@ -3359,6 +3401,7 @@ class LoopLift:
                     written = copy.copy(written)
                     written.dst_subset = stored
                 writes.append(written)
+                write_states[id(written)] = st
         if kind == "write" or not writes:
             return None
         for st, dn in accesses:
@@ -3367,7 +3410,19 @@ class LoopLift:
                     continue
                 src_subset = e.data.get_src_subset(e, st)
                 if not self.test_read_memlet(
-                    sdfg, st, e, itersym, itervar, start, end, step, {name: writes}, e.data, src_subset, varying
+                    sdfg,
+                    st,
+                    e,
+                    itersym,
+                    itervar,
+                    start,
+                    end,
+                    step,
+                    {name: writes},
+                    e.data,
+                    src_subset,
+                    varying,
+                    write_states=write_states,
                 ):
                     return (
                         Refusal.CARRIED_DEPENDENCE,
@@ -3399,6 +3454,7 @@ class LoopLift:
         src_subset: subsets.Range,
         varying: set[str],
         write_guards: dict[int, sp.Basic] | None = None,
+        write_states: dict[int, SDFGState] | None = None,
     ):
         a = sp.Wild("a", exclude=[itersym])
         b = sp.Wild("b", exclude=[itersym])
@@ -3478,25 +3534,22 @@ class LoopLift:
                     continue
                 if classification == "RAW":
                     return False
-            ridx = _dependent_indices(itervar, read)
-            widx = _dependent_indices(itervar, write)
-            indices = set(ridx) | set(widx)
+            # From here on, over all one iteration touches: an inner counter differs between the two sides
+            read = self.iteration_box(state, data, read, facts)
+            write = self.iteration_box((write_states or {}).get(id(candidate)), data, write, facts)
+            read_names, write_names = ({str(s) for s in box.free_symbols} for box in (read, write))
+            if read_names & write_names & (varying - {itervar}):
+                return False
+            indices = set(_dependent_indices(itervar, read)) | set(_dependent_indices(itervar, write))
             if not indices:
                 indices = set(range(len(read)))
-            read = _sanitize_by_index(indices, read)
-            write = _sanitize_by_index(indices, write)
-            if read == write:
+            if _sanitize_by_index(indices, read) == _sanitize_by_index(indices, write):
                 continue
             # Propagated read does not overlap with propagated write
             if pread is None:
-                pread = propagate_subset(
-                    [mmlt], sdfg.arrays[data], [itervar], subsets.Range([(start, end, step)]), facts
-                )
-            pwrite = propagate_subset(
-                [candidate], sdfg.arrays[data], [itervar], subsets.Range([(start, end, step)]), facts, use_dst=True
-            )
-            t_pread = _sanitize_by_index(indices, pread.src_subset if pread.src_subset is not None else pread.subset)
-            pwrite = _sanitize_by_index(indices, pwrite.dst_subset if pwrite.dst_subset is not None else pwrite.subset)
+                pread = self.loop_box(data, read, facts)
+            t_pread = _sanitize_by_index(indices, pread)
+            pwrite = _sanitize_by_index(indices, self.loop_box(data, write, facts))
             if subsets.intersects(t_pread, pwrite, facts) is symbolic.Truth.FALSE:
                 continue
             return False

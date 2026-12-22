@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The HPTT expansion of TensorTranspose: a C unit calls the C entry point of its element type with that type's
 signature, C++ code one plan per layout from DaCe's plan cache (``dace_hptt.h``)."""
 
@@ -277,4 +278,15 @@ if __name__ == "__main__":
     test_the_sequential_transpose_writes_a_slice_of_a_larger_output()
     test_a_transpose_between_two_host_storages_validates()
     test_hptt_inside_an_sdfg_that_names_its_output_out_tensor_validates()
-    test_hptt_leaves_a_strided_ttgt_operand_to_the_pure_transpose()
+    test_hptt_transposes_a_ttgt_window_through_its_outer_sizes()
+    test_hptt_refuses_a_subset_without_a_unit_innermost_stride()
+    if "HPTT_ROOT" in os.environ:
+        test_an_hptt_transpose_of_a_strided_offset_window_matches_numpy()
+    for shape, axes in (
+        ((70, 45), (1, 0)),
+        ((5, 40, 33), (2, 0, 1)),
+        ((5, 40, 33), (0, 2, 1)),
+        ((3, 4, 37, 35), (3, 1, 0, 2)),
+    ):
+        for dtype, beta in ((dace.float64, 0), (dace.float32, 0.5), (dace.complex128, 0)):
+            test_the_sequential_transpose_matches_numpy(shape, axes, dtype, beta)

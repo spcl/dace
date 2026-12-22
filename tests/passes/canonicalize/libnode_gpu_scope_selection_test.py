@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Which GPU expansion a ``Sequential`` library node gets, decided by SCOPE.
 
 :func:`~dace.transformation.auto.auto_optimize.set_fast_implementations` reads a ``Sequential``
@@ -216,6 +217,6 @@ if __name__ == "__main__":
     test_a_contiguous_arg_reduce_takes_the_cub_expansion()
     test_a_strided_arg_reduce_still_takes_the_cub_expansion()
     test_a_transformed_arg_reduce_gathers_through_its_transform()
-    test_a_sequential_node_inside_a_kernel_keeps_the_pure_expansion()
+    test_a_sequential_node_inside_a_kernel_takes_its_block_collective()
     test_a_loop_does_not_make_its_body_device_code()
     test_a_pure_only_node_in_a_host_loop_becomes_a_kernel()

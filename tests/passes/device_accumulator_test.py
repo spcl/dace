@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A scalar accumulating what device code computes lives on the device, and only a host map writing device memory
 becomes the kernel: a kernel takes a host Scalar by value, and its accumulation would never leave it
 (bdf_newton_krylov's ``h_pk``, an rvalue handed to ``reduce_atomic``)."""
@@ -78,6 +79,13 @@ def test_a_host_map_accumulating_into_a_host_scalar_stays_on_the_host():
     assert rows.map.schedule == dace.ScheduleType.GPU_Device
 
 
+# Reproducer: placement ran a fixed three rounds, and this program first changes nothing in its fourth
+def test_the_placement_of_the_row_dots_settles():
+    sdfg, _ = row_dots("row_dots_settle")
+    offload_to_gpu(sdfg)
+    assert sdfg.arrays["h"].storage == dace.StorageType.GPU_Global
+
+
 @pytest.mark.gpu
 def test_the_row_dots_match_numpy_on_the_device():
     import cupy  # Only present on GPU runners.
@@ -96,4 +104,5 @@ def test_the_row_dots_match_numpy_on_the_device():
 if __name__ == "__main__":
     test_the_accumulator_of_a_device_result_is_placed_on_the_device()
     test_a_host_map_accumulating_into_a_host_scalar_stays_on_the_host()
+    test_the_placement_of_the_row_dots_settles()
     test_the_row_dots_match_numpy_on_the_device()

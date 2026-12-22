@@ -2038,7 +2038,8 @@ class ArgReductionLift:
 
         wiring = GuardReadWiring(sdfg, loop)
         tree = wiring.visit(tree)
-        if wiring.refused:
+        # A guard that reads the carrier (``and p < 0``) closes after its first hit: no last index
+        if wiring.refused or any(memlet.data == idx_carrier for _, memlet in wiring.reads.values()):
             return None
         connectors = OrderedSet(conn for conn, memlet in wiring.reads.values())
         for node in ast.walk(tree):
@@ -2169,6 +2170,19 @@ class ArgReductionLift:
                 bindings[lhs] = str(rhs)
         return bindings
 
+    @staticmethod
+    def keeps_loaded_values(staged: dict[str, str], sdfg: SDFG) -> bool:
+        """Whether every staged scalar is transient and holds the element it loads without a conversion."""
+        for name, text in staged.items():
+            value = ast.parse(text, mode="eval").body
+            head = value.value if isinstance(value, ast.Subscript) else value
+            if not sdfg.arrays[name].transient:
+                return False
+            if isinstance(head, ast.Name) and head.id in sdfg.arrays:
+                if sdfg.arrays[head.id].dtype != sdfg.arrays[name].dtype:
+                    return False
+        return True
+
     def _box_extents(self, nest: list[LoopRegion], varying: set[str]) -> list[tuple[Any, Any]] | None:
         """The ``(start, end)`` of each unit-stride loop of the nest, when no bound moves with the nest."""
         extents: list[tuple[Any, Any]] = []
@@ -2197,11 +2211,13 @@ class ArgReductionLift:
         skeleton = self.guarded_loop_skeleton(nest[-1], sdfg)
         if skeleton is None or symbolic.simplify(required(loop_analysis.get_loop_stride(nest[-1]))) != 1:
             return None
-        _, _, _, guard, true_branch = skeleton
-        # Bindings in front of the guard.
+        _, _, cond_block, guard, true_branch = skeleton
+        # Bindings in front of the guard: symbols on the edges, scalars in the states.
         bindings = self._guard_bindings(nest[-1], names)
-        if bindings is None:
+        staged = self.prep_scalar_bindings(nest[-1], sdfg, cond_block)
+        if bindings is None or not self.keeps_loaded_values(staged, sdfg):
             return None
+        bindings.update(staged)
         varying = set(names) | set(bindings)
         extents = self._box_extents(nest, varying)
         if extents is None:
@@ -2233,7 +2249,7 @@ class ArgReductionLift:
         source_subset = self.visited_box(gather, names, extents, varying)
         if source_subset is None:
             return None
-        if loop_analysis.read_outside(sdfg, nest[0], set(bindings), scratch):
+        if loop_analysis.read_outside(sdfg, nest[0], bindings.keys() - staged.keys(), scratch | staged.keys()):
             return None
         return PartialReduction(
             loops=nest,

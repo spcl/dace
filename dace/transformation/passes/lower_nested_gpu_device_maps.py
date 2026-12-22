@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lowering of nested ``GPU_Device`` maps into a single kernel guarded by bound checks."""
 
 import copy
@@ -21,6 +22,7 @@ from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
 from dace.transformation.passes.lower_dynamic_thread_block_maps import guard_block
+from dace.transformation.passes.scalar_promotion import promote_scalar_to_array
 
 InnerMap = tuple[SDFGState, nodes.MapEntry]
 
@@ -80,6 +82,20 @@ def write_scope(sdfg: SDFG, state: SDFGState, component: list[nodes.Node]) -> st
     if storages & {dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned}:
         return "grid"
     return "thread"
+
+
+def share_among_threads(sdfg: SDFG, written: list[str]) -> None:
+    """Declare that the containers ``written`` of ``sdfg`` may alias. The threads of a persistent kernel read across a
+    barrier what others wrote, each through its own pointer: a restrict-qualified one lets the compiler keep a value
+    read before the barrier."""
+    for name in OrderedSet(written):
+        desc = sdfg.arrays[name]
+        if isinstance(desc, data.Scalar) and desc.storage == dtypes.StorageType.GPU_Global:
+            # A pointer to one element in the kernel, and only an array may alias
+            promote_scalar_to_array(sdfg, name)
+            desc = sdfg.arrays[name]
+        if isinstance(desc, data.Array):
+            desc.may_alias = True
 
 
 def add_sync_after(region: ControlFlowRegion, block: ControlFlowBlock, scope: SyncScope) -> SDFGState:
@@ -384,6 +400,9 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
             raise NotImplementedError(f"The persistent kernel {kernel.map.label} has device maps nested in others")
 
         self.synchronize(body, id_state, ids)
+        share_among_threads(state.sdfg, [e.data.data for e in state.out_edges(kernel_exit) if not e.data.is_empty()])
+        for inner in list(body.all_sdfgs_recursive()):
+            share_among_threads(inner, [n.data for s in inner.states() for n in s.data_nodes() if s.in_degree(n) > 0])
         return lowered
 
     def add_grid_position(self, body: SDFG) -> tuple[SDFGState, dict[str, str]]:
