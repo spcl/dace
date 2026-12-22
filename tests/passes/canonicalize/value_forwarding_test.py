@@ -477,16 +477,22 @@ def test_a_map_filling_a_forwarded_transient_keeps_its_write_whole():
     sdfg.add_array("B", [40], dace.float64)
     sdfg.add_transient("row", [40], dace.float64)
     fill = sdfg.add_state("fill", is_start_block=True)
-    copy_in, copy_out = sdfg.add_state_after(fill, "copy_in"), sdfg.add_state("copy_out")
-    sdfg.add_edge(copy_in, copy_out, dace.InterstateEdge())
-    for state, code, source, target in (
-        (fill, "o = 1.0", None, "row"),
-        (copy_in, "o = x", "A", "row"),
-        (copy_out, "o = x", "row", "B"),
+    fill.add_mapped_tasklet("ones", {"k": "0:40"}, {}, "o = 1.0", {"o": dace.Memlet("row[k]")}, external_edges=True)
+    use = sdfg.add_state_after(fill, "use")
+    row = use.add_access("row")
+    for source, target, arrays in (
+        ("A", "row", {"output_nodes": {"row": row}}),
+        ("row", "B", {"input_nodes": {"row": row}}),
     ):
-        reads = {} if source is None else {"x": dace.Memlet(f"{source}[k]")}
-        writes = {"o": dace.Memlet(f"{target}[k]")}
-        state.add_mapped_tasklet(state.label, {"k": "0:40"}, reads, code, writes, external_edges=True)
+        use.add_mapped_tasklet(
+            f"to_{target}",
+            {"k": "0:40"},
+            {"x": dace.Memlet(f"{source}[k]")},
+            "o = x",
+            {"o": dace.Memlet(f"{target}[k]")},
+            external_edges=True,
+            **arrays,
+        )
     assert ForwardValues().apply_pass(sdfg, {})
     for state in sdfg.states():
         for node in state.nodes():
