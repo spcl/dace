@@ -13,6 +13,7 @@ from contextlib import contextmanager
 import numpy
 
 from dace import data, dtypes, subsets, symbolic
+from dace.config import Config
 from dace.frontend.python import astutils, iterators
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical import cpa
@@ -35,6 +36,7 @@ from dace.frontend.python.nextgen.verify import BUILTIN_NAMES
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.sdfg.analysis.intervals import Bounds, Ranges
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import LoopRegion
 from dace.sdfg.type_inference import infer_iteration_symbol_type
@@ -291,7 +293,8 @@ def _lower_range_loop(statement: ast.For, state: LoweringState) -> None:
         initialize_expr=f"{loop_variable} = {start}",
         update_expr=f"{loop_variable} = {loop_variable} + {step}",
     )
-    with state.emitter.scope(tn.ForScope(loop=loop, children=[])), _active_symbols([loop_variable], state):
+    bounds = _iteration_bounds(start, f"({stop}) {'-' if comparator == '<' else '+'} 1", step, state)
+    with state.emitter.scope(tn.ForScope(loop=loop, children=[])), _active_symbols({loop_variable: bounds}, state):
         loop_carried.lower_loop_body(statement.body, state)
 
 
@@ -305,11 +308,32 @@ def _iteration_symbol(name: str, state: LoweringState) -> str:
     return name
 
 
+def _iteration_bounds(
+    first: symbolic.SymbolicType, last: symbolic.SymbolicType, step: symbolic.SymbolicType, state: LoweringState
+) -> Bounds:
+    """
+    The lowest and highest value of a loop variable or map parameter, to find out which indices are never negative. A
+    bound is None if it is not known, for example because it is computed at run time.
+    """
+    if not Config.get_bool("frontend", "runtime_negative_indices"):
+        return None, None
+    first, last, step = (symbolic.pystr_to_symbolic(each) for each in (first, last, step))
+    if step.is_negative:
+        first, last = last, first
+    elif not step.is_positive:
+        return None, None
+    low, high = (
+        bound if symbolic.free_symbols_and_functions(bound).isdisjoint(state.context.containers) else None
+        for bound in (first, last)
+    )
+    return low, high
+
+
 @contextmanager
-def _active_symbols(names: list[str], state: LoweringState) -> Iterator[None]:
-    """Marks symbols as used by the current loop or map."""
+def _active_symbols(ranges: Ranges, state: LoweringState) -> Iterator[None]:
+    """Marks symbols as used by the current loop or map, which gives them values in the given ranges."""
     previous = state.context.active_symbols
-    state.context.active_symbols = [*previous, *names]
+    state.context.active_symbols = {**previous, **ranges}
     try:
         yield
     finally:
@@ -347,7 +371,8 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
     if schedule is not None:
         map_.schedule = schedule
     map_node = nodes.MapEntry(map_)
-    with state.emitter.scope(tn.MapScope(node=map_node, children=[])), _active_symbols(map_symbols, state):
+    bounds = {name: _iteration_bounds(*each, state) for name, each in zip(map_symbols, ranges)}
+    with state.emitter.scope(tn.MapScope(node=map_node, children=[])), _active_symbols(bounds, state):
         loop_carried.lower_loop_body(statement.body, state)
     # Parameters only exist in the map, so the names have their previous meaning again
     state.context.restore_names(params, previous)

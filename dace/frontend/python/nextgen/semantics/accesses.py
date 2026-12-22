@@ -64,7 +64,9 @@ class AccessInference:
             node = ModuloConverter().visit(astutils.copy_tree(node))
             defined = {**defined, **symbolic.MODULO_FUNCTIONS}
             shim = LocationShim(self.context.filename)
-            return ParseMemlet(shim, defined, node, partial_boolean_index=True), index_types
+            is_nonnegative = self.context.is_nonnegative
+            access = ParseMemlet(shim, defined, node, partial_boolean_index=True, is_nonnegative=is_nonnegative)
+            return access, index_types
         except UnsupportedFeatureError:
             raise
         except InvalidProgram:

@@ -185,20 +185,10 @@ def analyze(node: ast.Subscript, base: DataAccess, state: LoweringState) -> Adva
 
 def index_expressions(access: AdvancedIndex) -> list[str]:
     """
-    The tasklet index expression per index connector.
+    The index expression in a tasklet for each index connector.
 
-    NumPy wraps a negative index entry (``ind = [-1]`` reads the last element);
-    the emitted tasklet indexes the base pointer directly, so without a wrap a
-    negative entry reads out of bounds. Whether to pay for the wrap follows the
-    same configuration entry scalar indices already use
-    (``frontend.runtime_negative_indices``, default off), so the default path
-    stays byte-identical.
-
-    An index array's entries are runtime data, so unlike
-    ``memlet_parser._wrap_scalar_index`` there is no sign to prove and no
-    symbolic form to emit: the wrap goes into the tasklet body, written as a
-    conditional expression because ``%`` in tasklet code becomes C++'s
-    truncating modulo rather than Python's.
+    The elements of index arrays are only known at run time. If ``frontend.runtime_negative_indices`` is enabled, the
+    tasklet converts negative elements with a conditional expression, because ``%`` truncates in C++.
     """
     connectors = [f"__inp{position}" for position in range(len(access.index_memlets))]
     if not Config.get_bool("frontend", "runtime_negative_indices"):

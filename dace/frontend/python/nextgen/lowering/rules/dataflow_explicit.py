@@ -25,6 +25,7 @@ from dace.frontend.python.nextgen.lowering.access import (
     promote_index_reads,
     resolve_access,
     substitute_index_reads,
+    wrap_negative_indices,
 )
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.accesses import LocationShim
@@ -293,7 +294,9 @@ def _lower_indirect_memlet(
         in_memlets[synthetic] = Memlet(data=access.container, subset=access.subset)
         index_names[astutils.unparse(read)] = synthetic
 
-    index_code = astutils.unparse(substitute_index_reads(array_expression.slice, index_names))
+    index = substitute_index_reads(array_expression.slice, index_names)
+    index = wrap_negative_indices(array_expression.slice, index, array_access.descriptor.shape, state)
+    index_code = astutils.unparse(index)
     if is_input:
         in_memlets[connector + "__arr"] = Memlet(data=array_access.container, subset=array_access.subset)
         prelude.append(f"{connector} = {connector}__arr[{index_code}]")
@@ -323,7 +326,9 @@ def _parse_tasklet_memlet(
         interpreter, and an invalid memlet raises an error there as well.
     """
     try:
-        return parse_memlet(_shim(state), memlet_expression, connector_expression, defined)
+        return parse_memlet(
+            _shim(state), memlet_expression, connector_expression, defined, state.context.is_nonnegative
+        )
     except UnsupportedFeatureError:
         raise
     except Exception as error:

@@ -16,6 +16,7 @@ from dace import data, dtypes, subsets, symbolic
 from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.memlet_parser import wrap_scalar_index
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, symbolic_expression
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import (
@@ -225,7 +226,7 @@ def keeps_range(node: ast.Subscript, state: LoweringState, ndim: int | None = No
 
     :param ndim: The number of dimensions of the container, if it is known.
     """
-    elements = index_elements(node.slice)
+    elements = index_slots(node.slice)
     if any(isinstance(element, ast.Slice) for element in elements):
         return True
     if any(isinstance(element, ast.Constant) and element.value is Ellipsis for element in elements):
@@ -261,7 +262,7 @@ def promote_index_reads(
     :param ndim: The number of dimensions of the container, if it is known.
     :raises UnsupportedFeatureError: If a value that has to become a symbol is not a single integer.
     """
-    elements = index_elements(node.slice)
+    elements = index_slots(node.slice)
     ranged = force_elements or keeps_range(node, state, ndim)
     sources: list[ast.expr] = []
     for element in elements:
@@ -316,10 +317,6 @@ def _invariant_scalar_index(element: ast.expr, state: LoweringState) -> bool:
     :param element: The index of one dimension, which can be compound (``i - 1 + N``).
     :param state: The lowering state.
     """
-    if Config.get_bool("frontend", "runtime_negative_indices"):
-        # A subset cannot wrap a negative index; ``wrap_negative_indices`` does that
-        # on the indirection path, so leave the index there while wraparound is on.
-        return False
     reads = scalar_data_reads(element, state)
     return bool(reads) and all(_invariant_scalar_read(read, state) for read in reads)
 
@@ -470,38 +467,41 @@ def _member_access(node: ast.Attribute, state: LoweringState) -> DataAccess | No
     return DataAccess(path, subsets.Range.from_array(descriptor), descriptor, plan=container_plan(descriptor))
 
 
-def wrap_negative_indices(index_node: ast.expr, extents: Sequence[Any]) -> ast.expr:
+def wrap_negative_indices(index: ast.expr, code: ast.expr, extents: Sequence[Any], state: LoweringState) -> ast.expr:
     """
-    Apply Python's wraparound to the element indices of an indirect access.
+    Converts negative indices, which count from the end, in generated code (``frontend.runtime_negative_indices``).
 
-    An indirect read indexes the base POINTER from tasklet code, so a negative
-    index reads before the array rather than counting back from its end. On the
-    subset path ``memlet_parser._wrap_scalar_index`` handles this; here the wrap
-    has to go into the code, and as a conditional expression rather than ``%``,
-    which is C++'s truncating modulo in tasklet code -- the same reasoning as
-    :func:`...advanced_indexing.index_expressions`.
+    ``memlet_parser.wrap_scalar_index`` does the same for memlets. The code contains a conditional expression, because
+    ``%`` truncates in C++.
 
-    Gated on ``frontend.runtime_negative_indices`` like every other runtime wrap,
-    so the default path stays byte-identical.
-
-    :param index_node: The index expression, a tuple for a multidimensional access.
-    :param extents: The number of elements the access spans per axis.
-    :return: The index expression, wrapped where it could be negative.
+    :param index: The index expression of the program, a tuple for a multidimensional access.
+    :param code: The same expression as it appears in generated code.
+    :param extents: The size of each dimension.
+    :param state: The lowering state to resolve names in.
+    :return: The generated code, which converts the indices that can be negative.
     """
     if not Config.get_bool("frontend", "runtime_negative_indices"):
-        return index_node
-    elements = index_node.elts if isinstance(index_node, ast.Tuple) else [index_node]
-    if len(elements) != len(extents):
-        return index_node
-    wrapped = [_wrap_one_index(element, extent) for element, extent in zip(elements, extents)]
-    if not isinstance(index_node, ast.Tuple):
+        return code
+    elements, codes = index_slots(index), index_slots(code)
+    if len(codes) != len(extents):
+        return code
+    wrapped = [
+        generated if _never_negative(element, extent, state) else _wrap_one_index(generated, extent)
+        for element, generated, extent in zip(elements, codes, extents)
+    ]
+    if not isinstance(code, ast.Tuple):
         return wrapped[0]
-    index_node.elts = wrapped
-    return index_node
+    return ast.copy_location(ast.Tuple(elts=wrapped, ctx=ast.Load()), code)
+
+
+def _never_negative(element: ast.expr, extent: Any, state: LoweringState) -> bool:
+    """Whether an index expression of the program is known to be nonnegative (see ``ProgramContext.is_nonnegative``)."""
+    inferred = state.inference.infer(element)
+    return inferred.kind in ("symbolic", "constant") and state.context.is_nonnegative(inferred.value, extent)
 
 
 def _wrap_one_index(element: ast.expr, extent: Any) -> ast.expr:
-    """One axis of :func:`wrap_negative_indices`, left alone if its extent will not parse."""
+    """Converts one index, unless the size of the dimension cannot be parsed."""
     try:
         size = symbolic_ast(extent)
     except SyntaxError:
@@ -531,7 +531,7 @@ def indirect_index_reads(array_expression: ast.expr, state: LoweringState) -> li
         return []
     if keeps_range(array_expression, state):
         return []
-    elements = index_elements(array_expression.slice)
+    elements = index_slots(array_expression.slice)
     reads: list[ast.expr] = []
     seen: set = set()
     for element in elements:
@@ -582,14 +582,6 @@ def scalar_data_reads(expression: ast.expr, state: LoweringState) -> list[ast.ex
     return reads
 
 
-def index_elements(slice_node: ast.expr) -> list[ast.expr]:
-    """
-    Returns the elements of a subscript index as a list (see
-    :func:`~dace.frontend.python.nextgen.semantics.indexing.index_slots`).
-    """
-    return index_slots(slice_node)
-
-
 def resolve_symbol_names(node: ast.expr, state: LoweringState) -> ast.expr:
     """
     Copies an expression, and replaces the names of the program by the names of containers and symbols, or by their
@@ -613,7 +605,17 @@ def resolve_symbol_names(node: ast.expr, state: LoweringState) -> ast.expr:
             return state.inference.compile_time_expression(attribute_node) or self.generic_visit(attribute_node)
 
         def visit_Subscript(self, subscript_node: ast.Subscript) -> ast.expr:
-            return state.inference.compile_time_expression(subscript_node) or self.generic_visit(subscript_node)
+            value = state.inference.compile_time_expression(subscript_node)
+            if value is not None:
+                return value
+            index, accessed = astutils.copy_tree(subscript_node.slice), None
+            if not any(isinstance(element, ast.Slice) for element in index_slots(index)):
+                accessed = resolve_access(subscript_node.value, state)
+            self.generic_visit(subscript_node)
+            if accessed is not None:
+                shape = accessed.descriptor.shape
+                subscript_node.slice = wrap_negative_indices(index, subscript_node.slice, shape, state)
+            return subscript_node
 
     return ast.fix_missing_locations(_Resolver().visit(astutils.copy_tree(node)))
 
@@ -751,7 +753,7 @@ def substitute_data_operands(
                 seen[base_key] = connector
             connector = seen[base_key]
             index_node = self.visit(astutils.copy_tree(node.slice))
-            index_node = wrap_negative_indices(index_node, base_access.subset.size())
+            index_node = wrap_negative_indices(node.slice, index_node, base_access.subset.size(), state)
             # The source code of an index tuple contains parentheses, and ``base[(i, 1:3)]`` is not valid in Python
             replacement = ast.Subscript(value=ast.Name(id=connector, ctx=ast.Load()), slice=index_node, ctx=ast.Load())
             return ast.fix_missing_locations(ast.copy_location(replacement, node))
@@ -824,6 +826,7 @@ def lower_indirect_write(
 
     write_subset = _indirect_write_subset(target, reads, base_access, state)
     substituted_index = substitute_index_reads(target.slice, index_names)
+    substituted_index = wrap_negative_indices(target.slice, substituted_index, base_access.descriptor.shape, state)
     substituted_index = _squeeze_index_to_memlet(substituted_index, write_subset)
     index_code = astutils.unparse(
         ast.Subscript(value=ast.Name(id="__arr", ctx=ast.Load()), slice=substituted_index, ctx=ast.Load())
@@ -869,6 +872,8 @@ def _indirect_write_subset(
             index = symbolic_expression(resolve_symbol_names(element, state))
         except Exception:
             return base_access.subset  # Not symbolizable: keep the safe over-approximation
+        if Config.get_bool("frontend", "runtime_negative_indices"):
+            index = wrap_scalar_index(index, extent, state.context.is_nonnegative)
         ranges.append((index, index, 1))
     return subsets.Range(ranges)
 

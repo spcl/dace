@@ -840,14 +840,16 @@ required:
                 title: Runtime negative-index wrapping
                 default: false
                 description: >
-                    If enabled, array indices whose sign cannot be proven
-                    nonnegative are normalized with symbolic runtime accessors
-                    during frontend lowering. Uncertain scalar element indices
-                    use ``pyindex(ind, size)``, while uncertain slice bounds use
-                    conditional negative-offset normalization so positive bounds
-                    such as ``stop == size`` keep Python semantics. This is
-                    disabled by default; definitely negative cases are still
-                    normalized statically during preprocessing.
+                    If enabled, indices and slice bounds that may be negative at run
+                    time count from the end of the dimension, as in Python. This
+                    includes indices that are given as arguments or read from
+                    arrays. Indices that are never negative according to the
+                    ranges of the surrounding loops and maps and the sizes of the
+                    arrays are not changed. The others use ``pyindex(ind, size)``
+                    in memlets, which can prevent vectorization, or a conditional
+                    expression in slice bounds, tasklets and conditions. If
+                    disabled, only indices that are always negative count from
+                    the end.
 
             verbose_errors:
                 type: bool

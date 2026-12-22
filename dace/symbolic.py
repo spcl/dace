@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
+import builtins
 import collections.abc
 import contextlib
 import math
@@ -2686,12 +2687,12 @@ _VARIABLE_NAME = re.compile(r"(?<![\w.])[A-Za-z_]\w*\b(?!\s*(?:\(|=[^=]))")
 def _parsing_names(expr: str) -> dict[str, Any]:
     """
     The names that SymPy should use to parse an expression. Variables can have the same name as a function of SymPy, such
-    as ``shape``, ``field`` or ``limit``.
+    as ``shape``, ``field`` or ``limit``, or of Python, such as ``bin`` or ``sum``.
     """
     variables = {
         name: symbol(name)
         for name in _VARIABLE_NAME.findall(expr)
-        if name not in _PYSTR2SYM_locals and callable(getattr(sympy, name, None))
+        if name not in _PYSTR2SYM_locals and any(callable(getattr(module, name, None)) for module in (sympy, builtins))
     }
     return {**_PYSTR2SYM_locals, **variables} if variables else _PYSTR2SYM_locals
 

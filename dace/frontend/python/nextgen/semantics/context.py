@@ -12,6 +12,9 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
+import numpy
+import sympy
+
 from dace import data, dtypes, symbolic
 from dace.frontend.python.common import SDFGClosure
 from dace.frontend.python.nextgen import provenance
@@ -23,6 +26,7 @@ from dace.frontend.python.nextgen.semantics import structures as structure_suppo
 from dace.frontend.python.nextgen.semantics.callback_graphs import parse_function_argument
 from dace.frontend.python.nextgen.semantics.replacement_results import ReplacementResults
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
+from dace.sdfg.analysis.intervals import Ranges, SignFacts, proven_nonnegative
 from dace.sdfg.sdfg import NestedDict
 
 
@@ -86,6 +90,12 @@ def _settle_optional(descriptor: data.Data) -> None:
     """
     if descriptor.transient and getattr(descriptor, "optional", False) is None:
         descriptor.optional = False
+
+
+def _size_symbols(descriptor: data.Data) -> set[str]:
+    """Symbols that cannot be negative, because the size of a dimension is a positive multiple of them."""
+    factors = [size.as_coeff_Mul() for size in descriptor.shape if isinstance(size, sympy.Expr)]
+    return {factor.name for multiple, factor in factors if factor.is_Symbol and multiple > 0}
 
 
 def assigned_source_names(body: list[ast.stmt]) -> set[str]:
@@ -240,8 +250,10 @@ class ProgramContext:
         #: ("the number of elements ``A > 15`` selects"). The caller cannot allocate return values with such a size.
         self.deferred_symbols: dict[str, str] = {}
         #: Symbols of the loops and maps around the current statement, including those that call the current function.
-        #: Other loops must not use the same symbols.
-        self.active_symbols: list[str] = []
+        #: Other loops must not use the same symbols. The values are the lowest and highest values that they can have.
+        self.active_symbols: Ranges = {}
+        #: Sizes of the arrays that the caller passes, which are never negative.
+        self.size_symbols: set[str] = {name for each in argtypes.values() for name in _size_symbols(each)}
         #: Names that loops only assign before a ``break``, and whose value is used after the loop.
         self.loop_results: set[str] = set()
         #: Compile-time constants as (descriptor, value) tuples, shared with the tree root.
@@ -673,6 +685,43 @@ class ProgramContext:
         if binding is None or binding.kind != "container" or binding.container not in self.containers:
             raise FrontendError(f'Name "{source_name}" is not bound to a data container', self.filename, node)
         return binding.container
+
+    def is_nonnegative(self, index: symbolic.SymbolicType, extent: symbolic.SymbolicType) -> bool:
+        """
+        Whether an index into a dimension of an array is never negative at the current point of the program, according
+        to the ranges of the loops and maps around it and the sizes of arrays.
+
+        :param index: The index.
+        :param extent: The size of the dimension. Only the elements of an array that is not empty can be accessed.
+        :return: True if the index is proven to be nonnegative, False if it may be negative.
+        """
+        index = symbolic.pystr_to_symbolic(index)
+        extent = symbolic.pystr_to_symbolic(extent)
+        values = {}
+        for name in symbolic.symlist(index):
+            binding = self.resolve(name)
+            if binding is None or (binding.kind == "symbol" and binding.symbol == name):
+                continue
+            # A variable of the program, which can have the same name as the symbol of a loop that it is defined in
+            if binding.kind != "container" or binding.container not in self.symbolic_scalar_values:
+                return False
+            values[name] = self.symbolic_scalar_values[binding.container]
+        index = symbolic.replace_symbols(index, symbolic.symbol_replacements(values))
+        symbols = {name: self.symbols.get(name) for name in symbolic.symlist(index)}
+        unsigned = {
+            name
+            for name, symbol in symbols.items()
+            if isinstance(symbol, symbolic.symbol) and numpy.issubdtype(symbol.dtype.type, numpy.unsignedinteger)
+        }
+        facts = SignFacts(
+            positive=frozenset([extent.name] if extent.is_Symbol else []),
+            nonnegative=frozenset(self.size_symbols | unsigned),
+        )
+        # The loops around the access and the dimension have at least one element, e.g., N >= 3 in range(1, N - 1)
+        differences = [high - low for low, high in self.active_symbols.values() if low is not None and high is not None]
+        names = symbolic.symlist(index).keys()
+        differences = [each for each in (extent - 1, *differences) if names & symbolic.symlist(each).keys()]
+        return any(proven_nonnegative(index - each, self.active_symbols, facts) for each in (0, *differences))
 
     def defined_view(self) -> dict[str, Any]:
         """

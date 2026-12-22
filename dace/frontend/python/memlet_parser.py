@@ -1,9 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import copy
+import operator
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+import sympy
 from sympy.core.relational import Relational
 
 from dace import data, dtypes, subsets
@@ -15,6 +18,9 @@ from dace.memlet import Memlet
 from dace.symbolic import IfExpr, SymbolicType, pyindex, pystr_to_symbolic
 
 MemletType = ast.Call | ast.Attribute | ast.Subscript | ast.Name
+
+#: Whether an index (the first argument) into a dimension of the given size is known to be nonnegative
+SignAnalysis = Callable[[SymbolicType, SymbolicType], bool]
 
 
 @dataclass
@@ -85,56 +91,75 @@ def _parse_dim_atom(das, atom):
     return result
 
 
-def _wrap_scalar_index(index_expr, extent):
+def declared_nonnegative(index_expr: SymbolicType, extent: SymbolicType) -> bool:
+    """
+    The sign analysis for callers that know nothing about symbols other than how they are declared.
+
+    :param index_expr: The index.
+    :param extent: The size of the indexed dimension.
+    :return: True if the index is known to be nonnegative.
+    """
+    return index_expr.is_nonnegative is True
+
+
+def wrap_scalar_index(
+    index_expr: SymbolicType, extent: SymbolicType, is_nonnegative: SignAnalysis | None
+) -> SymbolicType:
+    """
+    Converts the index of an element to the position it refers to, since negative indices count from the end.
+
+    :param index_expr: The index.
+    :param extent: The size of the indexed dimension.
+    :param is_nonnegative: Decides which indices to use as they are if the sign is only known at run time. If None,
+                           only indices that are always negative are converted.
+    :return: The position.
+    """
     # Scalar element access uses Python wraparound semantics, which codegen
     # implements via pyindex(...)->py_mod(...).
-    try:
-        if (index_expr < 0) == True:
-            return index_expr + extent
-    except (TypeError, ValueError):
-        pass
-
-    if not Config.get_bool("frontend", "runtime_negative_indices"):
-        return index_expr
-
-    if getattr(index_expr, "is_Boolean", False):
-        return index_expr
-
-    is_integer = getattr(index_expr, "is_integer", None)
-    if is_integer is False:
-        return index_expr
-
-    is_nonnegative = getattr(index_expr, "is_nonnegative", None)
-    if is_nonnegative is True:
+    if _always(index_expr, operator.lt):
+        return index_expr + extent
+    if is_nonnegative is None or not _has_unknown_sign(index_expr, extent, is_nonnegative):
         return index_expr
     return pyindex(index_expr, extent)
 
 
-def _wrap_slice_bound(index_expr, extent, *, inclusive_stop: bool):
+def _wrap_slice_bound(
+    index_expr: SymbolicType, extent: SymbolicType, *, inclusive_stop: bool, is_nonnegative: SignAnalysis | None
+) -> SymbolicType:
     # Slice bounds are different: positive stop=size must remain size rather
     # than wrapping to zero, so we normalize only negative values.
-    try:
-        if (index_expr < 0) == True:
-            wrapped = index_expr + extent
-        else:
-            wrapped = index_expr
-    except (TypeError, ValueError):
+    if _always(index_expr, operator.lt):
+        wrapped = index_expr + extent
+    elif is_nonnegative is None or not _has_unknown_sign(index_expr, extent, is_nonnegative):
         wrapped = index_expr
-
-    if wrapped is index_expr and Config.get_bool("frontend", "runtime_negative_indices"):
-        if not getattr(index_expr, "is_Boolean", False):
-            is_integer = getattr(index_expr, "is_integer", None)
-            if is_integer is not False:
-                is_nonnegative = getattr(index_expr, "is_nonnegative", None)
-                if is_nonnegative is not True:
-                    wrapped = IfExpr(index_expr < 0, index_expr + extent, index_expr)
+    else:
+        wrapped = IfExpr(index_expr < 0, index_expr + extent, index_expr)
 
     if inclusive_stop:
         return wrapped - 1
     return wrapped
 
 
-def _fill_missing_slices(das, ast_ndslice, shape, partial_boolean_index: bool = False):
+def _always(index_expr: Any, comparison: Callable[[Any, Any], Any]) -> bool | None:
+    """Whether the comparison of an index to zero holds for all symbol values, or None if it cannot be compared."""
+    try:
+        return comparison(index_expr, 0) == True
+    except (TypeError, ValueError):
+        return None
+
+
+def _has_unknown_sign(index_expr: Any, extent: SymbolicType, is_nonnegative: SignAnalysis) -> bool:
+    """Whether an index that is not always negative can be negative at run time."""
+    if _always(index_expr, operator.ge) is not False:
+        return False
+    if isinstance(index_expr, sympy.Basic) and index_expr.is_integer is False:
+        return False
+    return not is_nonnegative(index_expr, extent)
+
+
+def _fill_missing_slices(
+    das, ast_ndslice, shape, partial_boolean_index: bool = False, is_nonnegative: SignAnalysis | None = None
+):
     # Filling ndslice with default values from array dimensions
     # if ranges not specified (e.g., of the form "A[:]")
     ndslice = [None] * len(shape)
@@ -175,8 +200,9 @@ def _fill_missing_slices(das, ast_ndslice, shape, partial_boolean_index: bool = 
 
         if isinstance(dim, tuple):
             dim_extent = shape[idx]
-            rb = _wrap_slice_bound(_parse_dim_atom(das, dim[0] or 0), dim_extent, inclusive_stop=False)
-            re = _wrap_slice_bound(_parse_dim_atom(das, dim[1] or dim_extent), dim_extent, inclusive_stop=True)
+            rb, re = _parse_dim_atom(das, dim[0] or 0), _parse_dim_atom(das, dim[1] or dim_extent)
+            rb = _wrap_slice_bound(rb, dim_extent, inclusive_stop=False, is_nonnegative=is_nonnegative)
+            re = _wrap_slice_bound(re, dim_extent, inclusive_stop=True, is_nonnegative=is_nonnegative)
             rs = _parse_dim_atom(das, dim[2] or 1)
             ndslice[idx] = (rb, re, rs)
             offsets.append(idx)
@@ -219,8 +245,8 @@ def _fill_missing_slices(das, ast_ndslice, shape, partial_boolean_index: bool = 
 
             dim_extent = shape[idx]
             ndslice[idx] = (
-                _wrap_slice_bound(rb, dim_extent, inclusive_stop=False),
-                _wrap_slice_bound(re, dim_extent, inclusive_stop=True),
+                _wrap_slice_bound(rb, dim_extent, inclusive_stop=False, is_nonnegative=is_nonnegative),
+                _wrap_slice_bound(re, dim_extent, inclusive_stop=True, is_nonnegative=is_nonnegative),
                 rs,
             )
             idx += 1
@@ -237,8 +263,8 @@ def _fill_missing_slices(das, ast_ndslice, shape, partial_boolean_index: bool = 
 
             dim_extent = shape[idx]
             ndslice[idx] = (
-                _wrap_slice_bound(rb, dim_extent, inclusive_stop=False),
-                _wrap_slice_bound(re, dim_extent, inclusive_stop=True),
+                _wrap_slice_bound(rb, dim_extent, inclusive_stop=False, is_nonnegative=is_nonnegative),
+                _wrap_slice_bound(re, dim_extent, inclusive_stop=True, is_nonnegative=is_nonnegative),
                 rs,
             )
             offsets.append(idx)  # a slice keeps its axis, even length-1
@@ -287,7 +313,7 @@ def _fill_missing_slices(das, ast_ndslice, shape, partial_boolean_index: bool = 
 
             if data._prod(desc.shape) == 1:
                 # Special case: one-element array treated as scalar
-                scalar_expr = _wrap_scalar_index(pystr_to_symbolic(dim.id), shape[idx])
+                scalar_expr = wrap_scalar_index(pystr_to_symbolic(dim.id), shape[idx], is_nonnegative)
                 ndslice[idx] = (scalar_expr, scalar_expr, 1)
             else:
                 ndslice[idx] = (0, shape[idx] - 1, 1)
@@ -296,7 +322,7 @@ def _fill_missing_slices(das, ast_ndslice, shape, partial_boolean_index: bool = 
             idx += 1
             new_idx += 1
         elif isinstance(dim, ast.Name) and dim.id in das and isinstance(das[dim.id], data.Scalar):
-            scalar_expr = _wrap_scalar_index(pystr_to_symbolic(dim.id), shape[idx])
+            scalar_expr = wrap_scalar_index(pystr_to_symbolic(dim.id), shape[idx], is_nonnegative)
             ndslice[idx] = (scalar_expr, scalar_expr, 1)
             idx += 1
             new_idx += 1
@@ -304,7 +330,7 @@ def _fill_missing_slices(das, ast_ndslice, shape, partial_boolean_index: bool = 
             r = pyexpr_to_symbolic(das, dim)
             if getattr(r, "is_Boolean", False) or getattr(r, "is_Relational", False) or isinstance(r, Relational):
                 raise IndexError("Boolean expressions are not supported as scalar memlet indices")
-            r = _wrap_scalar_index(r, shape[idx])
+            r = wrap_scalar_index(r, shape[idx], is_nonnegative)
             ndslice[idx] = r
             idx += 1
             new_idx += 1
@@ -325,6 +351,7 @@ def parse_memlet_subset(
     das: dict[str, Any],
     parsed_slice: Any = None,
     partial_boolean_index: bool = False,
+    is_nonnegative: SignAnalysis | None = None,
 ) -> tuple[subsets.Range, list[int], dict[int, str], list[int]]:
     """
     Parses an AST subset and returns access range, as well as new dimensions to
@@ -340,6 +367,8 @@ def parse_memlet_subset(
                                   parses this form must also be able to lower
                                   it; the classic frontend cannot, and keeps
                                   rejecting it at parse time.
+    :param is_nonnegative: Decides which indices to use as they are if the sign is only known at run time (see
+                           ``wrap_scalar_index``). If None, no index is converted at run time.
     :return: A 4-tuple of (subset, list of new axis indices, index-to-array-dimension correspondence,
              list of subset dimensions that came from a slice/full range and must not be squeezed,
              empty when that provenance was not tracked).
@@ -368,7 +397,7 @@ def parse_memlet_subset(
 
             # Loop over the N dimensions
             ndslice, local_offsets, new_extra_dims, arrdims = _fill_missing_slices(
-                das, ast_ndslice, current_shape, partial_boolean_index
+                das, ast_ndslice, current_shape, partial_boolean_index, is_nonnegative
             )
             local_subset = _ndslice_to_subset(ndslice)
             offsets = [current_offsets[i] for i in local_offsets]
@@ -403,6 +432,7 @@ def ParseMemlet(
     parsed_slice: Any = None,
     arrname: str | None = None,
     partial_boolean_index: bool = False,
+    is_nonnegative: SignAnalysis = declared_nonnegative,
 ) -> MemletExpr:
     das = defined_arrays_and_symbols
     arrname = arrname or rname(node)
@@ -433,7 +463,12 @@ def ParseMemlet(
 
     try:
         subset, new_axes, arrdims, slice_dims = parse_memlet_subset(
-            array, node, das, parsed_slice, partial_boolean_index
+            array,
+            node,
+            das,
+            parsed_slice,
+            partial_boolean_index,
+            is_nonnegative if Config.get_bool("frontend", "runtime_negative_indices") else None,
         )
     except IndexError:
         raise DaceSyntaxError(
@@ -450,18 +485,24 @@ def ParseMemlet(
     return MemletExpr(arrname, num_accesses, write_conflict_resolution, subset, new_axes, arrdims, slice_dims)
 
 
-def parse_memlet(visitor, src: MemletType, dst: MemletType, defined_arrays_and_symbols: dict[str, data.Data]):
+def parse_memlet(
+    visitor,
+    src: MemletType,
+    dst: MemletType,
+    defined_arrays_and_symbols: dict[str, data.Data],
+    is_nonnegative: SignAnalysis = declared_nonnegative,
+):
     srcexpr, dstexpr, localvar = None, None, None
     if isinstance(src, ast.Name) and rname(src) not in defined_arrays_and_symbols:
         localvar = rname(src)
     else:
-        srcexpr = ParseMemlet(visitor, defined_arrays_and_symbols, src)
+        srcexpr = ParseMemlet(visitor, defined_arrays_and_symbols, src, is_nonnegative=is_nonnegative)
     if isinstance(dst, ast.Name) and rname(dst) not in defined_arrays_and_symbols:
         if localvar is not None:
             raise DaceSyntaxError(visitor, src, "Memlet source and destination cannot both be local variables")
         localvar = rname(dst)
     else:
-        dstexpr = ParseMemlet(visitor, defined_arrays_and_symbols, dst)
+        dstexpr = ParseMemlet(visitor, defined_arrays_and_symbols, dst, is_nonnegative=is_nonnegative)
 
     if srcexpr is not None and dstexpr is not None:
         # Create two memlets
