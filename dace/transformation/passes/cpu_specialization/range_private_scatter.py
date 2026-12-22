@@ -177,7 +177,7 @@ def prune(state: SDFGState) -> None:
         dead = [
             n
             for n in state.nodes()
-            if (isinstance(n, (nodes.Tasklet, nodes.NestedSDFG)) and state.out_degree(n) == 0)
+            if (isinstance(n, nodes.CodeNode) and state.out_degree(n) == 0)
             or (isinstance(n, nodes.AccessNode) and state.degree(n) == 0)
             or (
                 isinstance(n, nodes.AccessNode)
