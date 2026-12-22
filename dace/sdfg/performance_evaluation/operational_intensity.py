@@ -22,6 +22,7 @@ from dace.sdfg.performance_evaluation.helpers import (
 from dace.sdfg.performance_evaluation.op_in_helpers import AccessStack, CacheLineTracker, compute_mape, fit_curve, plot
 from dace.sdfg.performance_evaluation.work_depth import analyze_sdfg, get_tasklet_work
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, FunctionCallRegion, LoopRegion, SDFGState
+from dace.subsets import Range
 from dace.symbolic import SymExpr, pystr_to_symbolic, simplify, symbol
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.analysis import loop_analysis
@@ -294,7 +295,13 @@ def scope_misses(
             # for an element-wise copy is the single element it holds.
             for e in state.out_edges(node):
                 if isinstance(e.dst, nd.AccessNode) and not e.data.is_empty() and e.data.subset.num_elements() == 1:
-                    scope_misses += _edge_miss(e, clt, array_names, mapping, symbols, stack, C)
+                    for access, subset in (
+                        (node, e.data.get_src_subset(e, state)),
+                        (e.dst, e.data.get_dst_subset(e, state)),
+                    ):
+                        if subset is None:
+                            subset = Range.from_array(state.sdfg.arrays[access.data])
+                        scope_misses += _access_miss(access.data, subset, clt, array_names, mapping, symbols, stack, C)
             # Copies between the scope boundary and a local buffer have no tasklet, but still touch the outer container
             for e in state.in_edges(node):
                 if isinstance(e.src, nd.EntryNode) and not e.data.is_empty() and e.data.subset.num_elements() == 1:
