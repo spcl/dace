@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the ``ParallelizeLoops`` pass.
 
 What needs guarding is not "does it lift a loop" -- ``LoopToMap`` owns that -- but the assumptions
@@ -1695,7 +1696,32 @@ def test_the_record_of_a_sweep_that_lifted_reaches_the_next_refusal_unit():
     assert seen == [[REFUSALS]]
 
 
+def test_a_guard_on_a_scalar_the_loop_rewrites_proves_no_unique_write():
+    """``if key[j] == i`` holds for several ``i`` once an inner loop moves ``j``: they all write ``B[0]``."""
+    sdfg = dace.SDFG("rewritten_guard")
+    sdfg.add_array("key", [4], dace.int64)
+    sdfg.add_array("B", [1], dace.int64)
+    sdfg.add_scalar("k", dace.int64, transient=True)
+    outer = LoopRegion("outer", "i < 4", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(outer, is_start_block=True)
+    inner = LoopRegion("inner", "j < 4", "j", "j = 0", "j = j + 1")
+    outer.add_node(inner, is_start_block=True)
+    load = inner.add_state("load", is_start_block=True)
+    load.add_edge(load.add_read("key"), None, load.add_write("k"), None, dace.Memlet("key[j] -> [0]"))
+    branch = ConditionalBlock("branch")
+    inner.add_node(branch)
+    inner.add_edge(load, branch, dace.InterstateEdge())
+    arm = ControlFlowRegion("arm", sdfg=sdfg)
+    branch.add_branch(CodeBlock("k == i"), arm)
+    store = arm.add_state("store", is_start_block=True)
+    write = store.add_tasklet("write", {}, {"o"}, "o = i")
+    store.add_edge(write, "o", store.add_write("B"), None, dace.Memlet("B[0]"))
+    sdfg.validate()
+    assert not parallelize_loops.loop_parallelizes(outer)
+
+
 if __name__ == "__main__":
+    test_a_guard_on_a_scalar_the_loop_rewrites_proves_no_unique_write()
     test_the_record_of_a_sweep_that_lifted_reaches_the_next_refusal_unit()
     test_a_lifted_state_inside_another_lifted_state_is_propagated_once_through_it()
     test_a_lifted_state_whose_holder_is_not_pending_is_propagated_itself()
