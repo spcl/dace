@@ -52,12 +52,12 @@ class ReloadableDLL:
 
         The path to the library must be given. The path of the stub library is inferred
         from it. This means it is expected that it is located in the same folder,
-        see `_get_stub_library_path()` for more information.
+        see `ctypes_bindings._get_stub_library_path()` for more information.
 
         :param library_filename: Path to library file.
         :param libstub_path: Optional path to the stub library.
         """
-        from dace.codegen.compiler import _get_stub_library_path
+        from dace.codegen.ctypes_bindings import _get_stub_library_path  # Avoid import cycle
 
         self._library_filename = str(pathlib.Path(library_filename).resolve())
 

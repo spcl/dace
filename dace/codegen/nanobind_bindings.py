@@ -7,6 +7,8 @@ Emits one C++ source file that is compiled into the program library itself
 ``make_compiled_sdfg()`` builder; several handles may share one loaded module.
 The bound methods use typed parameters, so argument matching and casting
 happen in nanobind's dispatcher.
+
+The ctypes counterpart is :mod:`dace.codegen.ctypes_bindings`.
 """
 
 import hashlib
@@ -1029,7 +1031,7 @@ def load_nanobind_compiled_sdfg(
 ) -> NanobindCompiledSDFG:
     """Loads the compiled nanobind module for ``sdfg`` and mints a fresh handle.
 
-    The nanobind counterpart of ``compiler.load_ctypes_compiled_sdfg()``.
+    The nanobind counterpart of ``ctypes_bindings.load_ctypes_compiled_sdfg()``.
     """
     module = load_nanobind_module(library_path, sdfg.name, build_folder)
     return NanobindCompiledSDFG(sdfg, module, sdfg.arg_names)

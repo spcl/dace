@@ -27,7 +27,7 @@ from functools import cache, lru_cache
 from typing import Literal, Optional, TypeVar, overload
 
 import dace
-from dace.codegen import command_db, compiler_family, nanobind_bindings
+from dace.codegen import command_db, compiler_family, ctypes_bindings, nanobind_bindings
 from dace.codegen import ctypes_compiled_sdfg as csd
 from dace.codegen import exceptions as cgx
 from dace.codegen.codeobject import CodeObject
@@ -863,7 +863,7 @@ def configure_and_compile(
     # Get the names of the library files that were generated.
     #  Currently we are still in the `development` folder mode.
     lib_path = get_binary_name(object_folder=program_folder, sdfg_name=program_name, folder_mode="development")
-    libstub_path = _get_stub_library_path(lib_path)
+    libstub_path = ctypes_bindings._get_stub_library_path(lib_path)
 
     # In production mode, we are now deleting what we need and relocating it. Relocation must
     # OVERWRITE: a production folder may be rebuilt in place (same program recompiled into the
@@ -893,51 +893,22 @@ def configure_and_compile(
     return lib_path
 
 
-def load_ctypes_compiled_sdfg(
-    library_path: pathlib.Path | str,
-    sdfg: "dace.SDFG",
-    stub_library_path: pathlib.Path | str | None = None,
-) -> csd.CtypesCompiledSDFG:
-    """Construct a  ``CtypesCompiledSDFG`` form a precompiled library directly.
-
-    This function requires that the SDFG was compiled with the `ctypes` interface.
-    It is the equivalent to ``load_nanobind_compiled_sdfg()` but for `ctypes`.
-
-    Note that this is a low level function and it is highly recommended to use
-    ``load_precompiled_sdfg()`` which handles both interface types.
-
-    :param library_path: Path to the compiled library representing ``sdfg``.
-    :param sdfg: The SDFG, will be referenced by the returned ``CompiledSDFG``.
-    :param stub_library_path: The path to the stub library.
-    """
-    library_path = pathlib.Path(library_path)
-    if not library_path.is_file():
-        raise FileNotFoundError("Compiled SDFG library not found: " + library_path)
-    libstub_path = (
-        _get_stub_library_path(library_path) if stub_library_path is None else pathlib.Path(stub_library_path).resolve()
-    )
-    assert libstub_path.is_file()
-
-    lib = csd.ReloadableDLL(library_filename=library_path, libstub_path=libstub_path)
-    return csd.CtypesCompiledSDFG(sdfg, lib, sdfg.arg_names)
-
-
 def get_program_handle(*args, **kwargs) -> csd.CtypesCompiledSDFG:
     warnings.warn(
-        "Used deprecated ``get_program_handle()`` function, use ``load_ctypes_compiled_sdfg()`` instead.",
+        "Used deprecated ``get_program_handle()`` function, use ``ctypes_bindings.load_ctypes_compiled_sdfg()`` instead.",
         category=DeprecationWarning,
         stacklevel=2,
     )
-    return load_ctypes_compiled_sdfg(*args, **kwargs)
+    return ctypes_bindings.load_ctypes_compiled_sdfg(*args, **kwargs)
 
 
 def load_from_file(sdfg, binary_filename):
     warnings.warn(
-        "Used deprecated ``load_from_file()`` function, use ``load_ctypes_compiled_sdfg()`` instead.",
+        "Used deprecated ``load_from_file()`` function, use ``ctypes_bindings.load_ctypes_compiled_sdfg()`` instead.",
         category=DeprecationWarning,
         stacklevel=2,
     )
-    return load_ctypes_compiled_sdfg(library_path=binary_filename, sdfg=sdfg)
+    return ctypes_bindings.load_ctypes_compiled_sdfg(library_path=binary_filename, sdfg=sdfg)
 
 
 @overload
@@ -1048,18 +1019,6 @@ def get_binary_name(
     return pathlib.Path(os.path.join(*folder_hirarchy, f"{lib_prefix}{sdfg_name}.{lib_extension}"))
 
 
-def _get_stub_library_path(sdfg_lib_path: pathlib.Path | str) -> pathlib.Path:
-    """Returns the supposed location of the compiled stub library given the path of the compiled library."""
-    # Base assumption of the function is that the stub is located right next to the sdfg so file.
-    #  This allows us to not figuring out which folder mode is active.
-    sdfg_lib_path = pathlib.Path(sdfg_lib_path)
-    parent = sdfg_lib_path.parent
-    lib_name = sdfg_lib_path.name
-    lib_prefix = Config.get("compiler", "library_prefix")
-    assert lib_name.startswith(lib_prefix)
-    return sdfg_lib_path.parent / (lib_prefix + "dacestub_" + lib_name[len(lib_prefix) :])
-
-
 def load_precompiled_sdfg(
     folder: pathlib.Path | str,
     sdfg: Optional["dace.SDFG"] = None,
@@ -1100,7 +1059,7 @@ def load_precompiled_sdfg(
     # Dispatch on the interface that produced the folder (INTERFACE marker).
     if get_program_interface(folder) == "nanobind":
         return nanobind_bindings.load_nanobind_compiled_sdfg(library_path=library_path, sdfg=sdfg, build_folder=folder)
-    return load_ctypes_compiled_sdfg(library_path=library_path, sdfg=sdfg)
+    return ctypes_bindings.load_ctypes_compiled_sdfg(library_path=library_path, sdfg=sdfg)
 
 
 def safe_call_precompiled(sdfg, args, kwargs) -> None:
