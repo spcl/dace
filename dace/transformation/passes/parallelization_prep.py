@@ -1342,15 +1342,19 @@ class LoopPeelingPass(ppl.Pass):
         return True
 
     def _best_modulo_split_for(self, loop: LoopRegion, sdfg: SDFG):
-        """``(x, condition_relations)`` for a band-crossing split folding all wrapping modulos, or ``None``."""
+        """``(x, condition_relations)`` for a band-crossing split folding all wrapping modulos, or ``None``. A loop that
+        does not map is split only where a band then maps: ``c_mod`` is exact in a sequential loop."""
         if not self.needs_modulo_rewrite(loop):
             return None
+        maps = loop_parallelizes(loop)
         for x in self._modulo_split_points(loop):
             plan = self._split_plan(loop.sdfg, loop, x, middle_singleton=False)
             if not plan:
                 continue
             relations: set = set()  # the branch condition
-            if self._folds_every_wrap(loop, [(init, condition, False) for init, condition, _ in plan], relations):
+            if not self._folds_every_wrap(loop, [(init, condition, False) for init, condition, _ in plan], relations):
+                continue
+            if maps or self._mappable_segments(sdfg, loop, x, middle_singleton=False, clamp=frozenset()):
                 return x, frozenset(relations)
         return None
 
