@@ -21,6 +21,7 @@ from dace.frontend.python.nextgen.lowering.access import (
     resolve_access,
     substitute_data_operands,
 )
+from dace.frontend.python.nextgen.lowering.mechanisms import overlap
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.inference import broadcast_shapes
 from dace.frontend.python.replacements.utils import sym_type
@@ -79,9 +80,32 @@ def emit_computation(
                 accumulations inside a dataflow scope (see
                 ``mechanisms/conflict.py::accumulation_wcr``).
     """
+    value = replace_boolean_inversion(value, state)
     code, operands = substitute_data_operands(value, state)
     code = _cast_operands(code, value, operands, state)
     emit_elementwise(target, code, operands, statement, state, wcr=wcr)
+
+
+def replace_boolean_inversion(value: ast.expr, state: LoweringState) -> ast.expr:
+    """Copies an expression, with ``not x`` instead of ``~x`` for boolean values, as C++ converts them to integers."""
+    return _BooleanInversion(state).visit(astutils.copy_tree(value))
+
+
+class _BooleanInversion(ast.NodeTransformer):
+    def __init__(self, state: LoweringState):
+        self.state = state
+
+    def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.UnaryOp:
+        self.generic_visit(node)
+        if isinstance(node.op, ast.Invert) and _is_boolean(node.operand, self.state):
+            return ast.copy_location(ast.UnaryOp(ast.Not(), node.operand), node)
+        return node
+
+
+def _is_boolean(node: ast.expr, state: LoweringState) -> bool:
+    """Whether an expression is a boolean array or NumPy scalar."""
+    inferred = state.inference.infer(node)
+    return inferred.is_data and inferred.descriptor.dtype in (dtypes.bool, dtypes.bool_)
 
 
 def operand_casts(operand_values: list, operator: str | None) -> list[str | None] | None:
@@ -183,6 +207,8 @@ def emit_ufunc(
     """
     from dace.frontend.python.replacements.ufunc import ufuncs  # Deferred to avoid an import cycle
 
+    if ufunc_name == "invert" and arguments and _is_boolean(arguments[0], state):
+        ufunc_name = "logical_not"
     specification = ufuncs.get(ufunc_name)
     if specification is None:
         raise state.context.unsupported(f'Unknown NumPy ufunc "{ufunc_name}"', statement, "ufunc")
@@ -336,6 +362,8 @@ def emit_elementwise(
 
     # Array result: elementwise map over the dimensions that actually iterate
     operands = [(connector, _staged_scalar(access, statement, state)) for connector, access in operands]
+    if wcr is None:
+        operands = [(connector, overlap.read_before_write(access, target, state)) for connector, access in operands]
     map_range = subsets.Range([(0, size - 1, 1) for _, size in iterating])
     map_label = state.context.fresh_map_label(line)
     map_node = nodes.MapEntry(nodes.Map(map_label, [param for param, _ in iterating], map_range))

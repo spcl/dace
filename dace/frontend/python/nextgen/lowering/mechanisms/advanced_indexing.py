@@ -69,6 +69,7 @@ from dace.frontend.python import astutils
 from dace.frontend.python.memlet_parser import MemletExpr
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess
+from dace.frontend.python.nextgen.lowering.mechanisms import overlap
 from dace.frontend.python.nextgen.lowering.mechanisms.conflict import WCR_OPERATORS
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import SOURCE, IndexPlan, build_plan
@@ -306,7 +307,10 @@ def emit_scatter(
 
     code, operands = substitute_data_operands(value, state, connector_prefix="__val")
     in_memlets: dict[str, Memlet] = dict(zip(index_connectors, access.index_memlets))
+    written = DataAccess(access.container, access.base_subset, state.context.containers[access.container])
     for connector, operand in operands:
+        if overlap.may_overlap(operand, written, state):
+            operand = overlap.copy_to_temporary(operand, state)
         in_memlets[connector] = Memlet(data=operand.container, subset=_value_subset(operand, access), volume=1)
 
     out_memlets = {"__arr": Memlet(data=access.container, subset=access.base_subset, volume=1, wcr=wcr)}
@@ -384,6 +388,8 @@ def emit_masked_write(
                 node,
                 "advanced-indexing",
             )
+        if overlap.may_overlap(operand, DataAccess(container, expr.subset, descriptor), state):
+            operand = overlap.copy_to_temporary(operand, state)
         in_memlets[connector] = Memlet(data=operand.container, subset=operand.subset, volume=1)
 
     operator = getattr(statement, "augmented_op", None)

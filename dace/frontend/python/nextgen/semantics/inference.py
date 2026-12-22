@@ -216,6 +216,18 @@ def _symbolic_number(value: Any) -> Any | None:
     return None
 
 
+def is_fractional(value: Any) -> bool:
+    """Whether a symbolic expression over integers has a floating-point type in Python (``1.0 * N``, ``N / 2``)."""
+    if isinstance(value, sympy.Rational):  # Includes integers
+        return not value.is_Integer
+    if isinstance(value, sympy.Float):
+        return True
+    if isinstance(value, sympy.Pow) and value.exp.is_negative:
+        return True
+    # Functions, such as rounding, and comparisons have their own type
+    return isinstance(value, (sympy.Add, sympy.Mul, sympy.Pow)) and any(is_fractional(each) for each in value.args)
+
+
 class _LocationShim:
     """Minimal visitor stand-in for the shared memlet parser's error reports."""
 
@@ -1479,6 +1491,8 @@ class InferenceService:
                     registered = global_value
             candidate = registered if registered is not None else free_symbol
             found.append(getattr(candidate, "dtype", symbolic.DEFAULT_SYMBOL_TYPE))
+        if found and is_fractional(expression) and not any(_dtype_kind_rank(dtype) > 1 for dtype in found):
+            return dtypes.float64
         if not found:
             # No symbols left: the expression IS a number, and the type to give
             # it is that number's. ``DEFAULT_SYMBOL_TYPE`` answers for the symbol

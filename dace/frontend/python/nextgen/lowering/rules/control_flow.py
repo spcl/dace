@@ -26,9 +26,10 @@ from dace.frontend.python.nextgen.lowering.access import (
     resolve_condition_names,
     resolve_symbol_names,
 )
-from dace.frontend.python.nextgen.lowering.mechanisms import iteration, loop_carried, static_values
+from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, iteration, loop_carried, static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
+from dace.frontend.python.nextgen.semantics.inference import is_fractional
 from dace.frontend.python.nextgen.semantics.joins import merge_branches
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -135,7 +136,8 @@ def _lower_condition(statement: ast.If, state: LoweringState) -> ast.expr:
 
 def _resolve_condition(test: ast.expr, state: LoweringState) -> ast.expr:
     """Replaces the names in a condition, and evaluates what is known at compile time."""
-    test = _fold_symbolic_temporaries(test, state)
+    test = elementwise.replace_boolean_inversion(test, state)
+    test = _fold_symbolic_temporaries(test, state, keep_fractions=True)
     return resolve_condition_names(_fold_process_grid_validity(_fold_none_identity(test, state), state), state)
 
 
@@ -447,7 +449,7 @@ def _bound(node, default, state: LoweringState, dynamic_inputs: list[tn.DynScope
         )
 
 
-def _fold_symbolic_temporaries(node: ast.expr, state: LoweringState) -> ast.expr:
+def _fold_symbolic_temporaries(node: ast.expr, state: LoweringState, keep_fractions: bool = False) -> ast.expr:
     """
     Replace every name INSIDE a compound ``dace.map`` bound that stands for a
     compile-time symbolic value with that value.
@@ -464,6 +466,8 @@ def _fold_symbolic_temporaries(node: ast.expr, state: LoweringState) -> ast.expr
     A name that resolves to data is left alone -- :func:`_promote_bound_reads`
     runs next and turns it into a dynamic-map-range symbol, which is the correct
     treatment for a bound the program computes at run time.
+
+    :param keep_fractions: If True, keeps the names of values such as ``i / 4``, as generated code divides integers.
     """
     result = astutils.copy_tree(node)
 
@@ -476,6 +480,8 @@ def _fold_symbolic_temporaries(node: ast.expr, state: LoweringState) -> ast.expr
             if inferred is None or inferred.kind not in ("symbolic", "constant"):
                 return name_node
             value = inferred.value
+            if keep_fractions and is_fractional(value):
+                return name_node
             # A bound is a symbolic expression or an integer. A bool is neither
             # (Python makes it an integer, but nothing that reads a bound wants
             # ``True``), and a float would silently change the iteration space.

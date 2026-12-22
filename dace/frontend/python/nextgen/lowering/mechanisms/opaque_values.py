@@ -31,32 +31,14 @@ from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 
 
-def opaque_names(expression: ast.expr, state: LoweringState) -> list[str]:
-    """
-    The source-level names read in ``expression`` that are bound to opaque
-    Python objects.
-
-    :param expression: The expression to inspect.
-    :param state: The active lowering state.
-    :return: The offending names, sorted, without duplicates.
-    """
-    return sorted(
-        {
-            node.id
-            for node in ast.walk(expression)
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and _is_opaque(node.id, state)
-        }
-    )
-
-
 def sliced_opaque_names(expression: ast.expr, state: LoweringState) -> list[str]:
     """
     The source-level names in ``expression`` that are bound to opaque Python
     objects *and* subscripted (``a[:20]`` where ``a`` came back untyped).
 
-    Separated from :func:`opaque_names` because an opaque value that is merely
-    passed on can still travel to another callback, whereas a subscript of one
-    cannot be given a shape or a dtype by any later step.
+    An opaque value that is merely passed on can still travel to another
+    callback, whereas a subscript of one cannot be given a shape or a dtype by
+    any later step.
 
     :param expression: The expression to inspect.
     :param state: The active lowering state.
@@ -68,31 +50,6 @@ def sliced_opaque_names(expression: ast.expr, state: LoweringState) -> list[str]
             for node in ast.walk(expression)
             if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and _is_opaque(node.value.id, state)
         }
-    )
-
-
-def reject_opaque_condition(test: ast.expr, statement: ast.stmt, state: LoweringState) -> None:
-    """
-    Refuse a branch or loop condition that reads an opaque Python object.
-
-    A condition is evaluated by the generated program, not by the interpreter,
-    so it cannot be deferred to a callback the way an ordinary statement can.
-
-    :param test: The condition expression.
-    :param statement: The statement carrying it, for the error location.
-    :param state: The active lowering state.
-    :raises DaceSyntaxError: If the condition reads an opaque Python object.
-    """
-    names = opaque_names(test, state)
-    if not names:
-        return
-    offending = _listed([state.context.describe_expression(name) for name in names])
-    raise DaceSyntaxError(
-        None,
-        statement,
-        f"Trying to operate on a callback with an unknown return type: the condition "
-        f'"{state.context.describe_expression(test)}" reads {offending}, whose type could not be inferred. '
-        f"A condition is evaluated by the compiled program, so it needs a concrete type. {_REMEDY}",
     )
 
 

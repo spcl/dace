@@ -1,0 +1,65 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""
+Statements that read elements they also write.
+
+NumPy evaluates the right-hand side of an assignment before it changes any element (``a[1:] = a[:-1] * 2``). Copies and
+maps do not have this order, so that they must read such elements from a temporary copy.
+"""
+
+from dace import data, subsets
+from dace.frontend.python.nextgen.lowering.access import DataAccess
+from dace.frontend.python.nextgen.lowering.registry import LoweringState
+from dace.memlet import Memlet
+from dace.sdfg.analysis.schedule_tree import treenodes as tn
+
+
+def may_overlap(read: DataAccess, write: DataAccess, state: LoweringState) -> bool:
+    """
+    Whether two accesses may refer to the same elements, directly or through views. Unless symbolic ranges are provably
+    disjoint, they are considered to overlap.
+    """
+    read_source, read_subset = _source(read, state)
+    write_source, write_subset = _source(write, state)
+    return read_source == write_source and subsets.intersects(read_subset, write_subset) is not False
+
+
+def read_before_write(read: DataAccess, write: DataAccess, state: LoweringState) -> DataAccess:
+    """
+    Returns an access for an operand of an elementwise operation, which is not affected by the elements that the
+    operation writes. An operation that reads and writes the same element in each iteration (``a[:] = a * 2``) does not
+    need a copy.
+    """
+    is_same_element = (
+        not read.indirect
+        and read.container == write.container
+        and read.subset == write.subset
+        and read.reversed_axes == write.reversed_axes
+        and list(read.numpy_shape) == list(write.numpy_shape)
+    )
+    return read if is_same_element or not may_overlap(read, write, state) else copy_to_temporary(read, state)
+
+
+def copy_to_temporary(access: DataAccess, state: LoweringState) -> DataAccess:
+    """Copies the elements of an access to a new container, and returns an equivalent access to the copy."""
+    descriptor = data.Array(access.descriptor.dtype, access.subset.size(), storage=access.descriptor.storage)
+    container = state.context.add_container("__overlap", descriptor, transient=True)
+    memlet = Memlet(data=access.container, subset=access.subset, other_subset=subsets.Range.from_array(descriptor))
+    state.emitter.emit(tn.CopyNode(target=container, memlet=memlet))
+    return DataAccess(
+        container,
+        subsets.Range.from_array(descriptor),
+        descriptor,
+        plan=access.plan,
+        indirect=access.indirect,
+        reversed_axes=access.reversed_axes,
+        unmodeled=access.unmodeled,
+        unmodeled_new_axes=access.unmodeled_new_axes,
+    )
+
+
+def _source(access: DataAccess, state: LoweringState) -> tuple[str, subsets.Subset]:
+    """The container and elements that an access refers to, where views refer to all elements they were created from."""
+    container, subset = access.container, access.subset
+    while container in state.emitter.view_sources:
+        container, subset = state.emitter.view_sources[container]
+    return container, subset

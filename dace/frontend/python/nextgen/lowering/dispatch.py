@@ -769,11 +769,11 @@ def _lower_registry_call(
 
     # NumPy universal functions, direct (numpy.add(...)) or through one of
     # their reduce/accumulate/outer methods (numpy.add.reduce(...)). A plain
-    # elementwise call with no keywords lowers through the lightweight
+    # elementwise call lowers through the lightweight
     # elementwise mechanism (a single tasklet expression); everything that
     # mechanism cannot express -- reduce/accumulate/outer (which need real
-    # reduction/scan/broadcast dataflow) or any keyword argument (out=/
-    # where=/axis=/keepdims=/initial=, which the elementwise mechanism has no
+    # reduction/scan/broadcast dataflow) or any keyword argument except out=
+    # (where=/axis=/keepdims=/initial=, which the elementwise mechanism has no
     # way to honor) -- defers to the actual registry ufunc implementation
     # through the same deferred-expansion mechanism used for other
     # replacements below. A zero-output call (e.g. ``A.fill(0)``) is never a
@@ -784,7 +784,7 @@ def _lower_registry_call(
         ufunc, ufunc_method = ufunc_form
         if (
             ufunc_method is None
-            and not call.keywords
+            and (not call.keywords or (out_access is not None and [k.arg for k in call.keywords] == ["out"]))
             and not inferred.is_data_tuple
             and (target is not None or out_access is not None)
         ):
