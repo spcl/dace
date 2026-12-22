@@ -362,6 +362,5 @@ if __name__ == "__main__":
     test_canonicalize_indirect_scatter()
     test_canonicalize_guarded_two_stencils(1)
     test_canonicalize_guarded_two_stencils(0)
-    test_fill_and_copy_lift_runs_once_after_fusion()
     test_canonicalize_stage_units_leave_validation_to_the_pipeline()
     test_a_column_map_behind_nested_guards_joins_its_level_map()

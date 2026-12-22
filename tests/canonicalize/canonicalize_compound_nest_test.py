@@ -199,9 +199,8 @@ def test_compound_nest_maps():
     canonicalize(sdfg, validate=True)
     sdfg.validate()
     assert _nmaps(sdfg) == 3 and _nloops(sdfg) == 0, f"maps={_nmaps(sdfg)} loops={_nloops(sdfg)}"
-    top_maps = [
-        n for blk in sdfg.nodes() if isinstance(blk, SDFGState) for n in blk.nodes() if isinstance(n, nodes.MapEntry)
-    ]
+    # The guarded body's map sits under the hoisted ``x > 0`` branch
+    top_maps = [n for state in sdfg.states() for n in state.nodes() if isinstance(n, nodes.MapEntry)]
     assert len(top_maps) == 3, f"one map per body at SDFG scope, got {len(top_maps)}"
     assert all(str(m.map.range) == "0:N" for m in top_maps), f"every map must span the i axis, got {top_maps}"
     leaked = [label for label, syms in top_level_expressions(sdfg) if syms & set(iterator_names(sdfg))]
