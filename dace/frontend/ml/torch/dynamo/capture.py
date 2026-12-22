@@ -15,6 +15,7 @@ import inspect
 import re
 import traceback
 from collections.abc import Callable, Iterator, Sequence
+from types import SimpleNamespace
 from typing import Any
 
 import sympy
@@ -24,10 +25,11 @@ from torch._guards import TracingContext
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
+from dace.frontend.python.parser import infer_symbols_from_datadescriptor
 from dace.sdfg import SDFG
 
 from . import distributed, shapes
-from .backend import CAPTURE_CONFIG, DaceBackend, DaceBackendOptions, select_implementations
+from .backend import CAPTURE_CONFIG, DaceBackend, DaceBackendOptions, _AOTCompilation, select_implementations
 from .importer import GraphImporter, ImportResult
 from .runtime import CompiledGraph
 from .sources import (
@@ -73,6 +75,10 @@ class CapturedProgram:
     assumptions: list[ShapeAssumption] = dataclasses.field(default_factory=list)
     #: Named dimensions Dynamo specialized to a constant while tracing (legitimate only under ``dynamic_shapes='all'``)
     specializations: list[Specialization] = dataclasses.field(default_factory=list)
+    input_descriptors: dict[int, Any] = dataclasses.field(default_factory=dict)
+    guard_checks: list[tuple[str, Callable, Any]] = dataclasses.field(default_factory=list)
+    argument_guards: list[tuple[SourceRef, Callable, Any]] = dataclasses.field(default_factory=list)
+    replay: Callable | None = None
 
     def input_names(self) -> list[str | None]:
         return GraphDescription(self.inputs, self.symbol_names, self.guards).input_names()
@@ -91,14 +97,8 @@ class CapturedProgram:
 
         def call(*args, **kwargs) -> list[Any]:
             values = self.bind(*args, **kwargs)
-            violated = self.violated_assumptions(values)
-            if violated:
-                raise ValueError(
-                    f"The captured graph does not apply to these arguments: it assumes "
-                    + "; ".join(_assumption_text(a) for a in violated)
-                )
             with torch.no_grad():
-                return compiled(*values)
+                return compiled(*values, symbols=self.check_call(values))
 
         return call
 
@@ -118,10 +118,17 @@ class CapturedProgram:
             symbol_names=self.symbol_names,
             input_names=self.input_names(),
             return_arrays=return_arrays,
+            input_descriptors=self.input_descriptors,
         )
         return self.import_result
 
+    def set_descriptors(self, arguments: dict[str, Any]) -> None:
+        for position, source in enumerate(self.inputs):
+            if source.kind == "argument" and source.root in arguments:
+                self.input_descriptors[position] = source.evaluate(None, arguments, {})
+
     def to_sdfg(self, name: str = "captured") -> SDFG:
+        self.require_exportable()
         return self.import_graph(name).sdfg
 
     def bind(self, *args, **kwargs) -> list[Any]:
@@ -133,6 +140,13 @@ class CapturedProgram:
         """
         bound = self.signature.bind(*args, **kwargs)
         bound.apply_defaults()
+        shapes.check_export_dimensions(bound, self.options.dynamic_shapes)
+        for name, evaluate, captured in self.guard_checks:
+            if evaluate() != captured:
+                raise ValueError(f"{name}: callable state has changed since capture")
+        for source, project, captured in self.argument_guards:
+            if project(source.evaluate(self.owner, bound.arguments, self.global_vars)) != captured:
+                raise ValueError(f"{source.qualname}: argument does not satisfy its capture guard")
         values = []
         for ref, example in zip(self.inputs, self.example_inputs):
             value = ref.evaluate(self.owner, bound.arguments, self.global_vars)
@@ -148,7 +162,45 @@ class CapturedProgram:
         """
         if self.import_result is None:
             raise RuntimeError("import the graph (import_graph/compile) before evaluating its symbols")
-        return {spec.name: int(values[spec.position]) for spec in self.import_result.inputs if spec.kind == "sym"}
+        bindings = {}
+        for example, value in zip(self.example_inputs, values):
+            if isinstance(example, torch.SymInt) and example.node.expr.is_Symbol:
+                name = self.symbol_names.get(str(example.node.expr), str(example.node.expr))
+                binding = int(value)
+                if name in bindings and bindings[name] != binding:
+                    raise ValueError(f"{name}: inconsistent values for the same captured symbol")
+                bindings[name] = binding
+        return bindings
+
+    def check_call(self, values: list[Any]) -> dict[str, int]:
+        """Validates the fixed capture before constructing native call arguments."""
+        result = self.import_result
+        bindings = {spec.name: int(values[spec.position]) for spec in result.inputs if spec.kind == "sym"}
+        layouts = {}
+        for spec in result.inputs:
+            if spec.kind != "tensor":
+                continue
+            value = values[spec.position]
+            example = self.example_inputs[spec.position]
+            if not isinstance(value, torch.Tensor) or (value.dim(), value.dtype, value.device, value.layout) != (
+                example.dim(),
+                example.dtype,
+                example.device,
+                example.layout,
+            ):
+                raise ValueError(f"{spec.name}: tensor metadata differs from the capture")
+            if value.storage_offset() != example.storage_offset():
+                raise ValueError(f"{spec.name}: storage offset differs from the capture")
+            layouts[spec.name] = SimpleNamespace(shape=tuple(value.shape) or (1,), strides=value.stride() or (1,))
+        inferred = infer_symbols_from_datadescriptor(result.sdfg, {**layouts, **bindings}, strict=True)
+        bindings.update({name: int(value) for name, value in inferred.items()})
+        violated = self.violated_assumptions(values)
+        if violated:
+            raise ValueError(
+                "The captured graph does not apply to these arguments: it assumes "
+                + "; ".join(_assumption_text(a) for a in violated)
+            )
+        return bindings
 
     def violated_assumptions(self, values: list[Any]) -> list[ShapeAssumption]:
         """
@@ -161,12 +213,36 @@ class CapturedProgram:
         violated = []
         for assumption in self.assumptions:
             relation = assumption.relation
-            if not isinstance(relation, sympy.Basic):
-                continue
-            substitution = {sym: symvals[str(sym)] for sym in relation.free_symbols if str(sym) in symvals}
-            if relation.subs(substitution) == sympy.false:
+            if assumption.torch_relation is not None:
+                relation = assumption.torch_relation
+            if isinstance(relation, sympy.Basic):
+                substitution = {
+                    sym: symvals[name]
+                    for sym in relation.free_symbols
+                    if (name := self.symbol_names.get(str(sym), str(sym))) in symvals
+                }
+                if relation.subs(substitution) == sympy.true:
+                    continue
+            if relation != sympy.true:
                 violated.append(assumption)
+        for name, (lower, upper) in self.symbol_ranges.items():
+            if name not in symvals:
+                continue
+            value = symvals[name]
+            if (lower is not None and value < lower) or (upper is not None and value > upper):
+                violated.append(ShapeAssumption(f"{name} in [{lower}, {upper}]", "TorchDynamo shape range"))
         return violated
+
+    def require_exportable(self) -> None:
+        """Rejects shape specializations that require the Python capture wrapper to enforce."""
+        restricted = [a for a in self.assumptions if a.relation != sympy.true]
+        for name, (lower, upper) in self.symbol_ranges.items():
+            if upper is not None or (lower is not None and lower > 2):
+                restricted.append(ShapeAssumption(f"{name} in [{lower}, {upper}]", "TorchDynamo shape range"))
+        if restricted:
+            raise ValueError(
+                "Cannot export a standalone SDFG that assumes " + "; ".join(_assumption_text(a) for a in restricted)
+            )
 
 
 def _assumption_text(assumption: ShapeAssumption) -> str:
@@ -187,39 +263,53 @@ class _CaptureComplete(Exception):
 class _CaptureBackend(DaceBackend):
     """A ``DaceBackend`` that stops after AOTAutograd produced the forward graph and returns it instead."""
 
-    def __init__(self, **options):
+    def __init__(self, retain_callable: bool = False, **options):
         super().__init__(**options)
         self.shape_env: ShapeEnv | None = None  #: Shape environment of the most recent Dynamo-level graph
+        self.retain_callable = retain_callable
+        self.program: CapturedProgram | None = None
+        self.runtime: CompiledGraph | None = None
 
     def __call__(self, gm: torch.fx.GraphModule, example_inputs: list[Any]) -> Callable:
+        if self.runtime is not None:
+            raise CaptureError("The descriptor call missed a Dynamo guard from its fixed capture")
         context = TracingContext.try_get()
         if context is not None and context.fake_mode is not None:
             self.shape_env = context.fake_mode.shape_env
         return super().__call__(gm, example_inputs)
 
     def _compile_forward(
-        self, gm: torch.fx.GraphModule, example_inputs: list[Any], description: GraphDescription | None = None
+        self, gm: torch.fx.GraphModule, example_inputs: list[Any], *, compilation: _AOTCompilation
     ) -> Callable:
-        description = description or self.last_description
+        description = compilation.description
         inputs = description.inputs
         if len(inputs) != len(example_inputs):
             # AOTAutograd changed the inputs (e.g., deduplicated aliased arguments): sources are not positional
             inputs = [SourceRef("unknown", None, (), node.name) for node in gm.graph.nodes if node.op == "placeholder"]
         assumptions, ranges = shape_assumptions(description.symbol_names)
-        raise _CaptureComplete(
-            CapturedProgram(
-                gm,
-                list(example_inputs),
-                inputs,
-                description.symbol_names,
-                description.guards,
-                [assumption.relation for assumption in assumptions],
-                ranges,
-                self.last_dynamo_graph,
-                self.options,
-                assumptions=assumptions,
-            )
+        self.program = CapturedProgram(
+            gm,
+            list(example_inputs),
+            inputs,
+            description.symbol_names,
+            description.guards,
+            [assumption.relation for assumption in assumptions],
+            ranges,
+            self.last_dynamo_graph,
+            self.options,
+            assumptions=assumptions,
         )
+        if not self.retain_callable:
+            raise _CaptureComplete(self.program)
+        # Let PyTorch build its output and mutation wrappers for the captured graph.
+        from torch._functorch.aot_autograd import make_boxed_func
+
+        def run(*values):
+            if self.runtime is None:
+                raise _CaptureComplete(self.program)
+            return self.runtime(*values, symbols=self.program.check_call(list(values)))
+
+        return make_boxed_func(run)
 
 
 def capture(
@@ -235,6 +325,7 @@ def capture(
     control_flow: bool = False,
     symbolic_branches: bool = False,
     capture_loops: str = "symbolic",
+    _retain_callable: bool = False,
     **kwargs,
 ) -> CapturedProgram:
     """
@@ -276,6 +367,7 @@ def capture(
     if spec is not None and dynamic is False:
         raise ValueError("dynamic_shapes requires dynamic=True (or None)")
     backend = _CaptureBackend(
+        retain_callable=_retain_callable,
         dynamic_shapes=spec,
         signature=signature,
         extra_decompositions=extra_decompositions,
@@ -288,29 +380,61 @@ def capture(
     )
     compiled = torch.compile(fn, backend=backend, dynamic=dynamic, fullgraph=True)
     if spec is not None:
-        shapes.mark_arguments(signature.bind(*args, **kwargs), spec, static_by_default=spec != shapes.ALL)
-    try:
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        shapes.check_export_dimensions(bound, spec)
+        shapes.mark_arguments(bound, spec, static_by_default=spec != shapes.ALL)
+    def invoke(*call_args, **call_kwargs):
         with (
             torch.no_grad(),
             torch._dynamo.config.patch(specialize_float=specialize_float, **CAPTURE_CONFIG),
             without_conv_backend_guards(),
         ):
-            compiled(*args, **kwargs)
-    except BackendCompilerFailed as ex:
-        if isinstance(ex.inner_exception, _CaptureComplete):
-            program = ex.inner_exception.program
-            program.owner = fn if isinstance(fn, torch.nn.Module) else None
-            program.signature = signature
-            program.global_vars = target.__globals__
-            program.specializations = specializations(backend.shape_env, spec, signature)
-            strict = [s for s in program.specializations if s.strict]
-            if strict:
-                raise _specialization_error(strict) from None
-            return program
-        raise _capture_error(fn, ex, backend, spec, signature) from _without_internal_frames(ex)
+            return compiled(*call_args, **call_kwargs)
+
+    try:
+        invoke(*args, **kwargs)
     except Exception as ex:
-        raise _capture_error(fn, ex, backend, spec, signature) from _without_internal_frames(ex)
-    raise RuntimeError("TorchDynamo did not compile the callable (it may have been skipped); nothing was captured")
+        error = ex.inner_exception if isinstance(ex, BackendCompilerFailed) else ex
+        complete = next((e for e in _exception_chain(error) if isinstance(e, _CaptureComplete)), None)
+        if complete is None:
+            raise _capture_error(fn, ex, backend, spec, signature) from _without_internal_frames(ex)
+        program = complete.program
+    else:
+        raise RuntimeError("TorchDynamo did not compile the callable (it may have been skipped); nothing was captured")
+
+    program.owner = fn if isinstance(fn, torch.nn.Module) else None
+    program.signature = signature
+    program.global_vars = target.__globals__
+    from .convertible import _GUARD_PROJECTIONS, guard_evaluators
+
+    evaluators, _ = guard_evaluators(program, program.owner, "capture")
+    program.guard_checks = [(name, evaluate, evaluate()) for name, evaluate in evaluators.items()]
+    bound = signature.bind(*args, **kwargs)
+    bound.apply_defaults()
+    for guard in program.guards:
+        source = guard.source
+        project = _GUARD_PROJECTIONS.get(guard.kind)
+        if source is not None and source.kind == "argument" and source.root in bound.arguments and project is not None:
+            captured = project(source.evaluate(program.owner, bound.arguments, program.global_vars))
+            program.argument_guards.append((source, project, captured))
+    program.specializations = specializations(backend.shape_env, spec, signature)
+    strict = [s for s in program.specializations if s.strict]
+    if strict:
+        raise _specialization_error(strict) from None
+
+    if _retain_callable:
+        def replay(runtime, *call_args, **call_kwargs):
+            backend.runtime = runtime
+            program.check_call(program.bind(*call_args, **call_kwargs))
+            if spec is not None:
+                bound = signature.bind(*call_args, **call_kwargs)
+                bound.apply_defaults()
+                shapes.mark_arguments(bound, spec, static_by_default=spec != shapes.ALL)
+            return invoke(*call_args, **call_kwargs)
+
+        program.replay = replay
+    return program
 
 
 # ---------------------------------------------------------------------------------------------- tracing heuristics

@@ -93,6 +93,60 @@ def test_plain_function():
 
 
 @pytest.mark.torch
+def test_derived_and_shared_descriptor_symbols():
+    def f(x, y):
+        return x + 1, y - 1
+
+    compiled = dace.ml.compile(f, dace.float32[2 * N, 3], dace.float32[N, 4])
+    assert compiled.sdfg.arrays["x"].shape == (2 * N, 3)
+    assert compiled.sdfg.arrays["y"].shape == (N, 4)
+    for n in (3, 7):
+        x, y = torch.randn(2 * n, 3), torch.randn(n, 4)
+        torch.testing.assert_close(compiled(y=y, x=x), f(x, y))
+    for rows, other in ((7, 4), (8, 3)):
+        with pytest.raises(ValueError, match="layout|infer"):
+            compiled(torch.randn(rows, 3), torch.randn(other, 4))
+
+
+@pytest.mark.torch
+def test_descriptor_result_tree_and_views():
+    def f(x, *, scale=3):
+        y = x * scale
+        return {"pair": [y, y], "view": (x[:, 1:],), "input": x, "constant": 5}
+
+    compiled = dace.ml.compile(f, dace.float32[N, 4])
+    x = torch.randn(6, 4)
+    result = compiled(x=x)
+    torch.testing.assert_close(result, f(x))
+    assert result["pair"][0] is result["pair"][1]
+    assert result["input"] is x
+    result["view"][0].add_(1)
+    torch.testing.assert_close(result["view"][0], x[:, 1:])
+
+
+@pytest.mark.torch
+def test_guarded_descriptor_compile_and_export(tmp_path):
+    def f(x):
+        if x.shape[0] <= 4:
+            return x + 1
+        return x - 1
+
+    desc = dace.float32[N, 3]
+    compiled = dace.ml.compile(f, desc)
+    small, big = torch.ones(3, 3), torch.ones(5, 3)
+    torch.testing.assert_close(compiled(small), f(small))
+    with pytest.raises(ValueError, match="assumes N <= 4"):
+        compiled(big)
+    with pytest.raises(ValueError, match="Cannot export"):
+        compiled.save(tmp_path / "guarded.sdfg")
+    with pytest.raises(ValueError, match="Cannot export"):
+        dace.ml.to_sdfg(f, desc)
+    lazy = dace.ml.compile(f, fullgraph=True)
+    torch.testing.assert_close(lazy(small), f(small))
+    torch.testing.assert_close(lazy(big), f(big))
+
+
+@pytest.mark.torch
 def test_parameters_bound_at_call_time():
     """Changing a parameter after compiling is reflected without recompiling (parameters are bound per call)."""
     torch.manual_seed(3)

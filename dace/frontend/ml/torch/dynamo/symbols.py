@@ -206,7 +206,11 @@ class SymbolTable:
 
     @property
     def symbol_types(self) -> dict[str, dtypes.typeclass]:
-        return {sym.name: sym.dtype for sym in self.symbols.values()}
+        types = {sym.name: sym.dtype for raw, sym in self.symbols.items() if raw not in self.aliases}
+        for expr in self.aliases.values():
+            for sym in sympy.sympify(expr).free_symbols:
+                types[str(sym)] = getattr(sym, "dtype", self.dtype)
+        return types
 
 
 def _drop_unit_max(expr: SymExpr) -> SymExpr:

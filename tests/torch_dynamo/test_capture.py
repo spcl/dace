@@ -75,6 +75,35 @@ def test_capture_guards_and_ranges():
 
 
 @pytest.mark.torch
+def test_derived_dim_contract():
+    def f(x, y):
+        return x + 1, y - 1
+
+    batch = torch.export.Dim("batch", min=3, max=7)
+    spec = {"x": {0: 2 * batch + 1}, "y": {0: batch}}
+    program = capture(f, torch.ones(9, 3), torch.ones(4, 2), dynamic_shapes=spec)
+    run = program.compile("derived_dim")
+    for n in (3, 7):
+        x, y = torch.ones(2 * n + 1, 3), torch.ones(n, 2)
+        torch.testing.assert_close(tuple(run(x, y)), f(x, y))
+    for size, n in ((5, 2), (17, 8), (10, 4), (11, 4)):
+        with pytest.raises(ValueError, match="torch.export.Dim"):
+            run(torch.ones(size, 3), torch.ones(n, 2))
+
+
+@pytest.mark.torch
+def test_captured_scalar_argument_guard():
+    def f(x, negate=False):
+        return -x if negate else x + 1
+
+    x = torch.randn(4, 3)
+    run = capture(f, x).compile("scalar_argument_guard")
+    torch.testing.assert_close(run(x)[0], f(x))
+    with pytest.raises(ValueError, match="negate.*capture guard"):
+        run(x, negate=True)
+
+
+@pytest.mark.torch
 def test_capture_does_not_execute():
     calls = []
 

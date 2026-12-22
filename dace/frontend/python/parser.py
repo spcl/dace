@@ -88,7 +88,7 @@ def _get_locals_and_globals(f):
 
 
 def infer_symbols_from_datadescriptor(
-    sdfg: SDFG, args: dict[str, Any], exclude: set[str] | None = None
+    sdfg: SDFG, args: dict[str, Any], exclude: set[str] | None = None, *, strict: bool = False
 ) -> dict[str, Any]:
     """
     Infers the values of SDFG symbols (not given as arguments) from the shapes
@@ -98,36 +98,53 @@ def infer_symbols_from_datadescriptor(
     :param args: A dictionary mapping from current argument names to their
                  values. This may also include symbols.
     :param exclude: An optional set of symbols to ignore on inference.
+    :param strict: Require integer bindings and check all supplied layout dimensions.
     :return: A dictionary mapping from symbol names that are not in ``args``
              to their inferred values.
     :raise ValueError: If symbol values are ambiguous.
     """
-    exclude = exclude or set()
-    exclude = {symbolic.symbol(s) for s in exclude}
+    return infer_symbols_from_layouts(sdfg.arrays, args, exclude, strict=strict)
+
+
+def infer_symbols_from_layouts(
+    descriptors: dict[str, data.Data], args: dict[str, Any], exclude: set[str] | None = None, *, strict: bool = False
+) -> dict[str, Any]:
+    """Infers symbol bindings from descriptor layouts before or after SDFG construction."""
+    excluded_names = exclude or set()
+    exclude = {symbolic.symbol(s) for s in excluded_names}
     equations = []
     symbols = set()
 
     # Collect equations and symbols from arguments and shapes
     for arg_name, arg_val in args.items():
-        if arg_name in sdfg.arrays:
-            desc = sdfg.arrays[arg_name]
+        if arg_name in descriptors:
+            desc = descriptors[arg_name]
             if not hasattr(arg_val, "shape"):
                 continue
-            symbolic_values = list(desc.shape) + list(desc.strides) + list(desc.offset)
-            given_values = list(arg_val.shape)
+            if strict and len(desc.shape) != len(arg_val.shape):
+                raise ValueError(f"{arg_name}: expected rank {len(desc.shape)}, got {len(arg_val.shape)}")
             given_strides = []
             if hasattr(arg_val, "strides"):
                 # NumPy arrays use bytes in strides
                 factor = getattr(arg_val, "itemsize", 1)
                 given_strides = [s // factor for s in arg_val.strides]
+            if strict and 0 in arg_val.shape:
+                given_strides = []
             given_offset = list(arg_val.offset) if hasattr(arg_val, "offset") else []
-            given_values += given_strides + given_offset
+            dimensions = [
+                *zip(desc.shape, arg_val.shape),
+                *zip(desc.strides, given_strides),
+                *zip(desc.offset, given_offset),
+            ]
 
-            for sym_dim, real_dim in zip(symbolic_values, given_values):
+            for sym_dim, real_dim in dimensions:
                 repldict = {}
                 for sym in symbolic.symlist(sym_dim).values():
                     newsym = symbolic.symbol("__SOLVE_" + str(sym))
-                    if str(sym) in args:
+                    if strict and str(sym) in args:
+                        repldict[sym] = sympy.sympify(args[str(sym)])
+                        continue
+                    if str(sym) in args or str(sym) in excluded_names:
                         exclude.add(newsym)
                     else:
                         symbols.add(newsym)
@@ -145,10 +162,15 @@ def infer_symbols_from_datadescriptor(
                 if repldict:
                     sym_dim = sym_dim.subs(repldict)
 
-                if symbolic.issymbolic(sym_dim - real_dim):
-                    equations.append(sym_dim - real_dim)
+                difference = sym_dim - real_dim
+                if symbolic.issymbolic(difference):
+                    equations.append(difference)
+                elif strict and difference != 0:
+                    raise ValueError(f"{arg_name}: expected layout dimension {sym_dim}, got {real_dim}")
 
     if len(symbols) == 0:
+        if strict and any(sympy.simplify(expr) != 0 for expr in equations):
+            raise ValueError("Supplied bindings do not satisfy the descriptor layouts.")
         return {}
 
     # Solve for all at once
@@ -159,8 +181,13 @@ def infer_symbols_from_datadescriptor(
         raise ValueError("Cannot infer values for symbols in inference.")
 
     result = results[0]
-    if not result:
+    if not result or (strict and symbols - result.keys()):
         raise ValueError("Cannot infer values for symbols in inference.")
+    if strict and (
+        any(value.is_integer is False for value in result.values())
+        or any(sympy.simplify(expr.subs(result, simultaneous=True)) != 0 for expr in equations)
+    ):
+        raise ValueError("Inferred bindings do not satisfy the integer descriptor layouts.")
 
     # Remove __SOLVE_ prefix
     return {str(k)[8:]: v for k, v in result.items()}

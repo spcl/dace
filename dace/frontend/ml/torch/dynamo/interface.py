@@ -25,7 +25,6 @@ def compile(
     simplify: bool = True,
     auto_optimize: bool = False,
     fuse_activations: bool = False,
-    onnx_fallback: bool = True,
     extra_decompositions=None,
     native_ops=None,
     save_sdfg: str | None = None,
@@ -84,7 +83,6 @@ def compile(
     :param auto_optimize: Whether to apply DaCe auto-optimization before compiling (lazy route).
     :param fuse_activations: Fuse inference convolution/batch-normalization pairs and fold their ReLU maps into
                              library nodes, using vendor fusion APIs where supported (off by default).
-    :param onnx_fallback: Whether to use ``dace.libraries.onnx`` expansions for operators without a native lowering.
     :param extra_decompositions: Additional ATen operators to decompose before lowering.
     :param native_ops: ATen operators that must not be decomposed.
     :param save_sdfg: If set, directory in which generated SDFGs are saved (lazy route).
@@ -102,6 +100,8 @@ def compile(
     :param torch_compile_kwargs: Additional keyword arguments for ``torch.compile`` (lazy route).
     :return: The compiled callable, or a :class:`.export.CompiledModule` on the ahead-of-time route.
     """
+    if "onnx_fallback" in torch_compile_kwargs:
+        raise TypeError("onnx_fallback was removed from the PyTorch frontend")
     if descriptors:
         if model is None:
             raise TypeError("dace.ml.compile needs a model when descriptor arguments are given")
@@ -123,7 +123,6 @@ def compile(
         simplify=simplify,
         auto_optimize=auto_optimize,
         fuse_activations=fuse_activations,
-        onnx_fallback=onnx_fallback,
         extra_decompositions=extra_decompositions,
         native_ops=native_ops,
         save_sdfg=save_sdfg,

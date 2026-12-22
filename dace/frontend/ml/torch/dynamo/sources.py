@@ -106,6 +106,7 @@ class ShapeAssumption:
     #: Where the assumption was made: the model's line of code and the torch function that evaluated the relation, as
     #: Dynamo records them (e.g., ``"return F.conv2d(  # nn/modules/conv.py:560 in _conv_forward (...)"``)
     origin: str = ""
+    torch_relation: sympy.Basic | None = None
 
     def __str__(self) -> str:
         return f"{self.relation} (from {self.origin})" if self.origin else str(self.relation)
@@ -265,7 +266,7 @@ def shape_assumptions(symbol_names: dict[str, str]) -> tuple[list[ShapeAssumptio
         except UnsupportedSymbolicExpression:
             relation = str(expr)
         sloc = getattr(guard, "sloc", None)
-        assumptions.append(ShapeAssumption(relation, str(sloc) if sloc is not None else ""))
+        assumptions.append(ShapeAssumption(relation, str(sloc) if sloc is not None else "", expr))
     ranges = {}
     for sym, value_range in shape_env.var_to_range.items():
         if sym in shape_env.replacements:
@@ -335,7 +336,7 @@ def symbol_names_for_graph(
         if grapharg is None or grapharg.source is None:
             continue
         ref = resolver.resolve(grapharg.source)
-        if ref.kind != "argument":
+        if ref.kind not in ("argument", "size"):
             continue
         entry = shapes.spec_for_argument(spec, ref.root)
         for key in ref.path:
@@ -343,7 +344,12 @@ def symbol_names_for_graph(
         if entry is None:
             continue
         value = node.meta.get("example_value")
-        if isinstance(value, torch.Tensor):
+        if ref.kind == "size":
+            ds = shapes.dim_spec(entry, ref.dim)
+            sym = _bare_symbol(value)
+            if ds is not None and sym is not None:
+                assign(sym.name, ds.name or _default_name(ref.root, ref.path, ref.dim))
+        elif isinstance(value, torch.Tensor):
             for i, ds in enumerate(shapes.dim_specs(entry, value.dim())):
                 sym = _bare_symbol(value.shape[i])
                 if ds is None or sym is None:

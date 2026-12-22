@@ -68,7 +68,7 @@ def test_gpu_clipped_pooling_windows():
             F.avg_pool3d(x, 3, stride=2, padding=1, ceil_mode=True, count_include_pad=False),
         )
 
-    backend = DaceBackend(sdfg_name="gpu_clipped_pooling_windows", onnx_fallback=False)
+    backend = DaceBackend(sdfg_name="gpu_clipped_pooling_windows")
     compiled = torch.compile(f, backend=backend, dynamic=False, fullgraph=True)
     torch.manual_seed(10)
     x = torch.randn(2, 3, 6, 7, 8, device="cuda")
@@ -156,7 +156,7 @@ def test_cnn_training_step():
             torch.testing.assert_close(p.grad, p_ref.grad, rtol=1e-3, atol=1e-4, msg=name)
         model.zero_grad()
         reference.zero_grad()
-    assert backend.compile_count == 1
+    assert backend.compile_count == 2
     assert _nodes(backend.last_sdfg, ConvolutionBackward)
     assert _nodes(backend.last_sdfg, MaxPoolWithIndicesBackward)
     _no_padding(backend.last_sdfg)

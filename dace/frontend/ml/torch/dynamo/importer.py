@@ -17,8 +17,9 @@ from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.fx.node import map_arg
 
-from dace import dtypes
+from dace import data, dtypes
 from dace import symbolic as dsym
+from dace.frontend.python.parser import infer_symbols_from_layouts
 from dace.libraries.comm import schedule as comm_schedule
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG
@@ -106,6 +107,7 @@ class GraphImporter:
         symbol_names: dict[str, str] | None = None,
         input_names: Sequence[str | None] | None = None,
         return_arrays: bool = False,
+        input_descriptors: dict[int, Any] | None = None,
     ) -> ImportResult:
         """
         Lowers an ATen graph into a schedule tree and converts it to an SDFG.
@@ -119,11 +121,14 @@ class GraphImporter:
         :param return_arrays: Write every output into its own ``__return`` (one output) or ``__return_<i>`` container,
                               the convention for SDFGs called from a ``@dace.program``. Symbolic and constant outputs
                               become rank-0 containers.
+        :param input_descriptors: User layouts and scalar symbols indexed by FX placeholder position.
         """
         from . import ops  # Deferred: the lowerings import this module
 
         symtab = SymbolTable(names=symbol_names, shape_env=shape_env_of(example_inputs))
         storage = _storage_for(example_inputs)
+        if input_descriptors:
+            self._bind_descriptor_symbols(symtab, gm, example_inputs, input_names, input_descriptors)
         ctx = LoweringContext(name, symtab, self.options, importer=self, storage=storage)
         self.gm = gm
 
@@ -148,6 +153,22 @@ class GraphImporter:
         )
         sdfg = self._to_sdfg(stree, ctx)
         return ImportResult(sdfg, stree, inputs, outputs, dict(symtab.symbols), dict(ctx.communicators))
+
+    def _bind_descriptor_symbols(self, symtab, gm, example_inputs, input_names, descriptors):
+        ctx = LoweringContext(gm.__class__.__name__, symtab, self.options)
+        inputs = self._bind_placeholders(ctx, gm, example_inputs, input_names)
+        layouts = {}
+        bindings = {}
+        for spec in inputs:
+            desc = descriptors.get(spec.position)
+            if spec.kind == "tensor" and isinstance(desc, data.Array):
+                layouts[spec.name] = desc
+            elif spec.kind == "sym" and isinstance(desc, dsym.symbol):
+                bindings[spec.name] = desc
+        bindings.update(infer_symbols_from_layouts(ctx.containers, layouts, strict=True))
+        for raw, symbol in symtab.symbols.items():
+            if symbol.name in bindings:
+                symtab.aliases[raw] = bindings[symbol.name]
 
     def import_joint(
         self,
@@ -418,10 +439,6 @@ class GraphImporter:
 
         target = node.target
         fn = ops.lookup(target)
-        if fn is None and getattr(self.options, "onnx_fallback", True):
-            from .ops import onnx_fallback
-
-            fn = onnx_fallback.lookup(target)
         if fn is None and isinstance(target, torch._ops.OpOverload):
             fn = ops.generic.lower_aten_op  # A library node; whether DaCe implements it is decided at expansion
         if fn is None:
@@ -451,7 +468,7 @@ class GraphImporter:
                     specs.append(OutputSpec("input", position=input_positions[v.name]))
                     continue
                 if v.is_view or v.source is not None or v.name in already_returned:
-                    strides = dense_strides(v.tstrides, v.tshape)
+                    strides = dense_strides(v.tstrides)
                     out = ctx.add_array(f"out_{i}", v.tshape, v.torch_dtype, strides, transient=False, device=v.device)
                     ctx.emit_copy(v, out)
                     v = finals[-1] = out
@@ -490,7 +507,7 @@ class GraphImporter:
         for i, v in enumerate(values):
             name = "__return" if len(values) == 1 else f"__return_{i}"
             if isinstance(v, TensorValue):
-                strides = dense_strides(v.tstrides, v.tshape)
+                strides = dense_strides(v.tstrides)
                 out = ctx.add_array(
                     name, v.tshape, v.torch_dtype, strides, transient=False, device=v.device, exact_name=True
                 )

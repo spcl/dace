@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Training through torch.compile: AOTAutograd's training graphs are compiled with DaCe, either jointly (one SDFG with a
-forward and a backward phase, the default) or as separate forward and backward SDFGs.
+forward and a backward phase) or as separate forward and backward SDFGs.
 """
 
 import pytest
@@ -22,6 +22,22 @@ def backend(request):
 def _compiles(backend):
     """SDFGs compiled for one training graph."""
     return 1 if backend.options.joint else 2
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_static_specializations_backward_order(backend, order):
+    compiled = torch.compile(torch.sin, backend=backend, dynamic=False, fullgraph=True)
+    inputs = [torch.randn(n, 4, requires_grad=True) for n in (3, 5)]
+    outputs = [compiled(x) for x in inputs]
+    assert backend.compile_count == 2
+    for index in order:
+        x, output = inputs[index], outputs[index]
+        tangent = torch.randn_like(output)
+        torch.testing.assert_close(output, x.sin())
+        output.backward(tangent)
+        torch.testing.assert_close(x.grad, x.detach().cos() * tangent)
+    assert backend.compile_count == 2 * _compiles(backend)
 
 
 def _check_gradients(backend, make_model, make_input, sizes):

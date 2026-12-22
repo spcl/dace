@@ -20,9 +20,9 @@ from dace.sdfg import SDFG
 
 from . import distributed
 from .backend import select_implementations
-from .capture import CapturedProgram, capture
+from .capture import CapturedProgram
 from .context import RANDOM_SEED_SYMBOL, sanitize_name
-from .convertible import example_arguments
+from .convertible import capture_descriptors
 from .runtime import CompiledGraph
 
 _SUPPORTED_INPUTS = ("argument", "parameter", "buffer", "attribute", "global", "size", "stride", "storage_offset")
@@ -70,18 +70,13 @@ def _capture_from_descriptors(
     target = model.forward if isinstance(model, torch.nn.Module) else model
     signature = inspect.signature(target)
     bound = signature.bind(*args, **kwargs)
-    examples, derived_spec = example_arguments(bound.arguments)
-    bound.arguments.update(examples)
-    spec = dynamic_shapes if dynamic_shapes is not None else derived_spec
-    return capture(
+    return capture_descriptors(
         model,
-        *bound.args,
-        dynamic_shapes=spec,
-        specialize_float=True,
+        bound,
+        dynamic_shapes=dynamic_shapes,
         simplify=simplify,
         fuse_activations=fuse_activations,
         **capture_options,
-        **bound.kwargs,
     )
 
 
@@ -150,6 +145,7 @@ def to_sdfg(
         capture_loops=capture_loops,
     )
     _check_inputs(program, model)
+    program.require_exportable()
     sdfg = program.import_graph(name or _default_name(model), return_arrays=True).sdfg
     _specialize_random_seed(sdfg, random_seed)
     select_implementations(sdfg)
@@ -194,14 +190,11 @@ class CompiledModule:
 
     def save(self, path: str) -> None:
         """Saves the SDFG to ``path`` (``.sdfg`` or ``.sdfgz`` by extension)."""
+        self._program.require_exportable()
         self.sdfg.save(path)
 
-    def __call__(self, *tensors) -> Any:
-        with torch.no_grad():
-            outputs: list[Any] = self._runtime(*self._program.bind(*tensors))
-        if len(outputs) == 1:
-            return outputs[0]
-        return tuple(outputs)
+    def __call__(self, *args, **kwargs) -> Any:
+        return self._program.replay(self._runtime, *args, **kwargs)
 
 
 def compile(
@@ -237,6 +230,7 @@ def compile(
         control_flow=control_flow,
         symbolic_branches=symbolic_branches,
         capture_loops=capture_loops,
+        _retain_callable=True,
     )
     _check_inputs(program, model)
     return CompiledModule(program, name or _default_name(model), random_seed)

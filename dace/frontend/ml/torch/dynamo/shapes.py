@@ -30,6 +30,7 @@ messages. Integer arguments are not affected (they stay symbolic with ``dynamic=
 import dataclasses
 import inspect
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -89,7 +90,7 @@ def parse_dim(entry: Any) -> DimSpec | None:
             return None
         # Derived dims (e.g. 2*batch) have a root but no name of their own: keep them anonymous
         if _is_derived_dim(entry):
-            return DimSpec()
+            return DimSpec(min=entry.min, max=entry.max if entry.max < 2**62 else None)
         mn = getattr(entry, "min", None)
         mx = getattr(entry, "max", None)
         # torch uses 0/2 and sys.maxsize-like sentinels for unbounded dims; pass only explicit bounds
@@ -178,11 +179,56 @@ def dim_spec(spec: Any, index: int) -> DimSpec | None:
         return None
     if spec == ALL:
         return DimSpec(strict=False)
+    return parse_dim(_dimension_entry(spec, index))
+
+
+def _dimension_entry(spec: Any, index: int) -> Any:
     if isinstance(spec, dict):
-        return parse_dim(spec.get(index))
+        return spec.get(index)
     if isinstance(spec, (list, tuple)):
-        return parse_dim(spec[index]) if 0 <= index < len(spec) else None
+        return spec[index] if 0 <= index < len(spec) else None
     return None
+
+
+def check_export_dimensions(bound: inspect.BoundArguments, spec: Any) -> None:
+    """Checks the shared roots and affine dimensions declared with torch.export.Dim."""
+    from dace import symbol
+    from dace.frontend.python.parser import infer_symbols_from_layouts
+
+    layouts, actual, bounds = {}, {}, {}
+
+    def collect(value, entry, name):
+        if entry is None or entry == ALL:
+            return
+        if isinstance(value, torch.Tensor):
+            for axis, size in enumerate(value.shape):
+                dim = _dimension_entry(entry, axis)
+                if not _is_export_dim(dim) or _is_static_dim(dim):
+                    continue
+                root = dim.root if _is_derived_dim(dim) else dim
+                root_symbol = symbol(root.__name__)
+                extent = dim.fn(root_symbol) if root is not dim else root_symbol
+                key = f"{name}.shape[{axis}]"
+                layouts[key] = SimpleNamespace(shape=(extent,), strides=(), offset=())
+                actual[key] = SimpleNamespace(shape=(size,))
+                bounds.setdefault(root.__name__, set()).add((root.min, root.max))
+        elif isinstance(value, (list, tuple, dict)):
+            items = value.items() if isinstance(value, dict) else enumerate(value)
+            for key, child in items:
+                collect(child, spec_at(entry, key), f"{name}[{key!r}]")
+
+    for name, value in bound.arguments.items():
+        collect(value, spec_for_argument(spec, name), name)
+    if not layouts:
+        return
+    try:
+        bindings = infer_symbols_from_layouts(layouts, actual, strict=True)
+    except ValueError as ex:
+        raise ValueError(f"Input sizes violate torch.export.Dim relationships for {', '.join(layouts)}") from ex
+    for name, ranges in bounds.items():
+        for lower, upper in ranges:
+            if not lower <= bindings[name] <= upper:
+                raise ValueError(f"Input sizes violate torch.export.Dim {name} in [{lower}, {upper}]")
 
 
 # ---------------------------------------------------------------------------------------------- marking arguments
@@ -239,6 +285,7 @@ def install_marking(compiled: Callable, original: Callable, spec: Any) -> Callab
             bound = signature.bind(*args, **kwargs)
         except TypeError:
             return
+        check_export_dimensions(bound, spec)
         mark_arguments(bound, spec)
 
     if isinstance(compiled, torch.nn.Module):

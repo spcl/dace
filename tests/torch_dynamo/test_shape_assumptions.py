@@ -94,11 +94,11 @@ def test_real_assumption_is_reported_with_origin_and_range():
         return model(x)
 
     x = np.random.rand(3, 3).astype(np.float32)
-    with pytest.warns(UserWarning, match="assumes N <= 4") as record:
-        np.testing.assert_allclose(prog(x), x + 1)
-    (message,) = [str(w.message) for w in record if "assumes" in str(w.message)]
+    with pytest.raises(ValueError, match="assumes N <= 4") as error:
+        prog(x)
+    message = str(error.value)
     assert "if x.shape[0] > 4" in message and "in forward" in message, message
-    assert "N to [2, 4]" in message, message
+    assert "N in [2, 4]" in message, message
     program = convertible.as_sdfg_convertible(model).program
     (assumption,) = _assumptions_on(program, "N")
     assert str(assumption.relation) == "N <= 4" and "forward" in assumption.origin

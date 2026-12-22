@@ -288,7 +288,9 @@ class LoweringContext:
         are expressed relative to it. Only pass ``contiguous=True`` for containers no FX view can refer to.
         """
         tshape = self.symtab.shape(val.shape)
-        tstrides = None if contiguous else dense_strides(self.symtab.strides(val.stride()), tshape)
+        tstrides = None if contiguous else self.symtab.strides(val.stride())
+        if transient and tstrides is not None:
+            tstrides = dense_strides(tstrides)
         return self.add_array(prefix, tshape, val.dtype, tstrides, transient=transient, device=val.device, **kwargs)
 
     def add_view(
@@ -458,7 +460,9 @@ class LoweringContext:
             schedule=dtypes.ScheduleType.Sequential,
         )
         outer = nodes.Map(
-            name + "_map", list(outer_params), subsets.Range(list(outer_ranges)),
+            name + "_map",
+            list(outer_params),
+            subsets.Range(list(outer_ranges)),
             schedule=self._map_schedule(inputs, outputs),
         )
         inner_scope = tn.MapScope(
@@ -471,7 +475,8 @@ class LoweringContext:
         # while the frontend still knows the tensor devices, rather than waiting for code generation to infer it.
         if any(
             self.containers[m.data].storage == dtypes.StorageType.GPU_Global
-            for m in list(inputs.values()) + list(outputs.values()) if m.data in self.containers
+            for m in list(inputs.values()) + list(outputs.values())
+            if m.data in self.containers
         ):
             return dtypes.ScheduleType.GPU_Device
         return dtypes.ScheduleType.Default
@@ -495,7 +500,7 @@ def contiguous_strides(shape: Sequence[SymExpr]) -> tuple[SymExpr, ...]:
     return tuple(reversed(strides))
 
 
-def dense_strides(tstrides: Sequence[SymExpr], tshape: Sequence[SymExpr]) -> tuple[SymExpr, ...] | None:
+def dense_strides(tstrides: Sequence[SymExpr]) -> tuple[SymExpr, ...] | None:
     """
     Returns ``tstrides`` if they describe a dense (non-overlapping) layout usable for a freshly allocated container,
     otherwise ``None`` (meaning: use a contiguous layout). Broadcast (stride 0) layouts are not dense.

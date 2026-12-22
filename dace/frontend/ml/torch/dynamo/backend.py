@@ -1,7 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """The ``dace`` TorchDynamo backend."""
 
-import collections
 import contextlib
 import dataclasses
 import functools
@@ -45,7 +44,6 @@ class DaceBackendOptions:
     #: (:class:`dace.libraries.ml.FuseConvolutionActivation`); off by default until measured broadly
     fuse_activations: bool = False
     auto_optimize: bool = False  #: Run ``dace.transformation.auto.auto_optimize`` before compiling
-    onnx_fallback: bool = True  #: Fall back to ``dace.libraries.onnx`` expansions for unsupported operators
     extra_decompositions: Iterable | None = None  #: Additional operators to decompose
     native_ops: Iterable | None = None  #: Operators to keep intact (user-provided lowerings)
     save_sdfg: str | None = None  #: Directory to save generated SDFGs into (for debugging)
@@ -57,7 +55,7 @@ class DaceBackendOptions:
     signature: Any = None  #: ``inspect.Signature`` of the compiled callable (for mapping arguments to symbols)
     #: Compile each training graph into one SDFG with a forward and a backward phase (see :mod:`.joint`), instead
     #: of one SDFG per partitioned graph
-    joint: bool = True
+    joint: bool = False
     #: AOTAutograd partition function that picks the values the forward saves for the backward (defaults to
     #: ``default_partition``, which saves instead of recomputing)
     partitioner: Callable | None = None
@@ -81,6 +79,13 @@ class DaceBackendOptions:
     capture_loops: str = "symbolic"
 
 
+@dataclasses.dataclass
+class _AOTCompilation:
+    description: GraphDescription
+    joint_plan: jt.JointPlan | None = None
+    backward: CompiledGraph | None = None
+
+
 class DaceBackend:
     """
     A TorchDynamo backend that lowers ATen graphs to DaCe.
@@ -92,7 +97,7 @@ class DaceBackend:
     def __init__(self, **options):
         self.options = DaceBackendOptions(**options)
         # Configuration defaults for options not given explicitly
-        for key in ("simplify", "onnx_fallback"):
+        for key in ("simplify",):
             if key not in options:
                 try:
                     setattr(self.options, key, Config.get_bool("frontend", "torch_dynamo", key))
@@ -112,10 +117,6 @@ class DaceBackend:
         #: Sources, symbol names, and guards of the most recent Dynamo-level graph
         self.last_description: GraphDescription | None = None
         self.last_dynamo_graph: torch.fx.GraphModule | None = None  #: The most recent Dynamo-level graph
-        #: Joint plans by forward graph code, recorded by the partitioner until the forward graph is compiled
-        self._joint_plans: dict[str, collections.deque[jt.JointPlan]] = collections.defaultdict(collections.deque)
-        #: Backward phases of compiled joint SDFGs by backward graph code, until AOTAutograd asks for them
-        self._joint_backward: dict[str, collections.deque[CompiledGraph]] = collections.defaultdict(collections.deque)
 
     @property
     def symbol_names(self) -> dict[str, str]:
@@ -143,10 +144,11 @@ class DaceBackend:
             return self._compile_with_dace_autodiff(gm, example_inputs, description)
         # AOTAutograd may compile the backward graph lazily (on the first backward call), after other graphs.
         # Attention is traced with the math kernel, so that its backward consists of operators the frontend lowers.
+        compilation = _AOTCompilation(description)
         compiler = aot_autograd(
-            fw_compiler=functools.partial(self._compile_forward, description=description),
-            bw_compiler=functools.partial(self._compile_backward, description=description),
-            partition_fn=self._partition,
+            fw_compiler=functools.partial(self._compile_forward, compilation=compilation),
+            bw_compiler=functools.partial(self._compile_backward, compilation=compilation),
+            partition_fn=functools.partial(self._partition, compilation=compilation),
             decompositions=self.decomposition_table,
         )
         preservation = contextlib.nullcontext() if _requires_gradients(example_inputs) else preserve_native_upsampling()
@@ -163,7 +165,7 @@ class DaceBackend:
         return name if n == 0 else f"{name}_{n}"
 
     def _partition(
-        self, joint: torch.fx.GraphModule, joint_inputs: Any, **kwargs
+        self, joint: torch.fx.GraphModule, joint_inputs: Any, *, compilation: _AOTCompilation, **kwargs
     ) -> tuple[torch.fx.GraphModule, torch.fx.GraphModule]:
         """AOTAutograd's partition function: partitions the joint graph and records it for joint compilation."""
         forward, backward = (self.options.partitioner or default_partition)(joint, joint_inputs, **kwargs)
@@ -175,36 +177,39 @@ class DaceBackend:
                     "backward graphs separately"
                 )
             else:
-                self._joint_plans[forward.code].append(plan)
+                compilation.joint_plan = plan
         return forward, backward
 
     def _compile_forward(
-        self, gm: torch.fx.GraphModule, example_inputs: list[Any], description: GraphDescription | None = None
+        self, gm: torch.fx.GraphModule, example_inputs: list[Any], *, compilation: _AOTCompilation
     ) -> Callable:
-        description = description or self.last_description
+        description = compilation.description
         input_names = description.input_names() if len(description.inputs) == len(example_inputs) else None
-        plans = self._joint_plans.get(gm.code)
-        if plans:
+        plan = compilation.joint_plan
+        compilation.joint_plan = None
+        if plan is not None:
             try:
-                return self._compile_joint(plans.popleft(), self._graph_name(gm), description.symbol_names, input_names)
+                forward, compilation.backward = self._compile_joint(
+                    plan, self._graph_name(gm), description.symbol_names, input_names
+                )
+                return forward
             except UnsupportedOpError as ex:
                 warnings.warn(f"Compiling the forward and backward graphs separately: {ex}")
         return self._compile_graph(gm, example_inputs, self._graph_name(gm), description.symbol_names, input_names)
 
     def _compile_backward(
-        self, gm: torch.fx.GraphModule, example_inputs: list[Any], description: GraphDescription | None = None
+        self, gm: torch.fx.GraphModule, example_inputs: list[Any], *, compilation: _AOTCompilation
     ) -> Callable:
-        compiled = self._joint_backward.get(gm.code)
-        if compiled:  # The backward phase of a joint SDFG
-            return compiled.popleft()
+        if compilation.backward is not None:
+            return compilation.backward
         # The inputs of a backward graph are saved values and output gradients, which have no user-facing names
-        description = description or self.last_description
+        description = compilation.description
         return self._compile_graph(gm, example_inputs, self._graph_name(gm, "backward"), description.symbol_names, None)
 
     def _compile_joint(
         self, plan: jt.JointPlan, name: str, symbol_names: dict[str, str], input_names: list[str | None] | None
-    ) -> Callable:
-        """Compiles a training graph into one SDFG; returns its forward phase and keeps its backward phase."""
+    ) -> tuple[CompiledGraph, CompiledGraph]:
+        """Compiles a training graph into one SDFG and returns both phases."""
         if self.options.print_ops:
             _print_op_histogram(plan.joint)
         result = GraphImporter(self.options).import_joint(plan, name, symbol_names, input_names)
@@ -217,14 +222,14 @@ class DaceBackend:
             _phase_arguments(result.sdfg, result.backward, result.forward),
             result.communicators,
         )
-        self._joint_backward[plan.backward.code].append(backward)
-        return CompiledGraph(
+        forward = CompiledGraph(
             csdfg,
             result.forward.inputs,
             result.forward.outputs,
             _phase_arguments(result.sdfg, result.forward, result.backward),
             result.communicators,
         )
+        return forward, backward
 
     def _compile_graph(
         self,

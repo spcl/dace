@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Runtime wrapper: calls a compiled SDFG with torch tensors and SymInt arguments supplied by AOTAutograd."""
 
+from threading import Lock
+from types import SimpleNamespace
 from typing import Any
 
 import sympy
@@ -8,6 +10,7 @@ import torch
 
 from dace import symbolic
 from dace.codegen.compiled_sdfg import CompiledSDFG
+from dace.frontend.python.parser import infer_symbols_from_datadescriptor
 
 from . import distributed
 from .context import RANDOM_SEED_SYMBOL
@@ -60,8 +63,12 @@ class CompiledGraph:
         self.name = csdfg.sdfg.name
         #: Whether the program has random operators, which draw a fresh seed from torch's generator on every call
         self.random = RANDOM_SEED_SYMBOL in csdfg.sdfg.arglist()
+        provided = self.fixed_arguments.keys() | {spec.name for spec in inputs if spec.kind == "sym"}
+        self.inferred_symbols = (csdfg.sdfg.free_symbols - provided) - {RANDOM_SEED_SYMBOL}
+        self._lock = Lock()
+        self._completion = None
 
-    def __call__(self, *args) -> list[Any]:
+    def __call__(self, *args, symbols: dict[str, int] | None = None) -> list[Any]:
         if len(args) == 1 and isinstance(args[0], list):  # Boxed: graph inputs are tensors and numbers, never lists
             inputs = args[0]
             args = tuple(inputs)
@@ -71,7 +78,7 @@ class CompiledGraph:
             kwargs[RANDOM_SEED_SYMBOL] = int(torch.randint(0, 2**31 - 1, (), dtype=torch.int64))
         for name, (group, implementation) in self.communicators.items():
             kwargs[name] = distributed.communicator(group, implementation)
-        symvals: dict[str, int] = {}
+        symvals = dict(symbols or {})
         for spec in self.inputs:
             if spec.kind == "sym":
                 symvals[spec.name] = int(args[spec.position])
@@ -82,6 +89,16 @@ class CompiledGraph:
                 if t.dim() == 0:
                     t = t.reshape(1)  # rank-0 tensors are shape-(1,) containers in the SDFG
                 kwargs[spec.name] = t
+        if self.inferred_symbols - symvals.keys():
+            layouts = {
+                spec.name: SimpleNamespace(shape=tuple(kwargs[spec.name].shape), strides=kwargs[spec.name].stride())
+                for spec in self.inputs
+                if spec.kind == "tensor"
+            }
+            inferred = infer_symbols_from_datadescriptor(self.csdfg.sdfg, {**layouts, **symvals}, strict=True)
+            symvals.update({name: int(value) for name, value in inferred.items()})
+            if missing := self.inferred_symbols - symvals.keys():
+                raise ValueError(f"No runtime binding for {', '.join(sorted(missing))}")
 
         results: list[Any] = []
         scalars: list[Any] = []  #: (index, buffer) of outputs only known after the call
@@ -112,8 +129,18 @@ class CompiledGraph:
             else:
                 results.append(None)
 
-        kwargs.update(symvals)
-        self.csdfg(**kwargs)
+        kwargs.update({name: value for name, value in symvals.items() if name in self.csdfg.sdfg.symbols})
+        device = next((t.device for t in kwargs.values() if isinstance(t, torch.Tensor) and t.is_cuda), None)
+        with self._lock:
+            if device is None:
+                self.csdfg(**kwargs)
+            else:
+                with torch.cuda.device(device):
+                    stream = torch.cuda.current_stream(device)
+                    if self._completion is not None:
+                        stream.wait_event(self._completion)
+                    self.csdfg.call_with_stream(stream.cuda_stream, **kwargs)
+                    self._completion = stream.record_event(self._completion)
         for index, buf in scalars:
             results[index] = buf.item()
         return results

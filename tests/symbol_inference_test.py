@@ -1,7 +1,9 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 import numpy as np
+import pytest
 
 import dace
+from dace.frontend.python.parser import infer_symbols_from_datadescriptor
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -51,6 +53,28 @@ def test_symbol_inference_joint():
     symbol_inference_joint(A, B)
     assert np.allclose(A, np.full_like(A, real_N))
     assert np.allclose(B, np.full_like(B, real_M))
+
+
+@pytest.mark.parametrize("extent,other,expected", [(0, 0, 0), (2, 1, 1), (8, 4, 4), (7, 3, None), (8, 3, None)])
+def test_strict_descriptor_bindings(extent, other, expected):
+    graph = dace.SDFG("descriptor_bindings")
+    graph.add_array("a", [2 * N], dace.float32)
+    graph.add_array("b", [N], dace.float32)
+    args = {"a": np.empty(extent, np.float32), "b": np.empty(other, np.float32)}
+    if expected is None:
+        with pytest.raises(ValueError, match="layout|infer"):
+            infer_symbols_from_datadescriptor(graph, args, strict=True)
+    else:
+        assert infer_symbols_from_datadescriptor(graph, args, strict=True) == {"N": expected}
+
+
+def test_strict_descriptor_bindings_require_all_symbols():
+    graph = dace.SDFG("descriptor_bindings_ambiguous")
+    graph.add_array("a", [N + M], dace.float32)
+    args = {"a": np.empty(5, np.float32)}
+    with pytest.raises(ValueError, match="infer"):
+        infer_symbols_from_datadescriptor(graph, args, strict=True)
+    assert infer_symbols_from_datadescriptor(graph, {**args, "M": 2}, strict=True) == {"N": 3}
 
 
 def test_dynamic_range_bound_types_the_map_parameter():

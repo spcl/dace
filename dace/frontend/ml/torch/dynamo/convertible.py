@@ -15,7 +15,6 @@ call site and nested as an SDFG:
 
 import inspect
 import itertools
-import warnings
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any
@@ -123,10 +122,7 @@ class ModuleConvertible(SDFGConvertible):
         return dict(self._guards)
 
     def __sdfg__(self, *args, **kwargs) -> SDFG:
-        bound = self.signature.bind(*args, **kwargs)
-        examples, spec = example_arguments(bound.arguments)
-        bound.arguments.update(examples)
-        program = capture(self.module, *bound.args, dynamic_shapes=spec, specialize_float=True, **bound.kwargs)
+        program = capture_descriptors(self.module, self.signature.bind(*args, **kwargs))
 
         for ref in program.inputs:
             if ref.kind not in _SUPPORTED_INPUTS:
@@ -149,8 +145,8 @@ class ModuleConvertible(SDFGConvertible):
                 self._closure[spec.name] = _source_evaluator(ref, _identity, self.module, program.global_vars)
 
         self._guards, self.unchecked_guards = guard_evaluators(program, self.module, f"__torch_{id(self.module):x}")
-        _warn_on_symbolic_assumptions(program, type(self.module).__name__)
         self.program = program
+        program.require_exportable()
         self._resolve_random_seed(result.sdfg)
         return result.sdfg
 
@@ -202,6 +198,19 @@ def _state_getter(module: torch.nn.Module, qualname: str) -> Callable[[], torch.
 
 
 # ---------------------------------------------------------------------------------------------- example arguments
+def capture_descriptors(model, bound: inspect.BoundArguments, dynamic_shapes=None, **options) -> CapturedProgram:
+    from torch.fx.experimental import _config
+
+    descriptors = dict(bound.arguments)
+    examples, derived_spec = example_arguments(descriptors)
+    bound.arguments.update(examples)
+    spec = derived_spec if dynamic_shapes is None else dynamic_shapes
+    with _config.patch(use_duck_shape=False):
+        program = capture(model, *bound.args, dynamic_shapes=spec, specialize_float=True, **options, **bound.kwargs)
+    program.set_descriptors(descriptors)
+    return program
+
+
 def example_arguments(arguments: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """
     Creates example values for capturing from the arguments of a call site in a ``@dace.program``, which are data
@@ -339,40 +348,3 @@ def _source_evaluator(
             return ("<unavailable>", type(ex).__name__)  # A changed structure invalidates the cache entry, too
 
     return evaluate
-
-
-def _warn_on_symbolic_assumptions(program: CapturedProgram, what: str) -> None:
-    """
-    Warns if Dynamo specialized the graph on relations between the user's symbolic sizes, naming the model line and
-    torch function that introduced each relation and the value range it leaves to the symbols.
-    """
-    user_symbols = set(program.symbol_names.values())
-    for assumption in program.assumptions:
-        relation = assumption.relation
-        if not isinstance(relation, sympy.Basic):
-            continue
-        involved = sorted(free_symbol_names(relation) & user_symbols)
-        if not involved:
-            continue
-        message = f"{what}: the captured graph assumes {relation}"
-        if assumption.origin:
-            message += f", introduced by {assumption.origin}"
-        narrowed = [_range_text(name, *program.symbol_ranges[name]) for name in involved if _narrowed(program, name)]
-        if narrowed:
-            message += f"; it restricts {', '.join(narrowed)}"
-        warnings.warn(message + "; results are only valid when the assumption holds")
-
-
-#: Dynamo's default value range of a symbolic size: sizes 0 and 1 are specialized, so a symbol stands for 2 and more
-_DEFAULT_LOWER_BOUND = 2
-
-
-def _narrowed(program: CapturedProgram, name: str) -> bool:
-    lower, upper = program.symbol_ranges.get(name, (None, None))
-    return upper is not None or (lower is not None and lower > _DEFAULT_LOWER_BOUND)
-
-
-def _range_text(name: str, lower: Any, upper: Any) -> str:
-    if upper is None:
-        return f"{name} >= {lower}"
-    return f"{name} to [{lower}, {upper}]"

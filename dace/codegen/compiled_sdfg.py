@@ -507,9 +507,16 @@ class CompiledSDFG:
                return the same objects. To force the allocation of new memory
                you can call ``clear_return_values()`` in advance.
         """
-        argtuple, initargtuple = self.construct_arguments(*args, **kwargs)  # Missing arguments will be detected here.
+        return self._call(args, kwargs)
+
+    def call_with_stream(self, stream: int, *args, **kwargs):
+        """Runs this call on a stream owned by the caller."""
+        return self._call(args, kwargs, stream)
+
+    def _call(self, args, kwargs, stream=None):
+        argtuple, initargtuple = self.construct_arguments(*args, **kwargs)
         self._lastargs = (argtuple, initargtuple)
-        self.fast_call(argtuple, initargtuple, do_gpu_check=True)
+        self.fast_call(argtuple, initargtuple, do_gpu_check=True, stream=stream)
         return self.convert_return_values()
 
     def safe_call(self, *args, **kwargs):
@@ -587,6 +594,7 @@ with open(r"{temp_path}", "wb") as f:
         callargs: Sequence[Any],
         initargs: Sequence[Any],
         do_gpu_check: bool = False,
+        stream: int | None = None,
     ) -> None:
         """
         Calls the underlying binary functions directly and bypassing argument sanitation.
@@ -600,6 +608,7 @@ with open(r"{temp_path}", "wb") as f:
         :param callargs:        Arguments passed to the actual computation.
         :param initargs:        Arguments passed to the initialization function.
         :param do_gpu_check:    Check if errors happened on the GPU.
+        :param stream:         Use the caller's stream for the duration of this call.
 
         :note: This is an advanced interface.
         :note: In previous versions this function also called ``convert_return_values()``.
@@ -612,7 +621,16 @@ with open(r"{temp_path}", "wb") as f:
 
             with hooks.invoke_compiled_sdfg_call_hooks(self, callargs):
                 if self.do_not_execute is False:
-                    self._cfunc(self._libhandle, *callargs)
+                    set_stream = self.get_exported_function("__dace_gpu_set_all_streams") if stream is not None else None
+                    if set_stream is None:
+                        self._cfunc(self._libhandle, *callargs)
+                    else:
+                        reset_streams = self.get_exported_function("__dace_gpu_reset_streams")
+                        set_stream(self._libhandle, ctypes.c_void_p(stream))
+                        try:
+                            self._cfunc(self._libhandle, *callargs)
+                        finally:
+                            reset_streams(self._libhandle)
 
             # Optionally get errors from call. Read what this SDFG's generated code recorded rather than
             # the GPU runtime's last-error slot, which is per-host-thread and shared process-wide.

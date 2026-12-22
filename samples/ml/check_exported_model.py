@@ -10,7 +10,7 @@ Run from the repository root with PyTorch and DaCe installed::
 The default input shapes/dtypes come from the export's example inputs. Floating
 inputs are replaced with seeded random values; non-tensor arguments are kept.
 The export's inference/training behavior is preserved (exported modules cannot
-be switched with .eval()). CPU execution uses DaCe's default implementations.
+be switched with .eval()).
 
 "Before lowering" means the imported SDFG with library nodes; "after lowering"
 means those nodes have been expanded into code-generatable nodes. If expansion
@@ -22,8 +22,7 @@ The SDFG is built explicitly before optimization, compilation or execution.
 Auto-optimization is enabled by default; --no-auto-optimize checks the expanded
 graph directly. The optimized graph is saved separately from the lowering snapshots.
 Use --generate-only to write sources without compiling or running the model.
-A saved SDFG can be used as input in this mode, including on a host without a GPU.
-GPU code uses the default stream (compiler.cuda.max_concurrent_streams=-1).
+A saved SDFG can be used as input in this mode.
 """
 
 import argparse
@@ -40,10 +39,9 @@ from torch.utils import _pytree as pytree
 
 import dace
 from dace.codegen.compiler import generate_program_folder
-from dace.frontend.ml.torch.dynamo import DaceBackend, capture, ops
+from dace.frontend.ml.torch.dynamo import capture, ops
 from dace.frontend.ml.torch.dynamo.backend import sdfg_device, select_implementations
 from dace.frontend.ml.torch.dynamo.context import UnsupportedOpError
-from dace.frontend.ml.torch.dynamo.interface import _with_capture_config
 from dace.frontend.ml.torch.dynamo.runtime import CompiledGraph
 from dace.libraries.torch.nodes.aten import node_class
 from dace.sdfg.nodes import LibraryNode
@@ -133,7 +131,6 @@ class GraphInspector:
                 print(f"  {target}: {count} occurrence(s)")
         else:
             print("All decomposed operators have registered lowerings; checking their implementations next.")
-        program.options.onnx_fallback = False
         return program.import_graph(name)
 
     def lower_sdfg(self, sdfg):
@@ -186,27 +183,6 @@ class GraphInspector:
         return lowered
 
 
-class PreparedBackend(DaceBackend):
-    """Let AOTAutograd wrap an already compiled SDFG for outputs and mutations.
-
-    Reusing its wrappers preserves nested outputs, aliases and input/buffer
-    mutations. This second trace does not import or compile another SDFG.
-    """
-
-    def __init__(self, program, result, compiled_sdfg):
-        super().__init__(onnx_fallback=False, joint=False)
-        self.graph_code = program.graph.code
-        self.last_result = result
-        self.last_sdfg = compiled_sdfg.sdfg
-        self.runtime = CompiledGraph(compiled_sdfg, result.inputs, result.outputs, communicators=result.communicators)
-
-    def _compile_graph(self, gm, example_inputs, name, symbol_names, input_names):
-        if gm.code != self.graph_code:
-            raise RuntimeError("the execution graph differs from the graph captured for inspection")
-        self.compile_count += 1
-        return self.runtime
-
-
 def check_outputs(actual, expected, rtol, atol):
     actual_leaves, actual_spec = pytree.tree_flatten(actual)
     expected_leaves, expected_spec = pytree.tree_flatten(expected)
@@ -246,7 +222,7 @@ def main():
         "--no-auto-optimize", action="store_true", help="compile the expanded graph without optimization"
     )
     parser.add_argument(
-        "--generate-only", action="store_true", help="write C++/GPU sources without compiling or running"
+        "--generate-only", action="store_true", help="write generated sources without compiling or running"
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--rtol", type=float, default=1e-4)
@@ -317,7 +293,8 @@ def main():
                 capture_model.recompile()
                 positional, keyword = clone_inputs(inputs)
                 program = capture(
-                    capture_model, *positional, dynamic=args.dynamic, fuse_activations=args.fuse_activations, **keyword
+                    capture_model, *positional, dynamic=args.dynamic, fuse_activations=args.fuse_activations,
+                    _retain_callable=not args.generate_only, **keyword
                 )
                 result = inspector.import_graph(program)
                 sdfg = result.sdfg
@@ -342,14 +319,11 @@ def main():
             else:
                 print("Compiling the SDFG.")
                 compiled_sdfg = lowered_sdfg.compile()
-                backend = PreparedBackend(program, result, compiled_sdfg)
-                runner = _with_capture_config(
-                    torch.compile(capture_model, backend=backend, dynamic=args.dynamic, fullgraph=True)
+                runner = CompiledGraph(
+                    compiled_sdfg, result.inputs, result.outputs, communicators=result.communicators
                 )
                 positional, keyword = clone_inputs(inputs)
-                actual = runner(*positional, **keyword)
-                if backend.compile_count == 0:
-                    raise RuntimeError("DaCe did not select the prepared SDFG; cannot claim a correctness check")
+                actual = program.replay(runner, *positional, **keyword)
                 report["outputs"] = check_outputs(actual, reference, args.rtol, args.atol)
                 report["correctness"] = "passed"
                 print(f"PASS: DaCe matches the original model (rtol={args.rtol:g}, atol={args.atol:g}).")

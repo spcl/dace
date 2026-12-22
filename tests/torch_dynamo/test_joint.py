@@ -37,7 +37,7 @@ def _mlp():
 
 @pytest.mark.torch
 def test_one_sdfg_with_two_phases():
-    backend = DaceBackend()
+    backend = DaceBackend(joint=True)
     model, reference = _models(_mlp)
     compiled = torch.compile(model, backend=backend, dynamic=True)
     x = torch.randn(5, 6, requires_grad=True)
@@ -63,7 +63,7 @@ def test_one_sdfg_with_two_phases():
 @pytest.mark.torch
 def test_interleaved_calls():
     """Two forward calls before their backward calls: the saved values live in AOTAutograd, not in the SDFG."""
-    backend = DaceBackend()
+    backend = DaceBackend(joint=True)
     model, reference = _models(_mlp)
     compiled = torch.compile(model, backend=backend, dynamic=True)
     a, b = torch.randn(4, 6), torch.randn(7, 6)
@@ -79,7 +79,7 @@ def test_interleaved_calls():
 @pytest.mark.torch
 def test_recomputing_partitioner():
     """With the min-cut partitioner, the backward phase recomputes forward operators instead of saving them."""
-    backend = DaceBackend(partitioner=min_cut_rematerialization_partition)
+    backend = DaceBackend(joint=True, partitioner=min_cut_rematerialization_partition)
     model, reference = _models(_mlp)
     compiled = torch.compile(model, backend=backend, dynamic=True)
     for n in (3, 8):
@@ -106,7 +106,7 @@ class _Normalized(nn.Module):
 
 @pytest.mark.torch
 def test_buffer_mutation():
-    backend = DaceBackend()
+    backend = DaceBackend(joint=True)
     model, reference = _models(_Normalized)
     compiled = torch.compile(model, backend=backend, dynamic=True)
     for n in (6, 9):
@@ -123,7 +123,7 @@ def test_buffer_mutation():
 
 @pytest.mark.torch
 def test_inference_is_not_joint():
-    backend = DaceBackend()
+    backend = DaceBackend(joint=True)
     model, reference = _models(_mlp)
     compiled = torch.compile(model, backend=backend, dynamic=True)
     x = torch.randn(4, 6)
