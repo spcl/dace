@@ -47,6 +47,21 @@ def indirect_and_owned_sum(ip: dace.int64[N], src: dace.float64[N], bins: dace.f
         bins[i] += src[i]
 
 
+@dace.program
+def indirect_sum_beside_a_store(ip: dace.int64[N], src: dace.float64[N], bins: dace.float64[M], twice: dace.float64[N]):
+    for i in dace.map[0:N]:
+        twice[i] = 2 * src[i]
+        bins[ip[i]] += src[i]
+
+
+@dace.program
+def rows_of_updates(ip: dace.int64[N, 64], src: dace.float64[N, 64], bins: dace.float64[M]):
+    for i in dace.map[0:N]:
+        scale = src[i, 0]
+        for j in range(64):
+            bins[ip[i, j]] += src[i, j] * scale
+
+
 def compiled(program, name: str, vectorized: bool = False):
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = name
@@ -170,3 +185,64 @@ def test_a_masked_tile_finds_its_rows_and_adds_only_its_lanes(length: int):
     np.add.at(expected, ip, src)
     sdfg(ip=ip, src=src, bins=bins, N=length, M=4)
     np.testing.assert_array_equal(bins, expected)
+
+
+def lowered(program, name: str) -> dace.SDFG:
+    """``program`` with its scatter lowered under the size limit in force."""
+    sdfg = program.to_sdfg(simplify=True)
+    sdfg.name = name
+    for node, _ in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.nodes.MapEntry) and node.map.params == ["i"]:
+            node.map.schedule = dace.ScheduleType.CPU_Multicore
+    assert privatize_cpu_scatters(sdfg)
+    sdfg.validate()
+    return sdfg
+
+
+def pre_pass_reads(sdfg: dace.SDFG) -> set[str]:
+    """The arrays the pre-passes that find the rows read."""
+    return {
+        edge.data.data
+        for graph in sdfg.all_sdfgs_recursive()
+        for state in graph.states()
+        if any("_no_rows" in node.label for node in state.nodes() if isinstance(node, dace.nodes.Tasklet))
+        for node in state.nodes()
+        if isinstance(node, dace.nodes.MapEntry)
+        for edge in state.in_edges(node)
+        if not edge.data.is_empty()
+    }
+
+
+def test_the_pre_pass_reads_the_indices_alone():
+    sdfg = lowered(indirect_sum_beside_a_store, "range_private_store_beside")
+    assert pre_pass_reads(sdfg) == {"ip"}
+    length = 4099
+    rng = np.random.default_rng(3)
+    ip = rng.integers(0, 64, length).astype(np.int64)
+    src = rng.integers(1, 100, length).astype(np.float64)
+    bins, twice = np.zeros(1 << 18), np.zeros(length)
+    expected = bins.copy()
+    np.add.at(expected, ip, src)
+    sdfg(ip=ip, src=src, bins=bins, twice=twice, N=length, M=1 << 18)
+    np.testing.assert_array_equal(bins, expected)
+    np.testing.assert_array_equal(twice, 2 * src)
+
+
+def test_a_small_target_larger_than_the_share_of_a_thread_takes_atomics():
+    """The whole target stays under the size limit, but a copy per thread costs more than the updates."""
+    sdfg = lowered(indirect_sum, "range_private_small_target")
+    length, size = 1 << 12, 1 << 16
+    ip = np.where(np.arange(length) % 2 == 0, 0, size - 1).astype(np.int64)
+    bins = np.full(size, ABSORBING)
+    sdfg(ip=ip, src=np.ones(length), bins=bins, N=length, M=size)
+    np.testing.assert_array_equal(bins, ABSORBING)
+
+
+def test_the_updates_of_an_inner_loop_count():
+    """Few iterations of the parallel map, each with 64 updates of the same four bins: the copy pays."""
+    with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+        sdfg = lowered(rows_of_updates, "range_private_inner_updates")
+    ip = np.tile(np.arange(64) % 4, (4, 1)).astype(np.int64)
+    bins = np.full(4, ABSORBING)
+    sdfg(ip=ip, src=np.ones((4, 64)), bins=bins, N=4, M=4)
+    assert np.all(bins > ABSORBING), bins - ABSORBING
