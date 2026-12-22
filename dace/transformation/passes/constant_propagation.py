@@ -453,12 +453,11 @@ class ConstantPropagation(ppl.Pass):
                     edge_value_symbols = {k: _free_symbols(v) for k, v in edge.data.assignments.items()}
                     for aname, aval in assignments.items():
                         # If the specific replacement would result in the value being both used and reassigned on the
-                        # same inter-state edge, remove it from consideration.
+                        # same inter-state edge, remove it from consideration (unless a symbol is updated: ``i = i + 1``).
                         reassignments = _free_symbols(aval) & edge.data.assignments.keys()
                         if not reassignments:
                             continue
-                        used_in_assignments = {k for k, fsyms in edge_value_symbols.items() if aname in fsyms}
-                        if used_in_assignments - reassignments:
+                        if any(aname in fsyms and reassignments - {k} for k, fsyms in edge_value_symbols.items()):
                             assignments[aname] = _UnknownValue
 
                 if isinstance(block, LoopRegion):

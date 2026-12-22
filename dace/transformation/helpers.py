@@ -2077,10 +2077,13 @@ def move_branch_cfg_up_discard_conditions(if_block: ConditionalBlock, body_to_ta
     new_start_block = None
     new_end_block = None
 
+    # The start block is ambiguous while nodes are being added
+    replaces_start_block = graph.start_block == if_block
+
     for node in body_to_take.nodes():
         copynode = copy.deepcopy(node)
         node_map[node] = copynode
-        start_block_case = (body_to_take.start_block == node) and (graph.start_block == if_block)
+        start_block_case = replaces_start_block and body_to_take.start_block == node
         if body_to_take.start_block == node:
             assert new_start_block is None
             new_start_block = copynode

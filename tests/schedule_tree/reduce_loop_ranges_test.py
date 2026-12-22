@@ -259,13 +259,14 @@ def test_stree_contradiction_removes_scope() -> None:
 def test_stree_loop_variable_read_after_loop_untouched() -> None:
 
     @dace.program
-    def prog(A: dace.float64[20], B: dace.float64[20], out: dace.int64[1]):
+    def prog(A: dace.float64[20], B: dace.float64[20]):
         for i in range(20):
             if i >= 3:
                 B[i] = A[i] + 1.0
-        out[0] = i
 
     stree = _tree(prog.to_sdfg())
+    last = dace.nodes.Tasklet("last", {}, {"__out"}, "__out = i")
+    stree.add_child(tn.TaskletNode(node=last, in_memlets={}, out_memlets={"__out": dace.Memlet("B[0]")}))
     assert _nodes(stree, tn.IfScope)
     assert _reduce(stree) == 0
     assert _nodes(stree, tn.IfScope)
