@@ -248,6 +248,24 @@ def test_a_table_guard_compared_in_a_tasklet_folds():
     assert np.array_equal(q, [0.0, 0.0, 2.0, 0.0, 0.0])
 
 
+def test_a_table_guard_read_into_a_symbol_folds():
+    """The frontend reads ``iphase[jm]`` into a symbol on the edge into the branch; its literal was not looked up."""
+    sdfg = melt_species_loop(False)
+    sdfg.replace("phase", "phase_symbol")
+    (read,) = [s for s in sdfg.states() if s.label == "read_phase"]
+    read.remove_nodes_from(read.nodes())
+    sdfg.remove_data("phase_symbol")
+    sdfg.add_symbol("phase_symbol", dace.int32)
+    (into_branch,) = read.parent_graph.out_edges(read)
+    into_branch.data.assignments["phase_symbol"] = "iphase[jm]"
+    ConstantTables().apply_pass(sdfg, {})
+    run_structural_cleanup(sdfg)
+    sdfg.validate()
+    q = np.zeros(5)
+    sdfg(q=q)
+    assert np.array_equal(q, [0.0, 0.0, 2.0, 0.0, 0.0])
+
+
 def masked_species_loop() -> dace.SDFG:
     """``for jm in range(5): if not fall[jm] and iphase[jm] > 0: q[jm] += 1`` (CloudSC's subsidence over species)."""
     sdfg = dace.SDFG("masked_species")
@@ -511,6 +529,7 @@ if __name__ == "__main__":
     test_a_nested_copy_whose_guard_folds_false_is_pruned_with_its_out_of_bounds_index()
     test_a_table_guard_read_through_a_copy_tasklet_folds()
     test_a_table_guard_compared_in_a_tasklet_folds()
+    test_a_table_guard_read_into_a_symbol_folds()
     test_a_table_value_decides_a_conjunction_with_a_run_time_term()
     test_a_condition_folds_what_its_literals_decide("x < 1 and 0 > 1", "False")
     test_a_condition_folds_what_its_literals_decide("x < 1 or 2 > 1", "True")

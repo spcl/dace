@@ -338,23 +338,28 @@ def copied_table_element(state: SDFGState, name: str, tables: OrderedSet[str]) -
 
 
 def guard_table_element(region: Any, block: ConditionalBlock, name: str, tables: OrderedSet[str]) -> Any | None:
-    """The table element the scalar ``name`` holds when ``block`` runs: the states on the one path into it, the
-    nearest writer first, must end in a copy of a constant at a literal index."""
+    """The table element the scalar or symbol ``name`` holds when ``block`` runs: on the one path into it, the nearest
+    writer must be a copy of a constant at a literal index, or an interstate edge assigning literals."""
     seen: OrderedSet[Any] = OrderedSet()
-    before = region.predecessors(block)
-    while len(before) == 1 and isinstance(before[0], SDFGState) and before[0] not in seen:
-        state = before[0]
+    before = region.in_edges(block)
+    while len(before) == 1:
+        state, assignments = before[0].src, before[0].data.assignments
+        if name in assignments:
+            dtype = region.sdfg.symbols.get(name)
+            return None if dtype is None else constant_assignment(f"{name} = {assignments[name]}", dtype)
+        if not isinstance(state, SDFGState) or state in seen:
+            return None
         seen.add(state)
         writes, value = copied_table_element(state, name, tables)
         if writes:
             return value
-        before = region.predecessors(state)
+        before = region.in_edges(state)
     return None
 
 
 def read_constant_table_guards(sdfg: SDFG) -> int:
-    """Write each branch condition reading a scalar that the states on the one path into the branch copied from a 1-D
-    integer constant at a literal index as that element. An unrolled species loop indexes with ``imelt[4]``, which folds to
+    """Write each branch condition reading a scalar or symbol that the one path into the branch set from a 1-D integer
+    constant at a literal index as that element. An unrolled species loop indexes with ``imelt[4]``, which folds to
     ``-99``, under ``if iphase[4] == 2``, read through a copy: with the guard read too (``0 == 2``) the dead copy falls
     away instead of indexing out of bounds.
     :return: the number of conditions rewritten."""
@@ -370,9 +375,7 @@ def read_constant_table_guards(sdfg: SDFG) -> int:
                 if condition is None:
                     continue
                 code = ast.parse(condition.as_string, mode="eval")
-                names = dict.fromkeys(
-                    n.id for n in ast.walk(code) if isinstance(n, ast.Name) and n.id in region.sdfg.arrays
-                )
+                names = dict.fromkeys(n.id for n in ast.walk(code) if isinstance(n, ast.Name))
                 values = {name: guard_table_element(region, block, name, tables) for name in names}
                 values = {name: ast.Constant(value) for name, value in values.items() if value is not None}
                 if not values:
