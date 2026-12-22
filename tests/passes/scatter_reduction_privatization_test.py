@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the CPU ``thread_private`` ScatterReduce, the azimint-histogram scatter-reduction
 privatization.
 
@@ -52,6 +53,13 @@ def count_histogram(binidx: dace.int64[N]):
     for i in dace.map[0:N]:
         hist[binidx[i]] += 1
     return hist
+
+
+@dace.program
+def store_beside_histogram(binidx: dace.int64[N], weights: dace.float64[N], out: dace.float64[N + bins]):
+    for i in dace.map[0:N]:
+        out[i] = 2.0 * weights[i]
+        out[N + binidx[i]] += weights[i]
 
 
 def privatized_folds(sdfg: dace.SDFG) -> list:
@@ -191,6 +199,23 @@ def test_refuse_scalar_reduction():
     assert not thread_private_copies(dot.to_sdfg(simplify=True))
 
 
+def test_a_map_that_also_stores_into_the_array_keeps_its_atomic():
+    """A private copy cannot hold a stored value beside folded ones: the fold stays on the shared array."""
+    sdfg = store_beside_histogram.to_sdfg(simplify=True)
+    _unique_build(sdfg, "store_beside")
+    assert not thread_private_copies(sdfg)
+    rng = np.random.default_rng(0)
+    n, nb = 20000, 37
+    binidx, weights = rng.integers(0, nb, n).astype(np.int64), rng.random(n)
+    start = rng.random(n + nb)
+    out = start.copy()
+    sdfg(binidx=binidx, weights=weights, out=out, N=n, bins=nb)
+    expected = start.copy()
+    expected[:n] = 2.0 * weights
+    np.add.at(expected, n + binidx, weights)
+    assert np.allclose(out, expected)
+
+
 # End-to-end: codegen shape + numerical correctness
 
 
@@ -321,6 +346,7 @@ if __name__ == "__main__":
     test_refuse_self_referential_accumulator()
     test_refuse_accumulator_sized_by_the_map()
     test_refuse_scalar_reduction()
+    test_a_map_that_also_stores_into_the_array_keeps_its_atomic()
     test_weighted_histogram_codegen_and_values()
     test_count_histogram_bit_exact()
     test_azimint_hist_end_to_end()

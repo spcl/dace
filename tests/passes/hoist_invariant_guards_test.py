@@ -16,7 +16,7 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
+from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards, hoist_map_invariant_guards
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 
@@ -219,8 +219,34 @@ def test_equal_guards_in_one_map_body_hoist_and_fuse():
             assert np.allclose(results[0][name], results[1][name]), name
 
 
+@dace.program
+def guard_in_the_inner_map(x: dace.float64[N, N], first: dace.float64[N], z: dace.float64[N, N]):
+    for i in dace.map[0:N]:
+        first[i] = x[i, 0]
+        for j in dace.map[0:N]:
+            if C > 0:
+                z[i, j] = 2.0 * x[i, j]
+
+
+def test_the_scope_a_guard_is_hoisted_into_names_only_the_row_of_its_iteration():
+    """The guard moves between the maps into a nested SDFG around the inner one: its memlets keep the row ``i``, so
+    later passes see that no two iterations of the outer map write the same row."""
+    sdfg = guard_in_the_inner_map.to_sdfg(simplify=True)
+    hoist_map_invariant_guards(sdfg)
+    sdfg.validate()
+    [(scope, state)] = [
+        (n, st)
+        for n, st in sdfg.all_nodes_recursive()
+        if isinstance(n, nodes.NestedSDFG) and n.label.endswith("_guard_scope")
+    ]
+    outer = state.entry_node(scope).map.params[0]
+    subsets = {e.data.data: str(e.data.subset) for e in state.in_edges(scope) + state.out_edges(scope)}
+    assert subsets == {"x": f"{outer}, 0:N", "z": f"{outer}, 0:N"}
+
+
 if __name__ == "__main__":
     test_maps_under_equal_hoisted_guards_are_fused()
     test_the_versioning_guard_survives_push_in_and_hoist()
     test_a_guard_reading_device_memory_stays_in_the_kernel()
     test_equal_guards_in_one_map_body_hoist_and_fuse()
+    test_the_scope_a_guard_is_hoisted_into_names_only_the_row_of_its_iteration()
