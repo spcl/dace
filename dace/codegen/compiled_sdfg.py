@@ -617,6 +617,7 @@ with open(r"{temp_path}", "wb") as f:
             with hooks.invoke_compiled_sdfg_call_hooks(self, callargs):
                 if self.do_not_execute is False:
                     self._cfunc(self._libhandle, *callargs)
+                    self._own_returned_objects()
 
             # Optionally get errors from call. Read what this SDFG's generated code recorded rather than
             # the GPU runtime's last-error slot, which is per-host-thread and shared process-wide.
@@ -632,6 +633,16 @@ with open(r"{temp_path}", "wb") as f:
             raise
         if self._callback_errors:
             raise self._callback_errors[0]
+
+    def _own_returned_objects(self) -> None:
+        """
+        Adds a reference to each returned Python object. The program stores pointers to the objects in the return
+        arrays, which release their elements when they are deleted.
+        """
+        for array, is_object in zip(self._return_arrays, self._retarray_is_pyobject):
+            if is_object:
+                for element in array.flat:
+                    ctypes.pythonapi.Py_IncRef(ctypes.py_object(element))
 
     def __del__(self):
         if self._initialized is True:

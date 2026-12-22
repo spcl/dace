@@ -2,6 +2,7 @@
 """Tests automatic detection and baking of callbacks in the Python frontend."""
 
 import asyncio
+import sys
 import time
 
 import numpy as np
@@ -960,6 +961,26 @@ def test_pyobject_return():
     assert obj.q == 2
 
 
+def test_pyobject_return_reference():
+    """Results are Python objects that must not be deleted while the program still uses them."""
+    value = object()
+
+    @dace_inhibitor
+    def get_value():
+        return value
+
+    @dace
+    def tester():
+        return get_value()
+
+    with pytest.warns(match="Automatically creating callback"):
+        program = tester.compile()
+    count = sys.getrefcount(value)
+    for _ in range(10):
+        assert program() is value
+    assert sys.getrefcount(value) >= count
+
+
 def test_pyobject_return_tuple():
     counter = 1
 
@@ -1331,6 +1352,7 @@ if __name__ == "__main__":
     test_complex_array_callback()
     test_unknown_pyobject()
     test_pyobject_return()
+    test_pyobject_return_reference()
     test_pyobject_return_tuple()
     test_custom_generator()
     test_custom_generator_with_break()
