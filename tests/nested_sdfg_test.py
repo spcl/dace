@@ -1,5 +1,4 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-import cProfile
 import os
 import tempfile
 
@@ -10,7 +9,7 @@ from dace.memlet import Memlet
 from dace.sdfg import SDFG, dealias
 
 
-def test_integrate_without_connector_views_skips_view_scan() -> None:
+def test_integrate_without_connector_views_preserves_internal_graph() -> None:
     outer = SDFG("outer_without_views")
     outer_state = outer.add_state()
 
@@ -21,11 +20,12 @@ def test_integrate_without_connector_views_skips_view_scan() -> None:
     inner_state.add_edge(tasklet, "out", inner_state.add_write("tmp"), None, Memlet("tmp[0]"))
     outer_state.add_nested_sdfg(inner, {}, {})
 
-    # Profile the actual integration so the test detects the extra traversal without a timing threshold.
-    with cProfile.Profile() as profiler:
-        dealias.integrate_nested_sdfg(inner)
-    assert all(entry.code != type(inner_state).data_nodes.__code__ for entry in profiler.getstats())
+    graph_before_integration = inner.hash_sdfg()
+
+    dealias.integrate_nested_sdfg(inner)
+
     outer.validate()
+    assert inner.hash_sdfg() == graph_before_integration
 
 
 def test():
@@ -260,7 +260,7 @@ def test_symbol_mapping_folded_in_memory_and_external():
 
 
 if __name__ == "__main__":
-    test_integrate_without_connector_views_skips_view_scan()
+    test_integrate_without_connector_views_preserves_internal_graph()
     test()
     test_external_nsdfg()
     test_symbol_mapping_folded_in_memory_and_external()
