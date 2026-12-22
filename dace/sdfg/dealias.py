@@ -388,28 +388,6 @@ def _view_strides(
     return strides
 
 
-def _as_container(desc: data.Data) -> data.Data:
-    """
-    Describes what a view covers as a container in its own right.
-
-    A connector stands for a container of the parent, and what the parent has there may well be a
-    view of something else. What follows down is what the view covers; being a view is the parent's
-    business, and a nested SDFG makes views of its own where it needs them.
-
-    :param desc: The descriptor to describe as a container.
-    :return: The same descriptor, or a copy of it that is not a view.
-    """
-    if isinstance(desc, data.ArrayView):
-        return desc.as_array()
-    if isinstance(desc, data.StructureView):
-        return desc.as_structure()
-    if isinstance(desc, data.ContainerView):
-        result = copy.deepcopy(desc)
-        result.__class__ = data.ContainerArray
-        return result
-    return desc
-
-
 def _rebase_views(
     sdfg: SDFG, name: str, old_desc: data.Data, new_desc: data.Data
 ) -> list[tuple[str, data.Data, data.Data]]:
@@ -487,7 +465,7 @@ def rebase_descendants(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: dat
                 # connector written in symbols of its own (mapped to these) would not know
                 if not inner_desc.is_equivalent(old_desc):
                     continue
-                replacement = copy.deepcopy(_as_container(new_desc))
+                replacement = copy.deepcopy(data.view_as_container(new_desc))
                 replacement.transient = False
                 # ``offset`` names the origin of the index space the memlets below are written in --
                 # the Fortran frontend uses it to keep one-based indices -- and equivalence
@@ -556,7 +534,7 @@ def _plain_window(memlet: Memlet, outer: data.Data, inner: data.Data, parent_nod
     """
     if not isinstance(inner, data.Array) or isinstance(inner, data.View) or isinstance(outer, data.Structure):
         return False
-    outer = _as_container(outer)
+    outer = data.view_as_container(outer)
     if not isinstance(outer, data.Array) or type(inner) is not type(outer):
         return False
     subset = memlet.subset
@@ -849,7 +827,7 @@ def rebase_connector(
     outer_desc = parent_sdfg.arrays[outer_name]
     if _same_container(outer_desc, old_desc, available_symbols, node):
         return False
-    new_desc = copy.deepcopy(_as_container(outer_desc))
+    new_desc = copy.deepcopy(data.view_as_container(outer_desc))
     new_desc.transient = False
     if len(new_desc.shape) != len(old_desc.shape) - len(squeeze or []):
         # A container of a different rank is a reinterpretation, not a swap: leave it to integration
@@ -903,7 +881,7 @@ def reduce_connector(
     :note: This function operates in-place.
     """
     old_desc = nsdfg.arrays[connector]
-    new_desc = copy.deepcopy(_as_container(reduced_desc))
+    new_desc = copy.deepcopy(data.view_as_container(reduced_desc))
     new_desc.transient = False
     if isinstance(new_desc, data.Scalar):
         squeeze = list(range(len(old_desc.shape)))
@@ -1061,7 +1039,7 @@ def widen_windowed_connectors(sdfg: SDFG, symbols: SymbolResolver | None = None)
     widened: set[str] = set()
     for connector, (outer, memlet) in windows.items():
         old_desc = sdfg.arrays[connector]
-        new_desc = copy.deepcopy(_as_container(outer))
+        new_desc = copy.deepcopy(data.view_as_container(outer))
         new_desc.transient = False
         # The window and the adopted descriptor are written in the parent's symbols, which the
         # nested SDFG has to be able to name: a symbol that means something else inside -- a

@@ -62,6 +62,7 @@ from dace.data.creation import (
     create_datadescriptor,
     make_array_from_descriptor,
     make_reference_from_descriptor,
+    view_as_container,
 )
 
 # Ctypes interoperability
@@ -110,5 +111,6 @@ __all__ = [
     "create_datadescriptor",
     "make_array_from_descriptor",
     "make_reference_from_descriptor",
+    "view_as_container",
     "make_ctypes_argument",
 ]

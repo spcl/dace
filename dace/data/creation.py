@@ -6,6 +6,7 @@ This module contains functions for creating data descriptors from arbitrary obje
 as well as functions for creating arrays from descriptors.
 """
 
+import copy
 import ctypes
 from numbers import Number
 from typing import Any
@@ -14,7 +15,16 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from dace import dtypes, symbolic
-from dace.data.core import Array, Data, Scalar, Structure
+from dace.data.core import (
+    Array,
+    ArrayView,
+    ContainerArray,
+    ContainerView,
+    Data,
+    Scalar,
+    Structure,
+    StructureView,
+)
 
 
 def _array_like_descriptor(obj) -> Data | None:
@@ -227,6 +237,28 @@ def make_array_from_descriptor(
         copy_array(view, original_array)
 
     return view
+
+
+def view_as_container(desc: Data) -> Data:
+    """
+    Describes what a view covers as a container in its own right.
+
+    A connector stands for a container of the parent, and what the parent has there may well be a
+    view of something else. What follows down is what the view covers; being a view is the parent's
+    business, and a nested SDFG makes views of its own where it needs them.
+
+    :param desc: The descriptor to describe as a container.
+    :return: The same descriptor, or a copy of it that is not a view.
+    """
+    if isinstance(desc, ArrayView):
+        return desc.as_array()
+    if isinstance(desc, StructureView):
+        return desc.as_structure()
+    if isinstance(desc, ContainerView):
+        result = copy.deepcopy(desc)
+        result.__class__ = ContainerArray
+        return result
+    return desc
 
 
 def make_reference_from_descriptor(

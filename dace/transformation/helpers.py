@@ -357,17 +357,20 @@ def nest_state_subgraph(
         if isinstance(n, nodes.AccessNode) and n not in subgraph.nodes()
     }
     subgraph_transients = set()
+    subgraph_views = set()
     for dname in data_in_subgraph:
         datadesc = sdfg.arrays[dname]
         if datadesc.transient and dname not in other_nodes:
             subgraph_transients.add(dname)
+        elif isinstance(datadesc, data.View):
+            subgraph_views.add(dname)
 
     # Collect data used in access nodes within subgraph (will be referenced in
     # full upon nesting)
     input_arrays = set()
     output_arrays = {}
     for node in subgraph.nodes():
-        if isinstance(node, nodes.AccessNode) and node.data not in subgraph_transients:
+        if isinstance(node, nodes.AccessNode) and node.data not in subgraph_transients | subgraph_views:
             if node.has_reads(state):
                 input_arrays.add(node.data)
             if node.has_writes(state):
@@ -388,10 +391,14 @@ def nest_state_subgraph(
     for name in subgraph_transients:
         nsdfg.add_datadesc(name, sdfg.arrays[name])
 
+    # A view is defined by the edge next to its access node, so that each scope can have its own view of the same name
+    for name in subgraph_views:
+        nsdfg.add_datadesc(name, copy.deepcopy(sdfg.arrays[name]))
+
     # Input/output data that are not source/sink nodes are added to the graph
     # as non-transients
     for name in input_arrays | output_arrays.keys():
-        datadesc = copy.deepcopy(sdfg.arrays[name])
+        datadesc = copy.deepcopy(data.view_as_container(sdfg.arrays[name]))
         datadesc.transient = False
         nsdfg.add_datadesc(name, datadesc)
 
@@ -405,7 +412,7 @@ def nest_state_subgraph(
             continue
         name = edge.data.data
         if name not in nested_names:
-            datadesc = copy.deepcopy(sdfg.arrays[edge.data.data])
+            datadesc = copy.deepcopy(data.view_as_container(sdfg.arrays[edge.data.data]))
             datadesc.transient = False
             nested_names[name] = nsdfg.add_datadesc(name, datadesc, find_new_name=True)
         new_name = nested_names[name]
@@ -415,7 +422,7 @@ def nest_state_subgraph(
             continue
         name = edge.data.data
         if name not in nested_names:
-            datadesc = copy.deepcopy(sdfg.arrays[edge.data.data])
+            datadesc = copy.deepcopy(data.view_as_container(sdfg.arrays[edge.data.data]))
             datadesc.transient = False
             nested_names[name] = nsdfg.add_datadesc(name, datadesc, find_new_name=True)
         new_name = nested_names[name]
@@ -493,8 +500,8 @@ def nest_state_subgraph(
         name = input_names[edge]
         if name in reconnected_in:
             continue
-        data = Memlet.from_array(edge.data.data, sdfg.arrays[edge.data.data])
-        state.add_edge(edge.src, edge.src_conn, nested_sdfg, name, data)
+        memlet = Memlet.from_array(edge.data.data, sdfg.arrays[edge.data.data])
+        state.add_edge(edge.src, edge.src_conn, nested_sdfg, name, memlet)
         reconnected_in.add(name)
 
     for edge in outputs:
@@ -505,9 +512,9 @@ def nest_state_subgraph(
         name = output_names[edge]
         if name in reconnected_out:
             continue
-        data = Memlet.from_array(edge.data.data, sdfg.arrays[edge.data.data])
-        data.wcr = edge.data.wcr
-        state.add_edge(nested_sdfg, name, edge.dst, edge.dst_conn, data)
+        memlet = Memlet.from_array(edge.data.data, sdfg.arrays[edge.data.data])
+        memlet.wcr = edge.data.wcr
+        state.add_edge(nested_sdfg, name, edge.dst, edge.dst_conn, memlet)
         reconnected_out.add(name)
 
     # Connect access nodes to internal input/output data as necessary
