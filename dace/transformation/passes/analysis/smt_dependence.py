@@ -860,8 +860,12 @@ def is_interpreted_guard(expr: sp.Basic) -> bool:
 
 
 def is_plain_index(expr: sp.Basic) -> bool:
-    """Whether ``expr`` is integer arithmetic over symbols: no array read, no opaque function."""
-    return not expr.atoms(sp.Indexed, symbolic.Subscript, sp.Function) - expr.atoms(sp.Min, sp.Max, sp.Mod)
+    """Whether ``expr`` is integer arithmetic over symbols: no array read, no opaque function. A rounding division by a
+    positive number is arithmetic, which :func:`_sympy_to_z3` gives its exact value."""
+    known = expr.atoms(sp.Min, sp.Max, sp.Mod)
+    divisions = expr.atoms(symbolic.int_ceil, symbolic.int_floor, symbolic.py_floor)
+    known |= {d for d in divisions if d.args[1].is_Integer and d.args[1] > 0}
+    return not expr.atoms(sp.Indexed, symbolic.Subscript, sp.Function) - known
 
 
 def admissible(exprs: list[sp.Basic], allowed: set[str]) -> bool:
