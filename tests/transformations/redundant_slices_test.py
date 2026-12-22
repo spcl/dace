@@ -202,7 +202,50 @@ def test_strided_slice_of_a_slice_keeps_its_step():
     assert any(r.ranges[1][2] == 2 for r in reads), f"the composed read must keep step 2, got {[str(r) for r in reads]}"
 
 
+def _add_transposed_view(sdfg: dace.SDFG, name: str, viewed: str) -> None:
+    desc = sdfg.arrays[viewed]
+    sdfg.add_view(name, desc.shape[::-1], desc.dtype, strides=desc.strides[::-1])
+
+
+def test_copy_of_transposed_view():
+    """Without the view, the copy would not change the order of the dimensions."""
+    sdfg = dace.SDFG("copy_of_transposed_view")
+    sdfg.add_array("A", [3, 3], dace.float64)
+    sdfg.add_array("B", [3, 3], dace.float64)
+    _add_transposed_view(sdfg, "transposed", "A")
+    state = sdfg.add_state()
+    view = state.add_access("transposed")
+    state.add_edge(state.add_read("A"), None, view, "views", dace.Memlet("A[0:3, 0:3]"))
+    state.add_nedge(view, state.add_write("B"), dace.Memlet("transposed[0:3, 0:3]"))
+    sdfg.simplify(validate_all=True)
+
+    A, B = np.random.rand(3, 3), np.zeros((3, 3))
+    sdfg(A=A, B=B)
+    assert np.array_equal(B, A.T)
+
+
+def test_write_through_two_transposed_views():
+    """The element of a view of a view has another index in the view behind it."""
+    sdfg = dace.SDFG("write_through_two_transposed_views")
+    sdfg.add_array("A", [3, 4], dace.float64)
+    _add_transposed_view(sdfg, "transposed", "A")
+    _add_transposed_view(sdfg, "original", "transposed")
+    state = sdfg.add_state()
+    tasklet = state.add_tasklet("assign", {}, {"out"}, "out = 5")
+    original, transposed = state.add_access("original"), state.add_access("transposed")
+    state.add_edge(tasklet, "out", original, None, dace.Memlet("original[0, 3]"))
+    state.add_edge(original, "views", transposed, None, dace.Memlet("transposed[0:4, 0:3]"))
+    state.add_edge(transposed, "views", state.add_write("A"), None, dace.Memlet("A[0:3, 0:4]"))
+    sdfg.simplify(validate_all=True)
+
+    A = np.zeros((3, 4))
+    sdfg(A=A)
+    assert A[0, 3] == 5 and np.count_nonzero(A) == 1
+
+
 if __name__ == "__main__":
+    test_copy_of_transposed_view()
+    test_write_through_two_transposed_views()
     test_read_slice()
     test_read_slice2()
     test_write_slice()

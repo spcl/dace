@@ -12,6 +12,7 @@ from dace import data, dtypes, subsets, symbolic
 from dace import memlet as mm
 from dace.sdfg import SDFG, SDFGState, dealias, graph, nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.replace import avoid_capture
 from dace.transformation import helpers
 from dace.transformation import transformation as pm
 
@@ -330,6 +331,13 @@ class RedundantArray(pm.SingleStateTransformation):
         # Fail in the case of A -> V(A) or V(A) -> A
         is_array_to_view = isinstance(in_desc, data.View) ^ isinstance(out_desc, data.View)
         if true_in_array is true_out_array and is_array_to_view:
+            return False
+        # The memlets of a view of another view can only refer to that view if it is a slice
+        if (
+            true_in_array is true_out_array
+            and isinstance(in_desc, data.View)
+            and sdutil.map_view_to_array(in_desc, out_desc, b_subset) is None
+        ):
             return False
 
         if not permissive:
@@ -651,6 +659,7 @@ class RedundantArray(pm.SingleStateTransformation):
         # 1. Get edge e1 and extract subsets for arrays A and B
         e1 = graph.edges_between(in_array, out_array)[0]
         a1_subset, b_subset = _validate_subsets(e1, sdfg.arrays)
+        avoid_capture(graph, in_array, graph.in_edges(in_array), b_subset)
 
         # View connected to a view: simple case
         if isinstance(in_desc, data.View) and isinstance(out_desc, data.View):
@@ -895,6 +904,13 @@ class RedundantSecondArray(pm.SingleStateTransformation):
         is_array_to_view = isinstance(in_desc, data.View) ^ isinstance(out_desc, data.View)
         if true_in_array is true_out_array and is_array_to_view:
             return False
+        # The memlets of a view of another view can only refer to that view if it is a slice
+        if (
+            true_in_array is true_out_array
+            and isinstance(out_desc, data.View)
+            and sdutil.map_view_to_array(out_desc, in_desc, a_subset) is None
+        ):
+            return False
 
         if not permissive:
             # Make sure the memlet covers the removed array
@@ -1092,6 +1108,7 @@ class RedundantSecondArray(pm.SingleStateTransformation):
         # 1. Get edge e1 and extract subsets for arrays A and B
         e1 = graph.edges_between(in_array, out_array)[0]
         a_subset, b1_subset = _validate_subsets(e1, sdfg.arrays)
+        avoid_capture(graph, out_array, graph.out_edges(out_array), a_subset)
 
         # Find extraneous A or B subset dimensions
         a_dims_to_pop = []
@@ -1462,6 +1479,7 @@ class UnsqueezeViewRemove(pm.SingleStateTransformation):
         asqdims_mirror = [i for i in range(aedge.data.subset.dims()) if i not in asqdims]
 
         # Modify data and subset on all outgoing edges
+        avoid_capture(state, in_array, [vedge], aedge.data.subset)
         for e in state.memlet_tree(vedge):
             e.data.data = out_array.data
             # Offset subset, then unsqueeze
@@ -1522,7 +1540,9 @@ def _is_slice(adesc: data.Array, vdesc: data.View) -> bool:
     except ValueError:  # list.index throws ValueError if a stride is not found
         return False
 
-    return True
+    # A slice keeps the order of the dimensions, unlike a transposition
+    dimensions = _sliced_dims(adesc, vdesc)
+    return all(first < second for first, second in zip(dimensions, dimensions[1:]))
 
 
 def _sliced_dims(adesc: data.Array, vdesc: data.View) -> list[int]:
@@ -1626,6 +1646,7 @@ class RedundantReadSlice(pm.SingleStateTransformation):
         # a_subset, v1_subset = _validate_subsets(e1, sdfg.arrays)
         a_subset = e1.data.get_src_subset(e1, graph)
         v1_subset = _view_side_subset(e1.data.get_dst_subset(e1, graph), out_desc)
+        avoid_capture(graph, out_array, graph.out_edges(out_array), a_subset)
 
         # Split the dimensions of A to sliced and non-viewed
         sliced_dims = _sliced_dims(in_desc, out_desc)
@@ -1779,6 +1800,7 @@ class RedundantWriteSlice(pm.SingleStateTransformation):
         e1 = graph.edges_between(in_array, out_array)[0]
         v1_subset = _view_side_subset(e1.data.get_src_subset(e1, graph), in_desc)
         a_subset = e1.data.get_dst_subset(e1, graph)
+        avoid_capture(graph, in_array, graph.in_edges(in_array), a_subset)
 
         # Split the dimensions of A to sliced and non-viewed
         sliced_dims = _sliced_dims(out_desc, in_desc)
@@ -1964,6 +1986,7 @@ class RemoveSliceView(pm.SingleStateTransformation):
             subset = subsets.Range.from_array(viewed.desc(sdfg))
 
         mapping, unsqueezed, squeezed = sdutil.map_view_to_array(desc, viewed.desc(sdfg), subset)
+        avoid_capture(state, self.view, non_view_edges, subset)
 
         # Update edges
         for edge in non_view_edges:

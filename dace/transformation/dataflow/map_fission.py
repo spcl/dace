@@ -541,6 +541,14 @@ class MapFission(transformation.SingleStateTransformation):
                     map_syms.update(edge.data.subset.free_symbols)
                 if edge.data.data in parent_sdfg.arrays:
                     map_syms.update(parent_sdfg.arrays[edge.data.data].free_symbols)
+            # The parameters will be defined within the nested SDFG, so values that depend on them move there
+            moved_values = {
+                name: value
+                for name, value in nsdfg_node.symbol_mapping.items()
+                if not symbolic.substitutable_names(value).isdisjoint(outer_map.params)
+            }
+            for value in moved_values.values():
+                map_syms.update(symbolic.substitutable_names(value))
             for sym in map_syms:
                 symname = str(sym)
                 if symname in outer_map.params:
@@ -550,7 +558,8 @@ class MapFission(transformation.SingleStateTransformation):
                     nsdfg_node.sdfg.symbols[symname] = graph.symbols_defined_at(nsdfg_node)[symname]
 
             # Remove map symbols from nested mapping
-            for name in outer_map.params:
+            symbolic.safe_replace(moved_values, nsdfg_node.sdfg.replace_dict)
+            for name in {**moved_values, **dict.fromkeys(outer_map.params)}:
                 if str(name) in nsdfg_node.symbol_mapping:
                     del nsdfg_node.symbol_mapping[str(name)]
                 if str(name) in nsdfg_node.sdfg.symbols:
