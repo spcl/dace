@@ -7,6 +7,7 @@ import pytest
 
 import dace
 from dace import dtypes, nodes
+from dace.codegen.targets import framecode
 
 N = dace.symbol("N")
 
@@ -256,6 +257,21 @@ def test_omp_firstprivate(storage, firstprivate):
     assert count[0] == A.size
 
 
+def test_free_symbols_of_temporary_scopes():
+    """
+    The code generator finds the symbols of a map through a temporary view of its scope. The next view may be created at
+    the same address, but must not get the cached symbols of the previous one.
+    """
+    sdfg = _scale_sdfg("free_symbols_of_temporary_scopes", dace.uint8)
+    maps = [(node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)]
+    expected = {"fill_map": set(), "scale_map": {"H", "W"}}
+    assert {node.label for node, _ in maps} == set(expected)
+    frame = framecode.DaCeCodeGenerator(sdfg)
+    for _ in range(100):
+        for node, state in maps:
+            assert frame.free_symbols(state.scope_subgraph(node)) == expected[node.label]
+
+
 def test_omp_firstprivate_persistent_array():
     """The state of the program holds pointers to persistent arrays, which are copied if they are in a variable."""
     sdfg = _scale_sdfg("omp_firstprivate_persistent", dace.uint8, dtypes.StorageType.CPU_Heap)
@@ -321,6 +337,7 @@ if __name__ == "__main__":
     for test_storage in (dtypes.StorageType.Register, dtypes.StorageType.CPU_Heap):
         test_omp_firstprivate(test_storage, True)
         test_omp_firstprivate(test_storage, False)
+    test_free_symbols_of_temporary_scopes()
     test_omp_firstprivate_persistent_array()
     test_omp_firstprivate_view()
     test_omp_firstprivate_in_parallel_region()
