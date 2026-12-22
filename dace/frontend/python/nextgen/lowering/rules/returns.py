@@ -131,6 +131,11 @@ def _reject_disagreeing_shape(return_name: str, shape, value: ast.expr, statemen
 
 
 def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.Return, state: LoweringState) -> str:
+    hinted = state.context.containers.get(return_name)
+    if isinstance(hinted, data.Scalar) and not hinted.transient:
+        # The type hint of the program defines a scalar, but programs can only return arrays
+        state.context.containers[return_name] = data.Array(hinted.dtype, [1])
+
     # Compile-time Python sequences materialize as constant containers first
     if isinstance(value, ast.Name):
         sequence = state.context.static_value_of(value.id)

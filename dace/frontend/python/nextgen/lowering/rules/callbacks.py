@@ -93,6 +93,11 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         state.emitter.root.callback_mapping[node.outlined_function_name] = node.outlined_function_name
         state.emitter.emit(node)
 
+    # The exception is raised once the program returns. Maps cannot be left early, and in inlined functions, the call
+    # rule moves the statements that must not run to other branches
+    if statement.always_raises and not state.emitter.in_dataflow_scope and not state.context.return_prefix:
+        state.emitter.emit(tn.ReturnNode())
+
 
 def _add_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
     """
@@ -111,7 +116,8 @@ def _add_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
     state.context.bind(name, container)
     # Only the result of a call can be typed by the user, through an annotation or a return type hint
     if not is_typed and _callee_name(statement) is not None:
-        state.context.untyped_call_results.add(container)
+        if not name.startswith("__unpack"):  # The elements of an unpacked result (``a, b = f()``) are objects as well
+            state.context.untyped_call_results.add(container)
         _record_object_type(container, statement, state)
 
 

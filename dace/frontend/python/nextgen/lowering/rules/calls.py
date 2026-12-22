@@ -793,8 +793,7 @@ def _parse_callee(
         modules,
         resolve_functions=callee.resolve_functions,
         default_args=injected_defaults,
-        preserve_fstrings=True,
-        native_iterators=True,
+        **preprocessing.next_frontend_options(),
         local_names=local_names,
     )
 
@@ -831,8 +830,6 @@ def _unsupported_return_shape(body: list[ast.stmt]) -> str | None:
 
     :return: A human-readable reason, or None if the shape is supported.
     """
-    from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
-
     arities: set = set()
 
     def _scan(statements: list[ast.stmt]) -> str | None:
@@ -845,8 +842,8 @@ def _unsupported_return_shape(body: list[ast.stmt]) -> str | None:
                 else:
                     arities.add(1)
                 continue
-            if isinstance(node, OpaqueStmt):
-                for original in node.originals:
+            if isinstance(node, cpa.OpaqueStmt):
+                for original in (node.original, *node.originals):
                     if any(isinstance(inner, ast.Return) for inner in ast.walk(original)):
                         return "return inside an interpreter-fallback region"
                 continue
@@ -960,7 +957,7 @@ def _normalize_early_returns(body: list[ast.stmt]) -> list[ast.stmt]:
     """
     body = list(body)
     for index, node in enumerate(body):
-        if isinstance(node, ast.Return):
+        if isinstance(node, ast.Return) or (isinstance(node, cpa.OpaqueStmt) and node.always_raises):
             return body[: index + 1]  # Anything after an unconditional return is dead
         if isinstance(node, ast.If):
             node.body = _normalize_early_returns(node.body)
@@ -1021,7 +1018,7 @@ def _always_returns(body: list[ast.stmt]) -> bool:
     """Whether every control-flow path through a canonical statement list ends
     in a return (conservative: loops are assumed to possibly not execute)."""
     for node in body:
-        if isinstance(node, ast.Return):
+        if isinstance(node, ast.Return) or (isinstance(node, cpa.OpaqueStmt) and node.always_raises):
             return True
         if isinstance(node, ast.If) and node.orelse and _always_returns(node.body) and _always_returns(node.orelse):
             return True

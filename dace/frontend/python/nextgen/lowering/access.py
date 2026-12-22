@@ -230,6 +230,8 @@ def _reject_out_of_range(
 
     :raises DaceSyntaxError: If a constant bound lies outside the container.
     """
+    if isinstance(descriptor, data.Scalar) and isinstance(descriptor.dtype, dtypes.pyobject):
+        raise UnsupportedFeatureError("Only Python can access the elements of a Python object", node=node)
     for axis, (bounds, size) in enumerate(zip(subset.ranges, descriptor.shape)):
         extent = _constant_bound(size)
         if extent is None:

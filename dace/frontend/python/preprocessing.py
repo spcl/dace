@@ -3,10 +3,13 @@ import ast
 import asyncio
 import copy
 import functools
+import importlib
 import inspect
 import numbers
 import re
+import sys
 import threading
+import types
 import warnings
 from collections import Counter
 from collections.abc import Callable
@@ -402,14 +405,8 @@ class _FindBreakContinueStmts(ast.NodeVisitor):
 class DeadCodeEliminator(ast.NodeTransformer):
     """Removes any code within scope after return/break/continue/raise."""
 
-    def __init__(self, preserve_raises: bool = False):
-        super().__init__()
-        self.preserve_raises = preserve_raises
-
     def generic_visit(self, node: ast.AST):
-        terminators = (ast.Return, ast.Break, ast.Continue)
-        if not self.preserve_raises:
-            terminators = terminators + (ast.Raise,)
+        terminators = (ast.Return, ast.Break, ast.Continue, ast.Raise)
         for field, old_value in ast.iter_fields(node):
             if isinstance(old_value, list):
                 # Scope fields
@@ -528,6 +525,21 @@ def _create_unflatten_instruction(arg: ast.AST, global_vars: dict[str, Any]) -> 
 
         return (make_remake(kwarg_names), len(arg.keys), False)
     return (None, 1, False)
+
+
+def _constructor(function: Callable, created_class: type) -> Callable:
+    """
+    Creates a callback that creates an object.
+
+    :param function: The function that creates the object, given flattened arguments.
+    :param created_class: The class of the object, which callbacks that contain the original call use.
+    """
+
+    def construct(*args, **kwargs):
+        return function(*args, **kwargs)
+
+    construct.__dace_unflattened__ = created_class
+    return construct
 
 
 def flatten_callback(func: Callable, node: ast.Call, global_vars: dict[str, Any]):
@@ -907,7 +919,10 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                 cbname = self._qualname_to_array_name(cbqualname, prefix="")
 
                 # Make a version of the callback without keyword arguments or Python literal objects (list, tuple, ...)
+                creates_object = inspect.isclass(parent_object)
                 cb_func = flatten_callback(value, parent_node, self.globals)
+                if creates_object:
+                    cb_func = _constructor(cb_func, parent_object)
 
                 # If the callback already exists, and the details differ (e.g., different kwarg names), make new
                 if cbname in self.closure.callbacks and cb_func is not self.closure.callbacks[cbname][1]:
@@ -921,14 +936,14 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                 if isinstance(parent_node, ast.Call):
                     newnode.oldnode = parent_node.func
 
-                if inspect.iscoroutinefunction(value):
+                if creates_object or inspect.iscoroutinefunction(value):
                     return newnode
 
                 # Decorated or functions with missing source code
                 sast, _, _, _ = astutils.function_to_ast(value)
                 if len(sast.body[0].decorator_list) > 0:
                     return newnode
-                if find_disallowed_statements(sast):
+                if find_disallowed_statements(sast, CALLEE_DISALLOWED_STATEMENTS if self.preserve_raises else None):
                     return newnode
 
                 parsed = parser.DaceProgram(value, [], {}, False, dtypes.DeviceType.CPU, ignore_type_hints=True)
@@ -1259,6 +1274,10 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                 f"Assertion failed statically at line {node.lineno} during compilation of DaCe program" + msg
             )
         except SyntaxError:
+            if self.preserve_raises:
+                error = ast.Call(ast.Name("AssertionError", ast.Load()), [node.msg] if node.msg is not None else [], [])
+                check = ast.If(ast.UnaryOp(ast.Not(), node.test), [ast.Raise(error, None)], [])
+                return self.visit(ast.fix_missing_locations(ast.copy_location(check, node)))
             warnings.warn(
                 f"Runtime assertion at line {node.lineno} could not be checked in DaCe program, skipping check."
             )
@@ -2302,6 +2321,7 @@ class CallTreeResolver(ast.NodeVisitor):
 
             # If callback exists, use callback name
             if hasattr(node.func, "cbname"):
+                self.seen_calls.add(node.func.cbname)
                 newnode = ast.Name(id=node.func.cbname, ctx=ast.Load())
                 newnode.oldnode = node.func.oldnode
                 node.func = ast.copy_location(newnode, node.func)
@@ -2678,6 +2698,98 @@ class AugAssignExpander(ast.NodeTransformer):
         return ast.copy_location(ast.Assign(targets=[target], value=newvalue), node)
 
 
+#: Statements that the new frontend cannot run, not even in a callback
+DISALLOWED_STATEMENTS = frozenset({"Yield", "YieldFrom", "Await"})
+
+#: Statements of functions without a decorator for which calling the entire function in a callback is preferable
+CALLEE_DISALLOWED_STATEMENTS = DISALLOWED_STATEMENTS | {"ClassDef", "Try", "TryStar"}
+
+
+def next_frontend_options() -> dict[str, Any]:
+    """The arguments of :func:`preprocess_dace_program` with which the new frontend preprocesses programs."""
+    return {
+        "disallowed_stmts": DISALLOWED_STATEMENTS,
+        "preserve_raises": Config.get("frontend", "raise_statements") != "ignore_all",
+        "preserve_fstrings": True,
+        "preserve_uninlinable_context_managers": True,
+        "native_iterators": True,
+    }
+
+
+class ImportResolver(ast.NodeTransformer):
+    """
+    Runs the ``import`` statements of a program while it is parsed, and adds what they define to the global names.
+
+    An import remains in the program if it fails, if it is in a ``try`` statement, or if the program assigns the name
+    elsewhere as well.
+    """
+
+    def __init__(
+        self, tree: ast.FunctionDef, package: str | None, global_vars: dict[str, Any], modules: dict[str, str]
+    ):
+        """
+        :param tree: The program.
+        :param package: The package that contains the program, which relative imports refer to.
+        :param global_vars: The global names of the program, which are extended.
+        :param modules: A mapping from the names of modules to their real names, which is extended.
+        """
+        super().__init__()
+        self.package = package
+        self.global_vars = global_vars
+        self.modules = modules
+        self.imported: dict[str, Any] = {}
+        nodes = list(ast.walk(tree))
+        self.assigned = {node.id for node in nodes if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load)}
+        self.assigned |= {node.arg for node in nodes if isinstance(node, ast.arg)}
+
+    def _skip(self, node: ast.AST) -> ast.AST:
+        return node
+
+    # Names are local to nested functions and classes
+    visit_Try = visit_TryStar = visit_ClassDef = visit_FunctionDef = visit_AsyncFunctionDef = _skip
+
+    def resolve(self, body: list[ast.stmt]) -> list[ast.stmt]:
+        """Resolves the imports in the body of the program."""
+        result = []
+        for statement in body:
+            resolved = self.visit(statement)
+            result.extend(resolved if isinstance(resolved, list) else [resolved])
+        return result
+
+    def _visit_import(self, node: ast.Import | ast.ImportFrom) -> ast.stmt:
+        try:
+            values = self._import(node)
+        except Exception:  # Importing a module can run any code. The program raises the exception as well
+            return node
+        for name, value in values.items():
+            if name in self.assigned or (name in self.imported and self.imported[name] is not value):
+                return node
+        for name, value in values.items():
+            self.imported[name] = self.global_vars[name] = value
+            self.modules.pop(name, None)
+            if isinstance(value, types.ModuleType):
+                self.modules[name] = value.__name__
+            elif isinstance(value, symbolic.symbol):
+                self.global_vars[value.name] = value
+        return ast.copy_location(ast.Pass(), node)
+
+    visit_Import = visit_ImportFrom = _visit_import
+
+    def _import(self, node: ast.Import | ast.ImportFrom) -> dict[str, Any]:
+        """Returns the names that an import defines, and their values."""
+        if isinstance(node, ast.Import):
+            loaded = {alias: importlib.import_module(alias.name) for alias in node.names}
+            return {
+                alias.asname or alias.name.split(".")[0]: module
+                if alias.asname
+                else sys.modules[alias.name.split(".")[0]]
+                for alias, module in loaded.items()
+            }
+        names = [alias.name for alias in node.names]
+        module = __import__(node.module or "", {"__package__": self.package}, None, names, node.level)
+        return {alias.asname or alias.name: getattr(module, alias.name) for alias in node.names}
+
+
 def find_disallowed_statements(node: ast.AST, stmts=None):
     if stmts is None:
         from dace.frontend.python.newast import DISALLOWED_STMTS  # Avoid import loop
@@ -2938,6 +3050,13 @@ def preprocess_dace_program(
 
         src_ast = GeneratorInliner(global_vars, modules).visit(src_ast)
 
+    imported: dict[str, Any] = {}
+    if disallowed_stmts is not None and "Import" not in disallowed_stmts:
+        function = src_ast.body[0]
+        imports = ImportResolver(function, f.__globals__.get("__package__"), global_vars, modules)
+        function.body = imports.resolve(function.body)
+        imported = imports.imported
+
     src_ast = ModuleResolver(modules).visit(src_ast)
     src_ast = ConsumeLoopConverter().visit(src_ast)
     # Convert modules after resolution
@@ -3040,7 +3159,7 @@ def preprocess_dace_program(
             src_ast = ConditionalCodeResolver(resolved, preserve_raises=preserve_raises).visit(src_ast)
             if normalize_generic_for_loops:
                 src_ast = NamedExprDesugarer().visit(src_ast)
-            src_ast = DeadCodeEliminator(preserve_raises=preserve_raises).visit(src_ast)
+            src_ast = DeadCodeEliminator().visit(src_ast)
         except Exception:
             if Config.get_bool("frontend", "verbose_errors"):
                 print(f"VERBOSE: Failed to preprocess (pass #{pass_num}) the following program:")
@@ -3057,6 +3176,13 @@ def preprocess_dace_program(
             raise ex
     used_arrays = ArrayClosureResolver(closure_resolver.closure)
     used_arrays.visit(src_ast)
+
+    # The values of imported names are not looked up again when the program is called
+    closure_resolver.closure.closure_constants = {
+        k: v
+        for k, v in closure_resolver.closure.closure_constants.items()
+        if re.split(r"\W", k, maxsplit=1)[0] not in imported
+    }
 
     # Filter out arrays that are not used after dead code elimination
     closure_resolver.closure.closure_arrays = {

@@ -829,13 +829,11 @@ required:
                 title: Schedule-tree raise handling
                 default: support
                 description: >
-                    Controls how ``raise`` statements are handled by the direct
-                    schedule-tree frontend. ``support`` lowers directly supported
-                    exception classes to ``RaiseNode`` and falls back to Python
-                    callbacks for unsupported dynamic cases. ``ignore_dynamic``
-                    keeps directly supported ``RaiseNode`` cases but skips
-                    dynamic raises that would otherwise require a callback.
-                    ``ignore_all`` skips all ``raise`` statements.
+                    Controls how the new Python frontend handles ``raise``
+                    statements, and ``assert`` statements that cannot be
+                    checked during compilation. ``support`` raises the
+                    exception in a Python callback and leaves the program.
+                    ``ignore_all`` skips these statements.
 
             runtime_negative_indices:
                 type: bool

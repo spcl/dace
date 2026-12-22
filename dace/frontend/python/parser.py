@@ -603,6 +603,7 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
             resolve_functions=self.resolve_functions,
             parent_closure=parent_closure,
             default_args=given_default_args.keys(),
+            **(preprocessing.next_frontend_options() if Config.get_bool("frontend", "use_nextgen") else {}),
         )
 
     def _set_closure(self, closure, removed_args):
@@ -1233,8 +1234,7 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
             modules,
             resolve_functions=self.resolve_functions,
             default_args=unspecified_default_args.keys(),
-            preserve_fstrings=preserve_fstrings,
-            native_iterators=preserve_fstrings,
+            **(preprocessing.next_frontend_options() if preserve_fstrings else {}),
         )
 
         if update_program_state:

@@ -889,6 +889,12 @@ def lower_declaration(statement: ast.AnnAssign, state: LoweringState) -> None:
     apply_annotation_hint(statement.target.id, statement, state)
 
 
+@rule(ast.Delete)
+def lower_delete(statement: ast.Delete, state: LoweringState) -> None:
+    """Forgets a name. Its container is not released, as other names can refer to it."""
+    state.context.bindings.pop(statement.targets[0].id, None)
+
+
 def _reference_binding(name: str, state: LoweringState) -> tuple[str, data.Data] | None:
     """The (container, descriptor) pair of a name bound to a Reference
     container, or None."""

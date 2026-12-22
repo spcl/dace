@@ -42,6 +42,7 @@ from dace.frontend.python.nextgen.canonical.cpa import (
     NamedRegionStmt,
     OpaqueStmt,
 )
+from dace.frontend.python.nextgen.canonical.exits import extract_exits
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 
 _TERMINAL_STMTS = (ast.Break, ast.Continue, ast.Pass)
@@ -91,6 +92,8 @@ def _is_python_callback_callee(callee: ast.expr, global_vars: dict) -> bool:
     """
     import types
 
+    if hasattr(callee, "oldnode") and isinstance(callee, ast.Name):
+        return True  # Preprocessing already decided to use a callback
     resolved = None
     if isinstance(callee, ast.Constant):
         resolved = callee.value  # Preprocessing embeds resolved callees as constants
@@ -558,6 +561,129 @@ def _substitute_parameters(body: ast.expr, bindings: dict[str, ast.expr]) -> ast
     return ast.fix_missing_locations(_Substituter().visit(body))
 
 
+class SplitComparisonChains(_BodyTransformer):
+    """Replaces comparisons with several operators, such as ``a < b < c``, by ``a < b and b < c``."""
+
+    name = "split-comparison-chains"
+
+    def transform_statement(self, statement: ast.stmt) -> ast.stmt:
+        if isinstance(statement, CANONICAL_LEAVES):
+            return statement
+        for field, value in ast.iter_fields(statement):
+            if isinstance(value, ast.expr):
+                setattr(statement, field, _ChainSplitter(self.context).visit(value))
+        return self._recurse(statement)
+
+
+class _ChainSplitter(ast.NodeTransformer):
+    def __init__(self, context):
+        self.context = context
+
+    def _skip(self, node: ast.expr) -> ast.expr:
+        return node  # These expressions have their own names
+
+    visit_Lambda = visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = _skip
+
+    def visit_Compare(self, node: ast.Compare) -> ast.expr:
+        self.generic_visit(node)
+        if len(node.ops) == 1:
+            return node
+        comparisons = []
+        left = node.left
+        for index, (operation, right) in enumerate(zip(node.ops, node.comparators)):
+            following = right
+            is_last = index == len(node.ops) - 1
+            if not is_last and any(isinstance(child, (ast.Call, ast.NamedExpr)) for child in ast.walk(right)):
+                # Evaluated only once
+                name = self.context.fresh_name("__compared")
+                right, following = ast.NamedExpr(_name_store(name, node), right), _name_load(name, node)
+            comparisons.append(ast.Compare(left, [operation], [right]))
+            left = astutils.copy_tree(following)
+        return ast.fix_missing_locations(_located(ast.BoolOp(ast.And(), comparisons), node))
+
+
+class DesugarMatch(_BodyTransformer):
+    """
+    Replaces ``match`` by ``if`` statements, if its patterns only consist of values, names, alternatives, and tuples
+    that are written out in the subject as well (``match a, b:``).
+    """
+
+    name = "desugar-match"
+
+    def transform_statement(self, statement: ast.stmt) -> ast.stmt | list[ast.stmt]:
+        if isinstance(statement, CANONICAL_LEAVES):
+            return statement
+        if not isinstance(statement, ast.Match):
+            return self._recurse(statement)
+        setup, subject = self._name_subject(statement.subject)
+        cases = [(self._match(case.pattern, subject), case) for case in statement.cases]
+        if any(match is None for match, _ in cases):
+            return statement
+
+        result: list[ast.stmt] = []
+        for (tests, captures), case in reversed(cases):
+            if case.guard is not None:
+                tests = [*tests, astutils.ASTFindReplace(captures).visit(astutils.copy_tree(case.guard))]
+            body = [_assign(name, astutils.copy_tree(value), case.pattern) for name, value in captures.items()]
+            body += case.body
+            if tests:
+                test = tests[0] if len(tests) == 1 else ast.BoolOp(ast.And(), tests)
+                result = [_located(ast.If(test, body, result), case.pattern)]
+            else:
+                result = body
+        return self._transform_body([ast.fix_missing_locations(each) for each in (*setup, *result)])
+
+    def _name_subject(self, subject: ast.expr) -> tuple[list[ast.stmt], ast.expr]:
+        """Assigns the subject to a name if evaluating it repeatedly matters."""
+        if isinstance(subject, (ast.Name, ast.Constant)):
+            return [], subject
+        if isinstance(subject, (ast.Tuple, ast.List)):
+            elements = [self._name_subject(element) for element in subject.elts]
+            tree = ast.Tuple([element for _, element in elements], ast.Load())
+            return [each for setup, _ in elements for each in setup], _located(tree, subject)
+        name = self.context.fresh_name("__subject")
+        return [_assign(name, subject, subject)], _name_load(name, subject)
+
+    def _match(self, pattern: ast.pattern, subject: ast.expr) -> tuple[list[ast.expr], dict[str, ast.expr]] | None:
+        """
+        Creates the conditions under which a pattern matches.
+
+        :return: A tuple of conditions and the names that the pattern defines, or None if the pattern is unsupported.
+        """
+        if isinstance(pattern, ast.MatchAs):
+            inner = self._match(pattern.pattern, subject) if pattern.pattern is not None else ([], {})
+            if inner is None or pattern.name is None:
+                return inner
+            return inner[0], {**inner[1], pattern.name: subject}
+        if isinstance(pattern, ast.MatchOr):
+            options = [self._match(option, subject) for option in pattern.patterns]
+            if any(option is None or option[1] for option in options):
+                return None
+            if any(not tests for tests, _ in options):
+                return [], {}
+            tests = [tests[0] if len(tests) == 1 else ast.BoolOp(ast.And(), tests) for tests, _ in options]
+            return [_located(ast.BoolOp(ast.Or(), tests), pattern)], {}
+        if isinstance(pattern, ast.MatchSequence) and isinstance(subject, ast.Tuple):
+            if any(isinstance(each, ast.MatchStar) for each in pattern.patterns):
+                return None
+            if len(pattern.patterns) != len(subject.elts):
+                return [_located(ast.Constant(False), pattern)], {}
+            elements = [self._match(each, element) for each, element in zip(pattern.patterns, subject.elts)]
+            if None in elements:
+                return None
+            tests = [test for tests, _ in elements for test in tests]
+            return tests, {name: value for _, captures in elements for name, value in captures.items()}
+        if isinstance(subject, ast.Tuple):
+            return None
+        if isinstance(pattern, ast.MatchValue):
+            operation, value = ast.Eq(), pattern.value
+        elif isinstance(pattern, ast.MatchSingleton):
+            operation, value = ast.Is(), ast.Constant(pattern.value)
+        else:
+            return None
+        return [_located(ast.Compare(astutils.copy_tree(subject), [operation], [value]), pattern)], {}
+
+
 class InlineGeneratorExpressions(_BodyTransformer):
     """Replaces ``for x in (f(y) for y in z if test)`` by ``for y in z``, ``if test``, and ``x = f(y)``."""
 
@@ -603,6 +729,7 @@ class DesugarStatements(_BodyTransformer):
       applied when the name is first assigned.
     - ``for``/``while`` ``else`` clauses become explicit did-break flags.
     - Docstrings and ``...`` statements are removed, and ``return None`` becomes ``return``.
+    - ``del a, b`` becomes ``del a; del b``.
     """
 
     name = "desugar-statements"
@@ -650,6 +777,8 @@ class DesugarStatements(_BodyTransformer):
             # including results inference cannot see, e.g. callback returns).
             assign.annotation = statement.annotation
             return assign
+        if isinstance(statement, ast.Delete):
+            return [_located(ast.Delete([target]), statement) for target in statement.targets]
         if isinstance(statement, (ast.For, ast.While)) and statement.orelse:
             return self._desugar_loop_else(statement)
         if isinstance(statement, ast.Return) and isinstance(statement.value, ast.Constant):
@@ -1786,24 +1915,25 @@ class MarkOpaque(_BodyTransformer):
 
     name = "mark-opaque"
 
+    def apply(self, tree: ast.FunctionDef, context) -> ast.FunctionDef:
+        self.return_type = tree.returns
+        return super().apply(tree, context)
+
     def transform_statement(self, statement: ast.stmt) -> ast.stmt | list[ast.stmt] | None:
         if isinstance(statement, CANONICAL_LEAVES):
             return statement
         violations = list(cpa._violations_in_statement(statement, self.context.global_vars))
-        if violations and isinstance(statement, ast.Return):
-            # The interpreter only computes the value
-            name = self.context.fresh_name("__result")
-            computation = self._wrap(_assign(name, statement.value, statement), violations[0])
-            return [computation, _located(ast.Return(_name_load(name, statement)), statement)]
         if violations:
             return self._wrap(statement, violations[0])
         return self._recurse(statement)
 
-    def _wrap(self, statement: ast.stmt, reason: str) -> OpaqueStmt:
-        flow = name_flow(statement)
+    def _wrap(self, statement: ast.stmt, reason: str) -> list[ast.stmt]:
+        statements, following = extract_exits(statement, self.context, self.return_type)
+        flow = name_flow(statements)
         # Callback provenance: statements opaque by *syntax* (never reached
         # lowering) carry the statement type in their category prefix.
-        return OpaqueStmt(statement, f"[opaque-syntax:{type(statement).__name__}] {reason}", flow.reads, flow.writes)
+        reason = f"[opaque-syntax:{type(statement).__name__}] {reason}"
+        return [OpaqueStmt(statement, reason, flow.reads, flow.writes, originals=statements), *following]
 
 
 class BatchOpaque(_BodyTransformer):
@@ -1852,6 +1982,8 @@ def default_passes() -> list[_BodyTransformer]:
         DetectAccumulations(),
         InlineLambdas(),
         FoldSliceCalls(),
+        DesugarMatch(),
+        SplitComparisonChains(),
         FoldStringComparisons(),
         InlineGeneratorExpressions(),
         DesugarStatements(),

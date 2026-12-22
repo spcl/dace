@@ -23,6 +23,7 @@ Canonical statement grammar::
           | For(target, iterable, [stmt])                    # target may contain nested tuples
           | Return(atom | Tuple[atom] | None)
           | Break | Continue | Pass
+          | Delete([Name])
           | ExplicitTasklet              # explicit-dataflow tasklet (opaque body)
           | ExplicitConsume              # explicit consume scope (stream pop)
           | NamedRegionStmt([stmt])      # labeled statement grouping (dace.named)
@@ -127,6 +128,11 @@ class OpaqueStmt(ast.stmt):
         self.native = native
         if original is not None:
             ast.copy_location(self, original)
+
+    @property
+    def always_raises(self) -> bool:
+        """Whether nothing can run after the statements, as the last one is a ``raise`` statement."""
+        return bool(self.originals) and isinstance(self.originals[-1], ast.Raise)
 
 
 class ExplicitTasklet(ast.stmt):
@@ -581,6 +587,9 @@ def _violations_in_statement(node: ast.stmt, global_vars: dict[str, Any] | None 
             yield f"Non-canonical for-iterator: {ast.dump(node.iter)[:80]}"
         if node.orelse:
             yield "for-else must be desugared before verification"
+    elif isinstance(node, ast.Delete):
+        if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+            yield "Only names can be deleted"
     elif isinstance(node, ast.Return):
         if node.value is not None and not is_return_value(node.value):
             yield f"Non-canonical return value: {ast.dump(node.value)[:80]}"

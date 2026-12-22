@@ -323,6 +323,17 @@ class ExtUnparser(astunparse.Unparser):
             self.dispatch(slc)
         self.write("]")
 
+    def _unparse_statement(self, t):
+        for line in ast.unparse(t).splitlines():
+            self.fill(line)
+
+    def _unparse_expression(self, t):
+        self.write(ast.unparse(t))
+
+    # Syntax that was added after the last version of astunparse
+    _Match = _TryStar = _TypeAlias = _unparse_statement
+    _TemplateStr = _Interpolation = _unparse_expression
+
 
 def unparse(node):
     """Unparses an AST node to a Python string, chomping trailing newline."""
