@@ -12,13 +12,17 @@ maximally distributed sequential loop nests.
 
 1. **Ingest** raises control flow to regions, converts counted while loops to for loops, and settles one spelling
    for integer division, views and constants.
-2. **Normalize statements** lowers every map to loops, one loop per dimension. Loop distribution is maximal, so each
+2. **Normalize statements** lowers maps to loops, one loop per dimension. Three kinds of map stay whole, because no
+   proof on the loop could rebuild them (`proven_beyond_loops`): a map whose range is read from data, a map that
+   scatters a reduction through a computed index, and a map that reduces at its exit. Loop distribution is maximal, so each
    loop nest holds one statement or one strongly connected group of statements. Rerolling, untiling, unrolling and
    perfect nesting bring each nest to one shape.
 3. **Lift semantics** recognizes library operators (contractions, reductions, scans) on the
    normalized loop nests. A recognizer matches loops and maps alike.
 4. **Derive parallelism** turns each loop that is proven independent into a map. The lift in ParallelizeLoops is the
-   only map maker. Loops that are parallel only under a premise are versioned on it.
+   only map maker, with one configuration for every call. Loops that are parallel only under a premise are versioned
+   on it. A loop that updates in place has two parallel forms, and ParallelizeLoops picks: a plain map behind a cheap
+   run-time check when a premise gives one, else a map that reduces.
 5. **Recompose** fuses maximally. Partial fusion moves a map's summed-only axes innermost, so the shared outer axes
    fuse. Contiguous copy and zero-fill maps lift once to Copy/Fill library nodes after that fusion.
 6. **Finish** removes dead stores, hoists map-invariant guards and records each loop's reason.
@@ -65,6 +69,10 @@ addresses and trip counts. A value written as a symbol is hidden from dataflow: 
 loop that updates it stays a loop and its update cannot become a reduction or a select. A data access written with a
 scalar is opaque to dependence tests, so the loop cannot be proven parallel.
 
+Boolean symbols are the one exception. A symbol that is declared `bool`, or that is only assigned comparisons and other
+boolean values, stays a symbol although it is structural nowhere. It is a branch condition under a name: the passes that
+hoist, merge and fuse guards read conditions from interstate edges.
+
 Promotion makes a scalar a symbol only when it is structural, and demotion makes a symbol a scalar only when it is
 not. Both ask one predicate (`structural_symbols`, and `structural_scalars` for the scalar side, in
 `normalization/demote_non_structural_symbols.py`), so a name never moves back and forth between the two forms. A
@@ -79,29 +87,42 @@ its proofs take are checked on entry wherever the nest sits. Schedules also coun
 
 ## 3. Write-conflict resolution (WCR)
 
-- Normalization turns every `+=` and every WCR memlet into a plain read-modify-write update, because every map is a
-  loop at that point.
-- The lift in ParallelizeLoops is the only place a WCR is made, and only at a map boundary: the body writes a private
-  scalar, and the edge from that scalar to the map exit carries the WCR (`body -> t -> exit -(wcr)-> X[s]`). A
-  data-dependent scatter keeps its WCR at the write.
-- One helper builds a WCR memlet (`with_wcr`), and one recognizer classifies an update and its operator
-  (`AugAssignToWCR.update`).
-- A map the program declares keeps its WCR, and the boundary helper moves it to the map boundary.
+- Normalization turns every `+=` and every WCR memlet of a lowered map into a plain read-modify-write update.
+- One helper builds a WCR memlet (`with_wcr`), and many passes call it: the lift in ParallelizeLoops, the lifts of
+  library operators for their private accumulators, and the run-time checks for their violation counts. One recognizer
+  classifies an update and its operator (`AugAssignToWCR.update`).
+- An update of the program becomes a WCR only in the lift of ParallelizeLoops, and only at a map boundary: the body
+  writes a private scalar, and the edge from that scalar to the map exit carries the WCR
+  (`body -> t -> exit -(wcr)-> X[s]`). A data-dependent scatter keeps its WCR at the write.
+- A map that stays whole keeps its WCR, and the boundary helper moves it to the map boundary.
 
 ## 4. Premises
 
-- A fact a later pass needs is a premise in the SDFG's `PremiseRepo`, beside the `SymbolRepo`. Premises are global or
-  scoped to a region. A premise about a container holds only until something writes the container.
-- A user `dace.map` is a declaration: the premises it implies (a plain `X[idx[i]] = v` implies `idx` is injective
-  over the range) are trusted without a run-time check.
-- Derived proofs are not stored. A pass that needs a parallelism verdict proves it again.
+A premise is a fact about input values that a proof may use. A parallelism verdict is no premise: it is never stored,
+and a pass that needs one proves it again.
+
+- **Where they live.** Facts about symbols are in the `SymbolRepo` of the SDFG, facts about the contents of a container
+  in its `PremiseRepo`. A premise holds on entry to the SDFG or inside one region, such as the arm of a run-time check.
+- **Who states them.** Every premise has a source.
+  - `DECLARED`: the caller, or a parallel map of the program. A `dace.map` with a plain store `X[idx[i]] = v` declares
+    `idx` injective over the range of the map (`DeclareMapPremises`). A map with a write-conflict resolution or a store
+    under a condition declares nothing.
+  - `INFERRED`: the program itself implies it, for example a transient is nonnegative because every store into it is.
+  - `CHECKED`: a run-time check established it. It holds in the arm behind the check only.
+- **What is trusted.** A declared premise about a container is trusted and never checked, so a wrong declaration gives
+  wrong results. Facts about symbols are checked on every call. When one fact has several sources, the first in the
+  list above is kept.
+- **When they end.** A premise about a container ends at the first store into the container, or into another container
+  the premise names. An inferred sign holds for every store, so it survives them. A premise goes with its container and
+  with the region it is scoped to.
 - Hints are display text only. No pass skips a proof because of a hint or an origin mark.
 
 ## 5. Rules for every pass
 
 1. **One canonical form per concept**, reached by normalization.
-2. **One creator per construct**: one WCR maker, one map maker, one privatizer, one versioning pass per premise, and one
-   update classifier. Other passes call these helpers.
+2. **One creator per construct**: one WCR helper, one map maker, one pass per kind of privatization, one versioning pass
+   per premise, one helper that counts the violations of a fact at run time (`count_violations`), and one update
+   classifier. Other passes call these.
 3. **No ping-pong**: no pass creates a form that a later pass reverts.
 4. **No preference flags**: no option that makes a pass refuse a case so a later pass sees it. Order lives in the
    pipeline, and a cost rule lives with the decision it guards.
@@ -110,15 +131,25 @@ its proofs take are checked on entry wherever the nest sits. Schedules also coun
 7. A failing test after a redesign is first read as a limit of the pass. Tests are re-pinned only with a label-free
    comparison that shows the new form is equal or better.
 
+The kinds of privatization and their passes:
+
+| Kind | Pass |
+|---|---|
+| a transient written anew before each group of reads gets a name per group | `PrivatizeScalarsAndArrays` |
+| a transient that several loops, maps or branches use as scratch gets a name per owner | `SplitLocalTransients` |
+| a constant element of a shared array that each iteration rewrites becomes a private scalar | `PromoteConstantIndexAccess` |
+| a scratch buffer of a loop gets one more dimension, indexed by the iteration | `expand_iteration_private`, called by the lift |
+| the accumulator of a reduction becomes a private scalar of the map body | `NormalizeWCR` |
+
 ## 6. Status (v1.2.0)
 
-Implemented: maps lowered to loops before normalization, the single WCR helper and update classifier, WCR only at the
-lift boundary (declared maps and lifted loops share NormalizeWCR's boundary rewrite), PremiseRepo, no trusted hints in
-lowering, partial fusion, one versioning pass per premise (declared premises trusted), the structural symbol rule
-including data guards, and the fill and copy lift running once after fusion.
+Implemented: maps lowered to loops before normalization, the single WCR helper and update classifier, updates that become
+WCR only at the lift boundary (declared maps and lifted loops share NormalizeWCR's boundary rewrite), one
+ParallelizeLoops configuration that makes the choice between a check and a reduction, PremiseRepo with the premises
+parallel maps declare, no trusted hints in lowering, partial fusion, one versioning pass per premise (declared premises
+trusted), the structural symbol rule including data guards, the fill and copy lift running once after fusion, and a
+Reduce that absorbs the identity store before it (`ReduceAbsorbsInit`), so maximal fusion merges it with its neighbors.
 
 In progress:
 - recognizers that match only symbol carriers (argmax value carriers, counters, scans, carried lifts);
-- one ParallelizeLoops configuration and one privatizer;
-- the lift inlining single-state bodies, with the symbol phase as its postcondition;
-- a Reduce absorbing the identity store before it, so maximal fusion can merge it with its neighbors.
+- the lift inlining single-state bodies, with the symbol phase as its postcondition.

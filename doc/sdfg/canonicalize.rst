@@ -99,6 +99,9 @@ inside the pipeline must preserve them.
 5. **Guarded parallelism is explicit.** A loop that is parallel only under a runtime fact (no index conflicts in a
    scatter, a bound on a symbol) becomes a conditional block: the parallel map when the condition holds, the original
    loop otherwise. Facts the caller declared (``nonnegative_symbols``) are checked once at program entry.
+   A ``dace.map`` that stores ``X[idx[i]] = v`` declares that ``idx`` holds no value twice in the map's range. This is
+   trusted: the map stays parallel with no check, and an ``idx`` that breaks it gives undefined results. Write such a
+   store as a ``for`` loop when indices may repeat.
 6. **Few target decisions.** The form contains no OpenMP or kernel-launch choices and no persistent kernels, and
    invariant guards stay pushed into the loops; hoisting them is a step of the target specialization. The
    ``target`` argument changes a few choices between equally parallel forms: whether a carried loop is interchanged
