@@ -12,7 +12,7 @@ from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 from tests.corpus.tsvc import tsvc
 from tests.corpus.tsvc.tsvc_numpy import REFERENCES
-from tests.passes.vectorization.tsvc_canonicalize_vectorize_corpus_test import known_nonnegative
+from tests.helpers.premises import known_nonnegative, nonnegative
 
 #: The lanes one thread takes. A tile holds 128 times as many, and all tiles of a kernel share the memory of a block.
 WIDTH = 2
@@ -27,7 +27,7 @@ def test_a_kernel_in_block_tiles_matches_numpy(name: str):
 
     (kernel,) = tsvc.collect(name=name)
     sdfg = tsvc.to_sdfg(kernel, tag="block_tiles", simplify=True)
-    canonicalize(sdfg, target="gpu", peel_limit=4, nonnegative_symbols=known_nonnegative(sdfg))
+    canonicalize(nonnegative(sdfg, known_nonnegative(sdfg)), target="gpu", peel_limit=4)
     offload_to_gpu(sdfg)
     VectorizeGPUMultiDim(VectorizeConfig(widths=(WIDTH,))).apply_pass(sdfg, {})
     assert any(isinstance(node, TileOp) for node, parent in sdfg.all_nodes_recursive())

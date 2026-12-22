@@ -94,7 +94,8 @@ its proofs take are checked on entry wherever the nest sits. Schedules also coun
   only as an SDFG, with members of `dace.PremiseKind`. A premise of a symbol goes to the `SymbolRepo` and is checked on
   every call, together with every relation a pass assumed without a proof (`runtime_assumptions`). A premise of a
   container goes to the `PremiseRepo` and is trusted.
-- A stored fact names who establishes it: the caller (`DECLARED`), the program (`INFERRED`), or a run-time check, inside
+- A stored fact names who establishes it: the caller (`DECLARED`), a dtype (`DTYPE`), the program
+  alone (`INFERRED`) or with a declared premise (`DERIVED`), or a run-time check, inside
   its branch only (`CHECKED`).
 - A fact a later pass needs is a premise in the SDFG's `PremiseRepo`, beside the `SymbolRepo`. Premises are global or
   scoped to a region. A premise about a container holds only until something writes the container.

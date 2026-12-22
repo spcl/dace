@@ -172,7 +172,7 @@ class PremiseRepo:
                 continue  # A transformation removed the owner; serialization drops the scope
             for name, facts in premises.items():
                 desc = sdfg.arrays.get(name)
-                derived = all(fact.source in (PremiseSource.INFERRED, PremiseSource.CHECKED) for fact in facts)
+                derived = all(fact.source is not PremiseSource.DECLARED for fact in facts)
                 if desc is None or (desc.transient and not derived):
                     raise InvalidSDFGError(
                         f'Data facts name "{name}", which is not a container the SDFG takes', sdfg, None
@@ -181,7 +181,7 @@ class PremiseRepo:
                     validate_premise(sdfg, name, desc, fact, visible)
         for name, facts in self.data.items():
             desc = sdfg.arrays.get(name)
-            inferred = all(fact.source is PremiseSource.INFERRED for fact in facts)
+            inferred = all(fact.source.by_program for fact in facts)
             if desc is None or (desc.transient and not inferred):
                 raise InvalidSDFGError(f'Data facts name "{name}", which is not a container the SDFG takes', sdfg, None)
             for fact in facts:

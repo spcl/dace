@@ -432,7 +432,7 @@ class SymbolRepo:
             raise KeyError(f'Symbol "{undeclared[0]}" is not declared')
         if not isinstance(at, (LoopRegion, nodes.EntryNode, type(None))):
             raise NotImplementedError("Facts declared for the names an interstate edge assigns are not supported")
-        if source is PremiseSource.CHECKED:
+        if source not in (PremiseSource.DECLARED, PremiseSource.INFERRED):
             raise ValueError(f"{relation_text(relation)}: a relation is declared or inferred")
         scope = self.scope(at)
         if relation in scope.relations:

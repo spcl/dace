@@ -130,9 +130,21 @@ REQUIRED_FIELDS: dict[FactKind | DistinctGroup, tuple[str, ...]] = {
 class PremiseSource(enum.Enum):
     """Who establishes a premise; ordered from strongest to weakest."""
 
+    #: The caller.
     DECLARED = 1
-    INFERRED = 2
-    CHECKED = 3
+    #: The descriptor's dtype: no rewrite of the program can break it.
+    DTYPE = 2
+    #: The program alone, as long as the accesses it is proven from stay.
+    INFERRED = 3
+    #: The program together with a declared premise.
+    DERIVED = 4
+    #: A run-time check, in the branch it guards.
+    CHECKED = 5
+
+    @property
+    def by_program(self) -> bool:
+        """Whether the program establishes the premise at every point its proof covers, not only on entry."""
+        return self in (PremiseSource.DTYPE, PremiseSource.INFERRED, PremiseSource.DERIVED)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -154,6 +166,7 @@ class Premise:
     #: The symbol ``width`` names for the segment's own index: ``A[x] + width(x) <= A[y]``; ``None`` for a fixed width.
     element: str | None = None
     source: PremiseSource = dataclasses.field(default=PremiseSource.DECLARED, compare=False)
+    #: How it was established, for display only.
     origin: str = dataclasses.field(default="", compare=False)
 
     def __post_init__(self) -> None:

@@ -520,8 +520,8 @@ class FactsAnalysis(SymbolResolver):
 
     @staticmethod
     def keep_stronger(found: list[symbolic.Premise], fact: symbolic.Premise) -> None:
-        """Adds ``fact`` to ``found``, keeping the stronger source when the same claim is already there (DECLARED over
-        INFERRED over CHECKED, by ``PremiseSource`` order)."""
+        """Adds ``fact`` to ``found``, keeping the stronger source when the same claim is already there (by ``PremiseSource``
+        order)."""
         for index, known in enumerate(found):
             if known == fact:
                 if fact.source.value < known.source.value:
@@ -530,18 +530,14 @@ class FactsAnalysis(SymbolResolver):
         found.append(fact)
 
     def derive_data_facts(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.Premise, ...]:
-        """:meth:`data_facts_at`, uncached. A premise the program itself establishes (``INFERRED``) holds at every
+        """:meth:`data_facts_at`, uncached. A premise the program itself establishes holds at every
         point its proof covers, so a write does not kill it; a declared one holds on entry only. A per-entry premise
         (a sign or bound) translates through any nested SDFG read of its container; any other premise only through a
         whole one."""
         from dace.transformation.passes.analysis.infer_premises import is_sign_premise
 
         sdfg = block.sdfg
-        inferred = tuple(
-            fact
-            for fact in sdfg.premises(name)
-            if fact.source is symbolic.PremiseSource.INFERRED and is_sign_premise(fact)
-        )
+        inferred = tuple(fact for fact in sdfg.premises(name) if fact.source.by_program and is_sign_premise(fact))
         if not self.reaches_entry_unwritten(block, name):
             found = list(inferred)
         else:
@@ -575,7 +571,7 @@ class FactsAnalysis(SymbolResolver):
             if elementwise:
                 if fact.kind is not symbolic.FactKind.BOUND or fact.segments is not None:
                     continue
-                if written and fact.source is not symbolic.PremiseSource.INFERRED:
+                if written and not fact.source.by_program:
                     continue
             segments = None
             if fact.segments is not None:

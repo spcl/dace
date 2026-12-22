@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Premises the program itself implies, recorded as ``INFERRED`` facts: symbol bounds in the symbol repository, facts
-about container contents in the premise repository.
+"""Premises the program itself implies, recorded with their source (``DTYPE``, ``INFERRED``, ``DERIVED``): symbol bounds
+in the symbol repository, facts about container contents in the premise repository.
 
 :class:`InferPremises` runs one small pass per fact source: :class:`InferInBoundsExtents` (lower bounds on extent
 symbols that always-executed accesses imply), :class:`InferDtypeBounds` (unsigned arrays are nonnegative) and
@@ -154,8 +154,8 @@ def infer_in_bounds_extents(sdfg: SDFG) -> dict[str, int]:
     return {name: low for name, low in bounds.items() if low > 1}
 
 
-#: Origin of the sign premise an unsigned dtype fixes; no rewrite of a store can break it.
-DTYPE_ORIGIN = "unsigned dtype"
+#: Whose proof reads the stores of the program, so that a rerun derives them again.
+FROM_STORES = (symbolic.PremiseSource.INFERRED, symbolic.PremiseSource.DERIVED)
 
 
 def infer_dtype_bounds(sdfg: SDFG) -> int:
@@ -166,17 +166,10 @@ def infer_dtype_bounds(sdfg: SDFG) -> int:
         if desc.transient or desc.dtype not in UNSIGNED_TYPES or fact in sdfg.premises(name):
             continue
         sdfg.premise_repo.add(
-            name, dataclasses.replace(fact, source=symbolic.PremiseSource.INFERRED, origin=DTYPE_ORIGIN)
+            name, dataclasses.replace(fact, source=symbolic.PremiseSource.DTYPE, origin="unsigned dtype")
         )
         added += 1
     return added
-
-
-#: Where a recorded inferred sign premise comes from: every store the program performs is nonnegative.
-SIGN_ORIGIN = "every store is nonnegative"
-
-#: Origin of a recorded inferred sign premise whose proof reads a declared premise.
-SIGN_FROM_DECLARED_ORIGIN = "every store is nonnegative from declared premises"
 
 
 def is_sign_premise(fact: symbolic.Premise) -> bool:
@@ -193,18 +186,17 @@ def proven_alone(facts: Collection[symbolic.Premise]) -> bool:
     """Whether ``facts`` establish their container without any declared premise: every sign premise in them is
     inferred from the program alone."""
     signs = [fact for fact in facts if fact.is_nonnegative()]
-    return bool(signs) and all(
-        fact.source is symbolic.PremiseSource.INFERRED and fact.origin in (SIGN_ORIGIN, DTYPE_ORIGIN) for fact in signs
-    )
+    alone = (symbolic.PremiseSource.INFERRED, symbolic.PremiseSource.DTYPE)
+    return bool(signs) and all(fact.source in alone for fact in signs)
 
 
 def infer_sign_facts(sdfg: SDFG) -> int:
-    """Record ``INFERRED`` nonnegative ``BOUND`` on every transient every store into which is provably nonnegative; returns
+    """Record a nonnegative ``BOUND`` on every transient every store into which is provably nonnegative; returns
     how many were new. The proof is the CPF ``Gen``: every store nonnegative holds at every point, assuming the
     flow-sensitive premises at each nesting point (``data_facts_at``: entry facts killed by a write, joined by
     intersection, dropped at loop headers, translated into nested SDFGs), never local assumptions alone. A rerun
-    re-derives the exact set and drops facts whose proof a later rewrite broke. The origin tells whether the proof
-    reads a declared premise."""
+    re-derives the exact set and drops facts whose proof a later rewrite broke. The source tells whether the proof
+    reads a declared premise (``DERIVED``)."""
     added = 0
     resolver = facts_analysis.FactsAnalysis()
     for subsdfg in sdfg.all_sdfgs_recursive():
@@ -242,13 +234,13 @@ def infer_sign_facts(sdfg: SDFG) -> int:
             # Only what a store establishes: a transient no store writes proves nothing
             if desc is None or not desc.transient or name not in stored:
                 continue
-            origin = SIGN_ORIGIN if name in bare else SIGN_FROM_DECLARED_ORIGIN
+            source = symbolic.PremiseSource.INFERRED if name in bare else symbolic.PremiseSource.DERIVED
             existing = [
                 fact
                 for fact in subsdfg.premises(name)
-                if is_sign_premise(fact) and not fact.strict and fact.source is symbolic.PremiseSource.INFERRED
+                if is_sign_premise(fact) and not fact.strict and fact.source in FROM_STORES
             ]
-            if any(fact.origin == origin for fact in existing):
+            if any(fact.source is source for fact in existing):
                 continue
             for fact in existing:
                 subsdfg.premise_repo.data[name].discard(fact)
@@ -257,15 +249,15 @@ def infer_sign_facts(sdfg: SDFG) -> int:
                 symbolic.Premise(
                     symbolic.FactKind.BOUND,
                     sympy.Integer(0),
-                    source=symbolic.PremiseSource.INFERRED,
-                    origin=origin,
+                    source=source,
+                    origin="every store is nonnegative",
                 ),
             )
             added += 1
         for name in list(subsdfg.premise_repo.data.keys()):
             facts = subsdfg.premise_repo.data[name]
-            for fact in [fact for fact in facts if fact.source is symbolic.PremiseSource.INFERRED]:
-                if is_sign_premise(fact) and fact.origin != DTYPE_ORIGIN and name not in proven:
+            for fact in [fact for fact in facts if fact.source in FROM_STORES]:
+                if is_sign_premise(fact) and name not in proven:
                     facts.discard(fact)
     return added
 

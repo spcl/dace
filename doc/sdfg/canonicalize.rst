@@ -142,7 +142,7 @@ The name decides where a premise goes, and whether it is checked:
 
 :class:`~dace.transformation.passes.analysis.infer_premises.InferPremises` adds the facts the program itself implies,
 and a loop versioned on a runtime check assumes what the check found inside its parallel branch only. Each stored fact
-names its source: ``DECLARED``, ``INFERRED`` or ``CHECKED``.
+names its source (:class:`~dace.symbolic_facts.PremiseSource`): the caller, a dtype, the program, or a check.
 
 
 Pipeline Stages
