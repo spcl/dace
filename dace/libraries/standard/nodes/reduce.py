@@ -1730,6 +1730,14 @@ def storage_behind_views(state: SDFGState, node, declared: dtypes.StorageType) -
     return state.sdfg.arrays[viewed.data].storage
 
 
+def folds_lanes(redtype: dtypes.ReductionType, dtype: dtypes.typeclass) -> bool:
+    """Whether the runtime folds two device vectors of ``dtype`` lane by lane: ``cuda/vectype.cuh`` defines ``+`` and
+    ``*`` for every vector type, and ``max`` and ``min`` for floating point only."""
+    if redtype in (dtypes.ReductionType.Sum, dtypes.ReductionType.Product):
+        return True
+    return redtype in (dtypes.ReductionType.Max, dtypes.ReductionType.Min) and dtype in (dtypes.float32, dtypes.float64)
+
+
 @dace.library.expansion
 class ExpandReduceGPUAuto(pm.ExpandTransformation):
     """
@@ -1803,7 +1811,8 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
         schedule = red_planner.get_reduction_schedule(
             planner_input,
             axes,
-            use_vectorization=(planner_input.dtype == raw_output_data.dtype),
+            use_vectorization=planner_input.dtype == raw_output_data.dtype
+            and folds_lanes(redtype, planner_input.dtype),
             warp_size=common.gpu_warp_size(),
         )
         return (schedule.error or None), axes, planner_input, schedule

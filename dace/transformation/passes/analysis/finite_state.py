@@ -549,7 +549,7 @@ def step_dataflow(state: SDFGState, values: frozenset[str]) -> set[nodes.Node]:
     they read and write."""
     kept: set[nodes.Node] = set()
     for edge in state.edges():
-        if edge.data.is_empty() or edge.data.data not in values or not isinstance(edge.dst, nodes.AccessNode):
+        if edge.data.is_empty() or not isinstance(edge.dst, nodes.AccessNode) or edge.dst.data not in values:
             continue
         if isinstance(edge.src, (nodes.Tasklet, nodes.AccessNode)):
             kept |= {edge.src, edge.dst} | {inner.src for inner in state.in_edges(edge.src)}
