@@ -74,21 +74,27 @@ def other_write_hits(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge) -> 
         return False
     top_state, top_entry = top
     end = state.memlet_path(edge)[-1].dst
-    name = end.data if isinstance(end, nodes.AccessNode) else edge.data.data
+    name = written_container(state, end) if isinstance(end, nodes.AccessNode) else edge.data.data
     level = sdfg
-    # The name of the container where the outermost map is; a transient of a body is its own on every run of the body
-    while level is not top_state.sdfg and not level.arrays[name].transient:
+    # Parameters the names at ``level`` cannot say: no dimension pins them, so only one element or two apart pass
+    outside = set()
+    # The name of the container where the outermost map is; a Scope transient of a body is its own on every run of it
+    while level is not top_state.sdfg and not private_to_a_run(level.arrays[name]):
         graph = level.parent
         outer = next(iter(graph.out_edges_by_connector(level.parent_nsdfg_node, name)), None)
         if outer is None:
-            return False
-        name, level = graph.memlet_path(outer)[-1].dst.data, level.parent_sdfg
+            outside = {"outer_iteration"} if level.arrays[name].transient else set()
+            break
+        name, level = written_container(graph, graph.memlet_path(outer)[-1].dst), level.parent_sdfg
     scope = ContainerWrites(level)
+    if outside:
+        # What the body is handed may differ from one run to the next
+        scope.varying.update(level.parent_nsdfg_node.symbol_mapping)
     whole = [0] * len(level.arrays[name].shape)
     if level is top_state.sdfg:
         writes = scope.in_state(top_state, name, {}, whole, set(), set(top_state.scope_subgraph(top_entry).nodes()))
     else:
-        writes = [w for st in level.states() for w in scope.in_state(st, name, {}, whole, set())]
+        writes = [w for st in level.states() for w in scope.in_state(st, name, {}, whole, outside)]
     if len(writes) <= 1:
         return False
     mine = {id(leaf) for leaf in written_leaves(state, edge)}
@@ -116,6 +122,30 @@ def outermost_map(sdfg: SDFG, state: SDFGState, node: nodes.Node) -> tuple[SDFGS
         if sdfg.parent_nsdfg_node is None:
             return found
         node, state, sdfg = sdfg.parent_nsdfg_node, sdfg.parent, sdfg.parent_sdfg
+
+
+def private_to_a_run(desc: data.Data) -> bool:
+    """Whether every run of its SDFG has a ``desc`` of its own."""
+    return desc.transient and desc.lifetime == dtypes.AllocationLifetime.Scope
+
+
+def written_container(state: SDFGState, node: nodes.AccessNode) -> str:
+    """The container a write into ``node`` lands in: the viewed one for a View."""
+    if isinstance(node.desc(state.sdfg), data.View):
+        viewed = sdutil.get_last_view_node(state, node)
+        if viewed is not None:
+            return viewed.data
+    return node.data
+
+
+def links_a_view(state: SDFGState, path: list[MultiConnectorEdge]) -> bool:
+    """Whether the memlet ``path`` binds a View to what it views, which writes nothing."""
+    return any(
+        isinstance(end, nodes.AccessNode)
+        and isinstance(end.desc(state.sdfg), data.View)
+        and sdutil.get_view_edge(state, end) in path
+        for end in (path[0].src, path[-1].dst)
+    )
 
 
 def written_leaves(state: SDFGState, edge: MultiConnectorEdge) -> list[MultiConnectorEdge]:
@@ -172,10 +202,14 @@ class ContainerWrites:
                 continue
             path = state.memlet_path(edge)
             end = path[-1].dst
-            if path[0] is not edge or not isinstance(end, nodes.AccessNode) or end.data != name:
+            if path[0] is not edge or not isinstance(end, nodes.AccessNode) or links_a_view(state, path):
+                continue
+            if written_container(state, end) != name:
                 continue
             if isinstance(edge.src, nodes.AccessNode) and edge.src.data == name:
                 continue
+            # A View's indices are not the container's: the subset is unknown in the scope's names
+            seen = window if end.data == name else None
             params = set(outer)
             entry = state.entry_node(edge.src)
             while entry is not None:
@@ -183,11 +217,11 @@ class ContainerWrites:
                     params.update(str(rename.get(p, p)) for p in entry.map.params)
                 entry = state.entry_node(entry)
             if isinstance(edge.src, nodes.NestedSDFG):
-                found.extend(self.in_body(state, edge, name, rename, window, params))
+                found.extend(self.in_body(state, edge, end.data, rename, seen, params))
                 continue
             subset = edge.data.get_dst_subset(edge, state)
-            if subset is not None and window is not None and len(subset) == len(window):
-                ranges = zip(subset.ndrange(), window)
+            if subset is not None and seen is not None and len(subset) == len(seen):
+                ranges = zip(subset.ndrange(), seen)
                 subset = subsets.Range(
                     [(renamed(b, rename) + o, renamed(e, rename) + o, renamed(t, rename)) for (b, e, t), o in ranges]
                 )
@@ -1493,9 +1527,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
             return False
         # Parent-map guard: outer map params must vary the write index, or parallel iterations race.
         dst_desc = sdfg.arrays.get(self.output.data)
-        dst_scope_private = (
-            dst_desc is not None and dst_desc.transient and dst_desc.lifetime == dtypes.AllocationLifetime.Scope
-        )
+        dst_scope_private = dst_desc is not None and private_to_a_run(dst_desc)
         if sdfg.parent is not None and not dst_scope_private:
             outer_map_params = set()
             for scope in get_parent_map_and_loop_scopes(sdfg, self.tasklet, graph):
@@ -1613,9 +1645,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
         # schedules as parallel (only LoopRegions are ordered). A Scope-lifetime transient local to
         # this nested SDFG is per-invocation private, so it may revert regardless of outer params.
         dst_desc = sdfg.arrays.get(edge.dst.data) if isinstance(edge.dst, nodes.AccessNode) else None
-        dst_scope_private = (
-            dst_desc is not None and dst_desc.transient and dst_desc.lifetime == dtypes.AllocationLifetime.Scope
-        )
+        dst_scope_private = dst_desc is not None and private_to_a_run(dst_desc)
         if sdfg.parent is not None and not dst_scope_private:
             outer_map_params = set()
             for scope in get_parent_map_and_loop_scopes(sdfg, edge.src, graph):

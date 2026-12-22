@@ -138,3 +138,61 @@ def test_updates_two_iterations_share_stay_reductions(first: str, second: str):
     for subset in (first, second):
         np.add.at(expected, eval(subset, {"i": index, "N": length}), src)
     np.testing.assert_array_equal(bins, expected)
+
+
+ADD = "lambda a, b: a + b"
+
+
+def updates_through_a_view(matched_through_view: bool) -> dace.SDFG:
+    """A flat map over ``0:N`` adding ``src[i]`` into ``bins[i]`` and into ``bins[N - 1 - i]``, one of the two through a
+    View of all of ``bins``."""
+    sdfg = dace.SDFG("updates_through_a_view")
+    sdfg.add_array("bins", [N], dace.float64)
+    sdfg.add_array("src", [N], dace.float64)
+    sdfg.add_view("window", [N], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:N"})
+    read, written, view = state.add_read("src"), state.add_write("bins"), state.add_access("window")
+    view.add_out_connector("views", force=True)
+    through, direct = ("i", "N - 1 - i") if matched_through_view else ("N - 1 - i", "i")
+    for label, index, name in (("through", through, "window"), ("direct", direct, "bins")):
+        tasklet = state.add_tasklet(label, {"x"}, {"y"}, "y = x")
+        state.add_memlet_path(read, entry, tasklet, dst_conn="x", memlet=dace.Memlet("src[i]"))
+        target = view if name == "window" else written
+        state.add_memlet_path(tasklet, exit_node, target, src_conn="y", memlet=dace.Memlet(f"{name}[{index}]", wcr=ADD))
+    state.add_edge(view, "views", written, None, dace.Memlet("bins[0:N]"))
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("matched_through_view", [False, True], ids=["other_through_view", "matched_through_view"])
+def test_a_write_through_a_view_counts(matched_through_view: bool):
+    sdfg = updates_through_a_view(matched_through_view)
+    RevertNonReductionWCR().apply_pass(sdfg, {})
+    assert len(updates_left(sdfg)) == 2
+
+
+def test_a_transient_that_outlives_a_run_is_not_private():
+    """``bins[i, r]`` of one run is ``bins[i, r + 1]`` of the run before, as the runs share ``bins``."""
+    inner = dace.SDFG("inner")
+    inner.add_symbol("r", dace.int64)
+    inner.add_array("src", [N], dace.float64)
+    inner.add_array("bins", [N, 5], dace.float64, transient=True, lifetime=dace.AllocationLifetime.Persistent)
+    state = inner.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:N"})
+    read, written = state.add_read("src"), state.add_write("bins")
+    for label, index in (("first", "i, r"), ("second", "i, r + 1")):
+        tasklet = state.add_tasklet(label, {"x"}, {"y"}, "y = x")
+        state.add_memlet_path(read, entry, tasklet, dst_conn="x", memlet=dace.Memlet("src[i]"))
+        memlet = dace.Memlet(data="bins", subset=index, wcr=ADD)
+        state.add_memlet_path(tasklet, exit_node, written, src_conn="y", memlet=memlet)
+    outer = dace.SDFG("outer")
+    outer.add_array("src", [N], dace.float64)
+    state = outer.add_state()
+    entry, exit_node = state.add_map("runs", {"r": "0:4"})
+    node = state.add_nested_sdfg(inner, {"src"}, {}, {"N": "N", "r": "r"})
+    state.add_memlet_path(state.add_read("src"), entry, node, dst_conn="src", memlet=dace.Memlet("src[0:N]"))
+    state.add_nedge(node, exit_node, dace.Memlet())
+    outer.validate()
+    RevertNonReductionWCR().apply_pass(outer, {})
+    assert len(updates_left(inner)) == 2
