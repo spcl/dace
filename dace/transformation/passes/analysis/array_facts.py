@@ -2398,6 +2398,8 @@ def segment_hypotheses(sdfg: SDFG, loop: LoopRegion, name: str) -> list[Fact]:
                         or width.atoms(symbolic.Subscript)
                         or loop.loop_variable in names
                         or names & assigned.keys()
+                        # A bare container name is a data read, which a fact cannot name as a symbol
+                        or names & sdfg.arrays.keys()
                     ):
                         continue
                     last = symbolic.pystr_to_symbolic(f"({desc.shape[0]}) - 1")

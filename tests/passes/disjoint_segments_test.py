@@ -205,6 +205,40 @@ def test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once():
         assert any(f.kind is symbolic.FactKind.ORDER and f.source is symbolic.PremiseSource.CHECKED for f in seen)
 
 
+def segments_from_a_base() -> dace.SDFG:
+    """``fv[off[l] + base : off[l] + base + W] = x[l]`` over ``l``, with ``base`` a scalar argument."""
+    sdfg = dace.SDFG("segments_from_a_base")
+    for name in ("N", "M", "W", "first"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_scalar("base", dace.int64)
+    sdfg.add_array("off", ["N"], dace.int64)
+    sdfg.add_array("x", ["N"], dace.float64)
+    sdfg.add_array("fv", ["M"], dace.float64)
+    loop = LoopRegion("segments", "l < N", "l", "l = 0", "l = l + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    head, body = loop.add_state("head", is_start_block=True), loop.add_state("body")
+    loop.add_edge(head, body, dace.InterstateEdge(assignments={"first": "off[l] + base"}))
+    store = dace.Memlet("fv[first + k]")
+    body.add_mapped_tasklet(
+        "store", {"k": "0:W"}, {"a": dace.Memlet("x[l]")}, "b = a", {"b": store}, external_edges=True
+    )
+    return sdfg
+
+
+# Reproducer: QE init_us_2_acc, whose proven atom loop got a second check, on segments of width jkb + nhnt
+def test_a_loop_its_facts_already_prove_gets_no_check():
+    sdfg = segments_from_a_base()
+    sdfg.add_data_assumption("off", symbolic.disjoint_segments(0, N - 1, dace.symbol("W")))
+    assert VersionUnderDisjointPremises().apply_pass(sdfg, {}) is None
+    assert not conditionals(sdfg)
+
+
+def test_a_segment_width_that_reads_a_scalar_states_no_fact():
+    sdfg = segments_from_a_base()
+    (loop,) = (r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion))
+    assert array_facts.segment_hypotheses(sdfg, loop, "fv") == []
+
+
 if __name__ == "__main__":
     test_declared_segments_get_no_entry_check()
     test_a_cumulative_table_starting_at_a_scalar_constant_proves_its_segments()
@@ -213,3 +247,5 @@ if __name__ == "__main__":
     test_declared_disjoint_segments_make_the_block_loop_owner_computes()
     test_an_in_program_cumulative_table_proves_its_segments()
     test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once()
+    test_a_loop_its_facts_already_prove_gets_no_check()
+    test_a_segment_width_that_reads_a_scalar_states_no_fact()

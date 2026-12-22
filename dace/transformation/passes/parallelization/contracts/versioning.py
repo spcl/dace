@@ -225,7 +225,15 @@ def segment_case(loop: LoopRegion, context: ContractContext) -> SegmentCase | No
         if refusal is not None
         else [name for name in sorted(loop.read_and_write_sets()[1]) if name in sdfg.arrays]
     )
+    parallel = context.session.verdict(loop).accepted
     for name in names:
+        # The plain stores of a loop that maps are proven already: a check on them would test nothing
+        if parallel and not any(
+            wcr is not None
+            for state, edge in array_facts.write_edges(loop, name)
+            for _, _, wcr, _ in array_facts.stored_accesses(state, edge)
+        ):
+            continue
         contract = frozenset({name})
         if not context.session.verdict(loop, contract, contract).accepted:
             continue
