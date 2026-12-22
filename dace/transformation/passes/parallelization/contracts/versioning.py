@@ -53,7 +53,7 @@ from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.canonicalize.guard_values import guard_source
-from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
+from dace.transformation.passes.canonicalize.violation_count import count_violations
 from dace.transformation.passes.loop_specialization import (
     SPECIALIZATION_FALLBACK_PIN,
     accumulation,
@@ -169,35 +169,19 @@ def spelling(value: Any) -> str:
     return "" if value is None else symbolic.symstr(value)
 
 
-def overlap_step(width: Any) -> str:
-    """The code of the check's tasklet: 1 where segment ``c`` runs into segment ``c + 1``."""
-    return f"__out = 1 if __hi < __lo + ({width}) else 0"
-
-
 def add_segment_check(sdfg: SDFG, host: ControlFlowBlock, table: str, fact: symbolic.Premise) -> str:
     """Insert a parallel overlap-count check for ``table`` before ``host``; return its condition."""
     count = sdfg.find_new_symbol(f"{table}_overlaps")
-    sdfg.add_symbol(count, dtypes.int64)
-    total = sdfg.add_array(f"{count}_total", [1], dtypes.int64, transient=True, find_new_name=True)[0]
-    region = host.parent_graph
-    scan = region.add_state_before(
-        host, f"{count}_check", is_start_block=region.start_block is host, assignments={count: f"{total}[0]"}
-    )
-    zero = region.add_state_before(scan, f"{count}_zero", is_start_block=region.start_block is scan)
-    init = zero.add_tasklet(f"{count}_zero", {}, {"__out": None}, "__out = 0")
-    zero.add_edge(init, "__out", zero.add_write(total), None, Memlet(f"{total}[0]"))
     index = f"{count}_c"
-    entry, exit_ = scan.add_map(f"{count}_scan", {index: f"{fact.lo}:{fact.hi}"})
-    entry.specialization_hint = (
-        f"runtime check: one pass over {table} (O(n)) counts the adjacent segments of width {fact.width} that "
-        f"overlap into {count}; the loop after it branches on {count}"
-    )
-    step = scan.add_tasklet(f"{count}_step", {"__lo": None, "__hi": None}, {"__out": None}, overlap_step(fact.width))
-    source = scan.add_read(table)
-    scan.add_memlet_path(source, entry, step, dst_conn="__lo", memlet=Memlet(f"{table}[{index}]"))
-    scan.add_memlet_path(source, entry, step, dst_conn="__hi", memlet=Memlet(f"{table}[{index} + 1]"))
-    scan.add_memlet_path(
-        step, exit_, scan.add_write(total), src_conn="__out", memlet=with_wcr(Memlet(f"{total}[0]"), "+")
+    count_violations(
+        sdfg,
+        host,
+        count,
+        table,
+        {index: f"{fact.lo}:{fact.hi}"},
+        (index, f"{index} + 1"),
+        f"__hi < __lo + ({fact.width})",
+        f"the adjacent segments of width {fact.width} that overlap into {count}; the loop after it branches on {count}",
     )
     return f"({count} == 0) and (({fact.width}) >= 0)"
 
@@ -447,33 +431,20 @@ def increasing_columns_check(sdfg: SDFG, before: ControlFlowBlock, idx: str) -> 
     """Count non-increasing column pairs before ``before``; return the count symbol."""
     rows, cols = sdfg.arrays[idx].shape
     count = sdfg.find_new_symbol(f"{idx}_column_repeats")
-    sdfg.add_symbol(count, dtypes.int64)
-    total = sdfg.add_array(f"{count}_total", [1], dtypes.int64, transient=True, find_new_name=True)[0]
-    region = before.parent_graph
-    scan = region.add_state_before(
-        before, f"{count}_check", is_start_block=region.start_block is before, assignments={count: f"{total}[0]"}
-    )
-    zero = region.add_state_before(scan, f"{count}_zero", is_start_block=region.start_block is scan)
-    init = zero.add_tasklet(f"{count}_zero", {}, {"__out": None}, "__out = 0")
-    zero.add_edge(init, "__out", zero.add_write(total), None, Memlet(f"{total}[0]"))
     # One flat dimension: a GPU grid caps its y extent at 65535, below a row count of size L
     flat = f"{count}_k"
     row, col = f"{flat} // {cols}", f"{flat} % {cols}"
-    entry, exit_ = scan.add_map(f"{count}_scan", {flat: f"0:({rows} - 1) * {cols}"})
-    entry.specialization_hint = (
-        f"runtime check: one pass over {idx} (O(n)) counts into {count} the positions where a column of {idx} does "
-        f"not increase; the corner loops after it branch on {count}"
+    return count_violations(
+        sdfg,
+        before,
+        count,
+        idx,
+        {flat: f"0:({rows} - 1) * {cols}"},
+        (f"{row}, {col}", f"{row} + 1, {col}"),
+        "__hi <= __lo",
+        f"into {count} the positions where a column of {idx} does not increase; the corner loops after it branch on "
+        f"{count}",
     )
-    step = scan.add_tasklet(
-        f"{count}_step", {"__lo": None, "__hi": None}, {"__out": None}, "__out = 1 if __hi <= __lo else 0"
-    )
-    source = scan.add_read(idx)
-    scan.add_memlet_path(source, entry, step, dst_conn="__lo", memlet=Memlet(f"{idx}[{row}, {col}]"))
-    scan.add_memlet_path(source, entry, step, dst_conn="__hi", memlet=Memlet(f"{idx}[{row} + 1, {col}]"))
-    scan.add_memlet_path(
-        step, exit_, scan.add_write(total), src_conn="__out", memlet=with_wcr(Memlet(f"{total}[0]"), "+")
-    )
-    return count
 
 
 def fold_into_previous(conditional: ConditionalBlock) -> None:
