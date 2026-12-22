@@ -78,7 +78,7 @@ def other_write_hits(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge) -> 
     level = sdfg
     # Parameters the names at ``level`` cannot say: no dimension pins them, so only one element or two apart pass
     outside = set()
-    # The name of the container where the outermost map is; a Scope transient of a body is its own on every run of it
+    # The name of the container where the outermost map is; a transient a body allocates on each run is its own
     while level is not top_state.sdfg and not private_to_a_run(level.arrays[name]):
         graph = level.parent
         outer = next(iter(graph.out_edges_by_connector(level.parent_nsdfg_node, name)), None)
@@ -101,6 +101,8 @@ def other_write_hits(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge) -> 
     matched = [write for write in writes if id(write[0]) in mine]
     if not matched:
         return True
+    # A write under no map of the private body it is in runs once per run: no other iteration to race with
+    matched = [write for write in matched if write[2]]
     return any(
         first is None
         or second is None
@@ -125,8 +127,10 @@ def outermost_map(sdfg: SDFG, state: SDFGState, node: nodes.Node) -> tuple[SDFGS
 
 
 def private_to_a_run(desc: data.Data) -> bool:
-    """Whether every run of its SDFG has a ``desc`` of its own."""
-    return desc.transient and desc.lifetime == dtypes.AllocationLifetime.Scope
+    """Whether every run of its nested SDFG allocates a ``desc`` of its own: ``SDFG`` lifetime means the innermost
+    SDFG, only ``Global``, ``Persistent`` and ``External`` outlive the run."""
+    lifetimes = (dtypes.AllocationLifetime.Scope, dtypes.AllocationLifetime.State, dtypes.AllocationLifetime.SDFG)
+    return desc.transient and desc.lifetime in lifetimes
 
 
 def written_container(state: SDFGState, node: nodes.AccessNode) -> str:

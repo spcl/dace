@@ -172,12 +172,23 @@ def test_a_write_through_a_view_counts(matched_through_view: bool):
     assert len(updates_left(sdfg)) == 2
 
 
-def test_a_transient_that_outlives_a_run_is_not_private():
+@pytest.mark.parametrize(
+    "lifetime, plain",
+    [
+        (dace.AllocationLifetime.Scope, True),
+        (dace.AllocationLifetime.State, True),
+        (dace.AllocationLifetime.SDFG, True),
+        (dace.AllocationLifetime.Global, False),
+        (dace.AllocationLifetime.Persistent, False),
+    ],
+    ids=lambda value: getattr(value, "name", ""),
+)
+def test_only_a_transient_each_run_allocates_is_private(lifetime: dace.AllocationLifetime, plain: bool):
     """``bins[i, r]`` of one run is ``bins[i, r + 1]`` of the run before, as the runs share ``bins``."""
     inner = dace.SDFG("inner")
     inner.add_symbol("r", dace.int64)
     inner.add_array("src", [N], dace.float64)
-    inner.add_array("bins", [N, 5], dace.float64, transient=True, lifetime=dace.AllocationLifetime.Persistent)
+    inner.add_array("bins", [N, 5], dace.float64, transient=True, lifetime=lifetime)
     state = inner.add_state()
     entry, exit_node = state.add_map("m", {"i": "0:N"})
     read, written = state.add_read("src"), state.add_write("bins")
@@ -195,4 +206,27 @@ def test_a_transient_that_outlives_a_run_is_not_private():
     state.add_nedge(node, exit_node, dace.Memlet())
     outer.validate()
     RevertNonReductionWCR().apply_pass(outer, {})
-    assert len(updates_left(inner)) == 2
+    assert len(updates_left(inner)) == (0 if plain else 2)
+
+
+def test_a_buffer_of_state_lifetime_in_a_map_body_is_allocated_inside_the_map():
+    inner = dace.SDFG("body")
+    inner.add_array("v", [N], dace.float64)
+    inner.add_symbol("i", dace.int64)
+    inner.add_array("out", [N], dace.float64)
+    inner.add_array("buffer", [N], dace.float64, transient=True, lifetime=dace.AllocationLifetime.State)
+    state = inner.add_state()
+    buffer = state.add_access("buffer")
+    state.add_edge(state.add_read("v"), None, buffer, None, dace.Memlet("v[i]", other_subset="0"))
+    state.add_edge(buffer, None, state.add_write("out"), None, dace.Memlet("buffer[0]", other_subset="i"))
+    outer = dace.SDFG("buffer_in_a_map")
+    outer.add_array("src", [N], dace.float64)
+    outer.add_array("dst", [N], dace.float64)
+    state = outer.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:N"})
+    node = state.add_nested_sdfg(inner, {"v"}, {"out"}, {"N": "N", "i": "i"})
+    state.add_memlet_path(state.add_read("src"), entry, node, dst_conn="v", memlet=dace.Memlet("src[0:N]"))
+    state.add_memlet_path(node, exit_node, state.add_write("dst"), src_conn="out", memlet=dace.Memlet("dst[0:N]"))
+    outer.validate()
+    code = outer.generate_code()[0].clean_code
+    assert code.index("#pragma omp parallel for") < code.index("aligned_new_array<double>")
