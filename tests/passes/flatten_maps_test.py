@@ -2,10 +2,15 @@
 """Tests the pass that flattens all maps of an SDFG."""
 
 import numpy as np
+import pytest
 
 import dace
+from dace import dtypes
 from dace.sdfg import nodes
+from dace.transformation.auto.auto_optimize import auto_optimize
 from dace.transformation.passes import FlattenMaps
+
+M, N = (dace.symbol(name) for name in "MN")
 
 
 def _map_params(sdfg: dace.SDFG) -> list[list[str]]:
@@ -98,7 +103,32 @@ def test_flatten_maps_in_nested_sdfg():
     assert np.array_equal(B, A * 2)
 
 
+@pytest.mark.parametrize("device", (dtypes.DeviceType.CPU, dtypes.DeviceType.GPU))
+def test_flatten_maps_in_auto_optimize(device):
+    """Automatic optimization flattens maps on both devices, also after fusing them."""
+
+    @dace.program
+    def flatten_maps_auto_optimize(A: dace.float64[N, M, 3], B: dace.float64[N, M, 3]):
+        T = A * 2
+        B[:] = T + 1
+
+    sdfg = auto_optimize(flatten_maps_auto_optimize.to_sdfg(), device)
+    maps = [
+        n.map
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, nodes.MapEntry) and n.map.schedule != dtypes.ScheduleType.Sequential
+    ]
+    assert maps and all(len(m.params) == 1 for m in maps)
+
+    if device == dtypes.DeviceType.CPU:
+        A, B = np.random.rand(4, 5, 3), np.zeros([4, 5, 3])
+        sdfg(A=A, B=B, N=4, M=5)
+        assert np.allclose(B, A * 2 + 1)
+
+
 if __name__ == "__main__":
     test_flatten_maps_in_all_states()
     test_flatten_nested_maps()
     test_flatten_maps_in_nested_sdfg()
+    test_flatten_maps_in_auto_optimize(dtypes.DeviceType.CPU)
+    test_flatten_maps_in_auto_optimize(dtypes.DeviceType.GPU)
