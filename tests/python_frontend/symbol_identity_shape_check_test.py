@@ -1,4 +1,5 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A symbol NAME denotes one value, but sympy folds dtype/assumptions into symbol identity. A
 shape built from ``dace.symbol('N', dace.int32)`` and one built from ``dace.symbol('N',
 dace.int64)`` are the same shape by name but different sympy objects, so a raw ``!=``/``==``
@@ -153,7 +154,7 @@ def test_boolean_array_index_shape_equalizes_symbols():
     ast_ndslice = [ast.Name(id="mask")]
 
     # raised "Invalid indexing into array "mask". Shape of boolean index must match ..." before the fix
-    ndslice, offsets, new_axes, arrdims = _fill_missing_slices(das, ast_ndslice, arr, [0], dace.symbolic.Facts.none())
+    ndslice, offsets, new_axes, arrdims = _fill_missing_slices(das, ast_ndslice, arr, [0])
     assert arrdims == {0: "mask"}
 
 

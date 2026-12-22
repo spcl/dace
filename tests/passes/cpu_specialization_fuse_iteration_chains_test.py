@@ -1,8 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPU specialization fuses a chain of guarded per-element maps over one range into one map over it, so the
 intermediates between them stay in the iteration."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace import symbolic
@@ -152,6 +154,36 @@ def test_an_ordering_edge_between_access_nodes_is_no_copy_and_the_chain_fuses():
     assert np.allclose(out, 2.0 * a + 1.0)
 
 
+def chain_with_a_scalar_load(source: str) -> dace.SDFG:
+    """``t[i] = 2 a[i]``, then ``out[i] = t[i] + s`` beside the load ``s = source[3]``."""
+    sdfg = chain_with_an_ordering_edge()
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    (second,) = [state for state in sdfg.states() if sdfg.out_degree(state) == 0]
+    load = second.add_tasklet("load", {"x"}, {"y"}, "y = x")
+    loaded = second.add_access("s")
+    second.add_edge(second.add_read(source), None, load, "x", dace.Memlet(f"{source}[3]"))
+    second.add_edge(load, "y", loaded, None, dace.Memlet("s[0]"))
+    (tasklet,) = [n for n in second.nodes() if isinstance(n, nodes.Tasklet) and n.label == "r"]
+    (entry,) = [n for n in second.nodes() if isinstance(n, nodes.MapEntry)]
+    tasklet.add_in_connector("v")
+    tasklet.code.as_string = "y = x + v"
+    second.add_memlet_path(loaded, entry, tasklet, dst_conn="v", memlet=dace.Memlet("s[0]"))
+    return sdfg
+
+
+@pytest.mark.parametrize("source,fused", [("a", 1), ("t", None)])
+def test_a_scalar_load_fuses_only_when_the_chain_never_writes_its_source(source: str, fused):
+    sdfg = chain_with_a_scalar_load(source)
+    sdfg.validate()
+    assert FuseIterationChains().apply_pass(sdfg, {}) == fused
+    sdfg.validate()
+    a, out = np.random.default_rng(0).random(9), np.zeros(9)
+    sdfg(a=a, out=out, N=9)
+    assert np.allclose(out, 2.0 * a + (a[3] if source == "a" else 2.0 * a[3]))
+
+
 if __name__ == "__main__":
     test_guarded_per_particle_maps_fuse_into_one_map()
     test_an_ordering_edge_between_access_nodes_is_no_copy_and_the_chain_fuses()
+    test_a_scalar_load_fuses_only_when_the_chain_never_writes_its_source("a", 1)
+    test_a_scalar_load_fuses_only_when_the_chain_never_writes_its_source("t", None)

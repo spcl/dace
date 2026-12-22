@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Copy shapes CPF renders only once ``InsertExplicitCopies`` gives them a node of their own.
 
 A copy edge left implicit reaches ``cpu.py`` as ``dace::CopyND``, which a self-contained unit
@@ -178,7 +179,6 @@ def test_a_copy_superseded_by_a_later_map_stays_superseded(language):
 if __name__ == "__main__":
     test_an_accumulating_copy_from_a_scalar_renders_without_copynd("c")
     test_an_accumulating_copy_from_a_scalar_renders_without_copynd("c++")
-    test_finalize_leaves_no_accumulating_copy()
     test_a_converting_stage_in_copy_renders_as_an_explicit_cast("c")
     test_a_converting_stage_in_copy_renders_as_an_explicit_cast("c++")
     test_overlapping_copies_into_one_node_keep_their_write_order("c")

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fuse a chain of blocks that all work element by element over one range into one map over that range.
 
 A chain is a straight run of states and conditionals whose top-level work is maps, whole-array fills and copies that
@@ -8,7 +9,9 @@ iteration's element. ``if c: { map i in R: A }`` between ``map i in R: P`` and `
 branch it leaves in the body is uniform, while each transient between ``P``, ``A`` and ``C`` that nothing outside the
 chain names now lives in one iteration, one element along the fused dimension. Vertical map fusion cannot do this: the
 guard keeps the maps in different blocks, and a container two guarded maps write in turn is no single intermediate.
-Under a loop only tasklet-written scalars become private: a previous trip may leave an element an iteration reads.
+Scalar work between the maps (a tasklet or a copy that writes single elements from what the chain never writes, such
+as the load of a guard) runs in every iteration on the iteration's own scalar.
+Under a loop only scalars written this way become private: a previous trip may leave an element an iteration reads.
 """
 
 from typing import Any
@@ -42,9 +45,9 @@ from dace.utils import find_new_name
 Dim = tuple
 #: ``(container, (dimension, offset) of the iteration's element or None, written)`` of one access.
 Access = tuple[str, tuple | None, bool]
-#: A unit of top-level work: a map entry, a fill node, a copy edge or a tasklet that reads no data.
+#: A unit of top-level work: a map entry, a fill node, a copy edge or a tasklet.
 Item = nodes.MapEntry | FillLibraryNode | nodes.Tasklet | MultiConnectorEdge[Memlet]
-#: The element mark of a tasklet's write: the same element in every iteration.
+#: The element mark of a scalar work's write: the same element in every iteration.
 CONSTANT = ("constant",)
 
 
@@ -58,8 +61,32 @@ def element_dim(subset: subsets.Range, param: str) -> tuple | None:
     return None
 
 
+def runs_once(state: SDFGState, item: Item) -> bool:
+    """Whether ``item`` iterates nothing: a tasklet, or a copy into a one-element container."""
+    if isinstance(item, nodes.Tasklet):
+        return True
+    return isinstance(item, MultiConnectorEdge) and state.sdfg.arrays[item.dst.data].total_size == 1
+
+
+def written_edges(state: SDFGState, item: Item) -> list[MultiConnectorEdge[Memlet]]:
+    """The edges through which ``item``, which :func:`runs_once`, writes."""
+    if isinstance(item, nodes.Tasklet):
+        return [e for e in state.out_edges(item) if not e.data.is_empty()]
+    return [item]
+
+
+def loads_scalars(state: SDFGState, node: nodes.Tasklet) -> bool:
+    """Whether ``node`` may run once per iteration: it reads no data, or it only writes single elements."""
+    if all(e.data.is_empty() for e in state.in_edges(node)):
+        return True
+    return not node.has_side_effects(state.sdfg) and all(
+        state.sdfg.arrays[e.data.data].total_size == 1 for e in written_edges(state, node)
+    )
+
+
 def top_items(state: SDFGState) -> list[Item] | None:
-    """The top-level work of ``state``, when it is only maps, whole-array fills and copies between access nodes."""
+    """The top-level work of ``state``, when it is only maps, whole-array fills, copies between access nodes and scalar
+    tasklets."""
     scope = state.scope_dict()
     items: list[Item] = []
     for node in state.nodes():
@@ -72,7 +99,7 @@ def top_items(state: SDFGState) -> list[Item] | None:
             items.append(node)
         elif isinstance(node, FillLibraryNode) and whole_fill(state, node) is not None:
             items.append(node)
-        elif isinstance(node, nodes.Tasklet) and all(e.data.is_empty() for e in state.in_edges(node)):
+        elif isinstance(node, nodes.Tasklet) and loads_scalars(state, node):
             items.append(node)
         else:
             return None
@@ -85,8 +112,8 @@ def top_items(state: SDFGState) -> list[Item] | None:
         and scope[e.src] is None
         and not e.data.is_empty()
     ]
-    # Tasklets alone iterate nothing: such a state is no part of a chain
-    if items and all(isinstance(item, nodes.Tasklet) for item in items):
+    # Scalar work alone iterates nothing: such a state is no part of a chain
+    if items and all(runs_once(state, item) for item in items):
         return None
     return items
 
@@ -102,8 +129,8 @@ def whole_fill(state: SDFGState, node: FillLibraryNode) -> subsets.Range | None:
 
 
 def item_dims(state: SDFGState, item: Item) -> list[Dim] | None:
-    """The range of each dimension ``item`` iterates; ``None`` for a tasklet, which iterates none."""
-    if isinstance(item, nodes.Tasklet):
+    """The range of each dimension ``item`` iterates; ``None`` for scalar work, which iterates none."""
+    if runs_once(state, item):
         return None
     if isinstance(item, nodes.MapEntry):
         return list(item.map.range.ranges)
@@ -117,10 +144,17 @@ def item_dims(state: SDFGState, item: Item) -> list[Dim] | None:
 
 def item_accesses(state: SDFGState, item: Item, rng: Dim) -> list[Access] | None:
     """The accesses of ``item`` with the element each one indexes along the dimension iterating ``rng``; ``None``
-    unless exactly one dimension iterates it and every accumulation is into the iteration's own element. A tasklet
-    runs once per iteration."""
-    if isinstance(item, nodes.Tasklet):
-        return [(e.data.data, CONSTANT, True) for e in state.out_edges(item) if not e.data.is_empty()]
+    unless exactly one dimension iterates it and every accumulation is into the iteration's own element. Scalar work
+    runs once per iteration, and what it reads is no iteration's own element."""
+    if runs_once(state, item):
+        if isinstance(item, nodes.Tasklet):
+            reads = [e.data.data for e in state.in_edges(item) if not e.data.is_empty()]
+        else:
+            reads = [item.src.data]
+        written = [
+            (e.data.data if isinstance(item, nodes.Tasklet) else item.dst.data) for e in written_edges(state, item)
+        ]
+        return [(data, None, False) for data in reads] + [(data, CONSTANT, True) for data in written]
     dims = item_dims(state, item)
     if dims is None or [d == rng for d in dims].count(True) != 1:
         return None
@@ -230,8 +264,8 @@ def chain_accesses(work: list[tuple[SDFGState, Item]], rng: Dim) -> list[Access]
 
 def element_marks(accesses: list[Access], local: OrderedSet[str]) -> dict[str, tuple] | None:
     """The one element mark of each container the chain writes: every access indexes its own iteration's element
-    along one ``(dimension, offset)``, so no iteration reads what another writes. A container a tasklet writes is
-    marked :data:`CONSTANT`: only tasklets write it, and it must be ``local``, so each iteration has its own."""
+    along one ``(dimension, offset)``, so no iteration reads what another writes. A container scalar work writes is
+    marked :data:`CONSTANT`: only scalar work writes it, and it must be ``local``, so each iteration has its own."""
     marks: dict[str, tuple] = {}
     for data, element, is_write in accesses:
         if is_write and (element is None or (element is CONSTANT) != (marks.get(data, element) is CONSTANT)):
@@ -293,12 +327,13 @@ def private_containers(
 
 
 def tasklet_states_confine(work: list[tuple[SDFGState, Item]], marks: dict[str, tuple]) -> bool:
-    """Whether every access to a container a tasklet writes is in that tasklet's state."""
+    """Whether every access to a container scalar work writes is in that work's state."""
     home: dict[str, SDFGState] = {}
     for state, item in work:
-        if isinstance(item, nodes.Tasklet):
-            for edge in state.out_edges(item):
-                if not edge.data.is_empty() and home.setdefault(edge.data.data, state) is not state:
+        if runs_once(state, item):
+            for edge in written_edges(state, item):
+                name = edge.data.data if isinstance(item, nodes.Tasklet) else item.dst.data
+                if home.setdefault(name, state) is not state:
                     return False
     for state, item in work:
         for edge in item_edges(state, item):
@@ -342,7 +377,8 @@ def fusable_chain(sdfg: SDFG, region: ControlFlowRegion, chain: list[ControlFlow
         read = OrderedSet(data for data, element, is_write in accesses if not is_write)
         if not any(mark is not CONSTANT for data, mark in marks.items() if data in private and data in read):
             continue
-        written = OrderedSet(marks)
+        # A scalar every iteration loads for itself reads the same in each
+        written = OrderedSet(data for data, mark in marks.items() if mark is not CONSTANT)
         # A condition reading what one iteration writes would see the other iterations' writes
         if any(not loop_analysis.control_reads(block).isdisjoint(written) for block in chain):
             return None
@@ -400,14 +436,15 @@ def eliminate_point_maps(sdfg: SDFG) -> None:
 
 
 def point_items(work: list[tuple[SDFGState, Item]], rng: Dim, point: Dim) -> None:
-    """Turn every item of ``work`` but a tasklet into a map whose dimension over ``rng`` iterates ``point`` alone."""
+    """Turn every item of ``work`` but scalar work into a map whose dimension over ``rng`` iterates ``point``
+    alone."""
     entries: list[nodes.MapEntry] = []
     for state, item in work:
         if isinstance(item, nodes.MapEntry):
             entries.append(item)
         elif isinstance(item, FillLibraryNode):
             entries += expand_in_place(item, state, "pure")
-        elif not isinstance(item, nodes.Tasklet):
+        elif not runs_once(state, item):
             before = OrderedSet(state.nodes())
             MapFission.copy_as_map(state, item)
             entries += [n for n in state.nodes() if n not in before and isinstance(n, nodes.MapEntry)]

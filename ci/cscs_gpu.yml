@@ -39,7 +39,8 @@ build_cscs_gh200:
     - .container-runner-daint-gh200
   image: ${CSCS_REGISTRY_PATH}/public/dace-gpu:${DOCKER_TAG}
   variables:
-    TEST_VARIANTS: 'gpu and not mpi and not ai'  # no MPI launcher here; the GPU workflow covers those
+    # No MPI launcher here; the GPU workflow covers those. Tile kernels are skipped in CI for now (pytest.ini).
+    TEST_VARIANTS: 'gpu and not mpi and not ai and not tile'
     SLURM_GPUS_PER_NODE: 4
     SLURM_JOB_NUM_NODES: 1
     SLURM_TIMELIMIT: 30

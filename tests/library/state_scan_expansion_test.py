@@ -5,6 +5,7 @@ not be names a program can give its arrays. An operand called ``full`` used to r
 ``FileExistsError: Data descriptor "full" already exists in SDFG`` at the first ``add_array``.
 """
 
+import numpy as np
 import pytest
 
 import dace
@@ -15,7 +16,7 @@ from dace.transformation.passes.finalize.finalize import finalize_for_target
 #: The scan is under test here; ``state_scan_team_test`` tests when a loop runs it.
 pytestmark = pytest.mark.usefixtures("scan_on_every_team")
 
-N, NS, NA = (dace.symbol(name, dace.int64) for name in ("N", "NS", "NA"))
+M, N, NS, NA = (dace.symbol(name, dace.int64) for name in ("M", "N", "NS", "NA"))
 
 
 @dace.program
@@ -57,6 +58,16 @@ def dfa_table(table: dace.int64[NS, NA], symbols: dace.int64[N], counts: dace.in
         counts[state] += 1
 
 
+@dace.program
+def dfa_per_row(trans: dace.int64[NS, NA], symbols: dace.int64[M, N], visited: dace.int64[M, N]):
+    """One finite scan per iteration of a map."""
+    for r in dace.map[0:M]:
+        state = 0
+        for i in range(N):
+            state = trans[state, symbols[r, i]]
+            visited[r, i] = state
+
+
 def expand_pure(program) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu")
@@ -76,6 +87,22 @@ def test_a_scan_expands_when_an_operand_is_named_like_its_scratch(program, opera
     assert operand in sdfg.arrays
 
 
+def test_a_scan_inside_a_map_runs_as_one_chunk_without_scratch():
+    """The block tables used to be host heap arrays that a kernel around the scan could not see."""
+    sdfg = expand_pure(dfa_per_row)
+
+    assert not [name for _, name, _ in sdfg.arrays_recursive() if name.startswith("__scan_")]
+    rng = np.random.default_rng(0)
+    trans, symbols = rng.integers(0, 5, (5, 3)), rng.integers(0, 3, (4, 700))
+    visited = np.zeros((4, 700), np.int64)
+    sdfg(trans=trans, symbols=symbols, visited=visited, M=4, N=700, NS=5, NA=3)
+    state = np.zeros(4, np.int64)
+    for i in range(700):
+        state = trans[state, symbols[:, i]]
+        assert np.array_equal(visited[:, i], state)
+
+
 if __name__ == "__main__":
     for program, operand in [(crc16_full, "full"), (crc16_raw, "raw"), (dfa_table, "table")]:
         test_a_scan_expands_when_an_operand_is_named_like_its_scratch(program, operand)
+    test_a_scan_inside_a_map_runs_as_one_chunk_without_scratch()

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import copy
 
@@ -8,7 +9,7 @@ from dace import properties, symbolic
 from dace import sdfg as sd
 from dace.properties import CodeBlock
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, rehome_claimed_block
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, rehome_claimed_block, written_containers
 from dace.transformation import transformation as xf
 
 
@@ -142,14 +143,10 @@ class ConditionFusion(xf.MultiStateTransformation):
             edge = graph.edges_between(self.cblck1, self.cblck2)[0]
             if edge.data.condition.as_string != "1":
                 return False
-            modified_symbols = edge.data.assignments.keys()
-            for e in self.cblck1.all_interstate_edges():
-                modified_symbols |= e.data.assignments.keys()
+            # The second guard is read after the first block ran, so nothing it reads may change there
+            modified = edge.data.assignments.keys() | written_containers(self.cblck1)
 
-            if any(
-                cnd is not None and cnd.get_free_symbols() & modified_symbols != set()
-                for cnd, _ in self.cblck2.branches
-            ):
+            if any(cnd is not None and cnd.get_free_symbols() & modified != set() for cnd, _ in self.cblck2.branches):
                 return False
 
             return not self.matching_only or self.matching_branch(self.cblck1, self.cblck2) is not None

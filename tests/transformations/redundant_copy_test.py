@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 import numpy as np
@@ -10,6 +11,8 @@ from dace import graphlib as nx
 from dace import nodes
 from dace.libraries.linalg import Transpose
 from dace.libraries.standard.nodes.merge_node import MergeLibraryNode
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.dataflow import (
     MapFusionVertical,
     RedundantArray,
@@ -1063,6 +1066,37 @@ def test_a_copy_ordered_behind_a_write_through_a_view_of_its_target_is_kept():
     assert np.array_equal(a, np.ones(8))
 
 
+@pytest.mark.parametrize("transformation, tested", [(RedundantArray, "first"), (RedundantSecondArray, "second")])
+def test_a_scalar_a_branch_condition_reads_is_kept(transformation, tested: str):
+    """``first`` is copied to ``second`` and one of them decides a later branch: removing it leaves the condition
+    with an undeclared name."""
+    sdfg = dace.SDFG(f"redundant_{tested}_in_condition")
+    sdfg.add_array("source", [1], dace.float64)
+    sdfg.add_array("out", [2], dace.float64)
+    sdfg.add_scalar("first", dace.float64, transient=True)
+    sdfg.add_scalar("second", dace.float64, transient=True)
+    load = sdfg.add_state("load", is_start_block=True)
+    first, second = load.add_access("first"), load.add_access("second")
+    load.add_nedge(load.add_read("source"), first, dace.Memlet("source[0]"))
+    load.add_nedge(first, second, dace.Memlet("first[0]"))
+    load.add_nedge(second, load.add_write("out"), dace.Memlet("second[0] -> [0]"))
+    guard = ConditionalBlock("guard")
+    sdfg.add_node(guard)
+    sdfg.add_edge(load, guard, dace.InterstateEdge())
+    branch = ControlFlowRegion("then", sdfg=sdfg)
+    guard.add_branch(CodeBlock(f"{tested} > 0"), branch)
+    store = branch.add_state("store", is_start_block=True)
+    tasklet = store.add_tasklet("one", {}, {"__out"}, "__out = 1.0")
+    store.add_edge(tasklet, "__out", store.add_write("out"), None, dace.Memlet("out[1]"))
+
+    sdfg.apply_transformations_repeated(transformation)
+
+    assert tested in sdfg.arrays
+    out = np.zeros(2)
+    sdfg(source=np.array([3.0]), out=out)
+    np.testing.assert_array_equal(out, [3.0, 1.0])
+
+
 if __name__ == "__main__":
     test_reshaping_with_redundant_arrays()
     test_a_converting_copy_after_an_exact_store_folds()
@@ -1099,3 +1133,5 @@ if __name__ == "__main__":
     test_an_ordering_edge_out_of_the_copied_array_moves_to_its_target()
     test_an_ordering_edge_into_a_slice_folded_as_a_view_orders_its_producer()
     test_a_copy_ordered_behind_a_write_through_a_view_of_its_target_is_kept()
+    test_a_scalar_a_branch_condition_reads_is_kept(RedundantArray, "first")
+    test_a_scalar_a_branch_condition_reads_is_kept(RedundantSecondArray, "second")

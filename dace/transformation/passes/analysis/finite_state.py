@@ -414,8 +414,10 @@ def index_bound(
             guarded = [
                 read
                 for inner in straight_chain(branch) or []
-                for lhs, rhs in chain_edge_assignments(branch, inner)
-                for read in table_reads(rhs, symbol, shapes)
+                for read in [
+                    *(state_table_reads(inner, symbol, shapes) if isinstance(inner, SDFGState) else ()),
+                    *(r for _, rhs in chain_edge_assignments(branch, inner) for r in table_reads(rhs, symbol, shapes)),
+                ]
             ]
         elif block is not skipped and assigns(block, symbol):
             break
@@ -589,7 +591,7 @@ def step_dataflow(state: SDFGState, values: frozenset[str]) -> set[nodes.Node]:
     they read and write."""
     kept: set[nodes.Node] = set()
     for edge in state.edges():
-        if edge.data.is_empty() or edge.data.data not in values or not isinstance(edge.dst, nodes.AccessNode):
+        if edge.data.is_empty() or not isinstance(edge.dst, nodes.AccessNode) or edge.dst.data not in values:
             continue
         if isinstance(edge.src, (nodes.Tasklet, nodes.AccessNode)):
             kept |= {edge.src, edge.dst} | {inner.src for inner in state.in_edges(edge.src)}

@@ -62,7 +62,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import CONTRACTION_TYPES
-from dace.transformation.passes.canonicalize.guard_values import is_scalar_load
+from dace.transformation.passes.canonicalize.guard_values import scalar_loads
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops, index_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.contraction import (
     PART_CODES,
@@ -728,16 +728,21 @@ class GatheredOperand(NamedTuple):
 
 
 class Product(NamedTuple):
-    """One guarded gathered matrix product of a nest: its loop, work state, operands and guard bindings."""
+    """One guarded gathered matrix product of a nest: its loop, work state, operands, wired coefficient and guard
+    bindings."""
 
     nest: LoopRegion
     branch: ControlFlowRegion
     state: SDFGState
     node: nodes.LibraryNode
     operands: dict[str, GatheredOperand]
+    # The memlet of the scalar wired to ``_alpha``: one factor for every product of the nest.
+    alpha: Memlet | None
     result: nodes.AccessNode
     # Guard bindings inlined before cloning, fully resolved: later scalar demotion cannot rewrite the guard.
     bindings: dict[str, str]
+    # The scalars the nest's load states fill: each copy of the nest fills its own.
+    loaded: OrderedSet[str]
 
 
 def gathered_operand(state: SDFGState, node: nodes.LibraryNode, conn: str) -> GatheredOperand | None:
@@ -755,15 +760,23 @@ def gathered_operand(state: SDFGState, node: nodes.LibraryNode, conn: str) -> Ga
     return None
 
 
+def same_in_every_iteration(expression: Any, nest: LoopRegion) -> bool:
+    """Whether ``expression`` reads no symbol ``nest`` binds."""
+    bound = {name for edge in nest.all_interstate_edges() for name in edge.data.assignments}
+    bound |= {r.loop_variable for r in nest.all_control_flow_regions() if isinstance(r, LoopRegion)}
+    return bound.isdisjoint(symbolic.free_symbols_and_functions(expression))
+
+
 def bindings_only(blocks: Sequence[ControlFlowBlock]) -> bool:
     """Whether ``blocks`` only bind symbols: copies of them may run again without repeating any work."""
     return all(isinstance(b, SDFGState) and not b.number_of_nodes() for b in blocks)
 
 
-def loads_only(blocks: Sequence[ControlFlowBlock]) -> bool:
-    """Whether ``blocks`` only bind symbols or load array elements into scalars: each copy of the nest runs them again
-    before it reads those scalars."""
-    return all(isinstance(b, SDFGState) and (not b.number_of_nodes() or is_scalar_load(b)) for b in blocks)
+def loads_only(blocks: Sequence[ControlFlowBlock], sdfg: dace.SDFG) -> bool:
+    """Whether ``blocks`` only bind symbols or load transient scalars (trap-free): copies may run again."""
+    return all(
+        isinstance(b, SDFGState) and (not b.number_of_nodes() or scalar_loads(b, sdfg) is not None) for b in blocks
+    )
 
 
 def written_in(region: ControlFlowRegion) -> set[str]:
@@ -926,9 +939,9 @@ def safe_guard_bindings(
 
 def guarded_work_state(
     nest: LoopRegion,
-) -> tuple[ControlFlowRegion, SDFGState, dict[str, str], set[str]] | None:
-    """The one-branch guard of a compaction-shaped ``nest``, the first state of that branch doing work, and the
-    scalars its level preambles load (the guard reads them), when everything else around it only binds symbols."""
+) -> tuple[ControlFlowRegion, SDFGState, dict[str, str], list[SDFGState]] | None:
+    """The one-branch guard of a compaction-shaped ``nest``, the first state of that branch doing work, its guard
+    bindings and the scalar-load states before the guard, when everything else around it only binds symbols."""
     # Avoid import loop: lift_scans reaches this module through the codegen targets
     from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
@@ -937,7 +950,7 @@ def guarded_work_state(
     if found is None:
         return None
     levels, guard = found
-    if not all(loads_only(level.preamble) and bindings_only(level.tail) for level in levels):
+    if not all(loads_only(level.preamble, nest.sdfg) and bindings_only(level.tail) for level in levels):
         return None
     if len(guard.branches) != 1 or guard.branches[0][0] is None:
         return None
@@ -951,8 +964,8 @@ def guarded_work_state(
     bindings = safe_guard_bindings(nest, levels, guard, branch, chain[:at], chain[at])
     if bindings is None:
         return None
-    loaded = {n.data for level in levels for st in level.preamble for n in st.data_nodes() if st.in_degree(n)}
-    return branch, chain[at], bindings, loaded
+    loads = [b for level in levels for b in level.preamble if b.number_of_nodes()]
+    return branch, chain[at], bindings, loads
 
 
 def match_gathered_product(nest: LoopRegion) -> Product | None:
@@ -960,7 +973,7 @@ def match_gathered_product(nest: LoopRegion) -> Product | None:
     found = guarded_work_state(nest)
     if found is None:
         return None
-    branch, state, bindings, loaded = found
+    branch, state, bindings, loads = found
     libs = [n for n in state.nodes() if not isinstance(n, nodes.AccessNode)]
     if len(libs) != 1 or not isinstance(libs[0], (MatMul, Gemm)):
         return None
@@ -969,6 +982,19 @@ def match_gathered_product(nest: LoopRegion) -> Product | None:
         return None
     operands = {conn: gathered_operand(state, node, conn) for conn in ("_a", "_b")}
     if any(op is None for op in operands.values()) or all(op.index is None for op in operands.values()):
+        return None
+    # One batched node takes one coefficient: it must hold the same value in every iteration.
+    wired = {edge.dst_conn: edge for edge in state.in_edges(node)}
+    if wired.keys() - {"_a", "_b", "_alpha"}:
+        return None
+    alpha = wired["_alpha"].data if "_alpha" in wired else None
+    if alpha is not None:
+        source = wired["_alpha"].src
+        if not isinstance(source, nodes.AccessNode) or alpha.data != source.data or alpha.data in written_in(nest):
+            return None
+        if any(not same_in_every_iteration(begin, nest) for begin, _, _ in alpha.subset.ranges):
+            return None
+    if isinstance(node, Gemm) and not same_in_every_iteration(node.alpha, nest):
         return None
     (out,) = state.out_edges(node)
     result = out.dst
@@ -981,17 +1007,31 @@ def match_gathered_product(nest: LoopRegion) -> Product | None:
     if {op.data for op in operands.values()} & written_in(nest):
         return None
     # The count and fill copies evaluate the guards and bindings before the nest writes anything, so they pick
-    # the iterations the nest picks only when nothing the nest writes is read there.
-    guard_reads = loop_analysis.control_reads(nest)
-    for load in nest.states():
-        if is_scalar_load(load):
-            guard_reads |= {e.src.data for e in load.edges() if e.dst.data in guard_reads}
-    if guard_reads & (written_in(nest) - loaded):
+    # the iterations the nest picks only when nothing the nest writes is read there. The scalars its load states
+    # fill are recomputed by the copies, so their sources count instead.
+    loaded: OrderedSet[str] = OrderedSet()
+    load_reads: OrderedSet[str] = OrderedSet()
+    for st in loads:
+        written, reads = scalar_loads(st, sdfg)
+        loaded.update(written)
+        load_reads.update(name for name, _ in reads)
+    # A loaded scalar is fresh at the guard only if nothing else in the nest's control reads it or writes it.
+    guard = branch.parent_graph
+    other_reads: OrderedSet[str] = OrderedSet()
+    for region in nest.all_control_flow_regions():
+        if region is not guard:
+            other_reads.update(loop_analysis.control_reads(region, nested=False))
+    outside_loads = {n.data for st in nest.states() if st not in loads for n in st.data_nodes() if st.in_degree(n)}
+    if (
+        (loop_analysis.control_reads(nest) - loaded) & written_in(nest)
+        or load_reads & written_in(nest)
+        or loaded & (outside_loads | other_reads)
+    ):
         return None
     inside = set(branch.states())
     if any(n.data == result.data for st in sdfg.states() if st not in inside for n in st.data_nodes()):
         return None
-    return Product(nest, branch, state, node, operands, result, bindings)
+    return Product(nest, branch, state, node, operands, alpha, result, bindings, loaded)
 
 
 def append_into(branch: ControlFlowRegion, state: SDFGState, cursor: str) -> None:
@@ -1032,10 +1072,10 @@ def drop_after(branch: ControlFlowRegion, state: SDFGState) -> None:
 def clone(
     product: Product, parent: ControlFlowRegion, role: str
 ) -> tuple[LoopRegion, ControlFlowRegion, SDFGState, dict[str, str]]:
-    """Deepcopy ``product.nest`` into ``parent`` with its loop iterators and binding symbols freshened.
+    """Deepcopy ``product.nest`` into ``parent`` with its loop iterators, binding symbols and loaded scalars freshened.
 
-    The count and fill copies re-bind the nest's counters under fresh names
-    declared in the parent SDFG: with the originals shared, every copy assigns the same symbol.
+    The count and fill copies re-bind the nest's counters and refill its scalars under fresh names
+    declared in the parent SDFG: with the originals shared, every copy assigns the same symbol or scalar.
     Symbols the nest only reads (bound outside it) keep their
     names. Returns the rename map so the fill copy's index stores read the fresh names.
     """
@@ -1067,6 +1107,8 @@ def clone(
             # would silently miscompile a float/bool scoped symbol, so the refusal is let through.
             dtype = resolver.resolve_dtype(name, sdfg)
             sdfg.add_symbol(fresh, dtype)
+    for name in product.loaded:
+        repl[name] = sdfg.add_datadesc(name, sdfg.arrays[name].clone(), find_new_name=True)
     if repl:
         for region in nest.all_control_flow_regions(recursive=True):
             region.replace_meta_accesses(repl)
@@ -1137,6 +1179,10 @@ def rewrite_gathered_product(product: Product) -> None:
                 BATCH_INDEX[conn],
                 Memlet.from_array(indices[conn], sdfg.arrays[indices[conn]]),
             )
+    if product.alpha is not None:
+        batched.add_coefficient_connector("_alpha")
+        alpha = copy.deepcopy(product.alpha)
+        batched_state.add_edge(batched_state.add_read(alpha.data), None, batched, "_alpha", alpha)
     batched_state.add_edge(
         batched, "_c", batched_state.add_write(products), None, Memlet.from_array(products, sdfg.arrays[products])
     )
@@ -1150,8 +1196,9 @@ def rewrite_gathered_product(product: Product) -> None:
     state.remove_node(node)
     if state.degree(result) == 0:
         state.remove_node(result)
-    read_from(product.branch, result.data, products, names["use"])
-    sdfg.remove_data(result.data, validate=False)
+    single = result.data  # read_from renames the node when the work state reads its product itself
+    read_from(product.branch, single, products, names["use"])
+    sdfg.remove_data(single, validate=False)
     append_into(product.branch, state, names["use"])
 
     # count -> fill -> batched product -> use, where the nest was

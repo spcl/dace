@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalize on an indirect ACCUMULATE whose index array repeats: ``bins[ip[i]] += src[i]``.
 
 The scatter guard exists for a plain indirect WRITE, where two iterations landing on one slot
@@ -10,8 +11,7 @@ scatter-add, a particle deposition all repeat indices by construction.
 
 The trap is content-driven, not size-driven: ONE repeated entry is enough, at any length. The
 tests below pin the value against a numpy oracle (the thing a structural assertion cannot see),
-and pin the structure: the accumulate is versioned on the conflict check (every run-time-checkable
-loop is), distinct indices take a plain map, and a repeated index takes a WCR map. No trap.
+and pin the structure: the accumulate is one WCR map for every index array, with no conflict check and no trap.
 
 The last two tests pin the MECHANISM rather than this kernel. What cost the WCR was not the
 scatter at all -- it was two interstate symbols carrying one address, which makes
@@ -113,25 +113,30 @@ def test_permutation_indices_still_match_oracle():
     assert np.allclose(got, _oracle(bins, src, ip))
 
 
-def test_accumulate_is_versioned_with_a_wcr_map_fallback():
-    """Structure: the conflict check versions the accumulate, and its fallback is a parallel Map whose indirect write
-    carries the WCR, no loop.
+def test_accumulate_is_one_wcr_map_without_a_conflict_check():
+    """Structure: a parallel Map whose every write to ``bins`` carries the WCR, no loop and no check.
 
-    Without the WCR the fallback Map is a write-write race, so the WCR assertion is the one that keeps the
+    Without the WCR the Map is a write-write race, so the WCR assertion is the one that keeps the
     parallelization honest.
     """
     sdfg = _canonicalized()
-    assert _guard_descriptors(sdfg), "the accumulate is versioned on its conflict check"
+    assert not _guard_descriptors(sdfg), "a WCR accumulate is right for any index array and pays for no check"
     assert not [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     assert [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
-    wcr_writes = [
+    writes = [
         e.data.wcr
         for sd in sdfg.all_sdfgs_recursive()
         for st in sd.states()
-        for e in st.edges()
-        if e.data is not None and e.data.data == "bins" and e.data.wcr is not None
+        for n in st.data_nodes()
+        if n.data == "bins"
+        for e in st.in_edges(n)
+        if not e.data.is_empty()
     ]
-    assert wcr_writes, "the indirect accumulate must reach codegen as a WCR write"
+    assert writes and all(writes), "the indirect accumulate must reach codegen as a WCR write"
+    bins, src, ip = _inputs(1024, duplicates=True)
+    got = bins.copy()
+    sdfg(bins=got, src=src.copy(), ip=ip.copy(), LEN_1D=1024)
+    assert np.allclose(got, _oracle(bins, src, ip))
 
 
 def test_plain_indirect_store_is_still_guarded():
@@ -221,3 +226,14 @@ def test_symbol_dedup_is_idempotent():
     settled = sdfg.to_json()
     assert SymbolDedup().apply_pass(sdfg, {}) is None
     assert sdfg.to_json() == settled
+
+
+if __name__ == "__main__":
+    test_duplicate_indices_run_and_match_oracle()
+    test_single_duplicate_is_enough()
+    test_permutation_indices_still_match_oracle()
+    test_accumulate_is_one_wcr_map_without_a_conflict_check()
+    test_plain_indirect_store_is_still_guarded()
+    test_detector_ignores_accumulating_writes()
+    test_two_names_for_one_address_still_becomes_a_wcr()
+    test_symbol_dedup_is_idempotent()

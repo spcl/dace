@@ -133,6 +133,11 @@ def match(state: SDFGState, scan: Scan, sdfg: SDFG) -> Match | None:
     scatter_phase = single_body_map(state, rank_readers[0].dst)
     if scatter_phase is None:
         return None
+    # A compaction places its writes by the rank. A loop whose every write goes to its own iteration's slot stores
+    # the running total itself (row offsets): its Scan is the parallel form.
+    param = scatter_phase.entry.map.params[0]
+    if all(param in edge.data.free_symbols for edge in state.in_edges(scatter_phase.exit)):
+        return None
     for phase in (mask_phase, scatter_phase):
         if not symbolic.equal_valued(phase.entry.map.range[0][1] + 1, length):
             return None
@@ -314,7 +319,7 @@ class ChunkStreamCompaction(ppl.Pass):
 
     def block_sdfg(self, name: str, sdfg: SDFG, containers: list[str], symbols: dict[str, Any]) -> SDFG:
         """An empty block-body SDFG declaring ``containers`` as non-transient copies of ``sdfg``'s and every outer
-        symbol, plus the block index ``block``."""
+        symbol, plus the block index ``compaction_block``."""
         inner = SDFG(name)
         # Symbols first: a descriptor added before its shape symbols declares them with the default type
         for symbol, stype in symbols.items():
@@ -323,13 +328,13 @@ class ChunkStreamCompaction(ppl.Pass):
             desc = copy.deepcopy(sdfg.arrays[container])
             desc.transient = False
             inner.add_datadesc(container, desc)
-        inner.add_symbol("block", dace.int64)
+        inner.add_symbol("compaction_block", dace.int64)
         return inner
 
     def block_loop(self, inner: SDFG, before: dace.SDFGState, length: Any, loop_var: str) -> LoopRegion:
         """The sequential loop over one block's iterations, after ``before``."""
-        first = f"block * {self.block}"
-        last = f"min({sym2cpp(length)}, (block + 1) * {self.block})"
+        first = f"compaction_block * {self.block}"
+        last = f"min({sym2cpp(length)}, (compaction_block + 1) * {self.block})"
         loop = LoopRegion(
             "block_iterations",
             f"{loop_var} < {last}",
@@ -361,41 +366,52 @@ class ChunkStreamCompaction(ppl.Pass):
         mask_dtype = sdfg.arrays[m.mask_node.data].dtype
         scope = in_scope(state, (m.mask,))
         inner = self.block_sdfg("compaction_count_block", sdfg, sorted(outer_reads) + [counts], scope)
-        inner.add_scalar("taken", mask_dtype, transient=True)
-        inner.add_scalar("run", dtype, transient=True)
+        inner.add_scalar("compaction_taken", mask_dtype, transient=True)
+        inner.add_scalar("compaction_run", dtype, transient=True)
         start = inner.add_state("start", is_start_block=True)
         start.add_edge(
-            start.add_tasklet("zero", {}, {"z"}, "z = 0"), "z", start.add_write("run"), None, mm.Memlet("run[0]")
+            start.add_tasklet("zero", {}, {"__out"}, "__out = 0"),
+            "__out",
+            start.add_write("compaction_run"),
+            None,
+            mm.Memlet("compaction_run[0]"),
         )
-        loop = self.block_loop(inner, start, m.length, "it")
+        loop = self.block_loop(inner, start, m.length, "compaction_it")
         body = loop.add_state("count", is_start_block=True)
-        clone = clone_body(body, m.mask, "it")
+        clone = clone_body(body, m.mask, "compaction_it")
         scalarize(clone, mask_out_conn)
-        self.wire_reads(body, clone, mask_reads, m.mask.entry.map.params[0], "it")
-        taken = body.add_access("taken")
-        body.add_edge(clone, mask_out_conn, taken, None, mm.Memlet("taken[0]"))
-        add = body.add_tasklet("add", {"r", "t"}, {"o"}, "o = r + t")
-        body.add_edge(body.add_read("run"), None, add, "r", mm.Memlet("run[0]"))
-        body.add_edge(taken, None, add, "t", mm.Memlet("taken[0]"))
-        body.add_edge(add, "o", body.add_write("run"), None, mm.Memlet("run[0]"))
+        self.wire_reads(body, clone, mask_reads, m.mask.entry.map.params[0], "compaction_it")
+        taken = body.add_access("compaction_taken")
+        body.add_edge(clone, mask_out_conn, taken, None, mm.Memlet("compaction_taken[0]"))
+        add = body.add_tasklet("add", {"__run", "__taken"}, {"__out"}, "__out = __run + __taken")
+        body.add_edge(body.add_read("compaction_run"), None, add, "__run", mm.Memlet("compaction_run[0]"))
+        body.add_edge(taken, None, add, "__taken", mm.Memlet("compaction_taken[0]"))
+        body.add_edge(add, "__out", body.add_write("compaction_run"), None, mm.Memlet("compaction_run[0]"))
         end = inner.add_state("store")
         inner.add_edge(loop, end, dace.InterstateEdge())
-        copy_out = end.add_tasklet("store", {"r"}, {"o"}, "o = r")
-        end.add_edge(end.add_read("run"), None, copy_out, "r", mm.Memlet("run[0]"))
-        end.add_edge(copy_out, "o", end.add_write(counts), None, mm.Memlet(f"{counts}[block]"))
+        copy_out = end.add_tasklet("store", {"__in"}, {"__out"}, "__out = __in")
+        end.add_edge(end.add_read("compaction_run"), None, copy_out, "__in", mm.Memlet("compaction_run[0]"))
+        end.add_edge(copy_out, "__out", end.add_write(counts), None, mm.Memlet(f"{counts}[compaction_block]"))
 
-        entry, exit_node = state.add_map("compaction_count", {"block": f"0:{sym2cpp(blocks)}"}, schedule=self.schedule)
+        entry, exit_node = state.add_map(
+            "compaction_count", {"compaction_block": f"0:{sym2cpp(blocks)}"}, schedule=self.schedule
+        )
         nested = state.add_nested_sdfg(
-            inner, set(outer_reads), {counts}, symbol_mapping=read_symbols(inner, scope) | {"block": "block"}
+            inner,
+            set(outer_reads),
+            {counts},
+            symbol_mapping=read_symbols(inner, scope) | {"compaction_block": "compaction_block"},
         )
         for name, access in outer_reads.items():
             state.add_memlet_path(
                 access, entry, nested, dst_conn=name, memlet=mm.Memlet.from_array(name, sdfg.arrays[name])
             )
-        count_node = state.add_access(counts)
-        state.add_memlet_path(nested, exit_node, count_node, src_conn=counts, memlet=mm.Memlet(f"{counts}[block]"))
         if not outer_reads:
-            state.add_nedge(entry, nested, mm.Memlet())
+            state.add_nedge(entry, nested, mm.Memlet())  # puts the body in the map before its write leaves the scope
+        count_node = state.add_access(counts)
+        state.add_memlet_path(
+            nested, exit_node, count_node, src_conn=counts, memlet=mm.Memlet(f"{counts}[compaction_block]")
+        )
         return count_node
 
     def offset_phase(self, state, sdfg, m, blocks, counts, starts, count_node):
@@ -414,10 +430,16 @@ class ChunkStreamCompaction(ppl.Pass):
             scan.expand(state, "pure")
         # The total is the last block's start plus its count, as a Python tasklet every backend takes.
         last = sdfg.arrays[counts].shape[0] - 1
-        total = state.add_tasklet("compaction_total", {"s": None, "c": None}, {"t": None}, "t = s + c")
-        state.add_edge(starts_node, None, total, "s", mm.Memlet(data=starts, subset=subsets.Range([(last, last, 1)])))
-        state.add_edge(count_node, None, total, "c", mm.Memlet(data=counts, subset=subsets.Range([(last, last, 1)])))
-        state.add_edge(total, "t", m.total_node, None, mm.Memlet(f"{m.total_node.data}[0]"))
+        total = state.add_tasklet(
+            "compaction_total", {"__start": None, "__count": None}, {"__out": None}, "__out = __start + __count"
+        )
+        state.add_edge(
+            starts_node, None, total, "__start", mm.Memlet(data=starts, subset=subsets.Range([(last, last, 1)]))
+        )
+        state.add_edge(
+            count_node, None, total, "__count", mm.Memlet(data=counts, subset=subsets.Range([(last, last, 1)]))
+        )
+        state.add_edge(total, "__out", m.total_node, None, mm.Memlet(f"{m.total_node.data}[0]"))
         return starts_node
 
     def write_phase(
@@ -442,41 +464,53 @@ class ChunkStreamCompaction(ppl.Pass):
         containers = sorted(set(outer_reads) | set(outer_writes) | {starts})
         scope = in_scope(state, (m.mask, m.scatter))
         inner = self.block_sdfg("compaction_write_block", sdfg, containers, scope)
-        inner.add_scalar("taken", mask_dtype, transient=True)
-        inner.add_scalar("run", rank_dtype, transient=True)
+        inner.add_scalar("compaction_taken", mask_dtype, transient=True)
+        inner.add_scalar("compaction_run", rank_dtype, transient=True)
         start = inner.add_state("start", is_start_block=True)
-        first = start.add_tasklet("first", {"s"}, {"r"}, "r = s")
-        start.add_edge(start.add_read(starts), None, first, "s", mm.Memlet(f"{starts}[block]"))
-        start.add_edge(first, "r", start.add_write("run"), None, mm.Memlet("run[0]"))
-        loop = self.block_loop(inner, start, m.length, "it")
+        first = start.add_tasklet("first", {"__in"}, {"__out"}, "__out = __in")
+        start.add_edge(start.add_read(starts), None, first, "__in", mm.Memlet(f"{starts}[compaction_block]"))
+        start.add_edge(first, "__out", start.add_write("compaction_run"), None, mm.Memlet("compaction_run[0]"))
+        loop = self.block_loop(inner, start, m.length, "compaction_it")
         body = loop.add_state("write", is_start_block=True)
-        guard = clone_body(body, m.mask, "it")
+        guard = clone_body(body, m.mask, "compaction_it")
         scalarize(guard, mask_out_conn)
-        self.wire_reads(body, guard, mask_reads, m.mask.entry.map.params[0], "it")
-        taken = body.add_access("taken")
-        body.add_edge(guard, mask_out_conn, taken, None, mm.Memlet("taken[0]"))
-        scatter = clone_body(body, m.scatter, "it")
+        self.wire_reads(body, guard, mask_reads, m.mask.entry.map.params[0], "compaction_it")
+        taken = body.add_access("compaction_taken")
+        body.add_edge(guard, mask_out_conn, taken, None, mm.Memlet("compaction_taken[0]"))
+        scatter = clone_body(body, m.scatter, "compaction_it")
         scalarize(scatter, rank_conn)
-        self.wire_reads(body, scatter, scatter_reads, m.scatter.entry.map.params[0], "it", skip=rank_conn)
-        run_read = body.add_read("run")
-        body.add_edge(run_read, None, scatter, rank_conn, mm.Memlet("run[0]"))
+        self.wire_reads(body, scatter, scatter_reads, m.scatter.entry.map.params[0], "compaction_it", skip=rank_conn)
+        run_read = body.add_read("compaction_run")
+        body.add_edge(run_read, None, scatter, rank_conn, mm.Memlet("compaction_run[0]"))
         for conn, memlet in scatter_writes:
             body.add_edge(
-                scatter, conn, body.add_write(memlet.data), None, renamed(memlet, m.scatter.entry.map.params[0], "it")
+                scatter,
+                conn,
+                body.add_write(memlet.data),
+                None,
+                renamed(memlet, m.scatter.entry.map.params[0], "compaction_it"),
             )
         advance_state = loop.add_state("advance")
         loop.add_edge(body, advance_state, dace.InterstateEdge())
-        add = advance_state.add_tasklet("advance", {"r", "t"}, {"o"}, "o = r + t")
-        advance_state.add_edge(advance_state.add_read("run"), None, add, "r", mm.Memlet("run[0]"))
-        advance_state.add_edge(advance_state.add_read("taken"), None, add, "t", mm.Memlet("taken[0]"))
-        advance_state.add_edge(add, "o", advance_state.add_write("run"), None, mm.Memlet("run[0]"))
+        add = advance_state.add_tasklet("advance", {"__run", "__taken"}, {"__out"}, "__out = __run + __taken")
+        advance_state.add_edge(
+            advance_state.add_read("compaction_run"), None, add, "__run", mm.Memlet("compaction_run[0]")
+        )
+        advance_state.add_edge(
+            advance_state.add_read("compaction_taken"), None, add, "__taken", mm.Memlet("compaction_taken[0]")
+        )
+        advance_state.add_edge(
+            add, "__out", advance_state.add_write("compaction_run"), None, mm.Memlet("compaction_run[0]")
+        )
 
-        entry, exit_node = state.add_map("compaction_write", {"block": f"0:{sym2cpp(blocks)}"}, schedule=self.schedule)
+        entry, exit_node = state.add_map(
+            "compaction_write", {"compaction_block": f"0:{sym2cpp(blocks)}"}, schedule=self.schedule
+        )
         nested = state.add_nested_sdfg(
             inner,
             set(outer_reads) | {starts},
             set(outer_writes),
-            symbol_mapping=read_symbols(inner, scope) | {"block": "block"},
+            symbol_mapping=read_symbols(inner, scope) | {"compaction_block": "compaction_block"},
         )
         for name, access in outer_reads.items():
             state.add_memlet_path(

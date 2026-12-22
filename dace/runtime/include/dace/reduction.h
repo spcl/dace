@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef __DACE_REDUCTION_H
 #define __DACE_REDUCTION_H
 
@@ -63,9 +64,10 @@ namespace dace {
         DACE_HDFI T operator()(const T &a, const T &b) const;
     };
 
-#ifdef __HIP_DEVICE_COMPILE__
+#ifdef DACE_USE_GPU_ATOMICS
     // HIP's atomicCAS takes 32- and 64-bit operands only, and HIP has no atomic at all on the 16-bit
-    // floats: CUDA's ``atomicAdd(__half*)`` and 16-bit ``atomicCAS`` have no HIP counterpart. A narrower
+    // floats: CUDA's ``atomicAdd(__half*)`` has no HIP counterpart. CUDA's 16-bit ``atomicCAS`` takes an
+    // ``unsigned short`` alone, and its ``atomicMin`` and ``atomicMax`` start at 32 bits. A narrower
     // T is therefore updated by a CAS on the aligned 32-bit word that holds it, splicing the new bits in
     // and writing the neighbouring bytes back as read; a concurrent update to a neighbour changes the
     // word, fails the compare, and retries. Each update is ``wcr(old, value)`` rounded to T, exactly as
@@ -81,7 +83,7 @@ namespace dace {
         T old_value;
         do {
             assumed = old;
-            // AMDGPU is little-endian: T is the low sizeof(T) bytes of the shifted word.
+            // Both device families are little-endian: T is the low sizeof(T) bytes of the shifted word.
             const unsigned int old_bits = assumed >> shift;
             __builtin_memcpy(&old_value, &old_bits, sizeof(T));
             const T new_value = wcr(old_value, value);
@@ -102,12 +104,9 @@ namespace dace {
             // this should only happen in case of unrecognized lambdas
             T old;
 #ifdef DACE_USE_GPU_ATOMICS
-#ifdef __HIP_DEVICE_COMPILE__
             if constexpr (sizeof(T) < sizeof(unsigned int)) {
                 old = subword_atomic_update(wcr, ptr, value);
-            } else
-#endif
-            {
+            } else {
                 // Adapted from CUDA's pre-v8.0 double atomicAdd implementation
                 T assumed;
                 old = *ptr;
@@ -389,15 +388,13 @@ namespace dace {
     template <typename T>
     struct _wcr_fixed<ReductionType::Min, T> {
         static DACE_HDFI T reduce_atomic(T *ptr, const T &value) {
-#ifdef __HIP_DEVICE_COMPILE__
-            // No HIP atomicMin below 32 bits: CAS fallback (see ``subword_atomic_update``).
+#ifdef DACE_USE_GPU_ATOMICS
+            // No atomicMin below 32 bits: CAS fallback (see ``subword_atomic_update``).
             if constexpr (sizeof(T) < sizeof(unsigned int)) {
                 return wcr_custom<T>::reduce_atomic(_wcr_fixed<ReductionType::Min, T>(), ptr, value);
             } else {
                 return atomicMin(ptr, value);
             }
-#elif defined(DACE_USE_GPU_ATOMICS)
-            return atomicMin(ptr, value);
 #else
             return wcr_custom<T>::reduce_atomic(_wcr_fixed<ReductionType::Min, T>(), ptr, value);
 #endif
@@ -409,15 +406,13 @@ namespace dace {
     template <typename T>
     struct _wcr_fixed<ReductionType::Max, T> {
         static DACE_HDFI T reduce_atomic(T *ptr, const T &value) {
-#ifdef __HIP_DEVICE_COMPILE__
-            // No HIP atomicMax below 32 bits: CAS fallback (see ``subword_atomic_update``).
+#ifdef DACE_USE_GPU_ATOMICS
+            // No atomicMax below 32 bits: CAS fallback (see ``subword_atomic_update``).
             if constexpr (sizeof(T) < sizeof(unsigned int)) {
                 return wcr_custom<T>::reduce_atomic(_wcr_fixed<ReductionType::Max, T>(), ptr, value);
             } else {
                 return atomicMax(ptr, value);
             }
-#elif defined(DACE_USE_GPU_ATOMICS)
-            return atomicMax(ptr, value);
 #else
             return wcr_custom<T>::reduce_atomic(_wcr_fixed<ReductionType::Max, T>(), ptr, value);
 #endif

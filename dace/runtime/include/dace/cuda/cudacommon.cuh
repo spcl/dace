@@ -1,4 +1,5 @@
-// Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef __DACE_CUDACOMMON_CUH
 #define __DACE_CUDACOMMON_CUH
 
@@ -147,6 +148,20 @@ namespace dace {
                 }
             }
         };
+
+        // Frees every pointer. A free waits for the kernels before it, so it is also where a failed kernel
+        // surfaces: returns the first error.
+        template <typename... T>
+        gpuError_t free_all(T *...pointers) {
+            gpuError_t first = (gpuError_t)0;
+            const auto free_one = [&first](void *pointer) {
+                gpuError_t err = gpuFree(pointer);
+                if (first == (gpuError_t)0)
+                    first = err;
+            };
+            (free_one(pointers), ...);
+            return first;
+        }
 
         // Allows ``kernel`` to be launched with ``bytes`` of dynamic shared memory,
         // beyond the amount devices grant without opting in. On failure, prints the

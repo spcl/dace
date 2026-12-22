@@ -1,4 +1,5 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 import numpy as np
@@ -562,6 +563,38 @@ def test_moved_branch_bodies_keep_the_cfg_list_of_a_fresh_reset(program):
         assert np.allclose(out, ref), (bv, dv, out, ref)
 
 
+def guard_rewritten_by_its_own_arm() -> dace.SDFG:
+    """``if c: c = B[0] > 0`` then ``if c: A[0] = 1``, the form ``if c and B[0] > 0`` is lowered to."""
+    sdfg = dace.SDFG("guard_rewritten_by_its_own_arm")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_array("B", [1], dace.float64)
+    sdfg.add_scalar("c", dace.bool_)
+    first, second = ConditionalBlock("first"), ConditionalBlock("second")
+    sdfg.add_node(first, is_start_block=True)
+    sdfg.add_node(second)
+    sdfg.add_edge(first, second, dace.InterstateEdge())
+    for block, code, target in ((first, "_o = _i > 0", "c"), (second, "_o = 1.0", "A")):
+        arm = ControlFlowRegion(f"{block.label}_arm", sdfg=sdfg)
+        block.add_branch(CodeBlock("c"), arm)
+        state = arm.add_state(is_start_block=True)
+        tasklet = state.add_tasklet("t", {"_i"} if target == "c" else {}, {"_o"}, code)
+        if target == "c":
+            state.add_edge(state.add_read("B"), None, tasklet, "_i", dace.Memlet("B[0]"))
+        state.add_edge(tasklet, "_o", state.add_write(target), None, dace.Memlet(f"{target}[0]"))
+    return sdfg
+
+
+def test_a_guard_the_first_block_rewrites_does_not_fuse():
+    """CloudSC: every ``a and b`` guard ran its body whenever ``a`` held."""
+    for matching_only in (False, True):
+        sdfg = guard_rewritten_by_its_own_arm()
+        assert sdfg.apply_transformations_repeated(ConditionFusion, options={"matching_only": matching_only}) == 0
+        for b, expected in ((-1.0, 0.0), (1.0, 1.0)):
+            a = np.zeros(1)
+            sdfg(A=a, B=np.array([b]), c=True)
+            assert a[0] == expected
+
+
 if __name__ == "__main__":
     test_consecutive_conditions()
     test_consecutive_conditions2()
@@ -574,3 +607,4 @@ if __name__ == "__main__":
     test_identical_guards_no_duplicated_conjunct()
     test_three_identical_guards_no_duplicated_conjunct()
     test_fusing_copied_branches_leaves_every_region_addressable()
+    test_a_guard_the_first_block_rewrites_does_not_fuse()

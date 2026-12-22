@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains classes that implement a redundant array removal transformation."""
 
 import copy
@@ -12,7 +13,7 @@ from dace import memlet as mm
 from dace.graphlib import NetworkXError, NodeNotFound
 from dace.sdfg import SDFG, SDFGState, dealias, graph, nodes, type_inference
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import SymbolResolver, is_written
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SymbolResolver, is_written
 from dace.sdfg.utils import data_out_edges
 from dace.transformation import helpers
 from dace.transformation import transformation as pm
@@ -276,6 +277,15 @@ def nested_connectors_may_alias(sdfg: SDFG, first: str, second: str) -> bool:
             ):
                 return True
     return False
+
+
+def regions_testing(sdfg: SDFG, name: str) -> list[ControlFlowRegion | ConditionalBlock]:
+    """The loops and conditionals of ``sdfg`` whose header or branch conditions read ``name``."""
+    return [
+        region
+        for region in sdfg.all_control_flow_regions()
+        if any(name in code.get_free_symbols() for code in region.get_meta_codeblocks())
+    ]
 
 
 def updates_in_place(
@@ -718,6 +728,7 @@ class RedundantArray(pm.SingleStateTransformation):
         occurrences.extend(
             isedge for isedge in sdfg.all_interstate_edges() if in_array.data in isedge.data.free_symbols
         )
+        occurrences.extend(regions_testing(sdfg, in_array.data))
 
         if len(occurrences) > 1:
             return False
@@ -1330,6 +1341,7 @@ class RedundantSecondArray(pm.SingleStateTransformation):
         occurrences.extend(
             isedge for isedge in sdfg.all_interstate_edges() if out_array.data in isedge.data.free_symbols
         )
+        occurrences.extend(regions_testing(sdfg, out_array.data))
 
         if len(occurrences) > 1:
             return False

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`MoveArrayOutOfKernel`."""
 
 import ast
@@ -1259,6 +1260,25 @@ def test_an_extent_a_thread_reads_is_sized_by_its_maximum_over_the_kernel():
     sdfg.validate()
 
 
+def test_an_extent_is_folded_after_the_copy_that_brings_its_counts_to_the_device():
+    """The offload copies ``counts`` in the state of the first kernel that reads it: a fold in a state before that one
+    read device memory nothing had written, and spmv allocated by that value."""
+    sdfg = kernel_with_a_per_thread_count()
+    sdfg.add_array("host_counts", [NX], dace.int32)
+    sdfg.arrays["counts"].transient = True
+    kernel = sdfg.start_state
+    counts = next(n for n in kernel.data_nodes() if n.data == "counts")
+    kernel.add_nedge(kernel.add_read("host_counts"), counts, dace.Memlet("host_counts[0:NX]"))
+
+    assert lift(sdfg) == 1
+
+    order = list(sdfg.bfs_nodes(sdfg.start_state))
+    copied = [s for s in order if any(n.data == "counts" and s.in_degree(n) for n in s.data_nodes())]
+    folded = [s for s in order if s.label.startswith("fold_")]
+    assert len(copied) == len(folded) == 1 and order.index(copied[0]) < order.index(folded[0]), order
+    sdfg.validate()
+
+
 def test_an_extent_shrinking_with_a_count_a_thread_reads_is_sized_by_the_minimum_count():
     """``NX - n`` at the largest ``n`` is the smallest extent any thread needs: the other threads would overrun it,
     so the lifted array is sized at the smallest ``n``."""
@@ -1865,3 +1885,4 @@ if __name__ == "__main__":
     test_an_extent_the_kernel_itself_stores_is_not_folded_before_the_launch()
     test_a_copy_into_a_lifted_array_naming_only_its_source_gains_the_kernel_index()
     test_slope_sign_of_a_max_min_and_sum_takes_the_sign_their_terms_share()
+    test_an_extent_is_folded_after_the_copy_that_brings_its_counts_to_the_device()
