@@ -448,9 +448,13 @@ def phases(region: ControlFlowRegion, count: int) -> list[dace.SDFGState]:
     return states
 
 
-#: What the regions, the scratch and the serial part of a scan cost, in steps of its loop. Measured on an EPYC 7742 over
-#: 20000 iterations on 4 to 16 threads: 8000 (KMP) to 36000 (an automaton of 256 states).
-TEAM_OVERHEAD_STEPS = 1 << 15
+#: What the regions, the scratch and the serial part of a FINITE scan cost, in steps of its loop. Measured on an EPYC
+#: 7742 over 20000 iterations on 4 and 8 threads: 5000 (KMP) to 10000 (an automaton of 4 or 16 states).
+TEAM_OVERHEAD_STEPS = 1 << 13
+
+#: Steps a FINITE scan repeats per state: runs from two states meet after about ``2 * count`` iterations, in each of 32
+#: chunks, at two steps each. 256 states measured 38000 steps, regions included.
+MEETING_STEPS_PER_STATE = 1 << 7
 
 #: The schedules a FINITE scan speculates on: one team or grid runs every chunk at once.
 SPECULATIVE_SCHEDULES = (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.GPU_Device)
@@ -681,7 +685,9 @@ def speculate(
 
 def pays_on_team(node: "StateScan", redone: bool, tables: bool = False) -> str:
     """Whether the scan and the map after it beat the loop: the premise :class:`LiftScans` versions a loop under on a
-    CPU. The team does ``work`` steps per step of the loop, and the scan costs :data:`TEAM_OVERHEAD_STEPS` besides.
+    CPU. The team does ``work`` steps per step of the loop, and a serial part besides: for a FINITE scan the regions and
+    the iterations two runs take to meet, for a GF(2) scan the powers of its matrix, ``bits^2`` word operations for each
+    bit of the block length, about four to a step (15000 steps measured at 64 bits).
 
     The scan alone is two: a GF(2) scan runs every iteration twice, and a speculative run costs a second step in its
     range check and the state it stores. ``redone``: the loop's other work needs the step again, which is a third.
@@ -690,7 +696,11 @@ def pays_on_team(node: "StateScan", redone: bool, tables: bool = False) -> str:
     work = f"{3 if redone else 2}" + (f" - 4 * ({text(node.count)} + 1)" if tables else "")
     threads = symbolic.NUM_THREADS_SYMBOL
     span = text(node.end - node.begin)
-    return f"({threads} - {work}) * ({span}) > {threads} * {TEAM_OVERHEAD_STEPS}"
+    if node.kind is StateScanKind.GF2_AFFINE:
+        overhead = f"{4 * node.bits**2}"
+    else:
+        overhead = f"({TEAM_OVERHEAD_STEPS} + {MEETING_STEPS_PER_STATE} * ({text(node.count)}))"
+    return f"({threads} - {work}) * ({span}) > {threads} * {overhead}"
 
 
 def declare_thread_count(sdfg: SDFG) -> None:

@@ -48,10 +48,14 @@ def versioned(program) -> tuple[ConditionalBlock, dace.SDFG]:
     return choice, sdfg
 
 
-def scans_at(choice: ConditionalBlock, threads: int, length: int, merges: int = 1) -> bool:
+def scans_at(choice: ConditionalBlock, threads: int, length: int, merges: int = 1, states: int = 4) -> bool:
     test = choice.branches[0][0].as_string
     return bool(
-        eval(test, {}, {dace.symbolic.NUM_THREADS_SYMBOL: threads, "N": length, "NS": 4, "trans_merges": merges})
+        eval(
+            test,
+            {},
+            {dace.symbolic.NUM_THREADS_SYMBOL: threads, "N": length, "NS": states, "NA": 4, "trans_merges": merges},
+        )
     )
 
 
@@ -71,6 +75,16 @@ def test_a_table_that_permutes_the_states_is_scanned_only_on_more_threads_than_i
 
     # 4 states: five rounds and five runs for the tables at two steps each, and the three steps of any scan
     assert [scans_at(choice, threads, 10**8, merges=0) for threads in (4, 23, 24)] == [False, False, True]
+
+
+# Reproducer: over 20000 iterations on 8 threads an automaton of 16 states gains 14 % and one of 256 states, whose runs
+# take longer to meet, took 2.3 times the loop's time; a CRC took 1.2 times on 4 threads and 0.85 times on 16
+def test_a_short_loop_pays_for_its_runs_to_meet_and_for_the_powers_of_its_matrix():
+    finite, affine = versioned(dfa)[0], versioned(crc16)[0]
+
+    assert [scans_at(finite, 8, 20000, states=states) for states in (4, 16, 256)] == [True, True, False]
+    assert scans_at(finite, 8, 200000, states=256)
+    assert [scans_at(affine, threads, 20000) for threads in (4, 16)] == [False, True]
 
 
 @pytest.mark.parametrize(("columns", "merges"), [("counter", False), ("one_merging", True), ("all_merging", True)])
