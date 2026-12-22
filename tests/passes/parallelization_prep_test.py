@@ -10,6 +10,7 @@ import pytest
 
 import dace
 from dace import symbolic
+from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
@@ -212,6 +213,20 @@ def test_a_wrap_a_descending_loop_enters_first_is_peeled():
     assert np.array_equal(got, b[:12])
 
 
+def test_a_wrap_over_two_bands_does_not_map_in_either_direction():
+    """``i % N`` over ``2 * N`` iterations stores every element twice, whichever end the loop starts from."""
+    sdfg = dace.SDFG("wrap_two_bands")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [2 * N], dace.float64)
+    down = descending_wrap_loop(sdfg, "down", "2 * N - 1", "A", "N")
+    assert not loop_parallelizes(down)
+    down.init_statement, down.loop_condition, down.update_statement = map(
+        CodeBlock, ("i = 0", "i < 2 * N", "i = i + 1")
+    )
+    assert not loop_parallelizes(down)
+
+
 def test_a_split_keeps_the_wrap_of_a_descending_loop_beside_it():
     """The cleanup after one loop's peel folds in-band modulos of the whole SDFG. It turned the two-band ``i % 12`` of
     a loop running from ``23`` to 0 into ``i``, a store past the end of ``A``."""
@@ -238,11 +253,12 @@ def test_a_split_keeps_the_wrap_of_a_descending_loop_beside_it():
 
 
 def test_a_truncating_symbolic_wrap_splits_at_its_band_crossing_and_keeps_the_values():
-    """``CMod(i + K, N)`` refuses ``LoopToMap``; the split at ``N - K`` runs before the lift and keeps every ``K``."""
+    """``CMod(i + K, N)`` maps: two of the ``N`` iterations differ by less than ``N``, so their remainders differ. The
+    split at ``N - K`` still runs before the lift, as ``i + K`` may be negative, and keeps every ``K``."""
     sdfg, loop = cmod_loop_sdfg("cmod_split", "CMod(i + K, N)")
     peel = ModuloBandSplit(peel_limit=4)
     before = _json_digest(sdfg)
-    assert not loop_parallelizes(loop)
+    assert loop_parallelizes(loop)
     assert peel._best_modulo_peel_for(loop, sdfg) is None
     found = peel._best_modulo_split_for(loop, sdfg)
     assert _json_digest(sdfg) == before
@@ -358,6 +374,7 @@ if __name__ == "__main__":
     test_a_negative_truncating_modulo_is_peeled_even_when_the_loop_maps()
     test_a_floored_symbolic_wrap_on_a_mapped_loop_is_left_alone()
     test_a_wrap_a_descending_loop_enters_first_is_peeled()
+    test_a_wrap_over_two_bands_does_not_map_in_either_direction()
     test_a_split_keeps_the_wrap_of_a_descending_loop_beside_it()
     test_a_truncating_symbolic_wrap_splits_at_its_band_crossing_and_keeps_the_values()
     test_a_loop_whose_guarded_store_no_iteration_reads_maps_without_a_split()

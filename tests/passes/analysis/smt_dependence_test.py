@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Verdicts of the SMT dependence oracle.
 
 The oracle answers three questions for ``LoopToMap``: is a write injective over the iteration
@@ -268,6 +269,19 @@ def test_the_solver_budget_is_resource_units_not_wall_clock(monkeypatch: pytest.
     assert "timeout" not in option_names
 
 
+def test_a_verdict_does_not_depend_on_the_queries_asked_before():
+    """z3 orders its search by the numbers of a context's terms: in one shared context the terms of earlier queries
+    changed the work of a later one, and near the budget its verdict (``CMod(i + K, N)`` was proven or not)."""
+    write = symbolic.pystr_to_symbolic("CMod(i + K, N)")
+    seen, others = [], []
+    for count in (0, 1, 5, 37):
+        others += [z3.Int(f"other_{count}_{k}") * z3.Int(f"term_{count}_{k}") > k for k in range(count)]
+        before = smt_dependence.spent_units()
+        verdict = smt_dependence.prove_injective_write(write, "i", 0, N - 1, 1, rlimit=300_000)
+        seen.append((verdict, smt_dependence.spent_units() - before))
+    assert len(set(seen)) == 1, seen
+
+
 SIGNS = [(7, 2), (-7, 2), (7, -2), (-7, -2), (6, 3), (-6, 3)]
 A, B = sp.Symbol("a", integer=True), sp.Symbol("b", integer=True)
 EXACT = {
@@ -422,6 +436,7 @@ if __name__ == "__main__":
     test_an_indirect_read_reaches_the_solver()
     test_one_name_read_at_two_ranks_is_refused()
     test_a_starved_solver_budget_abstains_on_every_call()
+    test_a_verdict_does_not_depend_on_the_queries_asked_before()
     with pytest.MonkeyPatch.context() as monkeypatch:
         test_the_solver_budget_is_resource_units_not_wall_clock(monkeypatch)
     for name in sorted(EXACT):

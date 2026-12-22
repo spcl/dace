@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """SMT-backed dependence oracle for non-affine loop-carried dependences.
 
 The oracle is a *conservative* fallback: it asks z3 to prove the absence of a
@@ -44,19 +45,44 @@ DEFAULT_RLIMIT = 50_000_000
 WITNESS_RLIMIT = 10_000_000
 
 
-def bounded_solver(rlimit: int = DEFAULT_RLIMIT) -> Any:
-    """A z3 solver limited to ``rlimit`` resource units, with no wall-clock limit."""
-    solver = required(z3).Solver()
-    solver.set("rlimit", rlimit)
-    return solver
+class QuerySolver:
+    """A z3 solver for one query, limited to ``rlimit`` resource units, with no wall-clock limit.
+
+    z3 numbers the terms of a context in the order they are made and its search follows the numbers, so in a shared
+    context an answer near the budget depended on the queries asked before it. Each query runs in its own context;
+    callers build terms and read models in the main one."""
+
+    spent: ClassVar[int] = 0
+
+    def __init__(self, rlimit: int) -> None:
+        self.context = required(z3).Context()
+        self.solver = required(z3).Solver(ctx=self.context)
+        self.solver.set("rlimit", rlimit)
+
+    def add(self, *terms: Any) -> None:
+        self.solver.add(*(term if isinstance(term, bool) else term.translate(self.context) for term in terms))
+
+    def units(self) -> int:
+        return int(self.solver.statistics().get_key_value("rlimit count"))
+
+    def check(self) -> Any:
+        before = self.units()
+        verdict = self.solver.check()
+        QuerySolver.spent += self.units() - before
+        return verdict
+
+    def model(self) -> Any:
+        return self.solver.model().translate(required(z3).main_ctx())
+
+
+def bounded_solver(rlimit: int = DEFAULT_RLIMIT) -> QuerySolver:
+    """A :class:`QuerySolver` limited to ``rlimit`` units."""
+    return QuerySolver(rlimit)
 
 
 def spent_units() -> int:
-    """The resource units z3 has counted in this process so far: a fresh solver reports its context's counter, which
-    every solver's ``rlimit`` is measured from; 0 without z3."""
-    if not _HAS_Z3:
-        return 0
-    return int(required(z3).Solver().statistics().get_key_value("rlimit count"))
+    """The resource units the queries of this process have spent so far."""
+    return QuerySolver.spent
 
 
 def _z3_int(expr):
