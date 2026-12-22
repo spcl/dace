@@ -9,7 +9,7 @@ import pytest
 
 import dace
 from dace.libraries.tileops.nodes.tile_binop import TileBinop
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
@@ -643,6 +643,80 @@ def test_an_expression_a_tile_node_spells_follows_the_rename():
     assert (node.expr_a, node.expr_b, node.op) == ("j_1", "j_1 + 1", "+")
 
 
+def loop_beside_a_container_of_its_name(scalar: bool = False) -> tuple[dace.SDFG, LoopRegion]:
+    sdfg = dace.SDFG(f"container_in_flow_code_{'scalar' if scalar else 'array'}")
+    if scalar:
+        sdfg.add_scalar("i", dace.int64)
+    else:
+        sdfg.add_array("i", [4], dace.int64)
+    sdfg.add_array("out", [4], dace.int64)
+    loop = LoopRegion("loop", "i < 4", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    return sdfg, loop
+
+
+def write_out(state: dace.SDFGState, value: str) -> None:
+    tasklet = state.add_tasklet("t", set(), {"o"}, f"o = {value}")
+    state.add_edge(tasklet, "o", state.add_write("out"), None, dace.Memlet("out[i]"))
+
+
+def interstate_read(sdfg: dace.SDFG, loop: LoopRegion, value: str) -> None:
+    before = loop.add_state("before", is_start_block=True)
+    after = loop.add_state("after")
+    sdfg.add_symbol("v", dace.int64)
+    loop.add_edge(before, after, dace.InterstateEdge(assignments={"v": value}))
+    write_out(after, "v")
+
+
+def test_a_subscripted_container_on_an_interstate_edge_keeps_its_name():
+    sdfg, loop = loop_beside_a_container_of_its_name()
+    interstate_read(sdfg, loop, "i[0] + i")
+
+    assert UniqueLoopIterators().apply_pass(sdfg, {}) == {"i_1"}
+    sdfg.validate()
+
+    out = np.zeros(4, np.int64)
+    sdfg(i=np.arange(10, 14), out=out)
+    np.testing.assert_array_equal(out, np.arange(10, 14))
+
+
+def test_a_subscripted_container_in_a_condition_keeps_its_name():
+    sdfg, loop = loop_beside_a_container_of_its_name()
+    branches = ConditionalBlock("branches")
+    loop.add_node(branches, is_start_block=True)
+    branch = ControlFlowRegion("branch")
+    branches.add_branch("i[i] > 11", branch)
+    write_out(branch.add_state("write", is_start_block=True), "7")
+
+    assert UniqueLoopIterators().apply_pass(sdfg, {}) == {"i_1"}
+    sdfg.validate()
+
+    out = np.zeros(4, np.int64)
+    sdfg(i=np.arange(10, 14), out=out)
+    np.testing.assert_array_equal(out, [0, 0, 7, 7])
+
+
+def test_a_bare_read_beside_a_scalar_of_the_name_leaves_the_iterator_alone():
+    """``i + 1`` may read the scalar or the iterator, so nothing is renamed."""
+    sdfg, loop = loop_beside_a_container_of_its_name(scalar=True)
+    interstate_read(sdfg, loop, "i + 1")
+
+    assert UniqueLoopIterators().apply_pass(sdfg, {}) is None
+    assert loop.loop_variable == "i"
+
+
+def test_a_bare_read_after_the_loop_beside_a_container_leaves_the_iterator_alone():
+    """The exit value would need a symbol named like the container."""
+    sdfg, loop = loop_beside_a_container_of_its_name()
+    write_out(loop.add_state("body", is_start_block=True), "1")
+    after = sdfg.add_state("after")
+    sdfg.add_symbol("v", dace.int64)
+    sdfg.add_edge(loop, after, dace.InterstateEdge(assignments={"v": "i"}))
+
+    assert UniqueLoopIterators().apply_pass(sdfg, {}) is None
+    assert loop.loop_variable == "i"
+
+
 if __name__ == "__main__":
     test_nested_sdfg_symbol_mapping()
     test_loop_var_reconstruction()
@@ -669,3 +743,7 @@ if __name__ == "__main__":
     test_a_name_the_generated_code_cannot_declare_is_suffixed("__state", "state_1")
     test_a_container_named_like_the_iterator_keeps_its_name()
     test_an_expression_a_tile_node_spells_follows_the_rename()
+    test_a_subscripted_container_on_an_interstate_edge_keeps_its_name()
+    test_a_subscripted_container_in_a_condition_keeps_its_name()
+    test_a_bare_read_beside_a_scalar_of_the_name_leaves_the_iterator_alone()
+    test_a_bare_read_after_the_loop_beside_a_container_leaves_the_iterator_alone()

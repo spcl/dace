@@ -9,16 +9,19 @@ the symbol mappings of nested SDFGs. When a block after the loop reads the origi
 iterator's exit value.
 """
 
+import ast
 import keyword
 from collections import Counter
+from collections.abc import Callable, Iterator
 
 from ordered_set import OrderedSet
 
 import dace
-from dace import dtypes, nodes, symbolic
+from dace import data, dtypes, nodes, symbolic
+from dace.properties import CodeBlock
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import ControlFlowBlockReachability, loop_analysis
 from dace.transformation.passes.iteration_domain import executed_trip_count
@@ -181,6 +184,85 @@ def rename_shadowing_maps(loop: LoopRegion, old: str, taken: set[str]) -> None:
             state.scope_subgraph(entry).replace_dict({old: fresh_loop_name(old, taken)})
 
 
+#: Marks a subscripted container while the iterator of the same name is renamed.
+CONTAINER_MARK = "__container_"
+
+
+def subscripted(tree: ast.AST) -> list[ast.Name]:
+    """The names of ``tree`` that are subscripted: each means a container."""
+    return [n.value for n in ast.walk(tree) if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name)]
+
+
+def mark_containers(code: str, containers: set[str]) -> str:
+    """``code`` with every subscripted name of ``containers`` marked, so a rename passes it by."""
+    tree = ast.parse(code)
+    hits = [name for name in subscripted(tree) if name.id in containers]
+    if not hits:
+        return code
+    for name in hits:
+        name.id = CONTAINER_MARK + name.id
+    return ast.unparse(tree)
+
+
+def reads_bare(code: str, name: str) -> bool:
+    """Whether ``code`` reads ``name`` without a subscript."""
+    tree = ast.parse(code)
+    values = {id(n) for n in subscripted(tree)}
+    return any(isinstance(n, ast.Name) and n.id == name and id(n) not in values for n in ast.walk(tree))
+
+
+def flow_code(region: ControlFlowRegion) -> Iterator[tuple[ControlFlowBlock, str]]:
+    """Every piece of control-flow code in ``region``'s tree, with the block it runs in."""
+    for edge in region.all_interstate_edges():
+        for code in [*edge.data.assignments.values(), edge.data.condition.as_string]:
+            yield edge.dst, code
+    for block in [region, *region.all_control_flow_blocks()]:
+        if isinstance(block, ConditionalBlock):
+            for condition, _ in block.branches:
+                if condition is not None:
+                    yield block, condition.as_string
+        elif isinstance(block, LoopRegion):
+            for statement in (block.loop_condition, block.init_statement, block.update_statement):
+                if statement is not None:
+                    yield block, statement.as_string
+
+
+def rewrite_flow_code(region: ControlFlowRegion, rewrite: Callable[[str], str]) -> None:
+    """Replace every piece of :func:`flow_code` of ``region``'s tree by ``rewrite`` of it."""
+
+    def rewritten(block: CodeBlock) -> CodeBlock:
+        code = rewrite(block.as_string)
+        return block if code == block.as_string else CodeBlock(code, block.language)
+
+    for edge in region.all_interstate_edges():
+        edge.data.assignments = {key: rewrite(value) for key, value in edge.data.assignments.items()}
+        edge.data.condition = rewritten(edge.data.condition)
+    for block in [region, *region.all_control_flow_blocks()]:
+        if isinstance(block, ConditionalBlock):
+            for index, (condition, branch) in enumerate(block.branches):
+                if condition is not None:
+                    block.branches[index] = (rewritten(condition), branch)
+        elif isinstance(block, LoopRegion):
+            for attribute in ("loop_condition", "init_statement", "update_statement"):
+                statement = getattr(block, attribute)
+                if statement is not None:
+                    setattr(block, attribute, rewritten(statement))
+
+
+def shares_a_container_ambiguously(loop: LoopRegion, name: str) -> bool:
+    """Whether renaming ``loop``'s iterator ``name`` would have to guess: a container of that name is read without a
+    subscript, where a scalar may mean either, or after the loop, where no symbol of that name can take its exit
+    value."""
+    desc = loop.sdfg.arrays.get(name)
+    if desc is None:
+        return False
+    inside = {loop, *loop.all_control_flow_blocks()}
+    return any(
+        block is not loop and (isinstance(desc, data.Scalar) or block not in inside) and reads_bare(code, name)
+        for block, code in flow_code(loop.sdfg)
+    )
+
+
 def rename_iterator(cfg: ControlFlowRegion, old: str, new: str) -> None:
     """Rename ``old`` to ``new`` in ``cfg``, the descriptors its states access and the nested SDFGs importing it."""
     rename_iterators(cfg, {old: new})
@@ -190,7 +272,6 @@ def rename_iterators(cfg: ControlFlowRegion, repl: dict[str, str]) -> None:
     """:func:`rename_iterator` for several names at once: one walk of ``cfg`` instead of one per name. The names must
     be distinct iterators of ``cfg``'s tree (no loop rebinding another's name), as after :class:`UniqueLoopIterators`.
     """
-    cfg.replace_meta_accesses(repl)
     # A container may share an iterator's name; ``replace_dict`` renames both, and only the iterator changes
     containers = set() if isinstance(cfg, dace.SDFG) else repl.keys() & cfg.sdfg.arrays.keys()
     uses = [
@@ -199,9 +280,14 @@ def rename_iterators(cfg: ControlFlowRegion, repl: dict[str, str]) -> None:
         for use in [*state.data_nodes(), *(edge.data for edge in state.edges())]
         if use.data in containers
     ]
+    if containers:
+        rewrite_flow_code(cfg, lambda code: mark_containers(code, containers))
+    cfg.replace_meta_accesses(repl)
     cfg.replace_dict(repl)
-    for use, data in uses:
-        use.data = data
+    for use, name in uses:
+        use.data = name
+    if containers:
+        rewrite_flow_code(cfg, lambda code: code.replace(CONTAINER_MARK, ""))
     if not isinstance(cfg, dace.SDFG):  # ``SDFG.replace_dict`` renames its own descriptors and the repository's facts
         # A premise a region inside records (a checked arm's) may name an enclosing iterator
         scopes = cfg.sdfg.premise_repo.scopes
@@ -249,6 +335,13 @@ def freshen_copied_loops(sdfg: dace.SDFG, copies: list[LoopRegion]) -> bool:
         r.loop_variable in read
         for r in head.all_control_flow_regions()
         if r is not head and isinstance(r, LoopRegion) and r.loop_variable
+    ):
+        return False
+    if any(
+        shares_a_container_ambiguously(r, r.loop_variable)
+        for c in copies
+        for r in c.all_control_flow_regions()
+        if isinstance(r, LoopRegion) and r.loop_variable
     ):
         return False
     taken = tree_bound_names(sdfg)
@@ -301,6 +394,9 @@ def has_post_value(loop: LoopRegion, old: str, value: str) -> bool:
 @explicit_cf_compatible
 class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for instances, applied to classes
     """Keep a loop iterator's source name when it is unique, else rename it to a readable suffixed name.
+
+    A container may share an iterator's name. A subscripted use means the container and keeps its name; the iterator
+    keeps its own name where renaming would have to guess (:func:`shares_a_container_ambiguously`).
 
     A source name is unique when no other loop, map parameter, symbol, container, constant, assignment or mapped
     symbol in its SDFG or nested SDFGs uses a distinct binding of that name. A C or Python keyword or library name and
@@ -374,6 +470,7 @@ class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for inst
                 indexes[id(owner)] = scope_index(owner)
             non_symbol, symbol_sites = indexes[id(owner)]
             conflict = loop_name_conflicts(loop, old, counts, non_symbol, symbol_sites)
+            conflict = conflict and not shares_a_container_ambiguously(loop, old)
             new = fresh_loop_name(old, taken) if conflict else old
             plan.append((loop, old, new))
             if new != old:
@@ -386,7 +483,9 @@ class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for inst
         with memoize_facts(sdfg):
             values = []
             for loop, old, _ in plan:
-                value = exit_value(loop) if self.read_after(loop, old) else None
+                # A subscripted read of a container of that name is no read of the iterator
+                clash = old in loop.sdfg.arrays
+                value = exit_value(loop) if not clash and self.read_after(loop, old) else None
                 values.append(
                     f"({symbolic.symstr(value, arrayexprs=frozenset(sdfg.arrays))})" if value is not None else None
                 )
