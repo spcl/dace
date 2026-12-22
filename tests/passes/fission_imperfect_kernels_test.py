@@ -197,6 +197,46 @@ def add_column_major_row_sum(state: dace.SDFGState, rows: int) -> None:
     state.add_memlet_path(zero, outer_exit, out, src_conn="o", memlet=dace.Memlet("s[i]"))
 
 
+def add_row_scalar(state: dace.SDFGState) -> None:
+    """Scale each element of the row sum by a scalar ``t`` that each row loads from ``y``, inside the map."""
+    sdfg = state.sdfg
+    sdfg.add_array("y", ["N"], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    entries = {n.map.label: n for n in state.nodes() if isinstance(n, nodes.MapEntry)}
+    outer, inner = entries["rows"], entries["cols"]
+    body = next(n for n in state.nodes() if isinstance(n, nodes.Tasklet) and n.label == "body")
+    load = state.add_tasklet("load", {"v": None}, {"o": None}, "o = v")
+    scalar = state.add_access("t")
+    state.add_memlet_path(state.add_read("y"), outer, load, dst_conn="v", memlet=dace.Memlet("y[i]"))
+    state.add_edge(load, "o", scalar, None, dace.Memlet("t[0]"))
+    body.add_in_connector("w")
+    body.code.as_string = "o = v * w"
+    state.add_memlet_path(scalar, inner, body, dst_conn="w", memlet=dace.Memlet("t[0]"))
+
+
+def test_each_arm_owns_its_map_local_scalar():
+    """A transient two states name is allocated outside both maps, where the threads of a kernel share it."""
+    sdfg = dace.SDFG("coalesced_fold_with_a_row_scalar")
+    state = sdfg.add_state()
+    add_column_major_row_sum(state, N)
+    add_row_scalar(state)
+    sdfg.validate()
+    FissionImperfectKernels().apply_pass(sdfg, {})
+    sdfg.validate()
+    (conditional,) = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
+    held = [
+        {
+            node.data
+            for block in branch.all_control_flow_blocks()
+            if isinstance(block, dace.SDFGState)
+            for node in block.data_nodes()
+            if sdfg.arrays[node.data].transient
+        }
+        for _, branch in conditional.branches
+    ]
+    assert all(held) and not held[0] & held[1], held
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("n", [37, 20000])
 def test_both_arms_of_a_versioned_row_sum_compute_the_same_values(n: int):
@@ -313,6 +353,7 @@ if __name__ == "__main__":
     test_a_coalesced_row_sum_is_versioned_on_its_thread_count(["1", "S"])
     for rows, kernels in [(64, 2), (16383, 2), (16384, 1), (65536, 1)]:
         test_a_constant_thread_count_needs_no_conditional(rows, kernels)
+    test_each_arm_owns_its_map_local_scalar()
     test_both_arms_of_a_versioned_row_sum_compute_the_same_values(37)
     test_both_arms_of_a_versioned_row_sum_compute_the_same_values(20000)
     test_the_zero_fill_leaves_the_kernel_iff_no_thread_can_fold(["1", "S - K"], 2)

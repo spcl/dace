@@ -42,7 +42,7 @@ from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads im
     sink_node,
     sink_plan,
 )
-from dace.transformation.passes.loop_specialization import version_block
+from dace.transformation.passes.loop_specialization import own_map_transients, version_block
 from dace.transformation.passes.minimize_access_strides import (
     UndecidableStride,
     score_indexed_strides,
@@ -344,6 +344,7 @@ class FissionImperfectKernels(ppl.Pass):
             return
         ids = [state.node_id(node) for node in symbolic_kernels]
         split_state = copy.deepcopy(state)
+        own_map_transients(state, [split_state])
         version_block(
             state,
             f"{state.label}_by_threads",
