@@ -56,7 +56,8 @@ def count_histogram(binidx: dace.int64[N]):
 
 
 def store_beside_fold() -> dace.SDFG:
-    """``out[i] = 2 * weights[i]; out[N + i % bins] += weights[i]`` in one parallel map."""
+    """``out[i] = 2 * weights[i]; out[N + i % bins] += weights[i]`` in one parallel map, each write with an exit
+    connector of its own: on a shared one the WCR would not reach the edge that leaves the map."""
     sdfg = dace.SDFG("store_beside_fold")
     sdfg.add_array("weights", [N], dace.float64)
     sdfg.add_array("out", [N + bins], dace.float64)
@@ -69,9 +70,13 @@ def store_beside_fold() -> dace.SDFG:
     ):
         tasklet = state.add_tasklet(label, {"w"}, {"o"}, code)
         state.add_memlet_path(read, entry, tasklet, dst_conn="w", memlet=dace.Memlet("weights[i]"))
-        state.add_memlet_path(
-            tasklet, exit_node, write, src_conn="o", memlet=dace.Memlet(data="out", subset=target, wcr=wcr)
+        exit_node.add_in_connector(f"IN_{label}")
+        exit_node.add_out_connector(f"OUT_{label}")
+        state.add_edge(tasklet, "o", exit_node, f"IN_{label}", dace.Memlet(data="out", subset=target, wcr=wcr))
+        state.add_edge(
+            exit_node, f"OUT_{label}", write, None, dace.Memlet(data="out", subset="0:N + bins", wcr=wcr, volume=N)
         )
+    sdfg.validate()
     return sdfg
 
 
