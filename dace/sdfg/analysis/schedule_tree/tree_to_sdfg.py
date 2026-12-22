@@ -1487,9 +1487,9 @@ def from_schedule_tree(
     result.callback_mapping = copy.deepcopy(stree.callback_mapping)
     result.callback_objects = stree.materialize_callbacks()  # Live Python objects, which are shared with the tree
     result.callback_sources = {
-        node.outlined_function_name: node.outlined_function_code.as_string
+        node.outlined_function_name: node.outlined_function_code
         for node in stree.preorder_traversal()
-        if isinstance(node, tn.PythonCallbackNode) and node.outlined_function_code is not None
+        if isinstance(node, tn.PythonCallbackNode)
     }
     result.symbols = {
         name: symbol.dtype if isinstance(symbol, symbolic.symbol) else copy.deepcopy(symbol)

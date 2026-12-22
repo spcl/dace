@@ -41,6 +41,7 @@ from dace.frontend.python.nextgen.canonical.cpa import (
     NamedRegionStmt,
     OpaqueStmt,
 )
+from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 
 _TERMINAL_STMTS = (ast.Break, ast.Continue, ast.Pass)
 
@@ -1422,10 +1423,10 @@ class MarkOpaque(_BodyTransformer):
         return self._recurse(statement)
 
     def _wrap(self, statement: ast.stmt, reason: str) -> OpaqueStmt:
-        reads, writes = cpa.statement_io_sets(statement)
+        flow = name_flow(statement)
         # Callback provenance: statements opaque by *syntax* (never reached
         # lowering) carry the statement type in their category prefix.
-        return OpaqueStmt(statement, f"[opaque-syntax:{type(statement).__name__}] {reason}", reads, writes)
+        return OpaqueStmt(statement, f"[opaque-syntax:{type(statement).__name__}] {reason}", flow.reads, flow.writes)
 
 
 class BatchOpaque(_BodyTransformer):

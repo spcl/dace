@@ -259,61 +259,6 @@ class ExplicitConsume(ast.stmt):
 CANONICAL_LEAVES = (OpaqueStmt, ExplicitTasklet, ExplicitConsume)
 
 
-def statement_io_sets(node: ast.stmt) -> tuple[set[str], set[str]]:
-    """
-    Compute the sets of names a statement reads and writes.
-
-    Nested function and lambda scopes contribute only their free-variable
-    reads. Attribute and subscript stores count the base name as both read and
-    written (the container object survives, only contents change).
-
-    :return: A 2-tuple of (read names, written names).
-    """
-    reads: set[str] = set()
-    writes: set[str] = set()
-
-    class _IOVisitor(ast.NodeVisitor):
-        def visit_OpaqueStmt(self, opaque_node: "OpaqueStmt") -> None:
-            # Opaque markers hide their contents from AST traversal
-            # (_fields is empty) but carry precomputed I/O sets.
-            reads.update(opaque_node.inputs)
-            writes.update(opaque_node.outputs)
-
-        def visit_Name(self, name_node: ast.Name) -> None:
-            if isinstance(name_node.ctx, ast.Load):
-                reads.add(name_node.id)
-            else:
-                writes.add(name_node.id)
-
-        def visit_Attribute(self, attribute_node: ast.Attribute) -> None:
-            if isinstance(attribute_node.ctx, (ast.Store, ast.Del)):
-                base = attribute_node.value
-                while isinstance(base, (ast.Attribute, ast.Subscript)):
-                    base = base.value
-                if isinstance(base, ast.Name):
-                    reads.add(base.id)
-                    writes.add(base.id)
-                    return
-            self.generic_visit(attribute_node)
-
-        def visit_Subscript(self, subscript_node: ast.Subscript) -> None:
-            if isinstance(subscript_node.ctx, (ast.Store, ast.Del)):
-                base = subscript_node.value
-                while isinstance(base, (ast.Attribute, ast.Subscript)):
-                    base = base.value
-                if isinstance(base, ast.Name):
-                    reads.add(base.id)
-                    writes.add(base.id)
-                self.visit(subscript_node.slice)
-                if not isinstance(subscript_node.value, ast.Name):
-                    self.visit(subscript_node.value)
-                return
-            self.generic_visit(subscript_node)
-
-    _IOVisitor().visit(node)
-    return reads, writes
-
-
 def is_atom(node: ast.AST) -> bool:
     """Check whether an expression is a canonical atom."""
     if isinstance(node, (ast.Name, ast.Constant)):

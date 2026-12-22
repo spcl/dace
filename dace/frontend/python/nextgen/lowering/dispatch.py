@@ -55,7 +55,8 @@ import numpy
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import InvalidProgram
-from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt, statement_io_sets
+from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
+from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import (
     UnsupportedFeatureError,
     normalize_qualname,
@@ -2671,8 +2672,8 @@ def fallback_to_callback(
     if isinstance(statement, ast.Return):
         _fallback_return(statement, state, reason_text)
         return
-    reads, writes = statement_io_sets(statement)
-    lower_opaque(OpaqueStmt(statement, reason_text, reads, writes), state)
+    flow = name_flow(statement)
+    lower_opaque(OpaqueStmt(statement, reason_text, flow.reads, flow.writes), state)
 
 
 def _fallback_return(statement: ast.Return, state: LoweringState, reason: str) -> None:
@@ -2700,8 +2701,8 @@ def _fallback_return(statement: ast.Return, state: LoweringState, reason: str) -
             ast.Assign(targets=[ast.Name(id=target_name, ctx=ast.Store())], value=value), statement
         )
         ast.fix_missing_locations(assign)
-        reads, writes = statement_io_sets(assign)
-        lower_opaque(OpaqueStmt(assign, reason, reads, writes), state)
+        flow = name_flow(assign)
+        lower_opaque(OpaqueStmt(assign, reason, flow.reads, flow.writes), state)
         names.append(state.context.resolve(target_name).container)
     state.context.return_names.extend(names)
     state.emitter.emit(tn.ReturnNode(values=names))

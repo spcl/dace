@@ -12,6 +12,7 @@ import dace
 from dace import data
 from dace.frontend.python import nextgen
 from dace.frontend.python.nextgen.canonical import cpa
+from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.canonical.passes import default_passes
 from dace.frontend.python.nextgen.common import CanonicalViolationError, TreeVerificationError
 from dace.frontend.python.nextgen.lowering.emitter import TreeEmitter
@@ -94,11 +95,27 @@ def test_verify_canonical_rejects_non_canonical():
         cpa.verify_canonical(tree)
 
 
-def test_statement_io_sets():
+def test_name_flow():
     statement = ast.parse("a[i] = b + c").body[0]
-    reads, writes = cpa.statement_io_sets(statement)
-    assert reads == {"a", "i", "b", "c"}
-    assert writes == {"a"}
+    flow = name_flow(statement)
+    assert flow.reads == {"a", "i", "b", "c"}
+    assert flow.modified == {"a"}
+    assert not flow.bound
+
+
+def test_name_flow_of_nested_scopes():
+    code = """
+def function(x, y=default):
+    global shared
+    shared = x + outer
+result = [item * scale for item in items]
+total = sum(map(lambda value: value + offset, result))
+total += 1
+"""
+    flow = name_flow(ast.parse(code))
+    assert flow.reads == {"default", "outer", "items", "scale", "sum", "map", "offset"} | {"result", "total"}
+    assert {"function", "result", "total"} <= flow.bound
+    assert not flow.bound & {"x", "y", "item", "value"}
 
 
 # ---------------------------------------------------------------------- #

@@ -28,7 +28,13 @@ from dace.sdfg.state import (
 )
 
 #: Node types that are only used as base classes and never appear in a schedule tree
-ABSTRACT_NODE_TYPES = {tn.ScheduleTreeNode, tn.ScheduleTreeScope, tn.ControlFlowScope, tn.DataflowScope}
+ABSTRACT_NODE_TYPES = {
+    tn.ScheduleTreeNode,
+    tn.ContainerAccessNode,
+    tn.ScheduleTreeScope,
+    tn.ControlFlowScope,
+    tn.DataflowScope,
+}
 
 #: Node types that frontends may use in an intermediate tree, but must lower before the conversion to an SDFG
 FRONTEND_INTERNAL_NODE_TYPES = {tn.StatementNode, tn.RaiseNode, tn.ReassignExternalNode}
@@ -301,14 +307,12 @@ def _return() -> tn.ScheduleTreeRoot:
 
 
 def _python_callback() -> tn.ScheduleTreeRoot:
-    code = "def call_back(A, B):\n    B[:] = A"
     callback = tn.PythonCallbackNode(
         code=CodeBlock("B[:] = A"),
         reason="test",
-        input_names=["A"],
-        output_names=["B"],
+        names={"A": "A", "B": "B"},
+        inputs=["A", "B"],
         outlined_function_name="call_back",
-        outlined_function_code=CodeBlock(code),
     )
     return _program("python_callback", ["A", "B"], [callback])
 

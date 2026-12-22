@@ -17,7 +17,7 @@ rule strips a trailing one (a tail return falls off the scope end).
 
 import ast
 
-from dace import data, subsets
+from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
@@ -163,7 +163,9 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
         _reject_disagreeing_shape(return_name, shape, value, statement, state)
         if return_name not in state.context.containers:
             source = access.descriptor
-            if isinstance(source, data.Array) and list(source.shape) == list(shape):
+            if transient and isinstance(source.dtype, dtypes.pyobject):
+                descriptor = data.Scalar(source.dtype)  # An object, rather than an array that contains it
+            elif isinstance(source, data.Array) and list(source.shape) == list(shape):
                 # A whole-array return keeps the source's LAYOUT: ``return A``
                 # hands back A itself in Python, strides included, so a
                 # default-layout copy would change what the caller observes.

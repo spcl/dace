@@ -90,16 +90,14 @@ def test_outlined_fields_populated():
     callback = callbacks[0]
     assert callback.outlined_function_name
     assert callback.outlined_function_code is not None
-    assert callback.outlined_call_code is not None
     # The scaffolding is valid Python with the callback inputs as parameters
-    function_def = ast.parse(callback.outlined_function_code.as_string).body[0]
+    function_def = ast.parse(callback.outlined_function_code).body[0]
     assert isinstance(function_def, ast.FunctionDef)
     assert function_def.name == callback.outlined_function_name
-    assert [argument.arg for argument in function_def.args.args] == list(callback.input_names)
-    ast.parse(callback.outlined_call_code.as_string)
+    assert [argument.arg for argument in function_def.args.args] == list(callback.inputs)
 
 
-def test_outlined_body_uses_repository_names():
+def test_outlined_body_uses_source_names():
 
     @dace.program
     def renamed(A: dace.float64[N]):
@@ -112,11 +110,9 @@ def test_outlined_body_uses_repository_names():
     assert len(callbacks) == 1
     callback = callbacks[0]
     assert callback.input_names == ["A"]
-    # The outlined body references the repository container, not the alias
-    outlined_body = callback.outlined_function_code.as_string
-    assert "print(A)" in outlined_body
-    # The original code text stays source-level
-    assert "print(b)" in callback.code.as_string
+    # The alias is a parameter of the function
+    assert callback.inputs == ["b"]
+    assert "print(b)" in callback.outlined_function_code
 
 
 def test_callback_mapping_contains_outlined_names():
@@ -217,6 +213,6 @@ if __name__ == "__main__":
     test_pretyped_callback_target_stays_typed()
     test_annotated_callback_target_typed()
     test_outlined_fields_populated()
-    test_outlined_body_uses_repository_names()
+    test_outlined_body_uses_source_names()
     test_callback_mapping_contains_outlined_names()
     test_merged_reason_reports_both()

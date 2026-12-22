@@ -1,287 +1,272 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Lowering rule for :class:`OpaqueStmt` markers: statements that must execute in
-the Python interpreter become fully specified :class:`PythonCallbackNode`\\ s.
+Lowering rule for :class:`OpaqueStmt` markers: statements that must execute in the Python interpreter become
+:class:`PythonCallbackNode`\\ s.
 
-The callback contract:
+The statements become the body of a function, with every name that they read as a parameter:
 
-- ``input_names``/``output_names`` list the repository containers the callback
-  reads and writes, derived from the statement's precomputed I/O sets.
-- Written names that have no container yet are registered as ``pyobject``
-  scalars so subsequent statements can reference (and pass through) the
-  resulting Python objects.
-- The node is a side-effect fence: later passes must not reorder memory
-  accesses across it. (Enforced by the verifier through the presence of the
-  reason and I/O metadata; the tree-to-SDFG lowering maps this onto the
-  ``__pystate`` serialization edge of the stable frontend's callback ABI.)
+- A name that refers to a container is an input of the callback, and a name that the statements bind is an output.
+  Outputs without a declared type become ``pyobject`` scalars, which later callbacks can use.
+- Symbols, such as loop variables, are passed by value.
+- Names of compile-time values and sequences are assigned at the start of the function.
+- Other objects of the calling program, such as functions and modules, become constants of the program as well.
+
+Arrays are passed by reference and the called functions may modify them, unless all of them are marked with
+``dace.readonly`` or known not to.
 """
 
 import ast
 import builtins
 import copy
 import warnings
-from collections.abc import Sequence
+from typing import Any
 
-from dace import data, dtypes
+from dace import data, dtypes, symbolic
 from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
+from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+
+#: Functions that do not modify their arguments. Functions of ``numpy`` and ``math`` do not either, except for
+#: ``MODIFYING_FUNCTIONS`` and calls with an ``out`` argument.
+READONLY_FUNCTIONS = frozenset(
+    {abs, all, any, bool, complex, dict, divmod, float, hash, id, int, isinstance, len, list, max, min, pow, print}
+    | {range, repr, round, set, sorted, str, sum, tuple, type, zip, enumerate, reversed}
+)
+MODIFYING_FUNCTIONS = frozenset(
+    {"copyto", "fill_diagonal", "place", "put", "put_along_axis", "putmask", "shuffle", "asarray", "ravel"}
+)
 
 
 @rule(OpaqueStmt)
 def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     _warn_about_the_callback(statement, state)
-    # A compile-time sequence has no container to pass, so the temporary ANF
-    # hoisted it into would reach the interpreter as an undefined name. Put the
-    # sequence expression back where the temporary stands; the containers it
-    # names then become ordinary inputs below.
-    static_expansions = _static_expansions(statement, state)
-    referenced = {name for expression in static_expansions.values() for name in _referenced_names(expression)}
+    statements = [_reconstitute_source(original, state) for original in statement.originals]
+    flow = name_flow(statements)
 
-    source_to_repository: dict = {}
-    input_names = []
-    for name in sorted(set(statement.inputs) | referenced):
+    # Conditionally assigned names keep their value, or are None if they had none
+    unassigned = flow.bound - _always_bound(statements)
+    inputs = _CallbackInputs(statement, flow, state)
+    for name in sorted(flow.reads | unassigned):
+        inputs.add(name)
+    initialized = [
+        ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value) for name, value in inputs.values.items()
+    ]
+    names = {**inputs.containers, **inputs.symbols}
+
+    for name in sorted(flow.bound):
         binding = state.context.resolve(name)
-        if binding is not None and binding.kind == "container":
-            if binding.container not in input_names:
-                input_names.append(binding.container)
-            source_to_repository[name] = binding.container
+        if binding is None or binding.kind != "container":
+            _add_result(name, statement, state)
+        names[name] = state.context.container_of(name)
 
-    output_names = []
-    for name in sorted(statement.outputs):
-        binding = state.context.resolve(name)
-        if binding is not None and binding.kind == "container":
-            output_names.append(binding.container)
-        else:
-            # The callback produces a value inference cannot see: an
-            # annotation on the original statement types it; otherwise
-            # register an opaque scalar so later statements can bind and
-            # pass the Python object through.
-            descriptor = _declared_descriptor(name, statement, state)
-            untyped_call = False
-            if descriptor is None:
-                _report_untyped_result(name, statement, state)
-                descriptor = data.Scalar(dtypes.pyobject())
-                # Only a CALL's result is worth reporting later: it is the one
-                # opaque value the user can type, through an annotation or a
-                # return hint. A dict literal has no return type to declare.
-                untyped_call = _callee_name(statement) is not None
-            container_name = state.context.add_container(name, descriptor)
-            state.context.bind(name, container_name)
-            if untyped_call:
-                state.context.untyped_call_results.add(container_name)
-            output_names.append(container_name)
-        source_to_repository[name] = output_names[-1]
+    node = tn.PythonCallbackNode(
+        code=CodeBlock([ast.fix_missing_locations(each) for each in (*initialized, *statements)]),
+        reason=statement.reason,
+        names=names,
+        inputs=list(inputs.containers),
+        outputs=sorted(flow.bound),
+        symbols=list(inputs.symbols),
+        modifies_arrays=not all(_is_readonly_call(call, state) for call in _calls(statements)) or bool(flow.modified),
+    )
 
-    reconstituted = [_reconstitute_source(original, state) for original in statement.originals]
-    if static_expansions:
-        reconstituted = [_substitute_names(original, static_expansions) for original in reconstituted]
-    code = "\n".join(ast.unparse(original) for original in reconstituted)
-    renamed = _rename_to_repository(reconstituted, source_to_repository)
-    _register_free_globals(renamed, set(input_names) | set(output_names), state)
-    symbol_names = _referenced_symbols(renamed, state)
-
-    # Emission-time batching: if this scope's previous node is already a
-    # callback, extend it instead of emitting a second one. Both statement
-    # runs executed adjacently in the interpreter anyway, so merging changes
-    # callback granularity, not semantics (and keeps the fence contract:
-    # relative order within the merged run is preserved).
+    # Extend a callback that runs directly before this one, instead of calling the interpreter twice
     children = state.emitter.current_scope.children
     previous = children[-1] if children else None
-    # ``dont_fuse_callbacks`` asks for callbacks to stay separable, which the
-    # state-fusion transformation honours downstream -- but it cannot undo a
-    # merge that already happened here, so the batching is skipped outright.
-    if isinstance(previous, tn.PythonCallbackNode) and not Config.get_bool("frontend", "dont_fuse_callbacks"):
-        _merge_into(previous, statement.reason, code, renamed, input_names, output_names, symbol_names, state)
-        return
-
-    function_name = state.context.fresh_name("__nextgen_callback")
-    function_code, call_code = _outline(renamed, function_name, input_names, output_names, state, symbol_names)
-    state.emitter.emit(
-        tn.PythonCallbackNode(
-            code=CodeBlock(code),
-            reason=statement.reason,
-            input_names=input_names,
-            output_names=output_names,
-            symbol_names=symbol_names,
-            outlined_function_name=function_name,
-            outlined_function_code=function_code,
-            outlined_call_code=call_code,
-        )
-    )
+    if (
+        not isinstance(previous, tn.PythonCallbackNode)
+        or Config.get_bool("frontend", "dont_fuse_callbacks")
+        or not _merge(previous, node)
+    ):
+        node.outlined_function_name = state.context.fresh_name("__nextgen_callback")
+        state.emitter.root.callback_mapping[node.outlined_function_name] = node.outlined_function_name
+        state.emitter.emit(node)
 
 
-def _merge_into(
-    previous: tn.PythonCallbackNode,
-    reason: str,
-    code: str,
-    renamed: list,
-    input_names: list,
-    output_names: list,
-    symbol_names: list,
-    state: LoweringState,
-) -> None:
-    """Extend an adjacent callback node with another statement run, chaining
-    I/O (names the earlier run produced are not inputs of the merged run) and
-    rebuilding the outlined scaffolding under the same callback name."""
-    merged_inputs = list(previous.input_names)
-    merged_inputs.extend(
-        name for name in input_names if name not in previous.output_names and name not in merged_inputs
-    )
-    merged_outputs = list(previous.output_names)
-    merged_outputs.extend(name for name in output_names if name not in merged_outputs)
-
-    previous_renamed = _outlined_body(previous)
-    _register_free_globals(renamed, set(merged_inputs) | set(merged_outputs), state)
-    previous.code = CodeBlock(f"{previous.code.as_string}\n{code}")
-    previous.reason = "; ".join(dict.fromkeys([previous.reason, reason]))
-    merged_symbols = list(previous.symbol_names)
-    merged_symbols.extend(name for name in symbol_names if name not in merged_symbols)
-
-    previous.input_names = merged_inputs
-    previous.output_names = merged_outputs
-    previous.symbol_names = merged_symbols
-    previous.outlined_function_code, previous.outlined_call_code = _outline(
-        previous_renamed + renamed,
-        previous.outlined_function_name,
-        merged_inputs,
-        merged_outputs,
-        state,
-        merged_symbols,
-        register=False,
-    )
-
-
-def _outlined_body(node: tn.PythonCallbackNode) -> list:
-    """Recover the repository-renamed statement run from a callback node's
-    outlined function (dropping the synthesized trailing return)."""
-    function_def = ast.parse(node.outlined_function_code.as_string).body[0]
-    body = list(function_def.body)
-    if body and isinstance(body[-1], ast.Return):
-        body.pop()
-    if body == [ast.Pass()] or (len(body) == 1 and isinstance(body[0], ast.Pass)):
-        return []
-    return body
-
-
-def _outline(
-    renamed: list,
-    function_name: str,
-    input_names: list,
-    output_names: list,
-    state: LoweringState,
-    symbol_names: Sequence[str] = (),
-    register: bool = True,
-):
+def _add_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
     """
-    Build the outlined callback scaffolding (a function definition over the
-    repository-named inputs and a call statement binding the outputs), and
-    optionally register the callback name in the tree's callback mapping.
+    Adds a container for a name that a callback defines. Its type is a Python object if nothing declares another one.
 
-    The scaffolding references *repository* names so the tree-to-SDFG lowering
-    can connect it directly; the node's ``code`` field keeps the source-level
-    statement text.
-    """
-    from dace.frontend.python.nextgen.lowering.outliner import CallbackOutliner
-
-    function_code, call_code = CallbackOutliner.outline(
-        renamed,
-        callback_name=function_name,
-        input_names=input_names,
-        output_names=output_names,
-        symbol_names=symbol_names,
-    )
-    if register:
-        state.emitter.root.callback_mapping[function_name] = function_name
-    return function_code, call_code
-
-
-def _referenced_symbols(statements: list, state: LoweringState) -> list:
-    """
-    The symbols a callback body reads, in a stable order.
-
-    A symbol is not a container, so nothing connects it to the callback -- yet
-    the body may well name one, most commonly a surrounding loop's variable
-    (``for n in range(maxiter): N[mask] = n``). Left out, the interpreter
-    raises ``NameError`` inside the callback, where it cannot propagate: the
-    statement silently does nothing. They are therefore passed by value as
-    extra scalar arguments.
-
-    :param statements: The repository-renamed body.
+    :param name: The name.
+    :param statement: The statement that runs in the callback.
     :param state: The active lowering state.
-    :return: Symbol names the body reads, sorted.
     """
-    names = {node.id for statement in statements for node in ast.walk(statement) if isinstance(node, ast.Name)}
-    return sorted(name for name in names if name in state.context.symbols)
+    descriptor = _declared_descriptor(name, statement, state)
+    is_typed = descriptor is not None
+    if not is_typed:
+        _report_untyped_result(name, statement, state)
+        descriptor = data.Scalar(dtypes.pyobject())
+    container = state.context.add_container(name, descriptor)
+    state.context.bind(name, container)
+    # Only the result of a call can be typed by the user, through an annotation or a return type hint
+    if not is_typed and _callee_name(statement) is not None:
+        state.context.untyped_call_results.add(container)
 
 
-def _static_expansions(statement: OpaqueStmt, state: LoweringState) -> dict:
+def _merge(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode) -> bool:
     """
-    The compile-time sequences among a statement's inputs, as the expressions
-    that produced them.
+    Appends a callback to the one that runs directly before it.
 
-    ``callback(a, [a, b])`` is A-normalized to ``__anf0 = [a, b]`` followed by
-    ``callback(a, __anf0)``, and a list of arrays binds as a compile-time
-    sequence rather than a container. There is consequently nothing to pass the
-    interpreter under the name ``__anf0``, and the callback fails with
-    ``NameError`` -- inside the callback, where it cannot propagate. Rebuilding
-    the literal restores what the user wrote, and its elements are containers
-    the callback can genuinely receive.
-
-    :return: Source name -> the expression to put in its place.
+    :param previous: The callback to extend.
+    :param node: The callback to append.
+    :return: True if the callbacks were merged, or False if they refer to one container with different names, or to
+             different containers or values with one name.
     """
-    expansions = {}
-    for name in sorted(statement.inputs):
-        binding = state.context.resolve(name)
-        if binding is None or binding.kind != "static":
-            continue
-        expression = _sequence_expression(state.context.static_values.get(name))
-        if expression is not None:
-            expansions[name] = expression
-    return expansions
+    names = {**previous.names, **node.names}
+    # Names of compile-time values are local to each callback
+    if (name_flow(previous.code.code).bound - set(previous.outputs)) & node.names.keys():
+        return False
+    if (name_flow(node.code.code).bound - set(node.outputs)) & previous.names.keys():
+        return False
+    if any(node.names.get(name, container) != container for name, container in previous.names.items()):
+        return False
+    if len(set(names.values())) != len(names) and (previous.outputs or node.outputs):
+        return False
+    previous.names = names
+    previous.inputs += [name for name in node.inputs if name not in previous.outputs and name not in previous.inputs]
+    previous.outputs += [name for name in node.outputs if name not in previous.outputs]
+    previous.symbols += [name for name in node.symbols if name not in previous.symbols]
+    previous.modifies_arrays |= node.modifies_arrays
+    previous.code = CodeBlock(previous.code.code + node.code.code)
+    previous.reason = "; ".join(dict.fromkeys([previous.reason, node.reason]))
+    return True
 
 
-def _sequence_expression(sequence) -> ast.expr | None:
-    """The list/tuple display a compile-time sequence denotes, or None if its
-    elements are not expressions this can rebuild."""
-    elements = getattr(sequence, "elements", None)
-    # An EMPTY sequence is still a sequence: ``c = []`` denotes ``[]``, and
-    # rebuilding it is what makes ``len(c)`` work in the interpreter. Treating
-    # it as "nothing to expand" left the name undefined in the callback, which
-    # then raised NameError where nothing could see it.
-    if elements is None:
-        return None
-    rebuilt = []
-    for element in elements:
-        if isinstance(element, ast.expr):
-            rebuilt.append(copy.deepcopy(element))
-        elif isinstance(element, (int, float, complex, bool, str)):
-            rebuilt.append(ast.Constant(value=element))
+def _always_bound(statements: list[ast.stmt]) -> set[str]:
+    """The names that statements bind on every path."""
+    result: set[str] = set()
+    for statement in statements:
+        if isinstance(statement, ast.With):
+            result |= _always_bound(statement.body)
+        elif not isinstance(statement, (ast.If, ast.For, ast.While, ast.Try, ast.Match, ast.Delete)):
+            result |= name_flow(statement).bound
+    return result
+
+
+def _calls(statements: list[ast.stmt]) -> list[ast.Call]:
+    return [node for statement in statements for node in ast.walk(statement) if isinstance(node, ast.Call)]
+
+
+def _is_readonly_call(call: ast.Call, state: LoweringState) -> bool:
+    """Checks whether a call is known not to modify its arguments."""
+    from dace.frontend.python.interface import is_readonly  # Avoid import loop
+
+    if any(keyword.arg == "out" for keyword in call.keywords):
+        return False
+    if isinstance(call.func, ast.Name):
+        callee = _global_value(call.func.id, state)
+        if callee is None:
+            callee = vars(builtins).get(call.func.id)
+        name, _ = state.inference.resolve_callee(ast.Constant(value=callee))
+    else:
+        name, callee = state.inference.resolve_callee(call.func)
+    if is_readonly(callee):
+        return True
+    try:
+        if callee in READONLY_FUNCTIONS:
+            return True
+    except TypeError:  # Unhashable
+        return False
+    module, _, function = (name or "").rpartition(".")
+    return module.split(".")[0] in ("numpy", "math") and function not in MODIFYING_FUNCTIONS
+
+
+def _global_value(name: str, state: LoweringState) -> Any:
+    """
+    The object that a name refers to outside of the program, or None. Callables that preprocessing detected have
+    precedence, since it wraps some of them (e.g., ``async`` functions).
+    """
+    return state.context.callback_callables.get(name, state.context.globals.get(name))
+
+
+class _CallbackInputs:
+    """
+    Finds out how a callback receives the value of each name that it reads.
+    """
+
+    def __init__(self, statement: OpaqueStmt, flow: NameFlow, state: LoweringState) -> None:
+        """
+        :param statement: The statement that runs in the callback, for error messages.
+        :param flow: The names that the callback uses.
+        :param state: The active lowering state.
+        """
+        self.statement = statement
+        self.flow = flow
+        self.state = state
+        self.containers: dict[str, str] = {}  #: Names that are passed as an argument, and their containers
+        self.symbols: dict[str, str] = {}  #: Names that are passed as an argument, and their symbols
+        #: Names that are assigned at the start of the callback, in this order
+        self.values: dict[str, ast.expr] = {}
+
+    def add(self, name: str) -> None:
+        """
+        Adds a name that the callback reads.
+
+        :param name: The name.
+        :raises UnsupportedFeatureError: If the program defines the name, but its value cannot be passed to a callback.
+        """
+        if name in self.containers or name in self.symbols or name in self.values:
+            return
+        context = self.state.context
+        binding = context.resolve(name)
+        if binding is None:
+            self._add_global(name)
+        elif binding.kind == "container":
+            self.containers[name] = binding.container
+        elif binding.kind == "symbol":
+            self.symbols[name] = str(context.symbol_of(name))
+        elif binding.kind == "constant":
+            self._add_value(name, context.constant_values[name])
         else:
-            return None
-    display = ast.Tuple if getattr(sequence, "kind", "list") == "tuple" else ast.List
-    return ast.fix_missing_locations(display(elts=rebuilt, ctx=ast.Load()))
+            if name in self.flow.modified:
+                self._fail(f'modifies the sequence "{name}", whose contents are only known at compile time')
+            sequence = context.static_values[name]
+            for element in sequence.elements:
+                self._add_names_of(element)
+            display = ast.Tuple if sequence.kind == "tuple" else ast.List
+            elements = [astutils.copy_tree(element) for element in sequence.elements]
+            self.values[name] = display(elts=elements, ctx=ast.Load())
 
+    def _add_global(self, name: str) -> None:
+        """Adds a name that the program does not define before this point."""
+        context = self.state.context
+        value = _global_value(name, self.state)
+        if isinstance(value, symbolic.symbol):
+            self.symbols[name] = str(value)
+        elif value is not None:
+            constant = _constant_reference(value, self.state, name)
+            if constant != name:
+                self.values[name] = ast.Name(id=constant, ctx=ast.Load())
+        elif name in self.flow.bound:
+            self.values[name] = ast.Constant(value=None)
+        elif name.startswith("__") or name in context.assigned_source_names:
+            self._fail(f'uses "{name}", which has no value there')
 
-def _referenced_names(expression: ast.expr) -> set:
-    """The names an expression reads."""
-    return {node.id for node in ast.walk(expression) if isinstance(node, ast.Name)}
+    def _add_value(self, name: str, value: Any) -> None:
+        """Adds a name that refers to a compile-time value, which can be an expression."""
+        from dace.frontend.python.nextgen.semantics.inference import is_literal_constant  # Avoid import loop
 
+        if isinstance(value, ast.expr):
+            self._add_names_of(value)
+            self.values[name] = astutils.copy_tree(value)
+        elif is_literal_constant(value):
+            self.values[name] = ast.Constant(value=value)
+        else:
+            self.values[name] = ast.Name(id=_constant_reference(value, self.state), ctx=ast.Load())
 
-def _substitute_names(statement: ast.stmt, expansions: dict) -> ast.stmt:
-    """Replace each name in ``expansions`` with the expression it stands for."""
+    def _add_names_of(self, expression: ast.expr) -> None:
+        for name in sorted(name_flow(expression).reads):
+            self.add(name)
 
-    class _Substituter(ast.NodeTransformer):
-        def visit_Name(self, node: ast.Name) -> ast.expr:
-            if isinstance(node.ctx, ast.Load) and node.id in expansions:
-                return ast.copy_location(copy.deepcopy(expansions[node.id]), node)
-            return node
-
-    return ast.fix_missing_locations(_Substituter().visit(statement))
+    def _fail(self, problem: str) -> None:
+        raise UnsupportedFeatureError(
+            f"A Python callback {problem}", self.state.context.filename, self.statement, category="callback-input"
+        )
 
 
 def _declared_descriptor(name: str, statement: OpaqueStmt, state: LoweringState) -> data.Data | None:
@@ -405,64 +390,24 @@ def _report_untyped_result(name: str, statement: OpaqueStmt, state: LoweringStat
     warnings.warn(message)
 
 
-def _register_free_globals(statements: list, bound: set, state: LoweringState) -> None:
+def _constant_reference(value: object, state: LoweringState, name: str | None = None) -> str:
     """
-    Register the values of free global names referenced by a callback run as
-    named program constants, making the tree self-contained: callback code
-    executes with a namespace built from ``root.constants`` (detected
-    callables, modules, and other objects with no dataflow representation).
-    Opaque (pyobject-typed) constants never reach generated code — they exist
-    only for the callback execution namespace.
+    Registers an object as a constant of the program, which callbacks can use.
+
+    :param value: The object.
+    :param state: The active lowering state.
+    :param name: The preferred name, which is used if it does not refer to another object.
+    :return: The name of the constant.
     """
-    assigned = {
-        node.id
-        for statement in statements
-        for node in ast.walk(statement)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
-    }
-    for statement in statements:
-        for node in ast.walk(statement):
-            if not isinstance(node, ast.Name) or not isinstance(node.ctx, ast.Load):
-                continue
-            name = node.id
-            if (
-                name in bound
-                or name in assigned
-                or name in state.context.constants
-                or name in state.context.containers
-                or name in state.context.symbols
-                or hasattr(builtins, name)
-            ):
-                continue
-            if name in state.context.callback_callables:
-                # A callback preprocessing detected. Checked BEFORE the globals,
-                # which may hold the same function under the same name: what
-                # preprocessing prepared is the one to call, since it carries
-                # the wrapping the raw object lacks -- an ``async def`` callee
-                # is wrapped to run its coroutine to completion, and calling the
-                # global instead hands the program a coroutine object it never
-                # awaits (``float() argument must be ... not 'coroutine'``).
-                # Only calls preprocessing did NOT detect fall through to the
-                # global, which is then the original object anyway.
-                value = state.context.callback_callables[name]
-            elif name in state.context.globals:
-                value = state.context.globals[name]
-            else:
-                continue
-            # Always opaque: these constants exist only for the callback
-            # execution namespace and never reach generated code (typed
-            # constants of supported code go through closure_constants).
-            state.context.constants[name] = (data.Scalar(dtypes.pyobject()), value)
-
-
-def _constant_reference(value: object, state: LoweringState) -> str:
-    """The program-constant name of an embedded object, registering it under a
-    fresh name if it is not a known constant yet."""
-    for name, (_, existing) in state.context.constants.items():
+    constants = state.context.constants
+    if name is not None and (name not in constants or constants[name][1] is value):
+        constants.setdefault(name, (data.Scalar(dtypes.pyobject()), value))
+        return name
+    for existing_name, (_, existing) in constants.items():
         if existing is value:
-            return name
+            return existing_name
     name = state.context.fresh_name("__nextgen_object")
-    state.context.constants[name] = (data.Scalar(dtypes.pyobject()), value)
+    constants[name] = (data.Scalar(dtypes.pyobject()), value)
     return name
 
 
@@ -476,18 +421,6 @@ def _is_struct_field(node: ast.Attribute, state: LoweringState) -> bool:
     descriptor = state.context.containers.get(binding.container)
     dtype = getattr(descriptor, "dtype", None)
     return isinstance(dtype, dtypes.struct) and node.attr in dtype.fields
-
-
-def _rename_to_repository(statements: list, source_to_repository: dict) -> list:
-    """Copies of the statements with source names replaced by their repository
-    container names."""
-
-    class _Renamer(ast.NodeTransformer):
-        def visit_Name(self, node: ast.Name) -> ast.Name:
-            node.id = source_to_repository.get(node.id, node.id)
-            return node
-
-    return [ast.fix_missing_locations(_Renamer().visit(astutils.copy_tree(statement))) for statement in statements]
 
 
 def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:

@@ -527,6 +527,39 @@ def is_always_inline(value: Any) -> bool:
     return getattr(getattr(type(value), "__call__", None), ALWAYS_INLINE_ATTRIBUTE, False) is True
 
 
+#: Attribute set by :func:`readonly` on the callables it marks.
+READONLY_ATTRIBUTE = "__dace_readonly__"
+
+
+def readonly(func: F) -> F:
+    """
+    Marks a callable as not modifying its arguments.
+
+    A ``@dace.program`` runs functions that it cannot parse in the Python interpreter, and assumes that they modify the
+    contents of every array they receive. The computations before and after such a call can only be optimized together if
+    the function is known not to do that.
+
+    :param func: The callable to mark.
+    :return: The same callable.
+    """
+    setattr(func, READONLY_ATTRIBUTE, True)
+    return func
+
+
+def is_readonly(value: Any) -> bool:
+    """
+    Tests whether a value is a callable marked with :func:`readonly`.
+
+    :param value: The value to test.
+    :return: True if the value is marked.
+    """
+    # As in ``is_always_inline``, the value may be an arbitrary object
+    try:
+        return getattr(value, READONLY_ATTRIBUTE, False) is True
+    except Exception:
+        return False
+
+
 def in_program() -> bool:
     """
     Returns True if in a DaCe program parsing context. This function can be used to test whether the current

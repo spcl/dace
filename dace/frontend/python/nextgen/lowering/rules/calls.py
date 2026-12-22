@@ -723,6 +723,7 @@ def _parse_callee(
         modules,
         resolve_functions=callee.resolve_functions,
         default_args=injected_defaults,
+        preserve_fstrings=True,
     )
 
     program_ast = parsed_ast.preprocessed_ast

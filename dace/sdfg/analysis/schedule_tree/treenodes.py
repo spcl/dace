@@ -191,6 +191,41 @@ class ScheduleTreeNode:
 
 
 @dataclass
+class ContainerAccessNode(ScheduleTreeNode):
+    """
+    A node that reads and writes whole containers, which it refers to by name.
+    """
+
+    @property
+    def read_containers(self) -> list[str]:
+        """The names of the containers that this node reads."""
+        raise NotImplementedError
+
+    @property
+    def written_containers(self) -> list[str]:
+        """The names of the containers that this node writes."""
+        return []
+
+    def _memlets(self, names: list[str], root: Optional["ScheduleTreeRoot"]) -> list[Memlet]:
+        containers = (root if root is not None else self.get_root()).containers
+        return [Memlet.from_array(name, containers[name]) for name in dict.fromkeys(names) if name in containers]
+
+    @property
+    def own_input_memlets(self) -> list[Memlet]:
+        return self._memlets(self.read_containers, None)
+
+    @property
+    def own_output_memlets(self) -> list[Memlet]:
+        return self._memlets(self.written_containers, None)
+
+    def input_memlets(self, root: Optional["ScheduleTreeRoot"] = None, **kwargs) -> MemletSet:
+        return MemletSet(self._memlets(self.read_containers, root))
+
+    def output_memlets(self, root: Optional["ScheduleTreeRoot"] = None, **kwargs) -> MemletSet:
+        return MemletSet(self._memlets(self.written_containers, root))
+
+
+@dataclass
 class ScheduleTreeScope(ScheduleTreeNode):
     """
     A `ScheduleTreeScope` is the base class for grouping `ScheduleTreeNode`s hierarchically.
@@ -576,7 +611,7 @@ class ScheduleTreeRoot(ScheduleTreeScope):
             if not isinstance(node, PythonCallbackNode):
                 continue
             name = node.outlined_function_name
-            if name is None or node.outlined_function_code is None:
+            if name is None:
                 continue
             if name in self.callback_objects and not force:
                 continue
@@ -584,12 +619,12 @@ class ScheduleTreeRoot(ScheduleTreeScope):
             # independent, and they chain through their I/O containers, not
             # through a shared namespace.
             environment = dict(namespace)
-            callback = build_synthesized_callback(node.outlined_function_code.as_string, name, environment)
+            callback = build_synthesized_callback(node.outlined_function_code, name, environment)
             if callback is None:
                 raise ValueError(
                     f'Callback "{name}" cannot be materialized: its recorded code is not a definition '
                     f'of "{name}", which is the only shape a synthesized callback takes. Its code is:\n'
-                    f"{node.outlined_function_code.as_string}"
+                    f"{node.outlined_function_code}"
                 )
             self.callback_objects[name] = callback
         return self.callback_objects
@@ -645,7 +680,7 @@ class NamedRegionScope(ControlFlowScope):
 
 
 @dataclass
-class SDFGCallNode(ScheduleTreeNode):
+class SDFGCallNode(ContainerAccessNode):
     """
     Represents a call to an SDFG-valued callee that remains explicit in the
     schedule tree instead of being inlined structurally.
@@ -663,20 +698,20 @@ class SDFGCallNode(ScheduleTreeNode):
         targets = ", ".join(self.return_targets)
         return indent * INDENTATION + f"{targets} = {call}"
 
-    def input_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
-        root = root if root is not None else self.get_root()
-        return MemletSet(
-            Memlet.from_array(name, root.containers[name])
-            for name in self.call.arguments.values()
-            if name in root.containers
-        )
+    @property
+    def read_containers(self) -> list[str]:
+        return list(self.call.arguments.values())
 
-    def output_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
-        # Without callee dataflow analysis, arguments are conservatively
-        # treated as potentially written; return targets always are.
-        root = root if root is not None else self.get_root()
-        written = list(self.call.arguments.values()) + list(self.return_targets)
-        return MemletSet(Memlet.from_array(name, root.containers[name]) for name in written if name in root.containers)
+    @property
+    def written_containers(self) -> list[str]:
+        # Without analyzing the callee, any argument may be written
+        return self.read_containers + self.return_targets
+
+    def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
+        return any(
+            isinstance(node, nodes.CodeNode) and node.has_side_effects(parent.sdfg)
+            for node, parent in self.sdfg.all_nodes_recursive()
+        )
 
 
 @dataclass
@@ -814,28 +849,50 @@ class StatementNode(ScheduleTreeNode):
 
 
 @dataclass
-class PythonCallbackNode(ScheduleTreeNode):
+class PythonCallbackNode(ContainerAccessNode):
     """
     Python code that cannot be represented in the dataflow model and must be
     executed via native Python callback at runtime. Distinct from StatementNode
     in that it explicitly marks code as never lowerable.
 
-    The node is a side-effect fence: transformations must not reorder memory
-    accesses or other callbacks across it.
+    The code is the body of a function. The names it uses are its parameters and results, so that they do not depend on
+    the names of the containers.
     """
 
     code: CodeBlock
     reason: str
-    input_names: list[str] = field(default_factory=list)
-    output_names: list[str] = field(default_factory=list)
-    #: Symbols the body reads. A symbol has no container to connect, so its
-    #: VALUE is passed to the callback as an extra scalar argument -- without
-    #: which a body that reads, say, a surrounding loop's variable raises
-    #: ``NameError`` inside the interpreter, where it cannot propagate.
-    symbol_names: list[str] = field(default_factory=list)
+    #: The container or symbol that each name in ``inputs``, ``outputs`` and ``symbols`` refers to.
+    names: dict[str, str] = field(default_factory=dict)
+    inputs: list[str] = field(default_factory=list)  #: Names of containers that the code reads
+    outputs: list[str] = field(default_factory=list)  #: Names of containers that the code assigns
+    symbols: list[str] = field(default_factory=list)  #: Names of symbols that the code reads
+    modifies_arrays: bool = True  #: Whether the code may modify the contents of its input arrays
     outlined_function_name: str | None = None
-    outlined_function_code: CodeBlock | None = None
-    outlined_call_code: CodeBlock | None = None
+
+    @property
+    def input_names(self) -> list[str]:
+        """The containers that are passed to the callback."""
+        return [self.names[name] for name in self.inputs]
+
+    @property
+    def output_names(self) -> list[str]:
+        """The containers that the results of the callback are written to."""
+        return [self.names[name] for name in self.outputs]
+
+    @property
+    def symbol_names(self) -> list[str]:
+        """The symbols that are passed to the callback."""
+        return [self.names[name] for name in self.symbols]
+
+    @property
+    def outlined_function_code(self) -> str:
+        """The definition of the function that runs the code."""
+        parameters = ", ".join(self.inputs + self.symbols)
+        result = f"return {', '.join(self.outputs)}" if self.outputs else "pass"
+        definition = ast.parse(f"def {self.outlined_function_name}({parameters}): {result}")
+        definition.body[0].body[:0] = self.code.code
+        # In contrast to ``astutils.unparse``, this supports all of Python, such as f-strings and ``match``
+        return ast.unparse(definition)
 
     def as_string(self, indent: int = 0):
         return (
@@ -845,17 +902,24 @@ class PythonCallbackNode(ScheduleTreeNode):
             + f"\n{indent * INDENTATION}}}"
         )
 
-    def input_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
-        root = root if root is not None else self.get_root()
-        return MemletSet(
-            Memlet.from_array(name, root.containers[name]) for name in self.input_names if name in root.containers
-        )
+    @property
+    def modified_arrays(self) -> list[str]:
+        """The input arrays that the callback may modify in place."""
+        if not self.modifies_arrays:
+            return []
+        containers = self.get_root().containers
+        return [name for name in dict.fromkeys(self.input_names) if isinstance(containers[name], data.Array)]
 
-    def output_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
-        root = root if root is not None else self.get_root()
-        return MemletSet(
-            Memlet.from_array(name, root.containers[name]) for name in self.output_names if name in root.containers
-        )
+    @property
+    def read_containers(self) -> list[str]:
+        return self.input_names
+
+    @property
+    def written_containers(self) -> list[str]:
+        return self.output_names + self.modified_arrays
+
+    def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
+        return True
 
 
 @dataclass
@@ -882,7 +946,7 @@ class RaiseNode(ScheduleTreeNode):
 
 
 @dataclass
-class ReturnNode(ScheduleTreeNode):
+class ReturnNode(ContainerAccessNode):
     """
     Explicit return node used by source frontends before lowering returns to a
     backend-specific representation.
@@ -899,14 +963,9 @@ class ReturnNode(ScheduleTreeNode):
         joined = ", ".join(self.values)
         return indent * INDENTATION + f"return {joined}"
 
-    def input_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
-        root = root if root is not None else self.get_root()
-        return MemletSet(
-            Memlet.from_array(name, root.containers[name]) for name in self.values if name in root.containers
-        )
-
-    def output_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
-        return MemletSet()
+    @property
+    def read_containers(self) -> list[str]:
+        return self.values
 
 
 @dataclass
@@ -1524,7 +1583,7 @@ class RefSetNode(ScheduleTreeNode):
 
 
 @dataclass
-class ReplacementCallNode(ScheduleTreeNode):
+class ReplacementCallNode(ContainerAccessNode):
     """
     A deferred call to a function-replacement from the frontend replacement
     registry (:class:`dace.frontend.common.op_repository.Replacements`).
@@ -1638,17 +1697,18 @@ class ReplacementCallNode(ScheduleTreeNode):
         rendered += [f"{name}={value}" for name, value in self.keyword_arguments.items()]
         return indent * INDENTATION + f"{', '.join(self.targets)} = replacement {self.qualname}({', '.join(rendered)})"
 
-    def input_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
-        root = root if root is not None else self.get_root()
-        return MemletSet(
-            Memlet.from_array(name, root.containers[name]) for name in self.data_arguments if name in root.containers
-        )
+    @property
+    def read_containers(self) -> list[str]:
+        return sorted(self.data_arguments)
 
-    def output_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
-        root = root if root is not None else self.get_root()
-        return MemletSet(
-            Memlet.from_array(name, root.containers[name]) for name in self.targets if name in root.containers
-        )
+    @property
+    def written_containers(self) -> list[str]:
+        return self.targets
+
+    def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
+        # The replacement is only known after the conversion to an SDFG. NumPy functions have no side effects, except
+        # for the state of the random number generator.
+        return not self.qualname.startswith("numpy.") or self.qualname.startswith("numpy.random.")
 
 
 @dataclass

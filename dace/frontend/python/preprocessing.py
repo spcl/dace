@@ -1635,7 +1635,11 @@ class LoopUnroller(ast.NodeTransformer):
         new_body = []
         for eid, elem in enumerate(generator):
             # Paste loop body with replaced elements
-            if not isinstance(elem, (list, tuple, set)):
+            if not isinstance(node.target, ast.Tuple):
+                elem = [elem]
+            elif isinstance(elem, (ast.Tuple, ast.List)):
+                elem = list(elem.elts)
+            elif not isinstance(elem, (list, tuple, set)):
                 elem = [elem]
             else:
                 elem = list(elem)

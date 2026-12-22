@@ -119,12 +119,17 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
 
         root = self._ctx.root
         containers = root.containers
-        symbols = [symbol for symbol in node.symbol_names if symbol not in node.input_names]
         input_types = [containers[container] for container in node.input_names]
+        size_symbols = sorted(
+            {str(s) for c in node.input_names + node.output_names for s in containers[c].free_symbols}
+            - root.constants.keys()
+        )
+        symbols = node.symbol_names + size_symbols
         input_types += [sdfg.symbols.get(symbol, dtypes.int64) for symbol in symbols]
         output_types = [containers[container] for container in node.output_names]
+        written = list(dict.fromkeys(node.written_containers))
         return_type = output_types[0] if len(output_types) == 1 else (output_types or None)
-        callback_type = dtypes.callback(return_type, *input_types)
+        callback_type = dtypes.callback(return_type, *input_types, size_symbols=size_symbols)
         if name not in sdfg.symbols:
             sdfg.add_symbol(name, callback_type)
         sdfg.callback_mapping.setdefault(name, root.callback_mapping.get(name, name))
@@ -151,7 +156,7 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
             f"callback_{id(node)}",
             {**{f"__in_{c}": connector_type(c, False) for c in node.input_names}, "__istate": dtypes.int32},
             {
-                **{f"__out_{c}": connector_type(c, not returns_value) for c in node.output_names},
+                **{f"__out_{c}": connector_type(c, not returns_value) for c in written},
                 "__ostate": dtypes.int32,
             },
             code,
@@ -159,7 +164,7 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
         )
         in_memlets = {f"__in_{c}": Memlet.from_array(c, containers[c]) for c in node.input_names}
         in_memlets["__istate"] = Memlet(data=PYTHON_STATE, subset="0")
-        out_memlets = {f"__out_{c}": Memlet.from_array(c, containers[c]) for c in node.output_names}
+        out_memlets = {f"__out_{c}": Memlet.from_array(c, containers[c]) for c in written}
         out_memlets["__ostate"] = Memlet(data=PYTHON_STATE, subset="0")
 
         self._start_new_state(sdfg)
