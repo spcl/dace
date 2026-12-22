@@ -254,6 +254,7 @@ class CompiledSDFG:
         self._retarray_is_pyobject: list[bool] = []
         self._return_arrays: list[np.ndarray] = []
         self._callback_retval_references: list[Any] = []  # Avoids garbage-collecting callback return values
+        self._callback_errors: list[BaseException] = []  # Raised by callbacks during the current call
         self._argument_to_pyobject: dict[Any, Any] = {}  # Maps ctypes arguments back to original Python objects
 
         # If there are return values, the following is set to ``True`` only if it is a single value. Note that
@@ -603,7 +604,10 @@ with open(r"{temp_path}", "wb") as f:
 
         :note: This is an advanced interface.
         :note: In previous versions this function also called ``convert_return_values()``.
+        :note: If a Python callback raises an exception, no more callbacks are called and the exception is raised when
+               the program returns. The contents of its outputs are undefined in that case.
         """
+        self._callback_errors.clear()
         try:
             # Call initializer function if necessary, then SDFG
             if self._initialized is False:
@@ -622,11 +626,12 @@ with open(r"{temp_path}", "wb") as f:
                     raise RuntimeError(
                         f'An error was detected when calling "{self._sdfg.name}": {self._get_error_text(lasterror)}'
                     )
-            return
         except (RuntimeError, TypeError, UnboundLocalError, KeyError, cgx.DuplicateDLLError, ReferenceError):
             self._lib.unload()
             self._initialized = False
             raise
+        if self._callback_errors:
+            raise self._callback_errors[0]
 
     def __del__(self):
         if self._initialized is True:
@@ -715,6 +720,7 @@ with open(r"{temp_path}", "wb") as f:
                 symbols=kwargs,
                 callback_retval_references=self._callback_retval_references,
                 argument_to_pyobject=self._argument_to_pyobject,
+                callback_errors=self._callback_errors,
             )
             for aval, atype, aname in zip(arglist, argtypes, argnames)
         )
