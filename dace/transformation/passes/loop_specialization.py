@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Specialize a loop into ``if (condition) { parallel } else { sequential }``.
 
 A loop data-parallel only under a runtime predicate (symbolic stride nonzero, wrap
@@ -174,10 +175,18 @@ def fallback_line(guard: str, negated: str, loop: LoopRegion | None, meaning: st
 
 
 def fallback_effect(loop: LoopRegion, negated: str) -> tuple[str, str, str | None]:
-    """What ``loop`` does where ``negated`` holds, for the class line of a guard's fallback arm: `` (the loop then makes
-    a sum into a[0])`` for ``a[i * inc] = a[i * inc] + b[i]`` under ``inc == 0``, or ``""`` when no single write says
-    it; then the accumulation (``a sum``, ``""`` for none) and, when it goes to one floating-point element the loop's
-    counter does not index, that element (``a[0]``), else ``None``."""
+    """Describe in words what ``loop``, a guard's fallback arm, does to the array it writes when ``negated`` holds.
+
+    The first tasklet of ``loop`` that writes a non-transient array decides the description. The equalities of
+    ``negated`` are substituted into the written index: under ``inc == 0``, ``a[i * inc] = a[i * inc] + b[i]`` reads
+    `` (the loop then makes a sum into a[0])``.
+
+    :returns: ``(effect, kind, element)``. ``effect`` is the parenthesis appended to the arm's class line, `` (the loop
+        then makes <kind> into <element>)`` for an accumulation and `` (the loop then writes <element>)`` otherwise,
+        or ``""`` if no such tasklet exists or ``negated`` does not parse. ``kind`` is ``a sum``, ``a difference``,
+        ``a product`` or ``""``. ``element`` is set only for a reduction: an accumulation into one floating-point
+        element that does not depend on the loop's counter.
+    """
     try:
         facts = symbolic.pystr_to_symbolic(negated)
         equalities = {

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Which axes of a map own the elements its write-conflict-resolved outputs update, and which ones it reduces.
 
 A map accumulating into elements that only some of its axes name (tsvc ``s176``'s ``a[i] += b[...] * c[j]``, QE
@@ -201,7 +202,10 @@ def row_major_distinct(index: sympy.Expr, names: list[str], ranges: dict[str, An
     rest = sympy.expand(index - sum(strides[name] * symbols[name] for name in names))
     if any(str(s) in names for expr in [rest, *strides.values()] for s in expr.free_symbols):
         return False
-    extents = {name: symbolic.simplify(ranges[name][1] - ranges[name][0] + 1) for name in names}
+    extents = {
+        name: symbolic.simplify(symbolic.as_expr(ranges[name][1]) - symbolic.as_expr(ranges[name][0]) + 1)
+        for name in names
+    }
     return any(
         strides[order[0]].is_positive
         and all(symbolic.provably_equal(strides[b], strides[a] * extents[a]) for a, b in zip(order, order[1:]))
@@ -216,6 +220,8 @@ def owned_by_iteration(subset: subsets.Subset, params: list[str], ranges: dict[s
     flattening of them (:func:`row_major_distinct`)."""
     owners: list[str] = []
     for begin, end, step in subset.ndrange():
+        # A bound may be a ``SymExpr``: ownership is about its exact form, not the overapproximation it carries.
+        begin, end = symbolic.as_expr(begin), symbolic.as_expr(end)
         if not symbolic.provably_equal(begin, end):
             return False
         index = symbolic.pystr_to_symbolic(begin)

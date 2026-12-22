@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 This module contains classes that implement the OTF map fusion transformation.
 """
@@ -355,6 +356,10 @@ class OTFMapFusion(transformation.SingleStateTransformation):
 
         connector_mapping = {}
         for edge in graph.in_edges(first_map_entry):
+            if edge.data.is_empty():
+                # What ran before the producer runs before its copies, which the consumer's scope holds
+                graph.add_nedge(edge.src, second_map_entry, Memlet())
+                continue
             new_in_connector = second_map_entry.next_connector(edge.dst_conn[3:])
             new_in_connector = "IN_" + new_in_connector
             if not second_map_entry.add_in_connector(new_in_connector):
