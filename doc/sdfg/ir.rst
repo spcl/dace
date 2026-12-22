@@ -669,7 +669,9 @@ schedule maps the scope onto the hardware belong to the schedule itself, and do 
 example, ``ScheduleType.CPU_Multicore(num_threads=4, collapse=2)`` sets the OpenMP thread count and loop collapsing, and
 ``ScheduleType.GPU_Device(block_size=(128, 1, 1))`` the thread-block size of a kernel. Assigning the bare schedule of the
 kind a map already has (e.g., ``map.schedule = ScheduleType.GPU_Device``) keeps its attributes; to change one, assign
-``map.schedule.replace(...)``.
+``map.schedule.replace(...)``. By default, each OpenMP thread gets its own copy of the array pointers and symbols that a
+multi-core map uses, which compilers need to vectorize, e.g., maps that write 8-bit types; the arrays themselves remain
+shared. ``ScheduleType.CPU_Multicore(firstprivate=False)`` disables this.
 
 **Consume** scopes are similar to maps, but are used to consume data from a stream. Their processing elements (``num_pes``)
 is a symbolic expression that governs the degree of parallelism during the scope. ``pe_index`` acts as a "thread index"

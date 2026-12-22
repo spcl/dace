@@ -2199,6 +2199,47 @@ class CPUCodeGen(TargetCodeGenerator):
         self._dispatcher.declared_arrays.exit_scope(sdfg)
         self._dispatcher.defined_vars.exit_scope(sdfg)
 
+    def _firstprivate_variables(self, sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -> list[str]:
+        """
+        Finds the variables that a parallel map only reads and that are cheap to copy to each thread: pointers to the
+        arrays that enter or leave its scope, and the symbols used in it.
+
+        Arrays on the stack are not included, as this would copy their contents, and neither are containers that the
+        map may modify through their variable (e.g., scalars).
+
+        :param sdfg: The SDFG that contains the map.
+        :param state: The state that contains the map.
+        :param entry: The entry node of the map.
+        :return: The sorted names of the variables in the generated code.
+        """
+        pointers: set[str] = set()
+        roots = [state.memlet_path(e)[0].src for e in state.in_edges(entry) if not e.data.is_empty()]
+        roots += [
+            state.memlet_path(e)[-1].dst for e in state.out_edges(state.exit_node(entry)) if not e.data.is_empty()
+        ]
+        for root in roots:
+            if not isinstance(root, nodes.AccessNode) or root.data in sdfg.constants:
+                continue
+            desc = sdfg.arrays[root.data]
+            if type(desc) not in (data.Array, data.ArrayView) or desc.storage not in (
+                dtypes.StorageType.Default,
+                dtypes.StorageType.CPU_Heap,
+                dtypes.StorageType.CPU_Pinned,
+            ):
+                continue
+            name = self.ptr(root.data, desc, sdfg)
+            if name.isidentifier():  # Otherwise a member of another object, e.g., of the program state
+                pointers.add(name)
+
+        defined_symbols = self._frame.symbols_defined_at(state, entry)
+        used_symbols = self._frame.free_symbols(state.scope_subgraph(entry))
+        symbols = {
+            name
+            for name in used_symbols
+            if type(defined_symbols.get(name)) is dtypes.typeclass and name not in sdfg.constants
+        }
+        return sorted(pointers) + sorted(symbols - pointers)
+
     def _generate_MapEntry(
         self,
         sdfg: SDFG,
@@ -2278,6 +2319,12 @@ class CPUCodeGen(TargetCodeGenerator):
             # OpenMP nested loop attributes
             if omp == dtypes.ScheduleType.CPU_Multicore and omp.collapse > 1:
                 map_header += " collapse(%d)" % omp.collapse
+
+            # Variables that are private to a surrounding parallel region cannot be listed again
+            if omp == dtypes.ScheduleType.CPU_Multicore and omp.firstprivate and not in_persistent:
+                private_variables = self._firstprivate_variables(sdfg, state_dfg, node)
+                if private_variables:
+                    map_header += f" firstprivate({', '.join(private_variables)})"
 
         if node.map.unroll:
             if node.map.schedule in (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent):
