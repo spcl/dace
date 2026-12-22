@@ -2,10 +2,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Rows packed one after another at the exclusive prefix sum of their widths: the facts that keep the rows apart."""
 
+import numpy as np
+import pytest
+
 import dace
 from dace.libraries.standard.nodes.scan import Scan
-from dace.sdfg.state import LoopRegion
+from dace.properties import CodeBlock
+from dace.sdfg.propagation import propagate_memlets_state
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.analysis import array_facts
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 
 def packed_rows(
@@ -61,6 +67,69 @@ def packed_rows(
     code, out = "o = j + l", {"o": dace.Memlet("out[first + l]")}
     store.add_mapped_tasklet("store", {"l": "0:nh[j] - k"}, {}, code, out, external_edges=True)
     return sdfg, rows
+
+
+def packed_triangles(
+    summand: str = "Max(0, m - k)",
+    width: str = "Max(0, m - i)",
+    terms: str = "nh[j]",
+    extent: str = "nh[j] - k",
+    guard: str = "j >= 0",
+    rewrite: bool = False,
+) -> tuple[dace.SDFG, LoopRegion]:
+    """:func:`packed_rows` with the rows of each ``j`` behind ``base[j]``, the exclusive prefix sum over ``j`` of
+    ``total[j] = sum(summand for k < terms) if guard else 0``, and the ``j`` loop. The rows are ``extent`` wide,
+    ``width`` is what the scan inside ``j`` sums.
+    ``rewrite`` stores into ``nh`` between the totals and the rows."""
+    sdfg, rows = packed_rows(width=width)
+    outer = rows.parent_graph
+    for name in ("total", "base"):
+        sdfg.add_transient(name, ["M"], dace.int64)
+    body = dace.SDFG("species_total")
+    for name in ("M", "j"):
+        body.add_symbol(name, dace.int64)
+    body.add_array("nh", ["M"], dace.int64)
+    body.add_array("total", ["M"], dace.int64)
+    body.add_scalar("sum", dace.int64, transient=True)
+    zero = body.add_state("zero", is_start_block=True)
+    zero.add_edge(zero.add_tasklet("zero", {}, {"o"}, "o = 0"), "o", zero.add_write("sum"), None, dace.Memlet("sum[0]"))
+    branch = ControlFlowRegion("counted", sdfg=body)
+    choice = ConditionalBlock("choice")
+    choice.add_branch(CodeBlock(guard), branch)
+    body.add_node(choice)
+    body.add_edge(zero, choice, dace.InterstateEdge())
+    add = branch.add_state("add", is_start_block=True)
+    reduced = dace.Memlet("sum[0]", wcr="lambda a, b: a + b")
+    ranges = {"k": f"0:{terms}"}
+    add.add_mapped_tasklet(
+        "add", ranges, {"m": dace.Memlet("nh[j]")}, f"o = {summand}", {"o": reduced}, external_edges=True
+    )
+    keep = body.add_state("keep")
+    body.add_edge(choice, keep, dace.InterstateEdge())
+    keep.add_nedge(keep.add_read("sum"), keep.add_write("total"), dace.Memlet("sum[0] -> [j]"))
+    before = sdfg.start_state
+    totals = sdfg.add_state_before(before, "totals", is_start_block=True)
+    entry, leave = totals.add_map("species", {"j": "0:M"})
+    node = totals.add_nested_sdfg(body, {"nh"}, {"total"}, {"M": "M", "j": "j"})
+    whole = dace.Memlet("nh[0:M]"), dace.Memlet("total[0:M]")
+    totals.add_memlet_path(totals.add_read("nh"), entry, node, dst_conn="nh", memlet=whole[0])
+    totals.add_memlet_path(node, leave, totals.add_write("total"), src_conn="total", memlet=dace.Memlet("total[j]"))
+    based = sdfg.add_state_after(totals, "based")
+    scan = Scan("species_scan", exclusive=True)
+    based.add_node(scan)
+    based.add_edge(based.add_read("total"), None, scan, Scan.INPUT_CONNECTOR_NAME, whole[1])
+    based.add_edge(scan, Scan.OUTPUT_CONNECTOR_NAME, based.add_write("base"), None, dace.Memlet("base[0:M]"))
+    if rewrite:
+        out = {"o": dace.Memlet("nh[j]")}
+        sdfg.add_state_after(based, "rewrite").add_mapped_tasklet(
+            "rewrite", {"j": "0:M"}, {}, "o = j", out, external_edges=True
+        )
+    rows.edges()[0].data.assignments["first"] = "base[j] + start[k]"
+    store = next(state for state in rows.nodes() if state.label == "store")
+    entry = next(n for n in store.nodes() if isinstance(n, dace.nodes.MapEntry))
+    entry.map.range = dace.subsets.Range.from_string(f"0:{extent}")
+    propagate_memlets_state(sdfg, store)
+    return sdfg, outer
 
 
 def rows_are_apart(sdfg: dace.SDFG, rows: LoopRegion) -> bool:
@@ -164,6 +233,43 @@ def test_a_scan_of_more_widths_than_are_stored_is_no_fact():
         assert (fact is not None) is known, summed
 
 
+# Reproducer: the total of the widths and the inner scan of the same widths were two unrelated values (QE vexx ijh)
+def test_triangles_packed_at_their_totals_are_apart():
+    assert rows_are_apart(*packed_triangles())
+
+
+REFUSED = {
+    "a width that may be negative": {"summand": "m - 2 * k", "width": "m - 2 * i", "extent": "nh[j] - 2 * k"},
+    "a total over fewer rows": {"terms": "nh[j] - 1"},
+    "a total of other widths": {"summand": "Max(0, m - k - 1)"},
+    "a total taken under a guard the rows are not": {"guard": "j < 5"},
+    "a table rewritten between the total and the rows": {"rewrite": True},
+    "rows one element wider than their width": {"extent": "nh[j] - k + 1"},
+}
+
+
+@pytest.mark.parametrize("case", list(REFUSED))
+def test_triangles_whose_totals_do_not_bound_them_are_not_apart(case: str):
+    assert not rows_are_apart(*packed_triangles(**REFUSED[case]))
+
+
+# Later rows overwrite earlier ones here, so only the program's order gives the last value of every element
+def test_overlapping_triangles_keep_the_order_of_the_program():
+    sdfg, _ = packed_triangles(extent="nh[j] - k + 1")
+    sdfg.name = "overlapping_triangles"
+    canonicalize(sdfg, target="cpu")
+    nh = np.array([3, 0, 5, 1, 4, 5, 2, 5])
+    out, expected = np.zeros(400), np.zeros(400)
+    base = 0
+    for j, count in enumerate(nh):
+        for k in range(count):
+            for l in range(count - k + 1):
+                expected[base + l] = j + l
+            base += count - k
+    sdfg(nh=nh, out=out, M=len(nh), NH=20)
+    assert np.array_equal(out, expected)
+
+
 if __name__ == "__main__":
     test_a_step_hoisted_out_of_the_enclosing_loop_is_a_known_width()
     test_segments_and_loop_range_are_read_under_the_same_names()
@@ -173,3 +279,7 @@ if __name__ == "__main__":
     test_a_copy_stores_the_element_its_memlet_names_on_the_target()
     test_a_constant_handed_to_a_nested_sdfg_is_known_inside_it()
     test_a_scan_of_more_widths_than_are_stored_is_no_fact()
+    test_triangles_packed_at_their_totals_are_apart()
+    for case in REFUSED:
+        test_triangles_whose_totals_do_not_bound_them_are_not_apart(case)
+    test_overlapping_triangles_keep_the_order_of_the_program()

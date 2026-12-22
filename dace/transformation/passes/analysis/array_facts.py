@@ -61,6 +61,9 @@ UNGUARDED = symbolic.pystr_to_symbolic("True")
 SUBSTITUTION_DEPTH = 8
 
 
+#: The bound variable of :func:`bounded_sum`, a name no program symbol has.
+BOUND = "__s0"
+
 #: The kinds are the IR's (:class:`~dace.symbolic_facts.PremiseKind`), so declared and derived facts are one thing.
 FactKind = symbolic.PremiseKind
 
@@ -269,6 +272,88 @@ def stored(state: SDFGState, edge: Any, reads: bool = False) -> tuple[Any, str |
     return None, sources[0].data.data
 
 
+def bounded_sum(summand: Any, name: str, lo: Any, hi: Any) -> sympy.Sum:
+    """The sum of ``summand`` over ``name`` from ``lo`` to ``hi``, 0 for an empty range, in one spelling: over
+    :data:`BOUND`, to the end that ``max(0, hi - lo + 1)`` terms reach."""
+    bound = symbolic.pystr_to_symbolic(BOUND)
+    lo, hi = (symbolic.pystr_to_symbolic(str(end)) for end in (lo, hi))
+    count = sympy.Max(0, sympy.expand(hi - lo + 1))
+    return sympy.Sum(symbolic.replace_symbols(summand, {name: bound}), (bound, lo, lo + count - 1))
+
+
+def accumulated_value(before: SDFGState, name: str) -> Any | None:
+    """What the single-element transient ``name`` of the SDFG of ``before`` holds when ``before`` runs: a constant ``c``
+    stored first, plus, possibly under a one-armed guard, what a map reduces into it by a sum (``s = c; if g: for k: s +=
+    v(k)``): ``c + Sum(v)`` or ``IfExpr(g, c + Sum(v), c)``, over names the SDFG is given and arrays it does not
+    write."""
+    sdfg = before.sdfg
+    desc = sdfg.arrays[name]
+    edges = write_edges(sdfg, name)
+    single = desc.transient and desc.total_size == 1 and desc.dtype in dtypes.INTEGER_TYPES
+    if not single or len(edges) != 2 or not runs_once(before, sdfg):
+        return None
+    first = [pair for pair in edges if pair[1].data.wcr is None]
+    added = [pair for pair in edges if pair[1].data.wcr is not None]
+    if len(first) != 1 or len(added) != 1:
+        return None
+    (init, constant), (state, edge) = first[0], added[0]
+    start = stored(init, constant)
+    if start is None or start[0] is None or not start[0].is_Integer or not runs_once(init, sdfg):
+        return None
+    guard, block = None, state
+    if isinstance(state.parent_graph.parent_graph, ConditionalBlock):
+        block = state.parent_graph.parent_graph
+        if len(block.branches) != 1 or block.branches[0][0] is None or not runs_once(state, state.parent_graph):
+            return None
+        guard = symbolic.pystr_to_symbolic(block.branches[0][0].as_string)
+    if block.parent_graph is not sdfg or init.parent_graph is not sdfg or before.parent_graph is not sdfg:
+        return None
+    ahead = graphlib.ancestors(sdfg.nx, block)
+    if init not in ahead or block not in graphlib.ancestors(sdfg.nx, before):
+        return None
+    if detect_reduction_type(edge.data.wcr) != dtypes.ReductionType.Sum or not isinstance(edge.src, nodes.MapExit):
+        return None
+    summand = reduced_summand(state, edge)
+    entry = state.entry_node(edge.src)
+    if summand is None or state.entry_node(entry) is not None or len(entry.map.params) != 1:
+        return None
+    lo, hi, step = entry.map.range[0]
+    if step != 1 or summand.has(sympy.Sum):
+        return None
+    # A name the SDFG binds once to an element of an array it does not write is that element
+    bindings, assigned = loop_bindings(sdfg)
+    given = {str(symbol) for symbol in sdfg.free_symbols}
+    written = written_containers(sdfg)
+    copies = loop_copies(sdfg, sorted(written)).items()
+    names = {name: load for name, (writer, load) in copies if writer in ahead and runs_once(writer, sdfg)}
+    names |= {name: value for name, value in bindings.items() if name not in given}
+    total = start[0] + bounded_sum(summand, entry.map.params[0], lo, hi)
+    value = total if guard is None else symbolic.IfExpr(guard, total, start[0])
+    value = bound_expression(value, names, assigned)
+    if value is None or {str(load.args[0]) for load in value.atoms(symbolic.Subscript)} & written:
+        return None
+    return value
+
+
+def reduced_summand(state: SDFGState, edge: Any) -> Any | None:
+    """The value one iteration of a map reduces through ``edge``, an edge leaving the map's exit, in the names of
+    ``state``'s SDFG and the map's parameter."""
+    node, inner = producer(state, edge)
+    # The iteration may stage its value in a transient of its own
+    if isinstance(node, nodes.AccessNode):
+        desc = state.sdfg.arrays[node.data]
+        if not desc.transient or desc.total_size != 1 or len(write_edges(state.sdfg, node.data)) != 1:
+            return None
+        node, inner = producer(state, state.in_edges(node)[0])
+    if inner is None or state.entry_node(node) is not state.entry_node(edge.src):
+        return None
+    if isinstance(node, nodes.NestedSDFG):
+        found = nested_store(state, node, inner.src_conn, reads=True)
+        return found[1] if found is not None and found[2] else None
+    what = stored(state, inner, reads=True)
+    return None if what is None else what[0]
+
+
 def nested_store(
     outer: SDFGState, node: nodes.NestedSDFG, conn: str, reads: bool = False
 ) -> tuple[Any, Any, bool] | None:
@@ -286,6 +371,8 @@ def nested_store(
     if enclosing_loops(state, node.sdfg):
         return None
     what = stored(state, edge, reads)
+    if reads and what is not None and what[1] is not None:
+        what = accumulated_value(state, what[1]), None
     if what is None or what[0] is None:
         return None
     mapping = {symbolic.symbol(k): symbolic.pystr_to_symbolic(str(v)) for k, v in node.symbol_mapping.items()}
@@ -785,7 +872,9 @@ def scan_fact(state: SDFGState, name: str, nonneg: set[str]) -> symbolic.Premise
 
 
 def nonnegative_width(value: Any, facts: symbolic.Facts) -> bool:
-    """Whether ``value`` is ``>= 0`` under ``facts``, each branch of a select on its own."""
+    """Whether ``value`` is ``>= 0`` under ``facts``, each branch of a select on its own, and a sum by its summand."""
+    if isinstance(value, sympy.Sum):
+        return nonnegative_width(value.function, facts)
     if isinstance(value, SELECTS):
         return all(nonnegative_width(branch, facts) for branch in value.args[1:])
     zero = symbolic.pystr_to_symbolic("0")
@@ -876,7 +965,9 @@ def scan_segments(
         FactKind.ORDER,
         target[0][0],
         target[0][1],
-        width=symbolic.simplify(symbolic.replace_symbols(value, {store.itervar: at})),
+        width=symbolic.replace_symbols(value, {store.itervar: at})
+        if value.has(sympy.Sum)
+        else symbolic.simplify(symbolic.replace_symbols(value, {store.itervar: at})),
         element=store.itervar,
         source=symbolic.PremiseSource.INFERRED,
         origin=f"exclusive prefix sum {node.label} of widths {widths}",
@@ -1839,9 +1930,13 @@ def write_bounds(
     region = state.parent_graph
     while region is not None and region is not loop:
         if isinstance(region, LoopRegion):
-            box = swept_box(box, region, bindings, assigned)
-            if box is None:
+            swept = swept_box(box, region, bindings, assigned)
+            if swept is None:
+                spanned = spanned_box(box, region, loop, bindings, assigned)
+                swept = None if spanned is None else swept_box(spanned, region, bindings, assigned)
+            if swept is None:
                 return None
+            box = swept
         region = region.parent_graph
     return (box, None) if guard == UNGUARDED else (box, guard)
 
@@ -1871,6 +1966,67 @@ def swept_box(
         high = hi.subs(iterator, last if slopes[1] >= 0 else first)
         swept.append((low, high))
     return swept
+
+
+def spanned_box(
+    box: list[tuple[Any, Any]], inner: LoopRegion, loop: LoopRegion, bindings: dict[str, Any], assigned: Counter
+) -> list[tuple[Any, Any]] | None:
+    """``box`` without its reads ``R[k + c]`` of the iterator ``k`` of ``inner``, a loop in the body of ``loop``, where
+    ``R`` is an exclusive prefix sum of widths ``w >= 0`` the iteration of ``loop`` takes before ``inner``: ``0 <= R[x]``
+    and ``R[x] + w(x) <= Sum(w)`` for every element ``x`` of the scan, which the range of ``inner`` has to stay in."""
+    iterator = symbolic.symbol(inner.loop_variable)
+    loads = {
+        load for bound in box for e in bound for load in e.atoms(symbolic.Subscript) if iterator in load.free_symbols
+    }
+    bounds = loop_analysis.loop_range(inner)
+    if not loads or bounds is None or bounds[2] != 1:
+        return None
+    chain, _ = preceding_chain(inner, stop=loop)
+    spans = {}
+    for load in sorted(loads, key=str):
+        name = str(load.args[0])
+        writer = next((block for block in chain if writes(block, name)), None)
+        if len(load.args) != 2 or writes(inner, name) or not isinstance(writer, SDFGState):
+            return None
+        fact = scan_segments(chain[chain.index(writer) :], writer, name)
+        if fact is None or not spans_input(writer, name):
+            return None
+        at = {fact.element: load.args[1]}
+        exprs = [bounds[0], bounds[1], fact.lo, fact.hi, fact.width]
+        exprs = [bound_expression(symbolic.pystr_to_symbolic(str(e)), bindings, assigned) for e in exprs]
+        if None in exprs or fact.width.has(sympy.Sum):
+            return None
+        first, last, lo, hi, width = exprs
+        inside = [load.args[1].subs(iterator, first) - lo, hi - load.args[1].subs(iterator, last)]
+        if load.args[1].diff(iterator) != 1 or any(sign(symbolic.simplify(e), loop.sdfg.facts()) != 1 for e in inside):
+            return None
+        spans[load] = bounded_sum(width, fact.element, lo, hi), symbolic.replace_symbols(width, at)
+    found = []
+    for lo, hi in box:
+        for load, (total, width) in spans.items():
+            # The read as a symbol, linear with coefficient 1 in the ends it is in
+            start = symbolic.symbol("__start")
+            lo, hi = (sympy.expand(e.xreplace({load: start})) for e in (lo, hi))
+            if any(e.has(start) and (e - start).has(start) for e in (lo, hi)):
+                return None
+            lo = lo.xreplace({start: sympy.Integer(0)})
+            if hi.has(start):
+                # Each argument of a maximum is at most the width: the one that takes the iterator out of the bound
+                parts = width.args if isinstance(width, sympy.Max) else (width,)
+                hi = min((sympy.expand(hi - start + total - part) for part in parts), key=lambda end: end.has(iterator))
+        found.append((lo, hi))
+    return found
+
+
+def spans_input(state: SDFGState, name: str) -> bool:
+    """Whether the scan ``state`` stores into ``name`` from starts at 0 and stores as many elements as it sums."""
+    edge = write_edges(state, name)[0][1]
+    scan = edge.src
+    if scan.identity not in (None, 0) or any(e.dst_conn == Scan.INIT_CONNECTOR_NAME for e in state.in_edges(scan)):
+        return False
+    source = next(e for e in state.in_edges(scan) if e.dst_conn == Scan.INPUT_CONNECTOR_NAME).data
+    source, target = source.src_subset or source.subset, edge.data.dst_subset or edge.data.subset
+    return symbolic.simplify(source.num_elements() - target.num_elements()) == 0
 
 
 def entry_values(loop: LoopRegion) -> dict[str, Any]:
