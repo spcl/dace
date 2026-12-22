@@ -255,7 +255,9 @@ def _create_transposed_view(
     if sorted(axes) != list(range(dimensions)):
         return None
     shape, strides = [source.descriptor.shape[i] for i in axes], [source.descriptor.strides[i] for i in axes]
-    return _create_whole_view(name, source, data.ArrayView(source.descriptor.dtype, shape, strides=strides), state)
+    view = _create_whole_view(name, source, data.ArrayView(source.descriptor.dtype, shape, strides=strides), state)
+    state.emitter.transposed_views[view.container] = (source.container, list(axes))
+    return view
 
 
 def create_component_view(value: ast.expr, state: LoweringState) -> DataAccess | None:

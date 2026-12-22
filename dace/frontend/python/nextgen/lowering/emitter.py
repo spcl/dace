@@ -84,6 +84,8 @@ class TreeEmitter:
         self.root = root
         self._scope_stack: list[tn.ScheduleTreeScope] = [root]
         self.views: dict[str, Memlet] = {}  #: The part of another container that each view refers to
+        #: The original container and the order of its dimensions for each view that is a transposition
+        self.transposed_views: dict[str, tuple[str, list[int]]] = {}
         #: Copies of parts of other containers that are views in NumPy, but that DaCe cannot represent as a view
         self.reversed_copies: dict[str, str] = {}
         self._outdated_copies: set[str] = set()

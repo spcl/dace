@@ -512,6 +512,8 @@ def _lower_subscript_assign(
         )
 
     # Subset-to-subset copy
+    if isinstance(value, ast.Attribute):
+        value = normalize.materialize_attribute_reads(value, state)
     if isinstance(value, (ast.Name, ast.Subscript)):
         try:
             source_access = resolve_access(value, state)

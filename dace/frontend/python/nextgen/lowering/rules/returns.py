@@ -16,6 +16,7 @@ from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.lowering import dispatch, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access, resolve_symbol_names
+from dace.frontend.python.nextgen.lowering.mechanisms import elementwise
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import ProgramContext
 from dace.frontend.python.nextgen.semantics.joins import promoted_scalar_type
@@ -236,21 +237,18 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
                 descriptor = data.Scalar(source.dtype)  # An object, rather than an array that contains it
             elif transient and not access.numpy_shape:
                 descriptor = data.Scalar(source.dtype)
-            elif isinstance(source, data.Array) and list(source.shape) == list(shape):
+            elif (
+                isinstance(source, data.Array)
+                and list(source.shape) == list(shape)
+                and access.container not in state.emitter.transposed_views
+            ):
                 # Returning an array in Python returns the same object, so keep its strides
                 descriptor = data.Array(source.dtype, shape, strides=list(source.strides))
             else:
                 descriptor = data.Array(access.descriptor.dtype, shape)
             return_name = _add_return_container(return_name, descriptor, state)
         descriptor = state.context.containers[return_name]
-        state.emitter.emit(
-            tn.CopyNode(
-                target=return_name,
-                memlet=Memlet(
-                    data=access.container, subset=access.subset, other_subset=subsets.Range.from_array(descriptor)
-                ),
-            )
-        )
+        elementwise.emit_copy(DataAccess.whole(return_name, descriptor), access, statement, state)
         return return_name
 
     inferred = state.inference.infer(value)

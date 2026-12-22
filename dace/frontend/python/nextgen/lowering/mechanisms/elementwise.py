@@ -319,8 +319,31 @@ def emit_copy(target: DataAccess, source: DataAccess, statement: ast.stmt | None
     if source.reversed_axes or target.reversed_axes:
         emit_elementwise(target, "__inp", [("__inp", source)], statement, state)
         return
+    if _emit_transposition(target, source, state):
+        return
     memlet = Memlet(data=source.container, subset=source.subset, other_subset=target.subset)
     state.emitter.emit(tn.CopyNode(target=target.container, memlet=memlet))
+
+
+def _emit_transposition(target: DataAccess, source: DataAccess, state: LoweringState) -> bool:
+    """Copies an entire transposed array with the library node. Returns False if this is another kind of copy."""
+    if source.container not in state.emitter.transposed_views or source.descriptor.dtype != target.descriptor.dtype:
+        return False
+    if list(source.descriptor.shape) != list(target.descriptor.shape):
+        return False
+    if any(access.subset != subsets.Range.from_array(access.descriptor) for access in (source, target)):
+        return False
+    original, axes = state.emitter.transposed_views[source.container]
+    state.emitter.emit(
+        tn.ReplacementCallNode(
+            qualname="numpy.transpose",
+            target=target.container,
+            arguments=[original, axes],
+            data_arguments={original},
+            target_preexisting=True,
+        )
+    )
+    return True
 
 
 def emit_elementwise(
