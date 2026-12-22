@@ -21,7 +21,7 @@ Nested SDFGs in the scope address the same containers, so their accesses (in mem
 take part in the analysis, restated in the symbols of the SDFG that contains the map (see :class:`SymbolFrame`).
 
 Dimensions are merged against their order in the map (e.g., for Fortran-ordered arrays) only if the entire map becomes
-one dimension. This analysis does not order dimensions that remain separate.
+one dimension. Sequential maps only merge adjacent dimensions in their original order.
 
 On the GPU, dimensions are not merged if that may increase the grid of a kernel beyond the limits of the hardware.
 
@@ -50,6 +50,13 @@ from dace.utils import find_new_name
 #: The largest extent of the second and third dimensions of a GPU kernel's grid.
 MAX_KERNEL_GRID_SIZE = 65535
 
+# Changing the shape of a GPU map changes thread and block IDs and the participants in collectives.
+_GPU_GEOMETRY = re.compile(
+    r"\b(?:threadIdx|blockIdx|blockDim|gridDim|hip(?:ThreadIdx|BlockIdx|BlockDim|GridDim)_[xyz]"
+    r"|__syncthreads\w*|__syncwarp|cooperative_groups|__builtin_amdgcn_wave_barrier"
+    r"|__activemask|__(?:shfl\w*|ballot|any|all)(?:_sync)?)\b"
+)
+
 
 class SymbolFrame:
     """
@@ -70,6 +77,7 @@ class SymbolFrame:
         self.parent = parent
         self.depth: int = 0 if parent is None else parent.depth + 1
         self.local: set[str] = set()  #: Names that the nested SDFG defines or changes itself.
+        self.tasklet_names: set[str] = set()  #: Identifiers that could shadow new symbols in generated tasklet code.
         self._placeholders: dict[str, sympy.Symbol] = {}
         if node is None:
             return
@@ -130,7 +138,15 @@ class SymbolFrame:
                 value = symbolic.pystr_to_symbolic(value)
                 if value.is_Symbol and str(value) == str(outer):
                     return symbolic.symbol(name, sdfg.symbols[name])
-        name = find_new_name(str(outer), sdfg.arrays.keys() | sdfg.symbols.keys() | mapping.keys() | self.local)
+        name = find_new_name(
+            str(outer),
+            sdfg.arrays.keys()
+            | sdfg.symbols.keys()
+            | sdfg.constants_prop.keys()
+            | mapping.keys()
+            | self.local
+            | self.tasklet_names,
+        )
         dtype = outer.dtype if isinstance(outer, symbolic.symbol) else symbolic.DEFAULT_SYMBOL_TYPE
         sdfg.add_symbol(name, dtype)
         mapping[name] = outer
@@ -243,11 +259,12 @@ class DimensionGroup:
     begins: list[symbolic.SymbolicType]
     steps: list[symbolic.SymbolicType]
     sizes: list[symbolic.SymbolicType]
+    shape_extents: set[symbolic.SymbolicType] = field(default_factory=set, repr=False)
 
     @property
     def size(self) -> symbolic.SymbolicType:
-        """The number of iterations of the merged dimension."""
-        return sympy.Mul(*self.sizes)
+        """The Cartesian product is empty if any signed extent is negative. Container shapes are already nonnegative."""
+        return math.prod(n if n in self.shape_extents else sympy.Max(0, n) for n in self.sizes)
 
     def multipliers(self) -> list[symbolic.SymbolicType]:
         """For each parameter, the distance in the merged dimension between two of its consecutive iterations."""
@@ -289,6 +306,7 @@ class MapFlatteningPlan:
     refusals: dict[tuple[str, ...], str] = field(default_factory=dict)  #: Map parameters -> why they stay separate.
     frames: list[SymbolFrame] = field(default_factory=list)  #: Nested SDFGs in the scope, outermost first.
     recovered: set[str] = field(default_factory=set)  #: Merged parameters whose values are still needed in the scope.
+    tasklet_names: set[str] = field(default_factory=set)  #: Identifiers reserved in the map's tasklets.
 
     @property
     def applicable(self) -> bool:
@@ -399,6 +417,10 @@ class _ScopeAnalysis:
 
     def __init__(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry):
         self.params = set(map_entry.map.params)
+        self.may_run_on_gpu = (
+            map_entry.schedule == dtypes.ScheduleType.Default or map_entry.schedule in dtypes.GPU_SCHEDULES
+        )
+        self.outer_frame = SymbolFrame()
         self.containers: dict[str, ContainerPlan] = {}
         self.required: dict[str, str] = {}  #: Map parameter -> why it cannot be merged at all.
         self.pinned: dict[str, str] = {}  #: Map parameter -> what else needs its value.
@@ -419,7 +441,7 @@ class _ScopeAnalysis:
                 trees.append((edge, name, name))
         scope = state.scope_subgraph(map_entry)
         inner_nodes = [n for n in scope.nodes() if n is not map_entry and n is not state.exit_node(map_entry)]
-        self._collect_graph(sdfg, state, inner_nodes, scope.edges(), trees, SymbolFrame())
+        self._collect_graph(sdfg, state, inner_nodes, scope.edges(), trees, self.outer_frame)
 
     def _pin(self, names: Iterable[str], frame: SymbolFrame, reason: str):
         """Marks the map parameters that define the given symbols of a frame."""
@@ -486,11 +508,16 @@ class _ScopeAnalysis:
                 for param in symbols & self.params:
                     self.required.setdefault(param, f'the size of "{node.data}" depends on it')
         elif isinstance(node, nodes.Tasklet):
+            code = node.code.as_string or ""
+            names = symbolic.symbols_in_code(code)
+            frame.tasklet_names.update(names, node.in_connectors, node.out_connectors)
+            if self.may_run_on_gpu and node.language == dtypes.Language.CPP and _GPU_GEOMETRY.search(code):
+                for param in self.params:
+                    self.required.setdefault(param, f'tasklet "{node.label}" depends on the GPU launch geometry')
             if node.language == dtypes.Language.Python:
                 symbols = set(node.free_symbols)
             else:  # Free symbols are only available for Python code
-                symbols = set(re.findall(r"\b[A-Za-z_]\w*\b", node.code.as_string or ""))
-                symbols -= node.in_connectors.keys() | node.out_connectors.keys()
+                symbols = names - node.in_connectors.keys() - node.out_connectors.keys()
             self._pin(symbols, frame, f'tasklet "{node.label}" uses it')
         else:
             self._pin({str(s) for s in node.free_symbols}, frame, f'node "{node.label}" uses it')
@@ -643,7 +670,7 @@ def _exceeds_kernel_grid(params: list[str], groups: list[DimensionGroup]) -> tup
     group = next((g for g in groups if params[-2] in g.params), None)
     if group is None or params[-1] in group.params:
         return None
-    size = sympy.sympify(_unified(math.prod(group.sizes)))
+    size = _unified(group.size)
     if size.is_Integer and size <= MAX_KERNEL_GRID_SIZE:
         return None
     return group, "the size of the GPU kernel grid may exceed the hardware limit"
@@ -674,6 +701,7 @@ def plan_map_flattening(
     scope = _ScopeAnalysis(sdfg, state, map_entry)
     plan.containers = scope.containers
     plan.frames = scope.frames
+    plan.tasklet_names = scope.outer_frame.tasklet_names
     separate = dict(scope.required) if allow_index_recovery else {**scope.pinned, **scope.required}
     for param, reason in separate.items():
         plan.refusals[(param,)] = reason
@@ -689,8 +717,13 @@ def plan_map_flattening(
         if any(isinstance(b, symbolic.SymExpr) for b in (*bounds[param], sizes[param])):
             plan.refusals[(param,)] = "its range is over-approximated"
             candidates.remove(param)
+        elif sympy.sympify(sizes[param]).is_nonpositive:
+            plan.refusals[(param,)] = "its range is empty"
+            candidates.remove(param)
     if len(candidates) < 2:
         return plan
+
+    shape_extents = {s for name in scope.containers for s in sdfg.arrays[name].shape}
 
     # How far one iteration of each dimension moves each access
     all_params = set(params)
@@ -736,6 +769,8 @@ def plan_map_flattening(
 
     def refusal(outer: str, inner: str) -> str | None:
         """Why the outer dimension cannot be merged onto the inner one."""
+        if map_entry.schedule == dtypes.ScheduleType.Sequential and params.index(outer) + 1 != params.index(inner):
+            return "merging them changes sequential iteration order"
         dependent = [(name, m) for name, m in movements if m.get(outer, 0) != 0 or m.get(inner, 0) != 0]
         if not dependent:
             return "no access depends on them"
@@ -790,7 +825,11 @@ def plan_map_flattening(
             merged_chains = chains(forbidden, reorder=False)
         plan.groups = [
             DimensionGroup(
-                chain, [bounds[p][0] for p in chain], [bounds[p][2] for p in chain], [sizes[p] for p in chain]
+                chain,
+                [bounds[p][0] for p in chain],
+                [bounds[p][2] for p in chain],
+                [sizes[p] for p in chain],
+                shape_extents,
             )
             for chain in merged_chains
         ]

@@ -40,8 +40,8 @@ class MapFlattening(transformation.SingleStateTransformation):
     each of them either traverses it contiguously (considering strides, for symbolic sizes as well), or does not depend
     on it. Containers that are not indexed by more than one merged dimension, such as scalars, need no view. The order of
     the map dimensions may change if that makes the accesses contiguous, e.g., for Fortran-ordered arrays, but only if
-    the entire map becomes one dimension. See :mod:`~dace.transformation.passes.analysis.map_flattening_plan` for the
-    exact conditions.
+    the entire map becomes one dimension and the schedule permits reordering.
+    See :mod:`~dace.transformation.passes.analysis.map_flattening_plan` for the exact conditions.
 
     :note: Views always cover the entire container and begin at its first element; the offset of every access remains in
            its memlet. A tasklet that uses a connector as a pointer (e.g., to call a runtime library) thus receives the
@@ -85,7 +85,8 @@ class MapFlattening(transformation.SingleStateTransformation):
         plan = planner.plan_map_flattening(sdfg, graph, entry, self.allow_index_recovery)
 
         # Name the new dimensions
-        taken = set(sdfg.arrays) | set(sdfg.symbols) | {str(s) for s in sdfg.free_symbols}
+        taken = sdfg.arrays.keys() | sdfg.symbols.keys() | sdfg.constants_prop.keys() | plan.tasklet_names
+        taken.update(str(s) for s in sdfg.free_symbols)
         for node in graph.nodes():
             if isinstance(node, nodes.MapEntry):
                 taken |= set(node.map.params) | node.in_connectors.keys()
@@ -108,7 +109,9 @@ class MapFlattening(transformation.SingleStateTransformation):
             if container.needs_view:
                 desc = data.View.view(planner.flattened_descriptor(desc, container.merged))
                 # The name begins differently, because names that begin with ``__return`` are reserved for return values
-                view = sdfg.add_datadesc(f"flat_{name.replace('.', '_')}", desc, find_new_name=True)
+                view = find_new_name(f"flat_{name.replace('.', '_')}", taken)
+                sdfg.add_datadesc(view, desc)
+                taken.add(view)
                 for edge in _boundary_edges(graph, entry, name):
                     _add_view_node(graph, edge, name, view, container.merged, desc)
             active = [(g, p) for g, p in zip(plan.groups, flat_params) if g not in container.recovering]

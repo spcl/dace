@@ -1028,6 +1028,120 @@ def test_vectorization():
     assert np.array_equal(B, A * 2)
 
 
+_SEQUENTIAL_ITERATION_CASES = (
+    ([4, 2, 1], ["i_j_k"]),
+    ([1, 2, 4], ["i", "j", "k"]),
+    ([2, 5, 1], ["i", "j", "k"]),
+)
+
+
+@pytest.mark.parametrize("strides, expected_params", _SEQUENTIAL_ITERATION_CASES)
+def test_sequential_iteration_order(strides, expected_params):
+    """A sequential recurrence observes both reversal and merging across an intervening loop."""
+    array = data.Array(dace.int32, [2, 2, 2], strides=strides)
+    scalar = data.Array(dace.int32, [1])
+    sdfg = _elementwise_sdfg(
+        "flatten_sequential_order",
+        dict(i="0:2", j="0:2", k="0:2"),
+        {"a": (array, "A[i,j,k]"), "b": (scalar, "B[0]")},
+        {"out": (scalar, "B[0]")},
+        "out = 2*b + a",
+        dtypes.ScheduleType.Sequential,
+    )
+    sdfg.apply_transformations(MapFlattening, validate_all=True)
+    assert _map_entry(sdfg).map.params == expected_params
+    buf = np.arange(int(array.total_size), dtype=np.int32)
+    A = np.ndarray(array.shape, dtype=buf.dtype, buffer=buf, strides=tuple(s * buf.itemsize for s in strides))
+    B = np.zeros(1, np.int32)
+    with dace.config.set_temporary("compiler", "allow_view_arguments", value=True):
+        sdfg(A=A, B=B)
+    expected = 0
+    for x in A.flat:
+        expected = 2 * expected + x
+    assert B[0] == expected
+
+
+def test_empty_symbolic_ranges():
+    """Two negative signed extents must still give an empty Cartesian product."""
+    sdfg = _elementwise_sdfg(
+        "flatten_empty_ranges",
+        dict(i="2:N", j="2:N"),
+        {},
+        {"b": (data.Array(dace.int32, [16]), "B[(N-2)*(i-2) + j-2]")},
+        "b = 1",
+    )
+    sdfg.add_symbol("N", dace.int32)
+    assert sdfg.apply_transformations(MapFlattening, validate_all=True) == 1
+    compiled = sdfg.compile()
+    for n in (1, 2, 3, 6):
+        result = np.zeros(16, np.int32)
+        compiled(B=result, N=n)
+        assert np.array_equal(result, np.arange(16) < max(n - 2, 0) ** 2)
+
+
+def test_flat_index_does_not_shadow_tasklet_local():
+    array = data.Array(dace.int32, [2, 2])
+    sdfg = _elementwise_sdfg(
+        "flatten_tasklet_local",
+        dict(i="0:2", j="0:2"),
+        {"a": (array, "A[i,j]")},
+        {"b": (array, "B[i,j]")},
+        "int i_j = 0, flat_B = 0; b = a + i_j + flat_B;",
+        language=dtypes.Language.CPP,
+    )
+    _check(
+        sdfg, ["i_j_0"], dict(A=np.arange(4, dtype=np.int32).reshape(2, 2).copy(), B=np.zeros((2, 2), np.int32)), ["B"]
+    )
+
+
+_GPU_LAUNCH_GEOMETRY_CASES = (
+    "b = threadIdx.x;",
+    "b = blockIdx.y * blockDim.x + gridDim.z;",
+    "__syncthreads(); b = 1;",
+    "__syncwarp(); b = 1;",
+    "b = hipThreadIdx_x;",
+    "__builtin_amdgcn_wave_barrier(); b = 1;",
+    "b = __ballot_sync(0xffffffff, 1);",
+)
+
+
+@pytest.mark.parametrize("code", _GPU_LAUNCH_GEOMETRY_CASES)
+def test_gpu_tasklet_observes_launch_geometry(code):
+    array = data.Array(dace.int32, [64, 2], storage=dtypes.StorageType.GPU_Global)
+    sdfg = _elementwise_sdfg(
+        "flatten_thread_id",
+        dict(i="0:64", j="0:2"),
+        {},
+        {"b": (array, "B[i,j]")},
+        code,
+        dtypes.ScheduleType.GPU_Device,
+        language=dtypes.Language.CPP,
+    )
+    for recover in (False, True):
+        assert sdfg.apply_transformations(MapFlattening, options=dict(allow_index_recovery=recover)) == 0
+
+
+@pytest.mark.parametrize("gpu", [False, True])
+def test_nested_tasklet_identifiers(gpu):
+    def fill(nsdfg):
+        state = nsdfg.add_state()
+        code = "b = a + threadIdx.x;" if gpu else "int i_j = 0; b = a + i_j;"
+        tasklet = state.add_tasklet("compute", {"a"}, {"b"}, code, language=dtypes.Language.CPP)
+        state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[i,j]"))
+        state.add_edge(tasklet, "b", state.add_write("B"), None, dace.Memlet("B[i,j]"))
+
+    storage = dtypes.StorageType.GPU_Global if gpu else dtypes.StorageType.Default
+    array = data.Array(dace.int32, [M, N], storage=storage)
+    sdfg = _nested_sdfg("flatten_nested_tasklet", ["A"], ["B"], {"i": "i", "j": "j"}, fill, {"A": array, "B": array})
+    if gpu:
+        _map_entry(sdfg).map.schedule = dtypes.ScheduleType.GPU_Device
+        plan = _plan(sdfg)
+        assert not plan.applicable
+        assert "launch geometry" in plan.refusals[("i",)]
+    else:
+        _check(sdfg, ["i_j"], dict(A=np.ones((2, 3), np.int32), B=np.zeros((2, 3), np.int32), M=2, N=3, K=1), ["B"])
+
+
 if __name__ == "__main__":
     test_flatten_all()
     test_6d_padded_strides()
@@ -1083,3 +1197,11 @@ if __name__ == "__main__":
     test_gpu_six_dimensions()
     test_gpu_grid_within_limit()
     test_vectorization()
+    for strides, expected_params in _SEQUENTIAL_ITERATION_CASES:
+        test_sequential_iteration_order(strides, expected_params)
+    test_empty_symbolic_ranges()
+    test_flat_index_does_not_shadow_tasklet_local()
+    for code in _GPU_LAUNCH_GEOMETRY_CASES:
+        test_gpu_tasklet_observes_launch_geometry(code)
+    test_nested_tasklet_identifiers(False)
+    test_nested_tasklet_identifiers(True)
