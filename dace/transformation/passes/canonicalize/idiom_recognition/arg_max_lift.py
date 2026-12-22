@@ -2137,7 +2137,8 @@ class ArgReductionLift:
 
         wiring = GuardReadWiring(sdfg, loop)
         tree = wiring.visit(tree)
-        if wiring.refused:
+        # A guard that reads the carrier (``and p < 0``) closes after its first hit: no last index
+        if wiring.refused or any(memlet.data == idx_carrier for _, memlet in wiring.reads.values()):
             return None
         connectors = OrderedSet(conn for conn, memlet in wiring.reads.values())
         for node in ast.walk(tree):

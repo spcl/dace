@@ -1,4 +1,5 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests that a GPU failure inside a compiled SDFG reaches the caller, and reaches the right caller."""
 
 import numpy as np
@@ -10,25 +11,26 @@ from dace.codegen import common
 N = dace.symbol("N")
 M = dace.symbol("M")
 
-GRID_Y_LIMIT = 65535
+GRID_Z_LIMIT = 65535
 
-# An M above the grid y limit makes the launch itself invalid, which the driver reports without
+# An M above the grid z limit makes the launch itself invalid, which the driver reports without
 # poisoning the context, so the remaining tests can keep using the GPU.
-FAILING_M = GRID_Y_LIMIT + 1
+FAILING_M = GRID_Z_LIMIT + 1
 WORKING_M = 8
 
 
 @dace.program
-def gpu_error_doubler(A: dace.float64[M, N], B: dace.float64[M, N]):
-    for i, j in dace.map[0:M, 0:N]:
-        B[i, j] = A[i, j] * 2.0
+def gpu_error_doubler(A: dace.float64[M, 2, N], B: dace.float64[M, 2, N]):
+    for i, j, k in dace.map[0:M, 0:2, 0:N]:
+        B[i, j, k] = A[i, j, k] * 2.0
 
 
 def build_doubler():
-    """Compiles the doubler with block y == 1, so the map's M range lands directly on the grid y dimension."""
+    """Compiles the doubler with block z == 1, so the map's M range lands directly on the grid z dimension, which no
+    code generator folds into another one."""
     if common.get_gpu_backend() == "hip":
         # HIP bounds a grid dimension only by 2**32 threads, which no array that fits in memory reaches
-        pytest.skip("HIP has no grid y limit an argument can exceed")
+        pytest.skip("HIP has no grid z limit an argument can exceed")
     sdfg = gpu_error_doubler.to_sdfg(simplify=True)
     sdfg.apply_gpu_transformations()
     for state in sdfg.states():
@@ -40,8 +42,8 @@ def build_doubler():
 
 def arguments(m):
     return {
-        "A": np.ones((m, 2), dtype=np.float64),
-        "B": np.zeros((m, 2), dtype=np.float64),
+        "A": np.ones((m, 2, 2), dtype=np.float64),
+        "B": np.zeros((m, 2, 2), dtype=np.float64),
         "N": 2,
         "M": m,
     }

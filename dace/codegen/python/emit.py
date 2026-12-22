@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Write a prepared SDFG as one Python function over NumPy arrays.
 
 Every name lives in the one namespace of the function (:class:`~dace.transformation.passes.unique_names.UniqueNames`),
@@ -380,7 +381,8 @@ class Emitter:
 
     def constant(self, sdfg: SDFG, name: str, value: object) -> None:
         if isinstance(value, np.ndarray):
-            self.line(f"{name} = np.asarray({value.tolist()!r}, np.{value.dtype.name})")
+            module = "cupy" if name in sdfg.arrays and sdfg.arrays[name].storage in CUPY_STORAGES else "np"
+            self.line(f"{name} = {module}.asarray({value.tolist()!r}, np.{value.dtype.name})")
         else:
             # A NumPy scalar becomes a plain number, which a tile kernel can also take
             self.line(f"{name} = {value.item() if isinstance(value, np.generic) else value!r}")

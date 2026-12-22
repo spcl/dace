@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef __DACE_MATH_H
 #define __DACE_MATH_H
 
@@ -820,7 +821,10 @@ namespace dace {
         // ``a ** b`` by multiplication. A scalar seeds at ``T(1)``, so ``ipow(a, 0) == 1``. A vector type has no
         // scalar constructor and seeds at ``a``, so it needs ``b >= 1`` (codegen emits a literal 1 for exponent 0).
         // Must stay DACE_CONSTEXPR: RelaxIntegerPowers lowers integer powers in shapes/strides to ipow, called from
-        // the codegen's constexpr helpers.
+        // the codegen's constexpr helpers. The half vectors multiply on the device only, and only kernels raise them.
+#ifdef __CUDACC__
+#pragma nv_exec_check_disable
+#endif
         template <typename T>
         DACE_CONSTEXPR DACE_HDFI T ipow(const T a, const unsigned int b) {
             if constexpr (std::is_constructible<T, int>::value) {

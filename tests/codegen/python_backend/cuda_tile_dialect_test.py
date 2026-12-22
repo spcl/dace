@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The CUDA Tile C++ dialect spells what the Tile C++ API takes; these need no GPU."""
 
 import ast
@@ -331,8 +332,6 @@ def built(build: str) -> dace.SDFG:
     return BUILDS[build][0]()
 
 
-@pytest.mark.cutile
-@pytest.mark.cuda_tile
 @pytest.mark.parametrize("build,op", PARITY_CASES)
 def test_cutile_and_cuda_tile_cpp_accept_the_same_tile_ops(build: str, op: str) -> None:
     sdfg = copy.deepcopy(built(build))
