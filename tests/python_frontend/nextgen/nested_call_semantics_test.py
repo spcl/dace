@@ -207,6 +207,23 @@ def test_callback_calls_python_function():
     _check(program, lambda a: a[2:6] * 2, callbacks=1)
 
 
+def test_callback_uses_symbol_of_caller():
+    @dace.program
+    def write(b, i):
+        b[i] = float(str(i))
+
+    def program(a: dace.float64[8]):
+        for i in range(3):
+            write(a, i + 1)
+        for i in dace.map[4:6]:
+            write(a, i)
+
+    def expected(a):
+        a[[1, 2, 3, 4, 5]] = [1, 2, 3, 4, 5]
+
+    _check(program, expected, callbacks=2)
+
+
 def test_return_in_loop():
 
     @dace.program
@@ -292,6 +309,7 @@ if __name__ == "__main__":
     test_nested_result_in_loop()
     test_function_defined_later()
     test_callback_calls_python_function()
+    test_callback_uses_symbol_of_caller()
     test_return_in_loop()
     test_return_nested_tuple()
     test_return_none()

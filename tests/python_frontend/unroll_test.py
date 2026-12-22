@@ -8,6 +8,7 @@ import dace
 from dace.frontend.python import astutils
 from dace.frontend.python.common import SDFGConvertible
 from dace.frontend.python.preprocessing import DaceSyntaxError, LoopUnroller
+from dace.sdfg.state import LoopRegion
 
 
 def test_native_unroll():
@@ -85,17 +86,15 @@ def test_dace_unroll_generator():
 
     a = np.zeros([1])
 
-    # Without an explicit dace.unroll the generator is NOT unrolled: the loop
-    # cannot be lowered natively, so it runs in the Python interpreter through a
-    # callback (announced by a performance warning) and still produces the right
-    # answer. The frontend used to reject this outright instead.
+    # Without an explicit dace.unroll, the generator is not unrolled, but
+    # becomes a loop of the program.
     @dace.program
-    def tounroll_fallback(A: dace.float64[1]):
+    def with_loop(A: dace.float64[1]):
         for val in mygenerator():
             A += val
 
-    with pytest.warns(UserWarning, match="callback"):
-        tounroll_fallback(a)
+    assert any(isinstance(region, LoopRegion) for region in with_loop.to_sdfg().all_control_flow_regions())
+    with_loop(a)
     assert a[0] == 30
 
     a = np.zeros([1])
@@ -162,9 +161,8 @@ def test_auto_unroll_dictionary_method():
     assert a[0] == 6
 
 
-# Iterating an ndarray without dace.unroll is not unrolled: the loop falls back
-# to the Python interpreter rather than being rejected.
 def test_ndarray_generator():
+    """Iterating an ndarray without dace.unroll creates a loop."""
 
     @dace.program
     def tounroll(A: dace.float64[1], values: dace.float64[5]):
@@ -173,8 +171,8 @@ def test_ndarray_generator():
 
     a = np.zeros([1])
     v = np.random.rand(5)
-    with pytest.warns(UserWarning, match="callback"):
-        tounroll(a, v)
+    assert any(isinstance(region, LoopRegion) for region in tounroll.to_sdfg().all_control_flow_regions())
+    tounroll(a, v)
     assert np.isclose(a[0], np.sum(v))
 
 

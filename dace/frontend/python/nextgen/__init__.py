@@ -30,6 +30,7 @@ from dace.frontend.python.nextgen.lowering.mechanisms.return_elision import elid
 from dace.frontend.python.nextgen.lowering.mechanisms.thread_local import serialize_thread_local_scopes
 from dace.frontend.python.nextgen.lowering.parse_cache import warm_nested_parses
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
+from dace.frontend.python.nextgen.lowering.rules.returns import convert_return_values, warn_about_missing_results
 from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
 from dace.frontend.python.nextgen.semantics.context import (
     ProgramContext,
@@ -101,6 +102,8 @@ def build_schedule_tree(
         container = context.register_closure_array(reference_name, qualified_name, descriptor, identity)
         context.bind(reference_name, container)
 
+    warn_about_missing_results(program, context)
+
     # Stage 2.5: speculatively pre-parse nested @dace.program callees in
     # parallel (bottom-up), so sequential lowering hits the parse cache.
     warm_nested_parses(program.body, context)
@@ -126,6 +129,8 @@ def build_schedule_tree(
         state.lower_body(program.body)
     finally:
         state.progress.done()
+
+    convert_return_values(root, context.untyped_returns)
 
     # A returned program-local array can carry the return container's name
     # instead of being copied into it. Done on the finished tree, where every

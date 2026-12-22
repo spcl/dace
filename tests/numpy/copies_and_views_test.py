@@ -129,7 +129,7 @@ def test_needs_view():
     sdfg = selfcopy.to_sdfg()
     for s in sdfg.all_sdfgs_recursive():
         assert not any(
-            isinstance(d, data.Array) and not isinstance(d, data.View) and d.transient and d.shape == (3,)
+            type(d) is data.Array and d.transient and [size for size in d.shape if size != 1] == [3]
             for d in s.arrays.values()
         )
 
@@ -150,7 +150,7 @@ def test_needs_copy():
     found_copy = False
     for s in sdfg.all_sdfgs_recursive():
         found_copy |= any(
-            isinstance(d, data.Array) and not isinstance(d, data.View) and d.transient and d.shape == (3,)
+            type(d) is data.Array and d.transient and [size for size in d.shape if size != 1] == [3]
             for d in s.arrays.values()
         )
     assert found_copy

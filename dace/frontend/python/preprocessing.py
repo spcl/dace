@@ -1613,7 +1613,7 @@ class LoopUnroller(ast.NodeTransformer):
             except SyntaxError:
                 pass
 
-        if self.keep_ranges:
+        if self.keep_ranges and self.threshold < 0:
             source = niter.generators[0].iter if isinstance(niter, ast.GeneratorExp) else niter
             if iterators.is_position_based(source, self.globals):
                 implicit = False

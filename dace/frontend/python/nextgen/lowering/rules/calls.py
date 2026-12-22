@@ -32,6 +32,7 @@ from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, sdfg_expression
 from dace.frontend.python.nextgen.lowering.mechanisms import streams
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement, rule
+from dace.frontend.python.nextgen.lowering.rules.returns import always_returns
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -364,8 +365,11 @@ def _declared_parameter_descriptor(callee: Any, parameter: str) -> data.Data | N
     evaluates type annotations at function-definition time, so
     ``a: dace.float64[4, 5, 10]`` resolves directly to an ``Array`` descriptor
     on ``callee.signature`` — independent of whatever descriptor the call
-    site's argument happens to carry.
+    site's argument happens to carry. Annotations of functions that are not
+    decorated are ignored.
     """
+    if callee.ignore_type_hints:
+        return None
     parameter_info = callee.signature.parameters.get(parameter)
     if parameter_info is None:
         return None
@@ -860,7 +864,7 @@ def _unsupported_return_shape(body: list[ast.stmt]) -> str | None:
         return reason
     if len(arities) > 1:
         return "inconsistent return arities"
-    if arities and 0 not in arities and not _always_returns(body):
+    if arities and 0 not in arities and not always_returns(body):
         return "control may fall through without returning"
     return None
 
@@ -963,8 +967,8 @@ def _normalize_early_returns(body: list[ast.stmt]) -> list[ast.stmt]:
             node.body = _normalize_early_returns(node.body)
             node.orelse = _normalize_early_returns(node.orelse)
             rest = body[index + 1 :]
-            body_returns = _always_returns(node.body)
-            orelse_returns = bool(node.orelse) and _always_returns(node.orelse)
+            body_returns = always_returns(node.body)
+            orelse_returns = bool(node.orelse) and always_returns(node.orelse)
             if body_returns and orelse_returns:
                 return body[: index + 1]  # Both branches return; the rest is dead
             if rest and (body_returns or orelse_returns):
@@ -1012,17 +1016,6 @@ def _strip_tail_returns(scope: tn.ScheduleTreeScope) -> None:
         index -= 1
     if index >= 0 and isinstance(children[index], tn.IfScope):
         _strip_tail_returns(children[index])
-
-
-def _always_returns(body: list[ast.stmt]) -> bool:
-    """Whether every control-flow path through a canonical statement list ends
-    in a return (conservative: loops are assumed to possibly not execute)."""
-    for node in body:
-        if isinstance(node, ast.Return) or (isinstance(node, cpa.OpaqueStmt) and node.always_raises):
-            return True
-        if isinstance(node, ast.If) and node.orelse and _always_returns(node.body) and _always_returns(node.orelse):
-            return True
-    return False
 
 
 def _bind_call_results(target: ast.expr | None, returned: list[str], statement: ast.stmt, state: LoweringState) -> None:

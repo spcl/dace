@@ -531,10 +531,13 @@ def exits_loop(body: Iterable[ast.stmt]) -> bool:
 
 
 def is_return_value(node: ast.AST) -> bool:
-    """Check whether an expression is a canonical return value: an atom or a tuple of atoms."""
+    """
+    Check whether an expression is a canonical return value: an atom or a tuple of atoms, except for strings, which only
+    exist as Python objects.
+    """
     if isinstance(node, ast.Tuple):
-        return all(is_atom(element) for element in node.elts)
-    return is_atom(node)
+        return all(is_return_value(element) and not isinstance(element, ast.Tuple) for element in node.elts)
+    return is_atom(node) and not (isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)))
 
 
 def _violations_in_statement(node: ast.stmt, global_vars: dict[str, Any] | None = None) -> Iterable[str]:

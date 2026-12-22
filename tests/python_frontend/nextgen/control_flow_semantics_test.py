@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.frontend.python.common import DaceSyntaxError
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 Vector = dace.float64[8]
@@ -251,6 +252,16 @@ def loop_starts_with_none(a: Vector):
     return largest
 
 
+def break_in_else_of_nested_loop(a: Vector):
+    for i in range(3):
+        for j in range(2):
+            a[j] += 1
+        else:
+            break
+    else:
+        a[3] = 100
+
+
 # Bounds of loops
 
 
@@ -302,6 +313,24 @@ def return_from_interpreter(a: Vector):
     return float(str(a[0]))
 
 
+def return_values_of_different_types(a: Vector):
+    if a[0] < 0:
+        return 1
+    return 2.5
+
+
+def return_tuples_of_different_types(a: Vector):
+    n = np.int64(3)
+    if a[0] > 3:
+        return n, a[0]
+    return a[1], n
+
+
+def return_shape(a: Vector):
+    part = a[1:]
+    return part.shape
+
+
 # New values for the names of arguments
 
 
@@ -328,6 +357,15 @@ def argument_name_gets_new_value_in_branch(a: Vector):
 def argument_name_gets_other_argument(a: Vector, b: Vector):
     a = b
     a[0] = 7
+
+
+def argument_name_gets_new_value_in_callback(a: Vector):
+    try:
+        a = a * 2
+    except ValueError:
+        pass
+    a[0] = 7
+    return a
 
 
 def argument_changes_in_place(a: Vector):
@@ -357,11 +395,15 @@ PROGRAMS = [
     loop_exchanges_copies,
     loop_exchanges_scalars,
     loop_selects_view,
+    break_in_else_of_nested_loop,
     bound_changes_in_loop,
     bound_element_changes_in_loop,
     return_from_loop,
     return_list,
     return_sum,
+    return_values_of_different_types,
+    return_tuples_of_different_types,
+    return_shape,
     any_and_all,
     argument_name_gets_new_value,
     argument_name_gets_new_value_in_loop,
@@ -376,6 +418,7 @@ PROGRAMS_WITH_CALLBACKS = [
     (loop_condition_reads_object, 2),
     (loop_starts_with_none, 1),
     (return_from_interpreter, 1),
+    (argument_name_gets_new_value_in_callback, 1),
 ]
 
 
@@ -389,8 +432,104 @@ def test_with_callbacks(function: Callable[..., Any], callbacks: int):
     _check(function, callbacks)
 
 
+def test_return_string():
+    @dace.program
+    def name(a: Vector):
+        a[0] = 2
+        return "abc"
+
+    a = np.ones(8)
+    assert name(a) == "abc"
+    assert a[0] == 2
+
+
+def test_return_in_map():
+    @dace.program
+    def find(a: Vector):
+        for i in dace.map[0:8]:
+            if a[i] > 2:
+                return i
+        return -1
+
+    with pytest.raises(DaceSyntaxError, match="return"):
+        find.to_sdfg()
+
+
+def test_return_arrays_of_different_types():
+    @dace.program
+    def choose(a: Vector, n: int):
+        if n > 3:
+            return np.arange(8)
+        return a
+
+    with pytest.raises(DaceSyntaxError, match="Convert the values"):
+        choose.to_sdfg()
+
+
+def _return_on_one_path(a: Vector):
+    if a[0] > 3:
+        return a[0]
+
+
+def _unused_value_of_argument(a: Vector, b: Vector):
+    b[0] = 1
+    a = b * 2
+
+
+def _step_with_unknown_direction(a: Vector, n: int):
+    for i in range(0, 8, n):
+        a[i] = 0
+
+
+def _type_hint_that_changes_value(a: Vector):
+    x: int = a[0] / 2
+    a[0] = x
+
+
+@pytest.mark.parametrize(
+    "function, message",
+    [
+        (_return_on_one_path, "does not return a value on every path"),
+        (_unused_value_of_argument, 'The new value of "a" is not used'),
+        (_step_with_unknown_direction, "assumes that the step"),
+        (_type_hint_that_changes_value, 'The type hint of "x" converts'),
+    ],
+)
+def test_warnings(function: Callable[..., Any], message: str):
+    """The behavior of compiled programs that differs from Python."""
+    with pytest.warns(UserWarning, match=message):
+        dace.program(function).to_schedule_tree()
+
+
+def test_no_warnings():
+    """Programs that are similar to those of :func:`test_warnings`, without a difference to Python."""
+
+    @dace.program
+    def no_difference(a: Vector, n: int):
+        x: float = n
+        for i in range(8, 0, -2):
+            x += i
+        a = a + x
+        while True:
+            if a[0] > 3:
+                return a[1]
+            a[0] += 1
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        no_difference.to_schedule_tree()
+
+
 if __name__ == "__main__":
     for program in PROGRAMS:
         test_native(program)
     for program, number in PROGRAMS_WITH_CALLBACKS:
         test_with_callbacks(program, number)
+    test_return_string()
+    test_return_in_map()
+    test_return_arrays_of_different_types()
+    test_warnings(_return_on_one_path, "does not return a value on every path")
+    test_warnings(_unused_value_of_argument, 'The new value of "a" is not used')
+    test_warnings(_step_with_unknown_direction, "assumes that the step")
+    test_warnings(_type_hint_that_changes_value, 'The type hint of "x" converts')
+    test_no_warnings()

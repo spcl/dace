@@ -30,6 +30,7 @@ from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
 from dace.frontend.python.nextgen.lowering.mechanisms import iteration
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, item_hint, return_hint
+from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -52,11 +53,13 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     if statement.native is not None and iteration.collect_items(statement.native, state):
         return
     _warn_about_the_callback(statement, state)
-    statements = [_reconstitute_source(original, state) for original in statement.originals]
+    statements = [_check_length(_reconstitute_source(original, state)) for original in statement.originals]
     flow = name_flow(statements)
 
     # Conditionally assigned names keep their value, or are None if they had none
     unassigned = flow.bound - _always_bound(statements)
+    for name in sorted(flow.bound - flow.modified):
+        _separate_array(name, name in flow.reads | unassigned, state)
     inputs = _CallbackInputs(statement, flow, state)
     for name in sorted(flow.reads | unassigned):
         inputs.add(name)
@@ -97,6 +100,40 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     # rule moves the statements that must not run to other branches
     if statement.always_raises and not state.emitter.in_dataflow_scope and not state.context.return_prefix:
         state.emitter.emit(tn.ReturnNode())
+
+
+def _check_length(statement: ast.stmt) -> ast.stmt:
+    """Raises an exception in a callback if a sequence to unpack (``a, b = f()``) does not have the right length."""
+    length = getattr(statement, "unpacked_length", None)
+    if length is None:
+        return statement
+    names = [f"__element{i}" for i in range(length)]
+    code = f"[({', '.join(names)},) for ({', '.join(names)},) in (__value,)][0]"
+    value = ast.parse(code, mode="eval").body
+    statement.value = astutils.ASTFindReplace({"__value": statement.value}).visit(value)
+    return ast.fix_missing_locations(statement)
+
+
+def _separate_array(name: str, is_read: bool, state: LoweringState) -> None:
+    """
+    Gives a name that a callback assigns its own array, if it refers to an array that must not change, such as an
+    argument.
+
+    :param name: The name.
+    :param is_read: Whether the callback uses the previous value as well.
+    :param state: The active lowering state.
+    """
+    binding = state.context.resolve(name)
+    if binding is None or binding.kind != "container" or not state.context.is_shared_array(name):
+        return
+    descriptor = state.context.containers[binding.container]
+    if type(descriptor) is not data.Array:
+        return
+    container = state.context.add_container(name, data.Array(descriptor.dtype, descriptor.shape))
+    if is_read:
+        memlet = Memlet.from_array(binding.container, descriptor)
+        state.emitter.emit(tn.CopyNode(target=container, memlet=memlet))
+    state.context.bind(name, container)
 
 
 def _add_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
@@ -257,6 +294,8 @@ class _CallbackInputs:
                 self.values[name] = ast.Name(id=constant, ctx=ast.Load())
         elif name in self.flow.bound:
             self.values[name] = ast.Constant(value=None)
+        elif name in context.symbols:  # For example, the loop variable of a caller in an argument
+            self.symbols[name] = name
         elif name.startswith("__") or name in context.assigned_source_names:
             self._fail(f'uses "{name}", which has no value there')
 

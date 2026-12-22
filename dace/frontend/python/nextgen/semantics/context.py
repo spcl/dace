@@ -322,6 +322,8 @@ class ProgramContext:
 
         #: Names of generated return containers, in return-value order.
         self.return_names: list[str] = []
+        #: Return containers whose type is not declared, so that another ``return`` can change it
+        self.untyped_returns: set[str] = set()
 
         #: Closure-array containers by source qualified name, so an external
         #: array referenced from multiple (nested) programs maps to a single
@@ -538,6 +540,19 @@ class ProgramContext:
         version = existing.version + 1 if existing is not None else 0
         self.bindings[source_name] = Binding(kind="constant", version=version)
         self.constant_values[source_name] = value
+
+    def is_shared_array(self, source_name: str) -> bool:
+        """
+        Whether a name refers to an array that is visible outside of the program, or that has another name as well, so
+        that assigning a new value to the name must not overwrite the array.
+        """
+        container = self.bindings[source_name].container
+        descriptor = self.containers[container]
+        if isinstance(descriptor, data.Scalar):
+            return False
+        if not descriptor.transient:
+            return True
+        return any(name != source_name and binding.container == container for name, binding in self.bindings.items())
 
     def static_value_of(self, source_name: str) -> StaticSequence | None:
         """Return the static value a name is bound to, if any."""

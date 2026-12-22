@@ -33,6 +33,7 @@ import builtins
 import copy
 import dataclasses
 import numbers
+import warnings
 from typing import Any
 
 import numpy
@@ -984,8 +985,27 @@ def apply_annotation_hint(target_name: str, statement: ast.stmt, state: Lowering
     binding = state.context.resolve(target_name)
     if binding is not None and binding.kind == "container":
         return
+    if isinstance(statement, ast.Assign):
+        _warn_about_conversion(target_name, descriptor, statement, state)
     container = state.context.add_container(target_name, descriptor)
     state.context.bind(target_name, container, declared=True)
+
+
+def _warn_about_conversion(name: str, declared: data.Data, statement: ast.Assign, state: LoweringState) -> None:
+    """Warns if a type hint, which Python ignores, changes the value of a variable (``x: int = 2.5``)."""
+    try:
+        dtype = state.inference.dtype_of(state.inference.infer(statement.value))
+    except UnsupportedFeatureError:  # The type is only known to the interpreter
+        return
+    kinds = "biufc"  # From booleans to complex numbers
+    if not isinstance(dtype, dtypes.typeclass) or not isinstance(declared.dtype, dtypes.typeclass):
+        return
+    given, target = (numpy.dtype(each.type).kind if each.type is not None else "" for each in (dtype, declared.dtype))
+    if given in ("f", "c") and target in kinds and kinds.index(target) < kinds.index(given):
+        warnings.warn(
+            f'{state.context.filename}:{statement.lineno}: The type hint of "{name}" converts a value of type {dtype} '
+            f"to {declared.dtype}. Python ignores the type hint."
+        )
 
 
 def annotation_descriptor(annotation: ast.expr | None, state: LoweringState) -> data.Data | None:
@@ -1094,15 +1114,7 @@ def _is_shared_array(name: str, statement: ast.Assign, state: LoweringState) -> 
     Whether an array is visible outside of the program, or another name refers to it, so that assigning a new value to a
     name must not overwrite it.
     """
-    if _updates_in_place(statement):
-        return False
-    container = state.context.bindings[name].container
-    descriptor = state.context.containers[container]
-    if isinstance(descriptor, data.Scalar):
-        return False
-    if not descriptor.transient:
-        return True
-    return any(other != name and binding.container == container for other, binding in state.context.bindings.items())
+    return not _updates_in_place(statement) and state.context.is_shared_array(name)
 
 
 def _is_literal(inferred: Inferred) -> bool:

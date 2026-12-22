@@ -151,7 +151,7 @@ def test_dealias_nested_call_samearray():
 
     @dace.program
     def tester(a: dace.float64[40]):
-        nester(a[1:21], a[10:30])
+        nester(a[1:11], a[20:30])
 
     # Simplification inlines the callee, which composes its accesses with the slices of the call
     sdfg = tester.to_sdfg(simplify=True)
@@ -164,8 +164,8 @@ def test_dealias_nested_call_samearray():
     assert isinstance(copy, tn.CopyNode)
     assert copy.target == "a"
     assert copy.memlet.data == "a"
-    assert str(copy.memlet.src_subset) == "1:21"
-    assert str(copy.memlet.dst_subset) == "10:30"
+    assert str(copy.memlet.src_subset) == "1:11"
+    assert str(copy.memlet.dst_subset) == "20:30"
 
 
 @pytest.mark.parametrize("simplify", (False, True))

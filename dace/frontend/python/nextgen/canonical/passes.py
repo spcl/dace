@@ -888,6 +888,7 @@ class DesugarStatements(_BodyTransformer):
             # Evaluate the sequence once, then index it per target.
             temp = self.context.fresh_name("__unpack")
             statements.append(_assign(temp, value, statement))
+            statements[0].unpacked_length = len(target.elts)  # Checked by callbacks
             source = _name_load(temp, statement)
         for index, element in enumerate(target.elts):
             item = _located(
@@ -929,7 +930,7 @@ class DesugarStatements(_BodyTransformer):
                 index = body.index(statement)
                 body.insert(index, _assign(flag, _located(ast.Constant(value=True), template), template))
             elif isinstance(statement, (ast.For, ast.While)):
-                continue  # Breaks inside nested loops belong to the nested loop
+                self._flag_breaks(statement.orelse, flag, template)  # Breaks in its body belong to the nested loop
             elif isinstance(statement, ast.If):
                 self._flag_breaks(statement.body, flag, template)
                 self._flag_breaks(statement.orelse, flag, template)

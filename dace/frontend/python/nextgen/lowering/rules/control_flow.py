@@ -11,6 +11,7 @@ for frontend-produced and SDFG-derived schedule trees.
 
 import ast
 import numbers
+import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
@@ -321,14 +322,18 @@ def _lower_range_loop(statement: ast.For, state: LoweringState) -> None:
         for argument in statement.iter.args
     )
     comparator = "<"
-    try:
-        if (symbolic.pystr_to_symbolic(step) < 0) == True:
-            comparator = ">"
-    except TypeError:
-        pass
+    direction = symbolic.pystr_to_symbolic(step)
+    if (direction < 0) == True:
+        comparator = ">"
+    elif not isinstance(statement.iter.args[2], ast.Constant) and (direction > 0) != True:
+        warnings.warn(
+            f'{state.context.filename}:{statement.lineno}: The program assumes that the step "{step}" of a loop is '
+            "positive. A symbol that is declared with ``negative=True`` creates a loop in the opposite direction."
+        )
 
     loop_variable = _iteration_symbol(source_name, state)
-    state.context.bind_symbol(source_name, _index_dtype(statement.iter.args, state), symbol_name=loop_variable)
+    dtype = infer_iteration_symbol_type(start, stop, step, symbols=_known_types(state))
+    state.context.bind_symbol(source_name, dtype, symbol_name=loop_variable)
     loop = LoopRegion(
         f"for_{statement.lineno}",
         condition_expr=f"{loop_variable} {comparator} {stop}",
@@ -364,6 +369,9 @@ def _active_symbols(names: list[str], state: LoweringState) -> Iterator[None]:
 def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
     targets = statement.target.elts if isinstance(statement.target, ast.Tuple) else [statement.target]
     params = [target.id for target in targets]
+    for node in ast.walk(statement):
+        if isinstance(node, ast.Return):
+            raise DaceSyntaxError(None, node, "A map cannot be left with a return statement. Use a loop instead")
     generator = iterators.iteration_object(statement.iter, state.context.globals)
     if generator is None:
         raise state.context.unsupported(
@@ -377,8 +385,7 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
             "Number of dace.map indices does not match number of ranges", statement, "explicit-map"
         )
     shadowed = {param: state.context.bindings.get(param) for param in params}
-    known_types = {name: symbol.dtype for name, symbol in state.context.symbols.items()}
-    known_types.update({name: descriptor.dtype for name, descriptor in state.context.containers.items()})
+    known_types = _known_types(state)
     map_symbols = [
         param if param not in state.context.active_symbols else state.context.fresh_name(f"{param}_")
         for param in params
@@ -618,8 +625,11 @@ def _dynamic_bound(
     return symbolic.symbol(symbol_name, access.descriptor.dtype)
 
 
-def _index_dtype(bounds: list[ast.expr], state: LoweringState) -> dtypes.typeclass:
-    return dtypes.int64
+def _known_types(state: LoweringState) -> dict[str, dtypes.typeclass]:
+    """The types of all symbols and containers, which the bounds of loops and maps can refer to."""
+    result = {name: symbol.dtype for name, symbol in state.context.symbols.items()}
+    result.update({name: descriptor.dtype for name, descriptor in state.context.containers.items()})
+    return result
 
 
 def _reject_in_dataflow_scope(keyword: str, statement: ast.stmt, state: LoweringState) -> None:

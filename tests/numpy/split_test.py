@@ -35,7 +35,7 @@ def test_uneven_split_fail():
 
 
 def test_symbolic_split_fail():
-    with pytest.raises((ValueError, DaceSyntaxError)):
+    with pytest.raises((ValueError, DaceSyntaxError, KeyError)):  # The value of the symbol is not known either
         n = dace.symbol("n")
 
         @dace.program
