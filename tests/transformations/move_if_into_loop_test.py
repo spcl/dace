@@ -552,17 +552,3 @@ def test_the_kept_symbols_are_those_a_new_walk_finds() -> None:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
-    test_move_if_into_loop_basic()
-    test_move_if_into_loop_refuses_loop_variant_condition()
-    test_move_if_into_loop_nested_guards_cascade()
-    test_refuses_a_prep_that_carries_its_own_value()
-    test_staged_prep_still_sinks()
-    test_imperfect_nest_keeps_the_cfg_list_of_a_fresh_reset()
-    test_push_moves_only_the_guard_it_is_given()
-    test_push_refuses_a_guard_that_reads_the_loop_variable()
-    test_a_prep_reading_the_slot_the_loop_updates_stays_ahead_of_the_loop()
-    test_a_counter_read_past_a_false_guard_keeps_the_guard_around_the_loop()
-    test_a_read_an_ordering_edge_puts_after_its_writer_is_not_upward_exposed()
-    test_prep_that_reads_loop_written_data_is_not_sunk()
-    test_the_symbols_of_a_block_are_collected_once_over_all_moves()
-    test_the_kept_symbols_are_those_a_new_walk_finds()
