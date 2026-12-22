@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the optional BreakAntiDependence pass (snapshot-rename to break a
 loop-carried WAR so LoopToMap can parallelize). SDFGs via the Python frontend."""
 
@@ -828,37 +829,6 @@ def test_an_offset_array_the_loop_rewrites_is_not_renamed():
     assert BreakAntiDependence().apply_pass(sdfg, {}) is None
 
 
-if __name__ == "__main__":
-    test_break_anti_dependence_refuses_a_backward_read_behind()
-    test_break_anti_dependence_read_ahead_parallelizes()
-    test_break_anti_dependence_read_behind_refused()
-    test_break_anti_dependence_out_of_place_noop()
-    test_break_anti_dependence_symbolic_offset_positive_by_the_facts_renames_without_a_trap()
-    test_break_anti_dependence_unknown_sign_offset_is_versioned_through_full_canonicalize()
-    test_break_anti_dependence_versions_a_difference_offset_on_its_sign()
-    test_break_anti_dependence_sum_of_symbols_offset_renames()
-    test_break_anti_dependence_data_indirected_offset_via_runtime_check()
-    test_break_anti_dependence_read_ahead_by_the_iteration_variable()
-    test_break_anti_dependence_post_normalize_negative_stride_reverse_scan()
-    test_break_anti_dependence_alpha_minus_one_with_larger_offset()
-    test_break_anti_dependence_cast_wrapped_iterator_in_indirected_chain()
-    test_break_anti_dependence_loop_invariant_array_offset_refused()
-    test_break_anti_dependence_pure_positive_subs_doesnt_break_indirected()
-    test_forward_reads_breaks_what_the_whole_array_policy_refuses()
-    test_forward_reads_preserves_values()
-    test_forward_reads_is_idempotent()
-    test_forward_reads_leaves_a_same_index_read_on_the_live_array()
-    test_forward_reads_symbolic_offset_is_versioned_strictly_positive()
-    test_snapshot_copies_only_the_block_a_nested_loop_reads()
-    test_forward_reads_snapshot_copies_only_the_swept_window()
-    test_smt_fallback_breaks_a_guarded_indirected_read_ahead()
-    test_smt_fallback_refuses_the_same_shape_without_the_guard()
-    test_smt_fallback_refuses_when_the_indirection_array_is_written_in_the_loop()
-    test_an_offset_array_the_loop_rewrites_is_not_renamed()
-    test_a_read_past_every_written_index_needs_no_snapshot()
-    test_a_versioned_loop_takes_the_loops_nested_in_it_along()
-
-
 def test_a_versioned_loop_takes_the_loops_nested_in_it_along():
     """Versioning ``i`` on the unknown sign of ``K`` replaces it, and the ``j`` loop inside it, with copies; the
     ``j`` loop of the replaced original is no longer in the SDFG and is not analyzed, and the values are kept."""
@@ -913,3 +883,34 @@ def test_a_versioned_loop_takes_the_loops_nested_in_it_along():
         ref_a[i] = ref_a[i + k] + b[i]
     sdfg(a=a, b=b, c=c, N=n, M=m, K=k, L=n + k)
     assert np.allclose(a, ref_a) and np.allclose(c, ref_c)
+
+
+if __name__ == "__main__":
+    test_break_anti_dependence_refuses_a_backward_read_behind()
+    test_break_anti_dependence_read_ahead_parallelizes()
+    test_break_anti_dependence_read_behind_refused()
+    test_break_anti_dependence_out_of_place_noop()
+    test_break_anti_dependence_symbolic_offset_positive_by_the_facts_renames_without_a_trap()
+    test_break_anti_dependence_unknown_sign_offset_is_versioned_through_full_canonicalize()
+    test_break_anti_dependence_versions_a_difference_offset_on_its_sign()
+    test_break_anti_dependence_sum_of_symbols_offset_renames()
+    test_break_anti_dependence_data_indirected_offset_via_runtime_check()
+    test_break_anti_dependence_read_ahead_by_the_iteration_variable()
+    test_break_anti_dependence_post_normalize_negative_stride_reverse_scan()
+    test_break_anti_dependence_alpha_minus_one_with_larger_offset()
+    test_break_anti_dependence_cast_wrapped_iterator_in_indirected_chain()
+    test_break_anti_dependence_loop_invariant_array_offset_refused()
+    test_break_anti_dependence_pure_positive_subs_doesnt_break_indirected()
+    test_forward_reads_breaks_what_the_whole_array_policy_refuses()
+    test_forward_reads_preserves_values()
+    test_forward_reads_is_idempotent()
+    test_forward_reads_leaves_a_same_index_read_on_the_live_array()
+    test_forward_reads_symbolic_offset_is_versioned_strictly_positive()
+    test_snapshot_copies_only_the_block_a_nested_loop_reads()
+    test_forward_reads_snapshot_copies_only_the_swept_window()
+    test_smt_fallback_breaks_a_guarded_indirected_read_ahead()
+    test_smt_fallback_refuses_the_same_shape_without_the_guard()
+    test_smt_fallback_refuses_when_the_indirection_array_is_written_in_the_loop()
+    test_an_offset_array_the_loop_rewrites_is_not_renamed()
+    test_a_read_past_every_written_index_needs_no_snapshot()
+    test_a_versioned_loop_takes_the_loops_nested_in_it_along()

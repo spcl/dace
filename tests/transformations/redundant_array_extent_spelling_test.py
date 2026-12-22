@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A redundant copy whose extent is spelled ``floor`` in the descriptor and ``py_floor`` in the memlet still folds."""
 
 import numpy as np
@@ -188,7 +189,7 @@ if __name__ == "__main__":
     test_redundant_array_folds_a_copy_spelled_with_int_floor()
     test_redundant_second_array_folds_a_copy_spelled_with_int_floor()
     test_a_copy_between_shapes_spelled_two_ways_is_no_reshape()
-    test_redundant_array_removes_a_view_of_its_array_whose_shape_is_spelled_floor()
-    test_redundant_second_array_removes_a_view_of_its_array_whose_shape_is_spelled_floor()
+    test_a_view_written_into_its_array_whose_shape_is_spelled_floor_is_removed()
+    test_a_view_read_from_its_array_whose_shape_is_spelled_floor_is_removed()
     test_a_whole_view_spelled_floor_before_a_library_node_is_removed()
     test_a_staging_copy_spelled_with_int_floor_is_folded()

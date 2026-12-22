@@ -24,7 +24,7 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_nested_sdfg, propagate_memlets_scope
-from dace.sdfg.sdfg import InterstateEdge, interstate_bound_names
+from dace.sdfg.sdfg import InterstateEdge, interstate_bound_names, memoize_facts
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -501,34 +501,29 @@ def dead_part_of_fill_map(
             dead = None if left is None else (zeroed, left)
         if dead is None:
             return None
-        axis = dead[1][0]
-        if axis != -1 and (len(out_edges) > 1 or not fill_map_narrows(state, entry, axis)):
+        if dead[1][0] != -1 and (len(out_edges) > 1 or not narrows(state, entry, dead[1][0])):
             return None
         result = dead
     return result
 
 
-def fill_map_param(state: SDFGState, entry: nodes.MapEntry, axis: int) -> tuple[int, Any] | None:
-    """``(position, offset)`` of the parameter ``p`` of ``entry`` that writes element ``p + offset`` of ``axis``, or
-    ``None`` when the map's own parameters do not walk the axis that way (a map nested in it does)."""
-    begin, end, _ = state.in_edges(state.exit_node(entry))[0].data.subset.ranges[axis]
+def fill_index(state: SDFGState, entry: nodes.MapEntry, axis: int) -> tuple[str, symbolic.SymbolicType] | None:
+    """The parameter of ``entry`` whose value plus an offset is the one row the fill writes along ``axis``, with that
+    offset; ``None`` when the map's body writes the axis some other way, as a nested body writing it whole does."""
+    begin, end, _ = next(iter(state.in_edges(state.exit_node(entry)))).data.subset.ranges[axis]
     index = symbolic.pystr_to_symbolic(begin)
-    params = [s for s in index.free_symbols if str(s) in entry.map.params]
-    if len(params) != 1 or not symbolic.provably_equal(begin, end):
+    params = [sym for sym in index.free_symbols if str(sym) in entry.map.params]
+    if begin != end or len(params) != 1:
         return None
     offset = symbolic.simplify(index - params[0])
-    return None if params[0] in offset.free_symbols else (entry.map.params.index(str(params[0])), offset)
+    return None if params[0] in offset.free_symbols else (str(params[0]), offset)
 
 
-def fill_map_narrows(state: SDFGState, entry: nodes.MapEntry, axis: int) -> bool:
-    """Whether :func:`narrow_fill_map` can shrink ``axis``: a parameter walks it, or a fill node in the map writes it
-    whole. A map nested in the scope that walks it would keep writing every element."""
-    if fill_map_param(state, entry, axis) is not None:
-        return True
-    write = state.in_edges(state.exit_node(entry))[0]
-    bounds = [symbolic.pystr_to_symbolic(b) for b in write.data.subset.ranges[axis][:2]]
-    walked = any(str(s) in entry.map.params for bound in bounds for s in bound.free_symbols)
-    return isinstance(write.src, FillLibraryNode) and not walked
+def narrows(state: SDFGState, entry: nodes.MapEntry, axis: int) -> bool:
+    """Whether :func:`narrow_fill_map` can restrict ``axis``: a parameter indexes it, or a fill node writes it. Any
+    other body goes on writing the axis whole, whatever its memlet is narrowed to."""
+    writers = [edge.src for edge in state.in_edges(state.exit_node(entry))]
+    return fill_index(state, entry, axis) is not None or all(isinstance(n, FillLibraryNode) for n in writers)
 
 
 def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.AccessNode, left: Kept) -> None:
@@ -544,15 +539,17 @@ def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.Acces
         state.remove_nodes_from([*scope, *outputs])
         state.remove_nodes_from([n for n in sources if isinstance(n, nodes.AccessNode) and state.degree(n) == 0])
         return
-    walked = fill_map_param(state, entry, axis)
-    if walked is not None:
-        position, offset = walked
-        entry.map.range[position] = (kept[0] - offset, kept[1] - offset, 1)
+    exit_node = state.exit_node(entry)
+    outer = state.out_edges(exit_node)[0]
+    indexed = fill_index(state, entry, axis)
+    if indexed is not None:
+        param, offset = indexed
+        entry.map.range[entry.map.params.index(param)] = (kept[0] - offset, kept[1] - offset, 1)
     else:
-        inner = state.in_edges(state.exit_node(entry))[0]
+        # A fill node writes what its memlet names
+        inner = state.in_edges(exit_node)[0]
         inner.data.subset[axis] = kept
         inner.data.volume = inner.data.subset.num_elements()
-    outer = state.out_edges(state.exit_node(entry))[0]
     outer.data.subset[axis] = kept
     outer.data.volume = outer.data.subset.num_elements()
 
@@ -2637,7 +2634,8 @@ class EliminateDeadStores(ppl.Pass):
         count = 0
         while True:
             while True:
-                rows = element_liveness(sdfg, peel=self.peel)
+                with memoize_facts(sdfg):
+                    rows = element_liveness(sdfg, peel=self.peel)
                 made = self.apply_one(sdfg, rows)
                 if not made:
                     break

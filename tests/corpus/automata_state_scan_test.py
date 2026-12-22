@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Every automata corpus kernel is lifted to exactly one ``StateScan`` of its kind, and nothing it carried is left
 as a sequential loop. ``canonicalize_numerical_corpus_test`` checks the values; this checks the structure."""
 
@@ -9,6 +10,9 @@ from dace.libraries.standard.nodes.state_scan import StateScan, StateScanKind
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.automata import automata
+
+#: The scan is under test here; ``state_scan_team_test`` tests when a loop runs it.
+pytestmark = pytest.mark.usefixtures("scan_on_every_team")
 
 KINDS = {
     "dfa": StateScanKind.FINITE,

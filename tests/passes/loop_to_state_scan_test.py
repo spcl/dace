@@ -17,6 +17,9 @@ from dace.transformation.passes.canonicalize import pipeline
 from dace.transformation.passes.canonicalize.idiom_recognition import lift_scans
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
+#: The scan is under test here; ``state_scan_team_test`` tests when a loop runs it.
+pytestmark = pytest.mark.usefixtures("scan_on_every_team")
+
 N, NS, NA, NI = (dace.symbol(name, dace.int64) for name in ("N", "NS", "NA", "NI"))
 
 
@@ -286,6 +289,35 @@ def test_the_huffman_step_keeps_the_branch_that_resets_the_node():
     assert sut is not None
     assert (sut.step.symbol, sut.count) == ("node", NI)
     assert {"nxt", "node"} <= sut.step.values
+
+
+@dace.program
+def gated_by_a_loaded_scalar(gate: dace.float64[NS], nxt: dace.int64[N], visited: dace.int64[N]):
+    k = 0
+    for i in range(N):
+        s = gate[k]
+        if s > 0:
+            k = nxt[i]
+        visited[i] = k
+
+
+def test_the_step_keeps_a_copy_whose_memlet_names_the_table():
+    """The step dropped ``gate[k] -> s``, as the memlet names ``gate``, and its guard read an ``s`` nothing declared."""
+    rng = np.random.default_rng(13)
+    gate, nxt = np.array([1.0, 1.0, -1.0, 1.0]), rng.integers(0, 4, 300)
+    nxt[:200] %= 2  # state 2 closes the gate for good
+    expected, k = np.zeros(300, np.int64), 0
+    for i in range(300):
+        k = nxt[i] if gate[k] > 0 else k
+        expected[i] = k
+    sdfg = gated_by_a_loaded_scalar.to_sdfg(simplify=False)
+    pipeline.canonicalize(sdfg)
+    actual = np.zeros(300, np.int64)
+
+    sdfg(gate=gate, nxt=nxt, visited=actual, N=300, NS=4)
+
+    assert len(state_scans(sdfg)) == 1
+    np.testing.assert_array_equal(actual, expected)
 
 
 def test_a_dfa_scan_leaves_a_map_and_counts_the_states_the_loop_counted():
@@ -578,24 +610,18 @@ def forms_at(sdfg: dace.SDFG, threads: int, changed: int, length: int = 100000) 
     return visit(expansion)
 
 
-# Reproducer: one thread ran the speculation (KMP: 201 ms against the loop's 52 ms) or, when that failed, every table
-# run (a counter: 30 times the loop), and one or two threads ran each step of a GF(2) scan twice
-def test_a_team_too_small_for_the_blocks_runs_the_step_once_from_the_first_state():
-    finite, affine = before_lifting(dfa), before_lifting(crc16)
-    for sdfg in (finite, affine):
-        LiftScans().apply_pass(sdfg, {})
-        state_scans(sdfg)[0].implementation = "CPU"
-        sdfg.expand_library_nodes(recursive=False)
+# Reproducer: a speculation that failed ran every table on any team (a counter: 30 times the loop on one thread)
+def test_a_failed_speculation_runs_the_tables_only_on_a_team_larger_than_their_work():
+    finite = before_lifting(dfa)
+    LiftScans().apply_pass(finite, {})
+    state_scans(finite)[0].implementation = "CPU"
+    finite.expand_library_nodes(recursive=False)
 
-    assert forms_at(finite, threads=1, changed=1) == {"sequential_scan"}
     speculation = {"block_guess", "fixup", "advance_map", "any_moved"}
-    assert forms_at(finite, threads=2, changed=0) == speculation | {"final"}
+    assert forms_at(finite, threads=4, changed=0) == speculation | {"final"}
     # 4 states: the tables take 5 steps per step of the loop
     assert forms_at(finite, threads=5, changed=1) == speculation | {"sequential_scan"}
     assert forms_at(finite, threads=6, changed=1) == speculation | {"block_table", "compose", "block_states"}
-    assert forms_at(affine, threads=2, changed=1) == {"sequential_scan"}
-    assert forms_at(finite, threads=16, changed=1, length=100) == {"sequential_scan"}
-    assert "block_constant" in forms_at(affine, threads=3, changed=1)
 
 
 @pytest.mark.parametrize("threads", [1, 2, 3, 8])

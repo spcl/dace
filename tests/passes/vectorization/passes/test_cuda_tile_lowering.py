@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lowering tests for the NVIDIA CUDA (half2 / FP16x2) K=1 tile-op backend.
 
 No GPU / nvcc is required: these assert the *lowering selection* and the
@@ -168,12 +169,12 @@ if __name__ == "__main__":
     test_cuda_isa_registered()
     test_cuda_environment_pulls_header()
     test_cuda_header_has_half2_intrinsics()
-    for o in ["+", "-", "*", "m", "M"]:
+    for o in ["+", "-", "*", "/"]:
         test_binop_selects_cuda_for_fp16_tile(o)
     test_kge2_tile_falls_back_to_pure_under_cuda()
     test_reduce_selects_cuda_for_full_k1_tile()
     test_reduce_kge2_falls_back_to_pure_under_cuda()
     test_reduce_cuda_emits_intrinsic_for_full_k1()
-    test_reduce_cuda_falls_back_to_pure_for_masked_and_axis()
+    test_reduce_cuda_selects_pure_for_masked_and_axis()
     test_cuda_requires_even_width()
     print("CUDA tile-lowering tests passed")

@@ -566,32 +566,24 @@ def test_zeros_rows_written_whole_by_a_column_map_shrink_to_the_row_left():
     assert np.array_equal(out, np.concatenate([values, np.zeros((1, 4))]))
 
 
-def zeros_then_prefix_copy(prefix: str, shift: int = 0, rows_inside: bool = False) -> dace.SDFG:
+def zeros_then_prefix_copy(prefix: str, shift: int = 0) -> dace.SDFG:
     """``sink = zeros(N + 1, 4); sink[prefix] = c; out = sink`` in one state, the zeros a map whose row parameter runs
-    ``shift`` above the row it writes, or with ``rows_inside`` a map over the columns around a map over the rows."""
-    sdfg = dace.SDFG(f"zeros_then_prefix_copy_{abs(hash((prefix, shift, rows_inside)))}")
+    ``shift`` above the row it writes."""
+    sdfg = dace.SDFG(f"zeros_then_prefix_copy_{abs(hash((prefix, shift)))}")
     sdfg.add_array("c", [N, 4], dace.float64)
     sdfg.add_array("out", [N + 1, 4], dace.float64)
     sdfg.add_transient("sink", [N + 1, 4], dace.float64)
     state = sdfg.add_state()
     zeroed = state.add_access("sink")
-    if rows_inside:
-        columns, columns_exit = state.add_map("columns", {"j": "0:4"})
-        rows, rows_exit = state.add_map("rows", {"i": "0:N + 1"})
-        zero = state.add_tasklet("zero", {}, {"__o"}, "__o = 0.0")
-        state.add_nedge(columns, rows, dace.Memlet())
-        state.add_nedge(rows, zero, dace.Memlet())
-        state.add_memlet_path(zero, rows_exit, columns_exit, zeroed, src_conn="__o", memlet=dace.Memlet("sink[i, j]"))
-    else:
-        state.add_mapped_tasklet(
-            "zeros",
-            {"i": f"{shift}:N + {shift + 1}", "j": "0:4"},
-            {},
-            "__o = 0.0",
-            {"__o": dace.Memlet(f"sink[i - {shift}, j]")},
-            output_nodes={"sink": zeroed},
-            external_edges=True,
-        )
+    state.add_mapped_tasklet(
+        "zeros",
+        {"i": f"{shift}:N + {shift + 1}", "j": "0:4"},
+        {},
+        "__o = 0.0",
+        {"__o": dace.Memlet(f"sink[i - {shift}, j]")},
+        output_nodes={"sink": zeroed},
+        external_edges=True,
+    )
     c = state.add_read("c")
     state.add_nedge(zeroed, c, dace.Memlet())
     written = state.add_access("sink")
@@ -636,11 +628,37 @@ def test_zeros_a_shifted_map_shrinks_its_own_range_to_the_row_left():
     assert np.array_equal(out, np.concatenate([c, np.zeros((1, 4))]))
 
 
+def test_zeros_an_inner_map_writes_whole_along_the_uncovered_axis_stay_whole():
+    """Reproducer: velocity_tendencies zeroes ``z_w_con_c`` in a map over blocks whose body writes ``0:nlevp1`` whole.
+    The copy leaves the last level, an axis no map parameter indexes, and narrowing raised ``StopIteration``."""
+    sdfg = dace.SDFG("zeros_by_whole_row")
+    sdfg.add_array("c", [4, N], dace.float64)
+    sdfg.add_array("out", [4, N + 1], dace.float64)
+    sdfg.add_transient("sink", [4, N + 1], dace.float64)
+    state = sdfg.add_state()
+    rows, rows_end = state.add_map("rows", {"j": "0:4"})
+    row, row_end = state.add_map("row", {"i": "0:N + 1"})
+    zero = state.add_tasklet("zero", {}, {"__o"}, "__o = 0.0")
+    zeroed, c, written = state.add_access("sink"), state.add_read("c"), state.add_access("sink")
+    state.add_nedge(rows, row, dace.Memlet())
+    state.add_nedge(row, zero, dace.Memlet())
+    state.add_memlet_path(zero, row_end, rows_end, zeroed, src_conn="__o", memlet=dace.Memlet("sink[j, i]"))
+    state.add_nedge(zeroed, c, dace.Memlet())
+    state.add_nedge(c, written, dace.Memlet(data="c", subset="0:4, 0:N", other_subset="0:4, 0:N"))
+    state.add_nedge(written, state.add_write("out"), dace.Memlet("sink[0:4, 0:N + 1]"))
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
+    assert sorted(zeroing_map_ranges(sdfg)) == ["0:4", "0:N + 1"]
+    sdfg.validate()
+    values = np.random.rand(4, 9)
+    out = np.full((4, 10), np.nan)
+    sdfg(c=values, out=out, N=9)
+    assert np.array_equal(out, np.concatenate([values, np.zeros((4, 1))], axis=1))
+
+
 def test_zeros_a_copy_leaves_a_middle_row_of_stay_whole():
     sdfg = zeros_then_prefix_copy("1:N")
     assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert zeroing_map_ranges(sdfg) == ["0:N + 1, 0:4"]
-    test_interstate_read_after_the_fill_keeps_it()
 
 
 def memset_then_prefix_copy(prefix: str, source: str = "0:N") -> dace.SDFG:
@@ -798,17 +816,6 @@ def test_zeros_map_a_same_array_copy_covers_nothing_and_keeps_it():
     assert np.array_equal(out, np.zeros(9))
 
 
-def test_zeros_whose_rows_a_nested_map_walks_stay_whole():
-    """The outer map has no row parameter to shrink, and the nested map writes every row whatever the memlet names."""
-    sdfg = zeros_then_prefix_copy("0:N", rows_inside=True)
-    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
-    sdfg.validate()
-    c = np.random.rand(9, 4)
-    out = np.full((10, 4), np.nan)
-    sdfg(c=c, out=out, N=9)
-    assert np.array_equal(out, np.concatenate([c, np.zeros((1, 4))]))
-
-
 if __name__ == "__main__":
     test_overwritten_memset_is_dropped()
     test_memset_kept_when_the_map_misses_elements()
@@ -836,6 +843,7 @@ if __name__ == "__main__":
     test_zeros_a_copy_overwrites_but_its_last_row_shrink_to_that_row()
     test_zeros_a_copy_overwrites_but_its_first_row_shrink_to_that_row()
     test_zeros_a_shifted_map_shrinks_its_own_range_to_the_row_left()
+    test_zeros_an_inner_map_writes_whole_along_the_uncovered_axis_stay_whole()
     test_zeros_a_copy_leaves_a_middle_row_of_stay_whole()
     test_memset_a_copy_overwrites_but_its_last_row_shrinks_to_that_row()
     test_memset_a_copy_leaves_a_middle_row_of_stays_whole()
@@ -843,5 +851,4 @@ if __name__ == "__main__":
     test_memset_of_an_argument_kept_where_the_overwrite_misses_elements()
     test_memset_of_an_argument_overwritten_whole_inside_a_nested_sdfg_is_dropped()
     test_zeros_map_a_same_array_copy_covers_nothing_and_keeps_it()
-    test_zeros_whose_rows_a_nested_map_walks_stay_whole()
     test_zeros_rows_written_whole_by_a_column_map_shrink_to_the_row_left()

@@ -424,3 +424,15 @@ def described_gpu_target(request):
         set_temporary("compiler", "cuda", "chiplet_number", value=1),
     ):
         yield
+
+
+@pytest.fixture
+def scan_on_every_team(monkeypatch):
+    """Lift finite-state and GF(2) loops without the run-time test of the thread count, whose other arm is the loop: a
+    test of the scan itself then runs the scan on this machine's team and over its short inputs."""
+    from dace.transformation.passes.canonicalize.idiom_recognition import lift_scans
+
+    def lift(self, loop, node, found):
+        lift_scans.lift_state_scan(loop, node, found, self.target)
+
+    monkeypatch.setattr(lift_scans.LiftScans, "lift_finite_scan", lift)

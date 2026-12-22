@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The pre-analysis of idiom recognition: one walk that indexes every loop a recognizer may lift.
 
 :func:`index_loops` is the walk. Its result sits in ``pipeline_results`` under ``index_loops.__name__``, where
@@ -13,6 +14,7 @@ from collections.abc import Callable, Iterable, Iterator
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from dace import SDFG
+from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
 from dace.transformation.passes.canonicalize.loop_iteration_value import inner_level
 
@@ -63,16 +65,17 @@ def plan_rows(
     from dace.transformation.passes.canonicalize.idiom_recognition.carried import carried_values
 
     planned: list[tuple[LoopRegion, Carried, RowT]] = []
-    for entry in candidate_loops(sdfg, pipeline_results):
-        loop = entry.loop
-        if not loop.loop_variable:
-            continue
-        values = carried_values(loop)
-        siblings = {value.container for value in values}
-        for value in values:
-            row = classify(value, siblings - {value.container})
-            if row is not None:
-                planned.append((loop, value, row))
+    with memoize_facts(sdfg):
+        for entry in candidate_loops(sdfg, pipeline_results):
+            loop = entry.loop
+            if not loop.loop_variable:
+                continue
+            values = carried_values(loop)
+            siblings = {value.container for value in values}
+            for value in values:
+                row = classify(value, siblings - {value.container})
+                if row is not None:
+                    planned.append((loop, value, row))
     return planned
 
 

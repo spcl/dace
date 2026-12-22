@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import itertools
 import warnings
 from collections.abc import Sequence
@@ -140,6 +141,9 @@ def _cancels_exactly(val) -> bool:
 
 def _simplified_str(val):
     val = _expr(val)
+    # A symbolic bound reaches int() only to raise TypeError
+    if isinstance(val, sp.Basic) and not val.is_number:
+        return str(val)
     try:
         return str(int(val))
     except TypeError:
@@ -498,6 +502,11 @@ class Range(Subset):
 
     @property
     def free_symbols(self) -> set[str]:
+        # Kept while the bounds are the same objects
+        bounds = tuple(b for r in self.ranges for b in r)
+        cached = self.__dict__.get("free_symbols_cache")
+        if cached is not None and len(cached[0]) == len(bounds) and all(a is b for a, b in zip(cached[0], bounds)):
+            return set(cached[1])
         result = set()
         for dim in self.ranges:
             for d in dim:
@@ -508,6 +517,7 @@ class Range(Subset):
                     continue
                 else:
                     result.update(symbolic.symlist(d).keys())
+        self.free_symbols_cache = (bounds, frozenset(result))
         return result
 
     @property

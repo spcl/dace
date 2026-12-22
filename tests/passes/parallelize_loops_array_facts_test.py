@@ -11,7 +11,8 @@ import sympy
 
 import dace
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
-from dace.sdfg.state import LoopRegion
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.analysis import array_facts
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
@@ -711,6 +712,92 @@ def test_an_order_out_of_a_nested_sdfg_is_no_container_to_prove():
     state.add_edge(after, "y", state.add_write("p"), None, dace.Memlet("p[0]"))
     state.add_order(nested, after)
     assert array_facts.nonnegative_containers(sdfg) == {"o"}
+
+
+def store_at_a_computed_scalar(defect: str | None = None) -> tuple[dace.SDFG, LoopRegion]:
+    """``for r: s = perm[r] - 1; j = s + 1; out[j] = val[r]``, ``s`` a transient scalar a tasklet writes and ``perm`` a
+    declared permutation. ``defect`` breaks one condition for reading ``s`` as ``perm[r] - 1`` at the store."""
+    sdfg = dace.SDFG(f"computed_scalar_{(defect or 'none').replace(' ', '_')}")
+    sdfg.add_array("perm", [M], dace.int64)
+    sdfg.add_array("val", [M], dace.float64)
+    sdfg.add_array("out", [M], dace.float64)
+    sdfg.add_scalar("s", dace.int32 if defect == "narrowed" else dace.int64, transient=True)
+    for name in ("j", "k"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_data_assumption("perm", dace.symbolic.permutation(0, M - 1))
+    loop = LoopRegion("scatter", "r < M", "r", "r = 0", "r = r + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop
+    if defect == "tested before the write":
+        tested = ConditionalBlock("tested")
+        loop.add_node(tested, is_start_block=True)
+        body = ControlFlowRegion("positive", sdfg=sdfg)
+        tested.add_branch(CodeBlock("s > 0"), body)
+    first = body.add_state("first", is_start_block=True)
+    region = body
+    if defect == "written on one path":
+        branch = ConditionalBlock("branch")
+        body.add_node(branch)
+        region = ControlFlowRegion("then", sdfg=sdfg)
+        branch.add_branch(CodeBlock("val[r] > 0.0"), region)
+    load = region.add_state("load", is_start_block=region is not body)
+    index = "k" if defect == "index assigned later" else "r"
+    tasklet = load.add_tasklet("rank", {"p"}, {"o"}, "o = p - 1")
+    load.add_edge(load.add_read("perm"), None, tasklet, "p", dace.Memlet(f"perm[{index}]"))
+    load.add_edge(tasklet, "o", load.add_write("s"), None, dace.Memlet("s[0]"))
+    last = body.add_state("last")
+    if defect == "written twice":
+        again = last.add_tasklet("again", {}, {"o"}, "o = 0")
+        last.add_edge(again, "o", last.add_write("s"), None, dace.Memlet("s[0]"))
+    if defect == "table rewritten":
+        reset = last.add_tasklet("reset", {}, {"o"}, "o = 0")
+        last.add_edge(reset, "o", last.add_write("perm"), None, dace.Memlet("perm[r]"))
+    store = body.add_state("store")
+    copy = store.add_tasklet("copy", {"v"}, {"o"}, "o = v")
+    store.add_edge(store.add_read("val"), None, copy, "v", dace.Memlet("val[r]"))
+    store.add_edge(copy, "o", store.add_write("out"), None, dace.Memlet("out[j]"))
+    read = {"j": "s + 1"}
+    early, late = (read, {}) if defect == "read before the write" else ({}, read)
+    if defect == "index assigned later":
+        late = {**late, "k": "r"}
+    written = load if region is body else branch
+    body.add_edge(first, written, dace.InterstateEdge(assignments=early))
+    body.add_edge(written, last, dace.InterstateEdge())
+    body.add_edge(last, store, dace.InterstateEdge(assignments=late))
+    return sdfg, loop
+
+
+# Reproducer: s123_d_single kept its loop, the counter's scan read through a scalar a tasklet writes (LLR tsvc_2_s123)
+def test_a_store_at_a_scalar_a_tasklet_computes_from_a_permutation_maps():
+    sdfg, loop = store_at_a_computed_scalar()
+    sdfg.validate()
+    assert array_facts.conflict_free_under_facts(sdfg, loop, "out")
+    ParallelizeLoops().apply_pass(sdfg, {})
+    assert "r" not in loop_variables(sdfg)
+    perm = np.random.default_rng(7).permutation(30).astype(np.int64)
+    val, out = np.arange(30, dtype=np.float64) + 1, np.zeros(30)
+    sdfg(perm=perm, val=val, out=out, M=30)
+    expected = np.zeros(30)
+    expected[perm] = val
+    assert np.array_equal(out, expected)
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "read before the write",
+        "tested before the write",
+        "written on one path",
+        "written twice",
+        "index assigned later",
+        "table rewritten",
+        "narrowed",
+    ],
+)
+def test_a_scalar_that_may_hold_another_value_at_its_use_is_not_read_through(defect: str):
+    sdfg, loop = store_at_a_computed_scalar(defect)
+    sdfg.validate()
+    assert array_facts.conflict_free_under_facts(sdfg, loop, "out") is None
 
 
 if __name__ == "__main__":

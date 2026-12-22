@@ -57,6 +57,7 @@ from dace.transformation.interstate.block_fusion import splice_empty_state
 from dace.transformation.interstate.state_fusion import keep_start_block
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import upward_exposed_reads
+from dace.transformation.passes.canonicalize.guard_values import scalar_loads
 from dace.transformation.passes.loop_fission import linear_blocks
 
 
@@ -401,6 +402,61 @@ def sinkable_prep(cb: ConditionalBlock, region: ControlFlowRegion, loop: LoopReg
     return prep
 
 
+def sinkable_loads(cb: ConditionalBlock, region: ControlFlowRegion, loop: LoopRegion) -> list[SDFGState]:
+    """The states that load the guard's transient scalars ahead of ``cb``, when they may ride into the loop body.
+
+    A guard's data operand is a scalar a load state sets before ``cb``, so the load stays on the parent loop's chain
+    and keeps that loop at two blocks, as :func:`sinkable_prep` does for a symbol. The same premises let the chain
+    follow the guard: only trap-free scalar loads (:func:`~dace.transformation.passes.canonicalize.guard_values.scalar_loads`),
+    no assignment on the chain, nothing outside the guard reads the scalars, the moved body never writes them, the
+    loads name no symbol the loop or the body binds, and the elements read are never written by the body. Then a load repeated at the top
+    of every iteration yields the value the single load did. All or nothing.
+
+    :param cb: The guard being pushed into ``loop``.
+    :param region: ``cb``'s branch region -- the blocks that become the loop body.
+    :param loop: The loop the guard is entering.
+    :returns: The load states in chain order, empty when the chain cannot be taken as a whole.
+    """
+    parent = cb.parent_graph
+    if not isinstance(parent, LoopRegion):
+        return []
+    order = linear_blocks(parent, allow_assignments=True)
+    if order is None or order[-1] is not cb or len(order) < 2:
+        return []
+    loads = order[:-1]
+    if any(not isinstance(b, SDFGState) for b in loads):
+        return []
+    if any(parent.edges_between(a, b)[0].data.assignments for a, b in zip(order, order[1:], strict=False)):
+        return []
+    sdfg = cb.sdfg
+    names: OrderedSet[str] = OrderedSet()
+    reads: list[tuple[str, Any]] = []
+    for load in loads:
+        found = scalar_loads(load, sdfg)
+        if found is None:
+            return []
+        names |= found[0]
+        reads += found[1]
+    if not names:
+        return []
+    written = loop_analysis.written_names(region)
+    bound = loop_analysis.assigned_symbols(region)
+    inside = {id(block) for r in cb.all_control_flow_regions() for block in r.nodes()} | {id(load) for load in loads}
+    if (
+        names & (written | loop_analysis.loop_header_names(loop) | reads_outside(cb))
+        or any(
+            id(state) not in inside and not names.isdisjoint(node.data for node in state.data_nodes())
+            for state in sdfg.states()
+        )
+        or any(subset is None for _, subset in reads)
+        or any(bound & {str(sym) for sym in load.free_symbols} for load in loads)
+    ):
+        return []
+    if any(body_may_overwrite(region, loop, Memlet(data=name, subset=subset)) for name, subset in reads):
+        return []
+    return loads
+
+
 def splice_empty_prep_states(parent: ControlFlowRegion, block: ControlFlowBlock) -> None:
     """Drop the emptied boundary states that only forward into ``block``.
 
@@ -428,7 +484,7 @@ def match_imperfect(
     that loop -- never a top-level ``ConditionalBlock``; the wrapper is spliced out later by
     ``TrivialLoopElimination``).
     The condition must be invariant w.r.t. every sibling loop and unclobbered by any sibling bare state. A region
-    carrying an interstate-edge assignment is a no-op (the assignment cannot be moved under the per-sibling guards, so
+    carrying an interstate-edge assignment or a state loading a transient scalar is a no-op (the assignment cannot be moved under the per-sibling guards, so
     it would run unconditionally) and a loud warning is emitted.
 
     :param cb: The conditional block to match.
@@ -455,13 +511,16 @@ def match_imperfect(
     # fast path entirely to match_guard (it places prep *inside* that loop).
     if len(loops) == 1 and order[-1] is loops[0] and all(isinstance(b, SDFGState) for b in order[:-1]):
         return None
-    if any(e.data.assignments for e in region.edges()):
+    # A state that only loads a transient scalar is a symbol binding in disguise (data guards are scalars)
+    if any(e.data.assignments for e in region.edges()) or any(
+        st.number_of_nodes() and scalar_loads(st, cb.sdfg) is not None for st in states
+    ):
         warnings.warn(
             "\n" + "!" * 78 + "\n"
             "MoveIfIntoLoop: refusing to distribute guard "
             f"{cond.as_string!r} over an imperfect nest in "
             f"{cb.label!r}: the branch carries an interstate-edge "
-            "assignment that cannot be moved under the per-sibling "
+            "assignment or a scalar load that cannot be moved under the per-sibling "
             "guards and would execute UNCONDITIONALLY. Left unchanged.\n" + "!" * 78,
             stacklevel=2,
         )
@@ -609,7 +668,9 @@ class MoveIfIntoLoop(ppl.Pass):
         in_edges = list(parent.in_edges(cb))
         out_edges = list(parent.out_edges(cb))
         is_start = parent.start_block is cb
-        sunk = sinkable_prep(cb, region, required(linear_blocks(region, allow_assignments=True))[-1])
+        moved_loop = required(linear_blocks(region, allow_assignments=True))[-1]
+        sunk = sinkable_prep(cb, region, moved_loop)
+        loads = sinkable_loads(cb, region, moved_loop)
 
         # Splice the loop's body in place of the loop so the region becomes  prep... -> body...
         # ``cb`` is dropped below, so its branch region is rewritten in place rather than copied.
@@ -643,6 +704,16 @@ class MoveIfIntoLoop(ppl.Pass):
         new_loop.add_node(inner_cb, is_start_block=True, ensure_unique_name=True)
         if sunk:
             new_loop.add_state_before(inner_cb, f"{new_loop.label}_prep", is_start_block=True, assignments=dict(sunk))
+        for load in loads:
+            sunk_load = new_loop.add_state_before(
+                inner_cb, f"{new_loop.label}_load", is_start_block=not new_loop.in_degree(inner_cb)
+            )
+            for node in load.nodes():
+                sunk_load.add_node(node)
+            for edge in load.edges():
+                sunk_load.add_edge(edge.src, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
+            for node in list(load.nodes()):
+                load.remove_node(node)
 
         parent.add_node(new_loop, ensure_unique_name=True)
         for e in in_edges:
@@ -654,6 +725,8 @@ class MoveIfIntoLoop(ppl.Pass):
         parent.remove_node(cb)
         if is_start:
             keep_start_block(parent, new_loop)
+        if loads:
+            splice_empty_prep_states(parent, new_loop)
         if sunk:
             # ``sinkable_prep`` vetted the whole parent chain, so every edge left here carries
             # prep that now lives in the loop body; stripped, the chain's states splice away.

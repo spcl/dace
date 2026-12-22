@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LiftContractions``' symmetric-operand row lifts the hand-written polybench ``symm`` nest to a ``Symm`` BLAS node
 and is a strict no-op on every other kernel.
 
@@ -31,6 +32,7 @@ from dace.transformation.passes.canonicalize.pipeline import build_stages, canon
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import BranchMode, RemainderStrategy
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
+from tests.passes.canonicalize.loop_to_rank_k_update_test import wired_source
 
 M = dace.symbol("M")
 N = dace.symbol("N")
@@ -219,14 +221,9 @@ def test_slice_nest_lifted_with_the_prescale_left_alone():
     node = symms[0]
     state = next(st for sd in sdfg.all_sdfgs_recursive() for st in sd.states() if node in st.nodes())
     assert not node.side and not node.uplo
-    assert runtime_coefficient(node.alpha) and node.beta == 1
+    assert wired_source(state, node, "alpha") == "alpha" and node.alpha == 1
+    assert wired_source(state, node, "beta") is None and node.beta == 1
     assert (_operand(state, node, "_A"), _operand(state, node, "_B"), _operand(state, node, "_Cin")) == ("A", "B", "C")
-    alpha = str(dace.symbolic.pystr_to_symbolic(str(node.alpha)))
-    assert any(
-        e.data.assignments.get(alpha) == "alpha[0]"
-        for sd in sdfg.all_sdfgs_recursive()
-        for e in sd.all_interstate_edges()
-    )
     # The whole nest is gone: no LoopRegion is left anywhere to recompute C.
     assert [
         r
@@ -462,8 +459,9 @@ def test_orientation_and_scaling_variants_lift(variant):
     (node,) = _symm_nodes(sdfg)
     state = next(st for sd in sdfg.all_sdfgs_recursive() for st in sd.states() if node in st.nodes())
     assert (node.side, node.uplo) == (variant.side == "R", variant.uplo == "U")
-    for value, want in ((node.alpha, variant.alpha), (node.beta, variant.beta)):
-        assert runtime_coefficient(value) if want == "runtime" else float(value) == COEFFICIENT_VALUES[want]
+    for name, value, want in (("alpha", node.alpha, variant.alpha), ("beta", node.beta, variant.beta)):
+        assert wired_source(state, node, name) == (name if want == "runtime" else None)
+        assert float(value) == COEFFICIENT_VALUES[want]
     assert (_operand(state, node, "_A"), _operand(state, node, "_B"), _operand(state, node, "_Cin")) == ("A", "B", "C")
 
     A, B, C, alpha, beta = variant_inputs(variant.side)

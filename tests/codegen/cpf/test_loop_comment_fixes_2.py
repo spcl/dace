@@ -547,7 +547,7 @@ if __name__ == "__main__":
     test_a_fork_note_simplifies_its_trip_counts_and_bounds_a_moving_one()
     test_an_inline_fused_scan_names_the_scan_not_the_kernel_function()
     test_a_carried_counter_is_named_without_a_stray_space()
-    test_a_promoted_warp_tile_keeps_one_class_line_and_its_kernel_runs_a_block_per_tile()
+    test_a_lane_strided_wavefront_step_keeps_one_class_line_and_its_kernel_runs_a_block_per_tile()
     test_a_launch_per_trip_note_gives_its_grid_in_blocks_of_threads()
     test_a_copy_names_its_source_and_destination()
     test_a_chunked_early_exit_says_its_blocks_are_searched_in_parallel()
@@ -565,3 +565,4 @@ if __name__ == "__main__":
         test_every_reason_is_told_apart_and_has_a_legend_row(member)
     test_the_summary_names_a_scans_blocked_code_as_one_scan()
     test_a_parallel_loop_region_inside_a_parallel_map_says_why_it_runs_in_order()
+    test_a_kernel_whose_accumulation_each_block_owns_claims_no_atomic()
