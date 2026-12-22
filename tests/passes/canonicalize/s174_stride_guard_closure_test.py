@@ -124,8 +124,9 @@ def test_an_unprovable_stride_guard_is_kept():
         assert np.array_equal(a, expected), inc
 
 
-def test_s171_needs_no_guard_as_a_reduction():
-    """``a[i * inc] += b[i]`` is a sum into whatever element each iteration names, right for every stride."""
-    sdfg, _ = _canonicalized("s171_d_single", "guardclose_reduction", lift=False)
-    assert guarded_fallback_loops(sdfg) == 0
-    assert _structure(sdfg)[:2] == (0, 1)
+def test_s171_symbolic_stride_guard_is_kept():
+    """``s171`` (``a[i * inc] += b[i]``) has a stride guard whose predicate is NOT statically provable, so the guarded
+    fallback survives: it keeps the plain map free of atomics. Lifting is off, or the ``inc == 0`` arm would be a
+    Reduce and leave no fallback loop to count."""
+    sdfg, _ = _canonicalized("s171_d_single", "guardclose_kept", lift=False)
+    assert guarded_fallback_loops(sdfg) == 1, "s171 unprovable stride guard was wrongly dropped"

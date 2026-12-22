@@ -603,14 +603,15 @@ def derive_parallelism(
         (LIFT_SEMANTICS, IdiomRecognition(target, interchange_carry_with_map=interchange_carry_with_map, only=segments))
     ]
     # Versioning that yields a map without atomics runs before the reducing lift, which would give the update
-    # atomics: whole segments on a disjointness check, whole columns on a per-column injectivity check.
+    # atomics: whole segments on a disjointness check, whole columns on a per-column injectivity check, and a strided
+    # update on its stride (``a[i * inc] += b[i]`` is 7 to 10 times slower as an atomic map on one thread).
     s += [(label, VersionUnderDisjointPremises())]
     s += [(label, VersionUnderColumnPremises())]
+    s += [(label, VersionUnderConstraintPremises(lift_reductions=lift))]
     # The updates left are WCR maps, which need no conflict check, before the premises below version their loops.
     s += [(label, parallelize_lift())]
     # First lift nests scratch scalars as symbols so dependence tests read table lookups.
     s += [(label, PropagateAndPrune())]
-    s += [(label, VersionUnderConstraintPremises(lift_reductions=lift))]
     # CPU: scatter updates versioned on distinct slots before reductions; GPU: reductions first, guard the rest.
     guarded_scatters: Stages = [
         (label, PropagateSymbols()),
