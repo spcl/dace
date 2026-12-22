@@ -452,8 +452,8 @@ def phases(region: ControlFlowRegion, count: int) -> list[dace.SDFGState]:
 #: 7742 over 20000 iterations on 4 and 8 threads: 5000 (KMP) to 10000 (an automaton of 4 or 16 states).
 TEAM_OVERHEAD_STEPS = 1 << 13
 
-#: Steps a FINITE scan repeats per state: runs from two states meet after about ``2 * count`` iterations, in each of 32
-#: chunks, at two steps each. 256 states measured 38000 steps, regions included.
+#: Iterations per state besides those: 16 chunks of the 8 iterations per state ``ChooseStateScanChunks`` cuts a CPU chunk
+#: to at least, for its run to meet the one that corrects it. A shorter loop leaves threads of the team without a chunk.
 MEETING_STEPS_PER_STATE = 1 << 7
 
 #: The schedules a FINITE scan speculates on: one team or grid runs every chunk at once.
