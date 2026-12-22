@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Input-data generation and run-and-compare helpers for the inlined CloudSC
 kernel in ``tests/corpus/cloudsc/cloudsc.py``, for end-to-end numerical tests.
 
@@ -227,9 +228,10 @@ CLOUDSC_INT_RANGES: dict[str, tuple[int, int]] = {
     "ldcum": (0, 1),
 }
 
-#: Compiler flags for a deterministic IEEE build: ``-O0`` with no fast-math and
-#: no FP contraction (FMA), so the compiler performs no floating-point
-#: reassociation. Under these flags the simplified and reference cloudsc SDFGs
+#: Compiler flags for a deterministic IEEE build: no fast-math and no FP
+#: contraction (FMA), so the compiler performs no floating-point reassociation.
+#: The default Release build type appends ``-O3`` after the ``-O0`` here, so the
+#: build is unoptimized only with ``compiler.build_type`` set to ``Debug``. Under these flags the simplified and reference cloudsc SDFGs
 #: agree **bit-for-bit**, which is why the correctness check (see
 #: :func:`run_and_compare`) uses this build with a ``1e-15`` tolerance.
 IEEE_CPU_ARGS: str = "-fPIC -O0 -fopenmp -fno-fast-math -ffp-contract=off"
@@ -243,16 +245,8 @@ IEEE_CPU_ARGS: str = "-fPIC -O0 -fopenmp -fno-fast-math -ffp-contract=off"
 #: cleanly -- so the suite never enables it.
 O3_CPU_ARGS: str = "-fPIC -O3 -fopenmp -fno-fast-math -ffp-contract=off"
 
-#: Files whose contents change the parsed SDFG. The program itself, and this builder -- an edit to
-#: either must mint a fresh cache entry rather than resume a stale one.
+#: The program and this builder. An edit to either must mint a fresh cache entry rather than resume a stale one.
 CACHE_SOURCE_FILES = (Path(__file__), Path(cloudsc_py.f.__code__.co_filename))
-#: The sources that define how an SDFG is written to and read from ``.sdfgz``. Two checkouts of one dace version can
-#: disagree on that format (a symbol table moved into the symbol repository), and an entry one wrote must then miss
-#: in the other rather than load with its symbols silently dropped.
-CACHE_FORMAT_FILES = tuple(
-    Path(dace.__file__).parent / relative
-    for relative in ("serialize.py", "sdfg/sdfg.py", "sdfg/state.py", "sdfg/symbol_repo.py", "properties.py")
-)
 
 
 def cloudsc_cache_dir() -> Path | None:
@@ -269,11 +263,12 @@ def cloudsc_cache_dir() -> Path | None:
 
 
 def cloudsc_cache_key(simplify: bool) -> str:
-    """Digest of everything that decides the parsed SDFG: the source files, the ``simplify`` flag, the dace version
-    (``to_sdfg`` semantics move with it) and the sources of the ``.sdfgz`` format (:data:`CACHE_FORMAT_FILES`)."""
+    """Digest of everything that decides the parsed SDFG: the program, the ``simplify`` flag and every Python source of
+    dace. The frontend, simplification and the ``.sdfgz`` format all shape an entry, and one made by older sources
+    would let a test pass without running the current ones."""
     hasher = hashlib.sha256()
     hasher.update(f"dace={dace.__version__};simplify={simplify}".encode())
-    for path in CACHE_SOURCE_FILES + CACHE_FORMAT_FILES:
+    for path in [*CACHE_SOURCE_FILES, *sorted(Path(dace.__file__).parent.rglob("*.py"))]:
         try:
             hasher.update(path.read_bytes())
         except OSError:
@@ -287,7 +282,7 @@ def build_cloudsc_sdfg(simplify: bool = False) -> dace.SDFG:
     """Build a runnable SDFG from the inlined CloudSC program, persistently cached.
 
     The ``to_sdfg`` parse is minutes, and its result is a pure function of the program source, the
-    ``simplify`` flag and the dace version -- so it is cached across runs under
+    ``simplify`` flag and the dace sources -- so it is cached across runs under
     :func:`cloudsc_cache_dir`, keyed by :func:`cloudsc_cache_key`. The cache is advisory: an entry is
     written only after the freshly built SDFG validates, loaded STRICTLY (any element the reader
     cannot rebuild raises rather than being silently dropped), and validated again on load. A miss, a
@@ -535,7 +530,7 @@ def run_and_compare(
     compared; scalar and symbol inputs are not.
 
     For a correctness check the default ``ieee_build`` compiles both SDFGs with
-    :data:`IEEE_CPU_ARGS` (``-O0``, no fast-math, no FP contraction), under which
+    :data:`IEEE_CPU_ARGS` (no fast-math, no FP contraction), under which
     a value-preserving transform reproduces the reference *bit-for-bit*, so the
     default ``1e-15`` tolerance holds. To instead measure a release build, pass
     ``ieee_build=False`` (leaving the configured ``-O3 -ffast-math`` flags) with

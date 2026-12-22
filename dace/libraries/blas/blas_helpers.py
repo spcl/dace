@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import warnings
 from copy import deepcopy as dc
 from numbers import Real
@@ -517,12 +518,68 @@ def data_out_edges(node: nodes.LibraryNode, state: "dace.SDFGState") -> list:
     return [edge for edge in state.out_edges(node) if not edge.data.is_empty()]
 
 
+def on_device(desc: "dace.data.Data") -> bool:
+    return desc.storage == dtypes.StorageType.GPU_Global
+
+
+def wired_scales(node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace.SDFG") -> dict[str, "dace.data.Data"]:
+    """The container descriptor of each scale wired to ``node``, by connector."""
+    return {
+        connector: sdfg.arrays[sdutil.in_edge_with_name(node, state, connector).data.data]
+        for connector in SCALE_CONNECTORS
+        if connector in node.in_connectors
+    }
+
+
 def add_scale_scalars(nsdfg: "dace.SDFG", node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace.SDFG") -> None:
-    """Declares each scale wired to ``node`` as a scalar of the nested SDFG ``nsdfg``."""
-    for connector in SCALE_CONNECTORS:
-        if connector in node.in_connectors:
-            desc = sdfg.arrays[sdutil.in_edge_with_name(node, state, connector).data.data]
+    """Declares each scale wired to ``node`` in ``nsdfg``, in the memory it lives in: a device scale as a one-element
+    device array, which a kernel reads and a vendor call takes by pointer, a host scale as a scalar, passed by value."""
+    for connector, desc in wired_scales(node, state, sdfg).items():
+        if on_device(desc):
+            nsdfg.add_array(connector, [1], desc.dtype, desc.storage)
+        else:
             nsdfg.add_scalar(connector, desc.dtype)
+
+
+def host_scale(nsdfg: "dace.SDFG", connector: str) -> str:
+    """A host scalar of ``nsdfg`` holding the device scale ``connector``, copied before the first state."""
+    name, _ = nsdfg.add_scalar(f"{connector}_host", nsdfg.arrays[connector].dtype, transient=True, find_new_name=True)
+    copy = nsdfg.add_state_before(nsdfg.start_block, f"{connector}_read", is_start_block=True)
+    copy.add_nedge(copy.add_read(connector), copy.add_write(name), dace.Memlet(f"{connector}[0]"))
+    return name
+
+
+def device_scales(scales: dict[str, "dace.data.Data"], **values: Any) -> bool:
+    """Whether a vendor call takes its scales by device pointer, since its handle holds one pointer mode for all of
+    them: at least one is wired from the device, and every other one is a 0 or 1 the handle holds there. Any other
+    call takes host pointers, a device scale copied to the host first.
+
+    :param scales: The wired scales (:func:`wired_scales`).
+    :param values: The node's property of each scale the call takes, by name (``alpha``, ``beta``).
+    """
+    wired = False
+    for name, value in values.items():
+        desc = scales.get(f"_{name}")
+        if desc is None:
+            if symbolic.issymbolic(value) or value not in (0, 1):
+                return False
+        elif not on_device(desc) or not symbolic.equal_valued(1, value):
+            return False
+        else:
+            wired = True
+    return wired
+
+
+def constant_pointer(dtype: dtypes.typeclass, value: Any) -> str:
+    """The device address of the constant 0 or 1 the BLAS handle holds."""
+    kind = {
+        dtypes.float16: "Half",
+        dtypes.float32: "Float",
+        dtypes.float64: "Double",
+        dtypes.complex64: "Complex64",
+        dtypes.complex128: "Complex128",
+    }[dtype]
+    return f"__state->cublas_handle.Constants().{kind}{'Zero' if value == 0 else 'Pone'}()"
 
 
 def scalar_arguments(dtype: dtypes.typeclass, **values: Any) -> tuple[str, dict[str, str]]:
@@ -587,13 +644,15 @@ def in_place_call(
     target: str,
     code: str,
     overwrites: bool = False,
+    device_scales: bool = False,
 ) -> "dace.SDFG":
     """A nested SDFG for a BLAS routine that updates an operand in place: copies connector ``source`` to ``target``,
     then runs ``code``, which reads the other inputs and updates ``target``, each by its connector's name with one
     more leading underscore (``__A`` for ``_A``): a tasklet connector named as the array would shadow it.
 
     The copy is skipped when ``source`` and ``target`` already share memory, or when the routine ``overwrites``
-    ``target`` without reading it (``beta == 0``).
+    ``target`` without reading it (``beta == 0``). A wired scale reaches ``code`` as ``<name>_value``: its value
+    read on the host, or with ``device_scales`` the device pointer to it.
     """
     nsdfg = connector_sdfg(node, state, sdfg)
     # The source stays a tasklet input even when unused, so the outer graph keeps its read
@@ -614,7 +673,9 @@ def in_place_call(
         reads[f"_{target}_before"] = target
     # Pointers even for one element, whose memlet would bind a value
     pointers = {
-        connector: nsdfg.arrays[name].dtype if name in SCALE_CONNECTORS else dtypes.pointer(nsdfg.arrays[name].dtype)
+        connector: nsdfg.arrays[name].dtype
+        if name in SCALE_CONNECTORS and not device_scales
+        else dtypes.pointer(nsdfg.arrays[name].dtype)
         for connector, name in reads.items()
     }
     written = {f"_{target}": dtypes.pointer(nsdfg.arrays[target].dtype)}
@@ -626,6 +687,13 @@ def in_place_call(
     call_state.add_edge(
         tasklet, f"_{target}", call_state.add_write(target), None, dace.Memlet.from_array(target, nsdfg.arrays[target])
     )
+    if not device_scales:
+        for name in SCALE_CONNECTORS:
+            if name in nsdfg.arrays and on_device(nsdfg.arrays[name]):
+                copy = host_scale(nsdfg, name)
+                (read,) = [n for n in call_state.data_nodes() if n.data == name]
+                read.data = copy
+                call_state.out_edges(read)[0].data = dace.Memlet.from_array(copy, nsdfg.arrays[copy])
     return nsdfg
 
 
@@ -714,11 +782,38 @@ def cublas_dtype(dtype: dtypes.typeclass) -> CublasDtype | None:
     return CublasDtype(letter, cast)
 
 
-def cublas_scalar_pointers(call: CublasDtype, dtype: dtypes.typeclass, **values) -> tuple[str, dict[str, str]]:
-    """Declares each of ``values`` as a host scalar of ``dtype``; returns the declarations and, per name, the pointer
-    argument passing it to the vendor routine, which takes every scalar by address."""
-    declarations, _ = scalar_arguments(dtype, **values)
-    return declarations, {name: call.pointer(f"&__{name}") for name in values}
+class CublasScales(NamedTuple):
+    """The scale arguments of one vendor call."""
+
+    #: Host declarations preceding the call
+    declarations: str
+    #: The pointer argument of each scale, by name
+    args: dict[str, str]
+    #: Whether the pointers are device pointers
+    device: bool
+
+
+def cublas_scales(
+    node: nodes.LibraryNode,
+    state: "dace.SDFGState",
+    sdfg: "dace.SDFG",
+    call: CublasDtype,
+    dtype: dtypes.typeclass,
+    **values: Any,
+) -> CublasScales:
+    """The arguments passing the node's scales to the vendor routine, which takes every scalar by address.
+
+    :param values: The node's property of each scale the routine takes, by name (``alpha``, ``beta``).
+    """
+    texts = scales(node, **values)
+    if not device_scales(wired_scales(node, state, sdfg), **values):
+        declarations, _ = scalar_arguments(dtype, **texts)
+        return CublasScales(declarations, {name: call.pointer(f"&__{name}") for name in values}, False)
+    args = {
+        name: call.pointer(texts[name]) if f"_{name}" in node.in_connectors else constant_pointer(dtype, value)
+        for name, value in values.items()
+    }
+    return CublasScales("", args, True)
 
 
 def require_layout(node, *matrices: Operand) -> MatrixLayout:
@@ -748,20 +843,14 @@ def vendor_unsupported(
     return None
 
 
-def cublas_call_code(environment: type, node, scalars: str, routine_call: str) -> str:
-    """The tasklet body running ``routine_call``: handle setup, then the call with its scalars read from the host.
+def cublas_call_code(environment: type, node, scales: CublasScales, routine_call: str) -> str:
+    """The tasklet body running ``routine_call``: handle setup, then the call in the pointer mode of ``scales``.
 
     The handle is created in device pointer mode (``dace_cublas.h``), so a call passing a host address would have the
     GPU dereference it.
     """
-    check = "dace::blas::CheckCublasError"
-    return (
-        environment.handle_setup_code(node)
-        + f"{check}(cublasSetPointerMode({CUBLAS_HANDLE}, CUBLAS_POINTER_MODE_HOST));\n"
-        + scalars
-        + f"{check}({routine_call});\n"
-        + f"{check}(cublasSetPointerMode({CUBLAS_HANDLE}, CUBLAS_POINTER_MODE_DEVICE));\n"
-    )
+    body = f"{scales.declarations}dace::blas::CheckCublasError({routine_call});"
+    return environment.handle_setup_code(node) + (f"{body}\n" if scales.device else cublas_host_scalar_mode(body))
 
 
 def cublas_host_scalar_mode(body: str) -> str:

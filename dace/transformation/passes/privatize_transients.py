@@ -338,3 +338,58 @@ def apply_privatization(sdfg: SDFG, plan: Privatization) -> None:
         plan.outer_edges,
         lambda: dealias.reduce_connector(inner, plan.connector, private, offset=offset, squeeze=sorted(plan.map_dims)),
     )
+
+
+def privatize_interior_transients(owner: SDFG, state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Give every transient the inside of ``entry``'s scope shares with another scope a descriptor of its own, so
+    a parallel schedule allocates it per iteration; ``False`` (and nothing renamed) if one of them is read there
+    before the scope writes it, or elsewhere at an access nothing writes.
+
+    Code generation allocates a transient at the scope common to all of its access nodes. Under a sequential
+    parent, map fusion's per-element scalars may share one name across two maps of the same body, and are then
+    declared once outside both: harmless while each map runs on one thread, a data race once one is shared out
+    (``cloudsc_monolith``'s peeled level, ``__map_fusion_zmfdn_0``). A copy that every use in the scope writes
+    before reading carries no value in from the other scope, and one that every other use writes too carries none
+    out, so renaming it there is exact.
+    """
+    interior = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
+    names: dict[str, list[nodes.AccessNode]] = {}
+    for node in interior:
+        if isinstance(node, nodes.AccessNode) and owner.arrays[node.data].transient:
+            names.setdefault(node.data, []).append(node)
+    inside = {id(node) for node in interior}
+    shared = []
+    for name, local in names.items():
+        others = [(st, n) for st in owner.states() for n in st.data_nodes() if n.data == name and id(n) not in inside]
+        if not others:
+            continue
+        # An access elsewhere that nothing writes may read what this scope left
+        if any(all(e.data.is_empty() for e in st.in_edges(n)) for st, n in others):
+            return False
+        written = [n for n in local if any(not e.data.is_empty() for e in state.in_edges(n))]
+        if isinstance(owner.arrays[name], data.View) or len(written) != len(local):
+            return False
+        # A memlet names its container on every edge of its path (a copy ``s -> map entry -> t`` is named ``t``
+        # through the entry), so the whole tree is renamed; one ending at an access of the container outside the
+        # scope would then name the wrong container.
+        path_edges = [
+            tree.edge
+            for node in local
+            for edge in state.all_edges(node)
+            for tree in state.memlet_tree(edge).root().traverse_children(include_self=True)
+            if tree.edge.data.data == name
+        ]
+        if any(
+            isinstance(end, nodes.AccessNode) and end.data == name and id(end) not in inside
+            for e in path_edges
+            for end in (e.src, e.dst)
+        ):
+            return False
+        shared.append((name, local, path_edges))
+    for name, local, path_edges in shared:
+        fresh = owner.add_datadesc(name, copy.deepcopy(owner.arrays[name]), find_new_name=True)
+        for node in local:
+            node.data = fresh
+        for edge in path_edges:
+            edge.data.data = fresh
+    return True

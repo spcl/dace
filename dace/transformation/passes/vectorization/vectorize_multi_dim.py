@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``VectorizeMultiDim`` -- device-parameterized orchestrator for K-dim masked tile-op vectorization.
 
 Threads locked knob config through prep/emit passes, runs ``expand_library_nodes()`` to lower tile
@@ -102,6 +103,7 @@ from dace.transformation.passes.vectorization.fuse_multiply_add import FuseMulti
 from dace.transformation.passes.vectorization.generate_tile_iteration_mask import (
     GenerateTileIterationMask,
 )
+from dace.transformation.passes.vectorization.inline_held_index_loads import InlineHeldIndexLoads
 from dace.transformation.passes.vectorization.insert_tile_load_store import (
     InsertTileLoadStore,
     PruneUnreadConstantBridges,
@@ -957,6 +959,8 @@ class VectorizeMultiDim(ppl.Pipeline):
         passes.append(StageGlobalArrayThroughScalars())
         # The frontend may hide the iter-var behind a computed-index symbol; propagate it back in.
         passes += [SymbolPropagation(), PropagateIndexSubsets()]
+        # A gather or scatter index is read off its assignment: name the array there, before its load is staged.
+        passes.append(InlineHeldIndexLoads())
         passes += [
             # GPU: tile only innermost maps inside a kernel so half2 intrinsics never reach host code.
             # ``assume_even`` must match the remainder split, or a strided map wraps a scalar body.
