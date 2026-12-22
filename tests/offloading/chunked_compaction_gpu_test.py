@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A lifted stream compaction runs on the GPU as per-block counts and ordered per-block writes: one thread walks one
 block, so no buffer is as long as the iteration space."""
 
@@ -28,7 +29,7 @@ def test_the_gpu_form_has_block_kernels_and_no_mask_or_rank_buffer():
     assert not any(name.startswith((MASK_PREFIX, IDX_PREFIX)) for _, name, _ in sdfg.arrays_recursive())
     assert any(name.startswith("compaction_counts") for name in sdfg.arrays)
     # A count and a write map per compaction, of which there is one per index width
-    blocks = [e for e in outer_maps(sdfg) if e.map.params == ["block"]]
+    blocks = [e for e in outer_maps(sdfg) if e.map.params == ["compaction_block"]]
     assert blocks and all(e.map.schedule == dace.ScheduleType.GPU_Device for e in blocks)
 
 
