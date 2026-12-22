@@ -106,8 +106,7 @@ class ExpandTileBlock(ExpandTransformation):
         writes_registers = bool(written) and all(isinstance(desc, data.Scalar) for desc in written)
         if threads == 1 and not writes_registers:
             tasklet.code = CodeBlock(f"if ({THREAD_INDEX} == 0) {{\n{tasklet.code.as_string}\n}}", dtypes.Language.CPP)
-        for edge in edges:
-            share_tile(parent_sdfg.arrays[edge.data.data])
+        share_tiles(node, parent_state)
 
         nsdfg = dace.SDFG(f"{TILE_THREADS_MAP}{node.label}")
         defined = parent_state.symbols_defined_at(node)
@@ -266,12 +265,16 @@ def renamed_connectors(tasklet: nodes.Tasklet) -> nodes.Tasklet:
     )
 
 
-def share_tile(desc: data.Data) -> None:
-    """Move a register tile to shared memory, where the threads that each compute some of its lanes all see it."""
-    if (
-        isinstance(desc, data.Array)
-        and not isinstance(desc, data.View)
-        and desc.transient
-        and desc.storage in (dtypes.StorageType.Register, dtypes.StorageType.Default)
-    ):
-        desc.storage = dtypes.StorageType.GPU_Shared
+def share_tiles(node: nodes.LibraryNode, state: dace.SDFGState) -> None:
+    """Move the register tiles ``node`` touches to shared memory, where the threads that each compute some of their
+    lanes all see them. The tile synchronization does so before it looks for write conflicts; a node expanded without
+    it does so itself."""
+    for edge in state.all_edges(node):
+        desc = None if edge.data.is_empty() else state.sdfg.arrays[edge.data.data]
+        if (
+            isinstance(desc, data.Array)
+            and not isinstance(desc, data.View)
+            and desc.transient
+            and desc.storage in (dtypes.StorageType.Register, dtypes.StorageType.Default)
+        ):
+            desc.storage = dtypes.StorageType.GPU_Shared

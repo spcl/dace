@@ -256,13 +256,13 @@ def added_then_read(A: dace.float64[L, 64], O: dace.float64[L, 64]):
         dace.tile.store(O[r, :], dace.tile.sqrt(acc))
 
 
-def added_then_read_in_shared_memory(name: str, copied: bool) -> dace.SDFG:
-    """``acc += exp(A[r, :])`` into block-shared memory, then ``O[r, :] = sqrt(acc)`` in the same kernel; ``copied``
+def added_then_read_kernel(name: str, storage: dace.StorageType, copied: bool) -> dace.SDFG:
+    """``acc += exp(A[r, :])`` into a tile of ``storage``, then ``O[r, :] = sqrt(acc)`` in the same kernel; ``copied``
     reads ``acc`` through a block-wide copy."""
     sdfg = added_then_read.to_sdfg()
-    sdfg.name = name
+    sdfg.name = f"{name}_{storage.name.lower()}_{copied}"
     body = next(nested for nested in sdfg.all_sdfgs_recursive() if "acc" in nested.arrays)
-    body.arrays["acc"].storage = dace.StorageType.GPU_Shared
+    body.arrays["acc"].storage = storage
     if copied:
         state, read = next(
             (state, edge)
@@ -281,27 +281,39 @@ def added_then_read_in_shared_memory(name: str, copied: bool) -> dace.SDFG:
     return sdfg
 
 
-# Reproducer: 'SharedMemoryCollective ... declares thread-block sizes [(1, 1, 1), (128, 1, 1)]' with ``copied``
-@pytest.mark.parametrize("copied", [False, True])
-def test_a_shared_write_conflict_is_settled_by_a_barrier_before_its_target_is_read(copied: bool):
+#: A register tile of a block moves to shared memory, so a write conflict into it is one between threads too
+TARGETS = pytest.mark.parametrize(
+    "storage, copied",
+    [
+        (dace.StorageType.GPU_Shared, False),
+        (dace.StorageType.GPU_Shared, True),
+        (dace.StorageType.Register, False),
+    ],
+)
+
+
+# Reproducer: 'SharedMemoryCollective ... declares thread-block sizes [(1, 1, 1), (128, 1, 1)]' with ``copied``, and
+# every thread adding to one shared tile without an atomic with ``Register``
+@TARGETS
+def test_one_thread_adds_to_a_tile_and_a_barrier_settles_it_before_it_is_read(storage: dace.StorageType, copied: bool):
     """One thread adds, every thread of the block reads: the barrier must not depend on how the addition is emitted."""
     with new_code_generators():
         code = "\n".join(
-            obj.clean_code
-            for obj in added_then_read_in_shared_memory(f"added_then_read_{copied}", copied).generate_code()
+            obj.clean_code for obj in added_then_read_kernel("added_then_read", storage, copied).generate_code()
         )
     added = code.index("reduce_atomic(acc ")
-    read = code.index("acc[0]" if not copied else "acc_copy", added)
+    read = code.index("acc_copy" if copied else "acc[0]", added)
+    assert "for (int __wcr_first = __wcr_t; __wcr_first < 1;" in code[:added]
     assert "// tile_sync" in code[added:read] and "__syncthreads();" in code[added:read]
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("copied", [False, True])
-def test_a_shared_write_conflict_is_read_by_every_thread_on_a_gpu(copied: bool):
+@TARGETS
+def test_every_thread_reads_what_one_thread_added_on_a_gpu(storage: dace.StorageType, copied: bool):
     a = np.random.default_rng(3).random((300, 64))
     o = np.zeros_like(a)
     with new_code_generators():
-        added_then_read_in_shared_memory(f"added_then_read_gpu_{copied}", copied)(A=a, O=o, L=len(a))
+        added_then_read_kernel("added_then_read_gpu", storage, copied)(A=a, O=o, L=len(a))
     np.testing.assert_allclose(o, np.sqrt(1.0 + np.exp(a)), rtol=1e-12)
 
 
@@ -337,7 +349,11 @@ if __name__ == "__main__":
     test_block_reductions_and_scans_use_cub_on_a_gpu()
     test_opposite_infinities_survive_block_reductions_and_scans_on_a_gpu()
     test_a_write_conflict_from_a_tile_lands_once_per_block_on_a_gpu()
-    for through_copy in (False, True):
-        test_a_shared_write_conflict_is_settled_by_a_barrier_before_its_target_is_read(through_copy)
-        test_a_shared_write_conflict_is_read_by_every_thread_on_a_gpu(through_copy)
+    for target, through_copy in (
+        (dace.StorageType.GPU_Shared, False),
+        (dace.StorageType.GPU_Shared, True),
+        (dace.StorageType.Register, False),
+    ):
+        test_one_thread_adds_to_a_tile_and_a_barrier_settles_it_before_it_is_read(target, through_copy)
+        test_every_thread_reads_what_one_thread_added_on_a_gpu(target, through_copy)
     test_a_block_reduction_under_a_sequential_map_on_a_gpu()

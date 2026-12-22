@@ -18,7 +18,8 @@ so the first node of a kernel to expand places the barriers of all of them; a ke
 left alone, and a barrier already in a kernel settles the tokens like a new one.
 
 Every thread of the block runs the code between the tile nodes, so a write-conflict resolution there into data the
-threads share would land once per thread. Before the walk, such a scope -- a tasklet, or the map over the lanes that
+threads share would land once per thread. Before the walk, the register tiles of the block-level nodes move to shared
+memory, their storage from here on, and such a scope -- a tasklet, or the map over the lanes that
 ``S[...] += tile`` makes -- moves into a one-thread ``GPU_ThreadBlock`` map: its conflicts stay a loop of atomics.
 """
 
@@ -33,7 +34,7 @@ from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.helper import EXPERIMENTAL_GPU_SCHEDULES
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.libraries.tileops.dispatch import TileGroup
-from dace.libraries.tileops.expansions import TILE_THREADS_MAP, BlockLayout, block_layout
+from dace.libraries.tileops.expansions import TILE_THREADS_MAP, BlockLayout, block_layout, share_tiles
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.memlet import Memlet
 from dace.sdfg import nodes
@@ -139,7 +140,7 @@ class InsertTileSync(ppl.Pass):
     CATEGORY: str = "GPU"
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Nodes | ppl.Modifies.Edges
+        return ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Descriptors
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return modified & ppl.Modifies.Nodes
@@ -149,11 +150,15 @@ class InsertTileSync(ppl.Pass):
         for state in (state for sd in sdfg.all_sdfgs_recursive() for state in sd.states()):
             for node in state.nodes():
                 if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Device:
-                    inner_nodes = [inner for inner, _ in kernel_nodes(state, node)]
-                    groups = {inner.group for inner in inner_nodes if is_block_tile_node(inner)}
+                    inner = list(kernel_nodes(state, node))
+                    block_nodes = [(tile_node, parent) for tile_node, parent in inner if is_block_tile_node(tile_node)]
+                    groups = {tile_node.group for tile_node, parent in block_nodes}
                     # A kernel with an expanded tile node was synchronized before that node expanded
-                    if groups and not any(is_tile_expansion(inner) for inner in inner_nodes):
-                        threads = max(inner.group_threads() for inner in inner_nodes if is_block_tile_node(inner))
+                    if groups and not any(is_tile_expansion(inner_node) for inner_node, parent in inner):
+                        # The tiles get their final storage first: which writes conflict depends on it
+                        for tile_node, parent in block_nodes:
+                            share_tiles(tile_node, parent)
+                        threads = max(tile_node.group_threads() for tile_node, parent in block_nodes)
                         for wcr_state, scope in list(shared_wcr_scopes(state, node, shared_data(state.sdfg))):
                             run_on_one_thread(wcr_state, scope, threads)
                         # Tiles that only warps share need only their warp to wait
