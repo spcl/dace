@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ``CopyLibraryNode`` and its pure, CPU, CUDA, cross-storage, register, and shared-memory expansions."""
 
 import contextlib
@@ -3742,8 +3743,53 @@ def test_memory_engine_store_writes_nothing_out_of_bounds(kernel, dtype, extents
     cp.testing.assert_array_equal(reference, padded)
 
 
+def block_copy_in_kernel_sdfg(name: str) -> dace.SDFG:
+    """``map i (GPU_Device) { B[i, 0:1000] = A[i, 0:1000] }`` through a CopyLibraryNode left to ``Auto``."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [8, 1000], dace.float64, dace.StorageType.GPU_Global)
+    sdfg.add_array("B", [8, 1000], dace.float64, dace.StorageType.GPU_Global)
+    state = sdfg.add_state("s")
+    me, mx = state.add_map("kernel", dict(i="0:8"), schedule=dace.dtypes.ScheduleType.GPU_Device)
+    copy = CopyLibraryNode(name="copy_row")
+    state.add_memlet_path(
+        state.add_read("A"), me, copy, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME, memlet=dace.Memlet("A[i, 0:1000]")
+    )
+    state.add_memlet_path(
+        copy,
+        mx,
+        state.add_write("B"),
+        src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME,
+        memlet=dace.Memlet("B[i, 0:1000]"),
+    )
+    return sdfg
+
+
+def test_a_copy_into_shared_data_inside_a_kernel_runs_on_the_block():
+    """One CTA per kernel iteration: the block's lanes split the row, not one thread walking all of it."""
+    sdfg = block_copy_in_kernel_sdfg("copy_block_in_kernel_schedule")
+    sdfg.expand_library_nodes()
+    sdfg.validate()
+    lanes = [
+        n.map
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dace.dtypes.ScheduleType.GPU_ThreadBlock
+    ]
+    assert len(lanes) == 1 and lanes[0].gpu_force_syncthreads
+
+
+@pytest.mark.gpu
+def test_a_copy_on_the_block_inside_a_kernel_moves_every_row():
+    import cupy  # Only present on GPU runners.
+
+    sdfg = block_copy_in_kernel_sdfg("copy_block_in_kernel_run")
+    a = cupy.arange(8000, dtype=cupy.float64).reshape(8, 1000)
+    b = cupy.zeros((8, 1000), dtype=cupy.float64)
+    sdfg(A=a, B=b)
+    np.testing.assert_array_equal(cupy.asnumpy(b), cupy.asnumpy(a))
+
+
 if __name__ == "__main__":
-    test_copy_pure_cpu()
+    test_copy_cpu_pure()
     test_copy_pure_map_runs_over_the_destinations_own_bounds()
     test_copy_cpu_memcpy()
     test_copy_fortran_packed_same_rank()
@@ -3768,7 +3814,7 @@ if __name__ == "__main__":
     test_copy_node_storage_from_edges()
     test_copy_node_storage_defaults_when_unattached()
     test_copy_cross_storage_validation_rejects_without_flag()
-    test_copy_dtype_mismatch_rejected()
+    test_copy_across_dtypes_casts_rather_than_memcpying()
     test_cpu_memcpy_rejects_non_contiguous_subset()
     test_strided_expansions_accept_non_contiguous()
     test_copy_padded_unit_dim_same_storage_cpu()
@@ -3789,7 +3835,7 @@ if __name__ == "__main__":
     test_auto_dispatch_shared_shared_outside_tblock_routes_to_collective()
     test_auto_dispatch_global_shared_inside_tblock_routes_to_mapped_tasklet()
     test_auto_dispatch_global_shared_inside_tblock_single_element_routes_to_tasklet()
-    test_shared_memory_collective_single_element_emits_syncthreads()
+    test_shared_memory_collective_single_element_still_synchronizes()
     for dst_storage in _SINGLE_ELT_STORAGES:
         for src_storage in _SINGLE_ELT_STORAGES:
             test_auto_dispatch_single_element_never_mapped_tasklet(src_storage, dst_storage)
@@ -3797,7 +3843,7 @@ if __name__ == "__main__":
     test_shared_memory_copy_rejects_cpu()
     test_shared_memory_copy_rejects_inside_tblock_map()
     test_copy_pure_cpu_2d()
-    test_legacy_silently_miscompiles_rank_mismatch_fortran_collapse()
+    test_legacy_matches_libnode_on_rank_mismatch_fortran_collapse()
     test_single_element_in_kernel_register_to_gpu_global_routes_to_tasklet()
     test_register_location_detection()
     test_cuda2d_pitch_params_branches()
@@ -3828,7 +3874,7 @@ if __name__ == "__main__":
     test_in_kernel_cross_boundary_copy_is_refused_by_selection()
     test_in_kernel_device_to_device_copy_still_maps()
     test_a_host_level_cross_boundary_copy_never_falls_back_to_a_mapped_tasklet()
-    test_copy_pure_gpu()
+    test_copy_gpu_pure()
     test_copy_cuda_d2d()
     test_copy_cuda_1d_single_element()
     test_copy_cuda_host_to_device()
@@ -3878,48 +3924,51 @@ if __name__ == "__main__":
     test_shared_collective_refuses_conflicting_thread_block_sizes()
     test_shared_collective_in_a_thread_block_kernel_moves_the_whole_tile()
     test_shared_collective_lane_axis_follows_the_global_side_both_directions()
-
-
-def block_copy_in_kernel_sdfg(name: str) -> dace.SDFG:
-    """``map i (GPU_Device) { B[i, 0:1000] = A[i, 0:1000] }`` through a CopyLibraryNode left to ``Auto``."""
-    sdfg = dace.SDFG(name)
-    sdfg.add_array("A", [8, 1000], dace.float64, dace.StorageType.GPU_Global)
-    sdfg.add_array("B", [8, 1000], dace.float64, dace.StorageType.GPU_Global)
-    state = sdfg.add_state("s")
-    me, mx = state.add_map("kernel", dict(i="0:8"), schedule=dace.dtypes.ScheduleType.GPU_Device)
-    copy = CopyLibraryNode(name="copy_row")
-    state.add_memlet_path(
-        state.add_read("A"), me, copy, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME, memlet=dace.Memlet("A[i, 0:1000]")
+    test_copy_pure_moves_a_single_element()
+    test_copy_cpu_memcpy_non_trivially_copyable()
+    test_a_device_copy_between_c_and_fortran_layouts_is_not_one_flat_memcpy()
+    test_a_sequential_device_copy_keeps_an_implementation_it_has()
+    test_is_gpu_copy_libnode_detects_gpu_storage()
+    test_is_gpu_copy_libnode_false_for_cpu_only()
+    for src_dtype, dst_dtype, single in (
+        (dace.float64, dace.float32, False),
+        (dace.float64, dace.float32, True),
+        (dace.int32, dace.float64, False),
+    ):
+        test_gpu_to_gpu_cast_is_a_kernel_not_a_memcpy(src_dtype, dst_dtype, single)
+    test_shared_memory_collective_outside_a_kernel_is_refused()
+    test_copy_expansion_declares_extent_symbols_with_their_type()
+    for src_storage in _SINGLE_ELT_STORAGES:
+        for dst_storage in _SINGLE_ELT_STORAGES:
+            if (src_storage, dst_storage) not in _TMA_STORAGE_PAIRS:
+                test_memory_engine_copy_rejects_no_shared(src_storage, dst_storage)
+    for src_storage, dst_storage in _TMA_STORAGE_PAIRS:
+        test_memory_engine_copy_rejects_outside_kernel(src_storage, dst_storage)
+    test_memory_engine_copy_rejects_inside_tblock_map()
+    for implementation in ("legacy", "experimental"):
+        for kernel in _TMA_KERNELS:
+            test_memory_engine_copy_codegen(kernel, implementation)
+        test_memory_engine_copy_shared_stays_static(implementation)
+    test_memory_engine_copy_rejects_non_static_shared(
+        dace.StorageType.GPU_Shared(dynamic=True), "dynamic shared memory"
     )
-    state.add_memlet_path(
-        copy,
-        mx,
-        state.add_write("B"),
-        src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME,
-        memlet=dace.Memlet("B[i, 0:1000]"),
-    )
-    return sdfg
-
-
-def test_a_copy_into_shared_data_inside_a_kernel_runs_on_the_block():
-    """One CTA per kernel iteration: the block's lanes split the row, not one thread walking all of it."""
-    sdfg = block_copy_in_kernel_sdfg("copy_block_in_kernel_schedule")
-    sdfg.expand_library_nodes()
-    sdfg.validate()
-    lanes = [
-        n.map
-        for n, _ in sdfg.all_nodes_recursive()
-        if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dace.dtypes.ScheduleType.GPU_ThreadBlock
-    ]
-    assert len(lanes) == 1 and lanes[0].gpu_force_syncthreads
-
-
-@pytest.mark.gpu
-def test_a_copy_on_the_block_inside_a_kernel_moves_every_row():
-    import cupy  # Only present on GPU runners.
-
-    sdfg = block_copy_in_kernel_sdfg("copy_block_in_kernel_run")
-    a = cupy.arange(8000, dtype=cupy.float64).reshape(8, 1000)
-    b = cupy.zeros((8, 1000), dtype=cupy.float64)
-    sdfg(A=a, B=b)
-    np.testing.assert_array_equal(cupy.asnumpy(b), cupy.asnumpy(a))
+    test_memory_engine_copy_rejects_non_static_shared(dace.StorageType.GPU_Shared, "symbolic size")
+    test_memory_engine_copy_rejects_misaligned_pitch()
+    for kernel in _TMA_KERNELS:
+        for extents in _TMA_EXTENTS:
+            test_memory_engine_copy_extents_expand(kernel, extents)
+    for kernel in _TMA_PAIR_KERNELS:
+        for extents in _TMA_PAIR_EXTENTS:
+            test_memory_engine_pair_copy_expand(kernel, extents)
+    for kernel in _TMA_BOUNDED_STORES:
+        test_memory_engine_padded_store_expands(kernel)
+    test_a_copy_into_shared_data_inside_a_kernel_runs_on_the_block()
+    # GPU: test_a_device_copy_between_c_and_fortran_layouts_keeps_the_values()
+    # GPU: test_host_device_cast_round_trip(strided)
+    # GPU: test_shared_collective_words_and_rank4_move_exactly_the_right_elements(...)
+    # GPU: test_shared_collective_row_offsets_past_int32(aligned_words)
+    # GPU: test_memory_engine_copy_extents(kernel, dtype, extents)
+    # GPU: test_memory_engine_copy(kernel, dtype)
+    # GPU: test_memory_engine_copy_at_shared_offset(kernel, dtype, extents)
+    # GPU: test_memory_engine_store_writes_nothing_out_of_bounds(kernel, dtype, extents)
+    # GPU: test_a_copy_on_the_block_inside_a_kernel_moves_every_row()

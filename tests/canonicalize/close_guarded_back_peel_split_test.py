@@ -122,7 +122,7 @@ def test_back_peel_split_is_bit_exact_against_the_sequential_reference():
 
 
 if __name__ == "__main__":
-    test_split_range_relations_are_discharged_under_the_large_trip_assumption()
+    test_the_near_end_split_clamps_its_unproven_side_and_emits_no_runtime_guard()
     test_back_peel_split_drops_the_pinned_sequential_fallback()
     test_back_peel_split_is_bit_exact_against_the_sequential_reference()
     print("OK")

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans`.
 
 Covers the TSVC conditional-append kernels ``s341`` / ``s342`` / ``s343``, two synthetic
@@ -1503,7 +1504,7 @@ if __name__ == "__main__":
     test_a_difference_over_the_mask_point_subset_axis_cancels()
     test_a_write_mixing_cursor_and_iterator_is_not_lifted()
     test_a_source_named_copy_mixing_cursor_and_iterator_is_not_lifted()
-    test_a_cursor_bump_under_a_nested_guard_is_not_lifted()
+    test_a_cursor_bump_under_a_nested_guard_lifts_with_both_guards_in_its_mask()
     test_a_guard_on_the_compacted_iterator_names_the_renamed_iterator_in_its_mask()
     test_a_range_past_its_end_compacts_nothing()
     test_a_per_row_bound_is_no_rectangular_mask()
