@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ``MarkSIMDMaps`` and the OpenMP ``simd`` clause it drives."""
 
 import re
@@ -371,12 +372,12 @@ def test_custom_reduction_withholds_the_clause():
     assert " simd" not in sdfg.generate_code()[0].clean_code
 
 
-@pytest.mark.parametrize("target", ("hist[i]", "hist[0]"))
-def test_sequential_wcr_takes_the_clause_only_as_a_reduction(target):
-    """A Sequential map lowers WCR to a non-atomic read-modify-write in the loop body. A scatter can alias across
-    lanes and gets no clause; an accumulation into a fixed element is held in a register and is the loop's
-    ``reduction``."""
-    sdfg = dace.SDFG(f"seq_wcr_{target.replace('[', '_').replace(']', '')}")
+@pytest.mark.parametrize("target", ("hist[i // 2]", "hist[i]", "hist[0]"))
+def test_sequential_wcr_takes_the_clause_only_as_a_reduction_or_per_lane(target):
+    """A Sequential map lowers WCR to a non-atomic read-modify-write in the loop body. A scatter that can alias across
+    lanes gets no clause; one element per lane needs no reduction; an accumulation into a fixed element is held in a
+    register and is the loop's ``reduction``."""
+    sdfg = dace.SDFG("seq_wcr_" + "".join(c for c in target if c.isalnum()))
     sdfg.add_array("a", (64,), dace.float64)
     sdfg.add_array("hist", (64,), dace.float64)
     state = sdfg.add_state("main", is_start_block=True)
@@ -393,9 +394,14 @@ def test_sequential_wcr_takes_the_clause_only_as_a_reduction(target):
 
     mark(sdfg)
     code = sdfg.generate_code()[0].clean_code
-    if target == "hist[i]":
+    if target == "hist[i // 2]":
         assert not any(n.map.omp_simd for state, n in entries(sdfg))
         assert " simd" not in code
+    elif target == "hist[i]":
+        assert "#pragma omp simd\n" in code
+        a, hist = np.random.default_rng(0).random(64), np.ones(64)
+        sdfg(a=a, hist=hist)
+        assert np.allclose(hist, 1.0 + a)
     else:
         assert "#pragma omp simd reduction(+:__acc_0_0_hist)" in code
 
@@ -692,8 +698,8 @@ if __name__ == "__main__":
     test_an_integer_maximum_vectorizes_as_a_reduction_and_matches_numpy()
     test_a_row_reduction_vectorizes_its_inner_loop_and_matches_numpy()
     test_custom_reduction_withholds_the_clause()
-    for wcr_target in ("hist[i]", "hist[0]"):
-        test_sequential_wcr_takes_the_clause_only_as_a_reduction(wcr_target)
+    for wcr_target in ("hist[i // 2]", "hist[i]", "hist[0]"):
+        test_sequential_wcr_takes_the_clause_only_as_a_reduction_or_per_lane(wcr_target)
     test_multicore_reduction_keeps_the_clause_and_the_value()
     test_wcr_inside_nested_body_gets_no_simd(dtypes.ScheduleType.Sequential, "lambda a, b: a + b")
     test_wcr_inside_nested_body_gets_no_simd(dtypes.ScheduleType.CPU_Multicore, "lambda a, b: max(a, b)")

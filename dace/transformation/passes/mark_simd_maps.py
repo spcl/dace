@@ -5,10 +5,11 @@
 from dataclasses import dataclass
 from typing import Any
 
-from dace import SDFG, dtypes, properties, symbolic
+from dace import SDFG, dtypes, properties, subsets, symbolic
 from dace import graphlib as nx
 from dace.frontend import operations
 from dace.sdfg import nodes
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.infer_types import map_scope_carries_dependency
 from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT
@@ -16,6 +17,8 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow import MapExpansion
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
+from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
+from dace.transformation.passes.analysis.scatter_privatization import map_reads_accumulator
 from dace.transformation.passes.analysis.scatter_reductions import data_dependent_scatter_wcr_edge
 from dace.transformation.passes.canonicalize import annotate_loop_kinds
 from dace.transformation.passes.unroll_small_maps import constant_trips, outside_every_map
@@ -165,8 +168,15 @@ SIMD_REDUCTIONS = (
 )
 
 
-def reduces_into_fixed_elements(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
-    """Whether every WCR the body of a Sequential map executes is a tasklet's accumulation, at the map's exit, into
+def lanes_fold_apart(state: SDFGState, edge: MultiConnectorEdge, param: str) -> bool:
+    """Whether the fold at a map's exit ``edge`` updates one element, another one in every iteration of ``param``."""
+    subset = edge.data.get_dst_subset(edge, state)
+    return isinstance(subset, subsets.Range) and owned_by_iteration(subset, [param])
+
+
+def folds_take_simd(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
+    """Whether every WCR the body of a Sequential map executes is one at the map's exit that ``simd`` allows: into
+    another element per lane (:func:`lanes_fold_apart`), or a tasklet's accumulation into
     one element its innermost loop does not move: the code generator holds such an element in a register for the
     loop, and the loop then takes ``simd reduction``. The register is its decision; an accumulation it leaves in
     memory withholds the clause there."""
@@ -175,7 +185,14 @@ def reduces_into_fixed_elements(state: SDFGState, map_entry: nodes.MapEntry) -> 
     if len(exit_wcrs) != len(body_wcr(state, map_entry)):  # an accumulation inside a nested SDFG
         return False
     innermost = map_entry.map.params[-1]
+    written = [state.memlet_path(e)[-1].dst.data for e in state.in_edges(map_exit) if not e.data.is_empty()]
     for edge in exit_wcrs:
+        if lanes_fold_apart(state, edge, innermost):
+            # A second access could reach the element of another lane (``y[i] += ...; y[i + 1] += ...``)
+            name = state.memlet_path(edge)[-1].dst.data
+            if written.count(name) == 1 and not map_reads_accumulator(state, map_entry, name):
+                continue
+            return False
         redtype = operations.detect_reduction_type(edge.data.wcr)
         dtype = state.sdfg.arrays[edge.data.data].dtype
         # An integer minimum or maximum is exact in any order; a floating-point one orders NaN by its operands
@@ -285,7 +302,7 @@ class MarkSIMDMaps(ppl.Pass):
             )
         if map_entry.map.schedule == dtypes.ScheduleType.Sequential:
             return map_body_is_leaf(state, map_entry) and (
-                not map_has_wcr(state, map_entry) or reduces_into_fixed_elements(state, map_entry)
+                not map_has_wcr(state, map_entry) or folds_take_simd(state, map_entry)
             )
         return False
 
