@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Check that every loop comment of a CPF rendering agrees with the code under it.
 
 The checker splits the rendering into functions, tracks the loops, OpenMP teams and GPU thread indices around every
@@ -122,7 +123,7 @@ def enclosing_end(lines: list[str], start: int, stop: int) -> int:
 def find_functions(lines: list[str]) -> list[Function]:
     functions, no = [], 0
     while no < len(lines):
-        match = SIGNATURE.match(re.sub(r"__launch_bounds__\(\d+\)", "", lines[no]))
+        match = SIGNATURE.match(re.sub(r"__launch_bounds__\(\d+(?:,1)?\)", "", lines[no]))
         follows = [line.strip() for line in lines[no + 1 : no + 3]]
         opens = match is not None and (match.group(3) or follows[:1] == ["{"] or follows == ["", "{"])
         if not opens or match.group(1) in ("if", "for", "while", "switch"):

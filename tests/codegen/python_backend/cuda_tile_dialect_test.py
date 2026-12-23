@@ -66,7 +66,7 @@ def test_a_masked_lane_of_a_min_or_max_reads_a_cpp_infinity(op: str):
 #: case list derives from `libraries/tileops/ops.py`: every binary and unary op kind, every reduction and scan op,
 #: and the structural statements (cast, gather, symbol broadcast, fused multiply-add, where, matrix multiply), each
 #: over the dtypes and shapes (1D tile, 2D tile) it is meaningful for. The two cases that diverge by documented limit
-#: (`Rules` in `doc/design/python_tile_backends.md`) are pinned `xfail`: a prefix min/max scan (Tile C++ has
+#: are pinned `xfail`: a prefix min/max scan (Tile C++ has
 #: `partial_sum`/`partial_prod` only) and `float16` tiles (the C++/CUDA generator wires no `__half` arguments yet).
 
 N = dace.symbol("N")
@@ -306,7 +306,7 @@ PARITY_CASES = [
     parity_case("cast-f32-to-i32"),
     parity_case(
         "cast-f32-to-f16",
-        xfail="CUDA Tile C++ takes no float16 tiles yet (Rules in doc/design/python_tile_backends.md)",
+        xfail="CUDA Tile C++ takes no float16 tiles yet",
     ),
     parity_case("gather-f32-1d"),
     parity_case("symbol-f32-1d"),
@@ -316,7 +316,7 @@ PARITY_CASES = [
         parity_case(
             "scan-f32-row",
             op,
-            xfail="Tile C++ has no prefix min/max scan (Rules in doc/design/python_tile_backends.md)",
+            xfail="Tile C++ has no prefix min/max scan",
         )
         for op in ["min", "max"]
     ],
