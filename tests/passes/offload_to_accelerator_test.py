@@ -1988,3 +1988,66 @@ def test_an_optional_argument_is_not_read_at_entry():
     sdfg.validate()
 
     assert "table" not in copied_at_entry(sdfg)
+
+
+def guarded_load_sdfg() -> dace.SDFG:
+    """``s = A[0]`` always and ``if n > 5: t = A[5]``, beside a kernel over ``B``."""
+    sdfg = dace.SDFG("guarded_load")
+    sdfg.add_symbol("n", dace.int32)
+    sdfg.add_array("A", ["n"], dace.int32, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("B", [20], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("out", [2], dace.int32)
+    sdfg.add_scalar("s", dace.int32, transient=True)
+    sdfg.add_scalar("t", dace.int32, transient=True)
+    kernel = sdfg.add_state("kernel", is_start_block=True)
+    kernel.add_mapped_tasklet(
+        "scale",
+        {"i": "0:20"},
+        {"a": dace.Memlet("B[i]")},
+        "b = 2 * a",
+        {"b": dace.Memlet("B[i]")},
+        external_edges=True,
+        schedule=dace.ScheduleType.GPU_Device,
+    )
+    branch = ConditionalBlock("long_enough")
+    sdfg.add_node(branch)
+    sdfg.add_edge(kernel, branch, dace.InterstateEdge())
+    arm = ControlFlowRegion("arm", sdfg=sdfg)
+    branch.add_branch(dace.properties.CodeBlock("n > 5"), arm)
+    for state, name, index, slot in ((kernel, "s", 0, 0), (arm.add_state("load", is_start_block=True), "t", 5, 1)):
+        element = state.add_access(name)
+        state.add_edge(state.add_read("A"), None, element, None, dace.Memlet(f"A[{index}]"))
+        state.add_edge(element, None, state.add_write("out"), None, dace.Memlet(f"out[{slot}]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_guarded_element_load_reads_the_host_copy_inside_its_guard():
+    """``A`` is read on every run, ``A[5]`` is not: it does not exist when ``n <= 5``."""
+    sdfg = guarded_load_sdfg()
+
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    loads = {
+        (state.parent_graph is sdfg, edge.src.data, str(edge.data.subset))
+        for state in sdfg.states()
+        for edge in state.edges()
+        if isinstance(edge.dst, nodes.AccessNode) and edge.dst.data in ("s", "t")
+    }
+    assert loads == {(True, "A_host", "0"), (False, "A_host", "5")}
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("n", (3, 8))
+def test_a_guarded_element_load_runs_only_under_its_guard(n):
+    import cupy
+
+    sdfg = guarded_load_sdfg()
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    a = np.arange(10, 10 + n, dtype=np.int32)
+    out = np.full(2, -1, dtype=np.int32)
+
+    sdfg(A=cupy.asarray(a), B=cupy.ones(20), out=out, n=n)
+
+    assert out.tolist() == [10, 15 if n > 5 else -1]

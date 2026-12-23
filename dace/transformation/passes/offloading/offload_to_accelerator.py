@@ -747,7 +747,7 @@ class OffloadToAccelerator(ppl.Pass):
                     loads = [self.loads_element(state, state.memlet_path(leaf), arguments) for leaf in leaves]
                     if None not in loads:
                         found.setdefault(name, []).append((state, edge))
-                        if state.parent_graph is sdfg and any(loads):
+                        if runs_on_every_path(state) and any(loads):
                             unconditional.add(name)
         return {name: edges for name, edges in found.items() if name in unconditional}
 
@@ -765,7 +765,7 @@ class OffloadToAccelerator(ppl.Pass):
         if isinstance(target, nodes.AccessNode):
             desc = sdfg.arrays[target.data]
             element = sdfg.arrays[source.data].total_size != 1 and desc.transient and desc.total_size == 1
-            return state.parent_graph is sdfg if element and path[0].data.num_elements() == 1 else None
+            return runs_on_every_path(state) if element and path[0].data.num_elements() == 1 else None
         if not isinstance(target, nodes.NestedSDFG) or path[-1].dst_conn in target.out_connectors:
             return None
         body, name = target.sdfg, path[-1].dst_conn
@@ -787,13 +787,14 @@ class OffloadToAccelerator(ppl.Pass):
         loads = [self.loads_element(body_state, inner_path, bound) for body_state, inner_path in inner]
         if not loads or None in loads:
             return None
-        return state.parent_graph is sdfg and any(loads)
+        return runs_on_every_path(state) and any(loads)
 
     def load_from_host(
         self, sdfg: SDFG, entry: SDFGState, state: SDFGState, edge: MultiConnectorEdge, host_name: str
     ) -> None:
         """Point the element loads behind ``edge`` (:meth:`entry_loads`) at ``host_name``, and move a load into a
-        scalar nothing else writes to ``entry``, where the host copy is made."""
+        scalar nothing else writes to ``entry``, where the host copy is made. A guarded load stays where it is:
+        the element it reads need not exist when its guard fails."""
         tree = state.memlet_tree(edge)
         nested = [path_edge for path_edge in tree if isinstance(path_edge.dst, nodes.NestedSDFG)]
         source, target = edge.src, edge.dst
@@ -809,7 +810,7 @@ class OffloadToAccelerator(ppl.Pass):
                 state.remove_node(source_name)
         for path_edge in nested:
             path_edge.dst.sdfg.arrays[path_edge.dst_conn].storage = sdfg.arrays[host_name].storage
-        if not isinstance(target, nodes.AccessNode) or state is entry:
+        if not isinstance(target, nodes.AccessNode) or state is entry or not runs_on_every_path(state):
             return
         writers = [s for s in sdfg.states() for n in s.data_nodes() if n.data == target.data and s.in_degree(n)]
         if len(writers) != 1 or state.in_degree(target) != 1:
