@@ -7,9 +7,10 @@ import pytest
 
 import dace
 from dace import Memlet
+from dace.properties import CodeBlock
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.propagation import propagate_memlets_sdfg
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapFusionVertical
 from dace.transformation.interstate import LoopToMap, StateFusionExtended
@@ -120,6 +121,42 @@ def test_values_after_pass(transform, program, names):
     np.testing.assert_array_equal(c, PROGRAMS[program] * a[::-1])
 
 
+def guarded_self_copy() -> SDFG:
+    """``if flag >= 2: a[0, j] = a[3, j]`` in a map body: both ends of the copy name ``a``."""
+    sdfg = SDFG("guarded_self_copy")
+    sdfg.add_symbol("flag", dace.int64)
+    sdfg.add_array("a", [4, N], dace.float64)
+    body = SDFG("body")
+    body.add_symbol("flag", dace.int64)
+    body.add_symbol("j", dace.int64)
+    body.add_array("a", [4, N], dace.float64)
+    guard = ConditionalBlock("guard", sdfg=body, parent=body)
+    then = ControlFlowRegion("then", sdfg=body)
+    moved = then.add_state("move", is_start_block=True)
+    moved.add_nedge(moved.add_read("a"), moved.add_write("a"), Memlet(data="a", subset="3, j", other_subset="0, j"))
+    guard.add_branch(CodeBlock("flag >= 2"), then)
+    body.add_node(guard, is_start_block=True)
+    state = sdfg.add_state()
+    entry, exit = state.add_map("columns", {"j": f"0:{N}"})
+    nest = state.add_nested_sdfg(body, {"a"}, {"a"}, symbol_mapping={"flag": "flag", "j": "j"})
+    state.add_memlet_path(state.add_read("a"), entry, nest, dst_conn="a", memlet=Memlet(f"a[0:4, 0:{N}]"))
+    state.add_memlet_path(nest, exit, state.add_write("a"), src_conn="a", memlet=Memlet(f"a[0:4, 0:{N}]"))
+    return sdfg
+
+
+@pytest.mark.parametrize("transform", PASSES, ids=lambda p: p.__name__)
+def test_values_of_an_if_converted_self_copy(transform):
+    sdfg = guarded_self_copy()
+    transform(sdfg)
+    sdfg.validate()
+    a = np.arange(4.0 * N).reshape(4, N).copy()
+    expected = a.copy()
+    expected[0] = expected[3]
+    sdfg(a=a, flag=2)
+
+    np.testing.assert_array_equal(a, expected)
+
+
 @pytest.mark.parametrize("names", ("source", "destination"))
 @pytest.mark.parametrize("program", PROGRAMS, ids=lambda p: p.__name__)
 def test_offload_emits_code(program, names):
@@ -132,6 +169,8 @@ def test_offload_emits_code(program, names):
 
 
 if __name__ == "__main__":
+    for transform in PASSES:
+        test_values_of_an_if_converted_self_copy(transform)
     for program in PROGRAMS:
         for names in ("source", "destination"):
             for transform in PASSES:
