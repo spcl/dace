@@ -555,7 +555,8 @@ namespace dace {
     struct _wcr_fixed<ReductionType::Logical_And, T> {
         static DACE_HDFI T reduce_atomic(T *ptr, const T &value) {
 #ifdef DACE_USE_GPU_ATOMICS
-            return atomicAnd(ptr, value ? T(1) : T(0));
+            using A = typename _gpu_atomic<T>::bits;
+            return T(atomicAnd(reinterpret_cast<A *>(ptr), A(value ? 1 : 0)));
 #elif defined(_OPENMP) && _OPENMP >= 201107
             T old;
             T val = (value ? T(1) : T(0));
@@ -604,7 +605,8 @@ namespace dace {
     struct _wcr_fixed<ReductionType::Logical_Or, T> {
         static DACE_HDFI T reduce_atomic(T *ptr, const T &value) {
 #ifdef DACE_USE_GPU_ATOMICS
-            return atomicOr(ptr, value ? T(1) : T(0));
+            using A = typename _gpu_atomic<T>::bits;
+            return T(atomicOr(reinterpret_cast<A *>(ptr), A(value ? 1 : 0)));
 #elif defined(_OPENMP) && _OPENMP >= 201107
             T old;
             T val = (value ? T(1) : T(0));
@@ -689,7 +691,8 @@ namespace dace {
     struct _wcr_fixed<ReductionType::Logical_Xor, T> {
         static DACE_HDFI T reduce_atomic(T *ptr, const T &value) {
 #ifdef DACE_USE_GPU_ATOMICS
-            return atomicXor(ptr, value ? T(1) : T(0));
+            using A = typename _gpu_atomic<T>::bits;
+            return T(atomicXor(reinterpret_cast<A *>(ptr), A(value ? 1 : 0)));
 #elif defined(_OPENMP) && _OPENMP >= 201107
             T old;
             T val = (value ? T(1) : T(0));

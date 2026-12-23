@@ -1475,11 +1475,11 @@ def carriers(loop: LoopRegion) -> dict[str, str | None]:
         inside = [block] if isinstance(block, SDFGState) else list(block.all_control_flow_blocks())
         for state in (b for b in inside if isinstance(b, SDFGState)):
             first = {n.data for n in state.data_nodes()} - seen
-            exposed |= {
+            exposed.update(
                 n.data
                 for n in state.data_nodes()
                 if n.data in first and state.in_degree(n) == 0 and state.out_degree(n) > 0
-            }
+            )
             seen |= first
             for node in state.data_nodes():
                 for edge in state.in_edges(node):

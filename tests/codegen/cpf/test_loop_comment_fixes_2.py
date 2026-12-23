@@ -196,7 +196,7 @@ def test_a_gpu_fallback_arm_says_it_runs_on_the_host_and_what_it_copies():
     """Finding 8 (GPU): the fallback loop runs on the host between device copies, which its comment did not say."""
     host = render_gpu(scatter, "cpf_review2_scatter_gpu", "cuda").code
     (note,) = [line.strip() for line in host.splitlines() if "// runs on the host" in line]
-    assert note == "// runs on the host, after device-to-host copies of idx, a, b; then copies b back to the device"
+    assert note == "// runs on the host, after device-to-host copies of a, b, idx; then copies b back to the device"
 
 
 @pytest.mark.parametrize("dtype", [dace.float64, dace.complex128], ids=["real", "complex"])
