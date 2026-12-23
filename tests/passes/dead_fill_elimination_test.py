@@ -486,14 +486,12 @@ def zeros_then_recurrence_short_of_the_end(a: dace.float64[N, N], out: dace.floa
     out[:] = t[N - 1, :] + t[N - 2, :]
 
 
-def fill_map_rows(sdfg: dace.SDFG) -> list[str]:
-    """The subsets the ``np.zeros`` fill maps write, found by their ``_numpy_full_`` tasklet: a map lowered to a loop
-    and lifted again keeps its body, not its label."""
+def filled_rows(sdfg: dace.SDFG) -> list[str]:
+    """The subsets the fills canonicalize leaves write."""
     return [
-        str(state.out_edges(state.exit_node(n))[0].data.subset)
+        str(state.out_edges(n)[0].data.subset)
         for n, state in sdfg.all_nodes_recursive()
-        if isinstance(n, dace.nodes.MapEntry)
-        and any(isinstance(c, dace.nodes.Tasklet) and "full" in c.label for c in state.scope_children()[n])
+        if isinstance(n, FillLibraryNode)
     ]
 
 
@@ -504,7 +502,7 @@ def test_a_fill_a_row_recurrence_overwrites_shrinks_to_its_first_row():
 
     sdfg = zeros_then_row_recurrence.to_sdfg()
     canonicalize(sdfg)
-    assert fill_map_rows(sdfg) == ["0, 0:N"]
+    assert filled_rows(sdfg) == ["0, 0:N"]
     a = np.random.default_rng(0).random((7, 7))
     out = np.full(7, np.nan)
     sdfg(a=a, out=out, N=7)
@@ -516,7 +514,7 @@ def test_a_fill_a_recurrence_reads_at_the_written_row_stays_whole():
 
     sdfg = zeros_then_row_update_in_place.to_sdfg()
     canonicalize(sdfg)
-    assert fill_map_rows(sdfg) == ["0:N, 0:N"]
+    assert filled_rows(sdfg) == ["0:N, 0:N"]
     a = np.random.default_rng(1).random((7, 7))
     out = np.full(7, np.nan)
     sdfg(a=a, out=out, N=7)
@@ -528,7 +526,7 @@ def test_a_fill_a_recurrence_stops_short_of_stays_whole():
 
     sdfg = zeros_then_recurrence_short_of_the_end.to_sdfg()
     canonicalize(sdfg)
-    assert fill_map_rows(sdfg) == ["0:N, 0:N"]
+    assert filled_rows(sdfg) == ["0:N, 0:N"]
     a = np.random.default_rng(2).random((7, 7))
     out = np.full(7, np.nan)
     sdfg(a=a, out=out, N=7)

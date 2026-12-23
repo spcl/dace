@@ -23,6 +23,7 @@ from dace import graphlib as nx
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import (
+    AbstractControlFlowRegion,
     ConditionalBlock,
     ControlFlowBlock,
     ControlFlowRegion,
@@ -229,7 +230,7 @@ def bound_iterators(body: SDFGState | ControlFlowBlock) -> set[str]:
         names.add(body.loop_variable)
     if isinstance(body, SDFGState):
         states = [body]
-    elif isinstance(body, ControlFlowRegion):
+    elif isinstance(body, AbstractControlFlowRegion):
         states = list(body.states())
     else:
         states = []
@@ -237,7 +238,7 @@ def bound_iterators(body: SDFGState | ControlFlowBlock) -> set[str]:
         for node in state.nodes():
             if isinstance(node, nodes.MapEntry):
                 names.update(node.map.params)
-    if isinstance(body, ControlFlowRegion):
+    if isinstance(body, AbstractControlFlowRegion):
         for region in body.all_control_flow_regions(recursive=True):
             if isinstance(region, LoopRegion) and region.loop_variable:
                 names.add(region.loop_variable)

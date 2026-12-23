@@ -49,6 +49,17 @@ _DEVICE_STORAGE: tuple[dace.dtypes.StorageType, ...] = (
 )
 
 
+def unproven_strides(desc: dace.data.Data | None) -> list[tuple[str, int]]:
+    """The strides of a device array of float16 that a tile load needs to be a multiple of its chunk (two elements of a
+    ``half2``) and that nothing decides before the run, as ``(symbol, chunk)``."""
+    if not isinstance(desc, dace.data.Array) or desc.storage not in _DEVICE_STORAGE or desc.dtype != dace.float16:
+        return []
+    # A bare symbol is exactly the undecidable case: a constant needs no promise and a
+    # compound expression has no single symbol a runtime check could pin.
+    strides = [symbolic.simplify(stride) for stride in desc.strides]
+    return [(str(stride), 4 // desc.dtype.bytes) for stride in strides if as_basic(stride).is_Symbol]
+
+
 @properties.make_properties
 class SplitMapForTileRemainder(ppl.Pass):
     """Split each K-dim tile map into a divisible interior + masked boundary
@@ -321,18 +332,7 @@ class SplitMapForTileRemainder(ppl.Pass):
         edges = list(state.in_edges(map_entry)) + list(state.scope_subgraph(map_entry).edges())
         # Ordered dedup: the guard list must not depend on iteration nondeterminism.
         for name in dict.fromkeys(e.data.data for e in edges if e.data is not None and e.data.data):
-            desc = sdfg.arrays.get(name)
-            if not isinstance(desc, dace.data.Array) or desc.storage not in _DEVICE_STORAGE:
-                continue
-            if desc.dtype != dace.float16:
-                continue
-            chunk = 4 // desc.dtype.bytes
-            for stride in desc.strides:
-                simplified = symbolic.simplify(stride)
-                # A bare symbol is exactly the undecidable case: a constant needs no promise and a
-                # compound expression has no single symbol a runtime check could pin.
-                if as_basic(simplified).is_Symbol:
-                    self._stride_checks.append((sdfg, str(simplified), chunk))
+            self._stride_checks += [(sdfg, *stride) for stride in unproven_strides(sdfg.arrays.get(name))]
 
     def _emit_range_checks(self) -> None:
         # Emit the host-side divisibility guards recorded while splitting.

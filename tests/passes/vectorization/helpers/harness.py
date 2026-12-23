@@ -20,6 +20,7 @@ from dace.properties import CodeBlock
 from dace.sdfg.sdfg import scope_bound_names
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation.interstate.loop_to_map import LoopToMap
+from dace.transformation.passes.canonicalize.expand_fill_copy import expand_transfer_nodes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
@@ -387,6 +388,8 @@ def run_vectorization_test(
     # the caller's. Only the copy is canonicalized: the reference stays the plain scalar oracle the
     # numbers are compared against.
     canonicalize(copy_sdfg, validate=True)
+    # As the vectorizer does first: the tile widths below are chosen from the innermost maps
+    expand_transfer_nodes(copy_sdfg)
     if loop_to_map_permissive:
         # The vectorizer parallelizes nothing itself; a scatter loop only the caller can vouch for
         # is made a map here, as the caller's parallelization step would.
