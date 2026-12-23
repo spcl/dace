@@ -120,7 +120,9 @@ def run_sdfg(
     recording = record or sink is None
     for target in dict.fromkeys(name for name in (sink, OUT_CONNECTOR if recording else None) if name is not None):
         inner.add_datadesc(target, argument(outer, target))
-    loop = counted_loop(f"{label}_iterations", node.iterate, bounds[0], bounds[1])
+    # Bound once: a chunk's end divides by the number of chunks, and the loop tests it at every step
+    inner.add_symbol("__hi", dtypes.int64)
+    loop = counted_loop(f"{label}_iterations", node.iterate, bounds[0], "__hi")
     for block in list(step.nodes()):
         loop.add_node(block, is_start_block=not recording and block is step.start_block)
     for edge in step.edges():
@@ -133,7 +135,7 @@ def run_sdfg(
     runs = loop
     if speculative:
         inner.add_symbol("__pos", dtypes.int64)
-        runs = stay_in_range(node, loop, step.start_block, f"({bounds[1]})")
+        runs = stay_in_range(node, loop, step.start_block, "__hi")
     entry = dace.SDFGState(f"{label}_entry", sdfg=inner)
     if sink is not None:
         leave = store_state(node, inner, f"{label}_leave", f"{sink}[{index}]")
@@ -146,6 +148,7 @@ def run_sdfg(
     chain(inner, [*first, runs, leave])
     if speculative:
         inner.out_edges(entry)[0].data.assignments["__pos"] = bounds[0]
+    inner.out_edges(entry)[0].data.assignments["__hi"] = bounds[1]
     inner.out_edges(entry)[0].data.assignments["__seed" if node.state in step.arrays else node.state] = seed
     inner.reset_cfg_list()
     return inner
