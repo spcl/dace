@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``Scan`` library node: in-place / out-of-place prefix scan over a 1-D array.
 
 A *scan* (also "prefix-reduction") computes per-position partial reductions of an
@@ -536,11 +537,6 @@ def refuse_affine_shape(node: "Scan", shape: str) -> None:
     """
     if node.op is ScanOp.AFFINE:
         raise NotImplementedError(f"Scan {node.label}: ``op=AFFINE`` is not supported with {shape}.")
-
-
-def has_coef(node: "Scan", chain: int = 0) -> bool:
-    """``True`` iff chain ``chain`` has the affine ``_scan_coef`` connector wired."""
-    return coef_connector(chain) in node.in_connectors
 
 
 def _has_init(node: "Scan", chain: int = 0) -> bool:
@@ -2173,7 +2169,7 @@ class Scan(nodes.LibraryNode):
 
     Implementations:
 
-    - ``'Auto'`` (default) -- picks one of the below by schedule (:func:`select_implementation_by_schedule`).
+    - ``'Auto'`` (default) -- picks one of the below by schedule (:func:`schedule_dispatch`).
     - ``'CPU'``            -- ``std::inclusive_scan`` / ``std::exclusive_scan`` (C++17 ``<numeric>``),
       or ``dace::scan::inclusive_affine`` for ``op=AFFINE``.
     - ``'CUDA'``           -- ``gpucub::DeviceScan::InclusiveScan`` / ``ExclusiveScan``. No ``AFFINE``.

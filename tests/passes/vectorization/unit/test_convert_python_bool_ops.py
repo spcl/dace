@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Python-syntax operator detection in :class:`ConvertTaskletsToTileOps`.
 
 Lift passes (notably ``SameWriteSetIfElseToITECFG``'s ``combine_cond``)
@@ -78,11 +79,11 @@ def test_detect_binop_refuses_matmul():
 def test_tile_unop_not_constructs_and_lowers_to_bang():
     """``TileUnop(op='not')`` is a valid node and its op-char is ``!``."""
     from dace.libraries.tileops import TileUnop
-    from dace.libraries.tileops.ops import UNARY_ISA_CODES
+    from dace.libraries.tileops.ops import UNARY_OPS
 
     u = TileUnop(name="n", widths=(8,), op="not", kind_a="Tile")
     assert u.op == "not"
-    assert UNARY_ISA_CODES["not"] == "!"
+    assert UNARY_OPS["not"].isa_code == "!"
 
 
 def _state_with_mask_edge(mask_dtype):
