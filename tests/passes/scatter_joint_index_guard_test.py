@@ -168,7 +168,7 @@ def test_an_empty_range_has_an_empty_key():
     xi, yi = grid_indices(m, n, seed=0)
     val = np.arange(1, m * n + 1, dtype=np.int64)
     sdfg = built(window_pair_scatter)
-    sgm.ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+    sgm.ScatterToGuardedMaps().apply_pass(sdfg, {})
     assert any(name.startswith("_scatter_joint_key_") for name in sdfg.arrays)
     for low, high in ((2, 11), (12, 9), (15, 2)):
         expected = np.zeros((m, n), dtype=np.int64)
