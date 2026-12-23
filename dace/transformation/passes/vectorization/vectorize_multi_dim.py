@@ -168,7 +168,6 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
     no_lane_collapsing_nested_sdfgs,
     no_widened_scalar_tasklets,
     pair_gather_violations,
-    scatter_copy_violations,
 )
 
 # Unified WidenAccesses pass.
@@ -506,7 +505,7 @@ class AssertNoNestedSDFGWCR(ppl.Pass):
 class AssertNoUnsplattableAccesses(ppl.Pass):
     """Vectorizer-entry guard: no tile map holds an access the tile window or a splat cannot express.
 
-    Ten shapes, each decided on the graph as it enters, before the remainder split and the tile passes mutate it:
+    Nine shapes, each decided on the graph as it enters, before the remainder split and the tile passes mutate it:
 
     * an array dim indexed JOINTLY by several tile iter-vars (``flat[N*i + j]`` under an ``(i, j)`` tile): its lane
       set is a strided box over one dim, which a per-dim tile window cannot express.
@@ -518,7 +517,6 @@ class AssertNoUnsplattableAccesses(ppl.Pass):
     * a reduction by ``and``, ``or`` or ``^``: only ``+``, ``*``, ``min`` and ``max`` fold.
     * a tasklet that subscripts an array connector other than as the plain gather ``_o = _arr[_idx]``.
     * a conditional that branch lowering left, whose guard reads data that varies per lane.
-    * a direct copy of one array into an indirect element of another (``a[idx[i]] = b[i]``).
     * a tasklet no tile-op detector and no composite split recognizes (``_o = erf(_a)``).
 
     The maps holding one stay scalar. Read-only except for that marking.
@@ -549,7 +547,6 @@ class AssertNoUnsplattableAccesses(ppl.Pass):
             *unfoldable_reduction_violations(sdfg, self.widths),
             *unlowerable_indexed_read_violations(sdfg, self.widths),
             *lane_varying_guard_violations(sdfg, self.widths),
-            *scatter_copy_violations(sdfg, self.widths),
             *unlowerable_tasklet_violations(sdfg, self.widths),
         ]
         return refuse_or_leave_scalar(sdfg, violations, "an access the tile cannot express")
