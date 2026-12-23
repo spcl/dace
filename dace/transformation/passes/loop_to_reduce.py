@@ -750,14 +750,12 @@ def chase_forward_to_accum(state, sdfg: SDFG, start_node, start_subset, facts: s
         if len(out_edges) != 1 or len(in_edges) != 1:
             return cur.data, cur_sub, visited
         oe = out_edges[0]
-        if (
-            not isinstance(oe.dst, nodes.AccessNode)
-            or oe.data is None
-            or oe.data.subset is None
-            or constant_element_count(oe.data.subset, facts) != constant_element_count(cur_sub, facts)
-        ):
+        if not isinstance(oe.dst, nodes.AccessNode) or oe.data is None:
             return cur.data, cur_sub, visited
-        cur, cur_sub = oe.dst, oe.data.subset
+        written = oe.data.get_dst_subset(oe, state)
+        if written is None or constant_element_count(written, facts) != constant_element_count(cur_sub, facts):
+            return cur.data, cur_sub, visited
+        cur, cur_sub = oe.dst, written
 
 
 def _expand_over_loop(
@@ -1150,14 +1148,14 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
                 return None
             if desc.transient and len(state.in_edges(src)) == 1 and len(state.out_edges(src)) == 1:
                 pred = state.in_edges(src)[0]
-                if (
-                    not isinstance(pred.src, nodes.AccessNode)
-                    or pred.data is None
-                    or pred.data.subset is None
-                    or constant_element_count(e.data.subset, facts) != constant_element_count(pred.data.subset, facts)
+                if not isinstance(pred.src, nodes.AccessNode) or pred.data is None:
+                    return None
+                staged = pred.data.get_src_subset(pred, state)
+                if staged is None or constant_element_count(e.data.subset, facts) != constant_element_count(
+                    staged, facts
                 ):
                     return None
-                resolved.append((pred.src.data, copy.deepcopy(pred.data.subset), e.dst_conn))
+                resolved.append((pred.src.data, copy.deepcopy(staged), e.dst_conn))
             else:
                 resolved.append((src.data, e.data.subset, e.dst_conn))
 
@@ -1214,14 +1212,16 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
                 if not sdfg.arrays[an.data].transient:
                     return None
                 for e in st.in_edges(an):
-                    src, sub = e.src, (e.data.subset if e.data is not None else None)
+                    src = e.src
+                    sub = e.data.get_src_subset(e, st) if isinstance(src, nodes.AccessNode) else None
                     if (
                         isinstance(src, nodes.AccessNode)
                         and src.data in allowed
-                        and sub is not None
-                        and (
-                            subset_uses_symbol(sub, loop_var_sym)
-                            or any(str(fs) in loop_iedge_assignees for fs in sub.free_symbols)
+                        and any(
+                            subset_uses_symbol(side, loop_var_sym)
+                            or any(str(fs) in loop_iedge_assignees for fs in side.free_symbols)
+                            for side in (sub, e.data.get_dst_subset(e, st))
+                            if side is not None
                         )
                     ):
                         return None

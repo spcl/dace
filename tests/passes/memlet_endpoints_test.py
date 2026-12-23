@@ -12,7 +12,9 @@ from dace import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize import dead_stores
+from dace.transformation.passes.canonicalize.induction_variable_substitution import ClosedFormSubstitution
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
+from dace.transformation.passes.loop_to_reduce import LoopToReduce
 from dace.transformation.passes.parallelization.contracts import guarded_scatter
 from dace.transformation.passes.vectorization.widen_accesses import WidenAccesses
 
@@ -50,6 +52,27 @@ def test_dead_store_elimination_compares_the_written_elements(names):
     expected[1:, 0] = 7
     expected[:4, 1] = 7
     np.testing.assert_array_equal(b, expected)
+
+
+@pytest.mark.parametrize("names", NAMES)
+def test_induction_substitution_writes_the_slot_the_copy_writes(names):
+    """``tmp = A[0] + 1; A[2] = tmp`` is no accumulation into ``A[0]``."""
+    sdfg = SDFG("iv_forward")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_transient("tmp", [1], dace.float64)
+    loop = one_loop(sdfg, "3")
+    state = loop.add_state("body", is_start_block=True)
+    tasklet = state.add_tasklet("inc", {"v"}, {"o"}, "o = v + 1.0")
+    tmp = state.add_access("tmp")
+    state.add_edge(state.add_read("A"), None, tasklet, "v", Memlet("A[0]"))
+    state.add_edge(tasklet, "o", tmp, None, Memlet("tmp[0]"))
+    copy(state, tmp, state.add_write("A"), "0", "2", names)
+
+    ClosedFormSubstitution().apply_pass(sdfg, {})
+    a = np.array([5.0, 0.0, 0.0, 0.0])
+    sdfg(A=a)
+
+    np.testing.assert_array_equal(a, [5.0, 0.0, 6.0, 0.0])
 
 
 @pytest.mark.parametrize("names", NAMES)
@@ -126,6 +149,54 @@ def test_reroll_keeps_both_ends_of_the_copy_behind_a_collapsed_merge(names):
     sdfg(L=np.array([3.0, 8.0]), C=c)
 
     np.testing.assert_array_equal(c, [0.0, 0.0, 8.0, 0.0])
+
+
+@pytest.mark.parametrize("names", NAMES)
+def test_loop_to_reduce_sees_the_element_a_staging_copy_reads(names):
+    sdfg = SDFG("staged_sum")
+    sdfg.add_array("A", ["N"], dace.float64)
+    sdfg.add_array("acc", [1], dace.float64)
+    sdfg.add_transient("tmp", [1], dace.float64)
+    loop = one_loop(sdfg)
+    state = loop.add_state("body", is_start_block=True)
+    tmp = state.add_access("tmp")
+    copy(state, state.add_read("A"), tmp, "i", "0", names)
+    tasklet = state.add_tasklet("add", {"a", "b"}, {"o"}, "o = a + b")
+    state.add_edge(state.add_read("acc"), None, tasklet, "a", Memlet("acc[0]"))
+    state.add_edge(tmp, None, tasklet, "b", Memlet("tmp[0]"))
+    state.add_edge(tasklet, "o", state.add_write("acc"), None, Memlet("acc[0]"))
+
+    assert LoopToReduce().apply_pass(sdfg, {})
+    acc = np.array([1.0])
+    sdfg(A=np.arange(5.0), acc=acc, N=5)
+
+    assert acc[0] == 11
+
+
+@pytest.mark.parametrize("names", NAMES)
+def test_loop_to_reduce_keeps_a_scan_output_written_by_a_copy(names):
+    """The running sum stored to ``T[i]`` is a scan output, no pure reduction."""
+    sdfg = SDFG("running_sum")
+    sdfg.add_array("A", ["N"], dace.float64)
+    sdfg.add_array("acc", [1], dace.float64)
+    sdfg.add_array("C", ["N"], dace.float64)
+    sdfg.add_transient("T", ["N"], dace.float64)
+    loop = one_loop(sdfg)
+    state = loop.add_state("body", is_start_block=True)
+    tasklet = state.add_tasklet("add", {"a", "b"}, {"o"}, "o = a + b")
+    total = state.add_access("acc")
+    state.add_edge(state.add_read("acc"), None, tasklet, "a", Memlet("acc[0]"))
+    state.add_edge(state.add_read("A"), None, tasklet, "b", Memlet("A[i]"))
+    state.add_edge(tasklet, "o", total, None, Memlet("acc[0]"))
+    copy(state, total, state.add_write("T"), "0", "i", names)
+    last = sdfg.add_state_after(loop, "out")
+    last.add_nedge(last.add_read("T"), last.add_write("C"), Memlet("T[0:N]"))
+
+    LoopToReduce().apply_pass(sdfg, {})
+    c, acc = np.zeros(5), np.array([0.0])
+    sdfg(A=np.arange(5.0), acc=acc, C=c, N=5)
+
+    np.testing.assert_array_equal(c, np.cumsum(np.arange(5.0)))
 
 
 if __name__ == "__main__":
