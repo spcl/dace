@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Moves a loop around a map into the map"""
 
 import copy
@@ -31,6 +32,7 @@ from dace.sdfg.state import (
 )
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.kernel_access import kernel_can_address
 from dace.utils import find_new_name
 
 
@@ -773,6 +775,12 @@ def lane_refusal(loop: LoopRegion, sdfg: sd.SDFG, facts: LaneFacts, axis: bool =
 
     lane_written = OrderedSet(d for d, found in accesses.items() if any(w for w, _ in found))
     outside = names_outside_loop(loop, sdfg)
+    if any(entry.map.schedule in dtypes.GPU_SCHEDULES for _, entry in facts.lanes):
+        # The lane map becomes a kernel, which would take a host pointer: CloudSC's ``llfall_host``, read by a guard
+        for data in uniform[0] | uniform[1]:
+            private = sdfg.arrays[data].transient and data not in outside
+            if not private and not kernel_can_address(sdfg, data, loop):
+                return f"host code around the kernels accesses {data}, which no kernel can address"
     for data in uniform[1] | lane_written:
         desc = sdfg.arrays[data]
         private = desc.transient and data not in outside

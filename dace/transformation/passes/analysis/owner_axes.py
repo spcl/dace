@@ -213,16 +213,21 @@ def row_major_distinct(index: sympy.Expr, names: list[str], ranges: dict[str, An
     )
 
 
-def owned_by_iteration(subset: subsets.Subset, params: list[str], ranges: dict[str, Any] | None = None) -> bool:
-    """Whether ``subset`` is one element, distinct per iteration of the map over ``params``: every parameter is, plus
-    a term free of parameters, the index of a dimension of its own, and the other dimensions name no parameter. One
-    dimension may name several parameters when ``ranges`` (``param -> (begin, end, step)``) show it a row-major
-    flattening of them (:func:`row_major_distinct`)."""
+def owned_by_iteration(
+    subset: subsets.Subset, params: list[str], ranges: dict[str, Any] | None = None, *, allow_slice: bool = False
+) -> bool:
+    """Whether ``subset`` is distinct per iteration of the map over ``params``: every parameter is, plus a term free of
+    parameters, the index of a dimension of its own, and the other dimensions name no parameter. One dimension may name
+    several parameters when ``ranges`` (``param -> (begin, end, step)``) show it a row-major flattening of them
+    (:func:`row_major_distinct`). When ``allow_slice`` is True, parameter-free dimensions may span a slice (e.g. a
+    fixed tile ``0:10, 0:10`` owned per iteration)."""
     owners: list[str] = []
     for begin, end, step in subset.ndrange():
         # A bound may be a ``SymExpr``: ownership is about its exact form, not the overapproximation it carries.
         begin, end = symbolic.as_expr(begin), symbolic.as_expr(end)
         if not symbolic.provably_equal(begin, end):
+            if allow_slice and not any(str(s) in params for s in begin.free_symbols | end.free_symbols):
+                continue
             return False
         index = symbolic.pystr_to_symbolic(begin)
         named = [s for s in index.free_symbols if str(s) in params]

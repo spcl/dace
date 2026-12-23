@@ -102,14 +102,22 @@ def host_maps(sdfg: SDFG, spec: HostMapSpec = None) -> OrderedSet:
 
 
 def host_code_containers(sdfg: SDFG, region: ControlFlowRegion) -> OrderedSet:
-    """Containers the host code under ``region`` touches: tasklets outside every map, interstate
-    edges, and the conditions of its loops and branches."""
+    """Containers the host code under ``region`` touches: tasklets and one-element copies outside every map (``x =
+    A[i]`` and ``A[i] = x`` of a scalar), interstate edges, and the conditions of its loops and branches."""
     touched: OrderedSet = OrderedSet()
     for state in region.states():
         scopes = state.scope_dict()
         for node in state.nodes():
             if isinstance(node, nodes.Tasklet) and scopes[node] is None:
                 touched |= OrderedSet(e.data.data for e in state.all_edges(node) if e.data.data is not None)
+        for edge in state.edges():
+            ends = (edge.src, edge.dst)
+            if (
+                all(isinstance(end, nodes.AccessNode) and scopes[end] is None for end in ends)
+                and not edge.data.is_empty()
+                and any(sdfg.arrays[end.data].total_size == 1 for end in ends)
+            ):
+                touched |= OrderedSet(end.data for end in ends)
     for edge in region.all_interstate_edges(recursive=True):
         touched |= OrderedSet(m.data for m in edge.data.get_read_memlets(sdfg.arrays))
     for block in itertools.chain([region], region.all_control_flow_blocks(recursive=True)):

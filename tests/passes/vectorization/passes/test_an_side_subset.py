@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Unit tests for :func:`an_side_subset` (design section 3.7).
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unit tests for :func:`an_side_subset`.
 
 Six cases:
 

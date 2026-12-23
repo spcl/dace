@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.libraries.standard.nodes import CopyLibraryNode
 from dace.libraries.tileops import TileIota, TileMMA, TileScan, TileScatter, TileUnop
 from dace.libraries.tileops.dispatch import ISA, TileGroup, select_tile_implementation
 from dace.libraries.tileops.nodes.masked_copy import MaskedCopyLibraryNode
@@ -237,9 +238,13 @@ def loaded(load: TileOp, shape: tuple, window: str) -> dace.SDFG:
     state.add_nodes_from([load, store])
     state.add_memlet_path(state.add_read("A"), entry, load, dst_conn=source, memlet=dace.Memlet(f"A[{window}]"))
     state.add_edge(load, result, tile, None, dace.Memlet(f"tile[0:{W}]"))
-    state.add_edge(tile, None, store, "_cpy_in", dace.Memlet(f"tile[0:{W}]"))
+    state.add_edge(tile, None, store, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet(f"tile[0:{W}]"))
     state.add_memlet_path(
-        store, exit_node, state.add_write("O"), src_conn="_cpy_out", memlet=dace.Memlet(f"O[r, 0:{W}]")
+        store,
+        exit_node,
+        state.add_write("O"),
+        src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME,
+        memlet=dace.Memlet(f"O[r, 0:{W}]"),
     )
     for node in (load, store):
         node.lanes_per_thread = 2

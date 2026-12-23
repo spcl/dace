@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import ast
 from collections import defaultdict
@@ -350,6 +351,16 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                             # If node will be disconnected from exit node, add an empty memlet
                             if all(succ in dead_nodes for succ in state.successors(node)):
                                 state.add_nedge(node, exit_node, Memlet())
+
+                # A node only dead ones precede stays in its scope: the order below drops a pair without a conflict
+                gone = set(dead_nodes)
+                for node in dtypes.deduplicate([succ for dead in dead_nodes for succ in state.successors(dead)]):
+                    if node in gone or isinstance(node, nodes.ExitNode):
+                        continue
+                    if all(pred in gone for pred in state.predecessors(node)):
+                        entry_node = state.entry_node(node)
+                        if entry_node is not None and entry_node not in gone:
+                            state.add_nedge(entry_node, node, Memlet())
 
                 # Before the memlet paths go: a dead node may carry the only order between two live ones
                 state.keep_order_through(dead_nodes)

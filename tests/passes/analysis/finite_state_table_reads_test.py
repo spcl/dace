@@ -5,7 +5,8 @@
 import pytest
 
 import dace
-from dace.sdfg.state import LoopRegion
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.analysis.finite_state import finite_state, step_slices
 from dace.transformation.passes.canonicalize import pipeline
 
@@ -247,6 +248,22 @@ def test_a_scalar_carried_through_an_interstate_edge_is_carried():
     assert "q" not in [step.symbol for step in step_slices(loop)]
 
 
+def test_a_read_after_a_branch_that_assigns_the_symbol_is_not_a_bound():
+    """``if i > 0: q = q + 16`` runs before the read, so ``table[q]`` bounds the new ``q``, not the carried one."""
+    sdfg, loop = table_loop("plain")
+    (body, _) = loop.nodes()
+    branch = ControlFlowRegion("advance", sdfg=sdfg)
+    first = branch.add_state("first", is_start_block=True)
+    branch.add_edge(first, branch.add_state("second"), dace.InterstateEdge(assignments={"q": "q + 16"}))
+    choice = ConditionalBlock("choice", sdfg=sdfg)
+    choice.add_branch(CodeBlock("i > 0"), branch)
+    loop.add_node(choice, is_start_block=True)
+    loop.add_edge(choice, body, dace.InterstateEdge())
+    sdfg.validate()
+
+    assert finite_state(loop) is None
+
+
 if __name__ == "__main__":
     test_a_kmp_step_is_bounded_by_a_table_read_on_a_state_memlet()
     test_a_state_memlet_read_at_a_non_unit_stride_is_not_a_bound()
@@ -264,3 +281,4 @@ if __name__ == "__main__":
     test_a_step_reading_a_scalar_it_cannot_replay_is_no_step("map")
     test_the_symbol_a_data_read_is_indexed_by_belongs_to_the_step()
     test_a_scalar_carried_through_an_interstate_edge_is_carried()
+    test_a_read_after_a_branch_that_assigns_the_symbol_is_not_a_bound()

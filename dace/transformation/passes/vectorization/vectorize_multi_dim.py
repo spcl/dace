@@ -100,6 +100,7 @@ from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops impor
     lane_id_const_assign_violations,
     unfoldable_reduction_violations,
     unlowerable_indexed_read_violations,
+    unlowerable_tasklet_violations,
 )
 from dace.transformation.passes.vectorization.demote_data_reading_interstate_symbols import (
     DemoteDataReadingInterstateSymbols,
@@ -135,6 +136,7 @@ from dace.transformation.passes.vectorization.restore_untiled_map_stride import 
 from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (
     SameWriteSetIfElseToITECFG,
 )
+from dace.transformation.passes.vectorization.seed_scalar_partials import SeedScalarPartials
 from dace.transformation.passes.vectorization.split_map_for_tile_remainder import (
     SplitMapForTileRemainder,
 )
@@ -166,6 +168,7 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
     no_lane_collapsing_nested_sdfgs,
     no_widened_scalar_tasklets,
     pair_gather_violations,
+    scatter_copy_violations,
 )
 
 # Unified WidenAccesses pass.
@@ -503,7 +506,7 @@ class AssertNoNestedSDFGWCR(ppl.Pass):
 class AssertNoUnsplattableAccesses(ppl.Pass):
     """Vectorizer-entry guard: no tile map holds an access the tile window or a splat cannot express.
 
-    Eight shapes, each decided on the graph as it enters, before the remainder split and the tile passes mutate it:
+    Ten shapes, each decided on the graph as it enters, before the remainder split and the tile passes mutate it:
 
     * an array dim indexed JOINTLY by several tile iter-vars (``flat[N*i + j]`` under an ``(i, j)`` tile): its lane
       set is a strided box over one dim, which a per-dim tile window cannot express.
@@ -515,6 +518,8 @@ class AssertNoUnsplattableAccesses(ppl.Pass):
     * a reduction by ``and``, ``or`` or ``^``: only ``+``, ``*``, ``min`` and ``max`` fold.
     * a tasklet that subscripts an array connector other than as the plain gather ``_o = _arr[_idx]``.
     * a conditional that branch lowering left, whose guard reads data that varies per lane.
+    * a direct copy of one array into an indirect element of another (``a[idx[i]] = b[i]``).
+    * a tasklet no tile-op detector and no composite split recognizes (``_o = erf(_a)``).
 
     The maps holding one stay scalar. Read-only except for that marking.
     """
@@ -544,6 +549,8 @@ class AssertNoUnsplattableAccesses(ppl.Pass):
             *unfoldable_reduction_violations(sdfg, self.widths),
             *unlowerable_indexed_read_violations(sdfg, self.widths),
             *lane_varying_guard_violations(sdfg, self.widths),
+            *scatter_copy_violations(sdfg, self.widths),
+            *unlowerable_tasklet_violations(sdfg, self.widths),
         ]
         return refuse_or_leave_scalar(sdfg, violations, "an access the tile cannot express")
 
@@ -985,6 +992,8 @@ class VectorizeMultiDim(ppl.Pipeline):
             ConvertTaskletsToTileOps(widths=widths_t, as_tile_iota=config.tile_programs),
             # A map the emitters skipped keeps the tiled stride; give the step back where no tile op was emitted.
             RestoreUntiledMapStride(widths=widths_t),
+            # A body left scalar folds into the private partial its nesting made: nothing else starts it
+            SeedScalarPartials(),
             # Exit gate: an unclassified body tasklet now carries tile-shaped connectors, so refuse it.
             _AssertTileOpsLowered(widths=widths_t),
             PruneUnreadLaneSymbols(),

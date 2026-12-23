@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the ``dace::reduce`` runtime facility and the CPU expansion that calls it.
 
 Three gates. (1) ``dace/runtime/include/dace/reduction.h`` compiles warning-free under the
@@ -493,3 +494,51 @@ def test_a_complex_atomic_sum_compiles_and_folds_under_openmp(tmp_path):
     env = dict(os.environ, OMP_NUM_THREADS="8")
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True, env=env).stdout.split()
     assert [float(v) for v in out] == [4096.0, 8192.0, 4096.0, -4096.0], out
+    assert b"GOMP_critical" not in exe.read_bytes(), "one lock would serialize updates of distinct elements"
+
+
+SUM_AND_PRODUCT_DRIVER = r"""
+#include <dace/dace.h>
+
+#include <cstdio>
+
+template <typename C>
+void multiply(C *targets, long count, long rounds) {
+#pragma omp parallel for
+  for (long i = 0; i < count * rounds; ++i)
+    dace::wcr_fixed<dace::ReductionType::Product, C>::reduce_atomic(&targets[i % count], C(0, 1));
+}
+
+int main() {
+  const long count = 4, rounds = 40001;
+  dace::complex128 wide[count] = {1.0, 1.0, 1.0, 1.0};
+  dace::complex64 narrow[count] = {1.0f, 1.0f, 1.0f, 1.0f};
+  multiply(wide, count, rounds);
+  multiply(narrow, count, rounds);
+  double real_sum = 0.0;
+#pragma omp parallel for
+  for (long i = 0; i < count * rounds; ++i)
+    dace::wcr_fixed<dace::ReductionType::Sum, double>::reduce_atomic(&real_sum, 1.0);
+  for (long k = 0; k < count; ++k)
+    printf("%.1f %.1f %.1f %.1f ", wide[k].real(), wide[k].imag(), narrow[k].real(), narrow[k].imag());
+  printf("%.1f\n", real_sum);
+  return 0;
+}
+"""
+
+
+def test_a_complex_product_updates_both_components_as_one(tmp_path):
+    """i ** 40001 == i: a lost or torn update leaves another power of i, or no unit value at all."""
+    cxx = _cxx("g++")
+    assert cxx is not None, "g++ is required to compile the runtime header"
+    src = tmp_path / "complex_product.cpp"
+    src.write_text(SUM_AND_PRODUCT_DRIVER)
+    exe = tmp_path / "complex_product"
+    proc = subprocess.run(
+        [cxx, "-std=c++20", "-fopenmp", "-O2", "-I", _INCLUDE, str(src), "-o", str(exe)], capture_output=True, text=True
+    )
+    assert proc.returncode == 0, proc.stderr
+    env = dict(os.environ, OMP_NUM_THREADS="16")
+    out = subprocess.run([str(exe)], check=True, capture_output=True, text=True, env=env).stdout.split()
+    assert [abs(float(v)) for v in out] == [0.0, 1.0, 0.0, 1.0] * 4 + [160004.0], out
+    assert all(float(v) == 1.0 for v in out[1:16:2]), out

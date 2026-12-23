@@ -577,9 +577,9 @@ def extract_tasklet_iv(
     staged = value_edges(state.in_edges(src))
     if desc.transient and len(staged) == 1:
         pred = staged[0]
-        if not isinstance(pred.src, nodes.AccessNode) or pred.data.subset is None:
+        if not isinstance(pred.src, nodes.AccessNode) or pred.data.get_src_subset(pred, state) is None:
             return None
-        src_name, src_subset = pred.src.data, pred.data.subset
+        src_name, src_subset = pred.src.data, pred.data.get_src_subset(pred, state)
     reads_accum = src_name == final_accum and str(src_subset) == str(final_subset)
 
     return TaskletIV(final_accum, str(final_subset), op_type, const_val, in_edge, write_edge, reads_accum)

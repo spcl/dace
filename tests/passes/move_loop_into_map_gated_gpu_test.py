@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``MoveLoopIntoMapGated(target='gpu')`` inside ``canonicalize(target='gpu')``: a loop over maps becomes one kernel that
 runs the loop per thread, when the fork/join cost model says the launches it saves pay and the loop axis is not the
 contiguous one."""
@@ -14,8 +15,10 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated, launches_saved
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize import finalize
+from dace.transformation.passes.finalize.finalize import place_kernel_buffers_on_device
 from dace.transformation.passes.gpu_block_size_selection import select_gpu_device_block_size
 from dace.transformation.passes.gpu_specialization.promote_host_maps_to_kernels import PromoteHostMapsToKernels
+from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
 K = dace.symbol("K")
 N = dace.symbol("N")
@@ -296,6 +299,56 @@ def test_a_nested_argument_without_storage_of_its_own_does_not_block_the_kernel(
     assert lane_maps(sdfg)[0].map.schedule == dace.ScheduleType.GPU_Device
 
 
+def guarded_by_a_flag(name: str, storage: dace.StorageType) -> dace.SDFG:
+    """:func:`offloaded_loop_over_maps` whose trips run under ``flag[k]``, read on an interstate edge of the loop
+    (CloudSC's ``llfall_host``)."""
+    sdfg = offloaded_loop_over_maps(name)
+    sdfg.add_array("flag", (4,), dace.int32, storage=storage)
+    (loop,) = top_level_loops(sdfg)
+    first = loop.start_block
+    guard = loop.add_state("guard", is_start_block=True)
+    loop.add_edge(guard, first, dace.InterstateEdge(condition="flag[k] > 0"))
+    skip = loop.add_state("skip")
+    loop.add_edge(guard, skip, dace.InterstateEdge(condition="not (flag[k] > 0)"))
+    ControlFlowRaising().apply_pass(sdfg, {})
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize(
+    "storage, moved",
+    [(dace.StorageType.CPU_Heap, None), (dace.StorageType.Default, None), (dace.StorageType.CPU_Pinned, 1)],
+)
+def test_a_loop_whose_guard_reads_host_memory_stays_around_its_kernels(storage, moved):
+    """Moved into the lane map, the guard would run in the kernel and read the host pointer."""
+    sdfg = guarded_by_a_flag(f"guard_{storage.name}", storage)
+    assert MoveLoopIntoMapGated(target="gpu").apply_pass(sdfg, {}) == moved
+
+
+def test_a_host_buffer_only_the_loop_reads_moves_along():
+    """A host copy made for the guard alone goes to device memory with it (gathered GEMM's ``idx_host``)."""
+    sdfg = guarded_by_a_flag("guard_own_copy", dace.StorageType.CPU_Heap)
+    sdfg.arrays["flag"].transient = True
+    sdfg.add_array("source", (4,), dace.int32, storage=dace.StorageType.GPU_Global)
+    copy = sdfg.add_state_before(sdfg.start_block, "copy", is_start_block=True)
+    copy.add_nedge(copy.add_read("source"), copy.add_write("flag"), dace.Memlet("source[0:4]"))
+    assert MoveLoopIntoMapGated(target="gpu").apply_pass(sdfg, {}) == 1
+    assert PromoteHostMapsToKernels().apply_pass(sdfg, {}) == 1
+    assert place_kernel_buffers_on_device(sdfg) == [f"{sdfg.name}.flag"]
+
+
+def test_a_host_map_that_reads_a_host_array_is_no_kernel():
+    """The nested body's argument has no storage of its own; its caller's array lies on the host heap."""
+    sdfg = guarded_by_a_flag("promote_host_flag", dace.StorageType.CPU_Pinned)
+    assert MoveLoopIntoMapGated(target="gpu").apply_pass(sdfg, {}) == 1
+    nested = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG))
+    nested.sdfg.arrays["flag"].storage = dace.StorageType.Default
+    sdfg.arrays["flag"].storage = dace.StorageType.CPU_Heap
+    assert PromoteHostMapsToKernels().apply_pass(sdfg, {}) is None
+    sdfg.arrays["flag"].storage = dace.StorageType.GPU_Global
+    assert PromoteHostMapsToKernels().apply_pass(sdfg, {}) == 1
+
+
 def lanes_reading(name: str, desc: dace.data.Data) -> dace.SDFG:
     """:func:`offloaded_loop_over_maps` interchanged, its lane body also reading ``t`` of ``desc``."""
     sdfg = offloaded_loop_over_maps(name)
@@ -435,3 +488,8 @@ if __name__ == "__main__":
     test_small_lanes_stay_a_host_loop()
     test_the_outermost_of_nested_host_maps_is_the_kernel_whatever_the_node_order()
     test_a_host_map_launching_a_wide_kernel_stays_on_the_host()
+    test_a_loop_whose_guard_reads_host_memory_stays_around_its_kernels(dace.StorageType.CPU_Heap, None)
+    test_a_loop_whose_guard_reads_host_memory_stays_around_its_kernels(dace.StorageType.Default, None)
+    test_a_loop_whose_guard_reads_host_memory_stays_around_its_kernels(dace.StorageType.CPU_Pinned, 1)
+    test_a_host_buffer_only_the_loop_reads_moves_along()
+    test_a_host_map_that_reads_a_host_array_is_no_kernel()

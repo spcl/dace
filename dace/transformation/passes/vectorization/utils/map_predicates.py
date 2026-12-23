@@ -385,7 +385,7 @@ def map_tile_widths(
     count = tiled_param_count(state, map_entry, len(widths))
     if count == 0:
         return ()
-    extents = [symbolic.simplify(ub - lb + 1) for lb, ub, step in map_entry.map.range[-count:]]
+    extents = [symbolic.simplify(as_expr(ub) - as_expr(lb) + 1) for lb, ub, step in map_entry.map.range[-count:]]
     constant = all(sympy.sympify(as_expr(extent)).is_number for extent in extents)
     facts = symbolic.Facts.none() if constant else SymbolResolver().facts_at(state, map_entry)
     return tuple(extent_tile_width(extent, w, facts) for extent, w in zip(extents, widths[-count:], strict=True))

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Tests the types that GPU map indices are declared with.
 
@@ -152,8 +153,10 @@ def test_each_dimension_takes_its_own_type():
             A[i, j, k] = 1.0
 
     code = _cuda_code(_gpu(mixed.to_sdfg(simplify=True)))
-    assert _declaration(code, "b_i").startswith("int64_t b_i = static_cast<int64_t>(blockIdx.z)")
-    assert _declaration(code, "b_j") == "int b_j = (8 * blockIdx.y);"
+    # The grid's z may exceed 65535 blocks, so it is packed into x (one block wide here), and y
+    # goes on in the free z
+    assert _declaration(code, "b_i") == "int64_t b_i = static_cast<int64_t>(blockIdx.x);"
+    assert _declaration(code, "b_j") == "int b_j = (8 * (blockIdx.y + blockIdx.z * gridDim.y));"
     assert _declaration(code, "b_k").startswith("int b_k = ")
 
 

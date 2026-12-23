@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A host transient that only kernels and copies touch goes to device memory (SC40 CUDA icon_velocity_tendencies)."""
 
 import numpy as np
@@ -54,6 +55,17 @@ def test_a_buffer_host_code_reads_stays_on_the_host():
     assert sdfg.arrays["tmp"].storage == dace.StorageType.Default
 
 
+def test_a_buffer_an_interstate_edge_reads_stays_on_the_host():
+    """Host control flow would read the device pointer."""
+    sdfg = block_loop_sdfg()
+    sdfg.add_symbol("s", dace.float64)
+    sdfg.add_state_after(sdfg.start_block, "after")
+    (edge,) = sdfg.edges()
+    edge.data.assignments["s"] = "tmp[0]"
+
+    assert place_kernel_buffers_on_device(sdfg) == []
+
+
 @pytest.mark.gpu
 def test_the_moved_buffer_computes_what_numpy_computes():
     """Before the move the kernel wrote host memory: an illegal memory access."""
@@ -73,4 +85,5 @@ def test_the_moved_buffer_computes_what_numpy_computes():
 if __name__ == "__main__":
     test_a_buffer_between_a_kernel_and_a_copy_goes_to_device_memory()
     test_a_buffer_host_code_reads_stays_on_the_host()
+    test_a_buffer_an_interstate_edge_reads_stays_on_the_host()
     test_the_moved_buffer_computes_what_numpy_computes()

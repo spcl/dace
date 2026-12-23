@@ -891,8 +891,8 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
             # through the kept destination access node (this write first), or through an ordering edge into
             # the map entry -- or the copy's kept source access node -- that the lift carries to the library
             # node. Any other same-array writer (e.g. bicg's WCR accumulate the original map ordered by node
-            # tiebreak, or an edge into the map exit or destination access node the lift drops) would be
-            # free to move across the lifted memset/memcpy.
+            # tiebreak, or an edge into the destination access node the lift drops) would be free to move
+            # across the lifted memset/memcpy.
             incoming = [e.src for e in state.in_edges(node) if e.data.is_empty()]
             if not is_memset and src_access_node is not None:
                 incoming.append(src_access_node)

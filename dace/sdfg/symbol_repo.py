@@ -564,6 +564,9 @@ def mapped_scales(node: nodes.NestedSDFG, small: AbstractSet[str], parameters: A
         expression = numeric_expression(value)
         if expression is None or not {str(free) for free in expression.free_symbols} <= parameters:
             continue
+        # An undefined value (``?``) has no scale, and SymPy does not finish expanding it
+        if expression.atoms(symbolic.UndefinedSymbol):
+            continue
         scale = symbolic.scale_of(expression, small)
         if scale is not None:
             scales[name] = scale
