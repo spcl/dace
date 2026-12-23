@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The loader stub loads without an OpenMP runtime of its own, and still keeps the one a program links alive.
 
 A stub compiled with ``-fopenmp`` but linked without the runtime referenced ``omp_get_max_threads``
@@ -80,3 +81,39 @@ def test_the_openmp_runtime_a_program_links_stays_mapped_after_the_program_unloa
     sut.unload_library(handle)
 
     assert sut.is_library_loaded(str(program).encode()) == 1
+
+
+#: An allocator that, like mimalloc 2.1, leaves a destructor behind for every thread that allocated.
+FAKE_ALLOCATOR = """
+#include <pthread.h>
+#include <cstdlib>
+static pthread_key_t key;
+static void thread_done(void *) {}
+__attribute__((constructor)) static void start() { pthread_key_create(&key, thread_done); }
+extern "C" void *mi_malloc_aligned(std::size_t size, std::size_t) {
+    pthread_setspecific(key, &key);
+    return std::malloc(size);
+}
+"""
+
+ALLOCATING_PROGRAM = """
+#include <cstddef>
+extern "C" void *mi_malloc_aligned(std::size_t size, std::size_t alignment);
+extern "C" void *allocate() { return mi_malloc_aligned(64, 64); }
+"""
+
+
+def test_the_allocator_a_program_links_stays_mapped_after_the_program_unloads(tmp_path: pathlib.Path):
+    """A pool thread that allocated exits long after the program is gone, and then runs the allocator's destructor."""
+    allocator_source, program_source = tmp_path / "allocator.cpp", tmp_path / "allocating.cpp"
+    allocator_source.write_text(FAKE_ALLOCATOR)
+    program_source.write_text(ALLOCATING_PROGRAM)
+    allocator = shared_library(tmp_path, "allocator", allocator_source, [], ["-pthread"])
+    program = shared_library(tmp_path, "allocating", program_source, [], [str(allocator)])
+    sut = stub_without_runtime(tmp_path)
+    handle = sut.load_library(str(program).encode())
+
+    sut.unload_library(handle)
+
+    assert sut.is_library_loaded(str(program).encode()) == 0
+    assert sut.is_library_loaded(str(allocator).encode()) == 1

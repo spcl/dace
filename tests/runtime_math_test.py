@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 import pytest
 
@@ -210,6 +211,29 @@ def test_complex_math_functions_on_the_gpu_match_numpy():
     np.testing.assert_allclose(out, expected, rtol=1e-12)
 
 
+@pytest.mark.parametrize("dtype", [dace.float32, dace.float64], ids=["float32", "float64"])
+def test_ceiling_rounds_a_floating_argument_up(dtype: dace.dtypes.typeclass) -> None:
+    """The runtime's ``ceiling``, which an interstate edge calls by that name, returned the largest float."""
+    values = np.array([1.5, 0.25, 3.0, 0.0, -0.25, -1.5, -4.0, 1e6 + 0.5], dtype=dtype.type)
+    sdfg = dace.SDFG(f"runtime_ceiling_{dtype.to_string()}")
+    sdfg.add_symbol("r", dtype)
+    sdfg.add_array("a", [1], dtype)
+    sdfg.add_array("out", [2], dtype)
+    first, second = sdfg.add_state(is_start_block=True), sdfg.add_state()
+    sdfg.add_edge(first, second, dace.InterstateEdge(assignments={"r": "ceiling(a[0])"}))
+    code = "o[0] = r; o[1] = ceiling(i);"
+    tasklet = second.add_tasklet("store", {"i"}, {"o"}, code, language=dace.Language.CPP)
+    second.add_edge(second.add_read("a"), None, tasklet, "i", dace.Memlet("a[0]"))
+    second.add_edge(tasklet, "o", second.add_write("out"), None, dace.Memlet("out[0:2]"))
+    program = sdfg.compile()
+    for value in values:
+        out = np.zeros(2, dtype=dtype.type)
+        program(a=np.array([value]), out=out)
+        assert out.tolist() == [np.ceil(value)] * 2, value
+
+
 if __name__ == "__main__":
     test_math_precision()
     test_fractional_power_keeps_the_floating_type_of_the_base()
+    test_ceiling_rounds_a_floating_argument_up(dace.float32)
+    test_ceiling_rounds_a_floating_argument_up(dace.float64)

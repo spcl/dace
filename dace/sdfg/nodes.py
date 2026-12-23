@@ -835,6 +835,9 @@ class NestedSDFG(CodeNode):
 
             # Integrate nested SDFG into its parent SDFG
             self.integrate_into_parent()
+            # Its regions join the parent's list: with ids of their own they name other regions of the parent
+            if context is not None and context.parent_graph is not None:
+                context.parent_graph.reset_cfg_list()
 
     def integrate_into_parent(self):
         """
