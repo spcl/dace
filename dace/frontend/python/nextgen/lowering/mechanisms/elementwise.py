@@ -332,14 +332,25 @@ def _staged_scalar(access: DataAccess, state: LoweringState) -> DataAccess:
 
 
 def emit_copy(target: DataAccess, source: DataAccess, statement: ast.stmt | None, state: LoweringState) -> None:
-    """Copies the elements of an access to another one of the same shape, which can have the opposite direction."""
-    if source.reversed_axes or target.reversed_axes:
+    """
+    Copies the elements of an access to another one of the same shape, which can have the opposite direction or another
+    element type. Copy nodes support neither.
+    """
+    if source.reversed_axes or target.reversed_axes or _converts_elements(source.descriptor, target.descriptor):
         emit_elementwise(target, "__inp", [("__inp", source)], statement, state)
         return
     if _emit_transposition(target, source, state):
         return
     memlet = Memlet(data=source.container, subset=source.subset, other_subset=target.subset)
     state.emitter.emit(tn.CopyNode(target=target.container, memlet=memlet))
+
+
+def _converts_elements(source: data.Data, target: data.Data) -> bool:
+    """Whether a copy between two arrays converts their elements to another type."""
+    if not isinstance(source, data.Array) or not isinstance(target, data.Array):
+        return False
+    types = {source.dtype, target.dtype}
+    return len(types) == 2 and all(issubclass(each.type, numpy.number | numpy.bool_) for each in types)
 
 
 def _emit_transposition(target: DataAccess, source: DataAccess, state: LoweringState) -> bool:

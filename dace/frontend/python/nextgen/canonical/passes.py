@@ -21,6 +21,7 @@ import copy
 import numpy
 
 from dace import dtypes
+from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils, iterators
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen import provenance
@@ -34,6 +35,7 @@ from dace.frontend.python.nextgen.canonical.cpa import (
 )
 from dace.frontend.python.nextgen.canonical.exits import extract_exits
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
+from dace.frontend.python.replacements.array_creation import index_grid
 
 _TERMINAL_STMTS = (ast.Break, ast.Continue, ast.Pass)
 
@@ -89,7 +91,9 @@ def _is_python_callback_callee(callee: ast.expr, global_vars: dict) -> bool:
             resolved = global_vars.get(root.id)
             if isinstance(callee, ast.Attribute) and resolved is not None:
                 resolved = getattr(resolved, callee.attr, None)
-    return isinstance(resolved, (types.FunctionType, types.LambdaType))
+    if not isinstance(resolved, types.FunctionType):
+        return False
+    return oprepo.Replacements.get(f"{resolved.__module__}.{resolved.__qualname__}") is None
 
 
 class _BodyTransformer:
@@ -1107,6 +1111,46 @@ def _reads_reference(expression: ast.AST, key: str) -> bool:
     return any(_reference_key(node) == key for node in ast.walk(expression))
 
 
+class CallIndexGrids(_BodyTransformer):
+    """
+    Rewrites ``numpy.mgrid[0:n, 1:m]``, which computes an array although it is a subscript, into a function call.
+    """
+
+    name = "call-index-grids"
+
+    def apply(self, tree: ast.FunctionDef, context) -> ast.FunctionDef:
+        return _IndexGridCaller(context.global_vars).visit(tree)
+
+
+class _IndexGridCaller(ast.NodeTransformer):
+    def __init__(self, global_vars: dict):
+        self.global_vars = global_vars
+
+    def _is_index_grid(self, node: ast.expr) -> bool:
+        """Whether an expression refers to ``numpy.mgrid``."""
+        if isinstance(node, ast.Name):
+            return self.global_vars.get(node.id) is numpy.mgrid
+        if isinstance(node, ast.Attribute) and node.attr == "mgrid" and isinstance(node.value, ast.Name):
+            # Preprocessing replaces module aliases by the name of the module, which may not be in the globals
+            return self.global_vars.get(node.value.id) is numpy or node.value.id == "numpy"
+        return isinstance(node, ast.Constant) and node.value is numpy.mgrid
+
+    def visit_Subscript(self, node: ast.Subscript) -> ast.expr:
+        self.generic_visit(node)
+        if not self._is_index_grid(node.value):
+            return node
+        slices = node.slice.elts if isinstance(node.slice, ast.Tuple) else []  # One slice is the same as ``arange``
+        if not slices or not all(isinstance(each, ast.Slice) and each.upper is not None for each in slices):
+            return node
+        if any(isinstance(part, ast.Constant) and isinstance(part.value, complex) for part in ast.walk(node.slice)):
+            return node  # A number of points instead of a step
+        starts = [each.lower or ast.Constant(value=0) for each in slices]
+        steps = [each.step or ast.Constant(value=1) for each in slices]
+        bounds = [starts, [each.upper for each in slices], steps]
+        arguments = [ast.Tuple(elts=each, ctx=ast.Load()) for each in bounds]
+        return _located(ast.Call(func=ast.Constant(value=index_grid), args=arguments, keywords=[]), node)
+
+
 class FoldSliceCalls(_BodyTransformer):
     """
     Rewrites ``A[slice(2, 10, 2)]`` into ``A[2:10:2]``, if ``slice`` refers to the built-in.
@@ -1894,6 +1938,7 @@ def default_passes() -> list[_BodyTransformer]:
         NormalizeMapUpdates(),
         InlineLambdas(),
         FoldSliceCalls(),
+        CallIndexGrids(),
         DesugarMatch(),
         SplitComparisonChains(),
         InlineGeneratorExpressions(),

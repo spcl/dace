@@ -18,7 +18,6 @@ Arrays are passed by reference and the called functions may modify them, unless 
 import ast
 import builtins
 import types
-import warnings
 from typing import Any
 
 from dace import data, dtypes, symbolic
@@ -45,6 +44,9 @@ MODIFYING_FUNCTIONS = frozenset(
     {"copyto", "fill_diagonal", "place", "put", "put_along_axis", "putmask", "shuffle", "asarray", "ravel"}
 )
 
+#: Reasons for a callback that assigns arrays of different shapes to one name
+_CHANGING_SHAPES = ("[loop-stability]", "[join-merge]")
+
 #: Names in explicit dataflow, which has a different meaning if Python runs it
 _EXPLICIT_DATAFLOW = frozenset({"tasklet", "consume", "mapscope", "consumescope"})
 
@@ -62,6 +64,9 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     for name in sorted(flow.bound - flow.modified):
         _separate_array(name, name in flow.reads | unassigned, state)
     inputs = _CallbackInputs(statement, flow, state)
+    if statement.reason.startswith(_CHANGING_SHAPES):
+        for name in sorted(flow.bound):
+            _replace_array_by_object(name, name in flow.reads | unassigned, inputs, statement, state)
     for name in sorted(flow.reads | unassigned):
         inputs.add(name)
     initialized = [
@@ -135,6 +140,34 @@ def _separate_array(name: str, is_read: bool, state: LoweringState) -> None:
         memlet = Memlet.from_array(binding.container, descriptor)
         state.emitter.emit(tn.CopyNode(target=container, memlet=memlet))
     state.context.bind(name, container)
+
+
+def _replace_array_by_object(
+    name: str, is_read: bool, inputs: "_CallbackInputs", statement: OpaqueStmt, state: LoweringState
+) -> None:
+    """
+    Gives a name that a callback assigns a Python object as its value, if it refers to an array, since the array cannot
+    store a value of another shape.
+
+    :param name: The name.
+    :param is_read: Whether the callback uses the previous value as well.
+    :param inputs: The inputs of the callback, which receive the previous value.
+    :param statement: The statement that runs in the callback.
+    :param state: The active lowering state.
+    """
+    context = state.context
+    binding = context.resolve(name)
+    if binding is None or binding.kind != "container":
+        return
+    if not isinstance(context.containers[binding.container], data.Array):
+        return
+    if is_read:
+        previous = context.fresh_name(f"__previous_{name}")
+        inputs.containers[previous] = binding.container
+        # The object must not refer to memory of the program, unless the callback modifies an array with another name
+        code = previous if context.is_shared_array(name) else f"{previous}.copy()"
+        inputs.values[name] = ast.parse(code, mode="eval").body
+    _add_result(name, statement, state)
 
 
 def _add_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
@@ -379,7 +412,9 @@ def _callee_name(statement: OpaqueStmt) -> str | None:
     names = set()
     for original in statement.originals:
         for node in ast.walk(original):
-            if isinstance(node, ast.Call):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Lambda):
+                names.add("lambda")
+            elif isinstance(node, ast.Call):
                 names.add(getattr(node.func, "qualname", None) or astutils.rname(node.func))
     return next(iter(names)) if len(names) == 1 else None
 
@@ -414,7 +449,7 @@ def _warn_about_the_callback(statement: OpaqueStmt, state: LoweringState) -> Non
         )
     else:
         advice = ""
-    warnings.warn(
+    state.emitter.warn(
         f"Performance warning: Automatically creating callback to the Python interpreter {subject}\n"
         f'  in File "{state.context.filename}", line {line}\n'
         f"  code: {code}\n"
@@ -442,7 +477,7 @@ def _report_untyped_result(name: str, statement: OpaqueStmt, state: LoweringStat
     )
     if Config.get_bool("frontend", "typed_callbacks_only"):
         raise DaceSyntaxError(None, statement, message)
-    warnings.warn(message)
+    state.emitter.warn(message)
 
 
 def _python_function(value: object) -> object:
@@ -498,11 +533,23 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
     - Objects that preprocessing embedded as constants become names again.
     - Markers of canonicalization, such as :class:`OpaqueStmt`, become their original statements.
     - Fields of containers with a struct type (``a.x``) become subscripts (``a['x']``), as in NumPy.
+    - ``A = A + b`` becomes ``A += b`` if it was one, since Python updates an array ``A`` in place.
     """
     from dace.frontend.python.nextgen.canonical.cpa import ExplicitTasklet, NamedRegionStmt, OpaqueStmt
     from dace.frontend.python.nextgen.semantics.inferred import is_literal_constant
 
     class _Restorer(ast.NodeTransformer):
+        def visit_Assign(self, node: ast.Assign) -> ast.stmt:
+            operator, value = getattr(node, "augmented_op", None), node.value
+            self.generic_visit(node)
+            if operator is None or hasattr(node, "accumulator_side"):
+                return node  # Not an augmented assignment in the program (``A = A + x``)
+            if not isinstance(value, ast.BinOp) or type(value.op) is not type(operator):
+                return node
+            if astutils.unparse(value.left) != astutils.unparse(node.targets[0]):
+                return node
+            return ast.copy_location(ast.AugAssign(target=node.targets[0], op=operator, value=value.right), node)
+
         def visit_Attribute(self, node: ast.Attribute) -> ast.expr:
             # In Python, fields of these containers are not attributes, and the error could not leave the callback
             self.generic_visit(node)

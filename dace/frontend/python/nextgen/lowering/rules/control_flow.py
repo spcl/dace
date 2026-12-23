@@ -6,7 +6,6 @@ Lowering rules for canonical control flow: ``if``, ``while`` and ``for`` stateme
 
 import ast
 import numbers
-import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
@@ -266,7 +265,7 @@ def _lower_range_loop(statement: ast.For, state: LoweringState) -> None:
     is_forward = _is_forward(step, state)
     comparator = ">" if is_forward is False else "<"
     if is_forward is None:
-        warnings.warn(
+        state.emitter.warn(
             f"Performance warning: {state.context.filename}:{statement.lineno}: The direction of a loop depends on the "
             f'sign of its step "{step}", so that it cannot be parallelized. Add "assert {step} > 0" before the loop, or '
             "declare a symbol with ``positive=True`` or ``negative=True``."

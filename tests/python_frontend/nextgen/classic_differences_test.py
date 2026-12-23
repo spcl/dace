@@ -526,6 +526,41 @@ def write_to_transposed_row(m: F34):
     column[:] = 5
 
 
+@program("NumPy")
+def masked_update_from_array(b: F8):
+    mask = b > 1
+    b[mask] = b[mask] ** 2 + 1
+
+
+@program("NumPy")
+def array_shrinks_in_loop(b: F8, k: dace.int64):
+    c = b * 2
+    for i in range(k):
+        c = c[1:]
+    return np.sum(c)
+
+
+@program("NumPy")
+def assigned_shape(m: F34):
+    c = m * 2
+    c.shape = (4, 3)
+    return c[1]
+
+
+@program("NumPy")
+def index_grid(m: F34):
+    rows, columns = np.mgrid[0:2, 0:3]
+    return m[rows, columns] + columns
+
+
+@program("Calls")
+def update_through_object(a: F4):
+    values = dict(first=a)
+    a += values["first"]
+    a = a + values["first"]
+    return a
+
+
 ALL = [function for functions in PROGRAMS.values() for function in functions]
 
 

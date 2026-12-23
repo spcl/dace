@@ -221,7 +221,7 @@ def test_a_size_read_through_views_reads_the_array_behind_them():
     assert out[0] == 4.0
 
 
-def test_a_returned_array_sized_by_a_promoted_size_is_refused():
+def test_a_returned_array_sized_by_a_promoted_size():
 
     @dace.program
     def returned_creation(n: dace.int64):
@@ -236,12 +236,15 @@ def test_a_returned_array_sized_by_a_promoted_size_is_refused():
     def returned_by_a_callee(n: dace.int64, out: dace.float64[1]):
         out[0] = np.sum(returned_creation(n))
 
-    refused = [returned_creation, returned_local, returned_by_a_callee]
-    if dace.Config.get_bool("frontend", "use_nextgen"):  # The caller contains the code of the callee
+    if dace.Config.get_bool("frontend", "use_nextgen"):  # The argument becomes a symbol
         out = np.zeros(1)
-        refused.pop()(np.int64(6), out)
+        returned_by_a_callee(np.int64(6), out)
         assert out[0] == 6.0
-    for program in refused:
+        assert np.array_equal(returned_creation(np.int64(6)), np.ones(6))
+        local, number = returned_local(np.int64(6))
+        assert np.array_equal(local, np.full(6, 2.0)) and number == 2.0
+        return
+    for program in (returned_creation, returned_local, returned_by_a_callee):
         with pytest.raises(DaceSyntaxError, match="Data-dependent shape"):
             program.to_sdfg(simplify=False)
 
@@ -259,4 +262,4 @@ if __name__ == "__main__":
     test_every_promotion_is_its_own_symbol()
     test_a_shape_in_a_loop_reads_the_size_the_previous_iteration_wrote()
     test_a_size_read_through_views_reads_the_array_behind_them()
-    test_a_returned_array_sized_by_a_promoted_size_is_refused()
+    test_a_returned_array_sized_by_a_promoted_size()

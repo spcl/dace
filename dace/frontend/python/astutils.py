@@ -837,7 +837,7 @@ class ASTFindReplace(ast.NodeTransformer):
 
 
 class ReplaceNodes(ast.NodeTransformer):
-    """Replaces specific AST nodes, rather than every node that looks the same, with expressions.
+    """Replaces specific AST nodes, rather than every node that looks the same, with expressions. The result is a copy.
 
     :param replacements: The expression for each node to replace, by the ``id`` of the node. It may contain children of
                          the node it replaces (in which replacement continues), but not the node itself.
@@ -848,9 +848,13 @@ class ReplaceNodes(ast.NodeTransformer):
 
     def visit(self, node: ast.AST):
         replacement = self.replacements.get(id(node))
-        if replacement is None:
-            return super().visit(node)
-        return ast.copy_location(self.generic_visit(replacement), node)
+        result = copy.copy(node if replacement is None else replacement)
+        for field, value in ast.iter_fields(result):
+            if isinstance(value, ast.AST):
+                setattr(result, field, self.visit(value))
+            elif isinstance(value, list):
+                setattr(result, field, [self.visit(each) if isinstance(each, ast.AST) else each for each in value])
+        return result if replacement is None else ast.copy_location(result, node)
 
 
 class ReplaceScalarReads(ast.NodeTransformer):

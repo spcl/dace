@@ -14,6 +14,7 @@ from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
+from dace.frontend.python.nextgen.common import RuntimeSizeError
 from dace.frontend.python.nextgen.lowering import dispatch, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access, resolve_symbol_names
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise
@@ -57,7 +58,8 @@ def _reject_deferred_size(shape, value: ast.expr, statement: ast.Return, state: 
     Raises an error if the size of a return value is only known while the program runs, as for ``B = A[mask]``.
 
     The caller of a compiled program allocates the return value before the call. A callback would have the same problem,
-    so this is a :class:`DaceSyntaxError` instead of an unsupported feature.
+    so this is a :class:`DaceSyntaxError` instead of an unsupported feature. If the size may depend on arguments, the
+    frontend converts the program again with symbols for them.
     """
     deferred = sorted(
         {
@@ -71,13 +73,13 @@ def _reject_deferred_size(shape, value: ast.expr, statement: ast.Return, state: 
     if not deferred:
         return
     sizes = list(dict.fromkeys(state.context.deferred_symbols[name] or name for name in deferred))
-    raise DaceSyntaxError(
-        None,
-        statement,
+    raise RuntimeSizeError(
         f'Cannot return "{state.context.describe_expression(value)}": data-dependent-shaped return values are not '
         f"supported. Data-dependent shape: its size ({', '.join(sizes)}) is only known while the program runs, and a "
         "compiled program's caller must allocate the return value before the call. Reduce it inside the program "
         "(``return np.sum(A[mask])``), or write into a caller-allocated output.",
+        statement,
+        state.context.constant_integer_arguments(),
     )
 
 

@@ -126,6 +126,8 @@ class CallInference:
         while isinstance(node, ast.Attribute):
             parts.append(node.attr)
             node = node.value
+        if isinstance(node, ast.Lambda):
+            return "lambda", None
         if not isinstance(node, ast.Name):
             return normalize_qualname(astutils.rname(func)), None
         parts.append(node.id)

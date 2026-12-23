@@ -8,7 +8,7 @@ The containers, symbols and constants become part of the resulting schedule tree
 import ast
 import itertools
 import numbers
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -239,6 +239,7 @@ class ProgramContext:
         argtypes: dict[str, data.Data],
         global_vars: dict[str, Any],
         constants: dict[str, tuple[data.Data, Any]],
+        symbolic_arguments: Collection[str] = (),
     ):
         self.name = name
         self.filename = filename
@@ -317,6 +318,8 @@ class ProgramContext:
 
         #: Stack of function objects currently being inlined (recursion detection).
         self.inline_stack: list[Any] = []
+        #: The containers that the arguments of the current inlined function refer to
+        self.caller_containers: frozenset[str] = frozenset()
 
         #: Descriptors of structure members by dotted path, so that all accesses to a member share one object.
         self._member_descriptors: dict[str, data.Data] = {}
@@ -352,6 +355,9 @@ class ProgramContext:
         self._map_label_counters: dict[str, int] = {}
 
         for argument_name, descriptor in argtypes.items():
+            if argument_name in symbolic_arguments:
+                self.bind_symbol(argument_name, descriptor.dtype)
+                continue
             self.containers[argument_name] = descriptor
             self.bindings[argument_name] = Binding(kind="container", container=argument_name)
             for free_symbol in descriptor.free_symbols:
@@ -361,6 +367,19 @@ class ProgramContext:
                 self.symbols.setdefault(value.name, value)
 
     # Names and descriptors
+
+    def constant_integer_arguments(self) -> frozenset[str]:
+        """Returns the names of integer arguments that are containers, although the program never assigns them."""
+        return frozenset(
+            name
+            for name, descriptor in self.containers.items()
+            if isinstance(descriptor, data.Scalar)
+            and not descriptor.transient
+            and descriptor.dtype in dtypes.INTEGER_TYPES
+            and descriptor.dtype not in (dtypes.bool, dtypes.bool_)
+            and self.bindings.get(name) == Binding(kind="container", container=name)
+            and name not in self.assigned_source_names
+        )
 
     def fresh_name(self, prefix: str = "__tmp") -> str:
         """Allocate a repository-unique container or symbol name."""
@@ -468,6 +487,11 @@ class ProgramContext:
         version = existing.version + 1 if existing is not None else 0
         self.bindings[source_name] = Binding(kind="constant", version=version)
         self.constant_values[source_name] = value
+
+    def is_visible_to_caller(self, source_name: str) -> bool:
+        """Whether a name refers to an array that the caller of the program or of an inlined function can access."""
+        container = self.bindings[source_name].container
+        return not self.containers[container].transient or container in self.caller_containers
 
     def is_shared_array(self, source_name: str) -> bool:
         """
@@ -605,8 +629,10 @@ class ProgramContext:
             self.python_number_names,
             self.assigned_source_names,
             self.data_sourced_scalar_names,
+            self.caller_containers,
         )
         self.inline_stack.append(function)
+        self.caller_containers = frozenset(parameter_bindings.values())
         # The names of temporaries are only unique within a function
         self.expression_sources = {}
         self.bindings = {
@@ -639,6 +665,7 @@ class ProgramContext:
                 self.python_number_names,
                 self.assigned_source_names,
                 self.data_sourced_scalar_names,
+                self.caller_containers,
             ) = saved
 
     def unsupported(

@@ -16,7 +16,7 @@ elements (:func:`emit_masked_write`), and reads count the elements to create a c
 import ast
 import contextlib
 import copy
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from numbers import Number
 from typing import Any
@@ -28,8 +28,8 @@ from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.memlet_parser import MemletExpr
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.access import DataAccess, indexed_subset
-from dace.frontend.python.nextgen.lowering.mechanisms import overlap
+from dace.frontend.python.nextgen.lowering.access import DataAccess, indexed_subset, resolve_access
+from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, overlap
 from dace.frontend.python.nextgen.lowering.mechanisms.conflict import WCR_OPERATORS
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import IndexPlan, build_plan, reverse_normalized
@@ -261,8 +261,10 @@ def emit_masked_write(
     The map visits every element once and either updates it or writes its previous value
     (``__out = <new value> if __mask else __in``), so it does not need conflict resolution.
 
+    If the value is an array, a loop writes its elements to the selected positions one after the other instead.
+
     :raises UnsupportedFeatureError: If the mask is combined with other index arrays or has another shape than the
-        target, or if the value is an array.
+        target, or if the value is an array and the statement is in a map.
     """
     mask_container = resolve_single_boolean_mask(node, expr, container, state.context, state.inference)
     target_shape = list(expr.subset.size())
@@ -277,7 +279,13 @@ def emit_masked_write(
     )
     mask_subset = _mask_element(mask_container, target_shape, parameters, state)
 
+    operator = getattr(statement, "augmented_op", None)
+    symbol = WCR_OPERATORS.get(type(operator)) if operator is not None else None
     code, operands = substitute_masked_operands(value, state)
+    if any(not operand.is_scalar_access for _, operand in operands) and not state.emitter.in_dataflow_scope:
+        region = DataAccess(container, expr.subset, descriptor)
+        _emit_masked_scatter(region, mask_container, value, symbol, statement, state)
+        return
     in_memlets: dict[str, Memlet] = {
         "__mask": Memlet(data=mask_container, subset=mask_subset, volume=1),
         # Copied, as two memlets cannot share a subset object
@@ -286,8 +294,8 @@ def emit_masked_write(
     for connector, operand in operands:
         if not operand.is_scalar_access:
             raise state.context.unsupported(
-                "Boolean-mask assignment from an array requires as many values as the mask "
-                "selects, which is only known at runtime",
+                "Boolean-mask assignment from an array in a map requires as many values as the mask selects, which is "
+                "only known at runtime",
                 node,
                 "advanced-indexing",
             )
@@ -295,8 +303,6 @@ def emit_masked_write(
             operand = overlap.copy_to_temporary(operand, state)
         in_memlets[connector] = Memlet(data=operand.container, subset=operand.subset, volume=1)
 
-    operator = getattr(statement, "augmented_op", None)
-    symbol = WCR_OPERATORS.get(type(operator)) if operator is not None else None
     updated = f"__in {symbol} ({code})" if symbol is not None else f"({code})"
     state.emitter.emit_mapped_tasklet(
         f"masked_write_{line}",
@@ -305,6 +311,48 @@ def emit_masked_write(
         in_memlets,
         {"__out": Memlet(data=container, subset=element, volume=1)},
     )
+
+
+def _emit_masked_scatter(
+    region: DataAccess,
+    mask_container: str,
+    value: ast.expr,
+    operator: str | None,
+    statement: ast.stmt,
+    state: LoweringState,
+) -> None:
+    """
+    Writes the elements of an array to the elements that a mask selects, in C order.
+
+    :param region: The region that the mask refers to.
+    :param mask_container: The container of the mask, with one element for each element of the region.
+    :param value: The array, which has as many elements as the mask selects.
+    :param operator: The operator of an update (``A[mask] += B``), or None.
+    """
+    values = resolve_access(value, state) if isinstance(value, ast.Name) else None
+    if values is None:
+        descriptor = state.inference.infer(value).descriptor
+        result = data.Array(descriptor.dtype, descriptor.shape)
+        values = DataAccess.whole(state.context.add_container("__maskwrite", result, transient=True), result)
+        elementwise.emit_computation(values, value, statement, state)
+    elif overlap.may_overlap(values, region, state):
+        values = overlap.copy_to_temporary(values, state)
+    if len(values.descriptor.shape) != 1:
+        raise state.context.unsupported(
+            "The value of a boolean-mask assignment has more than one dimension", statement, "advanced-indexing"
+        )
+
+    line = getattr(statement, "lineno", 0)
+
+    def write(element: subsets.Range, position: symbolic.symbol) -> None:
+        inputs = {"__value": Memlet(data=values.container, subset=subsets.Range([(position, position, 1)]))}
+        if operator is not None:
+            inputs["__in"] = Memlet(data=region.container, subset=copy.deepcopy(element))
+        code = "__out = __value" if operator is None else f"__out = __in {operator} __value"
+        outputs = {"__out": Memlet(data=region.container, subset=element)}
+        state.emitter.emit_tasklet(f"masked_write_{line}", code, inputs, outputs)
+
+    _emit_selection(region, mask_container, state, write)
 
 
 def substitute_masked_operands(value: ast.expr, state: LoweringState):
@@ -380,23 +428,40 @@ def emit_boolean_gather(
     if Config.get("frontend", "boolean_index_strategy") == "exact":
         size = _define_size(_emit_selection(base, mask_container, state), mask_container, state)
         result = state.context.add_container(target_name, data.Array(dtype, [size]))
-        _emit_selection(base, mask_container, state, target=result)
+        _emit_selection(base, mask_container, state, _copy_to(result, base, state))
     else:
         buffer = state.context.add_container("__selected", data.Array(dtype, [region.num_elements()]), transient=True)
-        size = _define_size(_emit_selection(base, mask_container, state, target=buffer), mask_container, state)
+        count = _emit_selection(base, mask_container, state, _copy_to(buffer, base, state))
+        size = _define_size(count, mask_container, state)
         result = state.context.add_container(target_name, data.ArrayView(dtype, [size]), transient=True)
         state.emitter.emit_view(result, buffer, Memlet(data=buffer, subset=subsets.Range([(0, size - 1, 1)])))
     return DataAccess.whole(result, state.context.containers[result])
 
 
-def _emit_selection(base: DataAccess, mask_container: str, state: LoweringState, target: str | None = None) -> str:
+def _copy_to(target: str, base: DataAccess, state: LoweringState) -> Callable[[subsets.Range, symbolic.symbol], None]:
+    """Returns a function for :func:`_emit_selection` that copies the selected elements to a container."""
+
+    def copy_element(element: subsets.Range, position: symbolic.symbol) -> None:
+        memlet = Memlet(data=base.container, subset=element, other_subset=subsets.Range([(position, position, 1)]))
+        state.emitter.emit(tn.CopyNode(target=target, memlet=memlet))
+
+    return copy_element
+
+
+def _emit_selection(
+    base: DataAccess,
+    mask_container: str,
+    state: LoweringState,
+    visit: Callable[[subsets.Range, symbolic.symbol], None] | None = None,
+) -> str:
     """
     Emits loops over a region that count the elements a mask selects, in C order.
 
     :param base: The region to select elements from.
     :param mask_container: The container of the mask, with one element for each element of the region.
     :param state: The active lowering state.
-    :param target: The container that receives the selected elements, or None to only count them.
+    :param visit: A function that emits what happens to each selected element, given its position in the container of the
+        region and the number of elements that were selected before it.
     :return: The name of the symbol that contains the number of elements after the loops.
     """
     count = state.context.fresh_name("__count")
@@ -414,14 +479,8 @@ def _emit_selection(base: DataAccess, mask_container: str, state: LoweringState,
                 scopes.enter_context(state.emitter.scope(tn.ForScope(loop=loop, children=[])))
         condition = CodeBlock(f"{mask_container}[{selected}]")
         scopes.enter_context(state.emitter.scope(tn.IfScope(condition=condition, children=[])))
-        if target is not None:
-            position = symbolic.symbol(count, dtypes.int64)
-            element = Memlet(
-                data=base.container,
-                subset=indexed_subset(base, indices),
-                other_subset=subsets.Range([(position, position, 1)]),
-            )
-            state.emitter.emit(tn.CopyNode(target=target, memlet=element))
+        if visit is not None:
+            visit(indexed_subset(base, indices), symbolic.symbol(count, dtypes.int64))
         state.emitter.define_symbol(count, f"{count} + 1")
     return count
 

@@ -144,7 +144,7 @@ def _lower_natively(body: list[ast.stmt], state: LoweringState) -> None:
     """
     mark = state.emitter.checkpoint()
     state.lower_body(body)
-    for node in state.emitter.current_scope.children[mark:]:
+    for node in state.emitter.current_scope.children[mark.position :]:
         if any(isinstance(child, tn.PythonCallbackNode) for child in node.preorder_traversal()):
             raise state.context.unsupported("Needs the interpreter", body[0], "iteration")
 

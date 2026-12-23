@@ -5,6 +5,7 @@ Next-generation Python frontend, which lowers preprocessed ``@dace.program`` AST
 """
 
 import ast
+import dataclasses
 from typing import Any
 from collections.abc import Sequence
 
@@ -12,12 +13,13 @@ from dace import data
 from dace.cli.progress import OptionalProgressBar
 from dace.config import Config
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.frontend.python import preprocessing
+from dace.frontend.python import astutils, preprocessing
 from dace.frontend.python.common import SDFGClosure, interpreter_callable
 from dace.frontend.python.nextgen.canonical.passes import default_passes
 from dace.frontend.python.nextgen.common import (
     CanonicalViolationError,
     FrontendError,
+    RuntimeSizeError,
     TreeVerificationError,
     UnsupportedFeatureError,
 )
@@ -57,6 +59,7 @@ def build_schedule_tree(
     closure_arrays: dict[str, tuple[str, data.Data, int | None]] | None = None,
     closure: SDFGClosure | None = None,
     debug: bool = False,
+    symbolic_arguments: frozenset[str] = frozenset(),
 ) -> tn.ScheduleTreeRoot:
     """
     Builds a verified schedule tree from a preprocessed Python program.
@@ -72,8 +75,12 @@ def build_schedule_tree(
         to a tuple of qualified name, descriptor, and identity of the array object or None.
     :param closure: The closure of the program, for functions that it passes to library functions.
     :param debug: If True, updates the source locations of the AST after each canonicalization pass.
+    :param symbolic_arguments: Names of integer arguments that become symbols instead of scalars. The caller of a program
+        can only allocate a return value with the size ``n`` if ``n`` is a symbol, so the function calls itself again
+        with this parameter for such programs.
     :return: A verified :class:`ScheduleTreeRoot`.
     """
+    original_ast = astutils.copy_tree(parsed_ast.preprocessed_ast)  # Canonicalization changes the program
     program = _program_node(parsed_ast)
 
     # Canonicalization
@@ -82,7 +89,9 @@ def build_schedule_tree(
     program = pipeline.run(program, pipeline_context)
 
     # Semantic context, which shares its containers with the tree
-    context = ProgramContext(name, parsed_ast.filename, argtypes, parsed_ast.program_globals, constants or {})
+    context = ProgramContext(
+        name, parsed_ast.filename, argtypes, parsed_ast.program_globals, constants or {}, symbolic_arguments
+    )
     context.closure = closure or context.closure
     context.foldable_scalar_names = foldable_scalar_names(program.body)
     context.python_number_names = python_number_names(program.body)
@@ -117,8 +126,29 @@ def build_schedule_tree(
     state.progress = OptionalProgressBar(n=total_statements, title=f"Parsing {name}")
     try:
         state.lower_body(program.body)
+    except RuntimeSizeError as error:
+        if not error.symbolic_arguments:
+            state.emitter.show_warnings()
+            raise
+        return build_schedule_tree(
+            name,
+            dataclasses.replace(parsed_ast, preprocessed_ast=original_ast),
+            argtypes,
+            constants=constants,
+            callback_mapping=callback_mapping,
+            callbacks=callbacks,
+            arg_names=arg_names,
+            closure_arrays=closure_arrays,
+            closure=closure,
+            debug=debug,
+            symbolic_arguments=error.symbolic_arguments,
+        )
+    except Exception:
+        state.emitter.show_warnings()  # They can explain the error
+        raise
     finally:
         state.progress.done()
+    state.emitter.show_warnings()
 
     convert_return_values(root, context.untyped_returns)
 

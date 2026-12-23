@@ -12,7 +12,7 @@ from typing import Any
 
 from dace.frontend.python.nextgen import provenance
 from dace.frontend.python.nextgen.common import CanonicalViolationError, UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.emitter import TreeEmitter
+from dace.frontend.python.nextgen.lowering.emitter import Checkpoint, TreeEmitter
 from dace.frontend.python.nextgen.semantics.context import ProgramContext
 from dace.frontend.python.nextgen.semantics.inference import InferenceService
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -99,13 +99,13 @@ class LoweringState:
         self.index_symbols.pop(expression, None)
         self.index_symbol_sites.pop(expression, None)
 
-    def forget_index_symbols_after(self, mark: int) -> None:
+    def forget_index_symbols_after(self, mark: Checkpoint) -> None:
         """
         Removes the :attr:`index_symbols` entries whose definition was discarded by ``TreeEmitter.rollback(mark)``.
         """
         scope = self.emitter.current_scope
         for expression, (site_scope, position, _) in list(self.index_symbol_sites.items()):
-            if site_scope is scope and position > mark:
+            if site_scope is scope and position > mark.position:
                 self.forget_index_symbol(expression)
 
 

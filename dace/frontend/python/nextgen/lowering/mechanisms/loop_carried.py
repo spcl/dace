@@ -62,7 +62,7 @@ def lower_loop(
         containers = {name: _container_for(name, before, exits, statement, state) for name in names}
         missing = [name for name, container in containers.items() if container is not None]
         if not missing:
-            _check_references(state.emitter.current_scope.children[mark:], before, statement, state)
+            _check_references(state.emitter.current_scope.children[mark.position :], before, statement, state)
             _write_back(names, before, exits, statement, state)
             return
         state.emitter.rollback(mark)

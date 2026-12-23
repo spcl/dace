@@ -6,6 +6,7 @@ import fnmatch
 import functools
 import importlib
 import inspect
+import itertools
 import numbers
 import re
 import sys
@@ -772,12 +773,18 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
             if id(value) in self.closure.array_mapping:
                 arrname = self.closure.array_mapping[id(value)]
             else:
-                arrname = self._qualname_to_array_name(qualname)
+                arrname = base_name = "__g_" + re.sub(r"\W", "_", qualname)
+                # Different expressions can have the same name, such as ``grid[0:n + 1]`` and ``grid[0:n - 1]``
+                suffixes = itertools.count()
+                while arrname in self.closure.closure_arrays and self.closure.closure_arrays[arrname][0] != qualname:
+                    arrname = f"{base_name}_{next(suffixes)}"
                 desc = data.create_datadescriptor(value)
                 if keep_object:
                     self.closure.closure_arrays[arrname] = (qualname, desc, lambda: value, False)
                 else:
-                    self.closure.closure_arrays[arrname] = (qualname, desc, lambda: eval(qualname, self.globals), False)
+                    # The default argument keeps temporary arrays alive (``grid[0:3]``), as the mapping below uses their id
+                    evaluate = lambda value=value: eval(qualname, self.globals)
+                    self.closure.closure_arrays[arrname] = (qualname, desc, evaluate, False)
                 self.closure.array_mapping[id(value)] = arrname
 
             newnode = ast.Name(id=arrname, ctx=ast.Load())
@@ -2370,7 +2377,11 @@ def preprocess_dace_program(
             raise
 
     try:
-        ctr = CallTreeResolver(closure_resolver.closure, resolved)
+        # Names that the function assigns are local variables, even if there is a global with the same name
+        assigned = {
+            node.id for node in ast.walk(src_ast) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+        }
+        ctr = CallTreeResolver(closure_resolver.closure, {k: v for k, v in resolved.items() if k not in assigned})
         ctr.visit(src_ast)
     except DaceRecursionError as ex:
         if id(f) == ex.fid:

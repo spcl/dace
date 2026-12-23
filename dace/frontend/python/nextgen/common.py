@@ -8,6 +8,7 @@ import sympy
 
 from dace import symbolic
 from dace.frontend.python import astutils
+from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.preprocessing import ModuloConverter
 
 
@@ -36,6 +37,19 @@ class UnsupportedFeatureError(FrontendError):
     ):
         super().__init__(message, filename, node)
         self.category = category
+
+
+class RuntimeSizeError(DaceSyntaxError):
+    """
+    Raised for a return value whose size is only known while the program runs.
+
+    :param symbolic_arguments: Integer arguments that the size may depend on. If they are symbols instead of containers,
+        the caller can compute the size (see :func:`~dace.frontend.python.nextgen.build_schedule_tree`).
+    """
+
+    def __init__(self, message: str, node: ast.AST, symbolic_arguments: frozenset[str]):
+        super().__init__(None, node, message)
+        self.symbolic_arguments = symbolic_arguments
 
 
 class CanonicalViolationError(FrontendError):

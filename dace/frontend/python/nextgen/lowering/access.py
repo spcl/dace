@@ -5,7 +5,6 @@ connectors.
 """
 
 import ast
-import copy
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -143,7 +142,7 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
                 "data-dependent-subscript",
             )
         expr = state.inference.accesses.parse_access(node)
-        subset = substitute_symbolic_scalars(expr.subset, state.context)
+        subset = expr.subset
         if expr.arrdims:
             raise state.context.unsupported(
                 "Advanced (array-valued) indexing is not supported yet", node, "data-dependent-subscript"
@@ -413,27 +412,6 @@ def _index_behind_view(
     return result
 
 
-def substitute_symbolic_scalars(subset, context):
-    """
-    Replaces scalars with a known symbolic value in a subset by this value.
-
-    Canonicalization stores parts of an index in temporaries: ``O[i * 96:(i + 1) * 96]`` becomes ``__anf0 = i + 1`` and
-    ``O[i * 96:__anf0 * 96]``. With the value of ``__anf0``, the size simplifies to 96, and the subset does not depend
-    on data. The same applies to names in the program, such as ``idx = i * N + j`` in ``C[idx]``.
-    """
-    if not context.symbolic_scalar_values:
-        return subset
-    replacements = {symbolic.pystr_to_symbolic(name): value for name, value in context.symbolic_scalar_values.items()}
-    if not replacements:
-        return subset
-    try:
-        substituted = copy.deepcopy(subset)
-        substituted.replace(replacements)
-        return substituted
-    except Exception:
-        return subset  # A subset shape the substitution cannot rewrite: leave it alone
-
-
 def data_dependent_container_names(subset: subsets.Range, context) -> tuple[set, set]:
     """
     Finds the names in a subset that refer to containers instead of symbols.
@@ -560,7 +538,7 @@ def scalar_data_reads(expression: ast.expr, state: LoweringState) -> list[ast.ex
             if access is None or not access.is_scalar_access:
                 return False
             if access.container in state.context.symbolic_scalar_values:
-                # ``substitute_symbolic_scalars`` replaces this scalar by its value
+                # Subsets already contain the value of this scalar
                 return False
             key = astutils.unparse(node)
             if key not in seen:

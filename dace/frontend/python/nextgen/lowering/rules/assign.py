@@ -14,7 +14,6 @@ import builtins
 import copy
 import dataclasses
 import numbers
-import warnings
 from typing import Any
 
 import numpy
@@ -99,6 +98,9 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
 
     # Properties of descriptors (``A.shape[0]``, ``A.ndim``) are compile-time values, but would be lowered as reads
     value = statement.value = static_values.fold_descriptor_properties(value, state)
+
+    if isinstance(target, ast.Attribute) and _reshape_in_place(target, value, statement, state):
+        return
 
     # Sequence literals and compile-time operations on them do not emit nodes
     try:
@@ -346,7 +348,7 @@ def _lower_name_assign(
         and any(isinstance(node, ast.Name) and node.id == target.id for node in ast.walk(value))
     ):
         # The value reads the previous container of the name (``x = x + 0.5`` with an integer x)
-        value = _rename_previous(value, target.id, previous, state)
+        value = statement.value = _rename_previous(value, target.id, previous, state)
     # Record compile-time values for use in shapes and subsets (``C[k]`` after ``k = i * N + j``). This is only correct
     # for temporaries and names in ``foldable_scalar_names``, which are assigned once.
     if (
@@ -433,6 +435,38 @@ def _lower_member_assign(
 
     _reject_new_object_field(target, label, statement, state)
     raise state.context.unsupported(f'Assignment to unsupported attribute "{label}"', statement, "structure-member")
+
+
+def _reshape_in_place(target: ast.Attribute, value: ast.expr, statement: ast.stmt, state: LoweringState) -> bool:
+    """
+    Lowers ``A.shape = value``. As shapes of containers cannot change, ``A`` receives a new value instead, as in
+    ``A = A.reshape(value)``.
+
+    :return: False if the target has another form.
+    :raises DaceSyntaxError: If other names or the caller refer to the same array, whose shape would change as well.
+    """
+    if target.attr != "shape" or not isinstance(target.value, ast.Name):
+        return False
+    name, context = target.value.id, state.context
+    binding = context.resolve(name)
+    if binding is None or binding.kind != "container":
+        return False
+    if not isinstance(context.containers[binding.container], data.Array):
+        return False
+    if context.is_visible_to_caller(name) or context.is_shared_array(name):
+        raise DaceSyntaxError(
+            None,
+            statement,
+            f'Cannot change the shape of "{name}", since the caller or another name refers to the same array. '
+            f'Use "{name} = {name}.reshape(...)" instead, which only affects "{name}".',
+        )
+    reshape = ast.Call(
+        func=ast.Constant(value=numpy.reshape), args=[ast.Name(id=name, ctx=ast.Load()), value], keywords=[]
+    )
+    assignment = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=reshape)
+    ast.copy_location(assignment, statement)
+    lower_assign(ast.fix_missing_locations(assignment), state)
+    return True
 
 
 def _reject_new_object_field(target: ast.Attribute, label: str, statement: ast.stmt, state: LoweringState) -> None:
@@ -704,7 +738,7 @@ def _warn_about_conversion(name: str, declared: data.Data, statement: ast.Assign
         return
     given, target = (numpy.dtype(each.type).kind if each.type is not None else "" for each in (dtype, declared.dtype))
     if given in ("f", "c") and target in kinds and kinds.index(target) < kinds.index(given):
-        warnings.warn(
+        state.emitter.warn(
             f'{state.context.filename}:{statement.lineno}: The type hint of "{name}" converts a value of type {dtype} '
             f"to {declared.dtype}. Python ignores the type hint."
         )
@@ -775,6 +809,12 @@ def prepare_name_target(
     if binding is not None and binding.kind == "container" and _updates_in_place(statement):
         existing = state.context.containers[binding.container]
         if isinstance(existing, data.Array):
+            if inferred.is_pyobject:
+                raise state.context.unsupported(
+                    f'the type of "{state.context.describe_expression(statement.value)}" is not known',
+                    statement,
+                    "pyobject-propagation",
+                )
             _check_type_of_update(existing, inferred, statement)
         if isinstance(existing, data.Array) and _writable_as(existing, result_descriptor):
             # Python defines ``B **= A`` as an update in place that keeps the type of ``B``. The name also cannot refer

@@ -3,9 +3,10 @@
 Schedule tree emitter, through which lowering rules add nodes. Unexpected types of nodes are a bug and raise an error.
 """
 
+import warnings
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, NamedTuple
 
 from dace import dtypes, subsets, symbolic
 from dace.frontend.python.common import DaceSyntaxError
@@ -77,6 +78,13 @@ def _to_sdfg_semantics(node: tn.ScheduleTreeNode) -> None:
         node.node.consume.condition = _convert_modulo(node.node.consume.condition)
 
 
+class Checkpoint(NamedTuple):
+    """A point in the lowering of a scope."""
+
+    position: int  #: The number of nodes in the scope
+    warnings: int  #: The number of warnings
+
+
 class TreeEmitter:
     """Appends frontend-legal nodes to the current scope of a schedule tree."""
 
@@ -89,6 +97,7 @@ class TreeEmitter:
         #: Copies of parts of other containers that are views in NumPy, but that DaCe cannot represent as a view
         self.reversed_copies: dict[str, str] = {}
         self._outdated_copies: set[str] = set()
+        self._warnings: list[str] = []
 
     @property
     def current_scope(self) -> tn.ScheduleTreeScope:
@@ -216,12 +225,22 @@ class TreeEmitter:
         edge = InterstateEdge(assignments={name: expression})
         self.emit(tn.AssignNode(name=name, value=CodeBlock(expression), edge=edge))
 
-    def checkpoint(self) -> int:
-        """Returns a mark for the current scope (see :meth:`rollback`)."""
-        return len(self.current_scope.children)
+    def warn(self, message: str) -> None:
+        """Adds a warning about the emitted code, which is shown at the end unless the code is discarded."""
+        self._warnings.append(message)
 
-    def rollback(self, mark: int) -> None:
+    def show_warnings(self) -> None:
+        """Shows each warning once."""
+        for message in dict.fromkeys(self._warnings):
+            warnings.warn(message)
+
+    def checkpoint(self) -> Checkpoint:
+        """Returns a mark for the current scope (see :meth:`rollback`)."""
+        return Checkpoint(len(self.current_scope.children), len(self._warnings))
+
+    def rollback(self, mark: Checkpoint) -> None:
         """
         Discards the nodes that were emitted into the current scope after a checkpoint, but keeps their containers.
         """
-        del self.current_scope.children[mark:]
+        del self.current_scope.children[mark.position :]
+        del self._warnings[mark.warnings :]

@@ -7,9 +7,11 @@ steps and indices that are expressions with array values, are rewritten first.
 """
 
 import ast
+import copy
+import dataclasses
 from typing import TYPE_CHECKING, Any
 
-from dace import data, dtypes, symbolic
+from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import InvalidProgram
 from dace.frontend.python.memlet_parser import MemletExpr, ParseMemlet
@@ -66,7 +68,7 @@ class AccessInference:
             shim = LocationShim(self.context.filename)
             is_nonnegative = self.context.is_nonnegative
             access = ParseMemlet(shim, defined, node, partial_boolean_index=True, is_nonnegative=is_nonnegative)
-            return access, index_types
+            return dataclasses.replace(access, subset=self._substitute_known_scalars(access.subset)), index_types
         except UnsupportedFeatureError:
             raise
         except InvalidProgram:
@@ -76,6 +78,29 @@ class AccessInference:
             raise self.context.unsupported(
                 f'Unsupported access expression "{astutils.unparse(node)}": {error}', node, "memlet-parse"
             )
+
+    def _substitute_known_scalars(self, subset: subsets.Range) -> subsets.Range:
+        """
+        Replaces scalars with a known symbolic value in a subset by this value.
+
+        Canonicalization stores parts of an index in temporaries: ``O[i * 96:(i + 1) * 96]`` becomes ``__anf0 = i + 1``
+        and ``O[i * 96:__anf0 * 96]``. With the value of ``__anf0``, the size simplifies to 96, and the subset does not
+        depend on data. The same applies to names in the program, such as ``idx = i * N + j`` in ``C[idx]``.
+        """
+        known_values = self.context.symbolic_scalar_values
+        if not known_values:
+            return subset
+        # The subset contains the names of the program. In two calls of a function, they refer to different containers
+        values = {}
+        for name in subset.free_symbols:
+            binding = self.context.resolve(name)
+            if binding is not None and binding.kind == "container" and binding.container in known_values:
+                values[name] = known_values[binding.container]
+        if not values:
+            return subset
+        substituted = copy.deepcopy(subset)
+        substituted.replace(symbolic.symbol_replacements(values))
+        return substituted
 
     def _forward_reversed_slices(self, node: ast.Name | ast.Subscript) -> ast.Name | ast.Subscript:
         """
@@ -244,6 +269,9 @@ class AccessInference:
             return self._infer_constant_element(base.value, node)
         if not base.is_data:
             raise self.context.unsupported("Subscript of a non-container value", node, "type-inference")
+        if any(isinstance(each, ast.Name) and self.inference.infer(each).is_pyobject for each in ast.walk(node.slice)):
+            # The index may be an array, so that the number of elements is unknown
+            return Inferred(kind="data", descriptor=data.Scalar(dtypes.pyobject()))
         expr, index_types = self.parse_access_typed(node)
         if expr.arrdims:
             from dace.frontend.python.nextgen.lowering.mechanisms import advanced_indexing
