@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Give the threads of a kernel the iterations of the parallel loop each of them would run alone.
 
 On a GPU a level loop around plane kernels launches them once per level, so the device offload demotes it to a
@@ -28,11 +29,14 @@ are its own, this pass makes them so and gives the loop to the threads::
 The kernel launch count stays one; nothing turns device work into host work.
 """
 
+import ast
 import copy
 from typing import Any
 
-from dace import SDFG, SDFGState, data, dtypes, properties, subsets
+from dace import SDFG, Memlet, SDFGState, data, dtypes, properties, subsets
+from dace.frontend.python import astutils
 from dace.sdfg import nodes
+from dace.sdfg.memlet_utils import MemletReplacer
 from dace.sdfg.state import LoopRegion, SymbolResolver
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
@@ -80,6 +84,15 @@ def to_one_element(sdfg: SDFG, name: str, transient: bool) -> None:
     """Make ``name`` of ``sdfg`` one ``Register`` element and every access of it, nested ones included, that element.
 
     Every access lies inside the one element its caller passes, so each is that element."""
+    # Conditions and assignments are parsed against the shape they were written for, so they go first
+    replacer = MemletReplacer(sdfg.arrays, lambda read: Memlet(data=name, subset=subsets.Range([(0, 0, 1)])), {name})
+    codes = [code for region in sdfg.all_control_flow_regions() for code in region.get_meta_codeblocks()]
+    for edge in sdfg.all_interstate_edges():
+        codes.append(edge.data.condition)
+        for symbol, value in edge.data.assignments.items():
+            edge.data.assignments[symbol] = astutils.unparse(replacer.visit(ast.parse(value)))
+    for code in codes:
+        code.code = [replacer.visit(statement) for statement in code.code]
     desc = sdfg.arrays[name]
     sdfg.arrays[name] = data.Array(desc.dtype, (1,), transient=transient, storage=dtypes.StorageType.Register)
     for state in sdfg.states():
