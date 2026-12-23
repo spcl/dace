@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Open the OpenMP team ONCE for a whole sequential loop instead of once per trip.
 
 A sequential loop wrapped around a parallel map is the shape almost every stencil and recurrence
@@ -381,7 +382,7 @@ def sequential_leaf_map(node: nodes.Node, state: SDFGState) -> bool:
     """Whether ``node`` enters a ``Sequential`` map with no parallel map anywhere inside it and no reduction out of it.
 
     A write-conflict-resolved write out of the map is a plain update while the map is sequential; shared out, every
-    such write becomes an atomic, and one into a complex array a critical section per element (QE vexx's ``jblock`` map
+    such write becomes an atomic, two into a complex element (QE vexx's ``jblock`` map
     accumulating ``deexx`` and ``result_d``: 2.2x on one thread, slower on every team size). This repair privatizes
     no reduction, so the map stays sequential and its loop is refused."""
     if not isinstance(node, nodes.MapEntry) or node.map.schedule != dtypes.ScheduleType.Sequential:

@@ -569,6 +569,21 @@ def gpu_max_static_shared_memory() -> int:
     return 64 * 1024 if get_gpu_backend() == "hip" else 48 * 1024
 
 
+def gpu_max_shared_memory() -> int:
+    """
+    Returns the number of bytes of shared memory, static and dynamic, a GPU thread-block may use: the
+    ``compiler.cuda.max_shared_memory`` configuration entry, or the smallest limit of the supported GPUs if it is 0.
+    The device is not asked, so the generated code does not depend on the machine that compiles it.
+
+    :return: The limit in bytes.
+    """
+    limit = config.Config.get("compiler", "cuda", "max_shared_memory")
+    if limit > 0:
+        return limit
+    # The RTX 3090 allows 99 KiB per thread-block (101376 bytes); AMD GPUs have 64 KiB of LDS per work-group
+    return 64 * 1024 if get_gpu_backend() == "hip" else 99 * 1024
+
+
 def platform_library_name(libname: str) -> str:
     """Get the filename of a library.
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """An if/else-if chain whose arms all store one element is one select (ICON's CFL clip of ``z_w_con_c``):
 ``z[c] = A if c1 else (B if c2 else z[c])``, the old value kept when no arm runs."""
 
@@ -344,6 +345,43 @@ def test_a_guard_written_on_one_path_only_keeps_the_branch():
     assert_matches({"a": expected_a, "b": expected_b}, {"a": a, "b": b})
 
 
+def test_an_arm_reducing_over_a_map_keeps_its_map_whole():
+    """QE vexx: the arm was copied node by node, so the entry and exit of its map no longer shared their map."""
+    sdfg = dace.SDFG("select_of_reduced_arms")
+    sdfg.add_array("a", [3], dace.float64)
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.add_symbol("c", dace.int64)
+    block = ConditionalBlock("pick")
+    sdfg.add_node(block, is_start_block=True)
+    for condition, factor in (("c > 0", 2), (None, 3)):
+        name = f"sum_{factor}"
+        sdfg.add_scalar(name, dace.float64, transient=True)
+        arm = ControlFlowRegion(f"arm_{factor}")
+        block.add_branch(None if condition is None else CodeBlock(condition), arm)
+        state = arm.add_state(is_start_block=True)
+        total = state.add_access(name)
+        total.setzero = True
+        state.add_mapped_tasklet(
+            "scale",
+            {"k": "0:3"},
+            {"x": dace.Memlet("a[k]")},
+            f"y = x * {factor}",
+            {"y": dace.Memlet(f"{name}[0]", wcr="lambda p, q: p + q")},
+            output_nodes={name: total},
+            external_edges=True,
+        )
+        state.add_nedge(total, state.add_write("out"), dace.Memlet("out[0]"))
+    sdfg.validate()
+
+    assert NormalizeGuards().if_convert(sdfg) == 1
+
+    sdfg.validate()
+    for c, factor in ((1, 2), (0, 3)):
+        a, out = np.arange(1.0, 4.0), np.zeros(1)
+        sdfg(a=a, out=out, c=c)
+        assert_matches({"out": np.array([6.0 * factor])}, {"out": out})
+
+
 if __name__ == "__main__":
     test_an_if_else_if_chain_storing_one_element_is_one_select()
     test_an_if_else_whose_arm_copies_the_element_is_a_select_after_canonicalize()
@@ -355,3 +393,4 @@ if __name__ == "__main__":
     test_two_demoted_guards_wire_connectors_in_sorted_order()
     test_a_guard_written_after_the_conditional_keeps_the_branch()
     test_a_guard_written_on_one_path_only_keeps_the_branch()
+    test_an_arm_reducing_over_a_map_keeps_its_map_whole()

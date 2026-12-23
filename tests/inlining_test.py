@@ -2333,6 +2333,35 @@ def test_multistate_inline_early_return(shape: str, dead_successor: bool):
         assert np.isclose(B[0], expected[0] + 10)
 
 
+# Reproducer: the vectorized kernel of warpx_esirkepov_deposition blends in the old value of an array the kernel only
+# writes, and code generation refused the inlined graph: "Memlet creates an invalid path"
+def test_inline_keeps_a_read_ordered_by_its_map_entry_in_the_map():
+    inner = dace.SDFG("kernel")
+    inner.add_array("v", [8], dace.float64)
+    body = inner.add_state()
+    entry, exit_ = body.add_map("points", {"i": "0:8"})
+    old = body.add_read("v")
+    body.add_nedge(entry, old, dace.Memlet())
+    blend = body.add_tasklet("blend", {"x"}, {"y"}, "y = x * 2 if i % 2 else x")
+    body.add_edge(old, None, blend, "x", dace.Memlet("v[i]"))
+    body.add_memlet_path(blend, exit_, body.add_write("v"), src_conn="y", memlet=dace.Memlet("v[i]"))
+
+    sdfg = dace.SDFG("inline_read_in_map")
+    sdfg.add_array("v", [8], dace.float64)
+    state = sdfg.add_state()
+    nest = state.add_nested_sdfg(inner, set(), {"v"})
+    state.add_edge(nest, "v", state.add_write("v"), None, dace.Memlet("v[0:8]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations(InlineSDFG) == 1
+    sdfg.validate()
+    (read,) = [n for n in state.data_nodes() if state.out_degree(n) > 0]
+    assert isinstance(state.entry_node(read), dace_nodes.MapEntry)
+    v = np.arange(8.0)
+    sdfg(v=v)
+    assert np.array_equal(v, [0, 2, 2, 6, 4, 10, 6, 14])
+
+
 if __name__ == "__main__":
     test()
     # Skipped due to bug that cannot be reproduced outside CI
@@ -2404,6 +2433,7 @@ if __name__ == "__main__":
     for inliner in [InlineSDFG, InlineMultistateSDFG]:
         test_inline_restates_nested_connectors(inliner)
     test_inline_connector_offset()
+    test_inline_keeps_a_read_ordered_by_its_map_entry_in_the_map()
     for offset_connector in ["a", "b"]:
         test_multistate_inline_keeps_the_index_space_of_a_connector_with_its_own_offset(offset_connector)
     test_multistate_inline_renames_a_loop_variable_bound_by_an_undeclared_outer_loop()

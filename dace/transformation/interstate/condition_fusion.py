@@ -149,7 +149,10 @@ class ConditionFusion(xf.MultiStateTransformation):
             if any(cnd is not None and cnd.get_free_symbols() & modified != set() for cnd, _ in self.cblck2.branches):
                 return False
 
-            return not self.matching_only or self.matching_branch(self.cblck1, self.cblck2) is not None
+            return not self.matching_only or (
+                self.matching_branch(self.cblck1, self.cblck2) is not None
+                and not self.link_read_elsewhere(self.cblck1, self.cblck2)
+            )
 
         # Case 2: Nested conditional blocks
         if expr_index == 1:
@@ -342,17 +345,32 @@ class ConditionFusion(xf.MultiStateTransformation):
             return 1
         return None
 
+    @staticmethod
+    def link_read_elsewhere(cblck1: ConditionalBlock, cblck2: ConditionalBlock) -> bool:
+        """Whether a symbol assigned between the two blocks is read outside ``cblck2``. The assignment runs whether or
+        not the guards hold, so such a read needs it on every path."""
+        # Import cycle: the passes package imports this one
+        from dace.transformation.passes.analysis import loop_analysis
+
+        link = cblck1.parent_graph.edges_between(cblck1, cblck2)[0].data
+        return loop_analysis.read_outside(cblck1.sdfg, cblck2, set(link.assignments), set())
+
     def merge_matching_guards(self, cblck1: ConditionalBlock, cblck2: ConditionalBlock) -> bool:
-        """Append a single-guard ``cblck2`` to the branch of ``cblck1`` its guard selects (:meth:`matching_branch`).
-        ``False`` if there is none."""
+        """Append a single-guard ``cblck2`` to the branch of ``cblck1`` its guard selects (:meth:`matching_branch`),
+        with the assignments between the two. ``False`` if there is no such branch or those are read elsewhere."""
         index = self.matching_branch(cblck1, cblck2)
-        if index is None:
+        if index is None or self.link_read_elsewhere(cblck1, cblck2):
             return False
         other_body = cblck2.branches[0][1]
         outer_cfg = cblck1.parent_graph
+        link = outer_cfg.edges_between(cblck1, cblck2)[0].data
         if index < len(cblck1.branches):
-            self.splice_after(cblck1.branches[index][1], other_body, outer_cfg.edges_between(cblck1, cblck2)[0].data)
+            self.splice_after(cblck1.branches[index][1], other_body, link)
         else:
+            if link.assignments:
+                other_body.add_state_before(
+                    other_body.start_block, is_start_block=True, assignments=copy.deepcopy(link.assignments)
+                )
             cblck1.add_branch(None, other_body)  # ``cblck2`` is dropped below: move its body, do not copy it
 
         for edge in outer_cfg.out_edges(cblck2):

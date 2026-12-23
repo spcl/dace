@@ -55,6 +55,8 @@ UNTILED_KERNELS = frozenset(
         # ``b[i] = b[i-4] + a[i]``: one strided Scan reading its input in place, no map left to tile.
         "s1221_d_single",
         "s13110_d_single",
+        # A triangular recurrence over a packed array: LiftScans keeps the loop, as no team gains on a state scan
+        "s141_d_single",
         # Canonical as one (j, i) map whose a[i] reduces over j as a WCR, which the tile region refuses.
         "s176_d_single",
         "s2111_d_single",

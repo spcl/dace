@@ -17,6 +17,11 @@ query or ``compiler.cuda.device_*``), keeps the thread-block reduction and atomi
 :class:`~dace.transformation.passes.gpu_specialization.coarsen_scatter_kernels.CoarsenScatterKernels` and
 :class:`~dace.transformation.passes.gpu_specialization.scatter_reduce_passes.LiftScatterToScatterReduce` serve.
 Runs after the offload and before the block size is chosen, which then sees the owner axes alone.
+
+A thread per owner leaves the device idle when there are few owners. When the sum of each is long enough to fill a
+block as well, a whole block folds one owner's sum instead (:func:`reduce_across_block`, a row sum over few long rows).
+Both counts have to agree: a stencil's sum over a few neighbours gave every one of its grid points 256 threads. Counts
+only the run knows version the state on them, one arm per form.
 """
 
 import copy
@@ -47,8 +52,12 @@ from dace.transformation.passes.gpu_specialization.block_tile_kernels import (
     is_kernel,
     lane_strided_hint,
 )
-from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels import FissionImperfectKernels
+from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels import (
+    FissionImperfectKernels,
+    proven_by_a_branch,
+)
 from dace.transformation.passes.gpu_specialization.resident_blocks import DeviceLimits, device_limits
+from dace.transformation.passes.loop_specialization import own_local_transients, version_block
 from dace.transformation.passes.split_reduced_axes import split_off_reduced_axes
 
 
@@ -61,15 +70,25 @@ def owner_axes(
     indexing = reduction_output_params(state, kernel)
     if indexing is None:
         return None
-    wcr = [e for e in state.in_edges(state.exit_node(kernel)) if not e.data.is_empty() and e.data.wcr is not None]
+    exit_node = state.exit_node(kernel)
+    wcr = [e for e in state.in_edges(exit_node) if not e.data.is_empty() and e.data.wcr is not None]
     if any(detect_reduction_type(e.data.wcr) != dtypes.ReductionType.Sum for e in wcr):
+        return None
+    # A non-WCR output indexed by a reduced axis loses its parallelism if that axis is serialized per owner thread.
+    reduced = set(kernel.map.params) - indexing
+    if any(
+        e.data.wcr is None and not e.data.is_empty() and ({str(s) for s in e.data.subset.free_symbols} & reduced)
+        for e in state.in_edges(exit_node)
+    ):
         return None
     scatters = injective_scatters(state, kernel, indexing)
     scattered = {name for _, _, name in scatters}
     owners = sorted(indexing)
     ranges = dict(zip(kernel.map.params, kernel.map.range.ndrange()))
     if not all(
-        e.data.data in scattered if e.data.dynamic else owned_by_iteration(e.data.subset, owners, ranges) for e in wcr
+        owned_by_iteration(e.data.get_dst_subset(e, state), owners, ranges, allow_slice=True)
+        or (e.data.dynamic and e.data.data in scattered)
+        for e in wcr
     ):
         return None
     reads, writes = scope_accesses(state, kernel, state.exit_node(kernel))
@@ -120,33 +139,101 @@ class OwnerAxesToThreads(ppl.Pass):
         # Offload has fixed the kernels' layouts and real access strides: a zero fill beside a strided fold splits off
         # before the owner axes become the kernel's threads.
         fissioned = FissionImperfectKernels().apply_pass(sdfg, {}) or 0
-        kernels = [
-            (node, state)
-            for node, state in sdfg.all_nodes_recursive()
-            if isinstance(node, nodes.MapEntry) and is_kernel(state, node)
-        ]
         limits: list[DeviceLimits] = []  # asked for at the first kernel whose owner extent has a bound, once
-        return fissioned + sum(self.split(state, kernel, limits) for kernel, state in kernels) or None
+        split = 0
+        for nested in list(sdfg.all_sdfgs_recursive()):
+            for state in nested.states():
+                split += self.split_kernels(nested, state, limits)
+        return fissioned + split or None
 
-    def split(self, state: SDFGState, kernel: nodes.MapEntry, limits: list[DeviceLimits]) -> bool:
+    def split_kernels(self, sdfg: SDFG, state: SDFGState, limits: list[DeviceLimits]) -> int:
+        """Split the kernels of ``state``, versioned on the counts that choose between a thread and a block per owner
+        where only the run knows them.
+
+        :returns: how many kernels were split."""
+        found = {}
+        for node in state.nodes():
+            if isinstance(node, nodes.MapEntry) and is_kernel(state, node):
+                split = self.owned(state, node, limits)
+                if split is not None:
+                    found[state.node_id(node)] = (*split, self.block_test(state, node, *split, limits))
+        condition = " and ".join(dict.fromkeys(test for _, _, test in found.values() if isinstance(test, str)))
+        arms = [(state, False)]
+        if condition and proven_by_a_branch(state, condition):
+            arms = [(state, True)]
+        elif condition:
+            threads = copy.deepcopy(state)
+            own_local_transients(state, [threads])
+            version_block(
+                state,
+                f"{state.label}_by_owners",
+                (condition, state, f"{state.label}_block_per_owner"),
+                (None, threads, f"{state.label}_thread_per_owner"),
+            )
+            sdfg.root_sdfg.reset_cfg_list()
+            arms = [(state, True), (threads, False)]
+        for version, undecided in arms:
+            kernels = [(version.node(node_id), *split) for node_id, split in found.items()]
+            for kernel, owners, _, test in kernels:
+                scatters = injective_scatters(version, kernel, owners)
+                self.split(version, kernel, owners, scatters, undecided if isinstance(test, str) else test)
+        return len(found)
+
+    def owned(
+        self, state: SDFGState, kernel: nodes.MapEntry, limits: list[DeviceLimits]
+    ) -> tuple[set[str], list[tuple[nodes.NestedSDFG, str, str]]] | None:
+        """The owner axes and injective scatters of a ``kernel`` to split, or ``None`` for one that stays."""
         # Cheapest first: an accumulation leaves the kernel, whose block nothing decided yet
         if not any(e.data.wcr is not None for e in state.in_edges(state.exit_node(kernel))):
-            return False
+            return None
         if kernel.map.gpu_block_size is not None or kernel.map.collapse > 1:
-            return False
+            return None
         if xfh.gpu_map_has_explicit_threadblocks(state, kernel):
-            return False
+            return None
         found = owner_axes(state, kernel)
         if found is None:
-            return False
-        owners, scatters = found
-        sizes = dict(zip(kernel.map.params, kernel.map.range.size()))
-        count = sympy.Mul(*(sympy.sympify(sizes[p]) for p in kernel.map.params if p in owners))
+            return None
+        count, _ = owner_counts(kernel, found[0])
         if too_few_owners(count, SymbolResolver().facts_at(state, kernel), limits):
+            return None
+        return found
+
+    def block_test(
+        self,
+        state: SDFGState,
+        kernel: nodes.MapEntry,
+        owners: set[str],
+        scatters: list[tuple[nodes.NestedSDFG, str, str]],
+        limits: list[DeviceLimits],
+    ) -> bool | str:
+        """Whether a block per owner of ``kernel`` pays: the owners alone do not fill the device, and the sum of each
+        fills a block. A condition for the run where the sizes do not decide it."""
+        if self.tile_programs or scatters or not single_elements(state, kernel):
             return False
-        names = {e.data.data for e in state.in_edges(state.exit_node(kernel)) if e.data.wcr is not None}
         facts = SymbolResolver().facts_at(state, kernel)
-        by_block = not scatters and wide_reduction(sizes, owners, facts) and single_elements(state, kernel)
+        count, summed = owner_counts(kernel, owners)
+        wide = at_least(summed, BLOCK_COLLECTIVE_THREADS, facts)
+        if wide is False:
+            return False
+        limits[:] = limits or [device_limits()]
+        resident = limits[0].resident_threads
+        full = at_least(count, resident, facts)
+        if full is True:
+            return False
+        tests = [f"({symbolic.symstr(count)}) < {resident}"] if full is None else []
+        tests += [f"({symbolic.symstr(summed)}) >= {BLOCK_COLLECTIVE_THREADS}"] if wide is None else []
+        return " and ".join(tests) or True
+
+    def split(
+        self,
+        state: SDFGState,
+        kernel: nodes.MapEntry,
+        owners: set[str],
+        scatters: list[tuple[nodes.NestedSDFG, str, str]],
+        by_block: bool,
+    ) -> None:
+        """Move the reduced axes of ``kernel`` into a loop of each owner's thread, or of its block (``by_block``)."""
+        names = {e.data.data for e in state.in_edges(state.exit_node(kernel)) if e.data.wcr is not None}
         split_off_reduced_axes(state, kernel, owners, scatters)
         # One thread runs every update of its elements, through the reduced loop and the kernel's exit. Not the edges
         # out of the reduced loop's exit: marked, they would read as distinct per reduced iteration, which they are not
@@ -155,29 +242,50 @@ class OwnerAxesToThreads(ppl.Pass):
             reduced_exit = isinstance(edge.src, nodes.MapExit) and edge.src is not exit_node
             if edge.data.wcr is not None and edge.data.data in names and not reduced_exit:
                 edge.data.wcr_nonatomic = True
-        if by_block and not self.tile_programs:
+            if isinstance(edge.src, nodes.NestedSDFG) and edge.data.wcr is not None and edge.data.data in names:
+                mark_nested_wcr_nonatomic(edge.src.sdfg, edge.src_conn)
+        if by_block:
             reduce_across_block(state, kernel)
+
+
+def mark_nested_wcr_nonatomic(sdfg: SDFG, conn: str | None) -> None:
+    """Mark WCR edges writing ``conn`` inside ``sdfg`` (and nested SDFGs beneath it) as non-atomic."""
+    if conn is None:
+        return
+    for inner in sdfg.states():
+        for edge in inner.edges():
+            if edge.data.wcr is not None and edge.data.data == conn:
+                edge.data.wcr_nonatomic = True
+                if isinstance(edge.src, nodes.NestedSDFG):
+                    mark_nested_wcr_nonatomic(edge.src.sdfg, edge.src_conn)
+
+
+def owner_counts(kernel: nodes.MapEntry, owners: set[str]) -> tuple[Any, Any]:
+    """How many owner iterations ``kernel`` has, and how many reduced ones each of them sums over."""
+    sizes = dict(zip(kernel.map.params, (sympy.sympify(size) for size in kernel.map.range.size()), strict=True))
+    count = sympy.Mul(*(size for param, size in sizes.items() if param in owners))
+    return count, sympy.Mul(*(size for param, size in sizes.items() if param not in owners))
+
+
+def at_least(size: Any, limit: int, facts: symbolic.Facts) -> bool | None:
+    """Whether ``size``, a product of extents, reaches ``limit``; ``None`` where only the run knows."""
+    if not symbolic.issymbolic(size):
+        return bool(size >= limit)
+    if all(factor.is_number or symbolic.is_small_extent(factor, facts) for factor in sympy.Mul.make_args(size)):
+        return False
+    lower, upper = symbolic.numeric_bounds(size)
+    if lower is not None and lower >= limit:
         return True
-
-
-def wide_reduction(sizes: dict[str, Any], owners: set[str], facts: symbolic.Facts) -> bool:
-    """Whether a reduced axis may span more iterations than a block has threads: neither small nor a number below
-    :data:`~dace.libraries.standard.block_reduce.BLOCK_COLLECTIVE_THREADS`."""
-    for param, size in sizes.items():
-        if param in owners or symbolic.is_small_extent(size, facts):
-            continue
-        upper = symbolic.numeric_bounds(sympy.sympify(size))[1] if symbolic.issymbolic(size) else size
-        if upper is None or upper >= BLOCK_COLLECTIVE_THREADS:
-            return True
-    return False
+    return False if upper is not None and upper < limit else None
 
 
 def single_elements(state: SDFGState, kernel: nodes.MapEntry) -> bool:
-    """Whether every accumulation out of ``kernel`` updates one element per owner iteration, at a static index."""
+    """Whether every output of ``kernel`` is an accumulation into one element per owner iteration, at a static index.
+    Another output (the reduced operand stored too) would not leave through the lanes of a block."""
     return all(
-        not e.data.dynamic and e.data.subset.num_elements() == 1
+        e.data.wcr is not None and not e.data.dynamic and e.data.subset.num_elements() == 1
         for e in state.in_edges(state.exit_node(kernel))
-        if e.data.wcr is not None
+        if not e.data.is_empty()
     )
 
 
@@ -192,9 +300,6 @@ def reduce_across_block(state: SDFGState, kernel: nodes.MapEntry) -> bool:
         return False
     inner_exit = state.exit_node(inner[0])
     results = [e for e in state.in_edges(exit_node) if e.data.wcr is not None]
-    # Only the accumulations leave through the lanes: another output (the reduced operand stored too) would not
-    if any(e.data.wcr is None and not e.data.is_empty() for e in state.in_edges(exit_node)):
-        return False
     sdfg = state.sdfg
     for edge in results:
         acc = edge.src
@@ -229,8 +334,8 @@ def reduce_across_block(state: SDFGState, kernel: nodes.MapEntry) -> bool:
         lanes_exit.add_in_connector(f"IN_{conn}")
         lanes_exit.add_out_connector(f"OUT_{conn}")
         whole = Memlet.from_array(acc.data, sdfg.arrays[acc.data]).subset
-        state.add_edge(acc, None, lanes_exit, f"IN_{conn}", Memlet(data=partials, subset=str(lane), other_subset=whole))
         state.add_edge(lanes_exit, f"OUT_{conn}", slots, None, Memlet.from_array(partials, sdfg.arrays[partials]))
+        state.add_edge(acc, None, lanes_exit, f"IN_{conn}", Memlet(data=partials, subset=str(lane), other_subset=whole))
         # No identity: the fold starts from the element (``Reduce.folds_onto_output``)
         fold = state.add_reduce(edge.data.wcr, None, None)
         state.add_edge(slots, None, fold, "_in", Memlet.from_array(partials, sdfg.arrays[partials]))

@@ -1,4 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import copy
 from typing import Any
@@ -185,17 +187,19 @@ class LoopLocalMemoryReduction(ppl.Pass):
         # Iterate over all loops in the SDFG
         for node, _ in sdfg.all_nodes_recursive():
             if isinstance(node, LoopRegion):
+                # The loop may lie in a nested SDFG, which declares the arrays it names
+                owner = node.sdfg
                 # Loop step expression must be constant.
-                if not self._has_constant_loop_expressions(sdfg, node):
+                if not self._has_constant_loop_expressions(owner, node):
                     continue
 
                 changing_syms = set()
                 for edge in node.all_interstate_edges():
                     changing_syms.update(edge.data.assignments.keys())
 
-                arrays = {acc_node.data for acc_node in node.data_nodes()}
+                arrays = OrderedSet(acc_node.data for acc_node in node.data_nodes())
                 for arr in arrays - self.skip_arrays:
-                    self._apply_for_array(arr, sdfg, node, changing_syms)
+                    self._apply_for_array(arr, owner, node, changing_syms)
 
         self.out_of_loop_states_cache = {}
         self.write_before_read_cache = {}

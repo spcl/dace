@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Guard-key projection of a parallel axis that also feeds the indirect index: one key row per value.
 
 ``A[k, idx[k, i]] = B[k, i]`` under a parallel ``k``: dimension 0 is injective along ``k``, so two
@@ -8,6 +9,9 @@ is checked for duplicates within each ``k``, with one ``M``-slot marker per thre
 table. Rows that permute the same values pass, a repeat inside a row takes the fallback (``k``
 parallel, ``i`` sequential), on the GPU too, where the check is one hash table keyed by row and value.
 """
+
+import contextlib
+import ctypes
 
 import numpy as np
 import pytest
@@ -44,6 +48,18 @@ def sequential(idx: np.ndarray, b: np.ndarray, width: int) -> np.ndarray:
         for i in range(idx.shape[1]):
             ref[k, idx[k, i]] = b[k, i]
     return ref
+
+
+@contextlib.contextmanager
+def openmp_threads(count: int):
+    """Run with a team of ``count`` threads: with one thread a guard takes its sequential branch without a check."""
+    runtime = ctypes.CDLL("libgomp.so.1")
+    before = runtime.omp_get_max_threads()
+    runtime.omp_set_num_threads(count)
+    try:
+        yield
+    finally:
+        runtime.omp_set_num_threads(before)
 
 
 def one_array(sdfg: dace.SDFG, prefix: str) -> str:
@@ -90,7 +106,8 @@ def test_row_scatter_on_cpu_dispatches_on_a_repeat_within_a_row(colliding: bool)
     idx = COLLIDING if colliding else PERMUTED
     a = np.zeros((2, 2))
     flag = np.full(1, -1, dtype=np.int64)
-    sdfg(A=a, idx=idx, B=VALUES, K=2, N=2, **{count: flag})
+    with openmp_threads(2):
+        sdfg(A=a, idx=idx, B=VALUES, K=2, N=2, **{count: flag})
     assert np.array_equal(a, sequential(idx, VALUES, 2))
     assert flag[0] == int(colliding)
 
@@ -107,7 +124,8 @@ def test_marker_memory_is_one_row_domain_not_the_whole_table():
     b = rng.random((k, n))
     a = np.zeros((k, m))
     flag = np.full(1, -1, dtype=np.int64)
-    sdfg(A=a, idx=idx, B=b, K=k, M=m, N=n, **{count: flag})
+    with openmp_threads(2):
+        sdfg(A=a, idx=idx, B=b, K=k, M=m, N=n, **{count: flag})
     assert np.array_equal(a, sequential(idx, b, m))
     assert flag[0] == 0
 
@@ -118,7 +136,7 @@ def row_check_sdfg(implementation: str) -> dace.SDFG:
     sdfg.add_array("count", [1], dace.int64)
     sdfg.add_array("owner", [M], dace.int64, transient=True)
     state = sdfg.add_state()
-    node = ScatterConflictCheck("check", rows=K)
+    node = ScatterConflictCheck("check", rows=K, exact=True)
     node.implementation = implementation
     node.add_out_connector(ScatterConflictCheck.SCRATCH_CONNECTOR_NAME)
     state.add_edge(

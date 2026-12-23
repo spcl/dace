@@ -17,7 +17,6 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, data, graphlib, properties, subsets, symbolic
 from dace.libraries.standard.nodes.fill import FillLibraryNode
-from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
@@ -139,8 +138,7 @@ def nested_store_covers(nested: nodes.NestedSDFG) -> bool:
             return False
         if not any(
             not edge.data.is_empty()
-            and not edge.data.dynamic
-            and edge.data.wcr is None
+            and analysis.stores_whole_subset(edge)
             and (not isinstance(edge.src, nodes.NestedSDFG) or nested_store_covers(edge.src))
             for state in child.states()
             for node in state.data_nodes()
@@ -267,7 +265,7 @@ def nested_covers_reads(leaf: MultiConnectorEdge[Memlet], desc: data.Array, read
 def nested_leaf_covers(leaf: MultiConnectorEdge[Memlet], desc: data.Array, reads: Reads | None, container: str) -> bool:
     """Whether the writer ending in ``leaf`` stores what it routes: a straight-line nest always, a looped nest only
     for the reads its stores cover under read-implied guards."""
-    if leaf.data.dynamic:
+    if not analysis.stores_whole_subset(leaf):
         return False
     if not isinstance(leaf.src, nodes.NestedSDFG):
         return True
@@ -280,13 +278,6 @@ def from_a_view(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
     """Whether ``edge`` binds a View to the array it views: the writes into the View land in the array, and one of
     them may fold onto what the array holds (a WCR into the View), so the binding is no copy that overwrites it."""
     return isinstance(edge.src, nodes.AccessNode) and isinstance(edge.src.desc(state.sdfg), data.View)
-
-
-def folds_onto(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
-    """Whether ``edge`` writes the output of a Reduce without identity: it folds onto the values already there, so it
-    reads them although no memlet says so (``s = 0`` before ``s = sum(x)`` lifted to a Reduce keeps its fill)."""
-    writer = state.memlet_path(edge)[0].src
-    return isinstance(writer, Reduce) and writer.identity is None
 
 
 def reads_into_scope(state: SDFGState, entry: nodes.MapEntry, name: str) -> bool:
@@ -312,12 +303,13 @@ def covers_every_element(
     if len(in_edges) != 1 or not isinstance(in_edges[0].src, nodes.MapExit):
         return False
     outer = in_edges[0]
-    if outer.data.dynamic or outer.data.wcr is not None or outer.src_conn is None or folds_onto(state, outer):
+    # A write that adds to what the array holds reads it, at whatever depth the adding node is
+    if outer.data.dynamic or outer.src_conn is None or analysis.has_wcr_in_edge(state, written):
         return False
     exit_node = outer.src
     entry = state.entry_node(exit_node)
     inner = list(state.in_edges_by_connector(exit_node, "IN_" + outer.src_conn[len("OUT_") :]))
-    if len(inner) != 1 or inner[0].data.dynamic or analysis.resolved_at_leaf(inner[0]) or inner[0].data.subset is None:
+    if len(inner) != 1 or inner[0].data.dynamic or inner[0].data.subset is None:
         return False
     # A dynamic or nested write covers only when the nest stores on every execution.
     # In the fill's own state only a nest that does not read the container: one that does may read the fill.
@@ -605,7 +597,7 @@ def touches(block: ControlFlowBlock, name: str, reads_only: bool = False) -> boo
                 return True
             if any(not e.data.is_empty() for e in inner.out_edges(node)):
                 return True
-            if any(e.data.wcr is not None for e in inner.in_edges(node)):
+            if analysis.has_wcr_in_edge(inner, node):
                 return True
     return False
 
@@ -685,7 +677,7 @@ def recurrence_leaves(state: SDFGState, name: str, desc: data.Array) -> Kept | N
         for node in inner.data_nodes():
             if node.data != name:
                 continue
-            if any(e.data.wcr is not None for e in inner.in_edges(node)):
+            if analysis.has_wcr_in_edge(inner, node):
                 return None
             for edge in inner.out_edges(node):
                 if edge.data.is_empty():
@@ -825,10 +817,7 @@ def exact_writes(state: SDFGState, writer: nodes.Node, name: str) -> list[subset
             return None
     boxes = []
     for edge in leaves:
-        if edge.data.dynamic or edge.data.wcr is not None or not isinstance(edge.data.subset, subsets.Range):
-            return None
-        # A store through an index array (``x[idx[i]]``) takes all of ``x`` with volume 1: it only bounds the store
-        if edge.data.volume != edge.data.subset.num_elements():
+        if not isinstance(edge.data.subset, subsets.Range) or not analysis.stores_whole_subset(edge):
             return None
         ranges = []
         used: list[str] = []
@@ -971,10 +960,12 @@ def tiles_every_iteration(loop: LoopRegion, name: str, desc: data.Data) -> bool:
         loops = enclosing_loops(state, loop)
         scopes = state.scope_dict()
         for node in accesses:
+            if analysis.has_wcr_in_edge(state, node):
+                return False
             for edge in state.in_edges(node):
                 if edge.data.is_empty():
                     continue
-                if loops is None or scopes[node] is not None or edge.data.wcr is not None:
+                if loops is None or scopes[node] is not None:
                     return False
                 # A dynamic or nested write may store nothing.
                 if any(e.data.dynamic or isinstance(e.src, nodes.NestedSDFG) for e in state.memlet_tree(edge).leaves()):
@@ -1148,7 +1139,7 @@ def body_is_analyzable(loop: LoopRegion) -> list[SDFGState] | None:
 def find_killed_store(loop: LoopRegion, body: list[SDFGState], stride: int) -> tuple[SDFGState, CarriedStore] | None:
     """The one store the loop provably overwrites unread, with the state owning it, or ``None``."""
     ambiguous: set = set()
-    stores: dict[str, list[tuple[SDFGState, Any, int, int]]] = {}
+    stores: dict[str, list[tuple[SDFGState, Any, subsets.Subset, int, int]]] = {}
     for state in body:
         for node in state.nodes():
             if not isinstance(node, nodes.AccessNode):
@@ -1167,17 +1158,17 @@ def find_killed_store(loop: LoopRegion, body: list[SDFGState], stride: int) -> t
                 if spot is None:
                     ambiguous.add(node.data)
                     continue
-                stores.setdefault(node.data, []).append((state, edge, spot[0], spot[1]))
+                stores.setdefault(node.data, []).append((state, edge, written, spot[0], spot[1]))
 
     for name, found in stores.items():
         if name in ambiguous or len(found) < 2:
             continue
-        for dead_state, dead_edge, dead_axis, dead_off in found:
-            for unused_state, kill_edge, kill_axis, kill_off in found:
+        for dead_state, dead_edge, dead_written, dead_axis, dead_off in found:
+            for *unused, kill_edge, kill_written, kill_axis, kill_off in found:
                 if kill_edge is dead_edge or kill_axis != dead_axis or kill_off >= dead_off:
                     continue
                 # The other axes name one element only if they are the same.
-                dead_at, kill_at = dead_edge.data.subset.ranges, kill_edge.data.subset.ranges
+                dead_at, kill_at = dead_written.ranges, kill_written.ranges
                 if any(a != b for d, (a, b) in enumerate(zip(dead_at, kill_at)) if d != dead_axis):
                     continue
                 if (dead_off - kill_off) % stride != 0:

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 import pytest
@@ -1783,6 +1784,60 @@ def test_an_ordering_edge_out_of_a_map_beside_others_is_carried_by_every_fission
     sdfg(**arrays, N=9)
     for name in "abcd":
         assert np.allclose(arrays[name], expected[name]), name
+
+
+def row_value_between_two_maps(schedule: dace.ScheduleType, through_access_node: bool) -> dace.SDFG:
+    """A map whose body computes one register value and uses it, over an access node or by an edge."""
+    sdfg = dace.SDFG("row_value_between_two_maps")
+    register = dace.StorageType.Register(force=True)
+    storage = dace.StorageType.GPU_Global if schedule == dace.ScheduleType.GPU_Device else dace.StorageType.Default
+    for name in ("x", "y"):
+        sdfg.add_array(name, ["N"], dace.float64, storage=storage)
+    sdfg.add_array("t", [1], dace.float64, storage=register, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("rows", {"i": "0:N"}, schedule=schedule)
+    first = state.add_tasklet("first", {"a"}, {"b"}, "b = a + 1.0")
+    second = state.add_tasklet("second", {"a"}, {"b"}, "b = a * 2.0")
+    state.add_memlet_path(state.add_read("x"), entry, first, dst_conn="a", memlet=dace.Memlet("x[i]"))
+    if through_access_node:
+        value = state.add_access("t")
+        state.add_edge(first, "b", value, None, dace.Memlet("t[0]"))
+        state.add_edge(value, None, second, "a", dace.Memlet("t[0]"))
+    else:
+        state.add_edge(first, "b", second, "a", dace.Memlet("t[0]"))
+    state.add_memlet_path(second, exit_node, state.add_write("y"), src_conn="b", memlet=dace.Memlet("y[i]"))
+    return sdfg
+
+
+# Reproducer (cp2k_density_matrix_trs4, RTX): a register value of one iteration, widened over the map, kept its register
+# storage, so the host put the array on its stack and gave the kernels its address: illegal memory access
+@pytest.mark.parametrize("through_access_node", [True, False])
+@pytest.mark.parametrize(
+    "schedule, storage",
+    [
+        (dace.ScheduleType.GPU_Device, dace.StorageType.GPU_Global),
+        (dace.ScheduleType.Default, dace.StorageType.Default),
+    ],
+)
+def test_a_register_value_handed_from_map_to_map_leaves_its_register(schedule, storage, through_access_node):
+    sdfg = row_value_between_two_maps(schedule, through_access_node)
+    assert sdfg.apply_transformations(MapFission) == 1
+    sdfg.validate()
+    handed_over = [desc for desc in sdfg.arrays.values() if desc.transient]
+    assert [desc.storage for desc in handed_over] == [storage]
+    assert str(handed_over[0].total_size) == "N"
+
+
+@pytest.mark.gpu
+def test_a_register_value_handed_from_kernel_to_kernel_keeps_its_values():
+    import cupy as cp
+
+    sdfg = row_value_between_two_maps(dace.ScheduleType.GPU_Device, True)
+    assert sdfg.apply_transformations(MapFission) == 1
+    x = np.random.default_rng(0).random(1000)
+    y = cp.zeros(1000)
+    sdfg(x=cp.asarray(x), y=y, N=1000)
+    np.testing.assert_allclose(cp.asnumpy(y), (x + 1.0) * 2.0)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The operands of an elementwise tile node and how its ``pure`` expansion reads them lane by lane."""
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -72,25 +74,38 @@ def scalar_operand_ref(desc: dace.data.Data, conn: str, widths: Sequence[int], o
     it is read ``conn[offset]`` like a ``Tile`` operand. Any single-element source (a ``Scalar``, a length-1 array, a
     one-element access) is passed by value, so the bare ``conn`` is the broadcast; ``[0]`` belongs to the memlet.
     """
-    if isinstance(desc, dace.data.Array) and is_tile_shape(desc, tuple(widths)):
+    if math.prod(widths) > 1 and is_tile_shape(desc, tuple(widths)):
         return f"{conn}[{offset}]", False
     return conn, True
 
 
 def shared_ctype(
-    operands: Sequence[Operand], in_edges: dict[str, MultiConnectorEdge[Memlet]], sdfg: dace.SDFG, fallback: str
+    operands: Sequence[Operand],
+    in_edges: dict[str, MultiConnectorEdge[Memlet]],
+    sdfg: dace.SDFG,
+    fallback: str,
+    promote_with: dace.typeclass | None = None,
 ) -> str:
-    """The C++ type the value operands of a node share.
+    """The common C++ type the value operands of a node promote to.
 
-    It is the dtype of the first array operand, else that of the first symbol an inline expression names. The output
-    type is not it: a comparison has ``bool`` output over ``double`` operands, and casting its symbol operand to the
-    output type would turn ``1e-12`` into ``1``.
+    Every connected value operand contributes its element dtype so a mixed-type op (such as ``int64 * double -> double``
+    from ``linspace``) promotes to ``double`` instead of truncating the second operand to the first operand's type.
+    When ``promote_with`` is given (the non-bool output dtype of an arithmetic op, such as an ``int64`` tile multiplied
+    by a float symbol), it participates in the promotion as well; comparisons omit it so a ``bool`` output never narrows
+    ``double`` operands.
 
     :param fallback: The type when neither an array nor a typed symbol is there (the output type).
+    :param promote_with: Optional output dtype to include in promotion when connected operands are present.
     """
-    for operand in operands:
-        if operand.reads_connector and operand.conn in in_edges:
-            return edge_ctype(sdfg, in_edges[operand.conn])
+    in_dtypes = [
+        required(sdfg.arrays[required(in_edges[operand.conn].data.data)]).dtype.base_type
+        for operand in operands
+        if operand.reads_connector and operand.conn in in_edges
+    ]
+    if in_dtypes:
+        if promote_with is not None and promote_with != dace.bool_:
+            in_dtypes.append(promote_with.base_type)
+        return dace.dtypes.result_type_of(*in_dtypes).ctype
     for operand in operands:
         if not operand.expr:
             continue
@@ -107,13 +122,21 @@ def shared_ctype(
 def operands_share_output_type(
     node: nodes.LibraryNode, state: dace.SDFGState, sdfg: dace.SDFG, operands: Sequence[Operand], out_conn: str
 ) -> bool:
-    """Whether the operands and the output have one type, which is all the ISA backends' single element type carries.
+    """Whether every operand and the output have one type, which is all the ISA backends' single element type carries.
 
-    An op over operands of another type than its output (a comparison of ``double`` operands into ``bool``) would need
-    its operands cast to the output type, and a C cast of a value truncates it.
+    An op over operands of another type than its output (a comparison of ``double`` operands into ``bool``, or a
+    mixed-type arithmetic op) would need its operands cast to the output type, and a C cast of a value truncates it.
     """
     out_ctype = edge_ctype(sdfg, output_edge(state, node, out_conn))
-    return shared_ctype(operands, connected_edges(state, node), sdfg, out_ctype) == out_ctype
+    in_edges = connected_edges(state, node)
+    connected = [
+        edge_ctype(sdfg, in_edges[operand.conn])
+        for operand in operands
+        if operand.reads_connector and operand.conn in in_edges
+    ]
+    if connected:
+        return all(ctype == out_ctype for ctype in connected)
+    return shared_ctype(operands, in_edges, sdfg, out_ctype) == out_ctype
 
 
 def has_lane_invariant_output(operands: Sequence[Operand], out_edge: MultiConnectorEdge[Memlet]) -> bool:
@@ -143,9 +166,10 @@ class LaneOperands:
         sdfg: dace.SDFG,
         operands: Sequence[Operand],
         out_ctype: str,
+        promote_with: dace.typeclass | None = None,
     ) -> "LaneOperands":
         in_edges = connected_edges(state, node)
-        shared = shared_ctype(operands, in_edges, sdfg, out_ctype)
+        shared = shared_ctype(operands, in_edges, sdfg, out_ctype, promote_with=promote_with)
         # A logical op's operands are bool tiles already, and casting a value to bool truncates it; the cast exists
         # only to settle type-strict overloads such as ``std::min(int, double)``.
         cast = "" if shared == dace.bool_.ctype else f"({shared})"
@@ -164,10 +188,9 @@ class LaneOperands:
     def reference(self, operand: Operand, others: Sequence[Operand]) -> str:
         """The per-lane C++ expression of one operand next to the ``others`` of the same op.
 
-        A symbol and a broadcast scalar are cast to the shared type. A tile read keeps its own type, except
-        ``dace::float16`` beside an operand of another type: ``__half`` converts implicitly to several types, so a
-        mixed-type infix operator or an overloaded function cannot pick one, and ``half_disambiguated`` takes the one
-        explicit lossless hop through ``float``.
+        A symbol and a broadcast scalar are cast to the shared type. A tile read of a narrower type is promoted to the
+        shared type as well (after ``half_disambiguated`` for ``dace::float16``, which has multiple implicit
+        conversions in CUDA) so mixed-type ops and type-strict overloads such as ``std::min`` agree on one type.
         """
         if operand.kind == SYMBOL:
             return f"{self.cast}({pyexpr2cpp(operand.expr)})"
@@ -183,7 +206,10 @@ class LaneOperands:
             if all(self.ctype(other) == dace.float16.ctype for other in others)
             else self.shared + "?mixed"
         )
-        return half_disambiguated(reference, desc.dtype.ctype, meets)
+        reference = half_disambiguated(reference, desc.dtype.ctype, meets)
+        if self.cast and desc.dtype.ctype != self.shared:
+            return f"{self.cast}({reference})"
+        return reference
 
 
 def elementwise_tasklet(
@@ -254,7 +280,7 @@ def validate_elementwise(
         raise NotImplementedError(
             f"{node.label}: output-kind rule violated -- a Tile input is present but "
             f"{out_conn!r} descriptor is not tile-shape {widths!r}. "
-            f"Per design section 6.2: any Tile input -> Tile output."
+            f"Any Tile input -> Tile output."
         )
     if promotion is None:
         return

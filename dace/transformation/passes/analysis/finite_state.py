@@ -40,7 +40,14 @@ from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import (
+    AbstractControlFlowRegion,
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SDFGState,
+)
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.analysis.array_facts import scalar_like
 
@@ -116,7 +123,7 @@ def chain_edge_assignments(region: ControlFlowRegion, block: ControlFlowBlock) -
     return list(edges[0].data.assignments.items()) if edges else []
 
 
-def assignments_in(region: ControlFlowRegion) -> list[tuple[str, str]]:
+def assignments_in(region: AbstractControlFlowRegion) -> list[tuple[str, str]]:
     """Every interstate assignment anywhere in ``region``."""
     return [(lhs, rhs) for edge in region.all_interstate_edges() for lhs, rhs in edge.data.assignments.items()]
 
@@ -125,7 +132,7 @@ def assigns(block: ControlFlowBlock, symbol: str) -> bool:
     """Whether ``block`` assigns ``symbol``, on an edge inside it or through its dataflow."""
     if isinstance(block, SDFGState):
         return any(lhs == symbol for lhs, reads in state_definitions(block))
-    return isinstance(block, ControlFlowRegion) and any(lhs == symbol for lhs, reads in definitions(block))
+    return isinstance(block, AbstractControlFlowRegion) and any(lhs == symbol for lhs, reads in definitions(block))
 
 
 def carried_symbols(loop: LoopRegion, chain: list[ControlFlowBlock]) -> list[str]:
@@ -172,7 +179,7 @@ def state_definitions(state: SDFGState) -> list[tuple[str, set[str]]]:
     return found
 
 
-def definitions(region: ControlFlowRegion) -> list[tuple[str, set[str]]]:
+def definitions(region: AbstractControlFlowRegion) -> list[tuple[str, set[str]]]:
     """Every value ``region`` defines with the names it reads: interstate assignments and dataflow writes."""
     found = [(lhs, names(rhs)) for lhs, rhs in assignments_in(region)]
     for state in (block for block in region.all_control_flow_blocks() if isinstance(block, SDFGState)):
@@ -180,7 +187,7 @@ def definitions(region: ControlFlowRegion) -> list[tuple[str, set[str]]]:
     return found
 
 
-def defines(region: ControlFlowRegion, needed: set[str]) -> bool:
+def defines(region: AbstractControlFlowRegion, needed: set[str]) -> bool:
     """Whether ``region`` defines a ``needed`` value."""
     return any(lhs in needed for lhs, reads in definitions(region))
 
@@ -554,7 +561,7 @@ def transition_table(loop: LoopRegion, found: FiniteState) -> tuple[str, int] | 
             for edge in state_writes(block):
                 if edge.dst.data in found.step.values:
                     return None  # a value computed in dataflow: only interstate steps are read here
-        elif defines(block, set(found.step.values)):
+        elif isinstance(block, AbstractControlFlowRegion) and defines(block, set(found.step.values)):
             return None  # control flow decides the next state
         for lhs, rhs in chain_edge_assignments(loop, block):
             if lhs in values and lhs in found.step.values:

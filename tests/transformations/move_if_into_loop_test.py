@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for MoveIfIntoLoop: push a loop-invariant guarding conditional into
 the loop body (`if c: for i: body` -> `for i: if c: body`). Conservative:
 single branch, no else, branch region is exactly one LoopRegion, and the
@@ -182,6 +183,60 @@ def carried_prep(a: dace.float64[N], b: dace.float64[N], c: dace.int32[1], acc: 
         acc[0] = acc[0] * 2.0
         for i in range(N):
             b[i] = a[i] + acc[0]
+
+
+def guard_scalars_then_loops() -> tuple[dace.SDFG, ConditionalBlock]:
+    """``if c > 0: { for k in 0, 1: { big_k = d[0] > k; for i: if big_k: out_k[i] = a[i] + 1.0 } }``, each guard scalar
+    written by a bare state ahead of the loop that reads it."""
+    sdfg = dace.SDFG("guard_scalars_then_loops")
+    sdfg.add_symbol("N", dace.int32)
+    sdfg.add_symbol("c", dace.int32)
+    for name in ("a", "out_0", "out_1"):
+        sdfg.add_array(name, [N], dace.float64)
+    sdfg.add_array("d", [1], dace.float64)
+    guard = ConditionalBlock("guard")
+    sdfg.add_node(guard, is_start_block=True)
+    region = ControlFlowRegion("guarded", sdfg=sdfg)
+    guard.add_branch(CodeBlock("c > 0"), region)
+    previous = None
+    for k in range(2):
+        sdfg.add_scalar(f"big_{k}", dace.bool_, transient=True)
+        pre = region.add_state(f"pre_{k}", is_start_block=previous is None)
+        compare = pre.add_tasklet("compare", {"x"}, {"y"}, f"y = x > {k}.0")
+        pre.add_edge(pre.add_read("d"), None, compare, "x", dace.Memlet("d[0]"))
+        pre.add_edge(compare, "y", pre.add_write(f"big_{k}"), None, dace.Memlet(f"big_{k}[0]"))
+        loop = LoopRegion(f"sweep_{k}", "i < N", "i", "i = 0", "i = i + 1")
+        region.add_node(loop)
+        region.add_edge(pre, loop, dace.InterstateEdge())
+        if previous is not None:
+            region.add_edge(previous, pre, dace.InterstateEdge())
+        previous = loop
+        selected = ConditionalBlock(f"selected_{k}")
+        loop.add_node(selected, is_start_block=True)
+        branch = ControlFlowRegion(f"selected_body_{k}", sdfg=sdfg)
+        selected.add_branch(CodeBlock(f"big_{k}"), branch)
+        store = branch.add_state(f"store_{k}", is_start_block=True)
+        add = store.add_tasklet("add", {"x"}, {"y"}, "y = x + 1.0")
+        store.add_edge(store.add_read("a"), None, add, "x", dace.Memlet("a[i]"))
+        store.add_edge(add, "y", store.add_write(f"out_{k}"), None, dace.Memlet(f"out_{k}[i]"))
+    return sdfg, guard
+
+
+# Reproducer: CloudSC's guard scalar ``if_cond_349`` was written under one copy of the guard and read under another, so
+# no write dominated the read and the block loop around them stayed sequential
+def test_a_scalar_a_bare_state_writes_and_a_later_loop_reads_stays_under_one_guard():
+    sdfg, guard = guard_scalars_then_loops()
+    sdfg.validate()
+    assert MoveIfIntoLoop().apply_pass(sdfg, {}) is None
+    assert guard in sdfg.nodes()
+    sdfg.validate()
+    for cval, dval in ((1, 2.0), (1, 0.5), (0, 2.0)):
+        a, d = np.random.rand(8), np.array([dval])
+        out_0, out_1 = np.full(8, 3.0), np.full(8, 3.0)
+        want_0 = a + 1.0 if cval > 0 and dval > 0.0 else np.full(8, 3.0)
+        want_1 = a + 1.0 if cval > 0 and dval > 1.0 else np.full(8, 3.0)
+        sdfg(a=a, out_0=out_0, out_1=out_1, d=d, c=cval, N=8)
+        assert np.allclose(out_0, want_0) and np.allclose(out_1, want_1), (cval, dval)
 
 
 # Reproducer: Fix ordering-edge, WCR and View handling across the simplify and canonicalize passes (4d46aa8edf)

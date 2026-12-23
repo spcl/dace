@@ -23,6 +23,7 @@ Every other combo -> ``NotImplementedError``.
 
 import copy
 import dataclasses
+import re
 import warnings
 from collections.abc import Sequence
 from typing import Any
@@ -32,11 +33,13 @@ from ordered_set import OrderedSet
 
 import dace
 from dace import properties, symbolic
+from dace.codegen.common import gpu_max_shared_memory
 from dace.config import Config
 from dace.dtypes import DeviceType
 from dace.libraries.standard.helper import get_parent_maps
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.tileops.dispatch import CPU_SIMD_ISAS, TileGroup, select_tile_implementation
+from dace.libraries.tileops.expansions import share_tiles
 from dace.libraries.tileops.nodes import (
     MaskedCopyLibraryNode,
     TileBinop,
@@ -64,6 +67,7 @@ from dace.transformation.auto.auto_optimize import set_fast_implementations
 # transients and emits the TileGather / TileScatter / TileMaskGen boundary; ConvertTaskletsToTileOps
 # then rewrites the raw tasklets between staged tiles into TileBinop / TileITE / TileReduce.
 from dace.transformation.dataflow import MapCollapse, WCRToAugAssign
+from dace.transformation.gpu_helpers import gpu_kernels
 from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG, StateFusionExtended
 from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNestedSDFGInputs
 from dace.transformation.passes.analysis import scopes
@@ -77,12 +81,15 @@ from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints 
 )
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
 from dace.transformation.passes.equalize_symbol_dtypes import equalized
+from dace.transformation.passes.gpu_shared_memory import is_shared_container
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertLengthOneArraysToScalars,
 )
 from dace.transformation.passes.pattern_matching import collapse_multigraph_to_nx
+from dace.transformation.passes.privatize_transients import privatize_interior_transients
 from dace.transformation.passes.split_tasklets import SplitTasklets
 from dace.transformation.passes.symbol_propagation import SymbolPropagation
+from dace.transformation.passes.tile_synchronization import is_block_tile_node, kernel_nodes
 from dace.transformation.passes.unique_names import rename_scope_params, sdfg_names
 from dace.transformation.passes.vectorization.branch_normalization import BranchNormalization
 from dace.transformation.passes.vectorization.bypass_trivial_assign_tasklets import BypassTrivialAssignTasklets
@@ -93,6 +100,7 @@ from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops impor
     lane_id_const_assign_violations,
     unfoldable_reduction_violations,
     unlowerable_indexed_read_violations,
+    unlowerable_tasklet_violations,
 )
 from dace.transformation.passes.vectorization.demote_data_reading_interstate_symbols import (
     DemoteDataReadingInterstateSymbols,
@@ -128,6 +136,7 @@ from dace.transformation.passes.vectorization.restore_untiled_map_stride import 
 from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (
     SameWriteSetIfElseToITECFG,
 )
+from dace.transformation.passes.vectorization.seed_scalar_partials import SeedScalarPartials
 from dace.transformation.passes.vectorization.split_map_for_tile_remainder import (
     SplitMapForTileRemainder,
 )
@@ -159,6 +168,7 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
     no_lane_collapsing_nested_sdfgs,
     no_widened_scalar_tasklets,
     pair_gather_violations,
+    scatter_copy_violations,
 )
 
 # Unified WidenAccesses pass.
@@ -496,7 +506,7 @@ class AssertNoNestedSDFGWCR(ppl.Pass):
 class AssertNoUnsplattableAccesses(ppl.Pass):
     """Vectorizer-entry guard: no tile map holds an access the tile window or a splat cannot express.
 
-    Eight shapes, each decided on the graph as it enters, before the remainder split and the tile passes mutate it:
+    Ten shapes, each decided on the graph as it enters, before the remainder split and the tile passes mutate it:
 
     * an array dim indexed JOINTLY by several tile iter-vars (``flat[N*i + j]`` under an ``(i, j)`` tile): its lane
       set is a strided box over one dim, which a per-dim tile window cannot express.
@@ -508,6 +518,8 @@ class AssertNoUnsplattableAccesses(ppl.Pass):
     * a reduction by ``and``, ``or`` or ``^``: only ``+``, ``*``, ``min`` and ``max`` fold.
     * a tasklet that subscripts an array connector other than as the plain gather ``_o = _arr[_idx]``.
     * a conditional that branch lowering left, whose guard reads data that varies per lane.
+    * a direct copy of one array into an indirect element of another (``a[idx[i]] = b[i]``).
+    * a tasklet no tile-op detector and no composite split recognizes (``_o = erf(_a)``).
 
     The maps holding one stay scalar. Read-only except for that marking.
     """
@@ -537,6 +549,8 @@ class AssertNoUnsplattableAccesses(ppl.Pass):
             *unfoldable_reduction_violations(sdfg, self.widths),
             *unlowerable_indexed_read_violations(sdfg, self.widths),
             *lane_varying_guard_violations(sdfg, self.widths),
+            *scatter_copy_violations(sdfg, self.widths),
+            *unlowerable_tasklet_violations(sdfg, self.widths),
         ]
         return refuse_or_leave_scalar(sdfg, violations, "an access the tile cannot express")
 
@@ -978,6 +992,8 @@ class VectorizeMultiDim(ppl.Pipeline):
             ConvertTaskletsToTileOps(widths=widths_t, as_tile_iota=config.tile_programs),
             # A map the emitters skipped keeps the tiled stride; give the step back where no tile op was emitted.
             RestoreUntiledMapStride(widths=widths_t),
+            # A body left scalar folds into the private partial its nesting made: nothing else starts it
+            SeedScalarPartials(),
             # Exit gate: an unclassified body tasklet now carries tile-shaped connectors, so refuse it.
             _AssertTileOpsLowered(widths=widths_t),
             PruneUnreadLaneSymbols(),
@@ -1343,7 +1359,125 @@ class VectorizeGPUMultiDim(VectorizeMultiDim):
         if thread_lowered and (_has_kernel_reduction(sdfg) or _has_map_inside_kernel(sdfg)):
             thread_tiles = type(self)(dataclasses.replace(self._requested, tile_group=TileGroup.THREAD))
             return thread_tiles.apply_pass(sdfg, pipeline_results)
+        if thread_lowered:
+            fitting = self.lanes_that_fit(sdfg)
+            if any(lanes != self._lanes_per_thread for lanes in fitting):
+                return self.vectorize_each_kernel(sdfg, fitting)
         return super().apply_pass(sdfg, pipeline_results)
+
+    def lanes_that_fit(self, sdfg: dace.SDFG) -> list[int | None]:
+        """The lanes per thread of each kernel of ``sdfg``, in the order of
+        :func:`~dace.transformation.gpu_helpers.gpu_kernels`: the requested ones, halved until the block tiles fit in
+        the shared memory of a block; ``None`` when two lanes do not fit.
+
+        The tiles of a kernel are known once it is vectorized, so a copy is, at the requested lanes. Their bytes are
+        proportional to the lanes."""
+        trial = copy.deepcopy(sdfg)
+        # A nested SDFG is tried on its own
+        trial.parent, trial.parent_sdfg, trial.parent_nsdfg_node = None, None, None
+        trial.reset_cfg_list()
+        kernels = gpu_kernels(trial)
+        for index, entry in enumerate(kernels):
+            # The remainder split makes several maps of one kernel, all new nodes with new maps: only the label, which
+            # each extends, says which kernel it was
+            entry[2].map.label = f"kernel{index}_{entry[2].map.label}"
+        with warnings.catch_warnings():
+            # The program itself warns again
+            warnings.simplefilter("ignore")
+            super().apply_pass(trial, {})
+        needed = [0] * len(kernels)
+        for owner, state, kernel in gpu_kernels(trial):
+            index = int(required(re.match(r"kernel(\d+)_", kernel.map.label)).group(1))
+            needed[index] = max(needed[index], block_tile_bytes(state, kernel))
+        limit = gpu_max_shared_memory()
+        fitting: list[int | None] = []
+        for total in needed:
+            lanes = self._lanes_per_thread
+            while lanes > 2 and total * lanes > limit * self._lanes_per_thread:
+                lanes //= 2
+            fitting.append(lanes if total * lanes <= limit * self._lanes_per_thread else None)
+        return fitting
+
+    def vectorize_each_kernel(self, sdfg: dace.SDFG, fitting: list[int | None]) -> dict[str, int]:
+        """Vectorize every kernel of ``sdfg`` alone, with its own lanes per thread (``None``: one-thread tiles of the
+        requested width).
+
+        :returns: The lanes of one thread, by kernel label."""
+        chosen: dict[str, int] = {}
+        for (owner, state, kernel), lanes in zip(gpu_kernels(sdfg), fitting, strict=True):
+            label = kernel.map.label
+            if not privatize_interior_transients(owner, state, kernel, (dace.StorageType.GPU_Global,)):
+                # Nested alone, it would take the temporary for data of the other scope
+                kernel.map.label += NO_VECTORIZE_MARKER
+                warnings.warn(
+                    f"VectorizeGPUMultiDim: leaving kernel {label!r} un-tiled and tiling the rest: the kernels take "
+                    f"lanes of their own, and a value may pass between it and another scope through a temporary",
+                    stacklevel=2,
+                )
+                continue
+            if lanes is None:
+                config = dataclasses.replace(self._requested, tile_group=TileGroup.THREAD)
+            else:
+                config = dataclasses.replace(self._requested, widths=(*self._requested.widths[:-1], lanes))
+            if lanes != self._lanes_per_thread:
+                warnings.warn(
+                    f"VectorizeGPUMultiDim: the block tiles of kernel {label!r} at {self._lanes_per_thread} lanes per "
+                    f"thread exceed the {gpu_max_shared_memory()} bytes of shared memory of a thread-block, so it "
+                    + ("takes one-thread tiles" if lanes is None else f"takes {lanes} lanes per thread"),
+                    stacklevel=2,
+                )
+            chosen[f"{state.label}/{label}"] = lanes or self._lanes_per_thread
+            nested = vectorize_alone(state, kernel, type(self)(config), f"{label}_vectorized")
+            if prune_and_inline.accepts(InlineSDFG(), InlineSDFG.nested_sdfg, state, nested):
+                InlineSDFG.apply_to(owner, nested_sdfg=nested, save=False)
+        return chosen
+
+
+def block_tile_bytes(state: dace.SDFGState, kernel: dace.nodes.MapEntry) -> int:
+    """The bytes of shared memory the block tiles of ``kernel`` take, which move there first (:func:`share_tiles`),
+    with the shared containers the kernel had. One of symbolic size is left out: only the launch knows it."""
+    inner = list(kernel_nodes(state, kernel))
+    for node, parent in inner:
+        if is_block_tile_node(node):
+            share_tiles(node, parent)
+    shared = OrderedSet(
+        (id(parent.sdfg), node.data, parent.sdfg.arrays[node.data].total_size_in_bytes)
+        for node, parent in inner
+        if isinstance(node, dace.nodes.AccessNode) and is_shared_container(parent.sdfg.arrays[node.data])
+    )
+    return sum(int(size) for owner, name, size in shared if not symbolic.issymbolic(size))
+
+
+def vectorize_alone(
+    state: dace.SDFGState, kernel: dace.nodes.MapEntry, vectorizer: VectorizeMultiDim, name: str
+) -> dace.nodes.NestedSDFG:
+    """Run ``vectorizer`` on ``kernel`` alone, in a nested SDFG called ``name``.
+
+    The vectorizer normalizes every map and WCR of the SDFG it runs on, so no other kernel changes.
+
+    :returns: The nested SDFG node, for the caller to inline."""
+    scope = state.scope_subgraph(kernel)
+    nested = helpers.nest_state_subgraph(state.sdfg, state, scope, name=name)
+    vectorizer.apply_pass(nested.sdfg, {})
+    order_unread_inputs(state, nested)
+    return nested
+
+
+def order_unread_inputs(state: dace.SDFGState, nested: dace.nodes.NestedSDFG) -> None:
+    """Turn each input of ``nested`` its body no longer reads into an ordering edge. A masked store the vectorizer
+    made of a self-blend (``b = c ? v : b``) drops the read of ``b`` but still keeps the lanes it leaves at the value
+    the outer writers stored, so the body stays ordered after them."""
+    read = nested.sdfg.read_and_write_sets()[0]
+    for conn in [conn for conn in nested.in_connectors if conn not in read]:
+        edge = next(state.in_edges_by_connector(nested, conn))
+        if not isinstance(edge.src, dace.nodes.AccessNode):
+            raise NotImplementedError(
+                f"The vectorized kernel {nested.label} no longer reads {conn}, which reaches it "
+                f"through {edge.src} and not an access node: ordering it after the writers of {conn} is unsupported."
+            )
+        state.remove_edge(edge)
+        nested.remove_in_connector(conn)
+        state.add_nedge(edge.src, nested, dace.Memlet())
 
 
 def _has_map_inside_kernel(sdfg: dace.SDFG) -> bool:

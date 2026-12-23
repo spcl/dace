@@ -16,13 +16,15 @@ only at its last element moves after its loop, and a second run finds nothing le
 from unittest import mock
 
 import numpy as np
+import pytest
 
 import dace
 from dace import subsets
+from dace.libraries.blas.nodes.einsum import Einsum
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize import dead_stores
 from dace.transformation.passes.canonicalize.dead_stores import (
     EliminateDeadStores,
@@ -214,6 +216,64 @@ def test_zeroing_map_before_a_reduce_without_identity_stays():
     assert np.allclose(out, x / x.sum(axis=2, keepdims=True))
 
 
+def adding_product(state: dace.SDFGState, a: dace.nodes.Node, b: dace.nodes.Node, scopes: tuple, out) -> None:
+    """``c[i, k] += a[i] @ b[k]`` as one Einsum with ``beta = 1``, inside the map ``scopes`` if there are any."""
+    product = Einsum("product")
+    product.einsum_str, product.beta = "xy,yz->xz", 1
+    state.add_node(product)
+    entries, exits = [entry for entry, unused_exit in scopes], [leave for unused_entry, leave in reversed(scopes)]
+    for source, conn, index in ((a, "_a", "i"), (b, "_b", "k")):
+        product.add_in_connector(conn)
+        memlet = dace.Memlet(f"{source.data}[{index}, 0:M, 0:M]")
+        state.add_memlet_path(source, *entries, product, dst_conn=conn, memlet=memlet)
+    product.add_out_connector("_out")
+    state.add_memlet_path(product, *exits, out, src_conn="_out", memlet=dace.Memlet("c[i, k, 0:M, 0:M]"))
+
+
+def zeroed_then_adding_products(loop: bool) -> dace.SDFG:
+    """``c = 0``, then ``c[i, k] += a[i] @ b[k]`` in two nested maps, then ``out = c``. With ``loop``, all but the fill
+    runs ``T`` times, so ``c`` grows from one iteration to the next."""
+    sdfg = dace.SDFG(f"zeroed_then_adding_products_{'loop' if loop else 'once'}")
+    sdfg.add_symbol("T", dace.int64)
+    sdfg.add_array("a", [N, M, M], dace.float64)
+    sdfg.add_array("b", [K, M, M], dace.float64)
+    sdfg.add_array("out", [N, K, M, M], dace.float64)
+    sdfg.add_transient("c", [N, K, M, M], dace.float64)
+    zero = sdfg.add_state("zero", is_start_block=True)
+    ranges = {"i": "0:N", "k": "0:K", "x": "0:M", "z": "0:M"}
+    zero.add_mapped_tasklet("zero", ranges, {}, "o = 0.0", {"o": dace.Memlet("c[i, k, x, z]")}, external_edges=True)
+    region = sdfg
+    if loop:
+        region = LoopRegion("times", "t < T", "t", "t = 0", "t = t + 1")
+        sdfg.add_node(region)
+        sdfg.add_edge(zero, region, dace.InterstateEdge())
+    products = region.add_state("products", is_start_block=loop)
+    copy = region.add_state("copy")
+    region.add_edge(products, copy, dace.InterstateEdge())
+    if not loop:
+        sdfg.add_edge(zero, products, dace.InterstateEdge())
+    scopes = (products.add_map("rows", {"i": "0:N"}), products.add_map("columns", {"k": "0:K"}))
+    adding_product(products, products.add_read("a"), products.add_read("b"), scopes, products.add_write("c"))
+    copy.add_nedge(copy.add_read("c"), copy.add_write("out"), sdfg.make_array_memlet("c"))
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("loop", [False, True])
+def test_a_fill_that_nested_products_add_to_stays(loop):
+    """cp2k_density_matrix_trs4: a product with a nonzero ``beta`` reads what it writes, which no memlet says. The fill
+    before two nested maps of them was taken for overwritten, and they added to what the heap held."""
+    sdfg = zeroed_then_adding_products(loop)
+    assert_all_live(sdfg, "c")
+    EliminateDeadStores(peel=False).apply_pass(sdfg, {})
+    entries = [n for n, unused_state in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    assert sorted(entry.map.label for entry in entries) == ["columns", "rows", "zero_map"]
+    rng = np.random.default_rng(0)
+    a, b, out = rng.random((5, 3, 3)), rng.random((4, 3, 3)), np.zeros((5, 4, 3, 3))
+    sdfg(a=a, b=b, out=out, N=5, K=4, M=3, T=3)
+    assert np.allclose(out, (3 if loop else 1) * np.einsum("ixy,kyz->ikxz", a, b))
+
+
 def scope_overwritten() -> dace.SDFG:
     """Two map-body writes through the body exit, the later covering the earlier (module docstring)."""
     sdfg = dace.SDFG("scope_overwritten")
@@ -297,6 +357,51 @@ def test_fill_kept_when_the_map_misses_elements():
 
 def test_fill_kept_under_an_indirect_write():
     assert_all_live(zeroed_then_written(index="__k"), "tmp")
+
+
+def one_element_stored_per_row() -> dace.SDFG:
+    """``x = zeros(8, 4); x[i, idx[i]] = v[i]; out = x``; the store's subset is the row, its volume one element."""
+    sdfg = dace.SDFG("one_element_stored_per_row")
+    sdfg.add_array("idx", [8], dace.int64)
+    sdfg.add_array("v", [8], dace.float64)
+    sdfg.add_array("out", [8, 4], dace.float64)
+    sdfg.add_transient("x", [8, 4], dace.float64)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    fill.add_mapped_tasklet(
+        "zero", {"r": "0:8", "c": "0:4"}, {}, "o = 0.0", {"o": dace.Memlet("x[r, c]")}, external_edges=True
+    )
+    store = sdfg.add_state_after(fill, "store")
+    entry, exit_node = store.add_map("rows", {"i": "0:8"})
+    writer = store.add_tasklet("put", {"k", "a"}, {"row_out"}, "row_out[k] = a")
+    store.add_memlet_path(store.add_read("idx"), entry, writer, dst_conn="k", memlet=dace.Memlet("idx[i]"))
+    store.add_memlet_path(store.add_read("v"), entry, writer, dst_conn="a", memlet=dace.Memlet("v[i]"))
+    row = dace.Memlet("x[i, 0:4]", volume=1)
+    store.add_memlet_path(writer, exit_node, store.add_write("x"), src_conn="row_out", memlet=row)
+    read = sdfg.add_state_after(store, "read")
+    read.add_nedge(read.add_read("x"), read.add_write("out"), dace.Memlet("x[0:8, 0:4]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_fill_stays_when_each_row_gets_one_element():
+    sdfg = one_element_stored_per_row()
+    EliminateDeadStores().apply_pass(sdfg, {})
+    idx, v, out = np.arange(8) % 4, np.arange(8) + 1.0, np.full((8, 4), 7.0)
+    expected = np.zeros((8, 4))
+    expected[np.arange(8), idx] = v
+    sdfg(idx=idx, v=v, out=out)
+    assert np.array_equal(out, expected), out
+
+
+def test_a_nest_that_stores_one_element_of_its_output_does_not_cover_it():
+    for volume, covers in ((1, False), (4, True)):
+        body = dace.SDFG("row")
+        body.add_array("row", [4], dace.float64)
+        inner = body.add_state()
+        put = inner.add_tasklet("put", {}, {"row_out"}, "row_out[2] = 1.0")
+        inner.add_edge(put, "row_out", inner.add_write("row"), None, dace.Memlet("row[0:4]", volume=volume))
+        nest = dace.SDFG("outer").add_state().add_nested_sdfg(body, {}, {"row"})
+        assert dead_stores.nested_store_covers(nest) is covers, volume
 
 
 def test_fill_kept_when_the_map_reads_it():
@@ -667,10 +772,14 @@ if __name__ == "__main__":
     test_accumulating_write_stays()
     test_reduce_seed_stays()
     test_zeroing_map_before_a_reduce_without_identity_stays()
+    for in_loop in (False, True):
+        test_a_fill_that_nested_products_add_to_stays(in_loop)
     test_map_body_write_covered_in_scope_is_dead()
     test_overwritten_fill_is_dead()
     test_fill_kept_when_the_map_misses_elements()
     test_fill_kept_under_an_indirect_write()
+    test_a_fill_stays_when_each_row_gets_one_element()
+    test_a_nest_that_stores_one_element_of_its_output_does_not_cover_it()
     test_fill_kept_when_the_map_reads_it()
     test_dump_row_fill_is_dead_and_store_is_guarded()
     test_dump_row_read_keeps_every_write()

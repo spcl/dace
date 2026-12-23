@@ -41,6 +41,7 @@ from dace.libraries.standard.nodes.state_scan import (
     StateScan,
     StateScanKind,
     declare_thread_count,
+    never_pays_on_team,
     pays_on_team,
 )
 from dace.memlet import Memlet
@@ -84,6 +85,7 @@ from dace.transformation.passes.analysis.recurrence import (
     value_walk,
 )
 from dace.transformation.passes.buffer_expansion import BufferExpansion
+from dace.transformation.passes.canonicalize.dependences import copied_side
 from dace.transformation.passes.canonicalize.guard_values import scalar_loads
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import (
     candidate_loops,
@@ -1105,7 +1107,9 @@ def _writes_only_the_carry_slot(state: SDFGState, write_an: nodes.AccessNode, in
         for oe in state.out_edges(root):
             if oe.data is None or oe.data.is_empty():
                 continue
-            axis, k, others, coef = classify_subset(oe.data.subset, loop_var)
+            axis, k, others, coef = classify_subset(
+                copied_side(oe.data.get_src_subset(oe, state), root, state), loop_var
+            )
             if (
                 axis != info.scan_axis
                 or coef != info.coef
@@ -1399,6 +1403,24 @@ def admissible_scan_stride(diff, facts: symbolic.Facts):
 def residue_classes_too_narrow_for_gpu(infos: list["_Scan"]) -> bool:
     """Refuse constant-stride residue-class scans on GPU: width S is compile-time-constant."""
     return bool(infos) and all(isinstance(i.scan_stride, int) and i.scan_stride > 1 for i in infos)
+
+
+def enclosed_by_2d_parallel_loops(loop: LoopRegion) -> bool:
+    """Whether ``loop`` sits inside at least two parallelizable enclosing loops.
+
+    On GPU, two or more parallel outer axes already form a 2D+ thread grid; neither ``BatchRowScans``
+    (1D outer maps) nor a block-collective scan can parallelize an inner ``Scan`` there, so lifting
+    lowers back to a serial ``pure`` loop with per-thread staging buffers promoted to global memory.
+    """
+    parallel_ancestors = 0
+    parent = loop.parent_graph
+    while parent is not None:
+        if isinstance(parent, LoopRegion) and loop_parallelizes(parent):
+            parallel_ancestors += 1
+            if parallel_ancestors >= 2:
+                return True
+        parent = parent.parent_graph
+    return False
 
 
 def _stride_disproven(infos: list["_Scan"], facts: symbolic.Facts) -> bool:
@@ -2558,7 +2580,8 @@ def carrier_slices(loop: LoopRegion, sdfg: SDFG) -> list[tuple[str, OrderedSet]]
     for name in carriers:
         written = [e for n in state.data_nodes() if n.data == name for e in state.in_edges(n) if not e.data.is_empty()]
         edge = written[0] if len(written) == 1 else None
-        axis, k_w, others, coef = (None, None, None, 0) if edge is None else classify_subset(edge.data.subset, loop_var)
+        stored = None if edge is None else copied_side(edge.data.get_dst_subset(edge, state), edge.dst, state)
+        axis, k_w, others, coef = (None, None, None, 0) if stored is None else classify_subset(stored, loop_var)
         if axis != 0 or coef != 1 or others or len(sdfg.arrays[name].shape) != 1:
             return None
         slices[name], stores[name] = upstream(state, edge.dst), k_w
@@ -3193,17 +3216,19 @@ class LiftScans(ppl.Pass):
             made = scan_node(loop) if not loop.pinned_by else None
             if made is None:
                 continue
-            self.lift_finite_scan(loop, *made)
-            lifted += 1
+            lifted += self.lift_finite_scan(loop, *made)
         return lifted
 
-    def lift_finite_scan(self, loop: LoopRegion, node: StateScan, found: StepSlice) -> None:
-        """Replace ``loop``'s carried state by ``node``; on a CPU only for a team the scan pays on, the loop otherwise."""
+    def lift_finite_scan(self, loop: LoopRegion, node: StateScan, found: StepSlice) -> bool:
+        """Replace ``loop``'s carried state by ``node``; on a CPU only for a team the scan pays on, the loop otherwise.
+        Returns whether it did: a loop no team gains on stays as it is."""
         if self.target == "gpu":
             lift_state_scan(loop, node, found, self.target)
-            return
+            return True
         node.begin = loop_analysis.get_init_assignment(loop)
         node.end = loop_analysis.get_loop_end(loop) + 1
+        if never_pays_on_team(node, SymbolResolver().facts_at(loop)):
+            return False
         redone = any(name not in found.values for name, _ in definitions(loop))
         declare_thread_count(loop.sdfg)
         guard = pays_on_team(node, redone)
@@ -3219,6 +3244,7 @@ class LiftScans(ppl.Pass):
             loop.sdfg,
             labels=(TEAM_SCAN.format(guard=guard), TEAM_FALLBACK.format(guard=guard)),
         )
+        return True
 
     def lift_general_scans(self, sdfg: SDFG) -> int:
         """Lift every matched array-carried, affine and multi-slot scan candidate into Scan nodes; returns how many."""
@@ -3230,6 +3256,10 @@ class LiftScans(ppl.Pass):
             for loop, parent, owner in selected_loop_candidates(index_loops(sdfg), self._only):
                 if loop.pinned_by:
                     # Deliberate sequential fallback from stride specialization; do not re-match.
+                    continue
+                if self.target == "gpu" and enclosed_by_2d_parallel_loops(loop):
+                    # 2D+ parallel outer loops already saturate the GPU grid; lifting an inner scan
+                    # falls back to a serial pure loop with per-thread staging buffers in global memory.
                     continue
                 infos = _match_all(loop, owner, allow_multi_slot=True)
                 if not infos and fission_blocked_scan_tasklets(loop, owner):

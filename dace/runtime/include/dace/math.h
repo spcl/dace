@@ -124,9 +124,9 @@ static DACE_CONSTEXPR DACE_HDFI T int_ceil(T numerator, T2 denominator) {
 
 static DACE_CONSTEXPR DACE_HDFI int ceiling(int arg) { return arg; }
 
-static DACE_HDFI float ceiling(float /*arg*/) { return FLT_MAX; }
+static DACE_HDFI float ceiling(float arg) { return std::ceil(arg); }
 
-static DACE_HDFI double ceiling(double /*arg*/) { return DBL_MAX; }
+static DACE_HDFI double ceiling(double arg) { return std::ceil(arg); }
 
 template <typename T, typename T2>
 static DACE_CONSTEXPR DACE_HDFI T int_floor(T numerator, T2 denominator) {

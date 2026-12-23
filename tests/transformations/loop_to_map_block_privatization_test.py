@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LoopToMap`` on CloudSC's block loop: every block iteration writes its scratch arrays before it reads them.
 
 Four shapes kept the block loop sequential, each a reproducer below:
@@ -10,8 +11,11 @@ Four shapes kept the block loop sequential, each a reproducer below:
 3. A map that stores a whole row and reads part of it (``ZQXFG(JL,:)`` filled, ``ZQXFG(JL,1:2)`` read).
 4. A dynamic in-place read of a slice indexed by the block (``PLUDE(:,JK,IBL)``): its subset bounds every element
    it can touch, so the dependence test runs on it instead of giving up.
+5. A store under one guard and its read under a stronger one (``ZDQS``: stored for ``JK > NCLDTOP``, read for
+   ``JK > NCLDTOP and flag``).
 
-The two negative tests pin that a guard true on the first iteration, or a body reading before writing, stays carried.
+The negative tests pin that a guard true on the first iteration, a body reading before writing, or a read under a
+weaker guard than the store's stays carried.
 """
 
 import numpy as np
@@ -104,6 +108,45 @@ def in_place_block(P: dace.float64[M, F, N], A: dace.float64[M, N]):
                     P[j, k, b] = P[j, k, b] * A[j, b]
 
 
+@dace.program
+def read_under_a_stronger_guard(A: dace.float64[N, M, F], B: dace.float64[N, M, F], S: dace.int64[M]):
+    for b in range(N):
+        t = np.ndarray((F,), dtype=np.float64)
+        for k in range(M):
+            if k > 1:
+                for l in dace.map[0:F]:
+                    t[l] = 2.0 * A[b, k, l]
+            if k > 1 and S[k] > 0:
+                for l in dace.map[0:F]:
+                    B[b, k, l] = t[l]
+
+
+@dace.program
+def read_under_a_stronger_guard_in_a_map_body(A: dace.float64[N, M, F], B: dace.float64[N, M, F], S: dace.int64[M]):
+    for b in range(N):
+        t = np.ndarray((F,), dtype=np.float64)
+        for k in range(M):
+            if k > 1:
+                for l in dace.map[0:F]:
+                    t[l] = 2.0 * A[b, k, l]
+            for l in dace.map[0:F]:
+                if k > 1 and S[k] > 0:
+                    B[b, k, l] = t[l]
+
+
+@dace.program
+def read_under_a_weaker_guard(A: dace.float64[N, M, F], B: dace.float64[N, M, F], S: dace.int64[M]):
+    for b in range(N):
+        t = np.ndarray((F,), dtype=np.float64)
+        for k in range(M):
+            if k > 1 and S[k] > 0:
+                for l in dace.map[0:F]:
+                    t[l] = 2.0 * A[b, k, l]
+            if k > 1:
+                for l in dace.map[0:F]:
+                    B[b, k, l] = t[l]
+
+
 def block_loop(sdfg: dace.SDFG) -> LoopRegion:
     return next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.parent_graph is sdfg)
 
@@ -159,6 +202,25 @@ def test_a_guard_true_on_the_first_iteration_reads_the_previous_block():
     assert not lifts(sdfg)
 
 
+def guarded_arrays() -> dict[str, np.ndarray]:
+    rng = np.random.default_rng(4)
+    return {"A": rng.random((4, 5, 3)), "B": np.zeros((4, 5, 3)), "S": np.array([1, 0, 1, 0, 1])}
+
+
+def test_a_store_covers_a_read_under_a_stronger_guard():
+    lift_and_compare(read_under_a_stronger_guard, guarded_arrays(), {"N": 4, "M": 5, "F": 3})
+
+
+def test_a_store_covers_a_read_a_map_body_guards_more_strongly():
+    lift_and_compare(read_under_a_stronger_guard_in_a_map_body, guarded_arrays(), {"N": 4, "M": 5, "F": 3})
+
+
+def test_a_read_under_a_weaker_guard_than_its_store_is_carried():
+    sdfg = read_under_a_weaker_guard.to_sdfg(simplify=True)
+    assert "t" in read_before_written(block_loop(sdfg), transients(sdfg))
+    assert not lifts(sdfg)
+
+
 def test_an_in_place_map_body_that_writes_first_reads_nothing_from_outside():
     rng = np.random.default_rng(1)
     lift_and_compare(rewritten_in_place, {"A": rng.random((4, 6)), "B": np.zeros((4, 6))}, {"N": 4, "M": 6})
@@ -184,6 +246,9 @@ if __name__ == "__main__":
     test_a_level_recurrence_under_a_first_iteration_guard_stays_inside_the_block()
     test_a_level_recurrence_read_in_a_map_body_stays_inside_the_block()
     test_a_guard_true_on_the_first_iteration_reads_the_previous_block()
+    test_a_store_covers_a_read_under_a_stronger_guard()
+    test_a_store_covers_a_read_a_map_body_guards_more_strongly()
+    test_a_read_under_a_weaker_guard_than_its_store_is_carried()
     test_an_in_place_map_body_that_writes_first_reads_nothing_from_outside()
     test_an_in_place_map_body_that_reads_first_is_carried()
     test_a_row_stored_in_a_map_covers_a_part_read_in_it()

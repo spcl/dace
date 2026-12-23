@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Reproducers for Triton backend failures of the SC A100 Triton tournament: each program was refused or miscompiled
 by the tile pipeline, and runs as NumPy does."""
 
@@ -323,7 +324,7 @@ def test_a_kernel_binds_no_array_constant_of_its_parent():
 
 
 @dace.program
-def row_sweeps(alpha: dace.float64, imgIn: dace.float64[W, H], imgOut: dace.float64[W, H]):
+def rowsweeps(alpha: dace.float64, imgIn: dace.float64[W, H], imgOut: dace.float64[W, H]):
     """The row sweeps of Deriche's recursive filter: a forward and a backward one over every row."""
     k = (1.0 - np.exp(-alpha)) * (1.0 - np.exp(-alpha)) / (1.0 + 2.0 * alpha * np.exp(-alpha) - np.exp(2.0 * alpha))
     a1 = k
@@ -352,11 +353,11 @@ def test_a_constant_stored_from_a_staged_register_is_not_broadcast_twice():
     img = np.random.default_rng(7).random((64, 40))
     expected = np.zeros_like(img)
     # NumPy runs the program text with the symbols bound to their sizes
-    types.FunctionType(row_sweeps.f.__code__, {**row_sweeps.f.__globals__, "H": 40, "W": 64})(0.7, img, expected)
+    types.FunctionType(rowsweeps.f.__code__, {**rowsweeps.f.__globals__, "H": 40, "W": 64})(0.7, img, expected)
     out = cupy.zeros_like(cupy.asarray(img))
 
     with triton_backend():
-        tile_program_sdfg(row_sweeps, positive=("W", "H")).compile()(
+        tile_program_sdfg(rowsweeps, positive=("W", "H")).compile()(
             alpha=0.7, imgIn=cupy.asarray(img), imgOut=out, W=64, H=40
         )
 
@@ -534,9 +535,9 @@ def rows_through_buffer(a: dace.float64[R, N], out: dace.float64[R]):
         out[r] = total
 
 
-def test_a_runtime_sized_buffer_of_a_tile_kernel_is_moved_out_of_it():
-    """A program's buffer of ``N`` elements is no Triton register: the tile kernel takes it from outside, one slice
-    per program, as QE ``newdxx_g`` does its ``aux2``. Held as a register, the kernel read an undefined name."""
+def test_a_fold_a_scalar_loop_does_beside_a_buffer_fused_away_is_summed():
+    """Map fusion recomputes the buffer per element and the row sum stays a scalar loop in the kernel. The partial of
+    that loop had no start value: the kernel read an undefined name, and C++ added garbage."""
     import cupy
 
     a, out = np.random.default_rng(9).random((3, 37)), cupy.zeros(3)
@@ -548,28 +549,72 @@ def test_a_runtime_sized_buffer_of_a_tile_kernel_is_moved_out_of_it():
 
 
 @dace.program
+def rows_through_swept_buffer(a: dace.float64[R, N], out: dace.float64[R]):
+    for r in dace.map[0:R]:
+        buffer = np.empty(N, dace.float64)
+        for i in dace.map[0:N]:
+            buffer[i] = a[r, i] * 2.0
+        for sweep in range(3):
+            total = 0.0
+            for i in range(N):
+                total += buffer[i] * a[r, i]
+            for i in dace.map[0:N]:
+                buffer[i] = buffer[i] * total
+        out[r] = total
+
+
+def test_a_runtime_sized_buffer_of_a_tile_kernel_is_moved_out_of_it():
+    """A program's buffer of ``N`` elements is no Triton register: the tile kernel takes it from outside, one slice
+    per program, as QE ``newdxx_g`` does its ``aux2``. Held as a register, the kernel read an undefined name. Each
+    sweep needs the whole buffer of the last, so no fusion recomputes it per element."""
+    import cupy
+
+    a, out = np.random.default_rng(9).random((3, 37)), cupy.zeros(3)
+
+    with triton_backend():
+        sdfg = tile_program_sdfg(rows_through_swept_buffer)
+        assert any(isinstance(node, TileOp) for node, parent in sdfg.all_nodes_recursive())
+        code = next(obj.code for obj in sdfg.generate_code() if obj.language == "py")
+        assert "tl.load(buffer + (r)" in code
+        sdfg.compile()(a=cupy.asarray(a), out=out, R=3, N=37)
+
+    buffer = 2 * a
+    for sweep in range(3):
+        total = (buffer * a).sum(1)
+        buffer = buffer * total[:, None]
+    assert np.allclose(out.get(), total, rtol=1e-12, atol=0.0)
+
+
+@dace.program
 def rows_reversed_through_buffer(a: dace.float64[R, N], out: dace.float64[R]):
     for r in dace.map[0:R]:
         buffer = np.empty(N, dace.float64)
         for i in dace.map[0:N]:
             buffer[i] = a[r, i] * 2.0
-        total = 0.0
-        for i in range(N):
-            total += buffer[i] * buffer[N - 1 - i]
+        for sweep in range(2):
+            total = 0.0
+            for i in range(N):
+                total += buffer[i] * buffer[N - 1 - i]
+            for i in dace.map[0:N]:
+                buffer[i] = buffer[i] * total
         out[r] = total
 
 
 def test_a_reversed_read_of_a_moved_buffer_steps_along_its_own_dim():
     """Moved out of the kernel, the buffer gains the program dim in front: the gather that reads it reversed must
-    step its lanes along the buffer's dim, now the second, not the program dim it was named by before."""
+    step its lanes along the buffer's dim, now the second, not the program dim it was named by before. The second
+    sweep needs the whole buffer of the first, so no fusion recomputes it per element."""
     import cupy
 
     a, out = np.random.default_rng(12).random((3, 37)), cupy.zeros(3)
 
     with triton_backend():
-        tile_program_sdfg(rows_reversed_through_buffer).compile()(a=cupy.asarray(a), out=out, R=3, N=37)
+        sdfg = tile_program_sdfg(rows_reversed_through_buffer)
+        assert any(isinstance(node, TileOp) for node, parent in sdfg.all_nodes_recursive())
+        sdfg.compile()(a=cupy.asarray(a), out=out, R=3, N=37)
 
-    assert np.allclose(out.get(), (4 * a * a[:, ::-1]).sum(1), rtol=1e-13, atol=0.0)
+    first = (4 * a * a[:, ::-1]).sum(1)
+    assert np.allclose(out.get(), first**3, rtol=1e-12, atol=0.0)
 
 
 @dace.program
@@ -1364,6 +1409,7 @@ if __name__ == "__main__":
     test_a_constant_stored_from_a_staged_register_is_not_broadcast_twice()
     test_a_fused_remainder_keeps_the_positive_extents_its_bodies_assume()
     test_a_buffer_only_a_kernel_uses_is_allocated_by_the_host()
+    test_a_fold_a_scalar_loop_does_beside_a_buffer_fused_away_is_summed()
     test_a_runtime_sized_buffer_of_a_tile_kernel_is_moved_out_of_it()
     test_a_reversed_read_of_a_moved_buffer_steps_along_its_own_dim()
     test_a_logical_and_reduction_leaves_its_map_untiled()

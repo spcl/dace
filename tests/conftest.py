@@ -434,5 +434,6 @@ def scan_on_every_team(monkeypatch):
 
     def lift(self, loop, node, found):
         lift_scans.lift_state_scan(loop, node, found, self.target)
+        return True
 
     monkeypatch.setattr(lift_scans.LiftScans, "lift_finite_scan", lift)

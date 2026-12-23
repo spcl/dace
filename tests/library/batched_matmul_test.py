@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import re
 import warnings
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -594,7 +596,9 @@ def test_symbolic_products_dispatch_small_and_large_shapes():
 
 def test_small_products_of_a_large_batch_expand_inline():
     """lulesh's ``einsum('eik,ek->ei')`` over numElem elements is a batch of 4x8 products: one BLAS call per element
-    cost more than the product (105M calls at preset L). Each small product takes the inline ``rowwise`` nest."""
+    cost more than the product (105M calls at preset L). Without LIBXSMM each small product takes the inline
+    ``rowwise`` nest."""
+    from dace.libraries.blas.environments.libxsmm import LIBXSMM
     from dace.transformation.passes.finalize.finalize import canonicalize_set_fast_implementations
 
     N = dace.symbol("N")
@@ -604,7 +608,8 @@ def test_small_products_of_a_large_batch_expand_inline():
         out[:] = gam @ xd
 
     sdfg = corner_products.to_sdfg()
-    canonicalize_set_fast_implementations(sdfg, dace.DeviceType.CPU)
+    with patch.object(LIBXSMM, "is_installed", autospec=True, return_value=False):
+        canonicalize_set_fast_implementations(sdfg, dace.DeviceType.CPU)
     products = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, BatchedMatMul)]
     assert [node.implementation for node in products] == ["rowwise"]
     rng = np.random.default_rng(7)

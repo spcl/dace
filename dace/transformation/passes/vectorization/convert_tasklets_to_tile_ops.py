@@ -44,6 +44,7 @@ from dace.transformation import transformation
 from dace.transformation.passes import split_tasklets as split_tasklets_mod
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.relax_integer_powers import exponent_relaxes_to_ipow
+from dace.transformation.passes.vectorization.normalize_masked_write_tasklets import NormalizeMaskedWriteTasklets
 from dace.transformation.passes.vectorization.utils.broadcast import is_scalar_or_len1_source, splat_scalar_to_tile
 from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsupported
 from dace.transformation.passes.vectorization.utils.map_predicates import (
@@ -509,6 +510,38 @@ def unlowerable_indexed_read_violations(
             yield (
                 (
                     f"{owner.sdfg.name}.{owner.label}: tasklet {tasklet.label!r} indexes {sorted(subscripted)} inside "
+                    f"``{stripped_tasklet_body(tasklet)}``, which no tile op lowers"
+                ),
+                entry.map,
+            )
+
+
+def unlowerable_tasklet_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, dace.nodes.Map]]:
+    """Innermost-map tasklets that read per-lane data and that neither a tile-op detector nor the composite split
+    recognizes (``_o = erf(_a)``): left scalar beside tile operands, they would run for lane 0 alone."""
+    converter = ConvertTaskletsToTileOps(widths)
+    masked_writes = NormalizeMaskedWriteTasklets()
+    for owner, tasklet, entry, iter_vars in tile_body_tasklets(sdfg, widths):
+        reads = [edge for edge in owner.in_edges(tasklet) if not edge.data.is_empty()]
+        if tasklet.language != dace.dtypes.Language.Python or not reads:
+            continue
+        # The converter recognizes the read of a pair part by the widened pair tile, which does not exist yet
+        if pair_part_read(owner, tasklet):
+            continue
+        # Inside a nested SDFG a value may vary per lane through a connector or a symbol: it counts as varying
+        if owner.entry_node(tasklet) is entry and all(lane_invariant_source(owner, e, iter_vars) for e in reads):
+            continue
+        # Judged as the masked write ``_o = IT(c, v)`` a bare ``if c: _o = v`` becomes once the map is split
+        code = tasklet.code
+        masked_writes._normalize(tasklet)
+        lowers = not converter._unclassified_by_any_detector(owner, tasklet) or converter._composite_shape(
+            owner, tasklet
+        )
+        tasklet.code = code
+        if not lowers:
+            yield (
+                (
+                    f"{owner.sdfg.name}.{owner.label}: tasklet {tasklet.label!r} computes "
                     f"``{stripped_tasklet_body(tasklet)}``, which no tile op lowers"
                 ),
                 entry.map,

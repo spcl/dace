@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests the scalar fission pass."""
 
 import numpy as np
@@ -633,45 +634,73 @@ def test_privatize_loop_local_undominated_through_map_scope():
     FULL memlet path (inner ``tasklet->exit`` edge AND outer ``exit->access-node`` edge),
     not just the immediate edge -- otherwise the scope node's pass-through data keeps the
     old name and the SDFG fails validation. Regression: polybench ``durbin`` (loop-local
-    reduction accumulator ``sum``).
+    reduction accumulator ``sum``). A scalar that one loop alone holds has nothing to split and keeps its name.
     """
     from dace.sdfg.state import LoopRegion
 
     sdfg = dace.SDFG("durbin_undominated_through_map")
     sdfg.add_array("data", [8, 8], dace.float64)
-    sdfg.add_array("out", [8], dace.float64)
+    sdfg.add_array("out", [2, 8], dace.float64)
     sdfg.add_scalar("acc", dace.float64, transient=True)
-    loop = LoopRegion("loop", "i < 8", "i", "i = 0", "i = i + 1")
-    sdfg.add_node(loop, is_start_block=True)
-    guard = loop.add_state("guard", is_start_block=True)
-    brA = loop.add_state("brA")
-    brB = loop.add_state("brB")
-    after = loop.add_state("after")
-    loop.add_edge(guard, brA, dace.InterstateEdge(condition="i > 0"))
-    loop.add_edge(guard, brB, dace.InterstateEdge(condition="i <= 0"))
-    loop.add_edge(brA, after, dace.InterstateEdge())
-    loop.add_edge(brB, after, dace.InterstateEdge())
-    for state in (brA, brB):
-        d = state.add_access("data")
-        me, mx = state.add_map("m", dict(k="0:8"))
-        t = state.add_tasklet("acc", {"d"}, {"a"}, "a = d")
-        a = state.add_access("acc")
-        state.add_memlet_path(d, me, t, dst_conn="d", memlet=dace.Memlet("data[i, k]"))
-        state.add_memlet_path(t, mx, a, src_conn="a", memlet=dace.Memlet("acc[0]", wcr="lambda x, y: x + y"))
-    ra = after.add_access("acc")
-    tr = after.add_tasklet("rd", {"a"}, {"o"}, "o = a")
-    ro = after.add_access("out")
-    after.add_edge(ra, None, tr, "a", dace.Memlet("acc[0]"))
-    after.add_edge(tr, "o", ro, None, dace.Memlet("out[i]"))
+    previous = None
+    for part in range(2):
+        loop = LoopRegion(f"loop_{part}", "i < 8", "i", "i = 0", "i = i + 1")
+        sdfg.add_node(loop, is_start_block=previous is None)
+        if previous is not None:
+            sdfg.add_edge(previous, loop, dace.InterstateEdge())
+        previous = loop
+        guard = loop.add_state("guard", is_start_block=True)
+        brA = loop.add_state("brA")
+        brB = loop.add_state("brB")
+        after = loop.add_state("after")
+        loop.add_edge(guard, brA, dace.InterstateEdge(condition="i > 0"))
+        loop.add_edge(guard, brB, dace.InterstateEdge(condition="i <= 0"))
+        loop.add_edge(brA, after, dace.InterstateEdge())
+        loop.add_edge(brB, after, dace.InterstateEdge())
+        for state in (brA, brB):
+            d = state.add_access("data")
+            me, mx = state.add_map("m", dict(k="0:8"))
+            t = state.add_tasklet("acc", {"d"}, {"a"}, "a = d")
+            a = state.add_access("acc")
+            state.add_memlet_path(d, me, t, dst_conn="d", memlet=dace.Memlet("data[i, k]"))
+            state.add_memlet_path(t, mx, a, src_conn="a", memlet=dace.Memlet("acc[0]", wcr="lambda x, y: x + y"))
+        ra = after.add_access("acc")
+        tr = after.add_tasklet("rd", {"a"}, {"o"}, "o = a")
+        ro = after.add_access("out")
+        after.add_edge(ra, None, tr, "a", dace.Memlet("acc[0]"))
+        after.add_edge(tr, "o", ro, None, dace.Memlet(f"out[{part}, i]"))
     sdfg.validate()
 
     Pipeline([ScalarFission()]).apply_pass(sdfg, {})
 
-    # The loop-local scalar was privatized (undominated path) ...
-    assert any(a != "acc" and a.startswith("acc") for a in sdfg.arrays)
+    # Each loop has its own scalar (undominated path) ...
+    written = [{n.data for s in loop.states() for n in s.data_nodes() if s.in_degree(n)} - {"out"} for loop in sdfg]
+    assert len(written[0]) == len(written[1]) == 1 and written[0] != written[1]
     # ... and the FULL memlet path was renamed, so the SDFG still validates (no
     # IN_x(old)/OUT_x(new) mismatch across the map exit).
     sdfg.validate()
+
+
+def test_a_scalar_one_scope_holds_keeps_its_name():
+    """Every application renamed it again, so a fixpoint around the pass never settled (cloudsc zcdmax)."""
+    sdfg = dace.SDFG("one_scope")
+    sdfg.add_array("out", [8], dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    loop = LoopRegion("loop", "i < 8", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    choice = ConditionalBlock("choice")
+    loop.add_node(choice, is_start_block=True)
+    for value, condition in ((1.0, CodeBlock("i > 3")), (2.0, None)):
+        branch = ControlFlowRegion(f"branch_{value:.0f}", sdfg=sdfg)
+        choice.add_branch(condition, branch)
+        arm = branch.add_state(is_start_block=True)
+        arm.add_edge(
+            arm.add_tasklet("w", {}, {"o"}, f"o = {value}"), "o", arm.add_write("t"), None, dace.Memlet("t[0]")
+        )
+    after = loop.add_state_after(choice, "after")
+    after.add_nedge(after.add_read("t"), after.add_write("out"), dace.Memlet("out[i]"))
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
+    assert set(sdfg.arrays) == {"out", "t"}
 
 
 def loop_region_versions_sdfg(condition: str) -> dace.SDFG:
@@ -1094,6 +1123,8 @@ if __name__ == "__main__":
     test_branch_subscopes_nofission(True)
     test_branch_subscopes_fission(True)
     test_scalar_fission_propagates_rename_into_nsdfg()
+    test_privatize_loop_local_undominated_through_map_scope()
+    test_a_scalar_one_scope_holds_keeps_its_name()
     test_ordering_edge_does_not_start_a_version()
     test_rename_access_follows_an_earlier_version()
     test_scalar_read_by_a_branch_condition_is_private_to_each_loop()

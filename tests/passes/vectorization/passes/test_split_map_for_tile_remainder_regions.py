@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""G5 regression tests for :class:`SplitMapForTileRemainder` (design section 8.2).
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""G5 regression tests for :class:`SplitMapForTileRemainder`.
 
 Verifies the K-boundary peel produces exactly K+1 regions (1 interior +
 K boundary slabs) for every K in {1, 2, 3} with non-divisible bounds.
@@ -19,6 +20,7 @@ from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.sdfg.nodes import MapEntry, Tasklet
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.vectorization.config import VectorizeConfig
+from dace.transformation.passes.vectorization.enums import ISA, RemainderStrategy
 from dace.transformation.passes.vectorization.split_map_for_tile_remainder import (
     SplitMapForTileRemainder,
 )
@@ -308,6 +310,36 @@ def test_level_loop_writing_state_array_matches_numpy_with_a_remainder() -> None
     np.testing.assert_allclose(out, expected_out, rtol=1e-14, atol=0.0)
 
 
+#: The remainder strategies of a CPU map
+CPU_REMAINDERS = (RemainderStrategy.FULL_MASK, RemainderStrategy.MASKED_TAIL, RemainderStrategy.SCALAR_POSTAMBLE)
+
+
+# Reproducer: seidel_2d's skewed tiles give some rows an empty column range, whose remainder ran columns below it
+@pytest.mark.parametrize("strategy", CPU_REMAINDERS)
+def test_the_remainder_of_an_empty_range_is_empty(strategy):
+    sdfg = dace.SDFG(f"empty_range_{strategy.name.lower()}")
+    sdfg.add_array("a", [N], dace.float64)
+    for name in ("low", "high"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_state().add_mapped_tasklet(
+        "k",
+        {"i": "low:high"},
+        {"x": dace.Memlet("a[i]")},
+        "y = x + 1.0",
+        {"y": dace.Memlet("a[i]")},
+        external_edges=True,
+    )
+    config = VectorizeConfig(widths=(4,), target_isa=ISA.SCALAR, remainder_strategy=strategy)
+    untransformed = copy.deepcopy(sdfg)
+    VectorizeCPUMultiDim(config).apply_pass(sdfg, {})
+    assert_tiled(sdfg, untransformed)
+    program = sdfg.compile()
+    for low, high in ((12, 9), (12, 5), (12, 12), (3, 14), (4, 6)):
+        a = np.zeros(16)
+        program(a=a, N=16, low=low, high=high)
+        assert np.array_equal(np.flatnonzero(a), np.arange(low, high)), (low, high, a)
+
+
 if __name__ == "__main__":
     test_K1_non_divisible_produces_2_regions()
     test_K1_divisible_stays_one_region()
@@ -325,3 +357,5 @@ if __name__ == "__main__":
     test_assume_even_range_check_aborts_at_runtime()
     test_remainder_writes_the_state_arrays_it_shares_with_later_states()
     test_level_loop_writing_state_array_matches_numpy_with_a_remainder()
+    for strategy in CPU_REMAINDERS:
+        test_the_remainder_of_an_empty_range_is_empty(strategy)

@@ -1189,11 +1189,14 @@ class InlineSDFG(transformation.SingleStateTransformation):
     @staticmethod
     def _order_carriers(nstate: SDFGState, connectors: set[str]) -> list[nodes.AccessNode]:
         """The connector access nodes that may become boundary nodes -- read but not written, or written but not
-        read, inside -- and carry ordering edges."""
+        read, inside -- and carry ordering edges. One inside a map is never on the boundary: its ordering edge from the
+        map entry holds it in the scope."""
+        scope = nstate.scope_dict()
         return [
             node
             for node in nstate.data_nodes()
             if node.data in connectors
+            and scope[node] is None
             and any(e.data.is_empty() for e in nstate.all_edges(node))
             and not (data_edges(nstate, node, True) and data_edges(nstate, node, False))
         ]

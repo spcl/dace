@@ -1,8 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the :data:`dace.symbolic.ONE` broadcast-dim sentinel.
 
 The sentinel marks tile-shape broadcast dimensions in the K-dim
-vectorisation track (design section 3.8.1 / 3.8.2). It must:
+vectorisation track. It must:
 
 * Be identity-comparable across imports (one shared object).
 * Survive sympy arithmetic / simplify (the firewall is identity-based, so

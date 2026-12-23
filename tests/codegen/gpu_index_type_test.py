@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Tests the types that GPU map indices are declared with.
 
@@ -152,8 +153,10 @@ def test_each_dimension_takes_its_own_type():
             A[i, j, k] = 1.0
 
     code = _cuda_code(_gpu(mixed.to_sdfg(simplify=True)))
-    assert _declaration(code, "b_i").startswith("int64_t b_i = static_cast<int64_t>(blockIdx.z)")
-    assert _declaration(code, "b_j") == "int b_j = (8 * blockIdx.y);"
+    # The grid's z may exceed 65535 blocks, so it is packed into x (one block wide here), and y
+    # goes on in the free z
+    assert _declaration(code, "b_i") == "int64_t b_i = static_cast<int64_t>(blockIdx.x);"
+    assert _declaration(code, "b_j") == "int b_j = (8 * (blockIdx.y + blockIdx.z * gridDim.y));"
     assert _declaration(code, "b_k").startswith("int b_k = ")
 
 
@@ -228,7 +231,9 @@ def test_nested_sdfg_receives_wide_index():
 
 @pytest.mark.old_gpu_codegen_only
 def test_persistent_map():
-    code = _cuda_code(_persistent(persistent_offset_indices.to_sdfg(simplify=False)))
+    sdfg = persistent_offset_indices.to_sdfg(simplify=False)
+    sdfg.arrays["out"].storage = dace.StorageType.GPU_Global
+    code = _cuda_code(_persistent(sdfg))
     # A grid-stride loop over the threads of the grid, from the 64-bit offset
     header = _declaration(code, "i")
     assert header == "for (int64_t i = ((O + (__dace_blk * __dace_nthr)) + __dace_tid);", header

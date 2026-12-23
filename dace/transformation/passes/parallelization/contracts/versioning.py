@@ -3135,6 +3135,11 @@ def separation(loop: LoopRegion, name: str, resolver: SymbolResolver) -> str | N
     inner = {n for n, unused, unused2 in bounds}
     assigned = {n for e in loop.all_interstate_edges() for n in e.data.assignments}
     facts = resolver.facts_at(loop)
+    last = sympy.sympify(loop.sdfg.arrays[name].shape[0]) - 1
+
+    def whole(box: tuple[Any, Any]) -> bool:
+        """Whether ``box`` covers the container, which leaves no element apart from it: a check could never hold."""
+        return symbolic.provably_nonnegative(-box[0], facts) and symbolic.provably_nonnegative(box[1] - last, facts)
 
     def hull(subset: subsets.Subset) -> tuple[Any, Any] | None:
         box = loop_to_map.swept_hull(subset, bounds, facts) if subset.dims() == 1 else None
@@ -3156,7 +3161,7 @@ def separation(loop: LoopRegion, name: str, resolver: SymbolResolver) -> str | N
         read = hull(load)
         for store in stores:
             written = hull(store)
-            if read is None or written is None or overlap_forced(read, written, facts):
+            if read is None or written is None or whole(read) or overlap_forced(read, written, facts):
                 return None
             clauses.append(
                 f"(({symbolic.symstr(written[1])}) < ({symbolic.symstr(read[0])}) or "

@@ -61,6 +61,14 @@ def row_pair_scatter(out: dace.int64[M, N], xi: dace.int64[2, K], yi: dace.int64
         out[xi[1, j], yi[1, j]] = val[j]
 
 
+@dace.program
+def window_pair_scatter(
+    out: dace.int64[M, N], xi: dace.int64[K], yi: dace.int64[K], val: dace.int64[K], low: dace.int64, high: dace.int64
+):
+    for j in range(low, high):
+        out[xi[j], yi[j]] = val[j]
+
+
 def loop_labels(sdfg: dace.SDFG):
     return [c.label for c in sdfg.all_control_flow_regions(recursive=True) if isinstance(c, LoopRegion)]
 
@@ -138,6 +146,23 @@ def test_repeated_coordinates_are_not_a_collision():
     assert np.array_equal(got, ref)
 
 
+# Reproducer: the key of a range that ends before it starts had a negative size, and its allocation aborted
+def test_an_empty_range_has_an_empty_key():
+    """A window ``low:high`` writes its own iterations, and none when it ends before it starts."""
+    m, n = 4, 4
+    xi, yi = grid_indices(m, n, seed=0)
+    val = np.arange(1, m * n + 1, dtype=np.int64)
+    sdfg = built(window_pair_scatter)
+    sgm.ScatterToGuardedMaps().apply_pass(sdfg, {})
+    assert any(name.startswith("_scatter_joint_key_") for name in sdfg.arrays)
+    for low, high in ((2, 11), (12, 9), (15, 2)):
+        expected = np.zeros((m, n), dtype=np.int64)
+        expected[xi[low:high], yi[low:high]] = val[low:high]
+        got = np.zeros((m, n), dtype=np.int64)
+        sdfg(out=got, xi=xi, yi=yi, val=val, low=low, high=high, M=m, N=n, K=m * n)
+        assert np.array_equal(got, expected), (low, high)
+
+
 def test_a_masked_scatter_keeps_its_values():
     """The masked-off half repeats the written half's slots EXACTLY, so the mask is the only thing
     separating them: key a skipped iteration by the slot it would have written and every slot has
@@ -175,7 +200,7 @@ def test_a_repeated_pair_routes_to_the_sequential_branch():
         ref[xi[j], yi[j]] = val[j]
 
     sdfg = built(pair_scatter)
-    sgm.ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+    sgm.ScatterToGuardedMaps().apply_pass(sdfg, {})
     # Structural first: four iterations over four threads can land on the right answer by luck, so
     # the dispatcher's existence is what says the collision was detected rather than survived.
     dispatch = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
@@ -234,6 +259,7 @@ if __name__ == "__main__":
     test_an_unreadable_mask_declines_the_loop()
     test_the_pair_scatter_parallelizes()
     test_repeated_coordinates_are_not_a_collision()
+    test_an_empty_range_has_an_empty_key()
     test_a_masked_scatter_keeps_its_values()
     test_a_repeated_pair_routes_to_the_sequential_branch()
     test_an_index_array_is_read_at_its_own_rank()

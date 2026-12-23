@@ -3,6 +3,7 @@
 """Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans` (FINITE_STATE row) and the finite-state analysis."""
 
 import ctypes
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -13,6 +14,7 @@ from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.analysis.carried_state import gf2_state
 from dace.transformation.passes.analysis.finite_state import finite_state
 from dace.transformation.passes.canonicalize import pipeline
+from dace.transformation.passes.canonicalize.idiom_recognition import lift_scans
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
 #: The scan is under test here; ``state_scan_team_test`` tests when a loop runs it.
@@ -261,6 +263,24 @@ def test_a_state_read_at_an_offset_starts_at_the_offset():
 @pytest.mark.parametrize("program", [strided_index, rewritten_table, unbounded])
 def test_a_state_without_a_unit_stride_table_bound_or_with_a_written_table_is_not_finite(program):
     assert finite_state(only_loop(before_lifting(program))) is None
+
+
+@dace.program
+def two_states(trans: dace.int64[NS, NA], other: dace.int64[NS, NA], symbols: dace.int64[N], counts: dace.int64[NS]):
+    left = 0
+    right = 1
+    for i in range(N):
+        left = trans[left, symbols[i]]
+        right = other[right, symbols[i]]
+        counts[left] += 1
+        counts[right] += 1
+
+
+# Reproducer: IdiomRecognition sliced CloudSC's block and level loops once per carried value and did not finish
+def test_a_loop_carrying_two_states_is_refused_before_any_step_is_sliced():
+    loop = only_loop(before_lifting(two_states))
+    with mock.patch.object(lift_scans, "step_slices", autospec=True, side_effect=AssertionError("sliced")):
+        assert lift_scans.scan_node(loop) is None
 
 
 def test_the_huffman_step_keeps_the_branch_that_resets_the_node():
@@ -736,6 +756,74 @@ def test_a_table_entry_of_an_unreachable_state_may_hold_anything(implementation)
     sdfg(trans=trans, symbols=symbols, final=actual, N=3000, NS=4, NA=2)
 
     assert actual[0] == state
+
+
+@dace.program
+def states_from_one(trans: dace.int64[NS, NA], symbols: dace.int64[N], seen: dace.int64[N], final: dace.int64[1]):
+    state = 1
+    for i in range(N):
+        seen[i] = state
+        state = trans[state, symbols[i]]
+    final[0] = state
+
+
+#: State 0, the guess every chunk but the first starts from, is never reached, and its entries are no states.
+UNREACHABLE_GUESS = {
+    "meets the recorded run": np.array([[10**12, -(10**12)], [1, 2], [1, 3], [1, 2]], np.int64),
+    "never meets it": np.array([[10**12, -(10**12)], [2, 1], [3, 2], [1, 3]], np.int64),
+}
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("trans", UNREACHABLE_GUESS.values(), ids=UNREACHABLE_GUESS.keys())
+@pytest.mark.parametrize("last_leaves_the_range", [False, True])
+def test_a_guess_that_leaves_the_range_on_the_gpu_gives_no_state_of_the_result(trans, last_leaves_the_range):
+    """A run from the guess clamps what it reads to a state. Such a state must not survive in ``seen`` or ``final``,
+    and the state after the last iteration, which no table is indexed with, must stay unclamped."""
+    import cupy  # Only present on GPU runners.
+
+    from dace.transformation.passes.finalize import finalize
+
+    trans = np.column_stack([trans, np.full(4, 4)])  # symbol 2 leads out of the range
+    symbols = np.random.default_rng(23).integers(0, 2, 200000)
+    if last_leaves_the_range:
+        symbols[-1] = 2
+    expected, state = np.zeros(200000, np.int64), 1
+    for i, symbol in enumerate(symbols):
+        expected[i] = state
+        state = trans[state, symbol]
+    sdfg = states_from_one.to_sdfg(simplify=True)
+    pipeline.canonicalize(sdfg, target="gpu")
+    finalize.offload_to_gpu(sdfg)
+    finalize.finalize_for_target(sdfg, "gpu")
+    assert [node.schedule for node in state_scans(sdfg)] == [dace.ScheduleType.GPU_Device]
+    seen, final = cupy.zeros(200000, cupy.int64), cupy.zeros(1, cupy.int64)
+
+    sdfg(trans=cupy.asarray(trans), symbols=cupy.asarray(symbols), seen=seen, final=final, N=200000, NS=4, NA=3)
+
+    np.testing.assert_array_equal(cupy.asnumpy(seen), expected)
+    assert int(final[0]) == state
+    assert (state == 4) == last_leaves_the_range
+
+
+def test_a_run_from_a_guess_on_the_gpu_does_not_branch_on_its_state():
+    """aho_corasick, huffman_decode, csv_tokenize: a thread waited for its table read before it read the next symbol."""
+    sdfg = before_lifting(last_state)
+    LiftScans().apply_pass(sdfg, {})
+    (node,) = state_scans(sdfg)
+    node.schedule = dace.ScheduleType.GPU_Device
+    node.implementation = "CUDA"
+    state = node.state
+
+    sdfg.expand_library_nodes(recursive=False)
+
+    runs = {
+        region.label: region.loop_condition.get_free_symbols()
+        for region in sdfg.all_control_flow_regions(recursive=True)
+        if isinstance(region, LoopRegion) and region.label.startswith(("block_guess", "block_table"))
+    }
+    assert len(runs) == 2
+    assert not [label for label, names in runs.items() if state in names]
 
 
 @pytest.mark.parametrize("implementation", ["CPU", "pure"])

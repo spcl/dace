@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Run a column kernel one thread block per kernel iteration and one thread per column.
 
 A column physics kernel (CloudSC) runs one thread per block of columns after the device offload, with a level
@@ -170,8 +171,9 @@ def written_containers(region: Region, state: SDFGState, kernel: nodes.MapEntry)
     """The containers the kernel writes, named in each SDFG that holds one (through nested SDFG connectors both ways)."""
     written: OrderedSet = OrderedSet()
     links: list[tuple[Container, Container]] = []
-    scope = state.scope_subgraph(kernel)
-    graphs = [(state, scope.edges())] + [(st, st.edges()) for sdfg in region.sdfgs for st in sdfg.states()]
+    # A column map directly in the kernel writes through the kernel's exit, whose out-edges its scope does not hold
+    body = state.scope_subgraph(kernel).edges() + state.out_edges(state.exit_node(kernel))
+    graphs = [(state, body)] + [(st, st.edges()) for sdfg in region.sdfgs for st in sdfg.states()]
     for st, edges in graphs:
         for edge in edges:
             if edge.data.is_empty():
@@ -492,6 +494,11 @@ def plan_kernel(state: SDFGState, kernel: nodes.MapEntry) -> tuple[Region, LaneP
         for name, desc in sdfg.arrays.items():
             if desc.transient and per_thread(sdfg, name, region) and column_dims(desc, extent):
                 plan.buffers.add((sdfg, name))
+    # A buffer between two parts of the kernel's own body (map fusion's) sits beside the kernel map in its state
+    children = state.scope_children()[kernel]
+    for name in OrderedSet(node.data for node in children if isinstance(node, nodes.AccessNode)):
+        if top.arrays[name].transient and column_dims(top.arrays[name], extent):
+            plan.buffers.add((top, name))
     return region, plan
 
 

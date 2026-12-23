@@ -1,4 +1,5 @@
 # Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Batched pure-WCR lift: top-level outer reduction with per-slot inner-indexed writes.
 
 A WCR chain ``product -> inner exits -> outer exit -> acc`` where the outer map
@@ -15,6 +16,7 @@ from ordered_set import OrderedSet
 import dace
 from dace import nodes
 from dace.memlet import Memlet
+from dace.sdfg import infer_types
 from dace.transformation.passes.vectorization.lift_map_reduction import LiftMapReductionToReduce
 
 
@@ -338,6 +340,22 @@ def test_batched_custom_connector_labels_cleaned_up():
     assert np.allclose(corr, ref)
 
 
+def test_batched_staging_arrays_share_the_device_of_the_accumulator():
+    """A fold over a host partial and a device accumulator has no schedule (polybench correlation on the GPU)."""
+    sdfg = make_batched_fixture(name="batched_on_device")
+    for desc in sdfg.arrays.values():
+        desc.storage = dace.StorageType.GPU_Global
+    state = sdfg.start_state
+    for node in state.nodes():
+        if isinstance(node, nodes.MapEntry):
+            at_top = state.entry_node(node) is None
+            node.map.schedule = dace.ScheduleType.GPU_Device if at_top else dace.ScheduleType.Sequential
+    assert LiftMapReductionToReduce().apply_pass(sdfg, {}) == 1
+    infer_types.set_default_schedule_and_storage_types(sdfg, None)
+    kernels = [n for n in state.nodes() if isinstance(n, nodes.MapEntry) and state.entry_node(n) is None]
+    assert {n.map.schedule for n in kernels} == {dace.ScheduleType.GPU_Device}
+
+
 if __name__ == "__main__":
     test_batched_rectangular_lowers_and_matches_numpy()
     test_batched_triangular_lowers_and_matches_numpy()
@@ -351,3 +369,4 @@ if __name__ == "__main__":
     test_batched_product_triangular_matches_sequential()
     test_batched_extra_priv_reader_refuses()
     test_batched_custom_connector_labels_cleaned_up()
+    test_batched_staging_arrays_share_the_device_of_the_accumulator()

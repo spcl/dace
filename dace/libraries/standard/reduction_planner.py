@@ -1,8 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Helper function to compute GPU schedule for reduction node "GPUAuto" expansion."""
 
 import dataclasses
 
+import sympy
 from sympy import Expr
 
 from dace import symbolic
@@ -117,7 +119,13 @@ VECTOR_WIDTHS = (2, 4)
 
 
 def get_reduction_schedule(
-    in_array: Array, axes: list[int], use_vectorization=True, use_mini_warps=True, warp_size=32, wide_load_bytes=16
+    in_array: Array,
+    axes: list[int],
+    use_vectorization=True,
+    use_mini_warps=True,
+    warp_size=32,
+    wide_load_bytes=16,
+    facts: symbolic.Facts | None = None,
 ):
     """
     Computes a data movement minimizing GPU reduction schedule depending on the input data shape and
@@ -161,6 +169,9 @@ def get_reduction_schedule(
         changed_axes: list[int]  #: The axis to reduce of the single axis reduction inside a multi-axes reduction
 
         error: str  #: if not "", error contains the error reason as warning
+        split_contiguous: bool = (
+            False  #: True when a small-grid contiguous reduction splits its reduced axis across blocks
+        )
 
     # initialize empty schedule
     schedule = ReductionSchedule(
@@ -297,6 +308,16 @@ def get_reduction_schedule(
             schedule.one_d_reduction = True
             # increase schedule.grid to appropriate value --> each block sums up 1024 values
             schedule.grid = [symbolic.int_ceil(schedule.in_shape[0], 1024)]
+        elif (
+            not schedule.multi_axes
+            and facts is not None
+            and symbolic.is_small_extent(sympy.Mul(*(sympy.sympify(g) for g in schedule.grid)), facts)
+            and not symbolic.is_small_extent(sympy.sympify(shape[contiguous_dimension]), facts)
+        ):
+            # Too few output elements for one warp per output to fill the device (e.g. a SMALL block
+            # count reducing a wide inner slab): split the contiguous axis across blocks, like 1-D.
+            schedule.split_contiguous = True
+            schedule.additional_grid = [sympy.Min(2048, symbolic.int_ceil(shape[contiguous_dimension], 1024))]
 
     else:
         # we are reducing a non-contiguous dimension

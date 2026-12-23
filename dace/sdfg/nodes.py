@@ -835,6 +835,9 @@ class NestedSDFG(CodeNode):
 
             # Integrate nested SDFG into its parent SDFG
             self.integrate_into_parent()
+            # Its regions join the parent's list: with ids of their own they name other regions of the parent
+            if context is not None and context.parent_graph is not None:
+                context.parent_graph.reset_cfg_list()
 
     def integrate_into_parent(self):
         """
@@ -915,6 +918,19 @@ class NestedSDFG(CodeNode):
     def free_symbols(self) -> set[str]:
         return self.used_symbols(all_symbols=True)
 
+    def symbols_to_map(self) -> set[str]:
+        """The symbols of the nested SDFG that need a value from the symbol mapping. More than the arguments of the
+        generated code (``used_symbols(all_symbols=False)``): a library node reads the shape of a view and the end of a
+        memlet when it expands, and a connector's descriptor is compared in the caller's symbols."""
+        named = set().union(*(state.used_symbols(all_symbols=True) for state in self.sdfg.states()))
+        symbols = self.sdfg.used_symbols(all_symbols=False) | (named & self.sdfg.free_symbols)
+        for conn in self.in_connectors.keys() | self.out_connectors.keys():
+            if conn in self.sdfg.arrays:
+                symbols |= {str(sym) for sym in self.sdfg.arrays[conn].free_symbols}
+        # A declared symbol a constant pins (``specialize``) is still the parent's symbol (``add_nested_sdfg``)
+        symbols |= self.sdfg.symbols.keys() & self.sdfg.constants_prop.keys()
+        return symbols - self.sdfg.arrays.keys()
+
     def infer_connector_types(self, sdfg, state):
         # Avoid import loop
         from dace.sdfg.infer_types import infer_aliasing, infer_connector_types
@@ -951,7 +967,6 @@ class NestedSDFG(CodeNode):
             connectors = self.in_connectors.keys() | self.out_connectors.keys()
             # Connector descriptors are compared as if written in the parent's symbols (see ``Data.is_equivalent``)
             replacements = dace.symbolic.symbol_replacements(self.symbol_mapping)
-            connector_symbols: set[str] = set()
             for conn in sorted(connectors):
                 if conn in self.sdfg.symbols:
                     raise ValueError(
@@ -968,7 +983,6 @@ class NestedSDFG(CodeNode):
                 # nested SDFG for every name it uses, it cannot be compared with the external one.
                 inner_desc = self.sdfg.arrays[conn]
                 desc_symbols = {str(s) for s in inner_desc.free_symbols}
-                connector_symbols |= desc_symbols
                 undeclared = sorted(desc_symbols - self.sdfg.symbols.keys())
                 if undeclared:
                     raise ValueError(
@@ -1042,10 +1056,9 @@ class NestedSDFG(CodeNode):
                 raise ValueError(f"Symbols {undeclared_symbols} are mapped into the nested SDFG but not declared in it")
             self.validate_assumed_facts(state)
 
-            # The shapes of connector descriptors are not "used" by the nested SDFG, but they are given by the mapping;
-            # a declared symbol a constant pins (``specialize``) is still the parent's symbol (``add_nested_sdfg``)
-            symbols |= connector_symbols | (self.sdfg.symbols.keys() & self.sdfg.constants_prop.keys())
             extra_symbols = self.symbol_mapping.keys() - symbols
+            if extra_symbols:
+                extra_symbols -= self.symbols_to_map()
             if len(extra_symbols) > 0:
                 # TODO: Elevate to an error?
                 warnings.warn(f"{self.label} maps to unused symbol(s): {extra_symbols}")

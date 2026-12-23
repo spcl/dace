@@ -39,7 +39,7 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, Memlet, SDFGState, dtypes, properties, symbolic
+from dace import SDFG, SDFGState, dtypes, properties, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
 from dace.subsets import as_range
@@ -190,12 +190,12 @@ def vectorize(state: SDFGState, kernel: nodes.MapEntry, width: int, key: str) ->
     inlined back after."""
     # The vectorizer imports canonicalization, which the codegen (and so this module) is imported under
     from dace.transformation.passes.vectorization.config import TileGroup, VectorizeConfig
-    from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
+    from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim, vectorize_alone
 
     # The loops around keep the dependences of the scalar kernel, which the analysis reads off its element accesses
     label_loops_around(state)
-    nested = xfh.nest_state_subgraph(state.sdfg, state, state.scope_subgraph(kernel), name=f"{kernel.map.label}_word")
-    VectorizeGPUMultiDim(VectorizeConfig(widths=(width,), tile_group=TileGroup.THREAD)).apply_pass(nested.sdfg, {})
+    vectorizer = VectorizeGPUMultiDim(VectorizeConfig(widths=(width,), tile_group=TileGroup.THREAD))
+    nested = vectorize_alone(state, kernel, vectorizer, f"{kernel.map.label}_word")
     refusal = None
     if kernel.map.label.endswith(NO_VECTORIZE_MARKER):
         refusal = "the vectorizer left its map scalar (a nested SDFG in its body could not be inlined)"
@@ -203,23 +203,5 @@ def vectorize(state: SDFGState, kernel: nodes.MapEntry, width: int, key: str) ->
         # The scope test missed this body; the vectorizer gave the map its unit step back
         refusal = "the vectorizer built no tile for its body"
         warnings.warn(f"AutoSpecializeKernels: leaving kernel {key} scalar: {refusal}", stacklevel=2)
-    order_unread_inputs(state, nested)
     sdfg_nesting.InlineSDFG.apply_to(state.sdfg, nested_sdfg=nested, save=False)
     return refusal
-
-
-def order_unread_inputs(state: SDFGState, nested: nodes.NestedSDFG) -> None:
-    """Turn each input of ``nested`` its body no longer reads into an ordering edge. A masked store the vectorizer
-    made of a self-blend (``b = c ? v : b``) drops the read of ``b`` but still keeps the lanes it leaves at the value
-    the outer writers stored, so the body stays ordered after them."""
-    read = nested.sdfg.read_and_write_sets()[0]
-    for conn in [conn for conn in nested.in_connectors if conn not in read]:
-        edge = next(state.in_edges_by_connector(nested, conn))
-        if not isinstance(edge.src, nodes.AccessNode):
-            raise NotImplementedError(
-                f"AutoSpecializeKernels: the vectorized kernel {nested.label} no longer reads {conn}, which reaches it "
-                f"through {edge.src} and not an access node: ordering it after the writers of {conn} is unsupported."
-            )
-        state.remove_edge(edge)
-        nested.remove_in_connector(conn)
-        state.add_nedge(edge.src, nested, Memlet())

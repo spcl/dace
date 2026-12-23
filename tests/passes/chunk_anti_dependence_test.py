@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the CPU specialization ChunkAntiDependence (snapshot -> per-chunk seam buffer).
 
 The canonical input is what ``BreakAntiDependence`` + ``LoopToMap`` leave behind: a window
@@ -98,7 +99,7 @@ def _seam_buffer(sdfg):
 
 
 def _chunk_maps(sdfg):
-    """Every outer chunk map ``_tile`` introduced -- the body's and the seam iterations'."""
+    """Every outer chunk map ``_tile`` introduced."""
     return [
         n.map
         for n, _ in sdfg.all_nodes_recursive()
@@ -121,7 +122,7 @@ def _chunk_bodies(sdfg):
                 for region in inner.sdfg.all_control_flow_regions(recursive=True)
                 if isinstance(region, LoopRegion)
             )
-            maps = sorted(n.map.params[0] for n in scope.nodes() if isinstance(n, nodes.MapEntry))
+            maps = sorted(n.map.params[0] for n, _ in scope.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
             bodies.append((loops, maps))
     return sorted(bodies)
 
@@ -148,11 +149,20 @@ def test_the_in_chunk_sweep_is_a_loop_and_not_a_map():
     assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
     sdfg.validate()
 
-    bodies = _chunk_bodies(sdfg)
-    assert len(bodies) == 2, f"the body and the seam iterations each keep their chunk map: {bodies}"
-    sweeps = [(loops, maps) for loops, maps in bodies if loops]
-    assert len(sweeps) == 1, f"exactly one chunk map holds the in-chunk sweep: {bodies}"
-    assert len(sweeps[0][0]) == 1 and not sweeps[0][1], f"the sweep is a loop, not a map: {bodies}"
+    ((loops, maps),) = _chunk_bodies(sdfg)
+    assert len(loops) == 1, f"the chunk map holds the in-chunk sweep: {loops}"
+    assert len(maps) == 1, f"only the seam iterations are a map inside a chunk: {maps}"
+
+
+# Reproducer: the seam iterations had a map of their own, so subset_sum passed three barriers per item where the
+# snapshot form passes two
+@pytest.mark.parametrize("program", [_shift, _shift_sym])
+def test_the_seam_iterations_run_behind_the_sweep_in_one_map(program):
+    sdfg = _canonical(program)
+    assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+
+    assert len(_chunk_maps(sdfg)) == 1
 
 
 def test_the_rendered_sweep_says_it_is_sequential_on_purpose():
@@ -246,7 +256,7 @@ def test_seam_reads_are_chunk_indexed():
     (buf,) = [n for n in sdfg.arrays if n.endswith("_antidep_seam")]
 
     reads = {}
-    for st in sdfg.states():
+    for st in (state for nested in sdfg.all_sdfgs_recursive() for state in nested.states()):
         for e in st.edges():
             if e.data is not None and e.data.data == buf and isinstance(e.dst, nodes.AccessNode):
                 reads[st.label] = e.data.subset
@@ -254,7 +264,7 @@ def test_seam_reads_are_chunk_indexed():
     (pro,) = [s for lbl, s in reads.items() if lbl.endswith("_prologue")]
     assert pro.num_elements() == 1 and str(pro[0][0]) == "0"
 
-    (tail,) = [s for lbl, s in reads.items() if lbl.endswith("_seam_iters")]
+    (tail,) = [s for lbl, s in reads.items() if lbl == "boundary"]
     free = {str(s) for s in tail.free_symbols}
     assert any(s.startswith("antidep_chunk") for s in free), free
     assert "i" not in free, "a seam slot must not be recomputed from the array index"
@@ -808,6 +818,7 @@ def test_symbolic_read_behind_chunks_the_scicomp_subset_sum():
     reference = canonicalize(_subset_sum.to_sdfg(simplify=True), target="cpu", validate=True, nonnegative_symbols=["N"])
     sdfg = canonicalize(_subset_sum.to_sdfg(simplify=True), target="cpu", validate=True, nonnegative_symbols=["N"])
     assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
+    assert len(_chunk_maps(sdfg)) == 1
     finalize_for_target(sdfg, "cpu")
     sdfg.validate()
     assert "ways_antidep_seam" in sdfg.arrays

@@ -13,7 +13,7 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
-from dace import SDFG, data, nodes, properties
+from dace import SDFG, data, nodes, properties, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 from dace.sdfg.utils import nested_bindings, specialize_scalars, specialize_symbols
@@ -176,11 +176,17 @@ class ConfigPropagation(ppl.Pass):
         root.constants_prop = copy.deepcopy(sdfg.constants_prop)
         root.openmp_sections = sdfg.openmp_sections
         # Symbols first: a descriptor added before the symbols its shape uses declares them with the default type
+        # with what the program assumes of them, which the variants rely on
+        assumed = sdfg.symbol_repo.params
         for name in sorted(str(s) for s in sdfg.free_symbols):
-            root.add_symbol(name, sdfg.symbols[name])
+            root.add_symbol(name, sdfg.symbols[name], predicates=assumed.predicates.get(name, frozenset()))
+        for relation in assumed.relations:
+            if symbolic.relation_names(relation) <= root.symbols.keys():
+                root.add_symbol_relation(relation)
         for name, desc in sdfg.arrays.items():
             if not desc.transient:
                 root.add_datadesc(name, copy.deepcopy(desc))
+                root.set_data_assumptions(name, sdfg.data_assumptions(name))
         os.makedirs(self.output_dir, exist_ok=True)
         cond = ConditionalBlock("config_dispatch")
         root.add_node(cond, is_start_block=True)

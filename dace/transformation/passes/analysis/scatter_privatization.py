@@ -9,6 +9,7 @@ which operators it combines, stays in its own pass.
 
 from dace import data, dtypes, symbolic
 from dace.frontend import operations
+from dace.libraries.tileops.nodes.tile_scatter import TileScatter
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg.utils import get_last_view_node
 from dace.symbolic import as_expr
@@ -68,6 +69,18 @@ def same_layout(inner: data.Data, outer: data.Data) -> bool:
     return all(symbolic.equal(a, b) is True for a, b in pairs)
 
 
+def indexed_row_scatter(node: TileScatter, redtype: dtypes.ReductionType) -> bool:
+    """Whether ``node`` adds the lanes of one tile dimension into the rows its index tile names: the form of
+    :class:`~dace.libraries.tileops.nodes.tile_scatter.TileScatter` a private copy of the rows can take."""
+    return (
+        redtype == dtypes.ReductionType.Sum
+        and node.wcr is not None
+        and operations.detect_reduction_type(node.wcr) == redtype
+        and len(node.widths) == 1
+        and list(node.gather_dims) == [0]
+    )
+
+
 def nested_only_reduces(node: nodes.NestedSDFG, conn: str, outer: data.Data, redtype: dtypes.ReductionType) -> bool:
     """Whether ``node`` only folds into its array ``conn``, which holds all of ``outer``: it never reads it, and every
     write folds with ``redtype`` through sequential maps only, from a tasklet, an access node or a nested SDFG that
@@ -101,6 +114,9 @@ def nested_only_reduces(node: nodes.NestedSDFG, conn: str, outer: data.Data, red
                 found = True
                 if isinstance(leaf.src, nodes.NestedSDFG):
                     if not nested_only_reduces(leaf.src, leaf.src_conn, inner.arrays[conn], redtype):
+                        return False
+                elif isinstance(leaf.src, TileScatter):
+                    if not indexed_row_scatter(leaf.src, redtype):
                         return False
                 elif not isinstance(leaf.src, (nodes.Tasklet, nodes.AccessNode)):
                     return False

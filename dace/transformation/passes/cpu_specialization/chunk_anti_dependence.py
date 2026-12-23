@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Trade an anti-dependence snapshot for a per-chunk seam buffer, on CPU only.
 
 :class:`~dace.transformation.passes.break_anti_dependence.BreakAntiDependence` leaves
@@ -29,7 +30,9 @@ elements instead of the whole window::
 with ``e(t) = min(t + C - 1, hi)`` the last index of chunk ``t`` and ``k(t)`` its index.
 Chunk ``k`` reads across into chunk ``k+1``'s first element, uniformly slot ``k + 1`` --
 the last chunk included, whose read lands on ``arr[hi+1]`` in the final slot. Both the
-copy and the buffer drop from ``hi - lo`` elements to ``(hi - lo) / C + 1``.
+copy and the buffer drop from ``hi - lo`` elements to ``(hi - lo) / C + 1``. A chunk's seam
+iterations run right behind its sweep, in one map: they touch the chunk's own cells and the seam
+only, so no barrier separates the two.
 
 This is a DEVICE SPECIALIZATION, not a canonical form: sequential-within-chunk is a CPU
 scheduling decision (one thread per chunk, per-chunk ordering), and it does not offload.
@@ -60,7 +63,7 @@ from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.scope import is_devicelevel_gpu
-from dace.sdfg.state import ConditionalBlock, SDFGState
+from dace.sdfg.state import ConditionalBlock, SDFGState, SymbolResolver
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
@@ -89,13 +92,13 @@ _CPU_SCHEDULES = (
 CHUNK_SWEEP_HINT = (
     "sequential -- in order within a chunk: iteration {i} reads {arr}[{i} + {offset}] before iteration {i} + {offset} "
     "overwrites it (write after read); the chunks run in parallel, and the last {offset} iteration(s) of each chunk "
-    "run after them, reading the next chunk's first cells from {seam}, copied before any chunk starts"
+    "run after its others, reading the next chunk's first cells from {seam}, copied before any chunk starts"
 )
 
 CHUNK_REVERSE_SWEEP_HINT = (
     "sequential -- in reverse order within a chunk: iteration {i} reads {arr}[{i} - {offset}] before iteration "
     "{i} - {offset} overwrites it (write after read); the chunks run in parallel, and the first {offset} "
-    "iteration(s) of each chunk run after them, reading the previous chunk's last cells from {seam}, copied before "
+    "iteration(s) of each chunk run after its others, reading the previous chunk's last cells from {seam}, copied before "
     "any chunk starts"
 )
 
@@ -183,6 +186,106 @@ def clone_contents(src: SDFGState, dst: SDFGState, sdfg: SDFG) -> dict[nodes.Nod
             memlet.data = private[memlet.data]
         dst.add_edge(mapping[e.src], e.src_conn, mapping[e.dst], e.dst_conn, memlet)
     return mapping
+
+
+def run_behind_sweep(
+    state: SDFGState, sweep: nodes.MapEntry, later: SDFGState, boundary: nodes.MapEntry, label: str
+) -> None:
+    """Move the body of the chunk map ``boundary``, all ``later`` holds, behind the body of the chunk map ``sweep`` in
+    ``state``: one map over the chunks whose body is a nested SDFG of two states. Bodies that reduce, whose map exit
+    carries the reduction, or that hold a container other code shares keep a map each."""
+    assert sweep.map.params == boundary.map.params and sweep.map.range == boundary.map.range
+    sdfg = state.sdfg
+    scopes = ((state, sweep), (later, boundary))
+    crossing = [e for s, entry in scopes for e in [*s.out_edges(entry), *s.in_edges(s.exit_node(entry))]]
+    if any(e.data.wcr is not None for e in crossing):
+        return
+    bodies = [s.scope_subgraph(entry, include_entry=False, include_exit=False) for s, entry in scopes]
+    own = OrderedSet(n.data for body in bodies for n in body.nodes() if isinstance(n, nodes.AccessNode))
+    if any(
+        node.data in own and (not sdfg.arrays[node.data].transient or block.entry_node(node) is None)
+        for block in sdfg.states()
+        for node in block.data_nodes()
+    ):
+        return
+    inner = SDFG(label)
+    first = inner.add_state("sweep", is_start_block=True)
+    blocks = (first, inner.add_state_after(first, "boundary"))
+    symbols = SymbolResolver().defined_at(state, state.out_edges(sweep)[0].dst)
+    for name in own:
+        inner.add_datadesc(name, copy.deepcopy(sdfg.arrays[name]))
+    reads: dict[str, list[Memlet]] = {}
+    writes: dict[str, list[Memlet]] = {}
+    for (source, entry), body, target in zip(scopes, bodies, blocks):
+        body_nodes, body_edges = list(body.nodes()), list(body.edges())
+        incoming = [(e, source.memlet_path(e)[0]) for e in source.out_edges(entry) if not e.data.is_empty()]
+        outgoing = [
+            (e, source.memlet_path(e)[-1]) for e in source.in_edges(source.exit_node(entry)) if not e.data.is_empty()
+        ]
+        source.remove_nodes_from(body_nodes)
+        for node in body_nodes:
+            target.add_node(node)
+        for e in body_edges:
+            target.add_edge(e.src, e.src_conn, e.dst, e.dst_conn, e.data)
+        for e, outside in incoming:
+            target.add_edge(target.add_read(outside.src.data), None, e.dst, e.dst_conn, e.data)
+            reads.setdefault(outside.src.data, []).append(outside.data)
+        for e, outside in outgoing:
+            target.add_edge(e.src, e.src_conn, target.add_write(outside.dst.data), None, e.data)
+            writes.setdefault(outside.dst.data, []).append(outside.data)
+    for name in dict.fromkeys([*reads, *writes]):
+        desc = copy.deepcopy(sdfg.arrays[name])
+        desc.transient = False
+        inner.add_datadesc(name, desc)
+    for name in inner.free_symbols:
+        if name not in inner.symbols:
+            inner.add_symbol(name, symbols[name])
+
+    leave = state.exit_node(sweep)
+    for connected in (sweep, leave):
+        for e in state.all_edges(connected):
+            state.remove_edge(e)
+        for conn in [*connected.in_connectors]:
+            connected.remove_in_connector(conn)
+        for conn in [*connected.out_connectors]:
+            connected.remove_out_connector(conn)
+    for node in state.data_nodes():
+        if state.degree(node) == 0:
+            state.remove_node(node)
+    call = state.add_nested_sdfg(
+        inner, OrderedSet(reads), OrderedSet(writes), symbol_mapping={name: name for name in inner.free_symbols}
+    )
+    for name, memlets in reads.items():
+        sweep.add_in_connector(f"IN_{name}")
+        sweep.add_out_connector(f"OUT_{name}")
+        state.add_edge(state.add_read(name), None, sweep, f"IN_{name}", united(memlets, sdfg))
+        state.add_edge(sweep, f"OUT_{name}", call, name, Memlet.from_array(name, sdfg.arrays[name]))
+    if not reads:
+        state.add_nedge(sweep, call, Memlet())
+    for name, memlets in writes.items():
+        leave.add_in_connector(f"IN_{name}")
+        leave.add_out_connector(f"OUT_{name}")
+        state.add_edge(call, name, leave, f"IN_{name}", Memlet.from_array(name, sdfg.arrays[name]))
+        state.add_edge(leave, f"OUT_{name}", state.add_write(name), None, united(memlets, sdfg))
+
+    region = state.parent_graph
+    for e in region.out_edges(later):
+        region.add_edge(state, e.dst, e.data)
+    region.remove_node(later)
+    accessed = {node.data for block in sdfg.states() for node in block.data_nodes()}
+    for name in own:
+        if name not in accessed:
+            sdfg.remove_data(name)
+    sdfg.reset_cfg_list()
+
+
+def united(memlets: list[Memlet], sdfg: SDFG) -> Memlet:
+    """One memlet for what ``memlets``, all of one container, name."""
+    name = memlets[0].data
+    subset = memlets[0].subset
+    for other in memlets[1:]:
+        subset = subset if subset is None else subsets.union(subset, other.subset, sdfg.facts())
+    return Memlet.from_array(name, sdfg.arrays[name]) if subset is None else Memlet(data=name, subset=subset)
 
 
 @properties.make_properties
@@ -694,7 +797,7 @@ class ChunkAntiDependence(ppl.Pass):
             )
 
         me.map.range = subsets.Range([(lo, hi, step)])
-        self._tile(state, sdfg, me, chunk)
+        chunks = self._tile(state, sdfg, me, chunk)
         inner_lo, inner_hi, _ = me.map.range[0]
         me.map.range = subsets.Range([(_exact(inner_lo) - read_ahead, _exact(inner_hi), step)])
         for n in state.data_nodes():
@@ -724,6 +827,7 @@ class ChunkAntiDependence(ppl.Pass):
             head_outer,
             (lo, hi, read_ahead, shift, step, chunk, head_entry.map.params[0]),
         )
+        run_behind_sweep(state, chunks, head, head_outer, f"{arr}_antidep_chunk")
         sdfg.remove_data(snap)
 
     def _rewrite(self, state: SDFGState, sdfg: SDFG, match: tuple) -> None:
@@ -820,7 +924,7 @@ class ChunkAntiDependence(ppl.Pass):
         # Chunk body: sequential inside a chunk, so every read-ahead that stays inside the
         # chunk sees the value the sequential loop would have seen -- read the live array.
         me.map.range = subsets.Range([(lo + read_ahead, hi, step)])
-        self._tile(state, sdfg, me, chunk)
+        chunks = self._tile(state, sdfg, me, chunk)
         inner_lo, inner_hi, _ = me.map.range[0]
         me.map.range = subsets.Range([(_exact(inner_lo), as_expr(_exact(inner_hi)) - read_ahead, step)])
         for n in state.data_nodes():
@@ -865,6 +969,7 @@ class ChunkAntiDependence(ppl.Pass):
             tail_outer,
             (lo, hi, read_ahead, shift, step, chunk, tail_entry.map.params[0]),
         )
+        run_behind_sweep(state, chunks, tail, tail_outer, f"{arr}_antidep_chunk")
 
         # Nothing reads the whole-window snapshot any more; ``remove_data`` validates that.
         sdfg.remove_data(snap)

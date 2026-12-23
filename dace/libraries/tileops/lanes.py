@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """C++ emission shared by the ``pure`` expansions of the tile nodes.
 
 A tile is a K-fold nested loop over per-dim lane indices ``__l0, __l1, ...`` rather than a flattened index with a
@@ -16,7 +17,7 @@ import sympy
 import dace
 from dace.symbolic import has_one_marker
 
-# Legal ``_idx_<d>`` gather/scatter index dtypes (design section 10.4): every integer width. CSR/COO index arrays
+# Legal ``_idx_<d>`` gather/scatter index dtypes: every integer width. CSR/COO index arrays
 # are commonly ``uint32`` and a lookup table is indexed by ``uint8``/``uint16`` pixels; ``gather_lane_offset`` casts
 # the read to ``long long`` so a narrow or unsigned index cannot wrap the signed address sum.
 GATHER_INDEX_DTYPES = (
@@ -331,7 +332,7 @@ def offset_via_strides(
 def resolve_gather_deps(idx_shape: Sequence[int | sympy.Basic], widths: Sequence[int]) -> tuple[int, ...] | None:
     """Find the sorted subset of tile dims an ``_idx_<d>`` index tile depends on.
 
-    Implements the design section 9.2 lane-dependency lookup: given an
+    Implements the lane-dependency lookup: given an
     ``_idx_<d>`` connector's descriptor shape and the lib node's tile widths,
     return the sorted tuple of tile dim indices ``deps_d`` the index tile
     varies over, or ``None`` if the shape cannot be reconciled with ``widths``.

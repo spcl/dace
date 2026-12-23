@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Strip-mine the parallel axis of a carried loop nest and move the tiles outside the carry.
 
 A sequential loop wrapped around a parallel map is the recurrence-sweep shape (TSVC ``s231`` /
@@ -1584,7 +1585,7 @@ def mark_tile_owned_folds(statement: Statement, target: Target) -> None:
         if target.owner not in state.nodes():
             continue
         for edge in state.scope_subgraph(target.owner).edges():
-            if edge.data.wcr is not None and owned_by_iteration(edge.data.subset, [target.param]):
+            if edge.data.wcr is not None and owned_by_iteration(edge.data.get_dst_subset(edge, state), [target.param]):
                 edge.data.wcr_nonatomic = True
                 # A fold written from a nested SDFG inside the map is the same element: its inner stores too
                 if isinstance(edge.src, nodes.NestedSDFG) and edge.src_conn is not None:

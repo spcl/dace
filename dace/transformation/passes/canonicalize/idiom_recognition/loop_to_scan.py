@@ -21,7 +21,6 @@ from dace.libraries.standard.nodes.scan import (
     Scan,
     ScanOp,
 )
-from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.propagation import propagate_memlets_sdfg
@@ -377,7 +376,7 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
             in_edges = list(state.in_edges(an))
             if len(in_edges) != 1:
                 continue
-            write_subset = in_edges[0].data.subset if in_edges[0].data is not None else None
+            write_subset = in_edges[0].data.get_dst_subset(in_edges[0], state)
             if write_subset is None:
                 continue
             w_axis, k_w, w_others, w_coef = classify_subset(write_subset, loop_var)
@@ -396,7 +395,7 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
             if isinstance(primary, nodes.AccessNode):
                 if primary.data != carrier or primary_carry_in_edge is None:
                     continue
-                src_subset = primary_carry_in_edge.data.subset
+                src_subset = primary_carry_in_edge.data.get_src_subset(primary_carry_in_edge, state)
                 if src_subset is None:
                     continue
                 r_axis, k_r, r_others, r_coef = classify_subset(src_subset, loop_var)
@@ -925,14 +924,11 @@ def _resolve_per_iter_gather(state: SDFGState, edge, sdfg: SDFG, loop_var: str):
         read_only = state.in_degree(cur) == 0 and not any(
             dn.data == cur.data and is_written(state, dn) for dn in state.data_nodes()
         )
-        if not desc.transient or (read_only and classify_subset(last_edge.data.subset, loop_var)[0] is not None):
+        sub = last_edge.data.get_src_subset(last_edge, state)
+        if not desc.transient or (read_only and sub is not None and classify_subset(sub, loop_var)[0] is not None):
             # At the array source, its gather subset lives on `last_edge`.
-            sub = last_edge.data.subset if last_edge.data is not None else None
-            if sub is None or required(last_edge.data).data != cur.data:
-                # Zero transient hops: tasklet reads directly from the source.
-                sub = last_edge.data.subset if last_edge.data is not None else None
-                if sub is None:
-                    return None
+            if sub is None:
+                return None
             scan_axis, offset, others, coef = classify_subset(sub, loop_var)
             if scan_axis is None or coef != 1:
                 return None
@@ -959,7 +955,7 @@ def _resolve_per_iter_write(state: SDFGState, edge, sdfg: SDFG, loop_var: str):
             if desc is None:
                 return None
             if not desc.transient:
-                sub = cur_edge.data.subset
+                sub = cur_edge.data.get_dst_subset(cur_edge, state)
                 if sub is None:
                     return None
                 scan_axis, offset, others, coef = classify_subset(sub, loop_var)

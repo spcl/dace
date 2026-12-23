@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Loop to map transformation"""
 
+import ast
 import contextlib
 import contextvars
 import copy
@@ -10,7 +11,9 @@ import itertools
 import warnings
 from collections import ChainMap, Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
+from functools import lru_cache
 from math import inf
 from re import findall
 from typing import Any, NamedTuple, Optional
@@ -21,18 +24,14 @@ from ordered_set import OrderedSet
 from dace import data as dt
 from dace import dtypes, memlet, nodes, properties, subsets, symbolic
 from dace import sdfg as sd
-from dace.config import Config
 from dace.cpf_lowering import LoopClass
-from dace.libraries.standard.nodes.reduce import Reduce
-from dace.libraries.standard.nodes.scan import Scan
-from dace.libraries.standard.nodes.state_scan import StateScan
+from dace.frontend.python import astutils
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.analysis.injectivity import wrapped_write_is_injective
 from dace.sdfg.propagation import align_memlet, propagate_memlet, propagate_subset
-from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.sdfg import interstate_bound_names, scope_bound_names
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -550,7 +549,7 @@ def exact_accesses(
             return None
         assigned = {name for edge in ns.sdfg.all_interstate_edges() for name in edge.data.assignments}
         bindings = nested_bindings(state, ns)
-        accessed: list[tuple[subsets.Subset | None, str | None, SDFGState | None, bool]] = []
+        accessed: list[tuple[subsets.Subset | None, str | None, SDFGState | None, bool, sp.Basic | None]] = []
         for block in ns.sdfg.all_control_flow_blocks():
             if isinstance(block, SDFGState):
                 for dn in block.data_nodes():
@@ -559,10 +558,19 @@ def exact_accesses(
                     for ne in block.in_edges(dn) if write else block.out_edges(dn):
                         if ne.data.is_empty():
                             continue
-                        if isinstance(ne.src if write else ne.dst, nodes.NestedSDFG):
-                            return None
+                        peer = ne.src if write else ne.dst
+                        if isinstance(peer, (nodes.NestedSDFG, nodes.MapExit if write else nodes.MapEntry)):
+                            nested_found = exact_accesses(block, ne, symbols)
+                            if nested_found is not None:
+                                accessed.extend(
+                                    (acc.memlet.subset, acc.memlet.wcr, block, acc.update, acc.guard)
+                                    for acc in nested_found
+                                )
+                                continue
+                            if isinstance(peer, nodes.NestedSDFG):
+                                return None
                         subset = ne.data.get_dst_subset(ne, block) if write else ne.data.get_src_subset(ne, block)
-                        tasklet = ne.src if write else ne.dst
+                        tasklet = peer
                         # The element the tasklet updates is both read and written by it
                         peers = (
                             (block.in_edges(tasklet) if write else block.out_edges(tasklet))
@@ -576,17 +584,19 @@ def exact_accesses(
                             == subset
                             for pe in peers
                         )
-                        accessed.append((subset, ne.data.wcr, block, update))
+                        accessed.append((subset, ne.data.wcr, block, update, None))
             elif not write and isinstance(block, (LoopRegion, ConditionalBlock)):
-                accessed += [(m.subset, None, None, False) for m in block.get_meta_read_memlets() if m.data == conn]
+                accessed += [
+                    (m.subset, None, None, False, None) for m in block.get_meta_read_memlets() if m.data == conn
+                ]
         if not write:
             accessed += [
-                (m.subset, None, None, False)
+                (m.subset, None, None, False, None)
                 for edge in ns.sdfg.all_interstate_edges()
                 for m in edge.data.get_read_memlets(ns.sdfg.arrays)
                 if m.data == conn
             ]
-        for subset, wcr, block, update in accessed:
+        for subset, wcr, block, update, inner_guard in accessed:
             if subset is None:
                 return None
             ranges = [tuple(resolved(sp.sympify(x), bindings, assigned) for x in dim) for dim in subset.ndrange()]
@@ -595,6 +605,14 @@ def exact_accesses(
             outer = _through_symbol_mapping(subsets.Range(ranges), ns)
             scope_params = {p for scope_entry in chain for p in scope_entry.map.params}
             guard = None if block is None else access_guard(block, ns, bindings, assigned, scope_params)
+            if inner_guard is not None:
+                r = resolved(sp.sympify(inner_guard), bindings, assigned)
+                if r is not None:
+                    r = r.xreplace({sp.Symbol(k): sp.sympify(v) for k, v in ns.symbol_mapping.items()})
+                    bases = {str(a.args[0]) for a in r.atoms(symbolic.Subscript)}
+                    names = {str(x) for x in r.free_symbols} - bases
+                    if not names & scope_params and not names & set(ns.sdfg.arrays):
+                        guard = r if guard is None else symbolic.pystr_to_symbolic(f"({guard}) and ({r})")
             # Propagation gives up on a clamped index, slowly: the hull bounds it directly
             clamped = any(sp.sympify(b).has(sp.Min, sp.Max) for dim in outer.ndrange() for b in dim[:2])
             # No volume for a clamped box: its count builds extrema slowly and no caller reads it
@@ -1391,6 +1409,16 @@ def read_before_written(
             if isinstance(store, str) or (store[2] is None and not {str(x) for x in store[1].free_symbols} & changed)
         )
 
+    def implied_stores(
+        guarded: dict[str, tuple[OrderedSet[str], OrderedSet[Store]]], known: AbstractSet[str]
+    ) -> OrderedSet[Store]:
+        """Stores made under every recorded guard whose terms are all in ``known``."""
+        stores: OrderedSet[Store] = OrderedSet()
+        for key, (_, made) in guarded.items():
+            if guard_terms(key) <= known:
+                stores |= made
+        return stores
+
     def forget(guarded: dict[str, tuple[OrderedSet[str], OrderedSet[str]]], names: OrderedSet[str]) -> None:
         for key in [key for key, (reads, _) in guarded.items() if reads & names]:
             del guarded[key]
@@ -1438,14 +1466,12 @@ def read_before_written(
                         continue
                     # Read sees stores reaching it along state edges; unrelated ordering in-edges do not order it.
                     seen = written.union(*(s for writer, s in stores.items() if dn in reached[writer]))
+                    if read_covered(block, dn, seen):
+                        continue
+                    known = nested_read_guards(block, dn)
                     if (
-                        not read_covered(block, dn, seen)
-                        and not any(
-                            read_covered(
-                                block, dn, guarded[key][1] if key in guarded else skips_first_stored(key, dn.data)
-                            )
-                            for key in nested_read_guards(block, dn)
-                        )
+                        not (known and read_covered(block, dn, seen | implied_stores(guarded, known)))
+                        and not any(read_covered(block, dn, skips_first_stored(term, dn.data)) for term in known)
                         and not nested_writes_first(block, dn)
                     ):
                         carried.add(dn.data)
@@ -1459,8 +1485,8 @@ def read_before_written(
                 for position, (cond, body) in enumerate(block.branches):
                     key = None if cond is None else cond.as_string
                     branch_written = OrderedSet(written)
-                    if key in guarded:
-                        branch_written |= guarded[key][1]
+                    if key is not None:
+                        branch_written |= implied_stores(guarded, guard_terms(key))
                     if cond is not None and earlier:
                         branch_written |= skips_first(cond.as_string)
                     if cond is not None and position == 0:
@@ -1596,6 +1622,17 @@ def nested_blocks(region: ControlFlowRegion) -> Iterator[ControlFlowBlock]:
                     yield from node.sdfg.all_control_flow_blocks()
 
 
+@lru_cache(maxsize=4096, typed=True)
+def guard_terms(cond: str) -> frozenset[str]:
+    """The terms of the conjunction ``cond``, each in one spelling."""
+
+    def flat(term: ast.expr) -> Iterator[ast.expr]:
+        parts = astutils.conjuncts(term)
+        return iter(parts) if len(parts) == 1 else itertools.chain.from_iterable(map(flat, parts))
+
+    return frozenset(ast.unparse(term) for term in flat(ast.parse(cond.strip(), mode="eval").body))
+
+
 def nested_writes_first(state: SDFGState, dn: nodes.AccessNode) -> bool:
     """Whether every use of ``dn`` ends in a NestedSDFG that overwrites the connector."""
     leaves = [
@@ -1613,7 +1650,7 @@ def nested_writes_first(state: SDFGState, dn: nodes.AccessNode) -> bool:
 
 
 def nested_read_guards(state: SDFGState, dn: nodes.AccessNode) -> set[str]:
-    """Outer-scope conditions under which every use of ``dn`` runs."""
+    """Outer-scope terms that hold wherever ``dn`` is used."""
     common: set[str] | None = None
     for edge in state.out_edges(dn):
         if edge.data.is_empty():
@@ -1630,7 +1667,7 @@ def nested_read_guards(state: SDFGState, dn: nodes.AccessNode) -> set[str]:
 
 
 def connector_guards(state: SDFGState, node: nodes.NestedSDFG, conn: str) -> set[str]:
-    """Conditions guarding identity-mapped accesses of ``conn`` inside ``node``."""
+    """Terms guarding identity-mapped accesses of ``conn`` inside ``node``."""
     inner = node.sdfg
     rebound = {name for edge in inner.all_interstate_edges() for name in edge.data.assignments}
     rebound |= {r.loop_variable for r in inner.all_control_flow_regions() if isinstance(r, LoopRegion)}
@@ -1650,9 +1687,10 @@ def connector_guards(state: SDFGState, node: nodes.NestedSDFG, conn: str) -> set
                 if isinstance(parent, ConditionalBlock) and len(parent.branches) == 1:
                     cond, body = parent.branches[0]
                     if body is block and cond is not None:
-                        free = {str(s) for s in cond.get_free_symbols()}
-                        if not free & rebound and all(str(node.symbol_mapping.get(s)) == s for s in free):
-                            conds.add(cond.as_string)
+                        for term in guard_terms(cond.as_string):
+                            free = {str(s) for s in properties.CodeBlock(term).get_free_symbols()}
+                            if not free & rebound and all(str(node.symbol_mapping.get(s)) == s for s in free):
+                                conds.add(term)
                 block = parent
             common = conds if common is None else common & conds
             if not common:
@@ -2662,40 +2700,6 @@ def whole_container(sdfg: sd.SDFG, inner: memlet.Memlet) -> memlet.Memlet:
     return outer
 
 
-def library_lowers_externally(library: nodes.LibraryNode, state: SDFGState, sdfg: SDFG) -> bool:
-    implementation = library.implementation
-    if implementation is None:
-        name = getattr(type(library), "_dace_library_name", "")
-        try:
-            if Config.get("library", name, "override"):
-                implementation = Config.get("library", name, "default_implementation")
-        except KeyError:
-            pass
-    if implementation is None:
-        implementation = type(library).default_implementation
-    if implementation is None:
-        try:
-            import dace.library  # Avoid cyclic dependency
-
-            implementation = dace.library._DACE_REGISTERED_LIBRARIES[
-                getattr(type(library), "_dace_library_name", "")
-            ].default_implementation
-        except (KeyError, AttributeError):
-            pass
-    if implementation is None:
-        try:
-            implementation = Config.get(
-                "library", getattr(type(library), "_dace_library_name", ""), "default_implementation"
-            )
-        except KeyError:
-            pass
-    if implementation in ("pure", "sequential", "rowwise", "CPU", "Auto", "TTGT"):
-        return False
-    if implementation is None or implementation == "specialize":
-        return library.schedule in dtypes.GPU_SCHEDULES or is_devicelevel_gpu(sdfg, state, library)
-    return True
-
-
 class LoopLift:
     """Probe/rewrite of one loop without transformation machinery."""
 
@@ -2921,27 +2925,6 @@ class LoopLift:
             for loop_state in loop_states:
                 if any(isinstance(n.desc(sdfg), dt.StructureView) for n in loop_state.data_nodes()):
                     return refuse(Refusal.UNSUPPORTED_BODY, f"loop body contains a StructureView in state {loop_state}")
-        # Symbolic-size transients block only fixed-workspace external lowering; inline CPU lowering privatizes them.
-        decided: dict[int, bool] = {}
-        for loop_state in loop_states:
-            for edge in loop_state.edges():
-                library = edge.src if isinstance(edge.src, nodes.LibraryNode) else edge.dst
-                access = edge.dst if library is edge.src else edge.src
-                if (
-                    isinstance(library, nodes.LibraryNode)
-                    and not isinstance(library, (Reduce, Scan, StateScan))
-                    and isinstance(access, nodes.AccessNode)
-                    and access.desc(sdfg).transient
-                    and any(not isinstance(size, (int, sp.Integer)) for size in access.desc(sdfg).shape)
-                ):
-                    key = id(library)
-                    if key not in decided:
-                        decided[key] = library_lowers_externally(library, loop_state, sdfg)
-                    if decided[key]:
-                        return refuse(
-                            Refusal.UNSUPPORTED_BODY,
-                            f"library node {library} uses symbolic-size transient {access.data}",
-                        )
 
         # A loop running at most once is trivially DOALL; skip dependence analysis for its body.
         def leaves_nothing_live(names: set[str]) -> bool:
@@ -3600,6 +3583,10 @@ class LoopLift:
         # Find read/write sets
         read_set, write_set = set(), set()
         for state in self.loop.states():
+            # A container that only orders is in neither set, so the nest would not get it: hand its order on instead
+            for node in state.data_nodes():
+                if all(edge.data.is_empty() for edge in state.all_edges(node)):
+                    state.remove_node(node)
             rset, wset = state.read_and_write_sets()
             read_set |= rset
             write_set |= wset

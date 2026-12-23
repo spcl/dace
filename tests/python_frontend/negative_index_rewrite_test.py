@@ -7,6 +7,9 @@ import pytest
 
 import dace
 from dace.frontend.python.common import DaceSyntaxError
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.validation import InvalidSDFGEdgeError
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N", dace.int64)
@@ -237,6 +240,30 @@ def test_a_bound_negative_only_under_a_branch_condition_is_no_error():
     assert np.array_equal(c, np.arange(6.0) + 1.0)
 
 
+def constant_index_under(guard: str | None) -> dace.SDFG:
+    """``if guard: a[-99] = 1``, or the bare store without a guard."""
+    sdfg = dace.SDFG("constant_index_under_a_guard")
+    sdfg.add_array("a", [5], dace.float64)
+    sdfg.add_symbol("k", dace.int64)
+    region = sdfg
+    if guard is not None:
+        block = ConditionalBlock("guard")
+        sdfg.add_node(block, is_start_block=True)
+        region = ControlFlowRegion("arm", sdfg=sdfg)
+        block.add_branch(CodeBlock(guard), region)
+    state = region.add_state("store", is_start_block=True)
+    tasklet = state.add_tasklet("one", {}, {"o"}, "o = 1.0")
+    state.add_edge(tasklet, "o", state.add_write("a"), None, dace.Memlet("a[-99]"))
+    return sdfg
+
+
+# Reproducer: CloudSC's ``imelt[4] = -99`` folds into the arm ``iphase[4] == 2``, which never runs (ault 943630)
+def test_a_constant_negative_index_is_an_error_only_outside_a_branch():
+    constant_index_under("k == 2").validate()
+    with pytest.raises(InvalidSDFGEdgeError, match="negative out-of-bounds"):
+        constant_index_under(None).validate()
+
+
 if __name__ == "__main__":
     test_index_read_and_write_counts_from_the_end()
     test_slices_at_both_ends()
@@ -253,3 +280,4 @@ if __name__ == "__main__":
     test_an_index_of_unknown_sign_never_wraps()
     test_a_chained_subscript_counts_from_the_end_of_its_own_axis()
     test_a_bound_negative_only_under_a_branch_condition_is_no_error()
+    test_a_constant_negative_index_is_an_error_only_outside_a_branch()

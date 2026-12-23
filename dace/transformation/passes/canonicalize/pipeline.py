@@ -445,7 +445,7 @@ def statement_round(target: str = "cpu", peel_limit: int = 4) -> list[ppl.Pass]:
 
 def normalize_symbols(peel_limit: int = 4) -> list[ppl.Pass]:
     """One spelling for loop-carried symbols: unique iterators, SSA, closed forms, LICM, then every symbol that
-    neither accesses data nor shapes it becomes a scalar (``doc/design/canonicalization.md``, section 2)."""
+    neither accesses data nor shapes it becomes a scalar."""
     return [
         UniqueLoopIterators(),
         SymbolSSA(),
@@ -493,7 +493,8 @@ def normalize_statements(
 ) -> Stages:
     """Lower maps to loops, reroll/untile/unroll, statement fixpoint, perfect nesting, then SimplifyPass."""
     label = NORMALIZE_STATEMENTS
-    s: Stages = []
+    # One container per value before a guard is normalized: a guard nested with a scalar two statements share ties them.
+    s: Stages = [(label, PrivatizeScalarsAndArrays())]
     s += [
         (label, NormalizeGuards(final_distribute=True)),
         (label, ConvertLengthOneArraysToScalars()),
@@ -525,6 +526,8 @@ def normalize_statements(
     s += [(label, unit) for unit in normalize_symbols(peel_limit)]
     # Scratch arrays overwritten per iteration split per loop.
     s += [(label, SplitLocalTransients())]
+    # Unrolling copied the statements with the scalars they write.
+    s += [(label, PrivatizeScalarsAndArrays())]
     # If/else-if chain storing one element is one statement for the split below.
     s += [(label, NormalizeGuards(rows=(1, 4, 5)))]
     # ``acc = 0; for l: acc += t`` accumulates: single reduction spelling for the lifts.
@@ -627,11 +630,7 @@ def derive_parallelism(
     if target == "cpu":
         s += guarded_scatters
     # Accumulators become reduction loops, then derive again.
-    s += [
-        (label, CollapseAccumulatorChains()),
-        (label, parallelize_lift()),
-        (label, PrivatizeScalarsAndArrays()),
-    ]
+    s += [(label, CollapseAccumulatorChains()), (label, parallelize_lift())]
     # Inlined bodies expose in-place accumulations.
     s += [*_inline_single_state(label)]
     s += [(label, StructuralCleanup())]

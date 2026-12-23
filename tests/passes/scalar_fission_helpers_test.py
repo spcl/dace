@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The shared renaming helpers of ``scalar_fission``: the forward must-definition engine and its access views."""
 
 import dace
@@ -59,6 +60,19 @@ def test_a_conditional_defines_only_when_every_branch_and_an_else_write():
         assert exposed(sdfg, loop, Accesses("t")) is not with_else
 
 
+def test_a_loop_that_may_run_zero_times_defines_nothing():
+    for trips, defines in (("4", True), ("K", False)):
+        sdfg, loop = loop_sdfg(f"producer_{trips}")
+        sdfg.add_symbol("K", dace.int32)
+        producer = LoopRegion("producer", f"j < {trips}", "j", "j = 0", "j = j + 1")
+        loop.add_node(producer, is_start_block=True)
+        write(producer.add_state("w", is_start_block=True), "t")
+        after = loop.add_state("r")
+        loop.add_edge(producer, after, dace.InterstateEdge())
+        read(after, "t")
+        assert exposed(sdfg, loop, SubsetAccesses("t", sdfg.facts())) is not defines
+
+
 def test_adjacent_writes_together_cover_a_read():
     sdfg, loop = loop_sdfg("tiles", shape=(8,))
     first = loop.add_state("w", is_start_block=True)
@@ -110,3 +124,4 @@ if __name__ == "__main__":
     test_adjacent_writes_together_cover_a_read()
     test_a_counted_loop_defines_the_range_it_writes()
     test_a_loop_writing_under_a_condition_defines_nothing()
+    test_a_loop_that_may_run_zero_times_defines_nothing()

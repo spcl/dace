@@ -278,6 +278,8 @@ class ExpandGemvCuBLAS(ExpandTransformation):
         if n is None:
             n = shape_x[0]
 
+        y_len, k_dim = m, n
+
         transA = node.transA
         if strides_a[0] == 1:
             transA = not transA
@@ -292,13 +294,40 @@ class ExpandGemvCuBLAS(ExpandTransformation):
         gpu = blas_helpers.cublas_dtype(dtype)
         scales = blas_helpers.cublas_scales(node, state, sdfg, gpu, dtype, alpha=node.alpha, beta=node.beta)
         arg = scales.args
-        call = (
+        overwrites = blas_helpers.is_literal_scale(node, "beta", node.beta, 0)
+        gemv_call = (
             f"{gpu.routine('gemv')}({blas_helpers.CUBLAS_HANDLE}, {trans}, {sym2cpp(m)}, {sym2cpp(n)}, {arg['alpha']}, "
             f"{gpu.pointer('__A')}, {sym2cpp(lda)}, {gpu.pointer('__x')}, {sym2cpp(strides_x[0])}, {arg['beta']}, "
             f"{gpu.pointer('__y')}, {sym2cpp(strides_y[0])})"
         )
-        code = blas_helpers.cublas_call_code(environments.cublas.cuBLAS, node, scales, call)
-        overwrites = blas_helpers.is_literal_scale(node, "beta", node.beta, 0)
+        # cuBLAS/hipBLAS gemv returns immediately when the contracted dimension is 0 without zeroing or scaling y.
+        # On contiguous y with literal beta == 0, gpuMemsetAsync also clears uninitialized NaN bit patterns.
+        k_sym = symbolic.pystr_to_symbolic(k_dim)
+        if k_sym.is_number and int(k_sym) > 0:
+            code = blas_helpers.cublas_call_code(environments.cublas.cuBLAS, node, scales, gemv_call)
+        else:
+            if overwrites and symbolic.equal_valued(strides_y[0], 1):
+                empty_stmt = (
+                    f"DACE_GPU_CHECK(gpuMemsetAsync(__y, 0, ({sym2cpp(y_len)}) * sizeof({dtype.ctype}), "
+                    f"__dace_current_stream));"
+                )
+            else:
+                scal_call = (
+                    f"{gpu.routine('scal')}({blas_helpers.CUBLAS_HANDLE}, {sym2cpp(y_len)}, {arg['beta']}, "
+                    f"{gpu.pointer('__y')}, {sym2cpp(strides_y[0])})"
+                )
+                empty_stmt = f"dace::blas::CheckCublasError({scal_call});"
+            body = (
+                f"{scales.declarations}"
+                f"if (({sym2cpp(k_dim)}) <= 0) {{\n"
+                f"    if (({sym2cpp(y_len)}) > 0) {{ {empty_stmt} }}\n"
+                f"}} else {{\n"
+                f"    dace::blas::CheckCublasError({gemv_call});\n"
+                f"}}"
+            )
+            code = environments.cublas.cuBLAS.handle_setup_code(node) + (
+                f"{body}\n" if scales.device else blas_helpers.cublas_host_scalar_mode(body)
+            )
         return blas_helpers.in_place_call(
             node, state, sdfg, "_y", "_y", code, overwrites=overwrites, device_scales=scales.device
         )

@@ -1143,7 +1143,7 @@ def is_integer_valued(expr: sympy.Basic) -> bool:
     if expr.is_integer:
         return True
     names = expr.free_symbols
-    if not names or not all(isinstance(s, symbol) and s.dtype in dtypes.INTEGER_TYPES for s in names):
+    if not names or not all(isinstance(s, symbol) and symbol_dtype(s) in dtypes.INTEGER_TYPES for s in names):
         return False
     try:
         return all(c.is_Integer for c in sympy.Poly(expr, *names).coeffs())
@@ -1827,7 +1827,8 @@ def integer_operand(expr: sympy.Basic) -> bool:
     if expr.is_integer:
         return True
     names = expr.free_symbols
-    if not all(isinstance(s, symbol) and s.dtype in dtypes.INTEGER_TYPES for s in names):
+    # The scope's type of a name, not the object's: SymPy's cache may hand back an equal symbol declared elsewhere
+    if not all(isinstance(s, symbol) and symbol_dtype(s) in dtypes.INTEGER_TYPES for s in names):
         return False
     return as_integers(expr).is_integer is True
 
@@ -2231,12 +2232,37 @@ def _make_typecast_class(name: str) -> type:
     elif name.startswith(("float", "bfloat")):
         methods = {"nargs": 1, "_eval_is_real": lambda self: True}
     else:  # complex widths -- neither integer nor real
-        methods = {"nargs": 1}
+        return type(name, (DaceFunction,), {"nargs": 1})
+    methods["_eval_evalf"] = evaluate_cast
+    # A new cast stays a cast: SymPy would replace ``float32(0.1)`` by its value at once, and the type would be lost
+    methods["_should_evalf"] = classmethod(lambda cls, argument: -1)
     return type(name, (DaceFunction,), methods)
+
+
+def evaluate_cast(cast: sympy.Function, prec: int) -> sympy.Float | None:
+    """The number a real cast of a constant gives, as the C++ cast rounds it, or ``None`` for one the type cannot hold.
+    SymPy's ``Max`` and ``Min`` raise on a constant argument that has no value, such as ``float32(0)``."""
+    argument = cast.args[0]
+    # SymPy compares at two digits first, where ``int32(2.9999)`` would round up before it truncates
+    value = argument if argument.is_Integer else argument._evalf(max(prec, 64))
+    if not value.is_Integer and not value.is_Float:
+        return None
+    dtype = TYPECAST_DTYPES[type(cast).__name__].as_numpy_dtype()
+    if dtype.kind in "iu":
+        number = math.trunc(value)
+        if not numpy.iinfo(dtype).min <= number <= numpy.iinfo(dtype).max:
+            return None
+    else:
+        number = float(numpy.array(float(value)).astype(dtype))
+        if not math.isfinite(number):
+            return None
+    return sympy.Float(number, precision=prec)
 
 
 # Symbolic typecast names to C++ cast spellings, built from the canonical typeclass map.
 TYPECAST_CPP = {s.split("::")[-1]: s for s in dtypes.TYPECLASS_TO_STRING.values()}
+#: The type each symbolic typecast converts to.
+TYPECAST_DTYPES = {s.split("::")[-1]: dtype for dtype, s in dtypes.TYPECLASS_TO_STRING.items()}
 
 # One symbolic typecast function per name, generated once. Exposed as module globals (``symbolic.int32`` ...
 # stay importable) and folded into the parse locals + built-in user-function set below.
@@ -2578,6 +2604,9 @@ def sympy_divide_fix(expr):
             # The printer lowers a non-integer exponent's exact quotient itself
             base = rewrite(node.base)
             return node if base == node.base else node.func(base, node.exp)
+        if isinstance(node, (sympy.floor, sympy.ceiling)) and infer_fp_ctype(node.args[0]) is not None:
+            # ``floor(x/2 + y/2)`` over a double ``x`` rounds once: an integer ``y`` is halved exactly inside it
+            return node
         args = tuple(rewrite(arg) for arg in node.args)
         node = node if args == node.args else node.func(*args)
         if not isinstance(node, sympy.Mul):
@@ -4438,10 +4467,11 @@ class CppPrinter(DacePrinter):
         # Known integer argument needs no C++ rounding call and keeps its integer type.
         if exact_integer(expr.args[0]):
             return self._print(expr.args[0])
-        lowered = self._mpr_call("ceiling", [self._print(expr.args[0])], self.c_argument_types(expr.args))
+        printed = rounded_quotient(self, expr.args[0])
+        lowered = self._mpr_call("ceiling", [printed], self.c_argument_types(expr.args))
         if lowered is not None:
             return lowered
-        rounded = "ceil(%s)" % self._print(expr.args[0])
+        rounded = "ceil(%s)" % printed
         if not integral_index_expression(expr.args[0]):
             return rounded  # a genuinely floating quantity keeps its floating type
         return "((int64_t)%s)" % rounded
@@ -4489,7 +4519,8 @@ class CppPrinter(DacePrinter):
             num, den = arg_together.as_numer_denom()
         except Exception:
             num, den = None, None
-        if num is not None and den is not None:
+        # Division truncates by its operands' types, so a floating numerator keeps the call
+        if num is not None and den is not None and infer_fp_ctype(arg) is None:
             try:
                 den_int = int(den)
             except (TypeError, ValueError):
@@ -4498,10 +4529,11 @@ class CppPrinter(DacePrinter):
                 return "((%s) / (%s))" % (self._print(num), self._print(den))
         # Fallback: pure-real floor (e.g. ``floor(sin(x))``); emit the
         # math-library call.
-        lowered = self._mpr_call("floor", [self._print(arg)], self.c_argument_types((arg,)))
+        printed = rounded_quotient(self, arg)
+        lowered = self._mpr_call("floor", [printed], self.c_argument_types((arg,)))
         if lowered is not None:
             return lowered
-        return "floor(%s)" % self._print(arg)
+        return "floor(%s)" % printed
 
     def c_operators(self) -> bool:
         """Whether logical operators must be spelled with C's symbols rather than C++/Python keywords."""
@@ -4931,20 +4963,21 @@ class TileCppPrinter(CppPrinter):
             num, den = arg_together.as_numer_denom()
         except Exception:
             num, den = None, None
-        if num is not None and den is not None:
+        # Division truncates by its operands' types, so a floating numerator keeps the call
+        if num is not None and den is not None and infer_fp_ctype(arg) is None:
             try:
                 den_int = int(den)
             except (TypeError, ValueError):
                 den_int = None
             if den_int is not None and den_int != 1 and den_int != 0:
                 return "((%s) / (%s))" % (self._print(num), self._print(den))
-        return self._tile_call("floor", expr)
+        return "%s(%s)" % (self.qualify(self.tile_dialect["floor"]), rounded_quotient(self, expr.args[0]))
 
     def _print_ceiling(self, expr):
         # Only a ceiling with nothing to divide by reaches here; the qualified dialect spelling.
         if exact_integer(expr.args[0]):
             return self._print(expr.args[0])
-        return self._tile_call("ceiling", expr)
+        return "%s(%s)" % (self.qualify(self.tile_dialect["ceiling"]), rounded_quotient(self, expr.args[0]))
 
     def _print_Pow(self, expr):
         base = self._print(expr.args[0])
@@ -5054,6 +5087,15 @@ def exact_integer(expr) -> bool:
     """Whether ``expr`` is an integer value: integer arithmetic (:func:`integral_index_expression`) with no ``Pow``,
     whose exponent may be negative. ``ipow(R, K)`` is one; ``R**(K - 1)`` is a fraction for ``K = 0``."""
     return expr.is_integer is True or (integral_index_expression(expr) and not expr.has(sympy.Pow))
+
+
+def rounded_quotient(printer: DacePrinter, arg: sympy.Expr) -> str:
+    """The argument of a C++ ``floor`` or ``ceil``. A floating one is a single quotient, ``(x + y) / 2``: in
+    ``x/2 + y/2`` the half of an integer ``y`` would truncate."""
+    numerator, denominator = sympy.fraction(sympy.together(arg))
+    if denominator == 1 or infer_fp_ctype(numerator) is None:
+        return printer._print(arg)
+    return "((%s) / (%s))" % (printer._print(numerator), printer._print(denominator))
 
 
 def infer_fp_ctype(expr) -> str | None:

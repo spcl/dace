@@ -29,6 +29,7 @@ from dace.libraries.standard.nodes.symmetrize import Symmetrize
 from dace.sdfg import infer_types, nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, SDFGState
+from dace.sdfg.symbol_repo import bound_names
 from dace.subsets import as_range
 from dace.transformation import helpers as xfh
 from dace.transformation.auto.auto_optimize import (
@@ -42,6 +43,7 @@ from dace.transformation.dataflow import OTFMapFusion, RedundantArray, Redundant
 from dace.transformation.dataflow.nested_map_fission import NestedMapFission
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate import InlineSDFG
+from dace.transformation.passes.analysis.kernel_access import HOST_HEAP, host_touched, is_kernel_scope
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.bound_data_dependent_extents import BoundDataDependentExtents
 from dace.transformation.passes.canonicalize.common_subexpressions import EliminateCommonSubexpressions
@@ -477,24 +479,18 @@ def finalize_transient_storage(sdfg: SDFG, device: dtypes.DeviceType) -> None:
         pool_gpu_transients(sdfg)
 
 
-def is_kernel_scope(node: nodes.Node) -> bool:
-    return isinstance(node, (nodes.MapEntry, nodes.MapExit)) and node.map.schedule in dtypes.GPU_SCHEDULES
-
-
 def place_kernel_buffers_on_device(sdfg: SDFG) -> list[str]:
     """Move to device memory every host transient array that only kernels and copies touch: one a kernel writes or reads at its boundary while the access node sits in host code, as in the body of a map over a few blocks that runs sequentially on the host and launches the maps inside it (a buffer MapFusion leaves between such a kernel and the copy out of it)."""
     moved = []
-    host_storages = (dtypes.StorageType.Default, dtypes.StorageType.CPU_Heap)
     for nested in sdfg.all_sdfgs_recursive():
         kernel_touched: OrderedSet = OrderedSet()
-        host_touched: OrderedSet = OrderedSet()
         for state in nested.states():
             for node in state.data_nodes():
                 desc = nested.arrays[node.data]
                 if (
                     not desc.transient
                     or type(desc) is not dt.Array
-                    or desc.storage not in host_storages
+                    or desc.storage not in HOST_HEAP
                     or is_devicelevel_gpu(nested, state, node)
                 ):
                     continue
@@ -506,15 +502,11 @@ def place_kernel_buffers_on_device(sdfg: SDFG) -> list[str]:
                         continue
                     # Through the host scopes around it, to the node at the far end of the memlet path
                     path = state.memlet_path(edge)
-                    far = path[-1].dst if edge.src is node else path[0].src
-                    if is_devicelevel_gpu(nested, state, far):
+                    if is_devicelevel_gpu(nested, state, path[-1].dst if edge.src is node else path[0].src):
                         kernel_touched.add(node.data)
-                    elif not isinstance(far, nodes.AccessNode):
-                        host_touched.add(node.data)
-        for name in kernel_touched:
-            if name not in host_touched:
-                nested.arrays[name].storage = dtypes.StorageType.GPU_Global
-                moved.append(f"{nested.name}.{name}")
+        for name in kernel_touched - host_touched(nested) if kernel_touched else ():
+            nested.arrays[name].storage = dtypes.StorageType.GPU_Global
+            moved.append(f"{nested.name}.{name}")
     return moved
 
 
@@ -554,14 +546,33 @@ def iteration_scope(state: SDFGState, node: nodes.Node) -> nodes.EntryNode | Non
     return outer
 
 
+def one_buffer_serves(state: SDFGState, node: nodes.AccessNode) -> bool:
+    """Whether the maps of ``state`` around ``node``, at least one, all run their iterations in turn and none of them
+    binds a symbol the size of its array names: one buffer allocated outside them then serves every iteration."""
+    entry = state.entry_node(node)
+    if entry is None:
+        return False
+    sizes = {str(free) for free in symbolic.pystr_to_symbolic(node.desc(state.sdfg).total_size).free_symbols}
+    while entry is not None:
+        if not isinstance(entry, nodes.MapEntry) or entry.map.schedule != dtypes.ScheduleType.Sequential:
+            return False
+        if sizes & bound_names(entry):
+            return False
+        entry = state.entry_node(entry)
+    return True
+
+
 def force_map_scoped_registers(sdfg: SDFG, in_map: bool = False) -> int:
-    """Pin every transient array allocated inside a map body to ``StorageType.Register(force=True)``: it lives for one iteration, and unforced, codegen moves a symbolically sized one to the heap."""
+    """Pin every transient array allocated inside a map body to ``StorageType.Register(force=True)``: it lives for one iteration, and unforced, codegen moves a symbolically sized one to the heap. An array placed on the heap (the problem-sized copy ``LoopToMap`` makes per iteration) stays there under maps whose iterations run in turn, allocated once around them."""
     homes: dict[str, set[tuple[SDFGState, nodes.EntryNode | None]]] = {}
+    reused: dict[str, bool] = {}
     pinned = 0
     for state in sdfg.states():
         for node in state.nodes():
             if isinstance(node, nodes.AccessNode):
                 homes.setdefault(node.data, set()).add((state, iteration_scope(state, node)))
+                if sdfg.arrays[node.data].storage == dtypes.StorageType.CPU_Heap:
+                    reused[node.data] = reused.get(node.data, True) and one_buffer_serves(state, node)
             elif isinstance(node, nodes.NestedSDFG):
                 pinned += force_map_scoped_registers(node.sdfg, in_map or iteration_scope(state, node) is not None)
     for name, desc in sdfg.arrays.items():
@@ -577,6 +588,9 @@ def force_map_scoped_registers(sdfg: SDFG, in_map: bool = False) -> int:
         ):
             continue
         scopes = homes.get(name, set())
+        if type(desc) is dt.Array and len(scopes) == 1 and reused.get(name, False):
+            desc.lifetime = dtypes.AllocationLifetime.State
+            continue
         if in_map or (len(scopes) == 1 and next(iter(scopes))[1] is not None):
             desc.storage = dtypes.StorageType.Register(force=True)
             pinned += 1

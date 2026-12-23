@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Token edges in dead dataflow elimination: a dead token leaves connectors alone, and an order keeps no dead code."""
 
 import numpy as np
@@ -65,6 +66,32 @@ def test_a_dead_reader_ordered_before_a_live_writer_goes_with_its_order():
     assert np.array_equal(a, np.zeros(8))
 
 
+def test_a_node_only_dead_ones_precede_stays_in_its_map():
+    """CloudSC's ``zfoeew_order``: the dead read between the entry's tasklet and the ordered node was its only tie to
+    the map, whose exit then had no entry."""
+    sdfg = dace.SDFG("token_edge_scope")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_array("B", [8], dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", {"i": "0:8"})
+    both = state.add_tasklet("both", {}, {"o", "p"}, "o = 1.0; p = 2.0")
+    after = state.add_tasklet("after", {}, {"o"}, "o = 3.0")
+    state.add_nedge(entry, both, dace.Memlet())
+    state.add_memlet_path(both, exit_, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i]"))
+    dead = state.add_access("t")
+    state.add_edge(both, "p", dead, None, dace.Memlet("t[0]"))
+    state.add_nedge(dead, after, dace.Memlet())
+    state.add_memlet_path(after, exit_, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[i]"))
+    sdfg.validate()
+
+    Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    assert dead not in state.nodes()
+    assert state.entry_node(after) is entry and state.entry_node(exit_) is entry
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_a_dead_token_after_a_nested_sdfg_leaves_its_connectors_alone()
     test_a_dead_reader_ordered_before_a_live_writer_goes_with_its_order()
+    test_a_node_only_dead_ones_precede_stays_in_its_map()

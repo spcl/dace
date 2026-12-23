@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Stage ``Tasklet -> Global -> Tasklet`` hops through per-subset transient scalars.
 
 Each distinct array subset gets its own scalar; write subsets drain out through
@@ -354,10 +355,10 @@ class StageGlobalArrayThroughScalars(ppl.Pass):
             for e in reads_by_key[k]["edges"]:
                 if not state.contains_edge(e):
                     continue
+                # A copy's memlet may name either end, which it knows once it is read as part of the graph
+                written = e.data.get_dst_subset(e, state)
                 state.remove_edge(e)
-                state.add_edge(
-                    sn, None, e.dst, e.dst_conn, Memlet(data=sn.data, subset="0", other_subset=e.data.dst_subset)
-                )
+                state.add_edge(sn, None, e.dst, e.dst_conn, Memlet(data=sn.data, subset="0", other_subset=written))
 
         for x in exits:
             self._purge_bridge_scope_edges(state, bridge, x, array_name, direction="drain")

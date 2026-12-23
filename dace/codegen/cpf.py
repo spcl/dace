@@ -58,7 +58,6 @@ from dace.transformation.dataflow.fuse_identical_connectors import FuseIdentical
 from dace.transformation.dataflow.prune_connectors import PruneConnectors
 from dace.transformation.dataflow.tasklet_fusion import TaskletFusion
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
-from dace.transformation.passes.analysis.analysis import has_wcr_in_edge
 from dace.transformation.passes.analysis.float_to_discrete import FloatToDiscreteFlow
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import (
     REDUCTION_SYMBOLS,
@@ -69,7 +68,7 @@ from dace.transformation.passes.canonicalize.privatize_reduction_accumulator imp
 from dace.transformation.passes.finalize.finalize import blas_addresses, libnode_is_device_code
 from dace.transformation.passes.readable_names import ReadableNames
 from dace.transformation.passes.returns_to_output_buffers import is_return_name
-from dace.transformation.passes.scalar_fission import AccessIndex, MustDefinition, SubsetAccesses, edge_subset
+from dace.transformation.passes.scalar_fission import AccessIndex, DefiniteWrites, MustDefinition
 from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
 from dace.transformation.passes.scatter_conflict_guard import names_are_free_symbols
 from dace.transformation.passes.specialize_small_gemms import SMALL_MATMUL_DIM, matmul_extents_small
@@ -1101,30 +1100,6 @@ def lift_persistent_transients(sdfg: SDFG) -> int:
                 )
             lifted += 1
     return lifted
-
-
-class DefiniteWrites(SubsetAccesses):
-    """Subset accesses whose writes only count when they surely happen in full."""
-
-    def writes(self, state: SDFGState, node: nodes.AccessNode) -> list:
-        return [
-            edge_subset(state, e, node)
-            for e in state.in_edges(node)
-            if not e.data.is_empty()
-            and all(
-                leaf.data.wcr is None
-                and not leaf.data.dynamic
-                and isinstance(leaf.src, (nodes.Tasklet, nodes.AccessNode))
-                for leaf in state.memlet_tree(e).leaves()
-            )
-        ]
-
-    def reads(self, state: SDFGState, node: nodes.AccessNode) -> list:
-        if not has_wcr_in_edge(state, node):
-            return super().reads(state, node)
-        return super().reads(state, node) + [
-            edge_subset(state, e, node) for e in state.in_edges(node) if not e.data.is_empty()
-        ]
 
 
 #: Source languages a GPU target emits its own translation unit in. CUDA emits ``cu``; HIP emits plain ``cpp``,

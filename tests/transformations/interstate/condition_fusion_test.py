@@ -595,6 +595,49 @@ def test_a_guard_the_first_block_rewrites_does_not_fuse():
             assert a[0] == expected
 
 
+def symbol_set_between_guards(second_guard: str, read_after: bool) -> dace.SDFG:
+    """``if c: A[0] = 1``, ``s = k + 1``, ``if <second_guard>: A[1] = s`` and, with ``read_after``, ``A[2] = s``."""
+    sdfg = dace.SDFG("symbol_set_between_guards")
+    sdfg.add_array("A", [3], dace.int64)
+    for name, dtype in (("c", dace.bool_), ("k", dace.int64), ("s", dace.int64)):
+        sdfg.add_symbol(name, dtype)
+
+    def store(state: dace.SDFGState, element: int, code: str) -> None:
+        tasklet = state.add_tasklet("store", {}, {"o"}, f"o = {code}")
+        state.add_edge(tasklet, "o", state.add_write("A"), None, dace.Memlet(f"A[{element}]"))
+
+    blocks = []
+    for element, (condition, code) in enumerate((("c", "1"), (second_guard, "s"))):
+        block, body = ConditionalBlock(f"guard_{element}"), ControlFlowRegion(f"body_{element}")
+        store(body.add_state(is_start_block=True), element, code)
+        block.add_branch(CodeBlock(condition), body)
+        sdfg.add_node(block, is_start_block=not element)
+        blocks.append(block)
+    sdfg.add_edge(*blocks, dace.InterstateEdge(assignments={"s": "k + 1"}))
+    last = sdfg.add_state("last")
+    sdfg.add_edge(blocks[1], last, dace.InterstateEdge())
+    if read_after:
+        store(last, 2, "s")
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("read_after", [False, True])
+@pytest.mark.parametrize("matching_only", [False, True])
+@pytest.mark.parametrize("second_guard", ["c", "not c"])
+def test_a_symbol_set_between_two_guards_keeps_its_value(second_guard, matching_only, read_after):
+    """CloudSC: the assignment went under the guard, and a read behind it made the symbol a program argument."""
+    sdfg = symbol_set_between_guards(second_guard, read_after)
+    applied = sdfg.apply_transformations_repeated(ConditionFusion, options={"matching_only": matching_only})
+    assert applied == (0 if matching_only and read_after else 1)
+    assert "s" not in {str(name) for name in sdfg.free_symbols}
+    for c in (True, False):
+        a = np.zeros(3, dtype=np.int64)
+        sdfg(A=a, c=c, k=4)
+        second = c if second_guard == "c" else not c
+        assert a.tolist() == [int(c), 5 * second, 5 * read_after]
+
+
 if __name__ == "__main__":
     test_consecutive_conditions()
     test_consecutive_conditions2()
@@ -608,3 +651,7 @@ if __name__ == "__main__":
     test_three_identical_guards_no_duplicated_conjunct()
     test_fusing_copied_branches_leaves_every_region_addressable()
     test_a_guard_the_first_block_rewrites_does_not_fuse()
+    for guard in ("c", "not c"):
+        for matching in (False, True):
+            for read in (False, True):
+                test_a_symbol_set_between_two_guards_keeps_its_value(guard, matching, read)

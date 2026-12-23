@@ -36,12 +36,14 @@ from dace.transformation.interstate.loop_unroll import LoopUnroll
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
 from dace.transformation.passes import lift_trivial_if
 from dace.transformation.passes.analysis import loop_analysis, scopes
+from dace.transformation.passes.canonicalize.dependences import copied_side
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
 from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_subset_expressions
 from dace.transformation.passes.fusion_inline import refusals_after_fusion
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
+from dace.transformation.passes.scalar_fission import edge_subset
 from dace.transformation.passes.unique_loop_iterators import freshen_copied_loops
 
 #: Trip-count threshold below which a constant-trip loop is unrolled.
@@ -549,14 +551,12 @@ class LoopPeelingPass(ppl.Pass):
             if not isinstance(state, SDFGState):
                 continue
             for node in state.data_nodes():
-                for e in state.in_edges(node):
-                    m = e.data
-                    if m is not None and not m.is_empty() and m.data is not None and m.subset is not None:
-                        writes.setdefault(m.data, {}).setdefault(tuple(m.subset.ndrange()), m.subset)
-                for e in state.out_edges(node):
-                    m = e.data
-                    if m is not None and not m.is_empty() and m.data is not None and m.subset is not None:
-                        reads.setdefault(m.data, {}).setdefault(tuple(m.subset.ndrange()), m.subset)
+                for edges, found in ((state.in_edges(node), writes), (state.out_edges(node), reads)):
+                    for e in edges:
+                        if e.data.is_empty():
+                            continue
+                        subset = copied_side(edge_subset(state, e, node), node, state)
+                        found.setdefault(node.data, {}).setdefault(tuple(subset.ndrange()), subset)
         return reads, writes
 
     def direction_flip_split_points(self, loop: LoopRegion):

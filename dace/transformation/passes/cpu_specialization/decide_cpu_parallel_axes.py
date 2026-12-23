@@ -309,7 +309,7 @@ def large_body(state: SDFGState, entry: nodes.MapEntry, facts: symbolic.Facts) -
     node (an FFT, a BLAS call) or runs a map whose iterations are not provably few. Then a handful of iterations is
     worth a fork after all (QE vexx's ``jblock`` map over a data segment of bands: four trips, each FFTs over the
     grid). A map whose exit reduces (WCR) is not: shared out, every iteration pays one synchronized update per
-    element it folds (a complex sum has no atomic, so an ``omp critical`` each)."""
+    element it folds (two atomics for a complex one)."""
     if any(edge.data.wcr is not None for edge in state.in_edges(state.exit_node(entry))):
         return False
     body = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
@@ -531,7 +531,9 @@ def mark_owned_folds_nonatomic(state: SDFGState, entry: nodes.MapEntry) -> None:
         if not edge.data.is_empty()
         and edge.data.wcr is not None
         and owned_by_iteration(
-            edge.data.subset, entry.map.params, dict(zip(entry.map.params, entry.map.range.ndrange()))
+            edge.data.get_dst_subset(edge, state),
+            entry.map.params,
+            dict(zip(entry.map.params, entry.map.range.ndrange())),
         )
     ]
     names = {edge.data.data for edge in owned}
@@ -758,7 +760,8 @@ def stripe_inside_reduced_axes(
     owned = [
         edge
         for edge in state.scope_subgraph(stripes, include_entry=False, include_exit=False).edges()
-        if edge.data.wcr is not None and owned_by_iteration(edge.data.subset, sorted(indexing), ranges)
+        if edge.data.wcr is not None
+        and owned_by_iteration(edge.data.get_dst_subset(edge, state), sorted(indexing), ranges)
     ]
     names = {edge.data.data for edge in owned}
     for edge in owned + state.out_edges(state.exit_node(stripes)):

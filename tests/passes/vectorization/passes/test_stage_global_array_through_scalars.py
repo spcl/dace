@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for ``StageGlobalArrayThroughScalars``.
 
 The pass rewrites ``Tasklet1 -> A(global) -> Tasklet2`` hops — where ``A`` is a
@@ -777,6 +778,35 @@ def test_a_copy_out_of_the_bridge_reads_the_staged_value():
     assert numpy.array_equal(D, 3 * (b + 1))
 
 
+# Reproducer: CloudSC ``zfluxq``, 'Memlet other_subset does not match node dimension (expected 2, got 1)'
+def test_a_copy_named_after_its_destination_keeps_the_element_it_writes():
+    """``A[i] = b[i] + 1`` and ``pair[1, 2] = A[i]``, the copy's memlet naming ``pair``: the staged copy still writes
+    ``pair[1, 2]``, where the element of ``A`` has one index."""
+    sdfg = dace.SDFG("copy_named_after_its_destination")
+    for name in "AbD":
+        sdfg.add_array(name, [8], dace.float64)
+    sdfg.add_transient("pair", [2, 3], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:8"})
+    write = state.add_tasklet("write", {"x"}, {"y"}, "y = x + 1")
+    use = state.add_tasklet("use", {"x"}, {"y"}, "y = x * 3")
+    bridge, pair = state.add_access("A"), state.add_access("pair")
+    state.add_memlet_path(state.add_read("b"), entry, write, dst_conn="x", memlet=dace.Memlet("b[i]"))
+    state.add_edge(write, "y", bridge, None, dace.Memlet("A[i]"))
+    copied = state.add_edge(bridge, None, pair, None, dace.Memlet("pair[1, 2]"))
+    # Set after the edge, as passes do, a memlet does not know yet which end it names
+    copied.data = dace.Memlet(data="pair", subset="1, 2", other_subset="i")
+    state.add_edge(pair, None, use, "x", dace.Memlet("pair[1, 2]"))
+    state.add_memlet_path(use, exit_node, state.add_write("D"), src_conn="y", memlet=dace.Memlet("D[i]"))
+    state.add_memlet_path(bridge, exit_node, state.add_write("A"), memlet=dace.Memlet("A[i]"))
+    assert StageGlobalArrayThroughScalars().apply_pass(sdfg, {})
+    sdfg.validate()
+    b = numpy.arange(8, dtype=numpy.float64)
+    A, D = numpy.zeros(8), numpy.zeros(8)
+    sdfg(A=A, b=b, D=D)
+    assert numpy.array_equal(A, b + 1) and numpy.array_equal(D, 3 * (b + 1))
+
+
 def _build_flat_nsdfg_offset_chain(name: str) -> dace.SDFG:
     """``a[0] = a[0] + 1; a[1] = a[1] * 2`` inside a NESTED SDFG under a parent Map.
 
@@ -867,4 +897,5 @@ if __name__ == "__main__":
     test_rmw_chain_in_map_body_drains_only_the_final_hop(3)
     test_a_bridge_drained_through_nested_maps_leaves_no_stale_path()
     test_a_copy_out_of_the_bridge_reads_the_staged_value()
+    test_a_copy_named_after_its_destination_keeps_the_element_it_writes()
     test_a_flat_nsdfg_read_only_subset_keeps_a_source()

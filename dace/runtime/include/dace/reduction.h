@@ -327,28 +327,15 @@ namespace dace {
     };
 #endif
 
-    // A complex sum. On the device no atomic takes a 16-byte operand, and the CAS fallback has none
-    // to compare-and-swap either, so each component is added atomically on its own. The components
-    // never interact under +, so the final value is exact; the returned ``old`` may not be one
-    // consistent snapshot of the pair. On the host it is a critical section, as for any non-scalar
-    // type, because OpenMP's ``atomic`` takes scalars only. Both passes of a device compile instantiate
-    // it, so it is declared in both.
+    // A complex sum. Neither a device atomic nor OpenMP's takes a complex operand, so each component is added
+    // atomically on its own. The components never interact under +, so the final value is exact; the returned ``old``
+    // may not be one consistent snapshot of the pair.
     template <typename C, typename R>
     static DACE_HDFI C complex_atomic_add(C *ptr, const C &value) {
-#ifdef DACE_USE_GPU_ATOMICS
         R *parts = reinterpret_cast<R *>(ptr);
         R old_real = _wcr_fixed<ReductionType::Sum, R>::reduce_atomic(parts, value.real());
         R old_imag = _wcr_fixed<ReductionType::Sum, R>::reduce_atomic(parts + 1, value.imag());
         return C(old_real, old_imag);
-#else
-        C old;
-#pragma omp critical
-        {
-            old = *ptr;
-            *ptr = old + value;
-        }
-        return old;
-#endif
     }
 
     template <>

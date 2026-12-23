@@ -5,7 +5,9 @@
 Each pass calls checkers directly from ``apply_pass``; see ``assert_invariant``.
 """
 
+import math
 from collections.abc import Iterator
+from typing import NamedTuple
 
 import sympy
 
@@ -29,6 +31,7 @@ from dace.symbolic import as_expr
 from dace.transformation.dataflow.wcr_conversion import nested_connector_subset
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.vectorization.utils.map_predicates import (
+    NO_VECTORIZE_MARKER,
     TileWidthsState,
     innermost_enclosing_map,
     is_innermost_map,
@@ -40,6 +43,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
 from dace.transformation.passes.vectorization.utils.tile_access import (
     PerDimKind,
     ScanCache,
+    TileAccess,
     build_symbol_definition_map,
     classify_tile_access,
     data_is_lane_indexed,
@@ -297,12 +301,47 @@ def innermost_tile_maps(
             yield sd, state, node, tuple(node.map.params[len(node.map.params) - count :])
 
 
-def tile_body_accesses(
-    sdfg: SDFG, widths: tuple[int, ...]
-) -> Iterator[tuple[SDFG, SDFGState, MultiConnectorEdge[Memlet], MapEntry, tuple[str, ...], dict[str, sympy.Expr]]]:
-    """Every data edge in the body of an innermost tile map, nested SDFGs included, as ``(sdfg, state, edge, map
-    entry, tile iter-vars, symbol definitions of the state)``. The definitions are built once per state: the SDFG is
-    not mutated while the checks read it."""
+class TileAccessSite(NamedTuple):
+    """One end of a data edge in the body of an innermost tile map."""
+
+    sdfg: SDFG
+    state: SDFGState
+    edge: MultiConnectorEdge[Memlet]
+    #: The container accessed and the elements of it
+    name: str
+    subset: subsets.Range
+    #: Whether the end is written
+    stored: bool
+    entry: MapEntry
+    iter_vars: tuple[str, ...]
+    #: The symbol definitions of ``state``, built once per state: the SDFG is not mutated while the checks read it
+    defs: dict[str, sympy.Expr]
+
+    def __str__(self) -> str:
+        return f"{self.sdfg.name}.{self.state.label}: {self.name}[{self.subset}]"
+
+    def kinds(self) -> tuple[PerDimKind, ...]:
+        return self.classified().per_dim_kind
+
+    def classified(self) -> TileAccess:
+        return classify_tile_access(self.subset, self.iter_vars, self.sdfg, self.state, self.defs)
+
+
+def edge_accesses(edge: MultiConnectorEdge[Memlet], state: SDFGState) -> Iterator[tuple[str, subsets.Range, bool]]:
+    """The ``(container, elements, written)`` of ``edge``: both ends of a copy, else the end its memlet names."""
+    if isinstance(edge.src, AccessNode) and isinstance(edge.dst, AccessNode):
+        for node, subset, stored in (
+            (edge.src, edge.data.get_src_subset(edge, state), False),
+            (edge.dst, edge.data.get_dst_subset(edge, state), True),
+        ):
+            if subset is not None:
+                yield node.data, as_range(subset), stored
+    elif edge.data.subset is not None:
+        yield required(edge.data.data), as_range(edge.data.subset), isinstance(edge.dst, (AccessNode, MapExit))
+
+
+def tile_body_accesses(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[TileAccessSite]:
+    """Every data access in the body of an innermost tile map, nested SDFGs included."""
     definitions: dict[int, dict[str, sympy.Expr]] = {}
     scan_cache: dict[int, ScanCache] = {}
     for sd, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
@@ -312,26 +351,26 @@ def tile_body_accesses(
             if isinstance(nested, NestedSDFG):
                 edges += [(inner, st, e) for inner, st in _iter_states(nested.sdfg) for e in st.edges()]
         for owner, owner_state, edge in edges:
-            if not edge.data.is_empty() and edge.data.subset is not None:
-                if id(owner_state) not in definitions:
-                    definitions[id(owner_state)] = build_symbol_definition_map(owner, owner_state, scan_cache)
-                yield owner, owner_state, edge, entry, iter_vars, definitions[id(owner_state)]
+            if edge.data.is_empty():
+                continue
+            if id(owner_state) not in definitions:
+                definitions[id(owner_state)] = build_symbol_definition_map(owner, owner_state, scan_cache)
+            for name, subset, stored in edge_accesses(edge, owner_state):
+                defs = definitions[id(owner_state)]
+                yield TileAccessSite(owner, owner_state, edge, name, subset, stored, entry, iter_vars, defs)
 
 
 def jointly_indexed_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, Map]]:
     """Every access of an innermost tile map that indexes one array dim jointly by several of the tile iter-vars,
     as ``(message, map)``: the lane set is a strided box over one dim, which a per-dim tile window cannot
     express (:func:`refuse_linearized_multi_var_dim` raises on the same shape once tiling has begun)."""
-    for sd, state, edge, entry, iter_vars, defs in tile_body_accesses(sdfg, widths):
-        memlet = edge.data
-        joint = jointly_indexed_dims(classify_tile_access(as_range(memlet.subset), iter_vars, sd, state, defs))
+    for access in tile_body_accesses(sdfg, widths):
+        joint = jointly_indexed_dims(access.classified())
         if joint:
             yield (
-                (
-                    f"{sd.name}.{state.label}: {memlet.data}[{memlet.subset}] dim {joint[0]} is indexed jointly by "
-                    f"several of the tile iter-vars {iter_vars} (a linearized multi-dimensional access)"
-                ),
-                entry.map,
+                f"{access} dim {joint[0]} is indexed jointly by several of the tile iter-vars {access.iter_vars} "
+                f"(a linearized multi-dimensional access)",
+                access.entry.map,
             )
 
 
@@ -339,39 +378,42 @@ def pair_gather_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tupl
     """Every gather or scatter of an innermost tile map that takes a whole complex float pair
     (``vc[i, i, 0:2]``), as ``(message, map)``: a pair tile moves as a copy of its window only, so
     :class:`InsertTileLoadStore` would take the pair dim as a lane dim."""
-    for sd, state, edge, entry, iter_vars, defs in tile_body_accesses(sdfg, widths):
-        memlet = edge.data
-        if PerDimKind.GATHER in classify_tile_access(
-            as_range(memlet.subset), iter_vars, sd, state, defs
-        ).per_dim_kind and pair_window(sd.arrays[memlet.data], required(memlet.subset)):
-            kind_of_access = "scatter" if isinstance(edge.dst, (AccessNode, MapExit)) else "gather"
-            yield (
-                f"{sd.name}.{state.label}: a {kind_of_access} of the float pairs of {memlet.data}[{memlet.subset}]",
-                entry.map,
-            )
+    for access in tile_body_accesses(sdfg, widths):
+        if PerDimKind.GATHER in access.kinds() and pair_window(access.sdfg.arrays[access.name], access.subset):
+            kind = "scatter" if access.stored else "gather"
+            yield f"{access}: a {kind} of the float pairs", access.entry.map
 
 
 def nested_gather_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, Map]]:
     """Every gather or scatter of an innermost tile map whose index is read through an index that is itself a gather
     (``psic[nl[igk[i]]]``), as ``(message, map)``: the index tile of the inner read has no tile-op lowering."""
-    for sd, state, edge, entry, iter_vars, defs in tile_body_accesses(sdfg, widths):
-        memlet = edge.data
-        kind_of_index = "scatter" if isinstance(edge.dst, (AccessNode, MapExit)) else "gather"
-        record = classify_tile_access(as_range(memlet.subset), iter_vars, sd, state, defs)
-        for d, kind in enumerate(record.per_dim_kind):
+    for access in tile_body_accesses(sdfg, widths):
+        for d, kind in enumerate(access.kinds()):
             if kind != PerDimKind.GATHER:
                 continue
-            parsed, reads = index_reads(sd, state, str(as_range(memlet.subset).ranges[d][0]))
+            parsed, reads = index_reads(access.sdfg, access.state, str(access.subset.ranges[d][0]))
             for read in (parsed,) if isinstance(parsed, symbolic.Subscript) else reads.values():
-                inner = subsets.Range([(e, e, 1) for e in read.args[1:]])
-                if PerDimKind.GATHER in classify_tile_access(inner, iter_vars, sd, state, defs).per_dim_kind:
+                inner = access._replace(subset=subsets.Range([(e, e, 1) for e in read.args[1:]]))
+                if PerDimKind.GATHER in inner.kinds():
+                    kind_of_index = "scatter" if access.stored else "gather"
                     yield (
-                        (
-                            f"{sd.name}.{state.label}: the {kind_of_index} index {read} of {memlet.data}[{memlet.subset}] "
-                            f"dim {d} is itself a gather, which no tile op lowers"
-                        ),
-                        entry.map,
+                        f"{access}: the {kind_of_index} index {read} of dim {d} is itself a gather, which no tile op "
+                        f"lowers",
+                        access.entry.map,
                     )
+
+
+def scatter_copy_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, Map]]:
+    """Every direct copy of an innermost tile map from one array into an indirect element of another
+    (``b[i] -> a[idx[i]]``), as ``(message, map)``: only the store of a computed tile lowers to a scatter."""
+    for access in tile_body_accesses(sdfg, widths):
+        ends = (access.edge.src, access.edge.dst)
+        if (
+            access.stored
+            and all(isinstance(end, AccessNode) and not access.sdfg.arrays[end.data].transient for end in ends)
+            and PerDimKind.GATHER in access.kinds()
+        ):
+            yield f"{access}: a copy into an indirect element, which no tile op stores", access.entry.map
 
 
 def _reduction_chain_origin(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> MultiConnectorEdge[Memlet] | None:
@@ -509,8 +551,11 @@ def nested_sdfg_wcr_violations(
 def no_widened_scalar_tasklets(
     sdfg: SDFG, widths: tuple[int, ...], tile_widths: TileWidthsState
 ) -> tuple[str, str] | None:
-    """No plain-Python tasklet in a tile-tagged body may still read/write a tile."""
+    """No plain-Python tasklet in a tile-tagged body may still read/write a tile. A tile of one lane has no lane a
+    scalar tasklet could miss, and its shape ``(1,)`` is every length-1 array's."""
     for _state, nsdfg_node, map_entry, map_widths in _tile_tagged_bodies(sdfg, widths, tile_widths):
+        if math.prod(map_widths) == 1:
+            continue
         inner_sdfg = nsdfg_node.sdfg
         for state in inner_sdfg.states():
             for node in state.nodes():
@@ -537,8 +582,10 @@ def no_widened_scalar_tasklets(
 def no_lane_collapsing_nested_sdfgs(
     sdfg: SDFG, widths: tuple[int, ...], tile_widths: TileWidthsState
 ) -> tuple[str, str] | None:
-    """No NestedSDFG in a tile-tagged body may collapse a tile through a single-element connector."""
+    """No NestedSDFG in a tile-tagged body may collapse a tile of several lanes through a single-element connector."""
     for _state, nsdfg_node, map_entry, map_widths in _tile_tagged_bodies(sdfg, widths, tile_widths):
+        if math.prod(map_widths) == 1:
+            continue
         inner_sdfg = nsdfg_node.sdfg
         for state in inner_sdfg.states():
             for node in state.nodes():
@@ -718,7 +765,8 @@ def _iter_states(scope: SDFG | SDFGState) -> Iterator[tuple[SDFG, SDFGState]]:
 def _tile_tagged_bodies(
     sdfg: SDFG, widths: tuple[int, ...], tile_widths: TileWidthsState
 ) -> Iterator[tuple[SDFGState, NestedSDFG, MapEntry, tuple[int, ...]]]:
-    """Yield ``(state, nsdfg_node, map_entry, map_widths)`` for every tile-tagged body."""
+    """Yield ``(state, nsdfg_node, map_entry, map_widths)`` for every tile-tagged body; a map an entry gate left scalar
+    holds none, whatever the extents of the arrays its tasklets access."""
     from dace.transformation.passes.vectorization.split_map_for_tile_remainder import (
         SCALAR_TAIL_MARKER,
         TILE_K1_TAIL_MARKER,
@@ -727,7 +775,7 @@ def _tile_tagged_bodies(
     for sd in sdfg.all_sdfgs_recursive():
         for state in sd.states():
             for node in state.nodes():
-                if not isinstance(node, MapEntry):
+                if not isinstance(node, MapEntry) or node.map.label.endswith(NO_VECTORIZE_MARKER):
                     continue
                 try:
                     if not is_innermost_map(state, node):
