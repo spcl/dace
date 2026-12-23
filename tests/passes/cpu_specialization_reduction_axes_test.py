@@ -548,6 +548,43 @@ def test_a_map_of_few_iterations_hands_the_team_to_the_inner_map_that_owns_the_s
         np.testing.assert_allclose(total, expected, rtol=1e-12)
 
 
+def test_a_released_map_hands_the_team_on_past_an_inner_map_of_few_iterations():
+    """contour_integral on its 32 points: the points run in order, and on each the rows share out, not the slabs."""
+    sdfg = dace.SDFG("cpu_reduction_axes_released_few_trips")
+    for symbol in ("K", "M"):
+        sdfg.add_symbol(symbol, dace.int64)
+    sdfg.add_array("ham", ["K", "M", "M"], dace.float64)
+    sdfg.add_array("total", [2, "M", "M"], dace.float64)
+    state = sdfg.add_state()
+    points, points_exit = state.add_map("points", {"p": "0:2"})
+    outer, outer_exit = state.add_map("terms", {"n": "0:K"})
+    inner, inner_exit = state.add_map("matrix", {"i": "0:M", "j": "0:M"})
+    scaled = state.add_tasklet("scaled", {"h"}, {"out"}, "out = (p + 1) * h")
+    read = state.add_read("ham")
+    state.add_memlet_path(read, points, outer, inner, scaled, dst_conn="h", memlet=dace.Memlet("ham[n, i, j]"))
+    fold = dace.Memlet("total[p, i, j]", wcr="lambda x, y: x + y")
+    write = state.add_write("total")
+    state.add_memlet_path(scaled, inner_exit, outer_exit, points_exit, write, src_conn="out", memlet=fold)
+    sdfg.validate()
+
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {})
+    few = next(region for region in sdfg.all_control_flow_regions(recursive=True) if region.label == "few_trips")
+    schedules = {
+        tuple(node.map.params): node.map.schedule
+        for node, _ in few.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry)
+    }
+    assert schedules[("n",)] == dtypes.ScheduleType.Sequential
+    assert any("i" in p and s == dtypes.ScheduleType.CPU_Multicore for p, s in schedules.items()), schedules
+    rng = np.random.default_rng(20261223)
+    privatize_cpu_scatters(sdfg)
+    for terms in (1, 3, 300):
+        ham, total = rng.random((terms, 20, 20)), rng.random((2, 20, 20))
+        expected = total + np.arange(1, 3)[:, None, None] * ham.sum(axis=0)
+        sdfg(ham=ham, total=total, K=terms, M=20)
+        np.testing.assert_allclose(total, expected, rtol=1e-12)
+
+
 def test_a_tiled_bound_owns_its_element_by_its_exact_form():
     """CloudSC's finalization: a memlet bound that carries an overapproximation is a ``SymExpr``, which has no
     ``free_symbols``."""
@@ -573,4 +610,5 @@ if __name__ == "__main__":
     test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic()
     test_a_flattened_index_is_owned_only_when_the_strides_nest()
     test_a_map_of_few_iterations_hands_the_team_to_the_inner_map_that_owns_the_sums()
+    test_a_released_map_hands_the_team_on_past_an_inner_map_of_few_iterations()
     test_a_tiled_bound_owns_its_element_by_its_exact_form()
