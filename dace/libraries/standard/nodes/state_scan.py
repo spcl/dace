@@ -699,11 +699,27 @@ def pays_on_team(node: "StateScan", redone: bool, tables: bool = False) -> str:
     work = f"{3 if redone else 2}" + (f" - 4 * ({text(node.count)} + 1)" if tables else "")
     threads = symbolic.NUM_THREADS_SYMBOL
     span = text(node.end - node.begin)
+    return f"({threads} - {work}) * ({span}) > {threads} * ({text(serial_steps(node))})"
+
+
+def serial_steps(node: "StateScan") -> symbolic.SymbolicType | int:
+    """What the serial part of a scan on a CPU team costs, in steps of its loop."""
     if node.kind is StateScanKind.GF2_AFFINE:
-        overhead = f"{4 * node.bits**2}"
-    else:
-        overhead = f"({TEAM_OVERHEAD_STEPS} + {MEETING_STEPS_PER_STATE} * ({text(node.count)}))"
-    return f"({threads} - {work}) * ({span}) > {threads} * {overhead}"
+        return 4 * node.bits**2
+    return TEAM_OVERHEAD_STEPS + MEETING_STEPS_PER_STATE * node.count
+
+
+def never_pays_on_team(node: "StateScan", facts: symbolic.Facts) -> bool:
+    """Whether :func:`pays_on_team` is false for every team and size: the loop is no longer than the serial part."""
+    span = node.end - node.begin
+    if symbolic.provably_le(span, serial_steps(node), facts):
+        return True
+    # The prover takes no product of sizes: ``N * M`` states are at least ``N`` once ``M`` is positive
+    count = symbolic.pystr_to_symbolic(node.count)
+    return node.kind is StateScanKind.FINITE and any(
+        symbolic.provably_le(span, factor, facts) and symbolic.provably_positive(count / factor, facts)
+        for factor in count.as_powers_dict()
+    )
 
 
 def declare_thread_count(sdfg: SDFG) -> None:
