@@ -12,7 +12,7 @@ from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.dataflow import MapFusionVertical
+from dace.transformation.dataflow import DeduplicateAccess, MapFusionVertical
 from dace.transformation.interstate import LoopToMap, StateFusionExtended
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
@@ -168,6 +168,40 @@ def test_offload_emits_code(program, names):
     assert sdfg.generate_code()
 
 
+@pytest.mark.parametrize("names", ("source", "destination"))
+def test_deduplicate_access_reads_the_array_end(names):
+    """Two overlapping copies out of ``a`` share one read."""
+    sdfg = SDFG(f"dedup_{names}")
+    sdfg.add_array("a", [10], dace.float64)
+    sdfg.add_array("b", [8], dace.float64)
+    state = sdfg.add_state()
+    entry, exit = state.add_map("m", {"i": "0:8"})
+    tasklet = state.add_tasklet("add", {"u", "v"}, {"o"}, "o = u[0] + 10 * v[1]")
+    read = state.add_read("a")
+    entry.add_in_connector("IN_a")
+    entry.add_out_connector("OUT_a")
+    state.add_edge(read, None, entry, "IN_a", Memlet("a[0:10]"))
+    copies = []
+    for conn, first in (("u", "i"), ("v", "i + 1")):
+        sdfg.add_transient(f"t{conn}", [2], dace.float64)
+        node = state.add_access(f"t{conn}")
+        element = f"{first}:{first} + 2"
+        named, here, there = ("a", element, "0:2") if names == "source" else (f"t{conn}", "0:2", element)
+        state.add_edge(entry, "OUT_a", node, None, Memlet(data=named, subset=here, other_subset=there))
+        state.add_edge(node, None, tasklet, conn, Memlet(f"t{conn}[0:2]"))
+        copies.append(node)
+    state.add_memlet_path(tasklet, exit, state.add_write("b"), src_conn="o", memlet=Memlet("b[i]"))
+    sdfg.validate()
+
+    DeduplicateAccess.apply_to(sdfg, map_entry=entry, node1=copies[0], node2=copies[1], verify=False, save=False)
+
+    sdfg.validate()
+    a = np.arange(10.0)
+    b = np.zeros(8)
+    sdfg(a=a, b=b)
+    np.testing.assert_array_equal(b, a[0:8] + 10 * a[2:10])
+
+
 if __name__ == "__main__":
     for transform in PASSES:
         test_values_of_an_if_converted_self_copy(transform)
@@ -176,3 +210,5 @@ if __name__ == "__main__":
             for transform in PASSES:
                 test_values_after_pass(transform, program, names)
             test_offload_emits_code(program, names)
+    for names in ("source", "destination"):
+        test_deduplicate_access_reads_the_array_end(names)
