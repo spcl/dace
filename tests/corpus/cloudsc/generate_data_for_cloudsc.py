@@ -32,6 +32,7 @@ harmless floating-point reassociation flips branches and masquerades as a bug.
 """
 
 import copy
+import types
 
 import numpy as np
 
@@ -290,6 +291,25 @@ def generate_cloudsc_inputs(sdfg: dace.SDFG, seed: int = 0) -> dict[str, np.ndar
     }
     inputs.update(CLOUDSC_SYMBOLS)
     return inputs
+
+
+def run_cloudsc_in_python(inputs: dict[str, np.ndarray | int | float]) -> dict[str, np.ndarray | int | float]:
+    """
+    Runs the kernel as an ordinary Python function, without DaCe.
+
+    The SDFG reads the memory of the arrays in C order, although they are created in Fortran order. The arrays are
+    converted to C order without changing the memory, so that both compute the same.
+
+    :param inputs: The arguments, as returned by :func:`generate_cloudsc_inputs`. They are not modified.
+    :return: The arguments after the call. Compare the memory of the arrays (``ravel(order="K")``).
+    """
+    arguments = {
+        name: value.ravel(order="K").reshape(value.shape).copy() if isinstance(value, np.ndarray) else value
+        for name, value in inputs.items()
+    }
+    kernel = types.FunctionType(cloudsc_py.f.__code__, {**cloudsc_py.f.__globals__, **CLOUDSC_SYMBOLS})
+    kernel(*(arguments[name] for name in cloudsc_py.argnames))
+    return arguments
 
 
 def make_sequential(sdfg: dace.SDFG) -> tuple[int, int]:
