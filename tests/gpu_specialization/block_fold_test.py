@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A kernel whose block folds a wide reduction (``OwnerAxesToThreads.reduce_across_block``, QE ``vexx_k``'s
 ``contrib = sum(qr * weight, axis=(1, 2))``): the fold reads a register accumulator of the output's rank, a kernel that
 stores more than its accumulations keeps its per-thread loop, and no kernel fuses into one split into lanes."""
@@ -45,6 +46,13 @@ def stored_column_sums(S: dace.float64[A, B], E: dace.float64[A], src: dace.floa
         out[k1] = 0
         for j0 in range(A):
             out[k1] = out[k1] + src[j0, k1]
+
+
+@dace.program
+def gathered_sums_onto(f: dace.float64[N], tab: dace.int64[A, B], sign: dace.float64[B, A], out: dace.float64[A]):
+    for c in range(A):
+        for v in range(B):
+            out[c] += f[tab[c, v]] * sign[v, c]
 
 
 @dace.program
@@ -99,6 +107,15 @@ def test_the_block_fold_is_a_reduce_and_leaves_no_cpp_tasklet():
     ]
 
 
+# Reproducer: the lanes of mesh_scatter gather through an index, so their body is a nested SDFG. Its accumulation counted
+# as one beside the fold, the fold took ``pure``, and all 256 threads ran ``out[c] = out[c] + total`` unguarded.
+def test_a_fold_beside_lanes_with_a_nested_body_is_one_block_collective():
+    sdfg = offloaded(gathered_sums_onto)
+    assert folds(sdfg)
+    code = cpf.render(sdfg, language="cuda").device_code
+    assert code.count("BlockReduce<") == len(folds(sdfg))
+
+
 @pytest.mark.parametrize("lanes", [True, False])
 def test_a_kernel_fuses_into_another_only_if_both_or_neither_split_into_lanes(lanes: bool):
     sdfg = two_kernels.to_sdfg(simplify=True)
@@ -134,6 +151,18 @@ def test_a_block_fold_onto_set_values_keeps_them_on_the_gpu():
 
 
 @pytest.mark.gpu
+def test_a_gathered_block_fold_adds_its_total_once_on_the_gpu():
+    cupy = pytest.importorskip("cupy")
+    rng = np.random.default_rng(3)
+    f, tab, sign = rng.random(5000), rng.integers(0, 5000, (2000, 700)), rng.random((700, 2000))
+    out = cupy.ones(2000)
+    offloaded(gathered_sums_onto)(
+        f=cupy.asarray(f), tab=cupy.asarray(tab), sign=cupy.asarray(sign), out=out, A=2000, B=700, N=5000
+    )
+    assert np.allclose(cupy.asnumpy(out), 1 + (f[tab] * sign.T).sum(axis=1))
+
+
+@pytest.mark.gpu
 def test_a_kernel_storing_its_reduced_operand_matches_numpy_on_the_gpu():
     cupy = pytest.importorskip("cupy")
     rng = np.random.default_rng(1)
@@ -157,9 +186,11 @@ if __name__ == "__main__":
     test_a_block_fold_into_a_two_dimensional_output_reads_its_whole_accumulator()
     test_a_kernel_storing_its_reduced_operand_keeps_the_per_thread_loop()
     test_the_block_fold_is_a_reduce_and_leaves_no_cpp_tasklet()
+    test_a_fold_beside_lanes_with_a_nested_body_is_one_block_collective()
     test_a_kernel_fuses_into_another_only_if_both_or_neither_split_into_lanes(True)
     test_a_kernel_fuses_into_another_only_if_both_or_neither_split_into_lanes(False)
     test_a_block_fold_into_a_two_dimensional_output_matches_numpy_on_the_gpu()
     test_a_block_fold_onto_set_values_keeps_them_on_the_gpu()
+    test_a_gathered_block_fold_adds_its_total_once_on_the_gpu()
     test_a_kernel_storing_its_reduced_operand_matches_numpy_on_the_gpu()
     test_a_tile_program_keeps_the_per_owner_loop_instead_of_a_cpp_block_fold()
