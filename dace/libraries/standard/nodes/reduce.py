@@ -24,6 +24,7 @@ from dace.libraries.standard import reduction_planner as red_planner
 from dace.libraries.standard.block_reduce import (
     BLOCK_COLLECTIVE_THREADS,
     in_kernel_block_implementation,
+    refuse_fold_on_every_thread,
     release_kernel_block_size,
 )
 from dace.libraries.standard.environments.cub import ReduceScratch
@@ -245,6 +246,8 @@ class ExpandReducePure(pm.ExpandTransformation):
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
         node.validate(sdfg, state)
+        if not degenerate_reduction(node, state):  # a copy: every thread would store the same value
+            refuse_fold_on_every_thread(node, state)
         stage_reduce_output_wcr(node, state)
         outer_schedule, inner_schedule = ExpandReducePure.map_schedules(node, state, sdfg)
         inedge: graph.MultiConnectorEdge = node.input_edge(state)
@@ -462,6 +465,7 @@ class ExpandReducePureSequentialDim(pm.ExpandTransformation):
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
         node.validate(sdfg, state)
         ExpandReducePureSequentialDim.require_supported(node, state, sdfg)
+        refuse_fold_on_every_thread(node, state)
         stage_reduce_output_wcr(node, state)
         inedge: graph.MultiConnectorEdge = node.input_edge(state)
         outedge: graph.MultiConnectorEdge = node.output_edge(state)
