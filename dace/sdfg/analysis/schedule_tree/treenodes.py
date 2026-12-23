@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import builtins
+import functools
 import hashlib
 import linecache
 import types
@@ -656,14 +657,30 @@ class SDFGCallNode(ContainerAccessNode):
         targets = ", ".join(self.return_targets)
         return indent * INDENTATION + f"{targets} = {call}"
 
+    @functools.cached_property
+    def _callee_accesses(self) -> tuple[set[str], set[str], list[str]]:
+        """The containers that the callee reads and writes, and its global arrays, which have the same name here."""
+        reads, writes = self.sdfg.read_and_write_sets()
+        global_arrays = [
+            name
+            for name, descriptor in self.sdfg.arrays.items()
+            if not descriptor.transient and not name.startswith("__return") and name not in self.call.arguments
+        ]
+        return reads, writes, global_arrays
+
     @property
     def read_containers(self) -> list[str]:
-        return list(self.call.arguments.values())
+        # A container that is only written must not appear here. Otherwise, the conversion to an SDFG would assume that
+        # the call is ordered after previous writes of the container by the dataflow
+        reads, writes, global_arrays = self._callee_accesses
+        arguments = [value for name, value in self.call.arguments.items() if name in reads or name not in writes]
+        return arguments + [name for name in global_arrays if name in reads]
 
     @property
     def written_containers(self) -> list[str]:
-        # Without analyzing the callee, any argument may be written
-        return self.read_containers + self.return_targets
+        _, writes, global_arrays = self._callee_accesses
+        arguments = [value for name, value in self.call.arguments.items() if name in writes]
+        return arguments + [name for name in global_arrays if name in writes] + self.return_targets
 
     @property
     def own_code_blocks(self) -> list[CodeBlock]:

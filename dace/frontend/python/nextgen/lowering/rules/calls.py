@@ -16,6 +16,7 @@ from typing import Any
 import sympy
 
 from dace import data, dtypes, symbolic
+from dace.config import Config
 from dace.frontend.python import astutils, preprocessing
 from dace.frontend.python.common import (
     DaceSyntaxError,
@@ -99,8 +100,11 @@ def lower_nested_call(
     from dace.sdfg import SDFG
 
     # Programs with ``inline=False`` keep their own SDFG
-    if not isinstance(callee, DaceProgram) or not getattr(callee, "inline", True):
+    can_inline = isinstance(callee, DaceProgram) and getattr(callee, "inline", True)
+    if not can_inline or not Config.get_bool("frontend", "function_call_regions"):
         sdfg = callee if isinstance(callee, SDFG) else _convertible_to_sdfg(callee, call, state)
+        if can_inline and (sdfg is None or sum(name.startswith("__return") for name in sdfg.arrays) > 1):
+            return _inline_nested_call(target, call, callee, statement, state)
         if sdfg is None:
             fallback.fallback_to_callback(
                 statement,
@@ -111,7 +115,13 @@ def lower_nested_call(
             return
         _lower_sdfg_call(target, call, sdfg, statement, state, callee)
         return
+    _inline_nested_call(target, call, callee, statement, state)
 
+
+def _inline_nested_call(
+    target: ast.expr | None, call: ast.Call, callee: Any, statement: ast.stmt, state: LoweringState
+) -> None:
+    """Lowers a call to a nested ``@dace.program`` to a :class:`FunctionCallScope` with the body of the program."""
     _check_argument_sizes(call, callee, state)
 
     if callee.f in state.context.inline_stack:
@@ -915,17 +925,22 @@ def _sdfg_convertible_argument(argument: ast.expr, state: LoweringState) -> Any:
     return inferred.value
 
 
-def _sdfg_call_argument(argument: ast.expr, state: LoweringState) -> str:
+def _sdfg_call_argument(name: str, argument: ast.expr, sdfg: Any, statement: ast.stmt, state: LoweringState) -> str:
     """
     Returns the text of an argument in an SDFG call, which is the container for names of data.
 
     The name can differ from the container (after ``b = A``), and the conversion to an SDFG would treat an unknown name
-    as a symbol.
+    as a symbol. Compile-time values (``f(A, 3)``) are stored in a new container if the SDFG expects one.
     """
     if isinstance(argument, ast.Name):
         binding = state.context.resolve(argument.id)
         if binding is not None and binding.kind == "container" and binding.container in state.context.containers:
             return binding.container
+    if isinstance(sdfg.arrays.get(name), data.Scalar) and not state.inference.infer(argument).is_data:
+        descriptor = data.Scalar(sdfg.arrays[name].dtype)
+        container = state.context.add_container(f"__{sdfg.name}_{name}", descriptor)
+        elementwise.emit_computation(DataAccess.whole(container, descriptor), argument, statement, state)
+        return container
     return sdfg_expression(argument)
 
 
@@ -965,10 +980,10 @@ def _lower_sdfg_call(
     for name, argument in zip(argument_names, call.args):
         if name is None:  # Compile-time argument, which is part of the SDFG
             continue
-        arguments[name] = _sdfg_call_argument(argument, state)
+        arguments[name] = _sdfg_call_argument(name, argument, sdfg, statement, state)
     for keyword in call.keywords:
         if keyword.arg is not None and keyword.arg not in constant_names:
-            arguments[keyword.arg] = _sdfg_call_argument(keyword.value, state)
+            arguments[keyword.arg] = _sdfg_call_argument(keyword.arg, keyword.value, sdfg, statement, state)
 
     return_targets: list[str] = []
     copied_result: tuple[DataAccess, DataAccess] | None = None
