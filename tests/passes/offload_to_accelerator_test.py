@@ -1908,7 +1908,7 @@ def test_scalar_flags_computed_from_array_elements_stay_on_the_host():
     assert isinstance(sdfg.arrays["active"], dace.data.Scalar)
 
 
-def bound_loads_sdfg(optional: bool) -> dace.SDFG:
+def bound_loads_sdfg(optional: bool, flag: str = "k") -> dace.SDFG:
     """Element loads beside a kernel: ``table[2]`` into a scalar, and ``table[3]`` and ``maybe[3]`` on a branch inside
     a nested SDFG under a host map."""
     body = dace.SDFG("loads_on_a_branch")
@@ -1950,7 +1950,7 @@ def bound_loads_sdfg(optional: bool) -> dace.SDFG:
     host.add_edge(host.add_read("table"), None, bound, None, dace.Memlet("table[2]"))
     host.add_edge(bound, None, host.add_write("first"), None, dace.Memlet("first[0]"))
     entry, exit_ = host.add_map("blocks", {"k": "0:2"}, schedule=dace.ScheduleType.Sequential)
-    nested = host.add_nested_sdfg(body, {"table", "maybe"}, {"out"}, {"flag": "k"})
+    nested = host.add_nested_sdfg(body, {"table", "maybe"}, {"out"}, {"flag": flag})
     for name in ("table", "maybe"):
         host.add_memlet_path(host.add_read(name), entry, nested, dst_conn=name, memlet=dace.Memlet(f"{name}[0:10]"))
     host.add_memlet_path(nested, exit_, host.add_write("out"), src_conn="out", memlet=dace.Memlet("out[0:2]"))
@@ -2051,3 +2051,13 @@ def test_a_guarded_element_load_runs_only_under_its_guard(n):
     sdfg(A=cupy.asarray(a), B=cupy.ones(20), out=out, n=n)
 
     assert out.tolist() == [10, 15 if n > 5 else -1]
+
+
+def test_a_guard_the_kernel_does_not_vary_leaves_no_state_unknown_to_the_later_steps():
+    """Trying to hoist ``flag > 0`` splits the state beside the kernel; the steps after it have to see the split."""
+    sdfg = bound_loads_sdfg(optional=False, flag="flag")
+    sdfg.add_symbol("flag", dace.int32)
+
+    OffloadToAccelerator().apply_pass(sdfg, {})
+
+    sdfg.validate()
