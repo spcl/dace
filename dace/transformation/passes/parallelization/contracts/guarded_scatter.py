@@ -74,6 +74,7 @@ from dace.transformation.passes.scatter_conflict_guard import (
     build_guard_states,
     insert_row_injective_guard,
     insert_scatter_guard,
+    split_definitions_from_readers,
     value_is_injective_affine,
 )
 from dace.transformation.passes.vectorization.utils.map_predicates import NO_VECTORIZE_MARKER
@@ -170,7 +171,8 @@ class ScatterToGuardedMaps(ppl.Pass):
 
         # An index array rewritten inside a loop that also encloses its scatter is checked right
         # before that scatter, on the window it reads: a guard hoisted to the definition would run
-        # once, after the enclosing loop, on a stale array (nfa_frontier).
+        # once, after the enclosing loop, on a stale array (nfa_frontier). With the scatter inside a
+        # map, the check runs once before the state holding the map (qe_cegterg's band map).
         rebuilt_guards = []
         hoisted_names = set()
         for loop in scatter_loops:
@@ -178,12 +180,11 @@ class ScatterToGuardedMaps(ppl.Pass):
             for idx_name, (_targets, window) in _scatter_idx_targets_for_loop(loop, owner_sdfg, window_1d=True).items():
                 if idx_name not in idx_arrays or (id(loop), idx_name) in row_guarded:
                     continue
-                if (
-                    idx_name not in sdfg.arrays
-                    or scratch_scatter(owner_sdfg, idx_name, _targets)
-                    or index_rebuilt_around(owner_sdfg, loop, idx_name)
-                ):
-                    rebuilt_guards.append((loop, idx_name, window))
+                anchor = rebuilt_index_anchor(loop, idx_name)
+                if idx_name not in sdfg.arrays or scratch_scatter(owner_sdfg, idx_name, _targets):
+                    rebuilt_guards.append((loop, idx_name, window, loop if anchor is None else anchor))
+                elif anchor is not None:
+                    rebuilt_guards.append((loop, idx_name, window, anchor))
                 else:
                     hoisted_names.add(idx_name)
 
@@ -227,17 +228,24 @@ class ScatterToGuardedMaps(ppl.Pass):
                 # The dispatcher reading the count sits in owner_sdfg, below the hoisted guard.
                 pass_symbol_down_to(owner_sdfg, host_sdfg, trap_sym)
 
-        for loop, idx_name, window in rebuilt_guards:
-            owner_sdfg = _owning_sdfg(sdfg, loop)
-            guard = build_guard_states(
-                owner_sdfg,
-                idx_name,
-                emit_trap=False,
-                index_slice=window,
-                region=loop.parent_graph,
-            )
-            splice_guard_before(loop.parent_graph, loop, *guard)
-            sliced_dup_syms[(id(loop), idx_name)] = guard[3]
+        counted: dict[tuple[int, str], str] = {}
+        for loop, idx_name, window, anchor in rebuilt_guards:
+            trap_sym = counted.get((id(anchor), idx_name))
+            if trap_sym is None:
+                region = anchor.parent_graph
+                # Outside the scatter's own SDFG the window may name what only the map defines: all of the array is checked
+                split_definitions_from_readers(region, idx_name, {anchor})
+                guard = build_guard_states(
+                    anchor.sdfg,
+                    idx_name,
+                    emit_trap=False,
+                    index_slice=window if anchor is loop else None,
+                    region=region,
+                )
+                splice_guard_before(region, anchor, *guard)
+                trap_sym = counted[(id(anchor), idx_name)] = guard[3]
+            sliced_dup_syms[(id(loop), idx_name)] = trap_sym
+            pass_symbol_down_to(_owning_sdfg(sdfg, loop), anchor.sdfg, trap_sym)
 
         for loop in scatter_loops:
             parent = loop.parent_graph
@@ -1387,25 +1395,31 @@ def splice_guard_before(
         parent.start_block = parent.node_id(check_state)
 
 
-def index_rebuilt_around(owner_sdfg: SDFG, loop: LoopRegion, idx_name: str) -> bool:
-    """Whether a loop enclosing ``loop`` or a block after it writes ``idx_name``: a hoisted guard would run too late."""
-    enclosing = set()
-    block, region = loop, loop.parent_graph
+def rebuilt_index_anchor(loop: LoopRegion, idx_name: str) -> ControlFlowBlock | None:
+    """The block to check ``idx_name`` right before when a loop enclosing ``loop`` or a block after it writes it, so that
+    a hoisted guard would run too late: ``loop``, or the state holding the nest ``loop`` sits in when the write is in an
+    SDFG further out. ``None`` when a hoisted guard is in time."""
+    anchor: ControlFlowBlock = loop
     while True:
-        enclosing.update(b for b in region.bfs_nodes(block) if b is not block)
-        if isinstance(region, SDFG):
-            break
-        enclosing.add(region)
-        block, region = region, region.parent_graph
-    for state in owner_sdfg.states():
-        if not any(n.data == idx_name and state.in_degree(n) > 0 for n in state.data_nodes()):
-            continue
-        region = state
-        while not isinstance(region, SDFG):
-            if region in enclosing:
-                return True
-            region = region.parent_graph
-    return False
+        enclosing = set()
+        block, region = anchor, anchor.parent_graph
+        while True:
+            enclosing.update(b for b in region.bfs_nodes(block) if b is not block)
+            if isinstance(region, SDFG):
+                break
+            enclosing.add(region)
+            block, region = region, region.parent_graph
+        for state in region.states():
+            if not any(n.data == idx_name and state.in_degree(n) > 0 for n in state.data_nodes()):
+                continue
+            held = state
+            while not isinstance(held, SDFG):
+                if held in enclosing:
+                    return anchor
+                held = held.parent_graph
+        if region.parent_sdfg is None or idx_name not in region.parent_sdfg.arrays:
+            return None
+        anchor = region.parent
 
 
 def writes_own_index(loop: LoopRegion, owner_sdfg: SDFG) -> bool:

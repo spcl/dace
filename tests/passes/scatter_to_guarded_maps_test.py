@@ -845,6 +845,45 @@ def test_an_index_rebuilt_every_round_is_guarded_before_each_scatter():
     assert np.allclose(a, ref)
 
 
+NB2 = dace.symbol("NB2")
+
+
+@dace.program
+def map_through_index_rebuilt_every_round(a: dace.float64[NB2, N], b: dace.float64[NB2, N], ip0: dace.int64[NT, N]):
+    ip = np.zeros(N, dtype=np.int64)
+    for t in range(NT):
+        for i in range(N):
+            ip[i] = ip0[t, i] // 2
+        for band in dace.map[0:NB2:2]:
+            for k in range(N):
+                a[band, ip[k]] = b[band, k] + t
+
+
+def test_an_index_rebuilt_every_round_is_guarded_before_the_map_that_scatters():
+    """qe_cegterg rebuilds its index array each round and scatters through it inside a map over bands. The guard ran
+    after the last round, where nothing read its count, and the count became a program argument."""
+    sdfg = map_through_index_rebuilt_every_round.to_sdfg(simplify=True)
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert not [s for s in sdfg.free_symbols if "scatter_guard" in str(s)]
+    check_state = next(s for n, s in sdfg.all_nodes_recursive() if isinstance(n, ScatterConflictCheck))
+    assert isinstance(check_state.parent_graph, LoopRegion) and check_state.parent_graph.loop_variable == "t"
+
+    rng = np.random.default_rng(5)
+    n, bands = 16, 4
+    # Rounds of distinct slots, of a slot written twice (the last write stays), and of distinct slots again
+    ip0 = 2 * np.array([rng.permutation(n) for _ in range(3)])
+    ip0[1, 3] = ip0[1, 9]
+    b = rng.random((bands, n))
+    a, ref = np.zeros((bands, n)), np.zeros((bands, n))
+    sdfg(a=a, b=b, ip0=ip0, N=n, NB2=bands, NT=3)
+    for t in range(3):
+        for band in range(0, bands, 2):
+            for k in range(n):
+                ref[band, ip0[t, k] // 2] = b[band, k] + t
+    assert np.array_equal(a, ref)
+
+
 # Reproducer (never remove): ScatterToGuardedMaps aborted on a colliding index by default instead of running the
 # original loop, though the paper's Guarded class selects the parallel or the original loop (camera-ready item 6)
 def test_by_default_a_colliding_index_runs_the_original_loop():
