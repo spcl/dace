@@ -20,6 +20,7 @@ from dace.transformation.passes.vectorization.split_map_for_tile_remainder impor
     TILE_K1_TAIL_MARKER,
 )
 from dace.transformation.passes.vectorization.utils.map_predicates import (
+    STRIDED_MAPS_KEY,
     check_tile_widths,
     is_vectorizable_map,
     record_tile_widths,
@@ -87,6 +88,10 @@ class StrideMapByTileWidths(ppl.Pass):
         specs: dict[MapEntry, TileDimSpec] | None = None
         if pipeline_results and "MarkTileDims" in pipeline_results:
             specs = pipeline_results["MarkTileDims"]
+        # Recorded even if no map gets a stride: the passes after this one then have no map to tile
+        strided: set[MapEntry] = set()
+        if pipeline_results is not None:
+            pipeline_results[STRIDED_MAPS_KEY] = strided
         rewritten = 0
         # Shared across every map: the gate's whole-SDFG body scan is what makes a per-map selection
         # loop quadratic, and ``_stride_one`` changes only a map range, which the scan never reads.
@@ -102,8 +107,6 @@ class StrideMapByTileWidths(ppl.Pass):
                 # step-1 loop and is no mask-free tile interior
                 n.map.label = n.map.label.removesuffix(TILE_MAIN_MARKER)
             if not tileable:
-                # The split recorded widths for it; the recorded maps are the ones that got a stride
-                self.tile_widths.pop(n, None)
                 continue
             if n.map.label.endswith(SCALAR_TAIL_MARKER):  # scalar_postamble tail: keep step 1
                 continue
@@ -114,6 +117,7 @@ class StrideMapByTileWidths(ppl.Pass):
                 map_widths = record_tile_widths(g, n, tuple(self.widths), self.tile_widths)
             if not map_widths:
                 continue
+            strided.add(n)
             if self._stride_one(n, map_widths):
                 rewritten += 1
         K = len(self.widths)
