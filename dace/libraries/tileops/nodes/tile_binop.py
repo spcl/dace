@@ -20,7 +20,6 @@ from dace.libraries.tileops.operands import (
     LaneOperands,
     Operand,
     check_operands,
-    edge_ctype,
     elementwise_tasklet,
     has_lane_invariant_output,
     input_connectors,
@@ -206,8 +205,12 @@ class TileBinop(TileOp):
         if self.op in PAIR_OPS:
             raise NotImplementedError(f"{self.label}: only a tile DSL joins pair tiles")
         operands = self.operands()
-        out_ctype = edge_ctype(sdfg, output_edge(state, self, "_c"))
-        lanes = LaneOperands.of(self, state, sdfg, operands, out_ctype)
+        out_edge = output_edge(state, self, "_c")
+        out_dtype = sdfg.arrays[out_edge.data.data].dtype.base_type
+        out_ctype = out_dtype.ctype
+        lanes = LaneOperands.of(
+            self, state, sdfg, operands, out_ctype, promote_with=None if BINARY_OPS[self.op].comparison else out_dtype
+        )
         lhs, rhs = (
             lanes.reference(operand, [other for other in operands if other is not operand]) for operand in operands
         )

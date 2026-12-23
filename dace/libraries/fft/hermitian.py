@@ -16,7 +16,7 @@ container holds if every write to it establishes the property from the propertie
   ``A[minus] = conj(v)`` gives it under the premise that ``minus`` is ``-plus`` on G and ``v`` is real where the two
   meet (:attr:`~dace.symbolic_facts.FactKind.HERMITIAN`, QE's gamma-only ``psi``, ``nl``, ``nlm``).
 
-The premise is Declared (``@dace.program(facts=...)``) or, with guards on, Guarded: an O(n) check at entry sets a
+The premise is Declared (``PremiseKind.HERMITIAN``) or, with guards on, Guarded: an O(n) check at entry sets a
 symbol, and each rewritten FFT runs the real transform while it is 0, the complex one otherwise
 (``FourierTransform.premise_guard``). The nodes keep the premise and its
 provenance (``FourierTransform.premise``).
