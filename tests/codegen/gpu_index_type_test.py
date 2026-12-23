@@ -104,7 +104,10 @@ def _spmv(step: int = 1) -> dace.SDFG:
 
 
 def _persistent(sdfg: dace.SDFG) -> dace.SDFG:
-    """Makes the outermost maps of ``sdfg`` persistent kernels, and the maps they contain device maps."""
+    """Makes the outermost maps of ``sdfg`` persistent kernels over device arrays, and the maps they contain device
+    maps."""
+    for desc in sdfg.arrays.values():
+        desc.storage = dace.StorageType.GPU_Global
     for state in sdfg.states():
         for node in state.nodes():
             if not isinstance(node, nodes.MapEntry):

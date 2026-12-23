@@ -1,5 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
+import pytest
 
 import dace
 from dace.sdfg import nodes
@@ -107,9 +109,37 @@ def test_vectorization_symbolic_range_uses_int_floor():
     assert not any("floor" in r.replace("int_floor", "") for r in ranges), ranges
 
 
+# Reproducer: the maps before and after the vectors ran iterations that a short or an empty range does not have
+@pytest.mark.parametrize("strided_map", (True, False))
+def test_a_short_or_empty_range_runs_only_its_own_iterations(strided_map):
+    """Every element of ``low:high`` is written once, whatever the vector length."""
+    sdfg = dace.SDFG(f"short_range_{'strided' if strided_map else 'divided'}")
+    sdfg.add_array("a", [N], dace.float32)
+    for name in ("low", "high"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_state().add_mapped_tasklet(
+        "k",
+        {"i": "low:high"},
+        {"x": dace.Memlet("a[i]")},
+        "y = x + 1.0",
+        {"y": dace.Memlet("a[i]")},
+        external_edges=True,
+    )
+    assert sdfg.apply_transformations(Vectorization, options={"vector_len": 4, "strided_map": strided_map}) == 1
+    program = sdfg.compile()
+    for low, high in ((12, 9), (13, 9), (13, 15), (8, 9), (3, 14), (0, 16)):
+        a = np.zeros(24, np.float32)
+        program(a=a, N=24, low=low, high=high)
+        expected = np.zeros(24, np.float32)
+        expected[low:high] = 1.0
+        assert np.array_equal(a, expected), (low, high, a)
+
+
 if __name__ == "__main__":
     test_vectorization()
     test_vectorization_uneven()
     test_vectorization_postamble()
     test_propagate_parent()
     test_vectorization_symbolic_range_uses_int_floor()
+    for strided_map in (True, False):
+        test_a_short_or_empty_range_runs_only_its_own_iterations(strided_map)

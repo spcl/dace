@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """An example and test for the DoubleBuffering transformation."""
 
 import numpy as np
@@ -134,7 +135,36 @@ def test_double_buffering_of_a_nested_sdfg_input():
     assert np.allclose(B, expected)
 
 
+# Reproducer: the first read and the last computation stand outside of the loop and ran for an empty range too
+def test_double_buffering_of_an_empty_range():
+    """Only the rows ``low:high`` are summed, and none where the range is empty."""
+    sdfg = dace.SDFG("double_buffered_window")
+    sdfg.add_array("A", [ROWS, COLS], dace.float64)
+    sdfg.add_array("B", [ROWS], dace.float64)
+    sdfg.add_transient("tile", [COLS], dace.float64)
+    for name in ("low", "high"):
+        sdfg.add_symbol(name, dace.int64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", dict(k="low:high"))
+    tile = state.add_access("tile")
+    node = state.add_nested_sdfg(_row_sum_body(), {"t"}, {"o"}, {"k": "k"})
+    state.add_memlet_path(state.add_read("A"), entry, tile, memlet=dace.Memlet("A[k, 0:%d]" % COLS))
+    state.add_edge(tile, None, node, "t", dace.Memlet("tile[0:%d]" % COLS))
+    state.add_memlet_path(
+        node, exit_, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[0:%d]" % ROWS, wcr="lambda a, b: a + b")
+    )
+    DoubleBuffering.apply_to(sdfg, map_entry=entry, transient=tile, verify=True, save=False)
+    program = sdfg.compile()
+    for low, high in ((0, 4), (1, 3), (2, 2), (3, 1)):
+        B = np.zeros(ROWS)
+        program(A=np.ones((ROWS, COLS)), B=B, low=low, high=high)
+        expected = np.zeros(ROWS)
+        expected[low:high] = COLS
+        assert np.array_equal(B, expected), (low, high, B)
+
+
 if __name__ == "__main__":
     test_double_buffering()
     test_double_buffering_final_computation_symbols()
     test_double_buffering_of_a_nested_sdfg_input()
+    test_double_buffering_of_an_empty_range()
