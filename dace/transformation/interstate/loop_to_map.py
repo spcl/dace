@@ -38,23 +38,35 @@ IndexExpr = str | int | symbolic.SymbolicType
 
 
 def _check_range(subset: subsets.Subset, a: IndexExpr, itersym: symbolic.symbol, b: IndexExpr, step: IndexExpr) -> bool:
-    found = False
+    """Whether a dimension of ``subset`` starts at ``a*itersym + b`` with ``|a| >= 1``. The end does not count: every
+    iteration of a growing range such as ``A[0:i]`` accesses its first elements."""
+    for rb, _, _ in subset.ndrange():
+        m = rb.match(a * itersym + b)
+        if m is not None and (abs(m[a]) >= 1) == True:
+            return True
+    return False
+
+
+def writes_disjoint_elements(
+    subset: subsets.Subset, itersym: symbolic.symbol, step: IndexExpr, facts: symbolic.Facts
+) -> bool:
+    """Whether no two iterations write the same element: some dimension moves by at least its own width."""
     for rb, re, _ in subset.ndrange():
-        if rb != 0:
-            m = rb.match(a * itersym + b)
-            if m is None:
-                continue
-            if (abs(m[a]) >= 1) != True:
-                continue
-        else:
-            m = re.match(a * itersym + b)
-            if m is None:
-                continue
-            if (abs(m[a]) >= 1) != True:
-                continue
-        found = True
-        break
-    return found
+        coeffs = _affine_coeffs(rb, itersym)
+        if coeffs is None or (abs(coeffs[0]) >= 1) != True:
+            continue
+        shift = coeffs[0] * symbolic.pystr_to_symbolic(step)
+        width = symbolic.pystr_to_symbolic(re) - symbolic.pystr_to_symbolic(rb) + 1
+        # A clamped end such as ``min(i + 4, N)`` is bounded by each of its arguments
+        clamps = [term for term in sp.Add.make_args(width) if isinstance(term, sp.Min)]
+        widths = [width - clamps[0] + bound for bound in clamps[0].args] if clamps else [width]
+        for bound in widths:
+            for distance in (shift, -shift):
+                if symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, bound, distance), facts):
+                    return True
+            if (sp.expand(bound) == 1) == True:
+                return True
+    return False
 
 
 def _through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG) -> subsets.Subset:
@@ -73,7 +85,13 @@ def _through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG
 
 
 def _nested_writes_iter_indexed(
-    nsdfg_node: nodes.NestedSDFG, conn: str, itersym: symbolic.symbol, a: IndexExpr, b: IndexExpr, step: IndexExpr
+    nsdfg_node: nodes.NestedSDFG,
+    conn: str,
+    itersym: symbolic.symbol,
+    a: IndexExpr,
+    b: IndexExpr,
+    step: IndexExpr,
+    facts: symbolic.Facts,
 ) -> bool:
     """Every write to ``conn`` inside ``nsdfg_node`` is ``a*i+b``-indexed; the connector memlet is
     the union over the loop, so read the inner subsets through ``symbol_mapping``."""
@@ -86,7 +104,7 @@ def _nested_writes_iter_indexed(
                 if e.data is None or e.data.wcr is not None:
                     return False
                 if isinstance(e.src, nodes.NestedSDFG):
-                    if not _nested_writes_iter_indexed(e.src, e.src_conn, itersym, a, b, step):
+                    if not _nested_writes_iter_indexed(e.src, e.src_conn, itersym, a, b, step, facts):
                         return False
                     found = True
                     continue
@@ -94,7 +112,7 @@ def _nested_writes_iter_indexed(
                 if dst_subset is None:
                     return False
                 outer = _through_symbol_mapping(dst_subset, nsdfg_node)
-                if not _check_range(outer, a, itersym, b, step):
+                if not writes_disjoint_elements(outer, itersym, step, facts):
                     return False
                 found = True
     return found
@@ -536,16 +554,16 @@ class LoopToMap(xf.MultiStateTransformation):
                             continue
                         if e.data.dynamic and e.data.wcr is None:
                             dst_subset = e.data.get_dst_subset(e, state)
-                            if not (dst_subset and _check_range(dst_subset, a, itersym, b, step)):
+                            if not (dst_subset and writes_disjoint_elements(dst_subset, itersym, step, facts)):
                                 return False
 
                         # Unique per iteration: ``a*i+b`` with ``|a| >= 1`` and ``i`` used.
                         if e.data.wcr is None:
                             dst_subset = e.data.get_dst_subset(e, state)
-                            ok = bool(dst_subset) and _check_range(dst_subset, a, itersym, b, step)
+                            ok = bool(dst_subset) and writes_disjoint_elements(dst_subset, itersym, step, facts)
                             # The connector memlet hides the inner per-iteration write.
                             if not ok and isinstance(e.src, nodes.NestedSDFG):
-                                ok = _nested_writes_iter_indexed(e.src, e.src_conn, itersym, a, b, step)
+                                ok = _nested_writes_iter_indexed(e.src, e.src_conn, itersym, a, b, step, facts)
                                 if ok and not _nested_reads_match_writes(e.src, e.src_conn, itersym, a, b, step):
                                     ok = False
                             if not ok and not permissive:

@@ -1410,6 +1410,65 @@ def test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type():
     assert np.array_equal(A, np.array([1.0] + [7.0] * 9))
 
 
+@dace.program
+def scale_growing_range(A: dace.float64[40]):
+    for i in range(1, 10):
+        A[0:i] = A[0:i] * 2
+
+
+@dace.program
+def scale_sliding_window(A: dace.float64[40]):
+    for i in range(10):
+        A[i : i + 5] = A[i : i + 5] * 2
+
+
+@dace.program
+def write_sliding_window(A: dace.float64[40]):
+    for i in range(10):
+        A[i : i + 5] = i
+
+
+@dace.program
+def write_tail(A: dace.float64[40]):
+    for i in range(10):
+        A[i:40] = i
+
+
+@dace.program
+def write_tiles(A: dace.float64[40]):
+    for i in range(0, 40, 4):
+        A[i : i + 4] = i
+
+
+@dace.program
+def write_clamped_tiles(A: dace.float64[40]):
+    for i in range(0, 38, 4):
+        A[i : min(i + 4, 38)] = i
+
+
+@pytest.mark.parametrize(
+    "program,applications",
+    [
+        (scale_growing_range, 0),
+        (scale_sliding_window, 0),
+        (write_sliding_window, 0),
+        (write_tail, 0),
+        (write_tiles, 1),
+        (write_clamped_tiles, 1),
+    ],
+)
+def test_ranges_written_by_two_iterations_stay_a_loop(program, applications):
+    """Reproducer: a write range counted as unique per iteration if only one of its bounds moved with the loop."""
+    sdfg = program.to_sdfg(simplify=True)
+    assert sdfg.apply_transformations(LoopToMap) == applications
+
+    A = np.arange(40, dtype=np.float64)
+    expected = A.copy()
+    program.f(expected)
+    sdfg(A=A)
+    assert np.array_equal(A, expected)
+
+
 if __name__ == "__main__":
     test_transient_read_only_on_interstate_edges_of_two_loops()
     test_symbol_assigned_in_every_branch_before_its_read()
@@ -1494,3 +1553,9 @@ def test_conditional_body_does_not_crash_the_match():
     sdfg(A=A)
     expected = np.array([(i + 1) if i % 2 == 0 else (i + 2) for i in range(20)], dtype=np.float64)
     assert np.allclose(A, expected)
+    test_ranges_written_by_two_iterations_stay_a_loop(scale_growing_range, 0)
+    test_ranges_written_by_two_iterations_stay_a_loop(scale_sliding_window, 0)
+    test_ranges_written_by_two_iterations_stay_a_loop(write_sliding_window, 0)
+    test_ranges_written_by_two_iterations_stay_a_loop(write_tail, 0)
+    test_ranges_written_by_two_iterations_stay_a_loop(write_tiles, 1)
+    test_ranges_written_by_two_iterations_stay_a_loop(write_clamped_tiles, 1)
