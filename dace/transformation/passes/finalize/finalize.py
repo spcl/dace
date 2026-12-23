@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Post-canonicalization target finalization for performance: the fast library implementation per node (expanded
 once, at codegen) and the storage of transients. ``canonicalize(s); finalize_for_target(s)`` is the counterpart to
 ``auto_optimize(s)``.
@@ -28,6 +29,7 @@ from dace.libraries.standard.nodes.symmetrize import Symmetrize
 from dace.sdfg import infer_types, nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, SDFGState
+from dace.sdfg.symbol_repo import bound_names
 from dace.subsets import as_range
 from dace.transformation import helpers as xfh
 from dace.transformation.auto.auto_optimize import (
@@ -380,7 +382,11 @@ def select_implementation(
         and not libnode_is_device_code(node, state, sdfg)
     ):
         fast = next(
-            (impl for impl in gpu_priority if impl in impls and impls[impl].unsupported(node, state, sdfg) is None),
+            (
+                impl
+                for impl in gpu_priority
+                if impl in impls and impls[impl].unsupported(node, state, state.sdfg) is None
+            ),
             None,
         )
         if fast is not None:
@@ -549,14 +555,33 @@ def iteration_scope(state: SDFGState, node: nodes.Node) -> nodes.EntryNode | Non
     return outer
 
 
+def one_buffer_serves(state: SDFGState, node: nodes.AccessNode) -> bool:
+    """Whether the maps of ``state`` around ``node``, at least one, all run their iterations in turn and none of them
+    binds a symbol the size of its array names: one buffer allocated outside them then serves every iteration."""
+    entry = state.entry_node(node)
+    if entry is None:
+        return False
+    sizes = {str(free) for free in symbolic.pystr_to_symbolic(node.desc(state.sdfg).total_size).free_symbols}
+    while entry is not None:
+        if not isinstance(entry, nodes.MapEntry) or entry.map.schedule != dtypes.ScheduleType.Sequential:
+            return False
+        if sizes & bound_names(entry):
+            return False
+        entry = state.entry_node(entry)
+    return True
+
+
 def force_map_scoped_registers(sdfg: SDFG, in_map: bool = False) -> int:
-    """Pin every transient array allocated inside a map body to ``StorageType.Register(force=True)``: it lives for one iteration, and unforced, codegen moves a symbolically sized one to the heap."""
+    """Pin every transient array allocated inside a map body to ``StorageType.Register(force=True)``: it lives for one iteration, and unforced, codegen moves a symbolically sized one to the heap. An array placed on the heap (the problem-sized copy ``LoopToMap`` makes per iteration) stays there under maps whose iterations run in turn, allocated once around them."""
     homes: dict[str, set[tuple[SDFGState, nodes.EntryNode | None]]] = {}
+    reused: dict[str, bool] = {}
     pinned = 0
     for state in sdfg.states():
         for node in state.nodes():
             if isinstance(node, nodes.AccessNode):
                 homes.setdefault(node.data, set()).add((state, iteration_scope(state, node)))
+                if sdfg.arrays[node.data].storage == dtypes.StorageType.CPU_Heap:
+                    reused[node.data] = reused.get(node.data, True) and one_buffer_serves(state, node)
             elif isinstance(node, nodes.NestedSDFG):
                 pinned += force_map_scoped_registers(node.sdfg, in_map or iteration_scope(state, node) is not None)
     for name, desc in sdfg.arrays.items():
@@ -572,6 +597,9 @@ def force_map_scoped_registers(sdfg: SDFG, in_map: bool = False) -> int:
         ):
             continue
         scopes = homes.get(name, set())
+        if type(desc) is dt.Array and len(scopes) == 1 and reused.get(name, False):
+            desc.lifetime = dtypes.AllocationLifetime.State
+            continue
         if in_map or (len(scopes) == 1 and next(iter(scopes))[1] is not None):
             desc.storage = dtypes.StorageType.Register(force=True)
             pinned += 1

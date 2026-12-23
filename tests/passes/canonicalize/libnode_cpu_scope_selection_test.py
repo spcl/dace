@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """On the CPU a library node a parallel region encloses takes its single-core lowering; at top level, the library."""
 
 import numpy as np
@@ -7,6 +8,7 @@ import pytest
 import dace
 from dace import dtypes
 from dace.libraries.linalg import TensorTranspose
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.transformation.passes.finalize.finalize import (
     SilentPureLowering,
     canonicalize_set_fast_implementations,
@@ -88,7 +90,31 @@ def test_choose_fast_implementation_answers_without_changing_the_program():
         assert node.implementation == expected
 
 
+def test_a_reduction_of_a_nested_sdfg_reads_the_descriptors_of_its_own_sdfg():
+    """The reduction's operands have names only the nested SDFG knows."""
+    inner = dace.SDFG("reduction_body")
+    inner.add_array("values", [1 << 24], dace.float64)
+    inner.add_array("total", [1], dace.float64)
+    state = inner.add_state()
+    node = Reduce("sum", wcr="lambda a, b: a + b", axes=None, identity=0.0)
+    node.schedule = dtypes.ScheduleType.CPU_Multicore
+    state.add_node(node)
+    state.add_edge(state.add_read("values"), None, node, "_in", inner.make_array_memlet("values"))
+    state.add_edge(node, "_out", state.add_write("total"), None, dace.Memlet("total[0]"))
+    sdfg = dace.SDFG("nested_reduction")
+    sdfg.add_array("A", [1 << 24], dace.float64)
+    sdfg.add_array("s", [1], dace.float64)
+    outer = sdfg.add_state()
+    nest = outer.add_nested_sdfg(inner, ["values"], ["total"])
+    outer.add_edge(outer.add_read("A"), None, nest, "values", sdfg.make_array_memlet("A"))
+    outer.add_edge(nest, "total", outer.add_write("s"), None, dace.Memlet("s[0]"))
+    sdfg.validate()
+    canonicalize_set_fast_implementations(sdfg, dtypes.DeviceType.CPU)
+    assert node.implementation == "CPU"
+
+
 if __name__ == "__main__":
+    test_a_reduction_of_a_nested_sdfg_reads_the_descriptors_of_its_own_sdfg()
     test_a_transpose_inside_a_parallel_map_takes_the_in_thread_loop()
     test_a_top_level_transpose_calls_dace_ttranspose()
     test_a_top_level_transpose_left_pure_is_refused()

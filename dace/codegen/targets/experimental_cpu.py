@@ -3640,6 +3640,10 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             path = state.memlet_path(iedge)
             if not path or not isinstance(path[0].src, nodes.Tasklet):
                 continue
+            # The tasklet finds the register by the subset it writes: ``c[k]`` from a map over ``k`` of one iteration
+            # is the element ``c[0]`` here, and would go to memory, which the register then overwrites
+            if str(path[0].data.subset) != str(iedge.data.subset):
+                continue
             key = (iedge.data.data, str(iedge.data.subset))
             if key in seen:
                 continue

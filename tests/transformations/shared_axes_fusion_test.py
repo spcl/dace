@@ -1,8 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fusion across maps of different dimensionality: the mirrored FuseMapsAtSharedAxes split, a partial reduction whose
 producer writes other data, and the parameter rename of a vertical fusion next to an inner map."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace.sdfg import nodes
@@ -191,7 +193,39 @@ def test_lower_dim_producer_fuses_past_an_output_that_only_orders_the_consumer()
     assert np.allclose(out[:, 0], a) and np.allclose(out[:, 1:], 2 * a[:, None] * b[:, 1:])
 
 
+# Reproducer: max_filter's threads all rewrote one array of reversed indices in every block, at twice the time
+@pytest.mark.parametrize("kept", [False, True])
+def test_a_table_is_recomputed_per_iteration_only_when_no_other_code_reads_it(kept: bool):
+    """``t[k] = 3 - k`` moves into the map over ``i`` that reads all of it, unless ``out2`` needs ``t`` as well."""
+    sdfg = dace.SDFG(f"table_per_iteration_{kept}")
+    sdfg.add_array("a", [N], dace.float64)
+    sdfg.add_array("out", [N], dace.float64)
+    sdfg.add_array("out2", [3], dace.float64)
+    sdfg.add_transient("t", [3], dace.float64)
+    st = sdfg.add_state()
+    table = st.add_access("t")
+    st.add_mapped_tasklet(
+        "table", {"k": "0:3"}, {}, "__t = 3 - k", {"__t": dace.Memlet("t[k]")}, external_edges=True,
+        output_nodes={"t": table},
+    )  # fmt: skip
+    st.add_mapped_tasklet(
+        "cons", {"i": f"0:{N}"}, {"__t": dace.Memlet("t[0:3]"), "__a": dace.Memlet("a[i]")},
+        "__o = __a * __t[0] + __t[2]", {"__o": dace.Memlet("out[i]")}, external_edges=True, input_nodes={"t": table},
+    )  # fmt: skip
+    if kept:
+        st.add_nedge(table, st.add_write("out2"), dace.Memlet("t[0:3]"))
+
+    assert (FuseScopes().apply_pass(sdfg, {}) or 0) == (0 if kept else 1)
+    assert len(top_level_maps(sdfg)) == (2 if kept else 1)
+    sdfg.validate()
+    a, out, out2 = np.arange(N, dtype=np.float64), np.zeros(N), np.zeros(3)
+    sdfg(a=a, out=out, out2=out2)
+    assert np.array_equal(out, 3 * a + 1)
+
+
 if __name__ == "__main__":
+    test_a_table_is_recomputed_per_iteration_only_when_no_other_code_reads_it(False)
+    test_a_table_is_recomputed_per_iteration_only_when_no_other_code_reads_it(True)
     test_vertical_fusion_rename_is_not_captured_by_inner_map()
     test_lower_dim_producer_fuses_into_consumer_outer_axes()
     test_lower_dim_producer_keeps_consumer_loop_order()

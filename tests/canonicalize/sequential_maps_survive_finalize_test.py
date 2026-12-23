@@ -1,11 +1,15 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """What ``canonicalize`` + ``finalize_for_target`` leaves behind on ``ext_war_unit``.
 
 ``ext_war_unit`` (``a[i] = a[i+1] + b[i]``) carries a genuine distance-1 write-after-read
 anti-dependence. ``chunk_anti_dependence.py`` (cpu_specialization) resolves it by running
 chunks in parallel and each chunk's interior in order; the two Sequential MAPS left over are
 its single-iteration seam/prologue points -- there is no loop to extract from a domain of one.
+A chunk's seam point runs behind its interior in the same parallel map: it touches that chunk and the seam buffer only.
 """
+
+import ctypes
 
 import numpy as np
 import pytest
@@ -63,7 +67,7 @@ def test_ext_war_unit_sequential_seams_and_multi_chunk_values():
     seq_maps = maps_with_schedule(sdfg, ScheduleType.Sequential)
     par_maps = maps_with_schedule(sdfg, ScheduleType.CPU_Multicore)
     assert len(seq_maps) == 2, f"expected exactly 2 boundary seam maps, got {len(seq_maps)}"
-    assert len(par_maps) == 2, f"expected exactly 2 chunk-parallel maps, got {len(par_maps)}"
+    assert len(par_maps) == 1, f"interior and seam point of a chunk share one parallel map, got {len(par_maps)}"
 
     for map_entry, _state in seq_maps:
         size = map_entry.map.range.num_elements()
@@ -77,13 +81,24 @@ def test_ext_war_unit_sequential_seams_and_multi_chunk_values():
         "exactly one seam map must be nested inside the chunk-parallel map"
     )
 
-    n = 4096 * 3 + 137
     rng = np.random.default_rng(10)
-    a, b = rng.random(n), rng.random(n)
-    expected = reference_ext_war_unit(a, b)
-    got = a.copy()
-    sdfg.compile()(a=got, b=b.copy(), LEN_1D=n)
-    assert np.allclose(got, expected), "the WAR chunk/seam rewrite must reproduce in-order semantics"
+    program = sdfg.compile()
+    runtime = ctypes.CDLL("libgomp.so.1")
+    before = runtime.omp_get_max_threads()
+    try:
+        # The team size is the number of chunks
+        for threads in (1, 2, 4, 7):
+            runtime.omp_set_num_threads(threads)
+            for n in (2, 5, 4096 * 3 + 137):
+                a, b = rng.random(n), rng.random(n)
+                expected = reference_ext_war_unit(a, b)
+                got = a.copy()
+                program(a=got, b=b.copy(), LEN_1D=n)
+                assert np.array_equal(got, expected), (
+                    f"the WAR chunk/seam rewrite must reproduce in-order semantics ({threads} chunks, LEN_1D={n})"
+                )
+    finally:
+        runtime.omp_set_num_threads(before)
 
 
 if __name__ == "__main__":

@@ -41,6 +41,7 @@ from dace.libraries.standard.nodes.state_scan import (
     StateScan,
     StateScanKind,
     declare_thread_count,
+    never_pays_on_team,
     pays_on_team,
 )
 from dace.memlet import Memlet
@@ -3181,17 +3182,19 @@ class LiftScans(ppl.Pass):
             made = scan_node(loop) if not loop.pinned_by else None
             if made is None:
                 continue
-            self.lift_finite_scan(loop, *made)
-            lifted += 1
+            lifted += self.lift_finite_scan(loop, *made)
         return lifted
 
-    def lift_finite_scan(self, loop: LoopRegion, node: StateScan, found: StepSlice) -> None:
-        """Replace ``loop``'s carried state by ``node``; on a CPU only for a team the scan pays on, the loop otherwise."""
+    def lift_finite_scan(self, loop: LoopRegion, node: StateScan, found: StepSlice) -> bool:
+        """Replace ``loop``'s carried state by ``node``; on a CPU only for a team the scan pays on, the loop otherwise.
+        Returns whether it did: a loop no team gains on stays as it is."""
         if self.target == "gpu":
             lift_state_scan(loop, node, found, self.target)
-            return
+            return True
         node.begin = loop_analysis.get_init_assignment(loop)
         node.end = loop_analysis.get_loop_end(loop) + 1
+        if never_pays_on_team(node, SymbolResolver().facts_at(loop)):
+            return False
         redone = any(name not in found.values for name, _ in definitions(loop))
         declare_thread_count(loop.sdfg)
         guard = pays_on_team(node, redone)
@@ -3207,6 +3210,7 @@ class LiftScans(ppl.Pass):
             loop.sdfg,
             labels=(TEAM_SCAN.format(guard=guard), TEAM_FALLBACK.format(guard=guard)),
         )
+        return True
 
     def lift_general_scans(self, sdfg: SDFG) -> int:
         """Lift every matched array-carried, affine and multi-slot scan candidate into Scan nodes; returns how many."""
