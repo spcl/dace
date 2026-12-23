@@ -294,6 +294,46 @@ def test_ordering_edges_of_the_transient_move_to_the_map_and_the_target():
     assert np.array_equal(a, 2 * np.arange(4.0)) and d_val[0] == 3.0 and c[1] == 7.0
 
 
+def test_copy_back_from_access_node_preserves_other_subset():
+    """# Reproducer (stockham_fft): ``rewrite_copy_back`` dropped ``other_subset`` when the map wrote into the
+    transient directly from an ``AccessNode`` (e.g. a local transient or ``View``), breaking validation when
+    source and target ranks differ and losing the source element offset."""
+    sdfg = dace.SDFG("copy_back_access_other_subset")
+    sdfg.add_array("A", [2, 4], dace.float64)
+    sdfg.add_array("B", [4, 2], dace.float64)
+    sdfg.add_transient("t", [4], dace.float64)
+    sdfg.add_transient("loc", [2], dace.float64)
+
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", {"i": "0:4"})
+    b = state.add_read("B")
+    tlet = state.add_tasklet("comp", {"x0", "x1"}, {"y0", "y1"}, "y0 = x0 + 1.0; y1 = x1 + 2.0")
+    loc = state.add_access("loc")
+    t = state.add_access("t")
+    a = state.add_write("A")
+    state.add_memlet_path(b, entry, tlet, dst_conn="x0", memlet=dace.Memlet("B[i, 0]"))
+    state.add_memlet_path(b, entry, tlet, dst_conn="x1", memlet=dace.Memlet("B[i, 1]"))
+    state.add_edge(tlet, "y0", loc, None, dace.Memlet("loc[0]"))
+    state.add_edge(tlet, "y1", loc, None, dace.Memlet("loc[1]"))
+    exit_.add_in_connector("IN_t")
+    exit_.add_out_connector("OUT_t")
+    state.add_edge(exit_, "OUT_t", t, None, dace.Memlet("t[0:4]"))
+    state.add_edge(loc, None, exit_, "IN_t", dace.Memlet(data="t", subset="i", other_subset="1"))
+    state.add_nedge(t, a, dace.Memlet("t[0:4] -> [1, 0:4]"))
+    sdfg.validate()
+
+    assert ForwardValues().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert "t" not in sdfg.arrays
+
+    A = np.zeros((2, 4))
+    B = np.arange(8.0).reshape(4, 2)
+    sdfg(A=A, B=B)
+    expected = np.zeros((2, 4))
+    expected[1] = B[:, 1] + 2.0
+    assert np.array_equal(A, expected)
+
+
 if __name__ == "__main__":
     test_a_slice_update_writes_its_target_in_place()
     test_a_read_of_the_neighbouring_element_keeps_the_copy_back()
