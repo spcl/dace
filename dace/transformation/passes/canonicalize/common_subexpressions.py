@@ -7,6 +7,7 @@ import copy
 from typing import Any
 
 from dace import SDFG, Memlet, data, dtypes, graphlib, properties, symbolic
+from dace.frontend.python import astutils
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
@@ -41,6 +42,14 @@ def scalar_result(state: SDFGState, tasklet: nodes.Tasklet) -> nodes.AccessNode 
     return node
 
 
+def code_of_value(tasklet: nodes.Tasklet, connector: str) -> str:
+    """The code of ``tasklet``, in Python with its output ``connector`` under one name for every tasklet."""
+    if tasklet.language != dtypes.Language.Python:
+        return tasklet.code.as_string
+    named = astutils.ASTFindReplace({connector: ast.Name(id="<value>")})
+    return "\n".join(astutils.unparse(named.visit(astutils.copy_tree(line))) for line in tasklet.code.code)
+
+
 def computation_key(state: SDFGState, tasklet: nodes.Tasklet, written: set[str]) -> tuple | None:
     """What identifies the value ``tasklet`` computes: its code and its inputs; ``None`` if an input does not come straight from an access node.
 
@@ -54,8 +63,15 @@ def computation_key(state: SDFGState, tasklet: nodes.Tasklet, written: set[str])
             return None
         source = edge.src if edge.src.data in written else edge.src.data
         inputs.append((edge.dst_conn, source, str(edge.data.subset), str(edge.data.other_subset)))
-    desc = state.sdfg.arrays[state.out_edges(tasklet)[0].dst.data]
-    return (tasklet.language, tasklet.code.as_string, tuple(sorted(inputs)), desc.dtype, type(desc).__name__)
+    result = state.out_edges(tasklet)[0]
+    desc = state.sdfg.arrays[result.dst.data]
+    return (
+        tasklet.language,
+        code_of_value(tasklet, result.src_conn),
+        tuple(sorted(inputs)),
+        desc.dtype,
+        type(desc).__name__,
+    )
 
 
 def redirect_readers(state: SDFGState, old: nodes.AccessNode, new: nodes.AccessNode) -> None:

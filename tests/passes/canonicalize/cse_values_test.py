@@ -15,8 +15,10 @@ from dace.transformation.passes.canonicalize.common_subexpressions import Elimin
 N = dace.symbol("N")
 
 
-def test_duplicate_invariant_scalars_merge() -> None:
-    """Two transient scalars computed alike from one unwritten input are one; their readers read the first."""
+@pytest.mark.parametrize("connectors", [("out", "out"), ("out_s0", "out_s1")])
+def test_duplicate_invariant_scalars_merge(connectors) -> None:
+    """Two transient scalars computed alike from one unwritten input are one; their readers read the first. The name of
+    the connector a value leaves through does not count (CloudSC's ``_out_if_cond_349`` and ``_out_if_cond_357``)."""
     sdfg = dace.SDFG("duplicate_scalars")
     sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("a", [N], dace.float64)
@@ -24,12 +26,12 @@ def test_duplicate_invariant_scalars_merge() -> None:
     sdfg.add_scalar("k", dace.float64)
     state = sdfg.add_state()
     b = state.add_write("b")
-    for name, rng in (("s0", "0:M"), ("s1", "M:N")):
+    for name, rng, out in zip(("s0", "s1"), ("0:M", "M:N"), connectors):
         sdfg.add_scalar(name, dace.float64, transient=True)
-        negate = state.add_tasklet(f"neg_{name}", {"inp"}, {"out"}, "out = -inp")
+        negate = state.add_tasklet(f"neg_{name}", {"inp"}, {out}, f"{out} = -inp")
         state.add_edge(state.add_read("k"), None, negate, "inp", dace.Memlet("k[0]"))
         value = state.add_access(name)
-        state.add_edge(negate, "out", value, None, dace.Memlet(f"{name}[0]"))
+        state.add_edge(negate, out, value, None, dace.Memlet(f"{name}[0]"))
         state.add_mapped_tasklet(
             f"scale_{name}",
             {"i": rng},
