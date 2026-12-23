@@ -918,9 +918,9 @@ required:
                 description: >
                     Determines how the new Python frontend represents calls to other DaCe programs. If True, the body of
                     the called program becomes a function call region in the SDFG of the caller, and uses the containers
-                    of the caller directly. If False, each call becomes a nested SDFG with its own containers, unless
-                    the program returns several values. Simplification inlines both forms. Programs that were created
-                    with ``inline=False`` always become nested SDFGs.
+                    of the caller directly. If False, each call becomes a nested SDFG with its own containers.
+                    Simplification inlines both forms. Programs that were created with ``inline=False`` always become
+                    nested SDFGs.
 
             conservative_callbacks:
                 type: bool

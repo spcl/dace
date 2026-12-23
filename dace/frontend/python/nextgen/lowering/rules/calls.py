@@ -103,7 +103,7 @@ def lower_nested_call(
     can_inline = isinstance(callee, DaceProgram) and getattr(callee, "inline", True)
     if not can_inline or not Config.get_bool("frontend", "function_call_regions"):
         sdfg = callee if isinstance(callee, SDFG) else _convertible_to_sdfg(callee, call, state)
-        if can_inline and (sdfg is None or sum(name.startswith("__return") for name in sdfg.arrays) > 1):
+        if can_inline and sdfg is None:
             return _inline_nested_call(target, call, callee, statement, state)
         if sdfg is None:
             fallback.fallback_to_callback(
@@ -968,13 +968,8 @@ def _lower_sdfg_call(
     target: ast.expr | None, call: ast.Call, sdfg: Any, statement: ast.stmt, state: LoweringState, callee: Any = None
 ) -> None:
     """
-    Emits an :class:`SDFGCallNode`, which does not inspect the SDFG. Its return container is registered with the caller.
+    Emits an :class:`SDFGCallNode`, which does not inspect the SDFG. Its return containers are registered with the caller.
     """
-
-    def reject_result_binding() -> None:
-        reason = "unsupported result binding for an SDFG call"
-        fallback.fallback_to_callback(statement, state, reason, category="inline-fallback:result-binding")
-
     arguments: dict[str, str] = {}
     argument_names, constant_names = _sdfg_positional_parameters(callee, sdfg)
     for name, argument in zip(argument_names, call.args):
@@ -984,32 +979,20 @@ def _lower_sdfg_call(
     for keyword in call.keywords:
         if keyword.arg is not None and keyword.arg not in constant_names:
             arguments[keyword.arg] = _sdfg_call_argument(keyword.arg, keyword.value, sdfg, statement, state)
+    # Global arrays of the callee, which can have another name in this program
+    closure = callee.__sdfg_closure__() if hasattr(callee, "__sdfg_closure__") else {}
+    for name, array in closure.items():
+        descriptor = sdfg.arrays.get(name)
+        if name not in arguments and descriptor is not None and not descriptor.transient:
+            descriptor = copy.deepcopy(descriptor)
+            arguments[name] = state.context.register_closure_array(name, name, descriptor, id(array))
 
+    # Results that the caller ignores need a container as well
     return_targets: list[str] = []
-    copied_result: tuple[DataAccess, DataAccess] | None = None
-    if target is not None:
-        return_descriptors = {
-            name: descriptor for name, descriptor in sdfg.arrays.items() if name.startswith("__return")
-        }
-        if len(return_descriptors) != 1:
-            reject_result_binding()
-            return
-        descriptor = copy.deepcopy(next(iter(return_descriptors.values())))
-        if isinstance(target, ast.Name):
-            container = state.context.add_container(target.id, descriptor)
-            state.context.bind(target.id, container)
-        elif isinstance(target, ast.Subscript):
-            # ``B[:] = sdfg(...)`` copies the return container of the SDFG to the subset
-            target_access = resolve_access(target, state)
-            if target_access is None:
-                reject_result_binding()
-                return
-            container = state.context.add_container(f"__{sdfg.name}_result", descriptor)
-            copied_result = target_access, DataAccess.whole(container, descriptor)
-        else:
-            reject_result_binding()
-            return
-        return_targets.append(container)
+    returned = [name for name, each in sdfg.arrays.items() if name.startswith("__return") and not each.transient]
+    for name in sorted(returned, key=lambda name: (len(name), name)):  # ``__return_10`` follows ``__return_9``
+        hint = target.id if isinstance(target, ast.Name) and len(returned) == 1 else f"__{sdfg.name}_result"
+        return_targets.append(state.context.add_container(hint, copy.deepcopy(sdfg.arrays[name])))
 
     state.emitter.emit(
         tn.SDFGCallNode(
@@ -1018,5 +1001,4 @@ def _lower_sdfg_call(
             return_targets=return_targets,
         )
     )
-    if copied_result is not None:
-        elementwise.emit_copy(*copied_result, statement, state)
+    _bind_call_results(target, return_targets, statement, state)

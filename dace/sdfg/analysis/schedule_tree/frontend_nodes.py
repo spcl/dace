@@ -83,9 +83,12 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
             _bind_descriptor_symbols(inner.arrays[parameter], containers[container], symbol_mapping)
         symbol_mapping.update(explicit)
 
-        returns = sorted(name for name in inner.arrays if name.startswith("__return"))
+        returned = [name for name, each in inner.arrays.items() if name.startswith("__return") and not each.transient]
+        returns = sorted(returned, key=lambda name: (len(name), name))  # ``__return_10`` follows ``__return_9``
         if len(returns) < len(node.return_targets):
             raise NotImplementedError("SDFG call with more return targets than return containers in the callee.")
+        for name in returns[len(node.return_targets) :]:
+            inner.arrays[name].transient = True  # The call ignores the value
 
         # An argument that is neither read nor written is connected as an input, to keep its connector
         reads, writes = inner.read_and_write_sets()

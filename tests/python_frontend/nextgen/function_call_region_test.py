@@ -56,8 +56,7 @@ def test_representation_of_calls(use_regions, simplify):
         dace.config.set_temporary("frontend", "function_call_regions", value=use_regions),
         dace.config.set_temporary("optimizer", "automatic_simplification", value=simplify),
     ):
-        # A program with several return values always becomes a region
-        assert _count(program.to_sdfg(a, simplify=False)) == ((4, 0) if use_regions else (1, 3))
+        assert _count(program.to_sdfg(a, simplify=False)) == ((4, 0) if use_regions else (0, 4))
         assert not program.to_sdfg(a, simplify=False).callback_mapping
         assert np.allclose(program(a), _python_result(a))
 
@@ -84,8 +83,90 @@ def test_program_without_inlining():
     assert np.allclose(sdfg(a=a), a * 3 + 1)
 
 
+@dace.program(inline=False)
+def several_results(x, y):
+    y[:] = y + x * 3
+    return x + 1, x * 2
+
+
+@pytest.mark.parametrize("simplify", [False, True])
+def test_results_of_nested_sdfg(simplify):
+    """The caller can ignore the results, or use some of them."""
+
+    @dace.program
+    def uses_results(a):
+        total = np.zeros_like(a)
+        several_results(a, total)
+        first, second = several_results(a, total)
+        results = several_results(first, total)
+        return total + second * results[1]
+
+    a = np.arange(4.0)
+    with dace.config.set_temporary("optimizer", "automatic_simplification", value=simplify):
+        sdfg = uses_results.to_sdfg(a)
+        sdfg.validate()
+        assert not sdfg.callback_mapping
+        assert np.allclose(uses_results(a), a * 6 + (a + 1) * 3 + a * 2 * (a + 1) * 2)
+
+
+class Inner:
+    def __init__(self, weights: np.ndarray):
+        self.weights = weights
+
+    @dace.method
+    def run(self, x, y):
+        y[:] = x * self.weights
+
+
+class SDFGObject:
+    """An object that creates an SDFG and has global arrays, such as the programs of other frameworks."""
+
+    def __init__(self, program: dace.frontend.python.parser.DaceProgram):
+        self.program = program
+
+    def __sdfg__(self, *args, **kwargs) -> dace.SDFG:
+        return self.program.to_sdfg(*args, simplify=False, save=False, **kwargs)
+
+    def __sdfg_closure__(self, reevaluate: dict[str, str] | None = None) -> dict[str, np.ndarray]:
+        return self.program.__sdfg_closure__(reevaluate)
+
+    def __sdfg_signature__(self) -> tuple[list[str], list[str]]:
+        return self.program.__sdfg_signature__()
+
+    def closure_resolver(self, *args, **kwargs):
+        return self.program.closure_resolver(*args, **kwargs)
+
+
+class Outer:
+    def __init__(self, area: np.ndarray, other: np.ndarray):
+        self.area = area
+        self.first, self.second = SDFGObject(Inner(area).run), SDFGObject(Inner(other).run)
+
+    @dace.method
+    def run(self, a, b):
+        a[:] = a + self.area
+        self.first(a, b)
+        a[:] = b
+        self.second(a, b)
+
+
+@pytest.mark.parametrize("simplify", [False, True])
+def test_global_arrays_of_objects(simplify):
+    """The caller uses an array with another name than the called object, whose arrays all have the same name."""
+    area, other = np.arange(4.0) + 1, np.arange(4.0) + 10
+    a, b = np.ones(4), np.zeros(4)
+    with dace.config.set_temporary("optimizer", "automatic_simplification", value=simplify):
+        Outer(area, other).run(a, b)
+    assert np.allclose(a, (1 + area) * area)
+    assert np.allclose(b, (1 + area) * area * other)
+
+
 if __name__ == "__main__":
     for use_regions in (False, True):
         for simplify in (False, True):
             test_representation_of_calls(use_regions, simplify)
     test_program_without_inlining()
+    test_results_of_nested_sdfg(False)
+    test_results_of_nested_sdfg(True)
+    test_global_arrays_of_objects(False)
+    test_global_arrays_of_objects(True)
