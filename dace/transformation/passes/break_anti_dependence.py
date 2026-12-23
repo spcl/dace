@@ -175,6 +175,8 @@ class BreakAntiDependence(ppl.Pass):
         self._facts_memo: dict = {}
         #: What z3 may assume in a loop's queries, per loop, for one pass run.
         self._solver_facts: dict = {}
+        #: Shared by the loops asked until one is rewritten; ``None`` while a loop is
+        self._symbols: SymbolResolver | None = None
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -909,7 +911,8 @@ class BreakAntiDependence(ppl.Pass):
         key = loop if loop is not None else sdfg
         if key not in memo:
             if loop is not None:
-                memo[key] = SymbolResolver().facts_at(loop)
+                symbols = SymbolResolver() if self._symbols is None else self._symbols
+                memo[key] = symbols.facts_at(loop)
             else:
                 memo[key] = sdfg.facts() if sdfg is not None else symbolic.Facts.none()
         return memo[key]
@@ -918,6 +921,7 @@ class BreakAntiDependence(ppl.Pass):
         """Snapshot-rename or forward-break read-ahead dependent loops; returns array count or ``None``."""
         self._facts_memo = {}
         self._solver_facts = {}
+        self._symbols = None
         if self.forward_reads:
             applied = 0
             for loop in self._loops(sdfg):
@@ -933,6 +937,8 @@ class BreakAntiDependence(ppl.Pass):
             if not self._safe_stride(loop, sdfg):
                 continue
             self._unproven_offsets = []
+            if self._symbols is None:
+                self._symbols = SymbolResolver()
             renames = list(self._renamable_arrays(loop, sdfg))
             if not renames and not self._unproven_offsets:
                 continue
@@ -944,10 +950,12 @@ class BreakAntiDependence(ppl.Pass):
                 if not symbolic.provably_le(self.least_offset(loop, name), g, facts)
             ]
             unproven = list(dict.fromkeys(unproven + self._unproven_offsets))
+            self._symbols = None
             if not unproven:
                 renamed += self.rename_loop(loop, sdfg, renames) if renames else 0
                 continue
             renamed += self.version_on_offset_sign(loop, sdfg, unproven)
+        self._symbols = None
         return renamed or None
 
     @staticmethod

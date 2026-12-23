@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import ast
 import itertools
@@ -287,7 +288,8 @@ def scope_bound_names(state: SDFGState) -> set[str]:
 def reads_data(value, owner: SDFG, data_bound: set[str] = frozenset()) -> bool:
     """``value`` names a data container of ``owner``, or one of its ``data_bound`` symbols."""
     names = free_symbol_names(value)
-    return bool(names & owner.arrays.keys() or names & data_bound)
+    arrays = owner.arrays
+    return any(name in arrays or name in data_bound for name in names)
 
 
 def consistent_bindings(sd: SDFG | ControlFlowRegion) -> dict[str, str | None]:
