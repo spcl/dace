@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``np.sign`` reaches the tile pipeline as a unop, and every op without an ISA character survives.
 
 CloudSC's ``__out = sign_numpy_2(__in1)`` had no entry in ``SUPPORTED_UNOPS``, so the converter
@@ -18,7 +19,7 @@ import dace
 from dace import nodes
 from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.libraries.tileops.nodes.tile_unop import TileUnop
-from dace.libraries.tileops.ops import UNARY_ISA_CODES, UNARY_OPS
+from dace.libraries.tileops.ops import UNARY_OPS
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import SUPPORTED_UNOPS
@@ -37,7 +38,7 @@ def test_every_lowered_unop_has_a_cpp_rendering():
 
 def test_ops_without_an_isa_character_fall_back_rather_than_raise():
     """The ISA table is a SUBSET of what the converter lowers, and the gap must be a fallback."""
-    no_char = sorted(set(UNARY_OPS) - set(UNARY_ISA_CODES))
+    no_char = sorted(op for op, spec in UNARY_OPS.items() if spec.isa_code is None)
     assert no_char, "the fixture is vacuous -- every op now has an ISA character"
     # The op the fallback exists for; the others (tan, asin, ...) ride the same path.
     assert "sign_numpy_2" in no_char

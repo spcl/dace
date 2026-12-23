@@ -22,7 +22,7 @@ import sympy
 
 from dace import SDFG, Memlet, data, dtypes, symbolic
 from dace.sdfg import nodes
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import LoopRegion, is_read
 from dace.symbolic_facts import DistinctGroup, FactKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import names_in
@@ -178,10 +178,13 @@ class NarrowIndexArrays(ppl.Pass):
                 continue
             # Each read: the graph it is in and the names its subscript reads
             reads = [
-                (st.parent_graph, {str(f) for e in st.out_edges(n) for f in e.data.subset.free_symbols})
+                (
+                    st.parent_graph,
+                    {str(f) for e in st.out_edges(n) if not e.data.is_empty() for f in e.data.subset.free_symbols},
+                )
                 for st in sdfg.states()
                 for n in st.data_nodes()
-                if n.data == name and st.out_degree(n)
+                if n.data == name and is_read(st, n)
             ]
             reads += [
                 (region, set(e.data.free_symbols) - {name})

@@ -58,7 +58,7 @@ from dace.sdfg import infer_types
 from dace.sdfg.nodes import LibraryNode
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.sdfg import scope_bound_names
-from dace.sdfg.state import ControlFlowRegion
+from dace.sdfg.state import ControlFlowRegion, is_read, is_written
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.auto.auto_optimize import set_fast_implementations
@@ -622,8 +622,7 @@ def _promote_read_output_connectors_to_inout(sdfg: dace.SDFG) -> int:
             if oc in node.in_connectors:
                 continue
             read_internally = any(
-                isinstance(n, dace.nodes.AccessNode) and n.data == oc and istate.out_degree(n) > 0
-                for n in istate.nodes()
+                isinstance(n, dace.nodes.AccessNode) and n.data == oc and is_read(istate, n) for n in istate.nodes()
             )
             if not read_internally:
                 continue
@@ -745,7 +744,7 @@ def rewrites_inout_through_one_access_node(nsdfg: dace.nodes.NestedSDFG) -> bool
     """Whether an inout connector of ``nsdfg`` is read and written through one inner access node."""
     inout = OrderedSet(nsdfg.in_connectors) & OrderedSet(nsdfg.out_connectors)
     return any(
-        node.data in inout and state.in_degree(node) > 0 and state.out_degree(node) > 0
+        node.data in inout and is_written(state, node) and is_read(state, node)
         for state in nsdfg.sdfg.states()
         for node in state.data_nodes()
     )
