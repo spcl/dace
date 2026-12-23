@@ -11,6 +11,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.canonicalize.common_subexpressions import EliminateCommonSubexpressions
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
 
@@ -52,9 +53,9 @@ def test_duplicate_invariant_scalars_merge(connectors) -> None:
     np.testing.assert_allclose(b_out, -1.5 * a)
 
 
-def test_guards_computed_twice_keep_a_block_scratch_private() -> None:
-    """A block scratch written under one guard and read under its twin, computed alike, is private to the block."""
-    sdfg = dace.SDFG("twin_guards")
+def twin_guards(name: str) -> dace.SDFG:
+    """``for ibl: if write_guard: work[:] = a[:, ibl]; if read_guard: b[:, ibl] = work[:]``, both guards computed alike."""
+    sdfg = dace.SDFG(name)
     sdfg.add_array("fall", [1], dace.float64)
     sdfg.add_array("a", [N, N], dace.float64)
     sdfg.add_array("b", [N, N], dace.float64)
@@ -91,10 +92,20 @@ def test_guards_computed_twice_keep_a_block_scratch_private() -> None:
         )
         loop.add_edge(previous, block, dace.InterstateEdge())
         previous = block
+    return sdfg
 
-    assert EliminateCommonSubexpressions(reads=False).apply_pass(sdfg, {}) == 1
-    sdfg.validate()
-    assert sdfg.apply_transformations_repeated(LoopToMap) == 1
+
+@pytest.mark.parametrize("canonical", [False, True])
+def test_guards_computed_twice_keep_a_block_scratch_private(canonical: bool) -> None:
+    """A block scratch written under one guard and read under its twin, computed alike, is private to the block. The
+    canonical form merges the twins before it lifts the last loops."""
+    sdfg = twin_guards(f"twin_guards_{canonical}")
+    if canonical:
+        canonicalize(sdfg)
+    else:
+        assert EliminateCommonSubexpressions(reads=False).apply_pass(sdfg, {}) == 1
+        sdfg.validate()
+        assert sdfg.apply_transformations_repeated(LoopToMap) == 1
     sdfg.validate()
     assert not any(isinstance(region, LoopRegion) for region in sdfg.all_control_flow_regions(recursive=True))
     a = np.random.default_rng(3).random((5, 5))

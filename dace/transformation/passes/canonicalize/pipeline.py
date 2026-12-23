@@ -649,6 +649,8 @@ def derive_parallelism(
     s += [*_inline_single_state(label)]
     s += [(label, EliminateTrivialTasklets())]
     s += [(label, ppl.Pipeline([FuseScopes(perform_map_fusion=False)]))]
+    # Guards computed twice get one name, so a scratch stored under one and loaded under its twin is private.
+    s += [(label, EliminateCommonSubexpressions(reads=False))]
     s += [(label, Parallelize(target=target, hold_sibling_chains=False, wavefront=wavefront))]
     return s
 
@@ -691,8 +693,7 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
 
 def after_fusion_units(lift: bool, target: str) -> list[ppl.Pass]:
     """Lift and tidy what fusion exposed; closes each maximal-fusion round."""
-    units: list[ppl.Pass] = [EliminateCommonSubexpressions(reads=False)]
-    units += [PatternApplyOnceEverywhere([TrivialMapElimination()])]
+    units: list[ppl.Pass] = [PatternApplyOnceEverywhere([TrivialMapElimination()])]
     # Fused map form needed before these matchers fire.
     if lift:
         units += [LiftContractions(after_fusion=target)]
