@@ -455,15 +455,11 @@ def _reshape_subset(
 
 
 def _try_constant_fold(node: ast.expr) -> ast.expr:
-    """Try to evaluate an AST expression to a Python int constant."""
-    try:
-        code = compile(ast.Expression(body=ast.fix_missing_locations(node)), "<fold>", "eval")
-        result = eval(code)
-        if isinstance(result, int):
-            return ast.Constant(value=result)
-    except (NameError, ArithmeticError, TypeError):  # a symbol, or no integer value
-        pass
-    return node
+    """``node`` evaluated to an ``int`` constant, or as it is if it names a symbol or has another value."""
+    if any(isinstance(part, ast.Name) for part in ast.walk(node)):
+        return node
+    result = eval(compile(ast.Expression(body=ast.fix_missing_locations(node)), "<fold>", "eval"))
+    return ast.Constant(value=result) if isinstance(result, int) else node
 
 
 class _ReshapeIndexRewriter(ast.NodeTransformer):

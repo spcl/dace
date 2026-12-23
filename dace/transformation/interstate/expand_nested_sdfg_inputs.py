@@ -31,7 +31,7 @@ from dace.codegen.common import CodeBlock
 from dace.frontend.python import astutils
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
-from dace.properties import Property, make_properties
+from dace.properties import make_properties
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
@@ -578,9 +578,8 @@ def _replace_desc_and_uncollapse_dims(
         edge.data.assignments = new_assignments
 
     # Uncollapse dims in loop-head CodeBlocks: ``loop_condition``, ``update_statement``
-    # (``i = i + 1``, not a pure expr), ``init_statement`` (``i = 0``). Each may be ``None``;
-    # assignment-style statements aren't parseable by :func:`pystr_to_symbolic` -- rewrite when
-    # parseable, else leave (those don't reference connector arrays).
+    # (``i = i + step[0]``), ``init_statement`` (``i = 0``). Each may be ``None``; of an assignment
+    # only the value is an expression.
     def _rewrite_connector_refs(sym):
         """Rewrite ``inner_name`` refs in a codeblock/branch-condition. Subscripted
         (``__tmp[x]``) uncollapses via :func:`_uncollapse_subscript`; bare scalar (``if __tmp``,
@@ -597,8 +596,14 @@ def _replace_desc_and_uncollapse_dims(
     def _rewrite_codeblock(cb):
         if cb is None:
             return cb
-        sym = symbolic.pystr_to_symbolic(cb.as_string)
-        return CodeBlock(symbolic.symstr(_rewrite_connector_refs(sym)))
+        statement = cb.code[0]
+        if not isinstance(statement, ast.Assign):
+            return CodeBlock(symbolic.symstr(_rewrite_connector_refs(symbolic.pystr_to_symbolic(cb.as_string))))
+        value = symbolic.pystr_to_symbolic(astutils.unparse(statement.value))
+        rewritten = _rewrite_connector_refs(value)
+        if rewritten == value:
+            return cb
+        return CodeBlock(f"{astutils.unparse(statement.targets[0])} = {symbolic.symstr(rewritten)}")
 
     for edge in inner_sdfg.all_interstate_edges():
         if not edge.data.is_unconditional():
@@ -741,13 +746,6 @@ class ExpandNestedSDFGInputs(transformation.SingleStateTransformation):
 
     nested_sdfg = transformation.PatternNode(nodes.NestedSDFG)
 
-    top_level_only = Property(
-        dtype=bool,
-        default=False,
-        desc="If True, only apply to top-level NSDFGs, i.e. NSDFGs that are "
-        "not nested inside a Map scope (their enclosing scope entry is None).",
-    )
-
     @classmethod
     def expressions(cls):
         return [sdutil.node_path_graph(cls.nested_sdfg)]
@@ -759,9 +757,6 @@ class ExpandNestedSDFGInputs(transformation.SingleStateTransformation):
     def can_be_applied(self, state: SDFGState, expr_index, sdfg: SDFG, permissive=False) -> bool:
         nsdfg_node = self.nested_sdfg
         if nsdfg_node.no_inline:
-            return False
-        # Restrict to top-level NSDFGs (no enclosing Map) when requested.
-        if self.top_level_only and state.entry_node(nsdfg_node) is not None:
             return False
         # Refuse when every in/out edge already reads the full outer array -- nothing to widen,
         # and re-applying would spin ``apply_transformations_repeated`` forever.

@@ -1153,13 +1153,11 @@ def iedge_iv(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> tuple
 
 def edge_step(lhs: str, rhs: str, edge: Any, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> Any | None:
     """Step of lhs := lhs + step with an admissible invariant step, else None."""
-    try:
-        staged = staged_iedge_rhs(rhs, edge.src, sdfg)
-        rhs_expr = symbolic.pystr_to_symbolic(rhs) if staged is None else staged
-        lhs_sym = symbolic.pystr_to_symbolic(lhs)
-        diff = symbolic.simplify(rhs_expr - as_expr(lhs_sym))
-    except parse_or_none.PARSE_ERRORS:
+    staged = staged_iedge_rhs(rhs, edge.src, sdfg)
+    rhs_expr = parse_or_none.parse_or_none(rhs) if staged is None else staged
+    if not isinstance(rhs_expr, sympy.Expr):
         return None  # a comparison or another non-arithmetic right-hand side
+    diff = symbolic.simplify(rhs_expr - as_expr(symbolic.pystr_to_symbolic(lhs)))
     names = {str(name) for name in as_basic(diff).free_symbols}
     if lhs in names:
         return None  # ``lhs := 2*lhs``: not an additive step

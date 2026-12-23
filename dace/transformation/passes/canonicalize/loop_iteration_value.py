@@ -543,10 +543,10 @@ class StateValues:
         matches = [ln for ln in lines if ln.split("=", 1)[0].strip() == out_conn]
         if len(matches) != 1 or matches[0].count("=") != 1:
             raise Refused(f"no unique assignment to {out_conn!r}")
-        try:
-            expr = plain(symbolic.pystr_to_symbolic(matches[0].split("=", 1)[1].strip()))
-        except parse_or_none.PARSE_ERRORS as error:  # any construct sympy cannot hold is not an arithmetic statement
-            raise Refused(f"unparsable tasklet: {error}") from error
+        parsed = parse_or_none.parse_or_none(matches[0].split("=", 1)[1].strip())
+        if parsed is None:
+            raise Refused(f"not an arithmetic statement: {matches[0]!r}")
+        expr = plain(parsed)
         # ``not``, a comparison and a truth constant parse to sympy Booleans, which cannot be expanded or subtracted
         if not isinstance(expr, sympy.Expr):
             raise Refused(f"logical statement: {matches[0]!r}")
