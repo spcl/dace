@@ -598,6 +598,8 @@ def derive_parallelism(
     s += [(label, VersionUnderDisjointPremises())]
     s += [(label, VersionUnderColumnPremises())]
     s += [(label, VersionUnderConstraintPremises(lift_reductions=lift))]
+    # A map whose results nobody reads goes, and a symbol that only bounded it becomes a scalar the proofs read through
+    s += [(label, unit) for unit in (*dead_dataflow_units(), DemoteNonStructuralSymbols())]
     # First lift nests scratch scalars as symbols so dependence tests read table lookups.
     s += [(label, PropagateAndPrune())]
     # A plain scatter lifts behind a check that its slots are distinct; on GPU after every other lift was tried.
