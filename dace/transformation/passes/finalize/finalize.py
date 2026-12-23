@@ -40,6 +40,7 @@ from dace.transformation.auto.auto_optimize import (
     set_fast_implementations,
 )
 from dace.transformation.dataflow import OTFMapFusion, RedundantArray, RedundantSecondArray
+from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.nested_map_fission import NestedMapFission
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate import InlineSDFG
@@ -773,7 +774,10 @@ def specialize_before_offload(sdfg: SDFG) -> None:
     # splits that map: ``BatchRowScans`` fissions it itself, around the staged rows it expands.
     BatchRowScans().apply_pass(sdfg, {})
     # A map whose body nests a map and other work splits per statement, while the schedules are still Default.
-    PatternApplyOnceEverywhere([NestedMapFission()]).apply_pass(sdfg, {})
+    if PatternApplyOnceEverywhere([NestedMapFission()]).apply_pass(sdfg, {}):
+        # The perfect nests it leaves are one map each. Left nested, the recompute fusion below would put a producer
+        # over the outer axis alone back beside the inner map.
+        sdfg.apply_transformations_repeated(MapCollapse, validate=False)
     # Before the rewrites below split and fuse the maps that define the symbols an extent is read from
     BoundDataDependentExtents().apply_pass(sdfg, {})
     # Before the offload makes each copy of a chain its own transfer: independent copies are one kernel.
