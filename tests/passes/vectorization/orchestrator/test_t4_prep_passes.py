@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for the T4 prep passes:
 :class:`StrideMapByTileWidths` and :class:`GenerateTileIterationMask`.
 
@@ -13,13 +14,18 @@ import pytest
 
 import dace
 from dace.libraries.tileops import TileMaskGen
+from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import ConvertTaskletsToTileOps
 from dace.transformation.passes.vectorization.generate_tile_iteration_mask import (
     GenerateTileIterationMask,
 )
+from dace.transformation.passes.vectorization.insert_tile_load_store import InsertTileLoadStore
+from dace.transformation.passes.vectorization.nest_innermost_map_body import NestInnermostMapBodyIntoNSDFG
 from dace.transformation.passes.vectorization.stride_map_by_tile_widths import (
     StrideMapByTileWidths,
 )
+from dace.transformation.passes.vectorization.utils.map_predicates import STRIDED_MAPS_KEY, tile_body_nsdfgs
 from dace.transformation.passes.vectorization.utils.name_schemes import TileNameScheme
+from dace.transformation.passes.vectorization.widen_accesses import WidenAccesses
 
 
 def _build_k2_axpy_sdfg():
@@ -76,6 +82,20 @@ def test_stride_map_respects_mark_tile_dims_selection():
     assert rewritten is None
     rewritten = StrideMapByTileWidths(widths=(4, 8)).apply_pass(sdfg, {"MarkTileDims": {me: None}})
     assert rewritten == 1
+
+
+def test_no_pass_tiles_a_map_the_stride_pass_rejected():
+    """The empty record of the stride pass decides, although the gate accepts the map."""
+    sdfg = _build_k2_axpy_sdfg()
+    NestInnermostMapBodyIntoNSDFG(nest_provably_divisible=True, tiled_dims=2).apply_pass(sdfg, {})
+    assert len(list(tile_body_nsdfgs(sdfg, (4, 8)))) == 1, "a pass that runs alone takes the map"
+    results = {"MarkTileDims": {}}
+    assert StrideMapByTileWidths(widths=(4, 8)).apply_pass(sdfg, results) is None
+    before = sdfg.to_json()
+    for tile_pass in (WidenAccesses, GenerateTileIterationMask, InsertTileLoadStore, ConvertTaskletsToTileOps):
+        # The marking of a run that kept nothing is not handed on, so only the stride record can decide
+        assert tile_pass(widths=(4, 8)).apply_pass(sdfg, {STRIDED_MAPS_KEY: results[STRIDED_MAPS_KEY]}) is None
+    assert sdfg.to_json() == before
 
 
 def test_generate_tile_iteration_mask_allocates_in_body_nsdfg():
