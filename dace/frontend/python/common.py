@@ -2,9 +2,9 @@
 import ast
 import collections
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional
+from typing import Any, Optional
 
 from dace import data, utils
 from dace.sdfg.sdfg import SDFG
