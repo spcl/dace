@@ -84,9 +84,9 @@ class ArrayElimination(ppl.Pass):
             # Remove redundant views
             removed_nodes |= self.remove_redundant_views(sdfg, state, access_nodes)
 
-            # Remove redundant copies and views
-            result.update(self.alias_copies_with_readers(sdfg, state, removable_data, access_nodes))
+            # Prefer removing copies outright before introducing views for the remaining copies.
             removed_nodes |= self.remove_redundant_copies(sdfg, state, removable_data, access_nodes)
+            result.update(self.alias_copies_with_readers(sdfg, state, removable_data, access_nodes))
 
             # Update access set if all nodes were removed
             remaining_data = {node.data for node in state.data_nodes()}
@@ -299,7 +299,7 @@ class ArrayElimination(ppl.Pass):
         aliased = set()
         for name in removable_data:
             for source in access_nodes.get(name, []):
-                if state.out_degree(source) <= 1:
+                if source not in state.nx or state.out_degree(source) <= 1:
                     continue
                 for target in state.successors(source):
                     if not isinstance(target, nodes.AccessNode):
