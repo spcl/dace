@@ -185,12 +185,16 @@ def folds_take_simd(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
     if len(exit_wcrs) != len(body_wcr(state, map_entry)):  # an accumulation inside a nested SDFG
         return False
     innermost = map_entry.map.params[-1]
-    written = [state.memlet_path(e)[-1].dst.data for e in state.in_edges(map_exit) if not e.data.is_empty()]
+    written: dict[str, set[str]] = {}
+    for edge in state.in_edges(map_exit):
+        if not edge.data.is_empty():
+            name = state.memlet_path(edge)[-1].dst.data
+            written.setdefault(name, set()).add(str(edge.data.get_dst_subset(edge, state)))
     for edge in exit_wcrs:
         if lanes_fold_apart(state, edge, innermost):
-            # A second access could reach the element of another lane (``y[i] += ...; y[i + 1] += ...``)
+            # An access of another element could reach another lane's (``y[i] += ...; y[i + 1] += ...``)
             name = state.memlet_path(edge)[-1].dst.data
-            if written.count(name) == 1 and not map_reads_accumulator(state, map_entry, name):
+            if len(written[name]) == 1 and not map_reads_accumulator(state, map_entry, name):
                 continue
             return False
         redtype = operations.detect_reduction_type(edge.data.wcr)

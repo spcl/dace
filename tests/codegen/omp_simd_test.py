@@ -406,6 +406,28 @@ def test_sequential_wcr_takes_the_clause_only_as_a_reduction_or_per_lane(target)
         assert "#pragma omp simd reduction(+:__acc_0_0_hist)" in code
 
 
+@pytest.mark.parametrize("second", ("y[i]", "y[i + 1]"))
+def test_two_folds_in_one_map_take_the_clause_only_into_the_same_element(second):
+    """Two updates of one element stay in one lane; the second of ``y[i]`` and ``y[i + 1]`` is another lane's first."""
+    sdfg = dace.SDFG("seq_two_folds_" + ("same" if second == "y[i]" else "next"))
+    sdfg.add_array("a", (64,), dace.float64)
+    sdfg.add_array("y", (65,), dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("lanes", {"i": "0:64"}, schedule=dtypes.ScheduleType.Sequential)
+    read, write = state.add_read("a"), state.add_write("y")
+    for label, target in (("first", "y[i]"), ("second", second)):
+        tasklet = state.add_tasklet(label, {"x"}, {"o"}, "o = x")
+        state.add_memlet_path(read, entry, tasklet, dst_conn="x", memlet=dace.Memlet("a[i]"))
+        memlet = dace.Memlet(target, wcr="lambda p, q: p + q")
+        state.add_memlet_path(tasklet, exit_node, write, src_conn="o", memlet=memlet)
+    mark(sdfg)
+    assert [n.map.omp_simd for unused, n in entries(sdfg)] == [second == "y[i]"]
+    a, y = np.random.default_rng(1).random(64), np.zeros(65)
+    sdfg(a=a, y=y)
+    expected = np.append(a, 0.0) + (np.append(a, 0.0) if second == "y[i]" else np.append(0.0, a))
+    assert np.allclose(y, expected)
+
+
 def test_multicore_reduction_keeps_the_clause_and_the_value():
     """CPU_Multicore lowers a conflicted WCR through ``reduce_atomic``, which composes with the
     clause, so the sum still lands."""
@@ -700,6 +722,8 @@ if __name__ == "__main__":
     test_custom_reduction_withholds_the_clause()
     for wcr_target in ("hist[i // 2]", "hist[i]", "hist[0]"):
         test_sequential_wcr_takes_the_clause_only_as_a_reduction_or_per_lane(wcr_target)
+    for second_target in ("y[i]", "y[i + 1]"):
+        test_two_folds_in_one_map_take_the_clause_only_into_the_same_element(second_target)
     test_multicore_reduction_keeps_the_clause_and_the_value()
     test_wcr_inside_nested_body_gets_no_simd(dtypes.ScheduleType.Sequential, "lambda a, b: a + b")
     test_wcr_inside_nested_body_gets_no_simd(dtypes.ScheduleType.CPU_Multicore, "lambda a, b: max(a, b)")
