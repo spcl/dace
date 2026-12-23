@@ -77,7 +77,7 @@ def owner_axes(
     owners = sorted(indexing)
     ranges = dict(zip(kernel.map.params, kernel.map.range.ndrange()))
     if not all(
-        owned_by_iteration(e.data.subset, owners, ranges, allow_slice=True)
+        owned_by_iteration(e.data.get_dst_subset(e, state), owners, ranges, allow_slice=True)
         or (e.data.dynamic and e.data.data in scattered)
         for e in wcr
     ):
