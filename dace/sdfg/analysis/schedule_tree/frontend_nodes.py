@@ -522,7 +522,10 @@ def disconnect_exit_blocks(sdfg: SDFG) -> None:
 
 
 def lift_callback_symbols(sdfg: SDFG) -> None:
-    """Declares the callbacks of nested SDFGs in all SDFGs around them, as callbacks are arguments of the program."""
+    """
+    Declares the callbacks of nested SDFGs in all SDFGs around them, as callbacks are arguments of the program. The
+    outermost SDFG contains the Python functions.
+    """
     for nested in sdfg.all_sdfgs_recursive():
         callbacks = {name: stype for name, stype in nested.symbols.items() if isinstance(stype, dtypes.callback)}
         parent = nested.parent_sdfg
@@ -531,6 +534,10 @@ def lift_callback_symbols(sdfg: SDFG) -> None:
                 if name not in parent.symbols:
                     parent.add_symbol(name, stype)
                 parent.callback_mapping.setdefault(name, nested.callback_mapping.get(name, name))
+                if name in nested.callback_objects:
+                    parent.callback_objects.setdefault(name, nested.callback_objects[name])
+                if name in nested.callback_sources:
+                    parent.callback_sources.setdefault(name, nested.callback_sources[name])
             parent = parent.parent_sdfg
 
 

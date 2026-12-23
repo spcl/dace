@@ -429,6 +429,79 @@ def test_callback_in_loaded_sdfg(tmp_path):
         compiled(a=a)
 
 
+def first_function(x) -> float:
+    RECORD.append("first")
+    return float(x) + 1
+
+
+def second_function(x) -> float:
+    RECORD.append("second")
+    return float(x) * 10
+
+
+@dace.program(inline=False)
+def separate_program(a):
+    value: dace.float64 = second_function(a[0])
+    a[1] = value
+
+
+@dace.program(inline=False)
+def middle_program(a):
+    separate_program(a)
+    value: dace.float64 = first_function(a[1])
+    a[2] = value
+
+
+@pytest.mark.parametrize("load", [False, True])
+def test_callbacks_in_nested_sdfgs(load, tmp_path):
+    """The callbacks of each program have the same names, before they are part of one program."""
+
+    @dace.program
+    def outer_program(a):
+        value: dace.float64 = first_function(a[0])
+        a[0] = value
+        middle_program(a)
+
+    a = np.ones(3)
+    RECORD.clear()
+    sdfg = outer_program.to_sdfg(a)
+    if load:
+        sdfg.save(tmp_path / "nested.sdfg")
+        sdfg = dace.SDFG.from_file(str(tmp_path / "nested.sdfg"))
+        sdfg.name += "_loaded"
+    sdfg(a=a, **outer_program.__sdfg_closure__())
+    assert np.allclose(a, [2, 20, 21])
+    assert RECORD == ["first", "second", "first"]
+
+
+class ScalingTwice:
+    def __init__(self):
+        self.first, self.second = Scaling(), Scaling()
+        self.second.factor.value = 3.0
+
+    @dace.method
+    def run(self, a):
+        self.first.scale(a)
+        a[:] = a + 1
+        self.second.scale(a)
+
+
+@pytest.mark.parametrize("load", [False, True])
+@pytest.mark.parametrize("use_regions", [False, True])
+def test_callbacks_of_two_objects(use_regions, load, tmp_path):
+    """Both objects have a method with the same name."""
+    scaling, a = ScalingTwice(), np.ones(4)
+    with dace.config.set_temporary("frontend", "function_call_regions", value=use_regions):
+        sdfg = scaling.run.to_sdfg(a)
+    if load:
+        sdfg.save(tmp_path / "objects.sdfg")
+        sdfg = dace.SDFG.from_file(str(tmp_path / "objects.sdfg"))
+    sdfg.name += f"_{use_regions}_{load}"
+    sdfg(a=a, **scaling.run.__sdfg_closure__())
+    assert np.all(a == (1 * 2 + 1) * 3)
+    assert scaling.first.factor.calls == scaling.second.factor.calls == 1
+
+
 if __name__ == "__main__":
     test_tree_carries_its_callbacks()
     test_converted_sdfg_carries_its_callbacks()

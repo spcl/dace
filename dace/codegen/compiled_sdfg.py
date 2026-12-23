@@ -209,11 +209,14 @@ def _rebuild_callbacks(sdfg: "SDFG", arguments: dict[str, Any]) -> dict[str, Cal
     :param arguments: The arguments of the call.
     :return: The callbacks by name.
     """
-    from dace.sdfg.analysis.schedule_tree.treenodes import build_synthesized_callback  # Avoid import loop
+    from dace.frontend.python.common import interpreter_callable  # Avoid import loops
+    from dace.sdfg.analysis.schedule_tree.treenodes import build_synthesized_callback
 
+    # The functions in a closure can have another signature, for programs that pass each argument separately
+    functions = {name: interpreter_callable(value) for name, value in arguments.items() if callable(value)}
     result = {}
     for name, source in sdfg.callback_sources.items():
-        environment = {**sdfg.constants, **arguments}
+        environment = {**sdfg.constants, **arguments, **functions}
         try:
             callback = build_synthesized_callback(source, name, environment)
         except Exception:

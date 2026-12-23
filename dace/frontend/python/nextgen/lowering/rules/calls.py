@@ -7,7 +7,9 @@ nested ``@dace.program`` functions and creates calls to objects that can be conv
 """
 
 import ast
+import builtins
 import copy
+import dis
 import functools
 import inspect
 import types
@@ -964,12 +966,52 @@ def _sdfg_positional_parameters(callee: Any, sdfg: Any) -> tuple[list[str | None
     return list(getattr(sdfg, "arg_names", None) or []), constants
 
 
+def _with_unique_callbacks(sdfg: Any, state: LoweringState) -> Any:
+    """
+    Copies an SDFG whose callbacks were created by this frontend, and gives them names that are unique in the caller.
+
+    The source code of a callback is only used if the program is loaded from a file. The functions that it calls are
+    renamed to the names that they have in the closure of the caller, as two objects can have methods with one name.
+
+    :return: The copy, or the SDFG itself if it has no such callbacks.
+    """
+    if not sdfg.callback_objects:
+        return sdfg
+    sdfg = copy.deepcopy(sdfg)
+    callables = state.context.callback_callables
+    objects, sources, mapping, names = {}, {}, dict(sdfg.callback_mapping), {}
+    for name, function in sdfg.callback_objects.items():
+        names[name] = new_name = state.context.fresh_name("__nextgen_callback")
+        mapping.pop(name, None)
+        mapping[new_name] = new_name
+        objects[new_name] = function
+        if name not in sdfg.callback_sources:
+            continue
+        replacements = {name: new_name}
+        for used in {each.argval for each in dis.get_instructions(function) if each.opname == "LOAD_GLOBAL"}:
+            value = function.__globals__.get(used)
+            if callable(value) and not hasattr(builtins, used):
+                in_caller = (each for each, other in callables.items() if other == interpreter_callable(value))
+                replacements[used] = next(in_caller, None) or state.context.fresh_name(used)
+        source = ast.parse(sdfg.callback_sources[name])
+        source.body[0].name = new_name
+        sources[new_name] = ast.unparse(astutils.ASTFindReplace(replacements).visit(source))
+    for each in sdfg.all_sdfgs_recursive():
+        each.replace_dict(names)
+        node = each.parent_nsdfg_node
+        if node is not None:
+            node.symbol_mapping = {names.get(symbol, symbol): value for symbol, value in node.symbol_mapping.items()}
+    sdfg.callback_objects, sdfg.callback_sources, sdfg.callback_mapping = objects, sources, mapping
+    return sdfg
+
+
 def _lower_sdfg_call(
     target: ast.expr | None, call: ast.Call, sdfg: Any, statement: ast.stmt, state: LoweringState, callee: Any = None
 ) -> None:
     """
     Emits an :class:`SDFGCallNode`, which does not inspect the SDFG. Its return containers are registered with the caller.
     """
+    sdfg = _with_unique_callbacks(sdfg, state)
     arguments: dict[str, str] = {}
     argument_names, constant_names = _sdfg_positional_parameters(callee, sdfg)
     for name, argument in zip(argument_names, call.args):
