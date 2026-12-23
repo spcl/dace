@@ -740,16 +740,6 @@ def reduce_at_boundary(state: SDFGState, entry: nodes.MapEntry) -> int:
     return moved
 
 
-def updated_containers(loop: LoopRegion) -> set[str]:
-    """Containers a tasklet in ``loop`` both reads and writes: the candidates for an in-place update."""
-    names: set[str] = set()
-    for state in loop.states():
-        for tasklet in [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]:
-            reads = {e.data.data for e in state.in_edges(tasklet) if not e.data.is_empty()}
-            names |= reads & {e.data.data for e in state.out_edges(tasklet) if not e.data.is_empty()}
-    return names
-
-
 def updates_of(state: SDFGState, name: str) -> list[tuple[SDFGState, nodes.Tasklet, AugAssignToWCR | None]]:
     """Each tasklet in ``state`` reading and writing ``name``, with the state it runs in and its WCR-matching update or
     ``None``; a nested SDFG that reads and writes ``name`` (the body of a map lifted before) is searched under the name

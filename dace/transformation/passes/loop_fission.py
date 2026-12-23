@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loop fission (distribution): the LoopRegion equivalent of MapFission.
 
 Splits a ``LoopRegion`` whose body is a single ``SDFGState`` into one loop
@@ -27,8 +28,10 @@ from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_
 from dace.transformation.passes.analysis.analysis import names_read_by_text
 
 
-def per_iter_axes(subset, loop_var: str | None, extra_index=None) -> frozenset[int]:
-    """The axes ``subset`` indexes at exactly ``loop_var``, empty unless it is :func:`_is_per_iter_subset`.
+def per_iter_axes(subset, loop_var: str | None) -> frozenset[int]:
+    """The axes ``subset`` indexes at exactly ``loop_var``, empty unless every dimension of it is one point,
+    ``loop_var`` itself or loop-invariant. A subset that never names ``loop_var`` is one slot for the whole loop, not
+    a per-iteration one: fissioned, a consumer would see only its last write (TSVC s257).
 
     Two per-iteration accesses meet in one iteration only when they share such an axis: ``A[i, j]`` and ``A[j, i]`` are
     both per-iteration, yet ``A[j, i]`` reads what later iterations of the first one write.
@@ -40,8 +43,7 @@ def per_iter_axes(subset, loop_var: str | None, extra_index=None) -> frozenset[i
     except Exception:
         return frozenset()
     axes: list[int] = []
-    extra = [] if extra_index is None else [(extra_index, extra_index, 1)]
-    for axis, (rb, re_, _) in enumerate([*subset.ndrange(), *extra]):
+    for axis, (rb, re_, _) in enumerate(subset.ndrange()):
         if rb != re_:
             return frozenset()
         try:
@@ -54,34 +56,6 @@ def per_iter_axes(subset, loop_var: str | None, extra_index=None) -> frozenset[i
                 return frozenset()
             axes.append(axis)
     return frozenset(axes)
-
-
-def _is_per_iter_subset(subset, loop_var: str | None, extra_index=None) -> bool:
-    """``True`` iff every dimension of ``subset`` is a single-point access at
-    the loop variable with offset zero (or loop-invariant).
-
-    ``extra_index`` is one more single-point dimension the access is judged with: the slot index a buffer
-    expansion would add (:func:`~dace.transformation.passes.buffer_expansion.iteration_private_buffers`).
-
-    A ``write-then-read`` chain through a non-transient AccessNode that obeys
-    this is *per-iteration* -- the produced and consumed values coincide on
-    the same loop index. Sequential loop fission preserves the value because
-    the producer loop finishes (every ``a[i]`` updated) before the consumer
-    loop starts (each ``a[i]`` read sees the just-updated value, exactly as
-    in the original interleaved order).
-
-    Cross-iteration subsets like ``a[i - 1]`` break this property and force
-    the producer / consumer to stay in the same fission group.
-    """
-    # A subset that NEVER references the loop variable is a constant slot in
-    # this loop's scope (e.g. ``a[i]`` inside an inner ``for j``). Constant
-    # slots are NOT per-iteration: a write-then-read in the body forms an
-    # intra-iteration dependence (stmt2 reads the value stmt1 wrote in the
-    # SAME iteration), and fissioning the loop would let the consumer see
-    # only the final write instead of the per-iter intermediates. TSVC s257
-    # ``a[i] = aa[j,i] - a[i-1]; aa[j,i] = a[i] + bb[j,i]`` inside the
-    # inner ``j`` loop is the canonical regression.
-    return bool(per_iter_axes(subset, loop_var, extra_index))
 
 
 def _subsets_at_node(node: nodes.AccessNode, state: SDFGState):

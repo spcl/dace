@@ -120,8 +120,6 @@ WHILE_LOOP = (
 SEQUENTIAL_PINNED = (
     LoopClass.SEQUENTIAL.prefix + Reason.PINNED.value + "{who}; the dependence test finds its iterations independent"
 )
-#: The ``pinned_by`` of a loop pinned by the input SDFG's author, when the pin names no more of its reason.
-PINNED_BY_USER = "the user's schedule (the input SDFG sets pinned_by on it)"
 
 #: The untiled skew: a sequential diagonal over a parallel front; ``alt`` names the other correct shape. ``{skew}`` is
 #: :func:`skew_label` on the diagonal and :func:`front_label` on the front, both in the loops' own names: the skew

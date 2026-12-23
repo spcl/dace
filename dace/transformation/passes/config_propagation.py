@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Specialize an SDFG for every combination of finite configuration domains and dispatch to the variants.
 
 A configuration variable (a namelist flag, a mode switch) takes few values in a deployment. Baking each
@@ -131,11 +132,6 @@ class ConfigPropagation(ppl.Pass):
         """Every combination of the domains, singletons included."""
         names = list(self.domains)
         return [dict(zip(names, combo)) for combo in itertools.product(*(self.domains[n] for n in names))]
-
-    def check_variants(self, sdfg: SDFG) -> None:
-        """Raise the ``ValueError`` :meth:`apply_pass` would raise for ``sdfg``, before it builds or writes anything."""
-        for values in self.variant_values():
-            check_specializable(sdfg, values)
 
     def build_variant(self, sdfg: SDFG, values: dict[str, Value]) -> SDFG:
         variant = copy.deepcopy(sdfg)

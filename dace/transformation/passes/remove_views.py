@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Eliminates View access nodes from an SDFG by composing the view's address
 mapping into the viewed array.
@@ -316,15 +317,6 @@ class DimGroups:
 
         ops = (binop(ast.FloorDiv()), binop(ast.Mod()), binop(ast.Mult()), binop(ast.Add()))
         return self.indices(index, *ops, wrap=_InterstateSubscriptRewriter._sym_to_ast)
-
-
-def dim_groups(view_desc: dt.Data, array_desc: dt.Data, facts: symbolic.Facts) -> DimGroups | None:
-    """The dense reshape of ``array_desc`` that ``view_desc`` is, as groups of dimensions, or None if it is none.
-
-    Rewrites an access of the view onto the array with :meth:`DimGroups.indices` (sympy),
-    :meth:`DimGroups.subset` (a memlet subset) or :meth:`DimGroups.ast_indices` (Python tasklet code).
-    """
-    return DimGroups.of(view_desc, array_desc, facts)
 
 
 def slab_prefix(subset: subsets.Range, desc: dt.Data) -> list | None:

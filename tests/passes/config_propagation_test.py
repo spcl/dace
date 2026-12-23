@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ConfigPropagation: one external variant per configuration combination, behind a dispatcher with the signature."""
 
 import os
@@ -226,15 +227,9 @@ def test_check_specializable_refuses_without_changing_the_sdfg(tmp_path):
     with pytest.raises(ValueError, match="flag"):
         check_specializable(sdfg, {"flag": 0})
     with pytest.raises(ValueError, match="flag"):
-        ConfigPropagation({"flag": [0, 1]}, str(tmp_path)).check_variants(sdfg)
+        ConfigPropagation({"flag": [0, 1]}, str(tmp_path)).apply_pass(sdfg, {})
 
     assert sdfg.hash_sdfg() == before
-    assert os.listdir(tmp_path) == []
-
-
-def test_check_variants_accepts_what_apply_pass_builds(tmp_path):
-    sdfg = tendencies.to_sdfg()
-    ConfigPropagation({"ldeep": [0, 1]}, str(tmp_path)).check_variants(sdfg)
     assert os.listdir(tmp_path) == []
 
 
@@ -294,7 +289,6 @@ if __name__ == "__main__":
         test_singleton_values_name_the_variant,
         test_the_dispatcher_keeps_the_argument_order_constants_and_codegen_flags_of_its_program,
         test_check_specializable_refuses_without_changing_the_sdfg,
-        test_check_variants_accepts_what_apply_pass_builds,
         test_the_dispatcher_keeps_the_facts_of_its_program,
         test_the_regions_of_loaded_variants_are_in_the_programs_cfg_list,
     ):

@@ -429,13 +429,6 @@ class LoopPeelingPass(ppl.Pass):
             return []
         return sides
 
-    def _peel_loops(self, sdfg: SDFG, count: int, direction: str) -> int:
-        """Peel every peelable loop in ``sdfg`` and prune dead boundary guards."""
-        peeled = sum(int(self._peel_one_loop(sdfg, loop, count, direction)) for loop in all_loops(sdfg))
-        if peeled:
-            self._clean_peeled_remainder(sdfg)
-        return peeled
-
     def _equality_guard_values(self, loop: LoopRegion):
         """Loop-invariant values ``x`` compared to the loop variable by an equality guard."""
         ivar_sym = symbolic.pystr_to_symbolic(loop.loop_variable)

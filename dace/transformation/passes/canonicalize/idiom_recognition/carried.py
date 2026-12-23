@@ -1860,7 +1860,6 @@ class ChainStep:
 
     binop: nodes.Tasklet
     acc_read_node: nodes.AccessNode  # AccessNode(acc) feeding the accumulator connector
-    acc_read_edge: MultiConnectorEdge[Memlet]  # acc_read_node -> binop (accumulator operand)
     inc_edge: MultiConnectorEdge[Memlet]  # <src> -> binop (increment operand)
     write_final: nodes.AccessNode  # AccessNode(acc) this step ultimately writes
     write_intermediates: list[nodes.AccessNode]  # transient staging nodes to delete
@@ -1975,7 +1974,7 @@ def accumulation_step(sdfg: SDFG, st: SDFGState, tasklet: nodes.Tasklet) -> Chai
     if sdfg.arrays.get(acc_name) is None:
         return None
     return ChainStep(
-        tasklet, acc_edge.src, acc_edge, inc_edge, write_final, intermediates, copies, acc_name, write_subset, op_type
+        tasklet, acc_edge.src, inc_edge, write_final, intermediates, copies, acc_name, write_subset, op_type
     )
 
 
