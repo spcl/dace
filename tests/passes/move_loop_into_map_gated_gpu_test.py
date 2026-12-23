@@ -15,6 +15,7 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated, launches_saved
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize import finalize
+from dace.transformation.passes.finalize.finalize import place_kernel_buffers_on_device
 from dace.transformation.passes.gpu_block_size_selection import select_gpu_device_block_size
 from dace.transformation.passes.gpu_specialization.promote_host_maps_to_kernels import PromoteHostMapsToKernels
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
@@ -324,6 +325,18 @@ def test_a_loop_whose_guard_reads_host_memory_stays_around_its_kernels(storage, 
     assert MoveLoopIntoMapGated(target="gpu").apply_pass(sdfg, {}) == moved
 
 
+def test_a_host_buffer_only_the_loop_reads_moves_along():
+    """A host copy made for the guard alone goes to device memory with it (gathered GEMM's ``idx_host``)."""
+    sdfg = guarded_by_a_flag("guard_own_copy", dace.StorageType.CPU_Heap)
+    sdfg.arrays["flag"].transient = True
+    sdfg.add_array("source", (4,), dace.int32, storage=dace.StorageType.GPU_Global)
+    copy = sdfg.add_state_before(sdfg.start_block, "copy", is_start_block=True)
+    copy.add_nedge(copy.add_read("source"), copy.add_write("flag"), dace.Memlet("source[0:4]"))
+    assert MoveLoopIntoMapGated(target="gpu").apply_pass(sdfg, {}) == 1
+    assert PromoteHostMapsToKernels().apply_pass(sdfg, {}) == 1
+    assert place_kernel_buffers_on_device(sdfg) == [f"{sdfg.name}.flag"]
+
+
 def test_a_host_map_that_reads_a_host_array_is_no_kernel():
     """The nested body's argument has no storage of its own; its caller's array lies on the host heap."""
     sdfg = guarded_by_a_flag("promote_host_flag", dace.StorageType.CPU_Pinned)
@@ -478,4 +491,5 @@ if __name__ == "__main__":
     test_a_loop_whose_guard_reads_host_memory_stays_around_its_kernels(dace.StorageType.CPU_Heap, None)
     test_a_loop_whose_guard_reads_host_memory_stays_around_its_kernels(dace.StorageType.Default, None)
     test_a_loop_whose_guard_reads_host_memory_stays_around_its_kernels(dace.StorageType.CPU_Pinned, 1)
+    test_a_host_buffer_only_the_loop_reads_moves_along()
     test_a_host_map_that_reads_a_host_array_is_no_kernel()

@@ -32,6 +32,7 @@ from dace.sdfg.state import (
 )
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.kernel_access import kernel_can_address
 from dace.utils import find_new_name
 
 
@@ -777,7 +778,8 @@ def lane_refusal(loop: LoopRegion, sdfg: sd.SDFG, facts: LaneFacts, axis: bool =
     if any(entry.map.schedule in dtypes.GPU_SCHEDULES for _, entry in facts.lanes):
         # The lane map becomes a kernel, which would take a host pointer: CloudSC's ``llfall_host``, read by a guard
         for data in uniform[0] | uniform[1]:
-            if (data in outside or not sdfg.arrays[data].transient) and not helpers.kernel_reads(sdfg, data):
+            private = sdfg.arrays[data].transient and data not in outside
+            if not private and not kernel_can_address(sdfg, data, loop):
                 return f"host code around the kernels accesses {data}, which no kernel can address"
     for data in uniform[1] | lane_written:
         desc = sdfg.arrays[data]

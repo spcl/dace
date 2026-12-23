@@ -200,10 +200,11 @@ def test_check_offload_phase_runs_the_numeric_check_on_device():
         check_offload_phase(sdfg, failing_check)
 
 
-def test_flags_the_host_and_a_kernel_write_match_the_host():
+@pytest.mark.parametrize("offload", [offload_cloudsc_to_gpu, dace.SDFG.apply_gpu_transformations])
+def test_flags_the_host_and_a_kernel_write_match_the_host(offload):
     """CloudSC's ``llfall``: every kernel that reads or writes it sees what the host wrote, and back."""
     sdfg = flags_both_sides_write()
-    offload_cloudsc_to_gpu(sdfg)
+    offload(sdfg)
     pout = np.zeros(5)
     sdfg(pout=pout)
     np.testing.assert_array_equal(pout, [1.0, 1.0, 3.0, 3.0, 1.0])

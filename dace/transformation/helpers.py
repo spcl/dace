@@ -2612,19 +2612,3 @@ def get_parent_map_and_loop_scopes(
         parent_nsdfg_parent_state = parent_sdfg.parent if parent_nsdfg_node is not None else None
 
     return parent_scopes
-
-
-def kernel_reads(sdfg: SDFG, name: str) -> bool:
-    """Whether a GPU kernel can read container ``name`` of ``sdfg`` from outside: a scalar goes in by value, a constant
-    into the code, a view as its container, and an array must lie in memory the device addresses. A nested SDFG's
-    argument without storage of its own lies where its caller's does."""
-    desc = sdfg.arrays[name]
-    if isinstance(desc, (data.Scalar, data.View)) or name in sdfg.constants:
-        return True
-    if desc.storage in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES:
-        return True
-    node, state = sdfg.parent_nsdfg_node, sdfg.parent
-    if desc.transient or desc.storage != dtypes.StorageType.Default or node is None:
-        return False
-    edges = [e for e in state.all_edges(node) if (e.dst_conn if e.dst is node else e.src_conn) == name]
-    return all(kernel_reads(state.sdfg, e.data.data) for e in edges)
