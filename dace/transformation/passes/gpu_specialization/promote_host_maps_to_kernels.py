@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Turn a host map that only launches device work into the kernel itself.
 
 The device offload never nests one kernel in another, so a parallel map whose body holds a device
@@ -28,6 +29,7 @@ from dace.sdfg import nodes
 from dace.sdfg.sdfg import memoize_facts
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.analysis.kernel_access import kernel_can_address
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 
 #: Storage a transient the body owns can take inside a kernel (a per-thread value, or lifted out of it).
@@ -106,6 +108,10 @@ def promotable(state: SDFGState, entry: nodes.MapEntry, scopes: list[Any], memo:
     if not any(launches_device_work(node, memo) for node in body) or not all(
         device_capable(node, state, False, memo) for node in [*body, *written]
     ):
+        return False
+    # What it reads from outside: the check of a nested body leaves its arguments' storage to this one
+    read = [state.memlet_path(edge)[0].src for edge in state.in_edges(entry) if not edge.data.is_empty()]
+    if not all(kernel_can_address(state.sdfg, n.data, entry) for n in read if isinstance(n, nodes.AccessNode)):
         return False
     return launch_bound(state, entry, body, memo)
 

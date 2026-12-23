@@ -65,8 +65,8 @@ def _map_body_has_data_dependent_wcr(graph: SDFGState, map_entry: nodes.MapEntry
                 for e in state.edges():
                     m = e.data
                     if m is not None and m.data is not None and m.wcr is not None:
-                        assert m.subset is not None
-                        if _wcr_index_is_data_dependent(m.subset, sub):
+                        written = m.get_dst_subset(e, state)
+                        if written is not None and _wcr_index_is_data_dependent(written, sub):
                             return True
     return False
 

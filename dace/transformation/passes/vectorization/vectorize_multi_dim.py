@@ -136,6 +136,7 @@ from dace.transformation.passes.vectorization.restore_untiled_map_stride import 
 from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (
     SameWriteSetIfElseToITECFG,
 )
+from dace.transformation.passes.vectorization.seed_scalar_partials import SeedScalarPartials
 from dace.transformation.passes.vectorization.split_map_for_tile_remainder import (
     SplitMapForTileRemainder,
 )
@@ -991,6 +992,8 @@ class VectorizeMultiDim(ppl.Pipeline):
             ConvertTaskletsToTileOps(widths=widths_t, as_tile_iota=config.tile_programs),
             # A map the emitters skipped keeps the tiled stride; give the step back where no tile op was emitted.
             RestoreUntiledMapStride(widths=widths_t),
+            # A body left scalar folds into the private partial its nesting made: nothing else starts it
+            SeedScalarPartials(),
             # Exit gate: an unclassified body tasklet now carries tile-shaped connectors, so refuse it.
             _AssertTileOpsLowered(widths=widths_t),
             PruneUnreadLaneSymbols(),

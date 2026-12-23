@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Unit tests for the design section 6.2 output-kind rule on tile-op lib nodes.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unit tests for the output-kind rule on tile-op lib nodes.
 
 Per user direction 2026-06-09:
 

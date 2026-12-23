@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Numeric tests for :mod:`tests.corpus.cloudsc.offload_cloudsc_to_gpu` -- the offloaded graph is RUN
 ON THE GPU and compared against the same graph run on the host.
 
@@ -31,7 +32,7 @@ import pytest
 import dace
 from dace.config import set_temporary
 from dace.sdfg import nodes
-from tests.corpus.cloudsc.cloudsc_offload_to_gpu_test import blocked_sdfg
+from tests.corpus.cloudsc.cloudsc_offload_to_gpu_test import blocked_sdfg, flags_both_sides_write
 from tests.corpus.cloudsc.offload_cloudsc_to_gpu import offload_cloudsc_to_gpu
 from tests.corpus.cloudsc.pipelines import check_offload_phase, gpu_is_runnable, strict_fp_device_build
 
@@ -197,6 +198,16 @@ def test_check_offload_phase_runs_the_numeric_check_on_device():
 
     with pytest.raises(AssertionError, match="wired check failed"):
         check_offload_phase(sdfg, failing_check)
+
+
+@pytest.mark.parametrize("offload", [offload_cloudsc_to_gpu, dace.SDFG.apply_gpu_transformations])
+def test_flags_the_host_and_a_kernel_write_match_the_host(offload):
+    """CloudSC's ``llfall``: every kernel that reads or writes it sees what the host wrote, and back."""
+    sdfg = flags_both_sides_write()
+    offload(sdfg)
+    pout = np.zeros(5)
+    sdfg(pout=pout)
+    np.testing.assert_array_equal(pout, [1.0, 1.0, 3.0, 3.0, 1.0])
 
 
 if __name__ == "__main__":

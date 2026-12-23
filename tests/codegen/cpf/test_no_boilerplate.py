@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A rendering without boilerplate (``render(..., no_boilerplate=True)``): one unit the agent edits. On a device, the
 default stream, every device transient carved from the caller's workspace, and the passes that get the SDFG there; on
 the host, no buffer that outlives a call."""
@@ -109,9 +110,10 @@ def test_the_entry_carves_the_padded_transient_and_waits_once(language: str):
     # The closing device synchronization is the one wait: no stream wait before it.
     assert "StreamSynchronize" not in rendering.code, entry
     assert entry.rstrip().splitlines()[-2].strip() == f"cpf_gpu_check({language}DeviceSynchronize());", entry
-    # A kernel is its thread indices, one guard and the statement: no block that scopes nothing
+    # A kernel is its thread indices, a guard for the blocks of the folded grid, one for the threads, and the statement:
+    # no block that scopes nothing
     kernel = rendering.code[rendering.code.index("__global__") : rendering.code.index('extern "C"')]
-    assert kernel.count("if (") == 2 and not re.search(r"^\s*\{$", kernel, re.MULTILINE), kernel
+    assert kernel.count("if (") == 4 and not re.search(r"^\s*\{$", kernel, re.MULTILINE), kernel
 
 
 @pytest.mark.gpu

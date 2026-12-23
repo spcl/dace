@@ -262,6 +262,26 @@ def test_the_dispatcher_keeps_the_facts_of_its_program(tmp_path):
     }
 
 
+# Reproducer (never remove): a loaded external SDFG kept its own CFG list, so the ids of its regions named other regions
+# of the program or none, and InlineMultistateSDFG raised IndexError on the variants (ICON velocity tendencies).
+def test_the_regions_of_loaded_variants_are_in_the_programs_cfg_list(tmp_path):
+    size = dace.symbol("size", dtype=dace.int64)
+
+    @dace.program
+    def configured(a: dace.float64[size], b: dace.float64[size], mode: dace.int64):
+        for t in range(3):
+            if a[0] > t:
+                for i in range(1, size):
+                    b[i] = b[i - 1] + a[i] * mode
+
+    root = ConfigPropagation({"mode": [1, 2]}, str(tmp_path)).apply_pass(configured.to_sdfg(), {})
+
+    regions = list(root.all_control_flow_regions(recursive=True, load_ext=True))
+
+    assert len(regions) > len(list(root.all_control_flow_regions()))
+    assert all(root.cfg_list[region.cfg_id] is region for region in regions)
+
+
 if __name__ == "__main__":
     for test in (
         test_variants_and_dispatcher,
@@ -273,6 +293,7 @@ if __name__ == "__main__":
         test_check_specializable_refuses_without_changing_the_sdfg,
         test_check_variants_accepts_what_apply_pass_builds,
         test_the_dispatcher_keeps_the_facts_of_its_program,
+        test_the_regions_of_loaded_variants_are_in_the_programs_cfg_list,
     ):
         test(pathlib.Path(tempfile.mkdtemp()))
     test_written_configuration_is_refused()

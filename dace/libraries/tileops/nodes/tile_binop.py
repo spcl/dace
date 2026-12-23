@@ -20,7 +20,6 @@ from dace.libraries.tileops.operands import (
     LaneOperands,
     Operand,
     check_operands,
-    edge_ctype,
     elementwise_tasklet,
     has_lane_invariant_output,
     input_connectors,

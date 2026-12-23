@@ -49,6 +49,7 @@ Manual run::
 """
 
 import contextlib
+import copy
 import gc
 import os
 
@@ -58,6 +59,7 @@ import dace
 from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.sdfg import nodes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim, VectorizeGPUMultiDim
@@ -204,6 +206,7 @@ def test_canonicalize_cpu_is_numerically_correct(reference_bundle, canonical_cpu
     inputs, reference_out = reference_bundle
     sdfg = dace.SDFG.from_file(canonical_cpu_file)
 
+    assert SplitLocalTransients().apply_pass(copy.deepcopy(sdfg), {}) is None, "two scopes share a temporary"
     maps = map_entries(sdfg)
     pragmas = omp_parallel_for_count(sdfg)
     print(f"canonicalize/cpu: maps={len(maps)} omp_parallel_for={pragmas}")

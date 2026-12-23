@@ -5,7 +5,6 @@
 import dace
 from dace import dtypes
 from dace.libraries.blas.nodes.gemv import Gemv
-from dace.libraries.standard.nodes.reduce import Reduce
 from dace.transformation.passes.finalize.finalize import canonicalize_set_fast_implementations
 
 

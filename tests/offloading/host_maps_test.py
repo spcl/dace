@@ -459,9 +459,10 @@ def test_a_bound_a_host_maps_body_reads_on_the_host_computes_what_the_host_compu
     assert np.count_nonzero(expected) == (3 * 2 if read_in == "interstate" else 2 * 8)
 
 
-def row_loop_under_pin() -> tuple[dace.SDFG, nodes.MapEntry]:
+def row_loop_under_pin(store: str = "tasklet") -> tuple[dace.SDFG, nodes.MapEntry]:
     """amg_setup's shape: a carried-pinned level loop around a row loop whose host code writes ``A[i]`` beside a map
-    copying the ``K = lengths[i]`` first elements of ``A`` to ``B``; returns the SDFG and the map."""
+    copying the ``K = lengths[i]`` first elements of ``A`` to ``B``; returns the SDFG and the map. ``store`` is how the
+    host code writes: a ``tasklet``, or a ``copy`` of a scalar."""
     sdfg = sdfg_with_two_arrays("row_loop_under_pin")
     sdfg.add_symbol("K", dace.int64)
     sdfg.add_array("lengths", ["N"], dace.int64)
@@ -473,18 +474,25 @@ def row_loop_under_pin() -> tuple[dace.SDFG, nodes.MapEntry]:
     head = rows.add_state("head", is_start_block=True)
     body = rows.add_state("body")
     rows.add_edge(head, body, dace.InterstateEdge(assignments={"K": "lengths[i]"}))
-    host = body.add_tasklet("host", {}, {"a"}, "a = i")
-    body.add_edge(host, "a", body.add_write("A"), None, dace.Memlet("A[i]"))
+    if store == "copy":
+        sdfg.add_scalar("aggregate", dace.float64)
+        body.add_nedge(body.add_read("aggregate"), body.add_write("A"), dace.Memlet("A[i]"))
+    else:
+        host = body.add_tasklet("host", {}, {"a"}, "a = i")
+        body.add_edge(host, "a", body.add_write("A"), None, dace.Memlet("A[i]"))
     _, entry, _ = body.add_mapped_tasklet(
         "copy_out", {"j": "0:K"}, {"a": dace.Memlet("A[j]")}, "b = a", {"b": dace.Memlet("B[j]")}, external_edges=True
     )
     return sdfg, entry
 
 
-def test_a_map_in_a_row_loop_under_a_carried_pin_stays_on_the_host():
+# Reproducer: amg_setup's ``agg[i] = na`` is a copy since ``na`` is a scalar, so its row loop launched three kernels and
+# copied ``agg`` per row (22.5 s on an RTX 3090 against 3.2 s with 1.1.10)
+@pytest.mark.parametrize("store", ["tasklet", "copy"])
+def test_a_map_in_a_row_loop_under_a_carried_pin_stays_on_the_host(store):
     """Offloading the map of :func:`row_loop_under_pin` copies ``A`` once per row for a row's work, so it stays on the
     host; the outer pin is a dependence fact, not a fallback arm, and does not exempt it."""
-    sdfg, entry = row_loop_under_pin()
+    sdfg, entry = row_loop_under_pin(store)
 
     assert list(maps_pinned_by_host_loops(sdfg)) == [entry]
 

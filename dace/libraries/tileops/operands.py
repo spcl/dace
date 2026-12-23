@@ -280,7 +280,7 @@ def validate_elementwise(
         raise NotImplementedError(
             f"{node.label}: output-kind rule violated -- a Tile input is present but "
             f"{out_conn!r} descriptor is not tile-shape {widths!r}. "
-            f"Per design section 6.2: any Tile input -> Tile output."
+            f"Any Tile input -> Tile output."
         )
     if promotion is None:
         return

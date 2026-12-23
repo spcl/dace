@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``int_floor`` is C's truncating ``/``; ``py_floor`` is Python's floor division.
 
 ``-7 // 2`` is -4 in Python and C's ``-7 / 2`` is -3: the two agree only on a nonnegative dividend and a positive
@@ -34,6 +35,46 @@ def test_floor_division_on_symbols_is_py_floor_and_round_trips():
     assert expr.func is symbolic.py_floor
     assert symstr(expr) == "(py_floor(N, 2))"
     assert symstr(expr, cpp_mode=True) == "(py_floor(N, 2))"
+
+
+def halves_of(x_dtype: dace.dtypes.typeclass, scope: dict[str, dace.dtypes.typeclass], rounding) -> str:
+    """``rounding(x/2 + y/2)`` in C++ where ``scope`` declares the names, after SymPy cached ``x/2`` over an ``x`` of
+    ``x_dtype``: equal symbols share its cache, so it hands back that object."""
+    sympy.core.cache.clear_cache()
+    earlier = dace.symbol("x", x_dtype)
+    assert (earlier / 2).free_symbols == {dace.symbol("x")}
+    with symbolic.serialization_symbol_dtypes(scope):
+        return symstr(rounding(dace.symbol("x") / 2 + dace.symbol("y") / 2), cpp_mode=True)
+
+
+@pytest.mark.parametrize(
+    "rounding, printed", [(sympy.floor, "(py_floor(x + y, 2))"), (sympy.ceiling, "(int_ceil(x + y, 2))")]
+)
+def test_the_scope_types_a_quotient_whatever_object_sympy_cached(rounding, printed) -> None:
+    """A float ``x`` built elsewhere made ``floor(x/2 + y/2)`` print ``py_floor(x, 2) + py_floor(y, 2)``: 0 for 1 and 1."""
+    assert halves_of(dace.float64, {"x": dace.int64, "y": dace.int64}, rounding) == printed
+
+
+@pytest.mark.parametrize("rounding, call", [(sympy.floor, "floor"), (sympy.ceiling, "ceil")])
+def test_a_floating_operand_keeps_one_exact_rounding(rounding, call) -> None:
+    """The half of the integer ``y`` neither leaves the rounding nor truncates inside it."""
+    assert halves_of(dace.int64, {"x": dace.float64, "y": dace.int64}, rounding) == f"({call}(((x + y) / (2))))"
+
+
+def test_generated_code_rounds_a_mixed_quotient_once() -> None:
+    types = {"x": dace.float64, "y": dace.int64}
+    low, high = (halves_of(dace.int64, types, rounding) for rounding in (sympy.floor, sympy.ceiling))
+    sdfg = dace.SDFG("rounds_a_mixed_quotient_once")
+    for name, dtype in types.items():
+        sdfg.add_symbol(name, dtype)
+    sdfg.add_array("out", [2], dace.int64)
+    state = sdfg.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("store", {}, {"o"}, f"o[0] = {low}; o[1] = {high};", language=dace.Language.CPP)
+    state.add_edge(tasklet, "o", state.add_write("out"), None, dace.Memlet("out[0:2]"))
+    out = np.zeros(2, np.int64)
+    for x, y in ((1.0, 1), (1.5, 1), (-0.5, 1), (0.5, 3)):
+        sdfg(out=out, x=x, y=y)
+        assert list(out) == [np.floor((x + y) / 2), np.ceil((x + y) / 2)], (x, y)
 
 
 def test_floor_division_of_nonnegative_symbols_prints_division():
@@ -314,6 +355,11 @@ def test_a_map_range_floors_its_division(n):
 
 
 if __name__ == "__main__":
+    test_the_scope_types_a_quotient_whatever_object_sympy_cached(sympy.floor, "(py_floor(x + y, 2))")
+    test_the_scope_types_a_quotient_whatever_object_sympy_cached(sympy.ceiling, "(int_ceil(x + y, 2))")
+    test_a_floating_operand_keeps_one_exact_rounding(sympy.floor, "floor")
+    test_a_floating_operand_keeps_one_exact_rounding(sympy.ceiling, "ceil")
+    test_generated_code_rounds_a_mixed_quotient_once()
     test_floor_division_in_an_sdfg_string_is_py_floor()
     test_floor_division_on_symbols_is_py_floor_and_round_trips()
     test_floor_division_of_nonnegative_symbols_prints_division()
