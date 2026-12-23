@@ -551,6 +551,9 @@ class StateValues:
             expr = plain(symbolic.pystr_to_symbolic(matches[0].split("=", 1)[1].strip()))
         except Exception as error:  # any construct sympy cannot hold is not an arithmetic statement
             raise Refused(f"unparsable tasklet: {error}") from error
+        # ``not``, a comparison and a truth constant parse to sympy Booleans, which cannot be expanded or subtracted
+        if not isinstance(expr, sympy.Expr):
+            raise Refused(f"logical statement: {matches[0]!r}")
         bind = {**self.frame.bind, **params}
         values: dict[sympy.Symbol, sympy.Expr] = {}
         for edge in self.state.in_edges(tasklet):
