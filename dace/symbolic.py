@@ -32,6 +32,7 @@ from dace.symbolic_facts import (  # noqa: F401
     Relation,
     RelationKind,
     Truth,
+    as_relation,
     ask,
     cached_proof,
     comparison_relation,

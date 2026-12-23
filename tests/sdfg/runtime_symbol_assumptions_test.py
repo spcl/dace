@@ -35,6 +35,29 @@ def test_a_broken_declared_fact_raises_on_initialize_and_on_every_call():
             compiled(A=A, used=used, M=9, N=8)
 
 
+def test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry():
+    A, B, X = (symbolic.symbol(name, dace.int64) for name in ("A", "B", "X"))
+    sdfg = dace.SDFG("comparison_facts")
+    for symbol in (A, B, X):
+        sdfg.add_symbol(symbol)
+    sdfg.add_array("out", [1], dace.int64)
+    state = sdfg.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("write", {}, {"o"}, "o = A + B + X")
+    state.add_edge(tasklet, "o", state.add_write("out"), None, dace.Memlet("out[0]"))
+    for fact in (A > B, A > 2, A < X):
+        sdfg.add_symbol_relation(fact)
+    sdfg = dace.SDFG.from_json(sdfg.to_json())
+    assert symbolic.holds(symbolic.as_relation(X > B + 1), sdfg.facts())
+
+    compiled = sdfg.compile()
+    out = np.zeros(1, dtype=np.int64)
+    compiled(out=out, A=4, B=3, X=5)
+    assert out[0] == 12
+    for broken, values in (("B < A", (4, 4, 5)), ("2 < A", (2, 1, 5)), ("A < X", (4, 3, 4))):
+        with pytest.raises(ValueError, match=broken):
+            compiled(out=out, **dict(zip("ABX", values)))
+
+
 def test_fast_call_names_the_values_of_a_broken_fact():
     sdfg = dace.SDFG("declared_entry_checks_fast_call")
     for name in ("M", "N"):
@@ -121,6 +144,7 @@ def test_a_nested_fact_that_may_not_run_is_not_checked_on_entry(guard: str):
 
 if __name__ == "__main__":
     test_a_broken_declared_fact_raises_on_initialize_and_on_every_call()
+    test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry()
     test_fast_call_names_the_values_of_a_broken_fact()
     test_constants_are_substituted_before_declared_facts_are_filtered()
     test_a_nested_fact_that_may_not_run_is_not_checked_on_entry("conditional")

@@ -9,7 +9,6 @@ from pytest import raises
 import dace
 from dace import symbolic
 from dace.frontend.python.parser import DaceProgram
-from dace.sdfg.performance_evaluation.assumptions import assumption_relations
 from dace.sdfg.performance_evaluation.helpers import get_uuid
 from dace.sdfg.performance_evaluation.work_depth import (
     analyze_sdfg,
@@ -411,7 +410,7 @@ tests_for_exception = [
 
 @pytest.mark.parametrize("expr,assums,res", assumptions_tests)
 def test_assumption_system(expr: sp.Expr, assums: list[str], res: sp.Expr):
-    facts = symbolic.Facts(assumption_relations(assums), frozenset())
+    facts = symbolic.Facts(map(symbolic.as_relation, assums), frozenset())
     simplified, res = simplify(expr, facts), sp.sympify(res)
     # Equal under the assumptions, whichever of equal symbols the result is written in
     assert not (simplified.atoms(sp.Max) | simplified.atoms(sp.Min)) - (res.atoms(sp.Max) | res.atoms(sp.Min))
@@ -421,7 +420,7 @@ def test_assumption_system(expr: sp.Expr, assums: list[str], res: sp.Expr):
 @pytest.mark.parametrize("assumptions", tests_for_exception)
 def test_assumption_system_contradictions(assumptions):
     with raises(symbolic.InconsistentAssumptionsError):
-        symbolic.Facts(assumption_relations(assumptions), frozenset())
+        symbolic.Facts(map(symbolic.as_relation, assumptions), frozenset())
 
 
 def test_depth_counter_vs_work_counter():

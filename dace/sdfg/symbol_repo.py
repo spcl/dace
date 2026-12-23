@@ -489,7 +489,7 @@ class SymbolRepo:
         )
 
 
-def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
+def program_assumptions(sdfg: "SDFG") -> list[Relation]:
     """Facts explicitly declared for symbols the program takes, translated through nested symbol mappings."""
     free = {str(name) for name in sdfg.free_symbols}
     taken = {name for name in sdfg.used_symbols(all_symbols=False) if name in free and not name.startswith("__dace")}
@@ -518,16 +518,11 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
             declared.update(
                 [
                     relation
-                    for relation in (specialized(rel.replaced(mapped)) for rel in declared_assumptions(node.sdfg))
+                    for relation in (specialized(rel.replaced(mapped)) for rel in program_assumptions(node.sdfg))
                     if relation_names(relation) <= taken
                 ]
             )
     return list(declared)
-
-
-def program_assumptions(sdfg: "SDFG") -> list[Relation]:
-    """The declared facts to check on entry, with constants substituted."""
-    return declared_assumptions(sdfg)
 
 
 def assumption_check(name: str, params: str, assumptions: list[Relation], readable: set[str]) -> str:

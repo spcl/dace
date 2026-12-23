@@ -13,6 +13,7 @@ from dace.symbolic_facts import (
     Relation,
     RelationKind,
     Truth,
+    as_relation,
     ask,
     comparison_relation,
     predicate_relation,
@@ -204,6 +205,26 @@ def test_comparisons_become_relations_with_the_smaller_side_first():
     assert comparison_relation(sympy.Eq(N, K)) == Relation(RelationKind.EQ, N, K)
     assert comparison_relation(sympy.Ne(N, K)) == Relation(RelationKind.NE, N, K)
     assert comparison_relation(sympy.And(sympy.Lt(N, K), sympy.Lt(K, M))) is None
+
+
+@pytest.mark.parametrize("fact", [N > K, "N > K", Relation(RelationKind.LT, K, N)])
+def test_a_fact_is_a_comparison_its_text_or_a_relation(fact):
+    assert as_relation(fact) == Relation(RelationKind.LT, K, N)
+
+
+@pytest.mark.parametrize("fact", [N == K, N > N, N + K, "N"])
+def test_a_fact_without_a_comparison_of_symbols_is_refused(fact):
+    """``N == K`` compares the two objects in Python, so it must not pass as an equality."""
+    with pytest.raises(ValueError, match="not a comparison"):
+        as_relation(fact)
+
+
+def test_facts_between_symbols_and_constants_chain():
+    facts = facts_of(as_relation(N > K), as_relation(K > 2), as_relation(N < M))
+    assert ask(as_relation(N > 3), facts) is Truth.TRUE
+    assert ask(as_relation(M >= K + 2), facts) is Truth.TRUE
+    assert ask(as_relation(M <= 4), facts) is Truth.FALSE
+    assert ask(as_relation(M > 5), facts) is Truth.UNKNOWN
 
 
 def test_divisibility_fact_proves_divisibility_by_a_factor():
@@ -445,6 +466,11 @@ if __name__ == "__main__":
     test_division_placeholder_ignores_program_facts()
     test_a_redundant_fact_keeps_a_proof()
     test_unrelated_facts_simplify_equally()
+    for fact in (N > K, "N > K", Relation(RelationKind.LT, K, N)):
+        test_a_fact_is_a_comparison_its_text_or_a_relation(fact)
+    for fact in (N == K, N > N, N + K, "N"):
+        test_a_fact_without_a_comparison_of_symbols_is_refused(fact)
+    test_facts_between_symbols_and_constants_chain()
     test_a_nonzero_fact_reaches_the_sympy_assumptions()
     test_a_real_ceiling_is_bounded_for_any_sign_of_its_argument()
     test_a_case_split_over_a_clamp_of_a_division_is_decided()

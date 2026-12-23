@@ -20,6 +20,8 @@ from hashlib import md5, sha256
 from numbers import Integral
 from typing import TYPE_CHECKING, Any, AnyStr, BinaryIO, Optional, Union
 
+import sympy
+
 import dace
 import dace.serialize
 from dace import data as dt
@@ -1155,13 +1157,18 @@ class SDFG(ControlFlowRegion):
         """
         self._symbol_repo.set_predicates(name, predicates)
 
-    def add_symbol_relation(self, relation: symbolic.Relation) -> None:
+    def add_symbol_relation(self, relation: symbolic.Relation | sympy.Basic | str) -> None:
         """Assumes a relation between declared symbols; adding a known relation again does nothing.
 
+        For example, ``sdfg.add_symbol_relation(A > B)``, ``sdfg.add_symbol_relation(A > 2)`` or
+        ``sdfg.add_symbol_relation("A == B")``. The compiled program checks it on entry.
+
+        :param relation: A comparison of two symbolic expressions, its text, or a ``Relation``.
+        :raise ValueError: If ``relation`` is not a comparison.
         :raise KeyError: If the relation names an undeclared symbol.
         :raise InconsistentAssumptionsError: If the relation contradicts the SDFG's facts.
         """
-        self._symbol_repo.add_relation(relation)
+        self._symbol_repo.add_relation(symbolic.as_relation(relation))
 
     def facts(self) -> symbolic.Facts:
         """The facts declared for this SDFG's symbols, plus ``N >= 0`` for each symbol ``N`` a descriptor dimension is a

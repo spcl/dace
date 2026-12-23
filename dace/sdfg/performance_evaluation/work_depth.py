@@ -20,13 +20,13 @@ from dace.libraries.linalg import Cholesky, Inv, Solve, Transpose
 from dace.libraries.standard import Reduce
 from dace.sdfg import InterstateEdge, graph, propagation
 from dace.sdfg import nodes as nd
-from dace.sdfg.performance_evaluation.assumptions import assumption_relations
 from dace.sdfg.performance_evaluation.helpers import get_static_symbols, get_uuid, has_unstructured_control_flow
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.symbolic import (
     Facts,
     Predicate,
     Relation,
+    as_relation,
     free_symbols_and_functions,
     int_floor,
     predicate_relation,
@@ -1384,7 +1384,7 @@ def analyze_sdfg(
     static_symbol_mapping = get_static_symbols(sdfg)
     # Data container sizes are positive
     sizes = [predicate_relation(Predicate.POSITIVE, size) for size in sorted(get_array_size_symbols(sdfg), key=str)]
-    context = AnalysisFacts(sdfg, [*sizes, *assumption_relations(assumptions or [])])
+    context = AnalysisFacts(sdfg, [*sizes, *map(as_relation, assumptions or [])])
 
     # Run state propagation for all SDFGs recursively. This is necessary to determine the number of times each state
     # will be executed, or to determine upper bounds for that number (such as in the case of branching)
