@@ -433,7 +433,7 @@ def runs_whole_per_lane(node: nodes.LibraryNode, state: SDFGState) -> bool:
     """Whether ``node`` inside a block-collective kernel runs whole on every lane: it has no block lowering it can take
     there, its operands are small enough for one thread, or its implementation is pinned to another lowering."""
     block = gpu_block_implementation(node, state, state.sdfg)
-    pinned = node.implementation
+    pinned = node.implementation if not node.auto_select_implementation else None
     return (
         block is None
         or small_operands(node, state)
