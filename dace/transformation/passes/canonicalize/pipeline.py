@@ -445,7 +445,7 @@ def statement_round(target: str = "cpu", peel_limit: int = 4) -> list[ppl.Pass]:
 
 def normalize_symbols(peel_limit: int = 4) -> list[ppl.Pass]:
     """One spelling for loop-carried symbols: unique iterators, SSA, closed forms, LICM, then every symbol that
-    neither accesses data nor shapes it becomes a scalar (``doc/design/canonicalization.md``, section 2)."""
+    neither accesses data nor shapes it becomes a scalar."""
     return [
         UniqueLoopIterators(),
         SymbolSSA(),

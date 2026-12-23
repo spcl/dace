@@ -1043,7 +1043,8 @@ def prune_stale_symbol_mappings(sdfg: SDFG) -> int:
     fails validation with ``Missing symbols on nested SDFG: ['__map_fusion___tmp0', ...]``, one lift
     making the entry stale and a later one tripping over it.
 
-    ``free_symbols`` is the exact test -- it already excludes a symbol the callee assigns before use.
+    A symbol the callee only declares, or assigns before use, needs no value: the test is the one validation warns by.
+    A dropped symbol loses its declaration in the callee too, which would otherwise count as a free symbol there.
     Bottom-up, because pruning a node's mapping can retire its parent's entry too.
 
     :param sdfg: the SDFG to clean, recursively.
@@ -1057,13 +1058,17 @@ def prune_stale_symbol_mappings(sdfg: SDFG) -> int:
             if not isinstance(node, nodes.NestedSDFG):
                 continue
             removed += prune_stale_symbol_mappings(node.sdfg)
-            keep = {str(sym) for sym in node.sdfg.free_symbols} | set(node.sdfg.arrays)
+            keep = node.sdfg.used_symbols(all_symbols=False) | node.sdfg.arrays.keys()
+            keep |= node.sdfg.symbols.keys() & node.sdfg.constants_prop.keys()
             # A connector's descriptor is compared in the caller's symbols, so its symbols stay mapped even when
             # the callee holds them as compile-time constants (``SDFG.specialize``), which ``free_symbols`` omits.
             for conn in node.in_connectors.keys() | node.out_connectors.keys():
                 if conn in node.sdfg.arrays:
                     keep |= {str(sym) for sym in node.sdfg.arrays[conn].free_symbols}
+            assigned = {name for edge in node.sdfg.all_interstate_edges() for name in edge.data.assignments}
             for key in [k for k in node.symbol_mapping if k not in keep]:
                 del node.symbol_mapping[key]
+                if key in node.sdfg.symbols and key not in assigned:
+                    node.sdfg.remove_symbol(key)
                 removed += 1
     return removed

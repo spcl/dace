@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Unit tests for :func:`stage_constant_access` (design section 3.1 + section 3.6)."""
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unit tests for :func:`stage_constant_access`."""
 
 import pytest
 
