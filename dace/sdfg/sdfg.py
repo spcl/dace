@@ -1398,6 +1398,8 @@ class SDFG(ControlFlowRegion):
                 "dace.symbol"
             )
         facts = use.kind.spec.container(self, name, use.args)
+        if not facts:
+            warnings.warn(f'{use.kind} on "{name}" of SDFG "{self.name}" has no effect: no analysis records it yet')
         for container, fact in facts:
             self.check_premise(container, fact)
         return facts

@@ -5,6 +5,7 @@ where they are written, and ``add_premise`` records the facts the proofs read, i
 
 import json
 import pathlib
+import warnings
 
 import numpy as np
 import pytest
@@ -200,5 +201,19 @@ def test_shaping_makes_or_breaks_a_premise():
             assert kind().holds("a", inputs) is not violate, (kind, violate)
 
 
+def test_a_premise_no_analysis_records_says_so():
+    """Rows in order are recorded for one-dimensional containers only. The premise of a table is safe to ignore, but
+    the author must hear of it."""
+    sdfg = dace.SDFG("rows_in_order")
+    sdfg.add_array("table", [4, 8], dace.float64)
+    sdfg.add_array("row", [8], dace.float64)
+    with pytest.warns(UserWarning, match='"table" .* has no effect'):
+        sdfg.add_premise("table", P.NONDECREASING_LAST_AXIS)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sdfg.add_premise("row", P.NONDECREASING_LAST_AXIS)
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
+    test_a_premise_no_analysis_records_says_so()
