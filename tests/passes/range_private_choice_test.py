@@ -292,7 +292,7 @@ def test_the_updates_of_an_inner_loop_count():
 
 @pytest.mark.parametrize("supported", [True, False], ids=["each_thread_chooses", "atomics"])
 def test_threads_that_meet_on_an_element_lose_no_update(supported: bool):
-    """The version for one thread folds without atomics; a team must not run its function."""
+    """Every thread adds into the same two elements at once."""
     unsupported = None if supported else "refused by the test"
     with mock.patch.object(range_private_scatter, "range_unsupported", autospec=True, return_value=unsupported):
         sdfg = lowered(indirect_sum_map, f"range_private_contended_{int(supported)}")

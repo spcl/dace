@@ -5,8 +5,7 @@
 * :class:`LiftScatterToScatterReduce` replaces each GPU kernel with a scatter reduction by the node, and
   :class:`LiftCPUScatterToScatterReduce` each top-level parallel CPU map.
 * :class:`SpecializeScatterReduce` picks the implementation of each node: on the CPU a copy per thread where its
-  elements are no more than the thread's updates, a whole one where that is known ahead of the map, and the map in
-  order on one thread; on the GPU by
+  elements are no more than the thread's updates, a whole one where that is known ahead of the map; on the GPU by
   the size of its targets, a copy per warp in shared memory when the copies of all warps of a block fit
   ``SHARED_PRIVATE_ELEMENTS``, else a copy of the
   targets in shared memory when they hold at most ``SHARED_PRIVATE_ELEMENTS`` elements, in global memory when at most
@@ -50,7 +49,6 @@ SHARED = "block_private_shared"
 GLOBAL = "block_private_global"
 THREAD_PRIVATE = "thread_private"
 RANGE_PRIVATE = "range_private"
-ONE_THREAD = "one_thread"
 WARP = "warp_private"
 
 
@@ -324,8 +322,8 @@ class SpecializeScatterReduce(ppl.Pass):
 
     def specialize_cpu(self, node: ScatterReduce, state: SDFGState) -> None:
         """A copy of the whole target per thread where it is small and holds no more elements than the thread updates;
-        else one thread folds in order, and a team decides per thread over the rows it writes, or takes the atomics
-        where the map allows no pre-pass for that."""
+        else each thread decides over the rows it writes, or all take the atomics where the map allows no pre-pass for
+        that."""
         body = node.body
         scatter, entry = find_parallel_map(body)
         descs = {target: body.arrays[target] for target in node.targets}
@@ -333,7 +331,7 @@ class SpecializeScatterReduce(ppl.Pass):
         last = RANGE_PRIVATE if supported else ATOMICS
         # A team the map fixes has as many threads; else the thread count is known at run time
         threads = entry.map.omp_num_threads or symbolic.NUM_THREADS_SYMBOL
-        versions = [] if entry.map.omp_num_threads else [(ONE_THREAD, f"{threads} == 1")]
+        versions = []
         if not any(scatter_privatization.accumulator_scales_with_map(desc, entry) for desc in descs.values()):
             sizes = [desc.total_size * desc.dtype.bytes for desc in descs.values()]
             updates = {target: known_updates(scatter, entry, target) for target in descs}
@@ -353,8 +351,8 @@ class SpecializeScatterReduce(ppl.Pass):
                     node.implementation = implementation
                     return
                 versions.append((implementation, condition))
-        if versions:
-            declare_thread_count(state.sdfg)
+                if checks and not entry.map.omp_num_threads:
+                    declare_thread_count(state.sdfg)
         self.branch(node, state, versions, last)
 
     def by_size(self, shape: lowering.KernelShape, size: int, global_possible: bool, shared_possible: bool) -> str:
