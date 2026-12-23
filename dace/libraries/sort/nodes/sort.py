@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``Sort`` library node: ``numpy.sort`` / ``numpy.argsort`` along one axis of an N-D array.
 
 Any arithmetic key dtype, ascending and stable (equal keys keep their order, NumPy's ``kind='stable'``), NaN last
@@ -11,7 +12,7 @@ lower by scope.
 import dace
 from dace import dtypes, library, nodes, properties
 from dace.codegen.common import sym2cpp
-from dace.libraries.standard.helper import single_core_expansion
+from dace.libraries.standard.helper import free_parameters, single_core_expansion
 from dace.transformation.transformation import ExpandTransformation
 
 INPUT_CONNECTOR_NAME = "_keys_in"
@@ -48,21 +49,21 @@ def row_code(dtype: dtypes.typeclass, n: str, in_stride: str, out_stride: str, a
         less = "return a < b || (std::isnan(b) && !std::isnan(a));"
     else:
         less = "return a < b;"
-    head = f"const long long __n = {n};\nauto __less = [](const {ctype}& a, const {ctype}& b) {{ {less} }};\n"
+    head = f"const long long __sort_n = {n};\nauto __less = [](const {ctype}& a, const {ctype}& b) {{ {less} }};\n"
     if argsort:
         return head + (
-            "std::vector<long long> __order(__n);\n"
+            "std::vector<long long> __order(__sort_n);\n"
             "std::iota(__order.begin(), __order.end(), 0LL);\n"
-            "std::stable_sort(__order.begin(), __order.end(), [&](long long a, long long b) {\n"
-            f"    return __less({ROW_IN}[a * ({in_stride})], {ROW_IN}[b * ({in_stride})]);\n"
+            "std::stable_sort(__order.begin(), __order.end(), [&](long long __sort_a, long long __sort_b) {\n"
+            f"    return __less({ROW_IN}[__sort_a * ({in_stride})], {ROW_IN}[__sort_b * ({in_stride})]);\n"
             "});\n"
-            f"for (long long __k = 0; __k < __n; ++__k) {ROW_OUT}[__k * ({out_stride})] = __order[__k];"
+            f"for (long long __sort_k = 0; __sort_k < __sort_n; ++__sort_k) {ROW_OUT}[__sort_k * ({out_stride})] = __order[__sort_k];"
         )
     return head + (
-        f"std::vector<{ctype}> __row(__n);\n"
-        f"for (long long __k = 0; __k < __n; ++__k) __row[__k] = {ROW_IN}[__k * ({in_stride})];\n"
+        f"std::vector<{ctype}> __row(__sort_n);\n"
+        f"for (long long __sort_k = 0; __sort_k < __sort_n; ++__sort_k) __row[__sort_k] = {ROW_IN}[__sort_k * ({in_stride})];\n"
         "std::stable_sort(__row.begin(), __row.end(), __less);\n"
-        f"for (long long __k = 0; __k < __n; ++__k) {ROW_OUT}[__k * ({out_stride})] = __row[__k];"
+        f"for (long long __sort_k = 0; __sort_k < __sort_n; ++__sort_k) {ROW_OUT}[__sort_k * ({out_stride})] = __row[__sort_k];"
     )
 
 
@@ -81,9 +82,10 @@ class ExpandCPU(ExpandTransformation):
             inner.transient = False
             nsdfg.add_datadesc(name, inner)
         body = nsdfg.add_state(f"{node.label}_rows")
-        rows = {f"__s{d}": f"0:{sym2cpp(extent)}" for d, extent in enumerate(keys.shape) if d != node.axis}
+        params = free_parameters([f"__s{d}" for d in range(len(keys.shape))], nsdfg.arrays.values())
+        rows = {params[d]: f"0:{sym2cpp(extent)}" for d, extent in enumerate(keys.shape) if d != node.axis}
         n = keys.shape[node.axis]
-        row = ", ".join(f"0:{n}" if d == node.axis else f"__s{d}" for d in range(len(keys.shape)))
+        row = ", ".join(f"0:{n}" if d == node.axis else params[d] for d in range(len(keys.shape)))
         code = row_code(
             keys.dtype, sym2cpp(n), sym2cpp(keys.strides[node.axis]), sym2cpp(out.strides[node.axis]), node.argsort
         )

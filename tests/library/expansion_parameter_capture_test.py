@@ -11,7 +11,9 @@ import pytest
 
 import dace
 from dace.libraries.blas.nodes import Axpy, BatchedMatMul, Dot, Einsum, Gemm, Gemv, Ger, Scal, Symm, Symv, Syr2k, Syrk
+from dace.libraries.fft.nodes import FFT
 from dace.libraries.linalg.nodes import TensorDot, Transpose
+from dace.libraries.sort.nodes.sort import Sort
 from dace.libraries.sparse.nodes import CSRMM, CSRMV
 from dace.libraries.standard.nodes import Reduce
 from dace.libraries.standard.nodes.argminmax import ArgMin
@@ -182,12 +184,21 @@ CASES = {
         lambda t, f, mask: np.where(mask, t, f),
     ),
     "csrmv": (CSRMV, "pure", ["i", "j"], {"_b": (3,)}, ("_c", (3,)), lambda b: CSR @ b),
+    "sort": (
+        lambda n: Sort(n, axis=1),
+        "CPU",
+        ["__s0", "__k"],
+        {"_keys_in": (ROWS, COLS)},
+        ("_out", (ROWS, COLS)),
+        lambda x: np.sort(x, axis=1),
+    ),
     "scan": (Scan, "pure", ["scan_k"], {"_scan_in": (4,)}, ("_scan_out", (4,)), np.cumsum),
+    "fft": (FFT, "pure", ["__c0", "__c1"], {"_inp": (ROWS, COLS)}, ("_out", (ROWS, COLS)), np.fft.fft2),
 }
 
 
 #: The nodes whose result has the rank of its container, so it takes no slice of a larger one
-SAME_RANK = ("batched_matmul", "tensordot")
+SAME_RANK = ("batched_matmul", "fft", "sort", "tensordot")
 
 
 @pytest.mark.parametrize("case, param", [(case, param) for case, spec in CASES.items() for param in spec[2]])

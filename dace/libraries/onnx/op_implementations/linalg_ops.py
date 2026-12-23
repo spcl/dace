@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Linear algebra operations for ONNX.
 
@@ -35,6 +36,7 @@ def _as_plain_array(desc):
 
 
 from dace.libraries.onnx.op_implementations.utils import in_desc_with_name, op_implementation, out_desc_with_name
+from dace.libraries.standard.helper import free_parameters, map_ranges
 from dace.sdfg.nodes import Node
 
 # ============================================================================
@@ -322,14 +324,17 @@ class PureGemm(ONNXForward):
         mm_result_node = nstate.add_write(mm_result)
         nstate.add_edge(einsum_node, "Output", mm_result_node, None, nsdfg.make_array_memlet(mm_result))
 
+        # One parameter per dimension of Y, named by its index letter
+        params = free_parameters(result, nsdfg.arrays.values())
+
         # Multiply by alpha: mm_result -> scal_result
         if node.alpha != 1:
             nstate.add_mapped_tasklet(
                 node.label + "_alphascale",
-                {k: f"0:{Ytmp_desc.shape[i]}" for i, k in enumerate(result)},
-                dict(a=dace.Memlet(data=mm_result, subset=",".join(result))),
+                map_ranges(Ytmp_desc.shape, params),
+                dict(a=dace.Memlet(data=mm_result, subset=",".join(params))),
                 f"o = a * dace.{Ytmp_desc.dtype}({node.alpha})",
-                dict(o=dace.Memlet(data=scal_result, subset=",".join(result))),
+                dict(o=dace.Memlet(data=scal_result, subset=",".join(params))),
                 external_edges=True,
                 input_nodes=dict(a=mm_result_node),
             )
@@ -347,20 +352,20 @@ class PureGemm(ONNXForward):
                 beta_scale_code = "o = s + c"
 
             # Support broadcasting in C -> Y
-            c_index = result[-len(C_desc.shape) :]
+            c_index = params[-len(C_desc.shape) :]
             for c_shp, y_shp in zip(reversed(C_desc.shape), reversed(Y_desc.shape)):
                 if c_shp != y_shp:
                     raise ValueError("Could not broadcast dimensions from C to Y in ONNXGemm")
 
             nstate.add_mapped_tasklet(
                 node.label + "_betascale",
-                {k: f"0:{Y_desc.shape[i]}" for i, k in enumerate(result)},
+                map_ranges(Y_desc.shape, params),
                 dict(
-                    s=dace.Memlet(data=scal_result, subset=",".join(result)),
+                    s=dace.Memlet(data=scal_result, subset=",".join(params)),
                     c=dace.Memlet(data="C", subset=",".join(c_index)),
                 ),
                 beta_scale_code,
-                dict(o=dace.Memlet(data="Y", subset=",".join(result))),
+                dict(o=dace.Memlet(data="Y", subset=",".join(params))),
                 external_edges=True,
                 input_nodes={scal_result: scal_result_node},
             )

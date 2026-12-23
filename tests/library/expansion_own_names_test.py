@@ -15,11 +15,15 @@ import pytest
 
 import dace
 from dace.libraries.blas.nodes import Axpy, BatchedMatMul, Dot, Einsum, Gemm, Gemv, Ger, Scal, Symm, Symv, Syr2k, Syrk
+from dace.libraries.fft.nodes import FFT
 from dace.libraries.lapack.nodes import Getri
 from dace.libraries.lapack.nodes.getrf_nopivot import GetrfNoPivot
 from dace.libraries.linalg.nodes import Cholesky, Inv, TensorDot, TensorTranspose, Transpose
 from dace.libraries.linalg.nodes.lu import LU, LUSolve
 from dace.libraries.linalg.nodes.triangular_solve import TriangularSolve
+from dace.libraries.sort.nodes.integer_sort import IntegerSort
+from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
+from dace.libraries.sort.nodes.sort import Sort
 from dace.libraries.sparse.nodes import CSRMM, CSRMV
 from dace.libraries.standard.nodes import Reduce
 from dace.libraries.standard.nodes.arg_reduce import ArgReduce
@@ -34,6 +38,10 @@ from dace.libraries.standard.nodes.merge_node import MergeLibraryNode
 from dace.libraries.standard.nodes.scan import Scan, ScanOp
 from dace.libraries.standard.nodes.state_scan import StateScan, StateScanKind
 from dace.libraries.standard.nodes.symmetrize import Symmetrize
+from dace.libraries.stencil import Stencil
+from dace.libraries.tile_expansions import IMPLEMENTATION as TILES
+from dace.libraries.tileops.lanes import LaneBounds, TileLowering
+from dace.libraries.tileops.nodes.tile_mma import TileMMA
 from dace.sdfg import nodes
 
 HOST, DEVICE = dace.StorageType.Default, dace.StorageType.GPU_Global
@@ -194,6 +202,46 @@ CASES = {
         {"_in0": VEC, "_in1": VEC},
         {"_result": (1, F64)},
     ),
+    # Tile kernels
+    "gemm_tiles": on_device(
+        Gemm,
+        TILES,
+        ["tile_i", "tile_j", "tile_k"],
+        {"_a": (P, P, F64), "_b": (P, P, F64)},
+        {"_c": (P, P, F64)},
+        packed=True,
+    ),
+    "batched_matmul_tiles": on_device(
+        BatchedMatMul,
+        TILES,
+        ["tile_b0", "tile_i", "tile_j", "tile_k"],
+        {"_a": (2, P, P, F64), "_b": (2, P, P, F64)},
+        {"_c": (2, P, P, F64)},
+        packed=True,
+    ),
+    "gemv_tiles": on_device(
+        Gemv, TILES, ["tile_i", "tile_k"], {"_A": (P, P, F64), "_x": (P, F64)}, {"_y": (P, F64)}, packed=True
+    ),
+    "dot_tiles": on_device(
+        Dot, TILES, ["tile_p", "tile_c"], {"_x": (P, F64), "_y": (P, F64)}, {"_result": (1, F64)}, packed=True
+    ),
+    "ger_tiles": on_device(
+        Ger,
+        TILES,
+        ["tile_i", "tile_j"],
+        {"_A": (P, P, F64), "_x": (P, F64), "_y": (P, F64)},
+        {"_res": (P, P, F64)},
+        packed=True,
+    ),
+    "axpy_tiles": on_device(Axpy, TILES, ["tile_i"], {"_x": (P, F64), "_y": (P, F64)}, {"_res": (P, F64)}, packed=True),
+    "reduce_tiles": on_device(
+        lambda n: Reduce(n, SUM, axes=[1], identity=0),
+        TILES,
+        ["tile_t0", "tile_c1"],
+        {"_in": (P, P, F64)},
+        {"_out": (P, F64)},
+        packed=True,
+    ),
     # Linear algebra
     "tensordot_block": in_kernel(lambda n: TensorDot(n, left_axes=[2], right_axes=[0]), BLOCK, ["__lane"], *CONTRACTED),
     "ttranspose_block": in_kernel(
@@ -253,7 +301,29 @@ CASES = {
         packed=True,
     ),
     "triangular_solve_pure": Case(TriangularSolve, "pure", ["r", "c"], matrix("_a", "_b"), matrix("_x")),
+    "fft_pure": Case(FFT, "pure", ["__c0", "__i0", "__i1", "__n", "__m"], {"_inp": (3, 4, Z)}, {"_out": (3, 4, Z)}),
+    "fft_slices": Case(lambda n: FFT(n, axes=[1]), "FFTW3", ["__b0"], {"_inp": (2, 3, 4, Z)}, {"_out": (2, 3, 4, Z)}),
+    "fft_real_input": Case(
+        lambda n: scaled(FFT, input_real=True)(n), "FFTW3", ["__i0", "__i1"], {"_inp": (3, 4, Z)}, {"_out": (3, 4, Z)}
+    ),
     # Sorts, scans and searches
+    "sort": Case(lambda n: Sort(n, axis=1), "CPU", ["__s0", "__k", "__n"], {"_keys_in": MAT}, {"_out": MAT}),
+    "argsort": Case(
+        lambda n: Sort(n, axis=1, argsort=True), "CPU", ["a", "b"], {"_keys_in": MAT}, {"_out": (3, 4, dace.int64)}
+    ),
+    "integer_sort_block": in_kernel(
+        IntegerSort, BLOCK, ["__k", "__g"], {"_keys_in": (4, INT)}, {"_keys_out": (4, INT)}
+    ),
+    "scatter_check": Case(
+        ScatterConflictCheck, "pure", ["conflict_i"], {"_idx_in": (4, INT)}, {"_count_out": (1, dace.int64)}
+    ),
+    "scatter_check_in_kernel": in_kernel(
+        ScatterConflictCheck,
+        "pure",
+        ["conflict_i", "conflict_j"],
+        {"_idx_in": (4, INT)},
+        {"_count_out": (1, dace.int64)},
+    ),
     "scan": Case(Scan, "pure", ["scan_k"], *SCAN),
     "scan_strided": Case(scaled(Scan, stride=2), "pure", ["scan_r", "scan_k"], *SCAN),
     "scan_block": in_kernel(Scan, BLOCK, ["__lane"], *SCAN),
@@ -469,6 +539,24 @@ def test_an_expansion_does_not_bind_the_name_of_the_parameter_around_it(case, pa
     assert binders(expanded(case, param), param) == []
 
 
+# Reproducer: the lane bounds of a tile at the end of a map over ``k`` read ``N - k``, where ``k`` was the summed lane
+@pytest.mark.parametrize("param", ["i", "j", "k"])
+def test_a_tile_product_does_not_bind_the_name_its_lane_bounds_read(param):
+    """The loops of the tile product do not take the name of the parameter in its lane bounds."""
+    sdfg = dace.SDFG("tiles")
+    state = sdfg.add_state()
+    node = TileMMA("mma", widths=(4, 4, 4), alpha=1, beta=0)
+    for conn in ("_a", "_b"):
+        sdfg.add_array(conn[1:], [4, 4], F64)
+        state.add_edge(state.add_read(conn[1:]), None, node, conn, dace.Memlet(f"{conn[1:]}[0:4, 0:4]"))
+    sdfg.add_array("c", [4, 4], F64)
+    state.add_edge(node, "_c", state.add_write("c"), None, dace.Memlet("c[0:4, 0:4]"))
+    bounds = LaneBounds((4, 4, 4), (f"N - {param}",) * 3)
+    body = dace.SDFG("body")
+    body.add_state().add_node(node.pure_tasklet(state, sdfg, TileLowering(bounds=bounds)))
+    assert binders(body, param) == []
+
+
 @pytest.mark.parametrize("param", ["_gear_i", "_gear_w"])
 def test_a_gearbox_does_not_bind_the_name_in_its_size(param):
     """The maps of the gearbox do not take the name of the parameter in its size."""
@@ -486,9 +574,26 @@ def test_a_gearbox_does_not_bind_the_name_in_its_size(param):
     assert binders(sdfg, param) == []
 
 
+def test_a_stencil_does_not_bind_the_name_in_its_extents():
+    """The map of the stencil does not take the name of the parameter in its extents."""
+    sdfg = dace.SDFG("stencils")
+    sdfg.add_symbol("_i0", dace.int64)
+    for name in ("a", "b"):
+        sdfg.add_array(name, ["_i0 + 4"], F64)
+    state = sdfg.add_state()
+    node = Stencil("stencil", code="b[0] = a[-1] + a[1]", inputs={"a"}, outputs={"b"})
+    state.add_edge(state.add_read("a"), None, node, "a", dace.Memlet("a[0:_i0 + 4]"))
+    state.add_edge(node, "b", state.add_write("b"), None, dace.Memlet("b[0:_i0 + 4]"))
+    node.expand(state, "pure")
+    assert binders(sdfg, "_i0") == []
+
+
 if __name__ == "__main__":
     for case, spec in CASES.items():
         for param in spec.params:
             test_an_expansion_does_not_bind_the_name_of_the_parameter_around_it(case, param)
+    for param in ("i", "j", "k"):
+        test_a_tile_product_does_not_bind_the_name_its_lane_bounds_read(param)
     for param in ("_gear_i", "_gear_w"):
         test_a_gearbox_does_not_bind_the_name_in_its_size(param)
+    test_a_stencil_does_not_bind_the_name_in_its_extents()
