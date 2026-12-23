@@ -14,12 +14,14 @@ from typing import NamedTuple
 
 import dace
 from dace import data, dtypes
+from dace.libraries.standard.helper import collapse_shape_and_strides
 from dace.libraries.tileops.dispatch import TileGroup, lane_implementation
 from dace.libraries.tileops.isa import CHUNK_OFFSET
 from dace.libraries.tileops.lanes import SEQUENTIAL, LaneBounds, LaneDistribution, TileLowering
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.symbolic import symstr
 from dace.transformation.transformation import ExpandTransformation
 
 #: The thread index of a ``block`` lowering, the parameter of its thread-block map.
@@ -208,17 +210,23 @@ def chunked_isa_tasklet(
     layout: BlockLayout,
     lowering: TileLowering = SEQUENTIAL,
 ) -> nodes.Tasklet:
-    """The ISA call of ``node`` on the chunks of its ``layout``. A tile operand is offset to the chunk; a broadcast
-    one is read whole."""
+    """The ISA call of ``node`` on the chunks of its ``layout``. A tile operand, or a window of an array the tile
+    copies, is offset to the chunk, by the stride of its lanes; a broadcast one is read whole."""
     width, chunk, threads = node.widths[0], layout.chunk, layout.threads
     call = node.isa_tasklet(state, sdfg, expansion.backend, dataclasses.replace(lowering, chunk=chunk))
     edges = {edge.dst_conn: edge for edge in state.in_edges(node)} | {
         edge.src_conn: edge for edge in state.out_edges(node)
     }
 
+    def offset_of(conn: str) -> str:
+        memlet = edges[conn].data
+        strides = collapse_shape_and_strides(memlet.subset, sdfg.arrays[memlet.data].strides)[1]
+        stride = symstr(strides[0], cpp_mode=True) if len(strides) == 1 else "1"
+        return CHUNK_OFFSET if stride == "1" else f"{CHUNK_OFFSET} * ({stride})"
+
     def chunk_body(chunk_call: nodes.Tasklet) -> str:
         views = [
-            f"auto {conn} = {lane_connector(conn)} + {CHUNK_OFFSET};"
+            f"auto {conn} = {lane_connector(conn)} + {offset_of(conn)};"
             if edges[conn].data.subset.num_elements() == width
             else f"auto {conn} = {lane_connector(conn)};"
             for conn in (*chunk_call.in_connectors, *chunk_call.out_connectors)
