@@ -61,8 +61,7 @@ namespace dace {
     template <typename T, bool = std::is_trivially_copyable<T>::value>
     struct _cpu_lock_free : std::false_type {};
     template <typename T>
-    struct _cpu_lock_free<T, true>
-        : std::bool_constant<(sizeof(T) <= 8) && std::atomic_ref<T>::is_always_lock_free> {};
+    struct _cpu_lock_free<T, true> : std::bool_constant<(sizeof(T) <= 8) && std::atomic_ref<T>::is_always_lock_free> {};
 #endif
 
     /// An atomic update with ``wcr`` on the CPU: a compare-and-swap loop where the CPU updates ``T`` without a lock,
