@@ -505,6 +505,9 @@ def normalize_statements(
     lower_maps.keep_external_proofs = True
     # While updates are still maps, so lowering cannot strand add and copy-back in different states.
     s += [(label, ForwardValues())]
+    # A gather through a flat View (``np.take(A.reshape(-1), idx)``) splits while its iterator is a map's: lowered, the
+    # body is a nested SDFG that neither the split nor the inliner enters as long as it reads the View.
+    s += [(label, NormalizeIterationDomains(normalize_origin=False)), (label, RemoveViews())]
     s += [
         # One map per dimension, so every dimension lowers to its own loop.
         (label, ExpandLoweredMaps()),
