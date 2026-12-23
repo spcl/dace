@@ -8,6 +8,7 @@ from dace.frontend.common import op_repository as oprepo
 from dace.libraries.blas import blas_helpers, block, vendor
 from dace.libraries.blas.blas_helpers import operand
 from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.helper import free_parameters
 from dace.sdfg import nodes
 from dace.transformation.transformation import ExpandTransformation
 
@@ -21,12 +22,13 @@ class ExpandScalPure(ExpandTransformation):
         node.validate(parent_sdfg, parent_state)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
         alpha, scale_inputs = blas_helpers.scale_term(node, "alpha", node.a)
+        (i,) = free_parameters(["__i"], [*sdfg.arrays.values(), node])
         sdfg.add_state().add_mapped_tasklet(
             "scal",
-            {"__i": f"0:{sdfg.arrays['_x'].shape[0]}"},
-            {"__x": dace.Memlet("_x[__i]"), **scale_inputs},
+            {i: f"0:{sdfg.arrays['_x'].shape[0]}"},
+            {"__x": dace.Memlet(f"_x[{i}]"), **scale_inputs},
             f"__res = {alpha} * __x",
-            {"__res": dace.Memlet("_res[__i]")},
+            {"__res": dace.Memlet(f"_res[{i}]")},
             external_edges=True,
         )
         return sdfg

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fortran's reductions of a logical mask: ``ALL``, ``ANY`` and ``COUNT``, whole-array or along one ``dim``.
 
 Every non-zero mask value is true: a ``LOGICAL`` mask may hold any non-zero value for ``.TRUE.``.
@@ -18,7 +19,7 @@ from dace.libraries.standard.block_reduce import (
     linear_element,
 )
 from dace.libraries.standard.environments.cub import BlockCollectives
-from dace.libraries.standard.helper import connector_array, fortran_axis, map_ranges
+from dace.libraries.standard.helper import connector_array, element_parameters, fortran_axis, map_ranges
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import utils as sdutil
 from dace.transformation.transformation import ExpandTransformation
@@ -36,10 +37,11 @@ def reduction_sdfg(node: "MaskReduction", state: dace.SDFGState, sdfg: dace.SDFG
     nsdfg.add_transient("_truth", shape, node.ELEMENT)
 
     cast = nsdfg.add_state(f"{node.label}_cast")
-    index = ", ".join(f"__i{d}" for d in range(len(shape)))
+    params = element_parameters(nsdfg, shape)
+    index = ", ".join(params)
     cast.add_mapped_tasklet(
         f"{node.label}_cast",
-        map_ranges(shape),
+        map_ranges(shape, params),
         inputs={"__in": dace.Memlet(f"{node.INPUT_CONNECTOR_NAME}[{index}]")},
         code="__out = __in != 0",
         outputs={"__out": dace.Memlet(f"_truth[{index}]")},

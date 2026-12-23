@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A CPF unit names its loops ``i, j, k``, its temporaries without DaCe's underscores and its nested functions
 briefly, keeps the names the program spelled, and computes what it computed before the renaming."""
 
@@ -252,6 +253,77 @@ def test_a_repeated_bound_dividing_by_a_guarded_symbol_stays_in_its_branch(langu
         assert_matches({"b": b, "c": c}, {"b": args["b"], "c": args["c"]}, name)
 
 
+def gather_twice_body() -> dace.SDFG:
+    """``y[i] = 2 * x[ip[i]]`` for one ``i``, in two states, so it stays a function."""
+    body = dace.SDFG("element")
+    body.add_array("x", [20], dace.float64)
+    body.add_array("ip", [20], dace.int64)
+    body.add_array("y", [20], dace.float64)
+    for symbol in ("i", "k"):
+        body.add_symbol(symbol, dace.int64)
+    load, store = body.add_state("load", is_start_block=True), body.add_state("store")
+    body.add_edge(load, store, dace.InterstateEdge(assignments={"k": "ip[i]"}))
+    twice = store.add_tasklet("twice", {"v"}, {"o"}, "o = v * 2")
+    store.add_edge(store.add_read("x"), None, twice, "v", dace.Memlet("x[k]"))
+    store.add_edge(twice, "o", store.add_write("y"), None, dace.Memlet("y[i]"))
+    return body
+
+
+def two_nests_with_equal_bodies(name: str, starts: tuple[int, int]) -> dace.SDFG:
+    """Two nests over ranges from ``starts``, which code generation inlines, each calling an equal body."""
+    sdfg = dace.SDFG(name)
+    for array, dtype in (("x", dace.float64), ("y", dace.float64), ("z", dace.float64), ("ip", dace.int64)):
+        sdfg.add_array(array, [20], dtype)
+    previous = None
+    for source, target, first in (("x", "y", starts[0]), ("y", "z", starts[1])):
+        nest = dace.SDFG(f"nest_{target}")
+        for array, dtype in (("x", dace.float64), ("y", dace.float64), ("ip", dace.int64)):
+            nest.add_array(array, [20], dtype)
+        inner = nest.add_state()
+        entry, exit_node = inner.add_map("elements", {"i": f"{first}:20"})
+        call = inner.add_nested_sdfg(gather_twice_body(), {"x", "ip"}, {"y"}, {"i": "i"})
+        for array in ("x", "ip"):
+            read = inner.add_read(array)
+            inner.add_memlet_path(read, entry, call, dst_conn=array, memlet=dace.Memlet(f"{array}[0:20]"))
+        inner.add_memlet_path(call, exit_node, inner.add_write("y"), src_conn="y", memlet=dace.Memlet("y[0:20]"))
+        state = sdfg.add_state(f"to_{target}", is_start_block=previous is None)
+        if previous is not None:
+            sdfg.add_edge(previous, state, dace.InterstateEdge())
+        previous = state
+        node = state.add_nested_sdfg(nest, {"x", "ip"}, {"y"})
+        state.add_edge(state.add_read(source), None, node, "x", dace.Memlet(f"{source}[0:20]"))
+        state.add_edge(state.add_read("ip"), None, node, "ip", dace.Memlet("ip[0:20]"))
+        state.add_edge(node, "y", state.add_write(target), None, dace.Memlet(f"{target}[0:20]"))
+    sdfg.validate()
+    return sdfg
+
+
+def render_and_run_two_nests(name: str, language: str, starts: tuple[int, int]) -> list[str]:
+    """Render and run :func:`two_nests_with_equal_bodies`; the names of the functions of its bodies."""
+    result = render(two_nests_with_equal_bodies(name, starts), language=language)
+    rng = np.random.default_rng(3)
+    x, ip = rng.random(20), rng.permutation(20).astype(np.int64)
+    y, z = np.zeros(20), np.zeros(20)
+    expected_y, expected_z = np.zeros(20), np.zeros(20)
+    expected_y[starts[0] :] = 2 * x[ip][starts[0] :]
+    expected_z[starts[1] :] = 2 * expected_y[ip][starts[1] :]
+    run(result, name, language, {"x": x, "y": y, "z": z, "ip": ip}, {"y": expected_y, "z": expected_z})
+    return re.findall(r"void (element\w*)\([^;{]*\{", result.code)
+
+
+# Reproducer: code generation folds a renamed iterator into one of two equal bodies that share a function name
+@pytest.mark.parametrize("language", ["c++", "c"])
+def test_equal_bodies_called_with_different_iterators_are_two_functions(language):
+    names = render_and_run_two_nests(f"cpf_two_iterators_{suffix(language)}", language, (0, 1))
+    assert len(names) == len(set(names)) == 2, names
+
+
+@pytest.mark.parametrize("language", ["c++", "c"])
+def test_equal_bodies_called_with_the_same_symbols_share_one_function(language):
+    names = render_and_run_two_nests(f"cpf_one_iterator_{suffix(language)}", language, (0, 0))
+    assert len(names) == 1, names
+
+
 if __name__ == "__main__":
     for lang in ("c++", "c"):
         test_array_expressions_render_with_letter_iterators_and_no_generated_names(lang)
@@ -260,6 +332,8 @@ if __name__ == "__main__":
         test_a_temporary_named_like_an_argument_or_a_keyword_takes_a_numbered_name(lang)
         test_a_loop_comment_names_the_renamed_variables(lang)
         test_a_repeated_bound_dividing_by_a_guarded_symbol_stays_in_its_branch(lang)
+        test_equal_bodies_called_with_different_iterators_are_two_functions(lang)
+        test_equal_bodies_called_with_the_same_symbols_share_one_function(lang)
 
 
 def test_a_tasklets_file_scope_code_takes_the_renamed_iterator_without_a_shadow():

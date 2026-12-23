@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 import dace.library
@@ -17,6 +18,7 @@ from dace.libraries.standard.block_reduce import (
     block_reduce_code,
 )
 from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.helper import free_parameters
 from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
 
@@ -67,6 +69,7 @@ class ExpandDotPure(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
         sdfg, n, mul_program, dtype_result, (x, y, out) = pure_dot_sdfg(node, parent_state, parent_sdfg, n)
 
+        (i,) = free_parameters(["__i"], sdfg.arrays.values())
         init_state = sdfg.add_state(node.label + "_initstate")
         state = sdfg.add_state_after(init_state, node.label + "_state")
 
@@ -78,8 +81,8 @@ class ExpandDotPure(ExpandTransformation):
         # Multiplication map
         state.add_mapped_tasklet(
             "dot",
-            {"__i": f"0:{n}"},
-            {x: dace.Memlet("_x[__i]"), y: dace.Memlet("_y[__i]")},
+            {i: f"0:{n}"},
+            {x: dace.Memlet(f"_x[{i}]"), y: dace.Memlet(f"_y[{i}]")},
             mul_program,
             {out: dace.Memlet("_result[0]", wcr="lambda x, y: x + y")},
             external_edges=True,
@@ -101,15 +104,16 @@ class ExpandDotPureAccumulate(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
         sdfg, n, mul_program, dtype_result, (x, y, out) = pure_dot_sdfg(node, parent_state, parent_sdfg, n)
 
+        (i,) = free_parameters(["__i"], sdfg.arrays.values())
         sdfg.add_scalar("_acc", dtype_result, transient=True, storage=dace.StorageType.Register)
         state = sdfg.add_state(node.label + "_state")
         seeded = state.add_access("_acc")
         zero = state.add_tasklet("_dot_init", {}, {"_out"}, "_out = 0")
         state.add_edge(zero, "_out", seeded, None, dace.Memlet("_acc[0]"))
-        entry, exit_node = state.add_map("dot", {"__i": f"0:{n}"})
+        entry, exit_node = state.add_map("dot", {i: f"0:{n}"})
         mul = state.add_tasklet("dot", {x: None, y: None}, {out}, mul_program)
-        state.add_memlet_path(state.add_read("_x"), entry, mul, dst_conn=x, memlet=dace.Memlet("_x[__i]"))
-        state.add_memlet_path(state.add_read("_y"), entry, mul, dst_conn=y, memlet=dace.Memlet("_y[__i]"))
+        state.add_memlet_path(state.add_read("_x"), entry, mul, dst_conn=x, memlet=dace.Memlet(f"_x[{i}]"))
+        state.add_memlet_path(state.add_read("_y"), entry, mul, dst_conn=y, memlet=dace.Memlet(f"_y[{i}]"))
         summed = state.add_access("_acc")
         state.add_memlet_path(
             mul, exit_node, summed, src_conn=out, memlet=dace.Memlet("_acc[0]", wcr="lambda x, y: x + y")

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Hoist a loop-invariant guarding conditional out of its enclosing loop.
 
 The inverse of ``MoveIfIntoLoop`` -- loop unswitching: ``for k: { prep*; if c: A else: B }`` becomes
@@ -60,6 +61,7 @@ from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.analysis import names_read_by_text
 from dace.transformation.passes.analysis.loop_analysis import counter_used_outside_loop
 from dace.transformation.passes.loop_fission import LoopFission, independent_block_groups, linear_blocks
+from dace.transformation.passes.loop_specialization import own_local_transients
 
 
 def _free(expr: str) -> frozenset[str]:
@@ -655,6 +657,7 @@ class MoveLoopInvariantIfUp(ppl.Pass):
         MoveLoopInvariantIfUp._install_guard(
             parent, loop.label, outer_cb, hoist_interstate_assignments, in_edges, out_edges, is_start
         )
+        own_local_transients(outer_cb.nodes()[0], outer_cb.nodes()[1:])
 
     @staticmethod
     def _install_guard(
@@ -728,6 +731,7 @@ class MoveLoopInvariantIfUp(ppl.Pass):
             parent, loop.label, outer_cb, hoist_interstate_assignments, in_edges, out_edges, is_start
         )
         rehome_claimed_block(outer_cb, parent.sdfg)
+        own_local_transients(outer_cb.nodes()[0], outer_cb.nodes()[1:])
 
     @staticmethod
     def _loop_with_branch(
