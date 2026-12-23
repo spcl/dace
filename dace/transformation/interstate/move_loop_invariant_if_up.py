@@ -50,10 +50,11 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, is_written, rehome_claimed_block
-from dace.symbolic import pystr_to_symbolic, simplify
+from dace.symbolic import simplify
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.block_fusion import splice_empty_state
+from dace.transformation.passes import parse_or_none
 
 # Shared soundness kernel for the loop distribution below -- the same import route
 # ``fuse_loops.py`` uses, so fission, fusion and this hoist can never disagree.
@@ -104,7 +105,7 @@ def _enclosing_loops(loop: LoopRegion, sdfg: SDFG) -> list[LoopRegion]:
     while g is not None and g is not sdfg:
         if isinstance(g, LoopRegion):
             out.append(g)
-        g = getattr(g, "parent_graph", None)
+        g = g.parent_graph
     return out
 
 
@@ -124,35 +125,15 @@ def _reads_outside(loop: LoopRegion, cb: ConditionalBlock) -> set[str]:
     """
     reads: set[str] = set()
     for blk in loop.nodes():
-        if blk is cb:
-            continue
-        if isinstance(blk, SDFGState):
-            try:
-                reads |= {str(s) for s in blk.free_symbols}
-            except Exception:
-                pass
+        if blk is not cb:
+            reads |= {str(s) for s in blk.free_symbols}
     for e in loop.edges():
-        if not e.data.is_unconditional():
-            try:
-                reads |= {str(s) for s in e.data.condition.get_free_symbols()}
-            except Exception:
-                pass
+        reads |= {str(s) for s in e.data.condition.get_free_symbols()}
         for rhs_val in e.data.assignments.values():
             reads |= _free(rhs_val)
-    try:
-        reads |= {str(s) for s in loop.loop_condition.get_free_symbols()}
-    except Exception:
-        pass
-    if loop.init_statement is not None:
-        try:
-            reads |= {str(s) for s in loop.init_statement.get_free_symbols()}
-        except Exception:
-            pass
-    if loop.update_statement is not None:
-        try:
-            reads |= {str(s) for s in loop.update_statement.get_free_symbols()}
-        except Exception:
-            pass
+    for code in (loop.loop_condition, loop.init_statement, loop.update_statement):
+        if code is not None:
+            reads |= {str(s) for s in code.get_free_symbols()}
     return reads
 
 
@@ -313,20 +294,16 @@ def match_loop(
 def guards_equal(first: str, second: str) -> bool:
     """Whether two branch guards are provably the same predicate (``C > 0`` and ``0 < C`` too). ``False`` when
     unknown or unparsable."""
-    try:
-        a, b = pystr_to_symbolic(first), pystr_to_symbolic(second)
-        return bool(a == b) or simplify(sympy.Equivalent(a, b)) == sympy.true
-    except Exception:  # noqa: BLE001 -- an unparsable guard is simply not provably equal
+    a, b = parse_or_none.parse_or_none(first), parse_or_none.parse_or_none(second)
+    if a is None or b is None:
         return False
+    return bool(a == b) or simplify(sympy.Equivalent(a, b)) == sympy.true
 
 
 def guards_opposite(first: str, second: str) -> bool:
     """Whether ``second`` is provably the negation of ``first``. ``False`` when unknown or unparsable."""
-    try:
-        a, b = pystr_to_symbolic(first), pystr_to_symbolic(second)
-        return simplify(sympy.Equivalent(sympy.Not(a), b)) == sympy.true
-    except Exception:  # noqa: BLE001 -- an unparsable guard is simply not provably opposite
-        return False
+    a, b = parse_or_none.parse_or_none(first), parse_or_none.parse_or_none(second)
+    return a is not None and b is not None and simplify(sympy.Equivalent(sympy.Not(a), b)) == sympy.true
 
 
 def match_equal_guards(
