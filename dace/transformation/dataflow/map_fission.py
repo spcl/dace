@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Map Fission transformation."""
 
 import ast
@@ -9,9 +10,9 @@ from functools import reduce
 from ordered_set import OrderedSet
 
 from dace import data as dt
+from dace import dtypes, subsets, symbolic
 from dace import memlet as mm
 from dace import sdfg as sd
-from dace import subsets, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
@@ -166,6 +167,16 @@ class MapFission(transformation.SingleStateTransformation):
             }
         else:
             return {node.data for node in subset.nodes() if isinstance(node, nodes.AccessNode)}
+
+    @staticmethod
+    def storage_outside(split: nodes.Map, storage: dtypes.StorageType) -> dtypes.StorageType:
+        """Where a transient of ``storage`` in the body of ``split`` lives once fission hands it from map to map: a
+        register or shared memory exists only within one iteration or block, so kernels hand it over in device memory,
+        and for other maps the storage is inferred again."""
+        if storage not in (dtypes.StorageType.Register, dtypes.StorageType.GPU_Shared):
+            return storage
+        on_device = split.schedule in dtypes.GPU_KERNEL_SCHEDULES
+        return dtypes.StorageType.GPU_Global if on_device else dtypes.StorageType.Default
 
     @staticmethod
     def iteration_invariant_copies(state: sd.SDFGState, map_entry: nodes.MapEntry, subgraph, border_arrays) -> set[str]:
@@ -967,6 +978,7 @@ class MapFission(transformation.SingleStateTransformation):
 
             # Collect all border arrays
             arrays = MapFission._border_arrays(nsdfg_node.sdfg if self.expr_index == 1 else sdfg, state, subgraph)
+            handed_over = OrderedSet(sorted(arrays))
             if self.expr_index == 0:
                 arrays -= MapFission.iteration_invariant_copies(state, map_entry, subgraph, arrays)
                 arrays -= MapFission.iteration_disjoint_arrays(state, map_entry, subgraph, arrays)
@@ -984,7 +996,7 @@ class MapFission(transformation.SingleStateTransformation):
                     scalar,
                     mapsize,
                     desc.dtype,
-                    desc.storage,
+                    MapFission.storage_outside(outer_map, desc.storage),
                     lifetime=desc.lifetime,
                     debuginfo=desc.debuginfo,
                     allow_conflicts=desc.allow_conflicts,
@@ -1167,6 +1179,12 @@ class MapFission(transformation.SingleStateTransformation):
                     desc.offset = [0] * len(mapsize) + list(desc.offset)
                 modified_arrays.add(array)
                 widened[array] = (old_desc, desc, scalar_like)
+
+            # A scalar that kept its form is still passed by value
+            for array in handed_over:
+                desc = parent.arrays[array]
+                if desc.transient and not isinstance(desc, dt.Scalar):
+                    desc.storage = MapFission.storage_outside(outer_map, desc.storage)
 
             # Fill scope connectors so that memlets can be tracked below
             state.fill_scope_connectors()
