@@ -1414,11 +1414,12 @@ def test_apply_gpu_storage_leaves_every_scalar_on_the_host():
 
 
 def copy_blocks_for(sdfg: dace.SDFG, name: str):
-    """The copy states the pass inserted for ``name``, by the label ``create_interstate_copy`` gives."""
+    """The copy states the pass inserted that copy ``name`` or its host twin; one state may copy several."""
     return [
         block.label
         for block in sdfg.all_control_flow_blocks()
-        if block.label.startswith("copy_") and f"copy_{name}_" in block.label
+        if block.label.startswith("copy_")
+        and any(getattr(edge.src, "data", None) in (name, f"{name}_host") for edge in block.edges())
     ]
 
 
@@ -1905,3 +1906,85 @@ def test_scalar_flags_computed_from_array_elements_stay_on_the_host():
     assert [entry.map.label for entry in maps] == ["scale_map"]
     assert isinstance(sdfg.arrays["flag"], dace.data.Scalar)
     assert isinstance(sdfg.arrays["active"], dace.data.Scalar)
+
+
+def bound_loads_sdfg(optional: bool) -> dace.SDFG:
+    """Element loads beside a kernel: ``table[2]`` into a scalar, and ``table[3]`` and ``maybe[3]`` on a branch inside
+    a nested SDFG under a host map."""
+    body = dace.SDFG("loads_on_a_branch")
+    body.add_array("table", [10], dace.int32)
+    body.add_array("maybe", [10], dace.int32)
+    body.add_array("out", [2], dace.int32)
+    branch = ConditionalBlock("present")
+    body.add_node(branch, is_start_block=True)
+    arm = ControlFlowRegion("arm", sdfg=body)
+    branch.add_branch(dace.properties.CodeBlock("flag > 0"), arm)
+    body.add_symbol("flag", dace.int32)
+    state = arm.add_state("load", is_start_block=True)
+    for index, name in enumerate(("table", "maybe")):
+        body.add_scalar(f"{name}_element", dace.int32, transient=True)
+        element = state.add_access(f"{name}_element")
+        state.add_edge(state.add_read(name), None, element, None, dace.Memlet(f"{name}[3]"))
+        state.add_edge(element, None, state.add_write("out"), None, dace.Memlet(f"out[{index}]"))
+
+    sdfg = dace.SDFG("bound_loads")
+    sdfg.add_array("table", [10], dace.int32)
+    sdfg.arrays["table"].optional = optional
+    sdfg.add_array("maybe", [10], dace.int32)
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_array("out", [2], dace.int32)
+    sdfg.add_scalar("bound", dace.int32, transient=True)
+    sdfg.add_array("first", [1], dace.int32)
+    kernel = sdfg.add_state("kernel")
+    kernel.add_mapped_tasklet(
+        "scale",
+        {"i": "0:20"},
+        {"a": dace.Memlet("A[i]")},
+        "b = 2 * a",
+        {"b": dace.Memlet("A[i]")},
+        external_edges=True,
+        schedule=dace.ScheduleType.GPU_Device,
+    )
+    host = kernel
+    bound = host.add_access("bound")
+    host.add_edge(host.add_read("table"), None, bound, None, dace.Memlet("table[2]"))
+    host.add_edge(bound, None, host.add_write("first"), None, dace.Memlet("first[0]"))
+    entry, exit_ = host.add_map("blocks", {"k": "0:2"}, schedule=dace.ScheduleType.Sequential)
+    nested = host.add_nested_sdfg(body, {"table", "maybe"}, {"out"}, {"flag": "k"})
+    for name in ("table", "maybe"):
+        host.add_memlet_path(host.add_read(name), entry, nested, dst_conn=name, memlet=dace.Memlet(f"{name}[0:10]"))
+    host.add_memlet_path(nested, exit_, host.add_write("out"), src_conn="out", memlet=dace.Memlet("out[0:2]"))
+    for name in ("table", "maybe", "A"):
+        sdfg.arrays[name].storage = dtypes.StorageType.GPU_Global
+    sdfg.validate()
+    return sdfg
+
+
+def copied_at_entry(sdfg: dace.SDFG) -> set[str]:
+    """The containers copied in the top-level states before the first one that computes."""
+    found: set[str] = set()
+    for state in sdfg.bfs_nodes(sdfg.start_block):
+        if any(isinstance(node, (nodes.MapEntry, nodes.Tasklet)) for node in state.nodes()):
+            return found
+        found |= {edge.src.data for edge in state.edges() if isinstance(edge.src, nodes.AccessNode)}
+    return found
+
+
+def test_element_loads_of_arguments_nothing_writes_read_one_copy_made_at_entry():
+    """``maybe`` is read on a branch only, so it may be absent: it stays where it is loaded."""
+    sdfg = bound_loads_sdfg(optional=False)
+
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    copied = copied_at_entry(sdfg)
+    assert "table" in copied and "maybe" not in copied, copied
+
+
+def test_an_optional_argument_is_not_read_at_entry():
+    sdfg = bound_loads_sdfg(optional=True)
+
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    assert "table" not in copied_at_entry(sdfg)

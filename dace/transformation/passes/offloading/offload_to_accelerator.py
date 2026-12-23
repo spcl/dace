@@ -177,6 +177,10 @@ class OffloadToAccelerator(ppl.Pass):
         self._host_only_loops: dict = {}
         #: Containers :meth:`place_single_sided_data` duplicated at entry: valid on both sides all run.
         self._read_only_duplicates: OrderedSet = OrderedSet()
+        #: Host copies made at entry of containers no device code touches
+        self._entry_host_copies: OrderedSet[str] = OrderedSet()
+        #: The state at entry holding those copies: later copies to the host at entry join it
+        self._entry_copy_state: SDFGState | None = None
         #: Entry states of the empty arms :func:`add_fallthrough_branches` gave conditionals without an ``else``.
         self._fallthrough_entries: OrderedSet[SDFGState] = OrderedSet()
         self._taskloops: OrderedSet[nodes.MapEntry] = OrderedSet()
@@ -655,56 +659,167 @@ class OffloadToAccelerator(ppl.Pass):
                 pending.extend(n for e in state.all_edges(current) for n in (e.src, e.dst) if n not in seen)
         return True
 
-    def stage_on_host(self, sdfg: SDFG, name: str, write_back: bool) -> bool:
-        """Give ``name`` a host copy, retarget its uses and copy at the SDFG boundary; refuse a written
-        container it could not write back."""
-        sinks = sdfg.sink_nodes() if write_back else []
-        if write_back and not sinks:
-            return False
-
+    def stage_on_host(
+        self, sdfg: SDFG, moved: OrderedSet[str], written: AbstractSet[str], duplicated: OrderedSet[str]
+    ) -> None:
+        """Copy ``moved`` and ``duplicated`` to the host in one state at entry and retarget every use of ``moved`` to
+        its host copy; the ``written`` ones are copied back at every exit."""
+        sinks = sdfg.sink_nodes()
         existing = OrderedSet(sdfg.all_control_flow_blocks())
-        self.create_interstate_copy(sdfg, None, sdfg.start_block, OrderedSet([name]), to_gpu=False)
+        self.create_interstate_copy(sdfg, None, sdfg.start_block, moved | duplicated, to_gpu=False)
 
-        rename = {name: self._get_host_name(name)}
+        rename = {name: self._get_host_name(name) for name in moved}
         for block in existing:
             if isinstance(block, SDFGState):
                 self._insert_copy_names_in_state(block, rename)
             else:
                 block.replace_meta_accesses(rename)
         for edge in sdfg.all_interstate_edges():
-            edge.data.replace(name, self._get_host_name(name))
+            for name, host_name in rename.items():
+                edge.data.replace(name, host_name)
 
         # Every exit needs the write-back, not just one: a sink each side of a branch is two ways out.
-        for sink in sinks:
-            self.create_interstate_copy(sdfg, sink, None, OrderedSet([name]), to_gpu=True)
-        return True
+        back = OrderedSet(name for name in moved if name in written)
+        if back:
+            for sink in sinks:
+                self.create_interstate_copy(sdfg, sink, None, back, to_gpu=True)
 
     def place_single_sided_data(self, sdfg: SDFG) -> None:
         """Give single-sided containers one host/device home before per-state placement.
 
         Only containers touched from one side are decided here; both-sides-written stays to per-state copies,
-        and read-only-both-sides needs only one entry copy. A signature array put on the device wholesale
-        would otherwise drag host-only uses into per-state hybrid placement.
+        and read-only-both-sides needs only one entry copy, as does an argument the host loads an element of
+        (:meth:`entry_loads`). A signature array put on the device wholesale would otherwise drag host-only
+        uses into per-state hybrid placement.
         """
         host, device, written = self.data_sides(sdfg)
-        for name in list(sdfg.arrays):
-            desc = sdfg.arrays[name]
-            if isinstance(desc, data.Stream):
+        self._entry_copy_state = None
+        loads = self.entry_loads(sdfg, written)
+        # The level's own interstate edges run every time: what they index is host use as well
+        host |= OrderedSet(name for edge in sdfg.edges() for name in edge.data.used_arrays(sdfg.arrays))
+        moved: OrderedSet[str] = OrderedSet()
+        duplicated: OrderedSet[str] = OrderedSet()
+        for name, desc in sdfg.arrays.items():
+            if isinstance(desc, data.Stream) or desc.transient or desc.storage != dtypes.StorageType.GPU_Global:
                 continue
-            if desc.transient or desc.storage != dtypes.StorageType.GPU_Global or name not in host:
-                continue
-            if name in device and name in written:
-                continue
+            used_on_host = name in host or name in loads
+            if used_on_host and name not in device:
+                # A container written on the host needs an exit to copy it back at
+                if name not in written or sdfg.sink_nodes():
+                    moved.add(name)
+            elif used_on_host and name not in written:
+                duplicated.add(name)
+        if not moved and not duplicated:
+            return
 
-            if name in device:
-                # Read on both sides and written by neither: one entry copy serves all host reads (per-state renaming).
-                self.create_interstate_copy(sdfg, None, sdfg.start_block, OrderedSet([name]), to_gpu=False)
-                self._read_only_duplicates.add(name)
-            elif not self.stage_on_host(sdfg, name, write_back=name in written):
-                continue
+        self.stage_on_host(sdfg, moved, written, duplicated)
+        entry = self._entry_copy_state = sdfg.start_block
+        self._entry_host_copies |= OrderedSet(self._get_host_name(name) for name in moved)
+        # Read on both sides and written by neither: one entry copy serves all host reads (per-state renaming).
+        self._read_only_duplicates |= duplicated
+        for name, edges in loads.items():
+            for state, edge in edges:
+                self.load_from_host(sdfg, entry, state, edge, self._get_host_name(name))
+        # Copy states are new blocks, so later steps use the refreshed scope cache.
+        self.cache_scopes(sdfg)
 
-            # Copy states are new blocks, so later steps use the refreshed scope cache.
-            self.cache_scopes(sdfg)
+    def entry_loads(
+        self, sdfg: SDFG, written: AbstractSet[str]
+    ) -> dict[str, list[tuple[SDFGState, MultiConnectorEdge]]]:
+        """``{argument: outermost edges}`` of the host loads of single elements that can read a copy made at entry.
+
+        The argument is one no code writes, the element's index depends on arguments and constants only, and the
+        argument is read on every run: one that only a branch or a loop reads may be absent (an optional argument,
+        a pointer guarded by ``is_associated``) and is loaded where it is.
+        """
+        arguments = {str(symbol) for symbol in sdfg.free_symbols}
+        found: dict[str, list[tuple[SDFGState, MultiConnectorEdge]]] = {}
+        unconditional: OrderedSet[str] = OrderedSet()
+        for state in sdfg.states():
+            for node in state.data_nodes():
+                name = node.data
+                desc = sdfg.arrays[name]
+                if desc.transient or state.in_degree(node) > 0 or name in written or desc.optional:
+                    continue
+                for edge in state.out_edges(node):
+                    # Every use the edge fans out to must be such a load, or it would move a kernel's read
+                    leaves = state.memlet_tree(edge).leaves()
+                    loads = [self.loads_element(state, state.memlet_path(leaf), arguments) for leaf in leaves]
+                    if None not in loads:
+                        found.setdefault(name, []).append((state, edge))
+                        if state.parent_graph is sdfg and any(loads):
+                            unconditional.add(name)
+        return {name: edges for name, edges in found.items() if name in unconditional}
+
+    def loads_element(
+        self, state: SDFGState, path: list[MultiConnectorEdge], arguments: AbstractSet[str]
+    ) -> bool | None:
+        """Whether ``path`` copies one element, indexed by ``arguments``, into a host scalar: directly, or inside
+        a nested SDFG that does nothing else with what it is handed. ``None`` if it does anything else, else
+        whether a load runs whenever ``state.sdfg`` does.
+        """
+        sdfg, source, target = state.sdfg, path[0].src, path[-1].dst
+        subset = path[-1].data.subset
+        if subset is None or not {str(symbol) for symbol in subset.free_symbols} <= arguments:
+            return None
+        if isinstance(target, nodes.AccessNode):
+            desc = sdfg.arrays[target.data]
+            element = sdfg.arrays[source.data].total_size != 1 and desc.transient and desc.total_size == 1
+            return state.parent_graph is sdfg if element and path[0].data.num_elements() == 1 else None
+        if not isinstance(target, nodes.NestedSDFG) or path[-1].dst_conn in target.out_connectors:
+            return None
+        body, name = target.sdfg, path[-1].dst_conn
+        inner = [
+            (body_state, body_state.memlet_path(edge))
+            for body_state in body.states()
+            for node in body_state.data_nodes()
+            if node.data == name
+            for edge in body_state.out_edges(node)
+        ]
+        if any(name in edge.data.free_symbols for edge in body.all_interstate_edges()):
+            return None
+        # The body's symbols are what the binding maps to the arguments of this level
+        bound = {
+            str(symbol)
+            for symbol, value in target.symbol_mapping.items()
+            if {str(free) for free in symbolic.pystr_to_symbolic(value).free_symbols} <= arguments
+        }
+        loads = [self.loads_element(body_state, inner_path, bound) for body_state, inner_path in inner]
+        if not loads or None in loads:
+            return None
+        return state.parent_graph is sdfg and any(loads)
+
+    def load_from_host(
+        self, sdfg: SDFG, entry: SDFGState, state: SDFGState, edge: MultiConnectorEdge, host_name: str
+    ) -> None:
+        """Point the element loads behind ``edge`` (:meth:`entry_loads`) at ``host_name``, and move a load into a
+        scalar nothing else writes to ``entry``, where the host copy is made."""
+        tree = state.memlet_tree(edge)
+        nested = [path_edge for path_edge in tree if isinstance(path_edge.dst, nodes.NestedSDFG)]
+        source, target = edge.src, edge.dst
+        # Otherwise already renamed with every other use of the argument
+        if source.data != host_name:
+            for path_edge in tree:
+                if path_edge.data.data == source.data:
+                    path_edge.data.data = host_name
+            state.remove_edge(edge)
+            source_name, source = source, state.add_access(host_name)
+            edge = state.add_edge(source, None, target, edge.dst_conn, edge.data)
+            if state.degree(source_name) == 0:
+                state.remove_node(source_name)
+        for path_edge in nested:
+            path_edge.dst.sdfg.arrays[path_edge.dst_conn].storage = sdfg.arrays[host_name].storage
+        if not isinstance(target, nodes.AccessNode) or state is entry:
+            return
+        writers = [s for s in sdfg.states() for n in s.data_nodes() if n.data == target.data and s.in_degree(n)]
+        if len(writers) != 1 or state.in_degree(target) != 1:
+            return
+        copied = next(node for node in entry.data_nodes() if node.data == host_name and entry.in_degree(node))
+        entry.add_edge(copied, None, entry.add_access(target.data), None, edge.data)
+        state.remove_edge(edge)
+        for node in (source, target):
+            if state.degree(node) == 0:
+                state.remove_node(node)
 
     @staticmethod
     def fuse_adjacent_maps(sdfg: SDFG) -> None:
@@ -763,7 +878,10 @@ class OffloadToAccelerator(ppl.Pass):
             ) - attempted
             # ``__return`` stays by reference: the caller reads the result back through it.
             to_scalars = {
-                name for name in (all_len1arrays - gpu_written) - attempted if not name.startswith("__return")
+                name
+                for name in (all_len1arrays - gpu_written) - attempted
+                # An argument copied to the host is read there already: staging it as a scalar copies it twice
+                if not name.startswith("__return") and self._get_host_name(name) not in self._entry_host_copies
             }
             attempted |= to_len1_arrays | to_scalars
             # Track what conversions REWROTE, not requests: declined descriptors stay declined each round,
@@ -1861,7 +1979,7 @@ class OffloadToAccelerator(ppl.Pass):
             cpu_set |= c
 
         # A name a host-issued call reads BY VALUE cannot be moved, whatever the surrounding state does.
-        pinned = self.host_pinned_arrays_in_state(sdfg, state)
+        pinned = self.host_pinned_arrays_in_state(sdfg, state) | (self._entry_host_copies & (gpu_set | cpu_set))
         if pinned:
             cpu_set |= gpu_set & pinned
             gpu_set -= pinned
@@ -2577,7 +2695,10 @@ class OffloadToAccelerator(ppl.Pass):
         direction = "to_gpu" if to_gpu else "to_host"
         label = f"copy_{joined}_{direction}"
 
-        if state2 is not None:
+        if state2 is not None and not to_gpu and self.joins_entry_copy(sdfg, state2, array_names):
+            copy_state = self._entry_copy_state
+
+        elif state2 is not None:
             target_graph = state2.parent_graph
             assert target_graph is not None, "copy insertion requires a parent control-flow graph (s2)"
 
@@ -2644,6 +2765,22 @@ class OffloadToAccelerator(ppl.Pass):
             )
 
             copy_state.add_edge(copy_in, None, copy_out, None, copy_memlet)
+
+    def joins_entry_copy(self, sdfg: SDFG, before: ControlFlowBlock, array_names) -> bool:
+        """Whether a copy to the host wanted before ``before`` can join the entry copy state: ``before`` is that
+        state, or the start block right ahead of it (ABI staging) that reads none of the host copies."""
+        entry = self._entry_copy_state
+        if entry is None or entry not in sdfg.nodes():
+            return False
+        if before is entry:
+            return True
+        twins = OrderedSet(self._get_host_name(name) for name in array_names)
+        return (
+            before is sdfg.start_block
+            and isinstance(before, SDFGState)
+            and entry in sdfg.successors(before)
+            and not any(node.data in twins for node in before.data_nodes())
+        )
 
     def _register_new_copy_transient(self, sdfg: SDFG, unknown_name: str, known_name: str):
         assert known_name in sdfg.arrays
