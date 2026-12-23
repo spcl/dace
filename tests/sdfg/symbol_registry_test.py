@@ -179,11 +179,34 @@ def test_validation_rejects_facts_on_undeclared_symbols():
 def test_loop_variable_cannot_be_a_symbol():
     sdfg = dace.SDFG("loop_variable_symbol")
     loop = LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1")
+    sdfg.add_symbol("i", dace.int64)
     sdfg.add_node(loop, is_start_block=True)
     loop.add_state("body", is_start_block=True)
-    sdfg.add_symbol("i", dace.int64)
     with pytest.raises(InvalidSDFGError, match="bound by a loop or map scope"):
         sdfg.validate()
+
+
+@pytest.mark.parametrize("name", ["i", "j"])
+def test_a_scope_bound_name_cannot_be_added_as_symbol(name):
+    sdfg = dace.SDFG("scope_bound_name")
+    loop = LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    loop.add_state("body", is_start_block=True).add_map("m", {"j": "0:i"})
+    with pytest.raises(NameCollisionError, match="loop or map scope binds it"):
+        sdfg.add_symbol(name, dace.int64)
+    assert name not in sdfg.symbols
+    assert sdfg.add_symbol(name, dace.int64, find_new_name=True) != name
+
+
+@pytest.mark.parametrize(
+    "stype, predicates, match",
+    [(dace.int64, frozenset(), "int64"), (None, NONNEGATIVE, "NONNEGATIVE")],
+)
+def test_add_symbol_refuses_a_symbol_whose_declaration_the_arguments_contradict(stype, predicates, match):
+    sdfg = dace.SDFG("contradicting_object")
+    with pytest.raises(ValueError, match=match):
+        sdfg.add_symbol(dace.symbol("Px", dtype=dace.int32, positive=True), stype, predicates=predicates)
+    assert "Px" not in sdfg.symbols
 
 
 def test_scope_takes_over_a_symbol_a_shape_declared():
@@ -575,6 +598,10 @@ def test_constants_are_substituted_before_declared_facts_are_filtered():
 
 if __name__ == "__main__":
     test_loop_variable_cannot_be_a_symbol()
+    test_a_scope_bound_name_cannot_be_added_as_symbol("i")
+    test_a_scope_bound_name_cannot_be_added_as_symbol("j")
+    test_add_symbol_refuses_a_symbol_whose_declaration_the_arguments_contradict(dace.int64, frozenset(), "int64")
+    test_add_symbol_refuses_a_symbol_whose_declaration_the_arguments_contradict(None, NONNEGATIVE, "NONNEGATIVE")
     test_scope_takes_over_a_symbol_a_shape_declared()
     test_scope_keeps_an_explicitly_declared_symbol()
     test_frontend_loop_iterators_are_not_symbols()

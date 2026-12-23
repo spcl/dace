@@ -1293,20 +1293,30 @@ class SDFG(ControlFlowRegion):
         :param predicates: Sign predicates assumed for the symbol.
         :param scale: ``Scale.SMALL`` makes the symbol much smaller than every default one; see ``set_symbol_scale``.
                       None keeps the scale of an existing symbol, and is ``Scale.DEFAULT`` for a new one.
-        :raise NameCollisionError: If the name is used by a data descriptor.
+        :raise NameCollisionError: If the name is used by a data descriptor, or a loop or map scope binds it.
         :raise InconsistentAssumptionsError: If the symbol exists with another type, other predicates or another
                                              scale, or the predicates contradict the SDFG's facts.
-        :raise ValueError: If ``name`` is a symbol object and ``scale`` is not its declared one.
+        :raise ValueError: If ``name`` is a symbol object and ``stype``, ``predicates`` or ``scale`` contradict its
+                           declaration.
         """
         if isinstance(name, symbolic.symbol):
-            if scale not in (None, name.declaration.scale):
-                raise ValueError(f'Symbol "{name}" is declared {name.declaration.scale}, not added with scale {scale}')
+            declared_as = name.declaration
+            if stype is not None and declared_as.dtype != (
+                stype if isinstance(stype, dtypes.typeclass) else dtypes.dtype_to_typeclass(stype)
+            ):
+                raise ValueError(f'Symbol "{name}" is declared {declared_as.dtype}, not {stype}')
+            if predicates and predicates != declared_as.predicates:
+                raise ValueError(
+                    f'Symbol "{name}" is declared with {set(declared_as.predicates)}, not {set(predicates)}'
+                )
+            if scale not in (None, declared_as.scale):
+                raise ValueError(f'Symbol "{name}" is declared {declared_as.scale}, not added with scale {scale}')
             # A symbol object not declared SMALL states no scale: one made SMALL by ``set_symbol_scale`` stays so
             name, stype, predicates, scale = (
                 name.name,
-                name.declaration.dtype,
-                name.declaration.predicates,
-                name.declaration.scale if name.declaration.scale is symbolic.Scale.SMALL else None,
+                declared_as.dtype,
+                declared_as.predicates,
+                declared_as.scale if declared_as.scale is symbolic.Scale.SMALL else None,
             )
         dtype = stype if isinstance(stype, dtypes.typeclass) else dtypes.dtype_to_typeclass(stype)
         if not isinstance(dtype, dtypes.typeclass):
@@ -1316,6 +1326,10 @@ class SDFG(ControlFlowRegion):
         elif name in self.arrays:
             # Data constants are not checked, as they are linked to the data descriptors.
             raise NameCollisionError(f'Cannot create symbol "{name}", the name is used by a data descriptor.')
+        elif name not in self.symbols and is_scope_bound_name(self, name):
+            raise NameCollisionError(
+                f'Cannot create symbol "{name}", a loop or map scope binds it; its facts come from the scope.'
+            )
         existing = name in self._symbol_repo.params.types
         self._symbol_repo.add(name, dtype, predicates)
         if scale is None:
