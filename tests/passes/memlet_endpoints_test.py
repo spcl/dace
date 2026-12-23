@@ -8,10 +8,11 @@ import pytest
 
 import dace
 from dace import Memlet
-from dace.sdfg import SDFG, SDFGState
+from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize import dead_stores
 from dace.transformation.passes.parallelization.contracts import guarded_scatter
+from dace.transformation.passes.vectorization.widen_accesses import WidenAccesses
 
 NAMES = ("source", "destination")
 
@@ -84,6 +85,23 @@ def test_scatter_own_slot_reads_compare_the_written_slot(names):
     state.add_edge(tasklet, "o", state.add_write("x"), None, Memlet("x[0]"))
 
     assert guarded_scatter.own_slot_reads(loop, sdfg, {"out"}, {}) == frozenset()
+
+
+@pytest.mark.parametrize("names", NAMES)
+def test_widening_folds_the_copied_private_element(names):
+    """``priv[3] -> oc[0]`` folds ``priv[3]`` into ``oc[0]``."""
+    sdfg = SDFG("copyback")
+    sdfg.add_transient("priv", [4], dace.float64)
+    sdfg.add_array("oc", [1], dace.float64)
+    state = sdfg.add_state()
+    edge = copy(state, state.add_access("priv"), state.add_access("oc"), "3", "0", names)
+
+    WidenAccesses(widths=(4,))._rewrite_copyback_to_fold(state, edge, "oc", "__in1 + __in2")
+
+    (tasklet,) = [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]
+    reads = {e.dst_conn: (e.data.data, str(e.data.subset)) for e in state.in_edges(tasklet)}
+    assert reads == {"__in1": ("oc", "0"), "__in2": ("priv", "3")}
+    assert [str(e.data.subset) for e in state.out_edges(tasklet)] == ["0"]
 
 
 if __name__ == "__main__":
