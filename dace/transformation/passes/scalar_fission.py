@@ -416,7 +416,7 @@ class DefiniteWrites(SubsetAccesses):
             for e in state.in_edges(node)
             if not e.data.is_empty()
             and all(
-                leaf.data.wcr is None and not leaf.data.dynamic and isinstance(leaf.src, (nd.Tasklet, nd.AccessNode))
+                isinstance(leaf.src, (nd.Tasklet, nd.AccessNode)) and ap.stores_whole_subset(leaf)
                 for leaf in state.memlet_tree(e).leaves()
             )
         ]
