@@ -27,10 +27,9 @@ from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
-from dace.transformation.passes.analysis import scopes
+from dace.transformation.passes.analysis import array_facts, scopes
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
-from dace.transformation.passes.vectorization.bypass_trivial_assign_tasklets import is_assign_tasklet
 from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import (
     is_same_domain_constant,
     lane_invariant_source,
@@ -147,7 +146,7 @@ def an_side_reads_lane_dependent(
 
 class LaneTrace:
     """Where the containers of one tile map's body get their values: from data that differs per lane, and through a
-    tasklet that computes rather than from a plain copy."""
+    tasklet whose result is no integer term over array elements (:func:`array_facts.scalar_term`), such as a cast."""
 
     def __init__(self, iter_vars: tuple[str, ...]) -> None:
         self.iter_vars = iter_vars
@@ -157,8 +156,8 @@ class LaneTrace:
         self.visited: set[tuple[SDFG, str]] = set()
 
     def of(self, sdfg: SDFG, name: str) -> tuple[bool, bool]:
-        """``(varies, computed)``: whether some value stored in ``name`` differs per lane, and whether a tasklet
-        computes such a value."""
+        """``(varies, computed)``: whether some value stored in ``name`` differs per lane, and whether such a
+        value has no term over array elements."""
         while True:  # a fixed point: a loop feeds a container from itself
             before = dict(self.known)
             self.visited = set()
@@ -195,15 +194,16 @@ class LaneTrace:
         if isinstance(source, Tasklet):
             inputs = [self.along(state, e) for e in state.in_edges(source) if not e.data.is_empty()]
             varies = any(v for v, _ in inputs) or bool(source.free_symbols & set(self.iter_vars))
-            return varies, any(c for _, c in inputs) if is_assign_tasklet(source) else varies
+            term = array_facts.scalar_term(state, edge, sdfg.arrays[edge.data.data].dtype)
+            return varies, varies if term is None else any(c for _, c in inputs)
         # The map entry: one element of an array outside
         return bool(edge.data.free_symbols & set(self.iter_vars)), False
 
 
 def computed_symbol_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, Map]]:
     """Every interstate assignment in an innermost tile map's body that reads a scalar computed per lane (``t = int(x[i])
-    + lo``, ``j = t``, ``A[j]``), as ``(message, map)``: one symbol holds one value, and only an index read from an
-    array (``j = k[i]``) has a form per lane."""
+    + lo``, ``j = t``, ``A[j]``), as ``(message, map)``: one symbol holds one value, and only an index that is a term
+    over array elements (``t = k[i] - 1``, which :class:`InlineHeldIndexLoads` writes into ``j``) has a form per lane."""
     for _, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
         trace = LaneTrace(iter_vars)
         for nested in (n for n in map_body_nodes(state, entry) if isinstance(n, NestedSDFG)):

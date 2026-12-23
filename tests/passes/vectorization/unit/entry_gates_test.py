@@ -133,16 +133,20 @@ def test_a_row_every_lane_shares_runs_correct_through_the_vectorizer(table):
     np.testing.assert_array_equal(b, values["T"][k] if table == "T" else np.repeat(values["V"][k, None], 6, 1))
 
 
-def indexed_by_a_scalar(nested: bool, computed: bool) -> dace.SDFG:
-    """``for i in map(0:N): k = int(X[i]) + 1; j = k; B[i] = T[j, j]``, or with the plain copy ``k = X[i]``; ``nested``
-    takes the index in an SDFG of its own, which gets ``k`` through a connector."""
-    dtype = dace.float64 if computed else dace.int64
+INDEX_CODE = {"cast": "o = dace.int64(x) + 1", "term": "o = x + 1", "copy": "o = x"}
+
+
+def indexed_by_a_scalar(nested: bool, how: str) -> dace.SDFG:
+    """``for i in map(0:N): k = X[i] + 1; j = k; B[i] = T[j, j]`` (``how`` ``term``), with ``k = int(X[i]) + 1``
+    (``cast``) or with ``k = X[i]`` (``copy``); ``nested`` takes the index in an SDFG of its own, which gets ``k``
+    through a connector."""
+    dtype = dace.float64 if how == "cast" else dace.int64
     body = dace.SDFG("body")
     body.add_array("X", [N], dtype)
     body.add_scalar("k", dace.int64, transient=True)
     first = body.add_state("first", is_start_block=True)
     store = first.add_access("k")
-    index = first.add_tasklet("index", {"x"}, {"o"}, "o = dace.int64(x) + 1" if computed else "o = x")
+    index = first.add_tasklet("index", {"x"}, {"o"}, INDEX_CODE[how])
     first.add_edge(first.add_read("X"), None, index, "x", dace.Memlet("X[i]"))
     first.add_edge(index, "o", store, None, dace.Memlet("k[0]"))
     reader = dace.SDFG("reader") if nested else body
@@ -165,7 +169,7 @@ def indexed_by_a_scalar(nested: bool, computed: bool) -> dace.SDFG:
     read.add_edge(read.add_read("T"), None, load, "a", dace.Memlet("T[j, j]"))
     read.add_edge(load, "o", read.add_write("B"), None, dace.Memlet("B[i]"))
 
-    sdfg = dace.SDFG(f"indexed_by_a_scalar_{int(nested)}{int(computed)}")
+    sdfg = dace.SDFG(f"indexed_by_a_scalar_{how}{int(nested)}")
     sdfg.add_array("X", [N], dtype)
     sdfg.add_array("T", [8, 8], dace.float64)
     sdfg.add_array("B", [N], dace.float64)
@@ -179,24 +183,25 @@ def indexed_by_a_scalar(nested: bool, computed: bool) -> dace.SDFG:
 
 
 # Reproducer (warpx_esirkepov_deposition, GPU): the scalar became one value per lane and the symbol taking it did not:
-# "a value of type int64_t* cannot be assigned to an entity of type int64_t". An index copied from an array still tiles
+# "a value of type int64_t* cannot be assigned to an entity of type int64_t". An index that is an integer term over array elements still tiles
 @pytest.mark.parametrize("nested", [False, True])
-@pytest.mark.parametrize("computed", [False, True])
-def test_a_symbol_taking_a_scalar_computed_per_lane_runs_correct_through_the_vectorizer(nested, computed):
-    sdfg = indexed_by_a_scalar(nested, computed)
+@pytest.mark.parametrize("how", ["cast", "term", "copy"])
+def test_a_symbol_taking_a_scalar_computed_per_lane_runs_correct_through_the_vectorizer(nested, how):
+    sdfg = indexed_by_a_scalar(nested, how)
     config = VectorizeConfig(widths=(4,), target_isa=ISA.SCALAR)
-    if computed:
+    if how == "cast":
         with pytest.warns(UserWarning, match="which a tasklet computes per lane"):
             VectorizeCPUMultiDim(config).apply_pass(sdfg, {})
     else:
         VectorizeCPUMultiDim(config).apply_pass(sdfg, {})
     labels = [n.map.label for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
-    assert all(NO_VECTORIZE_MARKER in label for label in labels) == computed, labels
+    assert all(NO_VECTORIZE_MARKER in label for label in labels) == (how == "cast"), labels
     rng = np.random.default_rng(0)
     table, k = rng.random((8, 8)), rng.integers(0, 6, 13)
     b = np.zeros(13)
-    sdfg(X=k + 0.5 if computed else k, T=table, B=b, N=13)
-    np.testing.assert_array_equal(b, table[k + computed, k + computed])
+    sdfg(X=k + 0.5 if how == "cast" else k, T=table, B=b, N=13)
+    want = k if how == "copy" else k + 1
+    np.testing.assert_array_equal(b, table[want, want])
 
 
 def sum_of_two() -> dace.SDFG:
@@ -365,8 +370,8 @@ if __name__ == "__main__":
     test_a_lane_id_store_runs_correct_through_the_vectorizer()
     test_an_indexed_arm_runs_correct_through_the_vectorizer()
     for nested in (False, True):
-        for computed in (False, True):
-            test_a_symbol_taking_a_scalar_computed_per_lane_runs_correct_through_the_vectorizer(nested, computed)
+        for how in INDEX_CODE:
+            test_a_symbol_taking_a_scalar_computed_per_lane_runs_correct_through_the_vectorizer(nested, how)
     for check in (
         pass_invariants.jointly_indexed_violations,
         pass_invariants.nested_gather_violations,
