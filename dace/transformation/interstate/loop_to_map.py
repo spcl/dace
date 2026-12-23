@@ -38,13 +38,23 @@ IndexExpr = str | int | symbolic.SymbolicType
 
 
 def _check_range(subset: subsets.Subset, a: IndexExpr, itersym: symbolic.symbol, b: IndexExpr, step: IndexExpr) -> bool:
-    """Whether a dimension of ``subset`` starts at ``a*itersym + b`` with ``|a| >= 1``. The end does not count: every
-    iteration of a growing range such as ``A[0:i]`` accesses its first elements."""
-    for rb, _, _ in subset.ndrange():
-        m = rb.match(a * itersym + b)
-        if m is not None and (abs(m[a]) >= 1) == True:
-            return True
-    return False
+    found = False
+    for rb, re, _ in subset.ndrange():
+        if rb != 0:
+            m = rb.match(a * itersym + b)
+            if m is None:
+                continue
+            if (abs(m[a]) >= 1) != True:
+                continue
+        else:
+            m = re.match(a * itersym + b)
+            if m is None:
+                continue
+            if (abs(m[a]) >= 1) != True:
+                continue
+        found = True
+        break
+    return found
 
 
 def writes_disjoint_elements(
@@ -88,8 +98,6 @@ def _nested_writes_iter_indexed(
     nsdfg_node: nodes.NestedSDFG,
     conn: str,
     itersym: symbolic.symbol,
-    a: IndexExpr,
-    b: IndexExpr,
     step: IndexExpr,
     facts: symbolic.Facts,
 ) -> bool:
@@ -104,7 +112,7 @@ def _nested_writes_iter_indexed(
                 if e.data is None or e.data.wcr is not None:
                     return False
                 if isinstance(e.src, nodes.NestedSDFG):
-                    if not _nested_writes_iter_indexed(e.src, e.src_conn, itersym, a, b, step, facts):
+                    if not _nested_writes_iter_indexed(e.src, e.src_conn, itersym, step, facts):
                         return False
                     found = True
                     continue
@@ -563,7 +571,7 @@ class LoopToMap(xf.MultiStateTransformation):
                             ok = bool(dst_subset) and writes_disjoint_elements(dst_subset, itersym, step, facts)
                             # The connector memlet hides the inner per-iteration write.
                             if not ok and isinstance(e.src, nodes.NestedSDFG):
-                                ok = _nested_writes_iter_indexed(e.src, e.src_conn, itersym, a, b, step, facts)
+                                ok = _nested_writes_iter_indexed(e.src, e.src_conn, itersym, step, facts)
                                 if ok and not _nested_reads_match_writes(e.src, e.src_conn, itersym, a, b, step):
                                     ok = False
                             if not ok and not permissive:

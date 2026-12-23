@@ -300,15 +300,11 @@ def test_typed_parameter_symbol():
     memlet = dace.Memlet(data="A", subset=dace.subsets.Range([(i, i, 1), (j, j, 1)]))
 
     # Scope-local range: only ``i`` and ``N`` are defined outside, so the dimension over ``j`` is overapproximated
-    local = propagate_subset(
-        [memlet], arr, ["j"], dace.subsets.Range([(b, e - 1, 1)]), dace.symbolic.Facts.none(), defined_variables={i, N}
-    )
+    local = propagate_subset([memlet], arr, ["j"], dace.subsets.Range([(b, e - 1, 1)]), defined_variables={i, N})
     assert local.subset == dace.subsets.Range([(i, i, 1), (0, N - 1, 1)]), local.subset
 
     # Defined range: the typed ``j`` is still the parameter and is propagated exactly
-    defined = propagate_subset(
-        [memlet], arr, ["j"], dace.subsets.Range([(0, N - 1, 1)]), dace.symbolic.Facts.none(), defined_variables={i, N}
-    )
+    defined = propagate_subset([memlet], arr, ["j"], dace.subsets.Range([(0, N - 1, 1)]), defined_variables={i, N})
     assert defined.subset == dace.subsets.Range([(i, i, 1), (0, N - 1, 1)]), defined.subset
     assert "j" not in defined.subset.free_symbols
 
@@ -370,7 +366,7 @@ def test_nested_sdfg_connector_offset():
 def propagated(subset: str, length: int, rng: tuple) -> dace.subsets.Range:
     memlet = dace.Memlet(f"A[{subset}]")
     arr = dace.data.Array(dace.float64, [length])
-    return propagate_subset([memlet], arr, ["i"], dace.subsets.Range([rng]), dace.symbolic.Facts.none()).subset
+    return propagate_subset([memlet], arr, ["i"], dace.subsets.Range([rng])).subset
 
 
 @pytest.mark.parametrize(
@@ -477,3 +473,4 @@ if __name__ == "__main__":
     test_widened_border_memlet_is_dynamic()
     test_nested_sdfg_own_constant_is_not_the_outer_symbol_of_the_same_name()
     test_negative_affine_transform_detects_negative_multiplier()
+    test_constant_range_index_with_an_outer_parameter_covers_the_modulo()

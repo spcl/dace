@@ -377,3 +377,4 @@ if __name__ == "__main__":
     test_a_typed_extent_is_not_resized_to_itself()
     test_a_one_point_axis_is_a_scaled_copy()
     test_norm_none_is_backward()
+    test_irfft_of_the_default_length_reads_the_input_extent_unchanged()

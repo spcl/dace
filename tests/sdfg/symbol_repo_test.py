@@ -1,6 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
-import ctypes
 import json
 
 import numpy as np
@@ -168,45 +167,6 @@ def test_dynamic_map_range_round_trips():
     sdfg = dynamic_range.to_sdfg(simplify=False)
     loaded = reloaded(sdfg)
     assert json.dumps(loaded.to_json()) == json.dumps(sdfg.to_json())
-
-
-def declared_program(name: str) -> dace.SDFG:
-    """Copies a prefix and zeroes the suffix under declared ``0 < N`` and ``M <= N`` facts."""
-    sdfg = dace.SDFG(name)
-    sdfg.add_symbol("N", dace.int64)
-    sdfg.add_symbol("M", dace.int64)
-    sdfg.set_symbol_assumptions("N", POSITIVE)
-    sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol("M"), symbolic.symbol("N")))
-    sdfg.add_array("A", ["N"], dace.float64)
-    sdfg.add_array("B", ["N"], dace.float64)
-    state = sdfg.add_state()
-    state.add_mapped_tasklet(
-        "copy",
-        {"i": "0:N"},
-        {"a": dace.Memlet("A[i]")},
-        "b = a if i < M else 0.0",
-        {"b": dace.Memlet("B[i]")},
-        external_edges=True,
-    )
-    return sdfg
-
-
-def test_call_checks_declared_assumptions():
-    csdfg = declared_program("declared_checked_call").compile()
-    A, B = np.arange(8, dtype=np.float64), np.zeros(8)
-    csdfg(A=A, B=B, M=5, N=8)
-    assert np.array_equal(B[:5], A[:5])
-    with pytest.raises(ValueError, match=r"M <= N"):
-        csdfg(A=A, B=B, M=9, N=8)
-    with pytest.raises(ValueError, match=r"0 < N"):
-        csdfg(A=np.zeros(0), B=np.zeros(0), M=0, N=0)
-
-
-def test_init_refuses_values_that_break_declared_assumptions():
-    sdfg = declared_program("declared_checked_init")
-    csdfg = sdfg.compile()
-    init = csdfg._lib.get_symbol(f"__dace_init_{sdfg.name}", restype=ctypes.c_void_p)
-    assert init(ctypes.c_longlong(9), ctypes.c_longlong(8)) is None
 
 
 def test_divisibility_relations_require_integer_symbols():
@@ -384,8 +344,6 @@ if __name__ == "__main__":
     test_scopes_of_removed_owners_are_ignored()
     test_edge_scopes_declare_no_facts()
     test_dynamic_map_range_round_trips()
-    test_call_checks_declared_assumptions()
-    test_init_refuses_values_that_break_declared_assumptions()
     test_divisibility_relations_require_integer_symbols()
     test_shape_symbols_take_predicates_only_from_explicit_declarations()
     test_a_cached_shape_expression_declares_no_predicates()

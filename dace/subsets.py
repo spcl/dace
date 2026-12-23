@@ -42,14 +42,14 @@ class Subset:
         """
         raise NotImplementedError
 
-    def covers(self, other: "Subset", facts: symbolic.Facts) -> bool:
+    def covers(self, other: "Subset", facts: symbolic.Facts = symbolic.Facts.none()) -> bool:
         """Returns True if the bounding box of this subset provably covers that of another under ``facts``."""
         # Subsets of different dimensionality never cover each other
         if self.dims() != other.dims():
             return False
         return bounding_box_covers(self, other, facts, approximation=True)
 
-    def covers_precise(self, other: "Subset", facts: symbolic.Facts) -> bool:
+    def covers_precise(self, other: "Subset", facts: symbolic.Facts = symbolic.Facts.none()) -> bool:
         """Returns True if this subset provably contains every element of another under ``facts``."""
         # Subsets of different dimensionality never cover each other
         if self.dims() != other.dims():
@@ -872,7 +872,7 @@ class Range(Subset):
             )
             self.tile_sizes[i] = symbolic.subs_reachable(ts, repl_dict, keys_by_name)
 
-    def intersects(self, other: "Range", facts: symbolic.Facts) -> symbolic.Truth:
+    def intersects(self, other: "Range", facts: symbolic.Facts = symbolic.Facts.none()) -> symbolic.Truth:
         """Whether this range and ``other`` overlap under ``facts``."""
         unknown = False
         for i, (rng, orng) in enumerate(zip(self.ranges, other.ranges)):
@@ -938,7 +938,7 @@ class SubsetUnion(Subset):
         elif isinstance(subset, Range):
             self.subset_list = [subset]
 
-    def covers(self, other: Subset, facts: symbolic.Facts) -> bool:
+    def covers(self, other: Subset, facts: symbolic.Facts = symbolic.Facts.none()) -> bool:
         """
         Returns True if this SubsetUnion covers another subset (using a bounding box).
         If other is another SubsetUnion then self and other will
@@ -956,7 +956,7 @@ class SubsetUnion(Subset):
         else:
             return any(s.covers(other, facts) for s in self.subset_list)
 
-    def covers_precise(self, other: Subset, facts: symbolic.Facts) -> bool:
+    def covers_precise(self, other: Subset, facts: symbolic.Facts = symbolic.Facts.none()) -> bool:
         """
         Returns True if this SubsetUnion covers another
         subset. If other is another SubsetUnion then self and other will
@@ -1023,7 +1023,7 @@ class SubsetUnion(Subset):
         return min
 
 
-def bounding_box_union(subset_a: Subset, subset_b: Subset, facts: symbolic.Facts) -> Range:
+def bounding_box_union(subset_a: Subset, subset_b: Subset, facts: symbolic.Facts = symbolic.Facts.none()) -> Range:
     """Bounding-box union of two subsets. Drops ``Min``/``Max`` arguments ``facts`` prove are not the extremum."""
     if subset_a.dims() != subset_b.dims():
         raise ValueError(f"Dimension mismatch between {str(subset_a)} and {str(subset_b)}")
@@ -1042,7 +1042,7 @@ def bounding_box_union(subset_a: Subset, subset_b: Subset, facts: symbolic.Facts
     return Range(result)
 
 
-def union(subset_a: Subset, subset_b: Subset, facts: symbolic.Facts) -> Subset:
+def union(subset_a: Subset, subset_b: Subset, facts: symbolic.Facts = symbolic.Facts.none()) -> Subset:
     """Compute the union of two Subset objects.
     If the subsets are not of the same type, degenerates to bounding-box
     union.
@@ -1094,7 +1094,7 @@ def list_union(subset_a: Subset, subset_b: Subset) -> Subset:
         return None
 
 
-def intersects(subset_a: Subset, subset_b: Subset, facts: symbolic.Facts) -> symbolic.Truth:
+def intersects(subset_a: Subset, subset_b: Subset, facts: symbolic.Facts = symbolic.Facts.none()) -> symbolic.Truth:
     """
     Whether two subsets intersect under ``facts``. A missing subset intersects nothing.
 

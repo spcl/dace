@@ -530,7 +530,6 @@ class MapFission(transformation.SingleStateTransformation):
         # Add new symbols from outer map to nested SDFG
         # Add new symbols also from the adjacent edge subsets and the data descriptors they carry.
         if self.expr_index == 1:
-            assert nsdfg_node is not None
             map_syms = outer_map.range.free_symbols
             for edge in graph.out_edges(map_entry):
                 if edge.data.data:

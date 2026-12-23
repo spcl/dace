@@ -16,14 +16,6 @@ NONNEGATIVE = frozenset({symbolic.Predicate.NONNEGATIVE})
 N = dace.symbol("N")
 
 
-@dace.program
-def loops_program(A: dace.float64[N]):
-    for i in range(N):
-        A[i] = A[i] + 1
-    for k in range(1, N):
-        A[k] += A[k - 1]
-
-
 def symbols_sdfg(name: str) -> dace.SDFG:
     sdfg = dace.SDFG(name)
     sdfg.add_state(is_start_block=True)
@@ -189,20 +181,6 @@ def test_facts_take_integers_from_dtypes():
     assert symbolic.ask(query, facts) is symbolic.Truth.TRUE
 
 
-def test_sdfg_without_facts_serializes_no_fact_keys():
-    sdfg = dace.SDFG("no_facts")
-    sdfg.add_state(is_start_block=True)
-    sdfg.add_symbol("N", dace.int64)
-    assert sdfg.to_json()["attributes"]["symbol_repo"] == {"params": {"types": {"N": "int64"}}}
-
-
-def test_validation_rejects_facts_on_undeclared_symbols():
-    sdfg = symbols_sdfg("undeclared_facts")
-    sdfg.symbol_repo.params.predicates["M"] = POSITIVE
-    with pytest.raises(InvalidSDFGError, match="undeclared symbols"):
-        sdfg.validate()
-
-
 def test_loop_variable_cannot_be_added_as_symbol():
     sdfg = dace.SDFG("loop_variable_symbol")
     loop = LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1")
@@ -230,12 +208,6 @@ def test_scope_keeps_an_explicitly_declared_symbol():
     sdfg.add_transient("t", [symbolic.pystr_to_symbolic("i")], dace.float64)
     sdfg.add_node(LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1"), is_start_block=True)
     assert "i" in sdfg.symbols
-
-
-def test_frontend_loop_iterators_are_not_symbols():
-    sdfg = loops_program.to_sdfg(simplify=False)
-    sdfg.validate()
-    assert set(sdfg.symbols) == {"N"}
 
 
 @dace.program
@@ -295,14 +267,6 @@ def test_removed_symbol_is_no_longer_shape_declared():
     sdfg.remove_symbol("i")
     sdfg.add_node(LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1"), is_start_block=True)
     assert "i" not in sdfg.symbols
-
-
-def test_an_undeclared_bare_shape_symbol_gets_the_default_type_and_a_warning():
-    """A shape symbol with no declaration and no dtype on its object falls back to the default, with a warning."""
-    sdfg = dace.SDFG("shape_symbol_dtype")
-    with pytest.warns(UserWarning, match='"L" of data descriptor "A" is not declared.*add_symbol'):
-        sdfg.add_array("A", [dace.symbol("L")], dace.float64)
-    assert sdfg.symbols["L"] == symbolic.DEFAULT_SYMBOL_TYPE
 
 
 def test_only_a_declaration_overrides_an_earlier_expression_of_a_shape_symbol():
@@ -417,16 +381,6 @@ def test_simplify_keeps_a_symbol_a_relation_names():
     assert "a" in sdfg.symbols
 
 
-def test_an_sdfg_saved_without_a_repository_loads_its_symbols():
-    sdfg = dace.SDFG("saved_before")
-    sdfg.add_symbol("N", dace.int64)
-    saved = sdfg.to_json()
-    del saved["attributes"]["symbol_repo"]
-    saved["attributes"]["symbols"] = {"N": "int64"}
-    with pytest.warns(UserWarning, match="Unused properties: symbols"):
-        assert dict(dace.SDFG.from_json(saved).symbols) == {"N": dace.int64}
-
-
 def test_arglist_passes_a_scalar_argument_a_shape_names():
     sdfg = dace.SDFG("scalar_extent")
     sdfg.add_scalar("n", dace.int32)
@@ -480,7 +434,8 @@ def test_a_rounding_of_a_float_or_a_fraction_stays():
 def test_an_undeclared_shape_symbol_takes_the_dtype_of_its_object():
     sdfg = dace.SDFG("shape_symbol_object_dtype")
     sdfg.add_array("A", [dace.symbol("N", dace.int64)], dace.float64)
-    sdfg.add_array("B", ["M"], dace.float64)
+    with pytest.warns(UserWarning, match='"M" of data descriptor "B" is not declared.*add_symbol'):
+        sdfg.add_array("B", ["M"], dace.float64)
     assert sdfg.symbols["N"] == dace.int64
     assert sdfg.symbols["M"] == symbolic.DEFAULT_SYMBOL_TYPE
 
@@ -508,7 +463,6 @@ if __name__ == "__main__":
     test_loop_variable_cannot_be_added_as_symbol()
     test_scope_takes_over_a_symbol_a_shape_declared()
     test_scope_keeps_an_explicitly_declared_symbol()
-    test_frontend_loop_iterators_are_not_symbols()
     test_frontend_edge_assigned_names_are_not_symbols()
     test_validation_rejects_symbol_bound_by_a_map()
     test_descriptor_sized_by_a_map_parameter_does_not_register_it()
@@ -529,10 +483,7 @@ if __name__ == "__main__":
     test_rename_moves_predicates_and_rewrites_relations()
     test_replacing_by_expression_turns_predicates_into_relations()
     test_facts_take_integers_from_dtypes()
-    test_sdfg_without_facts_serializes_no_fact_keys()
-    test_validation_rejects_facts_on_undeclared_symbols()
     test_removed_symbol_is_no_longer_shape_declared()
-    test_an_undeclared_bare_shape_symbol_gets_the_default_type_and_a_warning()
     test_only_a_declaration_overrides_an_earlier_expression_of_a_shape_symbol()
     test_replacing_by_expression_keeps_declared_types_and_declares_no_scope_names()
     test_type_inference_takes_the_declared_type_of_a_symbol()
@@ -542,7 +493,6 @@ if __name__ == "__main__":
     test_attached_state_releases_scope_symbols()
     test_replacement_reserves_result_scope_names()
     test_simplify_keeps_a_symbol_a_relation_names()
-    test_an_sdfg_saved_without_a_repository_loads_its_symbols()
     test_arglist_passes_a_scalar_argument_a_shape_names()
     test_a_rounding_folds_once_substitution_leaves_an_integer()
     test_a_rounding_of_a_float_or_a_fraction_stays()

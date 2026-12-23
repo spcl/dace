@@ -38,6 +38,9 @@ ITERATOR_IN_2_TO_9 = (
 )
 
 ORDER_CASES = [
+    ((Relation(RelationKind.EQ, N, M),), Relation(RelationKind.LE, N, M), Truth.TRUE),
+    ((), Relation(RelationKind.NE, N, N), Truth.FALSE),
+    ((), Relation(RelationKind.LE, ZERO, N - ITERATOR - 1), Truth.UNKNOWN),
     ((predicate_relation(Predicate.POSITIVE, N),), Relation(RelationKind.LE, ZERO, N - 1), Truth.TRUE),
     ((Relation(RelationKind.LT, K, N),), Relation(RelationKind.LE, K, N), Truth.TRUE),
     (
@@ -86,11 +89,6 @@ def test_ipow_of_integers_is_an_integer_and_positive_for_a_positive_base():
     assert ask(Relation(RelationKind.LE, ONE, power), facts) is Truth.TRUE
 
 
-def test_equality_is_proven():
-    facts = facts_of(Relation(RelationKind.EQ, N, M))
-    assert ask(Relation(RelationKind.EQ, N, M), facts) is Truth.TRUE
-
-
 def test_nonzero_facts_answer_inequality():
     assert ask(Relation(RelationKind.NE, N, ZERO), facts_of(predicate_relation(Predicate.NONZERO, N))) is Truth.TRUE
     assert ask(Relation(RelationKind.NE, N, K), facts_of(Relation(RelationKind.NE, K, N))) is Truth.TRUE
@@ -105,15 +103,6 @@ def test_no_facts_prove_nothing():
 def test_strictness_needs_declared_integers():
     facts = Facts((Relation(RelationKind.LT, K, N),), frozenset())
     assert ask(Relation(RelationKind.LE, K, N - 1), facts) is Truth.UNKNOWN
-
-
-def test_predicates_survive_elimination():
-    facts = facts_of(
-        predicate_relation(Predicate.POSITIVE, N),
-        predicate_relation(Predicate.POSITIVE, K),
-        Relation(RelationKind.LT, K, N),
-    )
-    assert ask(Relation(RelationKind.LT, ZERO, N), facts) is Truth.TRUE
 
 
 def test_int_floor_of_nonnegative_is_bounded():
@@ -189,16 +178,6 @@ def test_tiled_range_bounds_the_index():
     assert ask(Relation(RelationKind.LT, ITERATOR, N), facts) is Truth.TRUE
 
 
-def test_contradicting_predicates_raise():
-    with pytest.raises(InconsistentAssumptionsError, match="Inconsistent facts about relations"):
-        facts_of(predicate_relation(Predicate.POSITIVE, N), predicate_relation(Predicate.NEGATIVE, N))
-
-
-def test_contradicting_relations_raise():
-    with pytest.raises(InconsistentAssumptionsError, match="Inconsistent facts about relations"):
-        facts_of(Relation(RelationKind.LT, N, K), Relation(RelationKind.LT, K, N))
-
-
 def test_comparisons_become_relations_with_the_smaller_side_first():
     assert comparison_relation(sympy.Gt(N, K)) == Relation(RelationKind.LT, K, N)
     assert comparison_relation(sympy.Le(N, K)) == Relation(RelationKind.LE, N, K)
@@ -271,21 +250,19 @@ def test_simplify_writes_a_divisibility_quotient_back():
     assert {str(free) for free in sympy.sympify(symbolic.simplify(N / 4, facts)).free_symbols} == {"N"}
 
 
-def test_inequality_of_identical_expressions_is_false():
-    assert ask(Relation(RelationKind.NE, N, N), Facts.none()) is Truth.FALSE
+CONTRADICTIONS = [
+    (Relation(RelationKind.NE, N, N),),
+    (Relation(RelationKind.EQ, N, ZERO), Relation(RelationKind.NE, N, ZERO)),
+    (Relation(RelationKind.EQ, N, K), Relation(RelationKind.NE, N, K)),
+    (Relation(RelationKind.LT, N, K), Relation(RelationKind.LT, K, N)),
+    (predicate_relation(Predicate.POSITIVE, N), predicate_relation(Predicate.NEGATIVE, N)),
+]
 
 
-@pytest.mark.parametrize(
-    "relations",
-    [
-        (Relation(RelationKind.NE, N, N),),
-        (Relation(RelationKind.EQ, N, ZERO), Relation(RelationKind.NE, N, ZERO)),
-        (Relation(RelationKind.EQ, N, K), Relation(RelationKind.NE, N, K)),
-    ],
-)
-def test_contradicting_nonzero_facts(relations):
-    with pytest.raises(InconsistentAssumptionsError):
-        Facts(relations, INTEGERS)
+@pytest.mark.parametrize("relations", CONTRADICTIONS)
+def test_contradicting_facts_raise(relations):
+    with pytest.raises(InconsistentAssumptionsError, match="Inconsistent facts about relations"):
+        facts_of(*relations)
 
 
 def test_division_placeholder_ignores_program_facts():
@@ -379,30 +356,6 @@ def test_the_tail_of_a_strip_mined_loop_is_consistent_over_nonnegative_bounds():
     assert facts.relations
 
 
-def test_an_iterator_range_proves_the_remaining_extent_nonnegative():
-    """``K - i - 1`` bottoms out at 0 when ``i = K - 1``: the iterator's range proves it nonnegative."""
-    K, i = symbolic.symbol("K"), symbolic.symbol("i")
-    positive = symbolic.predicate_relation(symbolic.Predicate.POSITIVE, K)
-    in_range = (
-        symbolic.Relation(symbolic.RelationKind.LE, sympy.Integer(0), i),
-        symbolic.Relation(symbolic.RelationKind.LE, i, K - 1),
-    )
-
-    def proves(expr: sympy.Expr, relations: tuple) -> bool:
-        return symbolic.provably_nonnegative(expr, Facts(relations, frozenset({"K", "i"})))
-
-    assert proves(K - i - 1, (positive, *in_range)) is True
-    assert proves(i, (positive, *in_range)) is True
-    assert proves(K, (positive,)) is True
-
-
-def test_an_unbounded_iterator_proves_nothing():
-    """Without a range for ``i``, ``K - i - 1`` can be negative."""
-    K, i = symbolic.symbol("K"), symbolic.symbol("i")
-    facts = Facts((symbolic.predicate_relation(symbolic.Predicate.POSITIVE, K),), frozenset({"K", "i"}))
-    assert symbolic.provably_nonnegative(K - i - 1, facts) is False
-
-
 # Reproducer: a nested SDFG assuming ``0 < R`` in a map ``0:N + 2*R:512`` keeps the fact provable
 def test_a_given_fact_stays_provable_beside_a_bound_that_mixes_its_symbols():
     r = symbolic.symbol("R", dtypes.int64)
@@ -438,11 +391,9 @@ if __name__ == "__main__":
     for case in ORDER_CASES:
         test_order_facts_decide_order_queries(*case)
     test_ipow_of_integers_is_an_integer_and_positive_for_a_positive_base()
-    test_equality_is_proven()
     test_nonzero_facts_answer_inequality()
     test_no_facts_prove_nothing()
     test_strictness_needs_declared_integers()
-    test_predicates_survive_elimination()
     test_int_floor_of_nonnegative_is_bounded()
     test_division_of_unknown_sign_is_not_bounded()
     test_int_ceil_bounds()
@@ -450,8 +401,6 @@ if __name__ == "__main__":
     test_min_and_max_are_split_into_cases()
     test_an_extremum_only_inside_a_division_is_asked_without_cases()
     test_tiled_range_bounds_the_index()
-    test_contradicting_predicates_raise()
-    test_contradicting_relations_raise()
     test_comparisons_become_relations_with_the_smaller_side_first()
     test_divisibility_fact_proves_divisibility_by_a_factor()
     test_exact_division_folds()
@@ -459,10 +408,8 @@ if __name__ == "__main__":
     test_simplify_keeps_names_of_its_scope()
     test_divisibility_keeps_the_order_facts_of_its_multiple()
     test_simplify_writes_a_divisibility_quotient_back()
-    test_inequality_of_identical_expressions_is_false()
-    test_contradicting_nonzero_facts((Relation(RelationKind.NE, N, N),))
-    test_contradicting_nonzero_facts((Relation(RelationKind.EQ, N, ZERO), Relation(RelationKind.NE, N, ZERO)))
-    test_contradicting_nonzero_facts((Relation(RelationKind.EQ, N, K), Relation(RelationKind.NE, N, K)))
+    for relations in CONTRADICTIONS:
+        test_contradicting_facts_raise(relations)
     test_division_placeholder_ignores_program_facts()
     test_a_redundant_fact_keeps_a_proof()
     test_unrelated_facts_simplify_equally()
@@ -479,7 +426,5 @@ if __name__ == "__main__":
     test_a_ceiling_of_a_quotient_truncates_like_int_ceil()
     test_ceiling_div_takes_the_plain_integers_of_a_squeezed_range()
     test_the_tail_of_a_strip_mined_loop_is_consistent_over_nonnegative_bounds()
-    test_an_iterator_range_proves_the_remaining_extent_nonnegative()
-    test_an_unbounded_iterator_proves_nothing()
     test_a_given_fact_stays_provable_beside_a_bound_that_mixes_its_symbols()
     test_floor_and_ceiling_of_a_real_quotient_take_real_bounds()

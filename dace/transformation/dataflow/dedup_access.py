@@ -5,13 +5,13 @@ import copy
 import warnings
 from collections import defaultdict
 
-import dace.transformation.helpers as helpers
 from dace import sdfg as sd
 from dace import subsets
 from dace.memlet import Memlet
 from dace.sdfg import dealias, nodes
 from dace.sdfg import graph as gr
 from dace.sdfg.state import SymbolResolver
+from dace.transformation import helpers
 from dace.transformation import transformation as xf
 
 
@@ -112,13 +112,13 @@ class DeduplicateAccess(xf.SingleStateTransformation):
         try:
             # Start from stride-1 dimension
             contiguous_subsets = helpers.find_contiguous_subsets(
-                unique_subsets, facts, dim=next(i for i, s in enumerate(desc.strides) if s == 1)
+                unique_subsets, dim=next(i for i, s in enumerate(desc.strides) if s == 1), facts=facts
             )
         except (StopIteration, NotImplementedError):
             warnings.warn("DeduplicateAcces::Not operating on Stride One Dimension!")
             contiguous_subsets = unique_subsets
         # Then find subsets for rest of the dimensions
-        contiguous_subsets = helpers.find_contiguous_subsets(contiguous_subsets, facts)
+        contiguous_subsets = helpers.find_contiguous_subsets(contiguous_subsets, facts=facts)
         # Map original edges to subsets
         edge_mapping = defaultdict(list)
         for e in edges:

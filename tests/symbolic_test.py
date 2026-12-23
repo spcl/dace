@@ -41,8 +41,8 @@ def test_boolean_function_derivative() -> None:
 def test_simplify_comparison_with_ternary() -> None:
     # Simplifying a comparison calls ``(lhs - rhs).equals(0)``, which differentiates; with a
     # ternary on one side this used to raise ``AttributeError``.
-    symbolic.simplify(symbolic.pystr_to_symbolic("(x if x >= y else x) >= x"), symbolic.Facts.none())
-    symbolic.simplify(symbolic.pystr_to_symbolic("(x if (x >= y or y >= z) else y) >= x"), symbolic.Facts.none())
+    symbolic.simplify(symbolic.pystr_to_symbolic("(x if x >= y else x) >= x"))
+    symbolic.simplify(symbolic.pystr_to_symbolic("(x if (x >= y or y >= z) else y) >= x"))
 
 
 def test_memlet_propagation_with_ternary_map_range() -> None:

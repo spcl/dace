@@ -217,3 +217,4 @@ if __name__ == "__main__":
     test_frontend_map_parameter_beyond_32_bits()
     test_power_bounds_declare_integer_parameters()
     test_consume_pe_index_declares_inferred_type()
+    test_explicit_map_parameter_declaration_overrides_inference()

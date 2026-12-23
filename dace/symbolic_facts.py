@@ -254,7 +254,7 @@ def cached_proof(function: Callable[[sympy.Expr, Facts], Result]) -> Callable[[s
         return function(expr, facts)
 
     @functools.wraps(cached)
-    def normalized(expr: sympy.Expr, facts: Facts) -> Result:
+    def normalized(expr: sympy.Expr, facts: Facts = Facts.none()) -> Result:
         names = {str(free) for free in sympy.sympify(expr).free_symbols}
         return cached(expr, facts.about(names))
 

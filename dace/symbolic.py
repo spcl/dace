@@ -2703,7 +2703,7 @@ def fold_extrema(expr: sympy.Expr, facts: Facts) -> sympy.Expr:
 
 
 @cached_proof
-def simplify(expr: SymbolicType, facts: Facts) -> SymbolicType:
+def simplify(expr: SymbolicType, facts: Facts = Facts.none()) -> SymbolicType:
     """Simplifies ``expr`` under ``facts``. The result is written in the original symbols."""
     expr = fold_extrema(sympy.sympify(expr), facts)
     names = {s.name: s for s in expr.free_symbols if isinstance(s, sympy.Symbol) and not isinstance(s, sympy.Dummy)}
@@ -2731,7 +2731,7 @@ def as_number(expr: SymbolicType) -> sympy.Number | None:
     :param expr: The expression.
     :return: The number, or ``None`` if the expression depends on the value of a symbol.
     """
-    simplified = simplify(pystr_to_symbolic(expr.expr if isinstance(expr, SymExpr) else expr), Facts.none())
+    simplified = simplify(pystr_to_symbolic(expr.expr if isinstance(expr, SymExpr) else expr))
     return simplified if simplified.is_number else None
 
 

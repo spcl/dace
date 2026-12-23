@@ -14,7 +14,6 @@ from dace import symbolic as dace_symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow import MapExpansion, MapFusion, MapFusionVertical
-from dace.transformation.dataflow.map_fusion_helper import find_parameter_remapping
 
 
 def count_nodes(
@@ -3416,13 +3415,6 @@ def test_ordering_edge_beside_an_inout_read():
     assert np.allclose(a, ref)
 
 
-def test_parameter_remapping_with_simplified_ranges():
-    """``simplify_ranges=True`` called ``symbolic.simplify`` without facts and raised a TypeError."""
-    first = nodes.Map("first", ["i"], dace.subsets.Range.from_string("0:N + 1 - 1"))
-    second = nodes.Map("second", ["j"], dace.subsets.Range.from_string("0:N"))
-    assert find_parameter_remapping(first, second, simplify_ranges=True) == {"j": "i"}
-
-
 if __name__ == "__main__":
     test_fusion_intrinsic_memlet_direction()
     test_fusion_dynamic_producer()
@@ -3475,4 +3467,3 @@ if __name__ == "__main__":
     test_map_fusion_symbolic_intermediate(allow_intermediates_with_symbolic_size=False)
     test_map_fusion_refuses_a_nested_producer_updating_the_whole_intermediate_in_place()
     test_ordering_edge_beside_an_inout_read()
-    test_parameter_remapping_with_simplified_ranges()

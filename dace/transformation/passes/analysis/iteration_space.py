@@ -226,8 +226,8 @@ def _index_domain(index: ast.expr, extent: int, info: IterationSpace) -> Interva
             if name != info.itervar and not isinstance(constants[name], np.ndarray)
         }
         expr = symbolic.replace_symbols(expr, scalars)
-        slope = symbolic.simplify(expr.diff(variable), symbolic.Facts.none())
-        offset = symbolic.simplify(expr - slope * variable, symbolic.Facts.none())
+        slope = symbolic.simplify(expr.diff(variable))
+        offset = symbolic.simplify(expr - slope * variable)
     except (TypeError, ValueError, SyntaxError, AttributeError, sympy.SympifyError):
         return None
     if not (slope.is_number and slope.is_integer and slope != 0 and offset.is_number and offset.is_integer):

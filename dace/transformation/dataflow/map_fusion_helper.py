@@ -54,7 +54,7 @@ def find_parameter_remapping(
         return None
 
     if simplify_ranges:
-        simp = lambda e: symbolic.simplify_ext(symbolic.simplify(e, symbolic.Facts.none()))  # noqa: E731 [lambda-assignment]
+        simp = lambda e: symbolic.simplify_ext(symbolic.simplify(e))  # noqa: E731 [lambda-assignment]
     else:
         simp = lambda e: e  # noqa: E731 [lambda-assignment]
 

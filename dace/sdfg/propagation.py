@@ -1969,7 +1969,7 @@ def propagate_subset(
     arr: data.Data,
     params: list[str],
     rng: subsets.Subset,
-    facts: symbolic.Facts,
+    facts: symbolic.Facts = symbolic.Facts.none(),
     *,
     defined_variables: set[symbolic.SymbolicType] = None,
     undefined_variables: set[symbolic.SymbolicType] = None,

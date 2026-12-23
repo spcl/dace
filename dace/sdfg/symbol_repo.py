@@ -496,7 +496,8 @@ def assumption_check(
 ) -> str:
     """C++ of ``__dace_check_assumptions_<name>``, which returns the 1-based index of the first assumption that does not
     hold for the symbol values it is given (the parameters of ``__dace_init_<name>``), or 0. Compares integers as
-    ``int64_t``: C++ would convert a negative ``int`` compared with an ``unsigned`` one.
+    ``int64_t``: C++ would convert a negative ``int`` compared with an ``unsigned`` one. A ``uint64`` value of 2**63 or
+    more is therefore out of range.
 
     :param readable: The symbols the program takes, with their types.
 

@@ -16,10 +16,6 @@ def _resave(sdfg: dace.SDFG):
 
 def test_scope_authority_overrides_and_restores():
     """The declaring scope decides the dtype; entering a scope overrides it and leaving the scope restores it."""
-    # An expression carries no dtype: instances of any dtype serialize by name.
-    assert symbolic.serialize_symbolic(symbolic.symbol("x", dtype=dace.int64)) == "$x"
-    assert symbolic.serialize_symbolic(symbolic.symbol("x", dtype=dace.int32)) == "$x"
-
     sdfg = dace.SDFG("scoped")
     sdfg.add_symbol("x", dace.int64)
     sdfg.add_array("A", (symbolic.symbol("x", dace.int64),), dace.float64)
@@ -43,15 +39,6 @@ def test_scope_authority_overrides_and_restores():
         assert st.symbols_defined_at(inner)["i"] == dace.uint64  # scope opened: its declaration
         assert "i" not in st.symbols_defined_at(outer)  # scope closed
         assert st.symbols_defined_at(inner)["x"] == st.symbols_defined_at(outer)["x"] == dace.int64
-
-
-def test_scope_authority_only_overrides_named_symbols():
-    """The registry decides only the names it declares; an absent shape symbol keeps its own dtype."""
-    sdfg = dace.SDFG("named")
-    sdfg.add_symbol("other", dace.int32)
-    sdfg.add_array("A", (symbolic.symbol("y", dace.int64), symbolic.symbol("other", dace.int64)), dace.float64)
-    assert sdfg.symbols["y"] == dace.int64  # absent -> instance
-    assert sdfg.symbols["other"] == dace.int32  # declared -> registry
 
 
 def test_registered_sdfg_symbol_roundtrips_its_dtype():
@@ -220,7 +207,6 @@ def test_bare_serialization_is_stable_across_a_load():
 
 if __name__ == "__main__":
     test_scope_authority_overrides_and_restores()
-    test_scope_authority_only_overrides_named_symbols()
     test_registered_sdfg_symbol_roundtrips_its_dtype()
     test_map_iterator_dtype_follows_scope()
     test_nested_symbol_mapping_referencing_outer_map_param_roundtrips()

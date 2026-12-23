@@ -11,41 +11,27 @@ N = dace.symbol("N")
 def test_iterator_after_loop_holds_last_value():
 
     @dace.program
-    def last(A: dace.int64[1]):
+    def last():
         for i in range(2, 10, 3):
             pass
-        A[0] = i
-
-    A = np.zeros(1, dtype=np.int64)
-    last(A)
-    assert A[0] == 8
-
-
-def test_iterator_after_break_holds_break_value():
+        return i
 
     @dace.program
-    def broken(A: dace.int64[1]):
+    def broken():
         for i in range(10):
             if i == 4:
                 break
-        A[0] = i
-
-    A = np.zeros(1, dtype=np.int64)
-    broken(A)
-    assert A[0] == 4
-
-
-def test_iterator_after_loop_that_may_not_run_holds_last_value():
+        return i
 
     @dace.program
-    def maybe_empty(A: dace.int64[1]):
+    def maybe_empty():
         for i in range(N):
             pass
-        A[0] = i
+        return i
 
-    A = np.zeros(1, dtype=np.int64)
-    maybe_empty(A, N=5)
-    assert A[0] == 4
+    assert last()[0] == 8
+    assert broken()[0] == 4
+    assert maybe_empty(N=5)[0] == 4
 
 
 def test_iterator_after_loop_that_never_runs_raises():
@@ -172,8 +158,6 @@ def test_iterator_type_comes_from_the_range_as_a_whole():
 
 if __name__ == "__main__":
     test_iterator_after_loop_holds_last_value()
-    test_iterator_after_break_holds_break_value()
-    test_iterator_after_loop_that_may_not_run_holds_last_value()
     test_iterator_after_loop_that_never_runs_raises()
     test_iterator_of_every_loop_that_bound_the_name_is_read()
     test_variable_reused_as_iterator_reads_symbolically()

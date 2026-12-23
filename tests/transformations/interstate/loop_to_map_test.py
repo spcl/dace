@@ -602,6 +602,7 @@ def test_thread_local_transient_single_state():
     body = sdfg.add_state("body")
     end = sdfg.add_state("end")
 
+    sdfg.add_symbol("i", dace.int32)
     i = dace.symbol("i", dace.int32)
 
     sdfg.add_edge(begin, guard, dace.InterstateEdge(assignments={"i": 0}))
@@ -680,6 +681,7 @@ def test_thread_local_transient_multi_state():
     body1 = sdfg.add_state("body1")
     end = sdfg.add_state("end")
 
+    sdfg.add_symbol("i", dace.int32)
     i = dace.symbol("i", dace.int32)
 
     sdfg.add_edge(begin, guard, dace.InterstateEdge(assignments={"i": 0}))
@@ -1270,7 +1272,7 @@ def test_symbolic_step_of_unknown_sign_stays_a_loop():
     """LoopToMap applies only when the facts prove the sign of the step."""
     N = dace.symbol("N")
     S = dace.symbol("S")
-    P = dace.symbol("P", positive=True)
+    P = dace.symbol("P", nonnegative=True)
 
     @dace.program
     def unknown_step(A: dace.float64[N]):
@@ -1278,12 +1280,16 @@ def test_symbolic_step_of_unknown_sign_stays_a_loop():
             A[i] = A[i] + 1
 
     @dace.program
-    def positive_step(A: dace.float64[N]):
+    def nonnegative_step(A: dace.float64[N]):
         for i in range(0, N, P):
             A[i] = A[i] + 1
 
     assert unknown_step.to_sdfg(simplify=True).apply_transformations(LoopToMap) == 0
-    assert positive_step.to_sdfg(simplify=True).apply_transformations(LoopToMap) == 1
+    sdfg = nonnegative_step.to_sdfg(simplify=True)
+    assert sdfg.apply_transformations(LoopToMap) == 1
+    A = np.zeros(10)
+    sdfg(A=A, N=10, P=3)
+    assert np.array_equal(A, [1, 0, 0, 1, 0, 0, 1, 0, 0, 1])
 
 
 def test_a_symbol_assigned_later_stays_out_of_the_mapping():
@@ -1469,9 +1475,35 @@ def test_ranges_written_by_two_iterations_stay_a_loop(program, applications):
     assert np.array_equal(A, expected)
 
 
+@dace.program
+def read_then_overwrite_rows(A: dace.float64[100, 10], B: dace.float64[10, 10]):
+    for i in range(5):
+        for j in range(10):
+            B[i, j] = A[i + 15, 2]
+        for j in range(10, 26):
+            A[i + j, i] = 1
+
+
+def test_a_write_in_a_sibling_loop_is_not_judged_by_the_facts_of_the_read():
+    """``i = 2`` writes ``A[15, 2]`` at ``j = 13``, which ``i = 0`` reads: the facts at the read bound ``j`` by 9."""
+    sdfg = read_then_overwrite_rows.to_sdfg(simplify=True)
+    transformation = LoopToMap()
+    transformation.loop = next(
+        r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable == "i"
+    )
+    assert not transformation.can_be_applied(transformation.loop.parent_graph, 0, sdfg, False)
+
+
 if __name__ == "__main__":
     test_transient_read_only_on_interstate_edges_of_two_loops()
     test_symbol_assigned_in_every_branch_before_its_read()
+    test_ranges_written_by_two_iterations_stay_a_loop(scale_growing_range, 0)
+    test_ranges_written_by_two_iterations_stay_a_loop(scale_sliding_window, 0)
+    test_ranges_written_by_two_iterations_stay_a_loop(write_sliding_window, 0)
+    test_ranges_written_by_two_iterations_stay_a_loop(write_tail, 0)
+    test_ranges_written_by_two_iterations_stay_a_loop(write_tiles, 1)
+    test_ranges_written_by_two_iterations_stay_a_loop(write_clamped_tiles, 1)
+    test_a_write_in_a_sibling_loop_is_not_judged_by_the_facts_of_the_read()
     parser = argparse.ArgumentParser()
     parser.add_argument("--N", default=16, type=int)
     args = parser.parse_args()
@@ -1553,9 +1585,3 @@ def test_conditional_body_does_not_crash_the_match():
     sdfg(A=A)
     expected = np.array([(i + 1) if i % 2 == 0 else (i + 2) for i in range(20)], dtype=np.float64)
     assert np.allclose(A, expected)
-    test_ranges_written_by_two_iterations_stay_a_loop(scale_growing_range, 0)
-    test_ranges_written_by_two_iterations_stay_a_loop(scale_sliding_window, 0)
-    test_ranges_written_by_two_iterations_stay_a_loop(write_sliding_window, 0)
-    test_ranges_written_by_two_iterations_stay_a_loop(write_tail, 0)
-    test_ranges_written_by_two_iterations_stay_a_loop(write_tiles, 1)
-    test_ranges_written_by_two_iterations_stay_a_loop(write_clamped_tiles, 1)

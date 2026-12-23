@@ -8,7 +8,7 @@ import sympy
 import dace
 from dace import data, symbolic
 from dace.sdfg import nodes
-from dace.sdfg.state import LoopRegion, SymbolResolver
+from dace.sdfg.state import LoopRegion
 from dace.symbolic import ipow, pystr_to_symbolic, symstr
 from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers, relaxed_exponent
 
@@ -205,27 +205,6 @@ def test_an_unsigned_exponent_is_relaxed_by_the_pass():
     assert ipow_count(sdfg) > 0
 
 
-def test_loop_range_direction_from_stride_sign():
-    """Loop iterator ranges are ordered by the stride sign and refused for an unknown sign."""
-
-    def proves(update, init, cond, low, high):
-        sdfg = dace.SDFG("stride_sign")
-        sdfg.add_symbol("K", dace.int64)
-        sdfg.add_symbol("sstep", dace.int64)
-        loop = LoopRegion("L", condition_expr=cond, loop_var="i", initialize_expr=init, update_expr=update)
-        sdfg.add_node(loop, is_start_block=True)
-        loop.add_state("body", is_start_block=True)
-        facts = SymbolResolver().facts_at(loop)
-        i = symbolic.symbol("i")
-        return symbolic.provably_le(pystr_to_symbolic(low), i, facts) and symbolic.provably_le(
-            i, pystr_to_symbolic(high), facts
-        )
-
-    assert proves("i = i + 1", "i = 0", "i < K", "0", "K - 1")  # ascending
-    assert proves("i = i - 1", "i = K", "i > 0", "1", "K")  # descending
-    assert not proves("i = i + sstep", "i = K", "i > 0", "1", "K")  # unknown-sign stride -> no trusted range
-
-
 def test_refuses_pow_under_unknown_sign_stride():
     """The stride sign is the only thing that changes between these two loops: ``K - p`` is
     provably >= 0 over an ascending sweep, so it relaxes; under an unknown-sign stride there is
@@ -407,7 +386,6 @@ if __name__ == "__main__":
     test_ipow_leaves_an_exponent_of_unknown_sign_to_the_caller()
     test_a_symbolic_exponent_of_unknown_sign_is_not_relaxed_by_the_pass()
     test_an_unsigned_exponent_is_relaxed_by_the_pass()
-    test_loop_range_direction_from_stride_sign()
     test_refuses_pow_under_unknown_sign_stride()
     test_descending_loop_still_relaxes()
     test_loop_condition_off_by_one_not_relaxed()

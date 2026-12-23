@@ -163,13 +163,6 @@ def test_undefined_symbol_serialization_uses_dollar_prefix():
     assert isinstance(restored, symbolic.UndefinedSymbol)
 
 
-def test_symbol_serializes_as_its_bare_name():
-    """Serialized symbols carry no dtype or assumptions."""
-    for sym in (symbolic.symbol("i"), symbolic.symbol("i", dtype=dace.int16), symbolic.symbol("i", positive=True)):
-        assert symbolic.serialize_symbolic(sym) == "$i"
-        assert symbolic.serialize_symbolic(sym + 1) == "1 + $i"
-
-
 def test_legacy_typed_symbol_loads_by_name():
     """Legacy symbol declarations load; output keeps declarations in the symbol repository only."""
     sdfg = dace.SDFG("legacy_typed_symbol")

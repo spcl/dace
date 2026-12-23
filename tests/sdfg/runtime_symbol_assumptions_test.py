@@ -12,38 +12,52 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.sdfg.symbol_repo import assumption_check, program_assumptions
 from dace.transformation.interstate import InlineSDFG
 
+M = dace.symbol("M", dace.int64)
+N = dace.symbol("N", dace.int64)
+P = dace.symbol("P", dace.int64, positive=True)
+
+
+@dace.program
+def sum_of_ordered_symbols(A: dace.int64[1]):
+    A[0] = M + P
+
+
+def ordered_symbols_program() -> dace.SDFG:
+    """``A[0] = M + P`` under ``0 < P`` and ``M <= P``."""
+    sdfg = sum_of_ordered_symbols.to_sdfg()
+    sdfg.add_symbol_relation(M <= P)
+    return sdfg
+
 
 def test_a_broken_declared_fact_raises_on_initialize_and_on_every_call():
-    sdfg = dace.SDFG("declared_entry_checks")
-    for name in ("M", "N", "used"):
-        sdfg.add_symbol(name, dace.int64)
-    sdfg.add_array("A", [1], dace.int64)
-    state = sdfg.add_state(is_start_block=True)
-    tasklet = state.add_tasklet("write", {}, {"out"}, "out = used + M + N")
-    state.add_edge(tasklet, "out", state.add_write("A"), None, dace.Memlet("A[0]"))
-    sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol("M"), symbolic.symbol("N")))
-    compiled = sdfg.compile()
-
-    with pytest.raises(ValueError, match=r"M <= N.*M=9.*N=8"):
-        compiled.initialize(A=np.zeros(1, dtype=np.int64), used=1, M=9, N=8)
-
+    compiled = ordered_symbols_program().compile()
     A = np.zeros(1, dtype=np.int64)
-    compiled(A=A, used=1, M=5, N=8)
-    assert A[0] == 14
-    for used in (2, 3):
-        with pytest.raises(ValueError, match=r"M <= N.*M=9.*N=8"):
-            compiled(A=A, used=used, M=9, N=8)
+    with pytest.raises(ValueError, match=r"M <= P.*M=9.*P=8"):
+        compiled.initialize(A=A, M=9, P=8)
+    compiled(A=A, M=5, P=8)
+    assert A[0] == 13
+    for _ in range(2):
+        with pytest.raises(ValueError, match=r"M <= P.*M=9.*P=8"):
+            compiled(A=A, M=9, P=8)
+    with pytest.raises(ValueError, match="0 < P"):
+        compiled(A=A, M=-1, P=0)
+
+
+def test_the_exported_init_refuses_values_that_break_a_fact():
+    sdfg = ordered_symbols_program()
+    compiled = sdfg.compile()
+    init = compiled._lib.get_symbol(f"__dace_init_{sdfg.name}", restype=ctypes.c_void_p)
+    assert init(ctypes.c_longlong(9), ctypes.c_longlong(8)) is None
 
 
 def test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry():
-    A, B, X = (symbolic.symbol(name, dace.int64) for name in ("A", "B", "X"))
-    sdfg = dace.SDFG("comparison_facts")
-    for symbol in (A, B, X):
-        sdfg.add_symbol(symbol)
-    sdfg.add_array("out", [1], dace.int64)
-    state = sdfg.add_state(is_start_block=True)
-    tasklet = state.add_tasklet("write", {}, {"o"}, "o = A + B + X")
-    state.add_edge(tasklet, "o", state.add_write("out"), None, dace.Memlet("out[0]"))
+    A, B, X = (dace.symbol(name, dace.int64) for name in ("A", "B", "X"))
+
+    @dace.program
+    def comparison_facts(out: dace.int64[1]):
+        out[0] = A + B + X
+
+    sdfg = comparison_facts.to_sdfg()
     for fact in (A > B, A > 2, A < X):
         sdfg.add_symbol_relation(fact)
     sdfg = dace.SDFG.from_json(sdfg.to_json())
@@ -59,32 +73,24 @@ def test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry():
 
 
 def test_fast_call_names_the_values_of_a_broken_fact():
-    sdfg = dace.SDFG("declared_entry_checks_fast_call")
-    for name in ("M", "N"):
-        sdfg.add_symbol(name, dace.int64)
-    sdfg.add_array("A", [1], dace.int64)
-    state = sdfg.add_state(is_start_block=True)
-    tasklet = state.add_tasklet("write", {}, {"out"}, "out = M + N")
-    state.add_edge(tasklet, "out", state.add_write("A"), None, dace.Memlet("A[0]"))
-    sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol("M"), symbolic.symbol("N")))
-    compiled = sdfg.compile()
-    values = {"M": 9, "N": 8}
+    compiled = ordered_symbols_program().compile()
+    values = {"M": 9, "P": 8}
     initargs = tuple(ctypes.c_int64(values[name]) for name in compiled._initarg_names)
-    with pytest.raises(ValueError, match=r"M=9.*N=8"):
+    with pytest.raises(ValueError, match=r"M=9.*P=8"):
         compiled.fast_call((), initargs)
 
 
 def test_constants_are_substituted_before_declared_facts_are_filtered():
     """``K <= N`` with ``N`` specialized to 5 is checked on entry; an unreadable fact is still refused."""
-    sdfg = dace.SDFG("declared_constant_check")
-    for name in ("N", "K", "Z"):
-        sdfg.add_symbol(name, dace.int64)
-    sdfg.add_array("A", [1], dace.float64)
-    state = sdfg.add_state(is_start_block=True)
-    tasklet = state.add_tasklet("write", {}, {"out"}, "out = N + K")
-    state.add_edge(tasklet, "out", state.add_write("A"), None, dace.Memlet("A[0]"))
-    k, n, z = (symbolic.symbol(name) for name in ("K", "N", "Z"))
-    sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LE, k, n))
+    k, z = dace.symbol("K", dace.int64), dace.symbol("Z", dace.int64)
+
+    @dace.program
+    def declared_constant_check(A: dace.float64[1]):
+        A[0] = N + k
+
+    sdfg = declared_constant_check.to_sdfg()
+    sdfg.add_symbol(z)
+    sdfg.add_symbol_relation(k <= N)
     sdfg.add_constant("N", 5)
     substituted = symbolic.Relation(symbolic.RelationKind.LE, k, symbolic.pystr_to_symbolic("5"))
     assert program_assumptions(sdfg) == [substituted]
@@ -143,26 +149,27 @@ def test_a_nested_fact_that_may_not_run_is_not_checked_on_entry(guard: str):
 
 
 def test_a_fact_between_a_signed_and_an_unsigned_symbol_accepts_negative_values():
-    """Reproducer: C++ converts ``-1`` to unsigned in ``M < N``, so the entry check refused a valid call."""
-    sdfg = dace.SDFG("mixed_sign_fact")
-    sdfg.add_symbol("M", dace.int32)
-    sdfg.add_symbol("N", dace.uint32)
-    sdfg.add_symbol_relation("M < N")
-    sdfg.add_array("A", [1], dace.int64)
-    state = sdfg.add_state(is_start_block=True)
-    tasklet = state.add_tasklet("write", {}, {"out"}, "out = N + M")
-    state.add_edge(tasklet, "out", state.add_write("A"), None, dace.Memlet("A[0]"))
-    A = np.zeros(1, dtype=np.int64)
+    """Reproducer: C++ converts ``-1`` to unsigned in ``S < U``, so the entry check refused a valid call."""
+    S, U = dace.symbol("S", dace.int32), dace.symbol("U", dace.uint32)
+
+    @dace.program
+    def mixed_sign_fact(A: dace.int64[1]):
+        A[0] = S + U
+
+    sdfg = mixed_sign_fact.to_sdfg()
+    sdfg.add_symbol_relation(S < U)
     compiled = sdfg.compile()
-    compiled(A=A, M=-1, N=5)
+    A = np.zeros(1, dtype=np.int64)
+    compiled(A=A, S=-1, U=5)
     assert A[0] == 4
-    with pytest.raises(ValueError, match="M < N"):
-        compiled(A=A, M=5, N=5)
+    with pytest.raises(ValueError, match="S < U"):
+        compiled(A=A, S=5, U=5)
 
 
 if __name__ == "__main__":
     test_a_broken_declared_fact_raises_on_initialize_and_on_every_call()
     test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry()
+    test_the_exported_init_refuses_values_that_break_a_fact()
     test_fast_call_names_the_values_of_a_broken_fact()
     test_constants_are_substituted_before_declared_facts_are_filtered()
     test_a_nested_fact_that_may_not_run_is_not_checked_on_entry("conditional")

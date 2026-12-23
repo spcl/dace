@@ -114,8 +114,7 @@ class LoopLocalMemoryReduction(ppl.Pass):
         dtype=bool,
         default=False,
         category="Applicability",
-        desc="Assume all symbols are positive when checking for applicability (this pass's proofs only; declare "
-        "facts on the SDFG for a program-wide, entry-checked assumption).",
+        desc="Assume symbols are positive when checking for applicability.",
     )
 
     num_applications = 0  # To track number of applications for testing

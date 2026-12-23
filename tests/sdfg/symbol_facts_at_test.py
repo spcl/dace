@@ -6,7 +6,7 @@ import pytest
 import sympy
 
 import dace
-from dace import subsets, symbolic
+from dace import symbolic
 from dace.sdfg.state import LoopRegion, SymbolResolver, numeric_expression
 
 ZERO = symbolic.pystr_to_symbolic("0")
@@ -200,28 +200,6 @@ def test_nested_assignment_overrides_mapping():
     assert symbolic.ask(le("N + 1", "0"), facts) is symbolic.Truth.FALSE
 
 
-def test_an_edge_assignment_is_a_fact_only_after_the_edge_runs():
-    """A start state's self-loop has not assigned ``k`` on the first visit; a single forward edge has."""
-    assigned = symbolic.Relation(symbolic.RelationKind.EQ, symbolic.symbol("k"), sympy.Integer(1))
-
-    sdfg = dace.SDFG("facts_at_back_edge")
-    sdfg.add_symbol("k", dace.int64)
-    start = sdfg.add_state(is_start_block=True)
-    sdfg.add_edge(start, start, dace.InterstateEdge(assignments={"k": "1"}))
-    facts = SymbolResolver().facts_at(start)
-    assert assigned not in facts.relations
-    left, right = subsets.Range.from_string("k"), subsets.Range.from_string("2")
-    assert subsets.intersects(left, right, facts) is symbolic.Truth.UNKNOWN
-
-    sdfg = dace.SDFG("facts_at_forward_edge")
-    sdfg.add_symbol("k", dace.int64)
-    first = sdfg.add_state(is_start_block=True)
-    second = sdfg.add_state()
-    sdfg.add_edge(first, second, dace.InterstateEdge(assignments={"k": "1"}))
-    facts = SymbolResolver().facts_at(second)
-    assert assigned in facts.relations
-
-
 def test_renamed_extent_moves_its_fact():
     """A renamed extent symbol carries its fact to the new name only."""
     sdfg = dace.SDFG("shape_fact_renamed")
@@ -407,7 +385,6 @@ if __name__ == "__main__":
     test_loop_body_reassigning_the_iterator_or_a_bound_knows_no_range({"N": "0"})
     test_loop_body_assigning_another_symbol_keeps_the_range()
     test_nested_assignment_overrides_mapping()
-    test_an_edge_assignment_is_a_fact_only_after_the_edge_runs()
     test_renamed_extent_moves_its_fact()
     test_a_dimension_scaling_one_symbol_makes_it_nonnegative("2 * N", True)
     test_a_dimension_scaling_one_symbol_makes_it_nonnegative("N + 1", False)

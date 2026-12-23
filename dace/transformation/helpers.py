@@ -1181,7 +1181,10 @@ def is_symbol_unused(sdfg: SDFG, sym: str) -> bool:
 
 
 def are_subsets_contiguous(
-    subset_a: subsets.Subset, subset_b: subsets.Subset, facts: symbolic.Facts, dim: int | None = None
+    subset_a: subsets.Subset,
+    subset_b: subsets.Subset,
+    dim: int | None = None,
+    facts: symbolic.Facts = symbolic.Facts.none(),
 ) -> bool:
 
     if dim is not None:
@@ -1217,7 +1220,7 @@ def are_subsets_contiguous(
 
 
 def find_contiguous_subsets(
-    subset_list: list[subsets.Subset], facts: symbolic.Facts, dim: int | None = None
+    subset_list: list[subsets.Subset], dim: int | None = None, facts: symbolic.Facts = symbolic.Facts.none()
 ) -> set[subsets.Subset]:
     """
     Finds the set of largest contiguous subsets in a list of subsets.
@@ -1238,7 +1241,7 @@ def find_contiguous_subsets(
             elif sb.covers(sa, facts):
                 subset_set.remove(sa)
                 break
-            elif are_subsets_contiguous(sa, sb, facts, dim):
+            elif are_subsets_contiguous(sa, sb, dim, facts):
                 subset_set.remove(sa)
                 subset_set.remove(sb)
                 subset_set.add(subsets.bounding_box_union(sa, sb, facts))

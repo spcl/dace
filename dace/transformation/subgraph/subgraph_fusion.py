@@ -210,7 +210,7 @@ class SubgraphFusion(transformation.SubgraphTransformation):
             # We assume that upper_subsets are contiguous
             # Check for this.
             try:
-                contiguous_upper = find_contiguous_subsets(upper_subsets, facts)
+                contiguous_upper = find_contiguous_subsets(upper_subsets, facts=facts)
                 if len(contiguous_upper) > 1:
                     return False
             except TypeError:
@@ -892,7 +892,7 @@ class SubgraphFusion(transformation.SubgraphTransformation):
             print("SubgraphFusion::Out_nodes", out_nodes)
             print("SubgraphFusion::Intermediate_nodes", intermediate_nodes)
 
-        # All maps share params and ranges: facts inside the first hold inside each
+        # all maps are assumed to have the same params and range in order
         resolver = SymbolResolver()
         facts = resolver.facts_at(graph, map_exits[0])
         outer_facts = resolver.facts_at(graph, map_entries[0])

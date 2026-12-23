@@ -244,7 +244,7 @@ def assert_symbolically_equal(res: sp.Expr, correct: sp.Expr) -> None:
     # sympy.simplify is not idempotent on logs of composite integers (log(456)/log(2) and
     # 3 + log(57)/log(2) map to each other), so the shape of a result depends on how many times the
     # traversal simplified it, which in turn depends on the SDFG's state count. Compare values.
-    assert res.expand() == correct.expand() or simplify(res - correct, symbolic.Facts.none()) == 0
+    assert res.expand() == correct.expand() or simplify(res - correct) == 0
 
 
 @pytest.mark.parametrize("test_name", list(work_depth_test_cases.keys()))

@@ -6,7 +6,6 @@ Tests conversion of schedule trees to SDFGs.
 import networkx as nx
 import numpy as np
 import pytest
-import sympy
 
 import dace
 from dace import library
@@ -1274,17 +1273,15 @@ def test_roundtrip_empty_memlet_boundaries(name: str):
 
 def test_roundtrip_keeps_what_the_program_checks_on_entry():
     """Declared facts remain checked after a schedule-tree round trip."""
-    sdfg = dace.SDFG("entry_checks")
-    sdfg.add_symbol("K", dace.int64, predicates=frozenset({dace.symbolic.Predicate.POSITIVE}))
-    sdfg.add_symbol("N", dace.int64)
-    sdfg.add_symbol("M", dace.int64)
-    sdfg.add_array("A", [1], dace.int64)
-    state = sdfg.add_state(is_start_block=True)
-    tasklet = state.add_tasklet("use", {}, {"o"}, "o = K + N + M")
-    state.add_edge(tasklet, "o", state.add_write("A"), None, dace.Memlet("A[0]"))
-    n, m = dace.symbolic.symbol("N"), dace.symbolic.symbol("M")
-    sdfg.add_symbol_relation(dace.symbolic.Relation(dace.symbolic.RelationKind.LE, n, m))
-    assert dace.symbolic.simplify(sympy.Min(n, m), sdfg.facts()) == n
+    K = dace.symbol("K", dace.int64, positive=True)
+    n, m = dace.symbol("N", dace.int64), dace.symbol("M", dace.int64)
+
+    @dace.program
+    def entry_checks(A: dace.int64[1]):
+        A[0] = K + n + m
+
+    sdfg = entry_checks.to_sdfg()
+    sdfg.add_symbol_relation(n <= m)
     checked = program_assumptions(sdfg)
     assert len(checked) == 2
 
