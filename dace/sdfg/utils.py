@@ -1074,6 +1074,22 @@ def get_view_node(state: SDFGState, view: nd.AccessNode) -> nd.AccessNode:
     return memlet_path[-1].dst
 
 
+def copies_to_itself(source: str, target: str, memlet: mm.Memlet) -> bool:
+    """
+    Whether a copy between two access nodes of the same container does nothing, as it reads and writes the same elements.
+
+    Such an edge only orders accesses, for example between the last write of a container in a map and the exit of the
+    map. It must not be executed: another iteration may modify the elements between the read and the write.
+
+    :param source: The name of the container to copy from.
+    :param target: The name of the container to copy to.
+    :param memlet: The memlet of the copy.
+    """
+    if source != target or memlet.is_empty() or memlet.wcr is not None:
+        return False
+    return memlet.other_subset is None or memlet.subset is None or memlet.other_subset == memlet.subset
+
+
 def get_last_view_node(state: SDFGState, view: nd.AccessNode) -> nd.AccessNode:
     """
     Given a view access node, returns the last viewed access node

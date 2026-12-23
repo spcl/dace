@@ -663,6 +663,9 @@ class TargetDispatcher:
         """Dispatches a code generator for a memory copy operation."""
         if edge.data.is_empty():
             return
+        if isinstance(src_node, nodes.AccessNode) and isinstance(dst_node, nodes.AccessNode):
+            if sdutil.copies_to_itself(src_node.data, dst_node.data, edge.data):
+                return
         state = cfg.state(state_id)
         target = self.get_copy_dispatcher(src_node, dst_node, edge, sdfg, state)
         if target is None:
