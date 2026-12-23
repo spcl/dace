@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Stage per-tile-subset accesses through fresh transients at body boundaries.
 
 Constant accesses use scalar bridges; strided/affine/replicate/modular and
@@ -23,7 +24,7 @@ from dace.optionals import required
 from dace.sdfg import SDFG
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.nodes import AccessNode, Node, Tasklet
-from dace.sdfg.state import SDFGState
+from dace.sdfg.state import SDFGState, is_read, is_written
 from dace.sdfg.utils import data_out_edges
 from dace.subsets import Subset, as_range
 from dace.symbolic import ONE, as_expr, equal, has_one_marker
@@ -1225,9 +1226,9 @@ class InsertTileLoadStore(ppl.Pass):
         for node in inner_state.nodes():
             if not isinstance(node, AccessNode) or node.data != bridge_name:
                 continue
-            if side == "read" and inner_state.in_degree(node) > 0:
+            if side == "read" and is_written(inner_state, node):
                 return node
-            if side == "write" and inner_state.out_degree(node) > 0:
+            if side == "write" and is_read(inner_state, node):
                 return node
         return None
 

@@ -134,6 +134,8 @@ from dace.sdfg.state import (
     ReturnBlock,
     SDFGState,
     SymbolResolver,
+    is_read,
+    is_written,
 )
 from dace.sdfg.utils import data_in_edges
 from dace.symbolic import as_basic
@@ -415,7 +417,7 @@ def private_scratch(
     scope = {id(n) for n, parent in body if parent is state}
     found: dict[tuple[int, str], tuple[SDFG, str]] = {}
     for node, parent in body:
-        if not isinstance(node, nodes.AccessNode) or parent.in_degree(node) == 0:
+        if not isinstance(node, nodes.AccessNode) or not is_written(parent, node):
             continue
         desc = node.desc(parent.sdfg)
         if not desc.transient or desc.lifetime not in SHARED_LIFETIMES:
@@ -765,7 +767,7 @@ def share_out_bulk_statements(sdfg: SDFG, loop: LoopRegion) -> None:
         node.data
         for state in sdfg.states()
         for node in state.data_nodes()
-        if state.in_degree(node) == 0 and state.out_degree(node) > 0
+        if not is_written(state, node) and is_read(state, node)
     }
     for block in loop.all_control_flow_blocks():
         if not isinstance(block, SDFGState):
