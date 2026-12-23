@@ -485,10 +485,12 @@ jobs:
           flang-$LLVM_VERSION clang-$LLVM_VERSION gfortran cmake ninja-build \
           libblas-dev libopenblas-dev liblapacke-dev
         echo "/usr/lib/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
+    # dace-fortran 2.0.0a8 before its release: 2.0.0a7 imports the pass name ParallelizeUnderConstraint, which is gone.
+    # The commit is the one dace-fortran-ci.yml tests.
     - name: Install DaCe and dace-fortran 2.x (1.x pulls plain dace over dace-extended)
       run: |
         uv sync --group testing
-        uv pip install "dace-fortran>=2.0.0a7"
+        uv pip install --no-deps "dace-fortran @ git+https://github.com/spcl/dace-fortran.git@bd032d4c32286bdc429c2182f4e1db313dc5d104"
         uv pip install --no-deps -e .
         echo "DACE_FORTRAN_BUILD_DIR=$RUNNER_TEMP/bridge" >> "$GITHUB_ENV"
     - name: Build HLFIR bridge and run Fortran smoke test
