@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import functools
 from collections.abc import Iterator
 from typing import Any
@@ -28,6 +29,7 @@ from dace.transformation.passes import pattern_matching
 from dace.transformation.passes.analysis.scopes import ScopedSymbolResolver
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 from dace.transformation.passes.canonicalize_nested_index_names import CanonicalizeNestedIndexNames
+from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
 from dace.transformation.passes.cpu_specialization.specialize_transfers_under_threshold import (
     SpecializeTransfersUnderThreshold,
 )
@@ -375,11 +377,16 @@ def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
 
 
 def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
+    """Lower ``sdfg`` in place and generate its code. Lowering first runs ``CastNestedSDFGArguments``, so a
+    nested SDFG argument of another dtype gets a converting copy in the caller's SDFG."""
     from dace.codegen.target import TargetCodeGenerator  # Avoid import loop
 
     # Before anything is emitted: the compiler that will build it is a property of the machine, not
     # of this SDFG, and the failure it causes is a silent wrong number much later.
     warn_if_cxx_miscompiles_inline_selects()
+
+    # Convert mismatched nested SDFG arguments before the copies they introduce are inferred and expanded.
+    CastNestedSDFGArguments().apply_pass(sdfg, {})
 
     if validate:
         sdfg.validate()

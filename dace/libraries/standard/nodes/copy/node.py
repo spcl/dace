@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``CopyLibraryNode``: an explicit copy between two data containers."""
 
 from typing import TYPE_CHECKING
@@ -27,8 +28,8 @@ class CopyLibraryNode(nodes.LibraryNode):
     (Sequential map of ``gpuMemcpyAsync``), ``SharedMemoryCollective`` (block-collective
     ``dace::GlobalToShared1D`` / ``dace::SharedToGlobal1D`` for a static 1-D transfer, else
     ``dace::BlockCollective3D`` for rank 1-3, with a trailing ``__syncthreads()`` controlled
-    by ``sync``), ``CastOnDevice`` (host/device
-    copy that changes dtype: memcpy through a pooled device buffer, the GPU casts), ``MemoryEngineBulk``
+    by ``sync``), ``Cast`` (the only implementation that may change dtype: an element-wise cast,
+    staged through a pooled device buffer across the CPU/GPU boundary), ``MemoryEngineBulk``
     (block-collective TMA copy between ``GPU_Global`` and ``GPU_Shared`` on compute capability
     9.0+, leading ``__syncthreads()`` controlled by ``sync``, loads are asynchronous when
     ``asynchronous`` is set and ``InsertAsyncWaits`` placed their wait).
@@ -111,8 +112,9 @@ class CopyLibraryNode(nodes.LibraryNode):
     def validate(self, sdfg, state, allow_cross_storage=True):
         """Resolve in/out edges, names, and subsets: ``(inp_name, inp, in_subset, out_name, out,
         out_subset)``. Raises ``ValueError`` if not wired with exactly one input and one output
-        data edge, an extraneous non-reserved input connector wired, or (when
-        ``allow_cross_storage`` is False) the two storages differ.
+        data edge, the dtypes differ under an implementation other than ``Auto`` or ``Cast``, an
+        extraneous non-reserved input connector wired, or (when ``allow_cross_storage`` is False) the
+        two storages differ.
 
         :param sdfg: SDFG containing ``state``.
         :param state: state containing this libnode.
@@ -147,6 +149,20 @@ class CopyLibraryNode(nodes.LibraryNode):
         inp = sdfg.arrays[ie.data.data]
         in_subset = ie.data.subset
         inp_name = ie.dst_conn
+
+        # Only ``Cast`` converts; ``Auto`` dispatches a dtype change to it, every other implementation moves bytes.
+        implementation = self.implementation or self.default_implementation
+        if inp.dtype != out.dtype and implementation not in ("Auto", "Cast"):
+            raise ValueError(
+                f"Input and output data types must match for implementation '{implementation}' "
+                f"(got {inp.dtype} vs {out.dtype}); a converting copy uses implementation 'Cast'."
+            )
+        complex_types = (dtypes.complex64, dtypes.complex128)
+        if inp.dtype in complex_types and out.dtype not in complex_types:
+            raise ValueError(
+                f"Copy '{self.label}' cannot convert {inp.dtype} to {out.dtype}: a complex value has no single "
+                "real or boolean conversion; take its real part or magnitude explicitly."
+            )
 
         # Two host storages differ only in the allocator, so a plain memcpy between them is correct;
         # only a CPU/GPU (or other target-specific) pairing genuinely needs a different expansion.
