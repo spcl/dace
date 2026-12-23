@@ -133,6 +133,72 @@ def test_a_row_every_lane_shares_runs_correct_through_the_vectorizer(table):
     np.testing.assert_array_equal(b, values["T"][k] if table == "T" else np.repeat(values["V"][k, None], 6, 1))
 
 
+def indexed_by_a_scalar(nested: bool, computed: bool) -> dace.SDFG:
+    """``for i in map(0:N): k = int(X[i]) + 1; j = k; B[i] = T[j, j]``, or with the plain copy ``k = X[i]``; ``nested``
+    takes the index in an SDFG of its own, which gets ``k`` through a connector."""
+    dtype = dace.float64 if computed else dace.int64
+    body = dace.SDFG("body")
+    body.add_array("X", [N], dtype)
+    body.add_scalar("k", dace.int64, transient=True)
+    first = body.add_state("first", is_start_block=True)
+    store = first.add_access("k")
+    index = first.add_tasklet("index", {"x"}, {"o"}, "o = dace.int64(x) + 1" if computed else "o = x")
+    first.add_edge(first.add_read("X"), None, index, "x", dace.Memlet("X[i]"))
+    first.add_edge(index, "o", store, None, dace.Memlet("k[0]"))
+    reader = dace.SDFG("reader") if nested else body
+    for sdfg in (body, reader) if nested else (body,):
+        sdfg.add_array("T", [8, 8], dace.float64)
+        sdfg.add_array("B", [N], dace.float64)
+        sdfg.add_symbol("i", dace.int64)
+    before = first
+    if nested:
+        reader.add_scalar("k", dace.int64)
+        before = reader.add_state("before", is_start_block=True)
+        node = first.add_nested_sdfg(reader, {"k", "T"}, {"B"})
+        first.add_edge(store, None, node, "k", dace.Memlet("k[0]"))
+        first.add_edge(first.add_read("T"), None, node, "T", dace.Memlet("T[0:8, 0:8]"))
+        first.add_edge(node, "B", first.add_write("B"), None, dace.Memlet("B[i]"))
+    reader.add_symbol("j", dace.int64)
+    read = reader.add_state("read")
+    reader.add_edge(before, read, dace.InterstateEdge(assignments={"j": "k"}))
+    load = read.add_tasklet("load", {"a"}, {"o"}, "o = a")
+    read.add_edge(read.add_read("T"), None, load, "a", dace.Memlet("T[j, j]"))
+    read.add_edge(load, "o", read.add_write("B"), None, dace.Memlet("B[i]"))
+
+    sdfg = dace.SDFG(f"indexed_by_a_scalar_{int(nested)}{int(computed)}")
+    sdfg.add_array("X", [N], dtype)
+    sdfg.add_array("T", [8, 8], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", {"i": "0:N"})
+    node = state.add_nested_sdfg(body, {"X", "T"}, {"B"})
+    state.add_memlet_path(state.add_read("X"), entry, node, dst_conn="X", memlet=dace.Memlet("X[i]"))
+    state.add_memlet_path(state.add_read("T"), entry, node, dst_conn="T", memlet=dace.Memlet("T[0:8, 0:8]"))
+    state.add_memlet_path(node, exit_, state.add_write("B"), src_conn="B", memlet=dace.Memlet("B[i]"))
+    return sdfg
+
+
+# Reproducer (warpx_esirkepov_deposition, GPU): the scalar became one value per lane and the symbol taking it did not:
+# "a value of type int64_t* cannot be assigned to an entity of type int64_t". An index copied from an array still tiles
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("computed", [False, True])
+def test_a_symbol_taking_a_scalar_computed_per_lane_runs_correct_through_the_vectorizer(nested, computed):
+    sdfg = indexed_by_a_scalar(nested, computed)
+    config = VectorizeConfig(widths=(4,), target_isa=ISA.SCALAR)
+    if computed:
+        with pytest.warns(UserWarning, match="which a tasklet computes per lane"):
+            VectorizeCPUMultiDim(config).apply_pass(sdfg, {})
+    else:
+        VectorizeCPUMultiDim(config).apply_pass(sdfg, {})
+    labels = [n.map.label for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    assert all(NO_VECTORIZE_MARKER in label for label in labels) == computed, labels
+    rng = np.random.default_rng(0)
+    table, k = rng.random((8, 8)), rng.integers(0, 6, 13)
+    b = np.zeros(13)
+    sdfg(X=k + 0.5 if computed else k, T=table, B=b, N=13)
+    np.testing.assert_array_equal(b, table[k + computed, k + computed])
+
+
 def sum_of_two() -> dace.SDFG:
     """``for i in map(0:N): C[i] = A[i] + B[i]``: three data edges in one map body."""
     sdfg = dace.SDFG("sum_of_two")
@@ -298,6 +364,9 @@ if __name__ == "__main__":
     test_a_row_every_lane_shares_runs_correct_through_the_vectorizer("V")
     test_a_lane_id_store_runs_correct_through_the_vectorizer()
     test_an_indexed_arm_runs_correct_through_the_vectorizer()
+    for nested in (False, True):
+        for computed in (False, True):
+            test_a_symbol_taking_a_scalar_computed_per_lane_runs_correct_through_the_vectorizer(nested, computed)
     for check in (
         pass_invariants.jointly_indexed_violations,
         pass_invariants.nested_gather_violations,

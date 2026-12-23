@@ -172,6 +172,7 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
 from dace.transformation.passes.vectorization.widen_accesses import (
     PruneUnreadLaneSymbols,
     WidenAccesses,
+    computed_symbol_violations,
     lane_varying_guard_violations,
 )
 
@@ -516,6 +517,7 @@ class AssertNoUnsplattableAccesses(ppl.Pass):
     * a tasklet that subscripts an array connector other than as the plain gather ``_o = _arr[_idx]``.
     * a conditional that branch lowering left, whose guard reads data that varies per lane.
     * a tasklet no tile-op detector and no composite split recognizes (``_o = erf(_a)``).
+    * an index or loop bound taken from a scalar a tasklet computes per lane (``j = int(x[i]) + 1``, ``A[j]``).
 
     The maps holding one stay scalar. Read-only except for that marking.
     """
@@ -546,6 +548,7 @@ class AssertNoUnsplattableAccesses(ppl.Pass):
             *unlowerable_indexed_read_violations(sdfg, self.widths),
             *lane_varying_guard_violations(sdfg, self.widths),
             *unlowerable_tasklet_violations(sdfg, self.widths),
+            *computed_symbol_violations(sdfg, self.widths),
         ]
         return refuse_or_leave_scalar(sdfg, violations, "an access the tile cannot express")
 
