@@ -266,13 +266,13 @@ def test_an_introduced_loop_iterator_is_declared_inside_at_the_width_its_loop_gi
     assert str(nsdfg.symbol_mapping["it"]) == "it"
 
 
-def loop_whose_statements_read_a_connector() -> dace.SDFG:
-    """``for i = first[row]; i < 8; i = i + step[row]: y[i] = 1`` in a nested SDFG that receives one element of each."""
+def loop_whose_statements_read_a_connector(update: str) -> dace.SDFG:
+    """``for i = first[row]; i < 8; i += step[row]: y[i] = 1`` in a nested SDFG that receives one element of each."""
     inner = dace.SDFG("inner_loop_reading_connectors")
     for name in ("first", "step"):
         inner.add_array(name, [1], dace.int64)
     inner.add_array("y", [8], dace.float64)
-    loop = LoopRegion("L", "i < 8", "i", "i = first[0]", "i = i + step[0]")
+    loop = LoopRegion("L", "i < 8", "i", "i = first[0]", update)
     inner.add_node(loop, is_start_block=True)
     body = loop.add_state("body", is_start_block=True)
     one = body.add_tasklet("one", {}, {"o"}, "o = 1.0")
@@ -291,8 +291,9 @@ def loop_whose_statements_read_a_connector() -> dace.SDFG:
     return outer
 
 
-def test_a_loop_statement_reads_its_own_element_after_the_widening():
-    sdfg = loop_whose_statements_read_a_connector()
+@pytest.mark.parametrize("update", ["i = i + step[0]", "i += step[0]"])
+def test_a_loop_statement_reads_its_own_element_after_the_widening(update):
+    sdfg = loop_whose_statements_read_a_connector(update)
     assert sdfg.apply_transformations_repeated(ExpandNestedSDFGInputs) == 1
     sdfg.validate()
     y = np.zeros(8)
@@ -542,6 +543,7 @@ if __name__ == "__main__":
     test_expand_nested_sdfg_inputs_column_scalar_uncollapse_e2e()
     test_expand_terminates_on_wcr_reduction_out_edge()
     test_expand_nested_sdfg_inputs()
-    test_a_loop_statement_reads_its_own_element_after_the_widening()
+    test_a_loop_statement_reads_its_own_element_after_the_widening("i = i + step[0]")
+    test_a_loop_statement_reads_its_own_element_after_the_widening("i += step[0]")
     test_a_slice_view_feeding_a_nested_sdfg_is_bypassed_so_the_nested_sdfg_inlines()
     test_a_slice_view_whose_connector_a_deeper_nested_sdfg_takes_is_kept()
