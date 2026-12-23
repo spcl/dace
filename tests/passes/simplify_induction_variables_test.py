@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for SimplifyInductionVariables pass."""
 
 import copy
@@ -741,6 +742,70 @@ def test_a_counter_bumped_in_a_guarded_triangular_nest_keeps_its_carry(simplify:
     assert np.array_equal(out, want), (out, want)
 
 
+def rows_at_offsets(device: bool) -> dace.SDFG:
+    """``for j in range(3): k = 4 * j + offs[lv]``, then a map over ``i`` whose nested SDFG gets ``k`` by its symbol
+    mapping and computes ``B[k + i] = 2 * A[k + i]``; ``device``: the map is a kernel, ``offs`` stays on the host."""
+    where = dace.StorageType.GPU_Global if device else dace.StorageType.Default
+    body = dace.SDFG("body")
+    for name in ("k", "i"):
+        body.add_symbol(name, dace.int64)
+    for name in ("A", "B"):
+        body.add_array(name, [40], dace.float64, storage=where)
+    work = body.add_state()
+    double = work.add_tasklet("double", {"a"}, {"b"}, "b = 2 * a")
+    work.add_edge(work.add_read("A"), None, double, "a", dace.Memlet("A[k + i]"))
+    work.add_edge(double, "b", work.add_write("B"), None, dace.Memlet("B[k + i]"))
+
+    sdfg = dace.SDFG(f"rows_at_offsets_{'gpu' if device else 'cpu'}")
+    sdfg.add_symbol("lv", dace.int64)
+    sdfg.add_symbol("k", dace.int64)
+    sdfg.add_array("offs", [2], dace.int64)
+    for name in ("A", "B"):
+        sdfg.add_array(name, [40], dace.float64, storage=where)
+    loop = LoopRegion("rows", "j < 3", "j", "j = 0", "j = j + 1", sdfg=sdfg)
+    sdfg.add_node(loop, is_start_block=True)
+    use = loop.add_state("use")
+    loop.add_edge(
+        loop.add_state("start", is_start_block=True), use, dace.InterstateEdge(assignments={"k": "4 * j + offs[lv]"})
+    )
+    schedule = dace.ScheduleType.GPU_Device if device else dace.ScheduleType.Default
+    entry, exit_node = use.add_map("columns", {"i": "0:4"}, schedule=schedule)
+    node = use.add_nested_sdfg(body, {"A"}, {"B"}, {"k": "k", "i": "i"})
+    use.add_memlet_path(use.add_read("A"), entry, node, dst_conn="A", memlet=dace.Memlet("A[0:40]"))
+    use.add_memlet_path(node, exit_node, use.add_write("B"), src_conn="B", memlet=dace.Memlet("B[0:40]"))
+    return sdfg
+
+
+def doubled_rows(offset: int, a: np.ndarray) -> np.ndarray:
+    expected = np.zeros(40)
+    expected[offset : offset + 12] = 2 * a[offset : offset + 12]
+    return expected
+
+
+# Reproducer (mg_vcycle parsed without simplify, GPU): the closed form of ``k`` went into the symbol mapping with its
+# array read, which no edge shows: "error: 'offs_host' was not declared in this scope"
+def test_a_closed_form_that_reads_an_array_is_not_folded():
+    sdfg = rows_at_offsets(device=False)
+    SimplifyInductionVariables().apply_pass(sdfg, {})
+    (node,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG)]
+    assert not dace.symbolic.arrays(node.symbol_mapping["k"]), node.symbol_mapping
+    sdfg.validate()
+    a, b = np.random.default_rng(0).random(40), np.zeros(40)
+    sdfg(A=a, B=b, offs=np.array([3, 17]), lv=1)
+    np.testing.assert_array_equal(b, doubled_rows(17, a))
+
+
+@pytest.mark.gpu
+def test_a_kernel_in_a_loop_over_rows_at_offsets_computes_the_same_values():
+    import cupy as cp
+
+    sdfg = rows_at_offsets(device=True)
+    SimplifyInductionVariables().apply_pass(sdfg, {})
+    a, b = np.random.default_rng(0).random(40), cp.zeros(40)
+    sdfg(A=cp.asarray(a), B=b, offs=np.array([3, 17]), lv=1)
+    np.testing.assert_array_equal(cp.asnumpy(b), doubled_rows(17, a))
+
+
 if __name__ == "__main__":
     test_folds_memlet_subset_and_removes_dead_assignment()
     test_no_action_when_no_derived_iv()
@@ -769,3 +834,5 @@ if __name__ == "__main__":
     test_a_step_assigned_in_the_loop_is_not_folded()
     test_a_counter_bumped_in_a_guarded_triangular_nest_keeps_its_carry(False)
     test_a_counter_bumped_in_a_guarded_triangular_nest_keeps_its_carry(True)
+    test_a_closed_form_that_reads_an_array_is_not_folded()
+    test_a_kernel_in_a_loop_over_rows_at_offsets_computes_the_same_values()
