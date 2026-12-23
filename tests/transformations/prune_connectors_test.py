@@ -802,10 +802,11 @@ def test_a_nested_sdfg_whose_only_input_goes_stays_in_its_scope():
     """``t`` is written in the map and only named by an unused connector: nothing else ties the nested SDFG to it."""
     inner = dace.SDFG("ones")
     inner.add_array("t", [1], dace.float64)
-    inner.add_array("b", [1], dace.float64)
+    inner.add_array("b", [8], dace.float64)
+    inner.add_symbol("i", dace.int64)
     body = inner.add_state()
     one = body.add_tasklet("one", {}, {"out"}, "out = 1.0")
-    body.add_edge(one, "out", body.add_write("b"), None, dace.Memlet("b[0]"))
+    body.add_edge(one, "out", body.add_write("b"), None, dace.Memlet("b[i]"))
     sdfg = dace.SDFG("prune_only_input_in_scope")
     sdfg.add_array("B", [8], dace.float64)
     sdfg.add_transient("t", [1], dace.float64)
@@ -813,11 +814,11 @@ def test_a_nested_sdfg_whose_only_input_goes_stays_in_its_scope():
     entry, exit_node = state.add_map("elements", {"i": "0:8"})
     fill = state.add_tasklet("fill", {}, {"out"}, "out = 2.0")
     unused = state.add_access("t")
-    nested = state.add_nested_sdfg(inner, {"t"}, {"b"})
+    nested = state.add_nested_sdfg(inner, {"t"}, {"b"}, {"i": "i"})
     state.add_nedge(entry, fill, dace.Memlet())
     state.add_edge(fill, "out", unused, None, dace.Memlet("t[0]"))
     state.add_edge(unused, None, nested, "t", dace.Memlet("t[0]"))
-    state.add_memlet_path(nested, exit_node, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i]"))
+    state.add_memlet_path(nested, exit_node, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[0:8]"))
     sdfg.validate()
 
     assert sdfg.apply_transformations_repeated(PruneConnectors) == 1

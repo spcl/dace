@@ -275,6 +275,15 @@ def prune_once(state: SDFGState) -> bool:
     return bool(dead)
 
 
+def sweep_dead_dataflow(sdfg: SDFG) -> None:
+    """Remove the dead dataflow of ``sdfg``, then of each nested SDFG that left."""
+    ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    for state in sdfg.states():
+        for node in state.nodes():
+            if isinstance(node, nodes.NestedSDFG):
+                sweep_dead_dataflow(node.sdfg)
+
+
 def drop_dead_dataflow(state: SDFGState, live: set[str]) -> None:
     """Remove from ``state`` all that does not lead to the data ``live``: the values the removed writes folded and the
     writes to other arrays."""
@@ -288,9 +297,7 @@ def drop_dead_dataflow(state: SDFGState, live: set[str]) -> None:
         renamed[name] = sdfg.add_datadesc(f"{name}_rows", desc, find_new_name=True)
     state.replace_dict(renamed)
     while True:
-        # Innermost first: a sweep may remove a nested SDFG as dead, which must have had its turn by then
-        for inner in reversed(list(sdfg.all_sdfgs_recursive())):
-            ppl.Pipeline([DeadDataflowElimination()]).apply_pass(inner, {})
+        sweep_dead_dataflow(sdfg)
         # A nested SDFG that lost a write may no longer read what the write took
         if not sdfg.apply_transformations_repeated(PruneConnectors, validate=False):
             break
