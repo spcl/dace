@@ -21,6 +21,7 @@ from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError, SDFGClosure, SDFGConvertible, StringLiteral
 from dace.sdfg import SDFG
+from dace.sdfg.symbol_repo import Scope, scope_facts
 
 
 class DaceRecursionError(Exception):
@@ -220,15 +221,11 @@ def decide(condition: sympy.Basic, scope: dict[str, Any]) -> symbolic.Truth:
     if relation is None:
         return symbolic.Truth.UNKNOWN
     program_symbols = [value for value in scope.values() if isinstance(value, symbolic.symbol)]
-    facts = symbolic.Facts(
-        [
-            symbolic.predicate_relation(predicate, declared)
-            for declared in program_symbols
-            for predicate in sorted(declared.declaration.predicates, key=lambda p: p.name)
-        ],
-        frozenset(declared.name for declared in program_symbols if declared.declaration.dtype in dtypes.INTEGER_TYPES),
+    declared = Scope(
+        {s.name: s.declaration.dtype for s in program_symbols},
+        {s.name: s.declaration.predicates for s in program_symbols},
     )
-    return symbolic.ask(relation, facts)
+    return symbolic.ask(relation, scope_facts(declared))
 
 
 class ConditionalCodeResolver(ast.NodeTransformer):

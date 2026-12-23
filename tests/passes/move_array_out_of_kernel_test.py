@@ -1001,6 +1001,27 @@ def test_a_symbolic_per_thread_array_moved_by_code_generation_computes_the_right
     assert np.array_equal(cupy.asnumpy(out), np.ones(128))
 
 
+@pytest.mark.parametrize("layout, stride", [("contiguous", 1), ("coalesced", 64)])
+def test_a_reshaping_view_scales_with_the_lifted_array(layout, stride):
+    """Reproducer: code generation refused ``tmp[2, 40]`` viewed as ``[80]``."""
+    sdfg = dace.SDFG(f"reshaping_view_{layout}")
+    sdfg.add_array("out", [64, 80], dace.float64, storage=GLOBAL)
+    sdfg.add_array("tmp", [2, 40], dace.float64, transient=True, storage=REGISTER)
+    sdfg.add_view("v", [80], dace.float64, storage=REGISTER)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("k", dict(i="0:64"), schedule=GPU_DEVICE)
+    fill_entry, fill_exit = state.add_map("f", dict(p="0:2", q="0:40"), schedule=SEQUENTIAL)
+    fill = state.add_tasklet("f", {}, {"y"}, "y = p + q")
+    tmp, view = state.add_access("tmp"), state.add_access("v")
+    state.add_nedge(entry, fill_entry, dace.Memlet())
+    state.add_nedge(fill_entry, fill, dace.Memlet())
+    state.add_memlet_path(fill, fill_exit, tmp, src_conn="y", memlet=dace.Memlet("tmp[p, q]"))
+    state.add_edge(tmp, None, view, "views", dace.Memlet("tmp[0:2, 0:40]"))
+    state.add_memlet_path(view, exit_node, state.add_write("out"), memlet=dace.Memlet("v[0:80] -> [i, 0:80]"))
+    assert lift(sdfg, layout) == 1
+    assert sdfg.arrays["v"].strides == (stride,)
+
+
 def test_a_view_dropping_a_unit_dimension_takes_the_lifted_strides():
     """Reproducer: the copy nest views ``tmp[0, 0:NZ]`` as ``[NZ]`` with stride 1. Lifted coalesced, ``NZ`` is strided
     by ``NX``; a view left at stride 1 read the other threads' slices (doitgen on GPU)."""
@@ -1089,4 +1110,6 @@ if __name__ == "__main__":
     test_a_scratch_sized_by_the_kernel_parameter_stays_where_it_is()
     test_a_symbolic_per_thread_array_moved_by_code_generation_computes_the_right_values()
     test_a_view_dropping_a_unit_dimension_takes_the_lifted_strides()
+    test_a_reshaping_view_scales_with_the_lifted_array("contiguous", 1)
+    test_a_reshaping_view_scales_with_the_lifted_array("coalesced", 64)
     test_code_generation_copies_a_unit_dimension_scratch_out_of_every_thread()

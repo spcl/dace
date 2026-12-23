@@ -1353,7 +1353,9 @@ def _positive_step_range(start, stop, step):
     return start, stop, step
 
 
-def ascending_range(start, stop, step):
+def ascending_range(
+    start: symbolic.SymbolicType, stop: symbolic.SymbolicType, step: symbolic.SymbolicType
+) -> tuple[symbolic.SymbolicType, symbolic.SymbolicType, symbolic.SymbolicType]:
     """The ascending equivalent of an inclusive range with a negative ``step``, e.g. 10:1:-4 to 2:10:4."""
     return stop + (0 if step == -1 else (start - stop) % -step), start, -step
 
@@ -1941,9 +1943,8 @@ def propagate_memlet(
 
     # Propagate subset
     if isinstance(entry_node, nodes.MapEntry):
-        from dace.sdfg.state import SDFGState, StateSubgraphView, SymbolResolver
+        from dace.sdfg.state import SDFGState, StateSubgraphView, SymbolResolver  # Avoid import loop
 
-        # Facts inside the map
         state = cast(SDFGState, dfg_state.graph if isinstance(dfg_state, StateSubgraphView) else dfg_state)
         facts = (symbols if symbols is not None else SymbolResolver()).facts_in_scope(state, entry_node)
         mapnode = entry_node.map

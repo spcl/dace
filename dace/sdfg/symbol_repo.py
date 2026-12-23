@@ -12,7 +12,7 @@ from ordered_set import OrderedSet
 from dace import dtypes, symbolic
 from dace.dtypes import validate_name
 from dace.sdfg import nodes
-from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion, SDFGState
+from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.validation import InvalidSDFGError
 from dace.symbolic_facts import (
     Facts,
@@ -104,46 +104,6 @@ def bound_names(owner: ScopeOwner) -> set[str]:
     return {*params, *(connector for connector in owner.in_connectors if not connector.startswith("IN_"))}
 
 
-def enclosing_bound_names(sdfg: "SDFG", owned: list[tuple[ScopeKey, ScopeOwner]]) -> dict[ScopeOwner, set[str]]:
-    """The names bound in each owner's enclosing chain: its own names, those of the regions enclosing it, and, for a
-    map or consume entry, those of the entries enclosing it in its state."""
-    by_path: dict[tuple[int, ...], list[ScopeOwner]] = {}
-    paths: dict[ScopeOwner, tuple[int, ...]] = {}
-    for key, owner in owned:
-        # A loop opens its body region; an edge binds in the region holding it, an entry in its state
-        path = (*key.graph, key.position) if key.kind is OwnerKind.LOOP else key.graph
-        paths[owner] = path
-        by_path.setdefault(path, []).append(owner)
-    result: dict[ScopeOwner, set[str]] = {}
-    # One scope dict per state: every entry of a state shares it
-    scope_dicts: dict[Any, dict] = {}
-    for key, owner in owned:
-        path = paths[owner]
-        names = {
-            name
-            for length in range(len(path) + 1)
-            for other in by_path.get(path[:length], ())
-            # Sibling entries of a state are not enclosing scopes; the scope chain below handles those
-            if other is owner or not (key.kind is OwnerKind.ENTRY and isinstance(other, nodes.EntryNode))
-            for name in bound_names(other)
-        }
-        if key.kind is OwnerKind.ENTRY:
-            state = sdfg
-            for index in key.graph:
-                state = state.nodes()[index]
-            # A cyclic state is invalid and state validation rejects it below, so skip its entry scopes rather
-            # than letting _scope_dict_inner recurse forever on the cycle
-            if state not in scope_dicts:
-                scope_dicts[state] = state.scope_dict(validate=False) if not state.has_cycles() else {}
-            sdict = scope_dicts[state]
-            entry = sdict.get(owner)
-            while isinstance(entry, nodes.EntryNode):
-                names |= bound_names(entry)
-                entry = sdict.get(entry)
-        result[owner] = names
-    return result
-
-
 def scope_bound_names(region: AbstractControlFlowRegion) -> set[str]:
     """Names bound by ``region`` and the scopes in it, excluding nested SDFGs: variables of loops with an initializer,
     map and consume parameters, and dynamic scope-entry connectors."""
@@ -179,33 +139,7 @@ def move_scopes(source: "SDFG", target: "SDFG") -> None:
         target.symbol_repo.scopes[owner] = source.symbol_repo.scopes.pop(owner)
 
 
-def runs_on_every_call(state: SDFGState, node: nodes.Node, sdfg: "SDFG") -> bool:
-    """Whether ``node`` runs whenever ``sdfg`` runs: outside map and consume scopes, loops and conditional blocks,
-    in regions without conditional interstate edges."""
-    if state.entry_node(node) is not None:
-        return False
-    region = state.parent_graph
-    while True:
-        if isinstance(region, (ConditionalBlock, LoopRegion)):
-            return False
-        if any(not edge.data.is_unconditional() for edge in region.edges()):
-            return False
-        if region is sdfg:
-            return True
-        region = region.parent_graph
-
-
-def inherit_parameter_facts(source: "SDFG", target: "SDFG") -> None:
-    """Declares in ``target`` the facts ``source`` declares for its parameters that name only parameters of
-    ``target``, so inlining ``source`` (already written in ``target``'s names) keeps checking them on entry. Callers
-    inline only a nested SDFG that ``runs_on_every_call``, since an entry check must not reject a call that skips it."""
-    visible = target.symbols.keys() - interstate_bound_names(target)
-    for relation in source.symbol_repo.params.declared_relations():
-        if relation_names(relation) <= visible:
-            target.add_symbol_relation(relation)
-
-
-def integer_names(types: dict[str, dtypes.typeclass]) -> frozenset[str]:
+def integer_names(types: Mapping[str, dtypes.typeclass | None]) -> frozenset[str]:
     return frozenset(name for name, dtype in types.items() if dtype in dtypes.INTEGER_TYPES and dtype != dtypes.bool_)
 
 
@@ -313,6 +247,11 @@ class SymbolRepo:
         if predicates and not isinstance(at, (LoopRegion, nodes.EntryNode, type(None))):
             raise NotImplementedError("Facts declared for the names an interstate edge assigns are not supported")
         scope = self.scope(at)
+        if at is None and name in self.shape_declared:
+            self.shape_declared.remove(name)
+            self.set_type(name, dtype)
+            self.set_predicates(name, predicates)
+            return
         if name in scope.types:
             declared = (scope.types[name], scope.predicates.get(name, frozenset()))
             if declared != (dtype, predicates):
@@ -426,9 +365,8 @@ class SymbolRepo:
     def validate(self, sdfg: "SDFG") -> None:
         """Raises ``InvalidSDFGError`` if an owner does not bind the names it declares, a fact names an undeclared
         symbol, or the parameters' facts contradict. Skips scopes of owners no longer in ``sdfg``."""
-        owned = list(scope_owners(sdfg))
-        owners = {owner for _, owner in owned}
-        visible_bound = enclosing_bound_names(sdfg, owned)
+        owners = {owner for _, owner in scope_owners(sdfg)}
+        bound = {name for owner in owners for name in bound_names(owner)}
         for owner, scope in [(None, self.params), *self.scopes.items()]:
             if owner is not None and owner not in owners:
                 continue
@@ -437,7 +375,7 @@ class SymbolRepo:
                     f"{owner} does not bind the symbols {sorted(scope.types)} its scope declares", sdfg, None
                 )
             named = {*scope.predicates, *(name for relation in scope.relations for name in relation_names(relation))}
-            visible = self.params.types.keys() | (visible_bound[owner] if owner is not None else set())
+            visible = self.params.types.keys() | (bound if owner is not None else set())
             if not named <= visible:
                 raise InvalidSDFGError(f"Symbol facts name undeclared symbols {sorted(named - visible)}", sdfg, None)
         try:
@@ -475,17 +413,12 @@ class SymbolRepo:
 
 
 def program_assumptions(sdfg: "SDFG") -> list[Relation]:
-    """Facts explicitly declared for symbols the program takes, translated through nested symbol mappings."""
+    """Facts explicitly declared for symbols the program takes. Those of nested SDFGs follow from them, see
+    ``NestedSDFG.validate_assumed_facts``."""
     free = {str(name) for name in sdfg.free_symbols}
     taken = {name for name in sdfg.used_symbols(all_symbols=False) if name in free and not name.startswith("__dace")}
     constants = {name: value for name, value in sdfg.constants.items() if name not in sdfg.arrays}
     declared = sdfg.symbol_repo.params.declared_relations()
-    for state in sdfg.states():
-        for node in state.nodes():
-            if not isinstance(node, nodes.NestedSDFG) or not runs_on_every_call(state, node, sdfg):
-                continue
-            mapped = {name: symbolic.pystr_to_symbolic(value) for name, value in node.symbol_mapping.items()}
-            declared += [relation.replaced(mapped) for relation in program_assumptions(node.sdfg)]
     # Specialize before filtering: a constant is no name the program takes, but its value is checkable.
     specialized = OrderedSet(relation.replaced(constants) for relation in declared)
     return [relation for relation in specialized if relation_names(relation) <= taken]
@@ -515,6 +448,10 @@ def assumption_check(
             raise ValueError(
                 f"Runtime assumption {relation_text(relation)} names {sorted(unreadable)}, which {name} does not take"
             )
+        # C++ truncates ``A / 2``, so compare without fractions
+        _, scale = sympy.fraction(sympy.together(relation.rhs - relation.lhs))
+        if scale.is_Integer:
+            relation = Relation(relation.kind, sympy.expand(relation.lhs * scale), sympy.expand(relation.rhs * scale))
         widened = relation.replaced(wide)
         lhs, rhs = (symbolic.symstr(side, cpp_mode=True) for side in (widened.lhs, widened.rhs))
         if relation.kind is RelationKind.DIVIDES:

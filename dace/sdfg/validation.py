@@ -1240,7 +1240,7 @@ def validate_state(
                 raise error
 
     if Config.get_bool("experimental.check_race_conditions"):
-        from dace.sdfg.state import SymbolResolver
+        from dace.sdfg.state import SymbolResolver  # Avoid import loop
 
         facts = SymbolResolver().facts_at(state)
         node_labels = []

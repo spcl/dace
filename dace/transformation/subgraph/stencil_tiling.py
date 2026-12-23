@@ -158,7 +158,6 @@ class StencilTiling(transformation.SubgraphTransformation):
         # 1.1: There has to be more than one outermost scope map entry
         if len(map_entries) <= 1:
             return False
-        # Facts outside the maps
         facts = SymbolResolver().facts_at(graph, map_entries[0])
 
         # 1.2: check basic constraints:
@@ -319,7 +318,6 @@ class StencilTiling(transformation.SubgraphTransformation):
         subgraph = self.subgraph_view(sdfg)
         graph: SDFGState = subgraph.graph
         map_entries = helpers.get_outermost_scope_maps(sdfg, graph, subgraph)
-        # Facts outside the maps
         facts = SymbolResolver().facts_at(graph, map_entries[0])
 
         result = StencilTiling.topology(sdfg, graph, map_entries)

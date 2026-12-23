@@ -281,7 +281,6 @@ class RedundantArray(pm.SingleStateTransformation):
     def can_be_applied(self, graph: SDFGState, expr_index, sdfg, permissive=False):
         in_array = self.in_array
         out_array = self.out_array
-        # Derives facts lazily
         resolver = SymbolResolver()
 
         in_desc = in_array.desc(sdfg)
@@ -844,7 +843,6 @@ class RedundantSecondArray(pm.SingleStateTransformation):
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         in_array = self.in_array
         out_array = self.out_array
-        # Derives facts lazily
         resolver = SymbolResolver()
 
         in_desc = in_array.desc(sdfg)

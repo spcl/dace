@@ -1128,7 +1128,7 @@ class ProgramVisitor(ExtNodeVisitor):
         # Entry point to the program
         # self.program = None
         self.sdfg = SDFG(self.name)
-        # Declares the program's global symbols with their declarations
+        # Global symbols keep their declarations
         for name in sorted({str(sym) for desc in scope_arrays.values() for sym in desc.free_symbols}):
             declared = self.globals.get(name)
             if isinstance(declared, symbolic.symbol):
@@ -2590,7 +2590,6 @@ class ProgramVisitor(ExtNodeVisitor):
             shadowed = self.variables.pop(sym_name) if self.variables.get(sym_name) in self.sdfg.arrays else None
             variable = shadowed
             loop_var = sym_name if variable is None else self.sdfg.find_new_symbol(sym_name)
-            integer = True
             nonnegative = None
             positive = None
 
@@ -2619,7 +2618,6 @@ class ProgramVisitor(ExtNodeVisitor):
             sym_obj = symbolic.symbol(
                 loop_var,
                 infer_iteration_symbol_type(ranges[0][0], ranges[0][1], ranges[0][2], symbols=data_dtypes),
-                integer=integer,
                 nonnegative=nonnegative,
                 positive=positive,
             )
@@ -4346,7 +4344,6 @@ class ProgramVisitor(ExtNodeVisitor):
                         ex.__noskipcall__ = True
                     raise ex
             finally:
-                # Restores the callee's globals
                 if own_globals is not None:
                     fcopy.global_vars = own_globals
 

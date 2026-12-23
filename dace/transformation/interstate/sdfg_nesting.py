@@ -17,7 +17,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.replace import rename_clashing_tasklet_connectors
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.symbol_repo import inherit_parameter_facts, move_scopes, runs_on_every_call
+from dace.sdfg.symbol_repo import move_scopes
 from dace.transformation import helpers, transformation
 
 
@@ -394,8 +394,6 @@ class InlineSDFG(transformation.SingleStateTransformation):
     def apply(self, state: SDFGState, sdfg: SDFG):
         nsdfg_node = self.nested_sdfg
         nsdfg: SDFG = nsdfg_node.sdfg
-        # Taken before inlining moves the node: only facts of a call that always runs reach the entry check
-        unconditional = runs_on_every_call(state, nsdfg_node, sdfg)
 
         nstate: SDFGState = nsdfg.nodes()[0]
 
@@ -671,8 +669,6 @@ class InlineSDFG(transformation.SingleStateTransformation):
         for edge in subgraph.edges():
             state.add_edge(edge.src, edge.src_conn, edge.dst, edge.dst_conn, Memlet.from_memlet(edge.data))
         move_scopes(nsdfg, sdfg)
-        if unconditional:
-            inherit_parameter_facts(nsdfg, sdfg)
 
         #######################################################
         # Reconnect inlined SDFG

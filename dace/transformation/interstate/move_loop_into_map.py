@@ -130,8 +130,7 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
                             derivative = diff(r[0], symbol(itervar))
                             # Index function must be injective
                             if not any(
-                                symbolic.ask(symbolic.Relation(symbolic.RelationKind.LT, lhs, rhs), facts)
-                                is symbolic.Truth.TRUE
+                                symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, lhs, rhs), facts)
                                 for lhs, rhs in ((0, derivative), (derivative, 0))
                             ):
                                 return (False, [])

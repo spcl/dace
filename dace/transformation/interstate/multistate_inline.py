@@ -11,7 +11,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import rename_clashing_tasklet_connectors, replace_datadesc_names, replace_properties_dict
 from dace.sdfg.state import LoopRegion, ReturnBlock
-from dace.sdfg.symbol_repo import inherit_parameter_facts, move_scopes, runs_on_every_call, scope_bound_names
+from dace.sdfg.symbol_repo import move_scopes, scope_bound_names
 from dace.transformation import helpers, transformation
 
 
@@ -140,8 +140,6 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
     def apply(self, outer_state: SDFGState, sdfg: SDFG):
         nsdfg_node = self.nested_sdfg
         nsdfg: SDFG = nsdfg_node.sdfg
-        # Taken before inlining moves the node: only facts of a call that always runs reach the entry check
-        unconditional = runs_on_every_call(outer_state, nsdfg_node, sdfg)
 
         # If the nested SDFG contains returns, ensure they are inlined first.
         has_return = False
@@ -319,8 +317,6 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         for ise in nsdfg.edges():
             outer_state.parent_graph.add_edge(ise.src, ise.dst, ise.data)
         move_scopes(nsdfg, sdfg)
-        if unconditional:
-            inherit_parameter_facts(nsdfg, sdfg)
 
         #######################################################
         # Reconnect inlined SDFG

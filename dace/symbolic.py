@@ -615,8 +615,9 @@ def symtype(expr, symbols: Mapping[str, dtypes.typeclass]) -> dtypes.typeclass:
         return next(iter(stypes.values()))
     else:
         raise TypeError(
-            'Cannot infer symbolic type from expression "%s" with symbols [%s]'
-            % (str(expr), ", ".join(f"{name}: {stype}" for name, stype in stypes.items()))
+            'Cannot infer symbolic type from expression "{}" with symbols [{}]'.format(
+                str(expr), ", ".join(f"{name}: {stype}" for name, stype in stypes.items())
+            )
         )
 
 
@@ -1122,15 +1123,15 @@ def as_integers(expr: sympy.Expr) -> sympy.Expr:
 
 
 def integral_quotient(quotient: sympy.Expr) -> bool:
-    """Whether a quotient of integer operands is an integer."""
+    """Whether a quotient of integer operands is an integer. Symbols declared with another dtype are not integers."""
+    if any(isinstance(s, symbol) and s.declaration.dtype not in dtypes.INTEGER_TYPES for s in quotient.free_symbols):
+        return False
     return as_integers(quotient).is_integer is True
 
 
 def ceiling_div(numerator: sympy.Expr, step: sympy.Expr) -> sympy.Expr:
     """``ceil(numerator / step)`` for an integer numerator and step, such as the element count of a range."""
     numerator, step = sympy.sympify(numerator), sympy.sympify(step)
-    if step == 1 and integral_quotient(numerator):
-        return numerator
     quotient = numerator / step
     # Folds exact quotients and integer parts for integer operands
     names = {s.name: s for s in quotient.free_symbols if isinstance(s, sympy.Symbol)}

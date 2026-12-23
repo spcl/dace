@@ -1060,7 +1060,7 @@ def union(subset_a: Subset, subset_b: Subset, facts: symbolic.Facts = symbolic.F
     if isinstance(subset_a, SubsetUnion) or isinstance(subset_b, SubsetUnion):
         return list_union(subset_a, subset_b)
     if not isinstance(subset_a, Range):
-        warnings.warn("Unrecognized Subset type %s in union, degenerating to bounding box" % type(subset_a).__name__)
+        warnings.warn(f"Unrecognized Subset type {type(subset_a).__name__} in union, degenerating to bounding box")
     return bounding_box_union(subset_a, subset_b, facts)
 
 

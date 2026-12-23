@@ -58,37 +58,52 @@ def _check_range(subset: subsets.Subset, a: IndexExpr, itersym: symbolic.symbol,
 
 
 def writes_disjoint_elements(
-    subset: subsets.Subset, itersym: symbolic.symbol, step: IndexExpr, facts: symbolic.Facts
+    subset: subsets.Subset, itervar: str, step: IndexExpr, varying: OrderedSet[str], facts: symbolic.Facts
 ) -> bool:
-    """Whether no two iterations write the same element: some dimension moves by at least its own width."""
+    """Whether two iterations never write the same element: in some dimension, the range of a later iteration, whose
+    ``varying`` symbols may differ, lies beyond that of an earlier one."""
+    direction = step_direction(step, facts)
+    names = {itervar, *varying, *(str(s) for s in subset.free_symbols if str(s).startswith(NESTED_PREFIX))}
+    later = {name: sp.Symbol(f"later:{name}") for name in names}
+    first, second = (symbolic.symbol(itervar), later[itervar])[:: direction or 1]
+    known = [relation for relation in facts.known() if symbolic.relation_names(relation) & names]
+    ordered = [
+        symbolic.Relation(symbolic.RelationKind.LE, first + distance, second)
+        for distance in (1, symbolic.pystr_to_symbolic(step) * (direction or 1))
+    ]
+    try:
+        both = symbolic.Facts(
+            [*facts.known(), *(relation.replaced(later) for relation in known), *ordered],
+            facts.integers | {str(later[name]) for name in names & facts.integers},
+        )
+    except symbolic.InconsistentAssumptionsError:
+        return True  # The loop has no second iteration
     for rb, re, _ in subset.ndrange():
-        coeffs = _affine_coeffs(rb, itersym)
-        if coeffs is None or (abs(coeffs[0]) >= 1) != True:
-            continue
-        shift = coeffs[0] * symbolic.pystr_to_symbolic(step)
-        width = symbolic.pystr_to_symbolic(re) - symbolic.pystr_to_symbolic(rb) + 1
-        # A clamped end such as ``min(i + 4, N)`` is bounded by each of its arguments
-        clamps = [term for term in sp.Add.make_args(width) if isinstance(term, sp.Min)]
-        widths = [width - clamps[0] + bound for bound in clamps[0].args] if clamps else [width]
-        for bound in widths:
-            for distance in (shift, -shift):
-                if symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, bound, distance), facts):
-                    return True
-            if (sp.expand(bound) == 1) == True:
+        begin, end = symbolic.pystr_to_symbolic(rb), symbolic.pystr_to_symbolic(re)
+        # Each argument bounds a clamped end such as ``min(i + 4, N)``
+        clamp = next((term for term in sp.Add.make_args(end) if isinstance(term, sp.Min)), None)
+        for bound in [end] if clamp is None else [end - clamp + arg for arg in clamp.args]:
+            later_begin, later_bound = (symbolic.replace_symbols(side, later) for side in (begin, bound))
+            if symbolic.provably_le(bound + 1, later_begin, both) or symbolic.provably_le(later_bound + 1, begin, both):
                 return True
     return False
 
 
+#: Marks a symbol a nested SDFG does not take from outside
+NESTED_PREFIX = "nested:"
+
+
 def _through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG) -> subsets.Subset:
     """Copy of an inner ``subset`` in terms of the outer symbols; matches by name, so the inner
-    symbol's dtype does not matter."""
+    symbol's dtype does not matter. Marks symbols of the nested SDFG's own, which may share an outer name."""
     outer = copy.deepcopy(subset)
     inner_syms = {s for rng in outer.ndrange() for x in rng if symbolic.issymbolic(x) for s in x.free_symbols}
     outer.replace(
         {
             s: symbolic.pystr_to_symbolic(nsdfg_node.symbol_mapping[s.name])
-            for s in inner_syms
             if s.name in nsdfg_node.symbol_mapping
+            else sp.Symbol(NESTED_PREFIX + s.name)
+            for s in inner_syms
         }
     )
     return outer
@@ -97,8 +112,9 @@ def _through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG
 def _nested_writes_iter_indexed(
     nsdfg_node: nodes.NestedSDFG,
     conn: str,
-    itersym: symbolic.symbol,
+    itervar: str,
     step: IndexExpr,
+    varying: OrderedSet[str],
     facts: symbolic.Facts,
 ) -> bool:
     """Every write to ``conn`` inside ``nsdfg_node`` is ``a*i+b``-indexed; the connector memlet is
@@ -112,7 +128,7 @@ def _nested_writes_iter_indexed(
                 if e.data is None or e.data.wcr is not None:
                     return False
                 if isinstance(e.src, nodes.NestedSDFG):
-                    if not _nested_writes_iter_indexed(e.src, e.src_conn, itersym, step, facts):
+                    if not _nested_writes_iter_indexed(e.src, e.src_conn, itervar, step, varying, facts):
                         return False
                     found = True
                     continue
@@ -120,7 +136,7 @@ def _nested_writes_iter_indexed(
                 if dst_subset is None:
                     return False
                 outer = _through_symbol_mapping(dst_subset, nsdfg_node)
-                if not writes_disjoint_elements(outer, itersym, step, facts):
+                if not writes_disjoint_elements(outer, itervar, step, varying, facts):
                     return False
                 found = True
     return found
@@ -399,10 +415,10 @@ def symbols_assigned_before_use(loop: LoopRegion, itervar: str) -> set[str] | No
 
 def step_direction(step: Any, facts: symbolic.Facts) -> int | None:
     """``1`` for a step provably ``>= 0``, ``-1`` for one provably ``<= 0``, else None."""
-    zero = sp.Integer(0)
-    if symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, zero, sp.sympify(step)), facts):
+    step = sp.sympify(step)
+    if symbolic.provably_nonnegative(step, facts):
         return 1
-    if symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, sp.sympify(step), zero), facts):
+    if symbolic.provably_nonnegative(-step, facts):
         return -1
     return None
 
@@ -440,7 +456,6 @@ class LoopToMap(xf.MultiStateTransformation):
 
         facts = SymbolResolver().facts_at(self.loop)
 
-        # Requires a step of known sign
         if step_direction(step, facts) is None:
             return False
 
@@ -550,7 +565,11 @@ class LoopToMap(xf.MultiStateTransformation):
         a = sp.Wild("a", exclude=[itersym])
         b = sp.Wild("b", exclude=[itersym])
 
+        varying = loop_varying_symbols(self.loop)
+        resolver = SymbolResolver()
+
         for state in loop_states:
+            facts = resolver.facts_at(state)
             for dn in state.data_nodes():
                 if dn.data not in other_access_nodes:
                     continue
@@ -562,16 +581,18 @@ class LoopToMap(xf.MultiStateTransformation):
                             continue
                         if e.data.dynamic and e.data.wcr is None:
                             dst_subset = e.data.get_dst_subset(e, state)
-                            if not (dst_subset and writes_disjoint_elements(dst_subset, itersym, step, facts)):
+                            if not (dst_subset and writes_disjoint_elements(dst_subset, itervar, step, varying, facts)):
                                 return False
 
                         # Unique per iteration: ``a*i+b`` with ``|a| >= 1`` and ``i`` used.
                         if e.data.wcr is None:
                             dst_subset = e.data.get_dst_subset(e, state)
-                            ok = bool(dst_subset) and writes_disjoint_elements(dst_subset, itersym, step, facts)
+                            ok = bool(dst_subset) and writes_disjoint_elements(
+                                dst_subset, itervar, step, varying, facts
+                            )
                             # The connector memlet hides the inner per-iteration write.
                             if not ok and isinstance(e.src, nodes.NestedSDFG):
-                                ok = _nested_writes_iter_indexed(e.src, e.src_conn, itersym, step, facts)
+                                ok = _nested_writes_iter_indexed(e.src, e.src_conn, itervar, step, varying, facts)
                                 if ok and not _nested_reads_match_writes(e.src, e.src_conn, itersym, a, b, step):
                                     ok = False
                             if not ok and not permissive:
@@ -594,8 +615,6 @@ class LoopToMap(xf.MultiStateTransformation):
                         continue
                     if not _check_range(src_subset, a, itersym, b, step) and not permissive:
                         return False
-
-        varying = loop_varying_symbols(self.loop)
 
         # Two injective writes still collide across iterations (``A[5*i]``, ``A[3*i]`` at 15).
         for data, mmlts in write_memlets.items():
@@ -717,7 +736,6 @@ class LoopToMap(xf.MultiStateTransformation):
         a = sp.Wild("a", exclude=[itersym])
         b = sp.Wild("b", exclude=[itersym])
         data = mmlt.data
-        # Facts inside the loop
         facts = SymbolResolver().facts_at(self.loop)
 
         if mmlt.dynamic and mmlt.src_subset.num_elements() != 1:
@@ -952,7 +970,6 @@ class LoopToMap(xf.MultiStateTransformation):
                 sdfg.remove_symbol(sym)
         for sym, dtype in nsymbols.items():
             nsdfg.add_symbol(sym, dtype)
-        # Declares the symbols passed on from the parent
         for sym, dtype in passed_on.items():
             if sym not in sdfg.symbols:
                 sdfg.add_symbol(sym, dtype)

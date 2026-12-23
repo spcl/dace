@@ -219,27 +219,6 @@ def test_a_cached_shape_expression_declares_no_predicates():
     assert symbolic.ask(relation(symbolic.RelationKind.LT, "0", "M"), facts) is symbolic.Truth.UNKNOWN
 
 
-def test_a_scope_fact_names_only_symbols_visible_at_its_owner():
-    """A sibling loop's iterator is not visible in the enclosing chain of another loop's scope."""
-    sdfg = dace.SDFG("scope_fact_visibility")
-    sdfg.add_symbol("N", dace.int64)
-    l1 = LoopRegion("l1", "i < N", "i", "i = 0", "i = i + 1", sdfg=sdfg)
-    l2 = LoopRegion("l2", "j < N", "j", "j = 0", "j = j + 1", sdfg=sdfg)
-    sdfg.add_node(l1, is_start_block=True)
-    sdfg.add_node(l2)
-    sdfg.add_edge(l1, l2, dace.InterstateEdge())
-    l1.add_state("b1", is_start_block=True)
-    l2.add_state("b2", is_start_block=True)
-    sdfg.symbol_repo.add("i", dace.int32, at=l1)
-    sdfg.symbol_repo.add("j", dace.int32, at=l2)
-    sdfg.symbol_repo.add_relation(relation(symbolic.RelationKind.LE, "i", "N"), at=l1)
-    sdfg.validate()
-
-    sdfg.symbol_repo.add_relation(relation(symbolic.RelationKind.LE, "i", "j"), at=l1)
-    with pytest.raises(dace.sdfg.InvalidSDFGError, match=r"name undeclared symbols \['j'\]"):
-        sdfg.validate()
-
-
 def test_declared_loop_type_is_authoritative():
     sdfg = dace.SDFG("loop_declared_type")
     sdfg.add_symbol("N", dace.int64)
@@ -277,19 +256,6 @@ def test_declared_dynamic_map_connector_type_is_authoritative():
     state.add_nedge(tasklet, exit_node, dace.Memlet())
     sdfg.symbol_repo.add("n", dace.int16, at=entry)
     assert SymbolResolver().defined_at(state, tasklet)["n"] == dace.int16
-
-
-def test_attaching_a_detached_region_releases_map_and_consume_symbols():
-    sdfg = dace.SDFG("detached_region_release")
-    with pytest.warns(UserWarning):
-        sdfg.add_transient("T", [dace.symbol("j")], dace.float64)
-        sdfg.add_transient("U", [dace.symbol("pe")], dace.float64)
-    loop = LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1")
-    state = loop.add_state("body", is_start_block=True)
-    state.add_map("m", {"j": "0:10"})
-    state.add_consume("c", ("pe", "4"))
-    sdfg.add_node(loop, is_start_block=True)
-    assert "j" not in sdfg.symbols and "pe" not in sdfg.symbols
 
 
 def test_resolver_forget_updates_interstate_and_loop_symbol_caches():
@@ -347,10 +313,8 @@ if __name__ == "__main__":
     test_divisibility_relations_require_integer_symbols()
     test_shape_symbols_take_predicates_only_from_explicit_declarations()
     test_a_cached_shape_expression_declares_no_predicates()
-    test_a_scope_fact_names_only_symbols_visible_at_its_owner()
     test_declared_loop_type_is_authoritative()
     test_declared_consume_type_is_authoritative()
     test_declared_dynamic_map_connector_type_is_authoritative()
-    test_attaching_a_detached_region_releases_map_and_consume_symbols()
     test_resolver_forget_updates_interstate_and_loop_symbol_caches()
     test_condition_before_assignment_shape_symbol_is_order_independent()

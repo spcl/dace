@@ -99,9 +99,7 @@ def connector_symbol(name: str, dtype: dtypes.typeclass | None = None) -> symbol
     Always a ``symbolic.symbol``, never a bare ``sympy.Symbol``: the two compare unequal while
     still substituting for one another, which is what makes ``diff()`` return a silent zero.
     """
-    if isinstance(dtype, dtypes.typeclass):
-        return symbolic.symbol(name, dtype)
-    return symbolic.symbol(name)
+    return symbolic.symbol(name, dtype)
 
 
 def backward_symbol_mapping(nested_sdfg: SDFG, parent_state: SDFGState) -> dict[str, symbolic.symbol]:

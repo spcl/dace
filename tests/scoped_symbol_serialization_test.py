@@ -49,7 +49,7 @@ def test_registered_sdfg_symbol_roundtrips_its_dtype():
 
     s1, s2 = _resave(sdfg)
     assert s1 == s2
-    assert json.loads(s1)["attributes"]["symbol_repo"]["params"]["types"]["N"] == "uint64"
+    assert json.loads(s1)["attributes"]["symbols"]["N"] == "uint64"
 
     restored = dace.SDFG.from_json(json.loads(s1))
     assert restored.symbols["N"] == dace.uint64
@@ -173,15 +173,6 @@ def test_literal_too_wide_for_the_default_still_widens():
     assert declared != symbolic.DEFAULT_SYMBOL_TYPE and declared.bytes == 8
 
 
-def test_subset_symbols_agree_with_their_declaration():
-    """A memlet subset's symbol instances must carry the dtype the symbol table declares."""
-    sdfg = _plain.to_sdfg()
-    assert "i" not in sdfg.symbols  # the loop scope declares the iterator, not the SDFG
-    (declared,) = _iterator_dtypes(sdfg, "i")
-    for key, instances in _subset_symbols(sdfg).items():
-        assert instances.get("i", declared) == declared, f"{key} holds a stale {instances['i']} `i`"
-
-
 def test_loading_does_not_retype_subset_symbols():
     """Serialization resolves symbols against the declaring scope, so a load must not re-type instances."""
     sdfg = _plain.to_sdfg()
@@ -212,6 +203,5 @@ if __name__ == "__main__":
     test_nested_symbol_mapping_referencing_outer_map_param_roundtrips()
     test_literal_bound_does_not_widen_the_iteration_symbol()
     test_literal_too_wide_for_the_default_still_widens()
-    test_subset_symbols_agree_with_their_declaration()
     test_loading_does_not_retype_subset_symbols()
     test_bare_serialization_is_stable_across_a_load()

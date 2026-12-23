@@ -300,13 +300,10 @@ class LoopLocalMemoryReduction(ppl.Pass):
                 relation = symbolic.comparison_relation(cond)
                 proof_facts = facts
                 if self.assume_positive_symbols:
-                    # This override vouches positivity to this applicability check only, not to the SDFG's registry
-                    try:
-                        proof_facts = facts.with_relations(
-                            symbolic.Relation(symbolic.RelationKind.LT, sp.Integer(0), s) for s in cond.free_symbols
-                        )
-                    except symbolic.InconsistentAssumptionsError:
-                        pass  # Declared facts contradict the override: keep proving from the SDFG's facts alone
+                    # Assumed for this check only
+                    proof_facts = facts.with_relations(
+                        symbolic.Relation(symbolic.RelationKind.LT, sp.Integer(0), s) for s in cond.free_symbols
+                    )
                 cond = relation is not None and symbolic.holds(relation, proof_facts)
 
             # Take maximum from previous accesses into account

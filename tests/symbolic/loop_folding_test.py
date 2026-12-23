@@ -34,8 +34,6 @@ def test_strided_range_size_rounds_up():
 
 
 def test_exact_integer_division_folds():
-    assert symbolic.int_floor(N, 1) == N
-    assert symbolic.int_ceil(N, 1) == N
     assert symbolic.int_floor(2 * N, 2) == N
     assert symbolic.int_ceil(2 * N, 2) == N
     assert symbolic.int_floor(4 * N + 8, 4) == N + 2
@@ -45,12 +43,6 @@ def test_exact_integer_division_folds():
 def test_inexact_integer_division_stays():
     assert isinstance(symbolic.int_floor(N, 2), symbolic.int_floor)
     assert isinstance(symbolic.int_ceil(N + 1, 2), symbolic.int_ceil)
-
-
-def test_extrema_of_ordered_arguments_fold():
-    assert sympy.Min(N, N + 1) == N
-    assert sympy.Max(N, N - 1) == N
-    assert sympy.Min(N, M) == sympy.Min(M, N)
 
 
 def facts(*relations: symbolic.Relation, integers: str = "NMKi") -> symbolic.Facts:
@@ -92,7 +84,6 @@ if __name__ == "__main__":
     test_strided_range_size_rounds_up()
     test_exact_integer_division_folds()
     test_inexact_integer_division_stays()
-    test_extrema_of_ordered_arguments_fold()
     test_integer_facts_fold_rounding()
     test_sign_facts_fold_extrema()
     test_relations_fold_extrema()

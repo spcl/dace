@@ -2007,7 +2007,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
                     if defined_symbols is None:
                         defined_symbols = self.defined_symbols() if self.sdfg is not None else {}
                     dtype = infer_expr_type(symval, defined_symbols)
-                    # A symbol no environment types keeps the dtype of its object, as in main
+                    # A symbol no environment types keeps the dtype of its object
                     if dtype is None and isinstance(symval, symbolic.symbol):
                         dtype = symval.declaration.dtype
                     sdfg.add_symbol(sym, dtype or dtypes.typeclass(int))
@@ -2436,7 +2436,6 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
 
         path = edges if propagate_forward else reversed(edges)
         last_conn = None
-        # One resolver for the whole path
         symbols = SymbolResolver()
         # Propagate and add edges
         for i, edge in enumerate(path):
@@ -2882,11 +2881,10 @@ class SymbolResolver:
 
     def derive_facts(self, block: "ControlFlowBlock", entry: nd.EntryNode | None) -> symbolic.Facts:
         # Avoid cyclic imports
-        from dace.sdfg.symbol_repo import scope_facts
+        from dace.sdfg.symbol_repo import integer_names, scope_facts
         from dace.transformation.passes.analysis import loop_analysis
 
         sdfg = block.sdfg
-        # Cached per SDFG
         if sdfg not in self._sdfg_facts:
             self._sdfg_facts[sdfg] = (sdfg.facts(), self.outer_facts(sdfg))
         own, (outer_relations, outer_integers) = self._sdfg_facts[sdfg]
@@ -2948,24 +2946,20 @@ class SymbolResolver:
                 )
                 scopes.append((map_entry, map_bound, ranges))
 
-        def is_integer(stype: dtypes.typeclass | None) -> bool:
-            return stype in dtypes.INTEGER_TYPES and stype is not dtypes.bool_
-
         # Names typed as something other than an integer cannot bound an integer range
-        noninteger = {name for name, stype in sdfg.symbols.items() if not is_integer(stype)}
+        noninteger = sdfg.symbols.keys() - integer_names(sdfg.symbols)
         from_ranges: list[symbolic.Relation] = []
         for owner, bound, ranges in scopes:
             # Drops outer facts on rebound names
             relations = [relation for relation in relations if not symbolic.relation_names(relation) & bound.keys()]
-            integers = (integers - bound.keys()) | {
-                name for name, stype in bound.items() if stype in dtypes.INTEGER_TYPES
-            }
+            bound_integers = integer_names(bound)
+            integers = (integers - bound.keys()) | bound_integers
             noninteger = (noninteger - bound.keys()) | {
-                name for name, stype in bound.items() if stype is not None and not is_integer(stype)
+                name for name, stype in bound.items() if stype is not None and name not in bound_integers
             }
             for name, low, high, step in ranges:
                 read = {str(free) for side in (low, high, step) for free in sympy.sympify(side).free_symbols}
-                if not is_integer(bound.get(name)) or read & noninteger:
+                if name not in bound_integers or read & noninteger:
                     continue
                 sign = sympy.sympify(step)
                 low, high = (low, high) if sign.is_positive else (high, low) if sign.is_negative else (None, None)
@@ -4244,7 +4238,6 @@ class LoopRegion(ControlFlowRegion):
         :param symbols: The ``SymbolResolver`` of the ongoing propagation.
         :note: ``border_memlets`` mapping is updated in-place.
         """
-        # Loop range facts apply to the body candidates, not to the border memlets
         body_facts = symbols.facts_at(self)
         facts = symbols.facts_at(self.parent_graph)
         # Avoid cyclic import

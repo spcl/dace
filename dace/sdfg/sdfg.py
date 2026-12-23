@@ -859,7 +859,10 @@ class SDFG(ControlFlowRegion):
             source_files = self.compute_debuginfo_files()
 
         tmp = super().to_json()
-        tmp["attributes"]["symbol_repo"] = self._symbol_repo.to_json(self)
+        repo_json = self._symbol_repo.to_json(self)
+        # Readers of SDFG files, such as the viewer, find the types under ``symbols``
+        tmp["attributes"]["symbols"] = repo_json["params"].pop("types")
+        tmp["attributes"]["symbol_repo"] = repo_json
         if is_root:
             tmp["source_files"] = source_files
 
@@ -903,8 +906,8 @@ class SDFG(ControlFlowRegion):
             raise TypeError("Class type mismatch")
 
         attrs = dict(json_obj["attributes"])
-        # Supports files with a plain ``symbols`` table
-        repo_json = attrs.pop("symbol_repo", None) or {"params": {"types": attrs.get("symbols", {})}}
+        repo_json = attrs.pop("symbol_repo", {"params": {}})
+        repo_json = {**repo_json, "params": {"types": attrs.pop("symbols", {}), **repo_json["params"]}}
         json_obj = dict(json_obj)
         json_obj["attributes"] = attrs
         nodes = json_obj["nodes"]
@@ -2141,12 +2144,8 @@ class SDFG(ControlFlowRegion):
         return name in self.bound_names_cache
 
     def drop_bound_names(self) -> None:
-        """Drops the cached names this SDFG's scopes and interstate edges bind (see ``is_name_used``).
-
-        Adding or removing a node, an edge or a block and replacing names drop it. Editing scope parameters, loop
-        variables or interstate assignments in place (e.g., ``entry.map.params = [...]``) does not: call this after
-        such an edit.
-        """
+        """Drops the names cached for ``is_name_used``. Call it after editing map parameters, loop variables or interstate
+        assignments in place."""
         self.bound_names_cache = None
 
     def is_name_free(self, name: str) -> bool:
@@ -2496,6 +2495,7 @@ class SDFG(ControlFlowRegion):
         :param datadesc: Data descriptor to add.
         :param find_new_name: If True and data descriptor with this name
                               exists, finds a new name to add.
+        :param bound_names: Names that scopes will bind, so shapes naming them declare no symbol.
         :return: Name of the new data descriptor
         """
         if not isinstance(name, str):

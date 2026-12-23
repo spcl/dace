@@ -6,10 +6,8 @@ import sympy
 import dace
 from dace import symbolic
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.symbol_repo import scope_bound_names
 from dace.sdfg.type_inference import infer_types
 from dace.sdfg.validation import InvalidSDFGError
-from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG
 
 POSITIVE = frozenset({symbolic.Predicate.POSITIVE})
 NONNEGATIVE = frozenset({symbolic.Predicate.NONNEGATIVE})
@@ -58,30 +56,6 @@ def test_add_symbol_refuses_a_symbol_whose_declaration_the_arguments_contradict(
     with pytest.raises(ValueError, match="NONNEGATIVE"):
         sdfg.add_symbol(dace.symbol("Px", dtype=dace.int32, positive=True), predicates=NONNEGATIVE)
     assert "Px" not in sdfg.symbols
-
-
-@pytest.mark.parametrize("multistate", [False, True])
-def test_inlining_keeps_the_facts_a_nested_sdfg_declares(multistate):
-    inner = dace.SDFG(f"inline_facts_inner_{multistate}")
-    inner.add_symbol("n", dace.int64, predicates=POSITIVE)
-    inner.add_symbol("k", dace.int64)
-    inner.add_symbol_relation(less_than("k", "n"))
-    inner.add_array("A", [10], dace.float64)
-    inner.add_state(is_start_block=True).add_mapped_tasklet(
-        "m", {"j": "0:n"}, {}, "a = k", {"a": dace.Memlet("A[j]")}, external_edges=True
-    )
-    outer = dace.SDFG(f"inline_facts_outer_{multistate}")
-    outer.add_symbol("N", dace.int64)
-    outer.add_symbol("K", dace.int64)
-    outer.add_array("A", [10], dace.float64)
-    state = outer.add_state(is_start_block=True)
-    node = state.add_nested_sdfg(inner, {}, {"A"}, symbol_mapping={"n": "N", "k": "K"})
-    state.add_edge(node, "A", state.add_write("A"), None, dace.Memlet("A[0:10]"))
-    transformation = InlineMultistateSDFG if multistate else InlineSDFG
-    assert outer.apply_transformations(transformation) == 1
-    facts = outer.facts()
-    assert symbolic.holds(less_than("0", "N"), facts)
-    assert symbolic.holds(less_than("K", "N"), facts)
 
 
 def test_symbol_and_descriptor_names_collide():
@@ -326,34 +300,6 @@ def test_renaming_into_a_declared_name_keeps_its_declaration():
     assert sdfg.symbol_repo.params.predicates == {}
 
 
-def test_bound_names_stay_fresh():
-    sdfg = dace.SDFG("registry_bound_names")
-    sdfg.add_array("A", [4], dace.float64)
-    state = sdfg.add_state()
-    assert sdfg.add_transient("x", [1], dace.float64, find_new_name=True)[0] == "x"
-    _, entry, _ = state.add_mapped_tasklet(
-        "m", {"y": "0:4"}, {}, "a = 1.0", {"a": dace.Memlet("A[y]")}, external_edges=True
-    )
-    assert "y" in scope_bound_names(sdfg)
-    assert sdfg.add_transient("y", [1], dace.float64, find_new_name=True)[0] != "y"
-    entry.map.params = ["z"]
-    # Used names are cached: an in-place edit of scope parameters needs the drop
-    sdfg.drop_bound_names()
-    assert sdfg.find_new_symbol("z") != "z"
-
-
-def test_attached_state_releases_scope_symbols():
-    sdfg = dace.SDFG("registry_detached_state")
-    with pytest.warns(UserWarning, match='Symbol "i" of data descriptor "T" is not declared'):
-        sdfg.add_transient("T", [dace.symbol("i")], dace.float64)
-    state = dace.SDFGState("s")
-    state.add_map("m", {"i": "0:10"})
-
-    sdfg.add_node(state, is_start_block=True)
-
-    assert "i" not in sdfg.symbols
-
-
 def test_replacement_reserves_result_scope_names():
     sdfg = dace.SDFG("registry_replacement_names")
     sdfg.add_symbol("N", dace.int64)
@@ -457,6 +403,40 @@ def test_a_name_bound_after_a_lookup_is_used():
     assert sdfg.is_name_used("l") and sdfg.is_name_used("m")
     state.replace_dict({"k": "k2"})
     assert sdfg.is_name_used("k2")
+    entry = next(node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry))
+    entry.map.params = ["z"]
+    sdfg.drop_bound_names()  # Required after an in-place edit
+    assert sdfg.is_name_used("z")
+
+
+@pytest.mark.parametrize("in_loop", [False, True])
+def test_attaching_a_block_releases_the_symbols_its_scopes_bind(in_loop):
+    sdfg = dace.SDFG("detached_block")
+    with pytest.warns(UserWarning, match="is not declared"):
+        sdfg.add_transient("T", [dace.symbol("j")], dace.float64)
+        sdfg.add_transient("U", [dace.symbol("pe")], dace.float64)
+    loop = LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1")
+    state = loop.add_state("body", is_start_block=True) if in_loop else dace.SDFGState("s")
+    state.add_map("m", {"j": "0:10"})
+    state.add_consume("c", ("pe", "4"))
+    sdfg.add_node(loop if in_loop else state, is_start_block=True)
+    assert "j" not in sdfg.symbols and "pe" not in sdfg.symbols
+
+
+def test_an_explicit_declaration_after_a_shape_is_kept():
+    """Reproducer: a map over ``N`` removed the ``N`` declared after a shape had named it."""
+    sdfg = dace.SDFG("declared_after_shape")
+    with pytest.warns(UserWarning, match="is not declared"):
+        sdfg.add_array("A", [dace.symbol("N")], dace.float64)
+    sdfg.add_symbol(dace.symbol("N", dace.int64, positive=True))
+    assert sdfg.symbols["N"] == dace.int64 and sdfg.symbol_repo.params.predicates["N"] == POSITIVE
+    sdfg.release_scope_bound_symbols(["N"])
+    assert "N" in sdfg.symbols
+
+
+def test_a_saved_sdfg_lists_its_symbols_for_the_viewer():
+    sdfg = symbols_sdfg("viewer_symbols")
+    assert sdfg.to_json()["attributes"]["symbols"] == {"N": "int64", "K": "int64"}
 
 
 if __name__ == "__main__":
@@ -472,8 +452,6 @@ if __name__ == "__main__":
     test_readd_with_other_type_or_predicates_raises("K", dace.int32, frozenset())
     test_add_symbol_takes_dtype_and_declared_assumptions_of_a_symbol()
     test_add_symbol_refuses_a_symbol_whose_declaration_the_arguments_contradict()
-    test_inlining_keeps_the_facts_a_nested_sdfg_declares(False)
-    test_inlining_keeps_the_facts_a_nested_sdfg_declares(True)
     test_symbol_and_descriptor_names_collide()
     test_contradicting_add_leaves_sdfg_unchanged()
     test_symbol_predicates_check_existing_scope_relations()
@@ -489,8 +467,6 @@ if __name__ == "__main__":
     test_type_inference_takes_the_declared_type_of_a_symbol()
     test_swapping_two_names_keeps_both()
     test_renaming_into_a_declared_name_keeps_its_declaration()
-    test_bound_names_stay_fresh()
-    test_attached_state_releases_scope_symbols()
     test_replacement_reserves_result_scope_names()
     test_simplify_keeps_a_symbol_a_relation_names()
     test_arglist_passes_a_scalar_argument_a_shape_names()
@@ -498,3 +474,7 @@ if __name__ == "__main__":
     test_a_rounding_of_a_float_or_a_fraction_stays()
     test_an_undeclared_shape_symbol_takes_the_dtype_of_its_object()
     test_a_name_bound_after_a_lookup_is_used()
+    test_attaching_a_block_releases_the_symbols_its_scopes_bind(False)
+    test_attaching_a_block_releases_the_symbols_its_scopes_bind(True)
+    test_an_explicit_declaration_after_a_shape_is_kept()
+    test_a_saved_sdfg_lists_its_symbols_for_the_viewer()

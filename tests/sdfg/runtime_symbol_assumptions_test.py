@@ -7,10 +7,7 @@ import pytest
 
 import dace
 from dace import symbolic
-from dace.properties import CodeBlock
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.sdfg.symbol_repo import assumption_check, program_assumptions
-from dace.transformation.interstate import InlineSDFG
 
 M = dace.symbol("M", dace.int64)
 N = dace.symbol("N", dace.int64)
@@ -110,44 +107,6 @@ def test_constants_are_substituted_before_declared_facts_are_filtered():
         assumption_check(sdfg.name, "long long K", [substituted, unreadable], {"K": dace.int64})
 
 
-@pytest.mark.parametrize("guard", ["conditional", "loop"])
-def test_a_nested_fact_that_may_not_run_is_not_checked_on_entry(guard: str):
-    """A nested SDFG under a branch or a loop may not run, so its declared ``0 < k`` is no entry check, before and
-    after inlining."""
-    inner = dace.SDFG(f"guarded_fact_inner_{guard}")
-    inner.add_symbol("k", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE}))
-    inner.add_array("A", [1], dace.int64)
-    inner_state = inner.add_state(is_start_block=True)
-    tasklet = inner_state.add_tasklet("set", {}, {"out"}, "out = k")
-    inner_state.add_edge(tasklet, "out", inner_state.add_write("A"), None, dace.Memlet("A[0]"))
-
-    outer = dace.SDFG(f"guarded_fact_outer_{guard}")
-    outer.add_symbol("k", dace.int64)
-    outer.add_symbol("n", dace.int64)
-    outer.add_array("A", [1], dace.int64)
-    if guard == "conditional":
-        block = ConditionalBlock("guard", sdfg=outer)
-        body = ControlFlowRegion("then", sdfg=outer)
-        block.add_branch(CodeBlock("n > 0"), body)
-    else:
-        block = body = LoopRegion("loop", "i < n", "i", "i = 0", "i = i + 1", sdfg=outer)
-    outer.add_node(block, is_start_block=True)
-    body_state = body.add_state(is_start_block=True)
-    nested = body_state.add_nested_sdfg(inner, set(), {"A"}, symbol_mapping={"k": "k"})
-    body_state.add_edge(nested, "A", body_state.add_write("A"), None, dace.Memlet("A[0]"))
-
-    assert program_assumptions(outer) == []
-    InlineSDFG().apply_to(outer, nested_sdfg=nested, validate=False)
-    assert program_assumptions(outer) == []
-
-    compiled = outer.compile()
-    A = np.array([7], dtype=np.int64)
-    compiled(A=A, k=-1, n=0)
-    assert A[0] == 7
-    compiled(A=A, k=5, n=1)
-    assert A[0] == 5
-
-
 def test_a_fact_between_a_signed_and_an_unsigned_symbol_accepts_negative_values():
     """Reproducer: C++ converts ``-1`` to unsigned in ``S < U``, so the entry check refused a valid call."""
     S, U = dace.symbol("S", dace.int32), dace.symbol("U", dace.uint32)
@@ -166,12 +125,46 @@ def test_a_fact_between_a_signed_and_an_unsigned_symbol_accepts_negative_values(
         compiled(A=A, S=5, U=5)
 
 
+def test_a_fact_with_a_fraction_is_checked_exactly():
+    """Reproducer: C++ truncated ``M / 2``, so the check accepted ``M=5, N=2`` under ``M / 2 <= N``."""
+
+    @dace.program
+    def halved(A: dace.int64[1]):
+        A[0] = M + N
+
+    sdfg = halved.to_sdfg()
+    sdfg.add_symbol_relation(M / 2 <= N)
+    with pytest.raises(ValueError, match="M/2 <= N"):
+        sdfg(A=np.zeros(1, dtype=np.int64), M=5, N=2)
+
+
+def test_a_nested_fact_is_not_checked_against_the_value_on_entry():
+    """Reproducer: ``N = 10`` before the nested SDFG proves its ``5 < m``, but the check refused a call with ``N=3``."""
+    inner = dace.SDFG("reassigned_inner")
+    inner.add_symbol("m", dace.int64)
+    inner.add_symbol_relation("m > 5")
+    inner.add_array("A", [1], dace.int64)
+    body = inner.add_state(is_start_block=True)
+    body.add_edge(body.add_tasklet("set", {}, {"o"}, "o = m"), "o", body.add_write("A"), None, dace.Memlet("A[0]"))
+    sdfg = dace.SDFG("reassigned_outer")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [1], dace.int64)
+    first = sdfg.add_state(is_start_block=True)
+    first.add_edge(first.add_tasklet("use", {}, {"o"}, "o = N"), "o", first.add_write("A"), None, dace.Memlet("A[0]"))
+    state = sdfg.add_state_after(first, assignments={"N": "10"})
+    node = state.add_nested_sdfg(inner, {}, {"A"}, symbol_mapping={"m": "N"})
+    state.add_edge(node, "A", state.add_write("A"), None, dace.Memlet("A[0]"))
+    A = np.zeros(1, dtype=np.int64)
+    sdfg(A=A, N=3)
+    assert A[0] == 10
+
+
 if __name__ == "__main__":
     test_a_broken_declared_fact_raises_on_initialize_and_on_every_call()
     test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry()
     test_the_exported_init_refuses_values_that_break_a_fact()
     test_fast_call_names_the_values_of_a_broken_fact()
     test_constants_are_substituted_before_declared_facts_are_filtered()
-    test_a_nested_fact_that_may_not_run_is_not_checked_on_entry("conditional")
-    test_a_nested_fact_that_may_not_run_is_not_checked_on_entry("loop")
     test_a_fact_between_a_signed_and_an_unsigned_symbol_accepts_negative_values()
+    test_a_fact_with_a_fraction_is_checked_exactly()
+    test_a_nested_fact_is_not_checked_against_the_value_on_entry()

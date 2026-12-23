@@ -4,12 +4,11 @@
 import networkx as nx
 
 from dace import data as dt
-from dace import sdfg, subsets
+from dace import sdfg, subsets, symbolic
 from dace.config import Config
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import SDFGState, SymbolResolver
-from dace.symbolic import Truth
 from dace.transformation import transformation
 
 
@@ -139,15 +138,15 @@ class StateFusion(transformation.MultiStateTransformation):
             edges_b = [e for n in group_b for e in graph_b.in_edges(n)]
             subset_b = dst_subset
 
-        # Simple all-pairs check, under the facts of the first state
         facts = SymbolResolver().facts_at(graph_a)
+        # Simple all-pairs check
         for ea in edges_a:
             for eb in edges_b:
                 sa, sb = subset_a(ea, graph_a), subset_b(eb, graph_b)
                 # ``intersects`` does not decide a SubsetUnion: indeterminate
                 if isinstance(sa, subsets.SubsetUnion) or isinstance(sb, subsets.SubsetUnion):
                     return True
-                if subsets.intersects(sa, sb, facts) is not Truth.FALSE:
+                if subsets.intersects(sa, sb, facts) is not symbolic.Truth.FALSE:
                     return True
         return False
 

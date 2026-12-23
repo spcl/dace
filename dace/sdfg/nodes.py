@@ -1060,7 +1060,9 @@ class ExitNode(Node):
 # ------------------------------------------------------------------------------
 
 
-def dynamic_input_type(entry: "EntryNode", sdfg, edge) -> dtypes.typeclass:
+def dynamic_input_type(
+    entry: "EntryNode", sdfg: "dace.sdfg.SDFG", edge: MultiConnectorEdge[mm.Memlet]
+) -> dtypes.typeclass:
     """The declared, connector, or source-data type of a dynamic scope input."""
     declared = sdfg.symbol_repo.declared(entry).types.get(edge.dst_conn)
     if declared is not None:

@@ -3,7 +3,7 @@
 
 import enum
 import functools
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import NamedTuple, TypeVar, cast
 
 import sympy
@@ -37,7 +37,7 @@ class Relation(NamedTuple):
     lhs: sympy.Expr
     rhs: sympy.Expr
 
-    def replaced(self, mapping) -> "Relation":
+    def replaced(self, mapping: Mapping[str, sympy.Expr]) -> "Relation":
         """This relation with the symbols of both sides replaced, as ``symbolic.replace_symbols`` does."""
         return Relation(
             self.kind, symbolic.replace_symbols(self.lhs, mapping), symbolic.replace_symbols(self.rhs, mapping)
@@ -74,12 +74,10 @@ def predicate_relation(predicate: Predicate, expr: sympy.Expr) -> Relation:
 def comparison_relation(condition: sympy.Basic) -> Relation | None:
     """The relation a comparison (``<``, ``<=``, ``>``, ``>=``, ``==``, ``!=``) states, or None for any other
     expression."""
-    if isinstance(condition, (sympy.StrictLessThan, sympy.LessThan)):
-        kind = RelationKind.LT if isinstance(condition, sympy.StrictLessThan) else RelationKind.LE
-        return Relation(kind, cast(sympy.Expr, condition.lhs), cast(sympy.Expr, condition.rhs))
-    if isinstance(condition, (sympy.StrictGreaterThan, sympy.GreaterThan)):
-        kind = RelationKind.LT if isinstance(condition, sympy.StrictGreaterThan) else RelationKind.LE
-        return Relation(kind, cast(sympy.Expr, condition.rhs), cast(sympy.Expr, condition.lhs))
+    if isinstance(condition, (sympy.StrictLessThan, sympy.StrictGreaterThan)):
+        return Relation(RelationKind.LT, condition.lts, condition.gts)
+    if isinstance(condition, (sympy.LessThan, sympy.GreaterThan)):
+        return Relation(RelationKind.LE, condition.lts, condition.gts)
     if isinstance(condition, (sympy.Equality, sympy.Unequality)):
         kind = RelationKind.EQ if isinstance(condition, sympy.Equality) else RelationKind.NE
         return Relation(kind, cast(sympy.Expr, condition.lhs), cast(sympy.Expr, condition.rhs))
@@ -137,8 +135,7 @@ class Facts:
         check: bool = True,
         fallback: Iterable[Relation] | None = None,
     ) -> None:
-        """:param check: Solve now and reject contradictions; otherwise solve on the first proof.
-        :param fallback: Relations to use instead if ``relations`` contradict with lazy checking."""
+        """Solves now and rejects contradictions if ``check``, else on the first proof, falling back to ``fallback``."""
         self.relations = tuple(sorted(dict.fromkeys(relations), key=relation_order))
         self.integers = integers
         self.fallback = None if fallback is None else tuple(sorted(dict.fromkeys(fallback), key=relation_order))
@@ -258,8 +255,7 @@ def cached_proof(function: Callable[[sympy.Expr, Facts], Result]) -> Callable[[s
         names = {str(free) for free in sympy.sympify(expr).free_symbols}
         return cached(expr, facts.about(names))
 
-    setattr(normalized, "cache_info", cached.cache_info)
-    setattr(normalized, "cache_clear", cached.cache_clear)
+    normalized.cache_info, normalized.cache_clear = cached.cache_info, cached.cache_clear
     return normalized
 
 
@@ -417,8 +413,7 @@ class DivisionKind(enum.Enum):
 
     @property
     def exact(self) -> bool:
-        """Whether the bounds hold for every argument, not only for a nonnegative numerator over a positive
-        denominator."""
+        """Whether the bounds hold for every argument."""
         return self in (DivisionKind.REAL_FLOOR, DivisionKind.REAL_CEIL)
 
 
@@ -434,8 +429,7 @@ class Division(NamedTuple):
     integral: bool = True
 
     def bounds(self, lower: bool) -> tuple[sympy.Expr, ...]:
-        """The lower (or upper) bounds of the quotient (or remainder), for a nonnegative numerator over a positive
-        denominator."""
+        """The lower (or upper) bounds of the value."""
         x, y = self.numerator, self.denominator
         if self.kind is DivisionKind.FLOOR:
             if not self.integral:
@@ -449,7 +443,7 @@ class Division(NamedTuple):
             return (x - 1,) if lower else (x,)
         if self.kind is DivisionKind.REAL_CEIL:
             return (x,) if lower else (x + 1,)
-        return (sympy.Integer(0),) if lower else (y - 1, x)
+        return (sympy.Integer(0),) if lower else (y - 1 if self.integral else y, x)
 
 
 def division_types() -> tuple[type, ...]:

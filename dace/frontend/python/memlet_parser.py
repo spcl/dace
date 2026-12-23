@@ -5,12 +5,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from dace import data, dtypes, subsets
+from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import rname
 from dace.frontend.python.common import DaceSyntaxError
 from dace.memlet import Memlet
-from dace.symbolic import Facts, Relation, RelationKind, SymbolicType, holds, issymbolic, pystr_to_symbolic
+from dace.symbolic import SymbolicType, pystr_to_symbolic
 
 MemletType = ast.Call | ast.Attribute | ast.Subscript | ast.Name
 
@@ -83,9 +83,11 @@ def _parse_dim_atom(das, atom):
     return result
 
 
-def counts_from_the_end(index: Any, facts: Callable[[], Facts]) -> bool:
+def counts_from_the_end(index: Any, facts: Callable[[], symbolic.Facts]) -> bool:
     """Whether a subscript is negative under the facts."""
-    return (index < 0) == True or (issymbolic(index) and holds(Relation(RelationKind.LT, index, 0), facts()))
+    return (index < 0) == True or (
+        symbolic.issymbolic(index) and symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, index, 0), facts())
+    )
 
 
 def _fill_missing_slices(das, ast_ndslice, array, indices, facts):
@@ -229,7 +231,7 @@ def parse_memlet_subset(
     node: ast.Name | ast.Subscript,
     das: dict[str, Any],
     parsed_slice: Any = None,
-    facts: Callable[[], Facts] = Facts.none,
+    facts: Callable[[], symbolic.Facts] = symbolic.Facts.none,
 ) -> tuple[subsets.Range, list[int], dict[int, str], list[int]]:
     """
     Parses an AST subset and returns access range, as well as new dimensions to

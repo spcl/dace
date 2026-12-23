@@ -17,7 +17,7 @@ from typing import Any
 
 import sympy
 
-from dace import SDFG, data, subsets, symbolic, symbolic_facts
+from dace import SDFG, data, subsets, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
@@ -39,7 +39,7 @@ def relaxed_exponent(exp: sympy.Expr, facts: symbolic.Facts) -> sympy.Expr | Non
         else:
             return None  # genuinely fractional (0.5 -> sqrt)
         return sympy.Integer(value) if value >= 0 else None  # negative: a reciprocal
-    integer = symbolic_facts.with_integers(exp, facts.integers).is_integer
+    integer = symbolic.with_integers(exp, facts.integers).is_integer
     return exp if integer and symbolic.provably_nonnegative(exp, facts) else None
 
 
@@ -70,7 +70,7 @@ class PowerRelaxer:
             lambda node: (
                 isinstance(node, (sympy.ceiling, sympy.floor))
                 and node.args[0].has(ipow)
-                and symbolic_facts.with_integers(node.args[0], facts.integers).is_integer is True
+                and symbolic.with_integers(node.args[0], facts.integers).is_integer is True
             ),
             lambda node: node.args[0],
         )

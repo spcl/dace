@@ -124,23 +124,19 @@ class LiftTrivialIf(ppl.Pass):
             return True
         return cfb is not None and self.facts_verdict(code, cfb) is symbolic.Truth.FALSE
 
-    @classmethod
-    def facts_verdict(cls, code: CodeBlock, cfb: ConditionalBlock) -> symbolic.Truth:
-        """Whether a comparison guard (or its negation) holds under the facts at ``cfb``."""
+    @staticmethod
+    def facts_verdict(code: CodeBlock, cfb: ConditionalBlock) -> symbolic.Truth:
+        """Whether a comparison guard holds under the facts at ``cfb``."""
         if code is None or code.language != dace.dtypes.Language.Python:
             return symbolic.Truth.UNKNOWN
         try:
             condition = symbolic.pystr_to_symbolic(code.as_string)
         except Exception:
             return symbolic.Truth.UNKNOWN
-        negated = isinstance(condition, sympy.Not)
-        relation = symbolic.comparison_relation(condition.args[0] if negated else condition)
+        relation = symbolic.comparison_relation(condition)
         if relation is None:
             return symbolic.Truth.UNKNOWN
-        truth = symbolic.ask(relation, SymbolResolver().facts_at(cfb))
-        if negated and truth is not symbolic.Truth.UNKNOWN:
-            return symbolic.Truth.FALSE if truth is symbolic.Truth.TRUE else symbolic.Truth.TRUE
-        return truth
+        return symbolic.ask(relation, SymbolResolver().facts_at(cfb))
 
     @staticmethod
     def _is_conjunction(expr) -> bool:
