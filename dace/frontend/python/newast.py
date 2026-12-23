@@ -6778,7 +6778,7 @@ class ProgramVisitor(ExtNodeVisitor):
 
         pairs = [(proved(s), proved(o)) for s, o in zip(sizes, others)]
         # Deriving facts walks the SDFG built so far, once per assignment
-        facts = self.proof_facts() if any(extents_need_facts([s], [o]) for s, o in pairs) else None
+        facts = self.proof_facts() if any(extents_need_facts([s], [o], self.sdfg) for s, o in pairs) else None
         return [(s, o) for (s, o), pair in zip(zip(sizes, others), pairs) if inequal_symbols(*pair, facts)]
 
     def proof_facts(self) -> symbolic.Facts:
