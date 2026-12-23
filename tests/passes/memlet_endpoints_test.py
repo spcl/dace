@@ -10,13 +10,13 @@ import pytest
 from ordered_set import OrderedSet
 
 import dace
-from dace import Memlet
+from dace import Memlet, subsets
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow.map_for_loop import _map_body_has_data_dependent_wcr
 from dace.transformation.passes.analysis import recurrence
 from dace.transformation.passes.canonicalize import dead_stores
-from dace.transformation.passes.canonicalize.idiom_recognition import lift_scans, loop_to_scan
+from dace.transformation.passes.canonicalize.idiom_recognition import lift_contractions, lift_scans, loop_to_scan
 from dace.transformation.passes.canonicalize.induction_variable_substitution import ClosedFormSubstitution
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
 from dace.transformation.passes.loop_to_reduce import LoopToReduce
@@ -25,6 +25,7 @@ from dace.transformation.passes.parallelization_prep import LoopPeelingPass
 from dace.transformation.passes.vectorization.widen_accesses import WidenAccesses
 
 NAMES = ("source", "destination")
+
 
 def copy(state: SDFGState, src, dst, src_subset: str, dst_subset: str, names: str, wcr=None):
     """``src[src_subset] -> dst[dst_subset]``, the memlet named after ``names``."""
@@ -369,6 +370,19 @@ def test_carriers_stored_through_a_staged_copy_are_sliced(names):
     slices = lift_scans.carrier_slices(loop, sdfg)
 
     assert slices is not None and [name for name, _ in slices] == ["p", "q"]
+
+
+@pytest.mark.parametrize("names", NAMES)
+def test_contraction_sees_the_other_read_behind_a_copy(names):
+    """``tmp = y`` reads the output, whichever end the copy names."""
+    sdfg = SDFG("other_read")
+    sdfg.add_array("y", [4], dace.float64)
+    sdfg.add_transient("tmp", [4], dace.float64)
+    state = sdfg.add_state()
+    copy(state, state.add_read("y"), state.add_write("tmp"), "0:4", "0:4", names)
+    output = state.add_write("y")
+
+    assert lift_contractions.touched_elsewhere(sdfg, state, output, subsets.Range([(0, 3, 1)]))
 
 
 if __name__ == "__main__":
