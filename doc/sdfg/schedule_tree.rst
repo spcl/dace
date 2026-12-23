@@ -58,6 +58,9 @@ In a schedule tree:
 * Nested SDFGs are flattened: data containers from nested SDFGs are dealiased into a
   unified, top-level descriptor repository, so a single naming system applies throughout
   the tree.
+* Transients that belong to one iteration of a dataflow scope are created by an ``AllocNode`` in that
+  scope (``tmp = alloc float64[N]``), so that every iteration has its own instance. Transients without
+  such a node are created once, when the program starts, and are shared by all iterations.
 * Each node provides ``input_memlets()`` / ``output_memlets()``, which return the set of
   read/write memlets of the node, optionally with memlet propagation across loops and
   maps.
