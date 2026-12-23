@@ -17,12 +17,13 @@ from dace.transformation.passes.canonicalize.value_forwarding import reachable_n
 # Duplicate values: two single-assignment transient scalars one state computes alike
 
 
-def access_counts(sdfg: SDFG) -> dict[str, int]:
-    """How many access nodes each container of ``sdfg`` has."""
+def write_counts(sdfg: SDFG) -> dict[str, int]:
+    """How many access nodes of each container of ``sdfg`` are written."""
     counts: dict[str, int] = {}
     for state in sdfg.states():
         for node in state.data_nodes():
-            counts[node.data] = counts.get(node.data, 0) + 1
+            if state.in_degree(node) > 0:
+                counts[node.data] = counts.get(node.data, 0) + 1
     return counts
 
 
@@ -67,10 +68,75 @@ def redirect_readers(state: SDFGState, old: nodes.AccessNode, new: nodes.AccessN
         state.remove_edge(edge)
 
 
-def merge_duplicate_values(sdfg: SDFG, state: SDFGState, counts: dict[str, int]) -> dict[str, str]:
+def names_read_by_control_flow(sdfg: SDFG) -> set[str]:
+    """The names the interstate edges and region conditions of ``sdfg`` read."""
+    names: set[str] = set()
+    for edge in sdfg.all_interstate_edges():
+        names |= edge.data.free_symbols
+    for region in sdfg.all_control_flow_regions():
+        names |= region.used_symbols(all_symbols=True, with_contents=False)
+    return names
+
+
+def read_only_after_a_store(sdfg: SDFG, name: str) -> bool:
+    """Whether every read of ``name`` takes the value a tasklet stores, always, into the node it reads."""
+    for state in sdfg.states():
+        for node in state.data_nodes():
+            if node.data != name or all(e.data.is_empty() for e in state.out_edges(node)):
+                continue
+            stores = [e for e in state.in_edges(node) if not e.data.is_empty()]
+            if len(stores) != 1 or not isinstance(stores[0].src, nodes.Tasklet):
+                return False
+            if stores[0].data.dynamic or stores[0].data.wcr is not None:
+                return False
+    return True
+
+
+def drop_unread_constants(sdfg: SDFG, writes: dict[str, int]) -> int:
+    """Remove the constants stored into a transient scalar that no read can see; returns how many."""
+    control = names_read_by_control_flow(sdfg)
+    scalars = {
+        name
+        for name, count in writes.items()
+        if count > 1 and name not in control and sdfg.arrays[name].transient and sdfg.arrays[name].total_size == 1
+    }
+    scalars = {name for name in sorted(scalars) if read_only_after_a_store(sdfg, name)}
+    dropped = 0
+    for state in sdfg.states():
+        for node in list(state.data_nodes()):
+            if node.data not in scalars or state.in_degree(node) != 1:
+                continue
+            if any(not e.data.is_empty() for e in state.out_edges(node)):
+                continue
+            tasklet = state.in_edges(node)[0].src
+            if not isinstance(tasklet, nodes.Tasklet) or state.out_degree(tasklet) != 1:
+                continue
+            if tasklet.has_side_effects(sdfg) or any(not e.data.is_empty() for e in state.in_edges(tasklet)):
+                continue
+            # What ran before the constant still runs before what followed it
+            for before in state.in_edges(tasklet):
+                for after in state.out_edges(node):
+                    state.add_nedge(before.src, after.dst, Memlet())
+            state.remove_node(tasklet)
+            state.remove_node(node)
+            writes[node.data] -= 1
+            dropped += 1
+    return dropped
+
+
+def reads_follow_write(state: SDFGState, written: nodes.AccessNode) -> bool:
+    """Whether every other access node of ``written``'s container in ``state`` runs after it: none reads an older value."""
+    return all(
+        graphlib.has_path(state.nx, written, node)
+        for node in state.data_nodes()
+        if node.data == written.data and node is not written
+    )
+
+
+def merge_duplicate_values(sdfg: SDFG, state: SDFGState, writes: dict[str, int]) -> dict[str, str]:
     """Merge the duplicate scalar computations of ``state``; returns the kept container of each one that went.
 
-    Conditions and interstate edges may still name a merged container: the caller renames those.
+    Other states, conditions and interstate edges may still name a merged container: the caller renames those.
     """
     written = {n.data for n in state.data_nodes() if state.in_degree(n) > 0}
     scope = state.scope_dict()
@@ -78,7 +144,7 @@ def merge_duplicate_values(sdfg: SDFG, state: SDFGState, counts: dict[str, int])
     merged: dict[str, str] = {}
     for tasklet in [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]:
         result = scalar_result(state, tasklet)
-        if result is None or counts.get(result.data, 0) != 1:
+        if result is None or writes.get(result.data, 0) != 1:
             continue
         key = computation_key(state, tasklet, written - {result.data})
         if key is None:
@@ -88,6 +154,9 @@ def merge_duplicate_values(sdfg: SDFG, state: SDFGState, counts: dict[str, int])
             first[key] = (tasklet, result)
             continue
         kept_tasklet, kept = first[key]
+        # A read ahead of either write sees the older value, which the other container need not hold by then
+        if not (reads_follow_write(state, kept) and reads_follow_write(state, result)):
+            continue
         # The kept value must be ready no later than the merged one was: its ordering predecessors join the kept one
         extra = {e.src for e in state.in_edges(tasklet) if e.data.is_empty()} - {
             e.src for e in state.in_edges(kept_tasklet) if e.data.is_empty()
@@ -249,12 +318,14 @@ class EliminateCommonSubexpressions(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         merged = 0
         for sd in sdfg.all_sdfgs_recursive():
-            counts = access_counts(sd) if self.values else {}
+            writes = write_counts(sd) if self.values else {}
             renames: dict[str, str] = {}
+            if self.values:
+                merged += drop_unread_constants(sd, writes)
             for state in sd.states():
                 # Cheapest test first: a value merge needs two tasklets
                 if self.values and sum(isinstance(n, nodes.Tasklet) for n in state.nodes()) >= 2:
-                    renames.update(merge_duplicate_values(sd, state, counts))
+                    renames.update(merge_duplicate_values(sd, state, writes))
                 if self.reads:
                     merged += merge_duplicate_reads(sd, state)
             if renames:

@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Unit test for :class:`EliminateCommonSubexpressions` (values): two scalars computed alike from one unwritten input are one."""
+"""Unit test for :class:`EliminateCommonSubexpressions` (values): two scalars computed alike from the same values are one."""
 
 import numpy as np
 import pytest
@@ -82,8 +82,8 @@ def test_guards_computed_twice_keep_a_block_scratch_private() -> None:
         body.add_state(f"copy_{guard}", is_start_block=True).add_mapped_tasklet(
             f"copy_{guard}",
             {"j": "0:N"},
-            {"x": dace.Memlet(source)},
-            "y = x",
+            {"x": dace.Memlet(source), "g": dace.Memlet(f"{guard}[0]")},
+            "y = x if g else 0",
             {"y": dace.Memlet(target)},
             external_edges=True,
         )
@@ -146,8 +146,114 @@ def test_scalars_of_two_values_stay_apart(rewritten: str) -> None:
     np.testing.assert_array_equal(hits, [1.0, 0.0])
 
 
+def scalar_from(state: dace.SDFGState, source: nodes.AccessNode, code: str, target: nodes.AccessNode) -> None:
+    """``target = code(source)`` in ``state``."""
+    tasklet = state.add_tasklet(f"set_{target.data}", {"inp"}, {"out"}, code)
+    state.add_edge(source, None, tasklet, "inp", dace.Memlet(f"{source.data}[0]"))
+    state.add_edge(tasklet, "out", target, None, dace.Memlet(f"{target.data}[0]"))
+
+
+def test_a_read_of_the_older_value_keeps_both_scalars() -> None:
+    """A scalar read ahead of its write holds the last iteration's value, which its twin already replaced."""
+    sdfg = dace.SDFG("older_value")
+    sdfg.add_array("a", [3], dace.float64)
+    sdfg.add_array("seen", [3], dace.bool_)
+    for name in ("first", "second"):
+        sdfg.add_scalar(name, dace.bool_, transient=True)
+    loop = LoopRegion("steps", "k < 3", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("step", is_start_block=True)
+    value = state.add_access("a")
+    load = state.add_tasklet("first_of_k", {"inp"}, {"out"}, "out = inp > 0")
+    first = state.add_access("first")
+    state.add_edge(value, None, load, "inp", dace.Memlet("a[0]"))
+    state.add_edge(load, "out", first, None, dace.Memlet("first[0]"))
+    older = state.add_access("second")
+    keep = state.add_tasklet("keep", {"inp"}, {"out"}, "out = inp")
+    state.add_edge(older, None, keep, "inp", dace.Memlet("second[0]"))
+    state.add_edge(keep, "out", state.add_write("seen"), None, dace.Memlet("seen[k]"))
+    second = state.add_access("second")
+    again = state.add_tasklet("second_of_k", {"inp"}, {"out"}, "out = inp > 0")
+    state.add_edge(value, None, again, "inp", dace.Memlet("a[0]"))
+    state.add_edge(again, "out", second, None, dace.Memlet("second[0]"))
+    state.add_nedge(keep, second, dace.Memlet())
+
+    assert EliminateCommonSubexpressions(reads=False).apply_pass(sdfg, {}) is None
+    sdfg.validate()
+    assert {"first", "second"} <= sdfg.arrays.keys()
+
+
+def set_if_large(state: dace.SDFGState, source: nodes.AccessNode, target: nodes.AccessNode) -> nodes.NestedSDFG:
+    """``if source > 2: target = True`` as a nested SDFG, which keeps ``target`` on the other path."""
+    inner = dace.SDFG(f"set_{target.data}_if_large")
+    inner.add_array("inp", [1], dace.float64)
+    inner.add_scalar("out", dace.bool_)
+    block = ConditionalBlock("large")
+    inner.add_node(block, is_start_block=True)
+    body = ControlFlowRegion("set", sdfg=inner)
+    block.add_branch(CodeBlock("inp[0] > 2"), body)
+    store = body.add_state("store", is_start_block=True)
+    one = store.add_tasklet("one", {}, {"res"}, "res = True")
+    store.add_edge(one, "res", store.add_write("out"), None, dace.Memlet("out[0]"))
+    nested = state.add_nested_sdfg(inner, {"inp"}, {"out"})
+    state.add_edge(source, None, nested, "inp", dace.Memlet(f"{source.data}[0]"))
+    state.add_edge(nested, "out", target, None, dace.Memlet(f"{target.data}[0]"))
+    return nested
+
+
+@pytest.mark.parametrize("second_value", ["computed", "cleared_after_use", "read_between", "stored_on_one_path"])
+def test_a_constant_nothing_reads_leaves_one_value(second_value: str) -> None:
+    """A guard computed and also cleared holds one value for its readers, unless the cleared one can be seen."""
+    sdfg = dace.SDFG("cleared_guard")
+    sdfg.add_array("fall", [1], dace.float64)
+    sdfg.add_array("hits", [3], dace.float64)
+    state = sdfg.add_state()
+    source = state.add_read("fall")
+    for position, name in enumerate(("first", "second")):
+        sdfg.add_scalar(name, dace.bool_, transient=True)
+        clear = state.add_tasklet(f"clear_{name}", {}, {"out"}, "out = False")
+        cleared = state.add_access(name)
+        state.add_edge(clear, "out", cleared, None, dace.Memlet(f"{name}[0]"))
+        computed = state.add_access(name)
+        if second_value == "stored_on_one_path" and name == "second":
+            compute = set_if_large(state, source, computed)
+        else:
+            scalar_from(state, source, "out = inp > 0", computed)
+            compute = state.in_edges(computed)[0].src
+        show = state.add_tasklet(f"show_{name}", {"inp"}, {"out"}, "out = inp")
+        state.add_edge(computed, None, show, "inp", dace.Memlet(f"{name}[0]"))
+        state.add_edge(show, "out", state.add_write("hits"), None, dace.Memlet(f"hits[{position}]"))
+        if second_value == "cleared_after_use":
+            state.add_nedge(show, clear, dace.Memlet())
+        elif second_value == "read_between" and name == "second":
+            early = state.add_tasklet("early", {"inp"}, {"out"}, "out = inp")
+            state.add_edge(cleared, None, early, "inp", dace.Memlet(f"{name}[0]"))
+            state.add_edge(early, "out", state.add_write("hits"), None, dace.Memlet("hits[2]"))
+            state.add_nedge(early, compute, dace.Memlet())
+        else:
+            state.add_nedge(cleared, compute, dace.Memlet())
+
+    EliminateCommonSubexpressions(reads=False).apply_pass(sdfg, {})
+    sdfg.validate()
+    assert ("second" in sdfg.arrays) == (second_value in ("read_between", "stored_on_one_path"))
+    hits = np.full(3, -1.0)
+    sdfg(fall=np.ones(1), hits=hits)
+    second, early = {
+        "computed": (1.0, -1.0),
+        "cleared_after_use": (1.0, -1.0),
+        "read_between": (1.0, 0.0),
+        "stored_on_one_path": (0.0, -1.0),
+    }[second_value]
+    np.testing.assert_array_equal(hits, [1.0, second, early])
+
+
 if __name__ == "__main__":
     test_duplicate_invariant_scalars_merge()
     test_guards_computed_twice_keep_a_block_scratch_private()
     test_scalars_of_two_values_stay_apart("scalar")
     test_scalars_of_two_values_stay_apart("input")
+    test_a_read_of_the_older_value_keeps_both_scalars()
+    test_a_constant_nothing_reads_leaves_one_value("computed")
+    test_a_constant_nothing_reads_leaves_one_value("cleared_after_use")
+    test_a_constant_nothing_reads_leaves_one_value("read_between")
+    test_a_constant_nothing_reads_leaves_one_value("stored_on_one_path")
