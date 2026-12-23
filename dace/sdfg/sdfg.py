@@ -1116,7 +1116,7 @@ class SDFG(ControlFlowRegion):
         :return: The declared symbol name.
         :raise FileExistsError: If the name is used by a data descriptor.
         :raise ValueError: If ``stype`` or ``predicates`` disagree with the declaration of a symbol object.
-        :raise InconsistentAssumptionsError: If the symbol exists with another type or other predicates, or the
+        :raise InconsistentPremisesError: If the symbol exists with another type or other predicates, or the
                                              predicates contradict the SDFG's facts.
         """
         dtype = stype if stype is None or isinstance(stype, dtypes.typeclass) else dtypes.dtype_to_typeclass(stype)
@@ -1148,11 +1148,11 @@ class SDFG(ControlFlowRegion):
         """
         self._symbol_repo.set_type(name, dtype)
 
-    def set_symbol_assumptions(self, name: str, predicates: frozenset[symbolic.Predicate]) -> None:
-        """Replaces the sign predicates assumed for a declared symbol.
+    def set_symbol_predicates(self, name: str, predicates: frozenset[symbolic.Predicate]) -> None:
+        """Replaces the sign predicates of a declared symbol.
 
         :raise KeyError: If the symbol is not declared.
-        :raise InconsistentAssumptionsError: If the predicates contradict the SDFG's facts.
+        :raise InconsistentPremisesError: If the predicates contradict the SDFG's facts.
         """
         self._symbol_repo.set_predicates(name, predicates)
 
@@ -1165,7 +1165,7 @@ class SDFG(ControlFlowRegion):
         :param relation: A comparison of two symbolic expressions, its text, or a ``Relation``.
         :raise ValueError: If ``relation`` is not a comparison.
         :raise KeyError: If the relation names an undeclared symbol.
-        :raise InconsistentAssumptionsError: If the relation contradicts the SDFG's facts.
+        :raise InconsistentPremisesError: If the relation contradicts the SDFG's facts.
         """
         self._symbol_repo.add_relation(symbolic.as_relation(relation))
 
@@ -1206,7 +1206,7 @@ class SDFG(ControlFlowRegion):
     @property
     def symbols(self) -> Mapping[str, dtypes.typeclass]:
         """Read-only view of the symbol types. Change symbols with ``add_symbol``, ``remove_symbol``,
-        ``set_symbol_type``, ``set_symbol_assumptions`` and ``add_symbol_relation``."""
+        ``set_symbol_type``, ``set_symbol_predicates`` and ``add_symbol_relation``."""
         return types.MappingProxyType(self._symbol_repo.params.types)
 
     def remove_symbol(self, name):

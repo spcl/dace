@@ -75,7 +75,7 @@ def writes_disjoint_elements(
             [*facts.known(), *(relation.replaced(later) for relation in known), *ordered],
             facts.integers | {str(later[name]) for name in names & facts.integers},
         )
-    except symbolic.InconsistentAssumptionsError:
+    except symbolic.InconsistentPremisesError:
         return True  # The loop has no second iteration
     for rb, re, _ in subset.ndrange():
         begin, end = symbolic.pystr_to_symbolic(rb), symbolic.pystr_to_symbolic(re)

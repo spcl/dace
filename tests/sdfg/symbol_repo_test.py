@@ -194,7 +194,7 @@ def test_shape_symbols_take_predicates_only_from_explicit_declarations():
         relation(symbolic.RelationKind.LE, "0", "N"),
         relation(symbolic.RelationKind.LT, "0", "N"),
     }
-    with pytest.raises(symbolic.InconsistentAssumptionsError, match="POSITIVE"):
+    with pytest.raises(symbolic.InconsistentPremisesError, match="POSITIVE"):
         sdfg.add_symbol("N", dace.int32, predicates=frozenset({symbolic.Predicate.NEGATIVE}))
 
     plain = dace.SDFG("shape_declared_plain")

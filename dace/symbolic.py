@@ -26,7 +26,7 @@ from dace import dtypes
 # Re-exports the facts API (``symbolic.ask``, ``symbolic.Facts``, ...)
 from dace.symbolic_facts import (  # noqa: F401
     Facts,
-    InconsistentAssumptionsError,
+    InconsistentPremisesError,
     Predicate,
     Relation,
     RelationKind,

@@ -35,11 +35,11 @@ def test_identical_readd_is_a_no_op():
 @pytest.mark.parametrize("name, dtype, predicates", [("N", dace.int64, NONNEGATIVE), ("K", dace.int32, frozenset())])
 def test_readd_with_other_type_or_predicates_raises(name, dtype, predicates):
     sdfg = symbols_sdfg("readd")
-    with pytest.raises(symbolic.InconsistentAssumptionsError, match=f"Inconsistent facts about {name}"):
+    with pytest.raises(symbolic.InconsistentPremisesError, match=f"Inconsistent facts about {name}"):
         sdfg.add_symbol(name, dtype, predicates=predicates)
 
 
-def test_add_symbol_takes_dtype_and_declared_assumptions_of_a_symbol():
+def test_add_symbol_takes_dtype_and_predicates_of_a_symbol():
     by_symbol = dace.SDFG("add_by_symbol")
     by_symbol.add_symbol(dace.symbol("Px", dtype=dace.int32, positive=True))
     by_name = dace.SDFG("add_by_name")
@@ -69,7 +69,7 @@ def test_symbol_and_descriptor_names_collide():
 
 def test_contradicting_add_leaves_sdfg_unchanged():
     sdfg = symbols_sdfg("contradicting_add")
-    with pytest.raises(symbolic.InconsistentAssumptionsError):
+    with pytest.raises(symbolic.InconsistentPremisesError):
         sdfg.add_symbol(
             "M", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE, symbolic.Predicate.NEGATIVE})
         )
@@ -85,22 +85,22 @@ def test_symbol_predicates_check_existing_scope_relations():
     repo = sdfg.symbol_repo
     repo.add_relation(less_than("0", "i"), at=loop)
     negative = frozenset({symbolic.Predicate.NEGATIVE})
-    with pytest.raises(symbolic.InconsistentAssumptionsError):
+    with pytest.raises(symbolic.InconsistentPremisesError):
         repo.add("i", dace.int32, predicates=negative, at=loop)
     assert "i" not in repo.scopes[loop].types
 
     repo.add("i", dace.int32, at=loop)
-    with pytest.raises(symbolic.InconsistentAssumptionsError):
+    with pytest.raises(symbolic.InconsistentPremisesError):
         repo.set_predicates("i", negative, at=loop)
     assert "i" not in repo.scopes[loop].predicates
 
 
-def test_set_symbol_assumptions():
-    sdfg = symbols_sdfg("set_assumptions")
+def test_set_symbol_predicates():
+    sdfg = symbols_sdfg("set_predicates")
     with pytest.raises(KeyError, match="not declared"):
-        sdfg.set_symbol_assumptions("M", POSITIVE)
-    sdfg.set_symbol_assumptions("K", NONNEGATIVE)
-    sdfg.set_symbol_assumptions("N", frozenset())
+        sdfg.set_symbol_predicates("M", POSITIVE)
+    sdfg.set_symbol_predicates("K", NONNEGATIVE)
+    sdfg.set_symbol_predicates("N", frozenset())
     assert sdfg.symbol_repo.params.predicates == {"K": NONNEGATIVE}
 
 
@@ -111,7 +111,7 @@ def test_add_symbol_relation():
     sdfg.add_symbol_relation(less_than("K", "N"))
     sdfg.add_symbol_relation(less_than("K", "N"))
     assert sdfg.symbol_repo.params.relations == [less_than("K", "N")]
-    with pytest.raises(symbolic.InconsistentAssumptionsError):
+    with pytest.raises(symbolic.InconsistentPremisesError):
         sdfg.add_symbol_relation(less_than("N", "K"))
     assert sdfg.symbol_repo.params.relations == [less_than("K", "N")]
 
@@ -446,12 +446,12 @@ if __name__ == "__main__":
     test_identical_readd_is_a_no_op()
     test_readd_with_other_type_or_predicates_raises("N", dace.int64, NONNEGATIVE)
     test_readd_with_other_type_or_predicates_raises("K", dace.int32, frozenset())
-    test_add_symbol_takes_dtype_and_declared_assumptions_of_a_symbol()
+    test_add_symbol_takes_dtype_and_predicates_of_a_symbol()
     test_add_symbol_refuses_a_symbol_whose_declaration_the_arguments_contradict()
     test_symbol_and_descriptor_names_collide()
     test_contradicting_add_leaves_sdfg_unchanged()
     test_symbol_predicates_check_existing_scope_relations()
-    test_set_symbol_assumptions()
+    test_set_symbol_predicates()
     test_add_symbol_relation()
     test_remove_symbol_drops_predicates_and_refuses_named_ones()
     test_rename_moves_predicates_and_rewrites_relations()

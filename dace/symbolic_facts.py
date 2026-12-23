@@ -50,7 +50,7 @@ class Truth(enum.Enum):
     UNKNOWN = enum.auto()
 
 
-class InconsistentAssumptionsError(ValueError):
+class InconsistentPremisesError(ValueError):
     """Raised when registered facts contradict each other."""
 
     def __init__(self, subject: str, facts: list[str]) -> None:
@@ -146,7 +146,7 @@ class Facts:
             try:
                 self.solution = solve(self.relations, self.integers)
                 self.fallback = None
-            except InconsistentAssumptionsError:
+            except InconsistentPremisesError:
                 if self.fallback is None:
                     raise
                 self.solution = solve(self.fallback, self.integers)
@@ -326,7 +326,7 @@ def solve(relations: tuple[Relation, ...], integers: frozenset[str]) -> Solution
         if relation.kind is RelationKind.NE
     )
     if any(difference.is_zero for difference in nonzero):
-        raise InconsistentAssumptionsError(
+        raise InconsistentPremisesError(
             "relations", [f"{lhs} != {rhs}" for kind, lhs, rhs in relations if kind is RelationKind.NE]
         )
     return substitution, slacks, residuals, nonzero
@@ -358,7 +358,7 @@ def eliminate(
             divisor, multiple = (rewritten(side, integers, substitution) for side in (relation.lhs, relation.rhs))
             if divisor.is_number and multiple.is_number:
                 if not (multiple.is_zero if divisor.is_zero else (multiple / divisor).is_integer):
-                    raise InconsistentAssumptionsError("relations", [f"{relation.lhs} DIVIDES {relation.rhs}"])
+                    raise InconsistentPremisesError("relations", [f"{relation.lhs} DIVIDES {relation.rhs}"])
                 continue
             quotient = sympy.Dummy("quotient", integer=True)
             difference = sympy.expand(multiple - divisor * quotient)
@@ -371,7 +371,7 @@ def eliminate(
             difference -= 1
             original -= 1
         if difference.is_negative or (kind is RelationKind.EQ and difference.is_nonzero):
-            raise InconsistentAssumptionsError("relations", [f"{relation.lhs} {relation.kind.name} {relation.rhs}"])
+            raise InconsistentPremisesError("relations", [f"{relation.lhs} {relation.kind.name} {relation.rhs}"])
         # Solves for a program symbol, else for a slack
         linear = elimination_targets(difference)
         if not linear:
@@ -572,7 +572,7 @@ def by_cases(expr: sympy.Expr, kind: RelationKind, extremum: sympy.Expr, facts: 
         ]
         try:
             case_facts = facts.with_relations(case)
-        except InconsistentAssumptionsError:
+        except InconsistentPremisesError:
             continue  # The argument is never the extremum
         truths.add(ask(Relation(kind, sympy.Integer(0), cast(sympy.Expr, expr.xreplace({extremum: arg}))), case_facts))
     return truths.pop() if len(truths) == 1 else Truth.UNKNOWN

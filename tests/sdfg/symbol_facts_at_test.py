@@ -110,17 +110,17 @@ def nested_with_positive_k(mapped: str) -> dace.SDFG:
     return outer
 
 
-def test_nested_sdfg_assumption_provable_from_the_mapping_is_valid():
+def test_nested_sdfg_premise_provable_from_the_mapping_is_valid():
     with pytest.warns(UserWarning, match="assumed_inner maps to unused symbol"):
         nested_with_positive_k("j + 1").validate()
 
 
-def test_nested_sdfg_assumption_unprovable_from_the_mapping_is_invalid():
+def test_nested_sdfg_premise_unprovable_from_the_mapping_is_invalid():
     with pytest.raises(dace.sdfg.InvalidSDFGError, match="not provable"):
         nested_with_positive_k("j").validate()
 
 
-def test_nested_assumption_from_assignment():
+def test_nested_premise_from_assignment():
     outer = dace.SDFG("assigned_mapping_outer")
     outer.add_symbol("N", dace.int64)
     first = outer.add_state("first", is_start_block=True)
@@ -375,9 +375,9 @@ if __name__ == "__main__":
     test_step_of_unknown_sign_gives_no_range()
     test_a_range_empty_by_the_facts_yields_facts_rather_than_a_contradiction()
     test_nested_sdfg_inherits_outer_ranges_through_its_symbol_mapping()
-    test_nested_sdfg_assumption_provable_from_the_mapping_is_valid()
-    test_nested_sdfg_assumption_unprovable_from_the_mapping_is_invalid()
-    test_nested_assumption_from_assignment()
+    test_nested_sdfg_premise_provable_from_the_mapping_is_valid()
+    test_nested_sdfg_premise_unprovable_from_the_mapping_is_invalid()
+    test_nested_premise_from_assignment()
     test_unsigned_symbol_is_nonnegative()
     test_inverted_loop_body_does_not_know_the_iterator_range()
     test_nothing_is_assumed_of_a_symbol_an_edge_reassigns()

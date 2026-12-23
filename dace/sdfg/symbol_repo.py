@@ -15,7 +15,7 @@ from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.validation import InvalidSDFGError
 from dace.symbolic_facts import (
     Facts,
-    InconsistentAssumptionsError,
+    InconsistentPremisesError,
     Predicate,
     Relation,
     RelationKind,
@@ -118,7 +118,7 @@ def integer_names(types: Mapping[str, dtypes.typeclass | None]) -> frozenset[str
 
 
 def scope_facts(scope: Scope) -> Facts:
-    """The facts a scope declares on its own; raises ``InconsistentAssumptionsError`` if they contradict."""
+    """The facts a scope declares on its own; raises ``InconsistentPremisesError`` if they contradict."""
     integers = integer_names(scope.types)
     for relation in scope.relations:
         if relation.kind is RelationKind.DIVIDES and not relation_names(relation) <= integers:
@@ -211,7 +211,7 @@ class SymbolRepo:
         """Declares a name in the scope of ``at``. Declaring it again with the same dtype and predicates does nothing.
 
         :raise ValueError: If ``at`` does not bind the name.
-        :raise InconsistentAssumptionsError: If the name is declared there with another dtype or other predicates,
+        :raise InconsistentPremisesError: If the name is declared there with another dtype or other predicates,
                                              or the predicates contradict the facts there.
         """
         if dtype.type is None:
@@ -230,7 +230,7 @@ class SymbolRepo:
             declared = (scope.types[name], scope.predicates.get(name, frozenset()))
             if declared != (dtype, predicates):
                 texts = [f"{t} {sorted(p.name for p in named)}" for t, named in (declared, (dtype, predicates))]
-                raise InconsistentAssumptionsError(name, [f"declared {texts[0]}", f"re-added as {texts[1]}"])
+                raise InconsistentPremisesError(name, [f"declared {texts[0]}", f"re-added as {texts[1]}"])
             return
         if predicates:
             if any(name in relation_names(relation) for relation in scope.relations):
@@ -354,7 +354,7 @@ class SymbolRepo:
                 raise InvalidSDFGError(f"Symbol facts name undeclared symbols {sorted(named - visible)}", sdfg, None)
         try:
             self.facts()
-        except InconsistentAssumptionsError as error:
+        except InconsistentPremisesError as error:
             raise InvalidSDFGError(str(error), sdfg, None) from error
 
     def to_json(self, sdfg: "SDFG") -> dict[str, Any]:
