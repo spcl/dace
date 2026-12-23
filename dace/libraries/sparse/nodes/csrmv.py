@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from ordered_set import OrderedSet
 
 import dace.library
@@ -17,6 +18,7 @@ from dace.libraries.sparse import environments, sparse_dialect
 from dace.libraries.sparse.block import csr_block_sdfg
 from dace.libraries.sparse.staging import CONNECTORS, needs_copy, require_contiguous, stage_on_device
 from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.helper import free_parameters
 from dace.symbolic import symstr
 from dace.transformation.transformation import ExpandTransformation
 
@@ -53,31 +55,34 @@ class ExpandCSRMVPure(ExpandTransformation):
         c_node = nstate.add_access("_c")
 
         shape_c = array_c.shape
+        i, j, *out = free_parameters(
+            ["i", "j", *(f"_o{d}" for d in range(len(shape_c)))], [*nsdfg.arrays.values(), node]
+        )
         if node.beta == 0.0:
             init_state = nsdfg.add_state_before(nstate, node.label + "_initstate")
             init_state.add_mapped_tasklet(
                 "csrmv_init",
-                {"_o%d" % i: f"0:{symstr(d)}" for i, d in enumerate(shape_c)},
+                {o: f"0:{symstr(d)}" for o, d in zip(out, shape_c)},
                 {},
                 "out = 0",
-                {"out": dace.Memlet.simple("_c", ",".join(["_o%d" % i for i in range(len(shape_c))]))},
+                {"out": dace.Memlet.simple("_c", ",".join(out))},
                 external_edges=True,
             )
         elif node.beta != 1.0:
             init_state = nsdfg.add_state_before(nstate, node.label + "_initstate")
             init_state.add_mapped_tasklet(
                 "csrmv_init",
-                {"_o%d" % i: f"0:{symstr(d)}" for i, d in enumerate(shape_c)},
-                {"_in": dace.Memlet.simple("_cin", ",".join(["_o%d" % i for i in range(len(shape_c))]))},
+                {o: f"0:{symstr(d)}" for o, d in zip(out, shape_c)},
+                {"_in": dace.Memlet.simple("_cin", ",".join(out))},
                 f"_out = {node.beta} * _in",
-                {"_out": dace.Memlet.simple("_c", ",".join(["_o%d" % i for i in range(len(shape_c))]))},
+                {"_out": dace.Memlet.simple("_c", ",".join(out))},
                 external_edges=True,
             )
 
         # Multiplication map
 
         # data -> outer map
-        outer_map_entry, outer_map_exit = nstate.add_map("spmv_1", dict(i="0:" + str(array_a_rows.shape[0] - 1)))
+        outer_map_entry, outer_map_exit = nstate.add_map("spmv_1", {i: f"0:{array_a_rows.shape[0] - 1}"})
 
         outer_map_entry.add_in_connector("IN__a_vals")
         outer_map_entry.add_in_connector("IN__a_cols")
@@ -95,15 +100,19 @@ class ExpandCSRMVPure(ExpandTransformation):
         outer_map_entry.add_out_connector("OUT__b")
 
         # outer map -> inner map
-        inner_map_entry, inner_map_exit = nstate.add_map("spmv_2", dict(j="__map_19_b0:__map_19_e1"))
+        inner_map_entry, inner_map_exit = nstate.add_map("spmv_2", {j: "__map_19_b0:__map_19_e1"})
 
         inner_map_entry.add_in_connector("__map_19_b0")
         inner_map_entry.add_in_connector("__map_19_e1")
         nstate.add_edge(
-            outer_map_entry, "OUT__a_rows", inner_map_entry, "__map_19_b0", mm.Memlet("_a_rows[i]", data="_a_rows")
+            outer_map_entry, "OUT__a_rows", inner_map_entry, "__map_19_b0", mm.Memlet(f"_a_rows[{i}]", data="_a_rows")
         )
         nstate.add_edge(
-            outer_map_entry, "OUT__a_rows", inner_map_entry, "__map_19_e1", mm.Memlet("_a_rows[i + 1]", data="_a_rows")
+            outer_map_entry,
+            "OUT__a_rows",
+            inner_map_entry,
+            "__map_19_e1",
+            mm.Memlet(f"_a_rows[{i} + 1]", data="_a_rows"),
         )
 
         inner_map_entry.add_in_connector("IN_tmp_a_vals")
@@ -140,7 +149,7 @@ class ExpandCSRMVPure(ExpandTransformation):
         )
 
         nstate.add_edge(
-            inner_map_entry, "OUT_tmp_a_cols", tasklet_ind, "index_a_cols_0", mm.Memlet.simple("_a_cols", "j")
+            inner_map_entry, "OUT_tmp_a_cols", tasklet_ind, "index_a_cols_0", mm.Memlet.simple("_a_cols", j)
         )
         nstate.add_edge(inner_map_entry, "OUT_tmp_b", tasklet_ind, "__ind_b", mm.Memlet.from_array("_b", array_b))
 
@@ -150,7 +159,7 @@ class ExpandCSRMVPure(ExpandTransformation):
         )
 
         nsdfg.add_scalar("_b_value", dtype=array_b.dtype, transient=True)
-        nstate.add_edge(inner_map_entry, "OUT_tmp_a_vals", tasklet_mult, "__a", mm.Memlet.simple("_a_vals", "j"))
+        nstate.add_edge(inner_map_entry, "OUT_tmp_a_vals", tasklet_mult, "__a", mm.Memlet.simple("_a_vals", j))
 
         # indirection -> spmv
         b_value = nstate.add_access("_b_value")
@@ -164,13 +173,13 @@ class ExpandCSRMVPure(ExpandTransformation):
             "__o",
             inner_map_exit,
             "IN__c_1",
-            mm.Memlet.simple("_c", subset_str="i", wcr_str="lambda x, y: (x + y)"),
+            mm.Memlet.simple("_c", subset_str=i, wcr_str="lambda x, y: (x + y)"),
         )
 
         # inner map -> outer map
         inner_map_exit.add_out_connector("OUT__c_1")
         outer_map_exit.add_in_connector("IN__c")
-        nstate.add_edge(inner_map_exit, "OUT__c_1", outer_map_exit, "IN__c", mm.Memlet("_c[i]", data="_c"))
+        nstate.add_edge(inner_map_exit, "OUT__c_1", outer_map_exit, "IN__c", mm.Memlet(f"_c[{i}]", data="_c"))
 
         # outer map -> data
         outer_map_exit.add_out_connector("OUT__c")

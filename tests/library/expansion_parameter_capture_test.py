@@ -12,7 +12,7 @@ import pytest
 import dace
 from dace.libraries.blas.nodes import Axpy, BatchedMatMul, Dot, Einsum, Gemm, Gemv, Ger, Scal, Symm, Symv, Syr2k, Syrk
 from dace.libraries.linalg.nodes import TensorDot, Transpose
-from dace.libraries.sparse.nodes import CSRMM
+from dace.libraries.sparse.nodes import CSRMM, CSRMV
 from dace.libraries.standard.nodes import Reduce
 from dace.libraries.standard.nodes.argminmax import ArgMin
 from dace.libraries.standard.nodes.broadcast import Broadcast
@@ -181,6 +181,7 @@ CASES = {
         ("_mrg_out", (ROWS, COLS)),
         lambda t, f, mask: np.where(mask, t, f),
     ),
+    "csrmv": (CSRMV, "pure", ["i", "j"], {"_b": (3,)}, ("_c", (3,)), lambda b: CSR @ b),
     "scan": (Scan, "pure", ["scan_k"], {"_scan_in": (4,)}, ("_scan_out", (4,)), np.cumsum),
 }
 

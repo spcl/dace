@@ -20,6 +20,7 @@ from dace.libraries.lapack.nodes.getrf_nopivot import GetrfNoPivot
 from dace.libraries.linalg.nodes import Cholesky, Inv, TensorDot, TensorTranspose, Transpose
 from dace.libraries.linalg.nodes.lu import LU, LUSolve
 from dace.libraries.linalg.nodes.triangular_solve import TriangularSolve
+from dace.libraries.sparse.nodes import CSRMM, CSRMV
 from dace.libraries.standard.nodes import Reduce
 from dace.libraries.standard.nodes.arg_reduce import ArgReduce
 from dace.libraries.standard.nodes.broadcast import Broadcast
@@ -123,6 +124,7 @@ def matrix(*names: str) -> dict[str, tuple]:
 
 
 VEC, MAT, CUBE = (4, F64), (3, 4, F64), (2, 3, 4, F64)
+CSR_IN = {"_a_vals": (5, F64), "_a_cols": (5, INT), "_a_rows": (4, INT)}
 BATCHED = ({"_a": CUBE, "_b": (2, 4, 5, F64)}, {"_c": (2, 3, 5, F64)})
 SCAN = ({"_scan_in": VEC}, {"_scan_out": VEC})
 CONTRACTED = ({"_left_tensor": CUBE, "_right_tensor": (4, 5, F64)}, {"_out_tensor": (2, 3, 5, F64)})
@@ -147,6 +149,10 @@ CASES = {
         {"_result": (3, 3, F64)},
     ),
     "dot_block": in_kernel(Dot, STRIDED, ["__lane"], {"_x": VEC, "_y": VEC}, {"_result": (1, F64)}),
+    "csrmv_block": in_kernel(
+        CSRMV, STRIDED, ["__r", "__j", "__t", "__m", "__n"], {**CSR_IN, "_b": (3, F64)}, {"_c": (3, F64)}
+    ),
+    "csrmm_block": in_kernel(CSRMM, STRIDED, ["__k"], {**CSR_IN, "_b": (3, 2, F64)}, {"_c": (3, 2, F64)}),
     # The rest of the products
     "batched_matmul_gathered": Case(
         gathered, "pure", ["__p", "__m", "__n", "__k"], {**BATCHED[0], "_a_batch_index": (2, INT)}, BATCHED[1]
