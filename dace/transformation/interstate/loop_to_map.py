@@ -12,7 +12,9 @@ import itertools
 import warnings
 from collections import ChainMap, Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
+from functools import lru_cache
 from math import inf
 from re import findall
 from typing import Any, NamedTuple, Optional
@@ -1258,8 +1260,11 @@ def read_before_written(
     guard_key = fixed_guard_key(loop, ctx)
 
     def keyed(cond: str) -> str:
-        """The key ``cond`` has in ``guarded``."""
-        return guard_key(cond) or cond
+        """The key ``cond`` has in ``guarded``: its terms, each written by value where that is fixed."""
+        return " and ".join(f"({guard_key(term) or term})" for term in sorted(guard_terms(cond)))
+
+    def terms_of(conds: Iterable[str]) -> frozenset[str]:
+        return frozenset(term for cond in conds for term in guard_terms(keyed(cond)))
 
     def stored_by(state: SDFGState, dn: nodes.AccessNode, held: str | None = None) -> OrderedSet[Store]:
         """What writes into ``dn`` guarantee: whole container, or ``(name, subset, scope_entry)`` elements. ``held`` is
@@ -1270,7 +1275,7 @@ def read_before_written(
                 continue
             if e.data.dynamic:
                 # Its subset only bounds what is stored
-                holds = lambda cond: held is not None and guard_key(cond) == held
+                holds = lambda cond: held is not None and guard_terms(keyed(cond)) <= guard_terms(held)
                 elements += joined(stored_in_edge(state, e, resolver.facts_at(state), holds))
             else:
                 elements.append(e.data.get_dst_subset(e, state))
@@ -1282,16 +1287,15 @@ def read_before_written(
             return {dn.data}
         return OrderedSet((dn.data, subset, scope) for subset in elements)
 
-    def store_guards(state: SDFGState, dn: nodes.AccessNode) -> set[str | None]:
-        """Keys of the conditions under which nested SDFGs make a store into ``dn`` that they may skip."""
-        return {
-            guard_key(cond)
-            for edge in state.in_edges(dn)
-            if edge.data.dynamic
-            for leaf in state.memlet_tree(edge).leaves()
-            if isinstance(leaf.src, nodes.NestedSDFG)
-            for cond in connector_guards(state, leaf.src, leaf.src_conn)
-        }
+    def store_guards(state: SDFGState, dn: nodes.AccessNode) -> OrderedSet[str]:
+        """For each write into ``dn`` that nested SDFGs may skip, the key of the terms under which they make it."""
+        found: OrderedSet[str] = OrderedSet()
+        for edge in state.in_edges(dn):
+            guards = nested_guards(state, [edge], write=True) if edge.data.dynamic else ()
+            terms = [f"({term})" for term in sorted(guards) if guard_key(term) is not None]
+            if terms:
+                found.add(keyed(" and ".join(terms)))
+        return found
 
     def same_slot(part: subsets.Subset, read: subsets.Subset) -> bool:
         """Whether ``part`` can hold ``read`` when elements are not both known."""
@@ -1431,6 +1435,16 @@ def read_before_written(
             if isinstance(store, str) or (store[2] is None and not {str(x) for x in store[1].free_symbols} & changed)
         )
 
+    def implied_stores(
+        guarded: dict[str, tuple[OrderedSet[str], OrderedSet[Store]]], known: AbstractSet[str]
+    ) -> OrderedSet[Store]:
+        """Stores made under every recorded guard whose terms are all in ``known``."""
+        stores: OrderedSet[Store] = OrderedSet()
+        for key, (_, made) in guarded.items():
+            if guard_terms(key) <= known:
+                stores |= made
+        return stores
+
     def forget(guarded: dict[str, tuple[OrderedSet[str], OrderedSet[str]]], names: OrderedSet[str]) -> None:
         for key in [key for key, (reads, _) in guarded.items() if reads & names]:
             del guarded[key]
@@ -1478,16 +1492,12 @@ def read_before_written(
                         continue
                     # Read sees stores reaching it along state edges; unrelated ordering in-edges do not order it.
                     seen = written.union(*(s for writer, s in stores.items() if dn in reached[writer]))
+                    if read_covered(block, dn, seen):
+                        continue
+                    known = nested_read_guards(block, dn)
                     if (
-                        not read_covered(block, dn, seen)
-                        and not any(
-                            read_covered(
-                                block,
-                                dn,
-                                guarded[keyed(key)][1] if keyed(key) in guarded else skips_first_stored(key, dn.data),
-                            )
-                            for key in nested_read_guards(block, dn)
-                        )
+                        not (known and read_covered(block, dn, seen | implied_stores(guarded, terms_of(known))))
+                        and not any(read_covered(block, dn, skips_first_stored(term, dn.data)) for term in known)
                         and not nested_writes_first(block, dn)
                     ):
                         carried.add(dn.data)
@@ -1495,8 +1505,6 @@ def read_before_written(
                 set_flags(block, written, flags)
                 for dn in stores:
                     for held in store_guards(block, dn):
-                        if held is None:
-                            continue
                         before = guarded[held][1] if held in guarded else written
                         reads = {str(x) for x in properties.CodeBlock(held).get_free_symbols()}
                         guarded[held] = (reads, before | stored_by(block, dn, held))
@@ -1508,10 +1516,8 @@ def read_before_written(
                 for position, (cond, body) in enumerate(block.branches):
                     key = None if cond is None else keyed(cond.as_string)
                     branch_written = OrderedSet(written)
-                    # The stores made under any condition this arm implies happened
-                    for implied in implied_conditions(cond):
-                        if keyed(implied) in guarded:
-                            branch_written |= guarded[keyed(implied)][1]
+                    if key is not None:
+                        branch_written |= implied_stores(guarded, guard_terms(key))
                     if cond is not None and earlier:
                         branch_written |= skips_first(cond.as_string)
                     if cond is not None and position == 0:
@@ -1669,6 +1675,17 @@ def nested_blocks(region: ControlFlowRegion) -> Iterator[ControlFlowBlock]:
                     yield from node.sdfg.all_control_flow_blocks()
 
 
+@lru_cache(maxsize=4096, typed=True)
+def guard_terms(cond: str) -> frozenset[str]:
+    """The terms of the conjunction ``cond``, each in one spelling."""
+
+    def flat(term: ast.expr) -> Iterator[ast.expr]:
+        parts = astutils.conjuncts(term)
+        return iter(parts) if len(parts) == 1 else itertools.chain.from_iterable(map(flat, parts))
+
+    return frozenset(ast.unparse(term) for term in flat(ast.parse(cond.strip(), mode="eval").body))
+
+
 def nested_writes_first(state: SDFGState, dn: nodes.AccessNode) -> bool:
     """Whether every use of ``dn`` ends in a NestedSDFG that overwrites the connector."""
     leaves = [
@@ -1685,21 +1702,13 @@ def nested_writes_first(state: SDFGState, dn: nodes.AccessNode) -> bool:
     )
 
 
-def implied_conditions(cond: properties.CodeBlock | None) -> OrderedSet[str]:
-    """The text of ``cond`` and of each term of its top-level ``and``: all hold where ``cond`` does."""
-    if cond is None:
-        return OrderedSet()
-    text = cond.as_string
-    return OrderedSet([text, *(ast.unparse(t) for t in astutils.conjuncts(ast.parse(text, mode="eval").body))])
-
-
 def nested_read_guards(state: SDFGState, dn: nodes.AccessNode) -> set[str]:
-    """Outer-scope conditions under which every use of ``dn`` runs."""
+    """Outer-scope terms that hold wherever ``dn`` is used."""
     return nested_guards(state, [edge for edge in state.out_edges(dn) if not edge.data.is_empty()], write=False)
 
 
 def nested_guards(state: SDFGState, edges: Iterable[gr.MultiConnectorEdge[memlet.Memlet]], write: bool) -> set[str]:
-    """Outer-scope conditions under which every nested SDFG ``edges`` lead to makes its access."""
+    """Outer-scope terms under which every nested SDFG ``edges`` lead to makes its access."""
     common: set[str] | None = None
     for edge in edges:
         for leaf in state.memlet_tree(edge).leaves():
@@ -1766,8 +1775,8 @@ def connector_guards(state: SDFGState, node: nodes.NestedSDFG, conn: str) -> set
                 parent = block.parent_graph
                 if isinstance(parent, ConditionalBlock) and len(parent.branches) == 1:
                     cond, body = parent.branches[0]
-                    if body is block:
-                        conds |= implied_conditions(cond)
+                    if body is block and cond is not None:
+                        conds |= guard_terms(cond.as_string)
                 block = parent
             conds = {cond for cond in conds if kept(cond)}
             common = conds if common is None else common & conds
@@ -1975,9 +1984,7 @@ def stored_by_run(
             for box in stored_in_edge(block, edge, facts, holds)
         ]
     if isinstance(block, ConditionalBlock):
-        first = block.branches[0][0] if block.branches else None
-        whole, *terms = implied_conditions(first) or [None]
-        if first is not None and (holds(whole) or (terms and all(holds(term) for term in terms))):
+        if block.branches and block.branches[0][0] is not None and holds(block.branches[0][0].as_string):
             return stored_by_run(block.branches[0][1], name, facts, holds)
         if not block.branches or block.branches[-1][0] is not None:
             return []
@@ -2070,8 +2077,13 @@ class IterationStores:
         """Boxes of ``name`` that every run of ``block`` stores where ``conditions`` are true."""
         key = (block, name, conditions)
         if key not in self.runs:
-            self.runs[key] = stored_by_run(block, name, self.facts, lambda text: self.guard_key(text) in conditions)
+            self.runs[key] = stored_by_run(block, name, self.facts, lambda text: self.holds(text, conditions))
         return self.runs[key]
+
+    def holds(self, condition: str, terms: frozenset[str]) -> bool:
+        """Whether ``condition`` is a conjunction of ``terms``, once its names are written by value."""
+        keys = [self.guard_key(term) for term in guard_terms(condition)]
+        return all(key is not None and guard_terms(key) <= terms for key in keys)
 
     def assigned_by(self, block: ControlFlowBlock) -> set[str]:
         """The symbols a run of ``block`` can give another value."""
@@ -2086,14 +2098,16 @@ class IterationStores:
         values their names have at the read. ``facts`` hold at ``state``."""
         name = node.data
         texts = enclosing_conditions(self.loop, state) | nested_read_guards(state, node)
-        conditions = frozenset(key for text in texts if (key := self.guard_key(text)) is not None)
+        conditions = frozenset(
+            term for text in texts if (key := self.guard_key(text)) is not None for term in guard_terms(key)
+        )
         boxes = [
             box
             for other in state.data_nodes()
             if other.data == name and state.entry_node(other) is None and (other is node or reaches(state, other, node))
             for edge in state.in_edges(other)
             if not edge.data.is_empty()
-            for box in stored_in_edge(state, edge, facts, lambda text: self.guard_key(text) in conditions)
+            for box in stored_in_edge(state, edge, facts, lambda text: self.holds(text, conditions))
         ]
         # What the iteration assigns between a store and the read: a box over it names other elements at the read
         reassigned: set[str] = set()
@@ -2131,7 +2145,7 @@ def reaches(state: SDFGState, source: nodes.Node, target: nodes.Node) -> bool:
 
 
 def enclosing_conditions(loop: ControlFlowRegion, state: SDFGState) -> set[str]:
-    """The conditions of the first branches around ``state`` in ``loop``."""
+    """The terms of the conditions of the first branches around ``state`` in ``loop``."""
     conditions: set[str] = set()
     block: ControlFlowBlock = state
     while block is not loop:
@@ -2141,7 +2155,7 @@ def enclosing_conditions(loop: ControlFlowRegion, state: SDFGState) -> set[str]:
             and parent.branches[0][1] is block
             and parent.branches[0][0] is not None
         ):
-            conditions |= implied_conditions(parent.branches[0][0])
+            conditions |= guard_terms(parent.branches[0][0].as_string)
         block = parent
     return conditions
 

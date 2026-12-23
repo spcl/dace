@@ -1,8 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from collections import defaultdict
 from typing import Any
 
-from dace import SDFG, InterstateEdge, subsets, symbolic
+from dace import SDFG, InterstateEdge, data, dtypes, subsets, symbolic
 from dace import graphlib as nx
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import (
@@ -19,7 +20,7 @@ from dace.symbolic_facts import Relation, RelationKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
-from dace.transformation.passes.analysis.loop_analysis import innermost_loop
+from dace.transformation.passes.analysis.loop_analysis import control_reads, innermost_loop
 
 #: A write or read of the whole container (the subset of every access to a scalar).
 WHOLE = "whole"
@@ -382,11 +383,13 @@ class SubsetAccesses(Accesses):
 
     def widen(self, write, var: str, first, last):
         """``write`` with each point dimension ``var + c`` stretched to ``first + c .. last + c``, the elements the
-        iterations write (none when the loop runs zero times); ``None`` if another dimension reads ``var``."""
+        iterations write (none when the loop runs zero times); ``None`` if another dimension reads ``var``, or none does
+        and the loop may run zero times."""
         if not isinstance(write, subsets.Range):
             return None
         itersym = symbolic.pystr_to_symbolic(var)
         ranges = []
+        stretched = False
         for begin, end, step in write.ranges:
             names = {str(x) for x in (*symbolic.symlist(begin).values(), *symbolic.symlist(end).values())}
             if var not in names:
@@ -396,7 +399,54 @@ class SubsetAccesses(Accesses):
             if symbolic.simplify(end - begin) != 0 or var in {str(x) for x in symbolic.symlist(offset).values()}:
                 return None
             ranges.append((first + offset, last + offset, 1))
+            stretched = True
+        if not stretched and not symbolic.provably_le(first, last, self.facts):
+            return None
         return subsets.Range(ranges)
+
+
+class DefiniteWrites(SubsetAccesses):
+    """Subset accesses whose writes only count when they surely happen in full."""
+
+    def writes(self, state: SDFGState, node: nd.AccessNode) -> list:
+        return [
+            edge_subset(state, e, node)
+            for e in state.in_edges(node)
+            if not e.data.is_empty()
+            and all(
+                leaf.data.wcr is None and not leaf.data.dynamic and isinstance(leaf.src, (nd.Tasklet, nd.AccessNode))
+                for leaf in state.memlet_tree(e).leaves()
+            )
+        ]
+
+    def reads(self, state: SDFGState, node: nd.AccessNode) -> list:
+        if not has_wcr_write(state, node):
+            return super().reads(state, node)
+        return super().reads(state, node) + [
+            edge_subset(state, e, node) for e in state.in_edges(node) if not e.data.is_empty()
+        ]
+
+
+def common_row(states: list[SDFGState]) -> tuple[ControlFlowRegion, dict[ControlFlowBlock, list[SDFGState]]]:
+    """The innermost region holding all of ``states`` that is no conditional, and its blocks holding them in execution
+    order, each with the states it holds."""
+    chains = []
+    for state in states:
+        chain: list[ControlFlowBlock] = [state]
+        while not isinstance(chain[-1], SDFG):
+            chain.append(chain[-1].parent_graph)
+        chains.append(chain[::-1])
+    depth = 0
+    while all(len(c) > depth + 2 and c[depth + 1] is chains[0][depth + 1] for c in chains):
+        depth += 1
+    while isinstance(chains[0][depth], ConditionalBlock):
+        depth -= 1
+    region = chains[0][depth]
+    held: dict[ControlFlowBlock, list[SDFGState]] = {}
+    for chain in chains:
+        held.setdefault(chain[depth + 1], []).append(chain[-1])
+    order = topological_order(list(region.nodes()), {b: region.predecessors(b) for b in region.nodes()})
+    return region, {b: held[b] for b in order or () if b in held}
 
 
 def topological_order(
@@ -749,10 +799,12 @@ class ScalarFission(ppl.Pass):
             # branch of a conditional and read after the merge (the cloudsc
             # zcor/zfac/zqe pattern). These are loop-local (no upward-exposed use),
             # so each enclosing loop gets its own copy -- scalar privatization.
-            if None in write_scope_dict and name not in branch_referenced:
+            undominated = write_scope_dict.get(None)
+            if undominated and name not in branch_referenced:
                 # The index is filled lazily, after any renames made before. A rename only rewrites the
                 # container being processed, so the entries of the rest stay exact.
-                self._privatize_loop_local_undominated(sdfg, name, write_scope_dict[None], results, index)
+                alone = len(write_scope_dict) == 1
+                self._privatize_loop_local_undominated(sdfg, name, undominated, results, index, alone)
 
             # A write-conflict-resolution write does not KILL the previous value, it reads it
             # (see :func:`has_wcr_write`), so it cannot start a new single-assignment version.
@@ -768,7 +820,7 @@ class ScalarFission(ppl.Pass):
             # initializer before a loop that rewrites the temporary every iteration keeps the loop's
             # accesses tied to the outer scope, and LoopToMap refuses them.
             dominated = [w for w in write_scope_dict if w is not None]
-            if len(dominated) == 0 or (len(dominated) == 1 and None not in write_scope_dict):
+            if len(dominated) == 0 or (len(dominated) == 1 and not undominated):
                 continue
 
             # Versioning gives each access ONE name, so an access in two scopes (a read after a
@@ -857,7 +909,13 @@ class ScalarFission(ppl.Pass):
     # #
 
     def _privatize_loop_local_undominated(
-        self, sdfg: SDFG, name: str, accesses: set[tuple], results, index: AccessIndex | None = None
+        self,
+        sdfg: SDFG,
+        name: str,
+        accesses: set[tuple],
+        results,
+        index: AccessIndex | None = None,
+        alone: bool = False,
     ):
         """Give a separate container to each loop's copy of a scalar whose reads are not dominated by a
         single write (the ``None`` write-scope), when it is provably loop-local: no upward-exposed use in
@@ -868,14 +926,16 @@ class ScalarFission(ppl.Pass):
         :param accesses: The ``None``-scope ``(block, node-or-edge)`` accesses.
         :param results: Accumulator mapping the original name to new names.
         :param index: Where each container is accessed, shared by a run of queries; ``None`` builds one.
+        :param alone: ``accesses`` are all there are, so the accesses of a single loop already own the container.
         """
-        index = index or AccessIndex(sdfg)
-        if not self._carrier_free(sdfg, name, index):
-            return
-
         by_loop: dict[LoopRegion, list[tuple]] = defaultdict(list)
         for block, node in accesses:
             by_loop[innermost_loop(block)].append((block, node))
+        if alone and len(by_loop) == 1:
+            return
+        index = index or AccessIndex(sdfg)
+        if not self._carrier_free(sdfg, name, index):
+            return
 
         for loop_accesses in by_loop.values():
             newname = sdfg.add_datadesc(name, sdfg.arrays[name].clone(), find_new_name=True)
@@ -994,10 +1054,61 @@ class ArrayFission(ScalarFission):
     full extent (all dimensions, unit stride, no WCR, not dynamic, not through a NestedSDFG
     connector). A partially written array, an array written only under a condition, or one whose
     extent cannot be simplified to the declared shape is never reported and so is never touched.
+
+    A loop nest that stores the array element by element overwrites it too: :meth:`split_at_overwriting_blocks`.
     """
 
     def shadow_analysis(self) -> type:
         return ap.ArrayWriteShadowScopes
+
+    def fission_sdfg(self, sdfg: SDFG, shadow_scope_dict: ap.WriteScopeDict, results: dict[str, set[str]]) -> None:
+        super().fission_sdfg(sdfg, shadow_scope_dict, results)
+        self.split_at_overwriting_blocks(sdfg, results)
+
+    def split_at_overwriting_blocks(self, sdfg: SDFG, results: dict[str, set[str]]) -> None:
+        """Version an array at each block of a row that overwrites all of it before reading any of it.
+
+        The write may be a whole loop nest storing one element per iteration (CloudSC's ``zdqs``, filled over the
+        columns once for the melting and once for the condensation), which no single write node of the shadow scopes
+        stands for. The row is the blocks of the innermost region holding every access; a loop's row also must not
+        read a value the previous iteration left."""
+        index = AccessIndex(sdfg)
+        shapes = RegionShapes()
+        named: set[str] | None = None
+        for name, desc in list(sdfg.arrays.items()):
+            if type(desc) is not data.Array or not self.accepts(desc) or desc.may_alias:
+                continue
+            states = index.states(name)
+            writers = [s for s in states if any(s.in_degree(n) > 0 for n in index.nodes(s, name))]
+            if desc.lifetime != dtypes.AllocationLifetime.Scope or len(writers) < 2:
+                continue
+            if named is None:
+                named = set(control_reads(sdfg))
+            if name in named:
+                continue
+            region, row = common_row(states)
+            if len(row) < 2 or any(region.in_degree(b) > 1 or region.out_degree(b) > 1 for b in region.nodes()):
+                continue
+            facts = sdfg.facts()
+            must_def = MustDefinition(DefiniteWrites(name, facts), index, shapes)
+            whole = subsets.Range.from_array(desc)
+            starts = [
+                position
+                for position, block in enumerate(row)
+                if position > 0
+                and subsets_cover(list(must_def.gen(block).values()), whole, facts)
+                and not must_def.block_exposed(block, {})
+            ]
+            if not starts or must_def.exposed(region):
+                continue
+            for begin, end in zip(starts, [*starts[1:], len(row)]):
+                newname = sdfg.add_datadesc(name, desc.clone(), find_new_name=True)
+                for block, inside in list(row.items())[begin:end]:
+                    for state in inside:
+                        for node in index.nodes(state, name):
+                            rename_access(state, node, {name}, newname)
+                results[name].add(newname)
+            index.forget(*states)
 
     def accepts(self, desc) -> bool:
         # Size-1 containers stay with ``ScalarFission``; the analysis has already discharged the
