@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression tests for the (numerically verified) canonicalization/frontend fixes
 landed for the npbench+polybench corpus.
 
@@ -31,6 +32,7 @@ import numpy as np
 
 import dace
 from dace.transformation.passes.canonicalize import libnode_parallelism
+from tests.helpers.premises import nonnegative
 
 
 # Reproducer: fix(canonicalize): REVERT 3 numerically-unsound fixes (silent miscompiles); keep verified... (b81ad9d538)
@@ -73,8 +75,6 @@ def test_finalize_does_not_persist_reduction_scalar():
         sdfg,
         validate=True,
         target="cpu",
-        peel_limit=4,
-        interchange_carry_with_map=True,
     )
     finalize_for_target(sdfg, "cpu")
 
@@ -131,8 +131,6 @@ def test_finalize_selects_openmp_for_reduce():
             sdfg,
             validate=True,
             target="cpu",
-            peel_limit=4,
-            interchange_carry_with_map=True,
         )
         finalize_for_target(sdfg, "cpu")
 
@@ -186,8 +184,6 @@ def test_finalize_selects_openmp_scan_for_prefix_scan():
         sdfg,
         validate=True,
         target="cpu",
-        peel_limit=4,
-        interchange_carry_with_map=True,
     )
     finalize_for_target(sdfg, "cpu")
 
@@ -232,8 +228,6 @@ def test_finalize_nested_reduction_stays_sequential():
         sdfg,
         validate=True,
         target="cpu",
-        peel_limit=4,
-        interchange_carry_with_map=True,
     )
     finalize_for_target(sdfg, "cpu")
 
@@ -311,8 +305,6 @@ def test_reduction_in_sequential_loop_is_not_parallelized():
             sdfg,
             validate=True,
             target="cpu",
-            peel_limit=4,
-            interchange_carry_with_map=True,
         )
 
         assert any(isinstance(c, LoopRegion) for c in sdfg.all_control_flow_regions(recursive=True)), (
@@ -478,7 +470,7 @@ def test_a_persistent_accumulator_of_a_parallel_map_is_reduced_through_a_local_a
         out[:] = acc * 2.0 + acc[0]
 
     sdfg = column_sum.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, validate_all=False, target="cpu", nonnegative_symbols=["N"])
+    canonicalize(nonnegative(sdfg, ["N"]), validate=True, validate_all=False, target="cpu")
     finalize_for_target(sdfg, "cpu", validate=True)
     accumulators = [
         d for sd in sdfg.all_sdfgs_recursive() for d in sd.arrays.values() if d.transient and d.total_size == 8

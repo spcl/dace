@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalization round-trip for a guarded multi-statement loop body.
 
 A loop whose body is a single guard wrapping several statements
@@ -125,7 +126,7 @@ def test_guarded_independent_hoists_and_merges(canon):
     canon(sdfg)
     hoist_invariant_guards(
         sdfg, require_full_hoist=False
-    )  # the specialization step hoists; canonicalize keeps guards pushed in
+    )  # the target specialization runs it on the canonical form again
 
     # ONE parallel map carrying both statements, ONE merged guard, hoisted out.
     assert len(_top_map_entries(sdfg)) == 1, "the two guarded statements must fuse into one map"
@@ -174,7 +175,7 @@ def test_guarded_forward_read_war_splits_and_merges(canon):
     canon(sdfg)
     hoist_invariant_guards(
         sdfg, require_full_hoist=False
-    )  # the specialization step hoists; canonicalize keeps guards pushed in
+    )  # the target specialization runs it on the canonical form again
 
     # The WAR is snapshot-broken so the body fissions, then re-fuses: one map beside the snapshot's copy map,
     # one merged guard hoisted out.

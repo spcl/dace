@@ -271,7 +271,7 @@ def test_read_only_input_is_dual_resident():
 
 
 def test_write_once_full_copy_is_constant():
-    """A top-level full-array copy (what canon's ``lift_copy`` leaves behind) is a host-side single
+    """A top-level full-array copy (what the copy lift leaves behind) is a host-side single
     writer that fully covers the array -- constant, so no copy-out, and its mirror is filled after the
     producing state rather than in the head state."""
     sdfg = dace.SDFG("write_once")

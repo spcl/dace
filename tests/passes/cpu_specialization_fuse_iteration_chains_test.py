@@ -13,6 +13,7 @@ from dace.sdfg.state import SDFGState
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.fuse_iteration_chains import FuseIterationChains
 from dace.transformation.passes.finalize.finalize import finalize_for_target
+from tests.helpers.premises import nonnegative
 
 N = dace.symbol("N", dtype=dace.int64, positive=True)
 O = dace.symbol("O", dtype=dace.int64)
@@ -97,7 +98,7 @@ def particle_sized_transients(sdfg: dace.SDFG) -> list[str]:
 def test_guarded_per_particle_maps_fuse_into_one_map():
     sdfg = guarded_shape_gather.to_sdfg(simplify=True)
     sdfg.set_symbol_scale("O", symbolic.Scale.SMALL)
-    canonicalize(sdfg, target="cpu", nonnegative_symbols=["N", "O"])
+    canonicalize(nonnegative(sdfg, ["N", "O"]), target="cpu")
     finalize_for_target(sdfg, "cpu", validate=True)
 
     top = [

@@ -562,7 +562,14 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         for ise in nsdfg.edges():
             outer_state.parent_graph.add_edge(ise.src, ise.dst, ise.data)
         move_scopes(nsdfg, sdfg)
-        sdfg.symbol_repo.runtime_assumptions.update(nsdfg.symbol_repo.runtime_assumptions)
+        # The entry edge binds the mapped symbols: what is assumed of one is checked of the value it is mapped to
+        mapped = {
+            sym_replacements.get(name, name): symbolic.pystr_to_symbolic(value)
+            for name, value in non_identity_mapping.items()
+        }
+        sdfg.symbol_repo.runtime_assumptions.update(
+            relation.replaced(mapped) for relation in nsdfg.symbol_repo.runtime_assumptions
+        )
 
         #######################################################
         # Reconnect inlined SDFG

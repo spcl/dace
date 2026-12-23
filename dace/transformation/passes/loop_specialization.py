@@ -5,9 +5,7 @@
 A loop data-parallel only under a runtime predicate (symbolic stride nonzero, wrap
 offset below the modulus) is replaced by a two-way conditional: true branch = parallel
 form, else = original sequential loop. Values satisfying the predicate take the fast
-path; violating ones still compute correctly on the fallback. Contrast the abort-only
-trap guard for whole-pipeline preconditions (symbol nonnegativity) with no sequential
-alternative.
+path; violating ones still compute correctly on the fallback.
 
 The parallel form comes from a caller-supplied callback mutating the true-branch clone
 in place (lift to Map, split into affine segments, ...): specialization owns the
@@ -30,7 +28,9 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
+from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.canonicalize.split_local_transients import KEEP_LIFETIMES, rename_in_state
+from dace.transformation.passes.scalar_fission import AccessIndex, DefiniteWrites, MustDefinition
 from dace.transformation.passes.unique_loop_iterators import (
     fresh_loop_name,
     rename_iterator,
@@ -306,13 +306,15 @@ def names_of(blocks: list[ControlFlowBlock]) -> OrderedSet[str]:
 
 
 def own_local_transients(block: ControlFlowBlock, copies: list[ControlFlowBlock]) -> None:
-    """Give each of ``copies`` of ``block`` its own instance of every transient that nothing outside ``block`` and the
-    copies names. A transient two copies of a map name is allocated outside both, where the threads of a map share it,
-    and one two copies of a loop name is one ``LoopToMap`` cannot make private. A name something else holds stays:
-    that may write the value the block reads, or read the one it writes.
+    """Give each of ``copies`` of ``block`` its own instance of every transient that it shares with ``block`` or an
+    earlier copy and that nothing outside them names. A transient two copies of a map name is allocated outside both,
+    where the threads of a map share it, and one two copies of a loop name is one ``LoopToMap`` cannot make private. A
+    name something else holds stays: that may write the value the block reads, or read the one it writes. So does one
+    whose value a loop around the block may carry from one copy to another (:func:`carried_between`).
 
     :param block: The original, a block of its SDFG. It keeps its names.
-    :param copies: Its copies, placed in the SDFG or not. Only one of them and ``block`` may run.
+    :param copies: Its copies, placed in the SDFG or not. Either one of them and ``block`` runs, or a copy runs before
+                   ``block`` (a pre-pass): each writes what it reads, so no value passes between them.
     """
     sdfg = block.sdfg
     held = names_of(blocks_of(block))
@@ -325,16 +327,20 @@ def own_local_transients(block: ControlFlowBlock, copies: list[ControlFlowBlock]
     for edge in sdfg.all_interstate_edges():
         if id(edge.data) not in inside_edges:
             outside.update(sorted(edge.data.read_symbols()))
-    # A compile-time constant (a promoted lookup table) is read-only: a renamed copy would hold no values
-    local = sorted(
-        name
-        for name in held - outside
-        if name in sdfg.arrays
-        and sdfg.arrays[name].transient
-        and sdfg.arrays[name].lifetime not in KEEP_LIFETIMES
-        and name not in sdfg.constants_prop
-    )
+    repeats = innermost_loop(block) is not None
     for other in copies:
+        named = names_of(blocks_of(other))
+        # A compile-time constant (a promoted lookup table) is read-only: a renamed copy would hold no values
+        local = sorted(
+            name
+            for name in (named & held) - outside
+            if name in sdfg.arrays
+            and sdfg.arrays[name].transient
+            and sdfg.arrays[name].lifetime not in KEEP_LIFETIMES
+            and name not in sdfg.constants_prop
+            and not (repeats and carried_between([block, *copies], name))
+        )
+        held |= named
         repl = {
             name: sdfg.add_datadesc(f"{name}_seq", copy.deepcopy(sdfg.arrays[name]), find_new_name=True)
             for name in local
@@ -346,16 +352,26 @@ def own_local_transients(block: ControlFlowBlock, copies: list[ControlFlowBlock]
             other.replace_dict(repl)
 
 
+def carried_between(copies: list[ControlFlowBlock], name: str) -> bool:
+    """Whether one of ``copies``, run by a loop around them, may read what an earlier iteration left in the transient
+    ``name``. One that only map scopes hold starts anew in every iteration of its map."""
+    states = [b for root in copies for b in blocks_of(root) if isinstance(b, SDFGState)]
+    if all(st.entry_node(n) is not None for st in states for n in st.data_nodes() if n.data == name):
+        return False
+    sdfg = copies[0].sdfg
+    definitions = MustDefinition(DefiniteWrites(name, sdfg.facts()), AccessIndex(sdfg))
+    return any(definitions.block_exposed(root, {}) for root in copies)
+
+
 def specialize_loop_under_condition(
     loop: LoopRegion,
     condition,
     parallelize: Callable[[LoopRegion, ControlFlowRegion, SDFG], None],
     owner_sdfg: SDFG | None = None,
-    assume: bool = False,
     pin: bool = True,
     labels: tuple[str, str] | None = None,
     premise: tuple[str, symbolic.Premise] | None = None,
-) -> ConditionalBlock | None:
+) -> ConditionalBlock:
     """Replace ``loop`` with ``if (condition) { parallel } else { original loop }``.
 
     :param loop: Loop to specialize; removed from its parent graph, deep-copied into each branch.
@@ -365,29 +381,16 @@ def specialize_loop_under_condition(
         into its parallel form (run ``LoopToMap``, split into affine segments, ...). Runs after
         the conditional is spliced in, so ``par_loop.parent_graph is par_region`` with SDFG links set.
     :param owner_sdfg: Top-level SDFG (derived from ``loop`` if omitted).
-    :param assume: When ``True``, the caller *asserts* ``condition`` always holds at runtime.
-        Skip the two-way conditional entirely and parallelize ``loop`` in place -- emit only the
-        parallel form, with no sequential fallback. Unsound if the condition is ever violated
-        (the caller owns that contract); returns ``None`` since no ``ConditionalBlock`` is built.
     :param pin: Pin the fallback sequential. A caller whose fallback the facts there (the failed ``condition``) keep
         it from specializing again, and which another pass may still parallelize, passes ``False``.
     :param labels: The class lines of the parallel and the fallback arm (see :func:`label_arms`).
     :param premise: The claim ``(container, fact)`` the check tests, recorded on the fast arm with
         ``source=CHECKED`` so ``data_facts_at`` returns it inside that arm only; nested versioning on the same claim
         then sees it and does not test it again.
-    :returns: The inserted :class:`ConditionalBlock`, or ``None`` in ``assume`` mode.
+    :returns: The inserted :class:`ConditionalBlock`.
     """
     if owner_sdfg is None:
         owner_sdfg = _owner_sdfg(loop)
-    # assume mode: the condition is taken as always-true, so there is no fallback to build --
-    # parallelize the original loop in its own parent graph and return (no ConditionalBlock).
-    if assume:
-        if premise is not None:
-            container, fact = premise
-            checked = dataclasses.replace(fact, source=symbolic.PremiseSource.CHECKED)
-            loop.sdfg.premise_repo.add(container, checked, at=loop)
-        parallelize(loop, loop.parent_graph, owner_sdfg)
-        return None
     if not isinstance(condition, CodeBlock):
         condition = CodeBlock(condition)
 

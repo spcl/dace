@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression: ``TrivialLoopElimination`` must not eliminate a ZERO-trip loop.
 
 polybench ``nussinov`` walks a triangular domain::
@@ -8,7 +9,7 @@ polybench ``nussinov`` walks a triangular domain::
             ...  table[i, j] = max(table[i, j], ...)
 
 At the LAST outer iteration ``i = N-1`` the inner loop is ``for j in range(N, N)`` --
-provably EMPTY. Best-effort peeling (``peel_limit=4``) materializes that boundary
+provably EMPTY. Best-effort peeling materializes that boundary
 iteration as its own loop, so the pipeline is left holding a literal zero-trip
 ``for j = N; j < N; j += 1``.
 

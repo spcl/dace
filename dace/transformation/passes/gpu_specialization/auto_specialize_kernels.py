@@ -50,6 +50,7 @@ from dace.transformation.passes.canonicalize.annotate_loop_kinds import label_lo
 from dace.transformation.passes.gpu_block_size_selection import map_is_tree_reduction, scope_contains_threadblock_map
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import is_kernel
 from dace.transformation.passes.privatize_transients import privatize_interior_transients
+from dace.transformation.passes.vectorization.split_map_for_tile_remainder import unproven_strides
 from dace.transformation.passes.vectorization.utils.map_predicates import (
     NO_VECTORIZE_MARKER,
     is_vectorizable_map,
@@ -120,6 +121,12 @@ def vector_width(
             coefficient = symbolic.simplify(begin.diff(free[lane]))
             if not unit or coefficient != 1:
                 return f"{memlet.data} is not unit stride along {lane}"
+            unproven = unproven_strides(desc)
+            if unproven:
+                stride, chunk = unproven[0]
+                return (
+                    f"the row length {stride} of {memlet.data} may be no multiple of the {chunk} elements a load takes"
+                )
             offsets.setdefault(memlet.data, OrderedSet()).add(symbolic.simplify(begin))
             widest = max(widest, desc.dtype.bytes)
     stencils = [name for name, begins in offsets.items() if len(begins) > 1]

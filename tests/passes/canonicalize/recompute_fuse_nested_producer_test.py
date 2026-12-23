@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ``recompute_fuse_for_gpu`` on a producer whose map body is a NESTED SDFG.
 
 That shape is what ``LoopToMap`` leaves behind when it cannot inline a loop body, so it is the
@@ -14,9 +15,10 @@ import dace
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
-from dace.transformation.passes.finalize.finalize import recompute_fuse_for_gpu
+from dace.transformation.passes.finalize.finalize import offload_to_gpu, recompute_fuse_for_gpu
 
 N = dace.symbol("N")
+M = dace.symbol("M")
 
 
 def scaling_body(name: str, param: str, whole_range: bool) -> dace.SDFG:
@@ -114,6 +116,34 @@ def test_whole_range_nested_producer_is_not_fused():
     run(sdfg)
 
 
+def test_a_phase_per_row_stays_out_of_the_kernel_over_rows_and_columns():
+    """A row map around the row's phase and a column map splits into perfect nests. The one over rows and columns is one
+    kernel over both axes, and the phase stays in a kernel over the rows (QE ``addusxx_g`` ran one block per atom, each
+    thread walking every G vector)."""
+
+    @dace.program
+    def row_phase(x: dace.float64[3], t: dace.float64[N, 3], a: dace.float64[N, M], c: dace.float64[N, M]):
+        for i in dace.map[0:N]:
+            phase = np.cos(np.sum(x * t[i, :]))
+            for j in dace.map[0:M]:
+                c[i, j] = phase * a[i, j]
+
+    sdfg = row_phase.to_sdfg(simplify=True)
+    offload_to_gpu(sdfg)
+    writers = [
+        (entry, state)
+        for entry, state in sdfg.all_nodes_recursive()
+        if isinstance(entry, nodes.MapEntry)
+        and entry.map.schedule == dace.ScheduleType.GPU_Device
+        and any(edge.data.data == "c" for edge in state.out_edges(state.exit_node(entry)))
+    ]
+    assert len(writers) == 1
+    ((entry, state),) = writers
+    assert {str(free) for free in entry.map.range.num_elements().free_symbols} == {"N", "M"}
+    assert not any(isinstance(node, nodes.MapEntry) for node in state.scope_children()[entry])
+
+
 if __name__ == "__main__":
     test_element_wise_nested_producer_is_fused()
     test_whole_range_nested_producer_is_not_fused()
+    test_a_phase_per_row_stays_out_of_the_kernel_over_rows_and_columns()

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests ``RevertNonReductionWCR``, the traversal half of ``WCRToAugAssign``.
 
 The pass replaced ``PatternApplyOnceEverywhere([WCRToAugAssign()])`` at every canonicalization
@@ -8,12 +9,12 @@ of the six patterns, and that nothing changes about which ones are refused.
 """
 
 import copy
-import dataclasses
 
 import numpy as np
 import pytest
 
 import dace
+from dace import PremiseKind as P
 from dace.sdfg import nodes
 from dace.transformation.dataflow import WCRToAugAssign
 from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import (
@@ -345,7 +346,7 @@ def _canonical_accumulation(fact):
 
     sdfg = accumulate_through_index.to_sdfg(simplify=True)
     if fact is not None:
-        sdfg.add_data_assumption("idx", fact)
+        sdfg.add_premise("idx", fact)
     canonicalize(sdfg, validate=True, target="cpu")
     return sdfg
 
@@ -363,7 +364,7 @@ def _wcr_into(sdfg, name):
 def test_an_accumulation_through_a_declared_permutation_is_a_plain_update():
     """``out[idx[i]] += a[i]`` with ``idx`` a permutation: no two iterations meet on one element, so the accumulation
     needs no atomic and reverts to the indexed update, values unchanged."""
-    sdfg = _canonical_accumulation(dace.symbolic.permutation(0, M - 1))
+    sdfg = _canonical_accumulation(P.PERMUTATION)
     assert not _wcr_into(sdfg, "out")
     rng = np.random.default_rng(4)
     idx = rng.permutation(40).astype(np.int64)
@@ -380,7 +381,7 @@ def test_an_accumulation_through_a_declared_permutation_is_a_plain_update():
         # Nothing known of ``idx``: two iterations may meet.
         None,
         # Distinct apart from a sentinel, which any number of iterations may hold.
-        dataclasses.replace(dace.symbolic.permutation(0, M - 1), sentinel=-1),
+        P.INJECTIVE(low=0, high="M - 1", sentinel=-1),
     ],
 )
 def test_an_accumulation_through_an_index_with_repeats_keeps_its_wcr(fact):

@@ -29,10 +29,7 @@ from dace import cpf
 from dace.codegen.cpf import render as render_sdfg
 from dace.libraries.standard.nodes import FindFirst, Scan
 from dace.libraries.standard.nodes.scan import ScanOp, in_connector, out_connector
-from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import (
-    declare_nonnegative_symbols,
-    insert_assumption_guards,
-)
+from dace.sdfg.tasklet_utils import add_abort_guard
 from dace.transformation.passes.scatter_conflict_guard import insert_scatter_guard
 from tests.codegen.cpf.conftest import (
     assert_matches,
@@ -879,13 +876,8 @@ def test_runtime_only_constructs_are_refused_with_a_reason(label, builder, reaso
 
 
 def assumption_guard_sdfg(name: str) -> dace.SDFG:
-    """A map over a symbolic extent, carrying canonicalization's OWN assumption guard.
-
-    The guard is inserted by the pass rather than written here, because the exact spelling is the
-    thing under test: ``insert_assumption_guards`` traps a violated assumption with
-    the Python tasklet ``if (N < 0): abort()``, which the C++ printer spells ``std::abort()``. A
-    hand-written trap would keep passing after the pass moved on.
-    """
+    """A map over a symbolic extent behind the abort guard passes insert (``add_abort_guard``), the Python tasklet
+    ``if (N < 0): abort()``, which the C++ printer spells ``std::abort()``."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("out", [N], dace.float64)
@@ -894,15 +886,13 @@ def assumption_guard_sdfg(name: str) -> dace.SDFG:
     tasklet = state.add_tasklet("t", {"x"}, {"y"}, "y = x * 2.0")
     state.add_memlet_path(state.add_read("a"), entry, tasklet, dst_conn="x", memlet=dace.Memlet("a[i]"))
     state.add_memlet_path(tasklet, exit_node, state.add_write("out"), src_conn="y", memlet=dace.Memlet("out[i]"))
-    # Canonicalization assumes only what the caller declares nonnegative
-    declare_nonnegative_symbols(sdfg, {"N"})
-    insert_assumption_guards(sdfg)
+    add_abort_guard(sdfg.add_state_before(state, "guard", is_start_block=True), "check", "N < 0")
     return sdfg
 
 
 @pytest.mark.parametrize("language", ("c++", "c"))
 def test_the_assumption_guard_renders_in_both_dialects(language):
-    """Canonicalization's trap is a body no printer sees, and each dialect has to spell it.
+    """An abort guard is a body no printer sees, and each dialect has to spell it.
 
     The guard's ``abort()`` reaches the text as ``std::abort`` without being a ``dace::`` name --
     neither lowering lane would see it. C++ therefore needs ``<cstdlib>`` in the preamble, which nothing else pulls in,
@@ -917,7 +907,7 @@ def test_the_assumption_guard_renders_in_both_dialects(language):
         for node in state.nodes()
         if isinstance(node, dace.sdfg.nodes.Tasklet) and "abort()" in node.code.as_string
     ]
-    assert guards, "the pass inserted no guard, so this test would assert nothing"
+    assert guards, "without a guard this test would assert nothing"
 
     rendering = render_sdfg(sdfg, language=language)
     assert_standalone(rendering.code, sdfg.name, language=language)
@@ -926,7 +916,7 @@ def test_the_assumption_guard_renders_in_both_dialects(language):
         assert re.search(r"\babort\(\);", rendering.code), "the trap itself must survive the rename"
         assert "<stdlib.h>" in rendering.code, "abort is declared in <stdlib.h>"
     else:
-        assert "std::abort();" in rendering.code, "the C++ dialect keeps the pass spelling"
+        assert "std::abort();" in rendering.code, "the C++ dialect keeps the guard's spelling"
         assert "<cstdlib>" in rendering.code, "std::abort is declared in <cstdlib>"
 
     library = build_standalone(rendering.code, sdfg.name, language=language)

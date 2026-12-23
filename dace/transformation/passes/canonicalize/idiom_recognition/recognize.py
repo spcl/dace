@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Idiom recognition: every recognizer that lifts a normalized loop nest to the library node or closed form it
 computes, as one pass of sub-passes in dependence order.
 
@@ -29,15 +30,15 @@ from dace.transformation.passes.canonicalize.symmetrize import LiftSymmetrize
 FIND_FIRST_CHUNK: dict[str, int] = {"cpu": 1 << 20, "gpu": 1 << 21}
 
 
-def recurrence_recognizers(interchange_carry_with_map: bool, target: str, only: list | None) -> list[ppl.Pass]:
+def recurrence_recognizers(target: str, only: list | None) -> list[ppl.Pass]:
     """The recognizers of a loop-carried recurrence in the paper's order, scans then reductions.
 
     ``only`` restricts them to those loops. One LiftScans call owns the scan family in its general/residual/general
-    order and one LiftReductions call owns every reduction row.
+    order and one LiftReductions call owns every reduction row. Only the CPU moves a carry loop into the map it wraps.
     """
     return [
         LiftScans(
-            interchange_carry_with_map=interchange_carry_with_map,
+            interchange_carry_with_map=target == "cpu",
             target=target,
             lift_counter=False,
             lift_compaction=False,
@@ -48,18 +49,14 @@ def recurrence_recognizers(interchange_carry_with_map: bool, target: str, only: 
     ]
 
 
-def recognizers(lift: bool, interchange_carry_with_map: bool, target: str, find_first_chunk: int) -> list[ppl.Pass]:
+def recognizers(target: str, find_first_chunk: int) -> list[ppl.Pass]:
     """Every recognizer of the full run in the paper's Stage 2 order: bulk operators, scans, reductions, composites."""
     units: list[ppl.Pass] = []
     # Bulk operators: the linear-algebra routines first, before LiftContractions takes the inner product out of the nest
-    if lift:
-        units += [LiftLinearAlgebra(target=target)]
-    units += [LiftSymmetrize()]
-    if lift:
-        units += [MaskGuards(), LiftContractions()]
+    units += [LiftLinearAlgebra(target=target), LiftSymmetrize(), MaskGuards(), LiftContractions()]
     # A last-only store the recurrence matchers would read as a carried value is dead before they run
     units += [EliminateDeadStores(peel=False), LiftPreprocess()]
-    units += recurrence_recognizers(interchange_carry_with_map, target, None)
+    units += recurrence_recognizers(target, None)
     if target == "gpu":
         # One guard per nest, then its gathered products become one batched call the compaction below feeds
         units += [NormalizeGuards(), LiftContractions(gathered=True)]
@@ -67,9 +64,7 @@ def recognizers(lift: bool, interchange_carry_with_map: bool, target: str, find_
     # compaction; the family normalizes only its own lifts.
     units += [
         LiftFindFirst(find_first_chunk),
-        LiftScans(
-            interchange_carry_with_map=interchange_carry_with_map, target=target, lift_counter=False, lift_scan=False
-        ),
+        LiftScans(interchange_carry_with_map=target == "cpu", target=target, lift_counter=False, lift_scan=False),
     ]
     return units
 
@@ -79,18 +74,12 @@ class IdiomRecognition(ppl.Pass):
 
     CATEGORY: str = "Canonicalization"
 
-    def __init__(
-        self,
-        target: str = "cpu",
-        lift: bool = True,
-        interchange_carry_with_map: bool = True,
-        only: list | None = None,
-    ) -> None:
+    def __init__(self, target: str = "cpu", only: list | None = None) -> None:
         super().__init__()
         if only is None:
-            self.units = recognizers(lift, interchange_carry_with_map, target, FIND_FIRST_CHUNK[target])
+            self.units = recognizers(target, FIND_FIRST_CHUNK[target])
         else:
-            self.units = recurrence_recognizers(interchange_carry_with_map, target, only)
+            self.units = recurrence_recognizers(target, only)
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything

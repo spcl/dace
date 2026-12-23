@@ -42,11 +42,11 @@ NUM_THREADS_SYMBOL = "__dace_num_threads"
 # Re-exported so callers reach the facts API as ``symbolic.ask``, ``symbolic.Facts``, ...
 from dace.symbolic_facts import (  # noqa: F401
     DistinctGroup,
+    FactKind,
     Facts,
     InconsistentAssumptionsError,
     Predicate,
     Premise,
-    PremiseKind,
     PremiseSource,
     Relation,
     RelationKind,
@@ -236,6 +236,13 @@ def serialization_symbol_dtypes(authority: dict[str, "dtypes.typeclass"], inheri
 
 
 _NAME_TOKENS = re.compile(r"[a-zA-Z_][a-zA-Z_0-9]*")
+# A string or character literal of C++ or Python. ``code`` is a literal that holds code: an f-string, or the clauses of a
+# ``_Pragma``. The quote of a digit separator (``1'000``) or an apostrophe follows a letter or digit and opens none.
+QUOTED_TEXT = r"""(?:\"\"\"[\s\S]*?\"\"\"|\'\'\'[\s\S]*?\'\'\'|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')"""
+CODE_LITERAL = re.compile(
+    rf"(?P<code>_Pragma\s*\(\s*{QUOTED_TEXT}|\b(?:[fF][rR]?|[rR][fF]){QUOTED_TEXT})"
+    rf"|(?<![a-zA-Z_0-9])(?:L|u8|[uU]|[bB][rR]?|[rR][bB]?)?{QUOTED_TEXT}"
+)
 _SERIALIZED_SYMBOL_PREFIX = "__DACE_SERIALIZED_SYMBOL_"
 _SERIALIZED_UNDEFINED_SYMBOL = "__DACE_SERIALIZED_UNDEFINED_SYMBOL"
 _SERIALIZED_SYMBOL = re.compile(r"\$(?P<name>[a-zA-Z_][a-zA-Z_0-9]*)")
@@ -5601,7 +5608,8 @@ def ask_equal(a: SymbolicType, b: SymbolicType, is_length: bool) -> bool | None:
 
 @lru_cache(maxsize=16384, typed=True)
 def name_tokens_in_code(code: str) -> frozenset[str]:
-    """Identifier-like tokens in ``code``, excluding the ``e`` of scientific notation."""
+    """Identifier-like tokens in ``code``, excluding the text of literals and the ``e`` of scientific notation."""
+    code = CODE_LITERAL.sub(lambda literal: literal["code"] or "''", code)
     tokens_list = re.findall(_NAME_TOKENS, code)
     token_counts = Counter(tokens_list)
     tokens = set(tokens_list)

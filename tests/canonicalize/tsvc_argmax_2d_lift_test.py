@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The 2-D argmax nest of TSVC ``s3110`` / ``s13110``, asserted structurally and numerically.
 
 ``for i: for j: if aa[i, j] > maxv: maxv = aa[i, j]; xindex = i; yindex = j`` scans the whole
@@ -51,7 +52,7 @@ def canonicalized(name, tag):
     """``(kernel, sdfg)`` for one TSVC kernel put through the production canonicalize recipe."""
     kernel = tsvc.collect(name=name)[0]
     sdfg = tsvc.to_sdfg(kernel, tag, simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     return kernel, sdfg
 
 
@@ -161,7 +162,7 @@ def test_2d_argmax_ties_resolve_to_the_first_maximum_in_row_major_order():
         out[2] = float(yindex)
 
     sdfg = argmax2d_tie.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     assert num_argreduce(sdfg) == 1
     assert scaling_transients(sdfg) == [], "the 2-D lift allocated a problem-sized buffer"
 
@@ -208,7 +209,7 @@ def test_2d_argmax_lifts_when_the_shape_symbol_carries_assumptions():
         out[2] = float(yindex)
 
     sdfg = argmax2d_assumed.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     assert num_argreduce(sdfg) == 1, "declared symbol assumptions must not hide the contiguity of the nest"
     assert residual_loops(sdfg) == [], "no loop of the nest may survive the lift"
     assert_lowers_to_a_parallel_reduction(sdfg, "argmax2d_assumed")
@@ -253,7 +254,7 @@ def test_3d_argmax_nest_lifts_to_one_flat_argreduce_and_keeps_the_first_maximum(
     into all three indices -- ``(m // (Q*R), (m // R) % Q, m % R)`` -- on the FIRST of several equal maxima, as the
     strict guard keeps it."""
     sdfg = argmax3d.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     assert num_argreduce(sdfg) == 1, "the 3-D nest must lift to exactly one flat ArgReduce"
     assert residual_loops(sdfg) == [], "no loop of the nest may survive the lift"
     assert scaling_transients(sdfg) == [], "the lift allocated a problem-sized buffer"
@@ -296,7 +297,7 @@ def test_4d_argmax_nest_with_a_non_strict_guard_keeps_the_last_maximum():
         out[4] = float(i3)
 
     sdfg = argmax4d_last.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     assert num_argreduce(sdfg) == 1, "the 4-D nest must lift to exactly one flat ArgReduce"
     assert residual_loops(sdfg) == [], "no loop of the nest may survive the lift"
 
