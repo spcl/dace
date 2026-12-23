@@ -1148,7 +1148,7 @@ def body_is_analyzable(loop: LoopRegion) -> list[SDFGState] | None:
 def find_killed_store(loop: LoopRegion, body: list[SDFGState], stride: int) -> tuple[SDFGState, CarriedStore] | None:
     """The one store the loop provably overwrites unread, with the state owning it, or ``None``."""
     ambiguous: set = set()
-    stores: dict[str, list[tuple[SDFGState, Any, int, int]]] = {}
+    stores: dict[str, list[tuple[SDFGState, Any, subsets.Subset, int, int]]] = {}
     for state in body:
         for node in state.nodes():
             if not isinstance(node, nodes.AccessNode):
@@ -1167,17 +1167,17 @@ def find_killed_store(loop: LoopRegion, body: list[SDFGState], stride: int) -> t
                 if spot is None:
                     ambiguous.add(node.data)
                     continue
-                stores.setdefault(node.data, []).append((state, edge, spot[0], spot[1]))
+                stores.setdefault(node.data, []).append((state, edge, written, spot[0], spot[1]))
 
     for name, found in stores.items():
         if name in ambiguous or len(found) < 2:
             continue
-        for dead_state, dead_edge, dead_axis, dead_off in found:
-            for unused_state, kill_edge, kill_axis, kill_off in found:
+        for dead_state, dead_edge, dead_written, dead_axis, dead_off in found:
+            for *unused, kill_edge, kill_written, kill_axis, kill_off in found:
                 if kill_edge is dead_edge or kill_axis != dead_axis or kill_off >= dead_off:
                     continue
                 # The other axes name one element only if they are the same.
-                dead_at, kill_at = dead_edge.data.subset.ranges, kill_edge.data.subset.ranges
+                dead_at, kill_at = dead_written.ranges, kill_written.ranges
                 if any(a != b for d, (a, b) in enumerate(zip(dead_at, kill_at)) if d != dead_axis):
                     continue
                 if (dead_off - kill_off) % stride != 0:
