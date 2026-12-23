@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`~dace.transformation.passes.buffer_expansion.BufferExpansion`.
 
 The pass privatises a loop-local transient scratch buffer -- one that is fully (re)written and
@@ -27,7 +28,7 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.buffer_expansion import BufferExpansion
+from dace.transformation.passes.buffer_expansion import BufferExpansion, rescues
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -546,6 +547,37 @@ def test_parallelize_loops_lifts_a_loop_refused_on_its_scratch_buffer_by_expandi
     out = np.zeros(n)
     sdfg(a=a, out=out, acc=np.zeros(1), N=n, M=m)
     assert np.allclose(out, 2.0 * a.sum(axis=1))
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_buffer_a_nested_sdfg_reads_is_not_expanded(nested):
+    """The nested SDFG declares ``buf`` as ``[M]``: with ``buf`` expanded to ``[N, M]`` its connector named another
+    shape and propagation raised."""
+    sdfg = dace.SDFG(f"buffer_into_nested_{nested}")
+    sdfg.add_symbol("M", dace.int64)
+    for name in ("a", "out"):
+        sdfg.add_array(name, [N, M], dace.float64)
+    sdfg.add_transient("buf", [M], dace.float64)
+    loop = LoopRegion("rows", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    fill = loop.add_state("fill", is_start_block=True)
+    source, target = {"x": dace.Memlet("a[i, k]")}, {"y": dace.Memlet("buf[k]")}
+    fill.add_mapped_tasklet("fill", {"k": "0:M"}, source, "y = x", target, external_edges=True)
+    use = loop.add_state_after(fill, "use")
+    source, target = {"x": dace.Memlet("buf[k]")}, {"y": dace.Memlet("out[i, k]")}
+    if not nested:
+        use.add_mapped_tasklet("use", {"k": "0:M"}, source, "y = x", target, external_edges=True)
+    else:
+        body = dace.SDFG("body")
+        body.add_symbol("i", dace.int64)
+        body.add_array("buf", [M], dace.float64)
+        body.add_array("out", [N, M], dace.float64)
+        body.add_state().add_mapped_tasklet("use", {"k": "0:M"}, source, "y = x", target, external_edges=True)
+        node = use.add_nested_sdfg(body, {"buf"}, {"out"}, {"i": "i", "N": "N", "M": "M"})
+        use.add_edge(use.add_read("buf"), None, node, "buf", dace.Memlet("buf[0:M]"))
+        use.add_edge(node, "out", use.add_write("out"), None, dace.Memlet("out[0:N, 0:M]"))
+    sdfg.validate()
+    assert rescues(sdfg, loop, "buf") != nested
 
 
 if __name__ == "__main__":
