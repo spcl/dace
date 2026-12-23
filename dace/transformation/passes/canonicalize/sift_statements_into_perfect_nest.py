@@ -14,6 +14,7 @@ from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, is_read, is_written
 from dace.subsets import Subset
 from dace.symbolic import as_basic, as_expr
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import (
     get_init_assignment,
     get_loop_end,
@@ -95,9 +96,7 @@ def _accumulates_across_outer(
             written |= set(_body_written_names(inner))
             continue
         for st in group:
-            for n in st.data_nodes():
-                if not is_written(st, n) and is_read(st, n) and n.data not in written:
-                    exposed.add(n.data)
+            exposed |= loop_analysis.upward_exposed_reads(st) - written
             for n in st.data_nodes():
                 for e in st.in_edges(n):
                     if e.data.is_empty():

@@ -33,11 +33,11 @@ from dace.sdfg.state import (
     ControlFlowRegion,
     LoopRegion,
     SDFGState,
-    is_read,
     is_written,
 )
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
 from dace.transformation.passes.canonicalize.guard_values import guard_source
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
@@ -140,13 +140,7 @@ def readers_follow_writer(
     dominators: dict[ControlFlowBlock, set[ControlFlowBlock]],
 ) -> bool:
     """Whether one writer reaches every bare read of ``name`` on every control-flow path."""
-    readers = [
-        state
-        for state in states
-        if any(
-            node.data == name and not is_written(state, node) and is_read(state, node) for node in state.data_nodes()
-        )
-    ]
+    readers = [state for state in states if name in loop_analysis.upward_exposed_reads(state)]
     return write_state not in readers and all(write_state in dominators.get(state, ()) for state in readers)
 
 

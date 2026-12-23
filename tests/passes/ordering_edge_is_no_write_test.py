@@ -40,7 +40,18 @@ def test_a_read_before_the_writer_is_seen_behind_an_ordering_edge(ordered):
     assert not readers_follow_writer([first, second], "x", second, dominators)
 
 
+def test_a_read_ordered_behind_a_write_of_its_state_carries_nothing():
+    sdfg, loop = read_then_write(ordered=True)
+    first = loop.start_block
+    [read] = [node for node in first.data_nodes() if node.data == "x"]
+    staged = first.add_write("x")
+    first.add_nedge(first.add_read("y"), staged, dace.Memlet("y[i]"))
+    first.add_nedge(staged, read, dace.Memlet())
+    assert carriers(loop) == {}
+
+
 if __name__ == "__main__":
+    test_a_read_ordered_behind_a_write_of_its_state_carries_nothing()
     for ordered in (False, True):
         test_a_carried_scalar_is_found_behind_an_ordering_edge(ordered)
         test_a_read_before_the_writer_is_seen_behind_an_ordering_edge(ordered)
