@@ -13,6 +13,7 @@ import dace
 from dace import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import LoopRegion
+from dace.transformation.dataflow.map_for_loop import _map_body_has_data_dependent_wcr
 from dace.transformation.passes.analysis import recurrence
 from dace.transformation.passes.canonicalize import dead_stores
 from dace.transformation.passes.canonicalize.idiom_recognition import lift_scans, loop_to_scan
@@ -296,6 +297,31 @@ def test_point_accesses_name_each_end_of_a_copy(names):
 
     assert [str(s) for s in reads["A"].values()] == ["i + 1"]
     assert [str(s) for s in writes["B"].values()] == ["i, 1"]
+
+
+@pytest.mark.parametrize("names", NAMES)
+def test_map_lowering_sees_the_indirect_index_of_an_accumulating_copy(names):
+    """``hist[s] (+)= x`` is data dependent whichever end the copy names."""
+    inner = SDFG("inner")
+    inner.add_scalar("x", dace.float64)
+    inner.add_array("hist", [8], dace.float64)
+    inner.add_array("idx", [8], dace.int32)
+    inner.add_symbol("i", dace.int32)
+    inner.add_symbol("s", dace.int32)
+    head = inner.add_state(is_start_block=True)
+    body = inner.add_state_after(head, assignments={"s": "idx[i]"})
+    copy(body, body.add_read("x"), body.add_write("hist"), "0", "s", names, wcr="lambda a, b: a + b")
+    sdfg = SDFG("outer")
+    for name, desc in inner.arrays.items():
+        sdfg.add_datadesc(name, desc.clone())
+    state = sdfg.add_state()
+    entry, exit = state.add_map("m", {"i": "0:8"})
+    nest = state.add_nested_sdfg(inner, {"x", "idx"}, {"hist"}, {"i": "i"})
+    for name in ("x", "idx"):
+        state.add_memlet_path(state.add_read(name), entry, nest, dst_conn=name, memlet=Memlet(f"{name}[0]"))
+    state.add_memlet_path(nest, exit, state.add_write("hist"), src_conn="hist", memlet=Memlet("hist[0:8]"))
+
+    assert _map_body_has_data_dependent_wcr(state, entry)
 
 
 @pytest.mark.parametrize("names", NAMES)
