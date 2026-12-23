@@ -16,7 +16,8 @@ maximally distributed sequential loop nests.
    proof on the loop could rebuild them (`proven_beyond_loops`): a map whose range is read from data, a map that
    scatters a reduction through a computed index, and a map that reduces at its exit. Loop distribution is maximal, so each
    loop nest holds one statement or one strongly connected group of statements. Rerolling, untiling, unrolling and
-   perfect nesting bring each nest to one shape.
+   perfect nesting bring each nest to one shape. Scalars and arrays are privatized before their guards are normalized
+   and nested, because a guard may otherwise keep one storage shared across unrelated uses.
 3. **Lift semantics** recognizes library operators (contractions, reductions, scans) on the
    normalized loop nests. A recognizer matches loops and maps alike.
 4. **Derive parallelism** turns each loop that is proven independent into a map. The lift in ParallelizeLoops is the

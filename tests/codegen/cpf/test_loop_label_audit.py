@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loop labels state only what is proven, in the names of the rendered code (corpus audit of 11-23).
 
 Each test reproduces one root cause of a wrong label found in the HPCAgent-Bench renders: a label that names a loop
@@ -320,6 +321,15 @@ def test_every_unknown_reason_says_what_failed_when_it_is_parallel_and_what_goes
             reason,
         )
         assert "dst_subset" not in reason and "Min(" not in reason, (kind, reason)
+
+
+# Reproducer (CloudSC, GPU): a refused write whose elements LoopToMap could not name has no subset. Its label raised
+# AttributeError: 'NoneType' object has no attribute 'free_symbols', and the kernel specialization with it
+def test_a_refused_write_of_unknown_elements_has_a_reason():
+    loop = LoopRegion("steps", "i < 8", "i", "i = 0", "i = i + 1")
+    dace.SDFG("unknown_write").add_node(loop, is_start_block=True)
+    reason = unproven_reason(LoopRefusal(Refusal.NON_UNIQUE_WRITE, "", container="A", writes=(None,)), loop)
+    assert reason.startswith("the solver could not show that each iteration writes a different element of A;"), reason
 
 
 @dace.program

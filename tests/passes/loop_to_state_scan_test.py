@@ -3,6 +3,7 @@
 """Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans` (FINITE_STATE row) and the finite-state analysis."""
 
 import ctypes
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -13,6 +14,7 @@ from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.analysis.carried_state import gf2_state
 from dace.transformation.passes.analysis.finite_state import finite_state
 from dace.transformation.passes.canonicalize import pipeline
+from dace.transformation.passes.canonicalize.idiom_recognition import lift_scans
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
 #: The scan is under test here; ``state_scan_team_test`` tests when a loop runs it.
@@ -261,6 +263,24 @@ def test_a_state_read_at_an_offset_starts_at_the_offset():
 @pytest.mark.parametrize("program", [strided_index, rewritten_table, unbounded])
 def test_a_state_without_a_unit_stride_table_bound_or_with_a_written_table_is_not_finite(program):
     assert finite_state(only_loop(before_lifting(program))) is None
+
+
+@dace.program
+def two_states(trans: dace.int64[NS, NA], other: dace.int64[NS, NA], symbols: dace.int64[N], counts: dace.int64[NS]):
+    left = 0
+    right = 1
+    for i in range(N):
+        left = trans[left, symbols[i]]
+        right = other[right, symbols[i]]
+        counts[left] += 1
+        counts[right] += 1
+
+
+# Reproducer: IdiomRecognition sliced CloudSC's block and level loops once per carried value and did not finish
+def test_a_loop_carrying_two_states_is_refused_before_any_step_is_sliced():
+    loop = only_loop(before_lifting(two_states))
+    with mock.patch.object(lift_scans, "step_slices", autospec=True, side_effect=AssertionError("sliced")):
+        assert lift_scans.scan_node(loop) is None
 
 
 def test_the_huffman_step_keeps_the_branch_that_resets_the_node():
