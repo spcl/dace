@@ -109,6 +109,29 @@ def test_results_of_nested_sdfg(simplify):
         assert np.allclose(uses_results(a), a * 6 + (a + 1) * 3 + a * 2 * (a + 1) * 2)
 
 
+@pytest.mark.parametrize("simplify", [False, True])
+def test_result_containers_as_arguments(simplify):
+    """The caller passes the arrays that a called SDFG writes its results to, or only some of them."""
+
+    @dace.program
+    def two_results(x: dace.float64[4]):
+        return x + 1, x * 2
+
+    called = two_results.to_sdfg(simplify=False)
+
+    @dace.program
+    def passes_results(a: dace.float64[4]):
+        first, second, other = np.zeros(4), np.zeros(4), np.zeros(4)
+        called(x=a, __return_0=first, __return_1=second)
+        results = called(x=first, __return_1=other)
+        return second + 10 * other + 100 * results[0] + 1000 * results[1]
+
+    a = np.arange(4.0)
+    with dace.config.set_temporary("optimizer", "automatic_simplification", value=simplify):
+        result = passes_results(a)
+    assert np.allclose(result, a * 2 + 10 * (a + 1) * 2 + 100 * (a + 2) + 1000 * (a + 1) * 2)
+
+
 class Inner:
     def __init__(self, weights: np.ndarray):
         self.weights = weights
@@ -168,5 +191,7 @@ if __name__ == "__main__":
     test_program_without_inlining()
     test_results_of_nested_sdfg(False)
     test_results_of_nested_sdfg(True)
+    test_result_containers_as_arguments(False)
+    test_result_containers_as_arguments(True)
     test_global_arrays_of_objects(False)
     test_global_arrays_of_objects(True)

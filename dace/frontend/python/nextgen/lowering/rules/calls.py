@@ -1029,10 +1029,13 @@ def _lower_sdfg_call(
             descriptor = copy.deepcopy(descriptor)
             arguments[name] = state.context.register_closure_array(name, name, descriptor, id(array))
 
-    # Results that the caller ignores need a container as well
+    # Results that the caller ignores need a container as well. The caller can also pass one (``__return=result``).
     return_targets: list[str] = []
     returned = [name for name, each in sdfg.arrays.items() if name.startswith("__return") and not each.transient]
     for name in sorted(returned, key=lambda name: (len(name), name)):  # ``__return_10`` follows ``__return_9``
+        if name in arguments:
+            return_targets.append(arguments.pop(name))
+            continue
         hint = target.id if isinstance(target, ast.Name) and len(returned) == 1 else f"__{sdfg.name}_result"
         return_targets.append(state.context.add_container(hint, copy.deepcopy(sdfg.arrays[name])))
 
