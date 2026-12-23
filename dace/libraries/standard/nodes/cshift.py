@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``CShift``: a circular shift by ``shift`` positions along ``dim``, in the Fortran or the numpy direction.
 
 Fortran ``CSHIFT(ARRAY, SHIFT [, DIM])`` reads element ``MODULO(i + SHIFT, n)`` of the input at position ``i``;
@@ -11,6 +12,7 @@ import dace
 from dace import SDFG, library, properties
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import in_kernel_block_or, spread_over_lanes
+from dace.libraries.standard.helper import free_parameters, map_ranges
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation.transformation import ExpandTransformation
@@ -51,12 +53,12 @@ class ExpandCShiftPure(ExpandTransformation):
         axis = node.dim - 1
         # The direction lives on the node, so this is the one place the sign is chosen
         shift = node.shift if node.direction is ShiftDirection.FORTRAN else -node.shift
-        element = [f"__i{d}" for d in range(len(shape))]
+        element = free_parameters([f"__i{d}" for d in range(len(shape))], [*sdfg.arrays.values(), node])
         # ``FtnModulo`` is Fortran's MODULO: a negative shift wraps into range, where ``%`` would not
-        rotated = [f"FtnModulo(__i{d} + ({shift}), {shape[d]})" if d == axis else i for d, i in enumerate(element)]
+        rotated = [f"FtnModulo({i} + ({shift}), {shape[d]})" if d == axis else i for d, i in enumerate(element)]
         sdfg.add_state().add_mapped_tasklet(
             "cshift",
-            {f"__i{d}": f"0:{size}" for d, size in enumerate(shape)},
+            map_ranges(shape, element),
             {"__in": dace.Memlet(f"_x[{', '.join(rotated)}]")},
             "__out = __in",
             {"__out": dace.Memlet(f"_out[{', '.join(element)}]")},

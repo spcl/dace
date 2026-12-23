@@ -36,7 +36,7 @@ from dace import dtypes, library, nodes, properties, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
 from dace.libraries.standard.block_reduce import schedule_dispatch
 from dace.libraries.standard.environments.cub import DetectScratch
-from dace.libraries.standard.helper import single_core_expansion
+from dace.libraries.standard.helper import free_parameters, single_core_expansion
 from dace.libraries.standard.pure_components import chain, counted_loop, element, operand_array, tasklet_state
 from dace.memlet import Memlet
 from dace.optionals import required
@@ -157,37 +157,42 @@ CAPACITY = "conflict_capacity"
 OWN_TAGS = "tags"
 
 
+def loop_indices(nsdfg: dace.SDFG, node: "ScatterConflictCheck") -> list[str]:
+    """The names of the two loop variables of the check, free in the operands and the node."""
+    return free_parameters([CHECK_INDEX, EARLIER_INDEX], [*nsdfg.arrays.values(), node])
+
+
 def index_loop(
-    label: str, n: str, code: str, reads: dict[str, Memlet], writes: dict[str, Memlet], nsdfg: dace.SDFG
+    label: str, i: str, n: str, code: str, reads: dict[str, Memlet], writes: dict[str, Memlet], nsdfg: dace.SDFG
 ) -> dace.sdfg.state.LoopRegion:
-    """One pass over the index array: ``x`` is element ``CHECK_INDEX`` of ``_idx_in``."""
-    loop = counted_loop(label, CHECK_INDEX, "0", n)
+    """One pass of ``i`` over the index array: ``x`` is element ``i`` of ``_idx_in``."""
+    loop = counted_loop(label, i, "0", n)
     body = tasklet_state(
-        nsdfg, f"{label}_body", code, {"x": Memlet(element(nsdfg, INPUT_CONNECTOR_NAME, CHECK_INDEX)), **reads}, writes
+        nsdfg, f"{label}_body", code, {"x": Memlet(element(nsdfg, INPUT_CONNECTOR_NAME, i)), **reads}, writes
     )
     chain(loop, [body])
     return loop
 
 
-def sized_tags(nsdfg: dace.SDFG, n: str) -> list:
+def sized_tags(nsdfg: dace.SDFG, i: str, n: str) -> list:
     """Blocks that size a tag array from ``max(idx)`` as the runtime does, ending on the edge that binds it."""
     nsdfg.add_scalar("top", dtypes.int64, transient=True)
     nsdfg.add_symbol(CAPACITY, dtypes.int64)
     nsdfg.add_array(OWN_TAGS, [CAPACITY], dtypes.int64, transient=True)
     start = tasklet_state(nsdfg, "top_start", "m = 0", {}, {"m": Memlet("top[0]")})
     sweep = index_loop(
-        "top_sweep", n, "v = x\nm = v if v > t else t", {"t": Memlet("top[0]")}, {"m": Memlet("top[0]")}, nsdfg
+        "top_sweep", i, n, "v = x\nm = v if v > t else t", {"t": Memlet("top[0]")}, {"m": Memlet("top[0]")}, nsdfg
     )
     return [start, sweep]
 
 
-def pairs_loop(nsdfg: dace.SDFG, n: str) -> dace.sdfg.state.LoopRegion:
+def pairs_loop(nsdfg: dace.SDFG, i: str, j: str, n: str) -> dace.sdfg.state.LoopRegion:
     """Flag a position whose value an earlier position holds: no tag array, so a GPU thread allocates nothing."""
-    loop = counted_loop("pairs", CHECK_INDEX, "0", n)
-    earlier = counted_loop("pairs_earlier", EARLIER_INDEX, "0", CHECK_INDEX)
+    loop = counted_loop("pairs", i, "0", n)
+    earlier = counted_loop("pairs_earlier", j, "0", i)
     reads = {
-        "x": Memlet(element(nsdfg, INPUT_CONNECTOR_NAME, CHECK_INDEX)),
-        "y": Memlet(element(nsdfg, INPUT_CONNECTOR_NAME, EARLIER_INDEX)),
+        "x": Memlet(element(nsdfg, INPUT_CONNECTOR_NAME, i)),
+        "y": Memlet(element(nsdfg, INPUT_CONNECTOR_NAME, j)),
         "f": Memlet("flag[0]"),
     }
     body = tasklet_state(nsdfg, "pairs_body", "nf = 1 if x == y else f", reads, {"nf": Memlet("flag[0]")})
@@ -214,26 +219,28 @@ class ExpandPure(ExpandTransformation):
         for conn, edge in edges.items():
             operand_array(nsdfg, conn, edge, sdfg)
         n = symbolic.symstr(required(edges[INPUT_CONNECTOR_NAME].data.subset).num_elements())
+        i, j = loop_indices(nsdfg, node)
         nsdfg.add_scalar("flag", dtypes.int64, transient=True)
         clear = tasklet_state(nsdfg, "clear", "f = 0", {}, {"f": Memlet("flag[0]")})
         done = tasklet_state(
             nsdfg, "write_back", "c = f", {"f": Memlet("flag[0]")}, {"c": Memlet(f"{OUTPUT_CONNECTOR_NAME}[0]")}
         )
         if SCRATCH_CONNECTOR_NAME not in edges and is_devicelevel_gpu(sdfg, state, node):
-            chain(nsdfg, [clear, pairs_loop(nsdfg, n), done])
+            chain(nsdfg, [clear, pairs_loop(nsdfg, i, j, n), done])
             return nsdfg
-        blocks = [] if SCRATCH_CONNECTOR_NAME in edges else sized_tags(nsdfg, n)
+        blocks = [] if SCRATCH_CONNECTOR_NAME in edges else sized_tags(nsdfg, i, n)
         tags = SCRATCH_CONNECTOR_NAME if SCRATCH_CONNECTOR_NAME in edges else OWN_TAGS
         capacity = symbolic.symstr(nsdfg.arrays[tags].total_size)
         whole = Memlet(f"{tags}[0:{capacity}]", dynamic=True)
         in_range = f"v >= 0 and v < {capacity}"
         if node.rows != 1:
             # Stamp each slot with its row: a slot already stamped by the same row is a duplicate.
-            row = f"({CHECK_INDEX} // (({n}) // ({symbolic.symstr(node.rows)})))"
-            fill = counted_loop("fill", CHECK_INDEX, "0", capacity)
-            chain(fill, [tasklet_state(nsdfg, "fill_body", f"t[{CHECK_INDEX}] = -1", {}, {"t": whole})])
+            row = f"({i} // (({n}) // ({symbolic.symstr(node.rows)})))"
+            fill = counted_loop("fill", i, "0", capacity)
+            chain(fill, [tasklet_state(nsdfg, "fill_body", f"t[{i}] = -1", {}, {"t": whole})])
             stamp = index_loop(
                 "stamp",
+                i,
                 n,
                 f"v = x\nnf = f\nif {in_range}:\n    if t[v] == {row}:\n        nf = 1\n    tw[v] = {row}",
                 {"t": whole, "f": Memlet("flag[0]")},
@@ -244,11 +251,12 @@ class ExpandPure(ExpandTransformation):
             if blocks:
                 nsdfg.edges_between(blocks[-1], fill)[0].data.assignments[CAPACITY] = "top + 1"
             return nsdfg
-        tag = index_loop("tag", n, f"v = x\nif {in_range}:\n    t[v] = {CHECK_INDEX}", {}, {"t": whole}, nsdfg)
+        tag = index_loop("tag", i, n, f"v = x\nif {in_range}:\n    t[v] = {i}", {}, {"t": whole}, nsdfg)
         verify = index_loop(
             "verify",
+            i,
             n,
-            f"v = x\nnf = f\nif {in_range}:\n    if t[v] != {CHECK_INDEX}:\n        nf = 1",
+            f"v = x\nnf = f\nif {in_range}:\n    if t[v] != {i}:\n        nf = 1",
             {"t": whole, "f": Memlet("flag[0]")},
             {"nf": Memlet("flag[0]")},
             nsdfg,

@@ -1,7 +1,10 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import collections
 
 import dace
+from dace import symbolic
+from dace.libraries.standard.helper import free_parameters
 
 from ._common import (
     generate_boundary_conditions,
@@ -41,8 +44,11 @@ class ExpandStencilCPU(dace.library.ExpandTransformation):
         # Boundary condition generation
         #######################################################################
 
+        # A field without dimensions is a symbol of the same name
+        used = [symbolic.pystr_to_symbolic(value) for value in (*shape, *iterator_mapping)]
+        parameters = free_parameters([f"_i{i}" for i in range(len(shape))], used)
         boundary_code, oob_cond = generate_boundary_conditions(
-            node, shape, field_accesses, field_to_desc, iterator_mapping
+            node, shape, field_accesses, field_to_desc, iterator_mapping, parameters
         )
 
         #######################################################################
@@ -85,8 +91,6 @@ class ExpandStencilCPU(dace.library.ExpandTransformation):
         #######################################################################
         # Build dataflow state
         #######################################################################
-
-        parameters = [f"_i{i}" for i in range(len(shape))]
 
         entry, exit = state.add_map(
             node.name + "_map",
