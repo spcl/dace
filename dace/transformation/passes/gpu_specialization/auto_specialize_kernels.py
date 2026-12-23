@@ -29,11 +29,12 @@ is never rounded up. A kernel stays unchanged, with the reason in the pass resul
 
 The vectorizer normalizes every map and write-conflict resolution of the SDFG it runs on, so each chosen kernel is
 vectorized alone in a nested SDFG, inlined back after: no other kernel changes. A kernel that passes the test and is
-then not vectorized raises: there is no silent fallback. A vectorized kernel's outer axis is not coarsened:
+then not vectorized stays scalar, with a warning. A vectorized kernel's outer axis is not coarsened:
 :class:`~dace.transformation.passes.gpu_specialization.tile_kernels_coalesced.TileKernelsCoalesced`, which runs next,
 skips the kernels this pass strided.
 """
 
+import warnings
 from typing import Any
 
 from ordered_set import OrderedSet
@@ -176,15 +177,13 @@ class AutoSpecializeKernels(ppl.Pass):
             # Fused maps may share the name of a per-element scalar, which nesting one kernel would take for its data
             if not privatize_interior_transients(state.sdfg, state, kernel):
                 report[key] = "it shares a temporary with another scope, and a value may pass between them through it"
-            elif vectorize(state, kernel, width, key):
-                report[key] = f"vectorized, {width} elements per thread"
             else:
-                report[key] = "the vectorizer left its map scalar (a nested SDFG in its body could not be inlined)"
+                report[key] = vectorize(state, kernel, width, key) or f"vectorized, {width} elements per thread"
         return report or None
 
 
-def vectorize(state: SDFGState, kernel: nodes.MapEntry, width: int, key: str) -> bool:
-    """Give each thread of ``kernel`` ``width`` lanes, and return whether it did. The vectorizer marks a map it
+def vectorize(state: SDFGState, kernel: nodes.MapEntry, width: int, key: str) -> str | None:
+    """Give each thread of ``kernel`` ``width`` lanes, and return why it did not, if so. The vectorizer marks a map it
     deliberately leaves scalar (:data:`NO_VECTORIZE_MARKER`, with a warning): that decision falls out of body
     flattening, after the scope test, so it is read back here and the kernel stays scalar. The vectorizer
     normalizes every map and WCR of the SDFG it runs on, so it runs on a nested SDFG that holds the kernel alone,
@@ -197,11 +196,12 @@ def vectorize(state: SDFGState, kernel: nodes.MapEntry, width: int, key: str) ->
     label_loops_around(state)
     vectorizer = VectorizeGPUMultiDim(VectorizeConfig(widths=(width,), tile_group=TileGroup.THREAD))
     nested = vectorize_alone(state, kernel, vectorizer, f"{kernel.map.label}_word")
-    declined = kernel.map.label.endswith(NO_VECTORIZE_MARKER)
-    if not declined and symbolic.simplify(kernel.map.range[-1][2]) != width:
-        raise RuntimeError(
-            f"AutoSpecializeKernels did not vectorize {key} at {width} elements per thread, though it passed the "
-            f"scope test."
-        )
+    refusal = None
+    if kernel.map.label.endswith(NO_VECTORIZE_MARKER):
+        refusal = "the vectorizer left its map scalar (a nested SDFG in its body could not be inlined)"
+    elif symbolic.simplify(kernel.map.range[-1][2]) != width:
+        # The scope test missed this body; the vectorizer gave the map its unit step back
+        refusal = "the vectorizer built no tile for its body"
+        warnings.warn(f"AutoSpecializeKernels: leaving kernel {key} scalar: {refusal}", stacklevel=2)
     sdfg_nesting.InlineSDFG.apply_to(state.sdfg, nested_sdfg=nested, save=False)
-    return not declined
+    return refusal
