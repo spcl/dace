@@ -52,12 +52,6 @@ def c_topy(arr):
 MBARRIER_CONNECTORS = ("_tma_bar", "_bar")
 
 
-def only_feeds_mbarrier_operations(state: SDFGState, node: nodes.AccessNode) -> bool:
-    """Whether every read of ``node`` is the mbarrier of a memory engine copy or wait, which synchronize through the
-    barrier itself and need no ``__syncthreads()`` before them."""
-    return all(state.memlet_path(e)[-1].dst_conn in MBARRIER_CONNECTORS for e in state.out_edges(node))
-
-
 #: Alignment (bytes) of static shared memory arrays; the memory engine (TMA) needs 128 bytes.
 
 
