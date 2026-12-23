@@ -39,11 +39,10 @@ class ExpandPure(ExpandTransformation):
 
         # Must not collide with the wrapper SDFG's parameter array (named after outer connector).
         inner_out = "_out"
-        map_params = [f"__i{i}" for i in range(len(map_lengths))]
         # Symbolic bounds, never a rendered string: the range parser splits on ':', so any extent
         # whose spelling carries one comes back as bogus tokens.
         _, _, out_subset = node.validate(parent_sdfg, parent_state)
-        map_rng, index = element_map(map_params, out_subset, map_lengths)
+        map_rng, index = element_map(out_subset, map_lengths, (out, out_subset))
         outputs = {inner_out: dace.memlet.Memlet(data=out_name, subset=index)}
         # Inside a kernel a device-scheduled map would be a nested kernel, so the storage cannot pick the schedule.
         if is_devicelevel_gpu(parent_state.sdfg, parent_state, node):

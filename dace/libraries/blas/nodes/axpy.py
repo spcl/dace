@@ -12,6 +12,7 @@ from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers, block, environments
 from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.helper import free_parameters
 from dace.transformation.transformation import ExpandTransformation
 
 
@@ -37,27 +38,30 @@ class ExpandAxpyVectorized(ExpandTransformation):
 
         axpy_sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
         n = node.n / axpy_sdfg.arrays["_x"].dtype.veclen
+        (i,) = free_parameters(["i"], [*axpy_sdfg.arrays.values(), node])
         axpy_state = axpy_sdfg.add_state("axpy")
 
         x_in = axpy_state.add_read("_x")
         y_in = axpy_state.add_read("_y")
         z_out = axpy_state.add_write("_res")
 
-        vec_map_entry, vec_map_exit = axpy_state.add_map("axpy", {"i": f"0:{n}"}, schedule=schedule)
+        vec_map_entry, vec_map_exit = axpy_state.add_map("axpy", {i: f"0:{n}"}, schedule=schedule)
 
         axpy_tasklet = axpy_state.add_tasklet(
             "axpy", ["x_conn", "y_conn", *scale_inputs], ["z_conn"], f"z_conn = {a} * x_conn + y_conn"
         )
 
-        axpy_state.add_memlet_path(x_in, vec_map_entry, axpy_tasklet, dst_conn="x_conn", memlet=dace.Memlet("_x[i]"))
-        axpy_state.add_memlet_path(y_in, vec_map_entry, axpy_tasklet, dst_conn="y_conn", memlet=dace.Memlet("_y[i]"))
+        axpy_state.add_memlet_path(x_in, vec_map_entry, axpy_tasklet, dst_conn="x_conn", memlet=dace.Memlet(f"_x[{i}]"))
+        axpy_state.add_memlet_path(y_in, vec_map_entry, axpy_tasklet, dst_conn="y_conn", memlet=dace.Memlet(f"_y[{i}]"))
 
         for connector, memlet in scale_inputs.items():
             axpy_state.add_memlet_path(
                 axpy_state.add_read(memlet.data), vec_map_entry, axpy_tasklet, dst_conn=connector, memlet=memlet
             )
 
-        axpy_state.add_memlet_path(axpy_tasklet, vec_map_exit, z_out, src_conn="z_conn", memlet=dace.Memlet("_res[i]"))
+        axpy_state.add_memlet_path(
+            axpy_tasklet, vec_map_exit, z_out, src_conn="z_conn", memlet=dace.Memlet(f"_res[{i}]")
+        )
 
         return axpy_sdfg
 

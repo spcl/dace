@@ -410,12 +410,11 @@ def _make_mapped_tasklet_expansion(
                 f"{tuple(in_shape)} vs dst {tuple(out_shape)}. Per-dim permutations are not "
                 f"supported -- use a Transpose libnode. Reshapes must change rank."
             )
-        map_params = [f"__i{i}" for i in range(len(in_shape))]
         # Symbolic bounds, never a rendered string: ``sym2cpp`` spells a symbolic extent as C++
         # (``dace::math::ipow(R, K)``), and the range parser splits on ':', so the qualified name
         # comes back as four bogus tokens.
         # The destination's own bounds, which the maps writing beside it run over
-        map_rng, index = element_map(map_params, ctx.out_subset, in_shape)
+        map_rng, index = element_map(ctx.out_subset, in_shape, (inp, out, ctx.in_subset, ctx.out_subset))
         inputs = {inner_in: dace.memlet.Memlet(data=ctx.inp_name, subset=index)}
         outputs = {inner_out: dace.memlet.Memlet(data=ctx.out_name, subset=subsets.Range(list(index.ranges)))}
     else:
