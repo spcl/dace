@@ -52,7 +52,8 @@ from dace.transformation.interstate.condition_fusion import ConditionFusion
 from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import innermost_loop
-from dace.transformation.passes.canonicalize.guard_values import guard_source
+from dace.transformation.passes.canonicalize.guard_values import guard_source, scalar_loads
+from dace.transformation.passes.canonicalize.idiom_recognition.find_first import split_conjunction
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
 from dace.transformation.passes.canonicalize.violation_count import count_violations
 from dace.transformation.passes.loop_specialization import (
@@ -2849,8 +2850,34 @@ def pointer_case(loop: LoopRegion, context: ContractContext) -> tuple[str, froze
     return pointer, frozenset(targets)
 
 
+def works_without(loop: LoopRegion, branch: ConditionalBlock) -> bool:
+    """Whether an iteration of ``loop`` still does work where the test of the one-branch ``branch`` is false: a state
+    outside every branch whose test includes that one does more than load scalars."""
+    absent = set(split_conjunction(branch.branches[0][0].as_string))
+
+    def runs(region: ControlFlowRegion) -> bool:
+        for block in region.nodes():
+            if isinstance(block, ConditionalBlock):
+                if any(
+                    (test is None or not absent <= set(split_conjunction(test.as_string))) and runs(arm)
+                    for test, arm in block.branches
+                ):
+                    return True
+            elif isinstance(block, ControlFlowRegion):
+                if runs(block):
+                    return True
+            elif isinstance(block, SDFGState) and block.number_of_nodes():
+                if scalar_loads(block, block.sdfg) is None:
+                    return True
+        return False
+
+    return runs(loop)
+
+
 def invariant_case(loop: LoopRegion, context: ContractContext) -> tuple[int, str] | None:
-    """``(position, condition)`` of the one-branch conditional storing what kept ``loop`` a loop."""
+    """``(position, condition)`` of the one-branch conditional storing what kept ``loop`` a loop. ``None`` where the
+    version without that branch gains nothing: a reduction maps the loop with the branch in it, or no other work is
+    left in the loop."""
     # Cheap structural filter first: a loop without a one-branch conditional is never a candidate
     if not any(
         isinstance(block, ConditionalBlock) and len(block.branches) == 1 for block in loop.all_control_flow_blocks()
@@ -2864,6 +2891,14 @@ def invariant_case(loop: LoopRegion, context: ContractContext) -> tuple[int, str
         return None
     contract = frozenset({refusal.container})
     if not context.session.verdict(loop, contract, contract).accepted:
+        return None
+    # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+    from dace.transformation.passes.parallelization.parallelize_loops import all_convertible, rescuing_reductions
+
+    reduced = rescuing_reductions(loop, context.session, refusal)
+    if reduced and all_convertible(loop, reduced):
+        return None
+    if not works_without(loop, list(loop.all_control_flow_blocks())[found[0]]):
         return None
     return found
 
