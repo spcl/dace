@@ -7,6 +7,7 @@ pytest.importorskip("torch", reason="PyTorch not installed. Please install with:
 
 import torch  # noqa: E402
 
+from dace.config import set_temporary  # noqa: E402
 from dace.frontend.ml.torch.dynamo import DaceBackend  # noqa: E402
 
 
@@ -58,6 +59,31 @@ def test_rank0_inputs_and_outputs(backend):
             torch.testing.assert_close(out[0], ref[0])
             torch.testing.assert_close(out[1], ref[1])
     assert backend.compile_count == 1
+
+
+@pytest.mark.torch
+def test_name_cache_distinguishes_static_specializations(tmp_path):
+    def f(x):
+        return x.sin() + 4
+
+    def run(rows):
+        torch._dynamo.reset()
+        backend = DaceBackend()
+        compiled = torch.compile(f, backend=backend, dynamic=False, fullgraph=True)
+        x = torch.ones(rows, 4)
+        torch.testing.assert_close(compiled(x), f(x))
+        return backend.last_sdfg
+
+    with (
+        set_temporary("cache", value="name"),
+        set_temporary("compiler", "use_cache", value=True),
+        set_temporary("default_build_folder", value=str(tmp_path)),
+    ):
+        small = run(3)
+        large = run(5)
+        assert small.name == large.name
+        assert small.build_folder != large.build_folder
+        assert run(3).build_folder == small.build_folder
 
 
 @pytest.mark.torch
