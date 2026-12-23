@@ -14,7 +14,7 @@ from dace.sdfg import dealias
 from dace.sdfg.analysis.schedule_tree import tree_to_sdfg as t2s
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import BreakBlock, ConditionalBlock, LoopRegion, NamedRegion, ReturnBlock
-from dace.sdfg.symbol_repo import program_assumptions
+from dace.sdfg.symbol_repo import program_premises
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.transformation import ExpandTransformation
@@ -1282,11 +1282,11 @@ def test_roundtrip_keeps_what_the_program_checks_on_entry():
 
     sdfg = entry_checks.to_sdfg()
     sdfg.add_symbol_relation(n <= m)
-    checked = program_assumptions(sdfg)
+    checked = program_premises(sdfg)
     assert len(checked) == 2
 
     roundtripped = t2s.from_schedule_tree(sdfg.as_schedule_tree())
-    assert set(program_assumptions(roundtripped)) == set(checked)
+    assert set(program_premises(roundtripped)) == set(checked)
 
 
 def test_roundtrip_filters_only_descriptor_facts() -> None:

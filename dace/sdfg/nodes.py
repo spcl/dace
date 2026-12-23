@@ -1000,7 +1000,7 @@ class NestedSDFG(CodeNode):
             undeclared_symbols = sorted(s for s in symbols if s not in self.sdfg.symbols)
             if undeclared_symbols:
                 raise ValueError(f"Symbols {undeclared_symbols} are mapped into the nested SDFG but not declared in it")
-            self.validate_assumed_facts(state)
+            self.validate_premises(state)
 
             # The shapes of connector descriptors are not "used" by the nested SDFG, but they are given by the mapping
             symbols |= connector_symbols
@@ -1012,14 +1012,14 @@ class NestedSDFG(CodeNode):
             # Recursively validate nested SDFG
             self.sdfg.validate(references, **context)
 
-    def validate_assumed_facts(self, state: "dace.sdfg.SDFGState") -> None:
+    def validate_premises(self, state: "dace.sdfg.SDFGState") -> None:
         """Raises if a fact the nested SDFG declares for its mapped symbols is not provable at this node."""
         # Avoid import loop
         from dace.sdfg.state import SymbolResolver
 
-        assumed = self.sdfg.symbol_repo.params.declared_relations()
+        premises = self.sdfg.symbol_repo.params.declared_relations()
         mapped = {name: pystr_to_symbolic(value) for name, value in self.symbol_mapping.items()}
-        checked = [r for r in assumed if dace.symbolic.relation_names(r) <= mapped.keys()]
+        checked = [r for r in premises if dace.symbolic.relation_names(r) <= mapped.keys()]
         if not checked:
             return
         facts = SymbolResolver().facts_at(state, self)

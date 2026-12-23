@@ -609,7 +609,7 @@ class SDFG(ControlFlowRegion):
     the `Memlet` class documentation.
     """
 
-    #: The names the scopes and interstate edges of this SDFG bind, for ``is_name_used``. See ``drop_bound_names``.
+    #: The names the scopes and interstate edges of this SDFG bind, for ``is_name_used``. See ``forget_bound_names``.
     bound_names_cache: frozenset[str] | None = None
 
     name = Property(dtype=str, category="General", desc="Name of the SDFG")
@@ -1111,7 +1111,7 @@ class SDFG(ControlFlowRegion):
         :param name: Symbol name, or a symbol object whose declaration is used.
         :param stype: Symbol type. With a symbol object, it must be None or the object's declared type.
         :param find_new_name: Find a new name.
-        :param predicates: Sign predicates assumed for the symbol. With a symbol object, they must be empty or the
+        :param predicates: Sign predicates declared for the symbol. With a symbol object, they must be empty or the
                            object's declared predicates.
         :return: The declared symbol name.
         :raise FileExistsError: If the name is used by a data descriptor.
@@ -1213,7 +1213,7 @@ class SDFG(ControlFlowRegion):
         """Removes a symbol from the SDFG.
 
         :param name: Symbol name.
-        :raise ValueError: If an assumed relation still names the symbol.
+        :raise ValueError: If a declared relation still names the symbol.
         """
         self._symbol_repo.remove(name)
         # Clean up from symbol mapping if this SDFG is nested
@@ -2143,7 +2143,7 @@ class SDFG(ControlFlowRegion):
             self.bound_names_cache = frozenset(scope_bound_names(self) | interstate_bound_names(self))
         return name in self.bound_names_cache
 
-    def drop_bound_names(self) -> None:
+    def forget_bound_names(self) -> None:
         """Drops the names cached for ``is_name_used``. Call it after editing map parameters, loop variables or interstate
         assignments in place."""
         self.bound_names_cache = None

@@ -26,7 +26,7 @@ from dace.sdfg.state import (
     LoopRegion,
     SymbolResolver,
 )
-from dace.sdfg.symbol_repo import assumption_check, program_assumptions
+from dace.sdfg.symbol_repo import premise_check, program_premises
 from dace.sdfg.type_inference import infer_expr_type, infer_iteration_symbol_type
 from dace.sdfg.validation import InvalidSDFGError
 from dace.transformation.passes.analysis import loop_analysis
@@ -380,10 +380,10 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
                 )
 
         # Rejects values that violate declared symbol facts
-        assumptions = program_assumptions(sdfg)
-        if assumptions:
+        premises = program_premises(sdfg)
+        if premises:
             readable = {name: t for name, t in sdfg.symbols.items() if name in self.free_symbols(sdfg)}
-            callsite_stream.write(assumption_check(sdfg.name, initparams, assumptions, readable), sdfg)
+            callsite_stream.write(premise_check(sdfg.name, initparams, premises, readable), sdfg)
 
         callsite_stream.write(
             f"""
@@ -391,9 +391,9 @@ DACE_EXPORTED {mangle_dace_state_struct_name(sdfg)} *__dace_init_{sdfg.name}({in
 {{""",
             sdfg,
         )
-        if assumptions:
+        if premises:
             callsite_stream.write(
-                f"    if (__dace_check_assumptions_{sdfg.name}({initparamnames}) != 0) return nullptr;\n", sdfg
+                f"    if (__dace_check_premises_{sdfg.name}({initparamnames}) != 0) return nullptr;\n", sdfg
             )
 
         # Invoke all instrumentation providers

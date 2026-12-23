@@ -7,7 +7,7 @@ import pytest
 
 import dace
 from dace import symbolic
-from dace.sdfg.symbol_repo import assumption_check, program_assumptions
+from dace.sdfg.symbol_repo import premise_check, program_premises
 
 M = dace.symbol("M", dace.int64)
 N = dace.symbol("N", dace.int64)
@@ -89,7 +89,7 @@ def test_constants_are_substituted_before_declared_facts_are_filtered():
     sdfg.add_symbol_relation(k <= N)
     sdfg.add_constant("N", 5)
     substituted = symbolic.Relation(symbolic.RelationKind.LE, k, symbolic.pystr_to_symbolic("5"))
-    assert program_assumptions(sdfg) == [substituted]
+    assert program_premises(sdfg) == [substituted]
 
     compiled = sdfg.compile()
     A = np.zeros(1, dtype=np.float64)
@@ -101,9 +101,9 @@ def test_constants_are_substituted_before_declared_facts_are_filtered():
     # A relation still naming a symbol outside the signature stays out of the checks and is refused loudly.
     unreadable = symbolic.Relation(symbolic.RelationKind.LE, k, z)
     sdfg.add_symbol_relation(unreadable)
-    assert program_assumptions(sdfg) == [substituted]
+    assert program_premises(sdfg) == [substituted]
     with pytest.raises(ValueError, match=r"names \['Z'\].*does not take"):
-        assumption_check(sdfg.name, "long long K", [substituted, unreadable], {"K": dace.int64})
+        premise_check(sdfg.name, "long long K", [substituted, unreadable], {"K": dace.int64})
 
 
 def test_a_fact_between_a_signed_and_an_unsigned_symbol_accepts_negative_values():

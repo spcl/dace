@@ -401,7 +401,7 @@ def test_a_name_bound_after_a_lookup_is_used():
     assert sdfg.is_name_used("k2")
     entry = next(node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry))
     entry.map.params = ["z"]
-    sdfg.drop_bound_names()  # Required after an in-place edit
+    sdfg.forget_bound_names()  # Required after an in-place edit
     assert sdfg.is_name_used("z")
 
 
