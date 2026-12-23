@@ -126,8 +126,8 @@ def rendered_once(program: dace.frontend.python.parser.DaceProgram, name: str) -
 # Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
 def test_a_helper_reading_one_array_at_two_places_takes_it_once():
     aliased, result = rendered_once(gather_twice, "cpf_gather_twice")
-    # A loop nested by canonicalization binds A twice; rendering takes it once
-    assert aliased == ["loop_body: A ['A', 'A_0']"]
+    # A loop nested by canonicalization binds A twice, in every version of the fold around it; rendering takes it once
+    assert set(aliased) == {"loop_body: A ['A', 'A_0']"}
     library = build_standalone(result.code, result.sdfg.name, language="c")
     rng = np.random.default_rng(7)
     sizes = {"nproma": 16, "nlev": 5, "nblks": 4, "nnbr": 3}
