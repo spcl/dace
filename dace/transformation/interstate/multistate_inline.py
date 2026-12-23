@@ -538,8 +538,9 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
 
         symbolic.safe_replace(repldict, lambda m: replace_datadesc_names(nsdfg, m), value_as_string=True)
 
-        # Make unique names for all control-flow blocks
-        for node in nsdfg.all_control_flow_blocks(recursive=True):
+        # Make unique names for all control-flow blocks that move. Those of an SDFG nested further keep theirs: two nests
+        # with equal bodies stay equal, and share one function
+        for node in nsdfg.all_control_flow_blocks():
             if node.label in node_names:
                 node_name = utils.find_new_name(node.label, node_names)
                 node.label = node_name
