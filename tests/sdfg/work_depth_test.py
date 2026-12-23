@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains test cases for the work depth analysis."""
 
 import warnings
@@ -327,6 +328,33 @@ def test_work_depth_bails_on_nonlocal_exit(prog: DaceProgram):
     with pytest.warns(UserWarning, match="structured control flow"):
         analyze_sdfg(sdfg, w_d_map, get_tasklet_work_depth, [], False)
     assert w_d_map[get_uuid(sdfg)] == (0, 0)
+
+
+@pytest.mark.parametrize("outer_only", [False, True])
+def test_map_write_conflict_work(outer_only: bool):
+    """Count the reduction recorded only after the map exit in #2755."""
+    sdfg = dace.SDFG("map_write_conflict_work")
+    sdfg.add_array("x", [4], dace.float64)
+    sdfg.add_array("out", [1], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("accumulate", {"i": "0:4"})
+    tasklet = state.add_tasklet("multiply", {"value"}, {"product"}, "product = 2 * value")
+    state.add_memlet_path(state.add_read("x"), entry, tasklet, dst_conn="value", memlet=dace.Memlet("x[i]"))
+    state.add_memlet_path(
+        tasklet,
+        exit_node,
+        state.add_write("out"),
+        src_conn="product",
+        memlet=dace.Memlet("out[0]", wcr="lambda a, b: a + b"),
+    )
+    if outer_only:
+        state.out_edges(tasklet)[0].data.wcr = None
+    sdfg.validate()
+
+    results = {}
+    analyze_sdfg(sdfg, results, get_tasklet_work_depth, [], False)
+    assert results[get_uuid(sdfg)] == (8, 5)
+    assert results[get_uuid(tasklet, state)][1] == 2
 
 
 def test_work_depth_bails_on_unstructured_control_flow():
@@ -693,6 +721,8 @@ def test_an_access_node_ordered_by_an_empty_tasklet_is_not_assigned_by_it() -> N
 
 
 if __name__ == "__main__":
+    test_map_write_conflict_work(False)
+    test_map_write_conflict_work(True)
     for test_name in work_depth_test_cases.keys():
         test_work_depth(test_name)
 

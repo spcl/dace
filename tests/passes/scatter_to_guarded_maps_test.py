@@ -1262,6 +1262,63 @@ def test_the_sequential_fallback_reads_a_constant_table_it_shares():
     assert np.allclose(q, expected)
 
 
+@dace.program
+def scatters_through_two_rows(a: dace.float64[N], b: dace.float64[N], x: dace.float64[N], idx: dace.int64[2, N]):
+    for i in range(N):
+        a[idx[0, i]] = x[i]
+    for i in range(N):
+        b[idx[1, i]] = x[i]
+
+
+# Reproducer: the second row's guard was refused as a duplicate of the first and its loop lifted unchecked
+def test_two_rows_of_one_index_table_are_each_checked():
+    sdfg = scatters_through_two_rows.to_sdfg(simplify=True)
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    dispatches = [b for b in sdfg.all_control_flow_regions() if isinstance(b, ConditionalBlock)]
+    assert len({d.branches[0][0].as_string for d in dispatches}) == 2
+    n = 4096
+    # The second row names every slot twice, half the array apart: two threads store it out of order
+    idx = np.stack([_make_permutation(n, 3), np.arange(n) % (n // 2)]).astype(np.int64)
+    x, a, b = np.arange(n, dtype=np.float64) + 1, np.zeros(n), np.zeros(n)
+    sdfg(a=a, b=b, x=x, idx=idx, N=n)
+    ref_a, ref_b = np.zeros(n), np.zeros(n)
+    for i in range(n):
+        ref_a[idx[0, i]] = x[i]
+        ref_b[idx[1, i]] = x[i]
+    assert np.array_equal(a, ref_a) and np.array_equal(b, ref_b)
+
+
+@dace.program
+def pair_scatter_beside_another_index(
+    a: dace.float64[N, N], b: dace.float64[N], x: dace.float64[N], p: dace.int64[N], q: dace.int64[N], r: dace.int64[N]
+):
+    for i in range(N):
+        a[p[i], q[i]] = x[i]
+        b[r[i]] = x[i]
+
+
+# Reproducer: the check of the (p, q) pairs also waived the conflicts of the store through r
+def test_a_pair_key_does_not_answer_for_a_store_through_another_index():
+    sdfg = pair_scatter_beside_another_index.to_sdfg(simplify=True)
+    assert ScatterToGuardedMaps().apply_pass(sdfg, {}) is None
+    assert _count_loop_regions(sdfg) == 1 and _count_map_entries(sdfg) == 0
+
+
+@dace.program
+def chained_scatter_through_a_column(
+    c: dace.float64[N], nl: dace.int64[N], igk: dace.int64[N, 2], out: dace.float64[N]
+):
+    for i in range(N):
+        out[nl[igk[i, 0]]] = c[i]
+
+
+# Reproducer: ``igk``'s column cannot be scanned, and the check of ``nl`` alone lifted the loop
+def test_a_chain_whose_inner_index_cannot_be_checked_stays_a_loop():
+    sdfg = chained_scatter_through_a_column.to_sdfg(simplify=True)
+    assert ScatterToGuardedMaps().apply_pass(sdfg, {}) is None
+    assert _count_loop_regions(sdfg) == 1 and _count_map_entries(sdfg) == 0
+
+
 if __name__ == "__main__":
     test_a_refusal_off_the_scatter_contract_filters_without_a_record()
     test_by_default_a_colliding_index_runs_the_original_loop()
@@ -1315,3 +1372,6 @@ if __name__ == "__main__":
     test_a_scatter_through_a_shifted_index_of_an_index_is_guarded_on_both()
     test_two_planes_of_one_shifted_chain_are_guarded_on_both()
     test_the_sequential_fallback_reads_a_constant_table_it_shares()
+    test_two_rows_of_one_index_table_are_each_checked()
+    test_a_pair_key_does_not_answer_for_a_store_through_another_index()
+    test_a_chain_whose_inner_index_cannot_be_checked_stays_a_loop()
