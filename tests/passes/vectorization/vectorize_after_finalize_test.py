@@ -18,6 +18,8 @@ from tests.corpus import corpus_suite
 KERNELS = [
     ("tsvc", "s116_d_single", True),
     ("tsvc", "s3111_d_single", True),
+    ("tsvc", "vas_d_single", True),
+    ("tsvc25", "vas_ssym", True),
     ("automata", "aho_corasick", True),
     ("automata", "huffman_decode", False),
 ]
