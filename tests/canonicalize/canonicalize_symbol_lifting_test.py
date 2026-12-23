@@ -442,7 +442,7 @@ def test_guarded_promoted_bound_value_preserving(cv):
     sdfg = guarded_promoted_bound.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
     sdfg.validate()
-    # The guard reads data, so it is a scalar (design doc section 2). It is loaded once, outside the map, not per
+    # The guard reads data, so it is a scalar. It is loaded once, outside the map, not per
     # iteration inside the loop ``MoveIfIntoLoop`` leaves behind.
     assert "c_index" in sdfg.arrays and "c_index" not in sdfg.symbols
     loads = [

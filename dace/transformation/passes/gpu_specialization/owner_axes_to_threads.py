@@ -77,7 +77,7 @@ def owner_axes(
     owners = sorted(indexing)
     ranges = dict(zip(kernel.map.params, kernel.map.range.ndrange()))
     if not all(
-        owned_by_iteration(e.data.subset, owners, ranges, allow_slice=True)
+        owned_by_iteration(e.data.get_dst_subset(e, state), owners, ranges, allow_slice=True)
         or (e.data.dynamic and e.data.data in scattered)
         for e in wcr
     ):
@@ -253,8 +253,8 @@ def reduce_across_block(state: SDFGState, kernel: nodes.MapEntry) -> bool:
         lanes_exit.add_in_connector(f"IN_{conn}")
         lanes_exit.add_out_connector(f"OUT_{conn}")
         whole = Memlet.from_array(acc.data, sdfg.arrays[acc.data]).subset
-        state.add_edge(acc, None, lanes_exit, f"IN_{conn}", Memlet(data=partials, subset=str(lane), other_subset=whole))
         state.add_edge(lanes_exit, f"OUT_{conn}", slots, None, Memlet.from_array(partials, sdfg.arrays[partials]))
+        state.add_edge(acc, None, lanes_exit, f"IN_{conn}", Memlet(data=partials, subset=str(lane), other_subset=whole))
         # No identity: the fold starts from the element (``Reduce.folds_onto_output``)
         fold = state.add_reduce(edge.data.wcr, None, None)
         state.add_edge(slots, None, fold, "_in", Memlet.from_array(partials, sdfg.arrays[partials]))

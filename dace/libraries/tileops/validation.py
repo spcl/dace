@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """What a tile node requires of the descriptors and memlets wired to it, and which dtype promotions it allows."""
 
 from collections.abc import Sequence
@@ -152,7 +153,7 @@ def strides_match_packed(shape: Sequence[int | sympy.Basic], strides: Sequence[i
 
 def validate_packed_layout(node_label: str, conn_name: str, desc: dace.data.Data) -> None:
     """Refuse any source / dest array whose stride pattern is neither packed C
-    nor packed Fortran (design section 2.3).
+    nor packed Fortran.
 
     Padded layouts -- where strides exceed the product of inner dims -- raise
     :class:`NotImplementedError` until per-arch codegen support lands. 1-D
@@ -198,7 +199,7 @@ def validate_packed_layout(node_label: str, conn_name: str, desc: dace.data.Data
 
 
 def validate_mask_descriptor_lock(node_label: str, conn_name: str, desc: dace.data.Data, widths: Sequence[int]) -> None:
-    """Refuse any mask descriptor that breaks the design section 10.2 lock.
+    """Refuse any mask descriptor that breaks the lock.
 
     The locked shape: ``Array(shape=widths, dtype=bool_, storage=Register,
     transient=True)``, or ``GPU_Shared`` storage for the mask of a block-level node. Anything else -- scalar masks, per-dim masks, non-bool

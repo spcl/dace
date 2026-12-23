@@ -9,7 +9,7 @@ import pytest
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg.propagation import propagate_memlets_sdfg
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.buffer_expansion import BufferExpansion
 
 ROWS, COLUMNS = 16, 40
@@ -94,3 +94,20 @@ def test_a_write_covers_a_read_only_while_its_names_keep_their_values(kind):
     sdfg, loop = loop_that_moves_a_name(kind)
     sdfg.validate()
     assert BufferExpansion.defined_before_read(loop, "buf") == (kind == "plain")
+
+
+def test_a_branch_that_leaves_the_loop_is_analyzed():
+    """``if Q[i] == 0: break`` between the store and the read: the analysis asked the jump for its regions and raised
+    (qe_cegterg's convergence loop). A jump counts as a read of the whole buffer, which ``buf[0:m]`` does not cover, so
+    the buffer stays shared."""
+    sdfg, loop = loop_that_moves_a_name("plain")
+    store, read = (next(block for block in loop.nodes() if block.label == label) for label in ("store", "read"))
+    loop.remove_edge(loop.edges_between(store, read)[0])
+    block, body = ConditionalBlock("done"), ControlFlowRegion("done_body", sdfg=sdfg)
+    loop.add_node(block)
+    block.add_branch(CodeBlock("Q[i] == 0"), body)
+    body.add_node(BreakBlock("leave", sdfg, body), is_start_block=True)
+    loop.add_edge(store, block, dace.InterstateEdge())
+    loop.add_edge(block, read, dace.InterstateEdge())
+    sdfg.validate()
+    assert not BufferExpansion.defined_before_read(loop, "buf")

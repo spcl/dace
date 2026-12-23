@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``TileGather``: the loads of a tile that a masked copy cannot express.
 
 A load through index tiles, a replicated, transposed or broadcast one. The pure expansion is a loop over the lanes,
@@ -353,7 +354,7 @@ class TileGather(TileOp):
                     raise ValueError(f"TileGather: replicate_factor_per_dim[{d}] = {k_int} must be >= 1")
         # Validate gather_dims: sorted, unique, non-negative source-dim indices.
         # The upper bound (max(gather_dims) < src_ndim) is checked at validate() time since
-        # ``src_ndim`` depends on the wired ``_src`` connector descriptor (design section 9.3).
+        # ``src_ndim`` depends on the wired ``_src`` connector descriptor.
         g = tuple(gather_dims) if gather_dims else ()
         if g != tuple(sorted(g)) or len(set(g)) != len(g) or any(d < 0 for d in g):
             raise ValueError(
@@ -376,7 +377,7 @@ class TileGather(TileOp):
         )
 
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState) -> None:
-        """Check connectors + index-tile shape contract (design section 9.4).
+        """Check connectors + index-tile shape contract.
 
         :param sdfg: SDFG that owns ``state``.
         :param state: State that owns ``self``.
@@ -395,11 +396,11 @@ class TileGather(TileOp):
         if self.has_mask:
             mask_arr = sdfg.arrays[required(in_e["_mask"].data.data)]
             validate_mask_descriptor_lock(self.label, "_mask", mask_arr, tuple(self.widths))
-        # Packed-layout lock (design section 2.3): refuse non-C non-Fortran source strides.
+        # Packed-layout lock: refuse non-C non-Fortran source strides.
         if self.src_kind == TILE:
             src_arr = sdfg.arrays[required(in_e["_src"].data.data)]
             validate_packed_layout(self.label, "_src", src_arr)
-        # gather_dims source-dim upper bound + per-dim index-tile shape contract (design section 9.4).
+        # gather_dims source-dim upper bound + per-dim index-tile shape contract.
         widths = tuple(self.widths)
         if self.gather_dims and self.src_kind == TILE:
             src_arr = sdfg.arrays[required(in_e["_src"].data.data)]
@@ -420,12 +421,9 @@ class TileGather(TileOp):
                 raise ValueError(
                     f"{self.label}: '_idx_{d}' index tile shape {shape} is not a Cartesian "
                     f"product of widths {widths} for any sorted subset of tile dims "
-                    f"(design section 9.2)"
                 )
             if desc.dtype not in GATHER_INDEX_DTYPES:
-                raise ValueError(
-                    f"{self.label}: '_idx_{d}' dtype {desc.dtype} not in {GATHER_INDEX_DTYPES} (design section 10.4)"
-                )
+                raise ValueError(f"{self.label}: '_idx_{d}' dtype {desc.dtype} not in {GATHER_INDEX_DTYPES}")
 
     def reads_lane_wise(self, connector: str) -> bool:
         # A lane reads the element of ``_src`` its index names
@@ -471,7 +469,7 @@ class TileGather(TileOp):
                 lane_exprs = phase_aware_lane_exprs(self, state, src_edge, dims, replicate)
                 src_off = offset_via_strides(coeff, src_strides_tile, replicate, lane_exprs)
             else:
-                # Source-dim addressing (design section 9.2 / 9.3): per SOURCE dim k in range(ndim),
+                # Source-dim addressing: per SOURCE dim k in range(ndim),
                 # if k in gather_dims contribute `_idx_<k>[<flat lane>] * src.strides[k]`; otherwise,
                 # if k is the tile-mapped source dim for some tile dim d (via src_dims), contribute
                 # the affine `coeff[d] * src.strides[k] * (__l<d> / replicate[d])`; remaining source

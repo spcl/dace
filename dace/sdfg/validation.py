@@ -682,6 +682,33 @@ def gpu_events_off_kernel(node: Any) -> bool:
     return getattr(node, "instrument", None) == dtypes.InstrumentationType.GPU_Events
 
 
+def edge_into_exit_from_outside(state: "SDFGState") -> "gr.MultiConnectorEdge[Memlet] | None":
+    """The first edge that enters a scope's exit from a node outside that scope, or ``None``. ``scope_dict`` reaches
+    such an exit both from inside and from outside its scope, so it cannot answer which scope the exit is in."""
+    from dace.sdfg import nodes as nd
+
+    exits = {
+        id(node.consume if isinstance(node, nd.ConsumeExit) else node.map): node
+        for node in state.nodes()
+        if isinstance(node, nd.ExitNode)
+    }
+    for entry in state.entry_nodes():
+        exit_node = exits.get(id(entry.consume if isinstance(entry, nd.ConsumeEntry) else entry.map))
+        if exit_node is None:
+            continue  # An entry without its exit has an error of its own
+        inside: set[nd.Node] = {entry}
+        stack: list[nd.Node] = [entry]
+        while stack:
+            for successor in state.successors(stack.pop()):
+                if successor is not exit_node and successor not in inside:
+                    inside.add(successor)
+                    stack.append(successor)
+        for edge in state.in_edges(exit_node):
+            if edge.src not in inside:
+                return edge
+    return None
+
+
 def _consume_condition_scope_symbols(sdfg: "SDFG", state: "SDFGState", entry: "ConsumeEntry") -> set[str]:
     """Find stop-condition symbols originating in this or an enclosing dataflow scope."""
     from dace.sdfg import nodes as nd
@@ -785,6 +812,16 @@ def validate_state(
 
     if state_has_reachable_cycle(state):
         raise InvalidSDFGError("State should be acyclic but contains cycles", state.parent_graph, state_id)
+
+    outside = edge_into_exit_from_outside(state)
+    if outside is not None:
+        raise InvalidSDFGEdgeError(
+            f'Edge from "{outside.src}" enters the scope exit "{outside.dst}" from outside its scope. To order a node '
+            "before the scope, connect it to the scope's entry",
+            state.parent_graph,
+            state_id,
+            state.edge_id(outside),
+        )
 
     scope = state.scope_dict()
 
@@ -1228,6 +1265,30 @@ def validate_state(
                         state_id,
                         eid,
                     )
+
+        # A register array of the host is on the host's stack, which no kernel can address. A scalar goes by value, and a
+        # dynamic input of the map (a connector without ``IN_``) is read by the host at the launch
+        access, kernel, conn = (
+            (e.src, e.dst, e.dst_conn) if isinstance(e.src, nd.AccessNode) else (e.dst, e.src, e.src_conn)
+        )
+        if (
+            not e.data.is_empty()
+            and isinstance(access, nd.AccessNode)
+            and isinstance(kernel, (nd.MapEntry, nd.MapExit))
+            and kernel.map.schedule in dtypes.GPU_KERNEL_SCHEDULES
+            and str(conn).startswith(("IN_", "OUT_"))
+            and type(sdfg.arrays[access.data]) is dt.Array
+            and sdfg.arrays[access.data].storage == dtypes.StorageType.Register
+            and not context.get("in_gpu", False)
+            and not is_devicelevel_gpu(sdfg, state, access)
+        ):
+            raise InvalidSDFGEdgeError(
+                f'Data container "{access.data}" is stored as {sdfg.arrays[access.data].storage} on the host but accessed '
+                f'by the GPU map "{kernel.map.label}"',
+                state.parent_graph,
+                state_id,
+                eid,
+            )
 
         # Ensure empty memlets are properly connected to tasklets:
         # Empty memlets may only connect two adjacent tasklets

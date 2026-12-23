@@ -1,3 +1,6 @@
+.. Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+.. SPDX-License-Identifier: GPL-3.0-or-later
+
 .. _sdfg:
 
 Stateful Dataflow multiGraphs (SDFG)
@@ -491,6 +494,10 @@ a read and a write). Several fields describe the data being moved:
         *For performance reasons, always prefer constructing range subsets from* :class:`~dace.subsets.Range` *over a string.*
       * The alias properties ``src_subset`` and ``dst_subset`` specify the source and destination subsets, regardless of the
         value of ``data``.
+      * ``subset`` belongs to the container that ``data`` names, which may be either end of a copy edge. To get the
+        access at one end, use :pycode:`edge.data.get_src_subset(edge, state)` or
+        :pycode:`edge.data.get_dst_subset(edge, state)` (``None``: the memlet names the other end alone), never
+        ``subset``. ``subset`` is enough only where the other end is a code node.
 
 There are more properties you can set, see :class:`~dace.memlet.Memlet` for a full list.
 
