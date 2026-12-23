@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Attach a K-dim iteration mask to every K-dim eligible inner map.
 
 Adds a ``_tile_iter_mask`` register transient plus its ``TileMaskGen`` producer
@@ -23,6 +24,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     check_tile_widths,
     is_vectorizable_map,
     map_tile_widths,
+    strided_maps,
     tile_widths_state,
 )
 from dace.transformation.passes.vectorization.utils.mask_scaffold import (
@@ -159,6 +161,7 @@ class GenerateTileIterationMask(ppl.Pass):
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any] | None) -> int | None:
         """Walk every innermost map and attach the mask to its scope."""
         self.tile_widths = tile_widths_state(pipeline_results if pipeline_results is not None else {})
+        strided = strided_maps(pipeline_results)
         specs: dict[MapEntry, TileDimSpec] | None = None
         if pipeline_results and "MarkTileDims" in pipeline_results:
             specs = pipeline_results["MarkTileDims"]
@@ -176,7 +179,12 @@ class GenerateTileIterationMask(ppl.Pass):
             # bounds on every tiled dim, lowered with ``has_mask=False``).
             if n.map.label.endswith((SCALAR_TAIL_MARKER, TILE_K1_TAIL_MARKER, TILE_MAIN_MARKER)):
                 continue
-            if not is_vectorizable_map(g, n, len(self.widths), scan_cache=scan_cache):
+            # Asked again of a widened body, the gate may answer differently: it selects only if this pass runs alone
+            if strided is not None:
+                selects = n in strided
+            else:
+                selects = is_vectorizable_map(g, n, len(self.widths), scan_cache=scan_cache)
+            if not selects:
                 continue
             spec = specs[n] if specs is not None else self._spec_for(g, n)
             if spec is not None:

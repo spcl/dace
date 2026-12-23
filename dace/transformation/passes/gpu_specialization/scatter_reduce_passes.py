@@ -38,6 +38,7 @@ from dace.transformation.passes.gpu_specialization import scatter_reduce_lowerin
 from dace.transformation.passes.gpu_specialization.coarsen_scatter_kernels import COVERAGE
 from dace.transformation.passes.gpu_specialization.grid_stride_kernels import as_int
 from dace.transformation.passes.gpu_specialization.resident_blocks import device_limits
+from dace.transformation.passes.loop_specialization import own_local_transients
 
 ATOMICS = "atomics"
 SHARED = "block_private_shared"
@@ -368,10 +369,12 @@ class SpecializeScatterReduce(ppl.Pass):
             cfg.add_edge(edge.src, branches, copy.deepcopy(edge.data))
         for edge in cfg.out_edges(state):
             cfg.add_edge(branches, edge.dst, copy.deepcopy(edge.data))
-        for implementation, condition in versions:
+        first, *others = [
             self.add_version(branches, state, node, implementation, condition)
-        self.add_version(branches, state, node, last, None)
+            for implementation, condition in [*versions, (last, None)]
+        ]
         cfg.remove_node(state)
+        own_local_transients(first, others)
 
     def add_version(
         self,
@@ -380,11 +383,13 @@ class SpecializeScatterReduce(ppl.Pass):
         node: ScatterReduce,
         implementation: str,
         condition: str | None,
-    ) -> None:
+    ) -> SDFGState:
+        """:returns: The state of the version, a copy of ``state``."""
         region = ControlFlowRegion(f"{state.label}_{implementation}")
         branches.add_branch(condition, region)
         copied = region.add_state(f"{state.label}_{implementation}", is_start_block=True)
         copy_state_contents(state, copied)[node].implementation = implementation
+        return copied
 
 
 @properties.make_properties
