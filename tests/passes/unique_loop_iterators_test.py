@@ -717,6 +717,27 @@ def test_a_bare_read_after_the_loop_beside_a_container_leaves_the_iterator_alone
     assert loop.loop_variable == "i"
 
 
+def test_only_the_given_loops_are_renamed():
+    """The parts of a distributed loop share the source's iterator; naming the copies of one loop leaves them alone."""
+
+    @dace.program
+    def three(a: dace.float64[10], b: dace.float64[10]):
+        for i in range(10):
+            a[i] = 1.0
+        for i in range(10):
+            b[i] = a[i]
+        for i in range(10):
+            a[i] = b[i] + 1.0
+
+    sdfg = three.to_sdfg(simplify=True)
+    loops = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
+    given = loops[1]
+
+    assert UniqueLoopIterators(only=[given]).apply_pass(sdfg, {}) == {"i_1"}
+    assert [loop.loop_variable for loop in loops] == ["i_1" if loop is given else "i" for loop in loops]
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_nested_sdfg_symbol_mapping()
     test_loop_var_reconstruction()

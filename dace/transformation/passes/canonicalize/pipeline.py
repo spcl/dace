@@ -425,11 +425,11 @@ def statement_round(target: str = "cpu") -> list[ppl.Pass]:
     return units
 
 
-def normalize_symbols() -> list[ppl.Pass]:
-    """One spelling for loop-carried symbols: unique iterators, SSA, closed forms, LICM, then every symbol that
-    neither accesses data nor shapes it becomes a scalar."""
+def normalize_symbols(copies: list | None = None) -> list[ppl.Pass]:
+    """One spelling for loop-carried symbols: unique iterators (of the loops in ``copies`` when given), SSA, closed
+    forms, LICM, then every symbol that neither accesses data nor shapes it becomes a scalar."""
     return [
-        UniqueLoopIterators(),
+        UniqueLoopIterators(only=copies),
         SymbolSSA(),
         ClosedFormSubstitution(),
         LoopCarriedRotationSubstitution(DEFAULT_PEEL_LIMIT),
@@ -564,8 +564,9 @@ def derive_parallelism(target: str, validate: bool = False, wavefront: bool = Tr
     s += [(label, LoopPeelingPass(DEFAULT_PEEL_LIMIT, segments=segments, validate=validate))]
     s += [(label, unit) for unit in dead_dataflow_units()]
     s += [(label, PrivatizeScalarsAndArrays())]
-    # Peeling copies a loop with the symbols its body assigns
-    s += [(label, PropagateSymbols()), *((label, unit) for unit in normalize_symbols())]
+    # Peeling copies a loop with the symbols its body assigns. The parts of a distributed loop keep the source's
+    # iterator: they become maps, whose parameters are their own.
+    s += [(label, PropagateSymbols()), *((label, unit) for unit in normalize_symbols(copies=segments))]
     # Split/peel recurrences lift on the split segments only, before levels sequentialize them.
     s += [(LIFT_SEMANTICS, IdiomRecognition(target, only=segments))]
     # Lift what the splits and the segment lifts above left, then version the loops refused on another write or read:
