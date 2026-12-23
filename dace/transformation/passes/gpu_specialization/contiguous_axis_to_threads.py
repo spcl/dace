@@ -99,7 +99,8 @@ def forwards_exit(
         if out_edge.data.data != node.data or out_edge.data.other_subset is not None:
             return False
     elif not any(
-        not oe.data.is_empty() and oe.data.data == node.data and oe.data.wcr is None for oe in state.in_edges(outer_exit)
+        not oe.data.is_empty() and oe.data.data == node.data and oe.data.wcr is None
+        for oe in state.in_edges(outer_exit)
     ):
         return False
     if any(
@@ -399,7 +400,8 @@ class ContiguousAxisToThreads(ppl.Pass):
         epilogue = [
             c
             for c in children
-            if c not in (inner, inner_exit, outer_exit) and forwards_exit(state, c, outer, inner, inner_exit, outer_exit)
+            if c not in (inner, inner_exit, outer_exit)
+            and forwards_exit(state, c, outer, inner, inner_exit, outer_exit)
         ]
         prologue = [c for c in children if c not in (inner, inner_exit, outer_exit) and c not in epilogue]
         if any(not c.startswith("IN_") for c in inner.in_connectors):

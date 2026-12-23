@@ -4,7 +4,6 @@
 
 import dace
 from dace.libraries.standard.nodes.reduce import ExpandReduceGPUAuto
-from dace.sdfg.state import SymbolResolver
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 

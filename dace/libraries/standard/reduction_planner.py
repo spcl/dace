@@ -4,8 +4,8 @@
 
 import dataclasses
 
-from sympy import Expr
 import sympy
+from sympy import Expr
 
 from dace import symbolic
 from dace.data import Array
@@ -169,7 +169,9 @@ def get_reduction_schedule(
         changed_axes: list[int]  #: The axis to reduce of the single axis reduction inside a multi-axes reduction
 
         error: str  #: if not "", error contains the error reason as warning
-        split_contiguous: bool = False  #: True when a small-grid contiguous reduction splits its reduced axis across blocks
+        split_contiguous: bool = (
+            False  #: True when a small-grid contiguous reduction splits its reduced axis across blocks
+        )
 
     # initialize empty schedule
     schedule = ReductionSchedule(

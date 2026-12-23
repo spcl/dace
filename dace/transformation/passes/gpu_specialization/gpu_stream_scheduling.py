@@ -602,9 +602,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
                         continue
                     # GPU work queued before a host/neutral block is still in flight: wait before the first host access
                     pending = unsynced_gpu_predecessors(region, src, set(), synced_edges)
-                    if pending and (
-                        host_read or dst_reads_gpu or bool(dst_host_writes & arrays_accessed(pending))
-                    ):
+                    if pending and (host_read or dst_reads_gpu or bool(dst_host_writes & arrays_accessed(pending))):
                         edges_to_splice.append((region, edge))
                         synced_edges.add(edge)
                     continue
@@ -645,11 +643,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
             if not ((host_reads & gpu_written) or (host_writes & gpu_accessed)):
                 continue
             for sink in [block for block in loop.nodes() if loop.out_degree(block) == 0]:
-                if (
-                    sink in sync_states
-                    or sink in added
-                    or isinstance(sink, (BreakBlock, ContinueBlock, ReturnBlock))
-                ):
+                if sink in sync_states or sink in added or isinstance(sink, (BreakBlock, ContinueBlock, ReturnBlock)):
                     continue
                 if leaves_gpu_work(sink, sync_states | added) or unsynced_gpu_predecessors(
                     loop, sink, sync_states | added

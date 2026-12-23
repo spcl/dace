@@ -49,9 +49,7 @@ def gather_reduce_epilogue_sdfg(name: str, small_b: bool = False, shared_l_targe
 
     # Gather/accumulate inside nbr map, exiting through inner_exit -> out_wcr_fwd -> outer_exit -> out_final
     state.add_memlet_path(a_in, oe, ie, re, acc, dst_conn="x", memlet=dace.Memlet("a[b, n, jk, l]"))
-    state.add_memlet_path(
-        acc, rx, ix, out_wcr_fwd, src_conn="y", memlet=dace.Memlet(f"out[{target_idx}]", wcr=wcr_str)
-    )
+    state.add_memlet_path(acc, rx, ix, out_wcr_fwd, src_conn="y", memlet=dace.Memlet(f"out[{target_idx}]", wcr=wcr_str))
     state.add_memlet_path(out_wcr_fwd, ox, out_final, memlet=dace.Memlet("out[0:B, jk, 0:L]"))
 
     sdfg.validate()
