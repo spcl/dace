@@ -304,7 +304,7 @@ def unproven_reason(refusal: LoopRefusal, loop: LoopRegion | None = None) -> str
         kind is Refusal.NON_UNIQUE_WRITE
         and loop is not None
         and refusal.writes
-        and all(free_names(w) <= fixed_symbols(loop) for w in refusal.writes)
+        and all(w is not None and free_names(w) <= fixed_symbols(loop) for w in refusal.writes)  # None: not known
     ):
         return (
             f"every iteration writes the same elements of {container} (the write to {written} does not depend "
