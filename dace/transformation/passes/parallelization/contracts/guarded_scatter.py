@@ -241,8 +241,6 @@ class ScatterToGuardedMaps(ppl.Pass):
             )
             if trap_sym is not None:
                 sliced_dup_syms[(id(loop), idx_name)] = trap_sym
-                # The dispatcher reading the count sits in owner_sdfg, below the hoisted guard.
-                pass_symbol_down_to(owner_sdfg, host_sdfg, trap_sym)
 
         counted: dict[tuple[int, str, str], str] = {}
         for loop, idx_name, site in rebuilt_guards:
@@ -262,7 +260,6 @@ class ScatterToGuardedMaps(ppl.Pass):
                 splice_guard_before(region, anchor, *guard)
                 counted[key] = guard[3]
             sliced_dup_syms[(id(loop), idx_name)] = counted[key]
-            pass_symbol_down_to(_owning_sdfg(sdfg, loop), anchor.sdfg, counted[key])
 
         for loop in scatter_loops:
             parent = loop.parent_graph
@@ -292,11 +289,11 @@ class ScatterToGuardedMaps(ppl.Pass):
             loop_idx_syms = [
                 dup_count_syms[i] for i in loop_idx if i in dup_count_syms and (id(loop), i) not in sliced_dup_syms
             ]
-            # A hoisted guard binds its count in the root; a dispatcher in a nested owner reads it passed down
-            for sym in loop_idx_syms:
-                pass_symbol_down_to(owner_sdfg, sdfg, sym)
             loop_idx_syms += [sliced_dup_syms[(id(loop), i)] for i in loop_idx if (id(loop), i) in sliced_dup_syms]
             if loop_idx_syms:
+                # Not before the loops above are lifted: a lift drops every mapping its nest does not read yet
+                for sym in loop_idx_syms:
+                    pass_symbol_down_to(owner_sdfg, sym)
                 cond = " + ".join(loop_idx_syms) + " > 0"
                 guarded = [i for i in loop_idx if i in dup_count_syms or (id(loop), i) in sliced_dup_syms]
                 meaning = guard_meaning(loop_idx_syms, f"{' or '.join(guarded)} holds a value twice")
@@ -1615,22 +1612,22 @@ def _owning_sdfg(root: SDFG, loop: LoopRegion) -> SDFG:
     return root  # defensive fallback
 
 
-def pass_symbol_down_to(inner: SDFG, outer: SDFG, name: str) -> None:
-    """Forward the symbol ``name``, defined in ``outer``, unrenamed through every nested SDFG node
-    between ``outer`` and ``inner`` (an SDFG nested somewhere below ``outer``, or ``outer`` itself).
+def pass_symbol_down_to(inner: SDFG, name: str) -> None:
+    """Forward the symbol ``name`` unrenamed to ``inner`` from the innermost SDFG around it, or ``inner`` itself, whose
+    interstate edges bind it.
 
-    ``name`` is bound by an interstate edge in ``outer``; a nested SDFG only sees a symbol of an
-    enclosing SDFG through its ``symbol_mapping``, so each level on the way down declares it and
-    maps it to the same name one level up.
+    A nested SDFG only sees a symbol of an enclosing SDFG through its ``symbol_mapping``, so each level on the way down
+    declares it and maps it to the same name one level up.
     """
-    dtype = outer.symbols[name]
-    current = inner
-    while current is not outer:
-        nsdfg = current.parent_nsdfg_node
+    below: list[SDFG] = []
+    outer = inner
+    while not any(name in edge.data.assignments for edge in outer.all_interstate_edges()):
+        below.append(outer)
+        outer = required(outer.parent_sdfg)
+    for current in below:
         if name not in current.symbols:
-            current.add_symbol(name, dtype)
-        nsdfg.symbol_mapping[name] = symbolic.pystr_to_symbolic(name)
-        current = current.parent_sdfg
+            current.add_symbol(name, outer.symbols[name])
+        current.parent_nsdfg_node.symbol_mapping[name] = symbolic.pystr_to_symbolic(name)
 
 
 def _hoist_slice_region(sdfg: SDFG, owner_sdfg: SDFG, index_slice: ScatterIndexSlice):

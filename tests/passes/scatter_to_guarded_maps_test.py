@@ -808,6 +808,51 @@ def test_a_sliced_guard_hoisted_out_of_a_map_feeds_the_dispatcher_inside_it(repe
     assert np.allclose(dst, level_scatter_reference(idx, src, level_step=2))
 
 
+@dace.program
+def two_scatters_in_one_map(
+    first: dace.int32[NB, NP], second: dace.int32[NB, NP], src: dace.float64[NB, NLEV, NP], dst: dace.float64[NLEV, NP]
+):
+    for jb in range(NB):
+        for jk in dace.map[0:NLEV]:
+            one = np.zeros(NP)
+            two = np.zeros(NP)
+            for jc in range(NP):
+                one[first[jb, jc]] = src[jb, jk, jc]
+            for jc in range(NP):
+                two[second[jb, jc]] = src[jb, jk, jc]
+            for jc in range(NP):
+                dst[jk, jc] += one[jc] - 2 * two[jc]
+
+
+@pytest.mark.parametrize("repeated", ["first", "second"])
+def test_lifting_one_scatter_of_a_map_keeps_the_count_the_next_one_reads(repeated: str):
+    """Both counts are bound outside the map. The lift of the first scatter drops each symbol mapping its nest does not
+    read, and the dispatcher of the second one was not there yet to read its own."""
+    sdfg = two_scatters_in_one_map.to_sdfg()
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    dispatchers = [b for b in sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, ConditionalBlock)]
+    assert len(dispatchers) == 2
+    for name, dispatcher in zip(("first", "second"), dispatchers, strict=True):
+        count = f"__scatter_guard_check__scatter_guard_count_{name}"
+        assert count in dispatcher.branches[0][0].as_string
+        assert dispatcher.sdfg is not sdfg and count in dispatcher.sdfg.parent_nsdfg_node.symbol_mapping
+
+    nb, nlev, n = 3, 4, 5
+    (unique, src), (doubled, _) = (level_scatter_inputs(repeat, nb, nlev, n) for repeat in (False, True))
+    first, second = (doubled, unique) if repeated == "first" else (unique, doubled)
+    dst, expected = np.zeros((nlev, n)), np.zeros((nlev, n))
+    for jb in range(nb):
+        for jk in range(nlev):
+            one, two = np.zeros(n), np.zeros(n)
+            for jc in range(n):
+                one[first[jb, jc]] = src[jb, jk, jc]
+                two[second[jb, jc]] = src[jb, jk, jc]
+            expected[jk] += one - 2 * two
+    sdfg(first=first, second=second, src=src, dst=dst, NB=nb, NLEV=nlev, NP=n)
+    np.testing.assert_allclose(dst, expected, rtol=1e-14)
+
+
 NW = dace.symbol("NW")
 NT = dace.symbol("NT")
 
