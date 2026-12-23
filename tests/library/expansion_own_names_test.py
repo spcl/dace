@@ -1,0 +1,343 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""No map, loop or C++ variable of an expansion has the name of a symbol the node's operands bring from outside.
+
+The operands lie in strides or extents that name the parameter of the map around the node. An expansion that declares
+the name again reads its own index there. The graphs are read, not run, so the device expansions need no GPU.
+:mod:`tests.library.expansion_parameter_capture_test` runs the host expansions.
+"""
+
+import re
+from collections.abc import Callable
+from typing import NamedTuple
+
+import pytest
+
+import dace
+from dace.libraries.standard.nodes import Reduce
+from dace.libraries.standard.nodes.arg_reduce import ArgReduce
+from dace.libraries.standard.nodes.broadcast import Broadcast
+from dace.libraries.standard.nodes.copy import CopyLibraryNode
+from dace.libraries.standard.nodes.cshift import CShift
+from dace.libraries.standard.nodes.fill import FillLibraryNode
+from dace.libraries.standard.nodes.find_first import FindFirst
+from dace.libraries.standard.nodes.gearbox import Gearbox
+from dace.libraries.standard.nodes.mask_reduction import AnyNode
+from dace.libraries.standard.nodes.merge_node import MergeLibraryNode
+from dace.libraries.standard.nodes.scan import Scan, ScanOp
+from dace.libraries.standard.nodes.state_scan import StateScan, StateScanKind
+from dace.libraries.standard.nodes.symmetrize import Symmetrize
+from dace.sdfg import nodes
+
+HOST, DEVICE = dace.StorageType.Default, dace.StorageType.GPU_Global
+SUM = "lambda a, b: a + b"
+BLOCK, STRIDED = "CUDA (block)", "CUDA (block strided)"
+INT, F64, Z = dace.int32, dace.float64, dace.complex128
+#: The parameter of the map around the node, in an extent or a property
+P = "P"
+
+
+class Case(NamedTuple):
+    """A node and the shapes, with their element type, its connectors move. ``around`` schedules the map around it."""
+
+    make: Callable[[str], nodes.LibraryNode]
+    implementation: str
+    params: list[str]
+    inputs: dict[str, tuple]
+    outputs: dict[str, tuple]
+    storage: dace.StorageType = HOST
+    around: dace.ScheduleType = dace.ScheduleType.Sequential
+    #: Whether the operands are packed, so that only their extents name the parameter
+    packed: bool = False
+    #: Whether the elements of a row are adjacent, so that only the outer strides name the parameter
+    rows: bool = False
+    #: The storage of a connector's data, where it is not ``storage``
+    stored: dict[str, dace.StorageType] = {}
+
+
+def in_kernel(make, implementation, params, inputs, outputs, **layout) -> Case:
+    return Case(make, implementation, params, inputs, outputs, DEVICE, dace.ScheduleType.GPU_Device, **layout)
+
+
+def on_device(make, implementation, params, inputs, outputs, **layout) -> Case:
+    return Case(make, implementation, params, inputs, outputs, DEVICE, **layout)
+
+
+def scaled(node_type, **properties):
+    def make(name: str):
+        node = node_type(name)
+        for key, value in properties.items():
+            setattr(node, key, value)
+        return node
+
+    return make
+
+
+def seeded(op: ScanOp) -> Callable[[str], Scan]:
+    def make(name: str) -> Scan:
+        node = Scan(name, op=op)
+        node.add_in_connector("_scan_init")
+        return node
+
+    return make
+
+
+def automaton(name: str) -> StateScan:
+    """``s = table[s]`` for ``P + 4`` iterations over 3 states."""
+    step = dace.SDFG("step")
+    step.add_array("table", [3], dace.int64)
+    step.add_symbol("s", dace.int64)
+    first, last = step.add_state(is_start_block=True), step.add_state()
+    step.add_edge(first, last, dace.InterstateEdge(assignments={"s": "table[s]"}))
+    node = StateScan(name, tables=("table",))
+    node.kind, node.step, node.state, node.iterate = StateScanKind.FINITE, step, "s", "k"
+    node.begin, node.end, node.count, node.chunks = 0, dace.symbolic.pystr_to_symbolic(f"{P} + 4"), 3, 4
+    return node
+
+
+def matrix(*names: str) -> dict[str, tuple]:
+    return dict.fromkeys(names, (3, 3, F64))
+
+
+VEC, MAT, CUBE = (4, F64), (3, 4, F64), (2, 3, 4, F64)
+SCAN = ({"_scan_in": VEC}, {"_scan_out": VEC})
+CASES = {
+    # Sorts, scans and searches
+    "scan": Case(Scan, "pure", ["scan_k"], *SCAN),
+    "scan_strided": Case(scaled(Scan, stride=2), "pure", ["scan_r", "scan_k"], *SCAN),
+    "scan_block": in_kernel(Scan, BLOCK, ["__lane"], *SCAN),
+    "scan_chains": Case(
+        lambda n: Scan(n, chains=2),
+        "CPU",
+        ["__n"],
+        {"_scan_in": (P, F64), "_scan_in_1": (P, F64)},
+        {"_scan_out": (P, F64), "_scan_out_1": (P, F64)},
+        packed=True,
+    ),
+    "scan_moebius": Case(
+        seeded(ScanOp.MOEBIUS),
+        "pure",
+        ["scan_k"],
+        {"_scan_in": VEC, "_scan_coef": VEC, "_scan_coef2": VEC, "_scan_den": VEC, "_scan_init": (1, F64)},
+        {"_scan_out": VEC},
+    ),
+    "scan_linear2": Case(
+        seeded(ScanOp.LINEAR2),
+        "pure",
+        ["scan_k"],
+        {"_scan_in": VEC, "_scan_coef": VEC, "_scan_coef2": VEC, "_scan_init": (2, F64)},
+        {"_scan_out": VEC},
+    ),
+    "scan_one_element": on_device(Scan, "CUDA", ["scan_one"], {"_scan_in": (1, F64)}, {"_scan_out": (1, F64)}),
+    "state_scan": Case(
+        automaton,
+        "CPU",
+        ["__c", "__j", "__r", "__lo", "__hi", "__pos", "__rec", "__changed", "__unit"],
+        {"table": (3, dace.int64), "_init": (1, dace.int64)},
+        {"_out": (f"{P} + 5", dace.int64)},
+        packed=True,
+    ),
+    "arg_reduce": Case(ArgReduce, "pure", ["argreduce_k"], {"_in": VEC}, {"_out_val": (1, F64), "_out_idx": (1, INT)}),
+    "arg_reduce_cpu": Case(
+        ArgReduce, "CPU", ["__i"], {"_in": (P, F64)}, {"_out_val": (1, F64), "_out_idx": (1, INT)}, packed=True
+    ),
+    "find_first": Case(lambda n: search(n), "pure", ["__i"], {"_x": (8, F64)}, {"_out_idx": (1, dace.int64)}),
+    "find_first_cpu": Case(lambda n: search(n), "CPU", ["__i"], {"_x": (8, F64)}, {"_out_idx": (1, dace.int64)}),
+    "find_first_block": in_kernel(lambda n: search(n), BLOCK, ["__i"], {"_x": (8, F64)}, {"_out_idx": (1, dace.int64)}),
+    # Copies, fills and reductions
+    "any_sequential": Case(AnyNode, "sequential", ["i"], {"_mask": VEC}, {"_out": (1, dace.bool_)}),
+    "merge": Case(
+        MergeLibraryNode, "pure", ["__i0", "__i1"], {"_mrg_t": MAT, "_mrg_f": MAT, "_mrg_mask": MAT}, {"_mrg_out": MAT}
+    ),
+    "merge_block": in_kernel(
+        MergeLibraryNode, BLOCK, ["__lane"], {"_mrg_t": MAT, "_mrg_f": MAT, "_mrg_mask": MAT}, {"_mrg_out": MAT}
+    ),
+    "broadcast_block": in_kernel(lambda n: Broadcast(n, dim=None), BLOCK, ["__lane"], {"_src": VEC}, {"_dst": MAT}),
+    "cshift_block": in_kernel(lambda n: CShift(n, dim=2, shift=1), BLOCK, ["__lane"], {"_x": MAT}, {"_out": MAT}),
+    "symmetrize": Case(
+        lambda n: Symmetrize(n, row_hi="3", col_hi="3"), "pure", ["__i", "__j"], matrix("_in"), matrix("_out")
+    ),
+    "symmetrize_box": Case(
+        lambda n: Symmetrize(n, row_hi="3", col_hi="3"), "bounding_box", ["__i", "__jj"], matrix("_in"), matrix("_out")
+    ),
+    "fill_block": in_kernel(FillLibraryNode, BLOCK, ["__i0", "__i1", "__lane"], {}, {"_fill_out": MAT}),
+    "copy_block": in_kernel(CopyLibraryNode, BLOCK, ["__lane"], {"_cpy_in": MAT}, {"_cpy_out": MAT}),
+    "copy_reshaped": Case(
+        CopyLibraryNode,
+        "MappedTasklet",
+        ["__b_i"],
+        {"_cpy_in": (P, 4, F64)},
+        {"_cpy_out": (f"4*{P}", F64)},
+        packed=True,
+    ),
+    "copy_rows": on_device(
+        CopyLibraryNode,
+        "MemcpyCUDANDStrided",
+        ["__cpy_i0"],
+        {"_cpy_in": (2, 3, 4, 5, F64)},
+        {"_cpy_out": (2, 3, 4, 5, F64)},
+        rows=True,
+    ),
+    "copy_staged": on_device(
+        CopyLibraryNode,
+        "MemcpyCUDAStaged",
+        ["__cpy_i0", "__cpy_i1"],
+        {"_cpy_in": MAT},
+        {"_cpy_out": MAT},
+        stored={"_cpy_in": dace.StorageType.CPU_Heap},
+    ),
+    "copy_collective": in_kernel(
+        CopyLibraryNode,
+        "SharedMemoryCollective",
+        ["__cpy_o0"],
+        {"_cpy_in": (2, 3, 4, 5, F64)},
+        {"_cpy_out": (2, 3, 4, 5, F64)},
+        stored={"_cpy_out": dace.StorageType.GPU_Shared},
+    ),
+    "cshift": Case(lambda n: CShift(n, dim=2, shift=1), "pure", ["__i0", "__i1"], {"_x": MAT}, {"_out": MAT}),
+    "reduce_contiguous": on_device(
+        lambda n: Reduce(n, SUM, axes=[1], identity=0),
+        "GPUAuto",
+        ["_o0", "_i0", "tid"],
+        {"_in": (P, P, F64)},
+        {"_out": (P, F64)},
+        packed=True,
+    ),
+    "reduce_strided": on_device(
+        lambda n: Reduce(n, SUM, axes=[0], identity=0),
+        "GPUAuto",
+        ["_g", "_b", "_b0", "_b1", "_bb"],
+        {"_in": (P, P, F64)},
+        {"_out": (P, F64)},
+        packed=True,
+    ),
+}
+
+
+def search(name: str) -> FindFirst:
+    """The first ``i`` below ``P + 3`` with a positive ``_x[i]``."""
+    node = FindFirst(name, predicate="_x[__i] > 0", begin=0, end=dace.symbolic.pystr_to_symbolic(f"{P} + 3"))
+    node.add_in_connector("_x")
+    return node
+
+
+def expanded(name: str, param: str) -> dace.SDFG:
+    """The expansion of the node of the case ``name`` in a map over ``param``."""
+    case = CASES[name]
+    outer, inner = dace.SDFG(f"{name}_in_{param}"), dace.SDFG("body")
+    inner.add_symbol(param, dace.int64)
+    body, state = inner.add_state(), outer.add_state()
+    node = case.make(name)
+    inside = {P: dace.symbolic.symbol(param)}
+    for prop, value in node.properties():
+        if dace.symbolic.issymbolic(value) and P in map(str, value.free_symbols):
+            setattr(node, prop.attr_name, dace.symbolic.pystr_to_symbolic(re.sub(rf"\b{P}\b", param, str(value))))
+    body.add_node(node)
+    for conn in (*case.inputs, *case.outputs):
+        *extents, dtype = case.inputs.get(conn, case.outputs.get(conn))
+        shape = [dace.symbolic.pystr_to_symbolic(str(extent)).subs(inside) for extent in extents]
+        storage = case.stored.get(conn, case.storage)
+        if case.packed:
+            inner.add_array(conn[1:] + "_data", shape, dtype, storage)
+        else:
+            # Every (param + 1)-th element, as a view: only a view has strides of its own
+            strides = [dace.symbolic.pystr_to_symbolic(f"{param} + 1")] * len(shape)
+            for dim in range(len(shape)):
+                for extent in shape[dim + 1 :]:
+                    strides[dim] = strides[dim] * extent
+            if case.rows:
+                strides[-1] = 1
+            if conn[1:] + "_data" not in inner.arrays:
+                inner.add_array(conn[1:] + "_data", [1000], dtype, storage)
+                inner.add_view(conn[1:] + "_every", shape, dtype, storage, strides=strides)
+    ends = {"_in": "in", "_out": "in"} if isinstance(node, Symmetrize) else {}
+    for conn, incoming in [*((c, True) for c in case.inputs), *((c, False) for c in case.outputs)]:
+        data = ends.get(conn, conn[1:]) + "_data"
+        access, moved = body.add_access(data), data
+        if not case.packed:
+            moved = data.removesuffix("_data") + "_every"
+            view = body.add_access(moved)
+            whole = dace.Memlet.from_array(data, inner.arrays[data])
+            if incoming:
+                body.add_edge(access, None, view, "views", whole)
+            else:
+                body.add_edge(view, "views", access, None, whole)
+            access = view
+        memlet = dace.Memlet.from_array(moved, inner.arrays[moved])
+        body.add_edge(*((access, None, node, conn) if incoming else (node, conn, access, None)), memlet)
+    used = {n.data for n in body.data_nodes() if n.data.endswith("_data")}
+    for data in sorted(set(inner.arrays) - used - {u.removesuffix("_data") + "_every" for u in used}):
+        inner.remove_data(data)
+    entry, exit_ = state.add_map("around", {param: "1:4"}, schedule=case.around)
+    read = {n.data for n in body.source_nodes() if isinstance(n, nodes.AccessNode)}
+    written = {n.data for n in body.sink_nodes() if isinstance(n, nodes.AccessNode)}
+    for data in sorted(used):
+        outer.add_array(data, [1000], inner.arrays[data].dtype, inner.arrays[data].storage)
+    nested = state.add_nested_sdfg(inner, dict.fromkeys(sorted(read)), dict.fromkeys(sorted(written)), {param: param})
+    for data in sorted(read):
+        memlet = dace.Memlet.from_array(data, outer.arrays[data])
+        state.add_memlet_path(state.add_read(data), entry, nested, dst_conn=data, memlet=memlet)
+    if not read:
+        state.add_nedge(entry, nested, dace.Memlet())
+    for data in sorted(written):
+        memlet = dace.Memlet.from_array(data, outer.arrays[data])
+        state.add_memlet_path(nested, exit_, state.add_write(data), src_conn=data, memlet=memlet)
+    if name == "gemm_promoted":
+        # The operands are promoted before the expansion runs, into the state of the node
+        node.expand(body, case.implementation)
+        return inner
+    # Not through ``expand``: it renames some of the clashing parameters after the fact, where they are mixed already
+    result = node.implementations[case.implementation].expansion(node, body, inner)
+    if isinstance(result, dace.SDFG):
+        return result
+    tasklet = dace.SDFG("tasklet")
+    tasklet.add_state().add_node(result)
+    return tasklet
+
+
+def binders(sdfg: dace.SDFG, name: str) -> list[str]:
+    """The maps, loops, interstate edges and C++ declarations in ``sdfg`` that bind ``name``."""
+    declared = re.compile(rf"\b(?:int|long|int64_t|size_t|auto)\s+(?:{name}\b|[^;]*,\s*{name}\s*=(?!=))")
+    found = []
+    for node, _ in sdfg.all_nodes_recursive():
+        if isinstance(node, nodes.MapEntry) and name in node.map.params:
+            found.append(f"map {node.label}")
+        elif isinstance(node, nodes.Tasklet) and declared.search(node.code.as_string):
+            found.append(f"tasklet {node.label}")
+    for graph in sdfg.all_sdfgs_recursive():
+        for region in graph.all_control_flow_regions():
+            if getattr(region, "loop_variable", None) == name:
+                found.append(f"loop {region.label}")
+            found += [f"edge {edge.src}" for edge in region.edges() if name in edge.data.assignments]
+    return found
+
+
+@pytest.mark.parametrize("case, param", [(case, param) for case, spec in CASES.items() for param in spec.params])
+def test_an_expansion_does_not_bind_the_name_of_the_parameter_around_it(case, param):
+    """No scope of the expansion takes the name of the parameter of the map around the node."""
+    assert binders(expanded(case, param), param) == []
+
+
+@pytest.mark.parametrize("param", ["_gear_i", "_gear_w"])
+def test_a_gearbox_does_not_bind_the_name_in_its_size(param):
+    """The maps of the gearbox do not take the name of the parameter in its size."""
+    sdfg = dace.SDFG("gears")
+    sdfg.add_symbol(param, dace.int64)
+    sdfg.add_stream("narrow", dace.vector(dace.float32, 2), transient=True)
+    sdfg.add_stream("wide", dace.vector(dace.float32, 4), transient=True)
+    state = sdfg.add_state()
+    node = Gearbox(dace.symbolic.pystr_to_symbolic(f"{param} + 1"), name="gear")
+    state.add_edge(state.add_read("narrow"), None, node, "from_memory", dace.Memlet("narrow[0]", volume=2))
+    state.add_edge(node, "to_kernel", state.add_write("wide"), None, dace.Memlet("wide[0]", volume=1))
+    node.add_in_connector("from_memory")
+    node.add_out_connector("to_kernel")
+    node.expand(state, "pure")
+    assert binders(sdfg, param) == []
+
+
+if __name__ == "__main__":
+    for case, spec in CASES.items():
+        for param in spec.params:
+            test_an_expansion_does_not_bind_the_name_of_the_parameter_around_it(case, param)
+    for param in ("_gear_i", "_gear_w"):
+        test_a_gearbox_does_not_bind_the_name_in_its_size(param)

@@ -17,7 +17,9 @@ from dace.libraries.standard.nodes import Reduce
 from dace.libraries.standard.nodes.argminmax import ArgMin
 from dace.libraries.standard.nodes.broadcast import Broadcast
 from dace.libraries.standard.nodes.mask_reduction import CountLibraryNode
+from dace.libraries.standard.nodes.merge_node import MergeLibraryNode
 from dace.libraries.standard.nodes.norm2 import Norm2
+from dace.libraries.standard.nodes.scan import Scan
 
 ROWS, COLS = 3, 4
 SUM = "lambda a, b: a + b"
@@ -32,6 +34,11 @@ CSR_ARRAYS = {
 
 def multiplied(name: str) -> Gemm:
     return Gemm(name, cin=False, alpha=2)
+
+
+def symmetric(a: np.ndarray) -> np.ndarray:
+    """The symmetric matrix whose lower triangle is that of ``a``."""
+    return np.tril(a) + np.tril(a, -1).T
 
 
 #: The node, its implementation, the names its maps or loops would take, the shape of each strided operand, the output
@@ -99,7 +106,20 @@ CASES = {
         ("_cnt_out", ()),
         lambda x: np.sum(x != 0),
     ),
+    "merge": (
+        MergeLibraryNode,
+        "pure",
+        ["__i0", "__i1"],
+        {"_mrg_t": (ROWS, COLS), "_mrg_f": (ROWS, COLS), "_mrg_mask": (ROWS, COLS)},
+        ("_mrg_out", (ROWS, COLS)),
+        lambda t, f, mask: np.where(mask, t, f),
+    ),
+    "scan": (Scan, "pure", ["scan_k"], {"_scan_in": (4,)}, ("_scan_out", (4,)), np.cumsum),
 }
+
+
+#: The nodes whose result has the rank of its container, so it takes no slice of a larger one
+SAME_RANK = ()
 
 
 @pytest.mark.parametrize("case, param", [(case, param) for case, spec in CASES.items() for param in spec[2]])
@@ -114,11 +134,15 @@ def test_an_expansion_does_not_capture_the_parameter_of_the_map_around_it(case, 
     inner.add_symbol(param, dace.int64)
     body, state = inner.add_state(), outer.add_state()
     data = {name: np.random.default_rng(len(name)).random(2 * int(np.prod(shape))) for name, shape in operands.items()}
-    data.update(CSR_ARRAYS if case == "csrmm" else {})
+    data.update(CSR_ARRAYS if case in ("csrmm", "csrmv") else {})
     if case == "argmin":
         # The least element is the second one of the first part, which no other stride reads there
         data["_x"] = np.array([5.0, 1.0, 9.0, 3.0, 8.0, 7.0, 2.0, 6.0])
-    outputs = np.zeros((2, *out_shape), np.int64 if case in ("argmin", "count") else np.float64)
+    if case == "merge":
+        data["_mrg_mask"] = np.round(data["_mrg_mask"])
+    outputs = np.zeros(
+        (2, *out_shape), {"argmin": np.int64, "count": np.int64, "fft": np.complex128}.get(case, np.float64)
+    )
     for name, array in {**data, "result": outputs}.items():
         for sdfg in (outer, inner):
             sdfg.add_array(name, array.shape, dace.dtypes.dtype_to_typeclass(array.dtype.type))
@@ -135,7 +159,13 @@ def test_an_expansion_does_not_capture_the_parameter_of_the_map_around_it(case, 
         memlet = dace.Memlet.from_array(source.data, inner.arrays[source.data])
         body.add_edge(source, None, node, name, memlet)
     window = ", ".join([param, *(f"0:{size}" for size in out_shape)])
-    body.add_edge(node, out, body.add_write("result"), None, dace.Memlet(f"result[{window}]"))
+    if case in SAME_RANK:
+        inner.add_transient("one_result", out_shape, inner.arrays["result"].dtype)
+        whole = body.add_access("one_result")
+        body.add_edge(node, out, whole, None, dace.Memlet.from_array("one_result", inner.arrays["one_result"]))
+        body.add_nedge(whole, body.add_write("result"), dace.Memlet(f"result[{window}]"))
+    else:
+        body.add_edge(node, out, body.add_write("result"), None, dace.Memlet(f"result[{window}]"))
     entry, exit_ = state.add_map("around", {param: "0:2"}, schedule=dace.ScheduleType.Sequential)
     nested = state.add_nested_sdfg(inner, set(data), {"result"}, {param: param})
     for name in data:
