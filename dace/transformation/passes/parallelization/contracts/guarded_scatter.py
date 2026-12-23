@@ -95,11 +95,8 @@ class ScatterToGuardedMaps(ppl.Pass):
       afterwards. The contract is "permutation or abort" -- callers committed to
       that contract get the simpler CFG.
 
-    Idempotence: the underlying guard utility refuses to emit a second guard for the
-    same ``idx`` array (the ``_scatter_guard_sorted_<name>`` transient acts as the
-    presence marker). Re-running this pass on an SDFG it has already guarded is a
-    no-op for the guard step; the ``LoopToMap`` step still re-applies and is itself
-    idempotent on already-lifted Maps.
+    Idempotence: a guarded loop is a map in one arm and pinned in the other, so a second run finds no scatter
+    loop to guard. A new loop that scatters through a window already checked reads the count of that check.
     """
 
     CATEGORY: str = "Optimization Preparation"
@@ -268,14 +265,14 @@ class ScatterToGuardedMaps(ppl.Pass):
         # dispatcher knows which symbol to gate on per scatter loop. None when
         # the trap mode is on.
         dup_count_syms: dict = {}
+        # Index arrays that need no count: proven distinct at compile time, or checked by a trap
+        distinct: set[str] = set()
         for idx_name in sorted(hoisted_names):
-            try:
-                trap_sym = insert_scatter_guard(sdfg, idx_name, emit_trap=not self.emit_unparallelized_else_branch)
-                if trap_sym is not None:
-                    dup_count_syms[idx_name] = trap_sym
-            except ValueError as exc:
-                if "already exists" not in str(exc):
-                    raise
+            trap_sym = insert_scatter_guard(sdfg, idx_name, emit_trap=not self.emit_unparallelized_else_branch)
+            if trap_sym is not None:
+                dup_count_syms[idx_name] = trap_sym
+            else:
+                distinct.add(idx_name)
 
         # A rank>=2 idx array classified to a single contiguous varying dimension: guarded at
         # the loop's OWNING sdfg (may be nested -- the slice's fixed-dim expressions can
@@ -293,21 +290,17 @@ class ScatterToGuardedMaps(ppl.Pass):
             host_sdfg = host_region.sdfg
             if idx_name not in host_sdfg.arrays:
                 host_region, host_sdfg = owner_sdfg, owner_sdfg
-            try:
-                trap_sym = insert_scatter_guard(
-                    host_sdfg,
-                    idx_name,
-                    emit_trap=not self.emit_unparallelized_else_branch,
-                    index_slice=index_slice,
-                    region=host_region,
-                )
-                if trap_sym is not None:
-                    sliced_dup_syms[(id(loop), idx_name)] = trap_sym
-                    # The dispatcher reading the count sits in owner_sdfg, below the hoisted guard.
-                    pass_symbol_down_to(owner_sdfg, host_sdfg, trap_sym)
-            except ValueError as exc:
-                if "already exists" not in str(exc):
-                    raise
+            trap_sym = insert_scatter_guard(
+                host_sdfg,
+                idx_name,
+                emit_trap=not self.emit_unparallelized_else_branch,
+                index_slice=index_slice,
+                region=host_region,
+            )
+            if trap_sym is not None:
+                sliced_dup_syms[(id(loop), idx_name)] = trap_sym
+                # The dispatcher reading the count sits in owner_sdfg, below the hoisted guard.
+                pass_symbol_down_to(owner_sdfg, host_sdfg, trap_sym)
 
         for loop, idx_name, window in rebuilt_guards:
             owner_sdfg = _owning_sdfg(sdfg, loop)
@@ -341,7 +334,7 @@ class ScatterToGuardedMaps(ppl.Pass):
                 )
                 continue
 
-            if self.emit_unparallelized_else_branch and (dup_count_syms or sliced_dup_syms):
+            if self.emit_unparallelized_else_branch:
                 # Find the dup-count symbol for any idx array this loop
                 # scatters into. Loops with multiple idx arrays would need ALL
                 # of them to be conflict-free for the parallel branch to be
@@ -362,6 +355,8 @@ class ScatterToGuardedMaps(ppl.Pass):
                     premises = index_guard_premises(loop, owner_sdfg, dup_count_syms)
                     _wrap_loop_in_dispatcher(parent, loop, cond, targets, meaning=meaning, premises=premises)
                     continue
+                unchecked = [i for i in loop_idx if i not in distinct]
+                assert not unchecked, f"{loop.label} scatters through {unchecked}, which no guard checks"
 
             parallelize_loop(sdfg, loop, proven=True, contract_arrays=targets, propagate=False)
         # One propagation for the whole pass: every lift above skips its own (45 whole-SDFG runs on ls3df_scf).
@@ -409,8 +404,11 @@ def updates_only(loop: LoopRegion, targets: Iterable[str]) -> bool:
 
 
 def scatter_targets(root: SDFG, loop: LoopRegion, joint_writes: list) -> set[str]:
-    """The containers the scatter writes of ``loop`` store into: the check keeps their slots distinct."""
+    """The containers whose slots the check of ``loop`` keeps distinct: those of its joint writes, whose key says
+    nothing of a store through another index beside them, else those its index arrays pick the slots of."""
     targets = {w.target for joint_loop, w in joint_writes if joint_loop is loop}
+    if targets:
+        return targets
     for scattered, _window in _scatter_idx_targets_for_loop(loop, _owning_sdfg(root, loop)).values():
         targets |= scattered
     return targets
@@ -643,6 +641,8 @@ def _scatter_idx_targets_for_loop(
     outside: set[str] | None = None
     read: set[str] = set()
     slots: dict[str, list[subsets.Subset]] = {}
+    # ``outer[inner[i]]``: distinct slots take distinct values of both
+    chains: list[tuple[str, str]] = []
     for state in region.states():
         for node in state.data_nodes():
             if not is_written(state, node):
@@ -687,6 +687,7 @@ def _scatter_idx_targets_for_loop(
                     if str(sym) not in bindings and str(sym) in chained:
                         outer, inner = chained[str(sym)]
                         found.setdefault(outer, None)
+                        chains.append((outer, bindings[inner][0]))
                         chain = [inner]
                     for name in chain:
                         binding = bindings.get(name)
@@ -742,6 +743,10 @@ def _scatter_idx_targets_for_loop(
         index_slice = _classify_index_slice(desc, dim_nodes, region)
         if index_slice is not None or one_dim:
             result[arr] = (tgts, index_slice)
+    for chain in chains:
+        if not all(arr in result for arr in chain):
+            for arr in chain:
+                result.pop(arr, None)
     return result
 
 

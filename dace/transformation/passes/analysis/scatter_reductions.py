@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The scatter reductions of a map, analyzed once for every device.
 
 A map folding into an array with a WCR (``A[f(i, B)] (op)= v``) can give each thread, or each thread block, a private
@@ -23,10 +24,12 @@ from dace.transformation.passes.analysis.scatter_privatization import map_reads_
 
 def scatter_reductions(state: SDFGState, entry: nodes.MapEntry) -> dict[str, dtypes.ReductionType]:
     """The arrays ``entry`` folds into, each with its operator: through a WCR at the map exit, or through the
-    data-dependent WCR of a nested SDFG in the map body whose outer edges are plain (the scatter of a histogram)."""
+    data-dependent WCR of a nested SDFG in the map body whose outer edges are plain (the scatter of a histogram). An
+    array the map also stores plain values into is none of them: a private copy that starts at the identity cannot tell
+    a stored value from a folded one."""
     sdfg = state.sdfg
     exit_node = state.exit_node(entry)
-    folds: dict[str, list[dtypes.ReductionType]] = {}
+    folds: dict[str, list[dtypes.ReductionType | None]] = {}
     for edge in state.out_edges(exit_node):
         name = edge.data.data
         if name is None or edge.data.wcr is None:
@@ -34,6 +37,7 @@ def scatter_reductions(state: SDFGState, entry: nodes.MapEntry) -> dict[str, dty
         # A non-atomic fold is the author's promise that no two iterations collide: nothing to privatize
         redtype = None if edge.data.wcr_nonatomic else operations.detect_reduction_type(edge.data.wcr)
         folds.setdefault(name, []).append(redtype)
+    scattered: set[int] = set()
     for node in state.scope_children()[entry]:
         if not isinstance(node, nodes.NestedSDFG):
             continue
@@ -41,11 +45,17 @@ def scatter_reductions(state: SDFGState, entry: nodes.MapEntry) -> dict[str, dty
             sink = data_dependent_scatter_wcr_edge(node, edge.src_conn)
             if sink is None or edge.data.wcr is not None:
                 continue
+            scattered.add(id(edge))
             accumulator = state.memlet_path(edge)[-1].dst
             if isinstance(accumulator, nodes.AccessNode):
                 folds.setdefault(resolve_root_data(state, accumulator), []).append(
                     operations.detect_reduction_type(sink.data.wcr)
                 )
+    for edge in state.in_edges(exit_node):
+        if edge.data.data is not None and edge.data.wcr is None and id(edge) not in scattered:
+            target = state.memlet_path(edge)[-1].dst
+            if isinstance(target, nodes.AccessNode):
+                folds.setdefault(resolve_root_data(state, target), []).append(None)
     result: dict[str, dtypes.ReductionType] = {}
     for name, redtypes in folds.items():
         redtype = redtypes[0]

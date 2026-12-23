@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The premise kinds DaCe defines and proves with. Each one's Lean definition is in ``Premises.lean`` next to this
 file, its ``holds`` mirrors that definition on host values, and its ``assume`` records the facts of
 :mod:`dace.symbolic_facts` canonicalization reads."""
@@ -58,6 +59,21 @@ def is_array(sdfg: SDFG, name: str) -> bool:
     return name in sdfg.arrays
 
 
+def host_value(expr: sympy.Expr, inputs: Mapping[str, object]) -> int:
+    """``expr`` at one call's inputs, its symbols substituted by name."""
+    return int(expr.subs({s: int(inputs[str(s)]) for s in expr.free_symbols}))
+
+
+def require_symbols(premise: PremiseUse, sdfg: SDFG, names: list[str]) -> None:
+    """Raise unless every name a symbol fact of ``premise`` constrains is a symbol of ``sdfg``."""
+    missing = [name for name in names if name not in sdfg.symbols]
+    if missing:
+        raise ValueError(
+            f"premise {premise.spec.name}: {', '.join(missing)} is not a symbol of SDFG {sdfg.name!r} (a data argument "
+            "such as `n: dace.int32` is not one), declare it as a dace.symbol"
+        )
+
+
 # small
 
 
@@ -67,6 +83,7 @@ def small_holds(premise: PremiseUse, inputs: Mapping[str, object]) -> bool:
 
 def small_assume(premise: PremiseUse, sdfg: SDFG) -> None:
     name = premise.subjects[0]
+    require_symbols(premise, sdfg, [name])
     sdfg.set_symbol_scale(name, symbolic.Scale.SMALL)
     bound = sympy.Integer(int(premise.args["below"]))
     sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LT, symbolic.symbol(name), bound))
@@ -77,7 +94,7 @@ register(
         Builtin.SMALL.value,
         Subject.SYMBOL,
         lean("Small"),
-        "`{0}` is small: 1 <= {0} < {bound}, far below every problem size",
+        "`{0}` is small: 1 <= {0} < {below}, far below every problem size",
         small_holds,
         params={"below": SMALL_BOUND},
         assume=small_assume,
@@ -221,8 +238,7 @@ def bounded_assume(premise: PremiseUse, sdfg: SDFG) -> None:
 
 def bounded_holds(premise: PremiseUse, inputs: Mapping[str, object]) -> bool:
     values = array(premise, inputs)
-    scope = {name: value for name, value in inputs.items() if np.ndim(value) == 0}
-    lo, hi = (int(sympy.sympify(str(premise.args[side])).subs(scope)) for side in ("low", "high"))
+    lo, hi = (host_value(symbolic.pystr_to_symbolic(str(premise.args[side])), inputs) for side in ("low", "high"))
     return bool(((values >= lo) & (values <= hi)).all())
 
 
@@ -231,7 +247,7 @@ register(
         Builtin.BOUNDED.value,
         Subject.ARRAY,
         lean("Bounded"),
-        "every entry of `{0}` lies in [{lo}, {hi}]",
+        "every entry of `{0}` lies in [{low}, {high}]",
         bounded_holds,
         params={"low": None, "high": None},
         assume=bounded_assume,
@@ -294,14 +310,19 @@ def relation_of(text: str) -> symbolic.Relation:
 
 def relation_holds(premise: PremiseUse, inputs: Mapping[str, object]) -> bool:
     relation = relation_of(str(premise.args["expr"]))
-    scope = {str(s): int(inputs[str(s)]) for s in (relation.lhs.free_symbols | relation.rhs.free_symbols)}
-    lhs, rhs = (int(side.subs(scope)) for side in (relation.lhs, relation.rhs))
+    lhs, rhs = (host_value(side, inputs) for side in (relation.lhs, relation.rhs))
     kinds = symbolic.RelationKind
     if relation.kind is kinds.DIVIDES:
         return lhs != 0 and rhs % lhs == 0
     if relation.kind is kinds.MUCH_LT:
         return lhs < SMALL_BOUND <= rhs
     return {kinds.LT: lhs < rhs, kinds.LE: lhs <= rhs, kinds.EQ: lhs == rhs, kinds.NE: lhs != rhs}[relation.kind]
+
+
+def relation_assume(premise: PremiseUse, sdfg: SDFG) -> None:
+    relation = relation_of(str(premise.args["expr"]))
+    require_symbols(premise, sdfg, sorted(str(s) for s in relation.lhs.free_symbols | relation.rhs.free_symbols))
+    sdfg.add_symbol_relation(relation)
 
 
 register(
@@ -312,6 +333,6 @@ register(
         "{expr}",
         relation_holds,
         params={"expr": None},
-        assume=lambda premise, sdfg: sdfg.add_symbol_relation(relation_of(str(premise.args["expr"]))),
+        assume=relation_assume,
     )
 )
