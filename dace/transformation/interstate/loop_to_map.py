@@ -568,8 +568,10 @@ def exact_accesses(
                         if isinstance(peer, (nodes.NestedSDFG, nodes.MapExit if write else nodes.MapEntry)):
                             nested_found = exact_accesses(block, ne, symbols)
                             if nested_found is not None:
-                                for acc in nested_found:
-                                    accessed.append((acc.memlet.subset, acc.memlet.wcr, block, acc.update, acc.guard))
+                                accessed += [
+                                    (acc.memlet.subset, acc.memlet.wcr, block, acc.update, acc.guard)
+                                    for acc in nested_found
+                                ]
                                 continue
                             if isinstance(peer, nodes.NestedSDFG):
                                 return None
@@ -1505,7 +1507,8 @@ def read_before_written(
                 stored = written.union(*stores.values())
                 reached = {writer: OrderedSet(block.bfs_nodes(writer)) for writer in stores}
                 for dn in accessed:
-                    if block.out_degree(dn) == 0:
+                    # An empty edge only orders ``dn`` before another node
+                    if not any(map(reads_through, block.out_edges(dn))):
                         continue
                     # Read sees stores reaching it along state edges; unrelated ordering in-edges do not order it.
                     seen = written.union(*(s for writer, s in stores.items() if dn in reached[writer]))
@@ -1746,7 +1749,7 @@ def passes_scalar(state: SDFGState, node: nodes.NestedSDFG, name: str) -> bool:
     if state.sdfg.arrays[name].total_size != 1:
         return False
     sources = [state.memlet_path(edge)[0].src for edge in state.in_edges_by_connector(node, name)]
-    written = any(dn.data == name and state.in_degree(dn) > 0 for dn in state.data_nodes())
+    written = any(dn.data == name and is_written(state, dn) for dn in state.data_nodes())
     return not written and all(isinstance(src, nodes.AccessNode) and src.data == name for src in sources)
 
 
@@ -2192,7 +2195,7 @@ def assigned_ahead(loop: ControlFlowRegion, name: str, ctx: Optional["LiftContex
         for block in loop.all_control_flow_blocks()
         if name in _own_reads(block, ctx)
         or isinstance(block, SDFGState)
-        and any(n.data == name and block.out_degree(n) > 0 for n in block.data_nodes())
+        and any(n.data == name and any(map(reads_through, block.out_edges(n))) for n in block.data_nodes())
     ]
     for block in OrderedSet(readers):
         before = array_facts.preceding_chain(block, stop=loop)[0]

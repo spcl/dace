@@ -13,7 +13,7 @@ from dace import nodes, subsets, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
-from dace.transformation.interstate.loop_to_map import certain_sweep, read_before_written
+from dace.transformation.interstate.loop_to_map import assigned_ahead, certain_sweep, read_before_written
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N, M = dace.symbol("N"), dace.symbol("M")
@@ -459,13 +459,14 @@ def guarded_two_maps_down(state, label: str, inputs: dict[str, str], output: str
     mapped(state, "parts", "p", 2, middle, ("i",))
 
 
-@pytest.mark.parametrize("kind", ["given", "computed", "moved"])
+@pytest.mark.parametrize("kind", ["given", "ordered", "computed", "moved"])
 def test_a_guard_two_nested_sdfgs_down_ties_the_read_to_the_store(kind):
-    """``if flag: row = A[i]`` and ``if flag: C = row`` in one iteration; ``moved`` computes ``flag`` anew in between."""
+    """``if flag: row = A[i]`` and ``if flag: C = row`` in one iteration; ``moved`` computes ``flag`` anew in between,
+    ``ordered`` puts another node ahead of the load of ``flag`` with an empty edge."""
     sdfg = dace.SDFG(f"guard_two_down_{kind}")
     sdfg.add_array("A", [ROWS, COLUMNS], dace.float64)
     sdfg.add_array("C", [2, COLUMNS], dace.float64)
-    sdfg.add_array("flag", [1], dace.bool_, transient=kind != "given")
+    sdfg.add_array("flag", [1], dace.bool_, transient=kind in ("computed", "moved"))
     sdfg.add_transient("row", [2, COLUMNS], dace.float64)
     loop = LoopRegion("rows", f"i < {ROWS}", "i", "i = 0", "i = i + 1")
     sdfg.add_node(loop, is_start_block=True)
@@ -479,8 +480,50 @@ def test_a_guard_two_nested_sdfgs_down_ties_the_read_to_the_store(kind):
             state.add_edge(test, "o", state.add_write("flag"), None, dace.Memlet("flag[0]"))
     guarded_two_maps_down(store, "store", {"A": "i, k"}, "row", "out = in_A")
     guarded_two_maps_down(read, "read", {"row": "p, k"}, "C", "out = in_row")
+    if kind == "ordered":
+        for state in (store, read):
+            for node in [n for n in state.data_nodes() if n.data == "flag"]:
+                state.add_nedge(state.add_read("A"), node, dace.Memlet())
     sdfg.validate()
     assert ("row" in read_before_written(loop, OrderedSet(["row"]))) == (kind == "moved")
+
+
+def test_an_ordering_edge_ahead_of_the_assignment_reads_no_old_value():
+    """The first state only orders ``flag`` before ``other``, the second one computes it."""
+    sdfg = dace.SDFG("ordered_flag")
+    for name in ("flag", "other"):
+        sdfg.add_array(name, [1], dace.int64)
+    loop = LoopRegion("rows", f"i < {ROWS}", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    first, second = loop.add_state("first", is_start_block=True), loop.add_state("second")
+    chained(loop, first, second)
+    first.add_nedge(first.add_read("flag"), first.add_access("other"), dace.Memlet())
+    second.add_edge(
+        second.add_tasklet("t", {}, {"o"}, "o = i"), "o", second.add_write("flag"), None, dace.Memlet("flag[0]")
+    )
+    assert assigned_ahead(loop, "flag", None)
+
+
+def test_an_ordering_edge_out_of_a_store_reads_nothing():
+    """``if A[i, 0] > 0.5: row = A[i]`` and nothing reads ``row``. The state orders another store behind it (CloudSC's
+    ``zfrzmax``)."""
+    sdfg = dace.SDFG("ordered_store")
+    for name in ("A", "B"):
+        sdfg.add_array(name, [ROWS, COLUMNS], dace.float64)
+    sdfg.add_transient("row", [COLUMNS], dace.float64)
+    loop = LoopRegion("rows", f"i < {ROWS}", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("store", is_start_block=True)
+    source, target = {"x": dace.Memlet("A[i, k]")}, {"y": dace.Memlet("row[k]", dynamic=True)}
+    unused, unused2, leave = state.add_mapped_tasklet(
+        "maybe", {"k": f"0:{COLUMNS}"}, source, "if x > 0.5:\n    y = x", target, external_edges=True
+    )
+    (stored,) = state.successors(leave)
+    behind = state.add_tasklet("behind", {}, {"o"}, "o = 1.0")
+    state.add_nedge(stored, behind, dace.Memlet())
+    state.add_edge(behind, "o", state.add_write("B"), None, dace.Memlet("B[i, 0]"))
+    sdfg.validate()
+    assert not read_before_written(loop, OrderedSet(["row"]))
 
 
 POINT = subsets.Range([(symbolic.pystr_to_symbolic("j + 1"),) * 2 + (1,)])
