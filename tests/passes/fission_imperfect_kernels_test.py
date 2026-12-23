@@ -125,6 +125,9 @@ def row_sums_sdfg(strides: list[str]) -> dace.SDFG:
     return sdfg
 
 
+GPU_DEVICE = dtypes.ScheduleType.GPU_Device
+
+
 def kernel_entries(sdfg: dace.SDFG) -> list[nodes.MapEntry]:
     return [
         n
@@ -133,11 +136,26 @@ def kernel_entries(sdfg: dace.SDFG) -> list[nodes.MapEntry]:
     ]
 
 
+def kernels_per_run(region: ControlFlowRegion) -> set[int]:
+    """How many kernels a run may launch: one arm of every conditional in ``region``."""
+    counts = {0}
+    for block in region.nodes():
+        if isinstance(block, dace.SDFGState):
+            launched = {sum(isinstance(n, nodes.MapEntry) and n.map.schedule == GPU_DEVICE for n in block.nodes())}
+        elif isinstance(block, ConditionalBlock):
+            launched = set().union(*(kernels_per_run(branch) for test, branch in block.branches))
+        else:
+            launched = kernels_per_run(block)
+        counts = {a + b for a in counts for b in launched}
+    return counts
+
+
 # The fill stays with its sum when each thread folds it at unit stride. A stride that does not compare at all
 # (``S - K``, which raised UndecidableStride) gives the fill its own kernel, as a fold over two axes does.
 @pytest.mark.parametrize("strides, kernels", [(["M", "1"], 1), (["1", "S - K"], 2)])
 def test_the_zero_fill_leaves_the_kernel_iff_no_thread_can_fold(strides: list[str], kernels: int):
-    assert len(kernel_entries(row_sums_sdfg(strides))) == kernels
+    # The split fold runs as a block or as a thread per row (``OwnerAxesToThreads``): either way beside the fill
+    assert kernels_per_run(row_sums_sdfg(strides)) == {kernels}
 
 
 def arm_kernels(sdfg: dace.SDFG) -> list[tuple[str | None, int]]:
@@ -164,9 +182,11 @@ def kernel_entries_of(region: ControlFlowRegion) -> list[nodes.MapEntry]:
 @pytest.mark.parametrize("strides", [["1", "N"], ["1", "S"]])
 def test_a_coalesced_row_sum_is_versioned_on_its_thread_count(strides: list[str]):
     sdfg = row_sums_sdfg(strides)
-    assert arm_kernels(sdfg) == [("(N >= 16384)", 1), (None, 2)]
+    # The split fold then takes a block per row or, for short or very many rows, a thread per row
+    arms = [("(N >= 16384)", 1), ("((N < 622592) and (M >= 256))", 2), (None, 2)]
+    assert arm_kernels(sdfg) == arms
     assert FissionImperfectKernels().apply_pass(sdfg, {}) is None
-    assert len(arm_kernels(sdfg)) == 2
+    assert arm_kernels(sdfg) == arms
 
 
 @pytest.mark.parametrize("rows, kernels", [(64, 2), (16383, 2), (16384, 1), (65536, 1)])
@@ -266,7 +286,7 @@ def test_a_fold_over_two_axes_splits_the_fill_although_the_kernel_reads_contiguo
     canonicalize(sdfg, target="gpu", validate=True)
     offload_to_gpu(sdfg)
     finalize_for_target(sdfg, "gpu", validate=True)
-    assert len(kernel_entries(sdfg)) == 2
+    assert kernels_per_run(sdfg) == {2}
 
 
 @dace.program
@@ -288,7 +308,7 @@ def test_a_split_fill_that_is_not_the_identity_is_added_onto():
     canonicalize(sdfg, target="gpu", validate=True)
     offload_to_gpu(sdfg)
     finalize_for_target(sdfg, "gpu", validate=True)
-    assert len(kernel_entries(sdfg)) == 2
+    assert kernels_per_run(sdfg) == {2}
     s = cp.zeros(n)
     sdfg(a=cp.asarray(a), s=s, N=n, M=m, K=k)
     np.testing.assert_allclose(cp.asnumpy(s), 5.0 + np.abs(a).sum(axis=(1, 2)))
