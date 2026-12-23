@@ -5,7 +5,8 @@
 Arms -> sequential states producing ``_then_<arr>``/``_else_<arr>`` temps; final state
 folds them via symbolic ``ITE`` (``dace/ITE.h``), lowered to SIMD
 blend. Requires two-branch ``if/else``, single-state arms, matching shared-write subsets,
-tasklet/access-node bodies; else raises :class:`NotImplementedError`.
+tasklet/access-node bodies; else raises :class:`NotImplementedError`. A branch every lane takes alike
+(:func:`lanes_agree`) stays a branch.
 """
 
 import ast
@@ -30,7 +31,14 @@ from dace.sdfg.construction_utils import (
 )
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver, is_written
+from dace.sdfg.state import (
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SymbolResolver,
+    is_written,
+)
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.fuse_identical_connectors import fuse_identical_connectors_around_branches
 from dace.transformation.dataflow.wcr_conversion import outer_maps_vary_index
@@ -346,6 +354,90 @@ def condition_guards_symbols(cb: ConditionalBlock, symbols: set[str]) -> bool:
     return bool(symbols & free_syms)
 
 
+def names_deciding(block: ControlFlowBlock) -> OrderedSet[str] | None:
+    """Names the conditions of ``block`` and of every conditional and loop around it in its SDFG read, or ``None`` if one
+    does not parse: what decides whether, and how often, ``block`` runs."""
+    names: OrderedSet[str] = OrderedSet()
+    while not isinstance(block, dace.SDFG):
+        codes = []
+        if isinstance(block, ConditionalBlock):
+            codes = [condition for condition, body in block.branches]
+        elif isinstance(block, LoopRegion):
+            codes = [block.loop_condition]
+        for code in codes:
+            read = OrderedSet() if code is None else free_names_outside_subscript_indices(code.as_string)
+            if read is None:
+                return None
+            names |= read
+        block = block.parent_graph
+    return names
+
+
+def names_assigned(sdfg: dace.SDFG) -> list[tuple[str, OrderedSet[str]]] | None:
+    """Each symbol ``sdfg`` assigns with the names its value depends on, the conditions around the assignment included, or
+    ``None`` if one does not parse or an interstate edge is conditional."""
+    assigned = []
+    for edge in sdfg.all_interstate_edges():
+        if not edge.data.is_unconditional():
+            return None
+        if not edge.data.assignments:
+            continue
+        deciding = names_deciding(edge.src.parent_graph)
+        for name, value in edge.data.assignments.items():
+            read = free_names_outside_subscript_indices(value)
+            if read is None or deciding is None:
+                return None
+            assigned.append((name, deciding | read))
+    for region in sdfg.all_control_flow_regions():
+        if isinstance(region, LoopRegion) and region.loop_variable:
+            deciding = names_deciding(region)
+            if deciding is None:
+                return None
+            for code in (region.init_statement, region.update_statement):
+                if code is not None:
+                    deciding |= code.get_free_symbols()
+            assigned.append((region.loop_variable, deciding))
+    return assigned
+
+
+def lanes_agree(cb: ConditionalBlock) -> bool:
+    """Whether every lane of the innermost map around ``cb`` takes the same branch of ``cb``.
+
+    It holds when nothing that decides the branch, the conditionals and loops around ``cb`` included, reads data, a
+    parameter of that map, or a symbol assigned or mapped from either. Such a branch stays: as a select, every lane
+    would compute all arms to keep one."""
+    names: set[str] = set()
+    block: ControlFlowBlock = cb
+    while True:
+        sdfg = block.sdfg
+        node, state = sdfg.parent_nsdfg_node, sdfg.parent
+        if node is None:
+            return False
+        deciding, assigned = names_deciding(block), names_assigned(sdfg)
+        if deciding is None or assigned is None:
+            return False
+        names |= deciding
+        size = -1
+        while size != len(names):
+            size = len(names)
+            for name, read in assigned:
+                if name in names:
+                    names |= read
+        if names & sdfg.arrays.keys():
+            return False
+        names = {
+            str(free)
+            for name in names
+            for free in symbolic.free_symbols_and_functions(node.symbol_mapping.get(name, name))
+        }
+        entry = state.entry_node(node)
+        while entry is not None and not isinstance(entry, dace.nodes.MapEntry):
+            entry = state.entry_node(entry)
+        if entry is not None:
+            return not names & (set(entry.map.params) | state.sdfg.arrays.keys() | entry.in_connectors.keys())
+        block = state
+
+
 def _wcr_apply_code(wcr_str: str, base_conn: str, acc_conn: str) -> str:
     # Render WCR reduction lambda as Python expr over two connectors.
     expr = ast.parse(wcr_str, mode="eval").body
@@ -502,6 +594,8 @@ class SameWriteSetIfElseToITECFG(ppl.Pass):
 
     def _matches(self, cb: ConditionalBlock) -> bool:
         # Whether ``cb`` is a rewritable conditional block.
+        if lanes_agree(cb):
+            return False
         # If-conversion makes the arm accesses unconditional, so it is sound only when they stay in
         # range unguarded. This holds for any guard kind: an index guard (``i < N - 1``) and a
         # data-dependent one (``c[i] < 0``) both hide out-of-bounds reads the excluded lanes must

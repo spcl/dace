@@ -526,6 +526,22 @@ class InsertTileLoadStore(ppl.Pass):
         staged = 0
         mask_name = self._find_inner_mask_name(inner_sdfg)
         for inner_state in inner_sdfg.states():
+            # A node of an array writing into another node of the same array (an inlined body's write leaving its scope
+            # through the node it also reads) moves no data: the first node's own producers are staged. Only the
+            # ordering remains, and it must be in place before read staging tries to treat the copy as a tile read/store
+            # or write staging judges any node a pure sink.
+            for edge in list(inner_state.edges()):
+                if (
+                    isinstance(edge.src, AccessNode)
+                    and isinstance(edge.dst, AccessNode)
+                    and edge.src.data == edge.dst.data
+                    and not edge.data.is_empty()
+                    and not inner_sdfg.arrays[edge.src.data].transient
+                    # Only an identity copy: a shifted one (``A[1:N] <- A[0:N-1]``) moves data.
+                    and (edge.data.other_subset is None or edge.data.other_subset == edge.data.subset)
+                ):
+                    inner_state.remove_edge(edge)
+                    inner_state.add_nedge(edge.src, edge.dst, Memlet())
             staged += self._stage_reads_in_state(inner_state, inner_sdfg, iter_vars, mask_name)
             # Between reads and writes: resize every Scalar / (1,) Array transient AN
             # downstream of a tile-input tasklet to tile-shape (W,). Recursive BFS so multi-hop
@@ -738,21 +754,6 @@ class InsertTileLoadStore(ppl.Pass):
         # Phase 2: stage every global WRITE in ``inner_state``, on one symbol-definition map for the phase.
         staged = 0
         sym_defs = build_symbol_definition_map(inner_sdfg, inner_state)
-        # A node of an array writing into another node of the same array (an inlined body's write leaving its scope
-        # through the node it also reads) moves no data: the first node's own producers are staged. Only the
-        # ordering remains, and it must be in place before any node is judged a pure sink.
-        for e in list(inner_state.edges()):
-            if (
-                isinstance(e.src, AccessNode)
-                and isinstance(e.dst, AccessNode)
-                and e.src.data == e.dst.data
-                and not e.data.is_empty()
-                and not inner_sdfg.arrays[e.src.data].transient
-                # Only an identity copy: a shifted one (``A[1:N] <- A[0:N-1]``) moves data.
-                and (e.data.other_subset is None or e.data.other_subset == e.data.subset)
-            ):
-                inner_state.remove_edge(e)
-                inner_state.add_nedge(e.src, e.dst, Memlet())
         for an in [n for n in inner_state.nodes() if isinstance(n, AccessNode)]:
             desc = inner_sdfg.arrays.get(an.data)
             if desc is None or desc.transient:
