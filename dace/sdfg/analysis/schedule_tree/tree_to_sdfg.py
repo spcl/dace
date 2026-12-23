@@ -2,6 +2,7 @@
 import copy
 from collections import defaultdict
 from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from enum import Enum, auto
 from types import TracebackType
@@ -9,7 +10,7 @@ from typing import Final
 
 import sympy
 
-from dace import data, subsets, symbolic, utils
+from dace import data, dtypes, subsets, symbolic, utils
 from dace.memlet import Memlet
 from dace.sdfg import memlet_utils as mmu
 from dace.sdfg import nodes, propagation
@@ -1610,8 +1611,7 @@ def from_schedule_tree(
     for call in converter._sdfg_calls:
         call.integrate_into_parent()
 
-    for nested_sdfg in result.all_sdfgs_recursive():
-        _declare_symbol_types(nested_sdfg)
+    _declare_symbol_types(result)
 
     # Whether writes conflict is a property of the finished dataflow, and is decided on the subsets of one iteration
     ResolveWriteConflicts().apply_pass(result, {})
@@ -1626,35 +1626,38 @@ def from_schedule_tree(
     return result
 
 
-def _declare_symbol_types(sdfg: SDFG) -> None:
+def _declare_symbol_types(sdfg: SDFG, assigned_by_parent: AbstractSet[str] = frozenset()) -> None:
     """
-    Gives the symbols in memlets, map ranges, and shapes the types that the SDFG declares.
+    Gives each symbol in memlets, map ranges, shapes, and symbol mappings one type: the one that the SDFG declares.
 
     Symbols compare by name and type, and those in expressions that were created from strings have the default type.
     Without this, transformations consider ``0:N`` and the shape ``N`` to be different. Symbols that the SDFG assigns,
-    such as loop variables, do not change: transformations look for them with the default type.
+    such as loop variables, have the default type, because transformations look for them with it.
 
-    :param sdfg: The SDFG, which is modified in-place, without its nested SDFGs.
+    :param sdfg: The SDFG, which is modified in-place, including its nested SDFGs.
+    :param assigned_by_parent: Symbols that have the same name in the parent SDFG, which assigns them. Connectors of
+                               nested SDFGs describe the containers of the parent, so these symbols have the same type.
     """
     maps = [node.map for state in sdfg.states() for node in state.nodes() if isinstance(node, nodes.MapEntry)]
-    assigned = {parameter for each in maps for parameter in each.params}
+    assigned = {*assigned_by_parent, *(parameter for each in maps for parameter in each.params)}
     assigned.update(name for edge in sdfg.all_interstate_edges() for name in edge.data.assignments)
     for region in sdfg.all_control_flow_regions():
         if isinstance(region, LoopRegion):
             assigned.add(region.loop_variable)
             for statement in (region.init_statement, region.update_statement):
                 assigned.update(loop_analysis.get_assignments(statement))
-    declared = {name: dtype for name, dtype in sdfg.symbols.items() if name not in assigned}
+    types = {name: dtype for name, dtype in sdfg.symbols.items() if not isinstance(dtype, dtypes.callback)}
+    types.update(dict.fromkeys(assigned, symbolic.DEFAULT_SYMBOL_TYPE))
 
     def retyped(expression: symbolic.SymbolicType) -> symbolic.SymbolicType:
-        """Returns an expression whose symbols have the declared types."""
+        """Returns an expression whose symbols have the chosen types."""
         if not isinstance(expression, sympy.Basic):
             return expression
         replacements = {}
         for symbol in expression.free_symbols:
-            if isinstance(symbol, symbolic.symbol) and symbol.dtype != declared.get(symbol.name, symbol.dtype):
+            if isinstance(symbol, symbolic.symbol) and symbol.dtype != types.get(symbol.name, symbol.dtype):
                 assumptions = {name: value for name, value in symbol.assumptions0.items() if name != "commutative"}
-                replacements[symbol] = symbolic.symbol(symbol.name, declared[symbol.name], **assumptions)
+                replacements[symbol] = symbolic.symbol(symbol.name, types[symbol.name], **assumptions)
         return expression.xreplace(replacements) if replacements else expression
 
     def retype_subset(subset: subsets.Subset | None) -> None:
@@ -1672,6 +1675,11 @@ def _declare_symbol_types(sdfg: SDFG) -> None:
         for edge in state.edges():
             retype_subset(edge.data.subset)
             retype_subset(edge.data.other_subset)
+        for node in state.nodes():
+            if isinstance(node, nodes.NestedSDFG):
+                mapping = {name: retyped(value) for name, value in node.symbol_mapping.items()}
+                node.symbol_mapping = mapping
+                _declare_symbol_types(node.sdfg, {name for name in assigned if str(mapping.get(name)) == name})
     for descriptor in sdfg.arrays.values():
         descriptor.shape = tuple(retyped(size) for size in descriptor.shape)
         if isinstance(descriptor, data.Array):

@@ -466,6 +466,42 @@ def test_update_of_a_named_slice_is_not_copied():
 
 
 @dace.program
+def _array_with_loop_variable_as_size(a: dace.float64[5, 6], b: dace.float64[5], n: dace.int64):
+    for i in range(1, n):
+        ones = np.ones(i)
+        for j in dace.map[0:5]:
+            local = np.zeros(3)
+            for k in range(3):
+                if a[j, k] > 0.5:
+                    local[k] = ones[0] + i
+                else:
+                    local[k] = ones[i - 1] * a[j, k]
+            b[j] += local[0] + local[2]
+
+
+@dace.program
+def _array_with_computed_size(a: dace.float64[5, 6], b: dace.float64[5], n: dace.int64):
+    size = n + 2
+    ones = np.ones(size)
+    for j in dace.map[0:5]:
+        local = np.zeros(3)
+        for k in range(3):
+            if a[j, k] > 0.5:
+                local[k] = ones[0] + n
+            else:
+                local[k] = ones[size - 1] * a[j, k]
+        b[j] += local[0] + local[2]
+
+
+@pytest.mark.parametrize("program", [_array_with_loop_variable_as_size, _array_with_computed_size])
+def test_symbols_have_the_same_type_in_nested_sdfgs(program):
+    a, result, expected = np.random.rand(5, 6), np.zeros(5), np.zeros(5)
+    program(a, result, 5)
+    program.f(a, expected, 5)
+    assert np.allclose(result, expected)
+
+
+@dace.program
 def _overwrite_argument(a: dace.float64[4, 4]):
     a[:, 0:2] = np.dot(a[:, 1:3], a[1:3, 1:3])
 
@@ -503,6 +539,8 @@ if __name__ == "__main__":
     test_update_of_a_named_slice_is_not_copied()
     test_overwritten_operand_is_read_first()
     test_symbols_have_the_declared_type()
+    for _program in [_array_with_loop_variable_as_size, _array_with_computed_size]:
+        test_symbols_have_the_same_type_in_nested_sdfgs(_program)
     test_sum_tuple_axis_structure()
     test_sum_tuple_axis_execution()
     test_max_tuple_axis_execution()
