@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Run a level map as a loop when its own axis is more contiguous than the planes its body sweeps.
 
 Canonicalization lifts every DOALL loop to a map, so a vertical-level loop over plane statements (ICON's
@@ -41,7 +42,10 @@ from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.helpers import small_dimension_params
 from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNestedSDFGInputs
 from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
+from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import fills_team
+from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
 from dace.transformation.passes.loop_fission import LoopFission, independent_block_groups
 from dace.transformation.passes.minimize_access_strides import (
     NO_HOME_SCORE,
@@ -143,11 +147,14 @@ def level_is_more_contiguous(param: str, planes: list[Plane]) -> bool:
     atom, under planes over every G-vector). Planes whose every axis is a small extent never pay. A plane that
     reduces into the level's own element (:func:`reduces_into_level_element`) cannot move outside the level loop, so
     it decides nothing: with no other plane, demoting only runs the levels in order (bellman_ford's
-    ``min`` over ``j`` per ``i``: 33 times slower).
+    ``min`` over ``j`` per ``i``: 33 times slower). And the threads must be worth what they cost once the levels run in
+    order (:func:`pays_for_its_forks`).
     """
     # Planes over SMALL or short literal axes only are per-level work, not planes to interchange outside: the level
     # map stays the parallel axis (warpx_field_gather's 4x4x4 shape taps under the particle map).
     if not any(is_wide(plane) for plane in planes):
+        return False
+    if not all(pays_for_its_forks(plane) for plane in planes if is_wide(plane)):
         return False
     homed = False
     for owner, state, entry in planes:
@@ -170,6 +177,21 @@ def level_is_more_contiguous(param: str, planes: list[Plane]) -> bool:
         if not row_moves_along_level(owner, state, entry, param):
             return False
     return homed
+
+
+def pays_for_its_forks(plane: Plane) -> bool:
+    """Whether the work ``plane`` shares out per fork covers the fork, if the level map around it ran as a loop.
+
+    The level map opens one team for all its work. In its place, a plane run once per level is tiled around the level
+    loop, one team as well. A plane a loop of the level's body runs opens a team per trip of that loop and level, so
+    one run of it alone has to fill the team: cloudsc_solver_carry's columns would fork per level over its species.
+    """
+    owner, state, entry = plane
+    # A plane in the level map's own scope shares its state, whose loops are around the level
+    if state.entry_node(entry) is not None or innermost_loop(state) is None:
+        return True
+    team = ITERATIONS_PER_THREAD * topology().physical_cores
+    return fills_team(entry.map.range.num_elements(), team, owner.facts())
 
 
 def row_moves_along_level(owner: SDFG, state: SDFGState, entry: nodes.MapEntry, param: str) -> bool:
