@@ -15,10 +15,17 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow.map_for_loop import _map_body_has_data_dependent_wcr
 from dace.transformation.passes.analysis import recurrence
+from dace.transformation.passes.analysis.owner_axes import reduction_output_params
 from dace.transformation.passes.canonicalize import dead_stores
 from dace.transformation.passes.canonicalize.idiom_recognition import lift_contractions, lift_scans, loop_to_scan
 from dace.transformation.passes.canonicalize.induction_variable_substitution import ClosedFormSubstitution
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
+    mark_owned_folds_nonatomic,
+    stripe_inside_reduced_axes,
+)
+from dace.transformation.passes.cpu_specialization.strip_mine_interchange import mark_tile_owned_folds
+from dace.transformation.passes.gpu_specialization.owner_axes_to_threads import owner_axes
 from dace.transformation.passes.loop_to_reduce import LoopToReduce
 from dace.transformation.passes.parallelization.contracts import guarded_scatter
 from dace.transformation.passes.parallelization_prep import LoopPeelingPass
@@ -385,7 +392,70 @@ def test_contraction_sees_the_other_read_behind_a_copy(names):
     assert lift_contractions.touched_elsewhere(sdfg, state, output, subsets.Range([(0, 3, 1)]))
 
 
+def folded_through_a_buffer(names: str, index: str, ranges: dict[str, str], size: int):
+    """``T[i] = A[..]; S[index] += T[i]`` in a map over ``ranges``, the fold a copy into the map exit."""
+    sdfg = SDFG("fold")
+    sdfg.add_array("A", [1 << 18] + [4] * (len(ranges) - 1), dace.int64)
+    sdfg.add_array("S", [size], dace.int64)
+    sdfg.add_transient("T", [1 << 18], dace.int64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("fold_map", ranges, schedule=dace.ScheduleType.CPU_Multicore)
+    tasklet = state.add_tasklet("load", {"a"}, {"o"}, "o = a")
+    buffered = state.add_access("T")
+    read = ", ".join(ranges)
+    state.add_memlet_path(state.add_read("A"), entry, tasklet, dst_conn="a", memlet=Memlet(f"A[{read}]"))
+    state.add_edge(tasklet, "o", buffered, None, Memlet("T[i]"))
+    wcr = "lambda x, y: x + y"
+    named, here, there = ("T", "i", index) if names == "source" else ("S", index, "i")
+    exit_.add_in_connector("IN_S")
+    exit_.add_out_connector("OUT_S")
+    state.add_edge(buffered, None, exit_, "IN_S", Memlet(data=named, subset=here, other_subset=there, wcr=wcr))
+    state.add_edge(exit_, "OUT_S", state.add_write("S"), None, Memlet(f"S[0:{size}]", wcr=wcr))
+    for edge in state.edges():
+        edge.data.try_initialize(sdfg, state, edge)
+    return sdfg, state, entry
+
+
+@pytest.mark.parametrize("names", NAMES)
+def test_reduction_axes_are_those_of_the_output(names):
+    """``S[j] += T[i]`` reduces over ``i``, whichever end the copy names."""
+    _, state, entry = folded_through_a_buffer(names, "j", {"i": "0:4", "j": "0:4"}, 4)
+
+    assert reduction_output_params(state, entry) == {"j"}
+
+
+@pytest.mark.parametrize("names", NAMES)
+def test_owner_threads_need_an_owned_output(names):
+    """``S[i % 2]`` has many writers per element, although the buffer it is folded from has one."""
+    _, state, entry = folded_through_a_buffer(names, "i % 2", {"i": "0:4", "j": "0:4"}, 2)
+
+    assert owner_axes(state, entry) is None
+
+
+@pytest.mark.parametrize("marker", ["owned", "tile", "stripes"])
+@pytest.mark.parametrize("names", NAMES)
+def test_shared_folds_stay_atomic(names, marker):
+    """``S[i % 2] += T[i]`` over a parallel ``i`` needs atomics, whichever end the copy names."""
+    ranges = {"i": f"0:{1 << 18}"} if marker != "stripes" else {"i": f"0:{1 << 18}", "j": "0:1"}
+    sdfg, state, entry = folded_through_a_buffer(names, "i % 2", ranges, 2)
+    if marker == "owned":
+        mark_owned_folds_nonatomic(state, entry)
+    elif marker == "tile":
+        mark_tile_owned_folds(SimpleNamespace(state=state), SimpleNamespace(nested=None, owner=entry, param="i"))
+    else:
+        stripe_inside_reduced_axes(state, entry, {"i"}, "i")
+
+    assert not [edge for edge in state.edges() if edge.data.wcr_nonatomic]
+    s = np.zeros(2, np.int64)
+    sdfg(A=np.ones([1 << 18] + [4] * (len(ranges) - 1), np.int64), S=s)
+    np.testing.assert_array_equal(s, [1 << 17, 1 << 17])
+
+
 if __name__ == "__main__":
     for case in [f for name, f in list(globals().items()) if name.startswith("test_")]:
         for names in NAMES:
-            case(names)
+            if case is test_shared_folds_stay_atomic:
+                for marker in ("owned", "tile", "stripes"):
+                    case(names, marker)
+            else:
+                case(names)
