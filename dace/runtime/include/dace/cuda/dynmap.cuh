@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 #ifndef __DACE_DYNMAP_CUH
 #define __DACE_DYNMAP_CUH
@@ -110,7 +111,7 @@ namespace dace {
      *     if (LISTED) warp;
      *     do { more = DynamicMap::thread_round(state, cursor, src, first, count); batch(src, first, count, 1); }
      *     while (more);
-     *     if (LISTED) block;
+     *     block;
      *
      * where ``batch`` runs the body for ``first + k * stride``, ``k < count``. ``CHUNK`` and ``GUIDED`` set how much
      * of a range one block or warp round takes: all of it (the default), ``CHUNK`` times the round's width, or, guided,
@@ -121,7 +122,7 @@ namespace dace {
      * rounds, the item is the same for the whole warp. The shared state is the range of the current block round and,
      * fine-grained on CUDA (``LISTED``), the list of the items each warp spreads; HIP's 64-wide warps find each item's
      * owner by shuffles instead, as their lists would not fit in shared memory. Every thread of the block takes every
-     * step, out-of-range threads with an empty range. A body may not synchronize.
+     * step, out-of-range threads with an empty range (``end <= start``). A body may not synchronize.
      */
     template <bool FINE_GRAINED, int BLOCK_SIZE, int WARP_SIZE = 32, typename INDEX_TYPE = int32_t, int CHUNK = 0,
               bool GUIDED = false>
@@ -137,7 +138,7 @@ namespace dace {
 
         /// The cursor of a thread over its range ``[start, end)`` of the item ``src``.
         __device__ static cursor_type open(INDEX_TYPE start, INDEX_TYPE end, INDEX_TYPE src) {
-            return cursor_type{start, end - start, src, 0, 0, 0, 0, false};
+            return cursor_type{start, end > start ? end - start : INDEX_TYPE(0), src, 0, 0, 0, 0, false};
         }
 
         /// Starts the block rounds with no owner (the highest thread id is ``BLOCK_SIZE - 1``); a block barrier

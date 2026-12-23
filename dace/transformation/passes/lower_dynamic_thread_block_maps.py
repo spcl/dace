@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lowering of dynamic thread-block maps into thread-block maps that drive the ``dace::DynamicMap`` work queue."""
 
 import ast
@@ -636,9 +637,9 @@ class KernelLowering:
             if self.listed and phase == "warp":
                 # The lists of the warp are written before the thread rounds read them
                 program.chain(add_sync(program.sdfg, "warp_rounds_sync", SyncScope.WARP))
-        if self.listed:
-            # The next dynamic map of the kernel resets the state, which the lists overlap
-            program.chain(add_sync(program.sdfg, "thread_rounds_sync", SyncScope.BLOCK))
+        # Code after the map reads what other threads wrote for its iterations, and the next dynamic map of the
+        # kernel resets the state, which the lists overlap
+        program.chain(add_sync(program.sdfg, "thread_rounds_sync", SyncScope.BLOCK))
 
     def replace_scope(
         self, state: SDFGState, lowered: SDFG, defined: dict[str, dtypes.typeclass], inputs: list, outputs: list
