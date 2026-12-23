@@ -182,6 +182,18 @@ def test_a_tile_program_keeps_the_per_owner_loop_instead_of_a_cpp_block_fold():
     require_python_tasklets(sdfg)
 
 
+def test_block_fold_with_higher_rank_accumulator_survives_memlet_propagation():
+    """# Reproducer (ls3df_scf): ``reduce_across_block`` added ``acc -> lanes_exit`` before ``lanes_exit -> slots``,
+    leaving ``_is_data_src = None`` on the inner memlet; subsequent ``propagate_memlets_sdfg`` then overwrote the
+    1D ``partials`` outer edge with the 3D register accumulator subset and failed validation."""
+    from dace.sdfg.propagation import propagate_memlets_sdfg
+
+    sdfg = offloaded(box_sums)
+    assert folds(sdfg)
+    propagate_memlets_sdfg(sdfg)
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_a_block_fold_into_a_two_dimensional_output_reads_its_whole_accumulator()
     test_a_kernel_storing_its_reduced_operand_keeps_the_per_thread_loop()

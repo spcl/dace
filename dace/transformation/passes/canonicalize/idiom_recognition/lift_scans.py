@@ -85,6 +85,7 @@ from dace.transformation.passes.analysis.recurrence import (
     value_walk,
 )
 from dace.transformation.passes.buffer_expansion import BufferExpansion
+from dace.transformation.passes.canonicalize.dependences import copied_side
 from dace.transformation.passes.canonicalize.guard_values import scalar_loads
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import (
     candidate_loops,
@@ -1094,7 +1095,9 @@ def _writes_only_the_carry_slot(state: SDFGState, write_an: nodes.AccessNode, in
         for oe in state.out_edges(root):
             if oe.data is None or oe.data.is_empty():
                 continue
-            axis, k, others, coef = classify_subset(oe.data.subset, loop_var)
+            axis, k, others, coef = classify_subset(
+                copied_side(oe.data.get_src_subset(oe, state), root, state), loop_var
+            )
             if (
                 axis != info.scan_axis
                 or coef != info.coef
@@ -2547,7 +2550,8 @@ def carrier_slices(loop: LoopRegion, sdfg: SDFG) -> list[tuple[str, OrderedSet]]
     for name in carriers:
         written = [e for n in state.data_nodes() if n.data == name for e in state.in_edges(n) if not e.data.is_empty()]
         edge = written[0] if len(written) == 1 else None
-        axis, k_w, others, coef = (None, None, None, 0) if edge is None else classify_subset(edge.data.subset, loop_var)
+        stored = None if edge is None else copied_side(edge.data.get_dst_subset(edge, state), edge.dst, state)
+        axis, k_w, others, coef = (None, None, None, 0) if stored is None else classify_subset(stored, loop_var)
         if axis != 0 or coef != 1 or others or len(sdfg.arrays[name].shape) != 1:
             return None
         slices[name], stores[name] = upstream(state, edge.dst), k_w

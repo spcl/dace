@@ -6,7 +6,10 @@ import pytest
 import sympy
 
 import dace
-from dace.transformation.passes.canonicalize.idiom_recognition.linear_algebra import LiftLinearAlgebra
+from dace.transformation.passes.canonicalize.idiom_recognition.linear_algebra import (
+    LiftLinearAlgebra,
+    match_triangular_solve,
+)
 from dace.transformation.passes.canonicalize.loop_iteration_value import same
 
 x, y = sympy.Function("x"), sympy.Function("y")
@@ -65,6 +68,24 @@ def test_a_comparison_value_equals_itself_only():
 def test_arithmetic_values_compare_by_their_difference():
     assert same(x(i) * 2 + y(i), y(i) + x(i) + x(i))
     assert not same(x(i), y(i))
+
+
+def test_triangular_solve_matcher_refuses_boolean_not_store():
+    """# Reproducer (icon_graupel_rates): a loop storing ``out[k] = not mask[k]`` must return None, not AttributeError."""
+    n = dace.symbol("N")
+    sdfg = dace.SDFG("invert_mask_loop")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("mask", [n], dace.bool_)
+    sdfg.add_array("out", [n], dace.bool_)
+    loop = dace.sdfg.state.LoopRegion("loop", "k < N", "k", "k = 0", "k = k + 1", sdfg=sdfg)
+    state = loop.add_state("body", is_start_block=True)
+    tlet = state.add_tasklet("neg", {"x"}, {"y"}, "y = not x")
+    state.add_edge(state.add_read("mask"), None, tlet, "x", dace.Memlet("mask[k]"))
+    state.add_edge(tlet, "y", state.add_write("out"), None, dace.Memlet("out[k]"))
+    sdfg.add_node(loop, is_start_block=True)
+    sdfg.validate()
+
+    assert match_triangular_solve(sdfg, loop) is None
 
 
 if __name__ == "__main__":
