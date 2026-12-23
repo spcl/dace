@@ -12,7 +12,7 @@ import dace
 from dace.libraries.standard.nodes.sync import Sync, SyncScope, has_grid_sync
 from dace.sdfg.state import ConditionalBlock, StateSubgraphView
 from dace.transformation import helpers
-from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering
+from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering, same_iteration
 
 GPU_DEVICE = dace.dtypes.ScheduleType.GPU_Device
 GPU_GLOBAL = dace.dtypes.StorageType.GPU_Global
@@ -293,6 +293,91 @@ def test_each_guard_admits_exactly_the_iterations_of_its_own_map(j_ranges):
         condition = conditions[f"bound_check_horizontal_loop_{label}"]
         admitted = [j for j in launched if eval(condition, {"__j": j, "__i": 0, "I": 1})]
         assert admitted == list(range(owned_begin, owned_end + 1, owned_step)), (label, condition, admitted)
+
+
+def test_ordering_edges_around_an_absorbed_map_are_preserved():
+    sdfg = dace.SDFG("ordering_around_absorbed_map")
+    for name, size in (("A", 1), ("B", 4), ("C", 1)):
+        sdfg.add_array(name, [size], dace.int32, storage=GPU_GLOBAL)
+    state = sdfg.add_state()
+    outer, outer_exit = state.add_map("outer", {"k": "0:1"}, schedule=GPU_DEVICE)
+    before = state.add_tasklet("before", {}, {"out": dace.int32}, "out = 1")
+    inner, inner_exit = state.add_map("inner", {"i": "0:4"}, schedule=GPU_DEVICE)
+    body = state.add_tasklet("body", {}, {"out": dace.int32}, "out = 2")
+    after = state.add_tasklet("after", {}, {"out": dace.int32}, "out = 3")
+    state.add_memlet_path(outer, before, memlet=dace.Memlet())
+    state.add_memlet_path(before, outer_exit, state.add_write("A"), src_conn="out", memlet=dace.Memlet("A[k]"))
+    state.add_nedge(before, inner, dace.Memlet())
+    state.add_memlet_path(inner, body, memlet=dace.Memlet())
+    state.add_memlet_path(body, inner_exit, state.add_write("B"), src_conn="out", memlet=dace.Memlet("B[i]"))
+    state.add_nedge(inner_exit, after, dace.Memlet())
+    state.add_memlet_path(after, outer_exit, state.add_write("C"), src_conn="out", memlet=dace.Memlet("C[k]"))
+
+    lower(sdfg)
+
+    guarded = next(n for n in state.nodes() if isinstance(n, dace.nodes.NestedSDFG))
+    assert any(e.data.is_empty() for e in state.edges_between(before, guarded))
+    assert any(e.data.is_empty() for e in state.edges_between(guarded, after))
+
+
+def test_strided_guard_offsets_from_the_whole_lower_bound_expression():
+    sdfg = build_inner_kernel_with_range("N - 1:N + 10:4", {"__k": "__k", "N": "N"})
+    lower(sdfg)
+    A = np.zeros((1, 32))
+
+    run_on_cpu(sdfg, A=A, K=1, N=4)
+
+    expected = np.zeros((1, 32))
+    expected[0, [3, 7, 11]] = 1.0
+    assert np.array_equal(A, expected)
+
+
+@pytest.mark.parametrize("read, written", [(None, "S[0]"), ("S[j + 1]", "S[j]")])
+def test_a_map_that_does_not_own_its_elements_is_not_merged(read: str | None, written: str):
+    """Two iterations of the merged kernel would write one element, or one would read what another writes."""
+    sdfg = dace.SDFG("unowned_elements")
+    sdfg.add_array("S", [5], dace.int32, storage=GPU_GLOBAL)
+    state = sdfg.add_state()
+    inner, inner_exit = state.add_map("inner", {"j": "0:4"}, schedule=GPU_DEVICE)
+    body = state.add_tasklet("body", {"a"} if read else {}, {"out": dace.int32}, "out = 2")
+    if read:
+        state.add_memlet_path(state.add_read("S"), inner, body, dst_conn="a", memlet=dace.Memlet(read))
+    else:
+        state.add_memlet_path(inner, body, memlet=dace.Memlet())
+    state.add_memlet_path(body, inner_exit, state.add_write("S"), src_conn="out", memlet=dace.Memlet(written))
+
+    assert not same_iteration([(state, inner)])
+
+
+def test_a_device_map_mixing_static_and_dynamic_thread_block_maps_is_refused():
+    """A block-strided loop would run the dynamic thread-block map in every thread of the block."""
+    sdfg = persistent_kernel(tiled=True)
+    state = sdfg.start_state
+    device = strided_map(sdfg)
+    sdfg.add_array("R", [2], dace.int64, storage=GPU_GLOBAL)
+    dynamic, dynamic_exit = state.add_map("dyn", {"k": "lo:hi"}, schedule=dace.dtypes.ScheduleType.GPU_ThreadBlock)
+    dynamic.add_in_connector("lo")
+    dynamic.add_in_connector("hi")
+    reader = state.add_read("R")
+    state.add_memlet_path(reader, kernel_of(sdfg), device, dynamic, dst_conn="lo", memlet=dace.Memlet("R[0]"))
+    state.add_memlet_path(reader, kernel_of(sdfg), device, dynamic, dst_conn="hi", memlet=dace.Memlet("R[1]"))
+    state.add_nedge(dynamic, dynamic_exit, dace.Memlet())
+    state.add_nedge(dynamic_exit, state.exit_node(device), dace.Memlet())
+    with pytest.raises(NotImplementedError, match="static and dynamic"):
+        lower(sdfg)
+
+
+def test_the_thread_index_is_linear_over_a_multidimensional_block():
+    """Every thread of a 2D or 3D block takes its own iterations, not only the threads of its first row."""
+    sdfg = persistent_kernel(tiled=False)
+    lower(sdfg)
+    codes = [
+        n.code.as_string
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, dace.nodes.Tasklet) and n.label == "persistent_ids"
+    ]
+    assert "threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)" in codes[0]
+    assert "blockDim.x * blockDim.y * blockDim.z" in codes[0]
 
 
 def test_a_descending_inner_map_is_refused_not_silently_lowered():
@@ -726,6 +811,12 @@ if __name__ == "__main__":
         test_bound_check_checks_the_step_only_of_a_strided_range(inner_range, has_step_term)
     for j_ranges in [("0:10:2", "1:10:3"), ("3:12:3", "0:6"), ("4:8", "0:10:4")]:
         test_each_guard_admits_exactly_the_iterations_of_its_own_map(j_ranges)
+    test_ordering_edges_around_an_absorbed_map_are_preserved()
+    test_strided_guard_offsets_from_the_whole_lower_bound_expression()
+    test_a_map_that_does_not_own_its_elements_is_not_merged(None, "S[0]")
+    test_a_map_that_does_not_own_its_elements_is_not_merged("S[j + 1]", "S[j]")
+    test_a_device_map_mixing_static_and_dynamic_thread_block_maps_is_refused()
+    test_the_thread_index_is_linear_over_a_multidimensional_block()
     test_a_descending_inner_map_is_refused_not_silently_lowered()
     test_directly_nested_gpu_map_lowers_without_detaching_its_body()
     for in_nested_sdfg in [False, True]:
