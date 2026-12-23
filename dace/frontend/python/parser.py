@@ -278,6 +278,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         self.autoopt = auto_optimize
         self.device = device
         self._methodobj: Any = None  #: Object whose method this program is
+        self._object_arguments: set[str] = set()  #: Arguments with a warning that only callbacks can use them
         self.validate: bool = True  #: Whether to validate on code generation
         self.recreate_sdfg = recreate_sdfg
         self.regenerate_code = regenerate_code
@@ -593,8 +594,13 @@ class DaceProgram(pycommon.SDFGConvertible):
 
         # Start with default arguments, then add other arguments
         result = {**self.default_args}
-        # Reconstruct keyword arguments
-        result.update({aname: arg for aname, arg in zip(self.argnames, args) if aname not in self.constant_args})
+        # Reconstruct keyword arguments. Variable-length arguments (``*args``) are already part of ``kwargs``.
+        for aname, arg in zip(self.argnames, args):
+            parameter = self.signature.parameters.get(aname)
+            if parameter is not None and parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+                break
+            if aname not in self.constant_args:
+                result[aname] = arg
         result.update(kwargs)
 
         # Add closure arguments to the call
@@ -617,6 +623,8 @@ class DaceProgram(pycommon.SDFGConvertible):
             except TypeError:
                 if key in annotated_argtypes:
                     return annotated_argtypes[key]
+                if Config.get_bool("frontend", "use_nextgen"):
+                    return data.Scalar(dtypes.pyobject())
                 raise
 
         # Update arguments with symbols in data shapes
@@ -813,6 +821,34 @@ class DaceProgram(pycommon.SDFGConvertible):
             )
         return non_none_args[0], len(non_none_args) < len(hint_args)
 
+    def _describe_argument(self, name: str, value: Any) -> Data:
+        """
+        Creates a data descriptor for an argument. If its type is unknown to DaCe, the argument becomes a Python object
+        that only callbacks can use, with a warning.
+
+        :param name: The name of the parameter.
+        :param value: The argument, or the type hint of the parameter.
+        :return: The data descriptor.
+        """
+        try:
+            descriptor = create_datadescriptor(value)
+            is_declared = isinstance(value, (Data, dtypes.typeclass))
+            if is_declared or descriptor is None or not isinstance(descriptor.dtype, dtypes.pyobject):
+                return descriptor
+        except TypeError:
+            if not Config.get_bool("frontend", "use_nextgen"):
+                raise
+        if name not in self._object_arguments:
+            self._object_arguments.add(name)
+            type_name = value.__name__ if isinstance(value, type) else type(value).__name__
+            warnings.warn(
+                f'Performance warning: Argument "{name}" of "{self.name}" is a Python object of type "{type_name}", '
+                "which DaCe cannot compile. Every statement that uses it will run in the Python interpreter.\n"
+                "To compile these statements, use the type hint ``dace.compiletime`` if the object does not change, or "
+                "a type that DaCe supports. To hide this warning, use the type hint ``dace.pyobject()``."
+            )
+        return data.Scalar(dtypes.pyobject())
+
     def _get_type_annotations(
         self, given_args: tuple[Any], given_kwargs: dict[str, Any]
     ) -> tuple[ArgTypes, dict[str, Any], dict[str, Any], set[str]]:
@@ -861,14 +897,14 @@ class DaceProgram(pycommon.SDFGConvertible):
                         f'arguments (invalid argument name: "{aname}").'
                     )
 
-                types.update({f"__arg{j}": create_datadescriptor(varg) for j, varg in enumerate(vargs)})
+                types.update({f"__arg{j}": self._describe_argument(aname, varg) for j, varg in enumerate(vargs)})
                 arg_mapping.update({f"__arg{j}": varg for j, varg in enumerate(vargs)})
                 gvar_mapping[aname] = tuple(ast.Name(id=f"__arg{j}") for j in range(len(vargs)))
                 specified_args.update(set(gvar_mapping[aname]))
                 # Shift arg_ind to the end
                 arg_ind = len(given_args)
             elif sig_arg.kind is sig_arg.VAR_KEYWORD:
-                vargs = {k: create_datadescriptor(v) for k, v in given_kwargs.items() if k not in types}
+                vargs = {k: self._describe_argument(k, v) for k, v in given_kwargs.items() if k not in types}
                 # If an annotation is given but the argument list is empty, fail
                 if not _is_empty(ann) and len(vargs) == 0:
                     raise SyntaxError(
@@ -983,7 +1019,7 @@ class DaceProgram(pycommon.SDFGConvertible):
                     continue  # Skip argument
 
                 # Set type
-                types[aname] = create_datadescriptor(curarg)
+                types[aname] = self._describe_argument(aname, curarg)
                 if is_optional is True and isinstance(types[aname], data.Array):
                     types[aname].optional = True
 

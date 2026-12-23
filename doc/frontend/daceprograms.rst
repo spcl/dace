@@ -34,7 +34,9 @@ You can use :func:`~dace.frontend.python.interface.program` either as a decorato
 
 
 The Python frontend will then try to parse the entire function, including internal function calls, so you only need to
-annotate the top-level function. What it can parse is converted to our :ref:`data-centric intermediate representation <sdfg>`,
+annotate the top-level function. The SDFG contains a function call region for each internal call, which simplification
+inlines. Set the :ref:`configuration entry <config>` ``frontend.function_call_regions`` to ``False`` to create nested
+SDFGs instead. What it can parse is converted to our :ref:`data-centric intermediate representation <sdfg>`,
 and what it cannot parse will be encapsulated (best-effort) as callbacks to the Python interpreter. Callbacks are useful
 because they allow programs to use the full power of the Python ecosystem. For example, if you wish to read a file,
 compute something expensive and plot the result during computation, you can!
@@ -327,8 +329,14 @@ This is useful for two reasons:
     * Telling the DaCe framework to not try to create a data container for an input argument, but to treat it
       as part of the closure of the function
 
-In Just-In-Time (JIT) compilation, compile-time argument annotation does not matter, as all types and values are resolved
-during compilation. However, in AOT mode it is necessary.
+In AOT mode, the annotation is necessary. In Just-In-Time (JIT) compilation, the types of numbers and arrays are taken
+from the arguments. Other Python objects without an annotation can change between calls, so their contents are not part of
+the compiled program: only callbacks to the Python interpreter can use them, and a warning is issued
+when the program is parsed. Annotate the parameter with
+
+    * ``dace.compiletime`` to compile the statements that use the object. The program is compiled again if the value of
+      an attribute that it uses changes.
+    * ``dace.pyobject()`` if callbacks are intended, which hides the warning.
 
 An example use of :class:`~dace.dtypes.compiletime` for the second aforementioned reason is carrying over a state object,
 a pattern that is common in scientific computing applications:

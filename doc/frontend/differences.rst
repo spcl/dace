@@ -105,6 +105,10 @@ The classic frontend reports an error for the following features:
 - Loops that use their own variable in the range: ``for i in range(i, i + 3)``
 - Updates of an array with a part of itself: ``m -= m[0]``, ``a[:] = a[::-1]``
 - ``np.dot`` of a matrix and a vector
+- Writes of arrays to the elements that a mask selects: ``a[mask] = a[mask] ** 2``
+- Variables with a different shape in each iteration of a loop: ``a = a[1:]``
+- Assignments to the shape of an array: ``a.shape = (4, 3)``
+- Python objects as arguments without a type hint, which callbacks can use
 
 If the default frontend cannot compile a statement, the Python interpreter runs it (see :doc:`daceprograms`).
 
