@@ -11,6 +11,7 @@ from dace import Memlet
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize import dead_stores
+from dace.transformation.passes.parallelization.contracts import guarded_scatter
 
 NAMES = ("source", "destination")
 
@@ -46,6 +47,43 @@ def test_dead_store_elimination_compares_the_written_elements(names):
     expected[1:, 0] = 7
     expected[:4, 1] = 7
     np.testing.assert_array_equal(b, expected)
+
+
+@pytest.mark.parametrize("names", NAMES)
+def test_scatter_index_found_behind_a_copy_store(names):
+    """``out[idx[i]] = tmp`` written as a copy scatters through ``idx``."""
+    sdfg = SDFG("scatter_copy")
+    sdfg.add_array("idx", ["N"], dace.int32)
+    sdfg.add_array("out", ["N"], dace.float64)
+    sdfg.add_transient("tmp", [1, 1], dace.float64)
+    sdfg.add_symbol("s", dace.int32)
+    loop = one_loop(sdfg)
+    head = loop.add_state("head", is_start_block=True)
+    body = loop.add_state("body")
+    loop.add_edge(head, body, dace.InterstateEdge(assignments={"s": "idx[i]"}))
+    copy(body, body.add_read("tmp"), body.add_write("out"), "0, 0", "s", names)
+
+    found = guarded_scatter._scatter_idx_targets_for_loop(loop, sdfg)
+
+    assert found == {"idx": ({"out"}, None)}
+
+
+@pytest.mark.parametrize("names", NAMES)
+def test_scatter_own_slot_reads_compare_the_written_slot(names):
+    """A store to ``out[0]`` beside a read of ``out[s]`` is not one slot."""
+    sdfg = SDFG("own_slot")
+    sdfg.add_array("out", ["N"], dace.float64)
+    sdfg.add_transient("tmp", ["N"], dace.float64)
+    sdfg.add_scalar("x", dace.float64)
+    sdfg.add_symbol("s", dace.int32)
+    loop = one_loop(sdfg)
+    state = loop.add_state("body", is_start_block=True)
+    copy(state, state.add_read("tmp"), state.add_write("out"), "s", "0", names)
+    tasklet = state.add_tasklet("use", {"v"}, {"o"}, "o = v")
+    state.add_edge(state.add_read("out"), None, tasklet, "v", Memlet("out[s]"))
+    state.add_edge(tasklet, "o", state.add_write("x"), None, Memlet("x[0]"))
+
+    assert guarded_scatter.own_slot_reads(loop, sdfg, {"out"}, {}) == frozenset()
 
 
 if __name__ == "__main__":
