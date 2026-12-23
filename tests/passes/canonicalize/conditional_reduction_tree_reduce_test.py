@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end tests for lowering a CONDITIONAL reduction via a tree-reduction.
 
 A guarded accumulator ``if cond(i): acc OP= x`` lowers, by default, to a
@@ -75,6 +76,15 @@ def condprod(a: dace.float64[N], out: dace.float64[1]):
         if a[i] > 1.0:
             p = p * a[i]
     out[0] = p
+
+
+@dace.program
+def gathered_guard(a: dace.float64[N], idx: dace.int64[N], out: dace.float64[1]):
+    s = 0.0
+    for i in range(N):
+        if idx[i] >= 0:
+            s = s + a[idx[i]]
+    out[0] = s
 
 
 # CPU: reduction clause present, guarded atomic gone, value preserved.
@@ -216,3 +226,29 @@ def test_condsum_gpu_block_reduce_matches_numpy(n):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_a_guard_that_cannot_be_masked_folds_once_per_block_on_gpu():
+    """``if idx[i] >= 0: s += a[idx[i]]`` keeps its guard, since the read is only valid under it. Its body still hands
+    one value per iteration to the fold, the identity where the guard fails: the block reduces them, with no copy per
+    warp that every thread adds to by an atomic."""
+    sdfg = gathered_guard.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    code = _gpu_code(sdfg)
+    assert "BlockReduce" in code
+    assert "warp_private" not in code
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("n", [1, 511, 513, 100003])
+def test_a_guard_that_cannot_be_masked_matches_numpy_on_gpu(n):
+    import cupy as cp
+
+    sdfg = gathered_guard.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    _gpu_code(sdfg)
+    rng = np.random.default_rng(n)
+    a, idx = rng.random(n), rng.integers(-n, n, n)
+    out = cp.zeros(1)
+    sdfg(a=cp.asarray(a), idx=cp.asarray(idx), out=out, N=n)
+    assert np.isclose(float(out.get()[0]), a[idx[idx >= 0]].sum(), rtol=1e-12)

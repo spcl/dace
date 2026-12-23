@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Rewrite non-canonical WCR shapes inside map-body NestedSDFGs to codegen-supported form.
 
 Handles write-only scalar reductions (seeded body-local accumulator plus AccessNode-sourced boundary WCR) and
@@ -288,7 +289,11 @@ class NormalizeWCR(ppl.Pass):
             e.data.wcr = wcr_str
             if isinstance(e.dst, nodes.AccessNode):
                 acc_node = e.dst
-        state.add_edge(out_priv_node, None, out_edge.dst, out_edge.dst_conn, copy.deepcopy(out_edge.data))
+        # Every call stores the private (its identity where the body wrote nothing), so the fold runs once per iteration
+        fold = copy.deepcopy(out_edge.data)
+        fold.dynamic = False
+        fold.volume = fold.subset.num_elements()
+        state.add_edge(out_priv_node, None, out_edge.dst, out_edge.dst_conn, fold)
         state.remove_edge(out_edge)
         if op in ("min", "max") and acc_node is not None:
             self._ensure_outer_seed(state.sdfg, acc_node.data, op)
