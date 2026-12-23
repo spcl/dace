@@ -35,8 +35,16 @@ class ConvolutionBatchNormalization(nodes.LibraryNode):
     epsilon = properties.Property(dtype=float, default=1e-5, desc="Batch-normalization variance regularizer")
 
     def __init__(
-        self, name, strides=None, pads=None, dilations=None, output_padding=None,
-        groups=1, transposed=False, activation="none", **kwargs
+        self,
+        name,
+        strides=None,
+        pads=None,
+        dilations=None,
+        output_padding=None,
+        groups=1,
+        transposed=False,
+        activation="none",
+        **kwargs,
     ):
         super().__init__(name, inputs={"_x", "_w"}, outputs={"_y"}, **kwargs)
         self.strides = list(strides or [])
@@ -73,8 +81,13 @@ class ExpandConvolutionBatchNormalizationPure(ExpandTransformation):
         sdfg.add_transient("_conv_result", y.shape, y.dtype, storage=y.storage)
         state = sdfg.add_state()
         conv = Convolution(
-            node.name + "_conv", strides=node.strides, pads=node.pads, dilations=node.dilations,
-            output_padding=node.output_padding, groups=node.groups, transposed=node.transposed,
+            node.name + "_conv",
+            strides=node.strides,
+            pads=node.pads,
+            dilations=node.dilations,
+            output_padding=node.output_padding,
+            groups=node.groups,
+            transposed=node.transposed,
         )
         if node.implementation == "MIOpen":
             # Unsupported BN parameter layouts still use the vendor convolution, followed by pure normalization.
@@ -109,6 +122,4 @@ class ExpandConvolutionBatchNormalizationMIOpen(ExpandTransformation):
         if any(desc.dtype != dtypes.float32 for conn, desc in operands.items() if conn.startswith("_bn_")):
             return ExpandConvolutionBatchNormalizationPure.expansion(node, parent_state, parent_sdfg)
         field = _new_plan_field()
-        return _plan_tasklet(
-            node, "forward", operands, "Miopen", _miopen_code(node, "forward", operands, field), field
-        )
+        return _plan_tasklet(node, "forward", operands, "Miopen", _miopen_code(node, "forward", operands, field), field)

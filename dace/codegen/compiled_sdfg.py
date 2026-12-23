@@ -621,7 +621,9 @@ with open(r"{temp_path}", "wb") as f:
 
             with hooks.invoke_compiled_sdfg_call_hooks(self, callargs):
                 if self.do_not_execute is False:
-                    set_stream = self.get_exported_function("__dace_gpu_set_all_streams") if stream is not None else None
+                    set_stream = (
+                        self.get_exported_function("__dace_gpu_set_all_streams") if stream is not None else None
+                    )
                     if set_stream is None:
                         self._cfunc(self._libhandle, *callargs)
                     else:

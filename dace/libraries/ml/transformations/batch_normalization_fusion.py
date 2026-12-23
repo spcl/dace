@@ -31,13 +31,19 @@ class FuseConvolutionBatchNormalization(xf.SingleStateTransformation):
 
         if type(self.convolution) is aten.Convolution and type(self.batch_norm) is aten.BatchNormalization:
             output = "output" if self.batch_norm.target == "aten.batch_norm.default" else "output_0"
-            return aten.ConvolutionBatchNormalization, "input", output, {
-                "weight": "bn_scale", "bias": "bn_bias", "running_mean": "bn_mean", "running_var": "bn_var"
-            }
+            return (
+                aten.ConvolutionBatchNormalization,
+                "input",
+                output,
+                {"weight": "bn_scale", "bias": "bn_bias", "running_mean": "bn_mean", "running_var": "bn_var"},
+            )
         if type(self.convolution) is Convolution and type(self.batch_norm) is BatchNormalization:
-            return ConvolutionBatchNormalization, "_x", "_y", {
-                "_scale": "_bn_scale", "_bias": "_bn_bias", "_mean": "_bn_mean", "_var": "_bn_var"
-            }
+            return (
+                ConvolutionBatchNormalization,
+                "_x",
+                "_y",
+                {"_scale": "_bn_scale", "_bias": "_bn_bias", "_mean": "_bn_mean", "_var": "_bn_var"},
+            )
         return None
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
@@ -52,8 +58,10 @@ class FuseConvolutionBatchNormalization(xf.SingleStateTransformation):
             return False
         desc = sdfg.arrays[access.data]
         if (
-            not desc.transient or graph.out_degree(conv) != 1
-            or graph.in_degree(access) != 1 or graph.out_degree(access) != 1
+            not desc.transient
+            or graph.out_degree(conv) != 1
+            or graph.in_degree(access) != 1
+            or graph.out_degree(access) != 1
         ):
             return False
         # Names are local to each SDFG. The degree checks above also exclude nested consumers,
@@ -78,7 +86,8 @@ class FuseConvolutionBatchNormalization(xf.SingleStateTransformation):
         # Empty saved/reserve tensors carry no data. Nonempty statistics must stay observable.
         if any(
             symbolic.equal(sdfg.arrays[e.data.data].total_size, 0) is not True
-            for e in outputs if e.src_conn != output_conn
+            for e in outputs
+            if e.src_conn != output_conn
         ):
             return False
         out_desc = sdfg.arrays[data_outputs[0].data.data]
@@ -94,8 +103,13 @@ class FuseConvolutionBatchNormalization(xf.SingleStateTransformation):
             conv_output = "output"
         else:
             fused = cls(
-                conv.name + "_batch_norm", strides=conv.strides, pads=conv.pads, dilations=conv.dilations,
-                output_padding=conv.output_padding, groups=conv.groups, transposed=conv.transposed,
+                conv.name + "_batch_norm",
+                strides=conv.strides,
+                pads=conv.pads,
+                dilations=conv.dilations,
+                output_padding=conv.output_padding,
+                groups=conv.groups,
+                transposed=conv.transposed,
             )
             fused.epsilon = bn.epsilon
             conv_output = "_y"

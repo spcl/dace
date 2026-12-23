@@ -149,7 +149,10 @@ def test_conv_batch_norm_fusion_gpu(nd):
         model[1].running_mean.copy_(torch.randn(3, device="cuda"))
         model[1].running_var.copy_(torch.rand(3, device="cuda") + 0.5)
     compiled = dace.ml.compile(
-        model, dynamic=False, fullgraph=True, fuse_activations=True,
+        model,
+        dynamic=False,
+        fullgraph=True,
+        fuse_activations=True,
         sdfg_name="conv_batch_norm_gpu",
     )
     with torch.no_grad():
@@ -174,7 +177,10 @@ def test_standalone_batch_norm_activation_gpu():
         model[0].running_mean.copy_(torch.randn(4, device="cuda"))
         model[0].running_var.copy_(torch.rand(4, device="cuda") + 0.5)
     compiled = dace.ml.compile(
-        model, dynamic=False, fullgraph=True, fuse_activations=True,
+        model,
+        dynamic=False,
+        fullgraph=True,
+        fuse_activations=True,
         sdfg_name="standalone_bn_relu_gpu",
     )
     with torch.no_grad():
@@ -220,7 +226,10 @@ def test_single_channel_conv_batch_norm_gpu():
         x = torch.randn(1, 1, 2, 3, 4, device="cuda")
         for fuse in (False, True):
             compiled = dace.ml.compile(
-                model, dynamic=False, fullgraph=True, fuse_activations=fuse,
+                model,
+                dynamic=False,
+                fullgraph=True,
+                fuse_activations=fuse,
                 sdfg_name=f"single_channel_bn_gpu_{int(fuse)}",
             )
             torch.testing.assert_close(compiled(x), model(x), rtol=1e-4, atol=1e-4)

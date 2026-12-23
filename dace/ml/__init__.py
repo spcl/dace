@@ -13,8 +13,17 @@ from dace.frontend.ml.torch.dynamo import (
 )
 from dace.frontend.ml.torch.dynamo.module import DaceModule, module
 
-__all__ = ["compile", "to_sdfg", "sdfg_of", "DaceBackend", "dace_backend", "training_step", "differentiable",
-           "DaceModule", "module"]
+__all__ = [
+    "compile",
+    "to_sdfg",
+    "sdfg_of",
+    "DaceBackend",
+    "dace_backend",
+    "training_step",
+    "differentiable",
+    "DaceModule",
+    "module",
+]
 
 
 def __getattr__(name):

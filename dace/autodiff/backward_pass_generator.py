@@ -786,8 +786,7 @@ class BackwardPassGenerator:
             if isinstance(node, nodes.AccessNode):
                 out_edges = state.out_edges(node)
                 if out_edges and all(
-                    is_onnx_node(edge.dst) and edge.dst_conn in attribute_to_remove
-                    for edge in out_edges
+                    is_onnx_node(edge.dst) and edge.dst_conn in attribute_to_remove for edge in out_edges
                 ):
                     nodes_list.remove(node)
 

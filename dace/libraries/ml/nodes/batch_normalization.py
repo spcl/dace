@@ -7,7 +7,7 @@ from dace import SDFG, Memlet, dtypes, library, nodes, properties, symbolic
 from dace.libraries.ml import environments as env
 from dace.transformation.transformation import ExpandTransformation
 
-from .convolution import ACTIVATIONS, _MIOPEN_DTYPES, _activated, _c_list, _edges_by_connector, _layout, _operand
+from .convolution import _MIOPEN_DTYPES, ACTIVATIONS, _activated, _c_list, _edges_by_connector, _layout, _operand
 
 
 @library.node
@@ -23,9 +23,7 @@ class BatchNormalization(nodes.LibraryNode):
     implementations = {}
     default_implementation = "pure"
 
-    training = properties.Property(
-        dtype=bool, default=False, desc="Use batch statistics and update running statistics"
-    )
+    training = properties.Property(dtype=bool, default=False, desc="Use batch statistics and update running statistics")
     epsilon = properties.Property(dtype=float, default=1e-5, desc="Variance regularizer")
     momentum = properties.Property(dtype=float, default=0.1, desc="Weight of new statistics in the running average")
     activation = properties.Property(
@@ -152,7 +150,13 @@ class ExpandBatchNormalizationPure(ExpandTransformation):
                 code.append(f"{out_conn} = {expr}")
         if outputs:
             sdfg.add_state_after(state, "save_statistics").add_mapped_tasklet(
-                "save", {"__c": f"0:{channels}"}, inputs, "\n".join(code), outputs, schedule=schedule, external_edges=True
+                "save",
+                {"__c": f"0:{channels}"},
+                inputs,
+                "\n".join(code),
+                outputs,
+                schedule=schedule,
+                external_edges=True,
             )
         return sdfg
 
@@ -222,7 +226,9 @@ class ExpandBatchNormalizationMIOpen(ExpandTransformation):
                 "__plan.SetupFusion(__h, true, "
                 f"{'true' if '_out_mean' in operands or '_out_var' in operands else 'false'});"
             )
-        code = env.miopen.MIOpen.handle_setup_code(node) + f"""
+        code = (
+            env.miopen.MIOpen.handle_setup_code(node)
+            + f"""
     auto &__plan = __state->{field};
     auto &__h = __dace_miopen_handle;
     if (__plan.Configure({{{_c_list(shape + strides + ystrides)}}})) {{
@@ -237,6 +243,7 @@ class ExpandBatchNormalizationMIOpen(ExpandTransformation):
     }}
     float __alpha = 1.0f, __beta = 0.0f;
 """
+        )
         separate = f"dace::ml::CheckMiopenError({call});"
         if node.activation == "none":
             code += separate

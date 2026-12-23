@@ -311,7 +311,8 @@ def _build_batch_normalization(node, sdfg, state):
     if functional:
         state = sdfg.add_state_after(state, "batch_norm")
     connect(
-        state, bn,
+        state,
+        bn,
         {"input": "_x", "weight": "_scale", "bias": "_bias", "running_mean": "_mean", "running_var": "_var"},
         outputs,
     )
@@ -345,9 +346,17 @@ def _build_convolution_batch_normalization(node, sdfg, state):
     )
     conv.epsilon = float(args["bn_epsilon"])
     connect(
-        state, conv,
-        {"input": "_x", "weight": "_w", "bias": "_b", "bn_scale": "_bn_scale", "bn_bias": "_bn_bias",
-         "bn_mean": "_bn_mean", "bn_var": "_bn_var"},
+        state,
+        conv,
+        {
+            "input": "_x",
+            "weight": "_w",
+            "bias": "_b",
+            "bn_scale": "_bn_scale",
+            "bn_bias": "_bn_bias",
+            "bn_mean": "_bn_mean",
+            "bn_var": "_bn_var",
+        },
         {"output": "_y"},
     )
     return [conv]

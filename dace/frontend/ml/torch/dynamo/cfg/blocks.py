@@ -1572,8 +1572,22 @@ def _make_getitem(original: Callable) -> Callable:
     return method
 
 
-_ARITHMETIC = frozenset((operator.add, operator.sub, operator.mul, operator.floordiv, operator.truediv, operator.mod,
-                         operator.pow, operator.neg, operator.pos, operator.iadd, operator.isub, operator.imul))
+_ARITHMETIC = frozenset(
+    (
+        operator.add,
+        operator.sub,
+        operator.mul,
+        operator.floordiv,
+        operator.truediv,
+        operator.mod,
+        operator.pow,
+        operator.neg,
+        operator.pos,
+        operator.iadd,
+        operator.isub,
+        operator.imul,
+    )
+)
 
 
 def _bool_as_int(tx, vt):

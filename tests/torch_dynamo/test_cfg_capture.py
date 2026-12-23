@@ -440,7 +440,7 @@ def test_symbolic_bool_in_arithmetic():
             return x * 2
         out = torch.zeros_like(x)
         for i in range(chunks):
-            out[i * 4:(i + 1) * 4] = x[i * 4:(i + 1) * 4] + 1
+            out[i * 4 : (i + 1) * 4] = x[i * 4 : (i + 1) * 4] + 1
         return out
 
     inputs = [torch.randn(6, 2), torch.randn(8, 2), torch.randn(3, 2), torch.randn(13, 2)]

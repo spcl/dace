@@ -166,7 +166,7 @@ class ExpandMaxPoolPure(ExpandTransformation):
         if has_indices:
             code.append("int64_t __best_index = -1;")
             condition = "__best_index < 0 || " + condition
-            flat = " + ".join(f"({pos}) * ({sym2cpp(math.prod(in_spatial[i + 1:]))})" for i, pos in enumerate(x_pos))
+            flat = " + ".join(f"({pos}) * ({sym2cpp(math.prod(in_spatial[i + 1 :]))})" for i, pos in enumerate(x_pos))
             updates.append(f"__best_index = {flat};")
             outputs["__index"] = Memlet(f"_indices[{out_index}]")
 
@@ -184,8 +184,13 @@ class ExpandMaxPoolPure(ExpandTransformation):
 
         input_plane = ", ".join(elements[:2] + [f"0:{symbolic.symstr(dim)}" for dim in in_spatial])
         tasklet, _, _ = sdfg.add_state("pool").add_mapped_tasklet(
-            "maxpool", out_ranges, {"__plane": Memlet(f"_x[{input_plane}]")}, "\n".join(code), outputs,
-            external_edges=True, language=dtypes.Language.CPP,
+            "maxpool",
+            out_ranges,
+            {"__plane": Memlet(f"_x[{input_plane}]")},
+            "\n".join(code),
+            outputs,
+            external_edges=True,
+            language=dtypes.Language.CPP,
         )
         tasklet.in_connectors["__plane"] = dtypes.pointer(x.dtype)
         return sdfg

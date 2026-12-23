@@ -293,8 +293,12 @@ def main():
                 capture_model.recompile()
                 positional, keyword = clone_inputs(inputs)
                 program = capture(
-                    capture_model, *positional, dynamic=args.dynamic, fuse_activations=args.fuse_activations,
-                    _retain_callable=not args.generate_only, **keyword
+                    capture_model,
+                    *positional,
+                    dynamic=args.dynamic,
+                    fuse_activations=args.fuse_activations,
+                    _retain_callable=not args.generate_only,
+                    **keyword,
                 )
                 result = inspector.import_graph(program)
                 sdfg = result.sdfg
@@ -319,9 +323,7 @@ def main():
             else:
                 print("Compiling the SDFG.")
                 compiled_sdfg = lowered_sdfg.compile()
-                runner = CompiledGraph(
-                    compiled_sdfg, result.inputs, result.outputs, communicators=result.communicators
-                )
+                runner = CompiledGraph(compiled_sdfg, result.inputs, result.outputs, communicators=result.communicators)
                 positional, keyword = clone_inputs(inputs)
                 actual = program.replay(runner, *positional, **keyword)
                 report["outputs"] = check_outputs(actual, reference, args.rtol, args.atol)

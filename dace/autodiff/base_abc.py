@@ -17,6 +17,7 @@ from dace.sdfg import nodes as nd
 if TYPE_CHECKING:
     from dace.autodiff.backward_pass_generator import BackwardPassGenerator
 
+
 def is_onnx_node(node: nd.Node) -> bool:
     module = sys.modules.get("dace.libraries.onnx.nodes.onnx_op")
     return module is not None and isinstance(node, module.ONNXOp)

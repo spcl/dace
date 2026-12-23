@@ -256,7 +256,9 @@ class ExpandConvolutionPure(ExpandTransformation):
             hi = f"min({symbolic.symstr(ksize[i])}, int_ceil({symbolic.symstr(in_spatial[i])} + {p} - ({ox[i]})*{s}, {d}))"
             inner_ranges[kk[i]] = f"{lo}:{hi}"
         inner_schedule = (
-            dtypes.ScheduleType.Sequential if x.storage == dtypes.StorageType.GPU_Global else dtypes.ScheduleType.Default
+            dtypes.ScheduleType.Sequential
+            if x.storage == dtypes.StorageType.GPU_Global
+            else dtypes.ScheduleType.Default
         )
         ime, imx = acc_state.add_map("conv_inner", inner_ranges, schedule=inner_schedule)
 
