@@ -759,10 +759,10 @@ def build_stages(*, target: str = "cpu", validate: bool = False, wavefront: bool
 
 def disable_unit_validation(unit: ppl.Pass) -> None:
     """Turn off a stage unit's own validation, nested pipeline members included."""
-    if isinstance(unit, (PatternMatchAndApply, FuseScopes)):
+    if isinstance(unit, PatternMatchAndApply):
         unit.validate = False
         unit.validate_all = False
-    if isinstance(unit, NormalizeWCR):
+    if isinstance(unit, (FuseScopes, NormalizeWCR)):
         unit.validate = False
     if isinstance(unit, ppl.Pipeline):
         for member in unit.passes:

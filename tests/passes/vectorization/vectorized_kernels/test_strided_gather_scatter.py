@@ -1,11 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import numpy
 import pytest
 
 import dace
 from dace.libraries.tileops import TileGather
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
 from tests.passes.vectorization.helpers.harness import (
@@ -482,7 +483,7 @@ def test_scatter_loop_permissive_tile(n):
     vec = scatter_loop_stencil.to_sdfg(simplify=True)
     vec.name = f"scatter_loop_vec_{n}"
     # The caller parallelizes; permissive because only the test knows ``idx`` is a permutation.
-    ParallelizeLoops(permissive=True).apply_pass(vec, {})
+    vec.apply_transformations_repeated(LoopToMap, permissive=True, validate=False)
     VectorizeCPUMultiDim(
         VectorizeConfig(
             widths=(8,),

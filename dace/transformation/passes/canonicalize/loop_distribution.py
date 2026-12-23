@@ -176,21 +176,6 @@ def eliminate_trivial_loops(sdfg: SDFG, verdicts: dict[LoopHeader, bool]) -> int
     return applied
 
 
-def level_parallel(blocks: list[ControlFlowBlock], loop_var: str | None, arrays: dict[str, Any]) -> bool:
-    """Whether ``loop_var`` carries no dependence for ``blocks`` on their own."""
-    writes: dict[str, frozenset[int]] = {}
-    reads: dict[str, frozenset[int]] = {}
-    for block in blocks:
-        block_writes, block_reads = rw_subsets(block, loop_var)
-        for name, axes in block_writes.items():
-            writes[name] = writes[name] & axes if name in writes else axes
-        for name, axes in block_reads.items():
-            reads[name] = reads[name] & axes if name in reads else axes
-    return all(
-        axes & reads.get(name, axes) for name, axes in writes.items() if name in arrays and not arrays[name].transient
-    )
-
-
 def separates_ordered_side_effects(groups: list[list[ControlFlowBlock]]) -> bool:
     """Whether ``groups`` puts ordered side effects (:func:`~loop_analysis.ordered_side_effects`) into two loops: one
     loop would run all of its side effects before the other's, where the iterations interleaved them."""
@@ -2059,7 +2044,6 @@ __all__ = [
     "distribute_loops",
     "drop_dataless_access_nodes",
     "eliminate_trivial_loops",
-    "level_parallel",
     "separates_ordered_side_effects",
     "split_last_values",
     "split_statements",

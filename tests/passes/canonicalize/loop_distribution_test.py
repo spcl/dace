@@ -47,7 +47,6 @@ from dace.transformation.passes.canonicalize.loop_distribution import (
     dependence_component_groups,
     distribute_loops,
     eliminate_trivial_loops,
-    level_parallel,
 )
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.loop_fission import LoopFission, linear_blocks
@@ -275,11 +274,6 @@ def test_separable_imperfect_nests_distribute_though_they_free_no_level(name):
     the finest legal partition and leaves the recombining to the fusion stages, because a
     "distribute only when it pays" rule is a cost decision and there is no cost model here."""
     kernel, sdfg = build(name, f"separable_{name}")
-    loop = only_loop(sdfg)
-    blocks = body_blocks(loop)
-    assert level_parallel(blocks, loop.loop_variable, loop.sdfg.arrays), (
-        "the fused parent level is already parallel for the whole body"
-    )
     assert DistributeLoops().apply_pass(sdfg, {}) is not None
     sdfg.validate()
     assert top_level_nests(sdfg) == 2
@@ -497,10 +491,6 @@ def test_parent_carried_cross_child_read_is_refused():
     loop = only_loop(sdfg)
     blocks = body_blocks(loop)
     assert len(blocks) == 2
-    assert not level_parallel(blocks, loop.loop_variable, loop.sdfg.arrays), "the fused level is carried"
-    assert all(level_parallel([block], loop.loop_variable, loop.sdfg.arrays) for block in blocks), (
-        "each child alone is parent-parallel -- the diagnostic would call this split a gain"
-    )
     assert dependence_component_groups(loop) is None, "but the cross-child dependence runs backwards"
 
     before = sdfg.to_json()

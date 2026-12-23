@@ -19,8 +19,8 @@ from dace import InterstateEdge
 from dace.properties import CodeBlock
 from dace.sdfg.sdfg import scope_bound_names
 from dace.sdfg.state import ConditionalBlock
+from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
 from tests.passes.vectorization.tile_assertions import tile_library_nodes
@@ -86,7 +86,6 @@ def _innermost_map_K(sdfg: dace.SDFG, loop_to_map_permissive: bool = False) -> i
 
     # No map yet — probe LoopToMap on a copy so loop-carrying kernels
     # (e.g. raw Python ``@dace.program`` for-loops) still report K.
-    from dace.transformation.interstate import LoopToMap
 
     probe = copy.deepcopy(sdfg)
     probe.apply_transformations_repeated(LoopToMap(), permissive=loop_to_map_permissive, validate=False)
@@ -391,7 +390,7 @@ def run_vectorization_test(
     if loop_to_map_permissive:
         # The vectorizer parallelizes nothing itself; a scatter loop only the caller can vouch for
         # is made a map here, as the caller's parallelization step would.
-        ParallelizeLoops(permissive=True).apply_pass(copy_sdfg, {})
+        copy_sdfg.apply_transformations_repeated(LoopToMap, permissive=True, validate=False)
 
     if vectorize_config == "tile_nodes":
         # Tile-op path (``VectorizeCPUMultiDim``), hybrid emit:

@@ -75,7 +75,7 @@ from dace.transformation.passes.parallelization.parallelize_loops import loop_pa
 class LoopFusion(transformation.MultiStateTransformation):
     """Fuse one consecutive same-range sequential sibling loop pair into a single loop.
 
-    Applicable only where the fusion is provably value-preserving, and (``defer_doall``) never on a
+    Applicable only where the fusion is provably value-preserving, and never on a
     loop that is independently parallel, which is left to ``LoopToMap``. ``first`` is the surviving
     loop; ``second``'s body is appended to it per iteration and ``second`` is spliced out.
     """
@@ -85,12 +85,6 @@ class LoopFusion(transformation.MultiStateTransformation):
     # Only in the split-accumulator expression: the state setting the remainder's fresh accumulator, and the one folding it
     init_state = transformation.PatternNode(SDFGState)
     post_state = transformation.PatternNode(SDFGState)
-
-    defer_doall = properties.Property(
-        dtype=bool,
-        default=True,
-        desc="Refuse a pair with an independently parallel loop: serializing it is LoopToMap's work undone.",
-    )
 
     @classmethod
     def expressions(cls):
@@ -146,7 +140,7 @@ class LoopFusion(transformation.MultiStateTransformation):
             return False
         # Never serialize a loop that could parallelize on its own -- leave it to LoopToMap. Post-LoopToMap
         # this is already true of every candidate; the guard keeps it correct if it runs earlier.
-        if self.defer_doall and (loop_parallelizes(first) or loop_parallelizes(second)):
+        if loop_parallelizes(first) or loop_parallelizes(second):
             return False
         return self._fusion_legal(first, second, acc1, acc2) and not self._iterator_read_after(graph, first, second)
 

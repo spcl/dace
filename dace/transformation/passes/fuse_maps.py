@@ -235,12 +235,6 @@ class FuseMaps(ppl.Pass):
         desc="Only consolidate if this does not lead to an extension of the subset.",
     )
 
-    align_step_equivalent_maps = properties.Property(
-        dtype=bool,
-        default=True,
-        desc="Treat maps whose ranges differ only in step (e.g. 0:2N:2 and 0:N:1) as fusable by rewriting both "
-        "onto one unit-step range before fusing.",
-    )
     validate = properties.Property(
         dtype=bool,
         default=True,
@@ -426,7 +420,7 @@ class FuseMaps(ppl.Pass):
                     for state_id, state in enumerate(cfg.nodes()):
                         if not isinstance(state, SDFGState):
                             continue
-                        if self.align_step_equivalent_maps and align_step_equivalent_candidates(state):
+                        if align_step_equivalent_candidates(state):
                             forget_all_facts(sdfg)
                             forget_probes()
                         for xform, shapes in units:

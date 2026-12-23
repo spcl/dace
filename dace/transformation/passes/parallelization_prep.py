@@ -48,7 +48,7 @@ from dace.transformation.passes.unique_loop_iterators import freshen_copied_loop
 
 #: Trip-count threshold below which a constant-trip loop is unrolled.
 DEFAULT_UNROLL_LIMIT = 10
-DEFAULT_UNROLL_TASKLET_BUDGET = 200
+UNROLL_TASKLET_BUDGET = 200
 #: Maximum number of iterations peeled (per side) when searching for a peel that unblocks parallelization.
 DEFAULT_PEEL_LIMIT = 8
 #: Modulo spellings the peel rewrite folds; ``CMod`` only over a nonnegative band.
@@ -260,7 +260,7 @@ def loop_body_census(loop: LoopRegion) -> tuple[int, bool]:
 class ShortLoopUnroll(ppl.Pass):
     """Unroll constant-trip loops bottom-up, fusing touched regions after each level.
 
-    Loops over more than ``unroll_tasklet_budget`` tasklets (map bodies included) stay rolled, as do
+    Loops over more than ``UNROLL_TASKLET_BUDGET`` tasklets (map bodies included) stay rolled, as do
     parallel loops over maps; total tasklet growth from unrolling is bounded by the program's initial count.
     """
 
@@ -272,17 +272,8 @@ class ShortLoopUnroll(ppl.Pass):
         desc="Fully unroll constant-trip loops with at most this many iterations (0 disables).",
     )
 
-    unroll_tasklet_budget = properties.Property(
-        dtype=int,
-        default=DEFAULT_UNROLL_TASKLET_BUDGET,
-        desc="Leave a loop rolled when its body, map bodies included, holds more than this many tasklets.",
-    )
-
-    def __init__(
-        self, unroll_limit: int = DEFAULT_UNROLL_LIMIT, unroll_tasklet_budget: int = DEFAULT_UNROLL_TASKLET_BUDGET
-    ):
+    def __init__(self, unroll_limit: int = DEFAULT_UNROLL_LIMIT):
         self.unroll_limit = unroll_limit
-        self.unroll_tasklet_budget = unroll_tasklet_budget
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -301,7 +292,7 @@ class ShortLoopUnroll(ppl.Pass):
         if trip is None or trip > self.unroll_limit:
             return False
         tasklets, holds_map = loop_body_census(loop)
-        if tasklets > self.unroll_tasklet_budget:
+        if tasklets > UNROLL_TASKLET_BUDGET:
             return False  # a large body clones too much; leave for LoopToMap
         if holds_map and loop_parallelizes(loop):
             return False  # a parallel loop over maps is one map nest; unrolled, each copy is a launch
@@ -328,7 +319,7 @@ class ShortLoopUnroll(ppl.Pass):
         # Refused loops are re-judged next level because inner unrolling can remove a branchy guard.
         refused: set[LoopRegion] = set()
         allowance = max(
-            self.unroll_tasklet_budget,
+            UNROLL_TASKLET_BUDGET,
             sum(1 for node, parent in sdfg.all_nodes_recursive() if isinstance(node, nodes.Tasklet)),
         )
         while True:
