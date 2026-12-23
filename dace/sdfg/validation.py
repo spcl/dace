@@ -682,6 +682,33 @@ def gpu_events_off_kernel(node: Any) -> bool:
     return getattr(node, "instrument", None) == dtypes.InstrumentationType.GPU_Events
 
 
+def edge_into_exit_from_outside(state: "SDFGState") -> "gr.MultiConnectorEdge[Memlet] | None":
+    """The first edge that enters a scope's exit from a node outside that scope, or ``None``. ``scope_dict`` reaches
+    such an exit both from inside and from outside its scope, so it cannot answer which scope the exit is in."""
+    from dace.sdfg import nodes as nd
+
+    exits = {
+        id(node.consume if isinstance(node, nd.ConsumeExit) else node.map): node
+        for node in state.nodes()
+        if isinstance(node, nd.ExitNode)
+    }
+    for entry in state.entry_nodes():
+        exit_node = exits.get(id(entry.consume if isinstance(entry, nd.ConsumeEntry) else entry.map))
+        if exit_node is None:
+            continue  # An entry without its exit has an error of its own
+        inside: set[nd.Node] = {entry}
+        stack: list[nd.Node] = [entry]
+        while stack:
+            for successor in state.successors(stack.pop()):
+                if successor is not exit_node and successor not in inside:
+                    inside.add(successor)
+                    stack.append(successor)
+        for edge in state.in_edges(exit_node):
+            if edge.src not in inside:
+                return edge
+    return None
+
+
 def _consume_condition_scope_symbols(sdfg: "SDFG", state: "SDFGState", entry: "ConsumeEntry") -> set[str]:
     """Find stop-condition symbols originating in this or an enclosing dataflow scope."""
     from dace.sdfg import nodes as nd
@@ -785,6 +812,16 @@ def validate_state(
 
     if state_has_reachable_cycle(state):
         raise InvalidSDFGError("State should be acyclic but contains cycles", state.parent_graph, state_id)
+
+    outside = edge_into_exit_from_outside(state)
+    if outside is not None:
+        raise InvalidSDFGEdgeError(
+            f'Edge from "{outside.src}" enters the scope exit "{outside.dst}" from outside its scope. To order a node '
+            "before the scope, connect it to the scope's entry",
+            state.parent_graph,
+            state_id,
+            state.edge_id(outside),
+        )
 
     scope = state.scope_dict()
 

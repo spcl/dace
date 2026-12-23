@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for ``TileGather`` / ``TileScatter`` ``gather_dims`` + full-K-dim ``_idx_<d>``.
 
 Index-tile shape convention (positional, full-K-dim; see
@@ -181,7 +182,7 @@ def test_icon_pattern_K2_vec_K3_src_gather_dims_0_and_2():
 
 
 def test_refuse_wrong_index_dtype():
-    """Index dtype must be an integer one (design section 10.4). Uses a VALID
+    """Index dtype must be an integer one. Uses a VALID
     full-K-dim shape so the dtype check (not the shape check) is the failure."""
     sdfg, state, node = build_load(widths=(4, 8), gather_dims=(0,), idx_shapes=[(4, ONE)], idx_dtype=dace.float64)
     with pytest.raises(ValueError, match="dtype.*not in"):

@@ -6,7 +6,7 @@ import numpy as np
 
 import dace
 from dace.libraries.tileops.nodes.tile_binop import TileBinop
-from dace.libraries.tileops.operands import Operand, connected_edges, operands_share_output_type, shared_ctype
+from dace.libraries.tileops.operands import connected_edges, operands_share_output_type, shared_ctype
 
 
 def _mixed_int64_times_double_sdfg() -> tuple[dace.SDFG, dace.SDFGState, TileBinop]:

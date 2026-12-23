@@ -45,9 +45,13 @@ def reduction_output_params(state: SDFGState, entry: nodes.MapEntry) -> set[str]
     for edge in state.in_edges(state.exit_node(entry)):
         if edge.data.is_empty() or edge.data.wcr is None:
             continue
-        begin, end, _ = edge.data.subset.ndrange()[0]
-        used = {str(symbol) for symbol in edge.data.subset.free_symbols} & params
-        if edge.data.dynamic and begin != end and not ({str(s) for s in edge.data.subset[0][0].free_symbols} & params):
+        # The output's elements: a copy into the exit may name the container it reads instead.
+        written = edge.data.get_dst_subset(edge, state)
+        if written is None:
+            return None
+        begin, end, _ = written.ndrange()[0]
+        used = {str(symbol) for symbol in written.free_symbols} & params
+        if edge.data.dynamic and begin != end and not ({str(s) for s in written[0][0].free_symbols} & params):
             used = injective_scatter_params(state, entry, edge)
             if not used:
                 return None
@@ -213,16 +217,27 @@ def row_major_distinct(index: sympy.Expr, names: list[str], ranges: dict[str, An
     )
 
 
-def owned_by_iteration(subset: subsets.Subset, params: list[str], ranges: dict[str, Any] | None = None) -> bool:
-    """Whether ``subset`` is one element, distinct per iteration of the map over ``params``: every parameter is, plus
-    a term free of parameters, the index of a dimension of its own, and the other dimensions name no parameter. One
-    dimension may name several parameters when ``ranges`` (``param -> (begin, end, step)``) show it a row-major
-    flattening of them (:func:`row_major_distinct`)."""
+def owned_by_iteration(
+    subset: subsets.Subset | None,
+    params: list[str],
+    ranges: dict[str, Any] | None = None,
+    *,
+    allow_slice: bool = False,
+) -> bool:
+    """Whether ``subset`` is distinct per iteration of the map over ``params``: every parameter is, plus a term free of
+    parameters, the index of a dimension of its own, and the other dimensions name no parameter. One dimension may name
+    several parameters when ``ranges`` (``param -> (begin, end, step)``) show it a row-major flattening of them
+    (:func:`row_major_distinct`). When ``allow_slice`` is True, parameter-free dimensions may span a slice (e.g. a
+    fixed tile ``0:10, 0:10`` owned per iteration). ``None``, a copy naming its source alone, is not owned."""
+    if subset is None:
+        return False
     owners: list[str] = []
     for begin, end, step in subset.ndrange():
         # A bound may be a ``SymExpr``: ownership is about its exact form, not the overapproximation it carries.
         begin, end = symbolic.as_expr(begin), symbolic.as_expr(end)
         if not symbolic.provably_equal(begin, end):
+            if allow_slice and not any(str(s) in params for s in begin.free_symbols | end.free_symbols):
+                continue
             return False
         index = symbolic.pystr_to_symbolic(begin)
         named = [s for s in index.free_symbols if str(s) in params]

@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Unit tests for the design section 10.2 mask descriptor lock.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unit tests for the mask descriptor lock.
 
 Each lib node that carries a mask connector (``TileMaskGen._o``,
 ``TileGather._mask``, ``TileScatter._mask``) must enforce the lock at

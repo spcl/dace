@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Unit tests for G4 -- tile-dependent symbol classifier (design section 4.2).
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unit tests for G4 -- tile-dependent symbol classifier.
 
 Covers:
 

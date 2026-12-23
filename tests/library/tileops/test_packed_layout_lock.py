@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Unit tests for the design section 2.3 packed-layout lock.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unit tests for the packed-layout lock.
 
 ``TileGather._src`` and ``TileScatter._dst`` must each carry an array whose
 stride pattern is either packed C (row-major, no padding) or packed

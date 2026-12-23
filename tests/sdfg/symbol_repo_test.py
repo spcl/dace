@@ -1,14 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 import ctypes
 import json
+from unittest import mock
 
 import numpy as np
 import pytest
 
 import dace
 from dace import symbolic
-from dace.sdfg import nodes
+from dace.sdfg import nodes, symbol_repo
 from dace.sdfg.state import LoopRegion, SymbolResolver
 
 POSITIVE = frozenset({symbolic.Predicate.POSITIVE})
@@ -87,6 +89,20 @@ def test_scopes_round_trip_to_their_owners():
     assert repo.scopes[inner].types == {"i": dace.int32}
     assert repo.scopes[entry].types == {"j": dace.int16}
     assert json.dumps(loaded.to_json()) == json.dumps(sdfg.to_json())
+
+
+def test_an_undefined_mapped_value_has_no_scale() -> None:
+    """SymPy expands an undefined value without end, which hung the expansion of every library node under one."""
+    undefined = symbolic.UndefinedSymbol()
+    inner = dace.SDFG("undefined_scale_inner")
+    for name in ("M", "K"):
+        inner.add_symbol(name, dace.int64)
+    state = dace.SDFG("undefined_scale").add_state(is_start_block=True)
+    node = state.add_nested_sdfg(inner, {}, {}, symbol_mapping={"M": undefined, "K": "N"})
+    with mock.patch.object(symbolic, "scale_of", autospec=True, side_effect=symbolic.scale_of) as asked:
+        scales = symbol_repo.mapped_scales(node, frozenset({"N"}), frozenset({"N", str(undefined)}))
+    assert [str(call.args[0]) for call in asked.call_args_list] == ["N"]
+    assert scales == {"K": symbolic.Scale.SMALL}
 
 
 def test_inner_scope_shadows_outer_after_round_trip():
@@ -331,6 +347,7 @@ if __name__ == "__main__":
     test_params_and_facts_round_trip()
     test_symbols_is_a_read_only_view_of_the_params()
     test_scopes_round_trip_to_their_owners()
+    test_an_undefined_mapped_value_has_no_scale()
     test_inner_scope_shadows_outer_after_round_trip()
     test_deepcopy_keys_scopes_by_the_copied_owners()
     test_nested_sdfg_round_trips_its_own_repo()

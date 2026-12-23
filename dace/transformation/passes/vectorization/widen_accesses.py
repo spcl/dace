@@ -863,10 +863,10 @@ class WidenAccesses(ppl.Pass):
     ) -> None:
         # Replace one ``priv[0] -> oc[0]`` copyback edge with ``oc = oc <op> priv``.
         priv_node = edge.src
-        priv_sub = copy.deepcopy(edge.data.subset)
-        oc_sub = (
-            copy.deepcopy(edge.data.other_subset) if edge.data.other_subset is not None else subsets.Range([(0, 0, 1)])
-        )
+        # A side the memlet leaves unnamed starts at element zero
+        first = subsets.Range([(0, 0, 1)])
+        priv_sub = copy.deepcopy(edge.data.get_src_subset(edge, ist) or first)
+        oc_sub = copy.deepcopy(edge.data.get_dst_subset(edge, ist) or first)
         tasklet = ist.add_tasklet("reduce_accum", OrderedSet(("__in1", "__in2")), {"__out"}, f"__out = {body_expr}")
         ist.add_edge(ist.add_access(oc), None, tasklet, "__in1", Memlet(data=oc, subset=copy.deepcopy(oc_sub)))
         ist.add_edge(priv_node, None, tasklet, "__in2", Memlet(data=priv_node.data, subset=priv_sub))

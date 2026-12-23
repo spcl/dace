@@ -108,7 +108,9 @@ inside the pipeline must preserve them.
    ``target`` argument changes a few choices between equally parallel forms: whether a carried loop is interchanged
    with an enclosing map, the chunk of a find-first search, and the tile a wavefront skew walks (64 by 64 on both
    targets, with a thread-block diagonal inside a GPU tile). Canonicalization does not tile any other nest.
-7. **Deterministic.** The same input SDFG and the same DaCe commit produce the same form, node for node.
+7. **No shared temporaries.** Two map scopes, or two loops, that each write a temporary before they read it use two
+   containers. A pass that copies a scope gives the copy its own temporaries.
+8. **Deterministic.** The same input SDFG and the same DaCe commit produce the same form, node for node.
 
 
 Pipeline Stages

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """This module contains classes that implement subgraph fusion."""
 
 import warnings
@@ -95,7 +96,8 @@ def same_dynamic_inputs(graph: SDFGState, map_entries: list[nodes.MapEntry]) -> 
     inputs = [{e.dst_conn: e for e in sdutil.dynamic_map_inputs(graph, entry)} for entry in map_entries]
     if any(i.keys() != inputs[0].keys() for i in inputs):
         return False
-    written = {n.data for n in graph.data_nodes() if graph.in_degree(n) > 0}
+    # An empty memlet into an access node orders it and writes nothing
+    written = {n.data for n in graph.data_nodes() if any(not e.data.is_empty() for e in graph.in_edges(n))}
     for conn, first in inputs[0].items():
         edges = [i[conn] for i in inputs]
         if any(e.data.data != first.data.data or e.data.subset != first.data.subset for e in edges):

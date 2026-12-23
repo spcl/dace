@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Optional
 import sympy
 from ordered_set import OrderedSet
 
-from dace import dtypes, symbolic
+from dace import dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import SDFG, interstate_bound_names
@@ -708,6 +708,17 @@ def detect_induction_variables(loop: LoopRegion) -> dict[str, InductionVariable]
             changed = True
 
     return ivs
+
+
+def without_names(boxes: Iterable[subsets.Range], names: set[str]) -> list[subsets.Range]:
+    """The ``boxes`` that name none of ``names``, neither as a symbol nor as a container their bounds read. A box over a
+    name stands for other elements once the name is assigned again."""
+    return [
+        box
+        for box in boxes
+        if not names & {str(x) for x in box.free_symbols}
+        and not any(names & symbolic.arrays(bound) for bounds in box.ndrange() for bound in bounds)
+    ]
 
 
 def control_reads(block: ControlFlowBlock, nested: bool = True, edges: bool = True) -> OrderedSet[str]:
