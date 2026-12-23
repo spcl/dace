@@ -63,6 +63,12 @@ IndexExpr = str | int | symbolic.SymbolicType
 Store = str | tuple[str, subsets.Subset, nodes.EntryNode | None]
 
 
+class PossibleStore(NamedTuple):
+    """A store that an iteration makes only if the loop around it gets that far: it may make no trip, or leave early."""
+
+    store: Store
+
+
 def _align_itersym(expr, itersym):
     """Re-point symbols named like ``itersym`` at it."""
     repl = {s: itersym for s in expr.free_symbols if s.name == itersym.name and s is not itersym}
@@ -1299,13 +1305,14 @@ def read_before_written(
         return OrderedSet((dn.data, subset, scope) for subset in elements)
 
     def store_guards(state: SDFGState, dn: nodes.AccessNode) -> OrderedSet[str]:
-        """For each write into ``dn`` that nested SDFGs may skip, the key of the terms under which they make it."""
+        """For each write into ``dn`` that nested SDFGs may skip, the key of the terms under which they make it. A term
+        with a name of several values in the iteration keeps that name: it holds until something changes the name, which
+        ``forget`` sees."""
         found: OrderedSet[str] = OrderedSet()
         for edge in state.in_edges(dn):
             guards = nested_guards(state, [edge], write=True) if edge.data.dynamic else ()
-            terms = [f"({term})" for term in sorted(guards) if guard_key(term) is not None]
-            if terms:
-                found.add(keyed(" and ".join(terms)))
+            if guards:
+                found.add(keyed(" and ".join(f"({term})" for term in sorted(guards))))
         return found
 
     def same_slot(part: subsets.Subset, read: subsets.Subset) -> bool:
@@ -1321,8 +1328,24 @@ def read_before_written(
         return True
 
     def read_covered(state: SDFGState, read: gr.MultiConnectorEdge[memlet.Memlet], stored: OrderedSet[Store]) -> bool:
-        """Whether ``stored`` holds what the edge ``read`` out of an access node reads, widening scoped reads and
-        handling unknown slots."""
+        """Whether ``stored`` holds what the edge ``read`` out of an access node reads. A read that only possible stores
+        hold is judged later (``undecided``)."""
+        certain = OrderedSet(entry for entry in stored if not isinstance(entry, PossibleStore))
+        if certainly_covered(state, read, certain):
+            return True
+        name = read.src.data
+        if any(
+            isinstance(e, PossibleStore) and name == (e.store if isinstance(e.store, str) else e.store[0])
+            for e in stored
+        ):
+            undecided.add((state, read.src, read))
+            return True
+        return False
+
+    def certainly_covered(
+        state: SDFGState, read: gr.MultiConnectorEdge[memlet.Memlet], stored: OrderedSet[Store]
+    ) -> bool:
+        """Whether the stores ``stored`` hold what ``read`` reads, widening scoped reads and handling unknown slots."""
         dn = read.src
         if dn.data in stored:
             return True
@@ -1364,6 +1387,13 @@ def read_before_written(
                 )
             changes[block] = names
         return names
+
+    def makes_a_whole_trip(block: LoopRegion) -> bool:
+        """Whether ``block`` runs its body to the end at least once, wherever an iteration reaches it."""
+        if any(may_end(inner, block) for inner in block.nodes()):
+            return False
+        # The facts at the loop itself hold in its body, which only a running trip reaches
+        return block.inverted or loop_analysis.provably_runs(block, 1, resolver.facts_at(block.parent_graph))
 
     # Per enclosing nested loop: iterator, first value, and elements its body stores every iteration.
     earlier: list[tuple[str, sp.Basic, OrderedSet[Store]]] = []
@@ -1411,7 +1441,8 @@ def read_before_written(
         stores = OrderedSet(
             store
             for store in trial - written
-            if isinstance(store, str) or (store[2] is None and not {str(x) for x in store[1].free_symbols} & changed)
+            if not isinstance(store, PossibleStore)
+            and (isinstance(store, str) or store[2] is None and not {str(x) for x in store[1].free_symbols} & changed)
         )
         if stores:
             earlier.append((var, start, stores))
@@ -1439,7 +1470,8 @@ def read_before_written(
         return OrderedSet(
             store
             for store in stored
-            if isinstance(store, str) or (store[2] is None and not {str(x) for x in store[1].free_symbols} & changed)
+            if not isinstance(store, PossibleStore)
+            and (isinstance(store, str) or store[2] is None and not {str(x) for x in store[1].free_symbols} & changed)
         )
 
     def implied_stores(
@@ -1478,7 +1510,8 @@ def read_before_written(
                         else:
                             flags.pop(name, None)
             if flow_read:
-                carried.update(flow_reads(block) - {e[0] if isinstance(e, tuple) else e for e in written})
+                certain = [entry for entry in written if not isinstance(entry, PossibleStore)]
+                carried.update(flow_reads(block) - {e[0] if isinstance(e, tuple) else e for e in certain})
             if block not in relevant:
                 if guarded:
                     forget(guarded, changed_by(block))
@@ -1574,7 +1607,12 @@ def read_before_written(
                 for name in changed_by(block):
                     flags.pop(name, None)
                 pushed = bool(iteration_stores(block, written, inner))
+                ahead = OrderedSet(written)
                 scan(block, written, inner, dict(flags))
+                if not makes_a_whole_trip(block):
+                    made = written - ahead
+                    written -= made
+                    written |= OrderedSet(e if isinstance(e, PossibleStore) else PossibleStore(e) for e in made)
                 if pushed:
                     earlier.pop()
             elif isinstance(block, ControlFlowRegion):
@@ -1924,20 +1962,19 @@ def certain_sweep(box: subsets.Range, name: str, bounds: tuple, facts: symbolic.
     return subsets.Range(ranges)
 
 
-def until_a_jump(blocks: Iterable[ControlFlowBlock]) -> Iterator[ControlFlowBlock]:
-    """``blocks`` up to and with the first one that holds a break, a continue or a return."""
-    for block in blocks:
-        yield block
-        inside = block.all_control_flow_blocks() if isinstance(block, AbstractControlFlowRegion) else [block]
-        if any(isinstance(b, (BreakBlock, ContinueBlock, ReturnBlock)) for b in inside):
-            return
+def may_end(block: ControlFlowBlock, region: ControlFlowRegion) -> bool:
+    """Whether a run of ``block``, one of the blocks of ``region``, can skip the blocks of ``region`` behind it: through a
+    return, or a break or continue of ``region`` itself or a loop around it. One of a loop in ``block`` ends only that."""
+    inside = [block, *block.all_control_flow_blocks()] if isinstance(block, AbstractControlFlowRegion) else [block]
+    return any(
+        isinstance(b, ReturnBlock) or (isinstance(b, (BreakBlock, ContinueBlock)) and innermost_loop(b) not in inside)
+        for b in inside
+    )
 
 
-def straight_line(region: ControlFlowRegion) -> list[ControlFlowBlock] | None:
-    """The blocks of ``region`` in order if every pass runs each of them once and to its end, else None."""
-    if not array_facts.straight(region) or any(
-        isinstance(b, (BreakBlock, ContinueBlock, ReturnBlock)) for b in region.all_control_flow_blocks()
-    ):
+def chain(region: ControlFlowRegion) -> list[ControlFlowBlock] | None:
+    """The blocks of ``region`` in the order every pass takes, up to a jump, or None if there is a choice between them."""
+    if not array_facts.straight(region):
         return None
     return list(cfg_analysis.blockorder_topological_sort(region, recursive=False, ignore_nonstate_blocks=False))
 
@@ -2008,13 +2045,15 @@ def stored_by_run(
         return [box for box in first if all(box in boxes for boxes in others)]
     if not isinstance(block, ControlFlowRegion):
         return []
-    blocks = straight_line(block)
+    # A block that may leave the region early still runs, with what it stores first. The trips of a loop may not
+    blocks = chain(block)
     if blocks is None:
-        if isinstance(block, LoopRegion) or not array_facts.straight(block):
+        return []
+    jump = next((position for position, inner in enumerate(blocks) if may_end(inner, block)), None)
+    if jump is not None:
+        if isinstance(block, LoopRegion):
             return []
-        # A block that may leave the region early still runs, with what it stores first. The blocks after it may not
-        order = cfg_analysis.blockorder_topological_sort(block, recursive=False, ignore_nonstate_blocks=False)
-        blocks = list(until_a_jump(order))
+        blocks = blocks[: jump + 1]
     boxes = [box for inner in blocks for box in stored_by_run(inner, name, facts, holds)]
     if not boxes:
         return []
@@ -2135,8 +2174,8 @@ class IterationStores:
             if isinstance(region, ConditionalBlock):
                 block = region
                 continue
-            blocks = straight_line(region)
-            # An exit can skip the rest of a trip, but not what ran ahead of the loop it leaves
+            # What is ahead of the read ran to its end: a jump taken there would have skipped the read
+            blocks = chain(region)
             position = 0 if blocks is None else blocks.index(block)
             for later in range(position, 0, -1):
                 for edge in region.in_edges(blocks[later]):
@@ -2146,7 +2185,11 @@ class IterationStores:
                 reassigned |= self.assigned_by(before)
             if region is self.loop:
                 break
-            if blocks is not None and isinstance(region, LoopRegion) and region.loop_variable:
+            # So did the trips before this one, up to a continue
+            skipping = any(
+                isinstance(b, ContinueBlock) and innermost_loop(b) is region for b in region.all_control_flow_blocks()
+            )
+            if blocks is not None and isinstance(region, LoopRegion) and region.loop_variable and not skipping:
                 body = interstate_bound_names(region, own_loop=region)
                 trip = [box for inner in blocks for box in self.stored_in(inner, name, conditions)]
                 counter = symbolic.pystr_to_symbolic(region.loop_variable)
@@ -2319,7 +2362,7 @@ def stores_same_elements(loop: LoopRegion, name: str) -> bool:
 
     That takes more than equal subsets: each store must also run in all iterations or in none.
     """
-    if any(isinstance(b, (BreakBlock, ContinueBlock, ReturnBlock)) for b in loop.all_control_flow_blocks()):
+    if any(may_end(block, loop) for block in loop.nodes()):
         return False
     moving = names_moving_between_iterations(loop)
     counters = {b.loop_variable for b in loop.all_control_flow_blocks() if isinstance(b, LoopRegion)}
@@ -2330,11 +2373,20 @@ def stores_same_elements(loop: LoopRegion, name: str) -> bool:
         for x in edge.data.condition.get_free_symbols()
     ):
         return False
-    for state in loop.states():
-        stores = [e for n in state.data_nodes() if n.data == name for e in state.in_edges(n) if not e.data.is_empty()]
-        if not stores:
-            continue
-        region, around, named = state.parent_graph, set(), set()
+    stored = {
+        state: edges
+        for state in loop.states()
+        if (edges := [e for n in state.data_nodes() if n.data == name for e in data_in_edges(state, n)])
+    }
+    # A jump decides how often the stores in the loop it belongs to run
+    jumps = [
+        block
+        for block in loop.all_control_flow_blocks()
+        if isinstance(block, (BreakBlock, ContinueBlock))
+        and any(state in stored for state in innermost_loop(block).states())
+    ]
+    for block in [*stored, *jumps]:
+        region, around, named = block.parent_graph, set(), set()
         while region is not loop:
             if header_reads(region) & moving:
                 return False
@@ -2346,7 +2398,10 @@ def stores_same_elements(loop: LoopRegion, name: str) -> bool:
         stale = counters - around
         if named & stale:
             return False
-        for leaf in (leaf for edge in stores for leaf in state.memlet_tree(edge).leaves()):
+        if block in jumps:
+            continue
+        state = block
+        for leaf in (leaf for edge in stored[state] for leaf in state.memlet_tree(edge).leaves()):
             subset = leaf.data.get_dst_subset(leaf, state)
             # A nested SDFG may skip elements its connector names
             if subset is None or leaf.data.dynamic or isinstance(leaf.src, nodes.NestedSDFG):

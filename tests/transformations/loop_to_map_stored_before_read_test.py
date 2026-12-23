@@ -13,6 +13,7 @@ from dace import nodes, subsets, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
+from dace.transformation.interstate import LoopToMap
 from dace.transformation.interstate.loop_to_map import assigned_ahead, certain_sweep, read_before_written
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
@@ -115,6 +116,160 @@ def recurrence(A: dace.float64[N, M], B: dace.float64[N, M], idx: dace.int64[M])
             B[i, j] = row[j]
 
 
+@dace.program
+def search_between_the_store_and_the_read(A: dace.float64[N, M], B: dace.float64[N, M], idx: dace.int64[M]):
+    row = np.ones(M, dtype=np.float64)
+    for i in range(N):
+        for k in range(idx[i]):
+            row[k] = A[i, k] + idx[k]
+        s = 0.0
+        for j in range(M):
+            if A[i, j] > 0.9:
+                break
+            s = s * 0.5 + A[i, j]
+        for j in range(idx[i]):
+            B[i, j] = row[j] + s
+
+
+@dace.program
+def search_ahead_of_the_store(A: dace.float64[N, M], B: dace.float64[N, M], idx: dace.int64[M]):
+    row = np.ones(M, dtype=np.float64)
+    for i in range(N):
+        s = 0.0
+        for j in range(M):
+            if A[i, j] > 0.9:
+                break
+            s = s * 0.5 + A[i, j]
+        for k in range(idx[i]):
+            row[k] = A[i, k] + idx[k]
+        for j in range(idx[i]):
+            B[i, j] = row[j] + s
+
+
+@dace.program
+def store_loop_that_may_stop(A: dace.float64[N, M], B: dace.float64[N, M], idx: dace.int64[M]):
+    row = np.ones(M, dtype=np.float64)
+    for i in range(N):
+        for k in range(M):
+            if A[i, k] > 0.9:
+                break
+            row[k] = A[i, k] + idx[k]
+        for j in range(M):
+            B[i, j] = row[j]
+
+
+@dace.program
+def store_loop_that_may_skip(A: dace.float64[N, M], B: dace.float64[N, M], idx: dace.int64[M]):
+    row = np.ones(M, dtype=np.float64)
+    for i in range(N):
+        for k in range(M):
+            if A[i, k] > 0.9:
+                continue
+            row[k] = A[i, k] + idx[k]
+        for j in range(M):
+            B[i, j] = row[j]
+
+
+@dace.program
+def whole_store_behind_a_break(A: dace.float64[N, M], B: dace.float64[N, M], idx: dace.int64[M]):
+    row = np.ones(M, dtype=np.float64)
+    for i in range(N):
+        for b in range(M):
+            if A[i, b] > 0.5:
+                break
+            for k in range(M):
+                row[k] = A[i, k] * b + idx[k]
+        for j in range(M):
+            B[i, j] = row[j]
+
+
+@dace.program
+def whole_store_in_varying_trips(A: dace.float64[N, M], B: dace.float64[N, M], idx: dace.int64[M]):
+    row = np.ones(M, dtype=np.float64)
+    for i in range(N):
+        for b in range(idx[i]):
+            for k in range(M):
+                row[k] = A[i, k] * b + idx[k]
+        for j in range(M):
+            B[i, j] = row[j]
+
+
+@dace.program
+def whole_store_in_fixed_trips(A: dace.float64[N, M], B: dace.float64[N, M], idx: dace.int64[M]):
+    row = np.ones(M, dtype=np.float64)
+    for i in range(N):
+        for b in range(idx[0]):
+            for k in range(M):
+                row[k] = A[i, k] * b + idx[k]
+        for j in range(M):
+            B[i, j] = row[j]
+
+
+@dace.program
+def whole_store_in_certain_trips(A: dace.float64[N, M], B: dace.float64[N, M], idx: dace.int64[M]):
+    row = np.ones(M, dtype=np.float64)
+    for i in range(N):
+        for b in range(M):
+            for k in range(M):
+                row[k] = A[i, k] * b + idx[k]
+        for j in range(M):
+            B[i, j] = row[j]
+
+
+@dace.program
+def stop_between_the_store_and_the_read(A: dace.float64[N, M], B: dace.float64[N, M], idx: dace.int64[M]):
+    row = np.ones(M, dtype=np.float64)
+    for i in range(N):
+        s = 1.0
+        for b in range(4):
+            for k in range(idx[i]):
+                row[k] = A[i, k] * b + s
+            if s > 3.0:
+                break
+            for j in range(idx[i]):
+                s = s * 0.5 + row[j]
+                B[i, j] = B[i, j] + row[j]
+
+
+@dace.program
+def stop_ahead_of_the_store_and_the_read(A: dace.float64[N, M], B: dace.float64[N, M], idx: dace.int64[M]):
+    row = np.ones(M, dtype=np.float64)
+    for i in range(N):
+        s = 1.0
+        for b in range(4):
+            if s > 3.0:
+                break
+            for k in range(idx[i]):
+                row[k] = A[i, k] * b + s
+            for j in range(idx[i]):
+                s = s * 0.5 + row[j]
+                B[i, j] = B[i, j] + row[j]
+
+
+@dace.program
+def store_loop_that_stops_at_one_place(A: dace.float64[N, M], B: dace.float64[N, M], idx: dace.int64[M]):
+    row = np.ones(M, dtype=np.float64)
+    for i in range(N):
+        for k in range(M):
+            if idx[k] > 30:
+                break
+            row[k] = A[i, k]
+        for j in range(M):
+            B[i, j] = row[j]
+
+
+@dace.program
+def stop_ahead_of_the_store(A: dace.float64[N, M], B: dace.float64[N, M], idx: dace.int64[M]):
+    row = np.ones(M, dtype=np.float64)
+    for i in range(N):
+        if A[i, 0] > 0.95:
+            break
+        for k in range(M):
+            row[k] = A[i, k] + idx[k]
+        for j in range(M):
+            B[i, j] = row[j]
+
+
 def lifted_over_rows(sdfg: dace.SDFG) -> bool:
     """Whether a top-level map runs over the ``N`` rows."""
     return any(
@@ -136,6 +291,18 @@ def lifted_over_rows(sdfg: dace.SDFG) -> bool:
         (read_mirrored_in_one_loop, False),
         (whole_read_between_the_stores, False),
         (recurrence, True),
+        (search_between_the_store_and_the_read, True),
+        (search_ahead_of_the_store, True),
+        (store_loop_that_may_stop, False),
+        (store_loop_that_may_skip, False),
+        (whole_store_behind_a_break, False),
+        (whole_store_in_varying_trips, False),
+        (whole_store_in_fixed_trips, True),
+        (whole_store_in_certain_trips, True),
+        (stop_between_the_store_and_the_read, True),
+        (stop_ahead_of_the_store_and_the_read, True),
+        (store_loop_that_stops_at_one_place, False),
+        (stop_ahead_of_the_store, False),
     ],
 )
 def test_a_loop_lifts_only_if_each_iteration_reads_its_own_or_the_outside_value(program, lifted):
@@ -143,12 +310,46 @@ def test_a_loop_lifts_only_if_each_iteration_reads_its_own_or_the_outside_value(
     canonicalize(sdfg, validate=True, target="cpu")
     assert lifted_over_rows(sdfg) == lifted
     a = np.random.default_rng(0).random((ROWS, COLUMNS))
-    idx = np.random.default_rng(1).permutation(COLUMNS)
-    expected, b = np.zeros_like(a), np.zeros_like(a)
+    order = np.random.default_rng(1).permutation(COLUMNS)
     names = {**program.f.__globals__, "N": ROWS, "M": COLUMNS}
-    types.FunctionType(program.f.__code__, names)(a, expected, idx)
-    sdfg(A=a, B=b, idx=idx, N=ROWS, M=COLUMNS)
-    assert np.allclose(b, expected)
+    # Trip counts of zero in no, some and all rows
+    for idx in (order, np.where(order % 3 == 0, 0, order), np.zeros_like(order)):
+        expected, b = np.zeros_like(a), np.zeros_like(a)
+        types.FunctionType(program.f.__code__, names)(a, expected, idx)
+        sdfg(A=a, B=b, idx=idx, N=ROWS, M=COLUMNS)
+        assert np.allclose(b, expected)
+
+
+@dace.program
+def trips_ahead_of_a_stop(A: dace.float64[N, M], B: dace.float64[N, M], idx: dace.int64[M]):
+    row = np.ones(M, dtype=np.float64)
+    for i in range(N):
+        for k in range(M):
+            if A[i, k] > 0.9:
+                break
+            row[k] = A[i, k] + idx[k]
+            for j in range(k + 1):
+                B[i, j] = B[i, j] + row[j]
+
+
+@dace.program
+def trips_that_may_skip_the_store(A: dace.float64[N, M], B: dace.float64[N, M], idx: dace.int64[M]):
+    row = np.ones(M, dtype=np.float64)
+    for i in range(N):
+        for k in range(M):
+            if A[i, k] > 0.9:
+                continue
+            row[k] = A[i, k] + idx[k]
+            for j in range(k + 1):
+                B[i, j] = B[i, j] + row[j]
+
+
+@pytest.mark.parametrize("program, private", [(trips_ahead_of_a_stop, True), (trips_that_may_skip_the_store, False)])
+def test_the_trips_before_a_read_stored_theirs_unless_a_continue_skipped_it(program, private):
+    """``row[j]`` for ``j <= k``: a break in an earlier trip would have ended the loop ahead of the read."""
+    sdfg = program.to_sdfg(simplify=True)
+    rows = next(r for r in sdfg.nodes() if isinstance(r, LoopRegion) and r.loop_variable == "i")
+    assert ("row" not in read_before_written(rows, OrderedSet(["row"]))) == private
 
 
 def loop_with_a_store_that_may_be_skipped(nested: bool, skipped: bool) -> dace.SDFG:
@@ -551,6 +752,107 @@ def guarded_map(state, source, target, flag: str, load: str, store: str, flag_no
     state.add_memlet_path(source, entry, node, dst_conn=source.data, memlet=memlets[1])
     stored = dace.Memlet(f"{target.data}[{outer_store}]", dynamic=True)
     state.add_memlet_path(node, leave, target, src_conn=target.data, memlet=stored)
+
+
+def copied_ones(sdfg: dace.SDFG) -> dace.SDFGState:
+    """The first state of ``sdfg``, which stores 1 into all of ``row``."""
+    state = sdfg.add_state("ones", is_start_block=True)
+    outputs = {"o": dace.Memlet("row[k]")}
+    state.add_mapped_tasklet("ones", {"k": f"0:{COLUMNS}"}, {}, "o = 1.0", outputs, external_edges=True)
+    return state
+
+
+def conditional_map(region, label: str, condition: str, source: str, target: str) -> dace.SDFGState:
+    """A state of ``region``: ``if condition: target = source`` for ``k`` in ``0:COLUMNS``, the branch in a nested SDFG."""
+    state = region.add_state(label)
+    names = (source.split("[")[0], target.split("[")[0])
+    inner = dace.SDFG(f"{label}_body")
+    for symbol in ("i", "k", "m"):
+        inner.add_symbol(symbol, dace.int64)
+    for name in names:
+        inner.add_array(name, state.sdfg.arrays[name].shape, dace.float64)
+    arm = branch_of(inner, "guard", condition)[1]
+    leaf = arm.add_state("leaf", is_start_block=True)
+    tasklet = leaf.add_tasklet("copy", {"x"}, {"y"}, "y = x")
+    leaf.add_edge(leaf.add_read(names[0]), None, tasklet, "x", dace.Memlet(source))
+    leaf.add_edge(tasklet, "y", leaf.add_write(names[1]), None, dace.Memlet(target))
+    entry, leave = state.add_map(label, {"k": f"0:{COLUMNS}"})
+    node = state.add_nested_sdfg(inner, {names[0]}, {names[1]}, {"i": "i", "k": "k", "m": "m"})
+    loaded = dace.Memlet(source.replace("k", f"0:{COLUMNS}"), dynamic=True)
+    state.add_memlet_path(state.add_read(names[0]), entry, node, dst_conn=names[0], memlet=loaded)
+    stored = dace.Memlet(target.replace("k", f"0:{COLUMNS}"), dynamic=True)
+    state.add_memlet_path(node, leave, state.add_write(names[1]), src_conn=names[1], memlet=stored)
+    return state
+
+
+# Reproducer: ls3df_scf (__inl2_na): the loop over the fragments ran in order, about 5x slower
+@pytest.mark.parametrize("array", [False, True])
+@pytest.mark.parametrize(
+    "between", ["nothing", "other", "edge", "branch", "inner_loop", "container", "other_condition", "weaker_condition"]
+)
+def test_a_condition_ties_a_read_to_a_store_until_something_it_reads_changes(between, array):
+    """``m = 0; m = m + P[i]; if m - 1: row[:] = A[i]; if m - 1: B[i] = row[:]``. ``m`` has two values in an iteration, but
+    one from the store to the read, unless ``between`` assigns it. With ``array`` the condition is ``C[m] > 0`` on a branch
+    of the loop, and a write of ``C`` changes it too."""
+    condition = "C[m] > 0" if array else "m - 1"
+
+    def guarded_copy(label: str, condition: str, source: str, target: str):
+        if not array:
+            return conditional_map(loop, label, condition, source, target)
+        block, arm = branch_of(loop, label, condition)
+        copied(arm, f"{label}_state", source, target, start=True, bound=str(COLUMNS))
+        return block
+
+    sdfg = dace.SDFG(f"condition_until_{between}_{array}")
+    for name in ("P", "Q", "C"):
+        sdfg.add_array(name, [ROWS], dace.int64)
+    for name in ("A", "B"):
+        sdfg.add_array(name, [ROWS, COLUMNS], dace.float64)
+    sdfg.add_transient("row", [COLUMNS], dace.float64)
+    before = copied_ones(sdfg)
+    loop = LoopRegion("rows", f"i < {ROWS}", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(before, loop, dace.InterstateEdge())
+    first, second = loop.add_state("first", is_start_block=True), loop.add_state("second")
+    stronger = f"({condition}) and i > 3" if between == "weaker_condition" else condition
+    store = guarded_copy("store", stronger, "A[i, k]", "row[k]")
+    loop.add_edge(first, second, dace.InterstateEdge(assignments={"m": "0"}))
+    loop.add_edge(second, store, dace.InterstateEdge(assignments={"m": "m + P[i]"}))
+    middle = loop.add_state("middle")
+    if between == "branch":
+        middle, arm = branch_of(loop, "even", "i % 2 == 0")
+        chained(arm, arm.add_state("a", is_start_block=True), arm.add_state("b"), assignments={"m": "Q[i]"})
+    elif between == "inner_loop":
+        middle = LoopRegion("twice", "j < 2", "j", "j = 0", "j = j + 1")
+        loop.add_node(middle)
+        chained(middle, middle.add_state("a", is_start_block=True), middle.add_state("b"), assignments={"m": "Q[i]"})
+    elif between == "container":
+        change = middle.add_tasklet("change", set(), {"o"}, "o = 1")
+        middle.add_edge(change, "o", middle.add_write("C"), None, dace.Memlet("C[m]"))
+    later = "m + 1" if between == "other_condition" else condition
+    read = guarded_copy("read", later, "row[k]", "B[i, k]")
+    loop.add_edge(store, middle, dace.InterstateEdge())
+    assigned = {"edge": {"m": "Q[i]"}, "other": {"n": "Q[i]"}}.get(between, {})
+    loop.add_edge(middle, read, dace.InterstateEdge(assignments=assigned))
+    for state in [
+        s for s in loop.nodes() if isinstance(s, dace.SDFGState) and s.label == "middle" and not loop.in_edges(s)
+    ]:
+        loop.remove_node(state)
+    sdfg.validate()
+    same_value = between in ("nothing", "other") or (between == "container" and not array)
+    assert ("row" not in read_before_written(loop, OrderedSet(["row"]))) == same_value
+
+    p, q = np.arange(ROWS) % 3, np.arange(ROWS)[::-1] % 5
+    a = np.random.default_rng(0).random((ROWS, COLUMNS))
+    results = []
+    for lifted in (False, True):
+        if lifted:
+            sdfg.name += "_lifted"
+            sdfg.apply_transformations_repeated(LoopToMap)
+        b, c = np.zeros_like(a), np.arange(ROWS) % 2
+        sdfg(P=p, Q=q, C=c, A=a, B=b)
+        results.append(b)
+    assert np.array_equal(*results)
 
 
 @pytest.mark.parametrize("kind", ["computed_here", "overwritten_here", "old_value", "read_between"])
