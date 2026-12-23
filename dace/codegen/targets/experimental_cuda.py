@@ -149,8 +149,12 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         self._cpu_codegen: CPUCodeGen = cpu_codegen
         self._dispatcher.register_map_dispatcher(EXPERIMENTAL_GPU_SCHEDULES, self)
         # Claimed only so that preprocess refuses them by name
-        unemitted = [s for s in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN if s not in EXPERIMENTAL_GPU_SCHEDULES]
-        self._dispatcher.register_map_dispatcher(unemitted, self)
+        self.unemitted_schedules = [
+            s
+            for s in (*dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN, dtypes.ScheduleType.GPU_Persistent)
+            if s not in EXPERIMENTAL_GPU_SCHEDULES
+        ]
+        self._dispatcher.register_map_dispatcher(self.unemitted_schedules, self)
         self._dispatcher.register_node_dispatcher(self, self.node_dispatch_predicate)
         self._dispatcher.register_state_dispatcher(self, self.state_dispatch_predicate)
 
@@ -192,11 +196,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         # CPF supplies its own context (cpf_gpu_context) with the same shape, because the field is what the generated
         # body reaches the stream through; the runtime type would drag in the header the rendering exists to do without.
         for node, _ in sdfg.all_nodes_recursive():
-            if (
-                isinstance(node, nodes.MapEntry)
-                and node.map.schedule in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN
-                and node.map.schedule not in EXPERIMENTAL_GPU_SCHEDULES
-            ):
+            if isinstance(node, nodes.MapEntry) and node.map.schedule in self.unemitted_schedules:
                 raise NotImplementedError(f"GPU code generation does not implement {node.map.schedule} maps yet")
             if (
                 isinstance(node, nodes.MapEntry)
