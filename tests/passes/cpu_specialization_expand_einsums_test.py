@@ -22,7 +22,8 @@ def test_a_contraction_without_a_library_form_folds_into_a_copy_per_thread():
     finalize_for_target(sdfg, "cpu", validate=True)
     code = "".join(obj.clean_code for obj in sdfg.generate_code())
     atomics = [line for line in code.splitlines() if "atomic" in line and "private_commit" not in line]
-    assert not atomics, atomics
+    # The one besides the commits: a thread whose elements outnumber its iterations takes no copy
+    assert len(atomics) == 1, atomics
     rng = np.random.default_rng(2)
     for n, k in ((20, 3), (4, 700)):
         a, b, out = rng.random((n, n, k)), rng.random((n, n, k)), np.full(k, np.nan)

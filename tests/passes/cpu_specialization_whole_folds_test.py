@@ -38,12 +38,16 @@ def seeded_row_sum(name: str, strides: list) -> dace.SDFG:
 
 
 def innermost_maps(sdfg: dace.SDFG) -> list[tuple[nodes.MapEntry, dace.SDFGState]]:
-    """Every map that holds no other map, with its state."""
+    """Every map that holds no other map, also in a nested SDFG, with its state."""
+
+    def holds_map(node: nodes.Node) -> bool:
+        inner = node.sdfg.all_nodes_recursive() if isinstance(node, nodes.NestedSDFG) else [(node, None)]
+        return any(isinstance(n, nodes.MapEntry) for n, unused in inner)
+
     return [
         (entry, state)
         for entry, state in sdfg.all_nodes_recursive()
-        if isinstance(entry, nodes.MapEntry)
-        and not any(isinstance(n, nodes.MapEntry) for n in state.scope_children()[entry])
+        if isinstance(entry, nodes.MapEntry) and not any(map(holds_map, state.scope_children()[entry]))
     ]
 
 

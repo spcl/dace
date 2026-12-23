@@ -126,8 +126,8 @@ def rendered_once(program: dace.frontend.python.parser.DaceProgram, name: str) -
 # Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
 def test_a_helper_reading_one_array_at_two_places_takes_it_once():
     aliased, result = rendered_once(gather_twice, "cpf_gather_twice")
-    # A loop nested by canonicalization binds A twice, in every version of the fold around it; rendering takes it once
-    assert set(aliased) == {"loop_body: A ['A', 'A_0']"}
+    # A loop nested by canonicalization binds A twice; rendering takes it once
+    assert aliased == ["loop_body: A ['A', 'A_0']"]
     library = build_standalone(result.code, result.sdfg.name, language="c")
     rng = np.random.default_rng(7)
     sizes = {"nproma": 16, "nlev": 5, "nblks": 4, "nnbr": 3}
@@ -150,8 +150,8 @@ def test_a_helper_reading_one_array_at_two_places_takes_it_once():
 def test_two_copies_of_one_column_that_canonicalization_folds_are_passed_once():
     aliased, result = rendered_once(scatter_twice, "cpf_scatter_twice")
     # The copies fold into reads of ``val`` after the last canonical cleanup: only the render's run merges them
-    # The body stands twice, folding into a thread's copy and with atomics, and both are merged
-    assert aliased == ["loop_body: val ['v0', 'v1']"] * 2
+    # Each thread owns whole rows of the outputs, so the body stands once, with plain updates
+    assert aliased == ["loop_body: val ['v0', 'v1']"]
     library = build_standalone(result.code, result.sdfg.name, language="c")
     rng = np.random.default_rng(8)
     sizes = {"N": 32, "M": 4, "L": 3, "K": 32}
