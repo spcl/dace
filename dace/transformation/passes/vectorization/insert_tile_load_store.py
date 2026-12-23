@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Stage per-tile-subset accesses through fresh transients at body boundaries.
 
 Constant accesses use scalar bridges; strided/affine/replicate/modular and
@@ -1447,7 +1448,8 @@ class InsertTileLoadStore(ppl.Pass):
 
         # ANALYZE: BFS from tile-input tasklets, collect ANs to resize.
         to_resize: list[str] = []
-        memlets_to_update: list = []
+        #: Each edge at a resized transient, with the transient's name
+        memlets_to_update: list[tuple[MultiConnectorEdge[Memlet], str]] = []
         queue: list = [n for n in inner_state.nodes() if isinstance(n, Tasklet) and _has_tile_shaped_input(n)]
         seen_tasklets = {id(t) for t in queue}
         while queue:
@@ -1462,14 +1464,14 @@ class InsertTileLoadStore(ppl.Pass):
                     continue
                 if e.dst.data not in to_resize:
                     to_resize.append(e.dst.data)
-                memlets_to_update.append(e)
+                memlets_to_update.append((e, e.dst.data))
                 # Walk downstream of this AN: capture all out-edges, queue any
                 # further tasklets so we resize THEIR scalar outputs too.
                 for downstream in inner_state.out_edges(e.dst):
                     # Ordering edge, not part of the tile-shape chain: forcing a subset malforms it.
                     if downstream.data.is_empty():
                         continue
-                    memlets_to_update.append(downstream)
+                    memlets_to_update.append((downstream, e.dst.data))
                     if isinstance(downstream.dst, Tasklet) and id(downstream.dst) not in seen_tasklets:
                         seen_tasklets.add(id(downstream.dst))
                         queue.append(downstream.dst)
@@ -1482,8 +1484,13 @@ class InsertTileLoadStore(ppl.Pass):
                 dtype=old_desc.dtype, shape=target_shape, transient=True, storage=dtypes.StorageType.Register
             )
             sdfg.arrays[scalar_data] = new_desc
-        for edge in memlets_to_update:
-            edge.data.subset = subsets.Range.from_string(target_subset)
+        for edge, resized in memlets_to_update:
+            # A copy into an output may name the output, whose element stays (``stage -> a[4 * i + 1]``)
+            window = subsets.Range.from_string(target_subset)
+            if edge.data.data == resized:
+                edge.data.subset = window
+            else:
+                edge.data.other_subset = window
         return len(to_resize)
 
     def _rewire_consumers_to_bridge(

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import itertools
 from collections import defaultdict, deque
@@ -1598,12 +1599,10 @@ def nested_sdfg_writes_exactly(edge: Edge[Memlet]) -> bool:
                 subset = memlet.get_dst_subset(write, state)
                 if (
                     not isinstance(write.src, nd.Tasklet)
-                    or memlet.wcr is not None
-                    or memlet.dynamic
+                    or not stores_whole_subset(write)
                     or not isinstance(subset, Range)
                     or len(subset) != len(outer)
                     or {str(s) for s in subset.free_symbols} & assigned
-                    or memlet.volume != subset.num_elements()
                 ):
                     continue
                 if all(
@@ -1613,6 +1612,14 @@ def nested_sdfg_writes_exactly(edge: Edge[Memlet]) -> bool:
                 ):
                     return True
     return False
+
+
+def stores_whole_subset(edge: Edge[Memlet]) -> bool:
+    """Whether each run of the store ``edge`` overwrites every element of its subset: it always happens, adds to nothing,
+    and is no store through an index array (``x[idx[i]]``), whose subset is all of ``x`` and whose volume is one."""
+    if edge.data.dynamic or edge.data.wcr is not None:
+        return False
+    return not isinstance(edge.src, nd.Tasklet) or edge.data.volume == edge.data.subset.num_elements()
 
 
 def writes_whole_array(state: SDFGState, edge: Edge[Memlet], desc: dt.Data) -> bool:
@@ -1642,19 +1649,12 @@ def writes_whole_array(state: SDFGState, edge: Edge[Memlet], desc: dt.Data) -> b
     :returns: ``True`` only if a full overwrite is proven.
     """
     for tree_edge in state.memlet_tree(edge):
-        if tree_edge.data.wcr is not None or tree_edge.data.dynamic:
+        if not tree_edge.data.is_empty() and not stores_whole_subset(tree_edge):
             return False
         if isinstance(tree_edge.src, nd.NestedSDFG) and not nested_sdfg_writes_exactly(tree_edge):
             return False
         src = tree_edge.src
         if isinstance(src, nd.LibraryNode) and src.folds_onto_output():
-            return False
-        # An indirect store spans the dimension it indexes but writes one element of it per execution
-        if (
-            isinstance(src, nd.Tasklet)
-            and not tree_edge.data.is_empty()
-            and tree_edge.data.volume != tree_edge.data.subset.num_elements()
-        ):
             return False
     # A write through a view carries the view's full range, whatever reached the view itself.
     if isinstance(edge.src, nd.AccessNode) and isinstance(edge.src.desc(state), dt.View):

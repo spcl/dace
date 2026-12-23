@@ -153,7 +153,7 @@ def test_an_empty_range_has_an_empty_key():
     xi, yi = grid_indices(m, n, seed=0)
     val = np.arange(1, m * n + 1, dtype=np.int64)
     sdfg = built(window_pair_scatter)
-    sgm.ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+    sgm.ScatterToGuardedMaps().apply_pass(sdfg, {})
     assert any(name.startswith("_scatter_joint_key_") for name in sdfg.arrays)
     for low, high in ((2, 11), (12, 9), (15, 2)):
         expected = np.zeros((m, n), dtype=np.int64)
@@ -200,7 +200,7 @@ def test_a_repeated_pair_routes_to_the_sequential_branch():
         ref[xi[j], yi[j]] = val[j]
 
     sdfg = built(pair_scatter)
-    sgm.ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+    sgm.ScatterToGuardedMaps().apply_pass(sdfg, {})
     # Structural first: four iterations over four threads can land on the right answer by luck, so
     # the dispatcher's existence is what says the collision was detected rather than survived.
     dispatch = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
