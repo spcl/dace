@@ -325,32 +325,6 @@ def test_reaching_writes_scans_the_container_uses_once_per_sdfg():
     assert uses_of.call_count == 1
 
 
-if __name__ == "__main__":
-    test_offset_copy_finds_shifted_source()
-    test_copy_map_finds_column_source()
-    test_copy_map_finds_halo_source()
-    test_store_to_load_finds_tasklet_output()
-    test_access_node_store_uses_the_scalar_source_subset()
-    test_copy_back_finds_in_place_target()
-    test_fill_finds_constant()
-    test_scalar_read_finds_source_element()
-    test_wcr_writer_refuses()
-    test_view_source_refuses()
-    test_source_written_between_refuses()
-    test_nested_symbol_mapping_differs_refuses()
-    test_scalar_broadcast_folds_with_scopes()
-    test_scalar_beside_unordered_writer_stays()
-    test_forward_values_copy_map()
-    test_forward_values_fill()
-    test_forward_values_scalar_write()
-    test_forward_scalar_write_preserves_a_second_array_consumer()
-    test_forward_values_copy_back()
-    test_forward_values_scopes_threading()
-    test_fill_only_forwards_fills_never_copies()
-    test_reaching_writes_scans_the_container_uses_once_per_sdfg()
-    test_a_read_moves_to_the_source_node_its_copy_reads()
-
-
 def nest_with_copy(name: str, read_by_condition: bool) -> dace.SDFG:
     """A nest copying ``x[0]`` into a transient ``t``: a tasklet reads ``t`` into ``y``, or a branch reads it."""
     nest = dace.SDFG(name)
@@ -563,3 +537,33 @@ def test_forwarding_in_one_nest_keeps_a_same_named_transient_of_another():
     x, y, z = np.full(1, 3.0), np.zeros(1), np.zeros(1)
     sdfg(x=x, y=y, z=z)
     assert y[0] == 6.0 and z[0] == 1.0
+
+
+if __name__ == "__main__":
+    test_offset_copy_finds_shifted_source()
+    test_copy_map_finds_column_source()
+    test_copy_map_finds_halo_source()
+    test_store_to_load_finds_tasklet_output()
+    test_access_node_store_uses_the_scalar_source_subset()
+    test_copy_back_finds_in_place_target()
+    test_fill_finds_constant()
+    test_scalar_read_finds_source_element()
+    test_wcr_writer_refuses()
+    test_view_source_refuses()
+    test_source_written_between_refuses()
+    test_nested_symbol_mapping_differs_refuses()
+    test_scalar_broadcast_folds_with_scopes()
+    test_scalar_beside_unordered_writer_stays()
+    test_forward_values_copy_map()
+    test_forward_values_fill()
+    test_forward_values_scalar_write()
+    test_forward_scalar_write_preserves_a_second_array_consumer()
+    test_forward_values_copy_back()
+    test_forward_values_scopes_threading()
+    test_fill_only_forwards_fills_never_copies()
+    test_reaching_writes_scans_the_container_uses_once_per_sdfg()
+    test_a_copy_of_an_element_stored_from_a_scalar_reads_the_scalar_and_keeps_its_value()
+    test_a_forwarded_store_into_a_transient_a_later_state_reads_stays()
+    test_a_map_filling_a_forwarded_transient_keeps_its_write_whole()
+    test_a_read_moves_to_the_source_node_its_copy_reads()
+    test_forwarding_in_one_nest_keeps_a_same_named_transient_of_another()

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tasklet creation and classification helpers."""
 
 import dace
@@ -85,7 +86,8 @@ def materialise_lane_id_index_tile(
         producer = inner_state.add_tasklet(
             name=producer_name,
             inputs=set(),
-            outputs={"_out"},
+            # Codegen passes one element by value, and the lane loop indexes ``_out``
+            outputs={"_out": dtypes.pointer(index_desc.dtype) if all(w == 1 for w in widths) else None},
             code=lane_loop_code(widths, f"({index_desc.dtype.ctype})({body_expr})"),
             language=dtypes.Language.CPP,
         )

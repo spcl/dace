@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Make the contiguous axis of an imperfect device nest the thread dimension.
 
 A kernel whose outer map walks a strided axis and whose inner map walks the unit-stride axis::
@@ -44,6 +45,7 @@ from dace.sdfg.state import SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.helpers import extract_map_dims, redirect_edge, small_map_axes
+from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
 from dace.transformation.passes.minimize_access_strides import access_begins
 
 #: The lanes of one warp
@@ -77,12 +79,141 @@ def unit_stride_param(state: SDFGState, sdfg: SDFG, outer: nodes.MapEntry, inner
     return found[0] if len(found) == 1 else None
 
 
-def exits_adjacent(
-    state: SDFGState, outer_exit: nodes.MapExit, inner_exit: nodes.MapExit, prologue: list[nodes.Node]
+def forwards_exit(
+    state: SDFGState,
+    node: nodes.Node,
+    outer: nodes.MapEntry,
+    inner: nodes.MapEntry,
+    inner_exit: nodes.MapExit,
+    outer_exit: nodes.MapExit,
 ) -> bool:
-    if any(e.dst is not outer_exit or e.data.wcr is not None for e in state.out_edges(inner_exit)):
+    """Whether ``node`` is a pass-through (or sibling zero-fill sink) output access node between ``inner_exit`` and
+    ``outer_exit`` whose WCR edges (if any) each update a distinct element per ``(outer, inner)`` iteration."""
+    if not isinstance(node, nodes.AccessNode) or state.in_degree(node) == 0 or state.out_degree(node) > 1:
         return False
-    return all(e.src is inner_exit or (e.src in prologue and e.data.is_empty()) for e in state.in_edges(outer_exit))
+    in_edges = state.in_edges(node)
+    if state.out_degree(node) == 1:
+        out_edge = state.out_edges(node)[0]
+        if out_edge.dst is not outer_exit or out_edge.data.is_empty() or out_edge.data.wcr is not None:
+            return False
+        if out_edge.data.data != node.data or out_edge.data.other_subset is not None:
+            return False
+    elif not any(
+        not oe.data.is_empty() and oe.data.data == node.data and oe.data.wcr is None
+        for oe in state.in_edges(outer_exit)
+    ):
+        return False
+    if any(
+        e.src is not inner_exit
+        or e.data.is_empty()
+        or e.data.data != node.data
+        or e.data.other_subset is not None
+        or not (e.src_conn and e.src_conn.startswith("OUT_"))
+        for e in in_edges
+    ):
+        return False
+    all_params = list(outer.map.params) + list(inner.map.params)
+    all_ranges = {
+        **dict(zip(outer.map.params, outer.map.range.ndrange())),
+        **dict(zip(inner.map.params, inner.map.range.ndrange())),
+    }
+    for e in in_edges:
+        in_conn = "IN_" + e.src_conn[len("OUT_") :]
+        inner_in = list(state.in_edges_by_connector(inner_exit, in_conn))
+        has_wcr = e.data.wcr is not None or any(ie.data.wcr is not None for ie in inner_in)
+        if not has_wcr:
+            continue
+        if not inner_in or any(
+            ie.data.dynamic or not owned_by_iteration(ie.data.subset, all_params, all_ranges) for ie in inner_in
+        ):
+            return False
+        # ``A[i, j] += x`` beside ``A[i, j + 1] += y``: each is distinct per iteration, and two threads still meet
+        owned = inner_in[0].data
+        if any(w.data.data == owned.data and w.data.subset != owned.subset for w in state.in_edges(inner_exit)):
+            return False
+    return True
+
+
+def mark_inner_wcr_nonatomic(state: SDFGState, inner_exit: nodes.MapExit, out_conn: str) -> None:
+    """Mark every WCR edge along the memlet paths feeding ``inner_exit:IN_<conn>`` as non-atomic."""
+    in_conn = "IN_" + out_conn[len("OUT_") :]
+    for ie in state.in_edges_by_connector(inner_exit, in_conn):
+        for edge in state.memlet_path(ie):
+            if edge.data.wcr is not None:
+                edge.data.wcr_nonatomic = True
+
+
+def rewire_forwarded_exit(
+    state: SDFGState, node: nodes.AccessNode, inner_exit: nodes.MapExit, outer_exit: nodes.MapExit
+) -> None:
+    """Bypass a pass-through (or sibling sink) epilogue ``AccessNode`` between ``inner_exit`` and ``outer_exit``."""
+    in_edges = list(state.in_edges(node))
+    if state.out_degree(node) == 1:
+        out_edge = state.out_edges(node)[0]
+        dst_conn = out_edge.dst_conn
+        assert dst_conn and dst_conn.startswith("IN_")
+        base_out_conn = "OUT_" + dst_conn[len("IN_") :]
+        outer_out_edges = list(state.out_edges_by_connector(outer_exit, base_out_conn))
+        reuse_first = True
+    else:
+        # Sibling sink node (e.g. a fused zero-fill to ``out`` alongside a WCR write to ``out``): route onto fresh
+        # connectors on ``outer_exit`` targeting the same external destination as the forwarded ``out`` connector.
+        matching_in = next(
+            oe for oe in state.in_edges(outer_exit) if not oe.data.is_empty() and oe.data.data == node.data
+        )
+        dst_conn = matching_in.dst_conn
+        assert dst_conn and dst_conn.startswith("IN_")
+        base_out_conn = "OUT_" + dst_conn[len("IN_") :]
+        outer_out_edges = list(state.out_edges_by_connector(outer_exit, base_out_conn))
+        reuse_first = False
+    for idx, ie in enumerate(in_edges):
+        in_conn = "IN_" + ie.src_conn[len("OUT_") :]
+        if ie.data.wcr is not None or any(
+            e.data.wcr is not None for e in state.in_edges_by_connector(inner_exit, in_conn)
+        ):
+            mark_inner_wcr_nonatomic(state, inner_exit, ie.src_conn)
+        mem = copy.deepcopy(ie.data)
+        if mem.wcr is not None:
+            mem.wcr_nonatomic = True
+        if idx == 0 and reuse_first:
+            state.add_edge(inner_exit, ie.src_conn, outer_exit, dst_conn, mem)
+            if mem.wcr is not None:
+                for oe in outer_out_edges:
+                    oe.data.wcr = mem.wcr
+                    oe.data.wcr_nonatomic = True
+        else:
+            conn = outer_exit.next_connector()
+            outer_exit.add_in_connector("IN_" + conn)
+            outer_exit.add_out_connector("OUT_" + conn)
+            state.add_edge(inner_exit, ie.src_conn, outer_exit, "IN_" + conn, mem)
+            for oe in outer_out_edges:
+                oem = copy.deepcopy(oe.data)
+                if mem.wcr is not None:
+                    oem.wcr = mem.wcr
+                    oem.wcr_nonatomic = True
+                else:
+                    oem.wcr = None
+                    oem.wcr_nonatomic = False
+                state.add_edge(outer_exit, "OUT_" + conn, oe.dst, oe.dst_conn, oem)
+    state.remove_node(node)
+
+
+def exits_adjacent(
+    state: SDFGState,
+    outer_exit: nodes.MapExit,
+    inner_exit: nodes.MapExit,
+    prologue: list[nodes.Node],
+    epilogue: list[nodes.Node] = (),
+) -> bool:
+    for e in state.out_edges(inner_exit):
+        if e.dst in epilogue:
+            continue
+        if e.dst is not outer_exit or e.data.wcr is not None:
+            return False
+    return all(
+        e.src is inner_exit or e.src in epilogue or (e.src in prologue and e.data.is_empty())
+        for e in state.in_edges(outer_exit)
+    )
 
 
 def forwards(state: SDFGState, node: nodes.Node, outer: nodes.MapEntry, inner: nodes.MapEntry) -> bool:
@@ -260,18 +391,26 @@ class ContiguousAxisToThreads(ppl.Pass):
         if len(inners) != 1 or inners[0].map.schedule not in SERIAL_OR_DEVICE:
             return False
         inner = inners[0]
-        # A SMALL axis (the offload isolated it for this) stays a loop in each thread, never a thread axis
-        if statically_narrower_than_warp(inner) or any(small_map_axes(state, inner, resolver)):
+        # A SMALL unit-stride axis (the offload isolated it for this) stays a loop in each thread, never a thread axis.
+        # Earlier SMALL axes of ``inner`` (e.g. a small block count above a wide unit-stride axis) are left out of the
+        # collapsed grid afterwards by :func:`isolate_small_map_axes`.
+        if statically_narrower_than_warp(inner) or small_map_axes(state, inner, resolver)[-1]:
             return False
         outer_exit, inner_exit = state.exit_node(outer), state.exit_node(inner)
-        prologue = [c for c in children if c not in (inner, inner_exit, outer_exit)]
+        epilogue = [
+            c
+            for c in children
+            if c not in (inner, inner_exit, outer_exit)
+            and forwards_exit(state, c, outer, inner, inner_exit, outer_exit)
+        ]
+        prologue = [c for c in children if c not in (inner, inner_exit, outer_exit) and c not in epilogue]
         if any(not c.startswith("IN_") for c in inner.in_connectors):
             return False
         if any(OrderedSet(map(str, symbolic.symlist(rng))) & OrderedSet(outer.map.params) for rng in inner.map.range):
             return False
         if unit_stride_param(state, sdfg, outer, inner) != inner.map.params[-1]:
             return False
-        if not exits_adjacent(state, outer_exit, inner_exit, prologue):
+        if not exits_adjacent(state, outer_exit, inner_exit, prologue, epilogue):
             return False
         ends = (outer, inner, outer_exit)
         plan = sink_plan(state, sdfg, ends, prologue)
@@ -280,6 +419,10 @@ class ContiguousAxisToThreads(ppl.Pass):
         forwarded, sunk = plan
         for node in forwarded:
             rewire_forwarded(state, node, outer, inner)
+        # Process sink nodes (out_degree == 0) before forwarding nodes (out_degree == 1) so matching_in on outer_exit
+        # is still present before the forwarder is rewired.
+        for node in sorted(epilogue, key=lambda n: state.out_degree(n)):
+            rewire_forwarded_exit(state, node, inner_exit, outer_exit)
         for node in sunk:
             sink_node(state, node, ends, inner_exit)
         for node in sunk:

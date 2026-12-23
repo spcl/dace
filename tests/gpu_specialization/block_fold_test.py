@@ -11,6 +11,7 @@ import dace
 from dace.codegen import cpf
 from dace.codegen.python.prepare import require_python_tasklets
 from dace.libraries.standard import Reduce
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.dataflow.map_fusion_vertical import MapFusionVertical
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
@@ -73,7 +74,7 @@ def offloaded(program) -> dace.SDFG:
     return sdfg
 
 
-def folds(sdfg: dace.SDFG) -> list[str]:
+def folds(sdfg: ControlFlowRegion) -> list[str]:
     """The block folds: a ``Reduce`` over the lanes' partials in shared memory."""
     return [
         n.label
@@ -140,6 +141,44 @@ def test_a_fold_without_a_block_lowering_beside_a_thread_block_map_is_refused(fo
         sdfg.expand_library_nodes()
 
 
+@dace.program
+def near_sums(x: dace.float64[A, B, N], w: dace.float64[H], out: dace.float64[A, B, N]):
+    for i in range(A):
+        for j in range(B):
+            for k in range(N):
+                for r in range(H):
+                    out[i, j, k] = out[i, j, k] + w[r] * x[max(i - r, 0), j, k]
+
+
+def arms(sdfg: dace.SDFG) -> dict[bool, ControlFlowRegion]:
+    """The two versions of a kernel, by whether a block or a thread serves an owner."""
+    [versions] = [
+        block
+        for block in sdfg.all_control_flow_blocks(recursive=True)
+        if isinstance(block, ConditionalBlock) and "_by_owners" in block.label
+    ]
+    return {condition is not None: branch for condition, branch in versions.branches}
+
+
+# Reproducer: a stencil's sum over R neighbours took the block form because nothing bounds R, one block of 256 threads
+# per grid point (vector_stencil_4d on an RTX: 2061 ms, 12 ms in 1.1.10)
+@pytest.mark.parametrize("program", [near_sums, box_sums])
+def test_the_run_decides_between_a_block_and_a_thread_per_owner(program):
+    sdfg = offloaded(program)
+    found = arms(sdfg)
+    assert {block: bool(folds(branch)) for block, branch in found.items()} == {True: True, False: False}
+    [condition] = [c.as_string for c, _ in found[True].parent_graph.branches if c is not None]
+    test = dace.symbolic.pystr_to_symbolic(condition)
+
+    def by_block(**sizes: int) -> bool:
+        return bool(test.subs({s: sizes[str(s)] for s in test.free_symbols}))
+
+    few, many, short, long = 8, 4096, 2, 4096
+    assert by_block(A=few, B=few, N=few, H=long)
+    assert not by_block(A=few, B=few, N=few, H=short)
+    assert not by_block(A=many, B=many, N=many, H=long)
+
+
 @pytest.mark.parametrize("lanes", [True, False])
 def test_a_kernel_fuses_into_another_only_if_both_or_neither_split_into_lanes(lanes: bool):
     sdfg = two_kernels.to_sdfg(simplify=True)
@@ -187,6 +226,18 @@ def test_a_gathered_block_fold_adds_its_total_once_on_the_gpu():
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("terms", [3, 300])
+def test_both_versions_of_a_sum_over_neighbours_match_numpy_on_the_gpu(terms: int):
+    cupy = pytest.importorskip("cupy")
+    rng = np.random.default_rng(3)
+    x, w = rng.random((6, 5, 7)), rng.random(terms)
+    out = cupy.ones((6, 5, 7))
+    offloaded(near_sums)(x=cupy.asarray(x), w=cupy.asarray(w), out=out, A=6, B=5, N=7, H=terms)
+    rows = np.maximum(np.arange(6)[:, None] - np.arange(terms)[None, :], 0)
+    assert np.allclose(cupy.asnumpy(out), 1 + np.einsum("r,irjk->ijk", w, x[rows]))
+
+
+@pytest.mark.gpu
 def test_a_kernel_storing_its_reduced_operand_matches_numpy_on_the_gpu():
     cupy = pytest.importorskip("cupy")
     rng = np.random.default_rng(1)
@@ -227,10 +278,14 @@ if __name__ == "__main__":
     test_a_fold_without_a_block_lowering_beside_a_thread_block_map_is_refused(
         "slots[0, 0:32]", "lambda a, b: a + 2 * b"
     )
+    for sums in (near_sums, box_sums):
+        test_the_run_decides_between_a_block_and_a_thread_per_owner(sums)
     test_a_kernel_fuses_into_another_only_if_both_or_neither_split_into_lanes(True)
     test_a_kernel_fuses_into_another_only_if_both_or_neither_split_into_lanes(False)
     test_a_block_fold_into_a_two_dimensional_output_matches_numpy_on_the_gpu()
     test_a_block_fold_onto_set_values_keeps_them_on_the_gpu()
     test_a_gathered_block_fold_adds_its_total_once_on_the_gpu()
+    for terms in (3, 300):
+        test_both_versions_of_a_sum_over_neighbours_match_numpy_on_the_gpu(terms)
     test_a_kernel_storing_its_reduced_operand_matches_numpy_on_the_gpu()
     test_a_tile_program_keeps_the_per_owner_loop_instead_of_a_cpp_block_fold()

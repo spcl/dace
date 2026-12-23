@@ -245,6 +245,25 @@ def exits_early(block: cf.ControlFlowBlock) -> bool:
     )
 
 
+def is_empty_tail(region: cf.ControlFlowRegion, block: cf.ControlFlowBlock) -> bool:
+    """Whether every path from ``block`` to the exit of ``region`` consists only of empty states and
+    unconditional assignment-free edges, so an assignment entering ``block`` separates no work."""
+    seen: set[cf.ControlFlowBlock] = set()
+    stack: list[cf.ControlFlowBlock] = [block]
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        if not isinstance(cur, SDFGState) or not cur.is_empty():
+            return False
+        for edge in region.out_edges(cur):
+            if edge.data.assignments or not edge.data.is_unconditional():
+                return False
+            stack.append(edge.dst)
+    return True
+
+
 def within(block: cf.ControlFlowBlock, region: cf.ControlFlowBlock) -> bool:
     while block is not None and block is not region:
         block = block.parent_graph
@@ -318,7 +337,10 @@ class Hoister:
             sees |= before.assignments.keys()
         names = []
         for name, rhs in after.assignments.items():
-            if name in sees or analysis.names_read_by_text(str(rhs)) & changes:
+            rhs_reads = analysis.names_read_by_text(str(rhs))
+            # A self-updating recurrence step (e.g. ``j = j >> 1``) cannot leave its loop or fold
+            # onto an initializer; hoisting it only inserts a barrier between earlier states.
+            if name in sees or name in rhs_reads or rhs_reads & changes:
                 continue
             if leaving is not None and not (
                 name in self.single
@@ -352,6 +374,23 @@ class Hoister:
                 self.sites[name].append(region)
         return len(names)
 
+    def can_leave(self, region: cf.ControlFlowRegion, name: str, rhs: str) -> bool:
+        """Whether ``name = rhs`` can escape ``region`` via :meth:`leave`."""
+        if not (isinstance(region, cf.LoopRegion) or isinstance(region.parent_graph, cf.ConditionalBlock)):
+            return False
+        outer = region.parent_graph if isinstance(region.parent_graph, cf.ConditionalBlock) else region
+        parent = outer.parent_graph
+        if not parent.in_edges(outer) and parent.start_block is not outer:
+            return False
+        if not (name in self.single and not self.read_outside(name, region) and speculation_safe(rhs, region.sdfg)):
+            return False
+        reads = self.effects(region)[0] | OrderedSet(outer.used_symbols(all_symbols=True, with_contents=False))
+        if name in reads:
+            return False
+        if analysis.names_read_by_text(rhs) & self.effects(outer)[1]:
+            return False
+        return True
+
     def sift_through(self, region: cf.ControlFlowRegion, block: cf.ControlFlowBlock) -> int:
         """Moves assignments from the edge after ``block`` to the edges before it."""
         if region.out_degree(block) != 1 or not region.out_edges(block)[0].data.assignments:
@@ -363,11 +402,17 @@ class Hoister:
         # Only a state passes: a loop or conditional keeps the assignments after it (final values, recurrence steps)
         if not isinstance(block, SDFGState) or exits_early(block):
             return 0
-        after = region.out_edges(block)[0].data
+        out_edge = region.out_edges(block)[0]
+        after = out_edge.data
         reads, changes = self.effects(block)
         # Joining the edge before, a value must not read what that edge assigns
         changes = changes | OrderedSet(name for before in befores for name in before.assignments)
-        return self.land(region, block, after, self.movable(befores, after, (reads, changes), None))
+        names = self.movable(befores, after, (reads, changes), None)
+        # An assignment on a terminal edge to an empty tail separates no work; hoisting it back into
+        # the region would only split fusible states unless it can actually leave the region.
+        if names and is_empty_tail(region, out_edge.dst):
+            names = [name for name in names if self.can_leave(region, name, str(after.assignments[name]))]
+        return self.land(region, block, after, names)
 
     def leave(self, region: cf.ControlFlowRegion) -> int:
         """Moves the assignments on the edge after the first block of ``region``, a loop body or a conditional branch,
@@ -383,7 +428,8 @@ class Hoister:
         reads = self.effects(first)[0] | OrderedSet(outer.used_symbols(all_symbols=True, with_contents=False))
         names = self.movable(befores, after, (reads, self.effects(outer)[1]), region)
         if names:
-            del self.memo[outer]
+            self.memo.pop(outer, None)
+            self.memo.pop(region, None)
         return self.land(parent, outer, after, names)
 
     def sweep(self) -> int:

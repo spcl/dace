@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Codegen coverage for ``ExpandReduceCUDABlockAtomic``.
 
 The block-atomic reduce folds each thread's partial across the thread block with
@@ -20,8 +21,8 @@ def _build_block_atomic_sum_sdfg():
     """Sum a 128-vector into a length-1 output: 2 blocks x 64 threads, each block
     reduces its 64 partials and atomically adds the block sum into ``B[0]``."""
     sdfg = dace.SDFG("block_atomic_reduction")
-    sdfg.add_array("A", (128,), dace.float32)
-    sdfg.add_array("B", (1,), dace.float32)
+    sdfg.add_array("A", (128,), dace.float32, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("B", (1,), dace.float32, storage=dace.StorageType.GPU_Global)
     sdfg.add_transient("tA", (1,), dace.float32)
     state = sdfg.add_state("a")
 
@@ -89,8 +90,6 @@ def test_block_atomic_runs():
     import cupy  # GPU-only dependency; a CPU collection of this file must not need it
 
     sdfg = _build_block_atomic_sum_sdfg()
-    for name in ("A", "B"):
-        sdfg.arrays[name].storage = dace.StorageType.GPU_Global
     A = np.random.rand(128).astype(np.float32)
     arrays = {"A": cupy.asarray(A), "B": cupy.zeros(1, dtype=np.float32)}
     sdfg(**arrays)

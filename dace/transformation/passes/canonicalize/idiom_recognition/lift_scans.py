@@ -1381,6 +1381,24 @@ def residue_classes_too_narrow_for_gpu(infos: list["_Scan"]) -> bool:
     return bool(infos) and all(isinstance(i.scan_stride, int) and i.scan_stride > 1 for i in infos)
 
 
+def enclosed_by_2d_parallel_loops(loop: LoopRegion) -> bool:
+    """Whether ``loop`` sits inside at least two parallelizable enclosing loops.
+
+    On GPU, two or more parallel outer axes already form a 2D+ thread grid; neither ``BatchRowScans``
+    (1D outer maps) nor a block-collective scan can parallelize an inner ``Scan`` there, so lifting
+    lowers back to a serial ``pure`` loop with per-thread staging buffers promoted to global memory.
+    """
+    parallel_ancestors = 0
+    parent = loop.parent_graph
+    while parent is not None:
+        if isinstance(parent, LoopRegion) and loop_parallelizes(parent):
+            parallel_ancestors += 1
+            if parallel_ancestors >= 2:
+                return True
+        parent = parent.parent_graph
+    return False
+
+
 def _stride_disproven(infos: list["_Scan"], facts: symbolic.Facts) -> bool:
     """Whether ``facts`` prove some matched scan's symbolic stride below 1, where no residue-class scan runs: the
     fallback of a ``stride >= 1`` specialization (:meth:`LiftScans.specialize_scan_under_stride_guard`)."""
@@ -3183,6 +3201,10 @@ class LiftScans(ppl.Pass):
             for loop, parent, owner in selected_loop_candidates(index_loops(sdfg), self._only):
                 if loop.pinned_by:
                     # Deliberate sequential fallback from stride specialization; do not re-match.
+                    continue
+                if self.target == "gpu" and enclosed_by_2d_parallel_loops(loop):
+                    # 2D+ parallel outer loops already saturate the GPU grid; lifting an inner scan
+                    # falls back to a serial pure loop with per-thread staging buffers in global memory.
                     continue
                 infos = _match_all(loop, owner, allow_multi_slot=True)
                 if not infos and fission_blocked_scan_tasklets(loop, owner):

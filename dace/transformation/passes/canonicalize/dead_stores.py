@@ -140,8 +140,7 @@ def nested_store_covers(nested: nodes.NestedSDFG) -> bool:
             return False
         if not any(
             not edge.data.is_empty()
-            and not edge.data.dynamic
-            and edge.data.wcr is None
+            and analysis.stores_whole_subset(edge)
             and (not isinstance(edge.src, nodes.NestedSDFG) or nested_store_covers(edge.src))
             for state in child.states()
             for node in state.data_nodes()
@@ -268,7 +267,7 @@ def nested_covers_reads(leaf: MultiConnectorEdge[Memlet], desc: data.Array, read
 def nested_leaf_covers(leaf: MultiConnectorEdge[Memlet], desc: data.Array, reads: Reads | None, container: str) -> bool:
     """Whether the writer ending in ``leaf`` stores what it routes: a straight-line nest always, a looped nest only
     for the reads its stores cover under read-implied guards."""
-    if leaf.data.dynamic:
+    if not analysis.stores_whole_subset(leaf):
         return False
     if not isinstance(leaf.src, nodes.NestedSDFG):
         return True
@@ -820,10 +819,7 @@ def exact_writes(state: SDFGState, writer: nodes.Node, name: str) -> list[subset
             return None
     boxes = []
     for edge in leaves:
-        if edge.data.dynamic or edge.data.wcr is not None or not isinstance(edge.data.subset, subsets.Range):
-            return None
-        # A store through an index array (``x[idx[i]]``) takes all of ``x`` with volume 1: it only bounds the store
-        if edge.data.volume != edge.data.subset.num_elements():
+        if not isinstance(edge.data.subset, subsets.Range) or not analysis.stores_whole_subset(edge):
             return None
         ranges = []
         used: list[str] = []
