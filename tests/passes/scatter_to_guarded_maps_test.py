@@ -16,7 +16,7 @@ import pytest
 import dace
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
 from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -727,7 +727,13 @@ def test_no_conflict_guard_survives_full_canonicalize(kernel):
     (condition, fallback), (otherwise, parallel) = dispatch.branches
     assert "scatter_guard_count_ip > 0" in condition.as_string and otherwise is None, condition.as_string
     arms = [
-        [n for st in arm.all_states() for n in st.nodes() if isinstance(n, nodes.MapEntry)]
+        [
+            n
+            for st in arm.all_control_flow_blocks()
+            if isinstance(st, SDFGState)
+            for n in st.nodes()
+            if isinstance(n, nodes.MapEntry)
+        ]
         for arm in (parallel, fallback)
     ]
     assert arms[0] and not arms[1], "the scatter is a map only where the check found no conflict"

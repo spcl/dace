@@ -91,3 +91,7 @@ DaCe is an open-source project. We are happy to accept Pull Requests with your c
 License
 -------
 DaCe is published under the New BSD license, see [LICENSE](LICENSE).
+
+DaCe extended (this branch and the PyPI package `dace-extended`) as a whole is distributed under the GNU General Public
+License, version 3 or later, see [LICENSE.GPL-3.0](LICENSE.GPL-3.0). The code it takes from DaCe keeps its New BSD
+license and copyright notice.

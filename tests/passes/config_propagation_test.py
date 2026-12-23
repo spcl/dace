@@ -238,6 +238,33 @@ def test_check_variants_accepts_what_apply_pass_builds(tmp_path):
     assert os.listdir(tmp_path) == []
 
 
+# Reproducer (never remove): the dispatcher dropped the facts of its program, so inlining a variant that needs one failed
+# validation ("assumes 0 < nlev, which is not provable for the mapped values", ICON velocity tendencies).
+def test_the_dispatcher_keeps_the_facts_of_its_program(tmp_path):
+    size = dace.symbol("size", dtype=dace.int64, positive=True)
+    halo = dace.symbol("halo", dtype=dace.int64, nonnegative=True)
+
+    @dace.program
+    def configured(a: dace.float64[size], b: dace.float64[size], mode: dace.int64):
+        for i in dace.map[halo:size]:
+            b[i] = a[i] + mode
+
+    sdfg = configured.to_sdfg()
+    relation = dace.symbolic.predicate_relation(dace.symbolic.Predicate.POSITIVE, size - halo)
+    sdfg.add_symbol_relation(relation)
+    inferred = dace.symbolic.Relation(dace.symbolic.RelationKind.LE, 2, size)
+    sdfg.symbol_repo.add_relation(inferred, source=dace.symbolic.PremiseSource.INFERRED)
+    sdfg.add_premise("a", dace.PremiseKind.NONNEGATIVE)
+
+    root = ConfigPropagation({"mode": [1]}, str(tmp_path)).apply_pass(sdfg, {})
+
+    assert root.symbol_repo.params.predicates == sdfg.symbol_repo.params.predicates
+    assert relation in root.symbol_repo.params.relations
+    assert root.symbol_repo.params.source(inferred) is dace.symbolic.PremiseSource.INFERRED
+    assert root.premises("a")
+    assert {name: root.premises(name) for name in root.arrays} == {name: sdfg.premises(name) for name in root.arrays}
+
+
 if __name__ == "__main__":
     for test in (
         test_variants_and_dispatcher,
@@ -248,6 +275,7 @@ if __name__ == "__main__":
         test_the_dispatcher_keeps_the_argument_order_constants_and_codegen_flags_of_its_program,
         test_check_specializable_refuses_without_changing_the_sdfg,
         test_check_variants_accepts_what_apply_pass_builds,
+        test_the_dispatcher_keeps_the_facts_of_its_program,
     ):
         test(pathlib.Path(tempfile.mkdtemp()))
     test_written_configuration_is_refused()
