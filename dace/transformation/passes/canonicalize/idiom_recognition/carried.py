@@ -54,6 +54,7 @@ from dace.transformation.passes.analysis.recurrence import (
     tasklet_symbolic_output,
 )
 from dace.transformation.passes.canonicalize.forward_to_element import assigned_value
+from dace.transformation.passes.canonicalize.guard_values import scalar_loads
 from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import (
     ArgReductionLift,
 )
@@ -600,13 +601,13 @@ def conditional_match(loop: LoopRegion, sdfg: SDFG) -> MaskedMatch | None:
 def guarded_state(
     loop: LoopRegion,
 ) -> tuple[ConditionalBlock, properties.CodeBlock, ControlFlowRegion, SDFGState] | None:
-    """The loop body's one conditional block (beside empty states), its one guarded branch with no else content,
-    and that branch's one non-empty state."""
+    """The loop body's one conditional block (beside empty states and states that only load scalars), its one guarded
+    branch with no else content, and that branch's one non-empty state."""
     cond_blocks = []
     for b in loop.nodes():
         if isinstance(b, ConditionalBlock):
             cond_blocks.append(b)
-        elif not isinstance(b, SDFGState) or len(b.nodes()) != 0:
+        elif not isinstance(b, SDFGState) or (b.number_of_nodes() and scalar_loads(b, loop.sdfg) is None):
             return None
     if len(cond_blocks) != 1:
         return None
