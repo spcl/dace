@@ -520,7 +520,7 @@ def binders(sdfg: dace.SDFG, name: str) -> list[str]:
     """The maps, loops, interstate edges and C++ declarations in ``sdfg`` that bind ``name``."""
     declared = re.compile(rf"\b(?:int|long|int64_t|size_t|auto)\s+(?:{name}\b|[^;]*,\s*{name}\s*=(?!=))")
     found = []
-    for node, _ in sdfg.all_nodes_recursive():
+    for node, parent in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapEntry) and name in node.map.params:
             found.append(f"map {node.label}")
         elif isinstance(node, nodes.Tasklet) and declared.search(node.code.as_string):
