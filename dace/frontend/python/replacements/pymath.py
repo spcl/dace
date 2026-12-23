@@ -130,7 +130,8 @@ def _ndarray_conj(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str) ->
 
 @oprepo.replaces("abs")
 def _abs(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, input: str | Number | symbolic.symbol):
-    return simple_call(pv, sdfg, state, input, "abs")
+    magnitude_types = {dtypes.complex64: dtypes.float32, dtypes.complex128: dtypes.float64}
+    return simple_call(pv, sdfg, state, input, "abs", lambda dtype: magnitude_types.get(dtype, dtype))
 
 
 @oprepo.replaces("round")

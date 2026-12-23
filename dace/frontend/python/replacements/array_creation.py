@@ -240,6 +240,49 @@ def _numpy_identity(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, n, dtype=d
     return eye(pv, sdfg, state, n, dtype=dtype)
 
 
+def index_grid(starts: Sequence[int], stops: Sequence[int], steps: Sequence[int]) -> np.ndarray:
+    """
+    The same as ``numpy.mgrid[start:stop:step, ...]``, which programs in the next-generation frontend call instead.
+
+    :param starts: The first index in each dimension.
+    :param stops: The end of the indices in each dimension.
+    :param steps: The distance between the indices in each dimension.
+    """
+    return np.mgrid[tuple(slice(*bounds) for bounds in zip(starts, stops, steps))]
+
+
+@oprepo.replaces("dace.frontend.python.replacements.array_creation.index_grid")
+def _index_grid(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, starts, stops, steps, dtype=dtypes.int64):
+    values = [*starts, *stops, *steps]
+    if not all(isinstance(value, Integral) or symbolic.issymbolic(value) for value in values):
+        raise NotImplementedError("Index grids with bounds that are not integers are not supported")
+    shape = []
+    for start, stop, step in zip(starts, stops, steps):
+        extent = symbolic.pystr_to_symbolic(stop) - symbolic.pystr_to_symbolic(start)
+        shape.append(extent if step == 1 else symbolic.pystr_to_symbolic(f"int_ceil({extent}, {step})"))
+    grid, _ = sdfg.add_transient(pv.get_target_name(), [len(shape), *shape], dtype, find_new_name=True)
+    parameters = [f"__i{i}" for i in range(len(shape))]
+    outputs = {f"__out{i}": Memlet(f"{grid}[{', '.join([str(i), *parameters])}]") for i in range(len(shape))}
+    state.add_mapped_tasklet(
+        "index_grid",
+        {parameter: f"0:{symbolic.symstr(size)}" for parameter, size in zip(parameters, shape)},
+        {},
+        "\n".join(
+            f"__out{i} = ({symbolic.symstr(starts[i])}) + {parameter} * ({symbolic.symstr(steps[i])})"
+            for i, parameter in enumerate(parameters)
+        ),
+        outputs,
+        external_edges=True,
+    )
+    return grid
+
+
+@oprepo.replaces("numpy.indices")
+def _indices(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, dimensions, dtype=dtypes.int64):
+    zeros, ones = [0] * len(dimensions), [1] * len(dimensions)
+    return _index_grid(pv, sdfg, state, zeros, dimensions, ones, dtype)
+
+
 @oprepo.replaces("numpy.arange")
 @oprepo.replaces("dace.arange")
 def _arange(
@@ -380,8 +423,13 @@ def _linspace(
 
     # Start and stop are broadcast together, then, a new dimension is added to axis (taken from ``ndim + 1``),
     # along which the numbers are filled.
-    start_shape = sdfg.arrays[start].shape if (isinstance(start, str) and start in sdfg.arrays) else []
-    stop_shape = sdfg.arrays[stop].shape if (isinstance(stop, str) and stop in sdfg.arrays) else []
+    # Scalars do not add a dimension to the result, although their descriptor has the shape (1,).
+    start_shape, stop_shape = (
+        sdfg.arrays[bound].shape
+        if isinstance(bound, str) and bound in sdfg.arrays and not isinstance(sdfg.arrays[bound], data.Scalar)
+        else []
+        for bound in (start, stop)
+    )
 
     shape, ranges, outind, ind1, ind2 = broadcast_together(start_shape, stop_shape)
     shape_with_axis = _add_axis_to_shape(shape, axis, num)
@@ -421,21 +469,26 @@ def _linspace(
     # Fill in input memlets as necessary
     inputs = {}
     if isinstance(start, str) and start in sdfg.arrays:
-        index = f"[{ind1}]" if ind1 else ""
+        index = f"[{ind1}]" if ind1 else "[0]"
         inputs["__start"] = Memlet(f"{start}{index}")
         startcode = "__start"
     else:
         startcode = symbolic.symstr(start)
 
     if isinstance(stop, str) and stop in sdfg.arrays:
-        index = f"[{ind2}]" if ind2 else ""
+        index = f"[{ind2}]" if ind2 else "[0]"
         inputs["__stop"] = Memlet(f"{stop}{index}")
         stopcode = "__stop"
     else:
         stopcode = symbolic.symstr(stop)
 
     # Create tasklet code based on inputs
-    code = f"__out = {startcode} + __sind * decltype(__out)({stopcode} - {startcode}) / decltype(__out)({symbolic.symstr(num)})"
+    if dtype in dtypes.INTEGER_TYPES:  # NumPy rounds the exact values down
+        step = f"dace.float64({stopcode} - {startcode}) / dace.float64({symbolic.symstr(num)})"
+        code = f"__out = floor({startcode} + __sind * {step})"
+    else:
+        step = f"decltype(__out)({stopcode} - {startcode}) / decltype(__out)({symbolic.symstr(num)})"
+        code = f"__out = {startcode} + __sind * {step}"
 
     state.add_mapped_tasklet(
         name="linspace",

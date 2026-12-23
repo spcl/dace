@@ -6,6 +6,7 @@ Contains replacements for N-dimensional array transformations.
 import dace  # noqa
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python.common import InvalidArgumentValues, InvalidProgram, StringLiteral
+from dace.frontend.python.replacements.array_creation_dace import promote_size_scalars_in_shape
 from dace.frontend.python.replacements.utils import ProgramVisitor, UfuncInput, UfuncOutput
 import dace.frontend.python.memlet_parser as mem_parser
 from dace import data, dtypes, subsets, symbolic
@@ -365,6 +366,7 @@ def reshape(
     # New shape and strides as symbolic expressions
     if not isinstance(newshape, (list, tuple)):
         newshape = [newshape]
+    newshape = promote_size_scalars_in_shape(pv, sdfg, newshape)
     newshape = [symbolic.pystr_to_symbolic(s) for s in newshape]
     known_size, total_size = data._prod(s for s in newshape if s != -1), data._prod(desc.shape)
     if -1 in newshape:
@@ -1069,3 +1071,75 @@ def _vsplit(
     indices_or_sections: symbolic.SymbolicType | list[symbolic.SymbolicType] | str,
 ):
     return _split_core(visitor, sdfg, state, ary, indices_or_sections, axis=0, allow_uneven=False)
+
+
+def _keep_triangle(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, m: str, condition: str) -> str:
+    """
+    Copies the elements of matrices that fulfill a condition, and sets all others to zero.
+
+    :param m: The array, whose last two dimensions contain the matrices.
+    :param condition: The condition, in terms of the indices ``__row`` and ``__column``.
+    """
+    descriptor = sdfg.arrays[m]
+    if len(descriptor.shape) < 2:
+        raise NotImplementedError("Triangles of arrays with less than two dimensions are not supported")
+    indices = [f"__i{i}" for i in range(len(descriptor.shape) - 2)] + ["__row", "__column"]
+    result, _ = sdfg.add_transient(
+        pv.get_target_name(), descriptor.shape, descriptor.dtype, storage=descriptor.storage, find_new_name=True
+    )
+    element = ", ".join(indices)
+    state.add_mapped_tasklet(
+        "triangle",
+        {index: f"0:{symbolic.symstr(size)}" for index, size in zip(indices, descriptor.shape)},
+        {"__in": Memlet(f"{m}[{element}]")},
+        f"__out = __in if {condition} else 0",
+        {"__out": Memlet(f"{result}[{element}]")},
+        external_edges=True,
+    )
+    return result
+
+
+@oprepo.replaces("numpy.triu")
+def _triu(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, m: str, k=0) -> str:
+    return _keep_triangle(pv, sdfg, state, m, f"__column >= __row + ({k})")
+
+
+@oprepo.replaces("numpy.tril")
+def _tril(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, m: str, k=0) -> str:
+    return _keep_triangle(pv, sdfg, state, m, f"__column <= __row + ({k})")
+
+
+@oprepo.replaces("numpy.repeat")
+@oprepo.replaces_method("Array", "repeat")
+@oprepo.replaces_method("View", "repeat")
+def _repeat(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, repeats, axis=None) -> str:
+    """Repeats each element ``repeats`` times along an axis, or in the flattened array."""
+    if not isinstance(repeats, Integral) and not symbolic.issymbolic(repeats):
+        raise NotImplementedError("numpy.repeat requires the same number of repetitions for all elements")
+    descriptor = sdfg.arrays[a]
+    shape = descriptor.shape
+    indices = [symbolic.symbol(f"__i{i}") for i in range(len(shape))]
+    copy_index = symbolic.symbol("__copy")
+    if axis is None:
+        position = indices[0]
+        for index, size in zip(indices[1:], shape[1:]):
+            position = position * size + index
+        result_shape, element = [data._prod(shape) * repeats], [position * repeats + copy_index]
+    else:
+        axis = axis + len(shape) if axis < 0 else axis
+        result_shape, element = list(shape), list(indices)
+        result_shape[axis] = shape[axis] * repeats
+        element[axis] = indices[axis] * repeats + copy_index
+    result, _ = sdfg.add_transient(
+        pv.get_target_name(), result_shape, descriptor.dtype, storage=descriptor.storage, find_new_name=True
+    )
+    ranges = {str(index): f"0:{symbolic.symstr(size)}" for index, size in zip(indices, shape)}
+    state.add_mapped_tasklet(
+        "repeat",
+        {**ranges, str(copy_index): f"0:{symbolic.symstr(repeats)}"},
+        {"__in": Memlet(data=a, subset=subsets.Range([(index, index, 1) for index in indices]))},
+        "__out = __in",
+        {"__out": Memlet(data=result, subset=subsets.Range([(index, index, 1) for index in element]))},
+        external_edges=True,
+    )
+    return result

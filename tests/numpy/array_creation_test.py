@@ -304,6 +304,16 @@ def test_linspace_6():
     return np.linspace(-5, 5.5, dtype=np.float32)
 
 
+@compare_numpy_output()
+def test_linspace_scalar_arguments(a: dace.float64, b: dace.float64):
+    return np.linspace(a, b, 7)
+
+
+@compare_numpy_output()
+def test_linspace_integers():
+    return np.linspace(0, 10, 7, dtype=np.int64)
+
+
 @dace.program
 def program_strides_0():
     A = dace.ndarray((2, 2), dtype=dace.int32, strides=(2, 1))
@@ -429,6 +439,8 @@ if __name__ == "__main__":
     test_linspace_4()
     test_linspace_5()
     test_linspace_6()
+    test_linspace_scalar_arguments()
+    test_linspace_integers()
     test_strides_0()
     test_strides_1()
     test_strides_2()

@@ -1853,7 +1853,7 @@ def implement_ufunc_reduce(
         # then the first element of the reduction is used. However, it seems
         # that when 'initial' is None and the ufunc has 'identity', then
         # ufunc.identity is the default.
-        initial = kwargs["initial"] or initial
+        initial = initial if kwargs["initial"] is None else kwargs["initial"]
         if initial is None:
             if isinstance(inputs[0], str) and inputs[0] in sdfg.arrays.keys():
                 inpdata = sdfg.arrays[inputs[0]]

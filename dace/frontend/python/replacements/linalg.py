@@ -338,3 +338,32 @@ def _einsum(
         alpha=alpha,
         beta=beta,
     )
+
+
+@oprepo.replaces("numpy.outer")
+def _outer(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, b: str):
+    """The product of each element of ``a`` with each element of ``b``. Their elements are used in C order."""
+    maps, indices, positions = {}, [], []
+    for prefix, name in (("__i", a), ("__j", b)):
+        shape = sdfg.arrays[name].shape
+        names = [f"{prefix}{dimension}" for dimension in range(len(shape))]
+        maps.update({index: f"0:{symbolic.symstr(size)}" for index, size in zip(names, shape)})
+        indices.append(", ".join(names))
+        position = names[0]
+        for index, size in zip(names[1:], shape[1:]):
+            position = f"({position}) * ({symbolic.symstr(size)}) + {index}"
+        positions.append(position)
+
+    first, second = sdfg.arrays[a], sdfg.arrays[b]
+    result_type = dtypes.result_type_of(first.dtype, second.dtype)
+    result_shape = [data._prod(first.shape), data._prod(second.shape)]
+    result, _ = sdfg.add_transient(visitor.get_target_name(), result_shape, result_type, find_new_name=True)
+    state.add_mapped_tasklet(
+        "outer",
+        maps,
+        {"__a": Memlet(f"{a}[{indices[0]}]"), "__b": Memlet(f"{b}[{indices[1]}]")},
+        "__out = __a * __b",
+        {"__out": Memlet(f"{result}[{positions[0]}, {positions[1]}]")},
+        external_edges=True,
+    )
+    return result

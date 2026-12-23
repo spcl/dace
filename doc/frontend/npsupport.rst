@@ -9,10 +9,12 @@ NumPy Support
 The Data-Centric Python-Frontend currently supports a limited subset of NumPy:
 
 - Python unary and binary operations among NumPy arrays, constants, and symbols. Binary operations mainly work between arrays that have the same shape. Operations between arrays of size 1 and arrays of any size are also supported.
-- Array creation routines ``ndarray``, ``eye``
-- Array manipulation routines ``transpose``, ``broadcast_to``
+- Array creation routines ``ndarray``, ``eye``, ``linspace``, ``indices``, and ``mgrid[0:n, 0:m]`` with integer bounds
+- Array manipulation routines ``transpose``, ``broadcast_to``, ``reshape``, ``repeat``, ``triu``, ``tril``. Assigning to the
+  ``shape`` attribute of an array is possible if no other name refers to the array.
 - Math routines ``eye``, ``exp``, ``sin``, ``cos``, ``sqrt``, ``log``, ``conj``, ``real``, ``imag`` (only the input positional argument supported)
-- Reduction routines ``sum``, ``mean``, ``amax``, ``amin``, ``argmax``, ``argmin`` (input positional and ``axis`` keyword arguments supported)
+- Products ``outer``, ``dot``, ``matmul``, ``einsum``
+- Reduction routines ``sum``, ``mean``, ``var``, ``std``, ``amax``, ``amin``, ``any``, ``all`` (input positional, ``axis``, and ``keepdims`` keyword arguments supported), ``argmax``, ``argmin`` (input positional and ``axis`` keyword arguments supported)
 - Type conversion routines, e.g., ``int32``, ``complex64``, etc.
 - All built-in universal functions (ufunc):
 

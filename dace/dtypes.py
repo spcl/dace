@@ -571,7 +571,7 @@ def result_type_of(lhs, *rhs):
     according to C semantics.
     """
     if len(rhs) == 0:
-        rhs = None
+        rhs = (lhs,)
     elif len(rhs) > 1:
         result = lhs
         for r in rhs:
@@ -1203,6 +1203,12 @@ class callback(typeclass):
             outputs = [convert(a, symbols) for convert, a in zip(ret_converters, arguments[first_output:])]
             result = pyfunc(*inputs)
             for output, value in zip(outputs, [result] if len(outputs) == 1 else result):
+                if isinstance(output, numpy.ndarray) and output.size != numpy.size(value):
+                    # NumPy would repeat values if the shape permits it
+                    raise ValueError(
+                        f"A Python callback returned a value of shape {numpy.shape(value)}, but the program stores it "
+                        f"in an array of shape {output.shape}. Assign the result to a new variable instead."
+                    )
                 output[:] = value
                 if refs is not None:
                     refs.append(value)
