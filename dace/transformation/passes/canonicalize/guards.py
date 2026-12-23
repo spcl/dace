@@ -630,8 +630,9 @@ def convert_same_element_chain(sdfg: SDFG, block: ConditionalBlock) -> int:
     for index, (cond, state) in enumerate(arms):
         store, edge = stores[index]
         select = selects[store.data]
+        memo: dict[int, Any] = {}  # one for the arm: the entry and exit of a map share their map object
         copies: dict[nodes.Node, nodes.Node] = {
-            node: copy.deepcopy(node) for node in state.nodes() if node is not store
+            node: copy.deepcopy(node, memo) for node in state.nodes() if node is not store
         }
         for node in copies.values():
             merged.add_node(node)

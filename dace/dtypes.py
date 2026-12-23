@@ -11,7 +11,7 @@ import re
 import types
 from collections import OrderedDict
 from dataclasses import dataclass
-from enum import Enum, auto
+from enum import Enum, auto, nonmember
 from functools import lru_cache, wraps
 from typing import TYPE_CHECKING, Any, Union
 
@@ -38,6 +38,7 @@ class StorageType(ExtensibleAttributeEnum):
 
     Default = auto()  #: Scope-default storage location
 
+    @nonmember  # the metaclass makes it a member
     @dataclass(frozen=True)
     class Register:
         """
@@ -56,6 +57,7 @@ class StorageType(ExtensibleAttributeEnum):
     CPU_ThreadLocal = auto()  #: Thread-local host memory
     GPU_Global = auto()  #: GPU global memory
 
+    @nonmember  # the metaclass makes it a member
     @dataclass(frozen=True)
     class GPU_Shared:
         """

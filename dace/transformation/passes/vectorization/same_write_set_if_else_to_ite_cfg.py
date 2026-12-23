@@ -730,6 +730,19 @@ class SameWriteSetIfElseToITECFG(ppl.Pass):
             and n.data in rename
             and any(not ie.data.is_empty() for ie in dst.in_edges(n))
         ]
+        # Capture original source/destination subsets before renaming access nodes, so redirecting one endpoint of a
+        # direct AccessNode -> AccessNode copy (such as a self-copy ``a[N-1, j] -> a[0, j]``) preserves the other
+        # endpoint's subset instead of overwriting it with ``[0]``.
+        orig_endpoints = {
+            e: (
+                copy.deepcopy(e.data.get_src_subset(e, dst)),
+                copy.deepcopy(e.data.get_dst_subset(e, dst)),
+            )
+            for e in dst.edges()
+            if not e.data.is_empty()
+            and isinstance(e.src, dace.nodes.AccessNode)
+            and isinstance(e.dst, dace.nodes.AccessNode)
+        }
         for new in node_map.values():
             if not isinstance(new, dace.nodes.AccessNode):
                 continue
@@ -745,7 +758,26 @@ class SameWriteSetIfElseToITECFG(ppl.Pass):
                 new.data = rename[base_name]
                 redirected_nodes.add(new)
         for e in dst.edges():
-            if (e.src in redirected_nodes or e.dst in redirected_nodes) and e.data.data in rename:
+            src_redir = e.src in redirected_nodes
+            dst_redir = e.dst in redirected_nodes
+            if not (src_redir or dst_redir):
+                continue
+            if e in orig_endpoints:
+                src_sub, dst_sub = orig_endpoints[e]
+                scalar_sub = dace.subsets.Range([(0, 0, 1)])
+                if src_redir and dst_redir:
+                    e.data.data = e.dst.data
+                    e.data.subset = scalar_sub
+                    e.data.other_subset = copy.deepcopy(scalar_sub)
+                elif dst_redir:
+                    e.data.data = e.dst.data
+                    e.data.subset = scalar_sub
+                    e.data.other_subset = src_sub
+                else:
+                    e.data.data = e.src.data
+                    e.data.subset = scalar_sub
+                    e.data.other_subset = dst_sub
+            elif e.data.data in rename:
                 e.data.data = rename[e.data.data]
                 e.data.subset = dace.subsets.Range([(0, 0, 1)])
         # Pass 2: per-clone-unique renames for INTERNAL transient writes (no multi-state

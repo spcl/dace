@@ -554,7 +554,7 @@ def exact_accesses(
             return None
         assigned = {name for edge in ns.sdfg.all_interstate_edges() for name in edge.data.assignments}
         bindings = nested_bindings(state, ns)
-        accessed: list[tuple[subsets.Subset | None, str | None, SDFGState | None, bool]] = []
+        accessed: list[tuple[subsets.Subset | None, str | None, SDFGState | None, bool, sp.Basic | None]] = []
         for block in ns.sdfg.all_control_flow_blocks():
             if isinstance(block, SDFGState):
                 for dn in block.data_nodes():
@@ -563,10 +563,17 @@ def exact_accesses(
                     for ne in block.in_edges(dn) if write else block.out_edges(dn):
                         if ne.data.is_empty():
                             continue
-                        if isinstance(ne.src if write else ne.dst, nodes.NestedSDFG):
-                            return None
+                        peer = ne.src if write else ne.dst
+                        if isinstance(peer, (nodes.NestedSDFG, nodes.MapExit if write else nodes.MapEntry)):
+                            nested_found = exact_accesses(block, ne, symbols)
+                            if nested_found is not None:
+                                for acc in nested_found:
+                                    accessed.append((acc.memlet.subset, acc.memlet.wcr, block, acc.update, acc.guard))
+                                continue
+                            if isinstance(peer, nodes.NestedSDFG):
+                                return None
                         subset = ne.data.get_dst_subset(ne, block) if write else ne.data.get_src_subset(ne, block)
-                        tasklet = ne.src if write else ne.dst
+                        tasklet = peer
                         # The element the tasklet updates is both read and written by it
                         peers = (
                             (block.in_edges(tasklet) if write else block.out_edges(tasklet))
@@ -580,17 +587,19 @@ def exact_accesses(
                             == subset
                             for pe in peers
                         )
-                        accessed.append((subset, ne.data.wcr, block, update))
+                        accessed.append((subset, ne.data.wcr, block, update, None))
             elif not write and isinstance(block, (LoopRegion, ConditionalBlock)):
-                accessed += [(m.subset, None, None, False) for m in block.get_meta_read_memlets() if m.data == conn]
+                accessed += [
+                    (m.subset, None, None, False, None) for m in block.get_meta_read_memlets() if m.data == conn
+                ]
         if not write:
             accessed += [
-                (m.subset, None, None, False)
+                (m.subset, None, None, False, None)
                 for edge in ns.sdfg.all_interstate_edges()
                 for m in edge.data.get_read_memlets(ns.sdfg.arrays)
                 if m.data == conn
             ]
-        for subset, wcr, block, update in accessed:
+        for subset, wcr, block, update, inner_guard in accessed:
             if subset is None:
                 return None
             ranges = [tuple(resolved(sp.sympify(x), bindings, assigned) for x in dim) for dim in subset.ndrange()]
@@ -599,6 +608,14 @@ def exact_accesses(
             outer = _through_symbol_mapping(subsets.Range(ranges), ns)
             scope_params = {p for scope_entry in chain for p in scope_entry.map.params}
             guard = None if block is None else access_guard(block, ns, bindings, assigned, scope_params)
+            if inner_guard is not None:
+                r = resolved(sp.sympify(inner_guard), bindings, assigned)
+                if r is not None:
+                    r = r.xreplace({sp.Symbol(k): sp.sympify(v) for k, v in ns.symbol_mapping.items()})
+                    bases = {str(a.args[0]) for a in r.atoms(symbolic.Subscript)}
+                    names = {str(x) for x in r.free_symbols} - bases
+                    if not names & scope_params and not names & set(ns.sdfg.arrays):
+                        guard = r if guard is None else symbolic.pystr_to_symbolic(f"({guard}) and ({r})")
             # Propagation gives up on a clamped index, slowly: the hull bounds it directly
             clamped = any(sp.sympify(b).has(sp.Min, sp.Max) for dim in outer.ndrange() for b in dim[:2])
             # No volume for a clamped box: its count builds extrema slowly and no caller reads it

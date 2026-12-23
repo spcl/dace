@@ -1782,7 +1782,7 @@ def heavy(loop: LoopRegion) -> bool:
     )
 
 
-def zero_weighted(loop: LoopRegion, unread_after: bool = True) -> Weight | None:
+def zero_weighted(loop: LoopRegion) -> Weight | None:
     """Weight whose zero makes every iteration a no-op, else ``None``."""
     sdfg = loop.sdfg
     var = loop.loop_variable
@@ -1792,7 +1792,7 @@ def zero_weighted(loop: LoopRegion, unread_after: bool = True) -> Weight | None:
         return None
     # Skipped iterations no longer bind the symbols the body assigns, nor leave the loop variable at its exit value
     symbols = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments} | {var}
-    if unread_after and loop_analysis.read_outside(sdfg, loop, symbols, set()):
+    if loop_analysis.read_outside(sdfg, loop, symbols, set()):
         return None
     for weight in weight_candidates(loop):
         if ZeroTailProof(loop, weight).holds():
@@ -1843,36 +1843,6 @@ def cut_loop(loop: LoopRegion, weight: Weight, provenance: str) -> None:
     )
 
 
-def zero_tail_check(sdfg: SDFG, before: LoopRegion, array: str, rows: str, extent: str) -> str:
-    """Insert a parallel count of zero-then-nonzero tail positions before ``before``; return its symbol."""
-    count = sdfg.find_new_symbol(f"{array}_tail_breaks")
-    sdfg.add_symbol(count, dtypes.int64)
-    total = sdfg.add_array(f"{count}_total", [1], dtypes.int64, transient=True, find_new_name=True)[0]
-    region = before.parent_graph
-    scan = region.add_state_before(
-        before, f"{count}_check", is_start_block=region.start_block is before, assignments={count: f"{total}[0]"}
-    )
-    zero = region.add_state_before(scan, f"{count}_zero", is_start_block=region.start_block is scan)
-    init = zero.add_tasklet(f"{count}_zero", {}, {"__out": None}, "__out = 0")
-    zero.add_edge(init, "__out", zero.add_write(total), None, Memlet(f"{total}[0]"))
-    index = f"{count}_c"
-    entry, exit_ = scan.add_map(f"{count}_scan", {index: f"0:({extent}) - 1"})
-    entry.specialization_hint = (
-        f"runtime check: one pass over {array}[{rows}0:{extent}] (O(n)) counts the positions where a zero is followed "
-        f"by a nonzero into {count}; the loops after it branch on {count}"
-    )
-    step = scan.add_tasklet(
-        f"{count}_step", {"__lo": None, "__hi": None}, {"__out": None}, "__out = 1 if (__lo == 0 and __hi != 0) else 0"
-    )
-    source = scan.add_read(array)
-    scan.add_memlet_path(source, entry, step, dst_conn="__lo", memlet=Memlet(f"{array}[{rows}{index}]"))
-    scan.add_memlet_path(source, entry, step, dst_conn="__hi", memlet=Memlet(f"{array}[{rows}{index} + 1]"))
-    scan.add_memlet_path(
-        step, exit_, scan.add_write(total), src_conn="__out", memlet=with_wcr(Memlet(f"{total}[0]"), "+")
-    )
-    return count
-
-
 def tail_case(loop: LoopRegion) -> Weight | None:
     """Weight whose declared zero tail cuts ``loop``, else ``None``."""
     owner: SDFG | None = loop.sdfg
@@ -1888,41 +1858,6 @@ def tail_case(loop: LoopRegion) -> Weight | None:
     return weight
 
 
-def weight_case(loop: LoopRegion, context: ContractContext) -> Weight | None:
-    return context.case(loop, lambda: tail_case(loop))
-
-
-@explicit_cf_compatible
-def tail_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact] | None:
-    """``[]`` for a declared zero-tail cut, else ``None``."""
-    return [] if weight_case(loop, context) is not None else None
-
-
-@explicit_cf_compatible
-def tail_check(loop: LoopRegion, context: ContractContext) -> str | None:
-    """Hoisted zero-tail count condition, or ``None`` when no declared tail cuts ``loop``."""
-    weight = weight_case(loop, context)
-    if weight is None:
-        return None
-    sdfg = loop.sdfg
-    rows = "".join(f"{symbolic.symstr(r)}, " for r in weight.rows)
-    extent = symbolic.symstr(sdfg.arrays[weight.array].shape[-1])
-    names = symbolic.free_symbol_names([*weight.rows, sdfg.arrays[weight.array].shape[-1]])
-    host = pointer_check_host(loop, weight.array, names)
-    return f"{zero_tail_check(sdfg, host, weight.array, rows, extent)} == 0"
-
-
-@explicit_cf_compatible
-def tail_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
-    """Cut the true-branch clone at the first zero of its weight; return whether it cut."""
-    del context
-    found = zero_weighted(par_loop, unread_after=False)
-    if found is None:
-        raise ValueError(f"{par_loop.label}: the copy lost its zero weight")
-    cut_loop(par_loop, found, "declared, checked on entry")
-    return True
-
-
 def tail_declared(loop: LoopRegion) -> bool:
     """Cut ``loop`` in place on its declared zero tail, without a check; return whether it cut."""
     weight = tail_case(loop)
@@ -1930,18 +1865,6 @@ def tail_declared(loop: LoopRegion) -> bool:
         return False
     cut_loop(loop, weight, "declared")
     return True
-
-
-#: Loops whose iterations add a multiple of a weight ending in zeros stop at the first zero, found by binary search.
-#: A declared tail is trusted and cuts in place; the hoisted tail-count check versions the rest.
-ZERO_TAIL_ROW = Contract(
-    name="zero_tail",
-    fact=FactKind.ZERO_TAIL,
-    hypothesis=tail_hypothesis,
-    check=tail_check,
-    rewrite=tail_rewrite,
-    declared=tail_declared,
-)
 
 
 #: What a lifted row loop is, for a CPF reader: the premise and where it comes from.
@@ -3212,6 +3135,11 @@ def separation(loop: LoopRegion, name: str, resolver: SymbolResolver) -> str | N
     inner = {n for n, unused, unused2 in bounds}
     assigned = {n for e in loop.all_interstate_edges() for n in e.data.assignments}
     facts = resolver.facts_at(loop)
+    last = sympy.sympify(loop.sdfg.arrays[name].shape[0]) - 1
+
+    def whole(box: tuple[Any, Any]) -> bool:
+        """Whether ``box`` covers the container, which leaves no element apart from it: a check could never hold."""
+        return symbolic.provably_nonnegative(-box[0], facts) and symbolic.provably_nonnegative(box[1] - last, facts)
 
     def hull(subset: subsets.Subset) -> tuple[Any, Any] | None:
         box = loop_to_map.swept_hull(subset, bounds, facts) if subset.dims() == 1 else None
@@ -3233,7 +3161,7 @@ def separation(loop: LoopRegion, name: str, resolver: SymbolResolver) -> str | N
         read = hull(load)
         for store in stores:
             written = hull(store)
-            if read is None or written is None or overlap_forced(read, written, facts):
+            if read is None or written is None or whole(read) or overlap_forced(read, written, facts):
                 return None
             clauses.append(
                 f"(({symbolic.symstr(written[1])}) < ({symbolic.symstr(read[0])}) or "
@@ -3396,9 +3324,15 @@ class VersionUnderSegmentPremises(PremisePass):
 
 @properties.make_properties
 class VersionUnderTailPremises(PremisePass):
-    """Cut loops at the first zero of a zero-tail weight, on the hoisted tail count."""
+    """Stop each loop whose iterations add a multiple of a weight at the first zero of that weight, found by binary
+    search, when the weight is declared to end in zeros."""
 
-    contract = ZERO_TAIL_ROW
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """:returns: how many loops were cut, or ``None`` if none were."""
+        cut = len(lift_declared(sdfg, tail_declared))
+        if cut:
+            self.context(pipeline_results).session.forget(sdfg)
+        return cut or None
 
 
 @properties.make_properties
