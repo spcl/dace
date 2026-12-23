@@ -86,7 +86,7 @@ def outer_names(sdfg: SDFG) -> tuple[dict[str, Any], set[str], set[str]]:
     labels: set[str] = set()
     # A region reached through a nested SDFG only contributes labels.
     for region, own in listed_subtree(sdfg).items():
-        labels.update([block._label for block in region._nodes])
+        labels.update([block._label for block in region.nodes()])
         if own:
             assigned_in_region(region, assignments, symbols)
     return symbols, assignments, labels
