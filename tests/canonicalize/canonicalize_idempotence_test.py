@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalizing an already-canonical SDFG must not undo its parallelization.
 
 The recipe lowers every Map back to a LoopRegion at its ``lower`` stage and re-parallelizes at
@@ -63,11 +64,11 @@ def map_dims(sdfg):
 
 def canonicalized_twice(program) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     first = map_dims(sdfg)
     assert first, "fixture stopped producing a map -- the round trip is no longer under test"
 
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     assert map_dims(sdfg) == first, "a second canonicalize dropped a map the first one had proven parallel"
     return sdfg
 
@@ -105,8 +106,8 @@ def test_second_canonicalize_leaves_no_growing_subset():
     shape, not as a specific subset string, so it catches the pathology wherever it appears.
     """
     sdfg = guarded_elementwise.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
+    canonicalize(sdfg, validate=True)
 
     checked = 0
     for entry, state in sdfg.all_nodes_recursive():

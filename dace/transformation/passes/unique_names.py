@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``UniqueNames``: no name of an SDFG tree shadows another where one Python function would hold both.
 
 The Python backend emits an SDFG as one function, and Python has one namespace per function. A map parameter that an
@@ -9,8 +10,6 @@ renames the inner one to ``<name>_<N>``. Loop iterators are made unique first by
 """
 
 import ast
-import builtins
-import keyword
 import re
 
 from dace import SDFG, dtypes
@@ -24,11 +23,6 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.multistate_inline import scope_bindings
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 from dace.transformation.transformation import explicit_cf_compatible
-
-#: Names the generated module binds or imports, which no SDFG name may shadow.
-RESERVED_NAMES = frozenset(
-    {*dir(builtins), *keyword.kwlist, "np", "numpy", "cupy", "math", "dace", "tl", "triton", "ct", "T", "tilelang"}
-)
 
 
 def fresh_name(name: str, taken: set[str]) -> str:
@@ -216,5 +210,5 @@ class UniqueNames(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, _) -> int | None:
         """:returns: The number of renamed names, or ``None`` if nothing shadowed."""
         loops = UniqueLoopIterators().apply_pass(sdfg, {})
-        renamed = rename_sdfg(sdfg, set(RESERVED_NAMES) | sdfg_names(sdfg)) + len(loops or ())
+        renamed = rename_sdfg(sdfg, set(dtypes.PYTHON_RESERVED_NAMES) | sdfg_names(sdfg)) + len(loops or ())
         return renamed or None

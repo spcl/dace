@@ -321,13 +321,12 @@ def _canon_coarse_phases(target: str) -> list[Phase]:
     The recipe puts a structural cleanup (label :data:`_CANON_RAIL`) between lifting and derivation,
     so ``loop_to_x`` begins where a cleanup run ends; the ingest joins ``normalize``, ``parallelize`` begins
     at :data:`CANON_RECOMPOSE` and ``finalize`` at :data:`CANON_FINISH`. Grouping by the cleanup runs rather than by label keeps the out-of-phase lifts (labelled
-    ``lift_semantics`` where their matcher needs another phase's shape) inside the phase they run in. Sound
-    max-parallelism defaults (peel_limit=4)."""
+    ``lift_semantics`` where their matcher needs another phase's shape) inside the phase they run in."""
     phases: list[Phase] = []
     index = 0
     previous = None
     in_a_phase = False
-    for label, unit in build_stages(target=target, peel_limit=4):
+    for label, unit in build_stages(target=target):
         ends_cleanup = previous == _CANON_RAIL and label != _CANON_RAIL
         if (ends_cleanup and in_a_phase) or (label in (CANON_RECOMPOSE, CANON_FINISH) and previous != label):
             index = min(index + 1, len(_CANON_ORDER) - 1)

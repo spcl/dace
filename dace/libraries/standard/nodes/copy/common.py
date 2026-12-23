@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared pieces of the ``CopyLibraryNode`` expansions.
 
 Imported by both the node and its expansions, so it must not import either.
@@ -34,6 +35,8 @@ if TYPE_CHECKING:
 
 INPUT_CONNECTOR_NAME = "_cpy_in"
 OUTPUT_CONNECTOR_NAME = "_cpy_out"
+#: Per-element tasklet code of a byte-preserving copy, with ``{inp}``/``{out}`` connector placeholders.
+ASSIGNMENT = "{out} = {inp}"
 
 MEMORY_ENGINE_DESC_INPUT_NAME = "_tma_desc_in"
 MEMORY_ENGINE_DESC_OUTPUT_NAME = "_tma_desc_out"
@@ -335,7 +338,11 @@ def _make_expansion_sdfg(
 
 
 def _make_mapped_tasklet_expansion(
-    node: "CopyLibraryNode", parent_state: dace.SDFGState, allow_cross_storage: bool = False, lanes: int = 0
+    node: "CopyLibraryNode",
+    parent_state: dace.SDFGState,
+    allow_cross_storage: bool = False,
+    lanes: int = 0,
+    body: str = ASSIGNMENT,
 ) -> dace.SDFG:
     """Element-wise mapped tasklet expansion. Raises if the copy crosses the CPU/GPU boundary.
 
@@ -349,6 +356,7 @@ def _make_mapped_tasklet_expansion(
     :param lanes: when nonzero, the copy is a block collective inside a kernel: a ``GPU_ThreadBlock`` map of
                   ``lanes`` lanes splits the elements, the innermost axis strided across them, and a barrier at its
                   exit publishes the copy.
+    :param body: per-element tasklet code with ``{inp}``/``{out}`` placeholders (see :func:`cast_body`).
     :returns: the wrapper SDFG holding the mapped tasklet.
     :raises ValueError: the copy crosses the CPU/GPU boundary.
     """
@@ -451,7 +459,7 @@ def _make_mapped_tasklet_expansion(
         inputs = {inner_in: _side_access(ctx.inp_name, in_shape)}
         outputs = {inner_out: _side_access(ctx.out_name, out_shape)}
 
-    code = copy_assignment_code(inp, out, inner_in, inner_out)
+    code = body.format(inp=inner_in, out=inner_out)
     if lanes:
         innermost = list(map_rng)[-1]
         begin, end, _ = map_rng[innermost]
@@ -488,18 +496,17 @@ def _make_mapped_tasklet_expansion(
     return ctx.sdfg
 
 
-def copy_assignment_code(inp: data.Data, out: data.Data, in_conn: str, out_conn: str) -> str:
-    """The tasklet body for one element of a copy: an assignment, or a CAST when the copy changes
-    dtype.
+def cast_body(dtype: dtypes.typeclass) -> str:
+    """Per-element ``Cast`` tasklet code: an explicit ``dace.<dtype>(...)``, so the conversion shows in the graph."""
+    name = dtype.to_string()
+    cast = name if dtype in (dtypes.bool, dtypes.bool_) else f"dace.{name}"
+    return f"{{out}} = {cast}({{inp}})"
 
-    Written out as ``dace.<dtype>(...)`` rather than left to C++'s implicit conversion so the
-    narrowing is visible in the graph and in the emitted code.
-    """
-    if inp.dtype == out.dtype:
-        return f"{out_conn} = {in_conn}"
-    name = out.dtype.to_string()
-    cast = name if out.dtype in (dtypes.bool, dtypes.bool_) else f"dace.{name}"
-    return f"{out_conn} = {cast}({in_conn})"
+
+def copy_assignment_code(inp: data.Data, out: data.Data, in_conn: str, out_conn: str) -> str:
+    """The tasklet body for one element of a copy: an assignment, or a cast when the copy changes dtype."""
+    body = ASSIGNMENT if inp.dtype == out.dtype else cast_body(out.dtype)
+    return body.format(inp=in_conn, out=out_conn)
 
 
 def _memcpy_kind(inp: data.Data, out: data.Data) -> str:

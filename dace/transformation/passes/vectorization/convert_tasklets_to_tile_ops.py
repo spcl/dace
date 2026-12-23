@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Convert in-body tasklets to ``TileBinop`` / ``TileUnop`` / ``TileITE`` / ``TileReduce``.
 
 After :class:`InsertTileLoadStore` tiles non-transient inputs, the body still holds per-lane scalar
@@ -428,7 +429,7 @@ def tile_body_tasklets(
             yield owner, tasklet, entry, iter_vars
 
 
-def lane_id_const_assign_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
+def lane_id_const_assign_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, dace.nodes.Map]]:
     """Lane-dependent zero-input assigns that :meth:`convert_const_assign` would splat from lane 0."""
     converter = ConvertTaskletsToTileOps(widths)
     for owner, tasklet, entry, iter_vars in tile_body_tasklets(sdfg, widths):
@@ -443,7 +444,7 @@ def lane_id_const_assign_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) ->
                     f"{owner.sdfg.name}.{owner.label}: broadcast source {expr!r} of tasklet {tasklet.label!r} varies "
                     f"per lane of the tile {iter_vars}; splatting it across the tile would write lane 0's value"
                 ),
-                entry.map.label,
+                entry.map,
             )
 
 
@@ -458,11 +459,43 @@ def pair_part_read(state: SDFGState, tasklet: Tasklet) -> bool:
     return edge is not None and edge.data.data is not None and tuple(edge.data.subset.size())[-1:] == (2,)
 
 
-def unlowerable_indexed_read_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
-    """Innermost-map tasklets subscripting an array connector outside the per-lane gather shape ``_o = _arr[_idx]``."""
+def no_per_lane_gather(
+    state: SDFGState,
+    tasklet: Tasklet,
+    entry: dace.nodes.MapEntry,
+    conns: tuple[str, str, str],
+    iter_vars: tuple[str, ...],
+) -> bool:
+    """Whether ``_o = _arr[_idx]`` differs per lane but is no gather :meth:`_convert_indirection` lowers: that one takes
+    an index per lane into a one-dimensional array (``a[k[i]]``), and not a row every lane shares (``a[k[i], j]`` tiled
+    over ``j``)."""
+    arr_conn, idx_conn = conns[1:]
+    reads, writes = data_in_edges(state, tasklet), data_out_edges(state, tasklet)
+    if arr_conn not in reads or idx_conn not in reads or not writes:
+        return False
+    flat = len(state.sdfg.arrays[reads[arr_conn].data.data].shape) == 1
+    if state.entry_node(tasklet) is not entry:
+        return not flat  # in a nested SDFG of the body: a connector does not say whether its value varies per lane
+    index_varies = not lane_invariant_source(state, reads[idx_conn], iter_vars)
+    varies = (
+        index_varies
+        or not lane_invariant_source(state, reads[arr_conn], iter_vars)
+        or any({str(s) for s in edge.data.subset.free_symbols} & set(iter_vars) for edge in writes)
+    )
+    return varies and not (flat and index_varies)
+
+
+def unlowerable_indexed_read_violations(
+    sdfg: dace.SDFG, widths: tuple[int, ...]
+) -> Iterator[tuple[str, dace.nodes.Map]]:
+    """Innermost-map tasklets subscripting an array connector outside the per-lane gather shape ``_o = _arr[_idx]``, or
+    in that shape where no gather can lower it (:func:`no_per_lane_gather`)."""
     converter = ConvertTaskletsToTileOps(widths)
-    for owner, tasklet, entry, _ in tile_body_tasklets(sdfg, widths):
-        if tasklet.language != dace.dtypes.Language.Python or converter._detect_indirection(tasklet) is not None:
+    for owner, tasklet, entry, iter_vars in tile_body_tasklets(sdfg, widths):
+        if tasklet.language != dace.dtypes.Language.Python:
+            continue
+        gather = converter._detect_indirection(tasklet)
+        if gather is not None and not no_per_lane_gather(owner, tasklet, entry, gather, iter_vars):
             continue
         if pair_part_read(owner, tasklet):
             continue
@@ -478,7 +511,7 @@ def unlowerable_indexed_read_violations(sdfg: dace.SDFG, widths: tuple[int, ...]
                     f"{owner.sdfg.name}.{owner.label}: tasklet {tasklet.label!r} indexes {sorted(subscripted)} inside "
                     f"``{stripped_tasklet_body(tasklet)}``, which no tile op lowers"
                 ),
-                entry.map.label,
+                entry.map,
             )
 
 
@@ -506,7 +539,9 @@ def lane_invariant_source(state: SDFGState, edge: MultiConnectorEdge[Memlet], it
     return True
 
 
-def invariant_reduction_addend_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
+def invariant_reduction_addend_violations(
+    sdfg: dace.SDFG, widths: tuple[int, ...]
+) -> Iterator[tuple[str, dace.nodes.Map]]:
     """Lane-invariant WCR reductions on non-lane-indexed destinations; no tile-op fold expresses them."""
     for _, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
         for edge in state.in_edges(state.exit_node(entry)):
@@ -518,11 +553,11 @@ def invariant_reduction_addend_violations(sdfg: dace.SDFG, widths: tuple[int, ..
                             f"{state.sdfg.name}.{state.label}: the reduction ``{edge.data.wcr}`` into {edge.data.data} "
                             f"adds the same value on every lane of the tile {iter_vars}, so no tile-op fold expresses it"
                         ),
-                        entry.map.label,
+                        entry.map,
                     )
 
 
-def unfoldable_reduction_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, str]]:
+def unfoldable_reduction_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, dace.nodes.Map]]:
     """Lane-invariant WCR reductions with a combiner ``TileReduce`` does not fold (``and``/``or``/``^``)."""
     for _, state, entry, iter_vars in innermost_tile_maps(sdfg, widths):
         for edge in state.in_edges(state.exit_node(entry)):
@@ -535,7 +570,7 @@ def unfoldable_reduction_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) ->
                         f"{state.sdfg.name}.{state.label}: the reduction ``{edge.data.wcr}`` into {edge.data.data} has "
                         f"no tile-op fold (only +, *, min, max fold)"
                     ),
-                    entry.map.label,
+                    entry.map,
                 )
 
 

@@ -300,17 +300,17 @@ def nest_sdfg_subgraph(
         graph.remove_nodes_from(blocks)
 
         # Add NestedSDFG arrays
-        for name in read_set | write_set:
+        for name in sorted(read_set | write_set):
             nsdfg.arrays[name] = copy.deepcopy(sdfg.arrays[name])
             nsdfg.arrays[name].transient = False
-        for name in unique_set - constant_reads:
+        for name in sorted(unique_set - constant_reads):
             nsdfg.arrays[name] = sdfg.arrays[name]
             sdfg.remove_data(name, validate=False)
-        for name in constant_reads:
+        for name in sorted(constant_reads):
             nsdfg.arrays[name] = copy.deepcopy(sdfg.arrays[name])
 
         # Exported symbols cross boundary via symbol-scalar-symbol conversion: inside nest, then after the state.
-        ndefined_symbols = set()
+        ndefined_symbols = OrderedSet()
         out_mapping = {}
         out_state = None
         # Loop init binds the variable; edge-assigned undeclared names take their edge type.
@@ -322,7 +322,7 @@ def nest_sdfg_subgraph(
         for region in nsdfg.all_control_flow_regions():
             types.update(region.new_symbols(types))
         for e in nsdfg.all_interstate_edges():
-            ndefined_symbols.update(set(e.data.assignments.keys()))
+            ndefined_symbols.update(e.data.assignments)
             types.update({k: v for k, v in e.data.new_symbols(nsdfg, types).items() if k not in types})
         # Drop dead exported-symbol scalar and state when nothing outside reads them.
         ndefined_symbols -= internal_symbols
@@ -376,7 +376,7 @@ def nest_sdfg_subgraph(
         fsymbols = set(nsdfg.free_symbols)
         fsymbols.update(defined_symbols)
         fsymbols = fsymbols - strictly_defined_symbols - outright_counters - outright_assigned
-        mapping = {s: s for s in fsymbols}
+        mapping = {s: s for s in sorted(fsymbols)}
         cnode = new_state.add_nested_sdfg(
             nsdfg, read_set, write_set, mapping, bound_inside=outright_counters | outright_assigned
         )

@@ -20,7 +20,7 @@ maximally distributed sequential loop nests.
 4. **Derive parallelism** turns each loop that is proven independent into a map. The lift in ParallelizeLoops is the
    only map maker. Loops that are parallel only under a premise are versioned on it.
 5. **Recompose** fuses maximally. Partial fusion moves a map's summed-only axes innermost, so the shared outer axes
-   fuse. Contiguous copy and zero-fill maps lift once to Copy/Fill library nodes after that fusion.
+   fuse. Copies and fills stay maps, which fuse and which the CPU specialization chunks.
 6. **Finish** removes dead stores, hoists map-invariant guards and records each loop's reason.
 
 ## 2. Symbols and scalars
@@ -114,11 +114,12 @@ its proofs take are checked on entry wherever the nest sits. Schedules also coun
 
 Implemented: maps lowered to loops before normalization, the single WCR helper and update classifier, WCR only at the
 lift boundary (declared maps and lifted loops share NormalizeWCR's boundary rewrite), PremiseRepo, no trusted hints in
-lowering, partial fusion, one versioning pass per premise (declared premises trusted), the structural symbol rule
-including data guards, and the fill and copy lift running once after fusion.
+lowering, partial fusion, one versioning pass per premise (declared premises trusted), and the structural symbol rule
+including data guards.
 
 In progress:
 - recognizers that match only symbol carriers (argmax value carriers, counters, scans, carried lifts);
 - one ParallelizeLoops configuration and one privatizer;
 - the lift inlining single-state bodies, with the symbol phase as its postcondition;
+- one fill and copy lift after fusion, once the CPU specialization reads the library nodes as well as maps;
 - a Reduce absorbing the identity store before it, so maximal fusion can merge it with its neighbors.

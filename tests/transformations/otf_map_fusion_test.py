@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import math
 
 import numpy as np
@@ -1070,6 +1071,47 @@ def test_an_empty_memlet_into_the_producer_exit_fuses():
     assert np.array_equal(B, 2.0 * (A + 1.0))
 
 
+def test_an_empty_memlet_into_the_producer_orders_the_fused_map():
+    """raman_fitting: an empty memlet orders the producer after a write. It binds no connector, and what follows it
+    now is the map the producer was fused into."""
+    sdfg = dace.SDFG("otf_ordered_producer")
+    for name in ("A", "B", "C"):
+        sdfg.add_array(name, [N], dace.float64)
+    sdfg.add_transient("tmp", [N], dace.float64)
+    state = sdfg.add_state()
+    unused_tasklet, unused_entry, fill_exit = state.add_mapped_tasklet(
+        "fill", {"i": "0:N"}, {}, "o = 7.0", {"o": dace.Memlet("C[i]")}, external_edges=True
+    )
+    filled = state.out_edges(fill_exit)[0].dst
+    unused_tasklet, producer, producer_exit = state.add_mapped_tasklet(
+        "producer",
+        {"i": "0:N"},
+        {"a": dace.Memlet("A[i]")},
+        "o = a * a",
+        {"o": dace.Memlet("tmp[i]")},
+        external_edges=True,
+    )
+    tmp = state.out_edges(producer_exit)[0].dst
+    unused_tasklet, consumer, unused_exit = state.add_mapped_tasklet(
+        "consumer",
+        {"j": "0:N"},
+        {"t": dace.Memlet("tmp[j]")},
+        "o = t + 1.0",
+        {"o": dace.Memlet("B[j]")},
+        input_nodes={"tmp": tmp},
+        external_edges=True,
+    )
+    state.add_nedge(filled, producer, dace.Memlet())
+    sdfg.validate()
+    OTFMapFusion.apply_to(sdfg, first_map_exit=producer_exit, array=tmp, second_map_entry=consumer)
+    sdfg.validate()
+    assert count_maps(sdfg) == 2
+    assert [edge.src for edge in state.in_edges(consumer) if edge.data.is_empty()] == [filled]
+    A, B, C = np.random.rand(16), np.zeros(16), np.zeros(16)
+    sdfg(A=A, B=B, C=C, N=16)
+    assert np.allclose(B, A * A + 1.0) and np.all(C == 7.0)
+
+
 def test_a_producer_ranging_over_a_value_it_reads_is_not_fused():
     """``T[i] = A[i] + 1`` for ``i < m``, ``m`` read from ``L[0]``, then ``B = 2 T`` over all 16 elements. The produced
     subset ``T[0:16]`` is dynamic: elements past ``m`` keep what ``T`` held, which the recomputing copy would overwrite
@@ -1500,6 +1542,7 @@ if __name__ == "__main__":
     test_a_copy_reads_a_transient_the_producer_only_reads_under_its_own_name()
     test_a_copy_adds_no_argument_for_a_global_the_producer_reads()
     test_an_empty_memlet_into_the_producer_exit_fuses()
+    test_an_empty_memlet_into_the_producer_orders_the_fused_map()
 
     # Non-map scopes
     test_no_fusion_into_consume_scope()

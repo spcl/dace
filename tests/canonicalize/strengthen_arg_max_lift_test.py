@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Strengthening test for LiftReductions tie-breaking on non-strict comparisons.
 
 The sequential source ``if a[i] OP x: x = a[i]; index = i`` picks a different one
@@ -274,7 +275,7 @@ def test_2d_index_tie_breaking_matches_sequential(op, strict):
 
     sdfg = argmax2d.to_sdfg(simplify=True)
     sdfg.name = f"argmax2d_{'strict' if strict else 'non_strict'}"
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     assert sum(1 for nd, _ in sdfg.all_nodes_recursive() if isinstance(nd, ArgReduce)) == 1, "2-D nest must lift"
     assert _num_loops(sdfg) == 0
 
@@ -297,72 +298,20 @@ def test_2d_index_tie_breaking_matches_sequential(op, strict):
     assert (int(out[1]), int(out[2])) == (xi, yi), f"index: got ({out[1]}, {out[2]}), expected ({xi}, {yi})"
 
 
-# The ``tie_break`` knob: BOTH tie rules selectable, 'infer' the default.
-
-
 @pytest.mark.parametrize("op,expected_idx", [(">", 0), (">=", 2), ("<", 1), ("<=", 3)])
-def test_default_tie_break_is_infer_and_reproduces_the_guard(op: str, expected_idx: int) -> None:
-    """The knob's DEFAULT must leave today's behaviour untouched: ``tie_break``
-    defaults to ``'infer'``, and an explicit ``'infer'`` resolves ``last_wins``
-    to exactly the guard-strictness inference (non-strict -> last-wins)."""
-    assert LiftReductions().tie_break == "infer", "the default must not move the corpus"
+def test_the_tie_rule_follows_the_guard(op: str, expected_idx: int) -> None:
+    """``last_wins`` is the guard's strictness: non-strict keeps the last equal extreme."""
     inferred = op in (">=", "<=")
-    for pass_instance in (
-        LiftReductions(),
-        LiftReductions(tie_break="infer"),
-    ):
-        sdfg = _build_symbol_argmax_index_ge(f"infer_{expected_idx}", op=op)
-        loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable)
-        m = pass_instance._match(loop, sdfg)
-        assert m is not None
-        assert m.last_wins is inferred, f"{op!r}: inferred last_wins {m.last_wins}, expected {inferred}"
+    sdfg = _build_symbol_argmax_index_ge(f"infer_{expected_idx}", op=op)
+    loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable)
+    m = LiftReductions()._match(loop, sdfg)
+    assert m is not None
+    assert m.last_wins is inferred, f"{op!r}: inferred last_wins {m.last_wins}, expected {inferred}"
 
 
-# Each case pins the tie rule AGAINST the guard's own strictness, so the knob is
-# the only thing that can produce the expected index: ``ref_op`` is the guard
-# whose sequential semantics the knob-pinned lift must now match (same reduction
-# direction, opposite strictness).
-@pytest.mark.parametrize(
-    "op,knob,ref_op",
-    [
-        (">=", "first", ">"),
-        (">", "last", ">="),
-        ("<=", "first", "<"),
-        ("<", "last", "<="),
-    ],
-)
-def test_tie_break_knob_overrides_the_inferred_rule(op: str, knob: str, ref_op: str) -> None:
-    """``tie_break='first'`` / ``'last'`` select the tie semantics explicitly,
-    overriding the inference. On an array with a REPEATED extreme the two rules
-    disagree, so the knob is directly observable in the returned index."""
-    from dace.libraries.standard.nodes import ArgReduce
-
-    a = _TIE_ARRAY.copy()
-    exp_val, exp_idx = _sequential_argextreme(a, ref_op)
-    inferred_val, inferred_idx = _sequential_argextreme(a, op)
-    assert exp_idx != inferred_idx  # sanity: the knob really is what decides here
-
-    sdfg = _build_symbol_argmax_index_ge(f"knob_{knob}_{exp_idx}", op=op)
-    sdfg.validate()
-    assert LiftReductions(tie_break=knob).apply_arg_reductions(sdfg, {}) == 1, (
-        f"{op!r} under tie_break={knob!r} must still lift"
-    )
-    sdfg.validate()
-    assert _num_loops(sdfg) == 0
-    assert sum(1 for nd, _ in sdfg.all_nodes_recursive() if isinstance(nd, ArgReduce)) == 1
-
-    val = np.zeros(1)
-    idx = np.zeros(1, dtype=np.int64)
-    sdfg(a=a, result=val, idx_result=idx, N=a.shape[0])
-    assert val[0] == exp_val, f"value: got {val[0]}, expected {exp_val}"
-    assert idx[0] == exp_idx, f"tie_break={knob!r} on guard {op!r}: index {idx[0]} != {exp_idx}"
-
-
-@pytest.mark.parametrize("knob", ["first", "last"])
-def test_tie_break_knob_is_a_noop_for_the_value_only_shape(knob: str) -> None:
+def test_the_value_only_shape_has_no_tie_rule() -> None:
     """Without an index carrier the tie rule is unobservable -- both choices yield
-    the same extreme VALUE -- so ``last_wins`` stays False whatever the knob
-    says."""
+    the same extreme VALUE -- so ``last_wins`` stays False under a non-strict guard."""
 
     @dace.program
     def s314(a: dace.float64[N], result: dace.float64[1]):
@@ -374,12 +323,12 @@ def test_tie_break_knob_is_a_noop_for_the_value_only_shape(knob: str) -> None:
 
     sdfg = s314.to_sdfg(simplify=True)
     loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable)
-    m = LiftReductions(tie_break=knob)._match(loop, sdfg)
+    m = LiftReductions()._match(loop, sdfg)
     assert m is not None and m.idx_carrier_name is None
     assert m.last_wins is False, "no index tracked -> the tie rule is unobservable"
 
 
-# Break / early-exit loops: refused, under EVERY tie rule.
+# Break / early-exit loops: refused.
 
 NB = dace.symbol("NB")
 
@@ -413,8 +362,7 @@ def _sequential_break_argmax(a):
 
 
 def test_break_loop_is_not_lifted_to_a_whole_range_reduce() -> None:
-    """A break/early-exit loop must NOT be lifted by LiftReductions (DEFAULT pass, no
-    knob involved). It is a find-first search whose carrier holds the value at the
+    """A break/early-exit loop must NOT be lifted by LiftReductions . It is a find-first search whose carrier holds the value at the
     EXIT iteration, while every arg-reduce this pass emits scans the whole range.
 
     Before the break guard this loop LIFTED and miscompiled the VALUE: the
@@ -444,20 +392,6 @@ def test_break_loop_is_not_lifted_to_a_whole_range_reduce() -> None:
     assert out[0] == exp, f"got {out[0]}, expected the sequential {exp} (a whole-range Reduce(Max) gives 5.0)"
 
 
-@pytest.mark.parametrize("knob", ["infer", "first", "last"])
-def test_break_loop_is_refused_under_every_tie_break(knob: str) -> None:
-    """The knob cannot buy a break loop a lift: the break refusal precedes any
-    tie-rule resolution, so ``tie_break='last'`` can never force a last-wins scan
-    onto a search that is first-wins by definition."""
-    sdfg = _break_argmax_value_only.to_sdfg(simplify=True)
-    sdfg.name = f"break_argmax_value_only_refused_{knob}"
-    assert LiftReductions(tie_break=knob).apply_arg_reductions(sdfg, {}) is None
-    assert _num_loops(sdfg) == 1
-    out = np.zeros(1)
-    sdfg(a=_BREAK_ARRAY.copy(), result=out, NB=_BREAK_ARRAY.shape[0])
-    assert out[0] == _sequential_break_argmax(_BREAK_ARRAY)
-
-
 def _build_symbol_argmax_index_with_break(label: str, op: str):
     """The s315 argmax-with-index shape plus a ``break`` in the true branch --
     a find-first-that-beats-the-seed that also records its position."""
@@ -471,12 +405,10 @@ def _build_symbol_argmax_index_with_break(label: str, op: str):
     return sdfg
 
 
-@pytest.mark.parametrize("knob", ["infer", "first", "last"])
 @pytest.mark.parametrize("op", [">", ">="])
-def test_break_with_index_loop_is_refused_under_every_tie_break(op: str, knob: str) -> None:
+def test_break_with_index_loop_is_refused(op: str) -> None:
     """The index-tracking break shape is refused too, so ``last_wins`` is never
-    resolved for a break-derived loop -- the knob cannot force a last-wins scan
-    onto a search that is first-wins by definition.
+    resolved for a break-derived loop.
 
     (This shape was ALREADY refused before the break guard: the symbol-carrier
     true-branch check rejects any non-``SDFGState`` node. The test pins that
@@ -484,9 +416,9 @@ def test_break_with_index_loop_is_refused_under_every_tie_break(op: str, knob: s
     actually miscompiled.)
     """
     tag = {">": "gt", ">=": "ge"}[op]
-    sdfg = _build_symbol_argmax_index_with_break(f"brkidx_{tag}_{knob}", op=op)
+    sdfg = _build_symbol_argmax_index_with_break(f"brkidx_{tag}", op=op)
     loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable)
-    assert LiftReductions(tie_break=knob)._match(loop, sdfg) is None, "a break-derived loop must never reach a tie rule"
+    assert LiftReductions()._match(loop, sdfg) is None, "a break-derived loop must never reach a tie rule"
 
 
 # The same s318 tie question, but on FRONTEND-built programs.
@@ -672,7 +604,7 @@ def test_2d_non_strict_nest_lift_follows_the_loop_on_nan_data():
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     sdfg = _nest_ge.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     _assert_lifted_without_a_reversed_copy(sdfg, "last")
     csdfg = sdfg.compile()
     m = 7
@@ -879,21 +811,11 @@ if __name__ == "__main__":
     test_2d_index_tie_breaking_matches_sequential(">", True)
     test_2d_index_tie_breaking_matches_sequential(">=", False)
     for _op, _idx in ((">", 0), (">=", 2), ("<", 1), ("<=", 3)):
-        test_default_tie_break_is_infer_and_reproduces_the_guard(_op, _idx)
-    for _op, _knob, _ref_op in (
-        (">=", "first", ">"),
-        (">", "last", ">="),
-        ("<=", "first", "<"),
-        ("<", "last", "<="),
-    ):
-        test_tie_break_knob_overrides_the_inferred_rule(_op, _knob, _ref_op)
-    for _knob in ("first", "last"):
-        test_tie_break_knob_is_a_noop_for_the_value_only_shape(_knob)
+        test_the_tie_rule_follows_the_guard(_op, _idx)
+    test_the_value_only_shape_has_no_tie_rule()
     test_break_loop_is_not_lifted_to_a_whole_range_reduce()
-    for _knob in ("infer", "first", "last"):
-        test_break_loop_is_refused_under_every_tie_break(_knob)
-        for _op in (">", ">="):
-            test_break_with_index_loop_is_refused_under_every_tie_break(_op, _knob)
+    for _op in (">", ">="):
+        test_break_with_index_loop_is_refused(_op)
     test_s318_frontend_strict_guard_keeps_the_first_extreme()
     test_s318_frontend_non_strict_guard_keeps_the_last_extreme()
     test_2d_non_strict_nest_lift_follows_the_loop_on_nan_data()

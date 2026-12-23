@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Specialize a loop into ``if (condition) { parallel } else { sequential }``.
 
 A loop data-parallel only under a runtime predicate (symbolic stride nonzero, wrap
@@ -18,6 +19,7 @@ import dataclasses
 from collections.abc import Callable, Sequence
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import dtypes, symbolic
 from dace.cpf_lowering import LoopClass, Reason
@@ -28,11 +30,12 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
+from dace.transformation.passes.canonicalize.split_local_transients import KEEP_LIFETIMES, rename_in_state
 from dace.transformation.passes.unique_loop_iterators import (
-    LOOP_ITERATOR_PREFIX,
-    first_free_id,
+    fresh_loop_name,
     rename_iterator,
     symbol_readers,
+    tree_bound_names,
 )
 
 #: The class line of a parallel arm: the guard is the evidence the iterations are independent. ``{frequency}`` says how
@@ -174,10 +177,18 @@ def fallback_line(guard: str, negated: str, loop: LoopRegion | None, meaning: st
 
 
 def fallback_effect(loop: LoopRegion, negated: str) -> tuple[str, str, str | None]:
-    """What ``loop`` does where ``negated`` holds, for the class line of a guard's fallback arm: `` (the loop then makes
-    a sum into a[0])`` for ``a[i * inc] = a[i * inc] + b[i]`` under ``inc == 0``, or ``""`` when no single write says
-    it; then the accumulation (``a sum``, ``""`` for none) and, when it goes to one floating-point element the loop's
-    counter does not index, that element (``a[0]``), else ``None``."""
+    """Describe in words what ``loop``, a guard's fallback arm, does to the array it writes when ``negated`` holds.
+
+    The first tasklet of ``loop`` that writes a non-transient array decides the description. The equalities of
+    ``negated`` are substituted into the written index: under ``inc == 0``, ``a[i * inc] = a[i * inc] + b[i]`` reads
+    `` (the loop then makes a sum into a[0])``.
+
+    :returns: ``(effect, kind, element)``. ``effect`` is the parenthesis appended to the arm's class line, `` (the loop
+        then makes <kind> into <element>)`` for an accumulation and `` (the loop then writes <element>)`` otherwise,
+        or ``""`` if no such tasklet exists or ``negated`` does not parse. ``kind`` is ``a sum``, ``a difference``,
+        ``a product`` or ``""``. ``element`` is set only for a reduction: an accumulation into one floating-point
+        element that does not depend on the loop's counter.
+    """
     try:
         facts = symbolic.pystr_to_symbolic(negated)
         equalities = {
@@ -271,16 +282,79 @@ def version_block(
     return conditional, *regions
 
 
+def blocks_of(root: ControlFlowBlock) -> list[ControlFlowBlock]:
+    """``root`` and every block inside it, of its own SDFG."""
+    return [root] if isinstance(root, SDFGState) else [root, *root.all_control_flow_blocks()]
+
+
+def names_of(blocks: list[ControlFlowBlock]) -> OrderedSet[str]:
+    """The names ``blocks`` themselves access or read as text: data nodes, branch conditions and loop headers."""
+    names: OrderedSet[str] = OrderedSet()
+    for block in blocks:
+        if isinstance(block, SDFGState):
+            names.update(node.data for node in block.data_nodes())
+            continue
+        texts = []
+        if isinstance(block, ConditionalBlock):
+            texts = [condition for condition, _ in block.branches]
+        elif isinstance(block, LoopRegion):
+            texts = [block.loop_condition, block.init_statement, block.update_statement]
+        for text in texts:
+            if text is not None:
+                names.update(sorted(text.get_free_symbols()))
+    return names
+
+
+def own_local_transients(block: ControlFlowBlock, copies: list[ControlFlowBlock]) -> None:
+    """Give each of ``copies`` of ``block`` its own instance of every transient that nothing outside ``block`` and the
+    copies names. A transient two copies of a map name is allocated outside both, where the threads of a map share it,
+    and one two copies of a loop name is one ``LoopToMap`` cannot make private. A name something else holds stays:
+    that may write the value the block reads, or read the one it writes.
+
+    :param block: The original, a block of its SDFG. It keeps its names.
+    :param copies: Its copies, placed in the SDFG or not. Only one of them and ``block`` may run.
+    """
+    sdfg = block.sdfg
+    held = names_of(blocks_of(block))
+    inside = [b for root in (block, *copies) for b in blocks_of(root)]
+    inside_ids = {id(b) for b in inside}
+    inside_edges = {
+        id(e.data) for root in (block, *copies) if not isinstance(root, SDFGState) for e in root.all_interstate_edges()
+    }
+    outside = names_of([b for b in sdfg.all_control_flow_blocks() if id(b) not in inside_ids])
+    for edge in sdfg.all_interstate_edges():
+        if id(edge.data) not in inside_edges:
+            outside.update(sorted(edge.data.read_symbols()))
+    # A compile-time constant (a promoted lookup table) is read-only: a renamed copy would hold no values
+    local = sorted(
+        name
+        for name in held - outside
+        if name in sdfg.arrays
+        and sdfg.arrays[name].transient
+        and sdfg.arrays[name].lifetime not in KEEP_LIFETIMES
+        and name not in sdfg.constants_prop
+    )
+    for other in copies:
+        repl = {
+            name: sdfg.add_datadesc(f"{name}_seq", copy.deepcopy(sdfg.arrays[name]), find_new_name=True)
+            for name in local
+        }
+        if isinstance(other, SDFGState):  # may not be placed yet, and then has no SDFG to replace symbols by
+            for name, new in repl.items():
+                rename_in_state(other, name, new)
+        elif repl:
+            other.replace_dict(repl)
+
+
 def specialize_loop_under_condition(
     loop: LoopRegion,
     condition,
     parallelize: Callable[[LoopRegion, ControlFlowRegion, SDFG], None],
     owner_sdfg: SDFG | None = None,
-    assume: bool = False,
     pin: bool = True,
     labels: tuple[str, str] | None = None,
     premise: tuple[str, symbolic.Premise] | None = None,
-) -> ConditionalBlock | None:
+) -> ConditionalBlock:
     """Replace ``loop`` with ``if (condition) { parallel } else { original loop }``.
 
     :param loop: Loop to specialize; removed from its parent graph, deep-copied into each branch.
@@ -290,29 +364,16 @@ def specialize_loop_under_condition(
         into its parallel form (run ``LoopToMap``, split into affine segments, ...). Runs after
         the conditional is spliced in, so ``par_loop.parent_graph is par_region`` with SDFG links set.
     :param owner_sdfg: Top-level SDFG (derived from ``loop`` if omitted).
-    :param assume: When ``True``, the caller *asserts* ``condition`` always holds at runtime.
-        Skip the two-way conditional entirely and parallelize ``loop`` in place -- emit only the
-        parallel form, with no sequential fallback. Unsound if the condition is ever violated
-        (the caller owns that contract); returns ``None`` since no ``ConditionalBlock`` is built.
     :param pin: Pin the fallback sequential. A caller whose fallback the facts there (the failed ``condition``) keep
         it from specializing again, and which another pass may still parallelize, passes ``False``.
     :param labels: The class lines of the parallel and the fallback arm (see :func:`label_arms`).
     :param premise: The claim ``(container, fact)`` the check tests, recorded on the fast arm with
         ``source=CHECKED`` so ``data_facts_at`` returns it inside that arm only; nested versioning on the same claim
         then sees it and does not test it again.
-    :returns: The inserted :class:`ConditionalBlock`, or ``None`` in ``assume`` mode.
+    :returns: The inserted :class:`ConditionalBlock`.
     """
     if owner_sdfg is None:
         owner_sdfg = _owner_sdfg(loop)
-    # assume mode: the condition is taken as always-true, so there is no fallback to build --
-    # parallelize the original loop in its own parent graph and return (no ConditionalBlock).
-    if assume:
-        if premise is not None:
-            container, fact = premise
-            checked = dataclasses.replace(fact, source=symbolic.PremiseSource.CHECKED)
-            loop.sdfg.premise_repo.add(container, checked, at=loop)
-        parallelize(loop, loop.parent_graph, owner_sdfg)
-        return None
     if not isinstance(condition, CodeBlock):
         condition = CodeBlock(condition)
 
@@ -338,13 +399,11 @@ def specialize_loop_under_condition(
 
     # Both clones still name the loop's scratch transients: a transient accessed outside the loop is one
     # LoopToMap cannot privatize, so the fallback gets its own copies (only one branch ever runs)
-    from dace.transformation.passes.parallelization.contracts.guarded_scatter import privatize_clone_local_transients
-
     if premise is not None:
         container, fact = premise
         checked = dataclasses.replace(fact, source=symbolic.PremiseSource.CHECKED)
         par_region.sdfg.premise_repo.add(container, checked, at=par_region)
-    privatize_clone_local_transients(owner_sdfg, par_loop, seq_loop)
+    own_local_transients(par_loop, [seq_loop])
     give_clone_its_own_iterators(owner_sdfg, conditional, seq_loop)
     parallelize(par_loop, par_region, owner_sdfg)
     label_arms(par_region, seq_region, condition.as_string.strip(), labels)
@@ -381,7 +440,7 @@ def evaluate_before(host: ControlFlowBlock, name: str, condition: str) -> str:
 
 
 def give_clone_its_own_iterators(owner_sdfg: SDFG, conditional: ConditionalBlock, clone: LoopRegion) -> None:
-    """Rename the iterators of ``clone`` (a fallback branch of ``conditional``) to fresh ``_loop_it_<N>`` names.
+    """Rename the iterators of ``clone`` (a fallback branch of ``conditional``) to fresh readable suffixed names.
 
     The two branches of a specialization bind the same iterator, so the parallel branch's iterator looks read
     after its loop (in the fallback) and ``LoopToMap`` refuses it. An iterator something after ``conditional``
@@ -390,13 +449,12 @@ def give_clone_its_own_iterators(owner_sdfg: SDFG, conditional: ConditionalBlock
     loops = [r for r in clone.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable]
     inside = set(conditional.all_control_flow_blocks(recursive=True))
     readers = symbol_readers(owner_sdfg, {loop.loop_variable for loop in loops})
-    next_id = first_free_id(owner_sdfg)
+    taken = tree_bound_names(owner_sdfg)
     for loop in reversed(loops):  # innermost first: a rename covers the loop's whole subtree
         old = loop.loop_variable
         if readers.get(old, set()) - inside:
             continue
-        rename_iterator(loop, old, f"{LOOP_ITERATOR_PREFIX}{next_id}")
-        next_id += 1
+        rename_iterator(loop, old, fresh_loop_name(old, taken))
 
 
 def specialize_loop_under_relations(

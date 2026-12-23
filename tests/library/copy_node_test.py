@@ -1139,15 +1139,36 @@ def test_copy_across_dtypes_casts_rather_than_memcpying():
     )
     sdfg.expand_library_nodes()
     sdfg.validate()
-    casts = [
-        n.code.as_string
-        for sd in sdfg.all_sdfgs_recursive()
-        for st in sd.states()
-        for n in st.nodes()
-        if isinstance(n, dace.sdfg.nodes.Tasklet)
-    ]
+    casts = tasklet_codes(sdfg)
     assert casts, "the converting copy left no tasklet to carry the cast"
     assert any("dace.float64(" in c for c in casts), casts
+
+
+def test_pinned_memcpy_cpu_rejects_dtype_change():
+    """A pinned byte-moving expansion must refuse a cast instead of sizing the transfer by the wrong dtype."""
+    sdfg, _ = _make_copy_sdfg(
+        _ArraySpec(shape=[10], storage=dace.dtypes.StorageType.CPU_Heap, dtype=dace.float32, name="A"),
+        _ArraySpec(shape=[10], storage=dace.dtypes.StorageType.CPU_Heap, dtype=dace.float64, name="B"),
+        implementation="MemcpyCPU",
+        name="pinned_memcpy_cpu_cast",
+        libnode_name="cp_pinned_cast",
+    )
+    with pytest.raises(ValueError, match="MemcpyCPU") as err:
+        sdfg.expand_library_nodes()
+    assert "implementation 'Cast'" in str(err.value)
+
+
+@pytest.mark.parametrize("dst_dtype", [dace.float64, dace.bool_])
+def test_complex_to_real_copy_is_refused(dst_dtype):
+    """A complex value has no single real or boolean conversion, so the copy refuses instead of emitting bad C++."""
+    sdfg, _ = _make_copy_sdfg(
+        _ArraySpec(shape=[10], storage=dace.dtypes.StorageType.CPU_Heap, dtype=dace.complex128, name="A"),
+        _ArraySpec(shape=[10], storage=dace.dtypes.StorageType.CPU_Heap, dtype=dst_dtype, name="B"),
+        name=f"complex_to_{dst_dtype.to_string()}",
+        libnode_name="cp_complex",
+    )
+    with pytest.raises(dace.sdfg.InvalidSDFGError, match="cannot convert dace::complex128"):
+        sdfg.validate()
 
 
 def tasklet_codes(sdfg: dace.SDFG) -> list[str]:
@@ -1167,7 +1188,7 @@ def test_gpu_to_gpu_cast_is_a_kernel_not_a_memcpy(src_dtype, dst_dtype, single):
         _ArraySpec(shape=shape, storage=dace.dtypes.StorageType.GPU_Global, dtype=dst_dtype, name="B"),
         name="gpu_cast",
     )
-    assert select_copy_implementation(node, sdfg.start_state) == ("Tasklet" if single else "MappedTasklet")
+    assert select_copy_implementation(node, sdfg.start_state) == "Cast"
     sdfg.expand_library_nodes()
     codes = tasklet_codes(sdfg)
     assert any(f"dace.{dst_dtype.to_string()}(" in c for c in codes), codes
@@ -2608,12 +2629,15 @@ def test_symbolic_extent_expansions_keep_their_ranges_symbolic():
 
 
 def _make_in_kernel_copy_sdfg(
-    src_storage: dace.dtypes.StorageType, dst_storage: dace.dtypes.StorageType
+    src_storage: dace.dtypes.StorageType,
+    dst_storage: dace.dtypes.StorageType,
+    src_dtype: dace.typeclass = dace.float64,
+    dst_dtype: dace.typeclass = dace.float64,
 ) -> tuple[dace.SDFG, CopyLibraryNode]:
     """A multi-element ``CopyLibraryNode`` sitting inside a ``GPU_Device`` map."""
     sdfg = dace.SDFG("in_kernel_copy")
-    sdfg.add_array("src", [4, 8], dace.float64, storage=src_storage)
-    sdfg.add_array("dst", [4, 8], dace.float64, storage=dst_storage)
+    sdfg.add_array("src", [4, 8], src_dtype, storage=src_storage)
+    sdfg.add_array("dst", [4, 8], dst_dtype, storage=dst_storage)
     state = sdfg.add_state()
     entry, exit_ = state.add_map("kern", dict(i="0:4"), schedule=dace.dtypes.ScheduleType.GPU_Device)
     libnode = CopyLibraryNode(name="cp")
@@ -2809,11 +2833,11 @@ def test_shared_collective_refuses_reshape():
 
 
 def test_shared_collective_refuses_dtype_conversion():
-    """The collective moves bytes; a converting copy belongs to MappedTasklet."""
+    """The collective moves bytes; a converting copy belongs to Cast."""
     sdfg, load, _ = _shared_stage_sdfg([64, 64], [32, 32], [0, 0])
     sdfg.arrays["S"].dtype = dace.float32
     load.implementation = "SharedMemoryCollective"
-    with pytest.raises(Exception, match="cannot convert"):
+    with pytest.raises(Exception, match="must match for implementation 'SharedMemoryCollective'"):
         sdfg.expand_library_nodes()
 
 
@@ -3743,6 +3767,49 @@ def test_memory_engine_store_writes_nothing_out_of_bounds(kernel, dtype, extents
     cp.testing.assert_array_equal(reference, padded)
 
 
+def test_in_kernel_dtype_changing_cross_boundary_copy_is_refused():
+    """Cast refuses a multi-element CPU/GPU crossing inside a kernel instead of mapping it."""
+    sdfg, libnode = _make_in_kernel_copy_sdfg(
+        dace.dtypes.StorageType.CPU_Heap,
+        dace.dtypes.StorageType.GPU_Global,
+        dst_dtype=dace.float32,
+    )
+    assert select_copy_implementation(libnode, sdfg.start_state) == "Cast"
+    with pytest.raises(ValueError, match="inside a kernel"):
+        sdfg.expand_library_nodes()
+
+
+def test_block_level_shared_memory_cast_is_refused():
+    """A block-level GPU_Shared copy has no converting form, so Cast refuses it."""
+    sdfg, libnode = _make_copy_sdfg(
+        _ArraySpec(shape=[16], storage=dace.dtypes.StorageType.GPU_Shared, transient=True, dtype=dace.float64),
+        _ArraySpec(shape=[16], storage=dace.dtypes.StorageType.GPU_Global, transient=True, dtype=dace.float32),
+        name="shared_memory_cast",
+    )
+    assert select_copy_implementation(libnode, sdfg.start_state) == "Cast"
+    with pytest.raises(ValueError, match="block-level GPU_Shared"):
+        sdfg.expand_library_nodes()
+
+
+def test_host_level_cross_boundary_cast_stages_through_a_pooled_device_buffer():
+    """A host-to-device Cast moves host-dtype bytes into a pooled GPU buffer and casts on the device."""
+    sdfg, libnode = _make_copy_sdfg(
+        _ArraySpec(shape=[16], storage=dace.dtypes.StorageType.CPU_Heap, dtype=dace.float64),
+        _ArraySpec(shape=[16], storage=dace.dtypes.StorageType.GPU_Global, transient=True, dtype=dace.float32),
+        name="host_level_cast_staged",
+    )
+    assert select_copy_implementation(libnode, sdfg.start_state) == "Cast"
+    sdfg.expand_library_nodes()
+    stages = [
+        d
+        for s in sdfg.all_sdfgs_recursive()
+        for n, d in s.arrays.items()
+        if n == "stage" and d.storage == dace.dtypes.StorageType.GPU_Global
+    ]
+    assert [(d.dtype, d.pool) for d in stages] == [(dace.float64, True)]
+    assert any("dace.float32(" in c for c in tasklet_codes(sdfg))
+
+
 def block_copy_in_kernel_sdfg(name: str) -> dace.SDFG:
     """``map i (GPU_Device) { B[i, 0:1000] = A[i, 0:1000] }`` through a CopyLibraryNode left to ``Auto``."""
     sdfg = dace.SDFG(name)
@@ -3815,6 +3882,15 @@ if __name__ == "__main__":
     test_copy_node_storage_defaults_when_unattached()
     test_copy_cross_storage_validation_rejects_without_flag()
     test_copy_across_dtypes_casts_rather_than_memcpying()
+    test_pinned_memcpy_cpu_rejects_dtype_change()
+    for dst_dtype in (dace.float64, dace.bool_):
+        test_complex_to_real_copy_is_refused(dst_dtype)
+    test_gpu_to_gpu_cast_is_a_kernel_not_a_memcpy(dace.float64, dace.float32, False)
+    test_gpu_to_gpu_cast_is_a_kernel_not_a_memcpy(dace.float64, dace.float32, True)
+    test_gpu_to_gpu_cast_is_a_kernel_not_a_memcpy(dace.int32, dace.float64, False)
+    test_in_kernel_dtype_changing_cross_boundary_copy_is_refused()
+    test_block_level_shared_memory_cast_is_refused()
+    test_host_level_cross_boundary_cast_stages_through_a_pooled_device_buffer()
     test_cpu_memcpy_rejects_non_contiguous_subset()
     test_strided_expansions_accept_non_contiguous()
     test_copy_padded_unit_dim_same_storage_cpu()

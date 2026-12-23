@@ -490,6 +490,7 @@ def nondecreasing_check(sdfg: SDFG, before: LoopRegion, pointer: str, low: str, 
     return count
 
 
+# dace-fortran at DACE_FORTRAN_REF (.github/workflows/dace-fortran-ci.yml) imports the pass by this name
 def __getattr__(name: str):
     if name == "ParallelizeUnderConstraint":
         from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderConstraintPremises

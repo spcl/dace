@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CloudSC monolith from Fortran, canonicalized, rendered as CPF and offloaded: the structure the pipeline leaves,
 checked and pinned.
 
@@ -33,6 +34,7 @@ from dace import dtypes, symbolic
 from dace.codegen.cpf import render
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.utils import specialize_symbols
 from dace.transformation.passes.analysis.loop_analysis import get_init_assignment, get_loop_end
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
@@ -94,12 +96,38 @@ def header_loops(code: str, kind: str) -> dict[str, str]:
     return dict(re.findall(rf"^//   {kind}: ([^,\n]+), (.*)$", code, re.MULTILINE))
 
 
+def enclosing_iterators(loop: LoopRegion) -> list[str]:
+    """The iterators of the loops and the parameters of the maps around ``loop``, across nested SDFGs."""
+    names = []
+    current = loop.parent_graph
+    while current is not None:
+        if isinstance(current, LoopRegion):
+            if current.loop_variable:
+                names.append(current.loop_variable)
+            current = current.parent_graph
+        elif isinstance(current, dace.SDFG):
+            state, node = current.parent, current.parent_nsdfg_node
+            if node is None:
+                break
+            entry = state.entry_node(node)
+            while entry is not None:
+                names.extend(entry.map.params)
+                entry = state.entry_node(entry)
+            current = state
+        else:
+            current = getattr(current, "parent_graph", None)
+    return names
+
+
 def loop_shape(loop: LoopRegion) -> tuple[str, str]:
     """``(Fortran loop variable, trip count)`` of ``loop``: the variable from dace-fortran's ``loop_<var>_<n>``
-    label, the trip count with every enclosing loop's variable spelled ``outer``."""
+    label, the trip count with every enclosing iterator spelled ``outer``."""
     match = re.match(r"loop_([a-z]+)_", loop.label)
     trips = symbolic.simplify(get_loop_end(loop) - get_init_assignment(loop) + 1)
-    return (match.group(1) if match else loop.label, re.sub(r"_loop_it_\d+", "outer", str(trips)))
+    text = str(trips)
+    for name in enclosing_iterators(loop):
+        text = re.sub(rf"\b{re.escape(name)}\b", "outer", text)
+    return (match.group(1) if match else loop.label, text)
 
 
 def is_column_dim(rng: tuple, begin: str = "0", step: int = 1) -> bool:
@@ -133,7 +161,8 @@ def test_cloudsc_monolith_canonicalizes_classes_every_loop_and_offloads_to_one_c
     import dace_fortran  # Optional: only the dace-fortran workflow installs it
 
     sdfg = dace_fortran.build_sdfg(cloudsc_source().read_text(), entry="cloudscouter", name="cloudsc_structure")
-    canonicalize(sdfg, specialize_constants={"nclv": 5})
+    specialize_symbols(sdfg, {"nclv": 5})
+    canonicalize(sdfg)
 
     loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     assert Counter(loop_shape(loop) for loop in loops) == LOOPS, [loop.label for loop in loops]

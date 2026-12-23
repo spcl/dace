@@ -16,7 +16,11 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards, resolve_through_mapping
+from dace.transformation.passes.canonicalize.guards import (
+    hoist_invariant_guards,
+    hoist_map_invariant_guards,
+    resolve_through_mapping,
+)
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 
@@ -90,7 +94,7 @@ def test_the_versioning_guard_survives_push_in_and_hoist():
     derive-parallelism emits ``if INC != 0: map else: loop``.
     The guard selects between two schedules of one computation; the push-in pass and the hoist must leave it as is."""
     sdfg = strided_update.to_sdfg(simplify=True)
-    canonicalize(sdfg, lift=False)  # lifting turns the INC == 0 loop into a Reduce, leaving no loop arm
+    canonicalize(sdfg)
     guard = versioning_guard(sdfg)
     condition = guard.branches[0][0].as_string
 
@@ -219,6 +223,85 @@ def test_equal_guards_in_one_map_body_hoist_and_fuse():
             assert np.allclose(results[0][name], results[1][name]), name
 
 
+@dace.program
+def guard_in_the_inner_map(x: dace.float64[N, N], first: dace.float64[N], z: dace.float64[N, N]):
+    for i in dace.map[0:N]:
+        first[i] = x[i, 0]
+        for j in dace.map[0:N]:
+            if C > 0:
+                z[i, j] = 2.0 * x[i, j]
+
+
+def test_the_scope_a_guard_is_hoisted_into_names_only_the_row_of_its_iteration():
+    """The guard moves between the maps into a nested SDFG around the inner one: its memlets keep the row ``i``, so
+    later passes see that no two iterations of the outer map write the same row."""
+    sdfg = guard_in_the_inner_map.to_sdfg(simplify=True)
+    hoist_map_invariant_guards(sdfg)
+    sdfg.validate()
+    [(scope, state)] = [
+        (n, st)
+        for n, st in sdfg.all_nodes_recursive()
+        if isinstance(n, nodes.NestedSDFG) and n.label.endswith("_guard_scope")
+    ]
+    outer = state.entry_node(scope).map.params[0]
+    subsets = {e.data.data: str(e.data.subset) for e in state.in_edges(scope) + state.out_edges(scope)}
+    assert subsets == {"x": f"{outer}, 0:N", "z": f"{outer}, 0:N"}
+
+
+def guarded_reader_of_a_map_local_scalar() -> dace.SDFG:
+    """``map: { t = 2x; y = t; if C > 0: z = t }``, ``t`` a scalar inside the map (CloudSC's ``zfluxq``)."""
+    sdfg = dace.SDFG("guarded_reader_of_a_map_local_scalar")
+    sdfg.add_symbol("C", dace.int64)
+    for name in ("x", "y", "z"):
+        sdfg.add_array(name, [N], dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    inner = dace.SDFG("guarded_body")
+    for name in ("N", "i", "C"):
+        inner.add_symbol(name, dace.int64)
+    inner.add_scalar("t", dace.float64)
+    inner.add_array("z", [N], dace.float64)
+    guard = ConditionalBlock("if_c")
+    inner.add_node(guard, is_start_block=True)
+    branch = ControlFlowRegion("if_c_body", sdfg=inner)
+    guard.add_branch(CodeBlock("C > 0"), branch)
+    body = branch.add_state("store_z", is_start_block=True)
+    store = body.add_tasklet("store_z", {"v"}, {"o"}, "o = v")
+    body.add_edge(body.add_read("t"), None, store, "v", dace.Memlet("t[0]"))
+    body.add_edge(store, "o", body.add_write("z"), None, dace.Memlet("z[i]"))
+
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_ = state.add_map("columns", {"i": "0:N"})
+    double = state.add_tasklet("double", {"v"}, {"o"}, "o = 2.0 * v")
+    plain = state.add_tasklet("store_y", {"v"}, {"o"}, "o = v")
+    local = state.add_access("t")
+    nest = state.add_nested_sdfg(inner, {"t"}, {"z"}, symbol_mapping={"N": N, "i": "i", "C": C})
+    state.add_memlet_path(state.add_read("x"), entry, double, dst_conn="v", memlet=dace.Memlet("x[i]"))
+    state.add_edge(double, "o", local, None, dace.Memlet("t[0]"))
+    state.add_edge(local, None, plain, "v", dace.Memlet("t[0]"))
+    state.add_edge(local, None, nest, "t", dace.Memlet("t[0]"))
+    state.add_memlet_path(plain, exit_, state.add_write("y"), src_conn="o", memlet=dace.Memlet("y[i]"))
+    state.add_memlet_path(nest, exit_, state.add_write("z"), src_conn="z", memlet=dace.Memlet("z[0:N]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_each_copy_of_a_hoisted_map_owns_its_map_local_scalar():
+    """Both copies named one ``t``, so it was allocated outside the maps and the threads of a map overwrote it."""
+    sdfg = guarded_reader_of_a_map_local_scalar()
+    hoist_map_invariant_guards(sdfg)
+    sdfg.validate()
+    holders: dict[str, list[str]] = {}
+    for state in sdfg.states():
+        for name in dict.fromkeys(node.data for node in state.data_nodes() if sdfg.arrays[node.data].transient):
+            holders.setdefault(name, []).append(state.label)
+    assert len(maps(sdfg)) == 2, "the guard was not hoisted into two copies of the map"
+    assert len(holders) == 2 and all(len(states) == 1 for states in holders.values()), holders
+    for c_value in (1, 0):
+        x, y, z = np.random.rand(16), np.zeros(16), np.full(16, 3.0)
+        sdfg(x=x, y=y, z=z, N=16, C=c_value)
+        assert np.allclose(y, 2.0 * x) and np.allclose(z, 2.0 * x if c_value else 3.0)
+
+
 def test_a_condition_symbol_mapped_to_a_comparison_resolves():
     """The mapping may carry a condition, and may swap two names."""
     text, names = resolve_through_mapping(CodeBlock("flag and a < b"), {"flag": "n > 0", "a": "b", "b": "a"})
@@ -231,4 +314,6 @@ if __name__ == "__main__":
     test_the_versioning_guard_survives_push_in_and_hoist()
     test_a_guard_reading_device_memory_stays_in_the_kernel()
     test_equal_guards_in_one_map_body_hoist_and_fuse()
+    test_the_scope_a_guard_is_hoisted_into_names_only_the_row_of_its_iteration()
+    test_each_copy_of_a_hoisted_map_owns_its_map_local_scalar()
     test_a_condition_symbol_mapped_to_a_comparison_resolves()

@@ -27,7 +27,7 @@ def test_a_kernel_in_block_tiles_matches_numpy(name: str):
 
     (kernel,) = tsvc.collect(name=name)
     sdfg = tsvc.to_sdfg(kernel, tag="block_tiles", simplify=True)
-    canonicalize(sdfg, target="gpu", peel_limit=4, nonnegative_symbols=known_nonnegative(sdfg))
+    canonicalize(sdfg, target="gpu", nonnegative_symbols=known_nonnegative(sdfg))
     offload_to_gpu(sdfg)
     VectorizeGPUMultiDim(VectorizeConfig(widths=(WIDTH,))).apply_pass(sdfg, {})
     assert any(isinstance(node, TileOp) for node, parent in sdfg.all_nodes_recursive())

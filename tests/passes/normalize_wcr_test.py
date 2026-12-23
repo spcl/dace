@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for
 :class:`~dace.transformation.passes.canonicalize.normalization.normalize_wcr.NormalizeWCR`.
 
@@ -31,7 +32,7 @@ from dace.config import set_temporary
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus import corpus_suite as CS
@@ -69,18 +70,6 @@ def _write_only_scalar_wcr_conns(sdfg: dace.SDFG):
                             and e.data.subset is not None
                             and e.data.subset.num_elements() == 1
                         )
-    return out
-
-
-def _wcr_edges(sdfg: dace.SDFG, single: bool):
-    """WCR edges whose subset is single-element (``single=True``) or multi-element."""
-    out = []
-    for sd in sdfg.all_sdfgs_recursive():
-        for st in sd.states():
-            for e in st.edges():
-                if e.data is not None and e.data.wcr is not None and e.data.subset is not None:
-                    if (e.data.subset.num_elements() == 1) == single:
-                        out.append(e)
     return out
 
 
@@ -125,98 +114,6 @@ def test_normalize_is_idempotent(suite, name):
     sdfg = CS.build(ctx, twice, "nnr2_" + uuid.uuid4().hex[:8])
     assert second["res"] is None, f"second apply on {suite}:{name} should be a no-op; got {second['res']}"
     assert CS.run_matches(ctx, sdfg), f"double-normalize changed {suite}:{name} output vs reference"
-
-
-def _build_slice_wcr_scatter() -> dace.SDFG:
-    """Per-instance scatter trapped in a 2-state NestedSDFG, surfacing as a multi-element
-    WCR at the boundary -- the ``symm`` shape ``extract_slice_wcr`` targets (see the
-    ``NormalizeWCR`` module docstring and ``_extract_slice_wcr``/``_find_inner_scatter``).
-
-    An outer map over ``i`` wraps a NestedSDFG with a write-only output connector
-    ``c_out`` (out but not in). Inside the nsdfg -- 2 states: an unrelated no-op state,
-    then the scatter state -- a single-param inner map over ``k`` writes
-    ``c_out[k] = row[k] * 2`` through a WCR edge landing DIRECTLY on the inner map's exit
-    (subset ``k``, one element, no intervening AccessNode): exactly the shape
-    ``_find_inner_scatter`` looks for. At the nsdfg boundary the ``NestedSDFG -> MapExit``
-    edge for ``c_out`` widens that to the whole row, ``dest[i, 0:N]`` with a ``+`` WCR
-    (``num_elements() == N > 1``, ``dst`` a ``MapExit``) -- the trapped multi-element WCR
-    the test's ``before`` count structurally guarantees (it is set directly on this edge's
-    memlet, not derived). Every tasklet input traces to a top-level source read directly
-    at the outer map entry (``row`` <- ``A``), the precondition ``_extract_slice_wcr``'s
-    ``plan`` resolution requires; the ``dest`` AccessNode is fed straight off the outer
-    MapExit, satisfying the ``dest_an`` lookup.
-    """
-    N = 8
-    sdfg = dace.SDFG("slice_wcr_" + uuid.uuid4().hex[:8])
-    sdfg.add_array("A", [N], dace.float64)
-    sdfg.add_array("dest", [N, N], dace.float64)
-    state = sdfg.add_state("outer", is_start_block=True)
-
-    body = dace.SDFG("body_build_slice_wcr_scatter")
-    body.add_array("row", [N], dace.float64)
-    body.add_array("c_out", [N], dace.float64)  # WRITE-ONLY output connector
-    noop = body.add_state("noop", is_start_block=True)
-    istate = body.add_state_after(noop, "scatter")
-
-    ime, imx = istate.add_map("inner", {"k": f"0:{N}"})
-    t = istate.add_tasklet("scale", {"_r": dace.float64}, {"__out": dace.float64}, "__out = _r * 2.0")
-    istate.add_memlet_path(istate.add_read("row"), ime, t, dst_conn="_r", memlet=dace.Memlet("row[k]"))
-    istate.add_memlet_path(
-        t,
-        imx,
-        istate.add_write("c_out"),
-        src_conn="__out",
-        memlet=dace.Memlet(data="c_out", subset="k", wcr="lambda x, y: x + y"),
-    )
-
-    outer_me, outer_mx = state.add_map("outer_scatter", {"i": f"0:{N}"})
-    n = state.add_nested_sdfg(body, {"row": dace.float64}, {"c_out": dace.float64})
-    state.add_memlet_path(state.add_read("A"), outer_me, n, dst_conn="row", memlet=dace.Memlet(f"A[0:{N}]"))
-    state.add_memlet_path(
-        n,
-        outer_mx,
-        state.add_write("dest"),
-        src_conn="c_out",
-        memlet=dace.Memlet(data="dest", subset=f"i, 0:{N}", wcr="lambda x, y: x + y"),
-    )
-    convert_legacy_nested_sdfgs(sdfg)
-    sdfg.validate()
-    return sdfg
-
-
-# Reproducer: Canonicalization + vectorization: Symm BLAS lift, WCR nested-reduction fix, pow/ipow cleanup (9b80c9ac52)
-def test_symm_slice_wcr_extracted_to_single_element():
-    """A hand-built ``symm``-shape fixture (see ``_build_slice_wcr_scatter``): a
-    per-instance scatter trapped in a 2-state nsdfg, surfacing as a multi-element WCR at
-    the boundary, is extracted to an outer single-element WCR; no multi-element WCR
-    survives and the value matches a numpy reference computed from the fixture's own
-    semantics (``dest[i, k] = A[k] * 2`` for every ``i``)."""
-    N = 8
-    seen = {}
-
-    def norm(sdfg):
-        seen["before"] = len(_wcr_edges(sdfg, single=False))
-        NormalizeWCR(extract_slice_wcr=True).apply_pass(sdfg, {})
-        # The trapped nsdfg output is redirected to a dead transient; its inner producer is
-        # then dead. simplify's DCE prunes it (as the canonicalize pipeline does downstream).
-        sdfg.simplify()
-        seen["after_slice"] = len(_wcr_edges(sdfg, single=False))
-        seen["after_single"] = len(_wcr_edges(sdfg, single=True))
-        return sdfg
-
-    sdfg = norm(_build_slice_wcr_scatter())
-    sdfg.validate()
-
-    assert seen["before"] >= 1, "fixture should carry the dest[i, 0:N] slice WCR"
-    assert seen["after_slice"] == 0, f"slice WCR not fully extracted: {seen['after_slice']} remain"
-    assert seen["after_single"] >= 1, "expected a single-element scatter WCR after extraction"
-
-    rng = np.random.default_rng(5)
-    A = rng.uniform(-2.0, 2.0, N)
-    dest = np.zeros((N, N))
-    sdfg(A=A.copy(), dest=dest)
-    ref = np.tile(A * 2.0, (N, 1))
-    assert np.allclose(dest, ref), "slice-WCR extraction changed the fixture output vs reference"
 
 
 # Reproducer: Canonicalization + vectorization: Symm BLAS lift, WCR nested-reduction fix, pow/ipow cleanup (9b80c9ac52)
@@ -614,18 +511,6 @@ def test_canonicalize_emits_reduction_clause_for_indirect_read_reduction():
     sdfg(a=a.copy(), b=b.copy(), ip=ip.copy(), sum_out=out, N=n)
     # Reduction result: association-order tolerance sanctioned for OMP tree reductions.
     assert np.allclose(out, np.sum(a * b[ip]), rtol=1e-12, atol=1e-12)
-
-
-def test_a_fresh_map_parameter_avoids_a_loop_iterator_no_symbol_table_holds():
-    sdfg = dace.SDFG("fresh_name")
-    loop = LoopRegion("L", "_nnr_i0 < 4", "_nnr_i0", "_nnr_i0 = 0", "_nnr_i0 = _nnr_i0 + 1")
-    sdfg.add_node(loop, is_start_block=True)
-    loop.add_state("body", is_start_block=True)
-
-    name = NormalizeWCR()._fresh_symbol(sdfg, "_nnr_i0")
-
-    assert "_nnr_i0" not in sdfg.symbols
-    assert name != "_nnr_i0"
 
 
 NE = dace.symbol("NE")

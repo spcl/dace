@@ -73,6 +73,7 @@ from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_m
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 from dace.transformation.passes.loop_fission import linear_blocks
 from dace.transformation.passes.loop_invariant_code_motion import subset_in_bounds
+from dace.transformation.passes.loop_specialization import own_local_transients
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 
 
@@ -1872,6 +1873,8 @@ def isolate_inner_map(st: SDFGState, me: nodes.MapEntry, ns: nodes.NestedSDFG, c
 
     subgraph = st.scope_subgraph(me, include_entry=True, include_exit=True)
     wrapper = nest_state_subgraph(st.sdfg, st, subgraph, name=f"{me.map.label}_guard_scope")
+    # Nesting names whole containers; an iteration of the enclosing map must keep saying which elements it owns
+    propagate_memlets_nested_sdfg(st.sdfg, st, wrapper)
 
     # Lift guard definitions into wrapper CFG so the condition is not left body-defined.
     inner_ns = next(
@@ -1921,7 +1924,9 @@ def move_map_guard(st: SDFGState, me: nodes.MapEntry, ns: nodes.NestedSDFG, cb: 
     """Replace a single-map state with one map copy per guard branch."""
     conditions = [None if cond is None else CodeBlock(outer_condition(st, ns, cond)) for cond, _ in cb.branches]
     # Keep the last branch as the original state; earlier branches are copies.
-    states = [copy.deepcopy(st) for _ in cb.branches[:-1]] + [st]
+    copies = [copy.deepcopy(st) for _ in cb.branches[:-1]]
+    own_local_transients(st, copies)
+    states = [*copies, st]
     replace_conditional_with_branch(ns.sdfg, cb.label, cb.branches[-1][1])
     cfg, in_edges, out_edges, is_start = detach_state(st)
 
@@ -1981,6 +1986,7 @@ def move_equal_map_guards(st: SDFGState, me: nodes.MapEntry, guards: list[nodes.
     outer_cb.add_branch(cond, wrap)
 
     skipped = copy.deepcopy(st)
+    own_local_transients(st, [skipped])
     # Detached copy still needs its SDFG for descriptor lookups.
     skipped.sdfg = st.sdfg
     for ns in [skipped.node(node_id) for node_id in conditionals]:

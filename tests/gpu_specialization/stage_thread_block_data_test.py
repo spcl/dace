@@ -138,20 +138,13 @@ def test_a_coarsened_thread_takes_one_chunk_of_a_symbolic_axis():
     sdfg.name = "coarse_chunk"
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
-    jk = kernel_axes(sdfg)[0]
-    CoarsenKernelThreads(factors={jk: 9}).apply_pass(sdfg, {})
+    CoarsenKernelThreads(factors={"jk": 9}).apply_pass(sdfg, {})
     finalize_for_target(sdfg, "gpu")
     StageThreadBlockData().apply_pass(sdfg, {})  # the z_ekinh experiment's order; it gives the kernel its block map
     blocks = [n for n in nodes_of(sdfg, dace.nodes.MapEntry) if n.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock]
     assert len(blocks) == 1
-    steps = {p: int(r[2]) for p, r in zip(blocks[0].map.params, blocks[0].map.range) if jk in p}
+    steps = {p: int(r[2]) for p, r in zip(blocks[0].map.params, blocks[0].map.range) if "jk" in p}
     assert list(steps.values()) == [9], blocks[0].map.range
-
-
-def kernel_axes(sdfg: dace.SDFG) -> list[str]:
-    """The parameters of the one kernel, outermost first: canonicalization names them, so the tests read them."""
-    (kernel,) = [n for n in nodes_of(sdfg, dace.nodes.MapEntry) if n.map.schedule == dtypes.ScheduleType.GPU_Device]
-    return kernel.map.params
 
 
 #: Rows and columns of the 2-D coarsened case: a 6 x 2 tile per thread that divides neither the block nor the array.
@@ -171,8 +164,7 @@ def coarsened_2d(name: str, dtype: dace.typeclass) -> dace.SDFG:
     sdfg.name = name
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
-    i, j = kernel_axes(sdfg)
-    CoarsenKernelThreads(factors={i: 6, j: 2}).apply_pass(sdfg, {})
+    CoarsenKernelThreads(factors={"i": 6, "j": 2}).apply_pass(sdfg, {})
     finalize_for_target(sdfg, "gpu")
     StageThreadBlockData(stage_stores=True, cache_resident_bytes=0).apply_pass(sdfg, {})
     return sdfg

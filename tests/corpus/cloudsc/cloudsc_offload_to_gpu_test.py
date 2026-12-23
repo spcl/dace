@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Structural tests for :mod:`tests.corpus.cloudsc.offload_cloudsc_to_gpu`.
 
 All in-process and tiny -- no CUDA, no compile, no CloudSC build. Each test pins one post-condition of
@@ -270,7 +271,7 @@ def test_read_only_input_is_dual_resident():
 
 
 def test_write_once_full_copy_is_constant():
-    """A top-level full-array copy (what canon's ``lift_copy`` leaves behind) is a host-side single
+    """A top-level full-array copy (what the copy lift leaves behind) is a host-side single
     writer that fully covers the array -- constant, so no copy-out, and its mirror is filled after the
     producing state rather than in the head state."""
     sdfg = dace.SDFG("write_once")

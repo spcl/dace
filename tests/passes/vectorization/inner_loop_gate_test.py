@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The vectorizer tiles a map whose body loops only in step over the lanes.
 
 A sequential loop whose trip count and symbols are the same for every lane stays scalar control
@@ -191,15 +192,15 @@ REAL_KERNEL_SHAPES = {
             ("single_state_body_5_map__tile_main", "CPU_Multicore", 8, True),
         ],
         [
-            "_loop_it_0",
-            "_loop_it_2",
-            "_loop_it_2",
-            "_loop_it_3",
-            "_loop_it_3",
-            "_loop_it_5",
-            "_loop_it_5",
-            "_loop_it_6",
-            "_loop_it_6",
+            "_loop_pos_0",
+            "_loop_pos_0",
+            "_loop_pos_1",
+            "_loop_pos_1",
+            "j_1",
+            "j_1",
+            "j_2",
+            "j_2",
+            "t",
         ],
     ),
     "deriche": (
@@ -214,14 +215,14 @@ REAL_KERNEL_SHAPES = {
             ("single_state_body_4_map__tile_main", "CPU_Multicore", 8, True),
         ],
         [
-            "_loop_it_1",
-            "_loop_it_1",
-            "_loop_it_3",
-            "_loop_it_3",
-            "_loop_it_5",
-            "_loop_it_5",
-            "_loop_it_7",
-            "_loop_it_7",
+            "_loop_pos_0",
+            "_loop_pos_0",
+            "_loop_pos_1",
+            "_loop_pos_1",
+            "i_4",
+            "i_4",
+            "j_2",
+            "j_2",
         ],
     ),
     "lu": (
@@ -232,7 +233,7 @@ REAL_KERNEL_SHAPES = {
             ("k_loop2__tile_main", "Sequential", 8, True),
             ("single_state_body_map", "CPU_Multicore", 1, True),
         ],
-        ["_loop_it_0", "_loop_it_1", "_loop_it_2", "_skew_t_0"],
+        ["_skew_t_0", "i", "j_1", "j_2"],
     ),
 }
 
@@ -258,7 +259,7 @@ def test_real_kernels_tile_exactly_their_lane_uniform_maps_and_stay_correct(name
 
     base, checker = mp.CORPORA["poly"][1](name)
     sd = copy.deepcopy(base)
-    mp.apply_config(sd, "canon+vec", mp.cpu_params(4))
+    mp.apply_config(sd, "canon+vec")
 
     maps, loops = REAL_KERNEL_SHAPES[name]
     assert map_shapes(sd) == maps
