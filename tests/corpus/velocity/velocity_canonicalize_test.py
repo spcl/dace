@@ -47,7 +47,8 @@ CANONICAL_MAPS = Counter(
         (("levmask",), 1): 1,
         (("levmask", "nnr_priv_maxvcfl", "z_w_con_c"), 1): 1,
         (("levmask", "p_diag_ddt_w_adv_pc", "p_diag_w_concorr_c", "vcflmax", "z_ekinh", "z_w_con_c_full"), 1): 1,
-        (("p_diag_ddt_vn_apc_pc",), 2): 1,
+        # One per arm of the hoisted is_associated guard: apc with cor, else apc alone
+        (("p_diag_ddt_vn_apc_pc",), 2): 2,
         (("p_diag_ddt_vn_apc_pc", "p_diag_ddt_vn_cor_pc"), 1): 1,
         (("p_diag_ddt_vn_apc_pc", "p_diag_ddt_vn_cor_pc"), 2): 1,
         (("p_diag_ddt_w_adv_pc",), 2): 2,

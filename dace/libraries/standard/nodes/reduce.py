@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """File defining the reduction library node."""
 
 import ast
@@ -1812,12 +1813,14 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
         # call the planner script. The vectorized path accumulates in ``vec_len`` INPUT-typed
         # lanes, which cannot hold a wider accumulator, so a widening reduction is scheduled
         # scalar -- the lanes have no widening form to fall back on.
+        facts = SymbolResolver().facts_at(state, node)
         schedule = red_planner.get_reduction_schedule(
             planner_input,
             axes,
             use_vectorization=planner_input.dtype == raw_output_data.dtype
             and folds_lanes(redtype, planner_input.dtype),
             warp_size=common.gpu_warp_size(),
+            facts=facts,
         )
         return (schedule.error or None), axes, planner_input, schedule
 
@@ -1945,7 +1948,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                     schedule=dtypes.ScheduleType.GPU_Device,
                 )
 
-            if schedule.multi_axes:
+            if schedule.multi_axes or schedule.split_contiguous:
                 # initialize output to zero
                 init_state = nsdfg.add_state()
                 nsdfg.add_edge(init_state, nstate, dace.InterstateEdge())
@@ -1962,9 +1965,13 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                 )
 
                 # additional grid dims
+                add_prefix = "_chunk" if schedule.split_contiguous else "_a"
                 add_me, add_mx = nstate.add_map(
                     "grid",
-                    {f"_a{i}": subsets.Range([(0, sz - 1, 1)]) for i, sz in enumerate(schedule.additional_grid)},
+                    {
+                        f"{add_prefix}{i}": subsets.Range([(0, sz - 1, 1)])
+                        for i, sz in enumerate(schedule.additional_grid)
+                    },
                     schedule=dtypes.ScheduleType.GPU_Device,
                 )
 
@@ -2020,7 +2027,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
             acc_2 = nstate.add_access("acc")
             acc_3 = nstate.add_access("acc")
 
-            output_is_seeded = schedule.one_d_reduction or schedule.multi_axes
+            output_is_seeded = schedule.one_d_reduction or schedule.multi_axes or schedule.split_contiguous
             lane_identity = (
                 partial_identity if output_is_seeded else f"{node.identity} if tid == 0 else {partial_identity}"
             )
@@ -2030,16 +2037,19 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
 
             # Add inner map, which corresponds to the range to reduce, containing an identity tasklet
             # with vectorization we simply have different start and stride
-            if schedule.one_d_reduction:
+            if schedule.one_d_reduction or schedule.split_contiguous:
+                chunk_var = "_o0" if schedule.one_d_reduction else "_chunk0"
+                chunks = schedule.grid[0] if schedule.one_d_reduction else schedule.additional_grid[0]
+                red_len = schedule.in_shape[0] if schedule.one_d_reduction else schedule.sequential[0][1]
                 ime, imx = nstate.add_map(
                     "reduce_values",
                     {
-                        "_j0": subsets.Range([("_o0*1024", schedule.in_shape[0] - 1, 1024 * schedule.grid[0])]),
+                        "_j0": subsets.Range([(f"{chunk_var}*1024", red_len - 1, 1024 * chunks)]),
                         "_i0": subsets.Range(
                             [
                                 (
                                     f"{schedule.vec_len if vectorize else 1}*tid+_j0",
-                                    f"Min(_j0+1023, {schedule.in_shape[0] - 1})",
+                                    f"Min(_j0+1023, {red_len - 1})",
                                     schedule.sequential[0][2],
                                 )
                             ]
@@ -2107,7 +2117,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
             r = nstate.add_read("_in")
             w = nstate.add_write("_out")
 
-            if schedule.multi_axes:
+            if schedule.multi_axes or schedule.split_contiguous:
                 nstate.add_memlet_path(r, add_me, ome, bme, ime, id, dst_conn="__b_in", memlet=inmm)
             else:
                 nstate.add_memlet_path(r, ome, bme, ime, id, dst_conn="__b_in", memlet=inmm)
@@ -2128,7 +2138,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
             nstate.add_memlet_path(wr, bmx, acc_3, src_conn="__out", memlet=dace.Memlet("acc[0]"))
 
             nstate.add_memlet_path(acc_3, cond_tasklet, dst_conn="_input", memlet=dace.Memlet("acc[0]"))
-            if schedule.multi_axes:
+            if schedule.multi_axes or schedule.split_contiguous:
                 nstate.add_memlet_path(cond_tasklet, omx, add_mx, w, src_conn="_output", memlet=outm_wcr)
             else:
                 nstate.add_memlet_path(cond_tasklet, omx, w, src_conn="_output", memlet=outm)

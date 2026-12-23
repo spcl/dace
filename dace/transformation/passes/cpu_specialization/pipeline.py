@@ -37,9 +37,9 @@ only fuse maps of equal schedule.
 
 Order within the stage, and why:
 
-0. :class:`~dace.transformation.passes.cpu_specialization.narrow_index_arrays.NarrowIndexArrays` reads a
-   premise-bounded ``int64`` index array a loop sweeps through an ``int32`` copy, on the canonical form, before any
-   map or loop shape changes.
+0. :class:`~dace.transformation.passes.decide_index_widths.DecideIndexWidths` reads an
+   ``int64`` index array a loop sweeps through an ``int32`` copy where a premise proves that every entry fits, on the
+   canonical form, before any map or loop shape changes.
 1. The fork/join thresholds are read from the config as they stand: the schema defaults unless pinned.
    Then map-invariant guards are hoisted
    (:func:`~dace.transformation.passes.canonicalize.guards.hoist_invariant_guards`),
@@ -90,7 +90,6 @@ from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes impo
 from dace.transformation.passes.cpu_specialization.fold_symbol_clamps import FoldSymbolClamps
 from dace.transformation.passes.cpu_specialization.fuse_iteration_chains import FuseIterationChains
 from dace.transformation.passes.cpu_specialization.fuse_scan_chains import FuseScanChains
-from dace.transformation.passes.cpu_specialization.narrow_index_arrays import NarrowIndexArrays
 from dace.transformation.passes.cpu_specialization.pad_transient_rows import PadTransientRows
 from dace.transformation.passes.cpu_specialization.recompute_index_tables import RecomputeIndexTables
 from dace.transformation.passes.cpu_specialization.recompute_oversized_intermediates import (
@@ -99,6 +98,7 @@ from dace.transformation.passes.cpu_specialization.recompute_oversized_intermedi
 from dace.transformation.passes.cpu_specialization.split_invariant_map_nests import SplitInvariantMapNests
 from dace.transformation.passes.cpu_specialization.split_segment_scatters import SplitSegmentScatters
 from dace.transformation.passes.cpu_specialization.unroll_straight_line_maps import UnrollStraightLineMaps
+from dace.transformation.passes.decide_index_widths import DecideIndexWidths
 from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
 from dace.transformation.passes.specialize_small_gemms import SpecializeSmallGemms
 from dace.transformation.passes.vectorization.split_constant_indexed_buffers import SplitConstantIndexedBuffers
@@ -116,9 +116,9 @@ def cpu_specialize(sdfg: SDFG) -> SDFG:
     """
     # On the CPU a copy or fill is a map: the passes below chunk it, and share it out inside a team
     expand_transfer_nodes(sdfg)
-    # A premise-bounded int64 index array a loop sweeps reads through an int32 copy, first, on the canonical form
-    # the pass was written for; 15% rule: the full-sweep gain measurement is pending (no ault from here).
-    NarrowIndexArrays().apply_pass(sdfg, {})
+    # An int64 index array a loop sweeps is read through an int32 copy where a premise proves that it fits, first, on
+    # the canonical form
+    DecideIndexWidths().apply_pass(sdfg, {})
     hoist_invariant_guards(sdfg, require_full_hoist=False)
     # Guarded per-element work between same-range maps joins them: its intermediates stay in the iteration
     FuseIterationChains().apply_pass(sdfg, {})

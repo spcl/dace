@@ -123,6 +123,38 @@ def test_a_kernel_out_of_scope_is_unchanged_and_reported(program, reason):
     assert sdfg.to_json() == before
 
 
+ROWS, COLUMNS = dace.symbol("ROWS"), dace.symbol("COLUMNS")
+
+
+@dace.program
+def scaled_rows(a: dace.float16[ROWS, COLUMNS], b: dace.float16[ROWS, COLUMNS]):
+    for i, j in dace.map[0:ROWS, 0:COLUMNS]:
+        b[i, j] = a[i, j] * dace.float16(2.0)
+
+
+# Reproducer: the vectorizer checks the row length at run time, in a state ahead of the kernel. InlineSDFG refused the
+# nested kernel for that second state ("can_be_applied failed"), and the check would abort at an odd row length
+def test_float16_rows_of_a_length_only_the_run_knows_stay_scalar():
+    sdfg = offloaded(scaled_rows, "auto_scaled_rows")
+    report = AutoSpecializeKernels().apply_pass(sdfg, {})
+    assert report and [line.split(" of ")[0] for line in report.values()] == ["the row length COLUMNS"], report
+    assert kernel_steps(sdfg) == [1]
+    sdfg.validate()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("columns", [6, 7])
+def test_float16_rows_of_any_length_compute_what_numpy_does(columns):
+    import cupy as cp
+
+    sdfg = offloaded(scaled_rows, "auto_scaled_rows_run")
+    finalize_for_target(sdfg, "gpu", validate=True)
+    a = np.random.default_rng(0).random((5, columns)).astype(np.float16)
+    b = cp.zeros((5, columns), dtype=cp.float16)
+    sdfg(a=cp.asarray(a), b=b, ROWS=5, COLUMNS=columns)
+    np.testing.assert_array_equal(cp.asnumpy(b), a * np.float16(2.0))
+
+
 def test_a_coarsened_kernel_is_reported():
     # Reproducer: a kernel CoarsenKernelThreads had tiled (bounds ``Min(NPROMA - 1, c_jc + 2)``, a SymExpr) crashed
     # finalize_for_target with "'SymExpr' object has no attribute 'free_symbols'".
@@ -363,6 +395,9 @@ if __name__ == "__main__":
     )
     test_a_kernel_out_of_scope_is_unchanged_and_reported(transpose, "b is not unit stride along jc")
     test_a_kernel_out_of_scope_is_unchanged_and_reported(column_sum, "write-conflict-resolved output s")
+    test_float16_rows_of_a_length_only_the_run_knows_stay_scalar()
+    for columns in (6, 7):
+        test_float16_rows_of_any_length_compute_what_numpy_does(columns)
     test_a_coarsened_kernel_is_reported()
     test_a_kernel_the_vectorizer_leaves_scalar_stays_scalar_and_is_reported()
     test_a_copy_inside_one_array_is_out_of_scope()
