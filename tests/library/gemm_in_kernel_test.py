@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A ``Gemm`` inside a GPU kernel runs on the kernel's thread block: code specialized to a literal small shape,
 shared-memory tiles, or one block reduction per element of C when K is long and C small."""
 
@@ -12,11 +13,11 @@ from dace.libraries.standard.block_reduce import in_kernel_block_implementation
 BATCH = 3
 
 
-def gemm_per_block(name: str, m: int, n: int, k: int, trans_b: bool, alpha, beta, dtype=dace.float64):
+def gemm_per_block(name: str, m: int, n: int, k: int, trans_b: bool, alpha, beta, dtype=dace.float64, dtype_b=None):
     """``map b (GPU_Device) { C[b] = alpha * A[b] @ op(B[b]) + beta * C[b] }``."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [BATCH, m, k], dtype, dace.StorageType.GPU_Global)
-    sdfg.add_array("B", [BATCH, n, k] if trans_b else [BATCH, k, n], dtype, dace.StorageType.GPU_Global)
+    sdfg.add_array("B", [BATCH, n, k] if trans_b else [BATCH, k, n], dtype_b or dtype, dace.StorageType.GPU_Global)
     sdfg.add_array("C", [BATCH, m, n], dtype, dace.StorageType.GPU_Global)
     state = sdfg.add_state()
     entry, leave = state.add_map("batch", {"b": f"0:{BATCH}"}, schedule=dace.ScheduleType.GPU_Device)
@@ -103,7 +104,36 @@ def test_a_small_literal_shape_gets_code_specialized_to_it():
     assert "__gw < 240; __gw += 256" in code
 
 
+def test_a_real_operand_of_a_complex_gemm_on_the_block_is_read_as_it_is():
+    """qe_cegterg's ``ps @ deeq``: a vendor call needs a complex copy of the real matrix, made by a kernel of its own,
+    which cannot sit in this one."""
+    sdfg, _, node = gemm_per_block("gemm_block_mixed", 33, 17, 80, False, 1.0, 0.0, dace.complex128, dace.float64)
+    node.implementation = "CUDA (block strided)"
+    block_code(sdfg)
+    schedules = [n.map.schedule for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    assert schedules == [dace.ScheduleType.GPU_Device, dace.ScheduleType.GPU_ThreadBlock]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("m, n, k", [(33, 17, 80), (2, 3, 3000), (5, 7, 3)])
+def test_a_complex_gemm_with_a_real_operand_on_the_block_matches_numpy(m, n, k):
+    cupy = pytest.importorskip("cupy")
+    name = f"gemm_block_mixed_run_{m}_{n}_{k}"
+    sdfg, _, node = gemm_per_block(name, m, n, k, False, 1.0, 0.0, dace.complex128, dace.float64)
+    node.implementation = "CUDA (block strided)"
+    rng = np.random.default_rng(4)
+    A = rng.random((BATCH, m, k)) + 1j * rng.random((BATCH, m, k))
+    B = rng.random((BATCH, k, n))
+    out = cupy.zeros((BATCH, m, n), np.complex128)
+    sdfg(A=cupy.asarray(A), B=cupy.asarray(B), C=out)
+    np.testing.assert_allclose(cupy.asnumpy(out), A @ B, rtol=1e-12)
+
+
 if __name__ == "__main__":
+    test_a_real_operand_of_a_complex_gemm_on_the_block_is_read_as_it_is()
+    test_a_complex_gemm_with_a_real_operand_on_the_block_matches_numpy(33, 17, 80)
+    test_a_complex_gemm_with_a_real_operand_on_the_block_matches_numpy(2, 3, 3000)
+    test_a_complex_gemm_with_a_real_operand_on_the_block_matches_numpy(5, 7, 3)
     test_a_gemm_in_a_kernel_lowers_to_tiles_or_per_element_reductions_on_the_block()
     test_a_small_literal_shape_gets_code_specialized_to_it()
     test_a_gemm_on_the_block_matches_numpy(40, 56, 80, True, 2.0, 0.5, dace.float64)
