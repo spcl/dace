@@ -2032,11 +2032,12 @@ def hoist_map_invariant_guards(
 ) -> int | None:
     """Hoist map-invariant guards out of maps to a fixpoint (row 2).
 
-    :returns: the number of hoists and of the state splits and map isolations made to reach them, which stay
-        when no hoist follows; ``None`` if the SDFG is unchanged.
+    :returns: the number of guards hoisted, plus one for a map isolation that lifting then refused. ``0`` if no
+        guard moved but states were split or a map isolated on the way, ``None`` if the SDFG is unchanged.
     """
     count = 0
     structural_changes = 0
+    reshaped = False
     isolated: set[tuple[int, str]] = set()
     while True:
         m = sole_map_hoist_candidate(sdfg, require_full_hoist, target)
@@ -2052,21 +2053,24 @@ def hoist_map_invariant_guards(
         if split_map_producers(sdfg, require_full_hoist, target) or split_off_first_map(
             sdfg, require_full_hoist, target
         ):
-            structural_changes += 1
+            reshaped = True
             continue
         # Expose an inner chain map as a single-map state by isolating it in a nested SDFG.
         inner = inner_hoist_candidate(sdfg, require_full_hoist, target)
         if inner is None:
             break
-        # Isolation is structural even if lifting then refuses: track wrapped maps.
+        # Isolation is structural even if lifting then refuses: report the change and track wrapped maps.
         key = (id(inner[0]), inner[1].map.label)
         if key in isolated:
             break
         isolated.add(key)
-        structural_changes += 1
-        if not isolate_inner_map(*inner):
+        progressed = isolate_inner_map(*inner)
+        reshaped = True
+        if not progressed:
+            structural_changes += 1
             break
-    return (count + structural_changes) or None
+    total = count + structural_changes
+    return total if total or reshaped else None
 
 
 def hoist_invariant_guards(sdfg: SDFG, require_full_hoist: bool) -> None:
