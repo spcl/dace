@@ -13,7 +13,7 @@ import dace
 from dace import symbolic
 from dace.sdfg.sdfg import NameCollisionError
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.symbol_repo import scope_bound_names
+from dace.sdfg.symbol_repo import assumption_check, program_assumptions, scope_bound_names
 from dace.sdfg.type_inference import infer_types
 from dace.sdfg.validation import InvalidSDFGError
 
@@ -524,6 +524,55 @@ def test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry():
             compiled(out=out, **dict(zip("ABX", values)))
 
 
+def test_a_name_bound_after_a_lookup_is_used():
+    """``is_name_used`` caches the names scopes and edges bind: binding one after a lookup must still count."""
+    sdfg = dace.SDFG("bound_after_lookup")
+    sdfg.add_array("A", [4], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    assert all(sdfg.is_name_free(name) for name in ("k", "k2", "l", "m"))
+    state.add_mapped_tasklet(
+        "t", {"k": "0:4"}, {"a": dace.Memlet("A[k]")}, "b = a", {"b": dace.Memlet("A[k]")}, external_edges=True
+    )
+    assert sdfg.is_name_used("k")
+    loop = LoopRegion("loop", "l < 4", "l", "l = 0", "l = l + 1")
+    loop.add_state(is_start_block=True)
+    sdfg.add_node(loop)
+    sdfg.add_edge(state, loop, dace.InterstateEdge(assignments={"m": "1"}))
+    assert sdfg.is_name_used("l") and sdfg.is_name_used("m")
+    state.replace_dict({"k": "k2"})
+    assert sdfg.is_name_used("k2")
+
+
+def test_constants_are_substituted_before_declared_facts_are_filtered():
+    """``K <= N`` with ``N`` specialized to 5 is checked on entry; an unreadable fact is still refused."""
+    sdfg = dace.SDFG("declared_constant_check")
+    for name in ("N", "K", "Z"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("A", [1], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("write", {}, {"out"}, "out = N + K")
+    state.add_edge(tasklet, "out", state.add_write("A"), None, dace.Memlet("A[0]"))
+    k, n, z = (symbolic.symbol(name) for name in ("K", "N", "Z"))
+    sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LE, k, n))
+    sdfg.add_constant("N", 5)
+    substituted = symbolic.Relation(symbolic.RelationKind.LE, k, symbolic.pystr_to_symbolic("5"))
+    assert program_assumptions(sdfg) == [substituted]
+
+    compiled = sdfg.compile()
+    A = np.zeros(1, dtype=np.float64)
+    with pytest.raises(ValueError, match=r"K <= 5.*K=10"):
+        compiled(A=A, K=10)
+    compiled(A=A, K=3)
+    assert A[0] == 8
+
+    # A relation still naming a symbol outside the signature stays out of the checks and is refused loudly.
+    unreadable = symbolic.Relation(symbolic.RelationKind.LE, k, z)
+    sdfg.add_symbol_relation(unreadable)
+    assert program_assumptions(sdfg) == [substituted]
+    with pytest.raises(ValueError, match=r"names \['Z'\].*does not take"):
+        assumption_check(sdfg.name, "long long K", [substituted, unreadable], {"K"})
+
+
 if __name__ == "__main__":
     test_loop_variable_cannot_be_a_symbol()
     test_scope_takes_over_a_symbol_a_shape_declared()
@@ -564,3 +613,5 @@ if __name__ == "__main__":
     test_a_rounding_folds_once_substitution_leaves_an_integer()
     test_a_rounding_of_a_float_or_a_fraction_stays()
     test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry()
+    test_a_name_bound_after_a_lookup_is_used()
+    test_constants_are_substituted_before_declared_facts_are_filtered()

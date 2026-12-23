@@ -599,7 +599,10 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
         if name in taken
         for predicate in sorted(named, key=lambda predicate: predicate.name)
     )
-    declared.update(relation for relation in params.relations if relation_names(relation) <= taken)
+    # Constants are substituted first: a fact naming one still binds the symbols the program takes
+    constants = {name: value for name, value in sdfg.constants.items() if name not in sdfg.arrays}
+    substituted = (relation.replaced(constants) for relation in params.relations)
+    declared.update(relation for relation in substituted if relation_names(relation) <= taken)
     for state, node in nested_sdfg_entries(sdfg):
         if not reached_on_every_call(state, sdfg):
             continue

@@ -196,6 +196,12 @@ def replace_dict(
                             state.remove_edge(edge)
                         state.remove_node(node)
 
+    # A renamed scope parameter changes the names the SDFG binds
+    if sdfg is not None and any(
+        isinstance(node, nodes.MapEntry) and repl.keys() & set(node.map.params) for node in subgraph.nodes()
+    ):
+        sdfg.forget_bound_names()
+
     # Replace in node properties
     for node in subgraph.nodes():
         replace_properties_dict(node, repl, symrepl, sdfg)
