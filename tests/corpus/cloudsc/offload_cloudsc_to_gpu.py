@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CloudSC GPU offload: schedule assignment + host/device mirroring with dual-resident constants.
 
 CloudSC-specific, so it lives with the corpus rather than in ``dace/transformation/passes``. Ported
@@ -17,7 +18,8 @@ block structure. Four phases, in order:
 4. **Promote transients** to ``GPU_Global`` (scalars to ``Register``) and propagate that storage
    through NestedSDFG connector bindings. A transient read on a host interstate edge (a branch guard
    or edge assignment) is the exception: it is kept host and given a ``gpu_<name>`` mirror instead
-   (:func:`mirror_host_needed_transients`), since a device buffer can't be read on the host edge.
+   (:func:`mirror_host_needed_transients`), since a device buffer can't be read on the host edge. One
+   the kernels write too, or read in the state that fills it, is pinned host memory both sides address.
 
 ``Sequential``, not ``Default``, for the block map: ``dace.sdfg.infer_types`` resolves a
 ``Default``-schedule map from the storage of its incident memlets (``SCOPEDEFAULT_SCHEDULE``,
@@ -693,9 +695,10 @@ def mirror_host_needed_transients(sdfg: dace.SDFG) -> int:
     Copy-after-every-writer is correct in the cyclic per-block loop: on any path the copy that follows
     the last write fills the mirror.
 
-    An array the device also *writes* is skipped: the mirror would be a second master and the host
-    copy would silently go stale. Those stay unmirrored and fail validation loudly rather than
-    miscompiling. Returns the number of transients mirrored.
+    An array the device also *writes* (``llfall``) would have two masters, and one a kernel reads in a
+    state that writes it on the host (``zvqx``) would be read before the copy. Both stay one buffer in
+    ``CPU_Pinned`` memory, which host code and kernels address alike. Returns the number of transients
+    mirrored.
     """
     count = 0
     per_graph = device_touched_per_sdfg(sdfg)
@@ -703,8 +706,11 @@ def mirror_host_needed_transients(sdfg: dace.SDFG) -> int:
     inside = sdfgs_inside_kernels(sdfg)
     for graph in sdfg.all_sdfgs_recursive():
         in_kernel = id(graph) in inside
-        device_written = written_per_graph.get(id(graph), set())
-        mirrored = (host_pinned_arrays(graph, in_kernel) & per_graph.get(id(graph), set())) - device_written
+        both_sides = host_pinned_arrays(graph, in_kernel) & per_graph.get(id(graph), set())
+        shared = both_sides & (written_per_graph.get(id(graph), set()) | filled_beside_a_kernel(graph))
+        for name in shared:
+            graph.arrays[name].storage = dtypes.StorageType.CPU_Pinned
+        mirrored = both_sides - shared
         if not mirrored:
             continue
         copy_states: set[SDFGState] = set()
@@ -731,6 +737,17 @@ def mirror_host_needed_transients(sdfg: dace.SDFG) -> int:
             retarget_kernel_side_reads(graph, name, "gpu_" + name, copy_states)
         count += len(mirrored)
     return count
+
+
+def filled_beside_a_kernel(graph: dace.SDFG) -> set[str]:
+    """Names a state writes and hands to device code."""
+    names: set[str] = set()
+    for state in graph.states():
+        sdict = state.scope_dict()
+        accesses = [node for node in state.nodes() if isinstance(node, nodes.AccessNode)]
+        written = {node.data for node in accesses if any(not e.data.is_empty() for e in state.in_edges(node))}
+        names |= {node.data for node in accesses if node.data in written and is_kernel_side(node, state, sdict)}
+    return names
 
 
 def retarget_kernel_side_reads(graph: dace.SDFG, name: str, gpu_name: str, skip: set[SDFGState]) -> None:
@@ -829,9 +846,9 @@ def promote_transients_to_gpu(sdfg: dace.SDFG) -> None:
 
 
 def propagate_gpu_storage_into_nested_sdfgs(sdfg: dace.SDFG, inside: set[int] | None = None) -> None:
-    """Give an NSDFG's inner descriptor the ``GPU_Global`` storage of its outer binding, except where
-    a host interstate edge reads that name -- interstate edges evaluate on the host, and the validator
-    rejects device data there. An NSDFG inside a kernel (a loop moved into its map) evaluates its
+    """Give an NSDFG's inner descriptor the ``GPU_Global`` or ``CPU_Pinned`` storage of its outer binding,
+    except ``GPU_Global`` where a host interstate edge reads that name -- interstate edges evaluate on the
+    host, and the validator rejects device data there. An NSDFG inside a kernel (a loop moved into its map) evaluates its
     interstate edges on the device, so there the rule does not apply."""
     if inside is None:
         inside = sdfgs_inside_kernels(sdfg)
@@ -844,14 +861,14 @@ def propagate_gpu_storage_into_nested_sdfgs(sdfg: dace.SDFG, inside: set[int] | 
                 if edge.data is None or edge.data.data is None:
                     continue
                 outer = state.sdfg.arrays.get(edge.data.data)
-                if outer is None or outer.storage != dtypes.StorageType.GPU_Global:
+                if outer is None or outer.storage not in (dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned):
                     continue
                 conn = edge.dst_conn if edge.dst is node else edge.src_conn
-                if conn is None or conn in host_only:
+                if conn is None or (conn in host_only and outer.storage == dtypes.StorageType.GPU_Global):
                     continue
                 inner = node.sdfg.arrays.get(conn)
                 if isinstance(inner, data.Array):
-                    inner.storage = dtypes.StorageType.GPU_Global
+                    inner.storage = outer.storage
             propagate_gpu_storage_into_nested_sdfgs(node.sdfg, inside)
 
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A vectorization pass that re-declares a symbol must resolve its dtype, never assume ``int64``.
 
 ``_hashable_content`` folds dtype into symbol identity on this branch, so one name at two dtypes is
@@ -16,7 +17,7 @@ stores the end as ``N - 1`` and that integer literal widens the inferred paramet
 a fixture that merely "uses an int32 symbol" reproduces nothing.
 """
 
-import time
+from unittest import mock
 
 import sympy
 
@@ -183,9 +184,8 @@ def test_per_lane_gather_planes_inherit_the_dtype_of_the_edge_that_defined_the_i
     assert all(cancels_against(name, inner.symbols[name], dace.int32) for name in planes.values())
 
 
-def test_the_per_lane_clamp_does_not_prove_an_ordering_of_the_symbolic_bound_per_lane():
-    """Evaluating ``Min(ii + lane, ub)`` per lane costs milliseconds each; WarpX fanned out 512 lanes x 36 symbols."""
-    lanes = 2048
+def orderings_proved_by_the_clamp(lanes: int) -> int:
+    """How often sympy compares two arguments of a ``Min`` while ``lanes`` lanes get their clamped index symbols."""
     inner = SDFG("clamped_fanout")
     inner.add_symbol("ii", dace.int32)
     inner.add_array("src", [64], dace.float64)
@@ -194,12 +194,16 @@ def test_the_per_lane_clamp_does_not_prove_an_ordering_of_the_symbolic_bound_per
     inner.add_edge(first, second, dace.InterstateEdge(assignments={"__sym": "src[ii]"}))
     bound = symbolic.pystr_to_symbolic("512*py_floor(np_particles, 512) - 1")
 
-    start = time.process_time()
-    planes = emit_per_lane_symbol_fanout(inner, "__sym", ("ii",), (lanes,), iter_var_ubs={"ii": bound})
-    elapsed = time.process_time() - start
+    with mock.patch.object(sympy.Min, "_is_connected", wraps=sympy.Min._is_connected) as compared:
+        planes = emit_per_lane_symbol_fanout(inner, "__sym", ("ii",), (lanes,), iter_var_ubs={"ii": bound})
 
     assert planes is not None and len(planes) == lanes
-    assert elapsed < 2.0
+    return compared.call_count
+
+
+def test_the_per_lane_clamp_does_not_prove_an_ordering_of_the_symbolic_bound_per_lane():
+    """Evaluating ``Min(ii + lane, ub)`` per lane costs milliseconds each; WarpX fanned out 512 lanes x 36 symbols."""
+    assert orderings_proved_by_the_clamp(64) == orderings_proved_by_the_clamp(8)
 
 
 # utils/tasklets: the emitted cast is the descriptor's, not a repeated spelling

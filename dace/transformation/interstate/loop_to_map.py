@@ -24,19 +24,14 @@ from ordered_set import OrderedSet
 from dace import data as dt
 from dace import dtypes, memlet, nodes, properties, subsets, symbolic
 from dace import sdfg as sd
-from dace.config import Config
 from dace.cpf_lowering import LoopClass
 from dace.frontend.python import astutils
-from dace.libraries.standard.nodes.reduce import Reduce
-from dace.libraries.standard.nodes.scan import Scan
-from dace.libraries.standard.nodes.state_scan import StateScan
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.analysis.injectivity import wrapped_write_is_injective
 from dace.sdfg.propagation import align_memlet, propagate_memlet, propagate_subset
-from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.sdfg import interstate_bound_names, scope_bound_names
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -2714,40 +2709,6 @@ def whole_container(sdfg: sd.SDFG, inner: memlet.Memlet) -> memlet.Memlet:
     return outer
 
 
-def library_lowers_externally(library: nodes.LibraryNode, state: SDFGState, sdfg: SDFG) -> bool:
-    implementation = library.implementation
-    if implementation is None:
-        name = getattr(type(library), "_dace_library_name", "")
-        try:
-            if Config.get("library", name, "override"):
-                implementation = Config.get("library", name, "default_implementation")
-        except KeyError:
-            pass
-    if implementation is None:
-        implementation = type(library).default_implementation
-    if implementation is None:
-        try:
-            import dace.library  # Avoid cyclic dependency
-
-            implementation = dace.library._DACE_REGISTERED_LIBRARIES[
-                getattr(type(library), "_dace_library_name", "")
-            ].default_implementation
-        except (KeyError, AttributeError):
-            pass
-    if implementation is None:
-        try:
-            implementation = Config.get(
-                "library", getattr(type(library), "_dace_library_name", ""), "default_implementation"
-            )
-        except KeyError:
-            pass
-    if implementation in ("pure", "sequential", "rowwise", "CPU", "Auto", "TTGT"):
-        return False
-    if implementation is None or implementation == "specialize":
-        return library.schedule in dtypes.GPU_SCHEDULES or is_devicelevel_gpu(sdfg, state, library)
-    return True
-
-
 class LoopLift:
     """Probe/rewrite of one loop without transformation machinery."""
 
@@ -2973,27 +2934,6 @@ class LoopLift:
             for loop_state in loop_states:
                 if any(isinstance(n.desc(sdfg), dt.StructureView) for n in loop_state.data_nodes()):
                     return refuse(Refusal.UNSUPPORTED_BODY, f"loop body contains a StructureView in state {loop_state}")
-        # Symbolic-size transients block only fixed-workspace external lowering; inline CPU lowering privatizes them.
-        decided: dict[int, bool] = {}
-        for loop_state in loop_states:
-            for edge in loop_state.edges():
-                library = edge.src if isinstance(edge.src, nodes.LibraryNode) else edge.dst
-                access = edge.dst if library is edge.src else edge.src
-                if (
-                    isinstance(library, nodes.LibraryNode)
-                    and not isinstance(library, (Reduce, Scan, StateScan))
-                    and isinstance(access, nodes.AccessNode)
-                    and access.desc(sdfg).transient
-                    and any(not isinstance(size, (int, sp.Integer)) for size in access.desc(sdfg).shape)
-                ):
-                    key = id(library)
-                    if key not in decided:
-                        decided[key] = library_lowers_externally(library, loop_state, sdfg)
-                    if decided[key]:
-                        return refuse(
-                            Refusal.UNSUPPORTED_BODY,
-                            f"library node {library} uses symbolic-size transient {access.data}",
-                        )
 
         # A loop running at most once is trivially DOALL; skip dependence analysis for its body.
         def leaves_nothing_live(names: set[str]) -> bool:
