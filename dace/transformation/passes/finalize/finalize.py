@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Post-canonicalization target finalization for performance: the fast library implementation per node (expanded
 once, at codegen) and the storage of transients. ``canonicalize(s); finalize_for_target(s)`` is the counterpart to
 ``auto_optimize(s)``.
@@ -380,7 +381,11 @@ def select_implementation(
         and not libnode_is_device_code(node, state, sdfg)
     ):
         fast = next(
-            (impl for impl in gpu_priority if impl in impls and impls[impl].unsupported(node, state, sdfg) is None),
+            (
+                impl
+                for impl in gpu_priority
+                if impl in impls and impls[impl].unsupported(node, state, state.sdfg) is None
+            ),
             None,
         )
         if fast is not None:

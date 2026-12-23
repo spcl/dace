@@ -820,17 +820,31 @@ class OffloadToAccelerator(ppl.Pass):
     def initialize_device_tables_on_the_device(self, sdfg: SDFG) -> None:
         """Fill host-initialized tables with one size-1 kernel per state when a later kernel reads them.
 
-        A table also read on the host keeps its host fill and gets a device twin the kernels read instead.
+        A table also read on the host keeps its host fill and gets a device twin the kernels read instead. Fills with
+        work between them that waits for the first and precedes the second take a kernel on each side of it.
         """
         regions: dict[SDFGState, OrderedSet[nodes.Tasklet]] = {}
         for name, (state, tasklets, twin_states) in self.device_tables(sdfg).items():
+            self.order_fills_directly(state, tasklets)
             if twin_states is not None:
                 tasklets = self.fill_device_twin(sdfg, state, tasklets, name, twin_states)
             regions.setdefault(state, OrderedSet()).update(tasklets)
         for state, region in regions.items():
-            self._wrap_region_in_size1_map(state, region)
+            for piece in self.convex_pieces(state, region):
+                self._wrap_region_in_size1_map(state, piece)
         if regions:
             self.cache_scopes(sdfg)
+
+    def order_fills_directly(self, state: SDFGState, tasklets: OrderedSet[nodes.Tasklet]) -> None:
+        """Move each ordering edge ``write node -> fill`` between two fills of a table onto what the write node waits
+        for: the node stays outside the kernel of the fills, and a path through it would leave and re-enter it."""
+        written = OrderedSet(e.dst for tasklet in tasklets for e in state.out_edges(tasklet) if not e.data.is_empty())
+        for node in written:
+            for order in state.out_edges(node):
+                if order.data.is_empty() and order.dst in tasklets:
+                    for before in OrderedSet(e.src for e in state.in_edges(node)):
+                        state.add_nedge(before, order.dst, Memlet())
+                    state.remove_edge(order)
 
     def device_tables(self, sdfg: SDFG) -> dict[str, tuple[SDFGState, OrderedSet[nodes.Tasklet], list | None]]:
         """Tables to fill on the device: ``name -> (fill state, fill tasklets, device-side states or None)``.
@@ -901,18 +915,17 @@ class OffloadToAccelerator(ppl.Pass):
         for other in twin_states:
             self._insert_copy_names_in_state(other, {name: twin})
         target = state.add_access(twin)
-        clones: OrderedSet[nodes.Tasklet] = OrderedSet()
-        for tasklet in tasklets:
-            clone = deepcopy(tasklet)
+        clones: dict[nodes.Node, nodes.Tasklet] = {tasklet: deepcopy(tasklet) for tasklet in tasklets}
+        for tasklet, clone in clones.items():
             state.add_node(clone)
             for edge in state.in_edges(tasklet):
-                state.add_edge(edge.src, edge.src_conn, clone, edge.dst_conn, deepcopy(edge.data))
-            write = state.out_edges(tasklet)[0]
+                source = clones.get(edge.src, edge.src)
+                state.add_edge(source, edge.src_conn, clone, edge.dst_conn, deepcopy(edge.data))
+            (write,) = (edge for edge in state.out_edges(tasklet) if not edge.data.is_empty())
             memlet = deepcopy(write.data)
             memlet.data = twin
             state.add_edge(clone, write.src_conn, target, None, memlet)
-            clones.add(clone)
-        return clones
+        return OrderedSet(clones.values())
 
     def fills_from_scalars(self, sdfg: SDFG, state: SDFGState, scopes: dict, node: nodes.Node) -> bool:
         """A top-level tasklet with one output whose every input is a scalar, or that has none."""

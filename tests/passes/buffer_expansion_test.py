@@ -580,5 +580,24 @@ def test_a_buffer_a_nested_sdfg_reads_is_not_expanded(nested):
     assert rescues(sdfg, loop, "buf") != nested
 
 
+def test_expansion_gives_a_copy_that_names_only_its_target_its_own_slot():
+    """``flat[0:2 * M]`` on the edge ``table -> flat`` says nothing of ``table``: expanded, the copy reads slot ``i``."""
+    sdfg = dace.SDFG("expand_raveled_copy")
+    sdfg.add_array("a", [N, 2, M], dace.float64)
+    sdfg.add_array("out", [N, 2 * M], dace.float64)
+    sdfg.add_transient("table", [2, M], dace.float64)
+    loop = LoopRegion("rows", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    fill = loop.add_state("fill", is_start_block=True)
+    fill.add_nedge(fill.add_read("a"), fill.add_write("table"), dace.Memlet("a[i, 0:2, 0:M] -> [0:2, 0:M]"))
+    ravel = loop.add_state_after(fill, "ravel")
+    ravel.add_nedge(ravel.add_read("table"), ravel.add_write("out"), dace.Memlet("out[i, 0:2*M]"))
+    sdfg.validate()
+    _expand_buffer(sdfg, loop, "table")
+    sdfg.validate()
+    (edge,) = ravel.edges()
+    assert str(edge.data.other_subset) == "i, 0:2, 0:M"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

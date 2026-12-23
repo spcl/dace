@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Whether a CPU library node opens its own parallel region, and the implementation that follows."""
 
 import sympy
@@ -214,7 +215,7 @@ def apply_cpu_library_parallelism(node: nodes.LibraryNode, state: SDFGState, sdf
         # The single-core lowering, by name: the pure accumulate loop, pinned Sequential.
         node.implementation = "sequential" if sequential else ("CPU" if "CPU" in impls else node.implementation)
         # A reduction the chosen lowering refuses (a degenerate one, a struct element type) takes the pure maps
-        if isinstance(node, Reduce) and impls[node.implementation].unsupported(node, state, sdfg) is not None:
+        if isinstance(node, Reduce) and impls[node.implementation].unsupported(node, state, state.sdfg) is not None:
             node.implementation = "pure"
     elif isinstance(node, CopyLibraryNode):
         node.implementation = select_copy_implementation(node, state) if sequential else "Auto"

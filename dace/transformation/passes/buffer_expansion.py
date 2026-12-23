@@ -470,6 +470,7 @@ class BufferExpansion(ppl.Pass):
         desc = sdfg.arrays[name]
         order = self._array_order(desc, ambient)
         axis = 0 if order == _C_ORDER else len(desc.shape)
+        whole = subsets.Range.from_array(desc)
         new_shape = list(desc.shape)
         new_shape.insert(axis, size)
         new_offset = list(desc.offset)
@@ -501,7 +502,13 @@ class BufferExpansion(ppl.Pass):
             if memlet.data == name and memlet.subset is not None:
                 memlet.subset = _insert_index(memlet.subset, index, axis)
                 rewrote = True
-            if memlet.other_subset is not None and self._touches(edge, name) and (self_copy or not rewrote):
+            if memlet.other_subset is None and not memlet.is_empty() and self._touches(edge, name) and not rewrote:
+                # A copy that names the other side alone: a reshape moves the whole buffer, a same-shape copy starts at 0
+                reshaped = symbolic.provably_equal(whole.num_elements(), memlet.subset.num_elements())
+                moved = whole if reshaped else subsets.Range([(0, extent - 1, 1) for extent in memlet.subset.size()])
+                memlet.other_subset = _insert_index(moved, index, axis)
+                rewrote = True
+            elif memlet.other_subset is not None and self._touches(edge, name) and (self_copy or not rewrote):
                 memlet.other_subset = _insert_index(memlet.other_subset, index, axis)
                 rewrote = True
             if rewrote:

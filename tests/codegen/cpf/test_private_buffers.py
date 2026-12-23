@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A per-iteration private buffer of symbolic size: a stack VLA on the CPU, one global slab on the GPU.
 
 A GPU thread has no variable-length array, and a per-thread ``new``/``delete`` in a kernel is a device heap call per
@@ -38,7 +39,7 @@ def assert_one_global_slab(host: str, device: str) -> None:
     """``tmp`` is no allocation of the kernel: the host allocates ``N * N`` once, each thread indexes its slice."""
     assert not re.search(r"= new\b|operator delete|double tmp\[", device), device
     assert re.search(r"cudaMalloc\(\(void\*\*\)&__cpf_persistent_tmp, ipow\(N, 2\) \* sizeof\(double\)\)", host), host
-    assert "tmp[i + j * N] = " in device, device
+    assert "tmp[i + j_1 * N] = " in device, device
 
 
 def test_a_cpu_buffer_sized_by_the_iteration_is_a_stack_array():
