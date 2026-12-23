@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Classes to handle Einstein-notation sums (einsum) as a library node."""
 
 import contextvars
@@ -528,8 +529,12 @@ def _create_einsum_internal(
     output_shape = [chardict[k] for k in einsum.output] or [1]
     # The index letters name the parameters of the maps below. A bare letter that matches an SDFG
     # symbol (``k`` contracted over a ``[..., k]``-shaped array) shadows it inside the map, emitting
-    # the self-referential bound ``k = 0:k`` -- zero iterations, silently. Prefix them instead.
-    param = {c: "__einsum_%s" % c for c in chardict}
+    # the self-referential bound ``k = 0:k`` -- zero iterations, silently. Prefix them instead, clear of any symbol
+    # that carries the prefix too: the operands come from outside, maybe from a map of another contraction.
+    from dace.libraries.standard.helper import free_parameters  # Avoid import loop
+
+    used = [*sdfg.arrays.values(), *(symbolic.pystr_to_symbolic(scale) for scale in (alpha, beta))]
+    param = dict(zip(chardict, free_parameters([f"__einsum_{c}" for c in chardict], used)))
     output_index = ",".join(param[o] for o in einsum.output) or "0"
 
     if output is None:

@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.libraries.blas.nodes import Axpy, Dot, Gemm, Gemv, Ger, Scal
+from dace.libraries.blas.nodes import Axpy, BatchedMatMul, Dot, Einsum, Gemm, Gemv, Ger, Scal, Symm, Symv, Syr2k, Syrk
 from dace.libraries.linalg.nodes import Transpose
 from dace.libraries.sparse.nodes import CSRMM
 from dace.libraries.standard.nodes import Reduce
@@ -36,9 +36,20 @@ def multiplied(name: str) -> Gemm:
     return Gemm(name, cin=False, alpha=2)
 
 
+def hadamard(name: str) -> Einsum:
+    node = Einsum(name, inputs={"_in0", "_in1"}, outputs={"_result"})
+    node.einsum_str = "ij,ij->ij"
+    return node
+
+
 def symmetric(a: np.ndarray) -> np.ndarray:
     """The symmetric matrix whose lower triangle is that of ``a``."""
     return np.tril(a) + np.tril(a, -1).T
+
+
+def lower_updated(update: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """``update`` in the lower triangle, ``c`` above it."""
+    return np.tril(update) + np.triu(c, 1)
 
 
 #: The node, its implementation, the names its maps or loops would take, the shape of each strided operand, the output
@@ -106,6 +117,54 @@ CASES = {
         ("_cnt_out", ()),
         lambda x: np.sum(x != 0),
     ),
+    "symm": (
+        Symm,
+        "pure",
+        ["__i", "__j", "__k"],
+        {"_A": (3, 3), "_B": (3, 2), "_Cin": (3, 2)},
+        ("_Cout", (3, 2)),
+        lambda a, b, c: symmetric(a) @ b,
+    ),
+    "symv": (
+        Symv,
+        "pure",
+        ["__i", "__j"],
+        {"_A": (3, 3), "_x": (3,), "_yin": (3,)},
+        ("_yout", (3,)),
+        lambda a, x, y: symmetric(a) @ x,
+    ),
+    "syrk": (
+        Syrk,
+        "pure",
+        ["__i", "__j", "__k"],
+        {"_A": (3, 2), "_Cin": (3, 3)},
+        ("_Cout", (3, 3)),
+        lambda a, c: lower_updated(a @ a.T, c),
+    ),
+    "syr2k": (
+        Syr2k,
+        "pure",
+        ["__i", "__j", "__k"],
+        {"_A": (3, 2), "_B": (3, 2), "_Cin": (3, 3)},
+        ("_Cout", (3, 3)),
+        lambda a, b, c: lower_updated(a @ b.T + b @ a.T, c),
+    ),
+    "batched_matmul": (
+        BatchedMatMul,
+        "pure",
+        ["__i0", "__im", "__in", "__ik"],
+        {"_a": (2, 3, 4), "_b": (2, 4, 5)},
+        ("_c", (2, 3, 5)),
+        lambda a, b: a @ b,
+    ),
+    "einsum": (
+        hadamard,
+        "specialize",
+        ["__einsum_i", "__einsum_j"],
+        {"_in0": (ROWS, COLS), "_in1": (ROWS, COLS)},
+        ("_result", (ROWS, COLS)),
+        np.multiply,
+    ),
     "merge": (
         MergeLibraryNode,
         "pure",
@@ -119,7 +178,7 @@ CASES = {
 
 
 #: The nodes whose result has the rank of its container, so it takes no slice of a larger one
-SAME_RANK = ()
+SAME_RANK = ("batched_matmul",)
 
 
 @pytest.mark.parametrize("case, param", [(case, param) for case, spec in CASES.items() for param in spec[2]])

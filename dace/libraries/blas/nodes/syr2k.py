@@ -11,6 +11,7 @@ from dace.libraries.blas import blas_helpers, block, vendor
 from dace.libraries.blas.blas_helpers import operand
 from dace.libraries.blas.nodes.symv import symmetric_element
 from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.helper import free_parameters
 from dace.sdfg import nodes
 from dace.transformation.transformation import ExpandTransformation
 
@@ -23,24 +24,25 @@ class ExpandSyr2kPure(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
+        i, j, k = free_parameters(["__i", "__j", "__k"], [*sdfg.arrays.values(), node])
         n = sdfg.arrays["_Cin"].shape[0]
-        k = sdfg.arrays["_A"].shape[0 if node.transA else 1]
+        depth = sdfg.arrays["_A"].shape[0 if node.transA else 1]
         sdfg.add_transient("_product", [n, n], sdfg.arrays["_Cin"].dtype, sdfg.arrays["_Cin"].storage)
         init = sdfg.add_state(f"{node.label}_init")
         init.add_mapped_tasklet(
             "zero",
-            {"__i": f"0:{n}", "__j": f"0:{n}"},
+            {i: f"0:{n}", j: f"0:{n}"},
             {},
             "__out = 0",
-            {"__out": dace.Memlet("_product[__i, __j]")},
+            {"__out": dace.Memlet(f"_product[{i}, {j}]")},
             external_edges=True,
         )
         # A @ B^T + B @ A^T multiplies rows i and j; A^T @ B + B^T @ A columns
-        rows = ("[__k, __i]", "[__k, __j]") if node.transA else ("[__i, __k]", "[__j, __k]")
+        rows = (f"[{k}, {i}]", f"[{k}, {j}]") if node.transA else (f"[{i}, {k}]", f"[{j}, {k}]")
         product = sdfg.add_state_after(init, f"{node.label}_product")
         product.add_mapped_tasklet(
             "syr2k",
-            {"__i": f"0:{n}", "__j": f"0:{n}", "__k": f"0:{k}"},
+            {i: f"0:{n}", j: f"0:{n}", k: f"0:{depth}"},
             {
                 "__ai": dace.Memlet("_A" + rows[0]),
                 "__aj": dace.Memlet("_A" + rows[1]),
@@ -48,7 +50,7 @@ class ExpandSyr2kPure(ExpandTransformation):
                 "__bj": dace.Memlet("_B" + rows[1]),
             },
             "__out = __ai * __bj + __bi * __aj",
-            {"__out": dace.Memlet("_product[__i, __j]", wcr="lambda a, b: a + b")},
+            {"__out": dace.Memlet(f"_product[{i}, {j}]", wcr="lambda a, b: a + b")},
             external_edges=True,
         )
         # As in BLAS, only the referenced triangle of C is updated, and beta == 0 does not read it
@@ -59,15 +61,15 @@ class ExpandSyr2kPure(ExpandTransformation):
         update = sdfg.add_state_after(product, f"{node.label}_update")
         update.add_mapped_tasklet(
             "update",
-            {"__i": f"0:{n}", "__j": f"0:{n}"},
+            {i: f"0:{n}", j: f"0:{n}"},
             {
-                "__c": dace.Memlet("_Cin[__i, __j]"),
-                "__p": dace.Memlet("_product[__i, __j]"),
+                "__c": dace.Memlet(f"_Cin[{i}, {j}]"),
+                "__p": dace.Memlet(f"_product[{i}, {j}]"),
                 **alpha_inputs,
                 **beta_inputs,
             },
-            f"__out = {alpha} * __p{scaled_c} if {symmetric_element(node.uplo, '__i', '__j')} else __c",
-            {"__out": dace.Memlet("_Cout[__i, __j]")},
+            f"__out = {alpha} * __p{scaled_c} if {symmetric_element(node.uplo, i, j)} else __c",
+            {"__out": dace.Memlet(f"_Cout[{i}, {j}]")},
             external_edges=True,
         )
         return sdfg
@@ -127,20 +129,21 @@ class ExpandSyr2kCUDABlock(ExpandTransformation):
         node.validate(parent_sdfg, parent_state)
         ExpandSyr2kCUDABlock.require_supported(node, parent_state, parent_sdfg)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
+        i, j, k = free_parameters(["__i", "__j", "__k"], [*sdfg.arrays.values(), node])
         dtype = sdfg.arrays["_Cout"].dtype
         n = sdfg.arrays["_Cin"].shape[0]
-        k = sdfg.arrays["_A"].shape[0 if node.transA else 1]
+        depth = sdfg.arrays["_A"].shape[0 if node.transA else 1]
         # A @ A^T multiplies rows i and j of A; A^T @ A its columns
-        rows = (("__k", "__i"), ("__k", "__j")) if node.transA else (("__i", "__k"), ("__j", "__k"))
+        rows = ((k, i), (k, j)) if node.transA else ((i, k), (j, k))
         ai, aj = (block.at(sdfg, "_A", *r) for r in rows)
         bi, bj = (block.at(sdfg, "_B", *r) for r in rows)
-        result, values = block.scaled_sum(sdfg, "_Cin", node.alpha, node.beta, "__i", "__j")
-        cout, cin = block.at(sdfg, "_Cout", "__i", "__j"), block.at(sdfg, "_Cin", "__i", "__j")
+        result, values = block.scaled_sum(sdfg, "_Cin", node.alpha, node.beta, i, j)
+        cout, cin = block.at(sdfg, "_Cout", i, j), block.at(sdfg, "_Cin", i, j)
         code = block.coefficients(dtype, **values) + block.block_contraction_code(
-            [("__i", n), ("__j", n)],
-            [("__k", k)],
+            [(i, n), (j, n)],
+            [(k, depth)],
             f"{ai} * {bj} + {bi} * {aj}",
-            f"{cout} = ({symmetric_element(node.uplo, '__i', '__j')}) ? {result} : {cin};",
+            f"{cout} = ({symmetric_element(node.uplo, i, j)}) ? {result} : {cin};",
             dtype.ctype,
         )
         return block.block_sdfg(node, parent_state, sdfg, code, tuple(values.values()))

@@ -14,6 +14,7 @@ from typing import NamedTuple
 import pytest
 
 import dace
+from dace.libraries.blas.nodes import Axpy, BatchedMatMul, Dot, Einsum, Gemm, Gemv, Ger, Scal, Symm, Symv, Syr2k, Syrk
 from dace.libraries.standard.nodes import Reduce
 from dace.libraries.standard.nodes.arg_reduce import ArgReduce
 from dace.libraries.standard.nodes.broadcast import Broadcast
@@ -63,6 +64,23 @@ def on_device(make, implementation, params, inputs, outputs, **layout) -> Case:
     return Case(make, implementation, params, inputs, outputs, DEVICE, **layout)
 
 
+def einsum(subscripts: str, **scales) -> Callable[[str], Einsum]:
+    def make(name: str) -> Einsum:
+        terms = subscripts.split("->")[0].split(",")
+        node = Einsum(name, inputs={f"_in{i}" for i in range(len(terms))}, outputs={"_result"})
+        node.einsum_str = subscripts
+        node.alpha = scales.get("alpha", 1.0)
+        return node
+
+    return make
+
+
+def gathered(name: str) -> BatchedMatMul:
+    node = BatchedMatMul(name)
+    node.add_in_connector("_a_batch_index")
+    return node
+
+
 def scaled(node_type, **properties):
     def make(name: str):
         node = node_type(name)
@@ -100,8 +118,70 @@ def matrix(*names: str) -> dict[str, tuple]:
 
 
 VEC, MAT, CUBE = (4, F64), (3, 4, F64), (2, 3, 4, F64)
+BATCHED = ({"_a": CUBE, "_b": (2, 4, 5, F64)}, {"_c": (2, 3, 5, F64)})
 SCAN = ({"_scan_in": VEC}, {"_scan_out": VEC})
 CASES = {
+    # BLAS in one thread block
+    "scal_block": in_kernel(scaled(Scal, a=2), STRIDED, ["__i"], {"_x": VEC}, {"_res": VEC}),
+    "axpy_block": in_kernel(scaled(Axpy, a=2), STRIDED, ["__i"], {"_x": VEC, "_y": VEC}, {"_res": VEC}),
+    "ger_block": in_kernel(Ger, STRIDED, ["__i", "__j"], {"_A": MAT, "_x": (3, F64), "_y": VEC}, {"_res": MAT}),
+    "gemv_block": in_kernel(Gemv, STRIDED, ["__i", "__j"], {"_A": MAT, "_x": VEC}, {"_y": (3, F64)}),
+    "symm_block": in_kernel(Symm, STRIDED, ["__i", "__j", "__k"], matrix("_A", "_B", "_Cin"), matrix("_Cout")),
+    "symv_block": in_kernel(
+        Symv, STRIDED, ["__i", "__j"], {"_A": (3, 3, F64), "_x": (3, F64), "_yin": (3, F64)}, {"_yout": (3, F64)}
+    ),
+    "syrk_block": in_kernel(Syrk, STRIDED, ["__i", "__j", "__k"], matrix("_A", "_Cin"), matrix("_Cout")),
+    "syr2k_block": in_kernel(Syr2k, STRIDED, ["__i", "__j", "__k"], matrix("_A", "_B", "_Cin"), matrix("_Cout")),
+    "batched_matmul_block": in_kernel(BatchedMatMul, STRIDED, ["__b0", "__m", "__n", "__k"], *BATCHED),
+    "einsum_block": in_kernel(
+        einsum("ij,jk->ik"),
+        STRIDED,
+        ["__ei", "__ej", "__ek"],
+        {"_in0": MAT, "_in1": (4, 3, F64)},
+        {"_result": (3, 3, F64)},
+    ),
+    "dot_block": in_kernel(Dot, STRIDED, ["__lane"], {"_x": VEC, "_y": VEC}, {"_result": (1, F64)}),
+    # The rest of the products
+    "batched_matmul_gathered": Case(
+        gathered, "pure", ["__p", "__m", "__n", "__k"], {**BATCHED[0], "_a_batch_index": (2, INT)}, BATCHED[1]
+    ),
+    "batched_matmul_pointers": on_device(
+        gathered,
+        "cuBLAS",
+        ["__p"],
+        {"_a": (2, P, P, F64), "_b": (2, P, P, F64), "_a_batch_index": (2, INT)},
+        {"_c": (2, P, P, F64)},
+        packed=True,
+    ),
+    "gemm_team": Case(
+        Gemm,
+        "OpenBLAS",
+        ["__m", "__n", "__k", "__i0", "__j0", "__r"],
+        {"_a": (P, P, F64), "_b": (P, P, F64)},
+        {"_c": (P, P, F64)},
+        packed=True,
+    ),
+    "gemm_planned": Case(
+        Gemm, "Planned", ["__m", "__p", "__i"], {"_a": (P, P, F64), "_b": (P, P, F64)}, {"_c": (P, P, F64)}, packed=True
+    ),
+    "gemm_promoted": Case(
+        Gemm,
+        "OpenBLAS",
+        ["__promote0", "__promote1"],
+        {"_a": (P, P, F64), "_b": (P, P, Z)},
+        {"_c": (P, P, Z)},
+        packed=True,
+    ),
+    "gemv_empty_contraction": Case(
+        Gemv, "OpenBLAS", ["__i"], {"_A": (3, P, F64), "_x": (P, F64)}, {"_y": (3, F64)}, packed=True
+    ),
+    "einsum_dot": Case(
+        einsum("i,i->", alpha=dace.symbolic.pystr_to_symbolic(P)),
+        "specialize",
+        ["__s"],
+        {"_in0": VEC, "_in1": VEC},
+        {"_result": (1, F64)},
+    ),
     # Sorts, scans and searches
     "scan": Case(Scan, "pure", ["scan_k"], *SCAN),
     "scan_strided": Case(scaled(Scan, stride=2), "pure", ["scan_r", "scan_k"], *SCAN),
