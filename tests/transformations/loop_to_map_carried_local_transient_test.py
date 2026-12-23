@@ -15,12 +15,17 @@ shape where one inner loop fills a scratch row and the next reads it back.
 """
 
 import copy
+import os
+import platform
+import subprocess
+import sys
 
 import numpy as np
 import pytest
 
 import dace
 from dace import dtypes
+from dace.libraries.standard.environments.mimalloc import MiMalloc
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.auto.auto_optimize import auto_optimize
@@ -465,6 +470,29 @@ def test_auto_optimize_lifts_a_loop_refilling_a_problem_sized_buffer_on_the_cpu(
     ref[:, 1] = a[:, 1] * 2.0
     ref[:, 2:] = a[:, 2:] * 2.0 + a[:, 1:-1] * 2.0
     assert np.allclose(b, ref)
+
+
+def run_on_a_filled_heap() -> None:
+    """Runs the refilled scratch and compares its values. For a child process under ``MALLOC_PERTURB_``, which overwrites
+    what glibc hands out: mimalloc would not see it."""
+    MiMalloc.enabled = staticmethod(lambda: False)
+    sdfg = refilled_problem_sized_scratch.to_sdfg(simplify=True)
+    sdfg.name = "refilled_scratch_on_a_filled_heap"
+    canonicalize(sdfg, validate=True, target="cpu")
+    a, b, ref = np.random.default_rng(4).random((6, 5)), np.zeros((6, 5)), np.zeros((6, 5))
+    sdfg(A=a, B=b, N=6, M=5)
+    ref[:, 1] = a[:, 1] * 2.0
+    ref[:, 2:] = a[:, 2:] * 2.0 + a[:, 1:-1] * 2.0
+    assert np.allclose(b, ref), b
+
+
+@pytest.mark.skipif(platform.libc_ver()[0] != "glibc", reason="MALLOC_PERTURB_ is glibc's")
+def test_a_privatized_buffer_reads_no_heap_memory_nothing_stored():
+    """``row[0]`` holds the zero of the fill ahead of the loop, whatever the heap held before."""
+    env = dict(os.environ, MALLOC_PERTURB_="165", OMP_NUM_THREADS="4")
+    code = f"import runpy; runpy.run_path({__file__!r}, run_name='filled_heap')['run_on_a_filled_heap']()"
+    child = subprocess.run([sys.executable, "-W", "ignore", "-c", code], env=env, capture_output=True, text=True)
+    assert child.returncode == 0, child.stderr[-2000:]
 
 
 def test_the_zero_fill_of_a_privatized_buffer_stays_where_its_element_is_read():
