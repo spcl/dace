@@ -35,6 +35,7 @@ import numpy as np
 
 import dace
 from dace.libraries.tileops import TileGather
+from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import is_assumption_guard_block
 from dace.transformation.passes.vectorization.bypass_trivial_assign_tasklets import is_assign_tasklet
@@ -81,6 +82,8 @@ def _vectorize_k2(sdfg: dace.SDFG) -> None:
     """Canonicalize, then run the K=2 (8, 8) orchestrator, leaving tile lib nodes intact."""
     # The vectorizer's input contract: canonical form (it parallelizes nothing itself).
     canonicalize(sdfg, validate=True)
+    # The tiler widens map bodies: the copies and fills canonicalize lifts to library nodes become maps again
+    ExpandFillCopy().apply_pass(sdfg, {})
     VectorizeCPUMultiDim(
         VectorizeConfig(
             widths=(8, 8),

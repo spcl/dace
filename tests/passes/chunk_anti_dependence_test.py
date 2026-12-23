@@ -16,6 +16,7 @@ import sympy
 
 import dace
 from dace import dtypes, subsets
+from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
@@ -483,6 +484,23 @@ def test_crowded_state_with_an_extra_upstream_producer_is_not_mutated():
     assert ChunkAntiDependence().apply_pass(sdfg, {}) is None
     assert sdfg.hash_sdfg() == before
     assert _snapshot_copies(sdfg)
+
+
+# Reproducer: inlining the copy's expansion left views the matcher does not read through, and the whole window was
+# copied: 1.7x and 2.3x slower on s1244 and ext_war_unit (ault 945268)
+@pytest.mark.parametrize("expanded", [False, True])
+def test_a_snapshot_copy_node_and_its_expansion_both_become_a_seam(expanded):
+    from dace.transformation.passes.canonicalize.expand_fill_copy import expand_transfer_nodes
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = canonicalize(_shift.to_sdfg(simplify=True), target="cpu", validate=True)
+    assert any(isinstance(n, CopyLibraryNode) for n, parent in sdfg.all_nodes_recursive())
+    if expanded:
+        assert expand_transfer_nodes(sdfg) == 1
+        assert not any(isinstance(desc, dace.data.View) for desc in sdfg.arrays.values())
+    assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert not any(isinstance(n, CopyLibraryNode) for n, parent in sdfg.all_nodes_recursive())
 
 
 @pytest.mark.parametrize("prog,offset", [(_shift, 1), (_shift_two, 2), (_shift_sym, 3)])

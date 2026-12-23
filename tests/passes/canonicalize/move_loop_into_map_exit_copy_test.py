@@ -12,6 +12,7 @@ import numpy as np
 import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.move_loop_into_map import analyze_lanes
+from dace.transformation.passes.canonicalize.expand_fill_copy import expand_transfer_nodes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 batch = dace.symbol("batch")
@@ -40,6 +41,7 @@ def test_a_copy_leaving_a_transparent_map_refuses_the_lane_interchange():
     sdfg = jagged_softmax.to_sdfg()
     with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
         canonicalize(sdfg, target="gpu")
+        expand_transfer_nodes(sdfg)  # as offload_to_gpu does first
     loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     batch_loop = next(loop for loop in loops if loop.loop_variable == "b")
     refusal = analyze_lanes(batch_loop, batch_loop.sdfg, True, True).refusal

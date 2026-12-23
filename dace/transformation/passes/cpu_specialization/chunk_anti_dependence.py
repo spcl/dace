@@ -58,6 +58,7 @@ import sympy
 from ordered_set import OrderedSet
 
 from dace import Memlet, data, dtypes, properties, subsets, symbolic
+from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.optionals import required
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
@@ -136,16 +137,26 @@ def declare_num_threads(sdfg: SDFG) -> None:
         sdfg.add_symbol(name, NUM_THREADS_DTYPE)
 
 
-def copy_map_source(state: SDFGState, edge) -> tuple[nodes.Node, Any] | None:
-    """``(source access node, its edge into the map)`` when ``edge`` leaves a one-dimensional copy map
-    (:func:`~dace.transformation.passes.scope_write_through.copy_map_input`), else ``None``. The canonical form keeps
-    copies as maps; the chunked rewrite reads the snapshot window off the map's outer memlets."""
-    if not isinstance(edge.src, nodes.MapExit) or edge.data.wcr is not None:
+def copy_source(state: SDFGState, edge) -> tuple[nodes.Node, Any] | None:
+    """``(source access node, its edge into the copy)`` when ``edge`` leaves a copy library node, as the canonical form
+    keeps a copy, or a one-dimensional copy map (:func:`~dace.transformation.passes.scope_write_through.copy_map_input`),
+    as specialization expands it; else ``None``. The chunked rewrite reads the snapshot window off the outer memlets."""
+    if edge.data.wcr is not None:
         return None
-    if len(state.entry_node(edge.src).map.params) != 1:
+    if isinstance(edge.src, CopyLibraryNode):
+        feeds = [e for e in state.in_edges(edge.src) if e.dst_conn == CopyLibraryNode.INPUT_CONNECTOR_NAME]
+        return (feeds[0].src, feeds[0]) if len(feeds) == 1 else None
+    if not isinstance(edge.src, nodes.MapExit) or len(state.entry_node(edge.src).map.params) != 1:
         return None
     feed = copy_map_input(state, edge.src)
     return None if feed is None else (feed.src, feed)
+
+
+def copy_scope(state: SDFGState, edge) -> list[nodes.Node]:
+    """The nodes that carry out the copy ``edge`` leaves: a library node, a whole map, or none for a plain edge."""
+    if isinstance(edge.src, nodes.MapExit):
+        return list(state.scope_subgraph(state.entry_node(edge.src)).nodes())
+    return [edge.src] if isinstance(edge.src, CopyLibraryNode) else []
 
 
 def clone_contents(src: SDFGState, dst: SDFGState, sdfg: SDFG) -> dict[nodes.Node, nodes.Node]:
@@ -344,7 +355,7 @@ class ChunkAntiDependence(ppl.Pass):
                 continue
             copy_state, copy_edge = copy_at
             src, src_conn = copy_edge.src, copy_edge.src_conn
-            if (mapped := copy_map_source(copy_state, copy_edge)) is not None:
+            if (mapped := copy_source(copy_state, copy_edge)) is not None:
                 src, src_conn = mapped[0], mapped[1].src_conn
             if not isinstance(src, nodes.AccessNode) or src_conn is not None:
                 continue
@@ -372,9 +383,7 @@ class ChunkAntiDependence(ppl.Pass):
                 continue
             if any(len(n.sdfg.nodes()) != 1 for n in nested):
                 continue
-            copy_map = ()
-            if copy_state is state and isinstance(copy_edge.src, nodes.MapExit):
-                copy_map = (state.entry_node(copy_edge.src), copy_edge.src)
+            copy_map = tuple(copy_scope(state, copy_edge)) if copy_state is state else ()
             if not allow_crowded and not self.only_computation(state, me, snap_node, copy_map):
                 continue
             if me.map.schedule not in _CPU_SCHEDULES or is_devicelevel_gpu(sdfg, state, me):
@@ -409,8 +418,8 @@ class ChunkAntiDependence(ppl.Pass):
         me, copy_state, copy_edge = match[2], match[-2], match[-1]
         scope = set(state.scope_subgraph(me).nodes())
         allowed = set(scope)
-        if copy_state is state and isinstance(copy_edge.src, nodes.MapExit):
-            allowed.update(state.scope_subgraph(state.entry_node(copy_edge.src)).nodes())
+        if copy_state is state:
+            allowed.update(copy_scope(state, copy_edge))
 
         upstream: OrderedSet[nodes.Node] = OrderedSet()
         for node in scope:
@@ -440,7 +449,7 @@ class ChunkAntiDependence(ppl.Pass):
     ) -> bool:
         """Whether ``me``'s map is all ``state`` computes: the rewrite runs the state three times, prologue, chunks
         and seam iterations, so any other statement there would run three times over its whole range. The snapshot's
-        ``copy_map`` (entry and exit) counts with it: the rewrite drops it first."""
+        ``copy_map`` (the nodes of :func:`copy_scope`) counts with it: the rewrite drops it first."""
         core = OrderedSet([me, state.exit_node(me), snap_node, *copy_map])
         return all(
             node in core
@@ -701,14 +710,13 @@ class ChunkAntiDependence(ppl.Pass):
 
     @staticmethod
     def _drop_copy(copy_state: SDFGState, copy_edge, snap_node: nodes.AccessNode) -> None:
-        """Remove the snapshot copy (an edge, or a copy map), its source if nothing else uses it, and its target if it is
+        """Remove the snapshot copy (an edge, a library node or a copy map), its source if nothing else uses it, and its target if it is
         not ``snap_node``."""
         src, written = copy_edge.src, copy_edge.dst
-        mapped = copy_map_source(copy_state, copy_edge)
+        mapped = copy_source(copy_state, copy_edge)
         if mapped is not None:
-            exit_node = copy_edge.src
             src = mapped[0]
-            copy_state.remove_nodes_from(copy_state.scope_subgraph(copy_state.entry_node(exit_node)).nodes())
+            copy_state.remove_nodes_from(copy_scope(copy_state, copy_edge))
         else:
             copy_state.remove_edge(copy_edge)
         if copy_state.degree(src) == 0:

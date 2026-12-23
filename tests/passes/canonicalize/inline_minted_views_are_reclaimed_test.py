@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The view reclaim has to be the LAST stage of the recipe.
 
 ``InlineSDFG`` gives a sliced connector its own ``View`` descriptor. The recipe's reclaim
@@ -44,8 +45,8 @@ def stage_kinds():
     return [{type(child).__name__ for child in flatten(unit)} for label, unit in build_stages()]
 
 
-def test_the_reclaim_is_the_last_stage():
-    """The recipe ends on the reclaim, so nothing it depends on runs after it."""
+def test_only_the_fill_and_copy_lift_runs_after_the_reclaim():
+    """Nothing the reclaim depends on runs after it: the lift replaces maps and mints no view."""
     kinds = stage_kinds()
     inlines = [i for i, names in enumerate(kinds) if any("Inline" in name for name in names)]
     reclaims = [i for i, names in enumerate(kinds) if ArrayElimination.__name__ in names]
@@ -55,7 +56,7 @@ def test_the_reclaim_is_the_last_stage():
         f"last inline is stage {max(inlines)} but the last reclaim is stage "
         f"{max(reclaims)}: every view that inline mints survives the pipeline"
     )
-    assert max(reclaims) == len(kinds) - 1, (
+    assert kinds[max(reclaims) + 1 :] == [{"LiftFillAndCopyMaps"}], (
         f"the reclaim is stage {max(reclaims)} of {len(kinds)}; the stages after "
         f"it are {[sorted(n)[0] for n in kinds[max(reclaims) + 1 :]]}, and a view "
         f"the reclaim cannot yet fold stays for good"
@@ -83,5 +84,5 @@ def test_the_reclaim_folds_a_full_array_view():
 
 
 if __name__ == "__main__":
-    test_the_reclaim_is_the_last_stage()
+    test_only_the_fill_and_copy_lift_runs_after_the_reclaim()
     test_the_reclaim_folds_a_full_array_view()

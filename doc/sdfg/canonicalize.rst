@@ -89,9 +89,10 @@ inside the pipeline must preserve them.
    carried dependence is proven, or when no analysis reached a verdict. Making a parallel map sequential again for its
    size or its nesting is a decision of the CPU specialization, not of canonicalization.
 3. **Recognized computations are library nodes.** Reductions (argmax and argmin included), scans, tensor
-   contractions, transposes, symmetric products, rank-k updates, and unpivoted LU factorizations become library
-   nodes. Copies and fills stay maps, which fuse with their neighbours. Their ``implementation`` stays unset: ``finalize_for_target`` picks the fast implementation per
-   target, and code generation expands each node once.
+   contractions, transposes, symmetric products, rank-k updates, unpivoted LU factorizations, copies, and zero
+   fills become library nodes. A copy or fill that fusion joined with a computation stays in that map. Their
+   ``implementation`` stays unset: ``finalize_for_target`` picks the fast implementation per target, and code
+   generation expands each node once.
 4. **One reduction shape.** A write-conflict resolution (WCR) appears at a map boundary (a tasklet writes a private
    scalar and the map-exit edge carries the WCR) or at the write of a data-dependent scatter. A WCR that is not a
    reduction is reverted to a plain write.
@@ -145,8 +146,8 @@ labels in order:
      - Maximal fusion alone, so a caller that wants to own the fusion decisions can stop before it.
    * - ``finish``
      - Final bookkeeping: drop dead fills and unreferenced transients, inline the remaining control-flow regions,
-       emit the entry check of the declared symbol facts, and spell floor division and modulo for the code
-       generator.
+       emit the entry check of the declared symbol facts, spell floor division and modulo for the code
+       generator, and lift the maps that only copy or zero-fill.
    * - ``hoist_guards``
      - Move map-invariant guards out of their maps, one clean map per branch
        (:class:`~dace.transformation.passes.canonicalize.guards.NormalizeGuards`). It runs inside ``finish``, after the

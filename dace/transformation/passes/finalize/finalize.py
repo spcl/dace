@@ -46,6 +46,7 @@ from dace.transformation.interstate import InlineSDFG
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.bound_data_dependent_extents import BoundDataDependentExtents
 from dace.transformation.passes.canonicalize.common_subexpressions import EliminateCommonSubexpressions
+from dace.transformation.passes.canonicalize.expand_fill_copy import expand_transfer_nodes
 from dace.transformation.passes.canonicalize.libnode_parallelism import (
     apply_cpu_library_parallelism,
     libnode_is_sequential,
@@ -733,6 +734,8 @@ def unroll_short_loops(sdfg: SDFG) -> None:
 def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = False, specialize: bool = True) -> None:
     """Move a canonicalized SDFG onto the GPU, in place."""
     Config.set("compiler", "cuda", "max_concurrent_streams", value=-1)
+    # A copy or fill is a map here, which the passes below and the offload place like any other
+    expand_transfer_nodes(sdfg)
     if specialize:
         unroll_short_loops(sdfg)
     # Inside the function: a caller's passes since canonicalize leave the pipeline's own cleanup stale.
@@ -954,6 +957,8 @@ def specialize_schedules(
     # specialization, so small inner scatters take the unguarded lane-parallel loop with zero per-iteration syncs.
     GateInnerLoopScatterGuards().apply_pass(sdfg, {})
     if device == dtypes.DeviceType.CPU:
+        # On the CPU a copy or fill is a map, which the passes below place like any other
+        expand_transfer_nodes(sdfg)
         # While canonicalization's maps are still Default: a demoted level map's plane maps are decided top-level.
         demote_strided_level_maps(sdfg)
         # A sequential loop over maps of one lane axis becomes one parallel map over it, the loop inside

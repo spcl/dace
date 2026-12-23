@@ -27,6 +27,7 @@ constant store is now a ``TileScatter`` lib node.
 import pytest
 
 import dace
+from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.bypass_trivial_assign_tasklets import is_assign_tasklet
 from dace.transformation.passes.vectorization.config import VectorizeConfig
@@ -130,6 +131,8 @@ def test_tidy_branch_emits_zero_cpp_tasklets():
     sdfg.validate()
     # The vectorizer's input contract: canonical form.
     canonicalize(sdfg, validate=True)
+    # The tiler widens map bodies: the copies and fills canonicalize lifts to library nodes become maps again
+    ExpandFillCopy().apply_pass(sdfg, {})
 
     VectorizeCPUMultiDim(
         VectorizeConfig(
