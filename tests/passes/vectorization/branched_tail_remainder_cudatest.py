@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the two GPU-only branched remainder strategies.
 
 Both fuse the vectorized main-tiled map and its remainder map into ONE GPU kernel whose body is an
@@ -60,6 +61,12 @@ def _neighbor16(A: dace.float16[N], D: dace.float16[N]):
     # so the NumPy oracle is unambiguous and the comparison is exactly bit-exact.
     for i in dace.map[1 : N - 1]:
         D[i] = A[i - 1] + A[i + 1]
+
+
+@dace.program
+def window16(A: dace.float16[N], C: dace.float16[N], low: dace.int64, high: dace.int64):
+    for i in dace.map[low:high]:
+        C[i] = A[i] + A[i]
 
 
 @dace.program
@@ -538,6 +545,23 @@ def test_branched_tail_outer_param_bitexact(width):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("strategy", [RemainderStrategy.BRANCHED_TAIL, RemainderStrategy.BRANCHED_MASKED_TAIL])
+def test_the_remainder_of_an_empty_range_is_empty_on_the_device(strategy):
+    """The kernel over ``low:high`` writes those elements and no other, also where the range is empty."""
+    import cupy
+
+    sdfg = _prep(window16)
+    sdfg.name = f"window16_{strategy.name.lower()}"
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), remainder_strategy=strategy)).apply_pass(sdfg, {})
+    assert len(_conditionals(sdfg)) == 1, "the fused body must be one if(full-tile)/else(tail)"
+    program = sdfg.compile()
+    for low, high in ((12, 9), (12, 5), (12, 12), (3, 14), (4, 6)):
+        written = cupy.zeros(16, cupy.float16)
+        program(A=cupy.ones(16, cupy.float16), C=written, N=16, low=low, high=high)
+        assert np.array_equal(np.flatnonzero(cupy.asnumpy(written)), np.arange(low, high)), (low, high, written)
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("width", [2, 4])
 def test_default_masked_tail_stencil_bitexact(width):
     """The DEFAULT config (no explicit strategy) on a 2D fp16 stencil whose inner extent is ODD, so
@@ -624,6 +648,8 @@ if __name__ == "__main__":
     test_branched_tail_elementwise_bitexact(4)
     test_branched_tail_neighbor_stencil_bitexact(8)
     test_branched_tail_neighbor_stencil_bitexact(4)
+    test_the_remainder_of_an_empty_range_is_empty_on_the_device(RemainderStrategy.BRANCHED_TAIL)
+    test_the_remainder_of_an_empty_range_is_empty_on_the_device(RemainderStrategy.BRANCHED_MASKED_TAIL)
     test_default_masked_tail_stencil_bitexact(2)
     test_default_masked_tail_stencil_bitexact(4)
     test_branched_tail_where_literal_arm_bitexact()
