@@ -578,9 +578,8 @@ def _replace_desc_and_uncollapse_dims(
         edge.data.assignments = new_assignments
 
     # Uncollapse dims in loop-head CodeBlocks: ``loop_condition``, ``update_statement``
-    # (``i = i + 1``, not a pure expr), ``init_statement`` (``i = 0``). Each may be ``None``;
-    # assignment-style statements aren't parseable by :func:`pystr_to_symbolic` -- rewrite when
-    # parseable, else leave (those don't reference connector arrays).
+    # (``i = i + step[0]``), ``init_statement`` (``i = 0``). Each may be ``None``; of an assignment
+    # only the value is an expression.
     def _rewrite_connector_refs(sym):
         """Rewrite ``inner_name`` refs in a codeblock/branch-condition. Subscripted
         (``__tmp[x]``) uncollapses via :func:`_uncollapse_subscript`; bare scalar (``if __tmp``,
@@ -597,11 +596,14 @@ def _replace_desc_and_uncollapse_dims(
     def _rewrite_codeblock(cb):
         if cb is None:
             return cb
-        try:
-            sym = symbolic.pystr_to_symbolic(cb.as_string)
-        except Exception:
+        statement = cb.code[0]
+        if not isinstance(statement, ast.Assign):
+            return CodeBlock(symbolic.symstr(_rewrite_connector_refs(symbolic.pystr_to_symbolic(cb.as_string))))
+        value = symbolic.pystr_to_symbolic(astutils.unparse(statement.value))
+        rewritten = _rewrite_connector_refs(value)
+        if rewritten == value:
             return cb
-        return CodeBlock(symbolic.symstr(_rewrite_connector_refs(sym)))
+        return CodeBlock(f"{astutils.unparse(statement.targets[0])} = {symbolic.symstr(rewritten)}")
 
     for edge in inner_sdfg.all_interstate_edges():
         if not edge.data.is_unconditional():

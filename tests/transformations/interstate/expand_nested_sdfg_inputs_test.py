@@ -265,6 +265,40 @@ def test_an_introduced_loop_iterator_is_declared_inside_at_the_width_its_loop_gi
     assert str(nsdfg.symbol_mapping["it"]) == "it"
 
 
+def loop_whose_statements_read_a_connector() -> dace.SDFG:
+    """``for i = first[row]; i < 8; i = i + step[row]: y[i] = 1`` in a nested SDFG that receives one element of each."""
+    inner = dace.SDFG("inner_loop_reading_connectors")
+    for name in ("first", "step"):
+        inner.add_array(name, [1], dace.int64)
+    inner.add_array("y", [8], dace.float64)
+    loop = LoopRegion("L", "i < 8", "i", "i = first[0]", "i = i + step[0]")
+    inner.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    one = body.add_tasklet("one", {}, {"o"}, "o = 1.0")
+    body.add_edge(one, "o", body.add_write("y"), None, dace.Memlet("y[i]"))
+
+    outer = dace.SDFG("loop_reading_connectors")
+    outer.add_symbol("row", dace.int64)
+    for name in ("first", "step"):
+        outer.add_array(name, [4], dace.int64)
+    outer.add_array("y", [8], dace.float64)
+    state = outer.add_state()
+    node = state.add_nested_sdfg(inner, {"first": None, "step": None}, {"y": None})
+    for name in ("first", "step"):
+        state.add_edge(state.add_read(name), None, node, name, dace.Memlet(f"{name}[row]"))
+    state.add_edge(node, "y", state.add_write("y"), None, dace.Memlet("y[0:8]"))
+    return outer
+
+
+def test_a_loop_statement_reads_its_own_element_after_the_widening():
+    sdfg = loop_whose_statements_read_a_connector()
+    assert sdfg.apply_transformations_repeated(ExpandNestedSDFGInputs) == 1
+    sdfg.validate()
+    y = np.zeros(8)
+    sdfg(first=np.array([0, 5, 1, 0]), step=np.array([1, 1, 3, 1]), y=y, row=2)
+    assert np.flatnonzero(y).tolist() == [1, 4, 7]
+
+
 def strided_window_sdfg() -> dace.SDFG:
     """``b[k] = x[k]`` in a nested SDFG whose ``x`` is the strided window ``a[0:N:2]``."""
     inner = dace.SDFG("inner_strided_window_sdfg")
@@ -507,5 +541,6 @@ if __name__ == "__main__":
     test_expand_nested_sdfg_inputs_column_scalar_uncollapse_e2e()
     test_expand_terminates_on_wcr_reduction_out_edge()
     test_expand_nested_sdfg_inputs()
+    test_a_loop_statement_reads_its_own_element_after_the_widening()
     test_a_slice_view_feeding_a_nested_sdfg_is_bypassed_so_the_nested_sdfg_inlines()
     test_a_slice_view_whose_connector_a_deeper_nested_sdfg_takes_is_kept()
