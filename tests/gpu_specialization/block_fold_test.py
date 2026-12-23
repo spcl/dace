@@ -116,6 +116,30 @@ def test_a_fold_beside_lanes_with_a_nested_body_is_one_block_collective():
     assert code.count("BlockReduce<") == len(folds(sdfg))
 
 
+# Reproducer: with no thread-block lowering, the fold ran whole on all 256 threads, each updating ``out[i]``.
+@pytest.mark.parametrize(
+    "folded, wcr", [("slots[0:8, 0:32]", "lambda a, b: a + b"), ("slots[0, 0:32]", "lambda a, b: a + 2 * b")]
+)
+def test_a_fold_without_a_block_lowering_beside_a_thread_block_map_is_refused(folded: str, wcr: str):
+    sdfg = dace.SDFG("fold_on_every_thread")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("slots", [8, 32], dace.float64, storage=dace.StorageType.GPU_Shared, transient=True)
+    sdfg.add_array("out", ["N"], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    kernel, kernel_exit = state.add_map("kernel", {"i": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
+    lanes, lanes_exit = state.add_map("lanes", {"a": "0:8", "b": "0:32"}, schedule=dace.ScheduleType.GPU_ThreadBlock)
+    fill = state.add_tasklet("fill", {}, {"slot"}, "slot = a + b")
+    slots = state.add_access("slots")
+    fold = state.add_reduce(wcr, None, None)
+    state.add_nedge(kernel, lanes, dace.Memlet())
+    state.add_nedge(lanes, fill, dace.Memlet())
+    state.add_memlet_path(fill, lanes_exit, slots, src_conn="slot", memlet=dace.Memlet("slots[a, b]"))
+    state.add_edge(slots, None, fold, "_in", dace.Memlet(folded))
+    state.add_memlet_path(fold, kernel_exit, state.add_write("out"), src_conn="_out", memlet=dace.Memlet("out[i]"))
+    with pytest.raises(ValueError, match="every thread of the block"):
+        sdfg.expand_library_nodes()
+
+
 @pytest.mark.parametrize("lanes", [True, False])
 def test_a_kernel_fuses_into_another_only_if_both_or_neither_split_into_lanes(lanes: bool):
     sdfg = two_kernels.to_sdfg(simplify=True)
@@ -199,6 +223,10 @@ if __name__ == "__main__":
     test_a_kernel_storing_its_reduced_operand_keeps_the_per_thread_loop()
     test_the_block_fold_is_a_reduce_and_leaves_no_cpp_tasklet()
     test_a_fold_beside_lanes_with_a_nested_body_is_one_block_collective()
+    test_a_fold_without_a_block_lowering_beside_a_thread_block_map_is_refused("slots[0:8, 0:32]", "lambda a, b: a + b")
+    test_a_fold_without_a_block_lowering_beside_a_thread_block_map_is_refused(
+        "slots[0, 0:32]", "lambda a, b: a + 2 * b"
+    )
     test_a_kernel_fuses_into_another_only_if_both_or_neither_split_into_lanes(True)
     test_a_kernel_fuses_into_another_only_if_both_or_neither_split_into_lanes(False)
     test_a_block_fold_into_a_two_dimensional_output_matches_numpy_on_the_gpu()

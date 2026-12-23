@@ -231,7 +231,9 @@ def test_nested_sdfg_receives_wide_index():
 
 @pytest.mark.old_gpu_codegen_only
 def test_persistent_map():
-    code = _cuda_code(_persistent(persistent_offset_indices.to_sdfg(simplify=False)))
+    sdfg = persistent_offset_indices.to_sdfg(simplify=False)
+    sdfg.arrays["out"].storage = dace.StorageType.GPU_Global
+    code = _cuda_code(_persistent(sdfg))
     # A grid-stride loop over the threads of the grid, from the 64-bit offset
     header = _declaration(code, "i")
     assert header == "for (int64_t i = ((O + (__dace_blk * __dace_nthr)) + __dace_tid);", header

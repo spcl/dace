@@ -751,6 +751,9 @@ class ConvertLengthOneArraysToScalars(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, _: dict) -> set[str] | None:
         rewritten = self._rewrite(sdfg, apply_filter=True, stage_nontransients=self.preserve_abi)
+        if rewritten:
+            # An accessor may have been the last read of a symbol
+            sdutil.prune_stale_symbol_mappings(sdfg)
         return rewritten or None
 
 

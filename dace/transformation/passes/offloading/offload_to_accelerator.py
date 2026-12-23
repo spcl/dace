@@ -11,6 +11,7 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import Memlet, data, dtypes, properties, subsets, symbolic
+from dace import graphlib as nx
 from dace.config import Config
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.optionals import required
@@ -31,6 +32,7 @@ from dace.sdfg.state import (
     ReturnBlock,
     SDFGState,
     SymbolResolver,
+    is_read,
     is_written,
 )
 from dace.symbolic import as_expr
@@ -225,6 +227,11 @@ class OffloadToAccelerator(ppl.Pass):
         if self.read_launch_ranges_on_host(sdfg):
             self.cache_scopes(sdfg)
 
+        # Before placement: the flags state is host code, so what it reads gets a host copy.
+        if self.split_off_host_scalar_tasklets(sdfg):
+            self.fuse_adjacent_maps(sdfg)
+            self.cache_scopes(sdfg)
+
         # Read before copy placement: staging renames the accesses this inspects.
         self._no_copy_in_needed = self.overwritten_before_any_read(sdfg)
 
@@ -286,7 +293,7 @@ class OffloadToAccelerator(ppl.Pass):
         """Whether ``state`` writes ``name`` upstream of ``entry``."""
         upstream = sdutil.find_upstream_nodes(node_to_start=entry, state=state, seen=set())
         return any(
-            isinstance(node, nodes.AccessNode) and node.data == name and state.in_degree(node) > 0 for node in upstream
+            isinstance(node, nodes.AccessNode) and node.data == name and is_written(state, node) for node in upstream
         )
 
     def lift_accumulating_copies(self, sdfg: SDFG) -> bool:
@@ -408,7 +415,7 @@ class OffloadToAccelerator(ppl.Pass):
         for nested in sdfg.all_sdfgs_recursive():
             for state in nested.states():
                 if any(
-                    node.data == name and (state.out_degree(node) > 0 or has_wcr_in_edge(state, node))
+                    node.data == name and (is_read(state, node) or has_wcr_in_edge(state, node))
                     for node in state.data_nodes()
                 ):
                     return True
@@ -504,7 +511,7 @@ class OffloadToAccelerator(ppl.Pass):
                     continue
                 kernel = enclosing_kernel(scopes, node)
                 kernels_per_data.setdefault(node.data, OrderedSet()).add(kernel)
-                if kernel is not None and state.in_degree(node) > 0:
+                if kernel is not None and is_written(state, node):
                     written_inside.add(node.data)
                 accumulations += [
                     (node.data, state.memlet_path(edge)[-1].dst) for edge in state.out_edges(node) if edge.data.wcr
@@ -700,6 +707,18 @@ class OffloadToAccelerator(ppl.Pass):
             # Copy states are new blocks, so later steps use the refreshed scope cache.
             self.cache_scopes(sdfg)
 
+    @staticmethod
+    def fuse_adjacent_maps(sdfg: SDFG) -> None:
+        """Fuse the maps that host work, wrapped or moved out of the way, no longer separates."""
+        # No validation: host reads of device storage are renamed only by ``eval_IR`` (invalid until copies exist).
+        fuse = FuseMaps(
+            strict_dataflow=True,
+            perform_vertical_map_fusion=True,
+            perform_horizontal_map_fusion=True,
+            validate=False,
+        )
+        ppl.Pipeline([fuse]).apply_pass(sdfg, {})
+
     def place_and_copy(self, sdfg: SDFG) -> None:
         """Place every array across ONE host level and copy accordingly; taskloop bodies come later."""
         # Names already converted; signature descriptors are staged beside the ABI array and copied, so
@@ -729,14 +748,7 @@ class OffloadToAccelerator(ppl.Pass):
             if new_maps:
                 # No validation: host reads of device storage are renamed only by ``eval_IR``
                 # (invalid until copies exist).
-                mapfusion_pass = FuseMaps(
-                    strict_dataflow=True,
-                    perform_vertical_map_fusion=True,
-                    perform_horizontal_map_fusion=True,
-                    validate=False,
-                )
-                mapfusion_pipeline = ppl.Pipeline([mapfusion_pass])
-                mapfusion_pipeline.apply_pass(sdfg, {})
+                self.fuse_adjacent_maps(sdfg)
 
             # step 4: assign scalars / len1-arrays correctly
             all_scalars: OrderedSet[str] = OrderedSet(
@@ -1012,7 +1024,7 @@ class OffloadToAccelerator(ppl.Pass):
         for nested in sdfg.all_sdfgs_recursive():
             for state in nested.states():
                 for node in state.data_nodes():
-                    if node.data == name and state.out_degree(node) > 0 and not is_devicelevel_gpu(nested, state, node):
+                    if node.data == name and is_read(state, node) and not is_devicelevel_gpu(nested, state, node):
                         return True
             for edge in nested.all_interstate_edges():
                 if name in edge.data.used_arrays(nested.arrays):
@@ -1862,7 +1874,10 @@ class OffloadToAccelerator(ppl.Pass):
             resident = OrderedSet(
                 name
                 for name in free_tasklet_data
-                if name in sdfg.arrays and sdfg.arrays[name].storage == dtypes.StorageType.GPU_Global
+                if name in sdfg.arrays
+                and sdfg.arrays[name].storage == dtypes.StorageType.GPU_Global
+                # Host reads of a read-only duplicate go to its host copy
+                and name not in self._read_only_duplicates
             )
         overlap = (gpu_set & cpu_set) | (resident - pinned)
         if overlap:
@@ -3109,6 +3124,90 @@ class OffloadToAccelerator(ppl.Pass):
             and bool(writes)
             and all(is_scalar(name, sdfg) for name in writes)
         )
+
+    def split_off_host_scalar_tasklets(self, sdfg: SDFG) -> bool:
+        """Move the tasklets that only compute host scalars, such as the flags a kernel branches on, into a host
+        state before the one holding the kernels. Kernels take the scalar by value; left beside them, the tasklets
+        would be wrapped into a kernel themselves and the scalar would become a device array.
+
+        :returns: whether any tasklet moved.
+        """
+        split = False
+        device_written = self.data_written_by_device_code(sdfg)
+        for state in list(sdfg.states()):
+            top = state.scope_children()[None]
+            if not any(self.is_device_work(node) for node in top):
+                continue
+            moved = self.host_scalar_tasklets(sdfg, state, top, device_written)
+            if not moved:
+                continue
+            split = True
+            region = state.parent_graph
+            first = region.add_state_before(state, f"{state.label}_flags", is_start_block=region.start_block is state)
+            accesses: dict[str, nodes.AccessNode] = {}
+
+            def access(name: str) -> nodes.AccessNode:
+                if name not in accesses:
+                    accesses[name] = first.add_access(name)
+                return accesses[name]
+
+            for tasklet in moved:
+                reads, writes = state.in_edges(tasklet), state.out_edges(tasklet)
+                first.add_node(tasklet)
+                for edge in reads:
+                    first.add_edge(access(edge.data.data), None, tasklet, edge.dst_conn, edge.data)
+                for edge in writes:
+                    first.add_edge(tasklet, edge.src_conn, access(edge.data.data), None, edge.data)
+                state.remove_node(tasklet)
+                for edge in (*reads, *writes):
+                    node = edge.src if edge.dst is tasklet else edge.dst
+                    if node in state.nodes() and state.degree(node) == 0:
+                        state.remove_node(node)
+        return split
+
+    def host_scalar_tasklets(
+        self, sdfg: SDFG, state: SDFGState, top: list[nodes.Node], device_written: AbstractSet[str]
+    ) -> OrderedSet[nodes.Tasklet]:
+        """Tasklets of ``state``'s top level that can run before it on the host, in dataflow order.
+
+        Each reads data and writes only scalars no device code writes. Each input is a single element of a container
+        neither device code nor ``state`` writes, or a scalar an earlier such tasklet writes.
+        """
+        written: dict[str, list[nodes.AccessNode]] = {}
+        for node in state.data_nodes():
+            if state.in_degree(node) > 0:
+                written.setdefault(node.data, []).append(node)
+        found: OrderedSet[nodes.Tasklet] = OrderedSet()
+
+        def available(edge: MultiConnectorEdge) -> bool:
+            source = edge.src
+            if not isinstance(source, nodes.AccessNode) or edge.data.data != source.data:
+                return False
+            if source.data in device_written or edge.data.dynamic or edge.data.subset.num_elements() != 1:
+                return False
+            if state.in_degree(source) == 0:
+                return source.data not in written
+            return all(writer.src in found for writer in state.in_edges(source))
+
+        for node in nx.topological_sort(state.nx):
+            if node not in top or not isinstance(node, nodes.Tasklet):
+                continue
+            reads, writes = state.in_edges(node), state.out_edges(node)
+            if (
+                reads
+                and writes
+                and not any(edge.data.is_empty() for edge in (*reads, *writes))
+                and all(available(edge) for edge in reads)
+                and all(
+                    is_scalar(edge.data.data, sdfg)
+                    and edge.data.data not in device_written
+                    and written[edge.data.data] == [edge.dst]
+                    and state.in_degree(edge.dst) == 1
+                    for edge in writes
+                )
+            ):
+                found.add(node)
+        return found
 
     def stage_host_pin_reads(self, sdfg: SDFG, state: SDFGState, scope_entry=None) -> None:
         """Route every single-element read of host-pinned data by host work to be wrapped through a scalar.

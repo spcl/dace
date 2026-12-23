@@ -75,7 +75,6 @@ from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 from dace.transformation.passes.loop_fission import linear_blocks
 from dace.transformation.passes.loop_invariant_code_motion import subset_in_bounds
 from dace.transformation.passes.loop_specialization import own_local_transients
-from dace.transformation.passes.parallelization.parallelize_loops import prune_stale_symbol_mappings
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 
 
@@ -2370,7 +2369,7 @@ class NormalizeGuards(ppl.Pass):
         hoisted = count_rewrites(hoist_map_invariant_guards(sdfg))
         if hoisted:
             # The bodies the guards left no longer read the symbols of their conditions
-            prune_stale_symbol_mappings(sdfg)
+            sdutil.prune_stale_symbol_mappings(sdfg)
         return hoisted
 
     def sink_guards_to_maps(self, sdfg: SDFG, facts: GuardFactCache | None = None) -> int:

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """GPU stream scheduling strategies: each sets ``Node.gpu_stream_id`` on the root SDFG and later inserts its waits.
 
 A strategy's ``assign_streams`` picks the stream of every node that issues GPU work (the per-component strategy stamps
@@ -22,7 +23,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import NodeT
 from dace.sdfg.nodes import Node
-from dace.sdfg.state import AbstractControlFlowRegion, BreakBlock, ContinueBlock, LoopRegion, ReturnBlock
+from dace.sdfg.state import AbstractControlFlowRegion, BreakBlock, ContinueBlock, LoopRegion, ReturnBlock, is_written
 from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -385,7 +386,7 @@ def append_program_end_sync_state(parent_region, gpu_state):
 def sink_writes_host_visible_output(state) -> bool:
     """Whether ``state`` writes a non-transient host array: its exit sync ignores ``synchronize_on_exit``."""
     for node in state.data_nodes():
-        if state.in_degree(node) == 0:
+        if not is_written(state, node):
             continue
         desc = node.desc(state.parent)
         if not desc.transient and desc.storage not in GPU_RESIDENT_STORAGES:

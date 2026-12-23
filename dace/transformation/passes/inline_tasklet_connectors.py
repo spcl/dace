@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Rewrites Python tasklet bodies of the readable CPU generator to access arrays directly: an inlined connector
 ``__in1`` becomes ``A[__i0, __i1]``, the memlet subset's lower bounds. Connectors and memlet edges stay.
@@ -185,19 +186,19 @@ class InlineTaskletConnectors(ppl.Pass):
         # Only an input sharing its container with another output can alias: the facts of the scope (a derivation per
         # state) are needed for no other tasklet
         written = {out_acc[other][0] for other in out_acc}
-        if not any(in_acc[name][0] in written for name in candidates):
-            return accesses
-        for name in reads_after_aliased_writes(
-            node,
-            candidates,
-            in_acc,
-            out_acc,
-            in_subset,
-            out_subset,
-            (resolver if resolver is not None else SymbolResolver()).facts_at(state, node),
-        ):
-            del accesses[name]
-        return accesses
+        if any(in_acc[name][0] in written for name in candidates):
+            for name in reads_after_aliased_writes(
+                node,
+                candidates,
+                in_acc,
+                out_acc,
+                in_subset,
+                out_subset,
+                (resolver if resolver is not None else SymbolResolver()).facts_at(state, node),
+            ):
+                del accesses[name]
+        partial = partly_inlined_updates(state, node, set(accesses))
+        return {name: access for name, access in accesses.items() if access[0] not in partial}
 
     def apply_plan(self, node: nodes.Tasklet, accesses: dict[str, tuple[str, list[str]]]) -> bool:
         """Rewrites ``node``'s body for the planned connectors."""
@@ -219,6 +220,17 @@ class InlineTaskletConnectors(ppl.Pass):
         new_tree = inliner.visit(tree)
         ast.fix_missing_locations(new_tree)
         return ast.unparse(new_tree), inliner.inlined
+
+
+def partly_inlined_updates(state, node: nodes.Tasklet, inlined: set[str]) -> set[str]:
+    """The containers ``node`` both reads and writes, with a connector that is not in ``inlined``.
+
+    Next to a direct access, a store that keeps its connector (or a read that does) is one the alias check cannot
+    order: a dynamic output stores where it is assigned, and a rewritten body no longer names its output."""
+    reads = [(edge.data.data, edge.dst_conn) for edge in state.in_edges(node) if edge.data.data is not None]
+    writes = [(edge.data.data, edge.src_conn) for edge in state.out_edges(node) if edge.data.data is not None]
+    updated = {data for data, _ in reads} & {data for data, _ in writes}
+    return {data for data, conn in reads + writes if data in updated and conn not in inlined}
 
 
 def binds_base_pointer(node: nodes.Tasklet, edge, is_output: bool) -> bool:

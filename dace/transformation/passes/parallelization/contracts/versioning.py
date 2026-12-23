@@ -3160,6 +3160,22 @@ def check_key(contract: Contract, assumed: list[Fact]) -> tuple[str, str]:
     )
 
 
+def ruled_out(loop: LoopRegion, condition: str) -> bool:
+    """Whether ``loop`` runs only where ``condition`` failed: it sits in an arm behind one that tests it."""
+    spelled = CodeBlock(condition).as_string  # as a branch stores it
+    region: ControlFlowRegion = loop
+    while not isinstance(region, SDFG):
+        parent = region.parent_graph
+        if isinstance(parent, ConditionalBlock):
+            for test, arm in parent.branches:
+                if arm is region:
+                    break
+                if test is not None and test.as_string == spelled:
+                    return True
+        region = parent
+    return False
+
+
 def version_loops(
     sdfg: SDFG,
     contract: Contract,
@@ -3173,6 +3189,8 @@ def version_loops(
     those ``among`` does not admit.
     """
     versioned = 0
+    # Nests an earlier versioning kept behind the check of this contract. Their inner loops get no check of their own.
+    originals: set[LoopRegion] = set()
     # (contract, facts) -> emitted checks with dominating hosts, shared per container.
     checks: dict[tuple[str, str], list[tuple[ControlFlowBlock, str]]] = {}
     for sd in sdfg.all_sdfgs_recursive():
@@ -3188,6 +3206,8 @@ def version_loops(
                 continue
             if among is not None and not among(loop):
                 continue
+            if any(outer in originals for outer in loop_analysis.enclosing_loops(loop)):
+                continue
             assumed = contract.hypothesis(loop, context)
             if assumed is None or contract.check is None:
                 continue
@@ -3202,6 +3222,10 @@ def version_loops(
                 # A check adds its states and containers to the graph, built or not
                 context.session.forget(sdfg)
                 if condition is None:
+                    continue
+                # The original nest an earlier versioning kept: the same check fails there
+                if ruled_out(loop, condition):
+                    originals.add(loop)
                     continue
                 if key is not None:
                     checks.setdefault(key, []).append((host, condition))

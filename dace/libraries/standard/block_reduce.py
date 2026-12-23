@@ -352,9 +352,9 @@ def kernel_lanes(node: nodes.Node, state: SDFGState) -> int:
     return widths.pop() if widths else BLOCK_COLLECTIVE_THREADS
 
 
-def holds_thread_block_maps(node: nodes.Node, state: SDFGState) -> bool:
+def holds_thread_block_maps(node: nodes.Node, state: SDFGState, count_lane_maps: bool = False) -> bool:
     """Whether the kernel around ``node`` already has thread-block maps of its own, other than collectives' lane
-    maps: a lane map beside them would give the kernel a second block shape. Another lane map has the same one (a
+    maps unless ``count_lane_maps``: a lane map beside them would give the kernel a second block shape. Another lane map has the same one (a
     block fill in one branch, a block copy in the other)."""
     block_schedules = (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_ThreadBlock_Dynamic)
     graph, inner = state, node
@@ -365,9 +365,9 @@ def holds_thread_block_maps(node: nodes.Node, state: SDFGState) -> bool:
                 tree = scope_tree_recursive(graph, scope)
                 internal = get_internal_scopes(graph, scope, recursive_scope_tree=tree)
                 immediate = get_internal_scopes(graph, scope, immediate=True, recursive_scope_tree=tree)
-                return any(m.schedule in block_schedules and not is_lane_map(m) for _, m in internal) or any(
-                    m.schedule == dtypes.ScheduleType.Default for _, m in immediate
-                )
+                return any(
+                    m.schedule in block_schedules and (count_lane_maps or not is_lane_map(m)) for _, m in internal
+                ) or any(m.schedule == dtypes.ScheduleType.Default for _, m in immediate)
             scope = graph.entry_node(scope)
         inner, graph = graph.sdfg.parent_nsdfg_node, graph.sdfg.parent
     return False
@@ -384,6 +384,26 @@ THREAD_LEVEL_SCHEDULES = (
 def enclosing_maps(node: nodes.Node, state: SDFGState) -> list[nodes.MapEntry]:
     """The maps around ``node``, across nested SDFGs, innermost first."""
     return [s for s in get_parent_map_and_loop_scopes(state.sdfg, node, state) if isinstance(s, nodes.MapEntry)]
+
+
+def refuse_fold_on_every_thread(node: nodes.LibraryNode, state: SDFGState) -> None:
+    """Refuse the one-thread lowering of ``node`` where all threads of a block would run it and update one shared output:
+    beside a thread-block map of its kernel, outside thread-level code.
+
+    :raises ValueError: When the threads would race on the output.
+    """
+    shared = (dtypes.StorageType.GPU_Shared, dtypes.StorageType.GPU_Global)
+    outputs = [e.data.data for e in state.out_edges(node) if not e.data.is_empty()]
+    if not any(state.sdfg.arrays[name].storage in shared for name in outputs) or thread_private_outputs(node, state):
+        return
+    if any(m.map.schedule in THREAD_LEVEL_SCHEDULES for m in enclosing_maps(node, state)):
+        return
+    if holds_thread_block_maps(node, state, count_lane_maps=True):
+        raise ValueError(
+            f'"{node.label}" writes {outputs} beside a thread-block map of its GPU kernel and has no thread-block '
+            "lowering for its shape or operator, so every thread of the block would update the same element. Move it "
+            "to a kernel of its own, or reduce one axis at a time with a built-in operator."
+        )
 
 
 def in_kernel_block_implementation(
@@ -634,20 +654,9 @@ def block_tasklet_sdfg(
     return nsdfg
 
 
-def select_implementation_by_schedule(node: nodes.LibraryNode, parent_state: SDFGState) -> str:
-    """The lowering an ``'Auto'`` node takes: a thread-block collective inside a GPU kernel, else
-    :func:`implementation_by_schedule`. A query; :func:`schedule_dispatch` commits the pick.
-
-    :param node: the library node being expanded.
-    :param parent_state: state containing ``node``.
-    :returns: a key of the node's ``implementations``.
-    """
-    return in_kernel_block_implementation(node, parent_state) or implementation_by_schedule(node)
-
-
 def schedule_dispatch(node: nodes.LibraryNode, parent_state: SDFGState):
-    """Expand ``node`` through the lowering :func:`select_implementation_by_schedule` picks. The pick is a
-    delegation, so the expanded node carries the picked lowering's environments.
+    """Expand ``node`` through the thread-block collective inside a GPU kernel, else the lowering of its schedule.
+    The pick is a delegation, so the expanded node carries the picked lowering's environments.
 
     :param node: the library node being expanded.
     :param parent_state: state containing ``node``.

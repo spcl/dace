@@ -53,6 +53,7 @@ from dace.sdfg import SDFG, SDFGState, memlet_utils, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
+from dace.sdfg.state import is_written
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.fuse_identical_connectors import FuseIdenticalConnectors
 from dace.transformation.dataflow.prune_connectors import PruneConnectors
@@ -765,7 +766,7 @@ def widen_narrow_scalar_arguments(sdfg: SDFG) -> list[str]:
     :param sdfg: the SDFG to rewrite in place. Call on a COPY.
     :returns: the argument names taken as ``float``.
     """
-    written = {node.data for state in sdfg.states() for node in state.data_nodes() if state.in_degree(node) > 0}
+    written = {node.data for state in sdfg.states() for node in state.data_nodes() if is_written(state, node)}
     widened = []
     for name, desc in list(sdfg.arrays.items()):
         if desc.transient or not isinstance(desc, dt.Scalar) or desc.dtype not in NARROW_SCALAR_TYPES:
@@ -1083,7 +1084,7 @@ def lift_persistent_transients(sdfg: SDFG) -> int:
                 continue
             accesses = [(st, n) for st in inner.states() for n in st.data_nodes() if n.data == name]
             read = MustDefinition(DefiniteWrites(name, inner.facts()), AccessIndex(inner)).exposed(inner)
-            written = any(st.in_degree(n) > 0 for st, n in accesses)
+            written = any(is_written(st, n) for st, n in accesses)
             outer_name = outer.add_datadesc(name, outer_desc, find_new_name=True)
             desc.transient = False
             memlet = Memlet.from_array(outer_name, outer_desc)
