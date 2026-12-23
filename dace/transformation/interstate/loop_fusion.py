@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LoopFusion``: the single-pair transformation form of loop fusion -- the LoopRegion analogue of
 ``MapFusionVertical``, for the residual sequential loops left after ``LoopToMap``.
 
@@ -142,11 +143,12 @@ class LoopFusion(transformation.MultiStateTransformation):
         acc2 = self._body_accesses(second)
         if acc1 is None or acc2 is None:
             return False
-        # Never serialize a loop that could parallelize on its own -- leave it to LoopToMap. Post-LoopToMap
-        # this is already true of every candidate; the guard keeps it correct if it runs earlier.
-        if self.defer_doall and (loop_parallelizes(first) or loop_parallelizes(second)):
+        if not self._fusion_legal(first, second, acc1, acc2) or self._iterator_read_after(graph, first, second):
             return False
-        return self._fusion_legal(first, second, acc1, acc2) and not self._iterator_read_after(graph, first, second)
+        # Never serialize a loop that could parallelize on its own -- leave it to LoopToMap. Post-LoopToMap
+        # this is already true of every candidate; the guard keeps it correct if it runs earlier. Asked last: each
+        # question walks the SDFG and proves the loop's dependences.
+        return not (self.defer_doall and (loop_parallelizes(first) or loop_parallelizes(second)))
 
     @staticmethod
     def _iterator_read_after(graph: ControlFlowRegion, first: LoopRegion, second: LoopRegion) -> bool:

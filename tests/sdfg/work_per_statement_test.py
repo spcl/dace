@@ -1,0 +1,65 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Adding a statement to a large program asks for no analysis of all that is there already."""
+
+from unittest import mock
+
+import pytest
+
+import dace
+from dace.sdfg.facts_analysis import FactsAnalysis
+from dace.sdfg.propagation import propagate_memlet
+from dace.sdfg.state import SymbolResolver
+from dace.transformation.interstate import loop_fusion
+
+
+@dace.program
+def four_vector_statements(a: dace.float64[3], b: dace.float64[3], out: dace.float64[3]):
+    c = a * 2.0
+    d = c + b
+    e = d - a
+    out[:] = e * b
+
+
+def test_statements_over_constant_extents_derive_no_facts():
+    derive = FactsAnalysis.derive_facts
+    with mock.patch.object(FactsAnalysis, "derive_facts", autospec=True, side_effect=derive) as derived:
+        four_vector_statements.to_sdfg(simplify=False)
+    assert derived.call_count == 0
+
+
+@pytest.mark.parametrize("subset", ["i, j", "i + 1, 3 - j", "2*i, 0", "i, 0:4", "i*i, j"])
+def test_a_constant_map_propagates_as_with_every_fact(subset):
+    sdfg = dace.SDFG("constant_map")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [20, 20], dace.float64)
+    sdfg.add_array("B", ["N"], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", {"i": "0:4", "j": "0:3"})
+    memlet = dace.Memlet(f"A[{subset}]")
+    alone = propagate_memlet(state, memlet, entry, False)
+    resolved = propagate_memlet(state, memlet, entry, False, symbols=SymbolResolver())
+    assert (alone.subset, alone.volume, alone.dynamic) == (resolved.subset, resolved.volume, resolved.dynamic)
+
+
+@dace.program
+def loops_that_must_stay_apart(a: dace.float64[20], b: dace.float64[20]):
+    for i in range(19):
+        a[i] = b[i] + a[i]
+    for i in range(19):
+        b[i] = a[i + 1]
+
+
+def test_loops_that_may_not_fuse_are_not_tested_for_parallelism():
+    sdfg = loops_that_must_stay_apart.to_sdfg(simplify=True)
+    probe = loop_fusion.loop_parallelizes
+    with mock.patch.object(loop_fusion, "loop_parallelizes", autospec=True, side_effect=probe) as probed:
+        assert not sdfg.apply_transformations_repeated(loop_fusion.LoopFusion)
+    assert probed.call_count == 0
+
+
+if __name__ == "__main__":
+    test_statements_over_constant_extents_derive_no_facts()
+    for case in ("i, j", "i + 1, 3 - j", "2*i, 0", "i, 0:4", "i*i, j"):
+        test_a_constant_map_propagates_as_with_every_fact(case)
+    test_loops_that_may_not_fuse_are_not_tested_for_parallelism()

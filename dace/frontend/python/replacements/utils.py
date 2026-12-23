@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Contains utility functions and types for replacements in the DaCe Python frontend.
 """
@@ -181,6 +182,15 @@ def broadcast_to(target_shape, operand_shape, facts: symbolic.Facts | None = Non
     assert all(i == o for i, o in zip(target_shape, results[0]))
 
     return results
+
+
+def extents_need_facts(shape1, shape2) -> bool:
+    """Whether comparing two shapes extent by extent, from the last, may depend on facts: an extent names a symbol and
+    is not the very one it is compared with."""
+    return any(
+        dim1 != dim2 and (symbolic.issymbolic(dim1) or symbolic.issymbolic(dim2))
+        for dim1, dim2 in itertools.zip_longest(reversed(shape1), reversed(shape2))
+    )
 
 
 def broadcast_together(

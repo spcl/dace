@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Contains operator replacements (e.g., NumPy Mathematical Functions) for supported objects.
 """
@@ -20,6 +21,7 @@ from dace.frontend.python.replacements.utils import (
     ProgramVisitor,
     broadcast_together,
     cast_str,
+    extents_need_facts,
     np_result_type,
     representative_num,
     sym_type,
@@ -535,7 +537,10 @@ def _array_array_binop(
     right_shape = right_arr.shape
 
     (out_shape, all_idx_dict, out_idx, left_idx, right_idx) = broadcast_together(
-        left_shape, right_shape, facts=visitor.proof_facts(), equal_under=visitor.proven_symbol_values(stand_ins=True)
+        left_shape,
+        right_shape,
+        facts=visitor.proof_facts() if extents_need_facts(left_shape, right_shape) else None,
+        equal_under=visitor.proven_symbol_values(stand_ins=True),
     )
 
     # Fix for Scalars
@@ -627,7 +632,7 @@ def _array_const_binop(
         tasklet_args[1] = "{c}({o})".format(c=str(right_cast).replace("::", "."), o=tasklet_args[1])
 
     (out_shape, all_idx_dict, out_idx, left_idx, right_idx) = broadcast_together(
-        left_shape, right_shape, facts=sdfg.facts()
+        left_shape, right_shape, facts=sdfg.facts() if extents_need_facts(left_shape, right_shape) else None
     )
 
     out_operand, out_arr = visitor.add_temp_transient(out_shape, restype, storage)
@@ -712,7 +717,7 @@ def _array_sym_binop(
         tasklet_args[1] = "{c}({o})".format(c=str(right_cast).replace("::", "."), o=tasklet_args[1])
 
     (out_shape, all_idx_dict, out_idx, left_idx, right_idx) = broadcast_together(
-        left_shape, right_shape, facts=sdfg.facts()
+        left_shape, right_shape, facts=sdfg.facts() if extents_need_facts(left_shape, right_shape) else None
     )
 
     out_operand, out_arr = visitor.add_temp_transient(out_shape, restype, storage)
