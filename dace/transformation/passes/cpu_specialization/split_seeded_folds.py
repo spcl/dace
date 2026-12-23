@@ -73,14 +73,18 @@ def seeded_fold(state: SDFGState, entry: nodes.MapEntry) -> nodes.MapEntry | Non
 
 def reads_through_index(state: SDFGState, fold: nodes.MapEntry) -> bool:
     """Whether the body of ``fold`` reads an array at an index that is itself data (``A[idx[i, n]]``)."""
-    return any(
-        data_dependent_index(node.sdfg, edge.data.subset, set(node.in_connectors))
-        for node in state.scope_children()[fold]
-        if isinstance(node, nodes.NestedSDFG)
-        for inner in node.sdfg.states()
-        for edge in inner.edges()
-        if not edge.data.is_empty() and edge.data.subset is not None and edge.data.data in node.in_connectors
-    )
+    for node in state.scope_children()[fold]:
+        if not isinstance(node, nodes.NestedSDFG):
+            continue
+        for inner in node.sdfg.states():
+            for access in inner.data_nodes():
+                if access.data not in node.in_connectors:
+                    continue
+                # The memlet may name the other side of the copy
+                subsets = [e.data.get_src_subset(e, inner) for e in inner.out_edges(access) if not e.data.is_empty()]
+                if any(s is not None and data_dependent_index(node.sdfg, s, set(node.in_connectors)) for s in subsets):
+                    return True
+    return False
 
 
 @properties.make_properties

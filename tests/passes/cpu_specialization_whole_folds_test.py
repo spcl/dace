@@ -3,6 +3,7 @@
 """The CPU decides the axes of a fold on the whole fold, apart from the zero fill it was fused with."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace import dtypes
@@ -85,7 +86,9 @@ def test_the_contiguous_axis_of_a_column_major_row_sum_goes_innermost():
 
 
 # Reproducer: ICON's cell gathers, 1.4 to 1.8 times slower than 1.1.10 once their fill was split off
-def test_a_fold_that_reads_through_an_index_table_stays_with_its_fill():
+@pytest.mark.parametrize("named_after", ["table", "value"])
+def test_a_fold_that_reads_through_an_index_table_stays_with_its_fill(named_after):
+    """Also when the memlet of the read names the value it goes into (icon_gather)."""
     k = dace.symbol("K", dtype=dace.int64)
 
     @dace.program
@@ -100,6 +103,24 @@ def test_a_fold_that_reads_through_an_index_table_stays_with_its_fill():
     assert any(
         isinstance(n, nodes.MapEntry) and seeded_fold(state, n) is not None for n, state in sdfg.all_nodes_recursive()
     ), "the canonical form holds no fill beside a fold"
+    if named_after == "value":
+        gathers = [
+            (nested, state, edge)
+            for nested in sdfg.all_sdfgs_recursive()
+            if nested.parent_nsdfg_node is not None
+            for state in nested.states()
+            for node in state.data_nodes()
+            if node.data in nested.parent_nsdfg_node.in_connectors
+            for edge in state.out_edges(node)
+        ]
+        assert gathers, "no nested body gathers"
+        for nested, state, edge in gathers:
+            name, unused = nested.add_scalar("gathered", dace.float64, transient=True, find_new_name=True)
+            value = state.add_access(name)
+            state.add_nedge(edge.src, value, dace.Memlet(data=name, subset="0", other_subset=edge.data.subset))
+            state.add_edge(value, None, edge.dst, edge.dst_conn, dace.Memlet(data=name, subset="0"))
+            state.remove_edge(edge)
+        sdfg.validate()
     assert SplitSeededFolds().apply_pass(sdfg, {}) is None
     finalize_for_target(sdfg, "cpu", validate=True)
     rng = np.random.default_rng(3)
@@ -112,4 +133,5 @@ if __name__ == "__main__":
     test_a_fold_across_the_layout_leaves_its_fill_and_still_runs_after_it()
     test_a_fold_along_the_layout_keeps_its_register_sum()
     test_the_contiguous_axis_of_a_column_major_row_sum_goes_innermost()
-    test_a_fold_that_reads_through_an_index_table_stays_with_its_fill()
+    for side in ("table", "value"):
+        test_a_fold_that_reads_through_an_index_table_stays_with_its_fill(side)
