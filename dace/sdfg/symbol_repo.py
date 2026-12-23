@@ -369,6 +369,12 @@ class SymbolRepo:
         if predicates and not isinstance(at, (LoopRegion, nodes.EntryNode, type(None))):
             raise NotImplementedError("Facts declared for the names an interstate edge assigns are not supported")
         scope = self.scope(at)
+        if at is None and name in self.shape_declared:
+            # A declaration replaces what a shape assumed, and no later scope takes the name over
+            self.shape_declared.remove(name)
+            self.set_type(name, dtype)
+            self.set_predicates(name, predicates)
+            return
         added = SymbolInfo(dtype, predicates)
         if name in scope.types:
             declared = SymbolInfo(scope.types[name], scope.predicates.get(name, frozenset()))

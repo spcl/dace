@@ -499,7 +499,19 @@ def test_new_names_avoid_names_bound_after_the_last_lookup():
     assert sdfg.add_transient("y", [1], dace.float64, find_new_name=True)[0] != "y"
 
 
+def test_an_explicit_declaration_after_a_shape_is_kept():
+    """Reproducer: a map over ``N`` removed the ``N`` declared after a shape had named it."""
+    sdfg = dace.SDFG("declared_after_shape")
+    with pytest.warns(UserWarning, match="is not declared"):
+        sdfg.add_array("A", [dace.symbol("N")], dace.float64)
+    sdfg.add_symbol(dace.symbol("N", dace.int64, positive=True))
+    assert sdfg.symbols["N"] == dace.int64 and sdfg.symbol_repo.params.predicates["N"] == POSITIVE
+    sdfg.release_scope_bound_symbols(["N"])
+    assert "N" in sdfg.symbols
+
+
 if __name__ == "__main__":
+    test_an_explicit_declaration_after_a_shape_is_kept()
     test_loop_variable_cannot_be_a_symbol()
     test_scope_takes_over_a_symbol_a_shape_declared()
     test_scope_keeps_an_explicitly_declared_symbol()
