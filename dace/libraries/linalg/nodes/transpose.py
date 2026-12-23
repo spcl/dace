@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import functools
 from typing import Any
 
@@ -15,7 +16,7 @@ from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
-from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
+from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, free_parameters
 from dace.sdfg import scope
 from dace.sdfg.propagation import propagate_memlets_state
 from dace.transformation.transformation import ExpandTransformation
@@ -142,20 +143,17 @@ class ExpandTransposePure(ExpandTransformation):
             state.add_edge(inp, None, tasklet, "__inp", dace.memlet.Memlet.from_array("_inp", in_array))
             state.add_edge(tasklet, "__out", out, None, dace.memlet.Memlet.from_array("_out", out_array))
         else:
+            params = free_parameters([f"__i{i}" for i in range(len(in_array.shape))], sdfg.arrays.values())
             state.add_mapped_tasklet(
                 name="transpose",
                 schedule=ExpandTransposePure.map_schedule(node, parent_state, parent_sdfg),
-                map_ranges={"__i%d" % i: "0:%s" % n for i, n in enumerate(in_array.shape)},
+                map_ranges={param: f"0:{n}" for param, n in zip(params, in_array.shape)},
                 inputs={
-                    "__inp": dace.memlet.Memlet.simple(
-                        "_inp", ",".join(["__i%d" % i for i in range(len(in_array.shape))])
-                    )
+                    "__inp": dace.memlet.Memlet.simple("_inp", ",".join(params)),
                 },
                 code="__out = __inp",
                 outputs={
-                    "__out": dace.memlet.Memlet.simple(
-                        "_out", ",".join(["__i%d" % i for i in range(len(in_array.shape) - 1, -1, -1)])
-                    )
+                    "__out": dace.memlet.Memlet.simple("_out", ",".join(reversed(params))),
                 },
                 external_edges=True,
             )

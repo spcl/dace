@@ -30,7 +30,9 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
+from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.canonicalize.split_local_transients import KEEP_LIFETIMES, rename_in_state
+from dace.transformation.passes.scalar_fission import AccessIndex, DefiniteWrites, MustDefinition
 from dace.transformation.passes.unique_loop_iterators import (
     fresh_loop_name,
     rename_iterator,
@@ -306,13 +308,15 @@ def names_of(blocks: list[ControlFlowBlock]) -> OrderedSet[str]:
 
 
 def own_local_transients(block: ControlFlowBlock, copies: list[ControlFlowBlock]) -> None:
-    """Give each of ``copies`` of ``block`` its own instance of every transient that nothing outside ``block`` and the
-    copies names. A transient two copies of a map name is allocated outside both, where the threads of a map share it,
-    and one two copies of a loop name is one ``LoopToMap`` cannot make private. A name something else holds stays:
-    that may write the value the block reads, or read the one it writes.
+    """Give each of ``copies`` of ``block`` its own instance of every transient that it shares with ``block`` or an
+    earlier copy and that nothing outside them names. A transient two copies of a map name is allocated outside both,
+    where the threads of a map share it, and one two copies of a loop name is one ``LoopToMap`` cannot make private. A
+    name something else holds stays: that may write the value the block reads, or read the one it writes. So does one
+    whose value a loop around the block may carry from one copy to another (:func:`carried_between`).
 
     :param block: The original, a block of its SDFG. It keeps its names.
-    :param copies: Its copies, placed in the SDFG or not. Only one of them and ``block`` may run.
+    :param copies: Its copies, placed in the SDFG or not. Either one of them and ``block`` runs, or a copy runs before
+                   ``block`` (a pre-pass): each writes what it reads, so no value passes between them.
     """
     sdfg = block.sdfg
     held = names_of(blocks_of(block))
@@ -325,16 +329,20 @@ def own_local_transients(block: ControlFlowBlock, copies: list[ControlFlowBlock]
     for edge in sdfg.all_interstate_edges():
         if id(edge.data) not in inside_edges:
             outside.update(sorted(edge.data.read_symbols()))
-    # A compile-time constant (a promoted lookup table) is read-only: a renamed copy would hold no values
-    local = sorted(
-        name
-        for name in held - outside
-        if name in sdfg.arrays
-        and sdfg.arrays[name].transient
-        and sdfg.arrays[name].lifetime not in KEEP_LIFETIMES
-        and name not in sdfg.constants_prop
-    )
+    repeats = innermost_loop(block) is not None
     for other in copies:
+        named = names_of(blocks_of(other))
+        # A compile-time constant (a promoted lookup table) is read-only: a renamed copy would hold no values
+        local = sorted(
+            name
+            for name in (named & held) - outside
+            if name in sdfg.arrays
+            and sdfg.arrays[name].transient
+            and sdfg.arrays[name].lifetime not in KEEP_LIFETIMES
+            and name not in sdfg.constants_prop
+            and not (repeats and carried_between([block, *copies], name))
+        )
+        held |= named
         repl = {
             name: sdfg.add_datadesc(f"{name}_seq", copy.deepcopy(sdfg.arrays[name]), find_new_name=True)
             for name in local
@@ -344,6 +352,17 @@ def own_local_transients(block: ControlFlowBlock, copies: list[ControlFlowBlock]
                 rename_in_state(other, name, new)
         elif repl:
             other.replace_dict(repl)
+
+
+def carried_between(copies: list[ControlFlowBlock], name: str) -> bool:
+    """Whether one of ``copies``, run by a loop around them, may read what an earlier iteration left in the transient
+    ``name``. One that only map scopes hold starts anew in every iteration of its map."""
+    states = [b for root in copies for b in blocks_of(root) if isinstance(b, SDFGState)]
+    if all(st.entry_node(n) is not None for st in states for n in st.data_nodes() if n.data == name):
+        return False
+    sdfg = copies[0].sdfg
+    definitions = MustDefinition(DefiniteWrites(name, sdfg.facts()), AccessIndex(sdfg))
+    return any(definitions.block_exposed(root, {}) for root in copies)
 
 
 def specialize_loop_under_condition(
