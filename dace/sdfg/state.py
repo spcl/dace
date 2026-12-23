@@ -3221,7 +3221,8 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
 
 
 def numeric_expression(value: Any) -> sympy.Expr | None:
-    """``value`` as a number-valued expression facts can relate, or None (a comparison, a ternary, a library call)."""
+    """``value`` as an integer expression facts can relate, or None: a comparison, a ternary, a library call, or a
+    division such as ``N / 2``, which the generated code truncates. Array elements count as integers."""
     try:
         # A sympy value keeps its symbols: parsing its text again would mint symbols the outer facts do not name
         expression = value if isinstance(value, sympy.Basic) else symbolic.pystr_to_symbolic(str(value))
@@ -3240,7 +3241,19 @@ def numeric_expression(value: Any) -> sympy.Expr | None:
     )
     if not isinstance(expression, sympy.Expr) or isinstance(expression, boolean):
         return None
-    return expression
+    reads = {read: sympy.Dummy(integer=True) for read in expression.atoms(symbolic.Subscript)}
+    return expression if symbolic.integral_quotient(expression.xreplace(reads)) else None
+
+
+def range_relations(name: str, low: Any, high: Any) -> list[symbolic.Relation]:
+    """``low <= name <= high``, without a side that truncates (see :func:`numeric_expression`)."""
+    iterator = symbolic.symbol(name)
+    sides = ((low, low, iterator), (high, iterator, high))
+    return [
+        symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(lhs), sympy.sympify(rhs))
+        for bound, lhs, rhs in sides
+        if numeric_expression(sympy.sympify(bound)) is not None
+    ]
 
 
 class SymbolResolver:
@@ -3391,10 +3404,7 @@ class SymbolResolver:
                 low, high = (low, high) if sign.is_positive else (high, low) if sign.is_negative else (None, None)
                 # Skips provably empty ranges
                 if low is not None and not (sympy.sympify(high) - sympy.sympify(low)).is_negative:
-                    bounds = [
-                        symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(low), symbolic.symbol(name)),
-                        symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol(name), sympy.sympify(high)),
-                    ]
+                    bounds = range_relations(name, low, high)
                     relations += bounds
                     from_ranges += bounds
             if owner in sdfg.symbol_repo.scopes:
