@@ -230,8 +230,10 @@ def _canonical(program) -> dace.SDFG:
 
 
 def range_copies(sdfg: dace.SDFG) -> list[str]:
-    """The names of the arrays of ``sdfg`` and its nested SDFGs that hold a thread's rows of a scatter target."""
-    return [name for sd in sdfg.all_sdfgs_recursive() for name in sd.arrays if "_range_private" in name]
+    """The copies of ``sdfg`` and its nested SDFGs that hold a thread's rows of a scatter target. A nested body that
+    folds into a copy names it too, as the data it is handed."""
+    arrays = [(name, desc) for sd in sdfg.all_sdfgs_recursive() for name, desc in sd.arrays.items()]
+    return [name for name, desc in arrays if "_range_private" in name and desc.transient]
 
 
 def _specialize(program, tag: str, threads: int = THREADS) -> tuple[dace.SDFG, str]:
