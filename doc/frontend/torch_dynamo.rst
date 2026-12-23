@@ -154,7 +154,7 @@ How programs are lowered
   and dropout have dedicated nodes (``Convolution``, ``NativeDropout``) that offer the implementations of the
   :mod:`dace.libraries.ml` nodes (``pure``, ``cuDNN`` and ``MIOpen`` for convolution; a counter-based Philox generator
   for dropout, seeded per call through the ``dace_random_seed`` symbol). On GPU programs the frontend selects the
-  vendor implementations automatically (cuBLAS/cuDNN or rocBLAS/MIOpen, through ``set_fast_implementations``; nothing
+  vendor implementations automatically (cuBLAS/cuDNN or hipBLAS/MIOpen, through ``set_fast_implementations``; nothing
   to configure); a specific implementation can still be forced by setting ``implementation`` on a node of the SDFG
   returned by :func:`dace.ml.to_sdfg` before compiling. Operators without any implementation stay in
   the SDFG and raise an error naming the operator when it is expanded; an implementation is added by registering an

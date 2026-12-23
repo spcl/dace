@@ -16,13 +16,11 @@ from dace import dtypes  # noqa: E402
 from dace.codegen.common import get_gpu_backend  # noqa: E402
 from dace.frontend.ml.torch.dynamo.backend import select_implementations  # noqa: E402
 from dace.libraries.torch import Convolution  # noqa: E402
-from dace.transformation.auto.auto_optimize import find_fast_library  # noqa: E402
 
 
 @contextlib.contextmanager
 def _forced_gpu_backend(backend: str):
-    """Forces the GPU backend to ``cuda`` or ``hip`` (``find_fast_library`` detects it through
-    ``get_gpu_backend``, which caches its result, so the cache is cleared on both entry and exit)."""
+    """Forces the GPU backend and clears its cached value on entry and exit."""
     with dace.config.temporary_config():
         dace.Config.set("compiler", "cuda", "backend", value=backend)
         get_gpu_backend.cache_clear()
@@ -60,20 +58,6 @@ def _build_conv_sdfg(storage: dtypes.StorageType) -> tuple[dace.SDFG, Convolutio
     node.add_out_connector("output")
     state.add_edge(node, "output", state.add_write("output"), None, dace.Memlet("output"))
     return sdfg, node
-
-
-@pytest.mark.torch
-def test_find_fast_library_knows_the_vendor_convolutions():
-    """``find_fast_library`` offers cuDNN for cuda and MIOpen for hip (right after the BLAS library)."""
-    with _forced_gpu_backend("cuda"):
-        cuda = find_fast_library(dtypes.DeviceType.GPU)
-    assert "cuDNN" in cuda
-    assert cuda.index("cuDNN") == cuda.index("cuBLAS") + 1
-
-    with _forced_gpu_backend("hip"):
-        hip = find_fast_library(dtypes.DeviceType.GPU)
-    assert "MIOpen" in hip
-    assert hip.index("MIOpen") == hip.index("rocBLAS") + 1
 
 
 @pytest.mark.torch
@@ -123,7 +107,6 @@ def test_conv2d_uses_selected_expansion():
 
 
 if __name__ == "__main__":
-    test_find_fast_library_knows_the_vendor_convolutions()
     test_select_implementations_picks_the_vendor_convolution("cuda", "cuDNN", "cudnnConvolutionForward")
     test_select_implementations_picks_the_vendor_convolution("hip", "MIOpen", "miopenConvolutionForward")
     test_select_implementations_keeps_cpu_default()

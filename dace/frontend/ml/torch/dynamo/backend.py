@@ -369,7 +369,7 @@ def sdfg_device(sdfg):
 
 def select_implementations(sdfg) -> None:
     """Chooses the library-node implementations for the device of ``sdfg``: on the GPU the vendor libraries
-    (cuBLAS/cuDNN or rocBLAS/MIOpen) through ``set_fast_implementations``; on the CPU the defaults are kept."""
+    (cuBLAS/cuDNN or hipBLAS/MIOpen) through ``set_fast_implementations``; on the CPU the defaults are kept."""
     if sdfg_device(sdfg) != dtypes.DeviceType.GPU:
         return
     from dace.transformation.auto import auto_optimize as aopt  # Deferred: imports the transformation library
