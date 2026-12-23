@@ -1365,6 +1365,13 @@ class ControlFlowBlock(BlockGraphView, abc.ABC):
     def sub_regions(self) -> list["AbstractControlFlowRegion"]:
         return []
 
+    def get_meta_codeblocks(self) -> list[CodeBlock]:
+        """
+        Get a list of codeblocks used by the block.
+        This may include things such as loop control statements or conditions for branching etc.
+        """
+        return []
+
     def set_default_lineinfo(self, lineinfo: dace.dtypes.DebugInfo | None) -> None:
         """
         Sets the default source line information to be lineinfo, or None to
@@ -1956,6 +1963,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         location: dict[str, symbolic.SymbolicType] | None = None,
         debuginfo: dtypes.DebugInfo | None = None,
         external_path: str | None = None,
+        defined_symbols: dict[str, dt.Data] | None = None,
     ):
         """
         Adds a nested SDFG to the SDFG state.
@@ -1974,6 +1982,9 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         :param location: Execution location descriptor for the nested SDFG.
         :param debuginfo: Debug information for the nested SDFG node.
         :param external_path: Path to an external SDFG file. Used when ``sdfg`` parameter is None.
+        :param defined_symbols: The result of ``self.defined_symbols()``, for callers that add
+                                many nested SDFGs to one state while the SDFG does not change;
+                                it is computed here if not given.
         :return: The created NestedSDFG node.
         :raises ValueError: If neither sdfg nor external_path is provided.
         :note: Once the node's edges are connected, call ``NestedSDFG.integrate_into_parent()`` on the returned
@@ -2025,10 +2036,10 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
                 symbol_mapping.setdefault(cst, cst)
             s.symbol_mapping = symbol_mapping
 
-            # Add new global symbols to nested SDFG
-            defined_symbols = self.defined_symbols() if self.sdfg is not None else {}
             for sym, symval in s.symbol_mapping.items():
                 if sym not in sdfg.symbols:
+                    if defined_symbols is None:
+                        defined_symbols = self.defined_symbols() if self.sdfg is not None else {}
                     sdfg.add_symbol(sym, infer_expr_type(symval, defined_symbols) or dtypes.typeclass(int))
 
         return s
@@ -4318,7 +4329,14 @@ class ConditionalBlock(AbstractControlFlowRegion):
     def branches(self) -> list[tuple[CodeBlock | None, ControlFlowRegion]]:
         return self._branches
 
-    def add_branch(self, condition: CodeBlock | str | None, branch: ControlFlowRegion):
+    def add_branch(self, condition: CodeBlock | str | None, branch: ControlFlowRegion, *, reset_cfg_list: bool = True):
+        """
+        Adds a branch to this conditional block.
+
+        :param condition: The condition of the branch, or None for the ``else`` branch.
+        :param branch: The region executed if the condition holds.
+        :param reset_cfg_list: If False, does not update the CFG list of the SDFG (see ``ControlFlowRegion.add_node``).
+        """
         if condition is not None and not isinstance(condition, CodeBlock):
             condition = CodeBlock(condition)
         self._branches.append([condition, branch])
@@ -4330,7 +4348,8 @@ class ConditionalBlock(AbstractControlFlowRegion):
         # invalidate here instead. Without this the branch's blocks keep ``sdfg is None``.
         for n in branch.all_control_flow_blocks():
             n.sdfg = self.sdfg
-        self.reset_cfg_list()
+        if reset_cfg_list:
+            self.reset_cfg_list()
 
     def remove_branch(self, branch: ControlFlowRegion):
         self._branches = [(c, b) for c, b in self._branches if b is not branch]

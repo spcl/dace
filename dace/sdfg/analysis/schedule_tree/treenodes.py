@@ -39,6 +39,46 @@ class ScheduleTreeNode:
         """
         yield self
 
+    @property
+    def underlying_node(self) -> nodes.Node | None:
+        """The SDFG node that this tree node represents (e.g., a tasklet or a map entry), if any."""
+        return None
+
+    @property
+    def own_input_memlets(self) -> list[Memlet]:
+        """The memlets that this node itself (not its children) reads. These are the memlet objects of the node, in
+        contrast to :func:`input_memlets`, which returns a set of (potentially propagated) memlets."""
+        return []
+
+    @property
+    def own_output_memlets(self) -> list[Memlet]:
+        """The memlets that this node itself (not its children) writes. These are the memlet objects of the node. The
+        targets of copies, views and references are not among them (see :func:`assigned_name`)."""
+        return []
+
+    @property
+    def own_code_blocks(self) -> list[CodeBlock]:
+        """The code that this node itself (not its children) evaluates outside of SDFG nodes: conditions, assigned
+        values and loop headers."""
+        return []
+
+    @property
+    def assigned_name(self) -> str | None:
+        """The symbol or container that this node assigns by name, i.e., other than through a memlet."""
+        return None
+
+    def has_side_effects(self, root: Optional["ScheduleTreeRoot"] = None) -> bool:
+        """
+        Returns whether running this node (or any of its children) may do more than write its outputs. Such nodes may
+        not be removed, run where they would not have run, run more than once, or be reordered with each other.
+        Examples are callbacks, stateful libraries, code without outputs, and accesses to streams, where reading an
+        element also removes it.
+
+        :param root: An optional argument specifying the schedule tree's root. If not given,
+                     the value is computed from the current tree node.
+        """
+        return False
+
     def get_root(self) -> "ScheduleTreeRoot":
         if self.parent is None:
             raise ValueError("Non-root schedule tree node has no parent.")
@@ -102,6 +142,10 @@ class ScheduleTreeScope(ScheduleTreeNode):
         yield from super().preorder_traversal()
         for child in self.children:
             yield from child.preorder_traversal()
+
+    def has_side_effects(self, root: Optional["ScheduleTreeRoot"] = None) -> bool:
+        root = root if root is not None else self.get_root()
+        return any(child.has_side_effects(root) for child in self.children)
 
     def _gather_memlets_in_scope(
         self,
@@ -259,6 +303,7 @@ class ScheduleTreeRoot(ScheduleTreeScope):
     constants: dict[str, tuple[data.Data, Any]]
     callback_mapping: dict[str, str]
     arg_names: list[str]
+    zero_initialized: set[str]  #: Containers whose memory is zeroed when allocated
     global_code: dict[str, CodeBlock]  #: Code generated in a global scope, per target
     init_code: dict[str, CodeBlock]  #: Code generated in the initialization function, per target
     exit_code: dict[str, CodeBlock]  #: Code generated in the finalization function, per target
@@ -273,6 +318,7 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         constants: dict[str, tuple[data.Data, Any]] | None = None,
         callback_mapping: dict[str, str] | None = None,
         arg_names: list[str] | None = None,
+        zero_initialized: set[str] | None = None,
         global_code: dict[str, CodeBlock] | None = None,
         init_code: dict[str, CodeBlock] | None = None,
         exit_code: dict[str, CodeBlock] | None = None,
@@ -285,9 +331,16 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         self.constants = constants if constants is not None else dict()
         self.callback_mapping = callback_mapping if callback_mapping is not None else dict()
         self.arg_names = arg_names if arg_names is not None else list()
+        self.zero_initialized = zero_initialized if zero_initialized is not None else set()
         self.global_code = global_code if global_code is not None else dict()
         self.init_code = init_code if init_code is not None else dict()
         self.exit_code = exit_code if exit_code is not None else dict()
+
+    @property
+    def arrays(self) -> dict[str, data.Data]:
+        """The data containers of the tree, under the name they have in an SDFG. This allows node methods that look up
+        descriptors and symbols in an SDFG (e.g., ``has_side_effects``) to be called with a schedule tree root."""
+        return self.containers
 
     def as_sdfg(
         self,
@@ -381,6 +434,10 @@ class DataflowScope(ScheduleTreeScope):
         self.node = node
         self.state = state
 
+    @property
+    def underlying_node(self) -> nodes.EntryNode:
+        return self.node
+
 
 @dataclass
 class GBlock(ControlFlowScope):
@@ -449,6 +506,14 @@ class AssignNode(ScheduleTreeNode):
     def as_string(self, indent: int = 0):
         return indent * INDENTATION + f"assign {self.name} = {self.value.as_string}"
 
+    @property
+    def own_code_blocks(self) -> list[CodeBlock]:
+        return [self.value]
+
+    @property
+    def assigned_name(self) -> str:
+        return self.name
+
     def input_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
         root = root if root is not None else self.get_root()
         return MemletSet(self.edge.get_read_memlets(root.containers, include_scalars=True))
@@ -471,6 +536,10 @@ class LoopScope(ControlFlowScope):
         super().__init__(children=children, parent=parent)
 
         self.loop = loop
+
+    @property
+    def own_code_blocks(self) -> list[CodeBlock]:
+        return self.loop.get_meta_codeblocks()
 
     def as_string(self, indent: int = 0):
         loop = self.loop
@@ -629,6 +698,10 @@ class IfScope(ControlFlowScope):
 
         self.condition = condition
 
+    @property
+    def own_code_blocks(self) -> list[CodeBlock]:
+        return [self.condition]
+
     def as_string(self, indent: int = 0):
         result = indent * INDENTATION + f"if {self.condition.as_string}:\n"
         return result + super().as_string(indent)
@@ -710,6 +783,10 @@ class ElifScope(ControlFlowScope):
         super().__init__(children=children, parent=parent)
 
         self.condition = condition
+
+    @property
+    def own_code_blocks(self) -> list[CodeBlock]:
+        return [self.condition]
 
     def as_string(self, indent: int = 0):
         result = indent * INDENTATION + f"elif {self.condition.as_string}:\n"
@@ -808,11 +885,20 @@ class ConsumeScope(DataflowScope):
 
     def as_string(self, indent: int = 0):
         node: nodes.ConsumeEntry = self.node
-        cond = "stream not empty" if node.consume.condition is None else node.consume.condition.as_string
+        # The condition is a stop condition; without one, consumption ends at quiescence
+        cond = "quiescence" if node.consume.condition is None else node.consume.condition.as_string
         result = (
-            indent * INDENTATION + f"consume (PE {node.consume.pe_index} out of {node.consume.num_pes}) while {cond}:\n"
+            indent * INDENTATION + f"consume (PE {node.consume.pe_index} out of {node.consume.num_pes}) until {cond}:\n"
         )
         return result + super().as_string(indent)
+
+    def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
+        return True  # Removes elements from a stream
+
+
+def _accesses_stream(memlets: Iterable[Memlet], root: ScheduleTreeRoot) -> bool:
+    """Returns whether any of the memlets reads or writes a stream."""
+    return any(isinstance(root.containers.get(memlet.data), data.Stream) for memlet in memlets)
 
 
 @dataclass
@@ -820,6 +906,26 @@ class TaskletNode(ScheduleTreeNode):
     node: nodes.Tasklet
     in_memlets: dict[str, Memlet]
     out_memlets: dict[str, Memlet]
+
+    @property
+    def underlying_node(self) -> nodes.Tasklet:
+        return self.node
+
+    @property
+    def own_input_memlets(self) -> list[Memlet]:
+        return list(self.in_memlets.values())
+
+    @property
+    def own_output_memlets(self) -> list[Memlet]:
+        return list(self.out_memlets.values())
+
+    def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
+        root = root if root is not None else self.get_root()
+        return (
+            not self.out_memlets
+            or self.node.has_side_effects(root)
+            or _accesses_stream(self.own_input_memlets + self.own_output_memlets, root)
+        )
 
     def as_string(self, indent: int = 0):
         in_memlets = ", ".join(f"{v}" for v in self.in_memlets.values())
@@ -840,6 +946,26 @@ class LibraryCall(ScheduleTreeNode):
     node: nodes.LibraryNode
     in_memlets: dict[str, Memlet] | MemletSet
     out_memlets: dict[str, Memlet] | MemletSet
+
+    @property
+    def underlying_node(self) -> nodes.LibraryNode:
+        return self.node
+
+    @property
+    def own_input_memlets(self) -> list[Memlet]:
+        return list(self.in_memlets) if isinstance(self.in_memlets, set) else list(self.in_memlets.values())
+
+    @property
+    def own_output_memlets(self) -> list[Memlet]:
+        return list(self.out_memlets) if isinstance(self.out_memlets, set) else list(self.out_memlets.values())
+
+    def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
+        root = root if root is not None else self.get_root()
+        return (
+            not self.out_memlets
+            or self.node.has_side_effects(root)
+            or _accesses_stream(self.own_input_memlets + self.own_output_memlets, root)
+        )
 
     def as_string(self, indent: int = 0):
         if isinstance(self.in_memlets, set):
@@ -875,6 +1001,18 @@ class CopyNode(ScheduleTreeNode):
     target: str
     memlet: Memlet
 
+    @property
+    def own_input_memlets(self) -> list[Memlet]:
+        return [self.memlet]
+
+    @property
+    def assigned_name(self) -> str:
+        return self.target
+
+    def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
+        root = root if root is not None else self.get_root()
+        return _accesses_stream([self.memlet], root) or isinstance(root.containers.get(self.target), data.Stream)
+
     def as_string(self, indent: int = 0):
         if self.memlet.other_subset is not None and any(s != 0 for s in self.memlet.other_subset.min_element()):
             offset = f"[{self.memlet.other_subset}]"
@@ -907,6 +1045,18 @@ class DynScopeCopyNode(ScheduleTreeNode):
     target: str
     memlet: Memlet
 
+    @property
+    def own_input_memlets(self) -> list[Memlet]:
+        return [self.memlet]
+
+    @property
+    def assigned_name(self) -> str:
+        return self.target
+
+    def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
+        root = root if root is not None else self.get_root()
+        return _accesses_stream([self.memlet], root) or isinstance(root.containers.get(self.target), data.Stream)
+
     def as_string(self, indent: int = 0):
         return indent * INDENTATION + f"{self.target} = dscopy {self.memlet.data}[{self.memlet.subset}]"
 
@@ -924,6 +1074,14 @@ class ViewNode(ScheduleTreeNode):
     memlet: Memlet
     src_desc: data.Data
     view_desc: data.Data
+
+    @property
+    def own_input_memlets(self) -> list[Memlet]:
+        return [self.memlet]
+
+    @property
+    def assigned_name(self) -> str:
+        return self.target
 
     def as_string(self, indent: int = 0):
         return indent * INDENTATION + f"{self.target} = view {self.memlet} as {self.view_desc.shape}"
@@ -945,6 +1103,14 @@ class RefSetNode(ScheduleTreeNode):
     memlet: Memlet
     src_desc: data.Data | nodes.CodeNode
     ref_desc: data.Data
+
+    @property
+    def own_input_memlets(self) -> list[Memlet]:
+        return [self.memlet]
+
+    @property
+    def assigned_name(self) -> str:
+        return self.target
 
     def as_string(self, indent: int = 0):
         if isinstance(self.src_desc, nodes.CodeNode):
