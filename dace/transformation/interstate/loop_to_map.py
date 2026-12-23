@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Loop to map transformation"""
 
+import ast
 import contextlib
 import contextvars
 import copy
@@ -24,6 +25,7 @@ from dace import dtypes, memlet, nodes, properties, subsets, symbolic
 from dace import sdfg as sd
 from dace.config import Config
 from dace.cpf_lowering import LoopClass
+from dace.frontend.python import astutils
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import Scan
 from dace.libraries.standard.nodes.state_scan import StateScan
@@ -49,7 +51,7 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.symbol_repo import bound_names
 from dace.sdfg.type_inference import infer_expr_type
-from dace.sdfg.utils import data_in_edges
+from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.symbolic import Facts, as_basic, provably_nonnegative, simplify
 from dace.transformation import helpers
 from dace.transformation import transformation as xf
@@ -1506,8 +1508,10 @@ def read_before_written(
                 for position, (cond, body) in enumerate(block.branches):
                     key = None if cond is None else keyed(cond.as_string)
                     branch_written = OrderedSet(written)
-                    if key in guarded:
-                        branch_written |= guarded[key][1]
+                    # The stores made under any condition this arm implies happened
+                    for implied in implied_conditions(cond):
+                        if keyed(implied) in guarded:
+                            branch_written |= guarded[keyed(implied)][1]
                     if cond is not None and earlier:
                         branch_written |= skips_first(cond.as_string)
                     if cond is not None and position == 0:
@@ -1681,17 +1685,28 @@ def nested_writes_first(state: SDFGState, dn: nodes.AccessNode) -> bool:
     )
 
 
+def implied_conditions(cond: properties.CodeBlock | None) -> OrderedSet[str]:
+    """The text of ``cond`` and of each term of its top-level ``and``: all hold where ``cond`` does."""
+    if cond is None:
+        return OrderedSet()
+    text = cond.as_string
+    return OrderedSet([text, *(ast.unparse(t) for t in astutils.conjuncts(ast.parse(text, mode="eval").body))])
+
+
 def nested_read_guards(state: SDFGState, dn: nodes.AccessNode) -> set[str]:
     """Outer-scope conditions under which every use of ``dn`` runs."""
+    return nested_guards(state, [edge for edge in state.out_edges(dn) if not edge.data.is_empty()], write=False)
+
+
+def nested_guards(state: SDFGState, edges: Iterable[gr.MultiConnectorEdge[memlet.Memlet]], write: bool) -> set[str]:
+    """Outer-scope conditions under which every nested SDFG ``edges`` lead to makes its access."""
     common: set[str] | None = None
-    for edge in state.out_edges(dn):
-        if edge.data.is_empty():
-            continue
+    for edge in edges:
         for leaf in state.memlet_tree(edge).leaves():
-            node = leaf.dst
-            if not isinstance(node, nodes.NestedSDFG) or leaf.dst_conn is None:
+            node, conn = (leaf.src, leaf.src_conn) if write else (leaf.dst, leaf.dst_conn)
+            if not isinstance(node, nodes.NestedSDFG) or conn is None:
                 return set()
-            conds = connector_guards(state, node, leaf.dst_conn)
+            conds = connector_guards(state, node, conn)
             common = conds if common is None else common & conds
             if not common:
                 return set()
@@ -1731,20 +1746,30 @@ def connector_guards(state: SDFGState, node: nodes.NestedSDFG, conn: str) -> set
     """Conditions guarding identity-mapped accesses of ``conn`` inside ``node``."""
     inner = node.sdfg
     kept = names_kept_inside(state, node)
+    # A read on an edge or in a header sits under no branch checked below
+    if conn in control_flow_reads(inner):
+        return set()
     common: set[str] | None = None
     for st in inner.states():
         for an in st.data_nodes():
             if an.data != conn:
                 continue
-            conds: set[str] = set()
+            # A guard one level further down holds here too
+            sides = [
+                nested_guards(st, edges, write)
+                for edges, write in ((data_in_edges(st, an), True), (data_out_edges(st, an), False))
+                if edges
+            ]
+            conds = set.intersection(*sides) if sides else set()
             block = st
             while block is not None and block is not inner:
                 parent = block.parent_graph
                 if isinstance(parent, ConditionalBlock) and len(parent.branches) == 1:
                     cond, body = parent.branches[0]
-                    if body is block and cond is not None and kept(cond.as_string):
-                        conds.add(cond.as_string)
+                    if body is block:
+                        conds |= implied_conditions(cond)
                 block = parent
+            conds = {cond for cond in conds if kept(cond)}
             common = conds if common is None else common & conds
             if not common:
                 return set()
@@ -1950,7 +1975,9 @@ def stored_by_run(
             for box in stored_in_edge(block, edge, facts, holds)
         ]
     if isinstance(block, ConditionalBlock):
-        if block.branches and block.branches[0][0] is not None and holds(block.branches[0][0].as_string):
+        first = block.branches[0][0] if block.branches else None
+        whole, *terms = implied_conditions(first) or [None]
+        if first is not None and (holds(whole) or (terms and all(holds(term) for term in terms))):
             return stored_by_run(block.branches[0][1], name, facts, holds)
         if not block.branches or block.branches[-1][0] is not None:
             return []
@@ -2114,7 +2141,7 @@ def enclosing_conditions(loop: ControlFlowRegion, state: SDFGState) -> set[str]:
             and parent.branches[0][1] is block
             and parent.branches[0][0] is not None
         ):
-            conditions.add(parent.branches[0][0].as_string)
+            conditions |= implied_conditions(parent.branches[0][0])
         block = parent
     return conditions
 
@@ -2152,36 +2179,50 @@ def assigned_ahead(loop: ControlFlowRegion, name: str, ctx: Optional["LiftContex
 
 
 def fixed_guard_key(loop: ControlFlowRegion, ctx: Optional["LiftContext"] = None) -> Callable[[str], str | None]:
-    """The function that writes a condition over names that keep their value during an iteration of ``loop``, with each
-    symbol that a single edge assigns and each scalar that one plain copy fills replaced by its value. None for a
-    condition over other names, or over a symbol or scalar that is also read ahead of its assignment.
+    """The function that writes a condition over names that keep their value while an iteration of ``loop`` reads them,
+    with each symbol that a single edge assigns and each scalar that one plain copy fills replaced by its value. None
+    for a condition over a name that has two values in an iteration: one assigned twice or in an inner loop, or read
+    ahead of its assignment.
 
     ``if m: ...`` and ``if m2: ...`` with ``m = c[i]`` and ``m2 = c[i]`` get one key.
     """
-    assigned = Counter(name for edge in loop.all_interstate_edges() for name in edge.data.assignments)
-    changed = {n.data for st in loop.states() for n in st.data_nodes() if is_written(st, n)} | assigned.keys()
-    changed |= {b.loop_variable for b in loop.all_control_flow_blocks() if isinstance(b, LoopRegion)}
-    values = {
-        name: symbolic.pystr_to_symbolic(value)
-        for edge in loop.all_interstate_edges()
-        for name, value in edge.data.assignments.items()
-        if assigned[name] == 1
-    }
+    edges = {name: edge for edge in loop.all_interstate_edges() for name in edge.data.assignments}
+    writers = {n.data: st for st in loop.states() for n in st.data_nodes() if is_written(st, n)}
+    counters = {b.loop_variable for b in loop.all_control_flow_blocks() if isinstance(b, LoopRegion)}
+    changed = writers.keys() | edges.keys() | counters
+    values = {name: symbolic.pystr_to_symbolic(edge.data.assignments[name]) for name, edge in edges.items()}
     if isinstance(loop, LoopRegion):
         copies = array_facts.loop_copies(loop, loop.read_and_write_sets()[1])
         values |= {name: value for name, (unused, value) in copies.items()}
-    one_value = functools.cache(lambda name: name in values and assigned_ahead(loop, name, ctx))
+    # More than one assignment also fails in ``assigned_ahead``
+    one_value = functools.cache(lambda name: assigned_ahead(loop, name, ctx))
+
+    @functools.cache
+    def fixed(name: str) -> bool:
+        """Whether ``name`` has one value at every read in an iteration."""
+        if name not in changed:
+            return True
+        if name in counters or not one_value(name):
+            return False
+        place = edges[name].src if name in edges else writers[name]
+        return not array_facts.inner_iterators(place, loop)
+
+    def substitutes(name: str) -> bool:
+        if name not in values or not one_value(name):
+            return False
+        read = symbolic.free_symbols_and_functions(values[name]) | symbolic.arrays(values[name])
+        return all(map(fixed, read))
 
     @functools.cache
     def key(condition: str) -> str | None:
         text = symbolic.pystr_to_symbolic(condition)
         for unused in range(len(values) + 1):
-            known = {x: values[str(x)] for x in text.free_symbols if one_value(str(x))}
+            known = {x: values[str(x)] for x in text.free_symbols if substitutes(str(x))}
             if not known:
                 break
             text = text.subs(known)
         text = symbolic.symstr(text)
-        return None if changed & {str(x) for x in properties.CodeBlock(text).get_free_symbols()} else text
+        return text if all(fixed(str(x)) for x in properties.CodeBlock(text).get_free_symbols()) else None
 
     return key
 

@@ -421,6 +421,68 @@ def test_a_called_function_that_returns_in_each_arm_stores_what_every_arm_stores
     assert ("row" in read_before_written(loop, OrderedSet(["row"]))) == skipped
 
 
+def guarded_two_maps_down(state, label: str, inputs: dict[str, str], output: str, code: str) -> None:
+    """``if flag: output[p, k] = code`` over ``p`` and ``k``, each a map whose body is a nested SDFG."""
+    shape = [2, COLUMNS]
+
+    def body(name: str, symbols: tuple[str, ...]) -> dace.SDFG:
+        inner = dace.SDFG(name)
+        inner.add_array("flag", [1], dace.bool_)
+        for data in (*inputs, output):
+            inner.add_array(data, [ROWS, COLUMNS] if data == "A" else shape, dace.float64)
+        for symbol in symbols:
+            inner.add_symbol(symbol, dace.int64)
+        return inner
+
+    innermost = body(f"{label}_innermost", ("i", "p", "k"))
+    block, arm = branch_of(innermost, "guard", "flag")
+    innermost.start_block = innermost.node_id(block)
+    leaf = arm.add_state("leaf", is_start_block=True)
+    tasklet = leaf.add_tasklet("compute", {f"in_{data}" for data in inputs}, {"out"}, code)
+    for data, subset in inputs.items():
+        leaf.add_edge(leaf.add_read(data), None, tasklet, f"in_{data}", dace.Memlet(f"{data}[{subset}]"))
+    leaf.add_edge(tasklet, "out", leaf.add_write(output), None, dace.Memlet(f"{output}[p, k]"))
+
+    def mapped(where, name: str, param: str, size: int, inside: dace.SDFG, outer: tuple[str, ...]) -> None:
+        entry, leave = where.add_map(name, {param: f"0:{size}"})
+        node = where.add_nested_sdfg(inside, {"flag", *inputs}, {output}, {x: x for x in (*outer, param)})
+        for data in ("flag", *inputs):
+            extent = "0" if data == "flag" else f"0:{ROWS}, 0:{COLUMNS}" if data == "A" else f"0:2, 0:{COLUMNS}"
+            where.add_memlet_path(
+                where.add_read(data), entry, node, dst_conn=data, memlet=dace.Memlet(f"{data}[{extent}]")
+            )
+        stored = dace.Memlet(f"{output}[0:2, 0:{COLUMNS}]", dynamic=True)
+        where.add_memlet_path(node, leave, where.add_write(output), src_conn=output, memlet=stored)
+
+    middle = body(f"{label}_middle", ("i", "p"))
+    mapped(middle.add_state("inner", is_start_block=True), "columns", "k", COLUMNS, innermost, ("i", "p"))
+    mapped(state, "parts", "p", 2, middle, ("i",))
+
+
+@pytest.mark.parametrize("kind", ["given", "computed", "moved"])
+def test_a_guard_two_nested_sdfgs_down_ties_the_read_to_the_store(kind):
+    """``if flag: row = A[i]`` and ``if flag: C = row`` in one iteration; ``moved`` computes ``flag`` anew in between."""
+    sdfg = dace.SDFG(f"guard_two_down_{kind}")
+    sdfg.add_array("A", [ROWS, COLUMNS], dace.float64)
+    sdfg.add_array("C", [2, COLUMNS], dace.float64)
+    sdfg.add_array("flag", [1], dace.bool_, transient=kind != "given")
+    sdfg.add_transient("row", [2, COLUMNS], dace.float64)
+    loop = LoopRegion("rows", f"i < {ROWS}", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    first, store, between, read = (loop.add_state(n, is_start_block=n == "first") for n in ("first", "s", "b", "r"))
+    chained(loop, first, store, between, read)
+    for state, column in ((first, 0), (between, 1)):
+        if kind == "moved" or (kind == "computed" and column == 0):
+            test = state.add_tasklet("test", {"a", "b"}, {"o"}, "o = a > 0.5 or b > 0.5")
+            state.add_edge(state.add_read("A"), None, test, "a", dace.Memlet(f"A[i, {column}]"))
+            state.add_edge(state.add_read("A"), None, test, "b", dace.Memlet(f"A[i, {column + 2}]"))
+            state.add_edge(test, "o", state.add_write("flag"), None, dace.Memlet("flag[0]"))
+    guarded_two_maps_down(store, "store", {"A": "i, k"}, "row", "out = in_A")
+    guarded_two_maps_down(read, "read", {"row": "p, k"}, "C", "out = in_row")
+    sdfg.validate()
+    assert ("row" in read_before_written(loop, OrderedSet(["row"]))) == (kind == "moved")
+
+
 POINT = subsets.Range([(symbolic.pystr_to_symbolic("j + 1"),) * 2 + (1,)])
 WIDE = subsets.Range([(symbolic.pystr_to_symbolic("j"), symbolic.pystr_to_symbolic("j + 3"), 1)])
 
