@@ -14,7 +14,8 @@ maximally distributed sequential loop nests.
    for integer division, views and constants.
 2. **Normalize statements** lowers every map to loops, one loop per dimension. Loop distribution is maximal, so each
    loop nest holds one statement or one strongly connected group of statements. Rerolling, untiling, unrolling and
-   perfect nesting bring each nest to one shape.
+   perfect nesting bring each nest to one shape. Scalars and arrays are privatized before their guards are normalized
+   and nested, because a guard may otherwise keep one storage shared across unrelated uses.
 3. **Lift semantics** recognizes library operators (contractions, reductions, scans) on the
    normalized loop nests. A recognizer matches loops and maps alike.
 4. **Derive parallelism** turns each loop that is proven independent into a map. The lift in ParallelizeLoops is the

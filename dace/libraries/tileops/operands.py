@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The operands of an elementwise tile node and how its ``pure`` expansion reads them lane by lane."""
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -72,7 +74,7 @@ def scalar_operand_ref(desc: dace.data.Data, conn: str, widths: Sequence[int], o
     it is read ``conn[offset]`` like a ``Tile`` operand. Any single-element source (a ``Scalar``, a length-1 array, a
     one-element access) is passed by value, so the bare ``conn`` is the broadcast; ``[0]`` belongs to the memlet.
     """
-    if isinstance(desc, dace.data.Array) and is_tile_shape(desc, tuple(widths)):
+    if math.prod(widths) > 1 and is_tile_shape(desc, tuple(widths)):
         return f"{conn}[{offset}]", False
     return conn, True
 
