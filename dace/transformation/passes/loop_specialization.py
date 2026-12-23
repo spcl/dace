@@ -315,7 +315,8 @@ def own_local_transients(block: ControlFlowBlock, copies: list[ControlFlowBlock]
     whose value a loop around the block may carry from one copy to another (:func:`carried_between`).
 
     :param block: The original, a block of its SDFG. It keeps its names.
-    :param copies: Its copies, placed in the SDFG or not. Only one of them and ``block`` may run.
+    :param copies: Its copies, placed in the SDFG or not. Either one of them and ``block`` runs, or a copy runs before
+                   ``block`` (a pre-pass): each writes what it reads, so no value passes between them.
     """
     sdfg = block.sdfg
     held = names_of(blocks_of(block))
