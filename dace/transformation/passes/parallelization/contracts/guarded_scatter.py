@@ -59,7 +59,9 @@ from dace.transformation.dataflow.wcr_conversion import read_only_outward
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate.loop_to_map import Refusal, stores_may_meet
 from dace.transformation.passes.analysis import array_facts, loop_analysis
+from dace.transformation.passes.canonicalize.dependences import copied_side
 from dace.transformation.passes.canonicalize.guard_values import loop_guard_values
+from dace.transformation.passes.iteration_domain import executed_trip_count
 from dace.transformation.passes.loop_specialization import (
     SCATTER_FALLBACK_PIN,
     label_arms,
@@ -67,6 +69,7 @@ from dace.transformation.passes.loop_specialization import (
     version_block,
 )
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, parallelize_loop, probes_of
+from dace.transformation.passes.scalar_fission import edge_subset
 from dace.transformation.passes.scatter_conflict_guard import (
     ScatterIndexSlice,
     build_guard_states,
@@ -347,7 +350,7 @@ def own_slot_reads(loop: LoopRegion, owner: SDFG, targets: set[str], bindings: d
             for edge in state.in_edges(node) + state.out_edges(node):
                 if edge.data.is_empty():
                     continue
-                point = point_index_expressions(edge.data.subset)
+                point = point_index_expressions(copied_side(edge_subset(state, edge, node), node, state))
                 slot = None if point is None else tuple(substitute_indirect_bindings(x, bindings) for x in point)
                 slots.setdefault(node.data, set()).add(slot)
     return frozenset(name for name, seen in slots.items() if len(seen) == 1 and None not in seen)
@@ -580,28 +583,29 @@ def _scatter_idx_targets_for_loop(
                 if node.data not in outside:
                     continue
             for e in state.in_edges(node):
-                if e.data is None or e.data.subset is None or not indirect_write_needs_injectivity(e.data):
+                if e.data.is_empty() or not indirect_write_needs_injectivity(e.data):
                     continue
+                written = copied_side(edge_subset(state, e, node), node, state)
                 # A transient the loop reads only inside the slot it writes (QE vexx's column ``big_result_d[:, ibnd -
                 # 1]``, updated in place) is still a scatter target: distinct slots keep each iteration to its own.
                 if (
                     desc.transient
                     and node.data in read
-                    and not reads_within_slot(region, sdfg, node.data, e.data.subset, bindings.keys() | chained.keys())
+                    and not reads_within_slot(region, sdfg, node.data, written, bindings.keys() | chained.keys())
                 ):
                     continue
                 # A span between two loaded bounds overlaps others although the bounds are distinct: no guard here
                 # asks for that.
                 if any(
                     begin != end and str(sym) in bindings.keys() | chained.keys()
-                    for begin, end, _ in e.data.subset.ndrange()
+                    for begin, end, _ in written.ndrange()
                     for sym in symbolic.pystr_to_symbolic(begin).free_symbols
                     | symbolic.pystr_to_symbolic(end).free_symbols
                 ):
                     return {}
                 found: dict[str, list[ast.AST] | None] = {}
                 # Form 1: interstate-bound index symbol referenced in the write subset.
-                for sym in e.data.subset.free_symbols:
+                for sym in written.free_symbols:
                     chain = [str(sym)]
                     if str(sym) not in bindings and str(sym) in chained:
                         outer, inner = chained[str(sym)]
@@ -613,12 +617,12 @@ def _scatter_idx_targets_for_loop(
                         if binding is not None:
                             found.setdefault(binding[0], binding[1])
                 # Form 2: index array inline-subscripted inside the write subset.
-                for arr, dim_nodes in _inline_indirect_idx_arrays(e.data.subset, loop_var, sdfg).items():
+                for arr, dim_nodes in _inline_indirect_idx_arrays(written, loop_var, sdfg).items():
                     found.setdefault(arr, dim_nodes)
                 # Form 4: a tasklet writing through its index input.
                 for arr, dim_nodes in _tasklet_indexed_write(state, e, loop_var, sdfg).items():
                     found.setdefault(arr, dim_nodes)
-                if not slot_follows_index(e.data.subset, bindings.keys() | chained.keys(), loop_var):
+                if not slot_follows_index(written, bindings.keys() | chained.keys(), loop_var):
                     return {}
                 # Each store is checked alone, so a second slot of one target can meet the first in another iteration
                 # A second slot apart from the first by a constant (QE vexx's ``temppsic_nc_d[nl - 1, 0, ..]`` and
@@ -626,13 +630,13 @@ def _scatter_idx_targets_for_loop(
                 if found:
                     seen = slots.setdefault(node.data, [])
                     if any(
-                        str(other) != str(e.data.subset)
-                        and not apart_by_constant(other, e.data.subset)
-                        and not lanes_apart(other, e.data.subset, bindings, region)
+                        str(other) != str(written)
+                        and not apart_by_constant(other, written)
+                        and not lanes_apart(other, written, bindings, region)
                         for other in seen
                     ):
                         return {}
-                    seen.append(e.data.subset)
+                    seen.append(written)
                 for arr, dim_nodes in found.items():
                     loop_arrays.setdefault(arr, set()).add(node.data)
                     if dim_nodes is not None:
@@ -733,8 +737,8 @@ def reads_within_slot(region: LoopRegion, sdfg: SDFG, name: str, slot: subsets.S
             for edge in state.out_edges(node):
                 if edge.data.is_empty():
                     continue
-                subset = edge.data.src_subset if edge.data.src_subset is not None else edge.data.subset
-                if subset is None or len(subset) != len(slot):
+                subset = copied_side(edge_subset(state, edge, node), node, state)
+                if len(subset) != len(slot):
                     return False
                 ranges = subset.ndrange()
                 if any(ranges[dim][0] != ranges[dim][1] or ranges[dim][0] != slot.ndrange()[dim][0] for dim in picked):
@@ -1053,8 +1057,8 @@ def joint_scatter_writes_for_loop(region: LoopRegion, sdfg: SDFG) -> list[JointS
             for e in state.in_edges(node):
                 if e.data is None or e.data.is_empty() or not indirect_write_needs_injectivity(e.data):
                     continue
-                subset = e.data.dst_subset if e.data.dst_subset is not None else e.data.subset
-                if subset is None or len(subset) != len(desc.shape):
+                subset = copied_side(edge_subset(state, e, node), node, state)
+                if len(subset) != len(desc.shape):
                     continue
                 if not (
                     any(str(s) in bindings for s in subset.free_symbols)
@@ -1235,12 +1239,11 @@ def joint_scatter_key(
               loop's trip count is not derivable.
     """
     sdfg = plan.host_sdfg
-    init = loop_analysis.get_init_assignment(loop)
-    end = loop_analysis.get_loop_end(loop)
-    lstride = loop_analysis.get_loop_stride(loop)
-    if init is None or end is None or lstride is None:
+    # The key array holds one element per iteration, so a range without any must not count below zero
+    trip = executed_trip_count(loop)
+    if trip is None:
         return None
-    trip = symbolic.simplify(symbolic.py_floor(end - init, lstride) + 1)
+    init, lstride = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_stride(loop)
     desc = sdfg.arrays[write.target]
     active_map_dims, kept_target_dims, row_dims = project_independent_map_dims(plan, loop, write)
     key_strides, domain = compact_projected_layout(desc, kept_target_dims)

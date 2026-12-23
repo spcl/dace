@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Re-roll a manually-unrolled lane chain back into a step-``g`` loop."""
 
 import copy
@@ -985,13 +986,15 @@ class RerollUnrolledLoops(ppl.Pass):
             # Redirect every consumer of ``out_acc`` to read from ``live_in.src`` with that source's port.
             for ce in list(state.out_edges(out_acc)):
                 new_memlet = ce.data
-                if (
-                    new_memlet is not None
-                    and isinstance(live_in.src, nodes.AccessNode)
-                    and new_memlet.data == out_acc.data
-                ):
+                if not new_memlet.is_empty() and isinstance(live_in.src, nodes.AccessNode):
+                    # A consumer read the one element ``out_acc`` holds, which is the element ``live_in`` reads
                     new_memlet = dace.Memlet(
-                        data=live_in.src.data, subset=copy.deepcopy(new_memlet.subset), wcr=new_memlet.wcr
+                        data=live_in.src.data,
+                        subset=copy.deepcopy(live_in.data.get_src_subset(live_in, state)),
+                        other_subset=copy.deepcopy(new_memlet.get_dst_subset(ce, state))
+                        if isinstance(ce.dst, nodes.AccessNode)
+                        else None,
+                        wcr=new_memlet.wcr,
                     )
                 state.remove_edge(ce)
                 state.add_edge(live_in.src, live_in.src_conn, ce.dst, ce.dst_conn, new_memlet)

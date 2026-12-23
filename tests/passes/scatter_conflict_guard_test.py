@@ -14,6 +14,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import textwrap
 
 import numpy as np
@@ -559,7 +560,7 @@ def test_constant_duplicate_idx_not_injective():
 
 _DUPLICATE_ABORT_SCRIPT = textwrap.dedent(f"""
     import sys
-    sys.path.insert(0, {repr(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))})
+    sys.path.insert(0, {str(pathlib.Path(__file__).resolve().parents[2])!r})
 
     import numpy as np
     import dace
@@ -586,6 +587,26 @@ _DUPLICATE_ABORT_SCRIPT = textwrap.dedent(f"""
 """)
 
 
+def run_script(script: str, **env: str) -> subprocess.CompletedProcess:
+    """Run ``script`` in its own process, from a file: the frontend reads the source of a program back, which Python
+    before 3.13 cannot do for ``-c``."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = pathlib.Path(folder) / "guarded.py"
+        path.write_text(script)
+        return subprocess.run(
+            [sys.executable, str(path)], capture_output=True, text=True, timeout=120, env={**os.environ, **env}
+        )
+
+
+def test_a_guard_that_aborts_accepts_a_permutation_on_one_thread():
+    """A one-thread run may report a duplicate unchecked only to a guard that keeps a sequential branch. An aborting
+    guard has none, and ended a correct program."""
+    script = _DUPLICATE_ABORT_SCRIPT.replace("[0, 1, 2, 3, 3, 5, 6, 7]", "[0, 1, 2, 4, 3, 5, 6, 7]")
+    assert script != _DUPLICATE_ABORT_SCRIPT
+    proc = run_script(script, OMP_NUM_THREADS="1")
+    assert "SURVIVED" in proc.stdout and proc.returncode == 0, proc.stderr[-400:]
+
+
 def test_duplicate_idx_aborts_the_process():
     """Running the guarded SDFG with a duplicate ``ip`` traps before returning.
 
@@ -594,12 +615,12 @@ def test_duplicate_idx_aborts_the_process():
     a marker only if the abort *didn't* fire; we check the marker is absent
     AND the subprocess exited abnormally (non-zero return / signal).
     """
-    proc = subprocess.run([sys.executable, "-c", _DUPLICATE_ABORT_SCRIPT], capture_output=True, text=True, timeout=120)
+    proc = run_script(_DUPLICATE_ABORT_SCRIPT)
     assert "UNEXPECTEDLY_SURVIVED" not in proc.stdout, (
         f"Guard failed to abort on duplicate idx. stdout={proc.stdout!r} stderr={proc.stderr[-400:]!r}"
     )
-    assert proc.returncode != 0, (
-        f"Expected non-zero exit on trap; got returncode={proc.returncode}. "
+    assert proc.returncode < 0, (
+        f"Expected the abort's signal on trap; got returncode={proc.returncode}. "
         f"stdout={proc.stdout!r} stderr={proc.stderr[-400:]!r}"
     )
 
@@ -624,6 +645,7 @@ if __name__ == "__main__":
     test_non_injective_producer_not_provably_injective()
     test_constant_permutation_idx_is_injective()
     test_constant_duplicate_idx_not_injective()
+    test_a_guard_that_aborts_accepts_a_permutation_on_one_thread()
     test_duplicate_idx_aborts_the_process()
     test_guard_splits_a_state_that_scatters_through_the_index_it_computes()
     for names in ({"N"}, {"K"}, {"M"}, {"i"}, {"a"}, {"undeclared"}, {"N", "K"}, set()):

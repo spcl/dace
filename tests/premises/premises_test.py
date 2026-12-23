@@ -76,6 +76,17 @@ def test_every_kind_has_a_definition_a_sentence_and_facts():
         assert kind.spec.symbol is not None or kind.spec.container is not None, kind
 
 
+# Reproducer: the check raised AxisError where ``NONDECREASING`` answers False for a wrong rank.
+def test_a_one_dimensional_input_is_not_symmetric_in_its_last_two_axes():
+    assert not P.SYMMETRIC_LAST_TWO_AXES().holds("a", {"a": np.array([1, 1])})
+
+
+def test_a_negative_color_is_a_color_like_any_other():
+    colored = P.COLOR_INJECTIVE(color="color")
+    assert colored.holds("a", {"a": np.array([3, 3, 4]), "color": np.array([-1, 0, -1])})
+    assert not colored.holds("a", {"a": np.array([3, 3, 4]), "color": np.array([-1, -1, 0])})
+
+
 def test_a_check_names_the_broken_premise():
     stated = {"a": [P.INJECTIVE, P.BOUNDED(high="N-1")], "K": [P.LESS_THAN("N")]}
     premises.check(stated, {"a": np.array([0, 3]), "N": 4, "K": 3})

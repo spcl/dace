@@ -7,6 +7,7 @@ from dace import SDFG, InterstateEdge, data, dtypes, subsets, symbolic
 from dace import graphlib as nx
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import (
+    AbstractControlFlowRegion,
     BreakBlock,
     ConditionalBlock,
     ContinueBlock,
@@ -16,11 +17,12 @@ from dace.sdfg.state import (
     ReturnBlock,
     SDFGState,
 )
+from dace.sdfg.symbol_repo import interstate_bound_names
 from dace.symbolic_facts import Relation, RelationKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
-from dace.transformation.passes.analysis.loop_analysis import control_reads, innermost_loop
+from dace.transformation.passes.analysis.loop_analysis import control_reads, innermost_loop, without_names
 
 #: A write or read of the whole container (the subset of every access to a scalar).
 WHOLE = "whole"
@@ -469,26 +471,36 @@ def topological_order(
 
 class RegionShapes:
     """What :class:`MustDefinition` reads of the control-flow structure, whatever the container: per region its blocks,
-    start block, predecessors, topological order and sinks, and per interstate edge the names it reads. Exact while
-    no block or interstate edge is added, removed or rewritten."""
+    start block, entering edges, topological order and sinks, per block the names it assigns, and per interstate edge the
+    names it reads. Exact while no block or interstate edge is added, removed or rewritten."""
 
-    __slots__ = ("regions", "edges")
+    __slots__ = ("regions", "edges", "assigned")
 
     def __init__(self) -> None:
         self.regions: dict[ControlFlowRegion, tuple] = {}
         self.edges: dict[Any, set[str]] = {}
+        self.assigned: dict[ControlFlowBlock, set[str]] = {}
+
+    def assigned_by(self, block: ControlFlowBlock) -> set[str]:
+        """The symbols a run of ``block`` can give another value."""
+        if not isinstance(block, AbstractControlFlowRegion):
+            return set()  # a state, or a jump out of the loop
+        if block not in self.assigned:
+            self.assigned[block] = interstate_bound_names(block)
+        return self.assigned[block]
 
     def of(self, region: ControlFlowRegion) -> tuple:
-        """``(blocks, start, incoming, order, sinks)`` of ``region``; ``start`` is ``None`` when it has no blocks."""
+        """``(blocks, start, entering, order, sinks)`` of ``region``; ``start`` is ``None`` when it has no blocks."""
         shape = self.regions.get(region)
         if shape is None:
             blocks = list(region.nodes())
             if not blocks:
                 shape = (blocks, None, {}, blocks, [])
             else:
-                incoming = {b: [e.src for e in region.in_edges(b)] for b in blocks}
+                entering = {b: list(region.in_edges(b)) for b in blocks}
+                incoming = {b: [e.src for e in edges] for b, edges in entering.items()}
                 sinks = [b for b in blocks if region.out_degree(b) == 0]
-                shape = (blocks, region.start_block, incoming, topological_order(blocks, incoming), sinks)
+                shape = (blocks, region.start_block, entering, topological_order(blocks, incoming), sinks)
             self.regions[region] = shape
         return shape
 
@@ -507,7 +519,8 @@ class MustDefinition:
     The region tree is walked structurally (no ``states()`` list per query). Within a state a read is covered by
     the writes of its own node and of every node with a dataflow path to it. A ``ConditionalBlock`` defines what
     all its branches define when it has an ``else``; a counted loop defines what each iteration writes, widened over its range (:meth:`loop_gen`; a loop that runs zero times widens to nothing), any other loop nothing. Cycles in a
-    region are seeded pessimistically. Branch and loop-header conditions, and interstate edges, read the names
+    region are seeded pessimistically. A write whose subset names a symbol counts until the symbol is assigned: the same
+    text names other elements after that. Branch and loop-header conditions, and interstate edges, read the names
     they mention. One instance per container and pass run: what a block defines is cached.
     """
 
@@ -530,26 +543,26 @@ class MustDefinition:
         return self.analyze(region, defined or {})[0]
 
     def analyze(self, region: ControlFlowRegion, entry: dict) -> tuple[dict, bool]:
-        blocks, start, incoming, order, sinks = self.shapes.of(region)
+        blocks, start, entering, order, sinks = self.shapes.of(region)
         if not blocks:
             return dict(entry), False
         gen = {b: self.gen(b) for b in blocks}
         defs: dict[ControlFlowBlock, dict] = {b: {} for b in blocks}
-        defs[start] = dict(entry)
+        # A cycle may enter the start block again, with other values of the names the region assigns
+        defs[start] = dict(entry) if order is not None else self.unmoved(entry, self.shapes.assigned_by(region))
         # Acyclic: one sweep in dependence order is the fixpoint; otherwise sweep in block order until it holds
         for _ in range(1 if order is not None else len(blocks) + 1):
             changed = False
             for b in blocks if order is None else order:
                 if b is start:
                     continue
-                sources = incoming[b]
-                # The sets are never updated in place, so a block whose one predecessor writes nothing shares its set
-                if not sources or all(not defs[p] and not gen[p] for p in sources):
+                sources = entering[b]
+                if not sources or all(not defs[e.src] and not gen[e.src] for e in sources):
                     new = {}
-                elif len(sources) == 1 and not gen[sources[0]]:
-                    new = defs[sources[0]]
                 else:
-                    new = self.meet([{**defs[p], **gen[p]} for p in sources])
+                    new = self.meet(
+                        [self.unmoved(self.after(e.src, defs, gen), set(e.data.assignments)) for e in sources]
+                    )
                 if new.keys() != defs[b].keys():
                     defs[b] = new
                     changed = True
@@ -559,12 +572,26 @@ class MustDefinition:
         if not exposed:
             for edge in region.edges():
                 reads = self.accesses.read_by(self.shapes.edge_names(edge))
-                after = list({**defs[edge.src], **gen[edge.src]}.values())
+                after = list(self.after(edge.src, defs, gen).values())
                 if any(not self.accesses.covered(after, r) for r in reads):
                     exposed = True
                     break
-        exit_defs = self.meet([{**defs[b], **gen[b]} for b in sinks]) if sinks else {}
+        exit_defs = self.meet([self.after(b, defs, gen) for b in sinks]) if sinks else {}
         return exit_defs, exposed
+
+    @staticmethod
+    def unmoved(defined: dict, assigned: set[str]) -> dict:
+        """``defined`` without the writes whose subset names one of ``assigned``. The dictionaries are never updated in
+        place, so one that keeps every write is returned as it is."""
+        if not assigned or not defined:
+            return defined
+        kept = {k: w for k, w in defined.items() if w is WHOLE or without_names([w], assigned)}
+        return defined if len(kept) == len(defined) else kept
+
+    def after(self, block: ControlFlowBlock, defs: dict, gen: dict) -> dict:
+        """What is defined where ``block`` ends."""
+        held = self.unmoved(defs[block], self.shapes.assigned_by(block))
+        return {**held, **gen[block]} if gen[block] else held
 
     @staticmethod
     def meet(sets: list[dict]) -> dict:
@@ -615,6 +642,8 @@ class MustDefinition:
         """Whether a read in ``loop`` may see a value from before it; the reads of a counted loop are judged with its
         variable in ``[first, last]`` (``tmp[p]`` for ``p < P`` read after ``tmp[0:P]`` is written)."""
         bounds = self.counted_range(loop)
+        # Later iterations see the names the loop assigns in earlier ones
+        defined = self.unmoved(defined, self.shapes.assigned_by(loop))
         if (
             bounds is None
             or not isinstance(self.accesses, SubsetAccesses)
@@ -639,15 +668,13 @@ class MustDefinition:
         if bounds is None:
             return {}
         first, last = bounds
-        assigned = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
         result: dict = {}
-        for write in self.analyze(loop, {})[0].values():
-            if isinstance(write, subsets.Range) and {str(x) for x in write.free_symbols} & assigned:
-                continue
+        for write in self.unmoved(self.analyze(loop, {})[0], interstate_bound_names(loop, own_loop=loop)).values():
             widened = self.accesses.widen(write, loop.loop_variable, first, last)
             if widened is not None:
                 result[self.accesses.key(widened)] = widened
-        return result
+        # The bounds of the loop may name what its body assigns
+        return self.unmoved(result, self.shapes.assigned_by(loop))
 
     def code_reads(self, codes) -> list:
         names: set[str] = set()

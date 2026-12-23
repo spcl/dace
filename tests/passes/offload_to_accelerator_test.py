@@ -1859,3 +1859,48 @@ def test_a_library_node_folding_onto_its_output_has_it_copied_in():
         and sdfg.arrays[edge.dst.data].storage == dtypes.StorageType.GPU_Global
     }
     assert copied_in == {"A", "B", "C"}
+
+
+def flags_from_array_elements() -> dace.SDFG:
+    """``flag = on[0]; active = flag != 0 and w[0] > 0``, then a map that reads ``active``."""
+    sdfg = dace.SDFG("flags_from_array_elements")
+    sdfg.add_array("on", [1], dace.int32)
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_array("B", [20], dace.float64)
+    sdfg.add_scalar("flag", dace.int32, transient=True)
+    sdfg.add_scalar("active", dace.bool_, transient=True)
+    state = sdfg.add_state()
+    flag, active = state.add_access("flag"), state.add_access("active")
+    load = state.add_tasklet("load_flag", {"inp"}, {"out"}, "out = inp")
+    state.add_edge(state.add_read("on"), None, load, "inp", dace.Memlet("on[0]"))
+    state.add_edge(load, "out", flag, None, dace.Memlet("flag[0]"))
+    combine = state.add_tasklet("combine", {"inp", "w"}, {"out"}, "out = inp != 0 and w > 0")
+    state.add_edge(flag, None, combine, "inp", dace.Memlet("flag[0]"))
+    state.add_edge(state.add_read("A"), None, combine, "w", dace.Memlet("A[0]"))
+    state.add_edge(combine, "out", active, None, dace.Memlet("active[0]"))
+    state.add_mapped_tasklet(
+        "scale",
+        {"i": "0:20"},
+        {"a": dace.Memlet("A[i]"), "c": dace.Memlet("active[0]")},
+        "b = a if c else 0.0",
+        {"b": dace.Memlet("B[i]")},
+        input_nodes={"A": state.add_read("A"), "active": active},
+        external_edges=True,
+    )
+    return sdfg
+
+
+def test_scalar_flags_computed_from_array_elements_stay_on_the_host():
+    """A kernel takes a scalar by value, so the tasklets that compute the flags need no kernel of their own."""
+    sdfg = flags_from_array_elements()
+    # The signature arrays arrive on the device, as a GPU caller passes them
+    for name in ("on", "A", "B"):
+        sdfg.arrays[name].storage = dtypes.StorageType.GPU_Global
+
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    maps = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    assert [entry.map.label for entry in maps] == ["scale_map"]
+    assert isinstance(sdfg.arrays["flag"], dace.data.Scalar)
+    assert isinstance(sdfg.arrays["active"], dace.data.Scalar)

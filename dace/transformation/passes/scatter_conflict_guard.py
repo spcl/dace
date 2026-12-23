@@ -441,7 +441,7 @@ def build_guard_states(
     check_state = region.add_state(f"_scatter_guard_check_{idx_name}")
     idx_read = check_state.add_read(idx_name)
     count_write = check_state.add_write(count_name)
-    check_node = ScatterConflictCheck(f"conflict_check_{idx_name}", rows=rows)
+    check_node = ScatterConflictCheck(f"conflict_check_{idx_name}", rows=rows, exact=emit_trap)
     check_state.add_node(check_node)
     check_state.add_edge(
         idx_read,

@@ -2232,12 +2232,37 @@ def _make_typecast_class(name: str) -> type:
     elif name.startswith(("float", "bfloat")):
         methods = {"nargs": 1, "_eval_is_real": lambda self: True}
     else:  # complex widths -- neither integer nor real
-        methods = {"nargs": 1}
+        return type(name, (DaceFunction,), {"nargs": 1})
+    methods["_eval_evalf"] = evaluate_cast
+    # A new cast stays a cast: SymPy would replace ``float32(0.1)`` by its value at once, and the type would be lost
+    methods["_should_evalf"] = classmethod(lambda cls, argument: -1)
     return type(name, (DaceFunction,), methods)
+
+
+def evaluate_cast(cast: sympy.Function, prec: int) -> sympy.Float | None:
+    """The number a real cast of a constant gives, as the C++ cast rounds it, or ``None`` for one the type cannot hold.
+    SymPy's ``Max`` and ``Min`` raise on a constant argument that has no value, such as ``float32(0)``."""
+    argument = cast.args[0]
+    # SymPy compares at two digits first, where ``int32(2.9999)`` would round up before it truncates
+    value = argument if argument.is_Integer else argument._evalf(max(prec, 64))
+    if not value.is_Integer and not value.is_Float:
+        return None
+    dtype = TYPECAST_DTYPES[type(cast).__name__].as_numpy_dtype()
+    if dtype.kind in "iu":
+        number = math.trunc(value)
+        if not numpy.iinfo(dtype).min <= number <= numpy.iinfo(dtype).max:
+            return None
+    else:
+        number = float(numpy.array(float(value)).astype(dtype))
+        if not math.isfinite(number):
+            return None
+    return sympy.Float(number, precision=prec)
 
 
 # Symbolic typecast names to C++ cast spellings, built from the canonical typeclass map.
 TYPECAST_CPP = {s.split("::")[-1]: s for s in dtypes.TYPECLASS_TO_STRING.values()}
+#: The type each symbolic typecast converts to.
+TYPECAST_DTYPES = {s.split("::")[-1]: dtype for dtype, s in dtypes.TYPECLASS_TO_STRING.items()}
 
 # One symbolic typecast function per name, generated once. Exposed as module globals (``symbolic.int32`` ...
 # stay importable) and folded into the parse locals + built-in user-function set below.

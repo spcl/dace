@@ -387,6 +387,52 @@ def test_an_ordering_edge_to_a_host_tasklet_does_not_pin_a_kernel_written_transi
     assert "gpu_scratch" not in sdfg.arrays
 
 
+def flags_both_sides_write() -> dace.SDFG:
+    """CloudSC's ``zvqx`` and ``llfall``: the host fills ``speed``, a kernel of the same state sets
+    ``falls = speed > 0``, the host clears ``falls[1]``, and a later kernel reads ``falls``."""
+    sdfg = dace.SDFG("flags_both_sides_write")
+    sdfg.add_array("pout", [5], dace.float64)
+    sdfg.add_transient("speed", [5], dace.float64)
+    sdfg.add_transient("falls", [5], dace.int32)
+    state = sdfg.add_state("classify")
+    speed, falls = state.add_access("speed"), state.add_access("falls")
+    for index, value in enumerate((0.0, 0.1, 4.0, 1.0, 0.0)):
+        fill = state.add_tasklet(f"fill_{index}", {}, {"o"}, f"o = {value}")
+        state.add_edge(fill, "o", speed, None, Memlet(data="speed", subset=str(index)))
+    state.add_mapped_tasklet(
+        "classify",
+        {"i": "0:5"},
+        {"v": Memlet("speed[i]")},
+        "o = v > 0.0",
+        {"o": Memlet("falls[i]")},
+        input_nodes={"speed": speed},
+        output_nodes={"falls": falls},
+        external_edges=True,
+    )
+    clear = state.add_tasklet("clear", {}, {"o"}, "o = 0")
+    state.add_nedge(falls, clear, Memlet())
+    state.add_edge(clear, "o", state.add_write("falls"), None, Memlet(data="falls", subset="1"))
+    sdfg.add_state_after(state, "use").add_mapped_tasklet(
+        "use",
+        {"i": "0:5"},
+        {"f": Memlet("falls[i]")},
+        "o = 2.0 * f + 1.0",
+        {"o": Memlet("pout[i]")},
+        external_edges=True,
+    )
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("name", ["speed", "falls"])
+def test_a_transient_host_and_kernels_share_within_a_state_is_pinned(name):
+    """Neither may stay on the host heap: the kernels faulted on both host pointers."""
+    sdfg = flags_both_sides_write()
+    offload_cloudsc_to_gpu(sdfg)
+    assert sdfg.arrays[name].storage == dtypes.StorageType.CPU_Pinned
+    assert f"gpu_{name}" not in sdfg.arrays
+
+
 def test_host_only_transient_stays_host():
     """The other side of the gate: a transient no kernel touches must NOT be promoted, or its host
     readers would dereference device memory."""

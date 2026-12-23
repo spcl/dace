@@ -107,7 +107,9 @@ inside the pipeline must preserve them.
 7. **Guards are hoisted.** A guard that no iteration changes sits around its map, with one map per branch, and is not
    tested in every iteration. Hoisting it out of a loop is a step of the target specialization. The guards sink into the maps before fusion, so that they do not block it, and leave
    them afterwards.
-8. **Deterministic.** The same input SDFG and the same DaCe commit produce the same form, node for node.
+8. **No shared temporaries.** Two map scopes, or two loops, that each write a temporary before they read it use two
+   containers. A pass that copies a scope gives the copy its own temporaries.
+9. **Deterministic.** The same input SDFG and the same DaCe commit produce the same form, node for node.
 
 
 Premises

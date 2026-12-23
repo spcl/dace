@@ -255,6 +255,33 @@ def test_a_copy_inside_one_array_is_out_of_scope():
     sdfg.validate()
 
 
+def reduction_init() -> dace.SDFG:
+    """``s[i] = 0`` for ``i`` in ``0:N``, the init map of a reduction, with ``N`` declared nonnegative."""
+    sdfg = dace.SDFG("reduction_init")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_premise("N", dace.PremiseKind.NONNEGATIVE)
+    sdfg.add_array("s", ["N"], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("init", {"i": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
+    zero = state.add_tasklet("zero", {}, {"o": None}, "o = 0.0")
+    state.add_edge(entry, None, zero, None, dace.Memlet())
+    state.add_memlet_path(zero, exit_, state.add_write("s"), src_conn="o", memlet=dace.Memlet("s[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: icon_velocity_tendencies, the check of N went into the SDFG that held the kernel alone, which then had two
+# states and was not inlined back
+def test_a_kernel_over_a_nonnegative_symbol_is_vectorized_and_inlined_back():
+    sdfg = reduction_init()
+    report = AutoSpecializeKernels().apply_pass(sdfg, {})
+    assert report and list(report.values()) == ["vectorized, 2 elements per thread"], report
+    assert not any(
+        isinstance(node, dace.nodes.NestedSDFG) and node.label.endswith("_word") for node in sdfg.start_state
+    )
+    sdfg.validate()
+
+
 def unread_scratch_kernel() -> dace.SDFG:
     """``b[i] = a[i] + 1`` that also stores into a scalar nothing reads."""
     sdfg = dace.SDFG("unread_scratch_kernel")
@@ -339,6 +366,7 @@ if __name__ == "__main__":
     test_a_coarsened_kernel_is_reported()
     test_a_kernel_the_vectorizer_leaves_scalar_stays_scalar_and_is_reported()
     test_a_copy_inside_one_array_is_out_of_scope()
+    test_a_kernel_over_a_nonnegative_symbol_is_vectorized_and_inlined_back()
     test_a_kernel_no_tile_is_built_for_stays_scalar_with_a_warning()
     test_two_kernels_sharing_the_name_of_a_per_element_scalar_both_vectorize()
     test_a_kernel_whose_scalar_another_kernel_reads_unwritten_stays_scalar()

@@ -2839,17 +2839,14 @@ def test_scan_lift_inside_nested_sdfg_uses_the_nested_sdfgs_arrays():
 
 
 # Reproducer: fix: LoopToScan counts a carrier's reads on the CARRIER's side (153c46ae9f)
-def test_refuses_second_order_recurrence_behind_two_sided_copy_memlets():
+def test_second_order_recurrence_behind_two_sided_copy_memlets_keeps_both_terms():
     """TSVC s322 ``a[i] = a[i] + a[i-1]*b[i] + a[i-2]*c[i]``: a TWO-step recurrence.
 
-    The multi-offset guard counts the carrier's distinct read subsets, but a folded unit copy
-    names the DESTINATION in ``Memlet.data`` and parks the carrier's index in ``other_subset``.
-    Reading ``subset`` reports the destination's scalar slot ``0`` for all three of ``a[i]``,
-    ``a[i-1]`` and ``a[i-2]``, so the guard sees ONE distinct read and blesses a one-step
-    recurrence that does not exist -- the scan lift then drops the ``a[i-2]`` term (max|diff|
-    3.1 on the corpus gate). Companion refusal to
-    :func:`test_scan_survives_two_sided_carry_copy_memlet`, which pins that a GENUINE one-step
-    carry in the same two-sided form still lifts.
+    A folded unit copy names the DESTINATION in ``Memlet.data`` and parks the carrier's index in
+    ``other_subset``. Reading ``subset`` there reports the destination's scalar slot ``0`` for ``a[i]``,
+    ``a[i-1]`` and ``a[i-2]``, and the lift once dropped the ``a[i-2]`` term (max|diff| 3.1 on the corpus
+    gate). The copy lifts like the source-named one: one second-order scan that keeps both terms. Companion to
+    :func:`test_scan_survives_two_sided_carry_copy_memlet`, the one-step carry in the same form.
     """
 
     @dace.program
@@ -2862,7 +2859,7 @@ def test_refuses_second_order_recurrence_behind_two_sided_copy_memlets():
     assert name_the_destination(sdfg), "the fixture must hold the destination-named copy this test pins"
     LiftScans().apply_pass(sdfg, {})
     sdfg.validate()
-    assert _num_scan_nodes(sdfg) == 0, "a two-step recurrence is not a scan, whichever side the memlet names"
+    assert _num_scan_nodes(sdfg) == 1, "the second-order scan, whichever side the memlet names"
 
     rng = np.random.default_rng(0)
     n = 64

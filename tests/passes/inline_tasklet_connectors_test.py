@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the InlineTaskletConnectors pass."""
 
 import functools
@@ -254,6 +255,23 @@ def test_the_keyword_named_program_still_computes():
     assert out[0] == 8.0, out
 
 
+@readable_cpu_generator
+def test_a_read_after_a_dynamic_write_of_its_element_keeps_its_copy():
+    """A dynamic output stores where it is assigned, before ``o_y`` reads ``x_in``."""
+    sdfg = read_after_write_sdfg("inline_read_after_dynamic_write", "2 * i")
+    state = sdfg.start_state
+    rw = tasklets(sdfg)[0]
+    for edge in state.memlet_path(next(e for e in state.out_edges(rw) if e.src_conn == "o_x")):
+        edge.data.dynamic = True
+    InlineTaskletConnectors().apply_pass(sdfg, {})
+    assert "x_in" in rw.code.as_string
+
+    values = np.arange(10, dtype=np.float64)
+    x_inout, y = values.copy(), np.zeros(5)
+    sdfg(X=x_inout, Y=y, N=5)
+    assert np.array_equal(x_inout[0::2], values[0::2] + 1.0) and np.array_equal(y, values[0::2] * 2.0), (x_inout, y)
+
+
 if __name__ == "__main__":
     test_elementwise_inlined_and_valid()
     test_stencil_offsets()
@@ -267,4 +285,5 @@ if __name__ == "__main__":
     test_a_read_disjoint_from_another_outputs_write_is_inlined()
     test_a_read_that_precedes_the_aliased_write_is_inlined()
     test_a_read_after_the_aliased_write_inside_one_branch_keeps_its_copy()
+    test_a_read_after_a_dynamic_write_of_its_element_keeps_its_copy()
     print("ok")

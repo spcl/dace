@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fewer, longer-lived transients: coalesce copies, share non-interfering buffers, allocate once."""
 
 from dataclasses import dataclass, field
@@ -7,6 +8,7 @@ from typing import Any
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
 from dace.config import Config
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
+from dace.libraries.tileops.nodes.masked_copy import MaskedCopyLibraryNode
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import is_written
@@ -213,6 +215,13 @@ class Coalescing:
                 for tree in state.memlet_tree(e).traverse_children(include_self=True):
                     for end in (tree.edge.src, tree.edge.dst):
                         if isinstance(end, nodes.NestedSDFG) and not twin:
+                            return None
+                        # A masked copy moves a register tile: renamed onto an array, it has an array on both sides
+                        if (
+                            isinstance(end, MaskedCopyLibraryNode)
+                            and end is not copy.out.dst
+                            and desc.storage != target.storage
+                        ):
                             return None
                         # So do tasklets taking more than one element: a pointer they index linearly.
                         addressed = isinstance(end, nodes.LibraryNode) or (

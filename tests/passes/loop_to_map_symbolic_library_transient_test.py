@@ -1,7 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""LoopToMap lifts loops whose library nodes carry symbolic-size transients when the lowering is inline or auto on the CPU host."""
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""LoopToMap lifts loops whose library nodes carry symbolic-size transients, whichever library or device they lower to."""
 
 import numpy as np
+import pytest
 import sympy as sp
 
 import dace
@@ -9,6 +11,8 @@ from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.analysis import smt_dependence
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
 assert smt_dependence.has_z3(), "z3-solver is a required dependency but the SMT oracle is unavailable"
 
@@ -80,6 +84,28 @@ def pin_symbolic_transients_to_stack(sdfg):
                 desc.storage = dace.dtypes.StorageType.Register(force=True)
 
 
+def check_lift_keeps_the_values(sdfg):
+    """Lift the loop of ``sdfg`` and run its map on 8 threads against the loop: iterations that shared the product's
+    buffer would mix up their columns."""
+    rng = np.random.default_rng(1)
+    data = rng.random((400, 96))
+    in_order, lifted = np.zeros((96, 96)), np.zeros((96, 96))
+    sdfg(data=data, cov=in_order, M=96, N=400)
+    assert np.allclose(in_order, mirrored_oracle(data))
+    assert sdfg.apply_transformations_repeated([LoopToMap]) == 1
+    assert residual_labels(sdfg) == []
+    sdfg.name += "_lifted"
+    pin_symbolic_transients_to_stack(sdfg)
+    outer = [n for s in sdfg.states() for n in s.scope_children()[None] if isinstance(n, nodes.MapEntry)]
+    assert len(outer) == 1
+    outer[0].map.schedule = dace.ScheduleType.CPU_Multicore
+    outer[0].map.omp_num_threads = 8
+    for _ in range(5):
+        lifted[:] = 0
+        sdfg(data=data, cov=lifted, M=96, N=400)
+        assert np.allclose(lifted, in_order)
+
+
 def test_mirrored_columns_parallelize_on_cpu():
     """The mirrored loop lifts to one map; the sequential loop is gone and the SDFG validates."""
     sdfg = mirrored_columns.to_sdfg(simplify=True)
@@ -130,38 +156,79 @@ def test_auto_library_transient_lifts_on_cpu():
     sdfg.validate()
 
 
-def test_auto_library_transient_honors_vendor_default():
-    """The same auto node refuses once the environment default resolves externally."""
+def test_auto_library_transient_lifts_under_a_vendor_default():
+    """The configured BLAS does not decide the canonical form: the auto node lifts and computes the loop's values."""
     sdfg = mirrored_columns.to_sdfg(simplify=True)
     sdfg.simplify()
-    expand_matmul(sdfg)
-    with dace.config.set_temporary("library", "blas", "default_implementation", value="MKL"):
-        xform = probe_loop_to_map(sdfg, loop_of(sdfg))
-        assert not xform.can_be_applied(sdfg, 0, sdfg)
-    assert "symbolic-size transient" in xform.last_refusal.message
+    sdfg.name = "vendor_default"
+    assert expand_matmul(sdfg).implementation is None
+    with dace.config.set_temporary("library", "blas", "default_implementation", value="OpenBLAS"):
+        check_lift_keeps_the_values(sdfg)
 
 
-def test_explicit_vendor_library_transient_refuses():
-    """An explicitly external lowering keeps the loop sequential, graph untouched."""
+def test_explicit_vendor_library_transient_lifts():
+    """A node pinned to a vendor library lifts and computes the loop's values."""
     sdfg = mirrored_columns.to_sdfg(simplify=True)
     sdfg.simplify()
-    library_node(sdfg).implementation = "MKL"
-    before = sdfg.hash_sdfg()
-    xform = probe_loop_to_map(sdfg, loop_of(sdfg))
-    assert not xform.can_be_applied(sdfg, 0, sdfg)
-    assert "symbolic-size transient" in xform.last_refusal.message
-    assert sdfg.hash_sdfg() == before
-    sdfg.validate()
+    sdfg.name = "vendor_explicit"
+    expand_matmul(sdfg).implementation = "OpenBLAS"
+    check_lift_keeps_the_values(sdfg)
 
 
-def test_gpu_scheduled_library_transient_refuses():
-    """A GPU-lowered library node keeps the loop sequential without compiling anything."""
+def test_gpu_scheduled_library_transient_lifts():
     sdfg = mirrored_columns.to_sdfg(simplify=True)
     sdfg.simplify()
     library_node(sdfg).schedule = dace.dtypes.ScheduleType.GPU_Device
-    xform = probe_loop_to_map(sdfg, loop_of(sdfg))
-    assert not xform.can_be_applied(sdfg, 0, sdfg)
-    assert "symbolic-size transient" in xform.last_refusal.message
+    assert probe_loop_to_map(sdfg, loop_of(sdfg)).can_be_applied(sdfg, 0, sdfg)
+
+
+@dace.program
+def block_inverses(a: dace.float64[N, M, M], b: dace.float64[N, M, M], out: dace.float64[N, M, M]):
+    for i in range(N):
+        inverse = np.linalg.inv(a[i, :, :])
+        out[i, :, :] = inverse @ b[i, :, :]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("name", ["mirrored_columns", "block_inverses"])
+def test_a_lifted_library_call_computes_the_values_on_the_device(name):
+    """The offload, not LoopToMap, decides where the call runs: none that only the host can issue is left in a kernel."""
+    import cupy
+
+    sdfg = {"mirrored_columns": mirrored_columns, "block_inverses": block_inverses}[name].to_sdfg(simplify=True)
+    sdfg.name = f"device_{name}"
+    canonicalize(sdfg, target="gpu", validate=True)
+    assert residual_labels(sdfg) == []
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu", validate=True)
+    in_kernel = [
+        n.implementation
+        for n, st in sdfg.all_nodes_recursive()
+        if isinstance(n, nodes.LibraryNode) and in_a_kernel(st, n)
+    ]
+    assert not set(in_kernel) & {"OpenBLAS", "MKL", "cuBLAS", "cuSolverDn"}, in_kernel
+    rng = np.random.default_rng(2)
+    if name == "mirrored_columns":
+        data, cov = rng.random((60, 40)), cupy.zeros((40, 40))
+        sdfg(data=cupy.asarray(data), cov=cov, M=40, N=60)
+        assert np.allclose(cupy.asnumpy(cov), mirrored_oracle(data))
+        return
+    a, b = rng.random((50, 12, 12)) + 12 * np.eye(12), rng.random((50, 12, 12))
+    out = cupy.zeros((50, 12, 12))
+    sdfg(a=cupy.asarray(a), b=cupy.asarray(b), out=out, M=12, N=50)
+    assert np.allclose(cupy.asnumpy(out), np.linalg.inv(a) @ b)
+
+
+def in_a_kernel(state, node):
+    """Whether a GPU map encloses ``node``, across nested SDFGs."""
+    while state is not None:
+        entry = state.entry_node(node)
+        while entry is not None:
+            if entry.map.schedule in dace.dtypes.GPU_SCHEDULES:
+                return True
+            entry = state.entry_node(entry)
+        node, state = state.sdfg.parent_nsdfg_node, state.sdfg.parent
+    return False
 
 
 def test_unrelated_unsupported_body_still_refuses():
@@ -178,7 +245,9 @@ if __name__ == "__main__":
     test_mirrored_columns_match_numpy()
     test_explicit_pure_library_transient_lifts()
     test_auto_library_transient_lifts_on_cpu()
-    test_auto_library_transient_honors_vendor_default()
-    test_explicit_vendor_library_transient_refuses()
-    test_gpu_scheduled_library_transient_refuses()
+    test_auto_library_transient_lifts_under_a_vendor_default()
+    test_explicit_vendor_library_transient_lifts()
+    test_gpu_scheduled_library_transient_lifts()
+    test_a_lifted_library_call_computes_the_values_on_the_device("mirrored_columns")
+    test_a_lifted_library_call_computes_the_values_on_the_device("block_inverses")
     test_unrelated_unsupported_body_still_refuses()

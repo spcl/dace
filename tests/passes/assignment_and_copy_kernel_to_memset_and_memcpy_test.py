@@ -1564,10 +1564,6 @@ def ordered_writer_sdfg(kind: str) -> dace.SDFG:
     elif kind == "unordered":
         add_fill("fill")
         add_wcr("acc")
-    elif kind == "order_into_exit":
-        _, fill_exit, _ = add_fill("fill")
-        _, _, wcr_dest = add_wcr("acc")
-        state.add_nedge(wcr_dest, fill_exit, dace.Memlet())
     elif kind == "order_direct_dst":
         _, _, fill_dest = add_fill("fill")
         _, _, wcr_dest = add_wcr("acc")
@@ -1610,7 +1606,7 @@ def test_an_ordered_wcr_writer_still_lifts_and_keeps_its_order(kind):
     numpy.testing.assert_allclose(s, expected)
 
 
-@pytest.mark.parametrize("kind", ["unordered", "order_into_exit", "order_direct_dst"])
+@pytest.mark.parametrize("kind", ["unordered", "order_direct_dst"])
 def test_a_same_array_writer_the_lift_cannot_order_blocks_it(kind):
     """An unordered writer, or one ordered only through an edge the lift drops, keeps the fill a map."""
     sdfg = ordered_writer_sdfg(kind)

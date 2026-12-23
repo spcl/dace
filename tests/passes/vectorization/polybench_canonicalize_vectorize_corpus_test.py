@@ -108,6 +108,30 @@ def test_polybench_corpus(name, phase):
     assert polybench.outputs_match(ref, got), f"{name}/{phase}: output diverges from baseline"
 
 
+#: The kernels that iterate a sweep over time. Canonicalize skews and tiles one, and a skewed tile has empty rows.
+SWEEP_KERNELS = ("adi", "fdtd_2d", "heat_3d", "jacobi_1d", "jacobi_2d", "seidel_2d")
+#: The knobs that split a map into whole tiles and a remainder
+SPLIT_KNOBS = MULTIDIM_KNOBS[:2]
+
+
+# Reproducer: seidel_2d was wrong with every split remainder, and the round robin above gives it the full mask
+@pytest.mark.parametrize("knobs", SPLIT_KNOBS, ids=lambda knobs: knobs["remainder_strategy"].name.lower())
+@pytest.mark.parametrize("name", SWEEP_KERNELS)
+def test_a_sweep_with_a_split_remainder(name, knobs):
+    """The values of a kernel with a time loop, vectorized with each split remainder, match the baseline."""
+    kernel = polybench.collect(name=name)[0]
+    # The whole mini size: a grid clamped to ``SIZE_CAP`` is too small for a tile with an empty row
+    call_arrays, psize = polybench.make_inputs(kernel, size_index=0, cap=None)
+    ref = polybench.reference(kernel, call_arrays, psize)
+    sdfg = copy.deepcopy(_base(name)[0])
+    VectorizeCPUMultiDim(VectorizeConfig(widths=(8,), **knobs)).apply_pass(sdfg, {})
+    sdfg.name = f"{sdfg.name}_{knobs['remainder_strategy'].name.lower()}"
+    assert polybench.outputs_match(ref, polybench.run(sdfg, call_arrays, psize))
+
+
 if __name__ == "__main__":
     for name in KERNELS:
         test_polybench_corpus(name, "canon_vec")
+    for name in SWEEP_KERNELS:
+        for knobs in SPLIT_KNOBS:
+            test_a_sweep_with_a_split_remainder(name, knobs)

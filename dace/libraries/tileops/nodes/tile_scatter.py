@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``TileScatter``: the stores of a tile that a masked copy cannot express, as a loop over the lanes.
 
 Symmetric to :class:`~dace.libraries.tileops.nodes.tile_gather.TileGather`.
@@ -122,6 +123,12 @@ class TileScatter(TileOp):
         "same destination address would race without WCR. Lowered to an atomic / "
         "reduction store by the per-arch expansion.",
     )
+    nonatomic = properties.Property(
+        dtype=bool,
+        default=False,
+        desc="Add each lane under ``wcr`` without an atomic: ``_dst`` is a copy only this thread writes. The lanes of "
+        "one tile run one after another, so two that name one element both land.",
+    )
     gather_dims = properties.ListProperty(
         element_type=int,
         default=[],
@@ -129,7 +136,7 @@ class TileScatter(TileOp):
         "(source-array dim indexing) -- ``len(widths) == K_tile`` and ``max(gather_dims) < dst_ndim`` "
         "(``dst_ndim`` read from the wired ``_dst`` edge at ``validate()`` time). Each ``d`` declares "
         "an ``_idx_<d>`` input connector whose descriptor shape is a Cartesian product of widths over "
-        "the tile dims its scatter expression depends on (design section 9.2). Empty = structured "
+        "the tile dims its scatter expression depends on. Empty = structured "
         "store.",
     )
 
@@ -178,7 +185,7 @@ class TileScatter(TileOp):
         resolved_dim_strides = list(dim_strides) if dim_strides else [1] * len(widths)
         # Validate gather_dims: sorted, unique, non-negative dest-dim indices.
         # The upper bound (max(gather_dims) < dst_ndim) is checked at validate() time since
-        # ``dst_ndim`` depends on the wired ``_dst`` connector descriptor (design section 9.3).
+        # ``dst_ndim`` depends on the wired ``_dst`` connector descriptor.
         g = tuple(gather_dims) if gather_dims else ()
         if g != tuple(sorted(g)) or len(set(g)) != len(g) or any(d < 0 for d in g):
             raise ValueError(
@@ -214,7 +221,7 @@ class TileScatter(TileOp):
         self.gather_dims = list(g)
 
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState) -> None:
-        """Check connectors + index-tile shape contract (design section 9.4).
+        """Check connectors + index-tile shape contract.
 
         :param sdfg: SDFG that owns ``state``.
         :param state: State that owns ``self``.
@@ -233,10 +240,10 @@ class TileScatter(TileOp):
         if self.has_mask:
             mask_arr = sdfg.arrays[required(in_e["_mask"].data.data)]
             validate_mask_descriptor_lock(self.label, "_mask", mask_arr, tuple(self.widths))
-        # Packed-layout lock (design section 2.3): refuse non-C non-Fortran dest strides.
+        # Packed-layout lock: refuse non-C non-Fortran dest strides.
         dst_arr = sdfg.arrays[required(out_e["_dst"].data.data)]
         validate_packed_layout(self.label, "_dst", dst_arr)
-        # gather_dims dest-dim upper bound + per-dim index-tile shape contract (design section 9.4).
+        # gather_dims dest-dim upper bound + per-dim index-tile shape contract.
         widths = tuple(self.widths)
         if self.gather_dims:
             dst_arr = sdfg.arrays[required(out_e["_dst"].data.data)]
@@ -257,13 +264,10 @@ class TileScatter(TileOp):
                 raise ValueError(
                     f"{self.label}: '_idx_{d}' index tile shape {shape} is not a Cartesian "
                     f"product of widths {widths} for any sorted subset of tile dims "
-                    f"(design section 9.2)"
                 )
             if desc.dtype not in GATHER_INDEX_DTYPES:
-                raise ValueError(
-                    f"{self.label}: '_idx_{d}' dtype {desc.dtype} not in {GATHER_INDEX_DTYPES} (design section 10.4)"
-                )
-        # Zero-stride collapse guard (precise; design section 3.5 + 5.1). A zero ``dim_strides[p]``
+                raise ValueError(f"{self.label}: '_idx_{d}' dtype {desc.dtype} not in {GATHER_INDEX_DTYPES}")
+        # Zero-stride collapse guard. A zero ``dim_strides[p]``
         # is legal only when tile dim ``p`` scatters -- its dest dim is in ``gather_dims`` so the
         # per-lane address comes from ``_idx_<d>``. On any other dim a zero stride collapses all
         # ``W_p`` lanes onto one dest address and races without ``wcr``. ``dst_dims`` defaults to the
@@ -315,7 +319,7 @@ class TileScatter(TileOp):
                     raise NotImplementedError(
                         f"{self.label}: non-full-tile structured store -- dest memlet "
                         f"subset sizes {subset_sizes} on dims {dims} != widths {expected}. Per user "
-                        f"direction (design section 6.7 phasing): scalar / partial-tile / single-element "
+                        f"direction: scalar / partial-tile / single-element "
                         f"writes to a global array raise NotImplementedError until the reduction "
                         f"(scalar transient -> single element) and single-element tile-load paths "
                         f"are designed. Use a scalar transient + TileReduce for accumulator stores; "
@@ -340,11 +344,13 @@ class TileScatter(TileOp):
             dst_strides_tile = [symstr(dst_arr.strides[d]) for d in dims]
             dst_off = offset_via_strides(coeff, dst_strides_tile)
         else:
-            # Dest-dim addressing (design section 9.3). Per DEST dim k in range(ndim):
+            # Dest-dim addressing. Per DEST dim k in range(ndim):
             #   k in gather_dims -> `_idx_<k>[<flat lane>] * dst.strides[k]`
             #   k mapped to tile dim d via dst_dims -> `coeff[d] * dst.strides[k] * __l<d>`
             #   otherwise (untouched by the tile) -> outer `_dst` memlet carries the base offset.
             gather_idx_ref = {}
+            # An index names a row of the array, ``_dst`` points at the first row its memlet covers
+            first = [symstr(begin, cpp_mode=True) for begin, _, _ in dst_edge.data.subset]
             for k in self.gather_dims:
                 conn = f"_idx_{k}"
                 edge = next(e for e in state.in_edges(self) if e.dst_conn == conn)
@@ -361,7 +367,8 @@ class TileScatter(TileOp):
             for k in range(ndim):
                 s = symstr(dst_arr.strides[k])
                 if k in gather_set:
-                    parts.append(f"(({gather_idx_ref[k]}) * ({s}))")
+                    row = gather_idx_ref[k] if first[k] == "0" else f"({gather_idx_ref[k]}) - ({first[k]})"
+                    parts.append(f"(({row}) * ({s}))")
                 elif k in dst_to_tile:
                     d = dst_to_tile[k]
                     parts.append(f"({coeff[d]} * ({s}) * __l{d})")
@@ -387,7 +394,11 @@ class TileScatter(TileOp):
         else:
             src_ref = f"_src[{src_off}]"
         store = f"_dst[{dst_off}] = {src_ref};"
-        if self.wcr:
+        if self.wcr and self.nonatomic:
+            if detect_reduction_type(self.wcr) is not dace.dtypes.ReductionType.Sum:
+                raise NotImplementedError(f"{self.label}: a scatter combines its lanes by a sum only, not {self.wcr}")
+            store = f"_dst[{dst_off}] += {src_ref};"
+        elif self.wcr:
             # Lanes that name one element add into it, from every thread and program, atomically
             if detect_reduction_type(self.wcr) is not dace.dtypes.ReductionType.Sum:
                 raise NotImplementedError(f"{self.label}: a scatter combines its lanes by a sum only, not {self.wcr}")

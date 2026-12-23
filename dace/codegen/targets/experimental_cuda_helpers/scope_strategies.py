@@ -79,12 +79,11 @@ class ScopeGenerationStrategy(ABC):
     """Base strategy for generating GPU scope code.
 
     Subclasses set ``SCHEDULE`` (matched by ``applicable()`` against the source MapEntry's
-    schedule), ``SCOPE_COMMENT`` and ``SCOPE_HINT``, implement ``generate()``, and reuse the
+    schedule), ``SCOPE_HINT``, implement ``generate()``, and reuse the
     ``dispatch_and_deallocate`` tail.
     """
 
     SCHEDULE: dtypes.ScheduleType = None
-    SCOPE_COMMENT: str = ""
     #: What the scope is, for whoever reads a CPF rendering; a pass that made the scope says more in
     #: the map's ``specialization_hint``, which follows it.
     SCOPE_HINT: str = ""
@@ -317,7 +316,6 @@ def thread_block_hint(sdfg: SDFG, entry: nodes.MapEntry, block_dims: list) -> st
 
 class KernelScopeGenerator(ScopeGenerationStrategy):
     SCHEDULE = dtypes.ScheduleType.GPU_Device
-    SCOPE_COMMENT = "Kernel scope"
 
     def write_scope_hint(
         self, node: nodes.MapEntry, cfg: ControlFlowRegion, state_id: int, callsite_stream: CodeIOStream
@@ -352,7 +350,6 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
             state_id=state_id,
             function_stream=function_stream,
             callsite_stream=callsite_stream,
-            comment=self.SCOPE_COMMENT,
             brackets_on_enter=False,
         ) as scope_manager:
             self.write_scope_hint(self._current_kernel_spec.kernel_map_entry, cfg, state_id, callsite_stream)
@@ -389,7 +386,11 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
                 )
             else:
                 # A chiplet padding pads the first grid dimension; a fold (never with chiplets) its folded one
-                padded = 0 if kernel_spec.chiplets > 1 else kernel_spec.grid_folded
+                padded = (
+                    0
+                    if kernel_spec.chiplets > 1
+                    else (kernel_spec.grid_folded.folded_dim if kernel_spec.grid_folded is not None else None)
+                )
                 conditions = [] if padded is None else [chiplet_padding_condition(kernel_spec.kernel_map, padded)]
             for condition in filter(None, conditions):
                 scope_manager.open(condition=condition)
@@ -420,8 +421,6 @@ class TileKernelScopeGenerator(KernelScopeGenerator):
     """A kernel over BLOCK tile nodes as a CUDA Tile C++ ``__tile_global__`` function, one tile block per map
     iteration (``compiler.cuda.tile_backend: cuda_tile``). The tile kernel walker of the Python backend writes the
     body, so the nodes of the kernel are not dispatched."""
-
-    SCOPE_COMMENT = "Tile kernel scope"
 
     def applicable(self, sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream) -> bool:
         entry = dfg_scope.source_nodes()[0]
@@ -458,7 +457,6 @@ def tile_kernel_dimensions(entry: nodes.MapEntry) -> tuple[list, list]:
 
 class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
     SCHEDULE = dtypes.ScheduleType.GPU_ThreadBlock
-    SCOPE_COMMENT = "ThreadBlock Scope"
 
     def write_scope_hint(
         self, node: nodes.MapEntry, cfg: ControlFlowRegion, state_id: int, callsite_stream: CodeIOStream
@@ -486,7 +484,6 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
             state_id=state_id,
             function_stream=function_stream,
             callsite_stream=callsite_stream,
-            comment=self.SCOPE_COMMENT,
         ) as scope_manager:
             node = dfg_scope.source_nodes()[0]
             assert isinstance(node, nodes.MapEntry)
@@ -545,7 +542,6 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
 
 class WarpScopeGenerator(ScopeGenerationStrategy):
     SCHEDULE = dtypes.ScheduleType.GPU_Warp
-    SCOPE_COMMENT = "WarpLevel Scope"
     SCOPE_HINT = "parallel -- warp: independent iterations, one per warp of the block"
 
     def generate(
@@ -566,7 +562,6 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
             state_id=state_id,
             function_stream=function_stream,
             callsite_stream=callsite_stream,
-            comment=self.SCOPE_COMMENT,
         ) as scope_manager:
             kernel_spec = self._current_kernel_spec
             block_dims = kernel_spec.block_dims
@@ -701,10 +696,7 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
 
 
 class ScopeManager:
-    """RAII context manager that balances ``{`` / ``}`` for a generated scope.
-
-    Optional ``debug`` mode annotates each bracket with ``comment`` for readability.
-    """
+    """RAII context manager that balances ``{`` / ``}`` for a generated scope."""
 
     def __init__(
         self,
@@ -714,13 +706,10 @@ class ScopeManager:
         state_id: int,
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
-        comment: str = None,
         brackets_on_enter: bool = True,
-        debug: bool = False,
     ):
         """Initialize the scope manager.
 
-        :param comment: block label surfaced in ``debug`` mode.
         :param brackets_on_enter: open a bracket on ``__enter__`` (default).
         """
         self.sdfg = sdfg
@@ -729,9 +718,7 @@ class ScopeManager:
         self.state_id = state_id
         self.function_stream = function_stream
         self.callsite_stream = callsite_stream
-        self.comment = comment
         self.brackets_on_enter = brackets_on_enter
-        self.debug = debug
         self._opened = 0
 
         self.entry_node = self.dfg_scope.source_nodes()[0]
@@ -752,24 +739,16 @@ class ScopeManager:
         """Close brackets until ``depth`` remain open."""
         while self._opened > depth:
             self._opened -= 1
-            line = "}"
-            if self.debug:
-                line += f" // {self.comment} (close to {depth})"
-            self.callsite_stream.write(line, self.cfg, self.state_id, self.exit_node)
+            self.callsite_stream.write("}", self.cfg, self.state_id, self.exit_node)
 
     def __exit__(self, exc_type, exc_value, traceback):
         """Write the closing bracket for every bracket opened by this manager."""
-        for i in range(self._opened):
-            line = "}"
-            if self.debug:
-                line += f" // {self.comment} (close {i + 1})"
-            self.callsite_stream.write(line, self.cfg, self.state_id, self.exit_node)
+        for _ in range(self._opened):
+            self.callsite_stream.write("}", self.cfg, self.state_id, self.exit_node)
 
     def open(self, condition: str = None, prefix: str = ""):
         """Open a bracket, emitting ``if (condition) {`` when ``condition`` is given else ``{prefix}{``."""
         line = f"if ({condition}) {{" if condition else f"{prefix}{{"
-        if self.debug:
-            line += f" // {self.comment} (open {self._opened + 1})"
         self.callsite_stream.write(line, self.cfg, self.state_id, self.entry_node)
         self._opened += 1
 

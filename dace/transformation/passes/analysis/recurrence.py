@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The carried-update model: the value a loop body stores to a carried array, as one symbolic expression.
 
 :func:`value_walk` composes the straight-line chain behind a carrier write into ``new = F(carry, inputs)``: tasklets
@@ -167,7 +168,8 @@ def value_walk(
         return symbolic.pystr_to_symbolic(name)
 
     def carry_leaf(edge) -> Any:
-        k_r = carry_offset(edge.data.subset, loop_var, k_w, state, direction)
+        read = edge.data.get_src_subset(edge, state)
+        k_r = None if read is None else carry_offset(read, loop_var, k_w, state, direction)
         if k_r is None:
             raise Refused("carrier read is not a positive-distance predecessor")
         k_r = symbolic.simplify(k_r)

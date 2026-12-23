@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ScatterConflictCheck`` libnode: flag duplicate values in a 1-D integer array.
 
 Runtime proof that a scatter index ``ip`` is a permutation -- no duplicates means no
@@ -270,7 +271,12 @@ class ExpandCPU(ExpandTransformation):
         in_desc, _in, _out, owner_desc = _validate(node, state, sdfg)
         n = _length(node, state)
         owner = _owner(node, state, owner_desc)
-        omp = node.schedule != dace.ScheduleType.Sequential and not libnode_is_sequential(node, state, sdfg)
+        # The parallel form reports a collision without looking when the team has one thread
+        omp = (
+            not node.exact
+            and node.schedule != dace.ScheduleType.Sequential
+            and not libnode_is_sequential(node, state, sdfg)
+        )
         body = tagcount_call(n, INPUT_CONNECTOR_NAME, omp=omp, owner=owner, rows=sym2cpp(node.rows))
         return nodes.Tasklet(
             node.name,
@@ -402,9 +408,24 @@ class ScatterConflictCheck(nodes.LibraryNode):
         "``_owner_out`` must be wired (it sizes the per-thread markers) and there is no device expansion.",
     )
 
-    def __init__(self, name: str = "ScatterConflictCheck", *args, rows: symbolic.SymbolicType = 1, **kwargs):
+    exact = properties.Property(
+        dtype=bool,
+        default=False,
+        desc="The flag must say whether a duplicate exists, as a guard that aborts needs. Otherwise a one-thread run may "
+        "report a duplicate unchecked, since the sequential loop it then selects is right for any index.",
+    )
+
+    def __init__(
+        self,
+        name: str = "ScatterConflictCheck",
+        *args,
+        rows: symbolic.SymbolicType = 1,
+        exact: bool = False,
+        **kwargs,
+    ):
         super().__init__(name, *args, inputs={INPUT_CONNECTOR_NAME}, outputs={OUTPUT_CONNECTOR_NAME}, **kwargs)
         self.rows = rows
+        self.exact = exact
 
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState):
         _validate(self, state, sdfg)

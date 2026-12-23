@@ -73,7 +73,9 @@ class PremiseKind(enum.Enum):
     PERMUTATION = "permutation"
     #: The entries are pairwise distinct within each segment ``[segments[r], segments[r + 1])``.
     SEGMENT_INJECTIVE = "segment_injective"
-    #: The entries at the positions of one value of ``color`` are pairwise distinct.
+    #: The entries at the positions of one value of ``color`` are pairwise distinct. The proofs only compare two colors
+    #: for equality, so any integer is a color: the positions of a negative one are a class like any other, and no
+    #: value means "no color".
     COLOR_INJECTIVE = "color_injective"
     #: No pair ``(A[x], second[x])`` occurs twice.
     UNIQUE_PAIRS = "unique_pairs"
@@ -646,8 +648,9 @@ SPECS: dict[PremiseKind, KindSpec] = {
     PremiseKind.SYMMETRIC_LAST_TWO_AXES: KindSpec(
         "SymmetricMatrix",
         "`{0}` is symmetric in its last two axes: {0}[..., p, q] == {0}[..., q, p]",
-        lambda subject, args, inputs: np.array_equal(
-            values_of(subject, inputs), np.swapaxes(values_of(subject, inputs), -1, -2)
+        lambda subject, args, inputs: (
+            values_of(subject, inputs).ndim >= 2
+            and np.array_equal(values_of(subject, inputs), np.swapaxes(values_of(subject, inputs), -1, -2))
         ),
         container=lambda sdfg, name, args: [(name, Premise(FactKind.SYMMETRIC_LAST_TWO_AXES))],
     ),

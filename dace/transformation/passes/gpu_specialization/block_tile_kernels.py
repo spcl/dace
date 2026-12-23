@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Give a kernel's inner parallel maps the threads of one block.
 
 After the device offload a kernel runs one THREAD per outer iteration, and every map nested inside it
@@ -41,7 +42,7 @@ from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.optionals import required
 from dace.sdfg import dealias, nodes, propagation
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver, is_read
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.warp_tiling import WarpTiling
@@ -342,7 +343,7 @@ def reads_outside(sdfg: SDFG, name: str, inner: set[nodes.Node]) -> bool:
     if name in control_flow_reads(sdfg):
         return True
     return any(
-        isinstance(node, nodes.AccessNode) and node.data == name and node not in inner and state.out_degree(node) > 0
+        isinstance(node, nodes.AccessNode) and node.data == name and node not in inner and is_read(state, node)
         for state in sdfg.states()
         for node in state.nodes()
     )
@@ -404,10 +405,13 @@ def strided_map_is_safe(state: SDFGState, entry: nodes.MapEntry, private: LanePr
     with a known identity (folded across the lanes), or nothing outside the map reads it."""
     inner = set(state.scope_subgraph(entry).nodes())
     params = set(entry.map.params)
-    for edge in state.out_edges(state.exit_node(entry)):
+    exit_node = state.exit_node(entry)
+    for edge in (*state.out_edges(exit_node), *state.in_edges(exit_node)):
         if edge.data.is_empty():
             continue
-        # A shared element one thread folds into over the whole map (OwnerAxesToThreads): lanes would update it at once
+        # A shared element one thread folds into over the whole map (OwnerAxesToThreads): lanes would update it at once.
+        # OwnerAxesToThreads marks the edges entering the reduced map's exit (and outer exit) non-atomic, leaving the
+        # edge leaving the reduced exit marked atomic so it still reads as a reduction.
         if (
             edge.data.wcr_nonatomic
             and edge.data.wcr is not None
@@ -415,6 +419,9 @@ def strided_map_is_safe(state: SDFGState, entry: nodes.MapEntry, private: LanePr
             and (edge.data.dynamic or not {str(s) for s in edge.data.subset.free_symbols} & params)
         ):
             return False
+    for edge in state.out_edges(exit_node):
+        if edge.data.is_empty():
+            continue
         if (state.sdfg, edge.data.data) not in private:
             continue
         if edge.data.wcr is not None:

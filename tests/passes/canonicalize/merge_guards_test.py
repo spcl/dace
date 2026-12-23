@@ -11,6 +11,7 @@ from dace.transformation.passes.canonicalize.guards import (
     changed_by,
     merge_consecutive,
     merge_equal_or_opposite_guards,
+    merge_match,
 )
 
 
@@ -210,6 +211,40 @@ def test_a_guard_alone_in_an_else_becomes_elif_arms():
     (block,) = conditionals(sdfg)
     assert [c.as_string if c is not None else None for c, body in block.branches] == ["(c > 5)", "(c > 2)", None]
     assert [run(sdfg, c)[0] for c in (7, 3, 0)] == [1.0, 2.0, 3.0]
+
+
+def test_merge_match_refuses_when_else_branch_writes_condition_data():
+    """# Reproducer (minife): ``merge_match`` checked ``state.in_degree(node)`` for nodes in ``other``,
+    raising KeyError whenever the else state contained an AccessNode for a condition array."""
+    sdfg = dace.SDFG("merge_match_cond_in_else")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("flag", [1], dace.int64)
+
+    block = ConditionalBlock("if_else", sdfg=sdfg)
+
+    then_region = ControlFlowRegion("then_body", sdfg=sdfg)
+    then_state = then_region.add_state("then_state", is_start_block=True)
+    then_state.add_mapped_tasklet("t_map", {"i": "0:4"}, {}, "o = 1.0", {"o": dace.Memlet("A[i]")}, external_edges=True)
+
+    else_region = ControlFlowRegion("else_body", sdfg=sdfg)
+    else_state = else_region.add_state("else_state", is_start_block=True)
+    # Write ``flag`` via the map in the else branch so ``branch_map_of(else_region)`` succeeds
+    # while ``other.in_degree(flag_node) > 0`` and ``flag_node`` is not in ``then_state``.
+    else_state.add_mapped_tasklet(
+        "f_map",
+        {"i": "0:4"},
+        {},
+        "o = 2.0; f = 0",
+        {"o": dace.Memlet("A[i]"), "f": dace.Memlet("flag[0]")},
+        external_edges=True,
+    )
+
+    block.add_branch(CodeBlock("flag[0] > 0"), then_region)
+    block.add_branch(None, else_region)
+    sdfg.add_node(block, is_start_block=True)
+    sdfg.validate()
+
+    assert merge_match(sdfg, block, set(sdfg.arrays)) is None
 
 
 if __name__ == "__main__":
