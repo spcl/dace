@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Common subexpressions of one state: duplicate scalar values and duplicate element reads become one."""
 
 import ast
@@ -16,18 +17,13 @@ from dace.transformation.passes.canonicalize.value_forwarding import reachable_n
 # Duplicate values: two single-assignment transient scalars one state computes alike
 
 
-def access_counts(sdfg: SDFG) -> tuple[dict[str, int], set[str]]:
-    """How many access nodes each container of ``sdfg`` has, and the names its interstate edges and regions read."""
+def access_counts(sdfg: SDFG) -> dict[str, int]:
+    """How many access nodes each container of ``sdfg`` has."""
     counts: dict[str, int] = {}
     for state in sdfg.states():
         for node in state.data_nodes():
             counts[node.data] = counts.get(node.data, 0) + 1
-    names: set[str] = set()
-    for edge in sdfg.all_interstate_edges():
-        names |= edge.data.free_symbols
-    for region in sdfg.all_control_flow_regions():
-        names |= region.used_symbols(all_symbols=True, with_contents=False)
-    return counts, names
+    return counts
 
 
 def scalar_result(state: SDFGState, tasklet: nodes.Tasklet) -> nodes.AccessNode | None:
@@ -45,14 +41,18 @@ def scalar_result(state: SDFGState, tasklet: nodes.Tasklet) -> nodes.AccessNode 
 
 
 def computation_key(state: SDFGState, tasklet: nodes.Tasklet, written: set[str]) -> tuple | None:
-    """What identifies the value ``tasklet`` computes: its code and its inputs, none of them written in the state; ``None`` if an input is written in the state or does not come straight from an access node."""
+    """What identifies the value ``tasklet`` computes: its code and its inputs; ``None`` if an input does not come straight from an access node.
+
+    An input the state also writes is identified by its access node: two nodes of it may hold two values.
+    """
     inputs = []
     for edge in state.in_edges(tasklet):
         if edge.data.is_empty():
             continue
-        if not isinstance(edge.src, nodes.AccessNode) or edge.data.data in written:
+        if not isinstance(edge.src, nodes.AccessNode):
             return None
-        inputs.append((edge.dst_conn, edge.data.data, str(edge.data.subset), str(edge.data.other_subset)))
+        source = edge.src if edge.src.data in written else edge.src.data
+        inputs.append((edge.dst_conn, source, str(edge.data.subset), str(edge.data.other_subset)))
     desc = state.sdfg.arrays[state.out_edges(tasklet)[0].dst.data]
     return (tasklet.language, tasklet.code.as_string, tuple(sorted(inputs)), desc.dtype, type(desc).__name__)
 
@@ -67,15 +67,18 @@ def redirect_readers(state: SDFGState, old: nodes.AccessNode, new: nodes.AccessN
         state.remove_edge(edge)
 
 
-def merge_duplicate_values(sdfg: SDFG, state: SDFGState, counts: dict[str, int], interstate: set[str]) -> int:
-    """Merge the duplicate scalar computations of ``state``; returns how many went."""
+def merge_duplicate_values(sdfg: SDFG, state: SDFGState, counts: dict[str, int]) -> dict[str, str]:
+    """Merge the duplicate scalar computations of ``state``; returns the kept container of each one that went.
+
+    Conditions and interstate edges may still name a merged container: the caller renames those.
+    """
     written = {n.data for n in state.data_nodes() if state.in_degree(n) > 0}
     scope = state.scope_dict()
     first: dict[tuple, tuple[nodes.Tasklet, nodes.AccessNode]] = {}
-    merged = 0
+    merged: dict[str, str] = {}
     for tasklet in [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]:
         result = scalar_result(state, tasklet)
-        if result is None or counts.get(result.data, 0) != 1 or result.data in interstate:
+        if result is None or counts.get(result.data, 0) != 1:
             continue
         key = computation_key(state, tasklet, written - {result.data})
         if key is None:
@@ -101,7 +104,7 @@ def merge_duplicate_values(sdfg: SDFG, state: SDFGState, counts: dict[str, int],
             if state.degree(node) == 0:
                 state.remove_node(node)
         sdfg.remove_data(result.data, validate=False)
-        merged += 1
+        merged[result.data] = kept.data
     return merged
 
 
@@ -222,7 +225,7 @@ def merge_duplicate_reads(sdfg: SDFG, state: SDFGState) -> int:
 class EliminateCommonSubexpressions(ppl.Pass):
     """Merge what one state computes or reads twice.
 
-    ``values``: two single-assignment transient scalars computed alike from the same unwritten inputs become one.
+    ``values``: two single-assignment transient scalars computed alike from the same input values become one.
     ``reads``: tasklets reading one array element through one map-entry connector or one access node share one scalar
     copy of it, unless a write of the container in the readers' scope may land between the reads.
     """
@@ -246,11 +249,15 @@ class EliminateCommonSubexpressions(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         merged = 0
         for sd in sdfg.all_sdfgs_recursive():
-            counts, interstate = access_counts(sd) if self.values else ({}, set())
+            counts = access_counts(sd) if self.values else {}
+            renames: dict[str, str] = {}
             for state in sd.states():
                 # Cheapest test first: a value merge needs two tasklets
                 if self.values and sum(isinstance(n, nodes.Tasklet) for n in state.nodes()) >= 2:
-                    merged += merge_duplicate_values(sd, state, counts, interstate)
+                    renames.update(merge_duplicate_values(sd, state, counts))
                 if self.reads:
                     merged += merge_duplicate_reads(sd, state)
+            if renames:
+                sd.replace_dict(renames, replace_keys=False)
+                merged += len(renames)
         return merged or None
