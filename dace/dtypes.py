@@ -1,10 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A module that contains various DaCe type definitions."""
 
 import builtins
 import ctypes
 import inspect
 import json
+import keyword
 import re
 import types
 from collections import OrderedDict
@@ -1676,6 +1678,22 @@ def deduplicate(iterable):
 
 
 namere = re.compile(r"^[a-zA-Z_][a-zA-Z_0-9]*$")
+
+
+#: Names the generated module binds or imports, which no SDFG name may shadow.
+PYTHON_RESERVED_NAMES = frozenset(
+    {*dir(builtins), *keyword.kwlist, "np", "numpy", "cupy", "math", "dace", "tl", "triton", "ct", "T", "tilelang"}
+)
+#: Keywords of C and C++ and the library names a rendered unit may call.
+C_RESERVED_NAMES = frozenset(
+    "auto break case char const continue default do double else enum extern float for goto if inline int long "
+    "register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while "
+    "bool true false alignas alignof and asm catch class constexpr delete explicit export friend mutable namespace "
+    "new noexcept not operator or private protected public template this throw try typeid typename using virtual "
+    "xor nullptr NULL abs fabs min max fmin fmax sqrt cbrt exp exp2 log log2 log10 pow sin cos tan asin acos atan "
+    "atan2 sinh cosh tanh floor ceil round trunc fmod isnan isinf INFINITY NAN assert printf malloc calloc free "
+    "memcpy memset abort exit main std dace omp I".split()
+)
 
 
 def validate_name(name):

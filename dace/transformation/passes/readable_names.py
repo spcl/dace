@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ReadableNames``: short identifiers for an SDFG that is rendered as source for a reader.
 
 Each SDFG of the tree renders as one C function, so names only have to be unique per SDFG. Generated names (those
@@ -44,16 +45,6 @@ MAX_STEM = 24
 GENERIC_FUNCTIONS = ("sdfg", "nested_sdfg", "nested", "")
 #: Return containers keep their name: the entry and the frontend find them by it.
 RETURN_PREFIX = "__return"
-#: Keywords of C and C++ and the library names a rendered unit may call.
-RESERVED = frozenset(
-    "auto break case char const continue default do double else enum extern float for goto if inline int long "
-    "register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while "
-    "bool true false alignas alignof and asm catch class constexpr delete explicit export friend mutable namespace "
-    "new noexcept not operator or private protected public template this throw try typeid typename using virtual "
-    "xor nullptr NULL abs fabs min max fmin fmax sqrt cbrt exp exp2 log log2 log10 pow sin cos tan asin acos atan "
-    "atan2 sinh cosh tanh floor ceil round trunc fmod isnan isinf INFINITY NAN assert printf malloc calloc free "
-    "memcpy memset abort exit main std dace omp I".split()
-)
 RESERVED_PREFIXES = ("cpf_", "omp_", "dace_", "__")
 
 
@@ -62,7 +53,7 @@ def is_generated(name: str) -> bool:
 
 
 def is_free(name: str, taken: OrderedSet[str]) -> bool:
-    return name not in taken and name not in RESERVED and not name.startswith(RESERVED_PREFIXES)
+    return name not in taken and name not in dtypes.C_RESERVED_NAMES and not name.startswith(RESERVED_PREFIXES)
 
 
 def fresh(stem: str, taken: OrderedSet[str]) -> str:

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """GPU thread-block tree reductions, shared by both CUDA code generators."""
 
 from dace import cpf_lowering, dtypes, symbolic
@@ -145,14 +146,14 @@ def collect_gpu_block_reductions(sdfg: SDFG, state: SDFGState, scope_entry: node
         span = contiguous_span(subset, acc_desc.strides)
         if span is None:
             continue
-        base, length = span
-        try:
-            m = int(length)
-        except (TypeError, ValueError):
-            continue  # symbolic length: cannot size the register partial / drain loop
-        union = union_of_spans(wcr_edges[iedge.data.data], acc_desc.strides, base, redtype, outer_symbols)
-        if union is not None:
-            base, m = union
+
+        # The partial takes every ``redtype`` update of the accumulator, so it must span them all; updates of another
+        # type stay atomics
+        same_type = [e for e in wcr_edges[iedge.data.data] if operations.detect_reduction_type(e.data.wcr) == redtype]
+        union = union_of_spans(same_type, acc_desc.strides, span[0], redtype, outer_symbols)
+        if union is None:
+            continue
+        base, m = union
         seen_targets.add(iedge.data.data)
         ctype = acc_desc.dtype.ctype
         partial = f"__bpart_{state.block_id}_{state.node_id(scope_entry)}_{i}"
@@ -188,6 +189,7 @@ def register_gpu_block_reduction(red: dict, covered: dict) -> str:
     covered[red["data"]] = {
         "partial": red["partial"],
         "credtype": red["credtype"],
+        "redtype": red["redtype"],
         "ctype": red["ctype"],
         "base": red["base"],
         "m": red["m"],
@@ -209,7 +211,7 @@ def standalone_wcr_expression(
 
     ``Exchange`` and ``Logical_Xor`` are here rather than in :data:`REDUCTION_TO_OMP_OP` because no
     OpenMP clause spells either; both are still a plain expression in every dialect, and both match
-    the runtime functor exactly (``reduction.h``: Logical_Xor is ``a != b``, Exchange is ``b``).
+    the runtime functor exactly (``reduction.h``: Logical_Xor is ``!a != !b``, Exchange is ``b``).
 
     :param lhs: the accumulator operand, spelled as the caller wants to read it. Not parenthesized
                 here -- the caller passes a primary expression, and adding parentheses would change
@@ -221,7 +223,7 @@ def standalone_wcr_expression(
     if redtype is dtypes.ReductionType.Exchange:
         return f"({rhs})"
     if redtype is dtypes.ReductionType.Logical_Xor:
-        return f"({lhs} != ({rhs}))"
+        return f"(!{lhs} != !({rhs}))"
     operator = REDUCTION_TO_OMP_OP.get(redtype)
     if operator in ("+", "*", "&", "|", "^", "&&", "||"):
         return f"{lhs} {operator} ({rhs})"

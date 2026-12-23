@@ -94,7 +94,7 @@ def test_a_kernel_whose_accumulation_each_block_owns_claims_no_atomic():
     ]
     strided = lines[at]
     # The comment heads the strided loop: only its accumulator's load sits between them
-    assert any(line.startswith("for (int64_t k = j; k < M; k += 256)") for line in lines[at + 1 : at + 4]), lines[at:]
+    assert any(line.startswith("for (int64_t j = k; j < M; j += 256)") for line in lines[at + 1 : at + 4]), lines[at:]
     assert strided.startswith("// parallel -- reduction: + into"), strided
     assert "lane-strided" in strided and "a block reduction then combines the lanes' partials" in strided, strided
     assert "not parallelized" not in strided, strided
