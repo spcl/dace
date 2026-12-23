@@ -9,8 +9,9 @@ import pytest
 import dace
 from dace.sdfg.facts_analysis import FactsAnalysis
 from dace.sdfg.propagation import propagate_memlet
-from dace.sdfg.state import SymbolResolver
+from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.transformation.interstate import loop_fusion
+from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 
 
 @dace.program
@@ -38,7 +39,7 @@ def test_a_constant_map_propagates_as_with_every_fact(subset):
     entry, exit_ = state.add_map("m", {"i": "0:4", "j": "0:3"})
     memlet = dace.Memlet(f"A[{subset}]")
     alone = propagate_memlet(state, memlet, entry, False)
-    resolved = propagate_memlet(state, memlet, entry, False, symbols=SymbolResolver())
+    resolved = propagate_memlet(state, memlet, entry, False, defined_variables=set(), symbols=SymbolResolver())
     assert (alone.subset, alone.volume, alone.dynamic) == (resolved.subset, resolved.volume, resolved.dynamic)
 
 
@@ -58,7 +59,25 @@ def test_loops_that_may_not_fuse_are_not_tested_for_parallelism():
     assert probed.call_count == 0
 
 
+def test_the_transient_split_reads_each_state_once():
+    """Which states use a container is collected once, however many containers there are."""
+    sdfg = dace.SDFG("many_transients")
+    states = [sdfg.add_state(f"s{i}", is_start_block=i == 0) for i in range(6)]
+    for before, after in zip(states, states[1:]):
+        sdfg.add_edge(before, after, dace.InterstateEdge())
+    for i, state in enumerate(states):
+        sdfg.add_transient(f"t{i}", [4], dace.float64)
+        state.add_mapped_tasklet(
+            "fill", {"k": "0:4"}, {}, "o = 1.0", {"o": dace.Memlet(f"t{i}[k]")}, external_edges=True
+        )
+    listed = SDFGState.data_nodes
+    with mock.patch.object(SDFGState, "data_nodes", autospec=True, side_effect=listed) as walked:
+        SplitLocalTransients().split(sdfg)
+    assert walked.call_count == len(states)
+
+
 if __name__ == "__main__":
+    test_the_transient_split_reads_each_state_once()
     test_statements_over_constant_extents_derive_no_facts()
     for case in ("i, j", "i + 1, 3 - j", "2*i, 0", "i, 0:4", "i*i, j"):
         test_a_constant_map_propagates_as_with_every_fact(case)

@@ -2020,8 +2020,7 @@ def propagate_memlet(
     # Without symbols from outside the map, neither what is defined there nor its facts matter: deriving them walks the
     # whole SDFG, for every map the frontend adds
     self_contained = (
-        symbols is None
-        and defined_variables is None
+        defined_variables is None
         and isinstance(entry_node, nodes.MapEntry)
         and names_only_constant_params(entry_node, aggdata, arr, sdfg)
     )
