@@ -562,7 +562,10 @@ class SymbolRepo:
         """Loads a repository whose scopes are keyed by the position of their owners in ``sdfg``."""
         if "data" in obj or any("data" in scope for scope in obj.get("scopes", [])):
             # Premises about data live in ``premise_repo``: loading them here would drop them unseen
-            raise ValueError(f'SDFG "{sdfg.name}" stores premises about data under symbol_repo; resave it')
+            raise ValueError(
+                f'SDFG "{sdfg.name}" was saved by an older dace-extended (before 1.2.0) with premises about data, which '
+                "this version cannot read. Build it again from its source program."
+            )
         owners = dict(scope_owners(sdfg)) if obj.get("scopes") else {}
 
         def owner_at(key: dict[str, Any]) -> ScopeOwner:
