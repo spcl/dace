@@ -278,9 +278,19 @@ def range_holds(loop: LoopRegion, bounds: tuple, sdfg: "SDFG", facts: symbolic.F
         return False
     if interstate_bound_names(loop, loop) & (reads | {iterator}):
         return False
-    if loop.new_symbols(sdfg.symbols).get(iterator) not in dtypes.INTEGER_TYPES or end.atoms(sympy.Float):
+    # An enclosing loop binds its iterator with a type of its own, which may be no integer one
+    enclosing = []
+    region = loop.parent_graph
+    while region is not None and region is not sdfg:
+        if isinstance(region, LoopRegion) and region.loop_variable:
+            enclosing.append(region)
+        region = region.parent_graph
+    types = dict(sdfg.symbols)
+    for outer in reversed(enclosing):
+        types.update(outer.new_symbols(types))
+    if loop.new_symbols(types).get(iterator) not in dtypes.INTEGER_TYPES or end.atoms(sympy.Float):
         return False
-    if any(sdfg.symbols.get(name, dtypes.int64) not in dtypes.INTEGER_TYPES for name in reads - containers):
+    if any(types.get(name, dtypes.int64) not in dtypes.INTEGER_TYPES for name in reads - containers):
         return False
     forward = step.is_positive
     if forward is None and facts is not None:

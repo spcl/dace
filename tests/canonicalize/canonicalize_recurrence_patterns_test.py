@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalize refusal contracts on loop-carried recurrences.
 
 Distilled from the production kernels (faithful Fortran shapes re-expressed
@@ -41,7 +42,7 @@ def _nmaps(sdfg):
 
 
 def _work_maps(sdfg):
-    """The maps that compute: a zero-init fill canonicalization keeps as a map (``lift_copy`` off) reads nothing."""
+    """The maps that compute: a zero-init fill canonicalization keeps as a map reads nothing."""
     return sum(
         1
         for n, state in sdfg.all_nodes_recursive()

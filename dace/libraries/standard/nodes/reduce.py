@@ -30,7 +30,7 @@ from dace.libraries.standard.block_reduce import (
 )
 from dace.libraries.standard.environments.cub import ReduceScratch
 from dace.libraries.standard.environments.cuda import CUDA
-from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, single_core_expansion
+from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, free_parameters, single_core_expansion
 from dace.properties import LambdaProperty, ListProperty, Property
 from dace.sdfg import SDFG, SDFGState, dealias, devicelevel_block_size, graph, propagation, scope
 from dace.sdfg import nodes as nd
@@ -849,16 +849,19 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
         count = sym2cpp(functools.reduce(lambda a, b: a * b, [sizes[a] for a in group], 1))
         width = sym2cpp(sizes[axis])
         block = ExpandReduceOpenMP.COLUMN_BLOCK
-        out = f"{_OUT}[_o * {out_stride}]"
+        # The sizes and strides are spelled inside the loops, where a loop variable of the same name would capture them
+        used = [input_data, output_data, inedge.data.subset, outedge.data.subset]
+        b, e, o, r = free_parameters(["_b", "_e", "_o", "_r"], used)
+        out = f"{_OUT}[{o} * {out_stride}]"
         fold = (ExpandReduceOpenMP.NAN_COLUMN_FOLDS if nan_type is not None else ExpandReduceOpenMP.COLUMN_FOLDS)[
             redtype
-        ].format(a=out, x=f"{_IN}[_r * {sym2cpp(strides[group[-1]])} + _o]", T=output_data.dtype.ctype)
-        code = f"for (long _b = 0; _b < {width}; _b += {block}) {{\n"
-        code += f"const long _e = (_b + {block} < {width}) ? (_b + {block}) : {width};\n"
+        ].format(a=out, x=f"{_IN}[{r} * {sym2cpp(strides[group[-1]])} + {o}]", T=output_data.dtype.ctype)
+        code = f"for (long {b} = 0; {b} < {width}; {b} += {block}) {{\n"
+        code += f"const long {e} = ({b} + {block} < {width}) ? ({b} + {block}) : {width};\n"
         if node.identity is not None:
-            code += f"for (long _o = _b; _o < _e; ++_o) {out} = {sym2cpp(node.identity)};\n"
-        code += f"for (long _r = 0; _r < {count}; ++_r) {{\n#pragma omp simd\n"
-        code += f"for (long _o = _b; _o < _e; ++_o) {out} = {fold};\n"
+            code += f"for (long {o} = {b}; {o} < {e}; ++{o}) {out} = {sym2cpp(node.identity)};\n"
+        code += f"for (long {r} = 0; {r} < {count}; ++{r}) {{\n#pragma omp simd\n"
+        code += f"for (long {o} = {b}; {o} < {e}; ++{o}) {out} = {fold};\n"
         return code + "}\n}\n"
 
     @staticmethod
@@ -958,12 +961,15 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
         # Output loops carry a partial reduction's parallelism; ``collapse(1)`` is the no-op default.
         code = ""
         out_offset = []
+        used = [input_data, output_data, inedge.data.subset, outedge.data.subset]
+        outputs = free_parameters([f"_o{i}" for i in range(output_dims)], used)
+        reduced = free_parameters([f"_i{i}" for i in range(len(outer_red))], used)
         if outer_loops:
             if parallel_outputs:
                 code += ("#pragma omp parallel for " + collapse_clause(output_dims)).rstrip() + "\n"
             for i, sz in enumerate(outedge.data.subset.size()):
-                code += f"for (int _o{i} = 0; _o{i} < {sym2cpp(sz)}; ++_o{i}) {{\n"
-                out_offset.append("_o%d * %s" % (i, sym2cpp(output_data.strides[i])))
+                code += f"for (int {outputs[i]} = 0; {outputs[i]} < {sym2cpp(sz)}; ++{outputs[i]}) {{\n"
+                out_offset.append(f"{outputs[i]} * {sym2cpp(output_data.strides[i])}")
         else:
             out_offset.append("0")
         outexpr = "%s[%s]" % (_OUT, " + ".join(out_offset))
@@ -988,7 +994,7 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
             code += f"#pragma omp parallel for {collapse_clause(len(outer_red))}reduction({clause}:_acc)\n"
             seed = f"({ctype})(_acc)"
         for i, axis in enumerate(outer_red):
-            code += f"for (int _i{i} = 0; _i{i} < {sym2cpp(sizes[axis])}; ++_i{i}) {{\n"
+            code += f"for (int {reduced[i]} = 0; {reduced[i]} < {sym2cpp(sizes[axis])}; ++{reduced[i]}) {{\n"
 
         in_offset = []
         octr = 0
@@ -1004,9 +1010,9 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
             stride = sym2cpp(input_data.strides[i] * inedge.data.subset[i][2])
             if i in axes:
                 if i in outer_red:
-                    in_offset.append("_i%d * %s" % (outer_red.index(i), stride))
+                    in_offset.append(f"{reduced[outer_red.index(i)]} * {stride}")
             elif i in kept:
-                in_offset.append("_o%d * %s" % (out_loops[octr], stride))
+                in_offset.append(f"{outputs[out_loops[octr]]} * {stride}")
                 octr += 1
 
         count = functools.reduce(lambda a, b: a * b, [sizes[a] for a in group], 1)
@@ -1024,10 +1030,11 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
             # NaN (``std::max`` returns the accumulator), so fold the recognised NaN-propagating
             # combine inline, seeded from the output element exactly as the runtime call is.
             ctype = output_data.dtype.ctype
-            elem = f"({base})[_j * ({sym2cpp(strides[group[-1]])})]"
+            (j,) = free_parameters(["_j"], used)
+            elem = f"({base})[{j} * ({sym2cpp(strides[group[-1]])})]"
             fold = ExpandReduceOpenMP.NAN_COLUMN_FOLDS[nan_type].format(a="_nacc", x=elem, T=ctype)
             code += f"{ctype} _nacc = {seed};\n"
-            code += f"for (long _j = 0; _j < ({count}); ++_j) _nacc = {fold};\n"
+            code += f"for (long {j} = 0; {j} < ({count}); ++{j}) _nacc = {fold};\n"
             code += f"{outexpr} = _nacc;\n"
             code += "}\n" * len(outer_red)
         elif parallel_outer_red:

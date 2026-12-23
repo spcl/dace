@@ -24,7 +24,7 @@ from dace.optionals import required
 from dace.sdfg import SDFG
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.nodes import AccessNode, Node, Tasklet
-from dace.sdfg.state import SDFGState
+from dace.sdfg.state import SDFGState, is_read, is_written
 from dace.sdfg.utils import data_out_edges
 from dace.subsets import Subset, as_range
 from dace.symbolic import ONE, as_expr, equal, has_one_marker
@@ -38,6 +38,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     is_scatter_add,
     lane_widths,
     map_tile_widths,
+    strided_maps,
     tile_body_nsdfgs,
     tile_widths_state,
 )
@@ -1163,25 +1164,31 @@ class InsertTileLoadStore(ppl.Pass):
                 return name
         return None
 
+    def output_copy_kinds(
+        self, inner_state: SDFGState, edge: MultiConnectorEdge[Memlet], iter_vars: tuple[str, ...]
+    ) -> set[PerDimKind]:
+        """How ``edge`` indexes each dimension of the global array it copies straight into; empty for any other edge."""
+        if not iter_vars or not isinstance(edge.dst, AccessNode):
+            return set()
+        inner_sdfg = inner_state.sdfg
+        desc = inner_sdfg.arrays.get(edge.dst.data)
+        if not isinstance(desc, data.Array) or desc.transient or len(desc.shape) < len(iter_vars):
+            return set()
+        try:
+            dst_sub = an_side_subset(edge, edge.dst, inner_sdfg, inner_state)
+        except Exception:  # noqa: BLE001 -- exotic edge: not a shape we can classify
+            return set()
+        if dst_sub is None:
+            return set()
+        record = classify_tile_access(dst_sub, iter_vars=iter_vars, inner_sdfg=inner_sdfg, state=inner_state)
+        return set(record.per_dim_kind)
+
     def _is_global_tile_copy_consumer(
         self, inner_state: SDFGState, edge: MultiConnectorEdge[Memlet], iter_vars: tuple[str, ...]
     ) -> bool:
         # True when ``edge`` copies straight into a global array over a tile-varying window -- the shape
         # :meth:`stage_store_to_output` can turn into a ``TileScatter``.
-        if not iter_vars or not isinstance(edge.dst, AccessNode):
-            return False
-        inner_sdfg = inner_state.sdfg
-        desc = inner_sdfg.arrays.get(edge.dst.data)
-        if not isinstance(desc, data.Array) or desc.transient or len(desc.shape) < len(iter_vars):
-            return False
-        try:
-            dst_sub = an_side_subset(edge, edge.dst, inner_sdfg, inner_state)
-        except Exception:  # noqa: BLE001 -- exotic edge: not a shape we can classify
-            return False
-        if dst_sub is None:
-            return False
-        record = classify_tile_access(dst_sub, iter_vars=iter_vars, inner_sdfg=inner_sdfg, state=inner_state)
-        kinds = set(record.per_dim_kind)
+        kinds = self.output_copy_kinds(inner_state, edge, iter_vars)
         return bool(kinds) and kinds != {PerDimKind.CONSTANT} and PerDimKind.GATHER not in kinds
 
     def _mask_an(self, inner_state: SDFGState, mask_name: str | None) -> AccessNode | None:
@@ -1226,9 +1233,9 @@ class InsertTileLoadStore(ppl.Pass):
         for node in inner_state.nodes():
             if not isinstance(node, AccessNode) or node.data != bridge_name:
                 continue
-            if side == "read" and inner_state.in_degree(node) > 0:
+            if side == "read" and is_written(inner_state, node):
                 return node
-            if side == "write" and inner_state.out_degree(node) > 0:
+            if side == "write" and is_read(inner_state, node):
                 return node
         return None
 
@@ -1510,8 +1517,10 @@ class InsertTileLoadStore(ppl.Pass):
             if isinstance(old_edge.dst, TILE_TRANSFER_NODES) and old_edge.dst_conn == old_edge.dst.INPUT_CONNECTOR_NAME:
                 continue
             bridge_an = shared_bridge_an or inner_state.add_access(bridge_name)
-            if is_scatter_add(inner_state, old_edge):
-                # A copy that adds into data-indexed elements keeps its target subset, which the write phase scatters
+            if is_scatter_add(inner_state, old_edge) or PerDimKind.GATHER in self.output_copy_kinds(
+                inner_state, old_edge, iter_vars
+            ):
+                # A copy into data-indexed elements keeps its target subset, which the write phase scatters
                 target = old_edge.data.get_dst_subset(old_edge, inner_state)
                 source = copy.deepcopy(bridge_memlet_template.subset)
                 added = Memlet(data=old_edge.dst.data, subset=target, other_subset=source, wcr=old_edge.data.wcr)
@@ -1552,7 +1561,7 @@ class InsertTileLoadStore(ppl.Pass):
         """
         widths = tile_widths_state(pipeline_results)
         total = 0
-        for _state, nsdfg_node, map_entry in tile_body_nsdfgs(sdfg, self.widths):
+        for _state, nsdfg_node, map_entry in tile_body_nsdfgs(sdfg, self.widths, strided_maps(pipeline_results)):
             self.body_widths = map_tile_widths(_state, map_entry, self.widths, widths)
             params = map_entry.map.params
             iter_vars = tuple(params[len(params) - len(self.body_widths) :])

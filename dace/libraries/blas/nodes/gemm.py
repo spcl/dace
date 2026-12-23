@@ -48,6 +48,7 @@ from dace.libraries.standard.block_reduce import (
     block_reduce_code,
 )
 from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.helper import free_parameters
 from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.symbolic import equal, equal_valued, pystr_to_symbolic, symstr
 from dace.transformation.transformation import ExpandTransformation
@@ -319,6 +320,8 @@ class ExpandGemmPure(ExpandTransformation):
             init_state = sdfg.add_state(node.label + "_initstate")
             state = sdfg.add_state_after(init_state, node.label + "_state")
 
+        params = free_parameters(["__i0", "__i1", "__i2"], [*sdfg.arrays.values(), node])
+        out = free_parameters(["_o0", "_o1"], [*sdfg.arrays.values(), node])
         mul_out = "_c"
         output_nodes = None
 
@@ -331,33 +334,33 @@ class ExpandGemmPure(ExpandTransformation):
             else:
                 add_program = f"__y = ({_cast_to_dtype_str(node.beta, dtype_a)} * __beta * __c)"
             if list(shape_c) == [M, N]:
-                memlet_idx = index_c("__i0", "__i1")
+                memlet_idx = index_c(params[0], params[1])
             elif list(shape_c) == [1, N]:
-                memlet_idx = "0, __i1"
+                memlet_idx = f"0, {params[1]}"
             elif list(shape_c) == [M, 1]:
-                memlet_idx = "__i0, 0"
+                memlet_idx = f"{params[0]}, 0"
             elif list(shape_c) == [N]:
-                memlet_idx = "__i1"
+                memlet_idx = params[1]
             else:
                 raise ValueError(f"Could not broadcast input _c to ({M}, {N})")
             init_state.add_mapped_tasklet(
                 "gemm_init",
-                {"__i%d" % i: "0:%s" % s for i, s in enumerate([M, N])},
+                {i: f"0:{s}" for i, s in zip(params, [M, N])},
                 {
                     "__c": dace.Memlet.simple("_c", memlet_idx),
                     "__beta": dace.Memlet.simple("_beta", "0"),
                 },
                 add_program,
-                {"__y": dace.Memlet.simple("_c", index_c("__i0", "__i1"))},
+                {"__y": dace.Memlet.simple("_c", index_c(params[0], params[1]))},
                 external_edges=True,
             )
         elif equal_valued(0, node.beta):
             init_state.add_mapped_tasklet(
                 "gemm_init",
-                {"_o%d" % i: f"0:{symstr(d)}" for i, d in enumerate(shape_c)},
+                {o: f"0:{symstr(d)}" for o, d in zip(out, shape_c)},
                 {},
                 "out = 0",
-                {"out": dace.Memlet.simple(mul_out, index_c("_o0", "_o1"))},
+                {"out": dace.Memlet.simple(mul_out, index_c(*out))},
                 external_edges=True,
             )
         elif equal_valued(1, node.beta):
@@ -369,24 +372,24 @@ class ExpandGemmPure(ExpandTransformation):
 
             # manually broadcasting C to [M, N]
             if list(shape_c) == [M, N]:
-                memlet_idx = index_c("__i0", "__i1")
+                memlet_idx = index_c(params[0], params[1])
             elif list(shape_c) == [1, N]:
-                memlet_idx = "0, __i1"
+                memlet_idx = f"0, {params[1]}"
             elif list(shape_c) == [M, 1]:
-                memlet_idx = "__i0, 0"
+                memlet_idx = f"{params[0]}, 0"
             elif list(shape_c) == [N]:
-                memlet_idx = "__i1"
+                memlet_idx = params[1]
             else:
                 raise ValueError(f"Could not broadcast input _c to ({M}, {N})")
 
             init_state.add_mapped_tasklet(
                 "gemm_init",
-                {"__i%d" % i: f"0:{s}" for i, s in enumerate([M, N])},
+                {i: f"0:{s}" for i, s in zip(params, [M, N])},
                 {
                     "__c": dace.Memlet.simple("_c", memlet_idx),
                 },
                 add_program,
-                {"__y": dace.Memlet.simple("_c", index_c("__i0", "__i1"))},
+                {"__y": dace.Memlet.simple("_c", index_c(params[0], params[1]))},
                 external_edges=True,
             )
 
@@ -401,18 +404,18 @@ class ExpandGemmPure(ExpandTransformation):
         if rowwise:
             _, mult_entry, _ = state.add_mapped_tasklet(
                 "gemm",
-                {"__i%d" % i: "0:%s" % s for i, s in enumerate([M, K, N])},
+                {i: f"0:{s}" for i, s in zip(params, [M, K, N])},
                 {
                     "__a": dace.Memlet.simple(
-                        "_a", index_a("__i1", "__i0") if node.transA else index_a("__i0", "__i1")
+                        "_a", index_a(params[1], params[0]) if node.transA else index_a(params[0], params[1])
                     ),
                     "__b": dace.Memlet.simple(
-                        "_b", index_b("__i2", "__i1") if node.transB else index_b("__i1", "__i2")
+                        "_b", index_b(params[2], params[1]) if node.transB else index_b(params[1], params[2])
                     ),
                     **({"__alpha": dace.Memlet.simple("_alpha", "0")} if rt_alpha else {}),
                 },
                 mul_program,
-                {"__out": dace.Memlet.simple(mul_out, index_c("__i0", "__i2"), wcr_str="lambda x, y: x + y")},
+                {"__out": dace.Memlet.simple(mul_out, index_c(params[0], params[2]), wcr_str="lambda x, y: x + y")},
                 external_edges=True,
                 output_nodes=output_nodes,
             )
@@ -424,18 +427,18 @@ class ExpandGemmPure(ExpandTransformation):
         else:
             state.add_mapped_tasklet(
                 "gemm",
-                {"__i%d" % i: "0:%s" % s for i, s in enumerate([M, N, K])},
+                {i: f"0:{s}" for i, s in zip(params, [M, N, K])},
                 {
                     "__a": dace.Memlet.simple(
-                        "_a", index_a("__i2", "__i0") if node.transA else index_a("__i0", "__i2")
+                        "_a", index_a(params[2], params[0]) if node.transA else index_a(params[0], params[2])
                     ),
                     "__b": dace.Memlet.simple(
-                        "_b", index_b("__i1", "__i2") if node.transB else index_b("__i2", "__i1")
+                        "_b", index_b(params[1], params[2]) if node.transB else index_b(params[2], params[1])
                     ),
                     **({"__alpha": dace.Memlet.simple("_alpha", "0")} if rt_alpha else {}),
                 },
                 mul_program,
-                {"__out": dace.Memlet.simple(mul_out, index_c("__i0", "__i1"), wcr_str="lambda x, y: x + y")},
+                {"__out": dace.Memlet.simple(mul_out, index_c(params[0], params[1]), wcr_str="lambda x, y: x + y")},
                 external_edges=True,
                 output_nodes=output_nodes,
             )

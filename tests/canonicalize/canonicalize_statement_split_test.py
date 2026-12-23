@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Python-frontend (numpy-style) value-preservation tests for the statement /
 loop-nesting scenarios the redesign targets.
 
@@ -43,7 +44,7 @@ def _canon_vs_raw(prog, inputs, **symbols):
     raw.compile()(**ref, **symbols)
 
     cand = prog.to_sdfg(simplify=True)
-    canonicalize(cand, validate=True, peel_limit=4)
+    canonicalize(cand, validate=True)
     got = {k: v.copy() for k, v in inputs.items()}
     cand.compile()(**got, **symbols)
 

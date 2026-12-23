@@ -42,7 +42,7 @@ from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.optionals import required
 from dace.sdfg import dealias, nodes, propagation
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver, is_read
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.warp_tiling import WarpTiling
@@ -343,7 +343,7 @@ def reads_outside(sdfg: SDFG, name: str, inner: set[nodes.Node]) -> bool:
     if name in control_flow_reads(sdfg):
         return True
     return any(
-        isinstance(node, nodes.AccessNode) and node.data == name and node not in inner and state.out_degree(node) > 0
+        isinstance(node, nodes.AccessNode) and node.data == name and node not in inner and is_read(state, node)
         for state in sdfg.states()
         for node in state.nodes()
     )

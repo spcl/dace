@@ -21,7 +21,7 @@ from dace.sdfg import SDFG
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.nodes import AccessNode, Map, NestedSDFG, Tasklet
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, SDFGState
+from dace.sdfg.state import ConditionalBlock, SDFGState, is_read
 from dace.subsets import as_range
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
@@ -40,6 +40,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     check_tile_widths,
     lane_widths,
     map_tile_widths,
+    strided_maps,
     tile_body_nsdfgs,
     tile_widths_state,
 )
@@ -845,7 +846,7 @@ class WidenAccesses(ppl.Pass):
                     m = edge.data
                     if m is None or m.wcr is not None or m.subset is None:
                         continue
-                    if not (isinstance(edge.dst, AccessNode) and edge.dst.data == oc and ist.out_degree(edge.dst) == 0):
+                    if not (isinstance(edge.dst, AccessNode) and edge.dst.data == oc and not is_read(ist, edge.dst)):
                         continue
                     if not isinstance(edge.src, AccessNode):
                         continue
@@ -882,7 +883,7 @@ class WidenAccesses(ppl.Pass):
         """
         widths = tile_widths_state(pipeline_results)
         total = 0
-        for state, nsdfg_node, map_entry in tile_body_nsdfgs(sdfg, self.widths):
+        for state, nsdfg_node, map_entry in tile_body_nsdfgs(sdfg, self.widths, strided_maps(pipeline_results)):
             map_widths = map_tile_widths(state, map_entry, self.widths, widths)
             self.body_widths = map_widths
             K = len(map_widths)

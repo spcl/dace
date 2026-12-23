@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A matrix transpose whose only reader is a BLAS operand becomes that operand's transpose flag."""
 
 from dace import SDFG, data, symbolic
@@ -9,7 +10,7 @@ from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.memlet import Memlet
 from dace.sdfg import nodes
-from dace.sdfg.state import SDFGState
+from dace.sdfg.state import SDFGState, is_written
 
 
 def is_matrix_transpose(node: nodes.LibraryNode) -> bool:
@@ -59,7 +60,7 @@ def fold_one(sdfg: SDFG, state: SDFGState, transpose: nodes.LibraryNode, access_
     # One reader is ordered before a later write of the source by whatever ordered the transpose before it
     if len(readers) > 1 and (
         isinstance(src_desc, data.View)
-        or any(n.data == src.data and n is not src and state.in_degree(n) > 0 for n in state.data_nodes())
+        or any(n.data == src.data and n is not src and is_written(state, n) for n in state.data_nodes())
     ):
         return False
     for reader in readers:

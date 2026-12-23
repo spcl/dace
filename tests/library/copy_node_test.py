@@ -3855,7 +3855,53 @@ def test_a_copy_on_the_block_inside_a_kernel_moves_every_row():
     np.testing.assert_array_equal(cupy.asnumpy(b), cupy.asnumpy(a))
 
 
+# Reproducer: covariance, vectorized and then finalized, ran forever in ``for (__i0 = __i0; __i0 < __i0 + 8; ...)``
+@pytest.mark.parametrize("window, stride", (("__i0:__i0 + 4", "1"), ("0:4", "__i0 + 1")), ids=("bounds", "stride"))
+@pytest.mark.parametrize("kind", ("copy", "fill"))
+def test_a_transfer_in_a_map_does_not_capture_the_parameter_of_the_map(kind, window, stride):
+    """The element map reads the bounds and strides of its target, which name the ``__i0`` of the map around it."""
+    sdfg = dace.SDFG(f"{kind}_in_a_map_over_i0")
+    sdfg.add_array("src", [16], dace.float64)
+    sdfg.add_array("dst", [4, 16], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("blocks", {"__i0": "0:4"}, schedule=dace.ScheduleType.Sequential)
+    inner = dace.SDFG("block")
+    inner.add_symbol("__i0", dace.int64)
+    inner.add_array("src", [16], dace.float64)
+    inner.add_array("dst", [4, 16], dace.float64)
+    inner.add_view("target", [16], dace.float64, strides=[dace.symbolic.pystr_to_symbolic(stride)])
+    moved = inner.add_state()
+    if kind == "copy":
+        node = CopyLibraryNode("blockwise")
+        node.implementation = "MappedTasklet"
+        moved.add_edge(moved.add_read("src"), None, node, node.INPUT_CONNECTOR_NAME, dace.Memlet("src[0:4]"))
+    else:
+        node = FillLibraryNode("blockwise", value=7)
+        node.implementation = "pure"
+        moved.add_node(node)
+    target = moved.add_access("target")
+    moved.add_edge(node, node.OUTPUT_CONNECTOR_NAME, target, None, dace.Memlet(f"target[{window}]"))
+    moved.add_edge(target, "views", moved.add_write("dst"), None, dace.Memlet("dst[__i0, 0:16]"))
+    nested = state.add_nested_sdfg(inner, {"src"}, {"dst"}, {"__i0": "__i0"})
+    state.add_memlet_path(state.add_read("src"), entry, nested, dst_conn="src", memlet=dace.Memlet("src[0:16]"))
+    state.add_memlet_path(nested, exit_, state.add_write("dst"), src_conn="dst", memlet=dace.Memlet("dst[0:4, 0:16]"))
+    sdfg.expand_library_nodes()
+    maps = [n.map for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    assert len(maps) == 2 and len({param for m in maps for param in m.params}) == 2
+    # Checked before the run, which would not end
+    assert not any(set(m.params) & m.range.free_symbols for m in maps)
+    src, dst, expected = np.arange(1.0, 17.0), np.zeros((4, 16)), np.zeros((4, 16))
+    for i in range(4):
+        at = np.arange(i, i + 4) if stride == "1" else np.arange(4) * (i + 1)
+        expected[i, at] = src[:4] if kind == "copy" else 7
+    sdfg(src=src, dst=dst)
+    assert np.array_equal(dst, expected)
+
+
 if __name__ == "__main__":
+    for kind in ("copy", "fill"):
+        test_a_transfer_in_a_map_does_not_capture_the_parameter_of_the_map(kind, "__i0:__i0 + 4", "1")
+        test_a_transfer_in_a_map_does_not_capture_the_parameter_of_the_map(kind, "0:4", "__i0 + 1")
     test_copy_cpu_pure()
     test_copy_pure_map_runs_over_the_destinations_own_bounds()
     test_copy_cpu_memcpy()

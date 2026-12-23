@@ -1,4 +1,4 @@
-# Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2026-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
 """A finite-state step reads its table index through state memlets as well as interstate assignments."""
 

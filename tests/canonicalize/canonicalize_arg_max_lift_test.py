@@ -459,9 +459,7 @@ def test_loop_to_reduce_doesnt_lift_an_argmax_loop() -> None:
     """A real argmax loop (track BOTH the max value AND its index) must NOT
     be lifted by ``LoopToReduce``. The branch body writes TWO accumulators
     inside the conditional (``x = a[i]`` AND ``idx = i``); a single
-    ``Reduce`` libnode can carry only one fold, and the wcr-scalar emit
-    refuses on the two-write contract its branched-min/max matcher
-    enforces. ``LiftReductions`` is the right handler for this shape -- it
+    ``Reduce`` libnode can carry only one fold. ``LiftReductions`` is the right handler for this shape -- it
     materialises the index/value pair into a paired libnode that the
     standard ``Reduce`` cannot express.
 
@@ -487,12 +485,6 @@ def test_loop_to_reduce_doesnt_lift_an_argmax_loop() -> None:
     sdfg = argmax_kernel.to_sdfg(simplify=True)
     res = lift_scalar_reductions(sdfg)
     assert res is None, "LoopToReduce must not lift conditional argmax loops (two accumulators in the branch)"
-
-    reduces_before = _num_reduces(sdfg)
-    assert lift_scalar_reductions(sdfg, prefer="wcr-scalar") is None
-    assert _num_reduces(sdfg) == reduces_before, (
-        "lift_scalar_reductions(wcr-scalar) must also refuse argmax: branch body has two accumulator writes"
-    )
 
 
 def test_loop_to_scan_doesnt_lift_an_argmax_loop():
@@ -1117,7 +1109,7 @@ def test_2d_contiguous_argmax_with_two_indices():
         out[2] = float(yindex)
 
     sdfg = argmax2d.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     assert sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ArgReduce)) == 1
     assert _num_loops(sdfg) == 0
 
@@ -1158,7 +1150,7 @@ def test_2d_argmax_refuses_non_contiguous_partial_rows():
         out[2] = float(yindex)
 
     sdfg = partial2d.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     assert sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ArgReduce)) == 0
 
     m = 7

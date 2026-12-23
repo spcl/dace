@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace import PremiseKind as P
 from dace import symbolic
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -65,14 +66,14 @@ def edge_laplacian(src: dace.int64[E], dst: dace.int64[E], w: dace.float64[E], x
 
 
 def unique_pairs(partner: str) -> symbolic.Premise:
-    return symbolic.Premise(symbolic.PremiseKind.DISTINCT, group=symbolic.DistinctGroup.COLOR, segments=partner)
+    return symbolic.Premise(symbolic.FactKind.DISTINCT, group=symbolic.DistinctGroup.COLOR, segments=partner)
 
 
 def test_unique_pairs_map_a_coo_scatter():
     """No (row, col) pair repeats, so two iterations never store into one element of ``dense``, though ``rows`` and
     ``cols`` each repeat values: the loop maps without the joint-key guard."""
     sdfg = coo_to_dense.to_sdfg(simplify=True)
-    sdfg.add_data_assumption("rows", unique_pairs("cols"))
+    sdfg.add_premise("rows", P.UNIQUE_PAIRS(second="cols"))
     ParallelizeLoops().apply_pass(sdfg, {})
     assert "k" not in loop_variables(sdfg)
     notes = [n.specialization_hint for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
@@ -93,7 +94,7 @@ def test_a_coo_update_mapped_on_unique_pairs_stays_a_plain_update():
     function of ``k``), which the CPU lowered to range-private accumulators. The pair fact proves ``dense``
     conflict-free, so the update stays a plain store."""
     sdfg = coo_add_to_dense.to_sdfg(simplify=True)
-    sdfg.add_data_assumption("rows", unique_pairs("cols"))
+    sdfg.add_premise("rows", P.UNIQUE_PAIRS(second="cols"))
     canonicalize(sdfg, target="cpu")
     wcr = [e.data.data for sd in sdfg.all_sdfgs_recursive() for st in sd.states() for e in st.edges() if e.data.wcr]
     assert wcr == []
@@ -251,8 +252,8 @@ def test_declared_unique_pairs_need_no_joint_key_guard():
     def keyed(declared: bool) -> bool:
         sdfg = coo_to_dense.to_sdfg(simplify=True)
         if declared:
-            sdfg.add_data_assumption("rows", unique_pairs("cols"))
-        guarded_scatter.ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+            sdfg.add_premise("rows", P.UNIQUE_PAIRS(second="cols"))
+        guarded_scatter.ScatterToGuardedMaps().apply_pass(sdfg, {})
         return any(name.startswith("_scatter_joint_key") for sd in sdfg.all_sdfgs_recursive() for name in sd.arrays)
 
     assert keyed(declared=False) and not keyed(declared=True)
@@ -267,23 +268,22 @@ def test_a_coo_scatter_without_the_pair_fact_stays_sequential():
 def test_a_pair_fact_with_another_partner_keeps_the_scatter_sequential():
     """The pair fact names its partner: stated of ``(rows, vals)`` it says nothing of ``(rows, cols)``."""
     sdfg = coo_to_dense.to_sdfg(simplify=True)
-    sdfg.add_data_assumption("rows", unique_pairs("vals"))
+    sdfg.add_premise("rows", P.UNIQUE_PAIRS(second="vals"))
     ParallelizeLoops().apply_pass(sdfg, {})
     assert "k" in loop_variables(sdfg)
 
 
 def test_a_pair_fact_must_name_an_existing_partner():
     sdfg = coo_to_dense.to_sdfg(simplify=True)
-    fact = unique_pairs("missing")
     with pytest.raises(symbolic.InconsistentAssumptionsError):
-        sdfg.add_data_assumption("rows", fact)
+        sdfg.add_premise("rows", P.UNIQUE_PAIRS(second="missing"))
 
 
 def test_the_pair_fact_survives_serialization():
     sdfg = coo_to_dense.to_sdfg(simplify=True)
-    sdfg.add_data_assumption("rows", unique_pairs("cols"))
+    sdfg.add_premise("rows", P.UNIQUE_PAIRS(second="cols"))
     loaded = dace.SDFG.from_json(sdfg.to_json())
-    assert list(loaded.data_assumptions("rows")) == [unique_pairs("cols")]
+    assert list(loaded.premises("rows")) == [unique_pairs("cols")]
 
 
 if __name__ == "__main__":

@@ -37,7 +37,7 @@ pytestmark = [pytest.mark.long, pytest.mark.llvm22]
 
 #: Every map of the canonical form, by the containers it writes and its dimension count, measured 2026-12-03. The
 #: five one-dimensional maps over the arrays of a whole phase are the block maps; the rest are the column kernels
-#: over ``nproma`` x ``nlev`` (or one of them), and the fill of ``vcflmax`` the per-block CFL maximum starts from.
+#: over ``nproma`` x ``nlev`` (or one of them).
 #: A change here is a change in what canonicalization does.
 CANONICAL_MAPS = Counter(
     {
@@ -57,11 +57,9 @@ CANONICAL_MAPS = Counter(
         (("p_diag_vn_ie", "z_kin_hor_e", "z_vt_ie"), 2): 1,
         (("p_diag_vt",), 2): 1,
         (("p_diag_w_concorr_c",), 2): 1,
-        (("vcflmax",), 1): 1,
         (("z_ekinh", "z_w_con_c"), 2): 1,
         (("z_v_grad_w",), 1): 1,
         (("z_v_grad_w",), 2): 1,
-        (("z_w_con_c",), 1): 1,
         (("z_w_con_c",), 2): 1,
         (("z_w_con_c_full",), 2): 1,
         (("z_w_concorr_mc",), 2): 1,
@@ -71,6 +69,9 @@ CANONICAL_MAPS = Counter(
         (("zeta",), 2): 1,
     }
 )
+#: The fills canonicalization lifted to library nodes, by what they write: ``vcflmax``, from which the per-block CFL
+#: maximum starts, and one level of ``z_w_con_c``.
+FILLS = Counter({"vcflmax": 1, "z_w_con_c": 1})
 #: The two reductions canonicalization lifted to library nodes: ``levelmask`` (any level masked over the blocks) and
 #: ``max_vcfl_dyn`` (the maximum CFL number over the blocks).
 REDUCTIONS = 2
@@ -189,6 +190,9 @@ def test_canonicalize_maps_every_loop_of_velocity_tendencies():
     assert not loops, loops
     reductions = [node for node, parent in sdfg.all_nodes_recursive() if isinstance(node, library.Reduce)]
     assert len(reductions) == REDUCTIONS
+    fills = [(node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, library.FillLibraryNode)]
+    assert Counter(state.out_edges(node)[0].data.data.lstrip("_") for node, state in fills) == FILLS
+    assert not [node for node, parent in sdfg.all_nodes_recursive() if isinstance(node, library.CopyLibraryNode)]
     assert Counter((writes(state, entry), len(entry.map.params)) for entry, state in all_maps(sdfg)) == CANONICAL_MAPS
 
 

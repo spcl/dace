@@ -1711,12 +1711,10 @@ def row_reduction_then_copy() -> dace.SDFG:
     return sdfg
 
 
-def test_reduce_updates_inside_a_lifted_row_keeps_every_row():
+def test_updates_reduced_inside_a_lifted_row_keep_every_row():
     """The WCR boundary rewrite must re-prove the connector it buffers is the single accumulator element."""
     sdfg = row_reduction_then_copy()
-    reducing = ParallelizeLoops()
-    reducing.reduce_updates = True
-    assert reducing.apply_pass(sdfg, {}) == 3
+    assert ParallelizeLoops().apply_pass(sdfg, {}) == 3
     NormalizeWCR().apply_pass(sdfg, {})
     a = np.arange(12.0, dtype=np.float64).reshape(4, 3).copy()
     out = np.zeros(4)
@@ -1885,7 +1883,7 @@ if __name__ == "__main__":
     test_two_writes_kept_apart_only_by_an_inner_iterator_stay_a_loop()
     test_a_read_sharing_an_index_that_moves_inside_the_iteration_stays_a_loop()
     test_a_bitonic_stage_lifts_under_its_while_condition()
-    test_reduce_updates_inside_a_lifted_row_keeps_every_row()
+    test_updates_reduced_inside_a_lifted_row_keep_every_row()
     test_forgetting_a_nest_drops_the_body_facts_of_the_loop_around_it()
     test_an_extent_only_a_library_node_needs_stays_mapped()
     test_a_symbol_only_the_shape_of_a_view_names_stays_mapped()

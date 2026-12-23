@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The thread-private lowering of a CPU :class:`~dace.libraries.standard.nodes.scatter_reduce.ScatterReduce` body.
 
 The body is a parallel CPU map folding into a scatter target with a WCR. Each thread of one OpenMP team folds into a
@@ -273,7 +274,7 @@ def in_team(label: str, inner: SDFG, entry: nodes.MapEntry, inputs: set[str], ou
             outer.add_symbol(name, inner.symbols[name], predicates=predicates, scale=scale)
     for relation in repo.params.relations:
         if symbolic.relation_names(relation) <= set(outer.symbols):
-            outer.add_symbol_relation(relation)
+            outer.symbol_repo.add_relation(relation, source=repo.params.source(relation))
     for name in sorted(set(inputs) | set(outputs)):
         outer.add_datadesc(name, copy.deepcopy(inner.arrays[name]))
     team_state = outer.add_state(f"{label}_team", is_start_block=True)

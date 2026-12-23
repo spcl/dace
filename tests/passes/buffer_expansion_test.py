@@ -529,17 +529,12 @@ def _ordering_read_sdfg(name: str, carried_acc: bool):
 
 
 def test_parallelize_loops_lifts_a_loop_refused_on_its_scratch_buffer_by_expanding_it():
-    """``ParallelizeLoops.expand_buffers`` expands the buffer a loop is refused on and lifts the loop; without it
-    the loop stays."""
-    from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+    """The loop maps only once the buffer has one copy per iteration, which the lift makes."""
+    from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, loop_parallelizes
 
-    plain, _ = _ordering_read_sdfg("pl_without_expansion", carried_acc=False)
-    ParallelizeLoops().apply_pass(plain, {})
-    assert _num_loops(plain) == 1
-    sdfg, _ = _ordering_read_sdfg("pl_expands_buffers", carried_acc=False)
-    lift = ParallelizeLoops()
-    lift.expand_buffers = True
-    lift.apply_pass(sdfg, {})
+    sdfg, loop = _ordering_read_sdfg("pl_expands_buffers", carried_acc=False)
+    assert not loop_parallelizes(loop)
+    ParallelizeLoops().apply_pass(sdfg, {})
     sdfg.validate()
     assert _num_loops(sdfg) == 0 and [str(d) for d in sdfg.arrays["buf"].shape] == ["N", "M"]
     n, m = 6, 5

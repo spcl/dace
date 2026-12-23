@@ -4,6 +4,7 @@
 
 import copy
 import re
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -42,6 +43,13 @@ def _scan_ops(sdfg):
     """Which ops the lifted Scan nodes carry -- an AFFINE lift and a SUM lift are not the same
     result, and several refusal tests here turn on exactly that difference."""
     return [n.op for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Scan)]
+
+
+def lift_vector_scans(sdfg: dace.SDFG) -> int | None:
+    """``LiftScans`` with every inner loop judged sequential, so a carry loop around one lifts instead of keeping it as
+    a map: the matcher and the rewrite of the nested scan on bodies simple enough to check."""
+    with mock.patch.object(LiftScans, "inner_loop_parallelizable", return_value=False):
+        return LiftScans().apply_pass(sdfg, {})
 
 
 def name_the_destination(sdfg: dace.SDFG) -> int:
@@ -981,10 +989,8 @@ def test_cloudsc_for_1133_shape_nested_inner_loopregion():
     import numpy as np
 
     sdfg = _pfsqrf_2d_nested.to_sdfg(simplify=True)
-    # Nested (vector) scan lift is opt-in (the default keeps the inner map -- see
-    # the ``lift_nested_scan`` Property); this test exercises the lift path.
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LiftScans(lift_nested_scan=True).apply_pass(sdfg, {})
+    res = lift_vector_scans(sdfg)
     sdfg.validate()
     assert res is not None and res >= 1, (
         f"LoopToScan should lift the for_1133 prefix-sum shape; got res={res}, scan libnodes={_num_scan_nodes(sdfg)}."
@@ -1257,7 +1263,7 @@ def test_outer_body_with_extra_content_state_alongside_inner_loop():
 
     sdfg = with_slice_state.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LiftScans(lift_nested_scan=True).apply_pass(sdfg, {})
+    res = lift_vector_scans(sdfg)
     sdfg.validate()
     assert res is not None and res >= 1, (
         f"LoopToScan should lift the for_1133 shape even with extra body states; got "
@@ -1283,7 +1289,7 @@ def test_inner_loop_with_multi_state_body():
 
     sdfg = multi_inner.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LiftScans(lift_nested_scan=True).apply_pass(sdfg, {})
+    res = lift_vector_scans(sdfg)
     sdfg.validate()
     assert res is not None and res >= 1, (
         f"LoopToScan should lift the shape even when the inner body is multi-state; "
@@ -1308,7 +1314,7 @@ def test_carrier_with_extra_constant_axis_besides_inner_var():
 
     sdfg = per_species.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LiftScans(lift_nested_scan=True).apply_pass(sdfg, {})
+    res = lift_vector_scans(sdfg)
     sdfg.validate()
     assert res is not None and res >= 1, (
         f"LoopToScan should lift a 3-D carrier with one constant non-scan axis; got "
@@ -1333,7 +1339,7 @@ def test_carrier_read_through_two_hop_transient_chain():
 
     sdfg = two_hop.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LiftScans(lift_nested_scan=True).apply_pass(sdfg, {})
+    res = lift_vector_scans(sdfg)
     sdfg.validate()
     assert res is not None and res >= 1, (
         f"LoopToScan should walk through a 2-hop transient slice chain; got "
@@ -1455,8 +1461,8 @@ def test_multi_slot_carrier_is_refused_not_miscompiled():
     the level axis, but the multi-slot rewrite chains a per-slot ``_rewrite`` over the
     shared loop and fails to capture each slot's external seed (``zvqx[r, 0, jl]``),
     reading an uninitialised buffer -> lift is numerically WRONG (maxdiff ~0.85 vs
-    oracle). LoopToScan must REFUSE the multi-slot shape (leave sequential) even with
-    ``lift_nested_scan=True``. Guards the silent miscompile: old code lifted (3 Scan
+    oracle). LoopToScan must REFUSE the multi-slot shape (leave sequential) even when
+    no inner map could be kept. Guards the silent miscompile: old code lifted (3 Scan
     libnodes) and diverged; correct = no lift + values equal the oracle."""
     KLEV, KLON = (dace.symbol(s) for s in ["KLEV", "KLON"])
 
@@ -1469,9 +1475,8 @@ def test_multi_slot_carrier_is_refused_not_miscompiled():
                 zvqx[2, jk, jl] = zvqx[2, jk - 1, jl] + delta[jk, jl] * 0.3
 
     sdfg = multi_slot.to_sdfg(simplify=True)
-    # Even with nested-scan lifting enabled, the multi-slot carrier is refused.
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LiftScans(lift_nested_scan=True).apply_pass(sdfg, {})
+    res = lift_vector_scans(sdfg)
     sdfg.validate()
     assert not res, f"multi-slot carrier must be refused (unsound rewrite), got res={res}"
     assert _num_scan_nodes(sdfg) == 0
@@ -2039,7 +2044,7 @@ def nested_scan_parallel_inner(aa: dace.float64[N, N], bb: dace.float64[N, N]):
 
 
 def test_nested_scan_keeps_map_inside_by_default():
-    """Default (``lift_nested_scan=False``): a carry loop wrapping a DOALL inner
+    """A carry loop wrapping a DOALL inner
     loop is NOT lifted -- it stays a sequential loop + (later) parallel map, so
     no ``Scan`` libnode is emitted. Running the un-lifted SDFG still matches."""
     sdfg = nested_scan_parallel_inner.to_sdfg(simplify=True)
@@ -2059,14 +2064,13 @@ def test_nested_scan_keeps_map_inside_by_default():
     assert np.allclose(got, ref)
 
 
-def test_nested_scan_lifts_with_knob():
-    """``lift_nested_scan=True``: the vector scan is still lifted (a ``Scan``
-    libnode with a Map over the inner axis)."""
+def test_nested_scan_lifts_when_no_inner_map_can_be_kept():
+    """The vector scan is lifted (a ``Scan`` libnode with a Map over the inner axis)."""
     sdfg = nested_scan_parallel_inner.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    res = LiftScans(lift_nested_scan=True).apply_pass(sdfg, {})
-    assert res, "lift_nested_scan=True should lift the vector scan"
-    assert _num_scan_nodes(sdfg) >= 1, "a Scan libnode is emitted when the knob opts in"
+    res = lift_vector_scans(sdfg)
+    assert res, "a carry loop with no map to keep should lift to the vector scan"
+    assert _num_scan_nodes(sdfg) >= 1, "no Scan libnode was emitted"
 
 
 N_SS = dace.symbol("N_SS")
@@ -2665,7 +2669,7 @@ def backward_nested_scan(a: dace.float64[K, N], b: dace.float64[K, N]):
 def test_a_backward_nested_scan_is_not_vector_lifted():
     sdfg = backward_nested_scan.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
-    assert not LiftScans(lift_nested_scan=True).apply_pass(sdfg, {})
+    assert not lift_vector_scans(sdfg)
 
 
 if __name__ == "__main__":
@@ -2819,13 +2823,13 @@ def test_scan_lift_inside_nested_sdfg_uses_the_nested_sdfgs_arrays():
     # Same nesting through the full pipeline, twice: the vectorizer runs a canonicalize at its own
     # entry, so any caller that already canonicalized canonicalizes twice. This used to raise.
     sdfg = _nest_carry_loop_in_a_wrapper(carry.to_sdfg(simplify=True), "canonicalize_nested_carry")
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     assert not _misowned_memlet_data(sdfg), f"memlets name data their own SDFG lacks: {_misowned_memlet_data(sdfg)}"
     out = np.zeros(n + 1)
     sdfg(out=out, delta=delta, N=n)
     assert np.allclose(out, expected), "first canonicalize diverged from the sequential oracle"
 
-    canonicalize(sdfg, semantic_lifting=False, target="cpu")
+    canonicalize(sdfg)
     sdfg.validate()
     assert not _misowned_memlet_data(sdfg), f"memlets name data their own SDFG lacks: {_misowned_memlet_data(sdfg)}"
 

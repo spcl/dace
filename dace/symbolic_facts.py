@@ -60,7 +60,7 @@ class Relation(NamedTuple):
         )
 
 
-class PremiseKind(enum.Enum):
+class FactKind(enum.Enum):
     """The form of a fact about the entries of a container ``A``."""
 
     #: Every entry lies in ``[lo, hi]``; a side that is None is open, and ``strict`` makes ``lo`` exclusive. ``lo = 0``
@@ -115,24 +115,39 @@ class DistinctGroup(enum.Enum):
     #: the pairs ``(A[x], segments[x])`` are distinct (a COO list after ``sum_duplicates``, a mesh edge list): a store
     #: into ``C[A[x], B[x]]`` meets no other iteration's.
     COLOR = enum.auto()
+    #: The entries at the positions ``lo <= x <= hi`` (what a parallel map that covers part of the container declares).
+    SPAN = enum.auto()
 
 
 #: The fields a premise of each kind, or of each distinct group, cannot do without; the others default to the whole
 #: container or are unused.
-REQUIRED_FIELDS: dict[PremiseKind | DistinctGroup, tuple[str, ...]] = {
+REQUIRED_FIELDS: dict[FactKind | DistinctGroup, tuple[str, ...]] = {
     DistinctGroup.SEGMENT: ("segments",),
     DistinctGroup.COLOR: ("segments",),
-    PremiseKind.LEVEL_SCHEDULE: ("segments",),
-    PremiseKind.HERMITIAN: ("partners", "grid"),
+    DistinctGroup.SPAN: ("lo", "hi"),
+    FactKind.LEVEL_SCHEDULE: ("segments",),
+    FactKind.HERMITIAN: ("partners", "grid"),
 }
 
 
 class PremiseSource(enum.Enum):
     """Who establishes a premise; ordered from strongest to weakest."""
 
+    #: The caller.
     DECLARED = 1
-    INFERRED = 2
-    CHECKED = 3
+    #: The descriptor's dtype: no rewrite of the program can break it.
+    DTYPE = 2
+    #: The program alone, as long as the accesses it is proven from stay.
+    INFERRED = 3
+    #: The program together with a declared premise.
+    DERIVED = 4
+    #: A run-time check, in the branch it guards.
+    CHECKED = 5
+
+    @property
+    def by_program(self) -> bool:
+        """Whether the program establishes the premise at every point its proof covers, not only on entry."""
+        return self in (PremiseSource.DTYPE, PremiseSource.INFERRED, PremiseSource.DERIVED)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -141,7 +156,7 @@ class Premise:
     and ``partners`` name containers. An ``ORDER`` premise without ``width`` has width 0, a ``DISTINCT`` premise
     without ``group`` the group ``ALL``."""
 
-    kind: PremiseKind
+    kind: FactKind
     lo: sympy.Expr | None = None
     hi: sympy.Expr | None = None
     sentinel: int | None = None
@@ -154,12 +169,13 @@ class Premise:
     #: The symbol ``width`` names for the segment's own index: ``A[x] + width(x) <= A[y]``; ``None`` for a fixed width.
     element: str | None = None
     source: PremiseSource = dataclasses.field(default=PremiseSource.DECLARED, compare=False)
+    #: How it was established, for display only.
     origin: str = dataclasses.field(default="", compare=False)
 
     def __post_init__(self) -> None:
-        if self.kind is PremiseKind.ORDER and self.width is None:
+        if self.kind is FactKind.ORDER and self.width is None:
             object.__setattr__(self, "width", sympy.Integer(0))
-        if self.kind is PremiseKind.DISTINCT and self.group is None:
+        if self.kind is FactKind.DISTINCT and self.group is None:
             object.__setattr__(self, "group", DistinctGroup.ALL)
 
     def replaced(self, mapping, renames: dict[str, str] | None = None) -> "Premise":
@@ -196,7 +212,7 @@ class Premise:
             "partners": self.partners,
             "grid": self.grid,
         }
-        form = self.group if self.kind is PremiseKind.DISTINCT else self.kind
+        form = self.group if self.kind is FactKind.DISTINCT else self.kind
         return [name for name in REQUIRED_FIELDS.get(form, ()) if values[name] is None]
 
     def containers(self) -> list[str]:
@@ -205,36 +221,36 @@ class Premise:
 
     def is_distinct(self, group: DistinctGroup) -> bool:
         """Whether this is a ``DISTINCT`` premise of ``group``."""
-        return self.kind is PremiseKind.DISTINCT and self.group is group
+        return self.kind is FactKind.DISTINCT and self.group is group
 
     def is_nonnegative(self) -> bool:
         """Whether this says every entry is ``>= 0``: a ``BOUND`` from a nonnegative number."""
-        return self.kind is PremiseKind.BOUND and self.lo is not None and self.lo.is_number and self.lo >= 0
+        return self.kind is FactKind.BOUND and self.lo is not None and self.lo.is_number and self.lo >= 0
 
     def any_rank(self) -> bool:
         """Whether the fact is stated for a container of any rank, not only a one-dimensional one."""
-        if self.kind is PremiseKind.DISTINCT:
+        if self.kind is FactKind.DISTINCT:
             return self.group in (DistinctGroup.ROW, DistinctGroup.COLUMN)
         return self.kind in (
-            PremiseKind.BOUND,
-            PremiseKind.SYMMETRIC_ADJACENCY,
-            PremiseKind.HERMITIAN,
-            PremiseKind.ZERO_TAIL,
+            FactKind.BOUND,
+            FactKind.SYMMETRIC_ADJACENCY,
+            FactKind.HERMITIAN,
+            FactKind.ZERO_TAIL,
         )
 
     def text(self, array: str) -> str:
-        if self.kind is PremiseKind.BOUND:
+        if self.kind is FactKind.BOUND:
             if self.lo == 0 and self.hi is None:
                 return f"{array} positive" if self.strict else f"{array} nonnegative"
             opening = "(" if self.strict or self.lo is None else "["
             closing = ")" if self.hi is None else "]"
             return f"{array} in {opening}{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}{closing}"
-        if self.kind is PremiseKind.ORDER:
+        if self.kind is FactKind.ORDER:
             if self.width == 0:
                 return f"{array} nondecreasing on [{self.lo}, {self.hi}]"
             at = "" if self.element is None else f" (segment {self.element})"
             return f"{array} starts ascending disjoint segments of width {self.width}{at} on [{self.lo}, {self.hi}]"
-        if self.kind is PremiseKind.DISTINCT:
+        if self.kind is FactKind.DISTINCT:
             if self.group is DistinctGroup.ROW:
                 return f"{array} injective within each row"
             if self.group is DistinctGroup.COLUMN:
@@ -243,31 +259,33 @@ class Premise:
                 return f"{array} injective within each segment of {self.segments}"
             if self.group is DistinctGroup.COLOR:
                 return f"{array} injective within each color of {self.segments}"
+            if self.group is DistinctGroup.SPAN:
+                return f"{array} injective on [{self.lo}, {self.hi}]"
             values = f" with values in [{self.lo}, {self.hi}]" if self.lo is not None else ""
             off = f" apart from {self.sentinel}" if self.sentinel is not None else ""
             return f"{array} injective{off}{values}"
-        if self.kind is PremiseKind.LEVEL_SCHEDULE:
+        if self.kind is FactKind.LEVEL_SCHEDULE:
             return f"{array} level-scheduled with {self.segments}"
-        if self.kind is PremiseKind.SYMMETRIC_ADJACENCY:
+        if self.kind is FactKind.SYMMETRIC_ADJACENCY:
             blocks = f" with blocks {self.segments}" if self.segments is not None else ""
             return f"{array} a symmetric adjacency{blocks}"
-        if self.kind is PremiseKind.HERMITIAN and self.partners is not None:
+        if self.kind is FactKind.HERMITIAN and self.partners is not None:
             plus, minus = self.partners
             return f"{array} conjugate-symmetric through {plus} (G) and {minus} (-G) on the grid {self.grid}"
-        if self.kind is PremiseKind.SYMMETRIC_LAST_TWO_AXES:
+        if self.kind is FactKind.SYMMETRIC_LAST_TWO_AXES:
             return f"{array} symmetric in its last two axes"
         return f"{array} zero from its first zero on, on [{self.lo}, {self.hi}] of its last axis"
 
 
 def permutation(lo: sympy.Expr, hi: sympy.Expr) -> Premise:
     """``permutation(lo..hi)``: every value in ``[lo, hi]`` once (over an array of extent ``hi - lo + 1``)."""
-    return Premise(PremiseKind.DISTINCT, sympy.sympify(lo), sympy.sympify(hi))
+    return Premise(FactKind.DISTINCT, sympy.sympify(lo), sympy.sympify(hi))
 
 
 def disjoint_segments(lo: sympy.Expr, hi: sympy.Expr, width: sympy.Expr, element: str | None = None) -> Premise:
     """``A[x] + width <= A[y]`` for ``lo <= x < y <= hi``: the segments ``[A[x], A[x] + width)`` ascend disjoint. A
     width that names ``element`` is the width of segment ``x`` at ``element = x``."""
-    return Premise(PremiseKind.ORDER, sympy.sympify(lo), sympy.sympify(hi), width=sympy.sympify(width), element=element)
+    return Premise(FactKind.ORDER, sympy.sympify(lo), sympy.sympify(hi), width=sympy.sympify(width), element=element)
 
 
 class Truth(enum.Enum):
@@ -312,6 +330,21 @@ def comparison_relation(condition: sympy.Basic) -> Relation | None:
         kind = RelationKind.EQ if isinstance(condition, sympy.Equality) else RelationKind.NE
         return Relation(kind, condition.lhs, condition.rhs)
     return None
+
+
+def as_relation(fact: Relation | sympy.Basic | str) -> Relation:
+    """The relation a fact states: a ``Relation``, a comparison such as ``A > B``, or its text (``"A == B"``).
+
+    :raise ValueError: If the fact is no comparison, or one whose truth no symbol decides. ``A == B`` in Python compares
+                       the two objects, so an equality is written as text or as ``sympy.Eq(A, B)``.
+    """
+    if isinstance(fact, Relation):
+        return fact
+    condition = symbolic.pystr_to_symbolic(fact) if isinstance(fact, str) else fact
+    relation = comparison_relation(condition)
+    if relation is None:
+        raise ValueError(f'"{fact}" is not a comparison of symbolic expressions, such as A > B, A > 2 or "A == B"')
+    return relation
 
 
 @functools.lru_cache(maxsize=1 << 16, typed=True)

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ``privatize_reduction_accumulator``.
 
 The helper converts WCR-on-array-element reductions (e.g. ``dot[0] WCR-+= val``
@@ -212,9 +213,7 @@ def test_targeted_helper_rewrites_single_wcr_edge():
     """The targeted helper ``privatize_reduction_accumulator(state, map_exit,
     wcr_edge)`` rewrites the one edge it is handed, with no SDFG-wide scan.
 
-    Callers that already know which WCR edge they want to privatize (e.g.,
-    ``LoopToReduce`` after emitting a Map+WCR in ``prefer='wcr-scalar'``
-    mode) should not have to run a whole-SDFG pass to apply the rewrite to
+    Callers that already know which WCR edge they want to privatize should not have to run a whole-SDFG pass to apply the rewrite to
     one specific edge.
     """
     from dace.transformation.passes.canonicalize.privatize_reduction_accumulator import (

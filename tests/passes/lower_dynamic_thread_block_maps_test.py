@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the lowering of dynamic thread-block maps into thread-block maps that drive a work queue."""
 
 import pytest
@@ -77,6 +78,16 @@ def test_the_queue_follows_the_warp_size(backend: str, warp_size: int, state: in
     assert f"__shared__ __align__(128) int __dace_dynmap_state[{state}];" in code
     # A warp barrier publishes the lists of the warps on CUDA
     assert ("__syncwarp();" in code) == (backend == "cuda")
+
+
+@pytest.mark.parametrize("fine_grained", [False, True])
+def test_a_block_barrier_follows_the_last_round(fine_grained: bool):
+    """Code after the map reads what other threads wrote for its iterations, whether or not the warps list items."""
+    sdfg = spmv_sdfg(f"lower_dynamic_trailing_barrier_{'fine' if fine_grained else 'coarse'}")
+    with dace.config.set_temporary("compiler", "cuda", "dynamic_map_fine_grained", value=fine_grained):
+        assert LowerDynamicThreadBlockMaps().apply_pass(sdfg, {}) == 1
+    syncs = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Sync) and n.label == "thread_rounds_sync"]
+    assert [s.scope for s in syncs] == [SyncScope.BLOCK]
 
 
 def test_the_dynamic_maps_of_a_kernel_share_one_queue_state():
@@ -172,5 +183,7 @@ if __name__ == "__main__":
     test_the_kernel_gets_a_thread_block_map_and_the_dynamic_map_a_queue()
     test_the_queue_follows_the_warp_size("cuda", 32, 8192)
     test_the_queue_follows_the_warp_size("hip", 64, 4)
+    test_a_block_barrier_follows_the_last_round(False)
+    test_a_block_barrier_follows_the_last_round(True)
     test_the_dynamic_maps_of_a_kernel_share_one_queue_state()
     test_what_is_ordered_after_a_dynamic_map_still_runs_after_it()

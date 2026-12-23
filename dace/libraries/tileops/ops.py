@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The elementwise ops of the tile library, each described once.
 
 An op is rendered three ways: as a per-lane C++ expression by the ``pure`` expansions, as a Python expression over whole
@@ -140,7 +141,6 @@ CAST_OPS = {dtype_name.split("::")[-1]: dtype_name for dtype_name in dace.dtypes
 REDUCE_OPS = ("+", "*", "min", "max")
 
 #: The op codes of the ops that have one.
-UNARY_ISA_CODES = {op: spec.isa_code for op, spec in UNARY_OPS.items() if spec.isa_code is not None}
 
 
 #: Each typeclass by the name a program spells it with (``dace.int32``, ``dace.bool``).

@@ -16,6 +16,7 @@ from dace.libraries.blas.blas_helpers import folds_by_beta
 from dace.libraries.blas.nodes.gemm import _cast_to_dtype_str, _is_complex
 from dace.libraries.blas.nodes.matmul import _get_matmul_operands, _matrix_operand
 from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.helper import free_parameters
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.symbol_repo import declare_parent_symbols
@@ -155,47 +156,49 @@ class ExpandGemvPure(ExpandTransformation):
             access_tmp = state.add_read(tmp)
             output_nodes = {mul_out: access_tmp}
 
+        row, col, i, *out = free_parameters(
+            ["__i0", "__i1", "__i", *(f"_o{d}" for d in range(len(shape_y)))], [*sdfg.arrays.values(), node]
+        )
+
         # Initialization map
         init_state.add_mapped_tasklet(
             "gemv_init",
-            {"_o%d" % i: f"0:{symbolic.symstr(d)}" for i, d in enumerate(shape_y)},
+            {o: f"0:{symbolic.symstr(d)}" for o, d in zip(out, shape_y)},
             {},
             "out = 0",
-            {"out": dace.Memlet("{}[{}]".format(mul_out, ",".join(["_o%d" % i for i in range(len(shape_y))])))},
+            {"out": dace.Memlet(f"{mul_out}[{','.join(out)}]")},
             external_edges=True,
         )
 
         # Multiplication map
         state.add_mapped_tasklet(
             "_GEMV_",
-            {"__i%d" % i: f"0:{s}" for i, s in enumerate([N, M])},
+            {row: f"0:{N}", col: f"0:{M}"},
             {
-                "__A": dace.Memlet("_A[{}]".format("__i1, __i0" if node.transA else "__i0, __i1")),
-                "__x": dace.Memlet("_x[__i1]"),
+                "__A": dace.Memlet(f"_A[{col}, {row}]" if node.transA else f"_A[{row}, {col}]"),
+                "__x": dace.Memlet(f"_x[{col}]"),
                 **alpha_inputs,
             },
             mul_program,
-            {"__out": dace.Memlet(f"{mul_out}[__i0]", wcr="lambda x, y: x + y")},
+            {"__out": dace.Memlet(f"{mul_out}[{row}]", wcr="lambda x, y: x + y")},
             external_edges=True,
             output_nodes=output_nodes,
         )
 
         add_program = f"__y_out = ({beta} * __y_in) + __tmp"
 
-        memlet_idx = "__i"
-
         # addition map
         if not zero:
             state.add_mapped_tasklet(
                 "_Add_",
-                {"__i": f"0:{N}"},
+                {i: f"0:{N}"},
                 {
-                    "__y_in": dace.Memlet(f"_y[{memlet_idx}]"),
-                    "__tmp": dace.Memlet(f"{mul_out}[__i]"),
+                    "__y_in": dace.Memlet(f"_y[{i}]"),
+                    "__tmp": dace.Memlet(f"{mul_out}[{i}]"),
                     **beta_inputs,
                 },
                 add_program,
-                {"__y_out": dace.Memlet("_y[__i]")},
+                {"__y_out": dace.Memlet(f"_y[{i}]")},
                 external_edges=True,
                 input_nodes={mul_out: access_tmp},
             )
@@ -391,12 +394,15 @@ class ExpandGemvOpenBLAS(ExpandTransformation):
         # ``_y``: at ``j == 0`` cholesky's freshly allocated output came back as garbage.
         y_len, contracted = (n, m) if trans == "CblasTrans" else (m, n)
         if zero_extent_may_occur(contracted):
+            (i,) = free_parameters(
+                ["__i"], [outer_array_a, outer_array_x, outer_array_y, edge_y.data.subset, edge_a.data.subset, node]
+            )
             stride_y = sym2cpp(strides_y[0])
             # beta == 0: BLAS never reads y, and 0 * (uninitialized NaN) stays NaN
-            y_value = "0" if overwrites else f"__beta * __y[__i * ({stride_y})]"
+            y_value = "0" if overwrites else f"__beta * __y[{i} * ({stride_y})]"
             call = (
                 f"if (({sym2cpp(contracted)}) <= 0) {{\n"
-                f"    for (long long __i = 0; __i < ({sym2cpp(y_len)}); ++__i) __y[__i * ({stride_y})] = {y_value};\n"
+                f"    for (long long {i} = 0; {i} < ({sym2cpp(y_len)}); ++{i}) __y[{i} * ({stride_y})] = {y_value};\n"
                 f"}} else {{\n    {call}\n}}"
             )
         return blas_helpers.in_place_call(node, state, sdfg, "_y", "_y", scalars + call, overwrites=overwrites)

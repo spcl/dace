@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """GPU tile-vectorizer applicability rule: only tile an innermost map running
 inside a GPU kernel.
 
@@ -20,10 +21,17 @@ os.environ.setdefault("OMPI_MCA_pml", "ob1")
 os.environ.setdefault("OMPI_MCA_btl", "self,vader")
 os.environ.setdefault("UCX_VFS_ENABLE", "n")
 
+import numpy as np
+
 import dace
 from dace.dtypes import ScheduleType
+from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.mark_tile_dims import MarkTileDims
 from dace.transformation.passes.vectorization.utils.map_predicates import is_gpu_resident_map, is_innermost_map
+from dace.transformation.passes.vectorization.vectorize_multi_dim import (
+    EMITTABLE_TILE_NODE_TYPES,
+    VectorizeCPUMultiDim,
+)
 
 
 def _single_map_sdfg(sched):
@@ -108,6 +116,24 @@ def test_mark_tile_dims_tiles_gpu_resident_maps():
     assert specs2 is not None and ie in specs2  # inner sequential map, tiled (device-resident)
 
 
+# Reproducer: no map was marked, the pipeline dropped the empty result, and the stride pass then selected the map itself
+def test_an_even_run_leaves_the_only_map_alone_when_it_is_shorter_than_a_tile():
+    """The only map stays scalar when the marking pass leaves it out, as it does beside a map that is tiled."""
+    sdfg, state, entry = _single_map_sdfg(ScheduleType.Sequential)
+    for desc in sdfg.arrays.values():
+        desc.dtype = dace.float64
+    (tasklet,) = [node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet)]
+    tasklet.code.as_string = "out = inp + inp"
+    entry.map.range = dace.subsets.Range([(0, 2, 1)])
+    VectorizeCPUMultiDim(VectorizeConfig(widths=(8,), assume_even=True)).apply_pass(sdfg, {})
+    found = [node for node, parent in sdfg.all_nodes_recursive()]
+    assert [str(step) for n in found if isinstance(n, dace.nodes.MapEntry) for begin, end, step in n.map.range] == ["1"]
+    assert not any(isinstance(node, EMITTABLE_TILE_NODE_TYPES) for node in found)
+    target = np.zeros(8)
+    sdfg(A=np.arange(8.0), B=target)
+    assert target.tolist() == [0, 2, 4, 0, 0, 0, 0, 0]
+
+
 if __name__ == "__main__":
     test_gpu_device_map_is_resident()
     test_host_map_is_not_resident()
@@ -115,4 +141,5 @@ if __name__ == "__main__":
     test_sequential_inner_without_gpu_parent_is_not_resident()
     test_mark_tile_dims_skips_host_map_under_gpu_gate()
     test_mark_tile_dims_tiles_gpu_resident_maps()
+    test_an_even_run_leaves_the_only_map_alone_when_it_is_shorter_than_a_tile()
     print("ok")
