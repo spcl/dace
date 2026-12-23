@@ -32,10 +32,10 @@ from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
 from dace.transformation.passes.canonicalize.split_local_transients import KEEP_LIFETIMES, rename_in_state
 from dace.transformation.passes.unique_loop_iterators import (
-    LOOP_ITERATOR_PREFIX,
-    first_free_id,
+    fresh_loop_name,
     rename_iterator,
     symbol_readers,
+    tree_bound_names,
 )
 
 #: The class line of a parallel arm: the guard is the evidence the iterations are independent. ``{frequency}`` says how
@@ -454,7 +454,7 @@ def evaluate_before(host: ControlFlowBlock, name: str, condition: str) -> str:
 
 
 def give_clone_its_own_iterators(owner_sdfg: SDFG, conditional: ConditionalBlock, clone: LoopRegion) -> None:
-    """Rename the iterators of ``clone`` (a fallback branch of ``conditional``) to fresh ``_loop_it_<N>`` names.
+    """Rename the iterators of ``clone`` (a fallback branch of ``conditional``) to fresh readable suffixed names.
 
     The two branches of a specialization bind the same iterator, so the parallel branch's iterator looks read
     after its loop (in the fallback) and ``LoopToMap`` refuses it. An iterator something after ``conditional``
@@ -463,13 +463,12 @@ def give_clone_its_own_iterators(owner_sdfg: SDFG, conditional: ConditionalBlock
     loops = [r for r in clone.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable]
     inside = set(conditional.all_control_flow_blocks(recursive=True))
     readers = symbol_readers(owner_sdfg, {loop.loop_variable for loop in loops})
-    next_id = first_free_id(owner_sdfg)
+    taken = tree_bound_names(owner_sdfg)
     for loop in reversed(loops):  # innermost first: a rename covers the loop's whole subtree
         old = loop.loop_variable
         if readers.get(old, set()) - inside:
             continue
-        rename_iterator(loop, old, f"{LOOP_ITERATOR_PREFIX}{next_id}")
-        next_id += 1
+        rename_iterator(loop, old, fresh_loop_name(old, taken))
 
 
 def specialize_loop_under_relations(
