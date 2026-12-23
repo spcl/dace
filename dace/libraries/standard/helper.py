@@ -1,9 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared helpers for the standard library node expansions."""
 
 import functools
 import operator
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 
 import dace
 from dace import dtypes, library
@@ -12,6 +13,7 @@ from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
 from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.transformation import ExpandTransformation
+from dace.utils import find_new_name
 
 # Both legacy and experimental codegens consume this exact name for stream wiring.
 CURRENT_STREAM_NAME = "__dace_current_stream"
@@ -191,15 +193,28 @@ def collapse_to_elements(
     return (shape, strides) if shape else ([1], [1])
 
 
+def free_parameters(
+    names: Iterable[str], used: Iterable[dace.data.Data | dace.subsets.Subset | nodes.LibraryNode]
+) -> list[str]:
+    """``names`` as the map parameters of an expansion, each changed if a descriptor, a subset or a property of the node
+    in ``used`` names it. Those are read outside of the expansion's map, and a map around the node may define a
+    parameter of the same name: ``dst[__i0:__i0 + 8]`` in a map over ``__i0``."""
+    taken = {str(symbol) for scope in used for symbol in scope.free_symbols}
+    return [find_new_name(name, taken) for name in names]
+
+
 def element_map(
-    params: list[str], subset: dace.subsets.Range, lengths: list[dace.symbolic.SymExpr]
+    subset: dace.subsets.Range,
+    lengths: list[dace.symbolic.SymExpr],
+    used: Iterable[dace.data.Data | dace.subsets.Subset],
 ) -> tuple[dict[str, tuple], dace.subsets.Range]:
     """The ranges and the index of an element-wise expansion's map over ``subset`` collapsed by
-    :func:`collapse_to_elements` to ``lengths``, one parameter of ``params`` per collapsed dimension. A unit-step
-    dimension ranges over the subset's own bounds and indexes the 0-based connector at ``param - begin``: inlined,
-    the map then runs where the maps around it over the same elements run, and fuses with them. A strided or tiled
+    :func:`collapse_to_elements` to ``lengths``, one parameter per collapsed dimension. A unit-step dimension ranges
+    over the subset's own bounds and indexes the 0-based connector at ``param - begin``: inlined, the map then runs
+    where the maps around it over the same elements run, and fuses with them. A strided or tiled
     dimension counts from zero.
 
+    :param used: The descriptors and subsets of both sides, whose symbols no parameter may capture.
     :returns: ``(ranges, index)``: ``param -> (begin, end, 1)`` and the connector's element index.
     """
     origins = []
@@ -209,6 +224,7 @@ def element_map(
         if tile != 1:
             origins.append(0)
     origins = origins or [0]
+    params = free_parameters([f"__i{d}" for d in range(len(origins))], used)
     ranges = {p: (b, b + n - 1, 1) for p, b, n in zip(params, origins, lengths, strict=True)}
     index = dace.subsets.Range([(dace.symbolic.symbol(p) - b,) * 2 + (1,) for p, b in zip(params, origins)])
     return ranges, index
@@ -495,14 +511,17 @@ def broadcast_map_expansion(
     """
     out_conn, out_memlet = output
     result = out_memlet.subset.size()
-    params = [f"__i{d}" for d in range(len(result))]
     sdfg = dace.SDFG(f"{label}_sdfg")
+    memlets = [out_memlet, *(operand[0] for operand in inputs.values())]
+    names = [f"__i{d}" for d in range(len(result))]
+    params = free_parameters(names, [s for m in memlets for s in (parent_sdfg.arrays[m.data], m.subset)])
+    renamed = dict(zip(names, params))
 
     def operand(conn: str, memlet: dace.Memlet, indices: list[str]) -> dace.Memlet:
         desc = parent_sdfg.arrays[memlet.data]
         strides = [stride * step for stride, (_, _, step) in zip(desc.strides, memlet.subset)]
         sdfg.add_array(conn, memlet.subset.size(), desc.dtype, desc.storage, strides=strides)
-        return dace.Memlet(f"{conn}[{', '.join(indices)}]")
+        return dace.Memlet(f"{conn}[{', '.join(renamed.get(index, index) for index in indices)}]")
 
     tasklet_inputs = {
         f"{conn}_v": operand(conn, memlet, broadcast_indices(memlet.subset.size(), result, axis))
@@ -528,18 +547,25 @@ def fortran_axis(node: nodes.LibraryNode, dim: int | None, rank: int) -> int | N
     return dim - 1
 
 
-def reduced_coordinates(shape: Sequence, axis: int | None) -> tuple[dict[str, str | dace.subsets.Subset], str]:
+def reduced_coordinates(
+    shape: Sequence, axis: int | None, params: Sequence[str]
+) -> tuple[dict[str, str | dace.subsets.Subset], str]:
     """Map ranges over the result of reducing ``shape`` along ``axis`` (every axis for ``None``) and the result's
-    subscript, both in the ``__i<d>`` iterators of a map over ``shape``; a whole-array result is one element."""
+    subscript, both in the iterators ``params`` of a map over ``shape``; a whole-array result is one element."""
     kept = [d for d in range(len(shape)) if axis is not None and d != axis]
     if not kept:
         return {"__i": "0:1"}, "0"
-    return map_ranges(shape, kept), ", ".join(f"__i{d}" for d in kept)
+    return {params[d]: f"0:{shape[d]}" for d in kept}, ", ".join(params[d] for d in kept)
 
 
-def map_ranges(shape: Sequence, dims: Sequence[int] | None = None) -> dict[str, str | dace.subsets.Subset]:
-    """``__i<d>`` iterating over each of ``dims`` (every dimension for ``None``) of ``shape``."""
-    return {f"__i{d}": f"0:{shape[d]}" for d in (range(len(shape)) if dims is None else dims)}
+def map_ranges(shape: Sequence, params: Sequence[str]) -> dict[str, str | dace.subsets.Subset]:
+    """Each of ``params`` iterating over its dimension of ``shape``."""
+    return {param: f"0:{size}" for param, size in zip(params, shape, strict=True)}
+
+
+def element_parameters(sdfg: dace.SDFG, shape: Sequence) -> list[str]:
+    """The parameters ``__i<d>`` of the maps over ``shape`` in the expansion ``sdfg`` (:func:`free_parameters`)."""
+    return free_parameters([f"__i{d}" for d in range(len(shape))], sdfg.arrays.values())
 
 
 def connector_array(
