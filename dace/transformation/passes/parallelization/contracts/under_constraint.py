@@ -47,6 +47,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, SDFG
 from dace.subsets import as_range
 from dace.symbolic import as_expr
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.violation_count import count_violations
 from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
@@ -57,10 +58,7 @@ if TYPE_CHECKING:
 
 def zero_stride_symbol(condition: str) -> str | None:
     """Symbol name when ``condition`` is ``sym != 0``, else ``None``."""
-    try:
-        expr = symbolic.pystr_to_symbolic(condition)
-    except Exception:  # pylint: disable=broad-exception-caught
-        return None
+    expr = parse_or_none.parse_or_none(condition)
     if not isinstance(expr, sympy.Ne):
         return None
     lhs, rhs = expr.args

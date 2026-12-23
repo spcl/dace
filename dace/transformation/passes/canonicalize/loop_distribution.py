@@ -16,7 +16,6 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, InterstateEdge, Memlet, data, dtypes, properties, subsets, symbolic
 from dace import graphlib as nx
-from dace.config import Config
 from dace.libraries.standard.nodes import scan
 from dace.optionals import required
 from dace.sdfg import nodes
@@ -142,14 +141,8 @@ def loop_header(loop: LoopRegion) -> LoopHeader:
 
 def trivial_loop_accepts(xform: TrivialLoopElimination, region: ControlFlowRegion, loop: LoopRegion) -> bool:
     """One ``can_be_applied`` probe, refusing on an exception exactly as the pattern matcher does."""
-    try:
-        xform.setup_match(region.sdfg, -1, -1, {TrivialLoopElimination.loop: loop}, 0, override=True)
-        return bool(xform.can_be_applied(region, 0, region.sdfg, permissive=False))
-    except Exception as err:
-        if Config.get_bool("optimizer", "match_exception"):
-            raise
-        print(f"WARNING: TrivialLoopElimination::can_be_applied triggered a {type(err).__name__} exception: {err}")
-        return False
+    xform.setup_match(region.sdfg, -1, -1, {TrivialLoopElimination.loop: loop}, 0, override=True)
+    return bool(xform.can_be_applied(region, 0, region.sdfg, permissive=False))
 
 
 def first_trivial_loop(
@@ -937,18 +930,12 @@ def rmw_analyzable(body: Body) -> bool:
 
 def affine_point_in(subset: subsets.Subset, loop_var: str) -> bool:
     # Each loop-var dimension must be one point with a provably nonzero, non-fractional affine slope.
-    try:
-        point = subset_point(subset)
-    except Exception:
-        return False
+    point = subset_point(subset)
     if point is None:
         return False
     for expr in point:
         if not isinstance(expr, sympy.Basic):
-            try:
-                expr = symbolic.pystr_to_symbolic(str(expr))
-            except Exception:
-                return False
+            expr = symbolic.pystr_to_symbolic(str(expr))
         if loop_var not in (symbol.name for symbol in expr.free_symbols):
             continue
         parts = symbolic.affine_coefficients(expr, loop_var)

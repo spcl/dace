@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import collections
 import warnings
 from collections.abc import Callable, Iterator
@@ -8,7 +9,6 @@ import sympy
 from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, properties, symbolic, transformation
-from dace.config import Config
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import forget_all_facts, memoize_facts
 from dace.sdfg.state import ControlFlowRegion
@@ -501,16 +501,7 @@ class FuseMaps(ppl.Pass):
                     # `setup_match` resets it, so the cached analysis is installed after the call.
                     xform._pipeline_results = pipeline_results
                     xform.permissive = False
-                    try:
-                        matched = xform.can_be_applied(state, expr_index, owner, permissive=False)
-                    except Exception as exception:
-                        if Config.get_bool("optimizer", "match_exception"):
-                            raise
-                        print(
-                            f"WARNING: {name}::can_be_applied triggered a "
-                            f"{type(exception).__name__} exception: {exception}"
-                        )
-                        continue
+                    matched = xform.can_be_applied(state, expr_index, owner, permissive=False)
                     if not matched:
                         continue
                     with memoize_facts(state, active=False):

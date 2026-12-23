@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Common-subexpression elimination for duplicate interstate-edge symbols."""
 
 from dataclasses import dataclass
@@ -9,9 +10,9 @@ from ordered_set import OrderedSet
 from dace import SDFG, properties
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.symbolic import pystr_to_symbolic
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes import parse_or_none
 
 
 @dataclass(unsafe_hash=True)
@@ -46,10 +47,8 @@ class SymbolDedup(ppl.Pass):
     def _normalize_rhs(self, rhs: object) -> str:
         """Normalize an assignment RHS so equal-but-differently-formatted expressions compare equal; fall back to the raw text if it will not parse."""
         text = str(rhs)
-        try:
-            return str(pystr_to_symbolic(text))
-        except Exception:
-            return text.strip()
+        parsed = parse_or_none.parse_or_none(text)
+        return text.strip() if parsed is None else str(parsed)
 
     def _protected_symbols(self, sdfg: SDFG) -> OrderedSet[str]:
         """Symbols that must never be dropped: externally-required free symbols and

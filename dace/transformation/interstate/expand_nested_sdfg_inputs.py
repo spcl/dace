@@ -597,10 +597,7 @@ def _replace_desc_and_uncollapse_dims(
     def _rewrite_codeblock(cb):
         if cb is None:
             return cb
-        try:
-            sym = symbolic.pystr_to_symbolic(cb.as_string)
-        except Exception:
-            return cb
+        sym = symbolic.pystr_to_symbolic(cb.as_string)
         return CodeBlock(symbolic.symstr(_rewrite_connector_refs(sym)))
 
     for edge in inner_sdfg.all_interstate_edges():

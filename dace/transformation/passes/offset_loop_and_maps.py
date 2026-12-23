@@ -393,11 +393,7 @@ class OffsetLoopsAndMaps(ppl.Pass):
                 and n.init_statement.language == dace.dtypes.Language.Python
             ):
                 old_init = n.init_statement.as_string
-                try:
-                    expr_str = self._split_expr_str_opt_rhs(n.init_statement.as_string, " = ")
-                except Exception as e:
-                    print(str(e))
-                    expr_str = n.init_statement.as_string
+                expr_str = self._split_expr_str_opt_rhs(n.init_statement.as_string, " = ")
                 n.init_statement = CodeBlock(expr_str)
                 if n.init_statement.as_string != old_init:
                     rewrites += 1

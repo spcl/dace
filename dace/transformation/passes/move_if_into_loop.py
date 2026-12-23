@@ -65,17 +65,15 @@ from dace.transformation.dataflow.wcr_conversion import injective_entries
 from dace.transformation.interstate.block_fusion import splice_empty_state
 from dace.transformation.interstate.state_fusion import keep_start_block
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.analysis import names_read_by_text
 from dace.transformation.passes.analysis.loop_analysis import upward_exposed_reads
 from dace.transformation.passes.canonicalize.guard_values import scalar_loads
 from dace.transformation.passes.loop_fission import linear_blocks
 
 
-def _free(expr: str) -> set:
-    """Free symbol names of a Python/condition expression string."""
-    try:
-        return {str(s) for s in dace.symbolic.pystr_to_symbolic(expr).free_symbols}
-    except Exception:
-        return set()
+def _free(expr: str) -> frozenset[str]:
+    """The names an expression text reads, containers included."""
+    return names_read_by_text(expr)
 
 
 def scatters_injectively(loop: LoopRegion) -> bool:
@@ -402,10 +400,7 @@ def sinkable_prep(cb: ConditionalBlock, region: ControlFlowRegion, loop: LoopReg
             return {}
         if lvar in rfree or (rfree & written):
             return {}
-        try:
-            reads = memlets_in_ast(CodeBlock(rhs).code[0], arrays, include_scalars=True)
-        except Exception:
-            return {}
+        reads = memlets_in_ast(CodeBlock(rhs).code[0], arrays, include_scalars=True)
         if any(body_may_overwrite(region, loop, r) for r in reads):
             return {}
     return prep

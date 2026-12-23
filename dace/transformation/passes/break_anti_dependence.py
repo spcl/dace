@@ -24,6 +24,7 @@ from dace.sdfg.replace import replace_dict
 from dace.sdfg.state import LoopRegion, SymbolResolver, is_read, is_written
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.canonicalize.guard_values import loop_guard_values
 from dace.transformation.passes.canonicalize.guards import attached
@@ -385,11 +386,9 @@ class BreakAntiDependence(ppl.Pass):
                 if "[" in rhs_str:
                     tainted_syms.add(lhs)
                     continue
-                try:
-                    expr = symbolic.pystr_to_symbolic(rhs_str)
-                except Exception:
-                    continue
-                candidates[lhs] = expr
+                expr = parse_or_none.parse_or_none(rhs_str)
+                if expr is not None:
+                    candidates[lhs] = expr
         # Transitive taint propagation: if any candidate's RHS references a
         # tainted symbol, the candidate becomes tainted too.
         changed = True

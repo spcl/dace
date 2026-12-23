@@ -22,6 +22,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.symbolic import as_basic, as_expr, free_symbols
+from dace.transformation.passes import parse_or_none
 
 
 def classify_subset(subset: subsets.Subset | None, loop_var: str):
@@ -41,21 +42,15 @@ def classify_subset(subset: subsets.Subset | None, loop_var: str):
             if scan_axis is not None:
                 return None, None, None, 0
             # Try forward (coef +1): off = lo - loop_var.
-            try:
-                off_pos = symbolic.simplify(as_expr(lo_sym) - as_expr(loop_var_sym))
-            except Exception:
-                off_pos = None
-            if off_pos is not None and loop_var_sym not in as_basic(off_pos).free_symbols:
+            off_pos = symbolic.simplify(as_expr(lo_sym) - as_expr(loop_var_sym))
+            if loop_var_sym not in as_basic(off_pos).free_symbols:
                 scan_axis = axis_idx
                 offset = off_pos
                 coef = 1
                 continue
             # Reverse (coef -1): off = lo + loop_var (so lo = const - loop_var).
-            try:
-                off_neg = symbolic.simplify(lo_sym + loop_var_sym)
-            except Exception:
-                off_neg = None
-            if off_neg is not None and loop_var_sym not in as_basic(off_neg).free_symbols:
+            off_neg = symbolic.simplify(lo_sym + loop_var_sym)
+            if loop_var_sym not in as_basic(off_neg).free_symbols:
                 scan_axis = axis_idx
                 offset = off_neg
                 coef = -1
@@ -97,9 +92,8 @@ def tasklet_symbolic_output(tasklet: nodes.Tasklet, out_conn: str) -> Any | None
         target = stmt.targets[0]
         if not isinstance(target, ast.Name):
             return None
-        try:
-            value = symbolic.pystr_to_symbolic(astutils.unparse(stmt.value))
-        except Exception:
+        value = parse_or_none.parse_or_none(astutils.unparse(stmt.value))
+        if value is None:
             return None
         env[symbolic.pystr_to_symbolic(target.id)] = value.xreplace(env) if env else value
     result = env.get(symbolic.pystr_to_symbolic(out_conn))
@@ -293,10 +287,7 @@ def split_linear_in_carry(expr: Any, carry: str) -> tuple | None:
 def python_code_for(expr: Any) -> str | None:
     """Render an expression as Python tasklet code, or None."""
     text = str(expr)
-    try:
-        if symbolic.simplify(symbolic.pystr_to_symbolic(text) - expr) != 0:
-            return None
-    except Exception:
+    if symbolic.simplify(symbolic.pystr_to_symbolic(text) - expr) != 0:
         return None
     return text
 

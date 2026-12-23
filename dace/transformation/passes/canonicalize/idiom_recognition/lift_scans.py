@@ -762,10 +762,7 @@ def match_fissioned_output_carry(state, tasklet, plan, update, out_name, loop_va
         if src_name == out_name and src_subset is not None:
             r_axis, k_r_cand, r_others, r_coef = classify_subset(src_subset, loop_var)
             if r_axis == scan_axis and _same_other_indices(r_others, write_others) and r_coef == 1:
-                try:
-                    diff = symbolic.simplify(k_w - k_r_cand)
-                except Exception:
-                    diff = None
+                diff = symbolic.simplify(k_w - k_r_cand)
                 stride_val = admissible_scan_stride(diff, facts)
                 if stride_val is not None:
                     if carry_edge is not None:
@@ -1132,14 +1129,8 @@ def _other_indices_match_inner(other_indices: list[Any], inner_var: str) -> bool
     inner_sym = symbolic.pystr_to_symbolic(inner_var)
     inner_count = 0
     for _axis, expr in other_indices:
-        try:
-            e_sym = symbolic.pystr_to_symbolic(str(expr))
-        except Exception:
-            return False
-        try:
-            is_inner = bool(symbolic.simplify(as_expr(e_sym) - as_expr(inner_sym)) == 0)
-        except Exception:
-            is_inner = False
+        e_sym = symbolic.pystr_to_symbolic(str(expr))
+        is_inner = bool(symbolic.simplify(as_expr(e_sym) - as_expr(inner_sym)) == 0)
         if is_inner:
             inner_count += 1
             continue
@@ -1462,10 +1453,7 @@ def _find_scan_update_tasklet(
                 # Carry-read and write must share direction: forward stride k_w - k_r, reverse stride
                 # k_r - k_w. Any positive stride is a residue-class scan handled by Scan.stride.
                 if r_axis == scan_axis and _same_other_indices(r_others, write_others) and r_coef == write_coef:
-                    try:
-                        diff = symbolic.simplify((k_w - k_r_cand) if write_coef == 1 else (k_r_cand - k_w))
-                    except Exception:
-                        diff = None
+                    diff = symbolic.simplify((k_w - k_r_cand) if write_coef == 1 else (k_r_cand - k_w))
                     stride_val = admissible_scan_stride(diff, SymbolResolver().facts_at(state))
                     if stride_val is not None:
                         if carry_edge is not None:
@@ -1906,10 +1894,7 @@ def _nested_axis_kinds(info: _Scan, inner_var: str):
     inner_axis_idx = None
     const_axes = []
     for axis_idx, expr in info.other_indices:
-        try:
-            is_inner = bool(symbolic.simplify(as_expr(symbolic.pystr_to_symbolic(str(expr))) - as_expr(inner_sym)) == 0)
-        except Exception:
-            is_inner = False
+        is_inner = bool(symbolic.simplify(as_expr(symbolic.pystr_to_symbolic(str(expr))) - as_expr(inner_sym)) == 0)
         if is_inner:
             inner_axis_idx = axis_idx
         else:

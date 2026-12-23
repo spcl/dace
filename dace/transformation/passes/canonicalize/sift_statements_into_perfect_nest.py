@@ -52,10 +52,7 @@ def _has_outer_carry(subset: Subset | None, iv: str) -> bool:
     iv_sym = symbolic.pystr_to_symbolic(iv)
     for rb, re_, _ in subset.ndrange():
         for expr in (rb, re_):
-            try:
-                e = symbolic.pystr_to_symbolic(str(expr))
-            except Exception:
-                return True  # unparseable -> assume the worst
+            e = symbolic.pystr_to_symbolic(str(expr))
             # Equalized: e is reparsed here while iv_sym is minted from the name, so membership by
             # identity misses the dependence and reports the index as independent of the loop.
             e, iv = symbolic.equalize_symbols_across(e, iv_sym)

@@ -116,10 +116,7 @@ if TYPE_CHECKING:
 
 def const_pos_int(value: symbolic.SymbolicType) -> int | None:
     """``value`` as a positive Python ``int`` if constant, else ``None``."""
-    try:
-        s = symbolic.simplify(symbolic.pystr_to_symbolic(str(value)))
-    except Exception:
-        return None
+    s = symbolic.simplify(symbolic.pystr_to_symbolic(str(value)))
     return int(as_expr(s)) if as_basic(s).is_Integer and int(as_expr(s)) > 0 else None
 
 
@@ -147,11 +144,8 @@ def axis_affine(
     if len(used) != 1:
         return None
     v = used[0]
-    try:
-        coeff = symbolic.simplify(sympy.diff(idx, v))
-        off = symbolic.simplify(idx - coeff * v)
-    except Exception:
-        return None
+    coeff = symbolic.simplify(sympy.diff(idx, v))
+    off = symbolic.simplify(idx - coeff * v)
     if not (as_basic(coeff).is_Integer and int(as_expr(coeff)) > 0):
         return None
     if any(lv in as_basic(off).free_symbols for lv in loop_var_syms):

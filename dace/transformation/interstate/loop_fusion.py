@@ -57,6 +57,7 @@ from dace.sdfg.state import (
 from dace.transformation import transformation
 from dace.transformation.dataflow import map_fusion_vertical
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.analysis import names_read_by_text
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize.guarded_fusion import (
     adjacent_identical,
@@ -279,11 +280,7 @@ class LoopFusion(transformation.MultiStateTransformation):
             if e.data.condition.as_string not in ("1", "True", "(1)"):
                 return None
             for lhs, rhs in (e.data.assignments or {}).items():
-                try:
-                    rhs_free = {str(s) for s in symbolic.pystr_to_symbolic(rhs).free_symbols}
-                except Exception:  # noqa: BLE001 -- unparsable RHS: assume self-reference, refuse
-                    rhs_free = {lhs}
-                if lhs in rhs_free:
+                if lhs in names_read_by_text(rhs):
                     return None
         return order, [copy.deepcopy(e.data) for e in ordered_edges]
 

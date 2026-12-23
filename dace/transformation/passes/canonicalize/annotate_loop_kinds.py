@@ -180,11 +180,7 @@ def refusal_reason(loop: LoopRegion, session: ProbeSession | None = None) -> Loo
     # A short loop is analyzed too (``LoopLift`` keeps no small loop sequential): its trip count decides whether to
     # fork, never its class.
     probe = LoopLift()
-    try:
-        applicable = loop_parallelizes(loop, probe, session=session, ignore_pin=True)
-    except Exception as error:  # pylint: disable=broad-exception-caught
-        # A comment must not be able to fail the compilation that asked for it.
-        return f"{NEVER_EXAMINED}: the dependence test failed ({type(error).__name__}), a compiler bug to report"
+    applicable = loop_parallelizes(loop, probe, session=session, ignore_pin=True)
     if applicable:
         return None
     if probe.last_refusal is None:

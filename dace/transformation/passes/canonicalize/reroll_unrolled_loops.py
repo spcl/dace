@@ -22,6 +22,7 @@ from dace.subsets import Subset
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.state_fusion import StateFusion
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.guarded_fusion import ValueIds, value_keys
 from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_iterator
@@ -145,21 +146,15 @@ def unrolled_step(loop: LoopRegion) -> tuple[int | None, IteratorScaling | None]
 
 def _const_int(value: symbolic.SymbolicType | int) -> int | None:
     """Return ``value`` as a Python ``int`` if it is a constant integer, else ``None``."""
-    try:
-        sym = symbolic.pystr_to_symbolic(value) if isinstance(value, str) else symbolic.pystr_to_symbolic(str(value))
-        if sym.is_Integer:
-            return int(as_expr(sym))
-    except Exception:
-        return None
+    sym = symbolic.pystr_to_symbolic(value) if isinstance(value, str) else symbolic.pystr_to_symbolic(str(value))
+    if sym.is_Integer:
+        return int(as_expr(sym))
     return None
 
 
 def _offset_of_index(index_expr: str, loop_var: str) -> int | None:
     """Constant offset ``k`` of an index expression ``loop_var + k``."""
-    try:
-        expr = symbolic.pystr_to_symbolic(index_expr)
-    except Exception:
-        return None
+    expr = symbolic.pystr_to_symbolic(index_expr)
     if loop_var not in (str(s) for s in expr.free_symbols):
         return None
     return _const_int(as_expr(expr) - as_expr(symbolic.pystr_to_symbolic(loop_var)))
@@ -421,11 +416,8 @@ class RerollUnrolledLoops(ppl.Pass):
             lhs, rhs = code.split("=", 1)
             if lhs.strip() != "__out":
                 return False
-            try:
-                expr = symbolic.pystr_to_symbolic(rhs.strip())
-            except Exception:
-                return False
-            return {str(s) for s in expr.free_symbols} == {"__inp"}
+            expr = parse_or_none.parse_or_none(rhs.strip())
+            return expr is not None and {str(s) for s in expr.free_symbols} == {"__inp"}
         return False
 
     def _carried_accumulator_op(self, state: SDFGState, acc: str) -> str | None:

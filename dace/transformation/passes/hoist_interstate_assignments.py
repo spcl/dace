@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``HoistInterstateAssignments``: folds assignment-only conditionals into conditional-expression assignments, then moves
 interstate assignments up, one block or one nesting level at a time, until none moves.
 
@@ -27,6 +28,7 @@ from dace.frontend.python import astutils
 from dace.sdfg import state as cf
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import analysis
 
 #: Names a block reads (symbols and data) and changes (data it writes, symbols it assigns, loop variables)
@@ -90,13 +92,12 @@ def floating(node: ast.expr, sdfg: SDFG) -> bool:
 
 def provably_nonzero(node: ast.expr, sdfg: SDFG) -> bool:
     """Whether ``node`` is a nonzero literal or proven nonzero under the SDFG's symbol facts."""
-    try:
-        expr = symbolic.pystr_to_symbolic(ast.unparse(node))
-        if expr.is_number:
-            return expr.is_zero is False
-        return symbolic.holds(symbolic.Relation(symbolic.RelationKind.NE, expr, sympy.Integer(0)), sdfg.facts())
-    except Exception:
+    expr = parse_or_none.parse_or_none(ast.unparse(node))
+    if expr is None:
         return False
+    if expr.is_number:
+        return expr.is_zero is False
+    return symbolic.holds(symbolic.Relation(symbolic.RelationKind.NE, expr, sympy.Integer(0)), sdfg.facts())
 
 
 def arithmetic_safe(rhs: str, sdfg: SDFG) -> bool:

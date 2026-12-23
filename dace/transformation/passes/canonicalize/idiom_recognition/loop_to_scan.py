@@ -402,11 +402,7 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
                     continue
                 r_axis, k_r, r_others, r_coef = classify_subset(src_subset, loop_var)
                 if r_axis == w_axis and r_coef == 1 and _same_other_indices(r_others, w_others) and k_r is not None:
-                    try:
-                        diff = int(as_expr(symbolic.simplify(k_w - k_r)))
-                    except Exception:
-                        diff = None
-                    if diff == 1:
+                    if symbolic.simplify(k_w - k_r) == 1:
                         kind = "carry_copy_pure"
                         # No tasklet to mutate; the rewrite replaces this source with a zero emit.
                         carry_anchor = primary_carry_in_edge.src
@@ -429,11 +425,7 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
                 if src_name == carrier and src_subset is not None:
                     r_axis, k_r, r_others, r_coef = classify_subset(src_subset, loop_var)
                     if r_axis == w_axis and r_coef == 1 and _same_other_indices(r_others, w_others) and k_r is not None:
-                        try:
-                            diff = int(as_expr(symbolic.simplify(k_w - k_r)))
-                        except Exception:
-                            diff = None
-                        if diff == 1:
+                        if symbolic.simplify(k_w - k_r) == 1:
                             kind = "carry_copy"
                             in_conn = ie.dst_conn
                             carry_anchor = ie.src

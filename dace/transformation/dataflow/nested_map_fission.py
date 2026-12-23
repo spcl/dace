@@ -741,10 +741,7 @@ def _build_duplicate(
             referenced.add(e.data.data)
     for name in list(new_inner_sdfg.arrays):
         if name not in referenced:
-            try:
-                new_inner_sdfg.remove_data(name, validate=False)
-            except Exception:
-                new_inner_sdfg.arrays.pop(name, None)
+            new_inner_sdfg.remove_data(name, validate=False)
 
     new_map = _copy.deepcopy(pe.map)
     new_pe = nodes.MapEntry(new_map)

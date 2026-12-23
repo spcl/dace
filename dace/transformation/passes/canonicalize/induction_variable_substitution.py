@@ -26,6 +26,7 @@ from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.loop_peeling import LoopPeeling
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.recurrence import split_linear_in_carry
 from dace.transformation.passes.loop_fission import linear_blocks
@@ -211,10 +212,7 @@ def merge_ssa_increments(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[st
         return False
     predecessor: dict[str, tuple[str, sympy.Basic]] = {}
     for name, (position, edge, rhs) in single.items():
-        try:
-            expr = symbolic.pystr_to_symbolic(rhs)
-        except Exception:
-            continue
+        expr = parse_or_none.parse_or_none(rhs)
         if not isinstance(expr, sympy.Expr):
             continue
         matches = []
@@ -990,10 +988,10 @@ def _preloop_symbol_value(parent: ControlFlowRegion, loop: LoopRegion, sym_name:
         rhs = (e.data.assignments or {}).get(sym_name)
         if rhs is None:
             return None
-        try:
-            vals.add(symbolic.pystr_to_symbolic(rhs))
-        except Exception:
+        value = parse_or_none.parse_or_none(rhs)
+        if value is None:
             return None
+        vals.add(value)
     if len(vals) != 1:
         return None
     (val,) = vals
@@ -1012,9 +1010,8 @@ def derived_definition(
     ((sym, rhs),) = e.data.assignments.items()
     if sym == loop_var or (sym not in sdfg.symbols and sym not in sdfg_free_symbols):
         return None
-    try:
-        rhs_expr = symbolic.pystr_to_symbolic(rhs)
-    except Exception:
+    rhs_expr = parse_or_none.parse_or_none(rhs)
+    if rhs_expr is None:
         return None
     # Array-dependent values are data gathers and would put array reads in subsets.
     if symbolic.arrays(rhs):
@@ -1132,11 +1129,7 @@ def staged_iedge_rhs(rhs: str, src_state: SDFGState, sdfg: SDFG) -> symbolic.Sym
     if astutils.rname(stmt.targets[0]) != in_edge.src_conn:
         return None
     value = _UnwrapTypecasts().visit(copy.deepcopy(stmt.value))
-    try:
-        return symbolic.pystr_to_symbolic(astutils.unparse(value))
-    except Exception:
-        # A body that is not an arithmetic expression (a call, a comparison) carries no value this can stand in for.
-        return None
+    return parse_or_none.parse_or_none(astutils.unparse(value))
 
 
 def iedge_iv(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> tuple[Any, str, Any] | None:
@@ -1165,7 +1158,7 @@ def edge_step(lhs: str, rhs: str, edge: Any, loop: LoopRegion, sdfg: SDFG, sdfg_
         rhs_expr = symbolic.pystr_to_symbolic(rhs) if staged is None else staged
         lhs_sym = symbolic.pystr_to_symbolic(lhs)
         diff = symbolic.simplify(rhs_expr - as_expr(lhs_sym))
-    except Exception:
+    except parse_or_none.PARSE_ERRORS:
         return None  # a comparison or another non-arithmetic right-hand side
     names = {str(name) for name in as_basic(diff).free_symbols}
     if lhs in names:
@@ -1807,7 +1800,7 @@ def try_substitute_rotation(parent: ControlFlowRegion, loop: LoopRegion, sdfg: S
         # leaves it unmodified.
         try:
             symbolic.evaluate(start + stride, sdfg.constants)
-        except Exception:
+        except TypeError:  # a symbolic start or stride
             return False
         with memoize_facts(sdfg, active=False):
             # ``LoopPeeling`` names the peeled iteration after the loop, so a second peel on the same loop

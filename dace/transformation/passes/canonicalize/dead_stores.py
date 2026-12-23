@@ -2578,15 +2578,12 @@ def peel_and_drop(sd: SDFG, state: SDFGState, edge: Any) -> bool:
         match = find_killed_store(loop, body, 1)
         if match is None or match[1].dead_edge is not edge or not 1 <= match[1].distance <= max_peel_distance():
             continue
-        try:
-            LoopPeeling().apply_to(
-                sdfg=loop.sdfg,
-                loop=loop,
-                verify=False,
-                options={"count": match[1].distance, "begin": False, "guarded": True},
-            )
-        except Exception:  # noqa: BLE001 -- an unpeelable loop keeps its store
-            return False
+        LoopPeeling().apply_to(
+            sdfg=loop.sdfg,
+            loop=loop,
+            verify=False,
+            options={"count": match[1].distance, "begin": False, "guarded": True},
+        )
         again_body = body_is_analyzable(loop)
         if again_body is None:
             return False

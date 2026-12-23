@@ -24,7 +24,7 @@ try:
     # A collector run on another thread (pytest-xdist's receiver) finalizes terms while this thread is inside z3 with
     # the GIL released; z3's reference counts are not thread-safe, so that aborted the process. Deferred instead.
     z3.Z3_enable_concurrent_dec_ref(z3.main_ctx().ref())
-except Exception:
+except ImportError:
     z3 = None  # type: ignore
     _HAS_Z3 = False
 
@@ -415,7 +415,7 @@ def _iter_bounds(i: Any, start: Any, end: Any, step: Any, widen: bool = False) -
         return []
     try:
         step_v = int(symbolic.evaluate(step, {}))
-    except Exception:
+    except TypeError:  # a symbolic step
         step_v = 0
     if step_v == 0:
         # The direction is unknown, and guessing it is not safe in either direction: a
@@ -449,15 +449,12 @@ def prove_unsat(antecedent: Any, consequent: Any, rlimit: int = DEFAULT_RLIMIT) 
     s = bounded_solver(rlimit)
     s.add(antecedent)
     s.add(required(z3).Not(consequent))
-    try:
-        r = s.check()
-        if r == required(z3).unsat:
-            return True
-        if r == required(z3).sat:
-            return False
-        return None
-    except Exception:
-        return None
+    r = s.check()
+    if r == required(z3).unsat:
+        return True
+    if r == required(z3).sat:
+        return False
+    return None
 
 
 def assumed(antecedent: Any, facts: Any, terms: list[Any]) -> Any:
@@ -1179,10 +1176,7 @@ def find_conflict_witness(
     solver = bounded_solver(rlimit)
     domain += in_bounds
     solver.add(*domain, *conflict, *(required(z3).Int(name) >= 1 for name in sorted(sizes)))
-    try:
-        verdict = solver.check()
-    except Exception:
-        return None
+    verdict = solver.check()
     if verdict == required(z3).unknown:
         return BudgetExpired()
     if verdict != required(z3).sat:
@@ -1296,10 +1290,7 @@ def conflicts_for_every(
     runs = z3m.Exists(iters, z3m.And(*domain)) if iters else z3m.And(*domain)
     meets = z3m.Exists(iters, z3m.And(*domain, *conflict)) if iters else z3m.And(*domain, *conflict)
     solver.add(runs, *premises, z3m.Not(meets))
-    try:
-        return solver.check() == z3m.unsat
-    except Exception:
-        return False
+    return solver.check() == z3m.unsat
 
 
 __all__ = [

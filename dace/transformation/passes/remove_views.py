@@ -461,7 +461,7 @@ def _try_constant_fold(node: ast.expr) -> ast.expr:
         result = eval(code)
         if isinstance(result, int):
             return ast.Constant(value=result)
-    except Exception:
+    except (NameError, ArithmeticError, TypeError):  # a symbol, or no integer value
         pass
     return node
 
@@ -716,10 +716,7 @@ class _InterstateSubscriptRewriter(ast.NodeTransformer):
 
 def _condition_text(edge_data) -> str:
     """The edge condition as text, or '' when it has none -- the prefilter's haystack."""
-    try:
-        return edge_data.condition.as_string or ""
-    except Exception:
-        return ""
+    return edge_data.condition.as_string or ""
 
 
 def _references_view(edge_data, view_name: str, condition_text: str) -> bool:

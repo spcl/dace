@@ -31,6 +31,7 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.sdfg.utils import value_edges
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.loop_fission import linear_blocks
 
@@ -160,10 +161,7 @@ def chain(region: ControlFlowRegion) -> list[ControlFlowBlock]:
 def loop_step(loop: LoopRegion) -> int:
     """``1`` or ``-1``, the step of a counted unit-stride loop; :class:`Refused` otherwise."""
     stride = loop_analysis.get_loop_stride(loop) if loop.loop_variable else None
-    try:
-        step = None if stride is None else symbolic.simplify(stride)
-    except Exception:
-        step = None
+    step = None if stride is None else symbolic.simplify(stride)
     if step not in (1, -1):
         raise Refused("not a unit-stride counted loop")
     return 1 if step == 1 else -1
@@ -189,10 +187,7 @@ def perfect_nest(loop: LoopRegion) -> tuple[list[LoopRegion], SDFGState] | None:
 
 def unit_stride(loop: LoopRegion) -> bool:
     stride = loop_analysis.get_loop_stride(loop)
-    try:
-        return stride is not None and symbolic.simplify(stride) == 1
-    except Exception:
-        return False
+    return stride is not None and symbolic.simplify(stride) == 1
 
 
 def loop_range(loop: LoopRegion, bind: dict[sympy.Symbol, sympy.Expr]) -> tuple[sympy.Expr, sympy.Expr]:
@@ -550,7 +545,7 @@ class StateValues:
             raise Refused(f"no unique assignment to {out_conn!r}")
         try:
             expr = plain(symbolic.pystr_to_symbolic(matches[0].split("=", 1)[1].strip()))
-        except Exception as error:  # any construct sympy cannot hold is not an arithmetic statement
+        except parse_or_none.PARSE_ERRORS as error:  # any construct sympy cannot hold is not an arithmetic statement
             raise Refused(f"unparsable tasklet: {error}") from error
         # ``not``, a comparison and a truth constant parse to sympy Booleans, which cannot be expanded or subtracted
         if not isinstance(expr, sympy.Expr):
