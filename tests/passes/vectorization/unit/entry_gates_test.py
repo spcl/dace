@@ -15,6 +15,7 @@ import pytest
 
 import dace
 from dace.transformation.passes.vectorization.config import VectorizeConfig
+from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import unlowerable_tasklet_violations
 from dace.transformation.passes.vectorization.enums import ISA
 from dace.transformation.passes.vectorization.utils import pass_invariants, tile_access
 from dace.transformation.passes.vectorization.utils.map_predicates import NO_VECTORIZE_MARKER, map_tile_widths
@@ -241,6 +242,19 @@ def test_the_store_of_a_staged_value_is_not_a_scatter_copy():
     assert list(pass_invariants.scatter_copy_violations(scatter_copy(staged=True), (4,))) == []
 
 
+def test_the_read_of_one_part_of_a_complex_pair_is_lowered():
+    """``part = pair[0]`` becomes a ``pair_first`` tile op. The gate refused it and complex kernels lost their tiles."""
+    sdfg = dace.SDFG("pair_part")
+    sdfg.add_array("A", [N, 2], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", {"i": "0:N"})
+    tasklet = state.add_tasklet("read_re", {"pair"}, {"part"}, "part = pair[0]")
+    state.add_memlet_path(state.add_access("A"), entry, tasklet, dst_conn="pair", memlet=dace.Memlet("A[i, 0:2]"))
+    state.add_memlet_path(tasklet, exit_, state.add_access("B"), src_conn="part", memlet=dace.Memlet("B[i]"))
+    assert list(unlowerable_tasklet_violations(sdfg, (4,))) == []
+
+
 if __name__ == "__main__":
     for case in UNLOWERABLE:
         test_a_tasklet_no_tile_op_lowers_runs_correct_through_the_vectorizer(*case)
@@ -253,6 +267,7 @@ if __name__ == "__main__":
     test_the_gate_reads_the_far_end_of_a_copy(pass_invariants.scatter_copy_violations, False)
     test_the_gate_reads_the_far_end_of_a_copy(pass_invariants.nested_gather_violations, True)
     test_the_store_of_a_staged_value_is_not_a_scatter_copy()
+    test_the_read_of_one_part_of_a_complex_pair_is_lowered()
     test_the_gate_marks_the_map_scalar_before_tiling(lane_id_store)
     test_the_gate_marks_the_map_scalar_before_tiling(indexed_arm)
     test_a_lane_id_store_runs_correct_through_the_vectorizer()

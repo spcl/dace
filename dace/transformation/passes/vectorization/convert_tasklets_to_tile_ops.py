@@ -495,6 +495,9 @@ def unlowerable_tasklet_violations(sdfg: dace.SDFG, widths: tuple[int, ...]) -> 
         reads = [edge for edge in owner.in_edges(tasklet) if not edge.data.is_empty()]
         if tasklet.language != dace.dtypes.Language.Python or not reads:
             continue
+        # The converter recognizes the read of a pair part by the widened pair tile, which does not exist yet
+        if pair_part_read(owner, tasklet):
+            continue
         # Inside a nested SDFG a value may vary per lane through a connector or a symbol: it counts as varying
         if owner.entry_node(tasklet) is entry and all(lane_invariant_source(owner, e, iter_vars) for e in reads):
             continue
