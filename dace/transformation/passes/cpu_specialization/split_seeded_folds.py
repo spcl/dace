@@ -15,7 +15,9 @@ contiguous axis innermost, in stripes each thread owns or in a copy per thread::
     map i, j: y[i] += A[i, j]
 
 The split itself is the GPU's (:func:`~dace.transformation.passes.gpu_specialization.fission_imperfect_kernels.
-split_imperfect_map`); which folds it helps is decided here. The nest stays whole where its reduced axes are the more contiguous ones: a register then holds the sum.
+split_imperfect_map`); which folds it helps is decided here. The nest stays whole where a reduced axis is as contiguous,
+since a register then holds the sum, and where the body reads through an index table: no order makes that read
+contiguous, so the split only walks the output twice.
 """
 
 from typing import Any
@@ -27,6 +29,7 @@ from dace.symbolic import is_small_extent
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow import MapCollapse
+from dace.transformation.passes.analysis.scatter_reductions import data_dependent_index
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import contiguous_indexing_axis
 from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels import split_imperfect_map
 
@@ -68,6 +71,18 @@ def seeded_fold(state: SDFGState, entry: nodes.MapEntry) -> nodes.MapEntry | Non
     return fold
 
 
+def reads_through_index(state: SDFGState, fold: nodes.MapEntry) -> bool:
+    """Whether the body of ``fold`` reads an array at an index that is itself data (``A[idx[i, n]]``)."""
+    return any(
+        data_dependent_index(node.sdfg, edge.data.subset, set(node.in_connectors))
+        for node in state.scope_children()[fold]
+        if isinstance(node, nodes.NestedSDFG)
+        for inner in node.sdfg.states()
+        for edge in inner.edges()
+        if not edge.data.is_empty() and edge.data.subset is not None and edge.data.data in node.in_connectors
+    )
+
+
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class SplitSeededFolds(ppl.Pass):
@@ -97,7 +112,7 @@ class SplitSeededFolds(ppl.Pass):
         """Split the nest of ``entry`` if its fold runs faster along one of ``entry``'s axes."""
         sdfg = state.sdfg
         fold = seeded_fold(state, entry)
-        if fold is None:
+        if fold is None or reads_through_index(state, fold):
             return False
         outer = entry.map.params
         axis = contiguous_indexing_axis(state, fold, [*outer, *fold.map.params], set(outer))

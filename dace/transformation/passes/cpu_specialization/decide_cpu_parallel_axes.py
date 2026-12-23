@@ -692,13 +692,11 @@ def contiguous_indexing_axis(
     state: SDFGState, body: nodes.MapEntry, params: list[str], indexing: set[str]
 ) -> str | None:
     """The axis a fold runs innermost, when it is one of ``indexing``, the axes among ``params`` its output is indexed
-    by: the one along which the fewest accesses move by more than one element
-    (:func:`~dace.transformation.passes.minimize_access_strides.strided_accesses`). ``None`` when a reduced axis has
-    fewer, so a register holds the sum. ``body`` is the innermost map of the fold, ``params`` all its axes. Also ``None``
-    without the thread count of the top-level SDFG, which sizes the stripes this axis is cut into.
-
-    A tie goes to the output's axis: ``a[i] += b[i + j] * c[j]`` updates a vector of elements per step, where a sum in
-    a register waits for its last addition (Zen 2, 1 thread: 0.09 to 0.15 ns per update against 0.15 to 0.55)."""
+    by: the one along which fewer accesses move by more than one element
+    (:func:`~dace.transformation.passes.minimize_access_strides.strided_accesses`) than along every reduced axis.
+    ``None`` otherwise, a tie included: the register sum over a reduced axis is as contiguous and needs no stripes.
+    ``body`` is the innermost map of the fold, ``params`` all its axes. Also ``None`` without the thread count of the
+    top-level SDFG, which sizes the stripes this axis is cut into."""
     # Ingestion declares the thread count, and pruning drops it again while nothing reads it; a nested SDFG would
     # need it mapped in
     if state.sdfg.parent_sdfg is None:
@@ -716,8 +714,9 @@ def contiguous_indexing_axis(
                 accesses.append((desc, [begin for begin, unused, unused2 in subset.ndrange()]))
     strided = strided_accesses(accesses, params)
     fewest = min(strided.values())
-    owners = [p for p in params if p in indexing and strided[p] == fewest]
-    return owners[-1] if owners else None
+    if any(strided[p] == fewest for p in params if p not in indexing):
+        return None
+    return [p for p in params if p in indexing and strided[p] == fewest][-1]
 
 
 def stripe_inside_reduced_axes(

@@ -8,7 +8,7 @@ import dace
 from dace import dtypes
 from dace.sdfg import nodes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.cpu_specialization.split_seeded_folds import SplitSeededFolds
+from dace.transformation.passes.cpu_specialization.split_seeded_folds import SplitSeededFolds, seeded_fold
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 
 M, N = (dace.symbol(s, dtype=dace.int64) for s in "MN")
@@ -84,41 +84,32 @@ def test_the_contiguous_axis_of_a_column_major_row_sum_goes_innermost():
         np.testing.assert_allclose(y, a.sum(axis=1), rtol=1e-12)
 
 
-# Reproducer: conv_3d, 2.1 times slower than 1.1.10. N against the box width 2 R + 1 is undecided for the outer axes
-def test_a_box_sum_folds_a_line_of_cells_at_a_time():
-    n, r = dace.symbol("N", dtype=dace.int64, positive=True), dace.symbol("R", dtype=dace.int64, positive=True)
+# Reproducer: ICON's cell gathers, 1.4 to 1.8 times slower than 1.1.10 once their fill was split off
+def test_a_fold_that_reads_through_an_index_table_stays_with_its_fill():
+    k = dace.symbol("K", dtype=dace.int64)
 
     @dace.program
-    def whole_folds_box(x: dace.float64[n, n], w: dace.float64[2 * r + 1, 2 * r + 1], y: dace.float64[n, n]):
-        for i in range(n):
-            for j in range(n):
-                y[i, j] = 0.0
-                for a in range(2 * r + 1):
-                    for b in range(2 * r + 1):
-                        y[i, j] += w[a, b] * x[min(n - 1, max(0, i + a - r)), min(n - 1, max(0, j + b - r))]
+    def whole_folds_gather(x: dace.float64[N], w: dace.float64[k, N], idx: dace.int64[k, N], y: dace.float64[N]):
+        for i in range(N):
+            y[i] = 0.0
+            for n in range(k):
+                y[i] += w[n, i] * x[idx[n, i]]
 
-    sdfg = whole_folds_box.to_sdfg(simplify=True)
+    sdfg = whole_folds_gather.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu")
+    assert any(
+        isinstance(n, nodes.MapEntry) and seeded_fold(state, n) is not None for n, state in sdfg.all_nodes_recursive()
+    ), "the canonical form holds no fill beside a fold"
+    assert SplitSeededFolds().apply_pass(sdfg, {}) is None
     finalize_for_target(sdfg, "cpu", validate=True)
-    folds = [
-        e.data.subset
-        for m, state in innermost_maps(sdfg)
-        for e in state.in_edges(state.exit_node(m))
-        if e.data.wcr is not None and m.map.params[-1] in {str(s) for s in e.data.subset[-1][0].free_symbols}
-    ]
-    assert folds, "no map folds along the last dimension of y innermost"
-    rng = np.random.default_rng(4)
-    x, w, y, expected = rng.random((9, 9)), rng.random((5, 5)), np.full((9, 9), np.nan), np.zeros((9, 9))
-    for a in range(5):
-        for b in range(5):
-            rows, columns = (np.clip(np.arange(9) + d - 2, 0, 8) for d in (a, b))
-            expected += w[a, b] * x[np.ix_(rows, columns)]
-    sdfg(x=x, w=w, y=y, N=9, R=2)
-    np.testing.assert_allclose(y, expected, rtol=1e-12)
+    rng = np.random.default_rng(3)
+    x, w, idx, y = rng.random(50), rng.random((3, 50)), rng.integers(0, 50, (3, 50)), np.full(50, np.nan)
+    sdfg(x=x, w=w, idx=idx, y=y, K=3, N=50)
+    np.testing.assert_allclose(y, (w * x[idx]).sum(axis=0), rtol=1e-12)
 
 
 if __name__ == "__main__":
     test_a_fold_across_the_layout_leaves_its_fill_and_still_runs_after_it()
     test_a_fold_along_the_layout_keeps_its_register_sum()
     test_the_contiguous_axis_of_a_column_major_row_sum_goes_innermost()
-    test_a_box_sum_folds_a_line_of_cells_at_a_time()
+    test_a_fold_that_reads_through_an_index_table_stays_with_its_fill()

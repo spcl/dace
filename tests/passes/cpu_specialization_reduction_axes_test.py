@@ -4,7 +4,7 @@
 
 ``for j: for i: a[i] += b[i + n - j - 1] * c[j]`` is one parallel map over ``(j, i)`` resolving the write
 to ``a[i]`` over ``j``. Shared out by ``j``, every thread wrote every ``a[i]`` through an ``omp atomic``
-(7.1 s against numba's 1.0 s); shared out by ``i``, in stripes, each thread owns its elements and needs none.
+(7.1 s against numba's 1.0 s); shared out by ``i``, each thread owns its elements and needs none.
 """
 
 import numpy as np
@@ -43,14 +43,14 @@ def accumulated_convolution() -> dace.SDFG:
 def test_the_reduced_axis_becomes_an_inner_sequential_loop_and_the_write_needs_no_atomic():
     sdfg = accumulated_convolution()
     assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
-    # Both axes are contiguous in one operand each. The output's goes innermost: a vector of sums per step
-    assert versions(sdfg) == {
-        "stripes": [(["tile_i"], dtypes.ScheduleType.CPU_Multicore), (["j", "i"], dtypes.ScheduleType.Sequential)],
-        "per_thread_copies": [(["j"], dtypes.ScheduleType.CPU_Multicore), (["i"], dtypes.ScheduleType.Sequential)],
-    }, versions(sdfg)
-    assert privatize_cpu_scatters(sdfg) == 1
+    maps = [
+        (node.map.params, node.map.schedule)
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry)
+    ]
+    assert sorted(maps) == [(["i"], dtypes.ScheduleType.CPU_Multicore), (["j"], dtypes.ScheduleType.Sequential)], maps
     code = "".join(obj.clean_code for obj in sdfg.generate_code())
-    assert not fold_atomics(code), "each stripe is one iteration's own, and each thread folds into its own copy"
+    assert "atomic" not in code, "the outer map writes disjoint elements, so no write needs an atomic"
 
     rng = np.random.default_rng(20261006)
     a, b, c = (rng.random(2 * N) for _ in range(3))
