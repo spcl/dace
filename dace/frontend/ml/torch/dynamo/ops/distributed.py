@@ -108,11 +108,12 @@ def _is_contiguous(t: TensorValue) -> bool:
 
 
 def _contiguous(ctx: LoweringContext, t: TensorValue) -> TensorValue:
-    """``t``, or a contiguous copy of it."""
+    """Returns a contiguous tensor with the same logical element order."""
     if _is_contiguous(t):
         return t
     copy = ctx.add_array(t.name + "_contiguous", t.tshape, t.torch_dtype, device=t.device)
-    ctx.emit_copy(t, copy)
+    params = [f"__i{k}" for k in range(t.rank)]
+    emit_elementwise(ctx, copy.name, copy, [(t, params)], "__out = __in0", params)
     return copy
 
 

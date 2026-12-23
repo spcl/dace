@@ -106,8 +106,8 @@ def test_select_implementations_keeps_cpu_default():
 
 @pytest.mark.gpu
 @pytest.mark.torch
-def test_conv2d_uses_cudnn_on_gpu():
-    """End-to-end: a GPU convolution compiled through the frontend matches eager torch and uses cuDNN."""
+def test_conv2d_uses_selected_expansion():
+    """Convolution inference matches eager and uses the selected library expansion."""
     if not torch.cuda.is_available():
         pytest.skip("no CUDA device available")
     torch.manual_seed(0)
@@ -119,7 +119,7 @@ def test_conv2d_uses_cudnn_on_gpu():
             torch.testing.assert_close(compiled(x), model(x), rtol=1e-4, atol=1e-4)
     sdfg = compiled._dace_backend.last_sdfg
     conv = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Convolution))
-    assert conv.implementation == "cuDNN"
+    assert conv.implementation == {"cuda": "cuDNN", "hip": "MIOpen"}[get_gpu_backend()]
 
 
 if __name__ == "__main__":
