@@ -1,3 +1,6 @@
+.. Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+.. SPDX-License-Identifier: GPL-3.0-or-later
+
 .. _canonicalize:
 
 Canonicalization and the Canonical Parallel Form
@@ -99,8 +102,9 @@ inside the pipeline must preserve them.
 5. **Guarded parallelism is explicit.** A loop that is parallel only under a runtime fact (no index conflicts in a
    scatter, a bound on a symbol) becomes a conditional block: the parallel map when the condition holds, the original
    loop otherwise. Facts the caller declared (``nonnegative_symbols``) are checked once at program entry.
-6. **Few target decisions.** The form contains no OpenMP or kernel-launch choices and no persistent kernels, and
-   invariant guards stay pushed into the loops; hoisting them is a step of the target specialization. The
+6. **Few target decisions.** The form contains no OpenMP or kernel-launch choices and no persistent kernels. Guards
+   leave the maps they are invariant over (stage ``hoist_guards``), and hoisting them out of loops is a step of the
+   target specialization. The
    ``target`` argument changes a few choices between equally parallel forms: whether a carried loop is interchanged
    with an enclosing map, the chunk of a find-first search, and the tile a wavefront skew walks (64 by 64 on both
    targets, with a thread-block diagonal inside a GPU tile). Canonicalization does not tile any other nest.
@@ -146,6 +150,10 @@ labels in order:
      - Final bookkeeping: drop dead fills and unreferenced transients, inline the remaining control-flow regions,
        emit the entry check of the declared symbol facts, and spell floor division and modulo for the code
        generator.
+   * - ``hoist_guards``
+     - Move map-invariant guards out of their maps, one clean map per branch
+       (:class:`~dace.transformation.passes.canonicalize.guards.NormalizeGuards`). It runs inside ``finish``, after the
+       dead-store and symbol bookkeeping, so a ``stages`` selection that wants it names it too.
 
 No label before ``fuse`` recurs after it, so ``canonicalize(sdfg, stages=...)`` with a prefix or a suffix of the
 labels runs exactly that part of the recipe. A caller can run the stages up to a label, apply its own passes, and run

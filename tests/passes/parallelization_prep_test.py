@@ -55,6 +55,47 @@ def test_a_specialized_loop_keeps_the_cfg_list_in_place(monkeypatch, multi_state
     sdfg.validate()
 
 
+def loop_in_a_map(parameter: str) -> tuple[dace.SDFG, LoopRegion]:
+    """``A[parameter, column] = 1``, the loop over ``column`` in a nested SDFG inside the map over ``parameter``."""
+    body = dace.SDFG("body")
+    body.add_symbol(parameter, dace.int64)
+    body.add_array("a", [10, 10], dace.float64)
+    loop = LoopRegion("columns", "_loop_it_0 < 10", "_loop_it_0", "_loop_it_0 = 0", "_loop_it_0 = _loop_it_0 + 1")
+    body.add_node(loop, is_start_block=True)
+    write = loop.add_state("write", is_start_block=True)
+    one = write.add_tasklet("one", {}, {"o"}, "o = 1.0")
+    write.add_edge(one, "o", write.add_access("a"), None, dace.Memlet(f"a[{parameter}, _loop_it_0]"))
+    sdfg = dace.SDFG(f"loop_in_a_map_over_{parameter}")
+    sdfg.add_array("A", [10, 10], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("rows", {parameter: "0:10"})
+    nest = state.add_nested_sdfg(body, {}, {"a"}, symbol_mapping={parameter: parameter})
+    state.add_nedge(entry, nest, dace.Memlet())
+    memlet = dace.Memlet("A[0:10, 0:10]", dynamic=True)
+    state.add_memlet_path(nest, exit_node, state.add_access("A"), src_conn="a", memlet=memlet)
+    sdfg.validate()
+    return sdfg, loop
+
+
+def specialized_iterators(loop: LoopRegion, condition: str) -> list[str]:
+    """The iterators of the two arms ``loop`` is versioned into, the fallback's last."""
+    conditional = specialize_loop_under_condition(loop, condition, lambda *unused: None, loop.sdfg)
+    return [r.loop_variable for r in conditional.all_control_flow_regions() if isinstance(r, LoopRegion)]
+
+
+def test_a_fallback_loop_in_a_nested_sdfg_does_not_take_the_name_of_the_map_around_it():
+    """cp2k_grid_integrate: the fallback of a versioned loop got a name free in its own SDFG, that of the map around the
+    SDFG, which the body reads as a symbol."""
+    unused_sdfg, loop = loop_in_a_map("row")
+    fallback = specialized_iterators(loop, "row > 4")[-1]
+    sdfg, loop = loop_in_a_map(fallback)
+    assert fallback not in specialized_iterators(loop, f"{fallback} > 4")
+    sdfg.validate()
+    A = np.zeros((10, 10))
+    sdfg(A=A)
+    assert np.all(A == 1.0)
+
+
 N = dace.symbol("N")
 M = dace.symbol("M")
 
@@ -386,6 +427,7 @@ if __name__ == "__main__":
                 test_a_split_keeps_the_cfg_list_in_place(mp, multi_state, reuse_loop)
         with _pytest.monkeypatch.MonkeyPatch.context() as mp:
             test_a_specialized_loop_keeps_the_cfg_list_in_place(mp, multi_state)
+    test_a_fallback_loop_in_a_nested_sdfg_does_not_take_the_name_of_the_map_around_it()
     test_a_split_that_only_copies_mappable_loops_is_not_taken()
     for program in (wrap_at_the_end, wrap_at_the_end_nested):
         test_a_floored_modulo_on_a_mapped_loop_is_left_to_py_mod(program)

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 [build-system]
 requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
@@ -122,6 +123,7 @@ exclude = ["*.tests", "*.tests.*", "tests.*", "tests"]
 [tool.setuptools.package-data]
 dace = [
     "*.yml",
+    "premises/*.lean",
     "codegen/CMakeLists.txt",
     "codegen/tools/*.cpp",
     "codegen/**/*.cmake",

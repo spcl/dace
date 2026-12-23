@@ -77,15 +77,13 @@ def test_a_block_dimension_of_a_map_without_inner_maps_stays_in_the_one_kernel()
     assert not hosts, "a host map around the kernel"
     assert len(kernels(sdfg)) == 1
     (kernel,) = kernels(sdfg)
-    assert kernel.map.range.size() == [K]
+    assert kernel.map.params == ["jk"]
     inner = [
         entry
         for entry, state in sdfg.all_nodes_recursive()
         if isinstance(entry, dace.nodes.MapEntry) and is_devicelevel_gpu(state.sdfg, state, entry)
     ]
-    (block_map,) = inner
-    assert block_map.map.schedule == dtypes.ScheduleType.Sequential
-    assert {str(free) for free in block_map.map.range.free_symbols} == {"lo", "hi"}
+    assert [(entry.map.params, entry.map.schedule) for entry in inner] == [(["jb"], dtypes.ScheduleType.Sequential)]
 
 
 def test_a_block_dimension_of_undeclared_scale_stays_in_the_grid():

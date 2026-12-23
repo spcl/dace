@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Equal invariant guards around unguarded work unswitch together out of a loop (``MoveLoopInvariantIfUp``) or a
 map (row 2, ``hoist_map_invariant_guards``): ``if c: A; B; if c: C`` becomes ``if c: {A; B; C} else: {B}``."""
 
@@ -277,21 +278,58 @@ def staged_guard_nest(name: str) -> dace.SDFG:
     return inner
 
 
-def invariant_guard_nest(name: str) -> dace.SDFG:
-    """``if c > 0: z[i] = z[i] + 1``."""
+def invariant_guard_nest(name: str, shape: tuple[int, ...] = (4,), element: str = "z[i]") -> dace.SDFG:
+    """``if c > 0: z[i] = z[i] + 1``, for the ``element`` of ``z``."""
     inner = dace.SDFG(name)
-    inner.add_array("z", [4], dace.float64)
+    inner.add_array("z", shape, dace.float64)
     inner.add_symbol("i", dace.int64)
     inner.add_symbol("c", dace.int64)
     branch = ControlFlowRegion("taken")
     state = branch.add_state(is_start_block=True)
     tasklet = state.add_tasklet("inc", {"q": None}, {"o": None}, "o = q + 1")
-    state.add_edge(state.add_read("z"), None, tasklet, "q", dace.Memlet("z[i]"))
-    state.add_edge(tasklet, "o", state.add_write("z"), None, dace.Memlet("z[i]"))
+    state.add_edge(state.add_read("z"), None, tasklet, "q", dace.Memlet(element))
+    state.add_edge(tasklet, "o", state.add_write("z"), None, dace.Memlet(element))
     guard = ConditionalBlock("guard")
     guard.add_branch(dace.properties.CodeBlock("c > 0"), branch)
     inner.add_node(guard, is_start_block=True)
     return inner
+
+
+def test_the_arm_without_the_guards_drops_all_their_writes_through_one_exit_connector():
+    """Dropping the first write took the edge behind the map exit along, and the second one stopped the hoist."""
+    sdfg = dace.SDFG("guards_sharing_an_exit_connector")
+    for name, shape in (("a", [4]), ("b", [2, 4]), ("d", [4])):
+        sdfg.add_array(name, shape, dace.float64)
+    sdfg.add_symbol("c", dace.int64)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("m", {"i": "0:4"})
+    work = state.add_tasklet("work", {"q": None}, {"o": None}, "o = q * 2")
+    state.add_memlet_path(state.add_read("a"), entry, work, dst_conn="q", memlet=dace.Memlet("a[i]"))
+    state.add_memlet_path(work, exit_node, state.add_write("d"), src_conn="o", memlet=dace.Memlet("d[i]"))
+    old = state.add_read("b")
+    exit_node.add_in_connector("IN_b")
+    exit_node.add_out_connector("OUT_b")
+    for row in range(2):
+        nest = state.add_nested_sdfg(
+            invariant_guard_nest(f"guard_{row}", (2, 4), f"z[{row}, i]"),
+            {"z"},
+            {"z"},
+            symbol_mapping={"c": "c", "i": "i"},
+        )
+        written = state.add_access("b")
+        state.add_memlet_path(old, entry, nest, dst_conn="z", memlet=dace.Memlet("b[0:2, 0:4]"))
+        state.add_edge(nest, "z", written, None, dace.Memlet("b[0:2, 0:4]"))
+        state.add_edge(written, None, exit_node, "IN_b", dace.Memlet("b[0:2, 0:4]"))
+    state.add_edge(exit_node, "OUT_b", state.add_write("b"), None, dace.Memlet("b[0:2, 0:4]"))
+    sdfg.validate()
+
+    assert hoist_map_invariant_guards(sdfg) == 1
+
+    sdfg.validate()
+    for c, want in ((1, 6.0), (0, 5.0)):
+        a, b, d = np.arange(4.0), np.full((2, 4), 5.0), np.zeros(4)
+        sdfg(a=a, b=b, d=d, c=c)
+        assert np.array_equal(b, np.full((2, 4), want)) and np.array_equal(d, 2 * a)
 
 
 # Reproducer (never remove): the derive-stage demotion stages ``cond[i]`` into a scalar, so the per-element guard no
@@ -414,6 +452,7 @@ if __name__ == "__main__":
     test_guards_not_provably_equal_unswitch_apart()
     test_work_reading_a_guards_in_place_value_keeps_the_guard_in_the_map()
     test_the_arm_without_the_guard_drops_the_access_node_it_wrote()
+    test_the_arm_without_the_guards_drops_all_their_writes_through_one_exit_connector()
     test_an_invariant_guard_beside_a_staged_per_element_guard_stays_a_predicate()
     test_the_arm_without_a_token_ordered_guard_drops_the_guard_and_its_token()
     test_the_arm_without_an_in_place_guard_keeps_the_value_it_read()

@@ -27,7 +27,7 @@ from dace.sdfg import SDFG, nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
-from dace.transformation.passes.loop_specialization import version_block
+from dace.transformation.passes.loop_specialization import own_local_transients, version_block
 
 #: Minimum checked elements before paying per-iteration inner-loop scatter guards.
 INNER_SCATTER_GUARD_MIN_ELEMENTS = 1024
@@ -233,5 +233,7 @@ class GateInnerLoopScatterGuards(ppl.Pass):
                     first=(condition, region, f"{region.label}_scatter_guarded"),
                     second=(None, unguarded_loop, f"{region.label}_scatter_unguarded"),
                 )
+                # Both arms hold the parallel maps: a transient named in two arms is shared by the threads of a map
+                own_local_transients(region, [unguarded_loop])
                 gated += 1
         return gated or None

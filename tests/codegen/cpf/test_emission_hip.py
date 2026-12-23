@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPF's DEVICE dialect: an SDFG with kernels in it, rendered as a host ``.cpp`` and a device ``.hip``.
 
 The host dialects render a program the compiler that builds them can already express. The device
@@ -30,6 +31,7 @@ from dace.codegen.codeobject import CodeObject
 from dace.codegen.cpf import Rendering
 from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.standard.nodes import FindFirst, Reduce, Scan
+from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.standard.nodes.scan import ScanOp
 from dace.libraries.standard.nodes.state_scan import StateScan
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
@@ -338,6 +340,19 @@ def test_a_scan_inside_a_kernel_renders_as_device_code():
         cpf.force_renderable_expansions(sdfg, {})
     accumulators = [desc for sd in sdfg.all_sdfgs_recursive() for name, desc in sd.arrays.items() if name == "acc_0"]
     assert accumulators and all(desc.storage == dace.dtypes.StorageType.Register for desc in accumulators)
+
+
+def test_a_copy_inside_a_kernel_converts_the_dtype():
+    sdfg = dace.SDFG("cpf_hip_cast_in_kernel")
+    sdfg.add_array("a", [N, 16], dace.float64, storage=dace.dtypes.StorageType.GPU_Global)
+    sdfg.add_array("b", [N, 16], dace.int32, storage=dace.dtypes.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    node = CopyLibraryNode("cast")
+    entry, exit_node = state.add_map("rows", {"i": "0:N"}, schedule=dace.dtypes.ScheduleType.GPU_Device)
+    source, target = CopyLibraryNode.INPUT_CONNECTOR_NAME, CopyLibraryNode.OUTPUT_CONNECTOR_NAME
+    state.add_memlet_path(state.add_read("a"), entry, node, dst_conn=source, memlet=dace.Memlet("a[i, 0:16]"))
+    state.add_memlet_path(node, exit_node, state.add_write("b"), src_conn=target, memlet=dace.Memlet("b[i, 0:16]"))
+    assert "= int(cpy_in[j]);" in cpf.render(sdfg, language="hip").device_code
 
 
 def test_a_device_scan_renders_the_device_scan_and_its_scratch():
@@ -730,6 +745,7 @@ if __name__ == "__main__":
     test_the_schedule_correction_is_confined_to_host_level_device_memory()
     test_a_device_library_node_inside_a_kernel_keeps_the_device_code_implementation()
     test_a_scan_inside_a_kernel_renders_as_device_code()
+    test_a_copy_inside_a_kernel_converts_the_dtype()
     test_a_device_scan_renders_the_device_scan_and_its_scratch()
     test_a_device_resident_scan_seed_is_read_where_it_lives()
     test_a_device_scan_seed_is_read_at_its_type_inside_the_kernel()
