@@ -26,6 +26,9 @@ from dace.transformation.passes.analysis import canon_stats
 from dace.transformation.passes.analysis.float_to_discrete import FloatToDiscreteFlow
 from dace.transformation.passes.analysis.infer_premises import InferPremises
 from dace.transformation.passes.array_elimination import ArrayElimination
+from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
+    LiftFillAndCopyMaps,
+)
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize.common_subexpressions import EliminateCommonSubexpressions
 from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
@@ -744,6 +747,9 @@ def finish() -> Stages:
         # ``x = max(x, Reduce(max, A))`` is the Reduce folding onto x (velocity's max_vcfl_dyn)
         (FINISH, FoldCombines()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
+        # The one fill/copy lift: fusion has joined every producer and consumer, and the seeds above are fills. A map that
+        # also computes keeps its fills.
+        (FINISH, LiftFillAndCopyMaps()),
     ]
     return s
 

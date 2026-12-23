@@ -26,6 +26,10 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
+    LiftFillAndCopyMaps,
+)
+from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
 from dace.transformation.passes.canonicalize.pipeline import (
@@ -280,6 +284,45 @@ def test_canonicalize_guarded_two_stencils(av):
         assert np.allclose(out_b, 5.0) and np.allclose(out_d, 5.0)
 
 
+@pytest.mark.parametrize("target", ["cpu", "gpu"])
+def test_fill_and_copy_lift_runs_once_after_fusion(target):
+    stages = [(label, type(unit)) for label, unit in build_stages(target=target)]
+    (lift,) = [i for i, (_, cls) in enumerate(stages) if cls is LiftFillAndCopyMaps]
+    expand = next(i for i, (_, cls) in enumerate(stages) if cls is ExpandFillCopy)
+    fuse = next(i for i, (label, _) in enumerate(stages) if label == "fuse")
+    assert expand < fuse < lift
+    assert stages[lift][0] == "finish"
+
+
+@dace.program
+def fill_beside_a_scale(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
+    for i in range(N):
+        b[i] = 0.0
+        c[i] = a[i] * 2.0
+
+
+@dace.program
+def fill_then_copy(a: dace.float64[N], b: dace.float64[N, N], c: dace.float64[N]):
+    b[:, :] = 0.0
+    c[:] = a
+
+
+# Reproducer: lifting the fill out of the fused map walked the memory twice (13% slower on one thread, ault 944438)
+def test_a_fill_fused_with_a_computation_stays_in_its_map():
+    sdfg = fill_beside_a_scale.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    assert nmaps(sdfg) == 1
+    assert not any(isinstance(n, nodes.LibraryNode) for n, _ in sdfg.all_nodes_recursive())
+
+
+@pytest.mark.parametrize("target", ["cpu", "gpu"])
+def test_maps_that_only_move_data_become_library_nodes(target):
+    sdfg = fill_then_copy.to_sdfg(simplify=True)
+    canonicalize(sdfg, target=target, validate=True)
+    lifted = sorted(type(n).__name__ for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.LibraryNode))
+    assert (nmaps(sdfg), lifted) == (0, ["CopyLibraryNode", "FillLibraryNode"])
+
+
 def collect_validating_units(unit: ppl.Pass) -> list[ppl.Pass]:
     found = [unit] if isinstance(unit, (PatternMatchAndApply, FuseScopes)) else []
     members = (
@@ -363,5 +406,10 @@ if __name__ == "__main__":
     test_canonicalize_indirect_scatter()
     test_canonicalize_guarded_two_stencils(1)
     test_canonicalize_guarded_two_stencils(0)
+    test_fill_and_copy_lift_runs_once_after_fusion("cpu")
+    test_fill_and_copy_lift_runs_once_after_fusion("gpu")
+    test_a_fill_fused_with_a_computation_stays_in_its_map()
+    test_maps_that_only_move_data_become_library_nodes("cpu")
+    test_maps_that_only_move_data_become_library_nodes("gpu")
     test_canonicalize_stage_units_leave_validation_to_the_pipeline()
     test_a_column_map_behind_nested_guards_joins_its_level_map()
