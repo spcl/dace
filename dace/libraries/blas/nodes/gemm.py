@@ -1448,7 +1448,7 @@ class ExpandGemmPBLAS(ExpandTransformation):
 
 
 #: The Gemm expansions that index the operands themselves, so each keeps its own element type.
-LOOP_IMPLEMENTATIONS = ("pure", "rowwise")
+LOOP_IMPLEMENTATIONS = ("pure", "rowwise", "CUDA (block strided)")
 
 
 @dace.library.node

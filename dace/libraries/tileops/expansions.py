@@ -211,7 +211,9 @@ def chunked_isa_tasklet(
     lowering: TileLowering = SEQUENTIAL,
 ) -> nodes.Tasklet:
     """The ISA call of ``node`` on the chunks of its ``layout``. A tile operand, or a window of an array the tile
-    copies, is offset to the chunk, by the stride of its lanes; a broadcast one is read whole."""
+    copies, is offset to the chunk, by the stride of its lanes; a broadcast one is read whole.
+
+    :raises ValueError: The lanes of an operand span more than one dimension of its array."""
     width, chunk, threads = node.widths[0], layout.chunk, layout.threads
     call = node.isa_tasklet(state, sdfg, expansion.backend, dataclasses.replace(lowering, chunk=chunk))
     edges = {edge.dst_conn: edge for edge in state.in_edges(node)} | {
@@ -221,7 +223,13 @@ def chunked_isa_tasklet(
     def offset_of(conn: str) -> str:
         memlet = edges[conn].data
         strides = collapse_shape_and_strides(memlet.subset, sdfg.arrays[memlet.data].strides)[1]
-        stride = symstr(strides[0], cpp_mode=True) if len(strides) == 1 else "1"
+        if len(strides) > 1:
+            raise ValueError(
+                f"{node.label}: the lanes of {conn!r} span {len(strides)} dimensions of {memlet}, which one stride "
+                "cannot offset"
+            )
+        # A single-element window has no dimension left
+        stride = symstr(strides[0], cpp_mode=True) if strides else "1"
         return CHUNK_OFFSET if stride == "1" else f"{CHUNK_OFFSET} * ({stride})"
 
     def chunk_body(chunk_call: nodes.Tasklet) -> str:
