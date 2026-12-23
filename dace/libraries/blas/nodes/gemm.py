@@ -13,12 +13,12 @@ from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
 from dace.libraries.blas import environments
 from dace.libraries.blas.blas_helpers import (
-    blas_prefix,
     check_access,
     dtype_to_cudadatatype,
     matrix_view,
     packed_unit_extent,
     reject_overlapping_output,
+    share_blas_type,
     stepped_strides,
     to_blastype,
     to_cublas_computetype,
@@ -215,7 +215,7 @@ class ExpandGemmOpenBLAS(ExpandTransformation):
         (_, adesc, _, _, _, _), (_, bdesc, _, _, _, _), cdata = _get_matmul_operands(node, state, sdfg)
         # BLAS has no such type, or writes along one unit stride and a dense copy would have to read back C for beta
         _, _, cshape, cstrides = _matrix_operand(cdata)
-        if blas_prefix(adesc.dtype.base_type) is None or 1 not in packed_unit_extent(cshape, cstrides)[-2:]:
+        if not share_blas_type(adesc, bdesc, cdata[1]) or 1 not in packed_unit_extent(cshape, cstrides)[-2:]:
             return ExpandGemmPure.make_sdfg(node, state, sdfg)
         dtype = adesc.dtype.base_type
         func = to_blastype(dtype.type).lower() + "gemm"
@@ -295,6 +295,8 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
                     cdesc: dt.Array = sdfg.arrays[cnode.data]
         if not adesc or not bdesc or not cdesc:
             raise ValueError("Unsupported input/output arrays")
+        if not share_blas_type(adesc, bdesc, cdesc, allow_half=True):
+            return ExpandGemmPure.make_sdfg(node, state, sdfg)
 
         # If buffers are not on the GPU, copy them
         needs_copy = any(
