@@ -318,7 +318,8 @@ def test_a_copy_names_its_source_and_destination():
     loop, whose statement shows source and destination, so no copy comment is needed."""
     code = bench_c(time_stencil, "cpf_review2_stencil_copy")
     assert "write one buffer into another" not in code, code
-    assert re.search(r"a\[\((\w+) \+ 1\)\] = b\[\(\1 \+ 1\)\];", code), code
+    # The lift keeps a copy's elements, and its expansion counts over those: ``1 <= j < N - 1`` for ``a[1:N - 1]``
+    assert re.search(r"for \(int64_t (\w+) = 1; \1 < \(N - 1\); [^\n]*\n\s*a\[\1\] = b\[\1\];", code), code
 
 
 @dace.program

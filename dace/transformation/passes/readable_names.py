@@ -12,7 +12,8 @@ starting with ``_``) are renamed; names the program spelled are kept, and so are
 * a map bound that several maps of a nested SDFG repeat is assigned once to ``lo`` / ``hi`` at its start;
 * every loop counter and map parameter is unique in the rendered file (``i``, then ``i2``), because the loop comments
   and the unit header name loops by them;
-* each nested SDFG gets a short function name (:attr:`NestedSDFG.unique_name`), shared by equal bodies.
+* each nested SDFG gets a short function name (:attr:`NestedSDFG.unique_name`), shared by calls of equal
+  bodies that pass the same symbols.
 """
 
 import ast
@@ -428,19 +429,35 @@ def rename_tree(sdfg: SDFG, parent: tuple[SDFGState, nodes.NestedSDFG] | None, o
                 rename_tree(node.sdfg, (state, node), inner_symbols)
 
 
+def passed_symbols(node: nodes.NestedSDFG) -> tuple[tuple[str, sympy.Basic], ...]:
+    """The symbols the call ``node`` passes under another name or as an expression, sorted by the name in the body. The
+    expressions compare by symbol name: the types and assumptions of their symbols are dropped."""
+    passed = []
+    for name in sorted(map(str, node.symbol_mapping)):
+        value = symbolic.pystr_to_symbolic(node.symbol_mapping[name])
+        value = value.expr if isinstance(value, symbolic.SymExpr) else value
+        value = value.xreplace({symbol: sympy.Symbol(str(symbol)) for symbol in value.atoms(sympy.Symbol)})
+        if value != sympy.Symbol(name):
+            passed.append((name, value))
+    return tuple(passed)
+
+
 def name_functions(sdfg: SDFG) -> None:
-    """Give every nested SDFG a function name; nested SDFGs with equal bodies share one."""
+    """Give every nested SDFG a function name; nested SDFGs with equal bodies share one if their calls pass the same
+    symbols (:func:`passed_symbols`). Where code generation inlines the nest around a call, it folds the call's mapping
+    into the body (:func:`~dace.sdfg.dealias.fold_symbol_mapping`): bodies called with different iterators are then not
+    equal any more."""
     taken = OrderedSet([sdfg.name])
     for nested in sdfg.all_sdfgs_recursive():
         taken |= function_namespace(nested)
-    by_body: dict[str, str] = {}
+    by_call: dict[tuple[str, tuple[tuple[str, sympy.Basic], ...]], str] = {}
     for nested in sdfg.all_sdfgs_recursive():
         node = nested.parent_nsdfg_node
         if node is not None:
-            body = node.sdfg.hash_sdfg()
-            if body not in by_body:
-                by_body[body] = fresh(function_stem(node.sdfg.name), taken)
-            node.unique_name = by_body[body]
+            call = (node.sdfg.hash_sdfg(), passed_symbols(node))
+            if call not in by_call:
+                by_call[call] = fresh(function_stem(node.sdfg.name), taken)
+            node.unique_name = by_call[call]
 
 
 def iteration_scopes(region: ControlFlowRegion) -> list[LoopRegion | tuple[SDFGState, nodes.MapEntry]]:

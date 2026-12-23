@@ -40,6 +40,7 @@ from dace.transformation.auto.auto_optimize import (
     set_fast_implementations,
 )
 from dace.transformation.dataflow import OTFMapFusion, RedundantArray, RedundantSecondArray
+from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.nested_map_fission import NestedMapFission
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate import InlineSDFG
@@ -47,6 +48,7 @@ from dace.transformation.passes.analysis.kernel_access import HOST_HEAP, host_to
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.bound_data_dependent_extents import BoundDataDependentExtents
 from dace.transformation.passes.canonicalize.common_subexpressions import EliminateCommonSubexpressions
+from dace.transformation.passes.canonicalize.expand_fill_copy import expand_transfer_nodes
 from dace.transformation.passes.canonicalize.libnode_parallelism import (
     apply_cpu_library_parallelism,
     libnode_is_sequential,
@@ -83,6 +85,7 @@ from dace.transformation.passes.fuse_maps import FuseMaps
 from dace.transformation.passes.fusion_inline import FuseStates
 from dace.transformation.passes.gpu_block_size_selection import select_gpu_device_block_size
 from dace.transformation.passes.gpu_specialization.coarsen_scatter_kernels import CoarsenScatterKernels
+from dace.transformation.passes.gpu_specialization.decide_launch_bounds import DecideLaunchBounds
 from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels import FissionImperfectKernels
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import (
     GPUSpecializationOptions,
@@ -729,6 +732,8 @@ def unroll_short_loops(sdfg: SDFG) -> None:
 def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = False, specialize: bool = True) -> None:
     """Move a canonicalized SDFG onto the GPU, in place."""
     Config.set("compiler", "cuda", "max_concurrent_streams", value=-1)
+    # A copy or fill is a map here, which the passes below and the offload place like any other
+    expand_transfer_nodes(sdfg)
     if specialize:
         unroll_short_loops(sdfg)
     # Inside the function: a caller's passes since canonicalize leave the pipeline's own cleanup stale.
@@ -772,7 +777,10 @@ def specialize_before_offload(sdfg: SDFG) -> None:
     # splits that map: ``BatchRowScans`` fissions it itself, around the staged rows it expands.
     BatchRowScans().apply_pass(sdfg, {})
     # A map whose body nests a map and other work splits per statement, while the schedules are still Default.
-    PatternApplyOnceEverywhere([NestedMapFission()]).apply_pass(sdfg, {})
+    if PatternApplyOnceEverywhere([NestedMapFission()]).apply_pass(sdfg, {}):
+        # The perfect nests it leaves are one map each. Left nested, the recompute fusion below would put a producer
+        # over the outer axis alone back beside the inner map.
+        sdfg.apply_transformations_repeated(MapCollapse, validate=False)
     # Before the rewrites below split and fuse the maps that define the symbols an extent is read from
     BoundDataDependentExtents().apply_pass(sdfg, {})
     # Before the offload makes each copy of a chain its own transfer: independent copies are one kernel.
@@ -813,6 +821,7 @@ def specialize_after_offload(sdfg: SDFG, tile_programs: bool) -> None:
     owner_axes_to_threads.tile_programs = tile_programs
     owner_axes_to_threads.apply_pass(sdfg, {})
     select_gpu_device_block_size(sdfg)
+    DecideLaunchBounds().apply_pass(sdfg, {})
     # Sized by the block just chosen: a scatter kernel covers enough elements per block for its private copy
     if not tile_programs:
         CoarsenScatterKernels().apply_pass(sdfg, {})
@@ -953,6 +962,8 @@ def specialize_schedules(
     # specialization, so small inner scatters take the unguarded lane-parallel loop with zero per-iteration syncs.
     GateInnerLoopScatterGuards().apply_pass(sdfg, {})
     if device == dtypes.DeviceType.CPU:
+        # On the CPU a copy or fill is a map, which the passes below place like any other
+        expand_transfer_nodes(sdfg)
         # While canonicalization's maps are still Default: a demoted level map's plane maps are decided top-level.
         demote_strided_level_maps(sdfg)
         # A sequential loop over maps of one lane axis becomes one parallel map over it, the loop inside

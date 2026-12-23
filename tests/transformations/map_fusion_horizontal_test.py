@@ -1,4 +1,5 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ctypes
 import os
 import sys
@@ -824,6 +825,37 @@ def test_horizontal_fusion_of_maps_sharing_a_dynamic_map_range_through_views(bin
     sdfg.validate()
 
 
+def test_horizontal_fusion_removes_an_access_that_only_carried_the_order():
+    """Reproducer (cloudsc): ``comp_u -> q -> comp_v`` by ordering edges alone. The fused Map kept ``q`` without an edge,
+    and validation refused the isolated node."""
+    sdfg = dace.SDFG(unique_name("horizontal_order_relay"))
+    state = sdfg.add_state(is_start_block=True)
+    for name in ("A", "q", "u", "v"):
+        sdfg.add_array(name, shape=(10,), dtype=dace.float64, transient=False)
+    scopes = []
+    for name, offset in (("u", 1.0), ("v", 2.0)):
+        scopes.append(
+            state.add_mapped_tasklet(
+                f"comp_{name}",
+                map_ranges={"__i": "0:10"},
+                inputs={"__in": dace.Memlet("A[__i]")},
+                code=f"__out = __in + {offset}",
+                outputs={"__out": dace.Memlet(f"{name}[__i]")},
+                external_edges=True,
+            )
+        )
+    relay = state.add_access("q")
+    state.add_nedge(scopes[0][2], relay, dace.Memlet())
+    state.add_nedge(relay, scopes[1][1], dace.Memlet())
+    sdfg.validate()
+    dftrans.MapFusionHorizontal.apply_to(
+        sdfg, first_parallel_map_entry=scopes[0][1], second_parallel_map_entry=scopes[1][1]
+    )
+    sdfg.validate()
+    assert relay not in state.nodes()
+    assert len(count_nodes(sdfg, dace.nodes.MapEntry, True)) == 1
+
+
 def test_horizontal_fusion_keeps_what_ordered_a_reused_read():
     """``Y[i] = A[i] / 2`` waits for ``X = 2 X + Y`` (an empty edge onto its read of ``A``); fused with ``C = A + 1``,
     which reads ``A`` from another node, its read reused that edge and the wait was gone."""
@@ -920,3 +952,4 @@ if __name__ == "__main__":
     test_horizontal_fusion_of_maps_sharing_a_dynamic_map_range_through_views("two_views")
     test_horizontal_fusion_of_maps_sharing_a_dynamic_map_range_through_views("written_through_view")
     test_a_write_through_a_view_conflicts_with_a_read_of_the_viewed_container()
+    test_horizontal_fusion_removes_an_access_that_only_carried_the_order()
