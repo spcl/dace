@@ -387,9 +387,8 @@ def test_a_column_sum_beside_a_row_read_is_striped_along_the_columns():
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
     from dace.transformation.passes.finalize.finalize import finalize_for_target
 
-    # Without the semantic lifts: onehot.T @ X stays a matrix product
     sdfg = kmeans.to_sdfg(simplify=True)
-    canonicalize(sdfg, target="cpu", lift=False)
+    canonicalize(sdfg, target="cpu")
     finalize_for_target(sdfg, "cpu")
     folds = [
         (node, owner)

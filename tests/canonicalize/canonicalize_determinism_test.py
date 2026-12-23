@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalize must be a FUNCTION OF ITS INPUT: same SDFG in, same SDFG out.
 
 Iteration over a ``set`` is the standard way this breaks. Sets of strings are ordered by
@@ -38,7 +39,7 @@ from tests.corpus.tsvc import tsvc
 out = {}
 for name in sys.argv[1].split(','):
     sd = tsvc.to_sdfg(tsvc.collect(name=name)[0], tag='det', simplify=True)
-    canonicalize(sd, validate=True, peel_limit=4)
+    canonicalize(sd, validate=True)
     maps = sorted(f'{len(n.map.params)}:{n.map.range}' for n, _ in sd.all_nodes_recursive()
                   if isinstance(n, nd.MapEntry))
     libs = sorted(type(n).__name__ for n, _ in sd.all_nodes_recursive() if isinstance(n, nd.LibraryNode))

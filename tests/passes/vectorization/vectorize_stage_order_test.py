@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Ordering invariants of the vectorizer pipeline, and its entry canonicalization.
 
 The canonicalize recipe used to own ``LowerITEToFpFactor`` and ``SplitTasklets``; the ordering
@@ -96,7 +97,7 @@ def test_the_semantic_lifts_do_not_run_inside_the_vectorizer():
 
 def fill_lifted_memset(name: str) -> dace.SDFG:
     """``for i: A[i, 0:N] = 0.0`` with the row store already a ``FillLibraryNode`` -- the shape
-    canonicalize's ``lift_copy`` stage leaves behind for a pure zero-init nest."""
+    the fill lift leaves behind for a pure zero-init nest."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [N_SYM, N_SYM], dace.float64)
     state = sdfg.add_state()

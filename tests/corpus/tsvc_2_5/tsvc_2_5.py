@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """TSVC-2.5 extension corpus: ``@dace.program`` kernels.
 
 Each kernel exercises a vectorization failure mode TSVC-2 misses: symbolic
@@ -124,8 +125,7 @@ def ext_floordiv_offset_m(a: dace.float64[LEN_1D], b: dace.float64[LEN_1D]):
 @dace.program
 def ext_modular_wrap(a: dace.float64[LEN_1D], b: dace.float64[LEN_1D]):
     """``a[(i + K) % LEN_1D] = b[i]`` -- modulo wraparound write, index
-    data-dependent through ``K``. Canonicalize ``peel_limit`` knob peels the
-    boundary iteration to parallelize."""
+    data-dependent through ``K``."""
     for i in range(LEN_1D):
         a[(i + K) % LEN_1D] = b[i]
 
@@ -155,7 +155,7 @@ def ext_war_sym(a: dace.float64[LEN_1D], b: dace.float64[LEN_1D]):
 @dace.program
 def ext_peel_multi_back(a: dace.float64[LEN_1D], b: dace.float64[LEN_1D]):
     """Two tail iterations write conflicting elements; peeling them leaves a
-    disjoint-write remainder that maps cleanly. Anchors ``peel_limit >= 2``."""
+    disjoint-write remainder that maps cleanly. Needs a peel of two iterations."""
     for i in range(LEN_1D):
         a[i] = b[i] * 2.0
         if i == LEN_1D - 1:

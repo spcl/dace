@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """One reproducer per wrong or missing fact a usability review found in the CPF loop comments.
 
 Each test renders a few-line program and checks the comment string of the loop the finding is about."""
@@ -216,7 +217,7 @@ def guarded_stride_code() -> str:
 
     sdfg = strided.to_sdfg(simplify=True)
     sdfg.name = "cpf_comment_guard"
-    canonicalize(sdfg, validate=True, validate_all=False, target="cpu", lift=False)
+    canonicalize(sdfg, validate=True, validate_all=False, target="cpu")
     return named(sdfg)
 
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`WavefrontSkew`. Classical 2-D wavefront pattern (TSVC s2111)."""
 
 import os
@@ -842,13 +843,6 @@ def test_move_loop_into_map_refuses_lane_crossing_carry(prog, interchangeable):
 # carried three exact-rational simulations of those claims; they re-implemented the kernels a second
 # time in the test file and no change to DaCe could redden them.
 
-#: The CPU knob set the corpus parallelism gate uses (``tests/corpus/parallelism.py``).
-CPU_PARAMS = dict(
-    target="cpu",
-    peel_limit=4,
-    interchange_carry_with_map=True,
-)
-
 
 def run_sequentially(iters, body, make):
     state = make()
@@ -932,7 +926,7 @@ def test_seidel_2d_ij_wavefront_skews_with_rebased_origins():
     a0 = rng.standard_normal((n, n))
 
     on = seidel_2d_npbench.to_sdfg(simplify=True)
-    canonicalize(on, validate=False, **CPU_PARAMS)
+    canonicalize(on, validate=False, target="cpu")
     assert_tiled_seidel_wavefront(on, "cpu")
 
     finalized = finalize_for_target(on, "cpu")
@@ -998,7 +992,7 @@ def test_the_time_step_loop_of_a_row_sweep_is_not_skewed():
     a0 = rng.standard_normal((n, n))
 
     sdfg = row_sweep_3pt.to_sdfg(simplify=True)
-    canonicalize(sdfg, **CPU_PARAMS)
+    canonicalize(sdfg, target="cpu")
     assert skew_diagonals(sdfg) == [], f"the time step was skewed: {[c.loop_variable for c in residual_loops(sdfg)]}"
 
     finalized = finalize_for_target(sdfg, "cpu")
@@ -1108,7 +1102,7 @@ def test_lu_family_ij_wavefront_is_detected(program, with_scalar_accumulator, la
     start, reference = lu_family_matrices(n, with_scalar_accumulator)
 
     sdfg = program.to_sdfg(simplify=True)
-    canonicalize(sdfg, **CPU_PARAMS)
+    canonicalize(sdfg, target="cpu")
     assert len(skew_diagonals(sdfg)) == 1, (
         f"{label} (i, j) wavefront not found; residual loops {[c.loop_variable for c in residual_loops(sdfg)]}"
     )

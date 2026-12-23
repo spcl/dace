@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression: ``TrivialLoopElimination`` must not reparent a loop body under a name the
 destination region already uses.
 
@@ -45,7 +46,6 @@ from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopE
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
-from tests.corpus.parallelism import cpu_params
 from tests.corpus.tsvc import tsvc as TS
 from tests.corpus.tsvc.tsvc_numpy import REFERENCES
 from tests.helpers.isolation import exit_code
@@ -138,7 +138,7 @@ def test_s118_canonicalizes_to_a_valid_sdfg():
     base = TS.to_sdfg(kernel, tag="s118_dupnames", simplify=True)
     for trial in range(_TRIALS):
         sdfg = copy.deepcopy(base)
-        canonicalize(sdfg, validate=True, validate_all=False, **cpu_params(4))
+        canonicalize(sdfg, target="cpu", validate=True)
         assert _duplicate_block_names(sdfg) == [], f"trial {trial}: duplicate block names survived"
 
 
@@ -163,7 +163,7 @@ def test_s118_matches_its_oracle_after_canonicalization():
     REFERENCES["s118_d_single"](**ref, **call_kwargs)
 
     sdfg = TS.to_sdfg(kernel, tag="s118_dupnames_exact", simplify=True)
-    canonicalize(sdfg, validate=True, validate_all=False, **cpu_params(4))
+    canonicalize(sdfg, target="cpu", validate=True)
     fin = finalize_for_target(copy.deepcopy(sdfg), "cpu")
     fin.name = f"{fin.name}_s118_dupnames_exact"
 

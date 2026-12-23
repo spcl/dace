@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end unit tests for the full ``canonicalize`` pipeline.
 
 Each kernel exercises a different stage path (lower-to-loops, fission,
@@ -229,15 +230,16 @@ def test_canonicalize_strided_map_normalized():
     copy.deepcopy(strided.to_sdfg(simplify=True))(a=a.copy(), b=ref)
 
     sdfg = strided.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, unroll_limit=10)
+    canonicalize(sdfg, validate=True)
     out = np.zeros(40)
     sdfg(a=a.copy(), b=out)
     assert np.allclose(out, ref)
     exp = np.zeros(40)
     exp[3:31:4] = a[3:31:4] + 5.0
     assert np.allclose(out, exp)
-    # Constant trip count, so normalization (asked to unroll) unrolls the strided map into straight-line states.
-    assert (nmaps(sdfg), nloops(sdfg)) == (0, 0), f"the strided map was not unrolled: {nmaps(sdfg)} maps"
+    (entry,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    assert str(entry.map.range) == "0:25:4", f"the strided map must start at 0 and keep its stride: {entry.map.range}"
+    assert nloops(sdfg) == 0
 
 
 @pytest.mark.parametrize("av", [1, 0])
