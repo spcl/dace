@@ -10,7 +10,7 @@ from dace import SDFG, Memlet, data, dtypes, graphlib, properties, symbolic
 from dace.frontend.python import astutils
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import SDFGState
+from dace.sdfg.state import SDFGState, is_written
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.canonicalize.value_forwarding import reachable_nodes
@@ -23,7 +23,7 @@ def write_counts(sdfg: SDFG) -> dict[str, int]:
     counts: dict[str, int] = {}
     for state in sdfg.states():
         for node in state.data_nodes():
-            if state.in_degree(node) > 0:
+            if is_written(state, node):
                 counts[node.data] = counts.get(node.data, 0) + 1
     return counts
 
@@ -154,7 +154,7 @@ def merge_duplicate_values(sdfg: SDFG, state: SDFGState, writes: dict[str, int])
 
     Other states, conditions and interstate edges may still name a merged container: the caller renames those.
     """
-    written = {n.data for n in state.data_nodes() if state.in_degree(n) > 0}
+    written = {n.data for n in state.data_nodes() if is_written(state, n)}
     scope = state.scope_dict()
     first: dict[tuple, tuple[nodes.Tasklet, nodes.AccessNode]] = {}
     merged: dict[str, str] = {}

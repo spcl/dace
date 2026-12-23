@@ -103,6 +103,46 @@ def test_guards_computed_twice_keep_a_block_scratch_private() -> None:
     np.testing.assert_array_equal(b, a)
 
 
+def test_twins_merge_across_an_ordered_read_a_cleared_value_and_a_read_only_node() -> None:
+    """``f = a > 0; b = f; f = False; g = a > 0; c = g``, where the second read of ``a`` waits for ``b``: an ordering edge
+    into a read node is no write of ``a``. ``g`` is read again in a second state (CloudSC's guards of column 3)."""
+    sdfg = dace.SDFG("ordered_twins")
+    sdfg.add_array("a", [1], dace.float64)
+    for name in ("b", "c", "d"):
+        sdfg.add_array(name, [1], dace.bool_)
+    for name in ("f", "g"):
+        sdfg.add_scalar(name, dace.bool_, transient=True)
+    state = sdfg.add_state(is_start_block=True)
+    last = None
+    for name, target in (("f", "b"), ("g", "c")):
+        source, value, result = state.add_access("a"), state.add_access(name), state.add_access(target)
+        if last is not None:
+            state.add_nedge(last, source, dace.Memlet())
+        test = state.add_tasklet(f"test_{name}", {"inp"}, {"out"}, "out = inp > 0")
+        state.add_edge(source, None, test, "inp", dace.Memlet("a[0]"))
+        state.add_edge(test, "out", value, None, dace.Memlet(f"{name}[0]"))
+        use = state.add_tasklet(f"use_{name}", {"inp"}, {"out"}, "out = inp")
+        state.add_edge(value, None, use, "inp", dace.Memlet(f"{name}[0]"))
+        state.add_edge(use, "out", result, None, dace.Memlet(f"{target}[0]"))
+        last = result
+        if name == "f":
+            clear = state.add_tasklet("clear", set(), {"out"}, "out = False")
+            state.add_nedge(result, clear, dace.Memlet())
+            state.add_edge(clear, "out", state.add_access("f"), None, dace.Memlet("f[0]"))
+    again = sdfg.add_state_after(state)
+    use = again.add_tasklet("use_again", {"inp"}, {"out"}, "out = inp")
+    again.add_edge(again.add_read("g"), None, use, "inp", dace.Memlet("g[0]"))
+    again.add_edge(use, "out", again.add_write("d"), None, dace.Memlet("d[0]"))
+    sdfg.validate()
+
+    assert EliminateCommonSubexpressions(reads=False).apply_pass(sdfg, {})
+    sdfg.validate()
+    assert len({"f", "g"} & sdfg.arrays.keys()) == 1
+    b, c, d = (np.zeros(1, bool) for unused in range(3))
+    sdfg(a=np.ones(1), b=b, c=c, d=d)
+    assert b[0] and c[0] and d[0]
+
+
 @pytest.mark.parametrize("rewritten", ["scalar", "input"])
 def test_scalars_of_two_values_stay_apart(rewritten: str) -> None:
     """One code over one name gives two values once a scalar or the input is written again, so neither is renamed."""
