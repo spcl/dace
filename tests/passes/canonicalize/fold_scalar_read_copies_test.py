@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A scalar read copy folds into its tasklet exactly when no write can land between the copy and the read."""
 
 import numpy as np
@@ -300,11 +301,12 @@ def broadcast_by_a_map(
 ) -> dace.SDFG:
     """``A[1] -> s -> map i: B[i] = s`` (fdtd_2d's ``ey[0, :] = fict[t]``); with ``writes_source`` the map also stores
     ``A[1]``, with ``nested`` a nested SDFG reads ``s`` as its scalar ``x``. ``A`` lives in ``storage`` and the map
-    runs on ``schedule``."""
+    runs on ``schedule``; ``B`` lives beside ``A``, or on the device for a kernel."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [2, 2] if matrix else [2], dace.float64, storage=storage)
     sdfg.add_symbol("N", dace.int64)
-    sdfg.add_array("B", [N], dace.float64, storage=storage)
+    kernel = schedule == dace.ScheduleType.GPU_Device
+    sdfg.add_array("B", [N], dace.float64, storage=dace.StorageType.GPU_Global if kernel else storage)
     sdfg.add_scalar("s", dace.float64, transient=True)
     state = sdfg.add_state()
     s = state.add_access("s")

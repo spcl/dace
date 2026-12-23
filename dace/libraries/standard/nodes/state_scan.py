@@ -101,11 +101,12 @@ def run_sdfg(
     sink: str | None,
     index: str,
     record: bool = False,
-    speculative: bool = False,
+    speculative: dtypes.ScheduleType | None = None,
 ) -> SDFG:
     """A sequential run of the step from ``seed`` over ``bounds``. It writes its end state to ``sink[index]`` and,
     with ``record`` or no ``sink``, records every state into ``_out``. ``__c`` and ``__j`` are the map's symbols.
-    A ``speculative`` run may start from a state the program never reaches (:func:`stay_in_range`)."""
+    A ``speculative`` run, given as the schedule it runs under, may start from a state the program never reaches: it
+    keeps the state in range by :func:`clamp_state` on a GPU and :func:`stay_in_range` elsewhere."""
     inner = SDFG(label)
     step = copy.deepcopy(node.step)
     for name, desc in step.arrays.items():
@@ -133,7 +134,10 @@ def run_sdfg(
         loop.add_node(record_state, is_start_block=True)
         loop.add_edge(record_state, step.start_block, dace.InterstateEdge())
     runs = loop
-    if speculative:
+    leaves_range = speculative is not None and speculative not in ALL_GPU_SCHEDULES
+    if speculative in ALL_GPU_SCHEDULES:
+        clamp_state(node, loop)
+    elif leaves_range:
         inner.add_symbol("__pos", dtypes.int64)
         runs = stay_in_range(node, loop, step.start_block, "__hi")
     entry = dace.SDFGState(f"{label}_entry", sdfg=inner)
@@ -146,7 +150,7 @@ def run_sdfg(
         inner.add_symbol("__seed", outer.arrays[OUT_CONNECTOR].dtype)
         first.append(tasklet_state(inner, f"{label}_seed", "first = __seed", {}, {"first": Memlet(f"{node.state}[0]")}))
     chain(inner, [*first, runs, leave])
-    if speculative:
+    if leaves_range:
         inner.out_edges(entry)[0].data.assignments["__pos"] = bounds[0]
     inner.out_edges(entry)[0].data.assignments["__hi"] = bounds[1]
     inner.out_edges(entry)[0].data.assignments["__seed" if node.state in step.arrays else node.state] = seed
@@ -162,6 +166,21 @@ def store_state(node: "StateScan", sdfg: SDFG, label: str, target: str) -> dace.
     return tasklet_state(sdfg, label, "out = held", {"held": Memlet(f"{node.state}[0]")}, {"out": Memlet(target)})
 
 
+def clamp_state(node: "StateScan", loop: LoopRegion) -> None:
+    """Move the state into the FINITE range at the head of every iteration of ``loop``, the step's run on a GPU.
+
+    It is what :func:`stay_in_range` does without its branch: the program's own states are in range and stay as they
+    are, and a run that left the range is one the fix-ups discard or the tables never look up. A GPU thread waits at a
+    branch on the state for the table read that gave it, before it can start the next iteration's reads. As data the
+    range check delays only the reads the state indexes. The state after the last iteration is not clamped, since it
+    may lie outside the range."""
+    start = loop.start_block
+    head = loop.add_state(f"{loop.label}_head", is_start_block=True)
+    base, end = text(node.base), text(node.base + node.count)
+    kept = f"min(max({node.state}, {base}), {end} - 1)"
+    loop.add_edge(head, start, dace.InterstateEdge(assignments={node.state: kept}))
+
+
 def stay_in_range(
     node: "StateScan", loop: LoopRegion, start: ControlFlowBlock, high: str, going: str = ""
 ) -> LoopRegion:
@@ -171,7 +190,7 @@ def stay_in_range(
 
     A table may hold anything for a state the program never reaches (``-1`` for a missing transition), and the step
     would index with it. The program's own states are in range at every iteration, so its runs never leave early. An
-    exit costs a predicted branch, where clamping the state each step would lengthen the chain the steps form. Known
+    exit costs a CPU a predicted branch, where :func:`clamp_state` would lengthen the chain the steps form. Known
     cost: the comparison made the table form 2.6 % slower on one thread (a counter modulo 16, EPYC 7742)."""
     if loop.in_degree(start) == 0:
         loop.add_edge(loop.add_state(f"{loop.label}_head", is_start_block=True), start, dace.InterstateEdge())
@@ -626,7 +645,7 @@ def speculate(
         guess,
         sdfg,
         run_sdfg(
-            node, "block_guess", sdfg, seed, chunk_bounds(node), "__scan_ends", "__c", record=True, speculative=True
+            node, "block_guess", sdfg, seed, chunk_bounds(node), "__scan_ends", "__c", record=True, speculative=schedule
         ),
         [*tables, INIT_CONNECTOR],
         ["__scan_ends", OUT_CONNECTOR],
@@ -795,7 +814,7 @@ def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: d
                 blocks,
                 "__scan_table",
                 f"__c * ({text(node.count)}) + __j",
-                speculative=True,
+                speculative=schedule,
             ),
             tables,
             ["__scan_table"],

@@ -16,8 +16,9 @@ map keeps its iteration distribution.
 
 import copy
 
-from dace import SDFG, Memlet, dtypes, subsets, symbolic
+from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
 from dace.frontend import operations
+from dace.libraries.tileops.nodes.tile_scatter import TileScatter
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation.interstate.move_loop_into_map import wrap_code_node_in_unit_map
@@ -115,20 +116,24 @@ def retype_nested(node: nodes.NestedSDFG, conn: str, private, desc, rows: tuple[
             if edge.data.data != conn:
                 continue
             span_rows(edge.data, desc, lo, count)
+            # A tile scatter holds its own fold, and the copy is the thread's alone
+            if isinstance(edge.src, TileScatter):
+                edge.src.nonatomic = True
+                edge.data.wcr_nonatomic = True
             if isinstance(edge.src, nodes.NestedSDFG) and edge.src_conn is not None:
                 retype_nested(edge.src, edge.src_conn, private, desc, rows)
             if isinstance(edge.dst, nodes.NestedSDFG) and edge.dst_conn is not None:
                 retype_nested(edge.dst, edge.dst_conn, private, desc, rows)
 
 
-def lower_target(state: SDFGState, entry: nodes.MapEntry, name: str, rows: tuple[str, str] | None = None) -> None:
-    """Fold the writes of the map ``entry`` to ``name`` into a copy local to the body, committed after the map. With
-    ``rows``, the symbols ``(lo, n)`` of the rows the thread writes, the copy holds only those ``n`` rows from ``lo``."""
+def add_copy(
+    state: SDFGState, entry: nodes.MapEntry, name: str, commit_wcr: str, rows: tuple[str, str] | None = None
+) -> str:
+    """A copy of ``name`` local to the body, filled with the identity of its fold ``commit_wcr`` before the thread's share
+    of the map ``entry``; returns its name. With ``rows``, the symbols ``(lo, n)`` of the rows the thread writes, the copy holds
+    only those ``n`` rows from ``lo``."""
     sdfg = state.sdfg
     desc = sdfg.arrays[name]
-    exit_node = state.exit_node(entry)
-    writes = [e for e in state.out_edges(exit_node) if e.data.data == name]
-    commit_wcr = fold_wcr(state, writes[0])
     redtype = operations.detect_reduction_type(commit_wcr)
     if rows is None:
         lo, shape, offset, total = 0, desc.shape, None, desc.total_size
@@ -160,8 +165,17 @@ def lower_target(state: SDFGState, entry: nodes.MapEntry, name: str, rows: tuple
         fill, init_exit, initialized, src_conn="__out", memlet=Memlet(data=private, subset=span_element(k, desc, lo))
     )
     state.add_nedge(initialized, entry, Memlet())
+    return private
 
-    # The map's own writes fold into the copy, which no other thread touches
+
+def redirect_writes(
+    state: SDFGState, writes: list, private: str, desc: data.Data, rows: tuple[str, str] | None = None
+) -> tuple[nodes.AccessNode, list]:
+    """Make the writes ``writes``, edges into access nodes of an array laid out as ``desc``, fold into ``private``
+    without atomics; returns the access node of ``private`` they end in and the access nodes they left."""
+    sdfg = state.sdfg
+    if rows is not None:
+        lo, count = (symbolic.pystr_to_symbolic(r) for r in rows)
     folded = state.add_access(private)
     targets = []
     for edge in writes:
@@ -176,7 +190,7 @@ def lower_target(state: SDFGState, entry: nodes.MapEntry, name: str, rows: tuple
                 and same_layout(written.src.sdfg.arrays[written.src_conn], desc)
             )
             if rows is not None:
-                span_rows(written.data, desc, lo, shape[0])
+                span_rows(written.data, desc, lo, count)
             # A nested scatter folds inside: its own WCR lands on the copy too
             if isinstance(written.src, nodes.NestedSDFG):
                 inner = data_dependent_scatter_wcr_edge(written.src, written.src_conn)
@@ -189,9 +203,22 @@ def lower_target(state: SDFGState, entry: nodes.MapEntry, name: str, rows: tuple
         state.add_edge(edge.src, edge.src_conn, folded, None, edge.data)
         targets.append(edge.dst)
         state.remove_edge(edge)
+    return folded, targets
 
-    # One atomic per element commits it
-    commit, commit_exit, k = sequential_walk(state, f"{private}_commit", total)
+
+def add_commit(
+    state: SDFGState,
+    folded: nodes.AccessNode,
+    target: nodes.AccessNode,
+    commit_wcr: str,
+    rows: tuple[str, str] | None = None,
+) -> None:
+    """Fold the copy ``folded`` into ``target``, one atomic per element."""
+    sdfg = state.sdfg
+    private, name = folded.data, target.data
+    desc = sdfg.arrays[name]
+    lo = 0 if rows is None else symbolic.pystr_to_symbolic(rows[0])
+    commit, commit_exit, k = sequential_walk(state, f"{private}_commit", sdfg.arrays[private].total_size)
     move = state.add_tasklet(f"{private}_commit_move", {"__inp"}, {"__out"}, "__out = __inp")
     state.add_memlet_path(
         folded, commit, move, dst_conn="__inp", memlet=Memlet(data=private, subset=span_element(k, desc, lo))
@@ -199,10 +226,22 @@ def lower_target(state: SDFGState, entry: nodes.MapEntry, name: str, rows: tuple
     state.add_memlet_path(
         move,
         commit_exit,
-        targets[0],
+        target,
         src_conn="__out",
         memlet=Memlet(data=name, subset=span_element(k, desc, lo), wcr=commit_wcr),
     )
+
+
+def lower_target(state: SDFGState, entry: nodes.MapEntry, name: str) -> None:
+    """Fold the writes of the map ``entry`` to ``name`` into a copy local to the body (:func:`add_copy`), committed
+    after the map."""
+    desc = state.sdfg.arrays[name]
+    writes = [e for e in state.out_edges(state.exit_node(entry)) if e.data.data == name]
+    commit_wcr = fold_wcr(state, writes[0])
+    private = add_copy(state, entry, name, commit_wcr)
+    # The map's own writes fold into the copy, which no other thread touches
+    folded, targets = redirect_writes(state, writes, private, desc)
+    add_commit(state, folded, targets[0], commit_wcr)
     for target in targets:
         if target is not targets[0] and not state.degree(target):
             state.remove_node(target)

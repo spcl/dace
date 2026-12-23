@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end CPF rendering in C: SDFG in, self-contained C23 out, same numbers.
 
 Every kernel here is the same shape as its counterpart in ``test_emission.py`` -- the patterns that
@@ -919,7 +920,8 @@ def test_the_scatter_guard_renders_without_the_dace_runtime():
     rendering = render_sdfg(sdfg, language="c")
     code = rendering.code
     assert_standalone(code, "cpf_c_scatter_guard", language="c")
-    assert re.search(r"\w+ = cpf_detect_collision_int32_int64\(ip, \(N\), \w+, \(N\), true\);", code), (
+    # This guard aborts, so it asks for the exact answer: the parallel form reports a collision unchecked on one thread
+    assert re.search(r"\w+ = cpf_detect_collision_int32_int64\(ip, \(N\), \w+, \(N\), false\);", code), (
         f"the check did not become a call to the typed C function:\n{code}"
     )
     assert "static inline long long cpf_detect_collision_int32_int64(const int32_t *idx," in code, code

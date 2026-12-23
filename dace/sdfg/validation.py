@@ -466,6 +466,25 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] | None = None, **
         raise
 
 
+def is_host_array(sdfg: "dace.sdfg.SDFG", name: str) -> bool:
+    """Whether ``name`` is an array in memory only the host addresses. The caller's array decides for an argument of a
+    nested SDFG; ``Default`` storage is not decided yet, and a constant is written into the code."""
+    from dace import data as dt  # Avoid import loops
+
+    host = (dtypes.StorageType.Register, dtypes.StorageType.CPU_Heap, dtypes.StorageType.CPU_ThreadLocal)
+    while name in sdfg.arrays and type(sdfg.arrays[name]) is dt.Array and name not in sdfg.constants_prop:
+        desc, node, state = sdfg.arrays[name], sdfg.parent_nsdfg_node, sdfg.parent
+        if desc.storage not in host:
+            return False
+        if desc.transient or node is None:
+            return True
+        edges = [*state.in_edges_by_connector(node, name), *state.out_edges_by_connector(node, name)]
+        if not edges:
+            return True
+        sdfg, name = state.sdfg, edges[0].data.data
+    return False
+
+
 def _accessible(sdfg: "dace.sdfg.SDFG", container: str, context: dict[str, bool]):
     """
     Helper function that returns False if a data container cannot be accessed in the current SDFG context.
@@ -1266,29 +1285,27 @@ def validate_state(
                         eid,
                     )
 
-        # A register array of the host is on the host's stack, which no kernel can address. A scalar goes by value, and a
-        # dynamic input of the map (a connector without ``IN_``) is read by the host at the launch
-        access, kernel, conn = (
-            (e.src, e.dst, e.dst_conn) if isinstance(e.src, nd.AccessNode) else (e.dst, e.src, e.src_conn)
-        )
-        if (
-            not e.data.is_empty()
-            and isinstance(access, nd.AccessNode)
-            and isinstance(kernel, (nd.MapEntry, nd.MapExit))
-            and kernel.map.schedule in dtypes.GPU_KERNEL_SCHEDULES
-            and str(conn).startswith(("IN_", "OUT_"))
-            and type(sdfg.arrays[access.data]) is dt.Array
-            and sdfg.arrays[access.data].storage == dtypes.StorageType.Register
-            and not context.get("in_gpu", False)
-            and not is_devicelevel_gpu(sdfg, state, access)
-        ):
-            raise InvalidSDFGEdgeError(
-                f'Data container "{access.data}" is stored as {sdfg.arrays[access.data].storage} on the host but accessed '
-                f'by the GPU map "{kernel.map.label}"',
-                state.parent_graph,
-                state_id,
-                eid,
-            )
+        # A host array, on its stack or heap, is no memory a kernel can address, whatever host maps the path crosses. A
+        # scalar goes by value, and a dynamic input of the map (a connector without ``IN_``) is read by the host at the
+        # launch
+        for kernel, conn, access in ((e.dst, e.dst_conn, src_node), (e.src, e.src_conn, dst_node)):
+            if (
+                not e.data.is_empty()
+                and isinstance(access, nd.AccessNode)
+                and isinstance(kernel, nd.MapEntry if kernel is e.dst else nd.MapExit)
+                and kernel.map.schedule in dtypes.GPU_KERNEL_SCHEDULES
+                and str(conn).startswith(("IN_", "OUT_"))
+                and not context.get("in_gpu", False)
+                and is_host_array(sdfg, access.data)
+                and not is_devicelevel_gpu(sdfg, state, access)
+            ):
+                raise InvalidSDFGEdgeError(
+                    f'Data container "{access.data}" is stored as {sdfg.arrays[access.data].storage} on the host but '
+                    f'accessed by the GPU map "{kernel.map.label}"',
+                    state.parent_graph,
+                    state_id,
+                    eid,
+                )
 
         # Ensure empty memlets are properly connected to tasklets:
         # Empty memlets may only connect two adjacent tasklets
