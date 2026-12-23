@@ -1266,6 +1266,30 @@ def validate_state(
                         eid,
                     )
 
+        # A register array of the host is on the host's stack, which no kernel can address. A scalar goes by value, and a
+        # dynamic input of the map (a connector without ``IN_``) is read by the host at the launch
+        access, kernel, conn = (
+            (e.src, e.dst, e.dst_conn) if isinstance(e.src, nd.AccessNode) else (e.dst, e.src, e.src_conn)
+        )
+        if (
+            not e.data.is_empty()
+            and isinstance(access, nd.AccessNode)
+            and isinstance(kernel, (nd.MapEntry, nd.MapExit))
+            and kernel.map.schedule in dtypes.GPU_KERNEL_SCHEDULES
+            and str(conn).startswith(("IN_", "OUT_"))
+            and type(sdfg.arrays[access.data]) is dt.Array
+            and sdfg.arrays[access.data].storage == dtypes.StorageType.Register
+            and not context.get("in_gpu", False)
+            and not is_devicelevel_gpu(sdfg, state, access)
+        ):
+            raise InvalidSDFGEdgeError(
+                f'Data container "{access.data}" is stored as {sdfg.arrays[access.data].storage} on the host but accessed '
+                f'by the GPU map "{kernel.map.label}"',
+                state.parent_graph,
+                state_id,
+                eid,
+            )
+
         # Ensure empty memlets are properly connected to tasklets:
         # Empty memlets may only connect two adjacent tasklets
         if e.data.is_empty():
