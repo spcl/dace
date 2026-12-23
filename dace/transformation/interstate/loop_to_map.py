@@ -1513,7 +1513,9 @@ def read_before_written(
                         if known:
                             # The stores under guards this read implies: ahead of the state, and of the read in it
                             held = keyed(" and ".join(f"({term})" for term in sorted(known)))
-                            implied = implied_stores(guarded, guard_terms(held)).union(
+                            # A guard recorded under a name this state writes held for the old value
+                            same = {k: v for k, v in guarded.items() if not v[0] & changed_by(block)}
+                            implied = implied_stores(same, guard_terms(held)).union(
                                 *(stored_by(block, writer, held) for writer in stores if dn in reached[writer])
                             )
                             if read_covered(block, read, seen | implied):
@@ -1734,14 +1736,20 @@ def nested_guards(state: SDFGState, edges: Iterable[gr.MultiConnectorEdge[memlet
 
 
 def passes_scalar(state: SDFGState, node: nodes.NestedSDFG, name: str) -> bool:
-    """Whether ``name`` is one scalar container under the same name outside and inside ``node``, only read by both."""
+    """Whether ``name`` is one scalar container under the same name outside and inside ``node``, which reads the value
+    that ``state`` leaves in it: ``state`` does not write it, or does so ahead of the read alone."""
     if name not in node.in_connectors or name in node.out_connectors or name not in state.sdfg.arrays:
         return False
     if state.sdfg.arrays[name].total_size != 1:
         return False
     sources = [state.memlet_path(edge)[0].src for edge in state.in_edges_by_connector(node, name)]
-    written = any(dn.data == name and is_written(state, dn) for dn in state.data_nodes())
-    return not written and all(isinstance(src, nodes.AccessNode) and src.data == name for src in sources)
+    written = [dn for dn in state.data_nodes() if dn.data == name and is_written(state, dn)]
+    return all(
+        isinstance(src, nodes.AccessNode)
+        and src.data == name
+        and all(dn is src or reaches(state, dn, src) for dn in written)
+        for src in sources
+    )
 
 
 def names_kept_inside(state: SDFGState, node: nodes.NestedSDFG) -> Callable[[str], bool]:

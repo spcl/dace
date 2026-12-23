@@ -526,8 +526,9 @@ def test_an_ordering_edge_out_of_a_store_reads_nothing():
     assert not read_before_written(loop, OrderedSet(["row"]))
 
 
-def guarded_map(state, source, target, flag: str, load: str, store: str) -> None:
-    """``if flag: target[store] = source[load]`` for ``k`` in ``0:COLUMNS`` between two access nodes of ``state``."""
+def guarded_map(state, source, target, flag: str, load: str, store: str, flag_node=None) -> None:
+    """``if flag: target[store] = source[load]`` for ``k`` in ``0:COLUMNS`` between two access nodes of ``state``. The flag
+    is read from ``flag_node``, by default a node of its own."""
     inner = dace.SDFG(f"guarded_{flag}_{target.data}")
     for symbol in ("i", "k"):
         inner.add_symbol(symbol, dace.int64)
@@ -543,10 +544,56 @@ def guarded_map(state, source, target, flag: str, load: str, store: str) -> None
     node = state.add_nested_sdfg(inner, {flag, source.data}, {target.data}, {"i": "i", "k": "k"})
     outer_load, outer_store = (index.replace("k", f"0:{COLUMNS}") for index in (load, store))
     memlets = [dace.Memlet(f"{flag}[0]"), dace.Memlet(f"{source.data}[{outer_load}]", dynamic=True)]
-    state.add_memlet_path(state.add_read(flag), entry, node, dst_conn=flag, memlet=memlets[0])
+    flag_node = flag_node or state.add_read(flag)
+    state.add_memlet_path(flag_node, entry, node, dst_conn=flag, memlet=memlets[0])
     state.add_memlet_path(source, entry, node, dst_conn=source.data, memlet=memlets[1])
     stored = dace.Memlet(f"{target.data}[{outer_store}]", dynamic=True)
     state.add_memlet_path(node, leave, target, src_conn=target.data, memlet=stored)
+
+
+@pytest.mark.parametrize("kind", ["computed_here", "overwritten_here", "old_value", "read_between"])
+def test_a_guard_the_state_computes_ties_a_load_only_to_a_store_under_the_same_value(kind):
+    """``f = A[i, 0] > 0.5; if f: row[0] = A[i]; if f: B[i] = row[0]`` in one state. ``overwritten_here`` stores a dead
+    ``False`` into ``f`` first (CloudSC's ``if_cond_349``). ``old_value`` stores ``row`` in the state before, under the ``f``
+    from before it is computed. ``read_between`` lets the store read ``f`` ahead of its last write."""
+    sdfg = dace.SDFG(f"guard_in_state_{kind}")
+    for name in ("A", "B"):
+        sdfg.add_array(name, [ROWS, COLUMNS], dace.float64)
+    sdfg.add_array("f", [1], dace.bool_)
+    sdfg.add_transient("row", [2, COLUMNS], dace.float64)
+    loop = LoopRegion("rows", f"i < {ROWS}", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    before = loop.add_state("before", is_start_block=True)
+    state = loop.add_state_after(before, "all")
+
+    def computed(ahead) -> dace.nodes.AccessNode:
+        test = state.add_tasklet("test", {"a"}, {"o"}, "o = a > 0.5")
+        state.add_edge(state.add_read("A"), None, test, "a", dace.Memlet("A[i, 0]"))
+        flag = state.add_access("f")
+        state.add_edge(test, "o", flag, None, dace.Memlet("f[0]"))
+        if ahead is not None:
+            state.add_nedge(ahead, test, dace.Memlet())
+        return flag
+
+    first = None
+    if kind in ("overwritten_here", "read_between"):
+        clear = state.add_tasklet("clear", {}, {"o"}, "o = False")
+        first = state.add_access("f")
+        state.add_edge(clear, "o", first, None, dace.Memlet("f[0]"))
+    row = state.add_access("row")
+    if kind == "read_between":
+        guarded_map(state, state.add_read("A"), row, "f", "i, k", "0, k", flag_node=first)
+        flag = computed(row)
+    else:
+        flag = computed(first)
+        if kind == "old_value":
+            guarded_map(before, before.add_read("A"), before.add_write("row"), "f", "i, k", "0, k")
+        else:
+            guarded_map(state, state.add_read("A"), row, "f", "i, k", "0, k", flag_node=flag)
+    guarded_map(state, row, state.add_write("B"), "f", "0, k", "i, k", flag_node=flag)
+    sdfg.validate()
+    private = kind in ("computed_here", "overwritten_here")
+    assert ("row" in read_before_written(loop, OrderedSet(["row"]))) != private
 
 
 @pytest.mark.parametrize("crossed", [False, True])
