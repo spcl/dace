@@ -332,6 +332,21 @@ def comparison_relation(condition: sympy.Basic) -> Relation | None:
     return None
 
 
+def as_relation(fact: Relation | sympy.Basic | str) -> Relation:
+    """The relation a fact states: a ``Relation``, a comparison such as ``A > B``, or its text (``"A == B"``).
+
+    :raise ValueError: If the fact is no comparison, or one whose truth no symbol decides. ``A == B`` in Python compares
+                       the two objects, so an equality is written as text or as ``sympy.Eq(A, B)``.
+    """
+    if isinstance(fact, Relation):
+        return fact
+    condition = symbolic.pystr_to_symbolic(fact) if isinstance(fact, str) else fact
+    relation = comparison_relation(condition)
+    if relation is None:
+        raise ValueError(f'"{fact}" is not a comparison of symbolic expressions, such as A > B, A > 2 or "A == B"')
+    return relation
+
+
 @functools.lru_cache(maxsize=1 << 16, typed=True)
 def relation_order_text(kind: RelationKind, lhs: sympy.Expr, rhs: sympy.Expr) -> tuple[str, str, str]:
     """``relation_order`` of the relation ``lhs <kind> rhs``: its text, a pure function of the (immutable) sides."""
