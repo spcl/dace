@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """TileKernelsCoalesced: an explicit thread block whose lanes walk the coalesced axis, each thread several points of
 an outer axis. The structural checks need no GPU; the numeric one runs on the device at sizes nothing divides."""
 
@@ -59,7 +60,7 @@ def schedules(sdfg: dace.SDFG) -> dict:
 @on_hip
 @pytest.mark.parametrize(
     "program, coalesced, outer",
-    [(scaled_rows, "_loop_it_1", "_loop_it_0"), (scaled_columns_transposed, "_loop_it_0", "_loop_it_1")],
+    [(scaled_rows, "j", "i"), (scaled_columns_transposed, "i", "j")],
 )
 def test_the_coalesced_axis_is_the_lanes_and_the_outer_axis_the_thread_loop(program, coalesced, outer):
     """The parameter indexing the unit-stride dimension becomes threadIdx.x, whatever its position in the map."""

@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
 """``privatize_interior_transients`` renames a shared transient along every edge of its memlet paths, not only the
-edges next to its access nodes."""
+edges next to its access nodes, and leaves one a nested SDFG updates in place alone."""
 
 import dace
 from dace.transformation.passes.privatize_transients import privatize_interior_transients
@@ -39,3 +39,39 @@ def test_a_copy_through_an_inner_map_entry_is_renamed_along_its_path():
     sdfg.validate()
     inner_names = {n.data for n in state.data_nodes() if state.entry_node(n) is not None}
     assert "t" not in inner_names and "s" in inner_names
+
+
+def test_a_transient_a_nested_sdfg_updates_in_place_and_stores_outside_keeps_its_name():
+    """``map i: t[i] = A[i]; t[i] += 1`` with the update in a nested SDFG: ``t`` leaves the map, it is no temporary."""
+    body = dace.SDFG("update")
+    body.add_array("t", [4], dace.float64)
+    body.add_symbol("i", dace.int64)
+    inner = body.add_state()
+    add = inner.add_tasklet("add", {"x"}, {"y"}, "y = x + 1.0")
+    inner.add_edge(inner.add_read("t"), None, add, "x", dace.Memlet("t[i]"))
+    inner.add_edge(add, "y", inner.add_write("t"), None, dace.Memlet("t[i]"))
+
+    sdfg = dace.SDFG("update_in_place")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    sdfg.add_transient("t", [4], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": "0:4"})
+    load = state.add_tasklet("load", {"x"}, {"y"}, "y = x")
+    local, t = state.add_access("t"), state.add_access("t")
+    nest = state.add_nested_sdfg(body, ["t"], ["t"], {"i": "i"})
+    state.add_memlet_path(state.add_read("A"), entry, load, dst_conn="x", memlet=dace.Memlet("A[i]"))
+    state.add_edge(load, "y", local, None, dace.Memlet("t[i]"))
+    state.add_edge(local, None, nest, "t", dace.Memlet("t[i]"))
+    state.add_memlet_path(nest, exit_node, t, src_conn="t", memlet=dace.Memlet("t[i]"))
+    state.add_nedge(t, state.add_write("B"), dace.Memlet("t[0:4]"))
+    sdfg.validate()
+
+    assert not privatize_interior_transients(sdfg, state, entry)
+    assert local.data == "t"
+    sdfg.validate()
+
+
+if __name__ == "__main__":
+    test_a_copy_through_an_inner_map_entry_is_renamed_along_its_path()
+    test_a_transient_a_nested_sdfg_updates_in_place_and_stores_outside_keeps_its_name()

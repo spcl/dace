@@ -460,13 +460,43 @@ def pair_part_read(state: SDFGState, tasklet: Tasklet) -> bool:
     return edge is not None and edge.data.data is not None and tuple(edge.data.subset.size())[-1:] == (2,)
 
 
+def no_per_lane_gather(
+    state: SDFGState,
+    tasklet: Tasklet,
+    entry: dace.nodes.MapEntry,
+    conns: tuple[str, str, str],
+    iter_vars: tuple[str, ...],
+) -> bool:
+    """Whether ``_o = _arr[_idx]`` differs per lane but is no gather :meth:`_convert_indirection` lowers: that one takes
+    an index per lane into a one-dimensional array (``a[k[i]]``), and not a row every lane shares (``a[k[i], j]`` tiled
+    over ``j``)."""
+    arr_conn, idx_conn = conns[1:]
+    reads, writes = data_in_edges(state, tasklet), data_out_edges(state, tasklet)
+    if arr_conn not in reads or idx_conn not in reads or not writes:
+        return False
+    flat = len(state.sdfg.arrays[reads[arr_conn].data.data].shape) == 1
+    if state.entry_node(tasklet) is not entry:
+        return not flat  # in a nested SDFG of the body: a connector does not say whether its value varies per lane
+    index_varies = not lane_invariant_source(state, reads[idx_conn], iter_vars)
+    varies = (
+        index_varies
+        or not lane_invariant_source(state, reads[arr_conn], iter_vars)
+        or any({str(s) for s in edge.data.subset.free_symbols} & set(iter_vars) for edge in writes)
+    )
+    return varies and not (flat and index_varies)
+
+
 def unlowerable_indexed_read_violations(
     sdfg: dace.SDFG, widths: tuple[int, ...]
 ) -> Iterator[tuple[str, dace.nodes.Map]]:
-    """Innermost-map tasklets subscripting an array connector outside the per-lane gather shape ``_o = _arr[_idx]``."""
+    """Innermost-map tasklets subscripting an array connector outside the per-lane gather shape ``_o = _arr[_idx]``, or
+    in that shape where no gather can lower it (:func:`no_per_lane_gather`)."""
     converter = ConvertTaskletsToTileOps(widths)
-    for owner, tasklet, entry, _ in tile_body_tasklets(sdfg, widths):
-        if tasklet.language != dace.dtypes.Language.Python or converter._detect_indirection(tasklet) is not None:
+    for owner, tasklet, entry, iter_vars in tile_body_tasklets(sdfg, widths):
+        if tasklet.language != dace.dtypes.Language.Python:
+            continue
+        gather = converter._detect_indirection(tasklet)
+        if gather is not None and not no_per_lane_gather(owner, tasklet, entry, gather, iter_vars):
             continue
         if pair_part_read(owner, tasklet):
             continue

@@ -32,10 +32,10 @@ from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
 from dace.transformation.passes.canonicalize.split_local_transients import KEEP_LIFETIMES, rename_in_state
 from dace.transformation.passes.unique_loop_iterators import (
-    LOOP_ITERATOR_PREFIX,
-    first_free_id,
+    fresh_loop_name,
     rename_iterator,
     symbol_readers,
+    tree_bound_names,
 )
 
 #: The class line of a parallel arm: the guard is the evidence the iterations are independent. ``{frequency}`` says how
@@ -282,26 +282,68 @@ def version_block(
     return conditional, *regions
 
 
-def own_map_transients(st: SDFGState, copies: list[SDFGState]) -> None:
-    """Give each of ``copies`` of ``st`` its own instance of every transient only the map scopes of ``st`` hold. A
-    transient two states name is allocated outside both maps, where the threads of a map share it."""
-    sdfg, scopes = st.sdfg, st.scope_dict()
-    held: OrderedSet[str] = OrderedSet()
-    outside: OrderedSet[str] = OrderedSet()
-    for node in st.data_nodes():
-        (outside if scopes[node] is None else held).add(node.data)
-    held = OrderedSet(
+def blocks_of(root: ControlFlowBlock) -> list[ControlFlowBlock]:
+    """``root`` and every block inside it, of its own SDFG."""
+    return [root] if isinstance(root, SDFGState) else [root, *root.all_control_flow_blocks()]
+
+
+def names_of(blocks: list[ControlFlowBlock]) -> OrderedSet[str]:
+    """The names ``blocks`` themselves access or read as text: data nodes, branch conditions and loop headers."""
+    names: OrderedSet[str] = OrderedSet()
+    for block in blocks:
+        if isinstance(block, SDFGState):
+            names.update(node.data for node in block.data_nodes())
+            continue
+        texts = []
+        if isinstance(block, ConditionalBlock):
+            texts = [condition for condition, _ in block.branches]
+        elif isinstance(block, LoopRegion):
+            texts = [block.loop_condition, block.init_statement, block.update_statement]
+        for text in texts:
+            if text is not None:
+                names.update(sorted(text.get_free_symbols()))
+    return names
+
+
+def own_local_transients(block: ControlFlowBlock, copies: list[ControlFlowBlock]) -> None:
+    """Give each of ``copies`` of ``block`` its own instance of every transient that nothing outside ``block`` and the
+    copies names. A transient two copies of a map name is allocated outside both, where the threads of a map share it,
+    and one two copies of a loop name is one ``LoopToMap`` cannot make private. A name something else holds stays:
+    that may write the value the block reads, or read the one it writes.
+
+    :param block: The original, a block of its SDFG. It keeps its names.
+    :param copies: Its copies, placed in the SDFG or not. Only one of them and ``block`` may run.
+    """
+    sdfg = block.sdfg
+    held = names_of(blocks_of(block))
+    inside = [b for root in (block, *copies) for b in blocks_of(root)]
+    inside_ids = {id(b) for b in inside}
+    inside_edges = {
+        id(e.data) for root in (block, *copies) if not isinstance(root, SDFGState) for e in root.all_interstate_edges()
+    }
+    outside = names_of([b for b in sdfg.all_control_flow_blocks() if id(b) not in inside_ids])
+    for edge in sdfg.all_interstate_edges():
+        if id(edge.data) not in inside_edges:
+            outside.update(sorted(edge.data.read_symbols()))
+    # A compile-time constant (a promoted lookup table) is read-only: a renamed copy would hold no values
+    local = sorted(
         name
         for name in held - outside
-        if sdfg.arrays[name].transient and sdfg.arrays[name].lifetime not in KEEP_LIFETIMES
+        if name in sdfg.arrays
+        and sdfg.arrays[name].transient
+        and sdfg.arrays[name].lifetime not in KEEP_LIFETIMES
+        and name not in sdfg.constants_prop
     )
-    # A name another state holds is not made private here: that state may write the value these maps read. Splitting it
-    # needs a proof that each map writes it first, which is what SplitLocalTransients does.
-    if held:
-        held -= {node.data for state in sdfg.states() if state is not st for node in state.data_nodes()}
-    for state in copies:
-        for name in held:
-            rename_in_state(state, name, sdfg.add_datadesc(name, copy.deepcopy(sdfg.arrays[name]), find_new_name=True))
+    for other in copies:
+        repl = {
+            name: sdfg.add_datadesc(f"{name}_seq", copy.deepcopy(sdfg.arrays[name]), find_new_name=True)
+            for name in local
+        }
+        if isinstance(other, SDFGState):  # may not be placed yet, and then has no SDFG to replace symbols by
+            for name, new in repl.items():
+                rename_in_state(other, name, new)
+        elif repl:
+            other.replace_dict(repl)
 
 
 def specialize_loop_under_condition(
@@ -371,13 +413,11 @@ def specialize_loop_under_condition(
 
     # Both clones still name the loop's scratch transients: a transient accessed outside the loop is one
     # LoopToMap cannot privatize, so the fallback gets its own copies (only one branch ever runs)
-    from dace.transformation.passes.parallelization.contracts.guarded_scatter import privatize_clone_local_transients
-
     if premise is not None:
         container, fact = premise
         checked = dataclasses.replace(fact, source=symbolic.PremiseSource.CHECKED)
         par_region.sdfg.premise_repo.add(container, checked, at=par_region)
-    privatize_clone_local_transients(owner_sdfg, par_loop, seq_loop)
+    own_local_transients(par_loop, [seq_loop])
     give_clone_its_own_iterators(owner_sdfg, conditional, seq_loop)
     parallelize(par_loop, par_region, owner_sdfg)
     label_arms(par_region, seq_region, condition.as_string.strip(), labels)
@@ -414,7 +454,7 @@ def evaluate_before(host: ControlFlowBlock, name: str, condition: str) -> str:
 
 
 def give_clone_its_own_iterators(owner_sdfg: SDFG, conditional: ConditionalBlock, clone: LoopRegion) -> None:
-    """Rename the iterators of ``clone`` (a fallback branch of ``conditional``) to fresh ``_loop_it_<N>`` names.
+    """Rename the iterators of ``clone`` (a fallback branch of ``conditional``) to fresh readable suffixed names.
 
     The two branches of a specialization bind the same iterator, so the parallel branch's iterator looks read
     after its loop (in the fallback) and ``LoopToMap`` refuses it. An iterator something after ``conditional``
@@ -423,13 +463,12 @@ def give_clone_its_own_iterators(owner_sdfg: SDFG, conditional: ConditionalBlock
     loops = [r for r in clone.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable]
     inside = set(conditional.all_control_flow_blocks(recursive=True))
     readers = symbol_readers(owner_sdfg, {loop.loop_variable for loop in loops})
-    next_id = first_free_id(owner_sdfg)
+    taken = tree_bound_names(owner_sdfg)
     for loop in reversed(loops):  # innermost first: a rename covers the loop's whole subtree
         old = loop.loop_variable
         if readers.get(old, set()) - inside:
             continue
-        rename_iterator(loop, old, f"{LOOP_ITERATOR_PREFIX}{next_id}")
-        next_id += 1
+        rename_iterator(loop, old, fresh_loop_name(old, taken))
 
 
 def specialize_loop_under_relations(

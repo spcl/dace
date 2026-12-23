@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Experimental readable CPU code generator (``compiler.cpu.implementation = experimental_readable``).
 
 Changes only tasklet and array-access emission; shared with GPU device tasklets.
@@ -10,7 +11,7 @@ import functools
 import itertools
 import re
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import NamedTuple, Optional
 
@@ -2438,7 +2439,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         redtype = operations.detect_reduction_type(memlet.wcr)
         # Enclosing GPU block fold accumulates into a register partial drained once per block.
         cover = self._gpu_block_reduction_covered.get(memlet.data)
-        if cover is not None and cover["sdfg"] is sdfg:
+        if cover is not None and cover["sdfg"] is sdfg and cover["redtype"] == redtype:
             slot = gpu_block_reduction_write_slot(
                 memlet.subset, cover["base"], cover["m"], sdfg.arrays[memlet.data].strides
             )
@@ -2674,6 +2675,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         codegen = codegen if codegen is not None else self
         state: SDFGState = cfg.nodes()[state_id]
         scope_dict = state.scope_dict()
+        whole_warps = self.updates_whole_warps(state, node)
+        warp_updates: list[tuple[str, str, str, str]] = []
 
         for edge in dfg.out_edges(node):
             _, uconn, v, _, memlet = edge
@@ -2735,6 +2738,14 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
 
                     if memlet.wcr is not None:
                         nc = not cpp.is_write_conflicted(dfg, edge, sdfg_schedule=self._toplevel_schedule)
+                        combinable = (
+                            self._warp_combinable_update(sdfg, memlet, nc, node.out_connectors[uconn])
+                            if locals_defined and whole_warps
+                            else None
+                        )
+                        if combinable is not None:
+                            warp_updates.append((*combinable, in_local_name))
+                            continue
                         write_expr = (
                             codegen.write_and_resolve_expr(
                                 sdfg, memlet, nc, out_local_name, in_local_name, dtype=node.out_connectors[uconn]
@@ -2786,6 +2797,9 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                         function_stream,
                         result,
                     )
+
+        if warp_updates:
+            result.write(self._write_warp_updates(warp_updates), cfg, state_id, node)
 
     def defined_type(self, sdfg: SDFG, ptr: str, desc: dt.Data, is_global: bool) -> tuple[DefinedType, str]:
         """The defined type and C type of the container ``ptr`` names. An array sized by a symbol that is not free
@@ -3203,7 +3217,18 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         """The symbols of ``nsdfg`` its function takes (header and call): those its code uses."""
         return self._frame.free_symbols(nsdfg, keep_defined_in_mapping=True)
 
-    def generate_nsdfg_header(self, sdfg, cfg, state, state_id, node, memlet_references, sdfg_label, state_struct=True):
+    def generate_nsdfg_header(
+        self,
+        sdfg,
+        cfg,
+        state,
+        state_id,
+        node,
+        memlet_references,
+        sdfg_label,
+        state_struct=True,
+        may_alias: Collection[str] = (),
+    ):
         arguments = []
 
         # A host CPF emits no state struct (see framecode.generate_fileheader), so a nested function
@@ -3229,7 +3254,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 else:
                     return ""
 
-            if aname in node.sdfg.arrays and not node.sdfg.arrays[aname].may_alias:
+            if aname in node.sdfg.arrays and not node.sdfg.arrays[aname].may_alias and aname not in may_alias:
                 restrict_args.append(make_restrict(atype))
             else:
                 restrict_args.append("")

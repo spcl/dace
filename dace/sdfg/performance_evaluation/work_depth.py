@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Work depth analysis for any input SDFG. Can be used with the DaCe VS Code extension or
 from command line as a Python script."""
 
@@ -13,7 +14,7 @@ from dataclasses import dataclass
 
 import sympy as sp
 
-from dace import SDFG, SDFGState, dtypes
+from dace import SDFG, Memlet, SDFGState, dtypes
 from dace.frontend.python import astutils
 from dace.libraries.blas import Dot, Gemm, Gemv, MatMul
 from dace.libraries.linalg import Cholesky, Inv, Solve, TensorTranspose, Transpose
@@ -36,7 +37,7 @@ from dace.libraries.standard import (
 from dace.libraries.standard.nodes.argminmax import ExtremeIndex
 from dace.libraries.standard.nodes.mask_reduction import MaskReduction
 from dace.libraries.standard.nodes.state_scan import StateScanKind
-from dace.sdfg import InterstateEdge, propagation
+from dace.sdfg import InterstateEdge, graph, propagation
 from dace.sdfg import nodes as nd
 from dace.sdfg.performance_evaluation.assumptions import assumption_relations
 from dace.sdfg.performance_evaluation.helpers import get_static_symbols, get_uuid, has_unstructured_control_flow
@@ -1319,6 +1320,20 @@ def maximize_over_range(expr: sp.Expr, var: sp.Symbol, lower: sp.Expr, upper: sp
     return sp.Max(expr.subs(var, lower), expr.subs(var, last))
 
 
+def _edge_wcr(state: SDFGState, edge: graph.MultiConnectorEdge[Memlet]) -> str | None:
+    """Find a write-conflict resolution recorded on this edge or beyond a scope exit.
+
+    :param state: The state containing the edge.
+    :param edge: The edge whose write-conflict resolution to find.
+    :return: The resolution expression, if one is recorded.
+    """
+    if edge.data.wcr is not None:
+        return edge.data.wcr
+    if isinstance(edge.dst, nd.ExitNode) and not edge.data.is_empty():
+        return next((segment.data.wcr for segment in state.memlet_path(edge) if segment.data.wcr is not None), None)
+    return None
+
+
 def scope_work_depth(
     state: SDFGState,
     w_d_map: dict[str, sp.Expr],
@@ -1373,10 +1388,10 @@ def scope_work_depth(
         elif isinstance(node, nd.Tasklet):
             # add up work for whole state, but also save work for this node in w_d_map
             t_work, t_depth = analyze_tasklet(node, state)
-            # check if tasklet has any outgoing wcr edges
-            for e in state.out_edges(node):
-                if e.data.wcr is not None:
-                    t_work += count_arithmetic_ops_code(e.data.wcr)
+            for edge in state.out_edges(node):
+                wcr = _edge_wcr(state, edge)
+                if wcr is not None:
+                    t_work += count_arithmetic_ops_code(wcr)
             t_work, t_depth = do_initial_subs(t_work, t_depth, context)
             work += t_work
             w_d_map[get_uuid(node, state)] = (t_work, t_depth)
@@ -1485,7 +1500,7 @@ def scope_work_depth(
                 for oedge in out_edges:
                     # check for wcr
                     wcr_depth = pystr_to_symbolic(0)
-                    if oedge.data.wcr is not None:
+                    if _edge_wcr(state, oedge) is not None:
                         # This division gives us the number of writes to each single memory location, which is the depth
                         # as these need to be sequential (without assumptions on HW etc).
                         wcr_depth = oedge.data.volume / oedge.data.subset.num_elements()

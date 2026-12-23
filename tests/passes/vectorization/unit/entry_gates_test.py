@@ -62,7 +62,32 @@ def indexed_arm() -> dace.SDFG:
     return sdfg
 
 
-@pytest.mark.parametrize("build", [lane_id_store, indexed_arm])
+def shared_row(table: str) -> dace.SDFG:
+    """``for i, j in map(0:N, 0:6): B[i, j] = T[K[i], j]`` (``table`` ``T``) or ``V[K[i]]``: every lane over ``j`` reads
+    at one index."""
+    sdfg = dace.SDFG(f"shared_row_{table}")
+    sdfg.add_array("B", [N, 6], dace.float64)
+    sdfg.add_array(table, {"T": [N, 6], "V": [N]}[table], dace.float64)
+    sdfg.add_array("K", [N], dace.int64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", {"i": "0:N", "j": "0:6"})
+    pick = state.add_tasklet("indirection", {"a", "k"}, {"o"}, "o = a[k]", language=dace.Language.Python)
+    window = {"T": "T[0:N, j]", "V": "V[0:N]"}[table]
+    state.add_memlet_path(state.add_access(table), entry, pick, dst_conn="a", memlet=dace.Memlet(window))
+    state.add_memlet_path(state.add_access("K"), entry, pick, dst_conn="k", memlet=dace.Memlet("K[i]"))
+    state.add_memlet_path(pick, exit_, state.add_access("B"), src_conn="o", memlet=dace.Memlet("B[i, j]"))
+    return sdfg
+
+
+def shared_row_of_a_table() -> dace.SDFG:
+    return shared_row("T")
+
+
+def shared_element() -> dace.SDFG:
+    return shared_row("V")
+
+
+@pytest.mark.parametrize("build", [lane_id_store, indexed_arm, shared_row_of_a_table, shared_element])
 def test_the_gate_marks_the_map_scalar_before_tiling(build):
     sdfg = build()
     with pytest.warns(UserWarning, match=r"leaving map\(s\) \['m'\] .* un-tiled"):
@@ -91,6 +116,21 @@ def test_an_indexed_arm_runs_correct_through_the_vectorizer():
     b = np.zeros(n)
     sdfg(A=a, B=b, C=c, K=k, V=v, N=n)
     np.testing.assert_array_equal(b, np.where(c > 0, a, v[k]))
+
+
+# Reproducer: xsbench's ``nuclide_grid[idx[i], j]`` tiled over ``j`` raised VectorizeUnsupported once tiling had begun
+@pytest.mark.parametrize("table", ["T", "V"])
+def test_a_row_every_lane_shares_runs_correct_through_the_vectorizer(table):
+    sdfg = shared_row(table)
+    with pytest.warns(UserWarning, match="un-tiled"):
+        VectorizeCPUMultiDim(VectorizeConfig(widths=(4,), target_isa=ISA.SCALAR)).apply_pass(sdfg, {})
+    n = 13
+    rng = np.random.default_rng(0)
+    values = {"T": rng.random((n, 6)), "V": rng.random(n)}
+    k = rng.integers(0, n, n)
+    b = np.zeros((n, 6))
+    sdfg(B=b, K=k, N=n, **{table: values[table]})
+    np.testing.assert_array_equal(b, values["T"][k] if table == "T" else np.repeat(values["V"][k, None], 6, 1))
 
 
 def sum_of_two() -> dace.SDFG:
@@ -270,6 +310,10 @@ if __name__ == "__main__":
     test_the_read_of_one_part_of_a_complex_pair_is_lowered()
     test_the_gate_marks_the_map_scalar_before_tiling(lane_id_store)
     test_the_gate_marks_the_map_scalar_before_tiling(indexed_arm)
+    test_the_gate_marks_the_map_scalar_before_tiling(shared_row_of_a_table)
+    test_the_gate_marks_the_map_scalar_before_tiling(shared_element)
+    test_a_row_every_lane_shares_runs_correct_through_the_vectorizer("T")
+    test_a_row_every_lane_shares_runs_correct_through_the_vectorizer("V")
     test_a_lane_id_store_runs_correct_through_the_vectorizer()
     test_an_indexed_arm_runs_correct_through_the_vectorizer()
     for check in (

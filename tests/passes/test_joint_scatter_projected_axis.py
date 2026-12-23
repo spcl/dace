@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Reproducer tests for joint scatter axis projection and inner-loop GPU guard gating.
 
 On ICON ``zekin_gather_scatter`` (``dst[s_blk[jb, jc], jk, s_idx[jb, jc]]``), hoisting the scatter
@@ -19,11 +20,14 @@ import pytest
 import dace
 from dace import symbolic
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
-from dace.sdfg.state import ConditionalBlock
+from dace.sdfg import nodes
+from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.gpu_specialization.gate_inner_loop_scatter_guards import (
     GateInnerLoopScatterGuards,
+    match_hoistable_guarded_loop,
 )
+from dace.transformation.passes.parallelization.contracts.guarded_scatter import _wrap_loop_in_dispatcher
 
 NB = dace.symbol("NB", dtype=dace.int64)
 NLEV = dace.symbol("NLEV", dtype=dace.int64)
@@ -176,7 +180,90 @@ def test_gate_inner_loop_scatter_guards_below_and_above_threshold(min_elements: 
         assert np.allclose(dst, ref), f"mismatch for min_elements={min_elements}, colliding={colliding}"
 
 
+def add_map_local_scalar(state: SDFGState, entry: nodes.MapEntry) -> None:
+    """Stage a value through a scalar ``local`` inside the map at ``entry`` into a new array ``probe``."""
+    sdfg = state.sdfg
+    sdfg.add_scalar("local", dace.float64, transient=True)
+    sdfg.add_array("probe", [1], dace.float64, transient=True)
+    make = state.add_tasklet("make", {}, {"o": None}, "o = 1.0")
+    use = state.add_tasklet("use", {"v": None}, {"o": None}, "o = v")
+    local = state.add_access("local")
+    state.add_nedge(entry, make, dace.Memlet())
+    state.add_edge(make, "o", local, None, dace.Memlet("local[0]"))
+    state.add_edge(local, None, use, "v", dace.Memlet("local[0]"))
+    state.add_memlet_path(
+        use, state.exit_node(entry), state.add_write("probe"), src_conn="o", memlet=dace.Memlet("probe[0]")
+    )
+
+
+def test_each_gated_arm_owns_its_map_local_transients() -> None:
+    """The unguarded arm is a copy of the loop's maps: a transient both arms name is allocated outside them."""
+    sdfg = zekin_projected_scatter.to_sdfg()
+    canonicalize(sdfg, target="cpu", validate=True)
+    matches = (
+        match_hoistable_guarded_loop(r)
+        for r in sdfg.all_control_flow_regions(recursive=True)
+        if isinstance(r, LoopRegion)
+    )
+    dispatcher, _ = next(m for m in matches if m is not None)
+    # A map of the sequential arm, the one the unguarded clone copies
+    state, entry = next(
+        (state, node)
+        for node, state in dispatcher.branches[0][1].all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry) and state.sdfg is sdfg and state.entry_node(node) is None
+    )
+    add_map_local_scalar(state, entry)
+    sdfg.validate()
+
+    assert GateInnerLoopScatterGuards(min_elements=4).apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    holders = [s for s in sdfg.states() for n in s.data_nodes() if n.data.startswith("local")]
+    names = [n.data for s in sdfg.states() for n in s.data_nodes() if n.data.startswith("local")]
+    assert len(holders) == 2 and len(set(names)) == 2, names
+
+
+def scatter_in_a_map() -> tuple[dace.SDFG, SDFGState, nodes.MapEntry, LoopRegion]:
+    """A map around a nested loop ``A[idx[i]] = 1``: the block a guard hoisted out of the map dispatches on."""
+    inner = dace.SDFG("body")
+    inner.add_symbol("NPROMA", dace.int64)
+    inner.add_array("A", [NPROMA], dace.float64)
+    inner.add_array("idx", [NPROMA], dace.int32)
+    loop = LoopRegion("scatter", "i < NPROMA", "i", "i = 0", "i = i + 1", sdfg=inner)
+    inner.add_node(loop, is_start_block=True)
+    body = loop.add_state("store", is_start_block=True)
+    store = body.add_tasklet("store", {"at": None}, {"o": None}, "o[at] = 1.0")
+    body.add_edge(body.add_read("idx"), None, store, "at", dace.Memlet("idx[i]"))
+    body.add_edge(store, "o", body.add_write("A"), None, dace.Memlet("A[0:NPROMA]"))
+
+    sdfg = dace.SDFG("scatter_in_a_map")
+    sdfg.add_symbol("NPROMA", dace.int64)
+    sdfg.add_symbol("flag", dace.int64)
+    sdfg.add_array("A", [NPROMA], dace.float64)
+    sdfg.add_array("idx", [NPROMA], dace.int32)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_ = state.add_map("levels", {"k": "0:1"})
+    nest = state.add_nested_sdfg(inner, {"idx"}, {"A"}, symbol_mapping={"NPROMA": "NPROMA"})
+    state.add_memlet_path(state.add_read("idx"), entry, nest, dst_conn="idx", memlet=dace.Memlet("idx[0:NPROMA]"))
+    state.add_memlet_path(nest, exit_, state.add_write("A"), src_conn="A", memlet=dace.Memlet("A[0:NPROMA]"))
+    return sdfg, state, entry, loop
+
+
+def test_each_dispatch_arm_of_a_map_state_owns_its_map_local_scalar() -> None:
+    """The fallback arm is a copy of the whole map state: a scalar both arms name is allocated outside the maps."""
+    sdfg, state, entry, loop = scatter_in_a_map()
+    add_map_local_scalar(state, entry)
+    sdfg.validate()
+
+    _wrap_loop_in_dispatcher(sdfg, loop, "flag > 0", frozenset({"A"}), block=state)
+
+    sdfg.validate()
+    names = [n.data for s in sdfg.states() for n in s.data_nodes() if n.data.startswith("local")]
+    assert len(names) == 2 and len(set(names)) == 2, names
+
+
 if __name__ == "__main__":
+    test_each_gated_arm_owns_its_map_local_transients()
+    test_each_dispatch_arm_of_a_map_state_owns_its_map_local_scalar()
     test_independent_injective_map_dim_projected_from_joint_key()
     test_coupled_map_dim_becomes_a_row_axis_of_the_joint_key()
     test_gate_inner_loop_scatter_guards_below_and_above_threshold(1024)

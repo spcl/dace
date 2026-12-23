@@ -6,7 +6,7 @@ This module contains functions for ensuring SDFGs and nested SDFGs share the sam
 
 import ast
 import copy
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 
 from dace import data, dtypes, subsets, symbolic, utils
 from dace.frontend.python import astutils
@@ -18,7 +18,7 @@ from dace.sdfg.memlet_utils import MemletReplacer
 from dace.sdfg.replace import replace_datadesc_names
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState, SymbolResolver
-from dace.sdfg.symbol_repo import declare_parent_symbols, scope_bound_names
+from dace.sdfg.symbol_repo import declare_parent_symbols, interstate_bound_names, scope_bound_names
 from dace.transformation.helpers import unsqueeze_memlet
 
 #: Restates what a node at an edge of a container addresses by the container's dims, when the container is restated:
@@ -1220,6 +1220,26 @@ def widen_windowed_connectors(sdfg: SDFG, symbols: SymbolResolver | None = None)
     return widened
 
 
+def adopt_parent_predicates(sdfg: SDFG, names: Iterable[str]) -> None:
+    """Declares the parent's sign predicates of ``names``, which its node maps to themselves, for the nested ``sdfg``.
+
+    A parent declares a predicate of the value on entry, so a name that a scope or interstate edge of the parent
+    rebinds adopts nothing."""
+    declared = sdfg.parent_sdfg.symbol_repo.params.predicates
+    own = sdfg.symbol_repo.params.predicates
+    adopted = {
+        name: declared[name]
+        for name in names
+        if name in sdfg.symbols and declared.get(name, frozenset()) - own.get(name, frozenset())
+    }
+    if not adopted:
+        return  # The walks below visit the whole parent
+    rebound = scope_bound_names(sdfg.parent_sdfg) | interstate_bound_names(sdfg.parent_sdfg)
+    for name, predicates in adopted.items():
+        if name not in rebound:
+            sdfg.set_symbol_assumptions(name, own.get(name, frozenset()) | predicates)
+
+
 def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> dict[str, str]:
     """
     Folds the entries of a nested SDFG's symbol mapping that map one of its symbols to a symbol of the parent into
@@ -1257,16 +1277,17 @@ def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> di
     if remove_symbol_aliases(sdfg, folded):
         # Internal names that clashed were renamed, possibly along with entries of the mapping
         folded = foldable()
-    # A symbol's type is part of its identity, so the inner symbols become the parent's as it types them
+    # The inner symbols become the parent's, with the type and the facts the parent declares
     if symbols is None:
         symbols = SymbolResolver()
     parent_types = symbols.defined_at(sdfg.parent, parent_node)
     replacements = {}
-    for outer in folded.values():
+    for inner, outer in folded.items():
+        outer_expr = parent_node.symbol_mapping[inner]
         if outer in parent_types and not isinstance(parent_types[outer], dtypes.callback):
             replacements[outer] = symbolic.symbol(outer, parent_types[outer])
-        else:  # Callbacks (and symbols of unknown type) are passed along by name
-            replacements[outer] = symbolic.pystr_to_symbolic(outer)
+        else:  # Callbacks (and symbols of unknown type) are passed along unchanged
+            replacements[outer] = outer_expr
     typed = {inner: replacements[outer] for inner, outer in folded.items()}
     symbolic.safe_replace(typed, lambda m: sdfg.replace_dict(m))
 
@@ -1276,6 +1297,7 @@ def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> di
         parent_node.symbol_mapping[outer] = replacement
         if outer in parent_types and outer in sdfg.symbols:
             sdfg.set_symbol_type(outer, parent_types[outer])
+    adopt_parent_predicates(sdfg, replacements)
 
     # The nested SDFGs below are connected to containers whose descriptors were just restated
     integrate_nested_sdfgs_within(sdfg)
@@ -1326,6 +1348,12 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     """
     if sdfg.parent is None:
         return
+    # Import cycle: the pass loads the library nodes, which register their DIM_RESTATERS in this module
+    from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
+
+    # A dtype-only mismatch becomes a converting copy before a connector is retyped into a view of the parent's
+    # descriptor; only this call's edges are rewired, so integrating many calls stays linear.
+    CastNestedSDFGArguments().cast_arguments(sdfg.parent, sdfg.parent_nsdfg_node)
     if symbols is None:
         symbols = SymbolResolver()
 
