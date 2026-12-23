@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Validate and record K innermost tiled dims per inner map.
 
 First per-map analysis step: loud failure on ineligible maps so the error points
@@ -187,4 +188,6 @@ class MarkTileDims(ppl.Pass):
         assert_invariant(
             no_memlet_dim_mismatch(sdfg), "MarkTileDims", "memlet subset and other_subset have matching dimensionality"
         )
+        # A pipeline drops ``None``, and the stride pass would then take itself to run alone and select the maps
+        pipeline_results[type(self).__name__] = specs
         return specs or None

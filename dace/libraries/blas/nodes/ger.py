@@ -14,6 +14,7 @@ from dace.frontend.common import op_repository as oprepo
 from dace.libraries.blas import blas_helpers, block, vendor
 from dace.libraries.blas.blas_helpers import operand
 from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.helper import free_parameters
 from dace.properties import SymbolicProperty
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.nodes import LibraryNode
@@ -34,12 +35,18 @@ class ExpandGerPure(ExpandTransformation):
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
         m, n = sdfg.arrays["_res"].shape
         alpha, scale_inputs = blas_helpers.scale_term(node, "alpha", node.alpha)
+        i, j = free_parameters(["_i", "_j"], [*sdfg.arrays.values(), node])
         sdfg.add_state().add_mapped_tasklet(
             "ger",
-            {"_i": f"0:{m}", "_j": f"0:{n}"},
-            {"a": mm.Memlet("_A[_i, _j]"), "xin": mm.Memlet("_x[_i]"), "yin": mm.Memlet("_y[_j]"), **scale_inputs},
+            {i: f"0:{m}", j: f"0:{n}"},
+            {
+                "a": mm.Memlet(f"_A[{i}, {j}]"),
+                "xin": mm.Memlet(f"_x[{i}]"),
+                "yin": mm.Memlet(f"_y[{j}]"),
+                **scale_inputs,
+            },
             f"aout = {alpha} * xin * yin + a",
-            {"aout": mm.Memlet("_res[_i, _j]")},
+            {"aout": mm.Memlet(f"_res[{i}, {j}]")},
             external_edges=True,
         )
         return sdfg
