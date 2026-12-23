@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A parallel Map must not walk memory backwards.
 
 ``normalize_negative_stride`` keeps a reversed loop's iteration ORDER, which a carried recurrence
@@ -31,8 +32,8 @@ def test_a_reversed_stream_is_re_expressed_forwards():
     sdfg = reverse_stream_a_reversed_stream_is_re_expressed_forwards.to_sdfg(simplify=False)
     canon.canonicalize(sdfg)
     code = emitted(sdfg)
-    assert "a_idx(_loop_it_0)" in code or "a[_loop_it_0]" in code, f"access is still reversed:\n{code}"
-    assert "N - _loop_it_0" not in code, f"a descending access survived:\n{code}"
+    assert "a_idx(_loop_pos_0)" in code or "a[_loop_pos_0]" in code, f"access is still reversed:\n{code}"
+    assert "N - _loop_pos_0" not in code, f"a descending access survived:\n{code}"
 
 
 def test_the_result_is_unchanged():

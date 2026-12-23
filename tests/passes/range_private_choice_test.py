@@ -3,6 +3,7 @@
 """At run time, each thread of a range-private CPU scatter takes its copy of the rows only if they are no more than its
 iterations, and adds straight into the target with atomics otherwise."""
 
+import ctypes
 import re
 from unittest import mock
 
@@ -159,6 +160,31 @@ def test_a_scattered_and_an_owned_write_of_one_row_both_count():
     expected = src.copy()
     np.add.at(expected, ip, src)
     sdfg(ip=ip, src=src, bins=bins, N=length)
+    np.testing.assert_array_equal(bins, expected)
+
+
+@pytest.mark.parametrize("threads", [1, 8])
+def test_a_vectorized_copy_adds_every_lane_where_the_compiler_sees_no_atomics(threads: int):
+    """With the choice a constant the loop holds no atomic, so nothing but the pass keeps ``omp simd`` off it: tiles
+    in different SIMD lanes would overwrite each other's sums."""
+    pre_pass = range_private_scatter.add_pre_pass
+
+    def always_copy(state, entry, targets):
+        rows, flag = pre_pass(state, entry, targets)
+        state.parent_graph.in_edges(state)[0].data.assignments[flag] = "1"
+        return rows, flag
+
+    with mock.patch.object(range_private_scatter, "add_pre_pass", always_copy):
+        program = compiled(indirect_sum, f"range_private_constant_copy_{threads}", vectorized=True).compile()
+    ctypes.CDLL("libgomp.so.1").omp_set_num_threads(threads)
+    length, used = 1 << 18, 64
+    rng = np.random.default_rng(3)
+    ip = rng.integers(0, used, length).astype(np.int64)
+    src = rng.integers(1, 100, length).astype(np.float64)
+    bins = np.zeros(used)
+    expected = np.zeros(used)
+    np.add.at(expected, ip, src)
+    program(ip=ip, src=src, bins=bins, N=length, M=used)
     np.testing.assert_array_equal(bins, expected)
 
 

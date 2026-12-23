@@ -95,6 +95,33 @@ namespace dace {
     }
 #endif
 
+#if defined(DACE_USE_GPU_ATOMICS)
+    /// The types that GPU atomic functions take for ``T``: they have ``long long`` and ``unsigned long long``
+    /// overloads, but not ``long`` and ``unsigned long`` (``int64_t`` and ``uint64_t`` on Linux)
+    template <typename T>
+    struct _gpu_atomic {
+        using bits = T;  // For bitwise operations and exchange, which have no signed 64-bit overloads
+        // For bitwise operations on the representation of T, a floating-point number included
+        using word = std::conditional_t<std::is_floating_point_v<T>,
+                                        std::conditional_t<sizeof(T) == 8, unsigned long long, unsigned int>, T>;
+    };
+    template <>
+    struct _gpu_atomic<long> {
+        using bits = std::conditional_t<sizeof(long) == 8, unsigned long long, int>;
+        using word = bits;
+    };
+    template <>
+    struct _gpu_atomic<unsigned long> {
+        using bits = std::conditional_t<sizeof(long) == 8, unsigned long long, unsigned int>;
+        using word = bits;
+    };
+    template <>
+    struct _gpu_atomic<long long> {
+        using bits = unsigned long long;
+        using word = bits;
+    };
+#endif
+
     // Custom reduction with a lambda function
     template <typename T>
     struct wcr_custom {
@@ -108,11 +135,12 @@ namespace dace {
                 old = subword_atomic_update(wcr, ptr, value);
             } else {
                 // Adapted from CUDA's pre-v8.0 double atomicAdd implementation
+                using A = typename _gpu_atomic<T>::bits;
                 T assumed;
                 old = *ptr;
                 do {
                     assumed = old;
-                    old = atomicCAS(ptr, assumed, wcr(assumed, value));
+                    old = T(atomicCAS(reinterpret_cast<A *>(ptr), A(assumed), A(wcr(assumed, value))));
                 } while (assumed != old);
             }
 #else
@@ -224,27 +252,6 @@ namespace dace {
         }
     };
     // End of specialization
-
-#if defined(DACE_USE_GPU_ATOMICS)
-    /// The types that GPU atomic functions take for ``T``: they have ``long long`` and ``unsigned long long``
-    /// overloads, but not ``long`` and ``unsigned long`` (``int64_t`` and ``uint64_t`` on Linux)
-    template <typename T>
-    struct _gpu_atomic {
-        using bits = T;  // For bitwise operations and exchange, which have no signed 64-bit overloads
-    };
-    template <>
-    struct _gpu_atomic<long> {
-        using bits = std::conditional_t<sizeof(long) == 8, unsigned long long, int>;
-    };
-    template <>
-    struct _gpu_atomic<unsigned long> {
-        using bits = std::conditional_t<sizeof(long) == 8, unsigned long long, unsigned int>;
-    };
-    template <>
-    struct _gpu_atomic<long long> {
-        using bits = unsigned long long;
-    };
-#endif
 
     template <typename T>
     struct _wcr_fixed<ReductionType::Sum, T> {
@@ -553,24 +560,30 @@ namespace dace {
 
     template <typename T>
     struct _wcr_fixed<ReductionType::Logical_And, T> {
+        // A true term leaves the target alone, whatever nonzero value it holds, and a false one stores 0
         static DACE_HDFI T reduce_atomic(T *ptr, const T &value) {
-#ifdef DACE_USE_GPU_ATOMICS
-            return atomicAnd(ptr, value ? T(1) : T(0));
-#elif defined(_OPENMP) && _OPENMP >= 201107
             T old;
-            T val = (value ? T(1) : T(0));
-#pragma omp atomic capture
-            {
+#ifdef DACE_USE_GPU_ATOMICS
+            using A = typename _gpu_atomic<T>::word;
+            const A old_bits = atomicAnd(reinterpret_cast<A *>(ptr), value ? ~A(0) : A(0));
+            __builtin_memcpy(&old, &old_bits, sizeof(T));
+#elif defined(_OPENMP) && _OPENMP >= 201107
+            if (value) {
+#pragma omp atomic read
                 old = *ptr;
-                *ptr &= val;
+            } else {
+#pragma omp atomic capture
+                {
+                    old = *ptr;
+                    *ptr = T(0);
+                }
             }
-            return old;
 #else
-            T val = (value ? T(1) : T(0));
-#pragma omp atomic
-            *ptr &= val;
-            return T(0);  // Unsupported
+            if (!value)
+                *ptr = T(0);
+            old = T(0);  // Unsupported
 #endif
+            return old;
         }
 
         DACE_HDFI T operator()(const T &a, const T &b) const { return a && b; }
@@ -602,24 +615,40 @@ namespace dace {
 
     template <typename T>
     struct _wcr_fixed<ReductionType::Logical_Or, T> {
+        // A false term leaves the target alone, and a true one stores a nonzero value
         static DACE_HDFI T reduce_atomic(T *ptr, const T &value) {
-#ifdef DACE_USE_GPU_ATOMICS
-            return atomicOr(ptr, value ? T(1) : T(0));
-#elif defined(_OPENMP) && _OPENMP >= 201107
             T old;
-            T val = (value ? T(1) : T(0));
-#pragma omp atomic capture
-            {
-                old = *ptr;
-                *ptr |= val;
+#ifdef DACE_USE_GPU_ATOMICS
+            using A = typename _gpu_atomic<T>::word;
+            A *word = reinterpret_cast<A *>(ptr);
+            A old_bits;
+            if constexpr (std::is_floating_point_v<T>) {
+                // A bit set in a floating-point number makes no useful one: store 1 instead
+                const T one = T(1);
+                A one_bits;
+                __builtin_memcpy(&one_bits, &one, sizeof(T));
+                old_bits = value ? atomicExch(word, one_bits) : atomicOr(word, A(0));
+            } else {
+                old_bits = atomicOr(word, A(value ? 1 : 0));
             }
-            return old;
+            __builtin_memcpy(&old, &old_bits, sizeof(T));
+#elif defined(_OPENMP) && _OPENMP >= 201107
+            if (value) {
+#pragma omp atomic capture
+                {
+                    old = *ptr;
+                    *ptr = T(1);
+                }
+            } else {
+#pragma omp atomic read
+                old = *ptr;
+            }
 #else
-            T val = (value ? T(1) : T(0));
-#pragma omp atomic
-            *ptr |= val;
-            return T(0);  // Unsupported
+            if (value)
+                *ptr = T(1);
+            old = T(0);  // Unsupported
 #endif
+            return old;
         }
 
         DACE_HDFI T operator()(const T &a, const T &b) const { return a || b; }
@@ -687,27 +716,12 @@ namespace dace {
 
     template <typename T>
     struct _wcr_fixed<ReductionType::Logical_Xor, T> {
+        // A bitwise xor with 1 leaves a target of 2 nonzero, whatever the terms are
         static DACE_HDFI T reduce_atomic(T *ptr, const T &value) {
-#ifdef DACE_USE_GPU_ATOMICS
-            return atomicXor(ptr, value ? T(1) : T(0));
-#elif defined(_OPENMP) && _OPENMP >= 201107
-            T old;
-            T val = (value ? T(1) : T(0));
-#pragma omp atomic capture
-            {
-                old = *ptr;
-                *ptr ^= val;
-            }
-            return old;
-#else
-            T val = (value ? T(1) : T(0));
-#pragma omp atomic
-            *ptr ^= val;
-            return T(0);  // Unsupported
-#endif
+            return wcr_custom<T>::reduce_atomic(_wcr_fixed<ReductionType::Logical_Xor, T>(), ptr, value);
         }
 
-        DACE_HDFI T operator()(const T &a, const T &b) const { return a != b; }
+        DACE_HDFI T operator()(const T &a, const T &b) const { return !a != !b; }
     };
 
     template <typename T>
@@ -797,6 +811,50 @@ namespace dace {
         DACE_HDFI T operator()(const T &a, const T &b) const { return a + b; }
     };
 
+    /*
+     * Updates that the threads of a warp combine before one of them applies the result (floating-point reductions,
+     * whose contending atomic updates are slow: in shared memory, they are compare-and-swap loops). The code
+     * generator emits, for the updates of a scope that every thread of the warp runs:
+     *
+     *     if (warp_whole() && (warp_same_location(p0) & warp_same_location(p1) & ...)) {
+     *         v0 = wcr_fixed<...>::warp_combine(v0); ...
+     *         if (warp_leader()) { <atomic updates of p0, p1, ...> }
+     *     } else { <atomic updates of p0, p1, ...> }
+     *
+     * One condition for all of a scope's updates keeps the compiler from adding out-of-line fallbacks to their
+     * shuffles. Without warp shuffles (host code, HIP), warp_whole() is false.
+     */
+    static DACE_HDFI bool warp_whole() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIPCC__)
+        return __activemask() == 0xffffffffu;
+#else
+        return false;
+#endif
+    }
+
+    // Whether every thread of the (whole) warp updates the same location
+    static DACE_HDFI bool warp_same_location(const void *ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIPCC__)
+        int same = 0;
+        __match_all_sync(0xffffffffu, reinterpret_cast<unsigned long long>(ptr), &same);
+        return same != 0;
+#else
+        (void)ptr;
+        return false;
+#endif
+    }
+
+    // Whether this thread applies the combined updates of its warp
+    static DACE_HDFI bool warp_leader() {
+#if defined(__CUDA_ARCH__)
+        unsigned lane;
+        asm volatile("mov.u32 %0, %%laneid;" : "=r"(lane));
+        return lane == 0;
+#else
+        return true;
+#endif
+    }
+
     // When atomics are supported, use _wcr_fixed normally
     template <ReductionType REDTYPE, typename T>
     struct wcr_fixed<REDTYPE, T, EnableIfScalar<T> > {
@@ -808,6 +866,19 @@ namespace dace {
 
         static DACE_HDFI T reduce_atomic(T *ptr, const T &value) {
             return _wcr_fixed<REDTYPE, T>::reduce_atomic(ptr, value);
+        }
+
+        /**
+         * The reduction of ``value`` over the threads of a warp (all of them active), for updates that the threads
+         * combine before one of them applies the result (see ``warp_whole``).
+         */
+        static DACE_HDFI T warp_combine(T value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIPCC__)
+            __DACE_UNROLL
+            for (int offset = 16; offset > 0; offset >>= 1)
+                value = _wcr_fixed<REDTYPE, T>()(value, __shfl_xor_sync(0xffffffffu, value, offset));
+#endif
+            return value;
         }
 
         DACE_HDFI T operator()(const T &a, const T &b) const { return _wcr_fixed<REDTYPE, T>()(a, b); }

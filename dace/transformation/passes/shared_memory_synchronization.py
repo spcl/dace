@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Pass that inserts thread-block barriers (:class:`~dace.libraries.standard.nodes.sync.Sync`) around GPU shared-memory
 accesses."""
 
@@ -218,6 +219,15 @@ def reads_arrays(node: Node, state: SDFGState, arrays: set[str]) -> bool:
     return False
 
 
+def control_flow_reads_arrays(sdfg: SDFG, arrays: set[str]) -> bool:
+    """Whether an interstate edge, or the condition of a loop or branch, of ``sdfg`` reads one of ``arrays``."""
+    return any(not arrays.isdisjoint(edge.data.read_symbols()) for edge in sdfg.all_interstate_edges()) or any(
+        not arrays.isdisjoint(code.get_free_symbols())
+        for region in sdfg.all_control_flow_regions()
+        for code in region.get_meta_codeblocks()
+    )
+
+
 def region_reads_arrays(region: LoopRegion | MapEntry, arrays: set[str], sdfg: SDFG, root: SDFG) -> bool:
     """Whether work inside ``region`` consumes one of ``arrays``.
 
@@ -319,8 +329,11 @@ def publishes_to_later_work(state: SDFGState, entry: MapEntry, exit_node: MapExi
         and reads_after_nested_sdfg(sdfg, published)
     ):
         return True
-    if state.entry_node(entry) is None and any(
-        parent is not state and reads_arrays(node, parent, published) for node, parent in sdfg.all_nodes_recursive()
+    if state.entry_node(entry) is None and (
+        any(
+            parent is not state and reads_arrays(node, parent, published) for node, parent in sdfg.all_nodes_recursive()
+        )
+        or control_flow_reads_arrays(sdfg, published)
     ):
         return True
     return any(reads_arrays(edge.dst, state, published) for edge in state.dfs_edges(exit_node))

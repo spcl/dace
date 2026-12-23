@@ -580,6 +580,16 @@ required:
                             memory beyond this size is requested from the device at kernel launch. If 0, the
                             limit of the GPU backend is used (48 KiB on CUDA, 64 KiB on HIP).
 
+                    max_shared_memory:
+                        type: int
+                        default: 0
+                        title: Maximum shared memory per thread-block
+                        description: >
+                            The number of bytes of shared memory, static and dynamic, one thread-block may use. The
+                            GPU vectorizer keeps the block tiles of a kernel within it: it gives each thread fewer
+                            lanes, and one-thread tiles when two lanes do not fit. If 0, the smallest limit of the
+                            supported GPUs of the backend is used (99 KiB on CUDA, 64 KiB on HIP).
+
                     persistent_map_SM_fraction:
                         type: float
                         title: Fraction of SMs to use for persistent GPU map

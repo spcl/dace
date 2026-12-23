@@ -1,8 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The base of the tile library nodes."""
 
 import functools
 import math
+import re
 from typing import ClassVar
 
 import dace
@@ -79,6 +81,24 @@ class TileOp(nodes.LibraryNode):
         """The symbolic expressions the lowerings emit as code, which the generic property walker cannot see: the
         lane bounds here, operands of kind Symbol and other expression strings in the subclasses."""
         return list(self.lane_bounds)
+
+    def rename_symbols(self, repl: dict[str, str]) -> None:
+        """Renames inside the :meth:`symbolic_expressions`: the property walker renames a string only when it is the
+        name itself."""
+        if not repl:
+            return
+        names = re.compile(rf"\b({'|'.join(map(re.escape, repl))})\b")
+        expressions = set(self.symbolic_expressions())
+
+        def renamed(value: str) -> str:
+            return names.sub(lambda m: str(repl[m.group(1)]), value) if value in expressions else value
+
+        for prop in type(self).__properties__.values():
+            value = prop.__get__(self, type(self))
+            if isinstance(value, str):
+                prop.__set__(self, renamed(value))
+            elif isinstance(value, list) and all(isinstance(item, str) for item in value):
+                prop.__set__(self, [renamed(item) for item in value])
 
     @property
     def free_symbols(self) -> set[str]:

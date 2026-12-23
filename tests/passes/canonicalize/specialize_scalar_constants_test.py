@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``canonicalize(specialize_constants=...)`` naming a scalar argument, not a symbol.
 
 CloudSC selects its supersaturation formula with ``yrecldp_nssopt``, a run-time ``int32`` argument.
@@ -10,7 +11,8 @@ import numpy as np
 
 import dace
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.canonicalize.pipeline import CanonicalizationPipeline, canonicalize
 
 N = dace.symbol("N")
 
@@ -49,3 +51,14 @@ def test_a_specialized_flag_argument_lets_its_guarded_loop_become_a_map():
 def test_a_specialized_flag_argument_stays_in_the_signature():
     """Callers pass every argument of the unspecialized program, so the ABI must not change."""
     assert "flag" in canonicalized({"flag": 1}).arglist()
+
+
+def test_the_specialized_constants_survive_serialization():
+    restored = ppl.Pass.from_json(CanonicalizationPipeline(specialize_constants={"flag": 1}).to_json())
+    assert restored.specialize_constants == {"flag": 1}
+
+
+if __name__ == "__main__":
+    test_a_specialized_flag_argument_lets_its_guarded_loop_become_a_map()
+    test_a_specialized_flag_argument_stays_in_the_signature()
+    test_the_specialized_constants_survive_serialization()

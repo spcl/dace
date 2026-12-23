@@ -1,10 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared-memory write detection of :class:`DefaultSharedMemorySync`."""
 
 import dace
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
-from dace.sdfg.state import LoopRegion
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.shared_memory_synchronization import DefaultSharedMemorySync, is_shared_memory_write
 
 
@@ -244,6 +246,56 @@ def test_a_reader_in_a_later_state_inside_the_kernel_keeps_the_barrier():
     assert any(isinstance(n, Sync) for n, _ in sdfg.all_nodes_recursive())
 
 
+def lanes_publishing_then(name: str, read_by_condition: bool) -> dace.SDFG:
+    """A kernel whose lanes write ``g``, which only the control flow after them reads."""
+    inner = dace.SDFG(name)
+    for array in ("g", "h"):
+        inner.add_array(array, [32], dace.float64, dace.StorageType.GPU_Global)
+    inner.add_symbol("s", dace.float64)
+    state = inner.add_state()
+    state.add_mapped_tasklet(
+        "lanes",
+        {"t": "0:32"},
+        {},
+        "_o = t",
+        {"_o": dace.Memlet("g[t]")},
+        schedule=dace.ScheduleType.GPU_ThreadBlock,
+        external_edges=True,
+    )
+    if read_by_condition:
+        branch = ConditionalBlock("branch")
+        inner.add_node(branch)
+        inner.add_edge(state, branch, dace.InterstateEdge())
+        body = ControlFlowRegion("body", sdfg=inner)
+        branch.add_branch(CodeBlock("g[31] > 0"), body)
+        later, value = body.add_state(is_start_block=True), "1.0"
+    else:
+        later, value = inner.add_state_after(state, "later", assignments={"s": "g[31]"}), "s"
+    w = later.add_tasklet("w", {}, {"_o"}, f"_o = {value}")
+    later.add_edge(w, "_o", later.add_write("h"), None, dace.Memlet("h[0]"))
+    sdfg = dace.SDFG(name + "_kernel")
+    outer = sdfg.add_state()
+    entry, exit_ = outer.add_map("kernel", {"b": "0:1"}, schedule=dace.ScheduleType.GPU_Device)
+    node = outer.add_nested_sdfg(inner, {}, {"g", "h"}, symbol_mapping={})
+    outer.add_nedge(entry, node, dace.Memlet())
+    for array in ("g", "h"):
+        sdfg.add_array(array, [32], dace.float64, dace.StorageType.GPU_Global)
+        outer.add_memlet_path(node, exit_, outer.add_write(array), src_conn=array, memlet=dace.Memlet(f"{array}[0:32]"))
+    return sdfg
+
+
+def test_an_interstate_edge_reading_the_published_array_keeps_the_barrier():
+    sdfg = lanes_publishing_then("read_on_an_interstate_edge", read_by_condition=False)
+    DefaultSharedMemorySync().apply_pass(sdfg, {})
+    assert _sync_tasklets(sdfg) == 1
+
+
+def test_a_branch_condition_reading_the_published_array_keeps_the_barrier():
+    sdfg = lanes_publishing_then("read_in_a_branch_condition", read_by_condition=True)
+    DefaultSharedMemorySync().apply_pass(sdfg, {})
+    assert _sync_tasklets(sdfg) == 1
+
+
 def _kernel_writing_shared(name: str, inputs: set, outputs: set, out_conn: str) -> tuple[dace.SDFG, dace.SDFGState]:
     """A kernel whose tasklet (with the given connectors) writes shared memory ``s`` read by a later tasklet."""
     sdfg = dace.SDFG(name)
@@ -300,8 +352,8 @@ if __name__ == "__main__":
     test_a_reader_after_the_nested_sdfg_keeps_the_barrier()
     test_a_reader_in_an_outer_sequential_map_keeps_the_barrier()
     test_a_reader_in_a_later_state_inside_the_kernel_keeps_the_barrier()
-    test_writes_to_smem_inside_loopregion_absent()
-    test_is_shared_memory_write_predicate()
+    test_an_interstate_edge_reading_the_published_array_keeps_the_barrier()
+    test_a_branch_condition_reading_the_published_array_keeps_the_barrier()
     test_plain_collaborative_write_is_synchronized()
     test_memory_engine_load_is_not_synchronized()
     test_mbarrier_initialization_is_not_synchronized()

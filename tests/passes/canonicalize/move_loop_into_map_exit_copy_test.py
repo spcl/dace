@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A loop whose body holds a map around the lane maps (jagged_softmax's ragged row map) does not move into the lane
 maps when a copy leaves that map through its exit: each lane would copy the whole lane axis, reading the elements
 the other lanes have not written yet."""
@@ -40,7 +41,7 @@ def test_a_copy_leaving_a_transparent_map_refuses_the_lane_interchange():
     with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
         canonicalize(sdfg, target="gpu")
     loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
-    batch_loop = next(loop for loop in loops if loop.loop_variable == "_loop_it_0")
+    batch_loop = next(loop for loop in loops if loop.loop_variable == "b")
     refusal = analyze_lanes(batch_loop, batch_loop.sdfg, True, True).refusal
     assert refusal is not None and "through its exit" in refusal
 

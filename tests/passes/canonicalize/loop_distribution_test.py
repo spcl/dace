@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``DistributeLoops`` at NEST granularity.
 
 The corpus half covers the seven TSVC-2 kernels whose outer loop body holds more than one
@@ -57,6 +58,9 @@ from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 from tests.cfg_tree import assert_tree_matches_a_reset, spy_on_resets
 from tests.corpus.tsvc import tsvc
 from tests.corpus.tsvc.tsvc_numpy import REFERENCES
+
+N_RAVEL = dace.symbol("N_RAVEL")
+M_RAVEL = dace.symbol("M_RAVEL")
 
 #: The two kernels whose outer loop body holds sibling inner loops carrying in opposite directions.
 SIBLING_NESTS = ["s2233", "s233"]
@@ -856,6 +860,31 @@ def test_distributes_forward_carried():
     assert top_level_nests(sdfg) == 2
     assert emitted_write_order(sdfg) == [["x"], ["y"]]
     assert run_matches_untransformed(forward_carried, sdfg)
+
+
+@dace.program
+def raveled_row_table(a: dace.float64[N_RAVEL, 2, M_RAVEL], out: dace.float64[2 * M_RAVEL]):
+    for j in range(N_RAVEL):
+        table = np.empty((2, M_RAVEL), dtype=np.float64)
+        for r in range(2):
+            for k in range(M_RAVEL):
+                table[r, k] = a[j, r, k] * 2.0
+        flat = table.ravel().copy()
+        for k in range(2 * M_RAVEL):
+            out[k] = out[k] * 0.5 + flat[k]
+
+
+# Reproducer: the copy names ``flat`` alone, so the read of ``table`` was no dependence: QE vexx's band-pair loop split
+# into one loop that read ``__inl3_contrib`` and a later one that filled it
+def test_a_copy_that_names_only_its_target_still_reads_its_source():
+    sdfg = raveled_row_table.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True)
+    a = np.random.default_rng(6).random((4, 2, 5))
+    out, expected = np.ones(10), np.ones(10)
+    for row in a:
+        expected = expected * 0.5 + 2.0 * row.ravel()
+    sdfg(a=a, out=out, N_RAVEL=4, M_RAVEL=5)
+    np.testing.assert_allclose(out, expected)
 
 
 if __name__ == "__main__":

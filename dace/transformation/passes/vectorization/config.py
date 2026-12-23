@@ -32,7 +32,9 @@ class VectorizeConfig:
         differ by up to 1 ULP from plain NumPy.
     :param device: Target device (CPU / GPU).
     :param tile_group: The threads a GPU tile node runs on. ``BLOCK`` (the GPU default) makes the tile the block's:
-        ``widths`` are then the lanes each thread takes, and the tile is ``32 * num_warps`` times wider. ``THREAD``
+        ``widths`` are then the lanes each thread takes, and the tile is ``32 * num_warps`` times wider.
+        A kernel whose tiles exceed the shared memory of a block (``compiler.cuda.max_shared_memory``) takes half
+        the lanes until they fit, and one-thread tiles when two lanes do not. ``THREAD``
         is one thread's register tile of ``widths`` lanes. A CPU tile is one core's either way.
     :param num_warps: The warps of the thread block a ``BLOCK`` tile spreads over.
     :param tile_programs: Whether the kernel runs one program per map iteration over its whole ``BLOCK`` tile, as the

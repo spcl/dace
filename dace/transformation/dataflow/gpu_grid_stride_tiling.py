@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """This module contains classes and functions that implement the grid-strided map tiling
 transformation."""
 
@@ -45,6 +46,10 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
 
         outer_map_entry = self.outer_map_entry
         inner_map_entry = self.inner_map_entry
+
+        # ``LowerStridedGPUMaps`` strides a map that asks for it
+        if outer_map_entry.map.gpu_grid_strided or inner_map_entry.map.gpu_grid_strided:
+            return False
 
         # Check that the destination of all the outgoing edges
         # from the outer map's entry is the inner map's entry.

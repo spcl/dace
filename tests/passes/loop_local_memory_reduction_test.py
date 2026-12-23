@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests LoopLocalMemoryReduction transformation."""
 
 import copy
@@ -1207,6 +1208,43 @@ def test_cloudsc_evap():
     check_transformation(tester.to_sdfg(simplify=True), 2)
 
 
+# Reproducer: the arrays of a loop in a nested SDFG were looked up in the root: a KeyError, or another array of that name
+def test_a_loop_in_a_nested_sdfg_shrinks_the_array_of_its_own_sdfg():
+    inner = dace.SDFG("inner")
+    inner.add_array("b", [32], dace.float64)
+    inner.add_transient("tmp", [32], dace.float64)
+    loop = LoopRegion("loop", "i < 32", "i", "i = 2", "i = i + 1")
+    inner.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    write = body.add_tasklet("write", {}, {"o"}, "o = i")
+    tmp = body.add_access("tmp")
+    read = body.add_tasklet("read", {"x", "y"}, {"o"}, "o = x + (y if i > 3 else 0)")
+    body.add_edge(write, "o", tmp, None, dace.Memlet("tmp[i]"))
+    body.add_edge(tmp, None, read, "x", dace.Memlet("tmp[i]"))
+    body.add_edge(tmp, None, read, "y", dace.Memlet("tmp[i - 2]"))
+    body.add_edge(read, "o", body.add_write("b"), None, dace.Memlet("b[i]"))
+
+    sdfg = dace.SDFG("shrink_in_nested")
+    sdfg.add_array("b", [32], dace.float64)
+    # Same name as the array of the loop, and none of its business
+    sdfg.add_transient("tmp", [64], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    nest = state.add_nested_sdfg(inner, {}, {"b": None})
+    state.add_edge(nest, "b", state.add_write("b"), None, dace.Memlet("b[0:32]"))
+    sdfg.validate()
+
+    llmr = LoopLocalMemoryReduction()
+    llmr.apply_pass(sdfg, {})
+    sdfg.validate()
+
+    assert llmr.num_applications == 1
+    assert sdfg.arrays["tmp"].shape == (64,)
+    assert sum(desc.total_size for name, desc in inner.arrays.items() if name != "b") < 32
+    b = np.zeros(32)
+    sdfg(b=b)
+    np.testing.assert_array_equal(b[2:], [i + (i - 2 if i > 3 else 0) for i in range(2, 32)])
+
+
 if __name__ == "__main__":
     test_simple()
     test_no_offsets()
@@ -1268,3 +1306,4 @@ if __name__ == "__main__":
     test_cloudsc_evap_after()
     test_cloudsc_flux()
     test_cloudsc_evap()
+    test_a_loop_in_a_nested_sdfg_shrinks_the_array_of_its_own_sdfg()

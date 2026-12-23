@@ -1,7 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from .analysis import StateReachability, AccessSets, FindAccessStates
 from .array_elimination import ArrayElimination
-from .predicate_to_integer_array import PredicateToIntegerArray
+from .cast_nested_sdfg_arguments import CastNestedSDFGArguments
 from .consolidate_edges import ConsolidateEdges
 from .constant_propagation import ConstantPropagation
 from .dead_dataflow_elimination import DeadDataflowElimination
@@ -18,6 +19,7 @@ from .memlet_access_policy_lowering import LowerMemletAccessPolicies
 from .optional_arrays import OptionalArrayInference
 from .persistent_transients import MakeTransientsPersistent
 from .pattern_matching import PatternMatchAndApply, PatternMatchAndApplyRepeated, PatternApplyOnceEverywhere
+from .predicate_to_integer_array import PredicateToIntegerArray
 from .prune_symbols import RemoveUnusedSymbols
 from .scalar_fission import ArrayFission, PrivatizeScalarsAndArrays, ScalarFission
 from .region_boundary_states import RegionBoundaryStates

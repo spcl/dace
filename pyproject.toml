@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 [build-system]
 requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
@@ -45,12 +46,14 @@ dynamic = ["version"]
 description = "Data-Centric Parallel Programming Framework"
 readme = "README.md"
 requires-python = ">=3.12, <3.15"
-license = {text = "BSD-3-Clause"}
+# DaCe itself is BSD-3-Clause (LICENSE); the extended branch adds files under GPL-3.0-or-later (LICENSE.GPL-3.0)
+license = {text = "GPL-3.0-or-later AND BSD-3-Clause"}
 authors = [
     {name = "SPCL @ ETH Zurich", email = "talbn@inf.ethz.ch"},
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
     "License :: OSI Approved :: BSD License",
     "Operating System :: OS Independent",
 ]
@@ -122,6 +125,7 @@ exclude = ["*.tests", "*.tests.*", "tests.*", "tests"]
 [tool.setuptools.package-data]
 dace = [
     "*.yml",
+    "premises/*.lean",
     "codegen/CMakeLists.txt",
     "codegen/tools/*.cpp",
     "codegen/**/*.cmake",

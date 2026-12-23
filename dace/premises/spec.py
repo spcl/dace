@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The premise registry: kinds, uses and the input check.
 
 Premises are input contracts of a program, one registered kind each.
@@ -139,9 +140,9 @@ def registered() -> Mapping[str, PremiseSpec]:
     """Every registered kind: the built-ins and those of the ``dace.premises`` entry points."""
     global PLUGINS_LOADED
     if not PLUGINS_LOADED:
-        PLUGINS_LOADED = True
         for point in entry_points(group="dace.premises"):
             point.load()
+        PLUGINS_LOADED = True
     return dict(REGISTRY)
 
 
@@ -212,7 +213,12 @@ def parse(spec: PremisesSpec) -> list[PremiseUse]:
                 uses.append(use("relation", *symbols, expr=text))
             continue
         for entry in entries:
-            name, args = (entry, {}) if isinstance(entry, str) else next(iter(entry.items()))
+            if isinstance(entry, str):
+                name, args = entry, {}
+            elif len(entry) == 1:
+                ((name, args),) = entry.items()
+            else:
+                raise ValueError(f"premise entry of {subject!r} must name exactly one kind, got {dict(entry)}")
             kind = lookup(name)
             if kind.subject is Subject.ARRAYS:
                 others = [str(args[role]) for role in kind.roles[1:]]

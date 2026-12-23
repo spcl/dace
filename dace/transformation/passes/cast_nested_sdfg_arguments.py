@@ -1,13 +1,15 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Converting copies around nested SDFG arguments whose dtype differs from the container passed in."""
 
 import copy
 import warnings
 from typing import Any
 
+import numpy
+
 from dace import data, dtypes, nodes, properties
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
-from dace.libraries.standard.nodes.copy.node import copy_node
 from dace.sdfg import SDFG
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
@@ -44,8 +46,12 @@ class CastNestedSDFGArguments(ppl.Pass):
 
     The nested SDFG would otherwise reinterpret the container's bytes as its own type. An input is cast into a
     transient of the nested dtype before the call, an output is cast back after it, both by a
-    :class:`CopyLibraryNode`; the transient is the container retyped, so the memlets keep their subsets. Each
-    rewrite warns.
+    :class:`CopyLibraryNode` with implementation ``Cast``; the transient is the container retyped, so the memlets
+    keep their subsets. A rewrite that can lose values (narrowing) warns.
+
+    Scope: dtype mismatches at a NestedSDFG call are rewritten on call integration and again before codegen.
+    A dtype-changing View already present in a stored/older SDFG (no NestedSDFG boundary remains) is deliberately
+    out of scope: such SDFGs keep failing loudly at codegen and should be regenerated from source.
     """
 
     CATEGORY: str = "Cleanup"
@@ -68,52 +74,88 @@ class CastNestedSDFGArguments(ppl.Pass):
 
         :returns: the number of rewritten edges.
         """
-        sdfg = state.sdfg
         transients: dict[str, str] = {}
-        edges = [(e, True) for e in state.in_edges(nsdfg)] + [(e, False) for e in state.out_edges(nsdfg)]
         count = 0
-        for edge, is_input in edges:
-            conn = edge.dst_conn if is_input else edge.src_conn
-            if edge.data.is_empty() or edge.data.wcr is not None:
-                continue
-            outer_name = edge.data.data
-            outer, inner = sdfg.arrays[outer_name], nsdfg.sdfg.arrays[conn]
-            if not dtype_only_mismatch(inner, outer, nsdfg.symbol_mapping):
-                continue
-            if conn not in transients:
-                desc = retyped(outer, inner.dtype)
-                desc.transient = True
-                desc.lifetime = dtypes.AllocationLifetime.Scope
-                # Inside a scope the call is per iteration (per GPU thread), so is its argument
-                if state.entry_node(nsdfg) is not None:
-                    desc.storage = dtypes.StorageType.Register
-                transients[conn] = sdfg.add_datadesc(f"__cast_{conn}", desc, find_new_name=True)
-            name = transients[conn]
-            warnings.warn(
-                f"Nested SDFG '{nsdfg.label}' declares {conn!r} as {inner.dtype} but is passed '{outer_name}' of "
-                f"{outer.dtype}; inserted a converting copy through '{name}'."
-            )
-            self.insert_copy(state, edge, is_input, name)
-            count += 1
+        for edge in list(state.in_edges(nsdfg)):
+            name = self.transient_for(state, nsdfg, edge, edge.dst_conn, transients)
+            if name is not None:
+                outer, inner = state.sdfg.arrays[edge.data.data], nsdfg.sdfg.arrays[edge.dst_conn]
+                warn_if_lossy(nsdfg, edge.dst_conn, edge.data.data, name, outer.dtype, inner.dtype)
+                self.cast_input(state, edge, name)
+                count += 1
+        for edge in list(state.out_edges(nsdfg)):
+            name = self.transient_for(state, nsdfg, edge, edge.src_conn, transients)
+            if name is not None:
+                outer, inner = state.sdfg.arrays[edge.data.data], nsdfg.sdfg.arrays[edge.src_conn]
+                warn_if_lossy(nsdfg, edge.src_conn, edge.data.data, name, inner.dtype, outer.dtype)
+                self.cast_output(state, edge, name)
+                count += 1
         return count
 
     @staticmethod
-    def insert_copy(state: SDFGState, edge, is_input: bool, name: str) -> None:
-        """Route ``edge`` through ``name`` and a copy (:func:`copy_node`) on the container's side."""
-        src, dst = (edge.data.data, name) if is_input else (name, edge.data.data)
-        arrays, subset = state.sdfg.arrays, edge.data.subset
-        cpy = copy_node(state, f"copy_{src}_to_{dst}", edge.src, arrays[src], subset, arrays[dst], subset)
-        cpy.instrument = state.instrument
+    def transient_for(
+        state: SDFGState, nsdfg: nodes.NestedSDFG, edge, conn: str, transients: dict[str, str]
+    ) -> str | None:
+        """The transient in the connector's dtype that ``edge`` must pass through, or None if it needs no cast."""
+        if edge.data.is_empty() or edge.data.wcr is not None:
+            return None
+        sdfg = state.sdfg
+        outer, inner = sdfg.arrays[edge.data.data], nsdfg.sdfg.arrays[conn]
+        if not dtype_only_mismatch(inner, outer, nsdfg.symbol_mapping):
+            return None
+        if conn not in transients:
+            desc = retyped(outer, inner.dtype)
+            desc.transient = True
+            desc.lifetime = dtypes.AllocationLifetime.Scope
+            # Inside a scope the call is per iteration (per GPU thread), so is its argument
+            if state.entry_node(nsdfg) is not None:
+                desc.storage = dtypes.StorageType.Register
+            transients[conn] = sdfg.add_datadesc(f"__cast_{conn}", desc, find_new_name=True)
+        return transients[conn]
+
+    @staticmethod
+    def cast_input(state: SDFGState, edge, name: str) -> None:
+        """Route the input ``edge`` from its container through a ``Cast`` copy into ``name``."""
+        cpy = cast_node(state, f"copy_{edge.data.data}_to_{name}")
         access = state.add_access(name)
-        outer_memlet = copy.deepcopy(edge.data)
         cast_memlet = copy.deepcopy(edge.data)
         cast_memlet.data = name
+        state.add_edge(edge.src, edge.src_conn, cpy, CopyLibraryNode.INPUT_CONNECTOR_NAME, copy.deepcopy(edge.data))
+        state.add_edge(cpy, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, access, None, copy.deepcopy(cast_memlet))
+        state.add_edge(access, None, edge.dst, edge.dst_conn, cast_memlet)
         state.remove_edge(edge)
-        if is_input:
-            state.add_edge(edge.src, edge.src_conn, cpy, CopyLibraryNode.INPUT_CONNECTOR_NAME, outer_memlet)
-            state.add_edge(cpy, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, access, None, copy.deepcopy(cast_memlet))
-            state.add_edge(access, None, edge.dst, edge.dst_conn, cast_memlet)
-        else:
-            state.add_edge(edge.src, edge.src_conn, access, None, cast_memlet)
-            state.add_edge(access, None, cpy, CopyLibraryNode.INPUT_CONNECTOR_NAME, copy.deepcopy(cast_memlet))
-            state.add_edge(cpy, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, edge.dst, edge.dst_conn, outer_memlet)
+
+    @staticmethod
+    def cast_output(state: SDFGState, edge, name: str) -> None:
+        """Route the output ``edge`` from ``name`` through a ``Cast`` copy into its container."""
+        cpy = cast_node(state, f"copy_{name}_to_{edge.data.data}")
+        access = state.add_access(name)
+        cast_memlet = copy.deepcopy(edge.data)
+        cast_memlet.data = name
+        state.add_edge(edge.src, edge.src_conn, access, None, copy.deepcopy(cast_memlet))
+        state.add_edge(access, None, cpy, CopyLibraryNode.INPUT_CONNECTOR_NAME, cast_memlet)
+        state.add_edge(cpy, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, edge.dst, edge.dst_conn, copy.deepcopy(edge.data))
+        state.remove_edge(edge)
+
+
+def cast_node(state: SDFGState, label: str) -> CopyLibraryNode:
+    cpy = CopyLibraryNode(label)
+    cpy.implementation = "Cast"
+    cpy.instrument = state.instrument
+    return cpy
+
+
+def warn_if_lossy(
+    nsdfg: nodes.NestedSDFG,
+    conn: str,
+    container: str,
+    transient: str,
+    source: dtypes.typeclass,
+    target: dtypes.typeclass,
+) -> None:
+    """Warn when converting ``source`` to ``target`` can lose values; a widening conversion is silent."""
+    if not numpy.can_cast(source.type, target.type, "safe"):
+        warnings.warn(
+            f"Nested SDFG '{nsdfg.label}' connector {conn!r} converts '{container}' from {source} to {target}, "
+            f"which can lose values; inserted a converting copy through '{transient}'."
+        )

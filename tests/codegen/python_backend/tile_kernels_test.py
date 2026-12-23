@@ -1,8 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A GPU map over BLOCK tile nodes runs as a kernel of a tile DSL: one program per map iteration, one DSL call per
 tile node. Every program runs in every dialect; the text each test asserts is the dialect's spelling of the node."""
 
 import contextlib
+import re
 from collections.abc import Iterator
 from unittest import mock
 
@@ -660,7 +662,8 @@ def test_a_kernel_inside_a_host_loop_reads_the_loop_iterator(dialect: str):
 
     assert np.array_equal(a.get(), np.repeat(np.arange(5.0)[:, None], 600, axis=1))
     signature = next(line for line in kernel_source(compiled).splitlines() if line.startswith("def kernel_"))
-    assert "_loop_it_0" in signature
+    assert re.search(r"\br\b", signature)
+    assert "_loop_it_" not in signature
 
 
 @dace.program
