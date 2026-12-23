@@ -35,7 +35,7 @@ from dace.sdfg.state import SDFGState
 from dace.transformation import helpers
 from dace.transformation.passes.analysis import scatter_privatization
 from dace.transformation.passes.cpu_specialization import thread_private_scatter as tps
-from dace.transformation.passes.loop_specialization import version_block
+from dace.transformation.passes.loop_specialization import own_local_transients, version_block
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 
 #: The type of the row bounds a thread finds.
@@ -289,6 +289,7 @@ def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) ->
         state, f"{entry.map.label}_rows", is_start_block=cfg.start_block is state, assignments=assignments
     )
     pre_entry = copy_state_contents(state, pre)[entry]
+    own_local_transients(state, [pre])
     pre_exit = pre.exit_node(pre_entry)
     for node in pre.nodes():
         if isinstance(node, nodes.NestedSDFG):
