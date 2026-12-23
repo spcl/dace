@@ -5,12 +5,14 @@ copy reads or writes must answer the same for both spellings."""
 
 import numpy as np
 import pytest
+from ordered_set import OrderedSet
 
 import dace
 from dace import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize import dead_stores
+from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
 from dace.transformation.passes.parallelization.contracts import guarded_scatter
 from dace.transformation.passes.vectorization.widen_accesses import WidenAccesses
 
@@ -102,6 +104,28 @@ def test_widening_folds_the_copied_private_element(names):
     reads = {e.dst_conn: (e.data.data, str(e.data.subset)) for e in state.in_edges(tasklet)}
     assert reads == {"__in1": ("oc", "0"), "__in2": ("priv", "3")}
     assert [str(e.data.subset) for e in state.out_edges(tasklet)] == ["0"]
+
+
+@pytest.mark.parametrize("names", NAMES)
+def test_reroll_keeps_both_ends_of_the_copy_behind_a_collapsed_merge(names):
+    """``tmp = max(L[1]); C[2] = tmp`` collapses to the copy ``L[1] -> C[2]``."""
+    sdfg = SDFG("collapse")
+    sdfg.add_array("L", [2], dace.float64)
+    sdfg.add_array("C", [4], dace.float64)
+    sdfg.add_transient("tmp", [1], dace.float64)
+    state = sdfg.add_state()
+    merge = state.add_tasklet("merge", {"a"}, {"o"}, "o = a")
+    tmp = state.add_access("tmp")
+    state.add_edge(state.add_read("L"), None, merge, "a", Memlet("L[1]"))
+    state.add_edge(merge, "o", tmp, None, Memlet("tmp[0]"))
+    copy(state, tmp, state.add_write("C"), "0", "2", names)
+
+    RerollUnrolledLoops()._collapse_merge_tree(state, OrderedSet([merge]))
+    sdfg.validate()
+    c = np.zeros(4)
+    sdfg(L=np.array([3.0, 8.0]), C=c)
+
+    np.testing.assert_array_equal(c, [0.0, 0.0, 8.0, 0.0])
 
 
 if __name__ == "__main__":
