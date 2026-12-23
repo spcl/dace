@@ -355,7 +355,8 @@ def privatize_interior_transients(
     declared once outside both: harmless while each map runs on one thread, a data race once one is shared out
     (``cloudsc_monolith``'s peeled level, ``__map_fusion_zmfdn_0``). A copy that every use in the scope writes
     before reading carries no value in from the other scope, and one that every other use writes too carries none
-    out, so renaming it there is exact.
+    out, so renaming it there is exact. An inout connector of a nested SDFG binds one container: a use in the scope
+    that is one side of it, where the other side enters or leaves the scope, keeps its name.
 
     :param data_storages: A container in one of these storages is data every scope shares by design, no per-iteration
         temporary, and is left alone.
@@ -394,6 +395,15 @@ def privatize_interior_transients(
             isinstance(end, nodes.AccessNode) and end.data == name and id(end) not in inside
             for e in path_edges
             for end in (e.src, e.dst)
+        ):
+            return False
+        renamed = {id(e) for e in path_edges}
+        if any(
+            id(bound) not in renamed
+            for e in path_edges
+            for end, conn in ((e.src, e.src_conn), (e.dst, e.dst_conn))
+            if isinstance(end, nodes.NestedSDFG)
+            for bound in state.edges_by_connector(end, conn)
         ):
             return False
         shared.append((name, local, path_edges))

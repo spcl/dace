@@ -1,8 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """KernelLoopsToThreads: a kernel whose threads each walk a parallel loop alone gives the loop to the threads."""
 
 import dace
-from dace.sdfg.state import LoopRegion
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.gpu_specialization.kernel_loops_to_threads import KernelLoopsToThreads
 
 N = dace.symbol("N", dtype=dace.int64, positive=True)
@@ -69,6 +71,37 @@ def test_a_kernel_walking_independent_levels_gives_them_to_the_threads():
     assert private and all(desc.storage == dace.StorageType.Register and desc.total_size == 1 for desc in private)
 
 
+def test_a_value_a_condition_and_an_assignment_read_becomes_one_element_there_too():
+    """cloudsc_monolith: ``if acc[i] > 0`` and ``read = acc[i]`` index the element each thread keeps in a register."""
+    sdfg, _ = kernel_walking_levels(carried=False)
+    [nest] = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.NestedSDFG)]
+    [loop] = nest.sdfg.nodes()
+    accumulate, store = loop.nodes()
+    [edge] = loop.edges_between(accumulate, store)
+    nest.sdfg.add_symbol("read", dace.float64)
+    edge.data.assignments["read"] = "acc[i]"
+    guard = ConditionalBlock("guard", nest.sdfg, loop)
+    branch = ControlFlowRegion("positive", nest.sdfg, guard)
+    guard.add_branch(CodeBlock("acc[i] > 0"), branch)
+    state = branch.add_state("scale", is_start_block=True)
+    tasklet = state.add_tasklet("scale", {}, {"z"}, "z = read")
+    state.add_edge(tasklet, "z", state.add_write("B"), None, dace.Memlet("B[k, i]"))
+    loop.add_node(guard)
+    loop.add_edge(store, guard, dace.InterstateEdge())
+    sdfg.validate()
+    assert KernelLoopsToThreads().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    reads = [
+        memlet
+        for nested in sdfg.all_sdfgs_recursive()
+        for memlet in [
+            *(m for e in nested.all_interstate_edges() for m in e.data.get_read_memlets(nested.arrays)),
+            *(m for block in nested.all_control_flow_blocks() for m in block.get_meta_read_memlets()),
+        ]
+    ]
+    assert [str(memlet) for memlet in reads] == ["acc[0]", "acc[0]"], reads
+
+
 def test_a_kernel_whose_levels_carry_a_value_keeps_its_loop():
     """``acc[i] += A[k, i]``: each level reads the one before, so the loop stays in the thread."""
     sdfg, entry = kernel_walking_levels(carried=True)
@@ -78,4 +111,5 @@ def test_a_kernel_whose_levels_carry_a_value_keeps_its_loop():
 
 if __name__ == "__main__":
     test_a_kernel_walking_independent_levels_gives_them_to_the_threads()
+    test_a_value_a_condition_and_an_assignment_read_becomes_one_element_there_too()
     test_a_kernel_whose_levels_carry_a_value_keeps_its_loop()
