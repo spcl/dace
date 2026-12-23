@@ -1369,6 +1369,9 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
 
         # Replace the original descriptor with the view
         sdfg.arrays[inner_name] = view_desc
+        if list(view_desc.strides) != list(original_desc.strides):
+            # The nested SDFGs below that are connected to the view still have the strides of the original
+            rebase_descendants(sdfg, inner_name, original_desc, view_desc)
 
     # For each state, add access nodes and connections
     for state in sdfg.states():

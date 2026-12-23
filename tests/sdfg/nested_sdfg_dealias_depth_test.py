@@ -16,7 +16,7 @@ import pytest
 
 import dace
 from dace import symbolic
-from dace.sdfg import SDFG, dealias, nodes
+from dace.sdfg import SDFG, dealias, nodes, propagation
 
 N = 16
 STARTS = (2, 3, 1, 2)  # Where each window starts, in its parent container's coordinates
@@ -164,6 +164,56 @@ def test_three_levels_run():
     assert np.allclose(dealiased, expected)
 
 
+def test_strides_of_a_part_reach_all_levels():
+    """
+    The outer connector describes three of four dimensions, in symbols that the mapping defines. The view that replaces
+    it has the strides of the container, which the connector of the innermost SDFG must have as well.
+    """
+    symbols = ["I", "J", "stride_i", "stride_j"]
+
+    def with_array(name: str) -> SDFG:
+        sdfg = SDFG(name)
+        for symbol in symbols:
+            sdfg.add_symbol(symbol, dace.int64)
+        strides = [symbolic.symbol(symbol, dace.int64) for symbol in symbols[2:]]
+        shape = [symbolic.symbol(symbol, dace.int64) for symbol in symbols[:2]]
+        sdfg.add_array("field", shape, dace.float64, strides=strides, total_size=1000)
+        return sdfg
+
+    inner = with_array("inner")
+    inner.add_state().add_mapped_tasklet(
+        "fill",
+        {"i": "0:I", "j": "0:J"},
+        {},
+        "out = 10 * i + j",
+        {"out": dace.Memlet("field[i, j]")},
+        external_edges=True,
+    )
+    middle = with_array("middle")
+    state = middle.add_state()
+    node = state.add_nested_sdfg(inner, {}, {"field"}, {symbol: symbol for symbol in symbols})
+    state.add_edge(node, "field", state.add_write("field"), None, dace.Memlet("field[0:I, 0:J]"))
+
+    top = SDFG("strides_of_a_part")
+    top.add_array("fields", [4, 5, 2], dace.float64)
+    state = top.add_state()
+    node = state.add_nested_sdfg(middle, {}, {"field"}, {"I": 4, "J": 5, "stride_i": 10, "stride_j": 2})
+    state.add_edge(node, "field", state.add_write("fields"), None, dace.Memlet("fields[0:4, 0:5, 1]"))
+
+    dealias.integrate_nested_sdfg(middle)
+    for sdfg in top.all_sdfgs_recursive():
+        node = sdfg.parent_nsdfg_node
+        for edge in sdfg.parent.all_edges(node) if node is not None else ():
+            outer, connector = sdfg.parent_sdfg.arrays[edge.data.data], edge.src_conn or edge.dst_conn
+            assert sdfg.arrays[connector].is_equivalent(outer, symbol_mapping=node.symbol_mapping)
+    propagation.propagate_memlets_sdfg(top)
+
+    fields = np.zeros((4, 5, 2))
+    top(fields=fields)
+    assert np.allclose(fields[:, :, 1], 10 * np.arange(4)[:, None] + np.arange(5))
+    assert np.all(fields[:, :, 0] == 0)
+
+
 if __name__ == "__main__":
     for kinds in itertools.product(["whole", "window"], repeat=2):
         test_two_levels(kinds)
@@ -172,3 +222,4 @@ if __name__ == "__main__":
     for kinds in itertools.product(["whole", "window"], repeat=2):
         test_three_levels_under_a_map(kinds)
     test_three_levels_run()
+    test_strides_of_a_part_reach_all_levels()
