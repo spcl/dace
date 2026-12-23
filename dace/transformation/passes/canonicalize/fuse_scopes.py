@@ -116,6 +116,23 @@ def writes_only_for(state: SDFGState, producer: nodes.MapEntry, consumer: nodes.
     )
 
 
+def waits_with_data(state: SDFGState, node: nodes.AccessNode, consumer: nodes.MapEntry) -> bool:
+    """Whether another access of ``node``'s data waits for ``consumer``: every path to it from ``node`` passes there."""
+
+    def reached(start: nodes.Node, skip: nodes.Node | None) -> OrderedSet[nodes.Node]:
+        seen: OrderedSet[nodes.Node] = OrderedSet()
+        todo = [start]
+        while todo:
+            for edge in state.out_edges(todo.pop()):
+                if edge.dst is not skip and edge.dst not in seen:
+                    seen.add(edge.dst)
+                    todo.append(edge.dst)
+        return seen
+
+    waiting = reached(consumer, None) - reached(node, consumer)
+    return any(isinstance(later, nodes.AccessNode) and later.data == node.data for later in waiting)
+
+
 def shared_axes_candidates(
     state: SDFGState, inner_axis: list | None = None
 ) -> list[tuple[nodes.MapEntry, nodes.AccessNode, nodes.MapEntry, list[str], bool]]:
@@ -412,7 +429,9 @@ class FuseScopes(ppl.Pass):
         }
         fusion.setup_match(sdfg, state.parent_graph.cfg_id, state.block_id, match, 0, override=True)
         fusion._pipeline_results = pipeline_results
-        if fusion.can_be_applied(state, 0, sdfg):
+        # Data an access waiting for the consumer needs stays whole: a split producer would save no storage and walk it
+        # across its layout
+        if not waits_with_data(state, node, second) and fusion.can_be_applied(state, 0, sdfg):
             fusion.apply(state, sdfg)
             forget_all_facts(sdfg)
             return True

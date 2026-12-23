@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LU factorization WITHOUT pivoting, in place: ``A = L @ U`` with ``L`` unit lower triangular.
 
 The factors overwrite the operand the way LAPACK's ``getrf`` leaves them: ``U`` on and above the diagonal, the
@@ -182,7 +183,6 @@ dace::blas::CheckCublasError(cublasSetPointerMode(__dace_cublas_handle, CUBLAS_P
 @dace.library.expansion
 class ExpandGetrfNoPivotCuSolverDn(ExpandGetrfNoPivotGPUSolver):
     environments = [environments.cusolverdn.cuSolverDn, blas_environments.cublas.cuBLAS]
-    blas_handle_field = "cublas_handle"
 
     @classmethod
     def ctype(cls, ctype: str) -> str:

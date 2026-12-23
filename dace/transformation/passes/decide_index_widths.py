@@ -1,19 +1,23 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read a 64-bit index array the program sweeps many times through a 32-bit copy.
+"""Decide which index arrays a program reads with 32 bits.
 
-An ``int64`` input array whose entries a premise puts in ``[-2^31, 2^31)`` (a ``BOUND`` or ``DISTINCT`` fact with
-literal bounds, as CSR column indices are under SciPy's and cuSPARSE's 32-bit index types) holds the same values as
-an ``int32`` copy of it. The copy costs one pass, reading 8 and writing 4 bytes per entry; every later sweep of the
-array then moves 4 bytes per entry fewer. It pays after more than three sweeps, so the copy is made only when the
-program reads the array inside a sequential loop whose trip count is not provably below four (the iterations of a
-Krylov solver, the time steps of a stencil) and never writes it. A single sweep (one SpMV) is left alone.
+An ``int64`` input array the program sweeps many times (the column indices of a CSR matrix in a Krylov solver) is read
+through an ``int32`` copy if every entry provably fits. The copy costs one pass, reading 8 and writing 4 bytes per
+entry; every later sweep then moves 4 bytes per entry fewer. It pays after more than three sweeps, so it is made only
+where the program reads the array inside a sequential loop whose trip count is not provably below four, and never
+writes it. A single sweep (one SpMV) is left alone.
 
-The copy is a map at program entry; every read of the array, through nested SDFGs too, then reads the copy.
+The proof needs a premise that bounds the entries (``BOUNDED``, or ``INJECTIVE`` with a range). A literal bound decides
+alone. A symbolic one, ``BOUNDED(low=0, high='N - 1')``, also needs a premise that bounds its symbols, such as
+``LESS_THAN(2**31)`` of ``N``. The premise of the array is trusted, those of the symbols are checked on every call.
+Without a proof the array keeps its 64 bits.
 
-A CPU-target optimization: it runs in :func:`~dace.transformation.passes.cpu_specialization.pipeline.cpu_specialize`,
-on the canonical form. 15% rule: the full-sweep gain measurement is pending (no ault from here); the pass stays
-until that sweep either confirms the gain or deletes it.
+Runs once per target, first, on the canonical form: in
+:func:`~dace.transformation.passes.cpu_specialization.pipeline.cpu_specialize`, and in
+:func:`~dace.transformation.passes.finalize.finalize.offload_to_gpu` before the offload, which makes the map that
+fills the copy a kernel. The map is at program entry; every read of the array, through nested SDFGs too, then reads
+the copy.
 """
 
 from typing import Any
@@ -22,8 +26,9 @@ import sympy
 
 from dace import SDFG, Memlet, data, dtypes, symbolic
 from dace.sdfg import nodes
-from dace.sdfg.state import LoopRegion
-from dace.symbolic_facts import DistinctGroup, FactKind
+from dace.sdfg.state import LoopRegion, is_read
+from dace.sdfg.symbol_repo import relation_text
+from dace.symbolic_facts import DistinctGroup, FactKind, Relation, RelationKind, Truth, prove, relation_names
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import names_in
 from dace.transformation.passes.analysis import array_facts, loop_analysis
@@ -33,22 +38,31 @@ INT32_RANGE = (-(2**31), 2**31 - 1)
 #: Sweeps after which the copy has paid for itself: it moves 8 + 4 bytes per entry, a sweep of the copy saves 4.
 BREAK_EVEN_SWEEPS = 3
 
-#: What the copy map states, for a CPF reader: the premise and where it comes from.
+#: What the copy map states, for a CPF reader: the premises and where they come from.
 NARROW_HINT = (
-    "int32 copy of {array}: every entry lies in [{lo}, {hi}] ({provenance}), and loop {loop} sweeps it more than "
-    "{sweeps} times, so the 4-byte copy moves less than the 8-byte original"
+    "int32 copy of {array}: {proof}, and loop {loop} sweeps it more than {sweeps} times, so the 4-byte copy moves less "
+    "than the 8-byte original"
 )
 
 
-def bounded_by_premise(sdfg: SDFG, name: str) -> tuple[int, int] | None:
-    """The literal ``[lo, hi]`` a declared fact puts every entry of ``name`` in, when it fits ``int32``."""
+def fits_int32(sdfg: SDFG, name: str) -> str | None:
+    """The premises that put every entry of ``name`` in the range of ``int32``, as text, or None without a proof."""
+    facts = sdfg.facts()
     for fact in sdfg.premises(name):
         if not (fact.kind is FactKind.BOUND or fact.is_distinct(DistinctGroup.ALL)) or fact.sentinel is not None:
             continue
-        if fact.lo is None or fact.hi is None or not (fact.lo.is_Integer and fact.hi.is_Integer):
+        if fact.lo is None or fact.hi is None:
             continue
-        if INT32_RANGE[0] <= int(fact.lo) and int(fact.hi) <= INT32_RANGE[1]:
-            return int(fact.lo), int(fact.hi)
+        lowest, highest = (sympy.Integer(end) for end in INT32_RANGE)
+        ends = (Relation(RelationKind.LE, lowest, fact.lo), Relation(RelationKind.LE, fact.hi, highest))
+        # From the relations alone: the order of a small symbol and a large one says nothing about 2**31
+        if any(prove(end, facts) is not Truth.TRUE for end in ends):
+            continue
+        symbols = {str(symbol) for symbol in fact.lo.free_symbols | fact.hi.free_symbols}
+        checked = [relation_text(r) for r in sdfg.symbol_repo.params.relations if relation_names(r) & symbols]
+        return f"every entry lies in [{fact.lo}, {fact.hi}] (declared)" + (
+            f" with {' and '.join(checked)} (checked on every call)" if checked else ""
+        )
     return None
 
 
@@ -119,7 +133,7 @@ def retype_nested(edge: Any) -> None:
                         retype_nested(leaf)
 
 
-def narrow(sdfg: SDFG, name: str, bounds: tuple[int, int], loop: LoopRegion) -> str:
+def narrow(sdfg: SDFG, name: str, proof: str, loop: LoopRegion) -> str:
     """Add the ``int32`` copy of ``name`` at entry and read it everywhere ``name`` was read; returns its name."""
     desc = sdfg.arrays[name]
     copy = sdfg.add_transient(f"{name}_i32", desc.shape, dtypes.int32, find_new_name=True)[0]
@@ -147,15 +161,16 @@ def narrow(sdfg: SDFG, name: str, bounds: tuple[int, int], loop: LoopRegion) -> 
         external_edges=True,
     )[1]
     map_entry.specialization_hint = NARROW_HINT.format(
-        array=name, lo=bounds[0], hi=bounds[1], provenance="declared", loop=loop.label, sweeps=BREAK_EVEN_SWEEPS
+        array=name, proof=proof, loop=loop.label, sweeps=BREAK_EVEN_SWEEPS
     )
     return copy
 
 
-class NarrowIndexArrays(ppl.Pass):
-    """Read a premise-bounded ``int64`` input array swept in a loop through an ``int32`` copy (module docstring)."""
+class DecideIndexWidths(ppl.Pass):
+    """Read an ``int64`` input array swept in a loop through an ``int32`` copy where that is proven safe (module
+    docstring)."""
 
-    CATEGORY: str = "CPU Specialization"
+    CATEGORY: str = "Specialization"
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Descriptors | ppl.Modifies.AccessNodes | ppl.Modifies.States
@@ -173,15 +188,18 @@ class NarrowIndexArrays(ppl.Pass):
         for name, desc in list(sdfg.arrays.items()):
             if desc.transient or name in written or not isinstance(desc, data.Array) or desc.dtype != dtypes.int64:
                 continue
-            bounds = bounded_by_premise(sdfg, name)
-            if bounds is None:
+            proof = fits_int32(sdfg, name)
+            if proof is None:
                 continue
             # Each read: the graph it is in and the names its subscript reads
             reads = [
-                (st.parent_graph, {str(f) for e in st.out_edges(n) for f in e.data.subset.free_symbols})
+                (
+                    st.parent_graph,
+                    {str(f) for e in st.out_edges(n) if not e.data.is_empty() for f in e.data.subset.free_symbols},
+                )
                 for st in sdfg.states()
                 for n in st.data_nodes()
-                if n.data == name and st.out_degree(n)
+                if n.data == name and is_read(st, n)
             ]
             reads += [
                 (region, set(e.data.free_symbols) - {name})
@@ -191,5 +209,5 @@ class NarrowIndexArrays(ppl.Pass):
             ]
             loops = [loop for loop in (sweeping_loop(*read) for read in reads) if loop is not None]
             if loops:
-                narrowed[name] = narrow(sdfg, name, bounds, loops[0])
+                narrowed[name] = narrow(sdfg, name, proof, loops[0])
         return narrowed or None

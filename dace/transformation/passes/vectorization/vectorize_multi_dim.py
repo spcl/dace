@@ -58,7 +58,7 @@ from dace.sdfg import infer_types
 from dace.sdfg.nodes import LibraryNode
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.sdfg import scope_bound_names
-from dace.sdfg.state import ControlFlowRegion
+from dace.sdfg.state import ControlFlowRegion, is_read, is_written
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.auto.auto_optimize import set_fast_implementations
@@ -73,6 +73,7 @@ from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNeste
 from dace.transformation.passes.analysis import scopes
 from dace.transformation.passes.canonicalize import prune_and_inline_nested_sdfgs as prune_and_inline
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
+from dace.transformation.passes.canonicalize.expand_fill_copy import expand_transfer_nodes
 from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeStridedMaps
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.pipeline import disable_openmp_sections
@@ -619,8 +620,7 @@ def _promote_read_output_connectors_to_inout(sdfg: dace.SDFG) -> int:
             if oc in node.in_connectors:
                 continue
             read_internally = any(
-                isinstance(n, dace.nodes.AccessNode) and n.data == oc and istate.out_degree(n) > 0
-                for n in istate.nodes()
+                isinstance(n, dace.nodes.AccessNode) and n.data == oc and is_read(istate, n) for n in istate.nodes()
             )
             if not read_internally:
                 continue
@@ -742,7 +742,7 @@ def rewrites_inout_through_one_access_node(nsdfg: dace.nodes.NestedSDFG) -> bool
     """Whether an inout connector of ``nsdfg`` is read and written through one inner access node."""
     inout = OrderedSet(nsdfg.in_connectors) & OrderedSet(nsdfg.out_connectors)
     return any(
-        node.data in inout and state.in_degree(node) > 0 and state.out_degree(node) > 0
+        node.data in inout and is_written(state, node) and is_read(state, node)
         for state in nsdfg.sdfg.states()
         for node in state.data_nodes()
     )
@@ -1028,6 +1028,10 @@ class VectorizeMultiDim(ppl.Pipeline):
 
     def vectorize(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """The body of :meth:`apply_pass`, once the input is equalized."""
+        # The tiler widens map bodies, and canonicalize lifts copies and fills to library nodes. On the GPU the offload
+        # has expanded those of the host, and one inside a kernel keeps the implementation chosen for it.
+        if self._device == DeviceType.CPU:
+            expand_transfer_nodes(sdfg)
         result = self._vectorize_once(sdfg, pipeline_results)
         # An empty emit is not a success: count it here, before tile nodes are expanded away.
         if not any(isinstance(node, EMITTABLE_TILE_NODE_TYPES) for node, _ in sdfg.all_nodes_recursive()):

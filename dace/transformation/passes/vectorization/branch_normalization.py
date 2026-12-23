@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Flatten residual ``ConditionalBlock`` s into ``ITE``-tasklet form.
 
 Runs after ``SameWriteSetIfElseToITECFG`` (handles identical-write arms).
@@ -28,7 +29,7 @@ from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg.construction_utils import assert_connector_role_matches_edges
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, is_written
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.fuse_identical_connectors import fuse_identical_connectors_around_branches
@@ -395,7 +396,7 @@ class BranchNormalization(ppl.Pass):
             ):
                 return False
         read = names & set(sdfg.arrays)
-        return not any(n.data in read and state.in_degree(n) > 0 for state in sdfg.states() for n in state.data_nodes())
+        return not any(n.data in read and is_written(state, n) for state in sdfg.states() for n in state.data_nodes())
 
     @staticmethod
     def _symbol_read_outside_arm(sym: str, arm_body: ControlFlowRegion) -> bool:

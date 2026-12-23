@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Vectorization prep passes rewriting Python tasklet bodies: power expansion,
 math-prefix stripping, modulo renaming."""
 
@@ -16,18 +17,12 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import CodeBlock
 
 
-def _rewrite_python_tasklet_bodies(
-    sdfg: SDFG,
-    rewrite: Callable[[str], str],
-    filter_node: Callable[[Any, "dace.SDFGState", "dace.sdfg.nodes.Tasklet"], bool] | None = None,
-) -> int:
+def _rewrite_python_tasklet_bodies(sdfg: SDFG, rewrite: Callable[[str], str]) -> int:
     rewritten = 0
-    for node, graph in sdfg.all_nodes_recursive():
+    for node, _ in sdfg.all_nodes_recursive():
         if not isinstance(node, dace.sdfg.nodes.Tasklet):
             continue
         if node.code.language != dace.dtypes.Language.Python:
-            continue
-        if filter_node is not None and not filter_node(graph, node):
             continue
         ast_str = node.code.as_string
         new_ast_str = rewrite(ast_str)

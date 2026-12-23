@@ -30,7 +30,7 @@ from dace.sdfg.construction_utils import (
 )
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver, is_written
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.fuse_identical_connectors import fuse_identical_connectors_around_branches
 from dace.transformation.dataflow.wcr_conversion import outer_maps_vary_index
@@ -796,7 +796,7 @@ class SameWriteSetIfElseToITECFG(ppl.Pass):
             desc = sdfg.arrays.get(arr_name)
             if desc is None or not desc.transient:
                 continue
-            if dst.in_degree(new) == 0:
+            if not is_written(dst, new):
                 continue
             if arr_name not in internal_renames:
                 internal_renames[arr_name] = sdfg.add_datadesc(arr_name, copy.deepcopy(desc), find_new_name=True)

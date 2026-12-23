@@ -1293,20 +1293,30 @@ class SDFG(ControlFlowRegion):
         :param predicates: Sign predicates assumed for the symbol.
         :param scale: ``Scale.SMALL`` makes the symbol much smaller than every default one; see ``set_symbol_scale``.
                       None keeps the scale of an existing symbol, and is ``Scale.DEFAULT`` for a new one.
-        :raise NameCollisionError: If the name is used by a data descriptor.
+        :raise NameCollisionError: If the name is used by a data descriptor, or a loop or map scope binds it.
         :raise InconsistentAssumptionsError: If the symbol exists with another type, other predicates or another
                                              scale, or the predicates contradict the SDFG's facts.
-        :raise ValueError: If ``name`` is a symbol object and ``scale`` is not its declared one.
+        :raise ValueError: If ``name`` is a symbol object and ``stype``, ``predicates`` or ``scale`` contradict its
+                           declaration.
         """
         if isinstance(name, symbolic.symbol):
-            if scale not in (None, name.declaration.scale):
-                raise ValueError(f'Symbol "{name}" is declared {name.declaration.scale}, not added with scale {scale}')
+            declared_as = name.declaration
+            if stype is not None and declared_as.dtype != (
+                stype if isinstance(stype, dtypes.typeclass) else dtypes.dtype_to_typeclass(stype)
+            ):
+                raise ValueError(f'Symbol "{name}" is declared {declared_as.dtype}, not {stype}')
+            if predicates and predicates != declared_as.predicates:
+                raise ValueError(
+                    f'Symbol "{name}" is declared with {set(declared_as.predicates)}, not {set(predicates)}'
+                )
+            if scale not in (None, declared_as.scale):
+                raise ValueError(f'Symbol "{name}" is declared {declared_as.scale}, not added with scale {scale}')
             # A symbol object not declared SMALL states no scale: one made SMALL by ``set_symbol_scale`` stays so
             name, stype, predicates, scale = (
                 name.name,
-                name.declaration.dtype,
-                name.declaration.predicates,
-                name.declaration.scale if name.declaration.scale is symbolic.Scale.SMALL else None,
+                declared_as.dtype,
+                declared_as.predicates,
+                declared_as.scale if declared_as.scale is symbolic.Scale.SMALL else None,
             )
         dtype = stype if isinstance(stype, dtypes.typeclass) else dtypes.dtype_to_typeclass(stype)
         if not isinstance(dtype, dtypes.typeclass):
@@ -1316,6 +1326,10 @@ class SDFG(ControlFlowRegion):
         elif name in self.arrays:
             # Data constants are not checked, as they are linked to the data descriptors.
             raise NameCollisionError(f'Cannot create symbol "{name}", the name is used by a data descriptor.')
+        elif name not in self.symbols and is_scope_bound_name(self, name):
+            raise NameCollisionError(
+                f'Cannot create symbol "{name}", a loop or map scope binds it; its facts come from the scope.'
+            )
         existing = name in self._symbol_repo.params.types
         self._symbol_repo.add(name, dtype, predicates)
         if scale is None:
@@ -1349,13 +1363,18 @@ class SDFG(ControlFlowRegion):
         """
         self._symbol_repo.set_predicates(name, predicates)
 
-    def add_symbol_relation(self, relation: symbolic.Relation) -> None:
+    def add_symbol_relation(self, relation: symbolic.Relation | sympy.Basic | str) -> None:
         """Assumes a relation between declared symbols; adding a known relation again does nothing.
 
+        For example, ``sdfg.add_symbol_relation(A > B)``, ``sdfg.add_symbol_relation(A > 2)`` or
+        ``sdfg.add_symbol_relation("A == B")``. The compiled program checks it on entry.
+
+        :param relation: A comparison of two symbolic expressions, its text, or a ``Relation``.
+        :raise ValueError: If ``relation`` is not a comparison.
         :raise KeyError: If the relation names an undeclared symbol.
         :raise InconsistentAssumptionsError: If the relation contradicts the SDFG's facts.
         """
-        self._symbol_repo.add_relation(relation)
+        self._symbol_repo.add_relation(symbolic.as_relation(relation))
 
     def add_premise(self, name: str, premise: PremiseKind | PremiseUse) -> None:
         """States an input contract of the program. The name decides what it is about: a premise of a symbol is a
@@ -1398,6 +1417,8 @@ class SDFG(ControlFlowRegion):
                 "dace.symbol"
             )
         facts = use.kind.spec.container(self, name, use.args)
+        if not facts:
+            warnings.warn(f'{use.kind} on "{name}" of SDFG "{self.name}" has no effect: no analysis records it yet')
         for container, fact in facts:
             self.check_premise(container, fact)
         return facts

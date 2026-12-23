@@ -30,6 +30,7 @@ from dace.sdfg.state import (
     ContinueBlock,
     LoopRegion,
     ReturnBlock,
+    is_written,
 )
 from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
@@ -452,7 +453,7 @@ def append_program_end_sync_state(parent_region, gpu_state):
 def sink_writes_host_visible_output(state) -> bool:
     """Whether ``state`` writes a non-transient host array: its exit sync ignores ``synchronize_on_exit``."""
     for node in state.data_nodes():
-        if state.in_degree(node) == 0:
+        if not is_written(state, node):
             continue
         desc = node.desc(state.parent)
         if not desc.transient and desc.storage not in GPU_RESIDENT_STORAGES:
