@@ -4,10 +4,11 @@
 
 ``for j: for i: a[i] += b[i + n - j - 1] * c[j]`` is one parallel map over ``(j, i)`` resolving the write
 to ``a[i]`` over ``j``. Shared out by ``j``, every thread wrote every ``a[i]`` through an ``omp atomic``
-(7.1 s against numba's 1.0 s); shared out by ``i``, each thread owns its elements and needs none.
+(7.1 s against numba's 1.0 s); shared out by ``i``, in stripes, each thread owns its elements and needs none.
 """
 
 import numpy as np
+import pytest
 
 import dace
 from dace import dtypes, subsets, symbolic
@@ -42,14 +43,14 @@ def accumulated_convolution() -> dace.SDFG:
 def test_the_reduced_axis_becomes_an_inner_sequential_loop_and_the_write_needs_no_atomic():
     sdfg = accumulated_convolution()
     assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
-    maps = [
-        (node.map.params, node.map.schedule)
-        for node, _ in sdfg.all_nodes_recursive()
-        if isinstance(node, nodes.MapEntry)
-    ]
-    assert sorted(maps) == [(["i"], dtypes.ScheduleType.CPU_Multicore), (["j"], dtypes.ScheduleType.Sequential)], maps
+    # Both axes are contiguous in one operand each. The output's goes innermost: a vector of sums per step
+    assert versions(sdfg) == {
+        "stripes": [(["tile_i"], dtypes.ScheduleType.CPU_Multicore), (["j", "i"], dtypes.ScheduleType.Sequential)],
+        "per_thread_copies": [(["j"], dtypes.ScheduleType.CPU_Multicore), (["i"], dtypes.ScheduleType.Sequential)],
+    }, versions(sdfg)
+    assert privatize_cpu_scatters(sdfg) == 1
     code = "".join(obj.clean_code for obj in sdfg.generate_code())
-    assert "atomic" not in code, "the outer map writes disjoint elements, so no write needs an atomic"
+    assert not fold_atomics(code), "each stripe is one iteration's own, and each thread folds into its own copy"
 
     rng = np.random.default_rng(20261006)
     a, b, c = (rng.random(2 * N) for _ in range(3))
@@ -470,33 +471,42 @@ def test_only_an_element_per_iteration_counts_as_owned():
 
 # Reproducer: a fold into a row-major flattened ``out[(i * NH + j) * NH + k]`` kept its atomic in the stripes, as the
 # one dimension names three axes (QE vexx_k's ``arr66[i * nh^2 + j * nh + k] += ...``)
-def test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic():
+@pytest.mark.parametrize("contiguous", ["l", "k"])
+def test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic(contiguous):
+    """``a`` contiguous in the reduced ``l`` sums in a register per element, in ``k`` it is folded in stripes of ``k``."""
     na, nh, mb = (dace.symbol(name, dtype=dace.int64, positive=True) for name in ("NA", "NH", "MB"))
-    sdfg = dace.SDFG("cpu_reduction_axes_flattened")
-    sdfg.add_array("a", [na, nh, nh, mb], dace.float64)
+    sdfg = dace.SDFG(f"cpu_reduction_axes_flattened_{contiguous}")
+    sdfg.add_array("a", [na, nh, nh, mb] if contiguous == "l" else [na, nh, mb, nh], dace.float64)
     sdfg.add_array("b", [na, mb], dace.float64)
     sdfg.add_array("out", [na * nh * nh], dace.float64)
     sdfg.add_state().add_mapped_tasklet(
         "flat_fold",
         {"i": "0:NA", "j": "0:NH", "k": "0:NH", "l": "0:MB"},
-        {"x": dace.Memlet("a[i, j, k, l]"), "y": dace.Memlet("b[i, l]")},
+        {"x": dace.Memlet("a[i, j, k, l]" if contiguous == "l" else "a[i, j, l, k]"), "y": dace.Memlet("b[i, l]")},
         "o = x * y",
         {"o": dace.Memlet("out[(i * NH + j) * NH + k]", wcr="lambda p, q: p + q")},
         schedule=dtypes.ScheduleType.CPU_Multicore,
         external_edges=True,
     )
     assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
-    stripes = [
+    # The original layout: no stripes, since k strides through a. The top map over (i, j, k) owns its elements
+    top = "tile" if contiguous == "k" else "i"
+    owned = [
         edge
         for node, state in sdfg.all_nodes_recursive()
-        if isinstance(node, nodes.MapEntry) and node.map.params[0].startswith("tile")
-        for edge in state.scope_subgraph(node, include_entry=False, include_exit=False).edges()
+        if isinstance(node, nodes.MapEntry) and node.map.params[0].startswith(top) and state.entry_node(node) is None
+        for edge in (
+            state.scope_subgraph(node, include_entry=False, include_exit=False).edges()
+            if contiguous == "k"
+            else state.in_edges(state.exit_node(node)) + state.out_edges(state.exit_node(node))
+        )
         if edge.data.wcr is not None
     ]
-    assert stripes and all(edge.data.wcr_nonatomic for edge in stripes), "the striped fold has one writer per element"
+    assert bool(versions(sdfg)) is (contiguous == "k")
+    assert owned and all(edge.data.wcr_nonatomic for edge in owned), "the fold has one writer per element"
     rng = np.random.default_rng(20261201)
-    a, b, out = rng.random((3, 4, 4, 5)), rng.random((3, 5)), rng.random(48)
-    expected = out + np.einsum("ijkl,il->ijk", a, b).reshape(-1)
+    a, b, out = rng.random((3, 4, 4, 5) if contiguous == "l" else (3, 4, 5, 4)), rng.random((3, 5)), rng.random(48)
+    expected = out + np.einsum("ijkl,il->ijk" if contiguous == "l" else "ijlk,il->ijk", a, b).reshape(-1)
     sdfg(a=a, b=b, out=out, NA=3, NH=4, MB=5)
     np.testing.assert_allclose(out, expected, rtol=1e-12)
 
@@ -530,6 +540,7 @@ if __name__ == "__main__":
     test_only_an_element_per_iteration_counts_as_owned()
     test_stripes_beside_a_second_indexing_axis_collapse_with_it()
     test_the_stripe_count_includes_the_indexing_axes_collapsed_with_the_stripes()
-    test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic()
+    for contiguous_axis in ("l", "k"):
+        test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic(contiguous_axis)
     test_a_flattened_index_is_owned_only_when_the_strides_nest()
     test_a_tiled_bound_owns_its_element_by_its_exact_form()

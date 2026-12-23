@@ -65,6 +65,8 @@ Order within the stage, and why:
    power-of-two row length does not put all of them into one cache set.
 5. :class:`~dace.transformation.passes.cpu_specialization.expand_loop_nest_einsums.ExpandLoopNestEinsums` -- expands
    a contraction no library serves into its map, so the decision below reads it like any other fold.
+   :class:`~dace.transformation.passes.cpu_specialization.split_seeded_folds.SplitSeededFolds` -- splits a fold off
+   the fill it was fused with, when it would walk its reduced axes across the array layout.
    :class:`~dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes.DecideCpuParallelAxes`
    -- the one decision on parallel axes, top-down, while the schedules are still unset: a one- or few-trip map
    hands the team to its body maps, a reducing map shares out the axes its outputs are indexed by and walks the
@@ -99,6 +101,7 @@ from dace.transformation.passes.cpu_specialization.recompute_oversized_intermedi
     RecomputeIntermediates,
 )
 from dace.transformation.passes.cpu_specialization.split_invariant_map_nests import SplitInvariantMapNests
+from dace.transformation.passes.cpu_specialization.split_seeded_folds import SplitSeededFolds
 from dace.transformation.passes.cpu_specialization.split_segment_scatters import SplitSegmentScatters
 from dace.transformation.passes.cpu_specialization.unroll_straight_line_maps import UnrollStraightLineMaps
 from dace.transformation.passes.finalize.beta_fold import BetaFold
@@ -140,6 +143,8 @@ def cpu_specialize(sdfg: SDFG) -> SDFG:
     # A contraction without a library form becomes the maps it is, with its scalings folded in first
     BetaFold().apply_pass(sdfg, {})
     ExpandLoopNestEinsums().apply_pass(sdfg, {})
+    # A fold across the array layout leaves the fill it was fused with, so its contiguous axis can go innermost
+    SplitSeededFolds().apply_pass(sdfg, {})
     DecideCpuParallelAxes().apply_pass(sdfg, {})
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
     # Small loops of an iteration's own values unrolled, their buffers scalars: the enclosing loop vectorizes
