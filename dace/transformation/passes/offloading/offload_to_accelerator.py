@@ -1329,7 +1329,7 @@ class OffloadToAccelerator(ppl.Pass):
     def hoist_kernel_guards(self, sdfg: SDFG) -> bool:
         """Hoist a kernel-wide guard testing only symbols the kernel does not vary onto the host.
 
-        :returns: whether any guard was hoisted.
+        :returns: whether the SDFG changed.
         """
         changed = False
         tried: OrderedSet[nodes.MapEntry] = OrderedSet()
@@ -1353,7 +1353,8 @@ class OffloadToAccelerator(ppl.Pass):
                     if condition is not None
                 ):
                     continue
-                if hoist_map_invariant_guards(state.sdfg, target=entry):
+                # 0 is a state split that moved no guard: the cached scopes are stale all the same
+                if hoist_map_invariant_guards(state.sdfg, target=entry) is not None:
                     changed = True
                     self.cache_scopes(sdfg)
                     break
