@@ -55,6 +55,7 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
     SymbolResolver,
+    is_written,
 )
 from dace.sdfg.utils import value_edges
 from dace.symbolic import as_basic, as_expr
@@ -784,7 +785,7 @@ def loads_only(blocks: Sequence[ControlFlowBlock], sdfg: dace.SDFG) -> bool:
 
 def written_in(region: ControlFlowRegion) -> set[str]:
     """The containers written inside ``region``."""
-    return {n.data for st in region.states() for n in st.data_nodes() if st.in_degree(n) > 0}
+    return {n.data for st in region.states() for n in st.data_nodes() if is_written(st, n)}
 
 
 def safe_guard_bindings(
@@ -1024,7 +1025,7 @@ def match_gathered_product(nest: LoopRegion) -> Product | None:
     for region in nest.all_control_flow_regions():
         if region is not guard:
             other_reads.update(loop_analysis.control_reads(region, nested=False))
-    outside_loads = {n.data for st in nest.states() if st not in loads for n in st.data_nodes() if st.in_degree(n)}
+    outside_loads = {n.data for st in nest.states() if st not in loads for n in st.data_nodes() if is_written(st, n)}
     if (
         (loop_analysis.control_reads(nest) - loaded) & written_in(nest)
         or load_reads & written_in(nest)
@@ -1243,7 +1244,7 @@ def nest_transient_escapes(
     written: dict[str, None] = {}
     for state in nest_states:
         for node in state.data_nodes():
-            if node in nest_nodes and state.in_degree(node) > 0 and node.data != output_array:
+            if node in nest_nodes and is_written(state, node) and node.data != output_array:
                 desc = sdfg.arrays.get(node.data)
                 if desc is not None and desc.transient:
                     written[node.data] = None

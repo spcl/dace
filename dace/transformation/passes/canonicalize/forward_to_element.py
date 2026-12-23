@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Forward a scalar staged on its way into one array element into that element.
 
 Three cases: loop accumulator into its copy-out element (contractions only, so the
@@ -22,7 +23,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.analysis import cfg
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, is_written
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
@@ -130,7 +131,7 @@ def affine_out(sdfg: SDFG, state: SDFGState, scalar: str) -> tuple[str, subsets.
     if edge.data.subset is None or edge.data.subset.num_elements() != 1:
         return None
     for node in state.data_nodes():
-        if node is not sinks[0] and state.in_degree(node) and not is_scalar_transient(sdfg, node.data):
+        if node is not sinks[0] and is_written(state, node) and not is_scalar_transient(sdfg, node.data):
             return None  # a second written array
     value = value_of(sdfg, state, edge, scalar, [])
     if value is None:
@@ -365,10 +366,10 @@ class LoopAccumulator:
         slope: sympy.Basic,
     ) -> int:
         """Run the affine copy-out ``out`` before ``loop``, then accumulate ``slope`` times each term into ``target[element]``."""
-        written = {n.data for s in body for n in s.data_nodes() if s.in_degree(n)}
+        written = {n.data for s in body for n in s.data_nodes() if is_written(s, n)}
         accessed = {n.data for s in body for n in s.data_nodes()}
-        out_reads = {n.data for n in out.data_nodes() if not out.in_degree(n)} - {scalar}
-        out_writes = {n.data for n in out.data_nodes() if out.in_degree(n)}
+        out_reads = {n.data for n in out.data_nodes() if not is_written(out, n)} - {scalar}
+        out_writes = {n.data for n in out.data_nodes() if is_written(out, n)}
         if out_reads & written or out_writes & accessed:
             return 0  # the copy-out reads a value the loop writes, or the loop reads its staging
         if update_terms(body, scalar) != 1:
@@ -437,7 +438,7 @@ def forward_staged_copy(sdfg: SDFG, state: SDFGState, name: str) -> bool:
     if state.in_degree(target) != 1 or any(n.data == target.data and n is not target for n in state.data_nodes()):
         return False
     # Every write of the scalar happens before the copy reads it
-    if any(n is not last and state.in_degree(n) > 0 and last not in state.bfs_nodes(n) for n in scalar):
+    if any(n is not last and is_written(state, n) and last not in state.bfs_nodes(n) for n in scalar):
         return False
 
     for node in scalar:

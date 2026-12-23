@@ -43,7 +43,7 @@ from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlet
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState, is_written
 from dace.subsets import as_range
 from dace.symbolic import as_expr
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
@@ -501,7 +501,7 @@ def invariant_branch_storing(loop: LoopRegion, container: str) -> tuple[int, str
         block
         for block in blocks
         if isinstance(block, SDFGState)
-        and any(dn.data == container and block.in_degree(dn) > 0 for dn in block.data_nodes())
+        and any(dn.data == container and is_written(block, dn) for dn in block.data_nodes())
     ]
     if not holders:
         return None
@@ -524,7 +524,11 @@ def invariant_branch_storing(loop: LoopRegion, container: str) -> tuple[int, str
     condition = guard.branches[0][0]
     names = {str(name) for name in condition.get_free_symbols()}
     written = {
-        dn.data for block in blocks if isinstance(block, SDFGState) for dn in block.data_nodes() if block.in_degree(dn)
+        dn.data
+        for block in blocks
+        if isinstance(block, SDFGState)
+        for dn in block.data_nodes()
+        if is_written(block, dn)
     }
     if names & (loop_varying_symbols(loop) | {loop.loop_variable} | written):
         return None

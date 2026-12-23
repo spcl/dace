@@ -105,6 +105,7 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
     SDFGState,
+    is_written,
 )
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_to_map import LoopLift, loop_varying_symbols
@@ -543,7 +544,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
         chain: list[tuple[ConditionalBlock, ControlFlowRegion]] | None = None
         written: set[str] = set()
         for state in loop.states():
-            written |= {n.data for n in state.data_nodes() if state.in_degree(n) > 0}
+            written |= {n.data for n in state.data_nodes() if is_written(state, n)}
             if not any(accesses.touches(state.in_edges(n)) for n in state.data_nodes() if n.data == name):
                 continue
             path: list[tuple[ConditionalBlock, ControlFlowRegion]] = []

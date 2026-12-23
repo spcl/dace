@@ -19,7 +19,7 @@ from dace.sdfg import SDFGState
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.sdfg import InterstateEdge, memoize_facts
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, is_written
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import value_edges
 from dace.symbolic import as_basic, as_expr
@@ -1114,7 +1114,7 @@ def staged_iedge_rhs(rhs: str, src_state: SDFGState, sdfg: SDFG) -> symbolic.Sym
     desc = sdfg.arrays.get(rhs)
     if desc is None or not desc.transient or desc.total_size != 1 or not isinstance(src_state, SDFGState):
         return None
-    writes = [n for n in src_state.data_nodes() if n.data == rhs and src_state.in_degree(n) > 0]
+    writes = [n for n in src_state.data_nodes() if n.data == rhs and is_written(src_state, n)]
     if len(writes) != 1 or src_state.in_degree(writes[0]) != 1:
         return None
     in_edge = src_state.in_edges(writes[0])[0]

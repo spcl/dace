@@ -22,7 +22,14 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState
+from dace.sdfg.state import (
+    AbstractControlFlowRegion,
+    ConditionalBlock,
+    ControlFlowBlock,
+    LoopRegion,
+    SDFGState,
+    is_read,
+)
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
@@ -222,7 +229,7 @@ class SplitLocalTransients(ppl.Pass):
             ):
                 return None
             writes = [s for s in uses if any(surely_written_subsets(s, n) for n in s.data_nodes() if n.data == name)]
-            reads = [s for s in uses if any(s.out_degree(n) > 0 for n in s.data_nodes() if n.data == name)]
+            reads = [s for s in uses if any(is_read(s, n) for n in s.data_nodes() if n.data == name)]
             # Over the reads: each needs a write of this block ahead of it, else it reads the previous block's values
             if not all(any(loop_analysis.precedes(w, r) for w in writes) for r in reads):
                 return None

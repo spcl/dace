@@ -63,6 +63,7 @@ from dace.sdfg.state import (
     SDFGState,
     SymbolResolver,
     block_writes,
+    is_read,
     is_written,
 )
 from dace.sdfg.utils import data_out_edges
@@ -217,7 +218,7 @@ def step_of(counter: str, rhs: str) -> str | None:
 
 def writers(state: SDFGState, containers: set[str] | frozenset[str]) -> set[nodes.Node]:
     """The access nodes in ``state`` that write ``containers``, with every node upstream of them."""
-    keep = {n for n in state.data_nodes() if n.data in containers and state.in_degree(n) > 0}
+    keep = {n for n in state.data_nodes() if n.data in containers and is_written(state, n)}
     stack = list(keep)
     while stack:
         for edge in state.in_edges(stack.pop()):
@@ -868,7 +869,7 @@ def scan_fission_plans(state, loop, owner, loop_var, symbol_lifted):
         return None
     for st in loop.states():
         for node in st.data_nodes():
-            if st.in_degree(node) == 0:
+            if not is_written(st, node):
                 continue
             desc = owner.arrays.get(node.data)
             if desc is None or desc.transient:
@@ -961,7 +962,7 @@ def _match_all(loop: LoopRegion, sdfg: SDFG, allow_multi_slot: bool = False) -> 
     carrier_set = {s.out_name for s in matched}
     for st in loop.states():
         for node in st.data_nodes():
-            if st.in_degree(node) == 0:
+            if not is_written(st, node):
                 continue
             desc = sdfg.arrays.get(node.data)
             if desc is None or desc.transient:
@@ -985,7 +986,7 @@ def _match_all(loop: LoopRegion, sdfg: SDFG, allow_multi_slot: bool = False) -> 
                     continue
                 st = sb_block
                 for node in st.data_nodes():
-                    if st.in_degree(node) == 0:
+                    if not is_written(st, node):
                         continue
                     if node.data in carrier_set:
                         return []
@@ -1235,7 +1236,7 @@ def _acc_used_outside_body(sdfg: SDFG, acc_name: str, body_state: SDFGState) -> 
             if state is body_state:
                 continue
             for n in state.data_nodes():
-                if n.data == acc_name and state.out_degree(n) > 0:
+                if n.data == acc_name and is_read(state, n):
                     # ``acc`` is read in this state -- a downstream consumer.
                     return True
         for ise in sd.all_interstate_edges():
@@ -1274,7 +1275,7 @@ def _find_carried_arrays(state: SDFGState, sdfg: SDFG, loop_var: str) -> list[st
             continue
         if is_written(state, n):
             writes.add(n.data)
-        if state.out_degree(n) > 0:
+        if is_read(state, n):
             reads.add(n.data)
     return sorted(reads & writes)
 
@@ -1714,7 +1715,7 @@ def direct_scan_source(loop: LoopRegion, info: _Scan, sdfg: SDFG) -> ScanSource 
     if len(delta_edges) != 1 or not chain or chain[-1] is not _find_carried_write_an(state, info.out_name):
         return None
     source = delta_edges[0].src
-    if isinstance(source, nodes.AccessNode) and state.in_degree(source) == 0:
+    if isinstance(source, nodes.AccessNode) and not is_written(state, source):
         # A plain read of a container, transient or not (a scalar-expanded ``s`` the loop only reads).
         name, subset = source.data, delta_edges[0].data.subset
     else:
@@ -2199,7 +2200,7 @@ def _find_carried_write_an(state: SDFGState, name: str) -> nodes.AccessNode | No
     """Write access of a carrier in a state, else None."""
     found = None
     for n in state.data_nodes():
-        if n.data != name or state.in_degree(n) == 0:
+        if n.data != name or not is_written(state, n):
             continue
         if found is not None:
             return None
@@ -3833,7 +3834,7 @@ class LiftScans(ppl.Pass):
         element = ast.parse(sources[0], mode="eval").body
         if not isinstance(element, ast.Subscript) or not isinstance(element.value, ast.Name):
             return None
-        written = {n.data for state in loop.states() for n in state.data_nodes() if state.in_degree(n) > 0}
+        written = {n.data for state in loop.states() for n in state.data_nodes() if is_written(state, n)}
         if element.value.id in written or names_in(ast.unparse(element.slice)) & {name for name, rhs in assigned}:
             return None  # the element may change between the two reads
         holders = [name for name, rhs in assigned if rhs == sources[0] and name != step]
@@ -4829,7 +4830,7 @@ class LiftScans(ppl.Pass):
 
     def writes_nontransient(self, state: SDFGState, sdfg: SDFG) -> bool:
         for node in state.data_nodes():
-            if state.in_degree(node) == 0:
+            if not is_written(state, node):
                 continue
             desc = sdfg.arrays.get(node.data)
             if desc is not None and not desc.transient:

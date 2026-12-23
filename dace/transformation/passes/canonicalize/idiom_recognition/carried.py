@@ -35,6 +35,7 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
     SDFGState,
+    is_written,
 )
 from dace.sdfg.tasklet_utils import copy_input_connector, tasklet_assignment
 from dace.sdfg.utils import value_edges
@@ -537,7 +538,7 @@ def names_seen_outside(state: SDFGState, sdfg: SDFG) -> dict[str, None]:
         for c in r.get_meta_codeblocks()
         for s in c.get_free_symbols()
     ]
-    seen += [dn.data for dn in state.data_nodes() if state.in_degree(dn) == 0]
+    seen += [dn.data for dn in state.data_nodes() if not is_written(state, dn)]
     return dict.fromkeys(seen)
 
 
@@ -645,7 +646,7 @@ def masked_accumulator(true_state: SDFGState, sdfg: SDFG) -> tuple[str, nodes.Ac
     for n in true_state.data_nodes():
         if (
             n is not sink_ans[0]
-            and true_state.in_degree(n) > 0
+            and is_written(true_state, n)
             and (not sdfg.arrays[n.data].transient or n.data in seen_elsewhere)
         ):
             return None
@@ -963,7 +964,7 @@ def resolve_guard_cond(match: MaskedMatch, sdfg: SDFG, guard_inputs: dict[str, t
     # A read that is neither the addend nor a wireable ``__guardN`` input lands in ``unwireable``: a refusal.
     unwireable: list[ast.AST] = []
     resolving: dict[str, None] = {}
-    written = {n.data for n in match.true_state.data_nodes() if match.true_state.in_degree(n) > 0}
+    written = {n.data for n in match.true_state.data_nodes() if is_written(match.true_state, n)}
 
     class GuardSubst(ast.NodeTransformer):
         """Inline interstate bindings, remap the addend's element, and wire other guard reads as mask inputs."""
@@ -1028,7 +1029,7 @@ def guard_read_is_wireable(match: MaskedMatch, sdfg: SDFG, arr_name: str, idx: a
     desc = sdfg.arrays.get(arr_name)
     if desc is None:
         return False
-    if arr_name in {n.data for n in match.true_state.data_nodes() if match.true_state.in_degree(n) > 0}:
+    if arr_name in {n.data for n in match.true_state.data_nodes() if is_written(match.true_state, n)}:
         return False
     available = available_symbols(match, sdfg)
     for sub in ast.walk(idx):

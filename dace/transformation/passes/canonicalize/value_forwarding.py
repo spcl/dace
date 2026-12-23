@@ -86,7 +86,7 @@ def source_written_between(source: str, writer_state: SDFGState) -> bool:
         if state is writer_state:
             continue
         for node in state.data_nodes():
-            if node.data == source and state.in_degree(node) > 0:
+            if node.data == source and is_written(state, node):
                 return True
     return False
 
@@ -112,7 +112,7 @@ def reachable_nodes(state: SDFGState, start: nodes.Node, forward: bool = True) -
 
 def writers(state: SDFGState, name: str) -> list[nodes.Node]:
     """The nodes through which ``state`` writes container ``name``: the access nodes it flows into."""
-    return [node for node in state.data_nodes() if node.data == name and state.in_degree(node) > 0]
+    return [node for node in state.data_nodes() if node.data == name and is_written(state, node)]
 
 
 def block_in(region: ControlFlowRegion, state: SDFGState) -> ControlFlowBlock | None:
@@ -484,7 +484,7 @@ def copy_ordered(state: SDFGState, found: CopyMap, roots: list[MultiConnectorEdg
         for root in roots
     ]
     for node in state.data_nodes():
-        if node.data != found.source.data or state.in_degree(node) == 0 or node in before:
+        if node.data != found.source.data or not is_written(state, node) or node in before:
             continue
         if not all(node in after for after in afters):
             return False
@@ -549,7 +549,7 @@ def restated_read(
 def copy_unchanged(sdfg: SDFG, found: CopyMap) -> bool:
     """Whether nothing in ``sdfg`` writes the source or rebinds a symbol of its index (single-writer check)."""
     if any(
-        node.data == found.source.data and state.in_degree(node) > 0
+        node.data == found.source.data and is_written(state, node)
         for state in sdfg.states()
         for node in state.data_nodes()
     ):
@@ -1154,7 +1154,7 @@ def reaching_writes(
                             )
             else:
                 writers = [
-                    (st, node) for st, held_nodes in by_state.items() for node in held_nodes if st.in_degree(node) > 0
+                    (st, node) for st, held_nodes in by_state.items() for node in held_nodes if is_written(st, node)
                 ]
                 if len(writers) != 1 or len(by_state[writers[0][0]]) != 1:
                     continue

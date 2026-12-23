@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fusion of sibling loops over adjacent ranges (identical bodies, or guarded differing ones), and the symbolic and
 value-key helpers they share."""
 
@@ -13,7 +14,7 @@ import dace
 from dace import symbolic
 from dace.sdfg import nodes, tasklet_utils
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
+from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver, is_read
 from dace.symbolic import as_expr
 from dace.transformation.passes.analysis import loop_analysis
 
@@ -331,7 +332,7 @@ def fold_split_accumulator(
     for st in scratch_index.get(acc, ()):
         if st in (s1, post):
             continue
-        if any(isinstance(n, nodes.AccessNode) and n.data == acc and st.out_degree(n) > 0 for n in st.nodes()):
+        if any(isinstance(n, nodes.AccessNode) and n.data == acc and is_read(st, n) for n in st.nodes()):
             return False
 
     # Verify ``s1`` and ``s2`` compute identical bodies once ``tail`` is mapped to ``acc``.

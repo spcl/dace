@@ -73,7 +73,7 @@ def _outer_axis_independent(outer: LoopRegion, inner: LoopRegion, pre: list[SDFG
     written: OrderedSet[str] = OrderedSet()
     for st in states:
         for n in st.nodes():
-            if isinstance(n, nodes.AccessNode) and st.in_degree(n) > 0:
+            if isinstance(n, nodes.AccessNode) and is_written(st, n):
                 written.add(n.data)
 
     for st in states:
@@ -99,7 +99,7 @@ def _accumulates_across_outer(
             continue
         for st in group:
             for n in st.data_nodes():
-                if st.in_degree(n) == 0 and st.out_degree(n) > 0 and n.data not in written:
+                if not is_written(st, n) and is_read(st, n) and n.data not in written:
                     exposed.add(n.data)
             for n in st.data_nodes():
                 for e in st.in_edges(n):
@@ -136,7 +136,7 @@ def _body_written_names(inner: LoopRegion) -> OrderedSet[str]:
         names.update(e.data.assignments.keys())
     for st in inner.states():
         for n in st.nodes():
-            if isinstance(n, nodes.AccessNode) and st.in_degree(n) > 0:
+            if isinstance(n, nodes.AccessNode) and is_written(st, n):
                 names.add(n.data)
     return names
 

@@ -35,6 +35,8 @@ from dace.sdfg.state import (
     ReturnBlock,
     SDFGState,
     SymbolResolver,
+    is_read,
+    is_written,
 )
 from dace.sdfg.tasklet_utils import copy_input_connector
 from dace.sdfg.utils import data_in_edges, data_out_edges
@@ -691,7 +693,7 @@ def recurrence_leaves(state: SDFGState, name: str, desc: data.Array) -> Kept | N
     block = loop.start_block
     while block is not None:
         if isinstance(block, SDFGState):
-            for written in [n for n in block.data_nodes() if n.data == name and block.in_degree(n) > 0]:
+            for written in [n for n in block.data_nodes() if n.data == name and is_written(block, n)]:
                 for axis in range(len(desc.shape)):
                     subset = block.in_edges(written)[0].data.get_dst_subset(block.in_edges(written)[0], block)
                     if subset is None or len(subset.ranges) != len(desc.shape):
@@ -1217,7 +1219,7 @@ def reads_are_clear(
             return False
     # Any later state reading the array at all is a read-after-write within the iteration.
     for state in body[body.index(dead_state) + 1 :]:
-        if any(isinstance(n, nodes.AccessNode) and n.data == name and state.out_degree(n) > 0 for n in state.nodes()):
+        if any(isinstance(n, nodes.AccessNode) and n.data == name and is_read(state, n) for n in state.nodes()):
             return False
     return not any(
         isinstance(n, nodes.AccessNode) and n.data == name
@@ -1661,7 +1663,7 @@ def scan_ok(
         return False
     for state, node in scan_accesses:
         in_loop = state in loop_states
-        if in_loop and node is not store_node and state.in_degree(node) > 0:
+        if in_loop and node is not store_node and is_written(state, node):
             return False
         for out in state.out_edges(node):
             if out.data.is_empty():
@@ -1681,7 +1683,7 @@ def acc_final(
     downstream = set(store_state.bfs_nodes(acc)) - {acc}
     for state in loop_states:
         for node in state.data_nodes():
-            if node.data != acc.data or state.in_degree(node) == 0:
+            if node.data != acc.data or not is_written(state, node):
                 continue
             if state is not store_state or node in downstream:
                 return False
@@ -1870,7 +1872,7 @@ def single_row_store_state(state: SDFGState, name: str, axis: int) -> Any | None
         written = data_in_edges(state, node)
         if not written:
             continue
-        if node.data != name or state.out_degree(node) > 0:
+        if node.data != name or is_read(state, node):
             return None
         for edge in written:
             subset = edge.data.get_dst_subset(edge, state)
@@ -2102,7 +2104,7 @@ def nested_store_liveness(
         return []
     for inner_state in inner_sdfg.states():
         for node in inner_state.data_nodes():
-            if node.data == inner and inner_state.out_degree(node) > 0:
+            if node.data == inner and is_read(inner_state, node):
                 return []
     found: list[Liveness] = []
     inner_desc = inner_sdfg.arrays.get(inner)

@@ -48,7 +48,16 @@ from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg import nodes, propagation
 from dace.sdfg.sdfg import InterstateEdge, memlets_in_ast
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
+from dace.sdfg.state import (
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SDFGState,
+    SymbolResolver,
+    is_read,
+    is_written,
+)
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -225,12 +234,12 @@ def match_guard(
 
 def _state_writes(st: SDFGState) -> set:
     """Data containers written in ``st``."""
-    return {n.data for n in st.nodes() if isinstance(n, nodes.AccessNode) and st.in_degree(n) > 0}
+    return {n.data for n in st.nodes() if isinstance(n, nodes.AccessNode) and is_written(st, n)}
 
 
 def _state_reads(st: SDFGState) -> set:
     """Data containers read in ``st``."""
-    return {n.data for n in st.nodes() if isinstance(n, nodes.AccessNode) and st.out_degree(n) > 0}
+    return {n.data for n in st.nodes() if isinstance(n, nodes.AccessNode) and is_read(st, n)}
 
 
 def read_when_loop_is_empty(cb: ConditionalBlock, loop: LoopRegion, names: set[str]) -> bool:

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Hoist a loop-invariant guarding conditional out of its enclosing loop.
 
 The inverse of ``MoveIfIntoLoop`` -- loop unswitching: ``for k: { prep*; if c: A else: B }`` becomes
@@ -48,7 +49,7 @@ from dace import SDFG, properties
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, rehome_claimed_block
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, is_written, rehome_claimed_block
 from dace.symbolic import pystr_to_symbolic, simplify
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -176,7 +177,7 @@ def strippable_prep(loop: LoopRegion, hoisted: list[tuple[str, str]]) -> dict[st
                 conflicting.add(lhs)
     for st in loop.states():
         for n in st.nodes():
-            if isinstance(n, nodes.AccessNode) and st.in_degree(n) > 0:
+            if isinstance(n, nodes.AccessNode) and is_written(st, n):
                 conflicting.add(n.data)
     return {lhs: rhs for lhs, rhs in hoisted if lhs not in conflicting}
 
@@ -466,9 +467,9 @@ def assigns_any(region: ControlFlowRegion, names: frozenset[str]) -> bool:
 
 def writes_any(region: ControlFlowRegion, names: frozenset[str]) -> bool:
     """Whether a state of ``region`` writes a container named in ``names``; a nested SDFG's or a library node's output
-    reaches an access node of the state that holds it, so an access node with an in-edge is every write."""
+    reaches an access node of the state that holds it, so the written access nodes are every write."""
     for state in region.states():
-        if any(isinstance(n, nodes.AccessNode) and n.data in names and state.in_degree(n) > 0 for n in state.nodes()):
+        if any(isinstance(n, nodes.AccessNode) and n.data in names and is_written(state, n) for n in state.nodes()):
             return True
     return False
 

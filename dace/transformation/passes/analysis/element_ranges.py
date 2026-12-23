@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The values an integer array element may hold, as a function of its index.
 
 ``row_of = repeat(arange(n), 3); c_pos[a, h] = 3 * row_of[a] + first_hit[a, h]; x[k] = where(ok, c_pos[k // 3, k % 3],
@@ -24,7 +25,7 @@ import sympy
 from dace import SDFG, dtypes, symbolic
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import SDFGState
+from dace.sdfg.state import SDFGState, is_read, is_written
 from dace.transformation.passes.analysis.array_facts import (
     SELECTS,
     assignment_value,
@@ -216,7 +217,7 @@ def scope_local(state: SDFGState, name: str, reader: nodes.Node) -> bool:
         scope = state.entry_node(scope)
     for other in state.sdfg.states():
         for dn in other.data_nodes():
-            if dn.data == name and other.in_degree(dn) > 0 and other is not state:
+            if dn.data == name and is_written(other, dn) and other is not state:
                 return False
     stores = [e for dn in state.data_nodes() if dn.data == name for e in state.in_edges(dn) if not e.data.is_empty()]
     return bool(stores) and all(state.entry_node(state.memlet_path(e)[0].src) in scopes for e in stores)
@@ -231,7 +232,7 @@ def overwritten(state: SDFGState, node: nodes.AccessNode, edge: Any) -> bool:
     written = edge.data.get_dst_subset(edge, state)
     if written is None:
         return False
-    readers = [n for n in state.data_nodes() if n.data == node.data and state.out_degree(n) > 0]
+    readers = [n for n in state.data_nodes() if n.data == node.data and is_read(state, n)]
     for later in state.data_nodes():
         if later is node or later.data != node.data or node not in sdutil.find_upstream_nodes(later, state):
             continue
@@ -277,7 +278,7 @@ def element_ranges(
     index = [plain(a) for a in index]
     outer = outward(sdfg, name)
     if outer is not None and not any(
-        dn.data == name and st.in_degree(dn) > 0 for st in sdfg.states() for dn in st.data_nodes()
+        dn.data == name and is_written(st, dn) for st in sdfg.states() for dn in st.data_nodes()
     ):
         # Nothing here writes the connector: the caller's stores fill it
         caller, outer_name, start, mapping = outer
@@ -420,7 +421,7 @@ def scatter_rows(state: SDFGState, edge: Any) -> list[Interval] | None:
         # The caller's stores are what element_ranges reads; the nested SDFG must not change the entries
         if array not in inner.arrays or array in nsdfg.out_connectors:
             return None
-        if any(dn.data == array and st.in_degree(dn) > 0 for st in inner.states() for dn in st.data_nodes()):
+        if any(dn.data == array and is_written(st, dn) for st in inner.states() for dn in st.data_nodes()):
             return None
         feeds = [e for e in state.in_edges(nsdfg) if e.dst_conn == array]
         if len(feeds) != 1 or feeds[0].data.subset is None:

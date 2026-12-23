@@ -24,6 +24,7 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
     SDFGState,
+    is_read,
     is_written,
 )
 from dace.transformation import pass_pipeline as ppl
@@ -475,8 +476,8 @@ class FindFirstLift:
                     return False
                 if (
                     isinstance(node, nodes.AccessNode)
-                    and state.in_degree(node) == 0
-                    and state.out_degree(node)
+                    and not is_written(state, node)
+                    and is_read(state, node)
                     and node.data in written
                 ):
                     return False  # reads what an earlier record wrote

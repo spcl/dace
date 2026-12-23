@@ -1398,7 +1398,7 @@ def index_rebuilt_around(owner_sdfg: SDFG, loop: LoopRegion, idx_name: str) -> b
         enclosing.add(region)
         block, region = region, region.parent_graph
     for state in owner_sdfg.states():
-        if not any(n.data == idx_name and state.in_degree(n) > 0 for n in state.data_nodes()):
+        if not any(n.data == idx_name and is_written(state, n) for n in state.data_nodes()):
             continue
         region = state
         while not isinstance(region, SDFG):
@@ -1412,7 +1412,7 @@ def writes_own_index(loop: LoopRegion, owner_sdfg: SDFG) -> bool:
     """Whether ``loop`` writes an index array it scatters through: no check ahead of it sees the values it reads."""
     indices = _scatter_idx_arrays_for_loop(loop, owner_sdfg)
     return any(
-        isinstance(node, nodes.AccessNode) and node.data in indices and parent.in_degree(node) > 0
+        isinstance(node, nodes.AccessNode) and node.data in indices and is_written(parent, node)
         for node, parent in loop.all_nodes_recursive()
     )
 

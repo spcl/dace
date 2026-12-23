@@ -32,6 +32,8 @@ from dace.sdfg.state import (
     SDFGState,
     SymbolResolver,
     block_writes,
+    is_read,
+    is_written,
 )
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.subsets import Range, Subset, as_range
@@ -1113,7 +1115,7 @@ def input_guard(loop: LoopRegion, guard: smt_dependence.Guard | None) -> smt_dep
         for block in loop.all_control_flow_blocks()
         if isinstance(block, SDFGState)
         for node in block.data_nodes()
-        if block.in_degree(node) > 0
+        if is_written(block, node)
     }
     for name in guard_arrays(guard):
         desc = loop.sdfg.arrays.get(name)
@@ -1147,7 +1149,7 @@ def unseen_writes(region: ControlFlowRegion) -> set[str]:
                 for s in block.all_control_flow_blocks(recursive=True)
                 if isinstance(s, SDFGState)
                 for n in s.data_nodes()
-                if s.in_degree(n) > 0
+                if is_written(s, n)
             }
         if not isinstance(block, SDFGState):
             continue
@@ -1474,9 +1476,7 @@ def carriers(loop: LoopRegion) -> dict[str, str | None]:
         for state in (b for b in inside if isinstance(b, SDFGState)):
             first = {n.data for n in state.data_nodes()} - seen
             exposed.update(
-                n.data
-                for n in state.data_nodes()
-                if n.data in first and state.in_degree(n) == 0 and state.out_degree(n) > 0
+                n.data for n in state.data_nodes() if n.data in first and not is_written(state, n) and is_read(state, n)
             )
             seen |= first
             for node in state.data_nodes():

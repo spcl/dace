@@ -20,7 +20,15 @@ from dace.graphlib import UnionFind
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, is_written
+from dace.sdfg.state import (
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SDFGState,
+    is_read,
+    is_written,
+)
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -196,7 +204,7 @@ def _per_iter_bridges(state: SDFGState, loop_var: str | None, sdfg: SDFG) -> lis
         if not _container_per_iter_only(state, data, loop_var):
             continue
         for n in state.nodes():
-            if isinstance(n, nodes.AccessNode) and n.data == data and state.in_degree(n) > 0:
+            if isinstance(n, nodes.AccessNode) and n.data == data and is_written(state, n):
                 bridges.extend(state.out_edges(n))
     return bridges
 
@@ -208,7 +216,7 @@ def _has_self_path(state: SDFGState, data: str, severed: frozenset = frozenset()
     scalar accumulator update. ``severed`` edges are left out.
     """
     starts = [n for n in state.nodes() if isinstance(n, nodes.AccessNode) and n.data == data]
-    if len(starts) < 2 and not any(state.out_degree(n) > 0 and state.in_degree(n) > 0 for n in starts):
+    if len(starts) < 2 and not any(is_read(state, n) and is_written(state, n) for n in starts):
         return False
     for start in starts:
         seen = OrderedSet()
@@ -233,7 +241,7 @@ def _is_accumulator_group(
     because they have no self-path.
     """
     data_nodes = [n for n in group if isinstance(n, nodes.AccessNode)]
-    written_data = {n.data for n in data_nodes if state.in_degree(n) > 0}
+    written_data = {n.data for n in data_nodes if is_written(state, n)}
     for data in written_data:
         desc = sdfg.arrays.get(data)
         if desc is None or desc.transient is False:
@@ -245,7 +253,7 @@ def _is_accumulator_group(
 
 def _written_data(groups: list[list[nodes.Node]], state: SDFGState) -> set[str]:
     """Containers written by AccessNodes in ``groups``."""
-    return {n.data for g in groups for n in g if isinstance(n, nodes.AccessNode) and state.in_degree(n) > 0}
+    return {n.data for g in groups for n in g if isinstance(n, nodes.AccessNode) and is_written(state, n)}
 
 
 def _consumed_by_sibling_loop(state: SDFGState, data: set[str]) -> bool:
@@ -524,7 +532,7 @@ def conditional_groups(loop: LoopRegion) -> list[list[OrderedSet[int]]] | None:
         index = {n: i for i, n in enumerate(state.nodes())}
         for group in independent_groups(state, loop, loop.sdfg, sibling_check=False):
             data = [n for n in group if isinstance(n, nodes.AccessNode)]
-            written = {n.data for n in data if state.in_degree(n) > 0}
+            written = {n.data for n in data if is_written(state, n)}
             if not written:
                 return None
             parts.append((bi, OrderedSet(index[n] for n in group), written, {n.data for n in data}))
@@ -585,7 +593,7 @@ def block_rw(block: ControlFlowBlock) -> tuple[set[str], set[str]]:
             if isinstance(n, nodes.AccessNode):
                 if is_written(st, n):
                     writes.add(n.data)
-                if st.out_degree(n) > 0 or st.in_degree(n) == 0:
+                if is_read(st, n) or not is_written(st, n):
                     reads.add(n.data)
     return reads, writes
 

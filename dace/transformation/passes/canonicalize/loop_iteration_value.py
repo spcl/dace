@@ -27,6 +27,7 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
     SDFGState,
+    is_read,
     is_written,
 )
 from dace.sdfg.utils import value_edges
@@ -717,7 +718,7 @@ def transients_dead_outside(sdfg: SDFG, loop: LoopRegion, summary: Summary) -> b
     for state in sdfg.states():
         if id(state) in inside:
             continue
-        if any(dn.data in scratch and state.out_degree(dn) > 0 for dn in state.data_nodes()):
+        if any(dn.data in scratch and is_read(state, dn) for dn in state.data_nodes()):
             return False
     return True
 

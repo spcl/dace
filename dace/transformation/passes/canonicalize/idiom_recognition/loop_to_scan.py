@@ -31,6 +31,7 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
     SymbolResolver,
+    is_read,
     is_written,
 )
 
@@ -368,7 +369,7 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
     for state in loop.states():
         # Walk back from non-transient AccessNodes to the primary computation tasklet.
         for an in state.data_nodes():
-            if state.in_degree(an) == 0:
+            if not is_written(state, an):
                 continue
             desc = sdfg.arrays.get(an.data)
             if desc is None or desc.transient:
@@ -677,7 +678,7 @@ def _match_scalar_carry(loop: LoopRegion, sdfg: SDFG) -> _ScalarCarryScan | None
     # 2. Body must not write any non-transient array other than ``info.out_name``. The rewrite drops the loop, so a
     # transient it fills besides the scan is lost too, unless nothing reads it afterwards.
     for n in state.data_nodes():
-        if state.in_degree(n) == 0 or n.data in (info.acc_name, info.out_name):
+        if not is_written(state, n) or n.data in (info.acc_name, info.out_name):
             continue
         desc = sdfg.arrays.get(n.data)
         if desc is None or not desc.transient or _acc_used_outside_body(sdfg, n.data, state):
@@ -700,7 +701,7 @@ def _find_scalar_carry_candidates(state: SDFGState, sdfg: SDFG) -> list[str]:
         candidates.add(n.data)
         if is_written(state, n):
             writes.add(n.data)
-        if state.out_degree(n) > 0:
+        if is_read(state, n):
             reads.add(n.data)
     return sorted(candidates & reads & writes)
 
