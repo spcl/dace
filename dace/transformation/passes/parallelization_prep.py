@@ -398,7 +398,7 @@ class LoopPeelingPass(ppl.Pass):
     def depends_on(self):
         return set()
 
-    def _peel_one_loop(self, sdfg: SDFG, loop: LoopRegion, count: int, direction: str) -> bool:
+    def _peel_one_loop(self, loop: LoopRegion, count: int, direction: str) -> bool:
         """Peel ``count`` iterations from ``direction``; callers prune. ``verify=False`` allows symbolic bounds."""
         sides = self._peel_sides(loop, count, direction)
         did = False
@@ -898,9 +898,9 @@ class LoopPeelingPass(ppl.Pass):
         ]
         if len(ranges) <= to_beat:
             return 0
-        return sum(1 for init, condition in ranges if self._probe_segment(sdfg, loop, init, condition))
+        return sum(1 for init, condition in ranges if self._probe_segment(loop, init, condition))
 
-    def _probe_segment(self, sdfg: SDFG, loop: LoopRegion, init: str | None, condition: str | None) -> bool:
+    def _probe_segment(self, loop: LoopRegion, init: str | None, condition: str | None) -> bool:
         """Whether ``loop`` as this header's segment maps after split cleanup; single-iteration segments score False."""
         with self._as_segment(loop, init, condition) as clean:
             if loop_analysis.loop_provably_at_most_one_iteration(loop):
@@ -1265,7 +1265,7 @@ class LoopPeelingPass(ppl.Pass):
                     points.append(x)
         return points
 
-    def _best_modulo_peel_for(self, loop: LoopRegion, sdfg: SDFG):
+    def _best_modulo_peel_for(self, loop: LoopRegion):
         """Smallest ``(count, direction, relations, needs_fallback)`` peel that makes all body modulos affine, or ``None``.
 
         Runs even when the loop already maps only for a truncating modulo whose argument may be negative: peeling
@@ -1334,7 +1334,7 @@ class LoopPeelingPass(ppl.Pass):
                 return False
         return True
 
-    def _best_modulo_split_for(self, loop: LoopRegion, sdfg: SDFG):
+    def _best_modulo_split_for(self, loop: LoopRegion):
         """``(x, condition_relations)`` for a band-crossing split folding all wrapping modulos, or ``None``."""
         if not self.needs_modulo_rewrite(loop):
             return None
@@ -1436,11 +1436,11 @@ class ModuloBandSplit(LoopPeelingPass):
         rewritten: list[LoopRegion] = []
         loops = _Surviving(sdfg)
         for loop in loops:
-            best = self._best_modulo_peel_for(loop, sdfg)
+            best = self._best_modulo_peel_for(loop)
             if best is not None:
                 count, direction, relations, needs_fallback = best
                 conditional = self._specialize_modulo_rewrite(
-                    sdfg, loop, lambda target: self._peel_one_loop(sdfg, target, count, direction), relations
+                    sdfg, loop, lambda target: self._peel_one_loop(target, count, direction), relations
                 )
                 if conditional is not None and not needs_fallback:
                     conditional.remove_branch(conditional.branches[-1][1])
@@ -1449,7 +1449,7 @@ class ModuloBandSplit(LoopPeelingPass):
         # Only fires when a wrap survived the peel (constant offsets are handled there).
         loops = _Surviving(sdfg)
         for loop in loops:
-            res = self._best_modulo_split_for(loop, sdfg)
+            res = self._best_modulo_split_for(loop)
             if res is not None:
                 x, relations = res
                 self._specialize_modulo_rewrite(

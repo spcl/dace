@@ -914,7 +914,6 @@ def output_merged_components(
     deps: list[Dependence],
     buffers: list[str],
     axes: tuple[str, ...],
-    params_of: list[set[str]],
     bound: set[str],
     smt: tuple[object, object, object, set[str], str] | None,
 ) -> list[list[int]]:
@@ -974,7 +973,7 @@ def expansion_groups(
     axes = (loop.loop_variable,)
     params_of, bound, smt = setup
     simulated_deps = statement_dependences(simulated, axes, params_of, bound, smt)
-    groups = output_merged_components(simulated, simulated_deps, buffers, axes, params_of, bound, smt)
+    groups = output_merged_components(simulated, simulated_deps, buffers, axes, bound, smt)
     if len(groups) < 2:
         return None
     if not any(

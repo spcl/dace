@@ -394,9 +394,9 @@ class PromoteConstantIndexAccess(ppl.Pass):
                     if self.is_constant_point_subset(sub):
                         per_arr.setdefault(name, []).append(sub)
                     elif moving is not None and self.is_constant_point_subset(sub, moving):
-                        picked = self.picked_read(state, edge, node)
+                        picked = self.picked_read(edge, node)
                         invariant.setdefault(name, []).append((sub, edge.dst is node, picked))
-                    elif self.last_write and self.picked_read(state, edge, node):
+                    elif self.last_write and self.picked_read(edge, node):
                         per_arr_picked.add(name)
                     else:
                         per_arr_mixed.add(name)
@@ -496,7 +496,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
         return [block for block in loop.nodes() if isinstance(block, SDFGState)]
 
     @staticmethod
-    def picked_read(state: SDFGState, edge: Any, node: nodes.AccessNode) -> bool:
+    def picked_read(edge: Any, node: nodes.AccessNode) -> bool:
         """Whether ``edge`` reads one element of ``node`` into a tasklet (the read a select can redirect)."""
         return edge.src is node and isinstance(edge.dst, nodes.Tasklet) and edge.data.subset.num_elements() == 1
 

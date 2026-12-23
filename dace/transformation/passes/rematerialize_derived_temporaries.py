@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Rematerialize a map temporary that is a pure elementwise function of values the consumer already holds.
 
 Vertical map fusion routinely pulls a sub-expression of a consumer map UP into the producer map, because
@@ -246,7 +247,7 @@ class RematerializeDerivedTemporaries(ppl.Pass):
                 # keeps indexing its connector, which a register cannot serve.
                 if isinstance(edge.dst, (nodes.EntryNode, nodes.ExitNode, nodes.NestedSDFG)):
                     return None
-                plan = self.plan_read(sdfg, state, entry2, edge, inverse, sources)
+                plan = self.plan_read(state, entry2, edge, inverse, sources)
                 if plan is None:
                     return None
                 reads.append(plan)
@@ -421,7 +422,6 @@ class RematerializeDerivedTemporaries(ppl.Pass):
 
     def plan_read(
         self,
-        sdfg: SDFG,
         state: SDFGState,
         entry2: nodes.MapEntry,
         edge,

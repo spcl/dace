@@ -1146,9 +1146,7 @@ def _other_indices_match_inner(other_indices: list[Any], inner_var: str) -> bool
     return inner_count == 1
 
 
-def scan_candidates(
-    loop_variable: str, sdfg: SDFG, state: SDFGState, out_name: str, iter_start: Any, iter_end: Any
-) -> list[_Scan]:
+def scan_candidates(loop_variable: str, state: SDFGState, out_name: str, iter_start: Any, iter_end: Any) -> list[_Scan]:
     """Every write of the carrier ``out_name`` in ``state`` whose subset and scan-update tasklet form a valid scan
     recurrence: one per write when the fused body writes the carrier at several subsets."""
     candidates = []
@@ -1158,9 +1156,7 @@ def scan_candidates(
         write_axis, k_w, write_others, write_coef = classify_subset(write_edge.data.subset, loop_variable)
         if write_axis is None or k_w is None or write_others is None:
             continue
-        cand = _find_scan_update_tasklet(
-            state, sdfg, out_name, loop_variable, write_axis, write_others, k_w, write_coef
-        )
+        cand = _find_scan_update_tasklet(state, out_name, loop_variable, write_axis, write_others, k_w, write_coef)
         if cand is None:
             continue
         tasklet, carry_edge, delta_edge, op, carry_anchor, scan_stride, literal_delta = cand
@@ -1202,7 +1198,7 @@ def match_carrier_slots(
     loop_variable: str, sdfg: SDFG, state: SDFGState, out_name: str, iter_start: Any, iter_end: Any
 ) -> list[_Scan]:
     """Match the scan recurrence(s) for carrier ``out_name``: one, or disjoint constant slots with matching shape."""
-    candidates = scan_candidates(loop_variable, sdfg, state, out_name, iter_start, iter_end)
+    candidates = scan_candidates(loop_variable, state, out_name, iter_start, iter_end)
     if len(candidates) == 1 or _multi_slot_compatible(candidates):
         return candidates
     return []
@@ -1432,7 +1428,7 @@ def stride_guard_is_statically_dischargeable(infos: list["_Scan"], facts: symbol
 
 
 def _find_scan_update_tasklet(
-    state: SDFGState, sdfg: SDFG, out_name: str, loop_var: str, scan_axis: int, write_others, k_w, write_coef=1
+    state: SDFGState, out_name: str, loop_var: str, scan_axis: int, write_others, k_w, write_coef=1
 ):
     """Body tasklet computing carry OP delta, with its carry/delta edges and stride."""
     for node in state.nodes():
@@ -1674,7 +1670,7 @@ def _masked_scan_has_known_identity(info: "_Scan", sdfg: SDFG) -> bool:
 
 
 def _emit_delta_buf_zero_init(
-    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, delta_buf: str, trip: Any, op, dtype: dtypes.typeclass
+    parent: ControlFlowRegion, loop: LoopRegion, delta_buf: str, trip: Any, op, dtype: dtypes.typeclass
 ):
     """Pre-zero the delta buffer so skipped masked iterations contribute the identity."""
 
@@ -1772,13 +1768,13 @@ def rewrite_scan_loop(
 
     # Pre-zero delta_buf when the update is conditional so skipped iterations contribute the identity.
     if _in_conditional_branch(info.body_state):
-        _emit_delta_buf_zero_init(parent, loop, sdfg, delta_buf, trip, info.op, out_desc.dtype)
+        _emit_delta_buf_zero_init(parent, loop, delta_buf, trip, info.op, out_desc.dtype)
 
     _mutate_body_to_delta_buffer(info, delta_buf)
 
     # Neutralize sibling hold branches so the body is a pure delta-build.
     if _in_conditional_branch(info.body_state):
-        _mutate_sibling_branches_to_zero_delta(info, sdfg)
+        _mutate_sibling_branches_to_zero_delta(info)
 
     out_edges = list(parent.out_edges(loop))
     s_scan = parent.add_state(loop.label + "_scan")
@@ -1812,7 +1808,7 @@ def rewrite_scan_loop(
         for e in out_edges:
             parent.remove_edge(e)
             parent.add_edge(s_apply, e.dst, e.data)
-        _emit_scan(s_scan, sdfg, info, delta_buf, scan_buf, trip)
+        _emit_scan(s_scan, info, delta_buf, scan_buf, trip)
         _emit_seed_add(s_apply, sdfg, info, scan_buf, trip)
 
 
@@ -1896,7 +1892,7 @@ def _rewrite_nested(parent: ControlFlowRegion, loop: LoopRegion, info: _Scan, sd
         parent.remove_edge(e)
         parent.add_edge(s_apply, e.dst, e.data)
 
-    _emit_scan_nested(s_scan, sdfg, info, delta_buf, scan_buf, trip, inner_var, inner_start, inner_end)
+    _emit_scan_nested(s_scan, info, delta_buf, scan_buf, trip, inner_start, inner_end)
     _emit_seed_add_nested(s_apply, sdfg, info, scan_buf, trip, inner_var, inner_start, inner_end)
 
 
@@ -1943,12 +1939,10 @@ def nested_carrier_subset(
 
 def _emit_scan_nested(
     state: SDFGState,
-    sdfg: SDFG,
     info: _Scan,
     delta_buf: str,
     scan_buf: str,
     trip: Any,
-    inner_var: str,
     inner_start: Any,
     inner_end: Any,
 ):
@@ -2153,7 +2147,7 @@ def _mutate_body_to_delta_buffer(
         state.remove_node(write_an)
 
 
-def _mutate_sibling_branches_to_zero_delta(info: _Scan, sdfg: SDFG):
+def _mutate_sibling_branches_to_zero_delta(info: _Scan):
     """Neutralize hold branches so the body is a pure delta-build; zero-fill supplies the identity."""
     # Descend only into a conditional below the scan loop, never a wrapper above it whose sibling is the
     # sequential fallback.
@@ -2245,7 +2239,7 @@ def _collect_output_chain(state: SDFGState, tasklet: nodes.Tasklet, out_conn: st
     return chain
 
 
-def _emit_scan(state: SDFGState, sdfg: SDFG, info: _Scan, delta_buf: str, scan_buf: str, trip: Any):
+def _emit_scan(state: SDFGState, info: _Scan, delta_buf: str, scan_buf: str, trip: Any):
     """Single Scan libnode over the delta buffer."""
     r = state.add_read(delta_buf)
     w = state.add_write(scan_buf)
@@ -3013,7 +3007,7 @@ class LiftScans(ppl.Pass):
         return False
 
     @staticmethod
-    def inner_loop_parallelizable(inner_loop: LoopRegion, sdfg: SDFG) -> bool:
+    def inner_loop_parallelizable(inner_loop: LoopRegion) -> bool:
         """``True`` iff the nested scan's inner loop is a DOALL loop ``LoopToMap``
         would parallelize -- i.e. there is a map to keep instead of lifting."""
         try:
@@ -3021,9 +3015,7 @@ class LiftScans(ppl.Pass):
         except Exception:  # noqa: BLE001 -- oracle refuses exotic shapes -> not a keepable map
             return False
 
-    def specialize_scan_under_stride_guard(
-        self, parent: ControlFlowRegion, loop: LoopRegion, guard: str, sdfg: SDFG, infos: list["_Scan"]
-    ):
+    def specialize_scan_under_stride_guard(self, loop: LoopRegion, guard: str, sdfg: SDFG, infos: list["_Scan"]):
         """Split a symbolic-stride scan into scan when stride >= 1 else the sequential loop; span <= stride discharges to a bare Map."""
 
         def _lift(par_loop: LoopRegion, par_region: ControlFlowRegion, owner: SDFG):
@@ -3033,7 +3025,7 @@ class LiftScans(ppl.Pass):
                 par_infos = [
                     info
                     for info in par_infos
-                    if not (info.inner_loop is not None and self.inner_loop_parallelizable(info.inner_loop, owner))
+                    if not (info.inner_loop is not None and self.inner_loop_parallelizable(info.inner_loop))
                 ]
             for info in par_infos:
                 rewrite_scan_loop(par_region, par_loop, info, owner, self.target == "cpu")
@@ -3047,9 +3039,7 @@ class LiftScans(ppl.Pass):
         # unpinned, it stays open to the passes for that case (BreakAntiDependence's read-ahead rename)
         specialize_loop_under_condition(loop, guard, _lift, sdfg, pin=False)
 
-    def specialize_affine_by_distance(
-        self, parent: ControlFlowRegion, loop: LoopRegion, info: "_AffineScan", sdfg: SDFG
-    ) -> None:
+    def specialize_affine_by_distance(self, loop: LoopRegion, info: "_AffineScan", sdfg: SDFG) -> None:
         """Split a symbolic-distance affine recurrence into scan (K>=1), map (K==0), and sequential (K<0) clones."""
         distance = symbolic.symstr(info.stride)
 
@@ -3227,7 +3217,7 @@ class LiftScans(ppl.Pass):
                     infos = [
                         info
                         for info in infos
-                        if not (info.inner_loop is not None and self.inner_loop_parallelizable(info.inner_loop, owner))
+                        if not (info.inner_loop is not None and self.inner_loop_parallelizable(info.inner_loop))
                     ]
                 if infos:
                     guard = _symbolic_stride_guard(infos, owner.facts())
@@ -3240,7 +3230,7 @@ class LiftScans(ppl.Pass):
                             parent,
                             loop,
                             owner,
-                            lambda region: self.specialize_scan_under_stride_guard(region, loop, guard, owner, infos),
+                            lambda region: self.specialize_scan_under_stride_guard(loop, guard, owner, infos),
                         )
                         lifted += 1
                         continue
@@ -3260,7 +3250,7 @@ class LiftScans(ppl.Pass):
                 lifted += lift_split_carriers(parent, loop, owner)
                 if aff is not None:
                     if carry_distance_kind(aff.stride, SymbolResolver().facts_at(loop)) == "guard":
-                        rewrite = lambda region: self.specialize_affine_by_distance(region, loop, aff, owner)
+                        rewrite = lambda region: self.specialize_affine_by_distance(loop, aff, owner)
                     else:
                         rewrite = lambda region: rewrite_affine_scan(region, loop, aff, owner)
                     _lift_nonempty(parent, loop, owner, rewrite)
@@ -4065,7 +4055,7 @@ class LiftScans(ppl.Pass):
         exit_state.add_edge(total_read, None, finalize, "_total", mm.Memlet(data=total, subset=copy.deepcopy(zero)))
         exit_state.add_edge(finalize, "_out", counter_write, None, mm.Memlet(data=counter, subset=copy.deepcopy(zero)))
 
-        increments_loop = self.scalar_increments_loop(sdfg, match, increments, position)
+        increments_loop = self.scalar_increments_loop(match, increments, position)
         scan = parent.add_state(f"{loop.label}_counter_scan")
         self.emit_scan_and_count(scan, increments, rank, total, shape)
         parent.add_edge(entry, increments_loop, InterstateEdge())
@@ -4106,7 +4096,7 @@ class LiftScans(ppl.Pass):
                 if node.data == match.counter and state.in_degree(node) == 0 and state.out_degree(node) == 0:
                     state.remove_node(node)
 
-    def scalar_increments_loop(self, sdfg: SDFG, match: CounterMatch, increments: str, position: str) -> LoopRegion:
+    def scalar_increments_loop(self, match: CounterMatch, increments: str, position: str) -> LoopRegion:
         """Phase 1 for a scalar counter: keep the guard and increment producers, store each iteration's step."""
         loop = match.loop
         copied = copy.deepcopy(loop)
@@ -4191,7 +4181,7 @@ class LiftScans(ppl.Pass):
     def increments_loop(self, sdfg: SDFG, match: CounterMatch, increments: str, step: str, position: str) -> LoopRegion:
         """Phase 1: a copy of the loop without its dataflow and the counter, storing each iteration's increment."""
         if match.update_tasklet is not None:
-            return self.scalar_increments_loop(sdfg, match, increments, position)
+            return self.scalar_increments_loop(match, increments, position)
         loop = match.loop
         copied = copy.deepcopy(loop)
         copied.label = f"{loop.label}_increments"

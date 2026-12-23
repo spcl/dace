@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Composite-body and scalar-carry scan matchers used by :class:`LiftScans`.
 
 These are separate spellings of the scan idiom, not a separate pass. The family driver
@@ -552,7 +553,7 @@ def _rewrite_composite_body(parent: ControlFlowRegion, loop: LoopRegion, info: _
         parent.remove_edge(e)
         parent.add_edge(s_apply, e.dst, e.data)
 
-    _emit_scan_nested(s_scan, sdfg, synth, delta_buf, scan_buf, trip, inner_var, inner_start, inner_end)
+    _emit_scan_nested(s_scan, synth, delta_buf, scan_buf, trip, inner_start, inner_end)
     _emit_seed_add_nested(s_apply, sdfg, synth, scan_buf, trip, inner_var, inner_start, inner_end)
     return True
 

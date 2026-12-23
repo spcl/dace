@@ -1623,7 +1623,7 @@ class LiftContractions(ppl.Pass):
             subsets.Range(in_ranges),
             subsets.Range(out_ranges),
         )
-        self.replace_nest(cfg, outer, sdfg, plan, in_desc, out_desc, d)
+        self.replace_nest(cfg, outer, plan, in_desc, d)
         return True
 
     def try_rank_k(self, cfg: ControlFlowRegion, outer: LoopRegion, sdfg: dace.SDFG) -> bool:
@@ -1777,10 +1777,8 @@ class LiftContractions(ppl.Pass):
         self,
         cfg: ControlFlowRegion,
         outer: LoopRegion,
-        sdfg: dace.SDFG,
         plan: Plan,
         in_desc: dace.data.Data,
-        out_desc: dace.data.Data,
         d: int,
     ) -> None:
         """Splice ``outer`` out, replacing the nest with a state holding the

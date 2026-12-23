@@ -99,11 +99,11 @@ class ClosedFormSubstitution(ppl.Pass):
                 if (
                     _try_substitute(region, node, owner, owner_free_symbols)
                     or try_substitute_use_site_iv(region, node, owner, owner_free_symbols)
-                    or merge_split_increments(region, node, owner, owner_free_symbols)
-                    or merge_ssa_increments(region, node, owner, owner_free_symbols)
+                    or merge_split_increments(node, owner, owner_free_symbols)
+                    or merge_ssa_increments(node, owner, owner_free_symbols)
                     or _try_substitute_iedge_iv(region, node, owner, owner_free_symbols)
                     or _try_substitute_derived_symbol(region, node, owner, owner_free_symbols)
-                    or _hoist_branch_uniform_iv(region, node, owner, owner_free_symbols)
+                    or _hoist_branch_uniform_iv(node, owner, owner_free_symbols)
                     or sink_chained_iv_update(node, owner)
                 ):
                     count += 1
@@ -181,7 +181,7 @@ def move_update_to_bottom(
     loop.add_edge(order[-1], bottom, InterstateEdge(assignments={name: bumped}))
 
 
-def merge_ssa_increments(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> bool:
+def merge_ssa_increments(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> bool:
     """Collapse a cycle of SSA-versioned increments into one counter update on the carried base name."""
     if not loop.loop_variable:
         return False
@@ -300,9 +300,7 @@ def merge_ssa_increments(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG
     return False
 
 
-def merge_split_increments(
-    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
-) -> bool:
+def merge_split_increments(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> bool:
     """Fold two bumps of one counter into the second; one writer per counter for edge-IV matching."""
     if not loop.loop_variable:
         return False
@@ -907,9 +905,7 @@ def hoist_increment(loop: LoopRegion, cb: ConditionalBlock, per: list[dict], sym
         loop.add_edge(cb, hoist, InterstateEdge(assignments={sym: new_rhs}))
 
 
-def _hoist_branch_uniform_iv(
-    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
-) -> bool:
+def _hoist_branch_uniform_iv(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> bool:
     """Hoist a branch-uniform increment onto one interstate edge."""
     for cb in [b for b in loop.nodes() if isinstance(b, ConditionalBlock)]:
         conds = [c for c, _ in cb.branches]

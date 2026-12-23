@@ -287,7 +287,7 @@ class SplitLocalTransients(ppl.Pass):
 KEEP_LIFETIMES = (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.Global)
 
 
-def reads_value(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
+def reads_value(edge: MultiConnectorEdge[Memlet]) -> bool:
     """Whether ``edge`` out of an access node reads its value: an ordering edge does not, nor does one into a nested
     SDFG that writes the container before it reads it."""
     if edge.data.is_empty():
@@ -302,7 +302,7 @@ def reads_value(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
 def written_before_read(state: SDFGState, group: list[nodes.AccessNode]) -> bool:
     """Every read of ``group`` is reachable from and covered by a write of the scope that surely writes it."""
     accumulated = any(not e.data.is_empty() and e.data.wcr is not None for n in group for e in state.in_edges(n))
-    if not accumulated and not any(reads_value(state, e) for n in group for e in state.out_edges(n)):
+    if not accumulated and not any(reads_value(e) for n in group for e in state.out_edges(n)):
         return True
     writes = [n for n in group if surely_written_subsets(state, n)]
     if not writes:
@@ -311,12 +311,12 @@ def written_before_read(state: SDFGState, group: list[nodes.AccessNode]) -> bool
     for w in writes:
         if w not in reached:
             reached.update(state.bfs_nodes(w))
-    if not all(n in reached for n in group if any(reads_value(state, e) for e in state.out_edges(n))):
+    if not all(n in reached for n in group if any(reads_value(e) for e in state.out_edges(n))):
         return False
     # A read of what no write of the scope covers takes its value from another scope
     written = [subset for w in writes for subset in surely_written_subsets(state, w)]
     facts = state.sdfg.facts()
-    reads = [e.data.get_src_subset(e, state) for n in group for e in state.out_edges(n) if reads_value(state, e)]
+    reads = [e.data.get_src_subset(e, state) for n in group for e in state.out_edges(n) if reads_value(e)]
     reads += [
         e.data.get_dst_subset(e, state)
         for n in group

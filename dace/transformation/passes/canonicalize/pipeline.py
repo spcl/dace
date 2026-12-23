@@ -438,7 +438,7 @@ def normalize_symbols() -> list[ppl.Pass]:
     ]
 
 
-def ingest(target: str) -> Stages:
+def ingest() -> Stages:
     """Raise control flow and settle one spelling, then first SimplifyPass and cleanup."""
     s: Stages = [
         # Frontend integer ``/`` is C's, not sympy's.
@@ -746,7 +746,7 @@ def finish() -> Stages:
 
 def build_stages(*, target: str = "cpu", validate: bool = False, wavefront: bool = True) -> Stages:
     """Build the canonicalization recipe: the paper's phases in order (see the section comment above)."""
-    s = ingest(target)
+    s = ingest()
     s += normalize_statements(target)
     s += lift_semantics(target)
     s += rail()

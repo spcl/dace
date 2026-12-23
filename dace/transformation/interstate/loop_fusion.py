@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LoopFusion``: the single-pair transformation form of loop fusion -- the LoopRegion analogue of
 ``MapFusionVertical``, for the residual sequential loops left after ``LoopToMap``.
 
@@ -177,7 +178,7 @@ class LoopFusion(transformation.MultiStateTransformation):
         if not self._same_iteration_space(first, second):
             merge_adjacent(graph, first, second)
             return
-        self._merge(sdfg, graph, first, second)
+        self._merge(graph, first, second)
         self._contract_localized_intermediates(sdfg, first)
 
     # legality kernel (shared source of truth; the FuseScopes pass calls this transformation)
@@ -542,7 +543,7 @@ class LoopFusion(transformation.MultiStateTransformation):
         return True
 
     @staticmethod
-    def _merge(sdfg: SDFG, cfg: ControlFlowRegion, first: LoopRegion, second: LoopRegion):
+    def _merge(cfg: ControlFlowRegion, first: LoopRegion, second: LoopRegion):
         """Append ``second``'s body to ``first``'s and splice ``second`` out.
 
         ``first`` keeps its header and iterator; ``second``'s body blocks (``_body_chain`` -- a linear

@@ -979,11 +979,11 @@ class RemoveViews(ppl.Pass):
                         view_ndim=len(vdesc.shape),
                     )
 
-                if not self._interstate_feasible(sdfg, vnode.data, _rw_1):
+                if not self._interstate_feasible(vnode.data, _rw_1):
                     if _DEBUGPRINT:
                         print(f"[{_PASS}]     strategy 1: interstate edge rewrite infeasible -- trying next strategy")
                 else:
-                    self._rewrite_memlets(state, vnode, viewed_node, view_edge, viewed_subset, mapping, is_viewed_src)
+                    self._rewrite_memlets(state, vnode, viewed_node, viewed_subset, mapping, is_viewed_src)
                     self._rewrite_interstate_edges(sdfg, vnode.data, _rw_1)
                     self._reconnect_edges(state, vnode, view_edge, is_viewed_src)
                     state.remove_node(vnode)
@@ -1015,13 +1015,11 @@ class RemoveViews(ppl.Pass):
                         view_ndim=len(vdesc.shape),
                     )
 
-                if not self._interstate_feasible(sdfg, vnode.data, _rw_1b):
+                if not self._interstate_feasible(vnode.data, _rw_1b):
                     if _DEBUGPRINT:
                         print(f"[{_PASS}]     strategy 1b: interstate edge rewrite infeasible -- trying next strategy")
                 else:
-                    self._rewrite_memlets(
-                        state, vnode, viewed_node, view_edge, viewed_subset, mapping_1b, is_viewed_src
-                    )
+                    self._rewrite_memlets(state, vnode, viewed_node, viewed_subset, mapping_1b, is_viewed_src)
                     self._rewrite_interstate_edges(sdfg, vnode.data, _rw_1b)
                     self._reconnect_edges(state, vnode, view_edge, is_viewed_src)
                     state.remove_node(vnode)
@@ -1062,7 +1060,7 @@ class RemoveViews(ppl.Pass):
 
         return changed
 
-    def _rewrite_memlets(self, state, view_node, viewed_node, view_edge, viewed_subset, mapping, is_viewed_src):
+    def _rewrite_memlets(self, state, view_node, viewed_node, viewed_subset, mapping, is_viewed_src):
         sdfg = state.parent
         full_view_range = subsets.Range.from_array(sdfg.arrays[view_node.data])
         non_view_edges = list(state.out_edges(view_node)) if is_viewed_src else list(state.in_edges(view_node))
@@ -1163,7 +1161,7 @@ class RemoveViews(ppl.Pass):
         if state.contains_edge(view_edge):
             state.remove_edge(view_edge)
 
-    def _interstate_feasible(self, sdfg, view_name, rewriter) -> bool:
+    def _interstate_feasible(self, view_name, rewriter) -> bool:
         """
         Dry-run the rewriter on every interstate edge that mentions
         ``view_name``. Returns False if anything fails to parse or if any
@@ -1367,7 +1365,7 @@ class RemoveViews(ppl.Pass):
         if groups is not None and not groups.elements_affine():
             if any(_references_view(e.data, vnode.data, c) for e, c in self.interstate_edges):
                 return False
-        if not self._interstate_feasible(sdfg, vnode.data, _rw_lin):
+        if not self._interstate_feasible(vnode.data, _rw_lin):
             if _DEBUGPRINT:
                 print(f"[{_PASS}]     {strat_name}: interstate edge rewrite infeasible -- aborting")
             return False

@@ -88,7 +88,7 @@ def packed(n: int, symmetric: bool = True) -> np.ndarray:
 
 def ingested(function, premises: dict) -> dace.SDFG:
     sdfg = dace.program(premises=premises)(function).to_sdfg(simplify=True)
-    for stage in pipeline.ingest("cpu"):
+    for stage in pipeline.ingest():
         stage[1].apply_pass(sdfg, {})
     sdfg.validate()
     return sdfg

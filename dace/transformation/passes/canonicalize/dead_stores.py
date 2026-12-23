@@ -526,7 +526,7 @@ def narrows(state: SDFGState, entry: nodes.MapEntry, axis: int) -> bool:
     return fill_index(state, entry, axis) is not None or all(isinstance(n, FillLibraryNode) for n in writers)
 
 
-def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.AccessNode, left: Kept) -> None:
+def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, left: Kept) -> None:
     """Restrict the map writing ``zeroed`` to the ``left`` part of one axis, or drop the map when nothing is left."""
     axis, kept = left
     if axis == -1:
@@ -2521,7 +2521,7 @@ def narrow_to_kept(state: SDFGState, edge: Any, kept: Kept) -> bool:
         entry = state.entry_node(edge.src)
         if entry is None:
             return False
-        narrow_fill_map(state, entry, edge.dst, kept)
+        narrow_fill_map(state, entry, kept)
         return True
     return False
 
@@ -2539,7 +2539,7 @@ def delete_write(state: SDFGState, edge: Any) -> bool:
         drop_fill(state, edge.src, edge.dst)
         return True
     if isinstance(edge.src, nodes.MapExit) and fill_map_entry(state, edge.dst) is not None:
-        narrow_fill_map(state, state.entry_node(edge.src), edge.dst, (-1, ()))
+        narrow_fill_map(state, state.entry_node(edge.src), (-1, ()))
         return True
     remove_write(state, edge)
     return True

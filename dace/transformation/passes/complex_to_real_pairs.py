@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ComplexToRealPairs``: complex data as float pairs, for tile DSLs without a complex type (Triton).
 
 Every complex container becomes a float container with a trailing dimension of 2 (index 0 the real part, 1 the
@@ -440,7 +441,7 @@ def plan_state(sdfg: SDFG, state: SDFGState, names: OrderedSet, result: Plan) ->
             # A batched product (qe_vexx_k's einsum) runs as one array call over the pairs
             result.hosted.append((node, state))
         elif isinstance(node, (MatMul, Gemm)) and touched:
-            plan_product(sdfg, node, state, names)
+            plan_product(node, state, names)
             result.products.append((node, state))
         elif isinstance(node, HOSTED_NODES) and touched:
             result.hosted.append((node, state))
@@ -485,7 +486,7 @@ def is_matrix_product(state: SDFGState, node: nodes.LibraryNode) -> bool:
     return all(len([s for s in e.data.subset.size() if s != 1]) == 2 for e in edges)
 
 
-def plan_product(sdfg: SDFG, node: nodes.LibraryNode, state: SDFGState, names: OrderedSet) -> None:
+def plan_product(node: nodes.LibraryNode, state: SDFGState, names: OrderedSet) -> None:
     edges = {e.dst_conn: e for e in state.in_edges(node)} | {e.src_conn: e for e in state.out_edges(node)}
     operands = [edges.get(conn) for conn in ("_a", "_b", "_c")]
     if any(e is None for e in operands) or operands[2].data.data not in names:

@@ -301,7 +301,7 @@ def insert_scatter_guard(
     check_state, trap_state, count_name, trap_sym = build_guard_states(
         sdfg, idx_name, emit_trap=emit_trap, index_slice=index_slice, region=region
     )
-    _splice_guard_into_cfg(region, idx_name, check_state, trap_state, count_name, trap_sym, def_states, original_start)
+    _splice_guard_into_cfg(region, check_state, trap_state, count_name, trap_sym, def_states, original_start)
     return None if emit_trap else trap_sym
 
 
@@ -612,7 +612,6 @@ def top_level_block(block, region):
 
 def _splice_guard_into_cfg(
     region: SDFG,
-    idx_name: str,
     check_state: SDFGState,
     trap_state: SDFGState | None,
     count_name: str,

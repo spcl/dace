@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Widen a top-level NSDFG's in/out subsets to the full outer arrays so
 :class:`~dace.transformation.interstate.multistate_inline.InlineMultistateSDFG` can inline it.
 
@@ -317,7 +318,6 @@ def window_steps(
 
 
 def widen_far_side_of_copy(
-    state: SDFGState,
     edge: MultiConnectorEdge,
     inner_name: str,
     inner_shape: tuple,
@@ -396,7 +396,7 @@ def _rewrite_memlets_with_offset(
             if memlet is None or memlet.is_empty():
                 continue
             if memlet.data != inner_name:
-                widen_far_side_of_copy(state, edge, inner_name, inner_shape, outer_ranges)
+                widen_far_side_of_copy(edge, inner_name, inner_shape, outer_ranges)
                 continue
             new_range_list, inner_is_full_rank = outer_ranges(as_range(memlet.subset).ranges)
             if not inner_is_full_rank:

@@ -240,7 +240,7 @@ def dependence_component_groups(
     groups = components(statements, deps) if linear_blocks(loop) is not None else []
     expanded_here = expanded_buffers.get(id(loop.sdfg), []) if expanded_buffers is not None else []
     if expanded_here and linear_blocks(loop) is not None:
-        groups = output_merged_components(statements, deps, expanded_here, axes, params_of, bound, smt)
+        groups = output_merged_components(statements, deps, expanded_here, axes, bound, smt)
     if len(groups) < 2:
         if tried is not None and loop in tried:
             return None
@@ -258,7 +258,7 @@ def dependence_component_groups(
         session.forget(loop.sdfg)
         statements, params_of, bound, smt = region_setup(loop, axes)
         deps = statement_dependences(statements, axes, params_of, bound, smt)
-        groups = output_merged_components(statements, deps, expanded[1], axes, params_of, bound, smt)
+        groups = output_merged_components(statements, deps, expanded[1], axes, bound, smt)
         if len(groups) < 2:
             return None
     blocks: list[list[ControlFlowBlock]] = []
@@ -1658,7 +1658,7 @@ def replicate_components(sdfg: SDFG) -> int:
                 groups = independent_output_groups(state, node)
                 if groups is None or len(groups) < 2:
                     continue
-                split_nested_sdfg(nsdfg, state, node, groups, rmw_read_is_dead=True)
+                split_nested_sdfg(state, node, groups, rmw_read_is_dead=True)
                 count += 1
     return count
 
@@ -1696,7 +1696,6 @@ def independent_output_groups(state: SDFGState, node: nodes.NestedSDFG) -> list[
 
 @staticmethod
 def split_nested_sdfg(
-    parent_sdfg: SDFG,
     state: SDFGState,
     node: nodes.NestedSDFG,
     groups: list[dict[str, None]],
@@ -1850,7 +1849,7 @@ def split_one_loop(sdfg: SDFG, loop: LoopRegion, groups: list[dict[str, None]], 
     else:
         # ``rmw_read_is_dead``: ``rmw_confined`` proved an RMW array is read only by its writer, so the read is dead
         # in other clones.
-        split_nested_sdfg(sdfg, outer, node, groups, rmw_read_is_dead=True, cut_other_stores=True)
+        split_nested_sdfg(outer, node, groups, rmw_read_is_dead=True, cut_other_stores=True)
         clones = [n for n in outer.nodes() if isinstance(n, nodes.NestedSDFG) and n not in before]
     for clone in clones:
         InlineMultistateSDFG.apply_to(sdfg, nested_sdfg=clone, save=False, verify=False)

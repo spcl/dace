@@ -172,7 +172,7 @@ def test_a_late_ssa_intermediate_use_is_not_collapsed():
     loop.add_edge(blocks[0], blocks[1], InterstateEdge(assignments={"k0": "k + 1"}))
     loop.add_edge(blocks[1], blocks[2], InterstateEdge(assignments={"k": "k0 + 2 * i"}))
     loop.add_edge(blocks[2], blocks[3], InterstateEdge(assignments={"t": "k0"}))
-    assert not induction_variable_substitution.merge_ssa_increments(sdfg, loop, sdfg, set())
+    assert not induction_variable_substitution.merge_ssa_increments(loop, sdfg, set())
     assert loop.out_edges(blocks[1])[0].data.assignments == {"k": "k0 + 2 * i"}
 
 
@@ -235,7 +235,7 @@ def ssa_increment_loop(tag: str, early_use: bool) -> tuple[SDFG, LoopRegion]:
 def check_ssa_intermediate_kept(early_use: bool) -> None:
     ref, _ = ssa_increment_loop("ref", early_use)
     sdfg, loop = ssa_increment_loop("ivs", early_use)
-    assert not induction_variable_substitution.merge_ssa_increments(sdfg, loop, sdfg, set(sdfg.free_symbols))
+    assert not induction_variable_substitution.merge_ssa_increments(loop, sdfg, set(sdfg.free_symbols))
     results = []
     for graph in (ref, sdfg):
         out, kout = np.zeros(16, dtype=np.int64), np.zeros(1, dtype=np.int64)

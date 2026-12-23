@@ -1339,7 +1339,7 @@ def carried_values(loop: LoopRegion) -> list[Carried]:
             for edge in state.in_edges(node):
                 if edge.data.is_empty():
                     continue
-                found = update_of(state, node, edge, guard, facts, copies, entries)
+                found = update_of(state, node, edge, facts, copies, entries)
                 if found is None:
                     continue
                 final, subset, tasklet, out_conn, update = found
@@ -1431,7 +1431,6 @@ def update_of(
     state: SDFGState,
     node: nodes.AccessNode,
     edge: MultiConnectorEdge[Memlet],
-    guard: sympy.Basic | None,
     facts: Any,
     copies: dict[str, tuple[str, Any]],
     entries: list[tuple[SDFGState, sympy.Basic | None]],
