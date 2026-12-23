@@ -8,10 +8,10 @@ from collections.abc import Set as AbstractSet
 from copy import deepcopy
 from typing import Any
 
-import networkx as nx
 from ordered_set import OrderedSet
 
 from dace import Memlet, data, dtypes, properties, subsets, symbolic
+from dace import graphlib as nx
 from dace.config import Config
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.optionals import required
