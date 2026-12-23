@@ -125,18 +125,23 @@ def test_nesting_view():
     @dace.program
     def nest1(a):
         for i in range(5):
-            subset = a[:, i, :]
+            subset = a[i]  # Contiguous, so that the reshaped array is a view and not a copy
             nest2(subset.reshape((40,)))
 
     @dace.program
     def main(a: dace.float64[20, 10]):
-        nest1(a.reshape((4, 5, 10)))
+        nest1(a.reshape((5, 4, 10)))
 
     sdfg = main.to_sdfg()
     stree = as_schedule_tree(sdfg)
     # Anywhere in the tree: the view binding is loop-invariant, but a frontend
     # is free to emit it inside the loop rather than hoisting it out.
     assert any(isinstance(node, tn.ViewNode) for node in stree.preorder_traversal())
+
+    a = np.random.rand(20, 10)
+    expected = a + 1
+    sdfg(a=a)
+    assert np.allclose(a, expected)
 
 
 def test_irreducible_sub_sdfg():

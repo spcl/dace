@@ -1241,13 +1241,14 @@ def constant_symbols(sdfg: SDFG) -> set[str]:
     """
     Returns a set of symbols that will never change values throughout the course
     of the given SDFG. Specifically, these are the input symbols (i.e., not
-    defined in a particular scope) that are never set by interstate edges.
+    defined in a particular scope) that are never set by interstate edges or loops.
 
     :param sdfg: The input SDFG.
     :return: A set of symbol names that remain constant throughout the SDFG.
     """
     interstate_symbols = {k for e in sdfg.all_interstate_edges() for k in e.data.assignments.keys()}
-    return set(sdfg.symbols) - interstate_symbols
+    loop_symbols = set().union(*(_modified_symbols_in_region(region) for region in sdfg.all_control_flow_regions()))
+    return set(sdfg.symbols) - interstate_symbols - loop_symbols
 
 
 def simplify_state(state: SDFGState, remove_views: bool = False) -> MultiDiGraph:

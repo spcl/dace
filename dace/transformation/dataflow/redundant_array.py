@@ -337,6 +337,7 @@ class RedundantArray(pm.SingleStateTransformation):
             true_in_array is true_out_array
             and isinstance(in_desc, data.View)
             and sdutil.map_view_to_array(in_desc, out_desc, b_subset) is None
+            and not _is_viewed_through(graph, sdfg, in_array, out_array)
         ):
             return False
 
@@ -1516,6 +1517,22 @@ def _view_side_subset(explicit: subsets.Subset | None, view: data.View) -> subse
     if explicit is not None:
         return explicit
     return subsets.Range.from_array(view)
+
+
+def _is_viewed_through(state: SDFGState, sdfg: SDFG, view: nodes.AccessNode, other: nodes.AccessNode) -> bool:
+    """
+    Whether a view only exists for another view of all its elements (``array -> view -> other``). The other view can
+    then refer to the array directly, even if it has another shape.
+    """
+    if state.in_degree(view) != 1 or state.out_degree(view) != 1:
+        return False
+    edge, other_edge = state.in_edges(view)[0], state.out_edges(view)[0]
+    if not isinstance(edge.src, nodes.AccessNode) or sdutil.get_view_edge(state, view) is not edge:
+        return False
+    whole = subsets.Range.from_array(view.desc(sdfg))
+    viewed_subsets = [edge.data.get_dst_subset(edge, state), other_edge.data.get_src_subset(other_edge, state)]
+    is_whole = all(subset is None or subset == whole for subset in viewed_subsets)
+    return is_whole and sdutil.get_view_edge(state, other) is other_edge
 
 
 def _is_slice(adesc: data.Array, vdesc: data.View) -> bool:
