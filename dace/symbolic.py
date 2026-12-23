@@ -2766,8 +2766,14 @@ _printing_facts: ContextVar[Callable[[], Facts]] = ContextVar("printing_facts", 
 @contextmanager
 def printing_facts(provider: Callable[[], Facts]) -> Iterator[None]:
     """Prints expressions under the facts ``provider`` returns, so a division they prove nonnegative becomes C's.
-    The provider is called once, when an expression first needs it."""
-    token = _printing_facts.set(lru_cache(maxsize=1)(provider))
+    The provider is called once, when an expression first needs it. What it prints itself uses no facts."""
+
+    @lru_cache(maxsize=1)
+    def lookup() -> Facts:
+        with printing_facts(Facts.none):
+            return provider()
+
+    token = _printing_facts.set(lookup)
     try:
         yield
     finally:

@@ -44,6 +44,18 @@ def test_floor_division_of_nonnegative_symbols_prints_division():
         assert symstr(expr, cpp_mode=True) == "(((K) / (2)))"
 
 
+def test_looking_up_the_printing_facts_may_print_a_division():
+    """Reproducer: type inference prints a map's range while its facts are derived, which recursed forever."""
+
+    def lookup() -> symbolic.Facts:
+        assert symstr(K // 4, cpp_mode=True) == "(py_floor(K, 4))"
+        return K_NONNEGATIVE
+
+    with symbolic.printing_facts(lookup):
+        assert symstr(K // 2, cpp_mode=True) == "(((K) / (2)))"
+        assert symstr(K // 4, cpp_mode=True) == "(((K) / (4)))"
+
+
 def test_int_floor_truncates_and_py_floor_floors():
     assert symbolic.int_floor(-7, 2) == -3
     assert symbolic.int_floor(7, -2) == -3
@@ -168,6 +180,7 @@ if __name__ == "__main__":
     test_floor_division_in_an_sdfg_string_is_py_floor()
     test_floor_division_on_symbols_is_py_floor_and_round_trips()
     test_floor_division_of_nonnegative_symbols_prints_division()
+    test_looking_up_the_printing_facts_may_print_a_division()
     test_int_floor_truncates_and_py_floor_floors()
     test_explicit_int_floor_keeps_its_name_in_python_and_divides_in_cpp()
     test_floor_division_negative_operand_in_memlet_index()
