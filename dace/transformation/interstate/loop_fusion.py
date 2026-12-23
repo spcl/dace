@@ -126,7 +126,7 @@ class LoopFusion(transformation.MultiStateTransformation):
             return False
         if not self._same_iteration_space(first, second):
             # ``[A, B)`` then ``[B, C)`` with one body is the loop over ``[A, C)``: the same iterations in the same order
-            return adjacent_identical(first, second)
+            return adjacent_identical(first, second, SymbolResolver())
         if not loop_analysis.fixed_iteration_space(first) or not loop_analysis.fixed_iteration_space(second):
             return False
         if self._shares_symbols(first, second):
