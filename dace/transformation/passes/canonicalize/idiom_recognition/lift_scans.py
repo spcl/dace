@@ -1415,14 +1415,10 @@ def enclosed_by_2d_parallel_loops(loop: LoopRegion) -> bool:
     parallel_ancestors = 0
     parent = loop.parent_graph
     while parent is not None:
-        if isinstance(parent, LoopRegion):
-            try:
-                if loop_parallelizes(parent):
-                    parallel_ancestors += 1
-                    if parallel_ancestors >= 2:
-                        return True
-            except Exception:  # noqa: BLE001 -- oracle refuses exotic shapes
-                pass
+        if isinstance(parent, LoopRegion) and loop_parallelizes(parent):
+            parallel_ancestors += 1
+            if parallel_ancestors >= 2:
+                return True
         parent = parent.parent_graph
     return False
 

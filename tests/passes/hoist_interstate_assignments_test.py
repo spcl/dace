@@ -813,3 +813,4 @@ if __name__ == "__main__":
     test_an_assignment_never_joins_an_edge_assigning_what_it_reads()
     test_an_argument_assigned_in_a_branch_and_read_after_it_stays_in_the_branch()
     test_an_element_read_not_provably_in_bounds_stays_in_a_zero_trip_loop()
+    test_a_self_updating_recurrence_stays_at_the_end_of_its_loop()

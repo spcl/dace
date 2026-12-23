@@ -318,3 +318,4 @@ if __name__ == "__main__":
     test_lift_scans_lifts_a_compaction()
     test_lift_scans_lifts_the_affine_row()
     test_a_loop_carrying_two_states_is_not_sliced()
+    test_lift_scans_gpu_skips_scan_inside_2d_parallel_loops()
