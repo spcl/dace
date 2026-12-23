@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""G5 regression tests for :class:`SplitMapForTileRemainder` (design section 8.2).
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""G5 regression tests for :class:`SplitMapForTileRemainder`.
 
 Verifies the K-boundary peel produces exactly K+1 regions (1 interior +
 K boundary slabs) for every K in {1, 2, 3} with non-divisible bounds.

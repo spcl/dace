@@ -473,12 +473,12 @@ def accumulates_beside(node: nodes.LibraryNode, state: SDFGState) -> bool:
                     if not edge.data.is_empty():
                         read.setdefault(edge.data.data, []).append(widest(graph, edge, inside, True))
         for inner in scope:
+            if inner is node or isinstance(inner, nodes.MapExit) or per_lane(graph, inner, scopes):
+                continue
             if isinstance(inner, nodes.NestedSDFG) and any(
                 accumulates(nested, nested.nodes()) for nested in inner.sdfg.states()
             ):
                 return True
-            if inner is node or isinstance(inner, nodes.MapExit) or per_lane(graph, inner, scopes):
-                continue
             if any(edge.data.wcr is not None for edge in graph.out_edges(inner)):
                 return True
             # A library node with no block lowering runs whole on every lane, and its lowering may build its output

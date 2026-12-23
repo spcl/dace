@@ -227,8 +227,7 @@ def test_a_float_guard_becomes_a_scalar_read_before_the_guarded_write():
 
 
 def test_a_value_assigned_once_from_data_becomes_a_scalar():
-    """``z`` is computed from data and read only as data: it neither accesses data nor shapes it, so it is a scalar
-    (``doc/design/canonicalization.md``, section 2)."""
+    """``z`` is computed from data and read only as data: it neither accesses data nor shapes it, so it is a scalar."""
     sdfg = dace.SDFG("assigned_once")
     sdfg.add_symbol("z", dace.float64)
     sdfg.add_array("S", [1], dace.float64)

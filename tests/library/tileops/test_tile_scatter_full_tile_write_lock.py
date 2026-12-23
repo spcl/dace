@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Unit tests for the design section 6.7 full-tile-write lock on ``TileScatter``.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unit tests for the full-tile-write lock on ``TileScatter``.
 
 Per user direction 2026-06-09: a structured (non-scatter) ``TileScatter`` must
 write a full ``widths``-shape tile -- the dest memlet's per-dim subset extents
