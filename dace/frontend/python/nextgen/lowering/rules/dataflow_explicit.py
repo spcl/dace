@@ -12,6 +12,7 @@ create a callback instead, as they may refer to a container that is only availab
 
 import ast
 import copy
+import numbers
 from collections.abc import Iterator
 
 from dace import data, dtypes, subsets, symbolic
@@ -21,12 +22,14 @@ from dace.frontend.python.memlet_parser import parse_memlet
 from dace.frontend.python.nextgen.canonical.cpa import ExplicitConsume, ExplicitTasklet
 from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import (
+    DataAccess,
     indirect_index_reads,
     promote_index_reads,
     resolve_access,
     substitute_index_reads,
     wrap_negative_indices,
 )
+from dace.frontend.python.nextgen.lowering.mechanisms import elementwise
 from dace.frontend.python.nextgen.lowering.mechanisms.tasklet_indices import wrap_tasklet_indices
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.accesses import LocationShim
@@ -60,6 +63,13 @@ def lower_explicit_tasklet(
     for body_statement in statement.statements:
         binop = _memlet_binop(body_statement)
         if binop is not None:
+            if isinstance(binop.op, ast.LShift):  # local << 1
+                value = _value_container(binop.right, state, body_statement)
+                if value is not None:
+                    connector = binop.left.id if isinstance(binop.left, ast.Name) else None
+                    _check_connector(connector, in_memlets, out_memlets, state, body_statement)
+                    in_memlets[connector] = Memlet(data=value.container, subset=copy.deepcopy(value.subset))
+                    continue
             indirect = indirect_index_reads(binop.right, state)
             source = binop.right
             if isinstance(binop.left, ast.Name) and astutils.rname(source) in defined:
@@ -315,6 +325,29 @@ def _fresh_connector(prefix: str, in_memlets: dict[str, Memlet], out_memlets: di
     while f"{prefix}{index}" in in_memlets or f"{prefix}{index}" in out_memlets:
         index += 1
     return f"{prefix}{index}"
+
+
+def _value_container(source: ast.expr, state: LoweringState, statement: ast.stmt) -> DataAccess | None:
+    """
+    Stores the source of a memlet in a new scalar if it is a number or a symbolic expression instead of data. For
+    example, the argument of a function can be a container in one call and a constant in another.
+
+    :return: The new container, or None if the source is not such a value.
+    """
+    if not isinstance(source, (ast.Constant, ast.Name, ast.UnaryOp, ast.BinOp)):
+        return None
+    if isinstance(source, ast.Constant) and not isinstance(source.value, (bool, numbers.Number)):
+        return None
+    if any(isinstance(node, ast.Name) and not _names_a_symbol(node.id, state) for node in ast.walk(source)):
+        return None
+    dtype = state.inference.infer(source).dtype
+    if not isinstance(dtype, dtypes.typeclass):
+        return None
+    descriptor = data.Scalar(dtype)
+    container = state.context.add_container("__value", descriptor)
+    target = DataAccess.whole(container, descriptor)
+    elementwise.emit_computation(target, source, statement, state)
+    return target
 
 
 def _parse_tasklet_memlet(

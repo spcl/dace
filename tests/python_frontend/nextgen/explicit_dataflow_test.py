@@ -7,6 +7,8 @@ functions, and the ``<<``/``>>`` memlet syntax.
 
 import ast
 
+import numpy as np
+
 import dace
 from dace import dtypes
 from dace.frontend.python import nextgen
@@ -174,6 +176,40 @@ def test_bare_call_falls_back_to_callback():
     assert callbacks[0].reason
 
 
+FILL_VALUE = 4.25
+
+
+def fill(target, value):
+    with dace.tasklet:
+        local << value
+        out >> target
+        out = local
+
+
+def test_values_as_tasklet_inputs():
+    """Inputs can be constants and symbolic expressions, as functions can be called with either."""
+
+    @dace.program
+    def program(a: dace.float64[N]):
+        fill(a[0:1], 3.5)
+        fill(a[1:2], -2)
+        fill(a[2:3], N)
+        fill(a[3:4], N * 2 + 1)
+        fill(a[4:5], a[0] * 2)
+        for i in range(5, 8):
+            fill(a[i : i + 1], i)
+        with dace.tasklet:
+            local << FILL_VALUE
+            out >> a[8]
+            out = local
+
+    tree = nextgen.parse_program(program)
+    assert not _nodes_of_type(tree, tn.PythonCallbackNode)
+    a = np.zeros(10)
+    program(a)
+    assert np.allclose(a, [3.5, -2, 10, 21, 7, 5, 6, 7, 4.25, 0])
+
+
 def test_local_name_tasklet_not_hijacked():
     # A name that merely spells "tasklet" without resolving to dace.tasklet
     # must not be recognized as explicit dataflow during canonicalization.
@@ -203,5 +239,6 @@ if __name__ == "__main__":
     test_tasklet_language_argument()
     test_tasklet_global_init_exit_code()
     test_bare_call_falls_back_to_callback()
+    test_values_as_tasklet_inputs()
     test_local_name_tasklet_not_hijacked()
     test_resolved_bare_tasklet_recognized()
