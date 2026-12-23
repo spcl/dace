@@ -60,7 +60,12 @@ from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate.loop_to_map import Refusal, stores_may_meet
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.canonicalize.guard_values import loop_guard_values
-from dace.transformation.passes.loop_specialization import SCATTER_FALLBACK_PIN, label_arms, version_block
+from dace.transformation.passes.loop_specialization import (
+    SCATTER_FALLBACK_PIN,
+    label_arms,
+    own_local_transients,
+    version_block,
+)
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, parallelize_loop, probes_of
 from dace.transformation.passes.scatter_conflict_guard import (
     ScatterIndexSlice,
@@ -1802,41 +1807,6 @@ def row_guard_source(sdfg: SDFG, loop: LoopRegion, idx_name: str) -> str | None:
     return source if read_only_outward(sdfg, source) else None
 
 
-def privatize_clone_local_transients(owner_sdfg: SDFG, loop: LoopRegion, clone: LoopRegion) -> None:
-    """Give ``clone`` its own copy of every transient that only ``loop`` accesses.
-
-    A deep-copied loop still names the original's containers, so a scratch transient of the loop body
-    (``a_slice = b[i]; a[ip[i]] = a_slice``) gains an access node outside ``loop``. ``LoopToMap`` then no
-    longer sees it as loop-local, does not privatize it into the map body, and -- lifting under the
-    permissive scatter contract -- lets every iteration share one scalar. Renaming the clone's copy
-    keeps the transient loop-local for the lift; only one branch of the dispatcher ever runs.
-
-    :param owner_sdfg: The SDFG whose arrays ``loop`` accesses directly.
-    :param loop: The loop about to be lifted to a map.
-    :param clone: The deep copy of ``loop``, already placed in the dispatcher.
-    """
-    loop_states = set(loop.states())
-    clone_states = set(clone.states())
-    # A compile-time constant (a promoted lookup table) is read-only: a renamed copy would hold no values
-    loop_names = {
-        n.data
-        for st in loop_states
-        for n in st.data_nodes()
-        if owner_sdfg.arrays[n.data].transient and n.data not in owner_sdfg.constants_prop
-    }
-    outside_names = {
-        n.data
-        for st in owner_sdfg.states()
-        if st not in loop_states and st not in clone_states
-        for n in st.data_nodes()
-    }
-    repl: dict[str, str] = {}
-    for name in sorted(loop_names - outside_names):
-        repl[name] = owner_sdfg.add_datadesc(name + "_seq", copy.deepcopy(owner_sdfg.arrays[name]), find_new_name=True)
-    if repl:
-        clone.replace_dict(repl)
-
-
 def guard_meaning(symbols: list[str], fact: str) -> str:
     """What the scatter guard's ``symbols`` are, for the class lines of the two arms they decide."""
     which = symbols[0] if len(symbols) == 1 else f"each of {', '.join(symbols)}"
@@ -1964,9 +1934,8 @@ def _wrap_loop_in_dispatcher(
         (condition_expr, sequential_clone, loop.label + "_seq_branch"),
         (None, block, loop.label + "_par_branch"),
     )
-    if block is loop:
-        # A cloned state's nested sdfgs already carry their own descriptors; a cloned loop shares its owner's.
-        privatize_clone_local_transients(parent.sdfg, loop, sequential_clone)
+    # A transient both arms name stays outside the lifted map, so every iteration writes the same one
+    own_local_transients(block, [sequential_clone])
 
     # Lift the loop inside the False branch to a Map.
 

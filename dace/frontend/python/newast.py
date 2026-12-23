@@ -79,6 +79,18 @@ ShapeList = list[Size]
 Shape = ShapeTuple | ShapeList
 
 
+def names_a_symbol(name: str) -> bool:
+    """Whether a symbol may be called ``name``: in an expression the parser reads ``exp`` or ``len`` as a function, and
+    tasklet code calls ``dace.<dtype>``."""
+    if name == "dace":
+        return False
+    try:
+        symbolic.pystr_to_symbolic(f"{name} + 1")
+    except TypeError:  # arithmetic on a function or a class
+        return False
+    return True
+
+
 class DependencyType(NamedTuple):
     """
     Represents a dependency in the SDFG, including the control flow block,
@@ -1853,13 +1865,13 @@ class ProgramVisitor(ExtNodeVisitor):
             raise DaceSyntaxError(
                 self, node, f'Loop iterator "{name}" is read after a loop that never runs, which leaves it unbound'
             )
-        first_type, *others = (loop.new_symbols(self.sdfg.symbols)[name] for loop, *bounds in ended)
+        first_type, *others = (loop.new_symbols(self.sdfg.symbols)[loop.loop_variable] for loop, *bounds in ended)
         dtype = dtypes.result_type_of(first_type, first_type, *others)
         copy = symbolic.symbol(self.sdfg.find_new_symbol(f"{name}_last"), dtype)
         for loop, *bounds in ended:
             first = loop.start_block
             entry = loop.add_state(f"{name}_copy", is_start_block=True)
-            loop.add_edge(entry, first, dace.InterstateEdge(assignments={copy.name: name}))
+            loop.add_edge(entry, first, dace.InterstateEdge(assignments={copy.name: loop.loop_variable}))
         self.iterator_copies[name] = copy
         return copy
 
@@ -2933,7 +2945,10 @@ class ProgramVisitor(ExtNodeVisitor):
             # An existing Python variable used as iterator is written each iteration
             shadowed = self.variables.pop(sym_name) if self.variables.get(sym_name) in self.sdfg.arrays else None
             variable = shadowed
-            loop_var = sym_name if variable is None else self.sdfg.find_new_symbol(sym_name)
+            if not names_a_symbol(sym_name):
+                loop_var = self.sdfg.find_new_symbol(f"{sym_name}_0")
+            else:
+                loop_var = sym_name if variable is None else self.sdfg.find_new_symbol(sym_name)
             integer = True
             nonnegative = None
             positive = None

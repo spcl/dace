@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A loop-carried buffer indexed by a periodic subscript must never be split as if per-iteration.
 
 ``buf[j % 4]`` aliases every fourth iteration, so distributing the recurrence into a
@@ -313,7 +314,7 @@ def test_mod_recurrence_keeps_carried_write_and_exact_values():
     sdfg.simplify()
     canonicalize(sdfg, validate_all=False)
     sdfg.validate()
-    assert [r.loop_variable for r in _sequential_loops(sdfg)] == ["_loop_it_1"]
+    assert [r.loop_variable for r in _sequential_loops(sdfg)] == ["j"]
     writes = _buf_write_subsets(sdfg)
     for name in ("0", "1", "2", "3"):
         assert name in writes
@@ -322,7 +323,7 @@ def test_mod_recurrence_keeps_carried_write_and_exact_values():
     _run_exact(sdfg, {"img": img, "y1": got}, {"y1": expected})
     canonicalize(sdfg, validate_all=False)
     sdfg.validate()
-    assert [r.loop_variable for r in _sequential_loops(sdfg)] == ["_loop_it_1"]
+    assert [r.loop_variable for r in _sequential_loops(sdfg)] == ["j"]
     assert any("mod" in w.lower() for w in _buf_write_subsets(sdfg))
     got2 = np.zeros_like(img)
     _run_exact(sdfg, {"img": img, "y1": got2}, {"y1": expected})

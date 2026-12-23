@@ -1,11 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Cast-on-device inner SDFG declares parent symbols with their dtype and predicates."""
 
 import warnings
 
 import dace
 from dace import dtypes
-from dace.libraries.standard.nodes.copy.expansions.cast_on_device import ExpandCastOnDevice
+from dace.libraries.standard.nodes.copy.expansions.cast import ExpandCast
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.sdfg import nodes as sdfg_nodes
 
@@ -80,7 +81,7 @@ def test_cast_declares_symbolic_extent_with_parent_dtype():
     sdfg, state, node = make_cast_sdfg_1d_to_device()
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        expanded = ExpandCastOnDevice.expansion(node, state, sdfg)
+        expanded = ExpandCast.expansion(node, state, sdfg)
     assert expanded.symbols["N"] == dace.int64
     inner = get_inner(expanded)
     assert inner.symbols["N"] == dace.int64
@@ -101,7 +102,7 @@ def test_cast_declares_symbolic_extent_and_stride():
     sdfg, state, node = make_cast_sdfg_2d()
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        expanded = ExpandCastOnDevice.expansion(node, state, sdfg)
+        expanded = ExpandCast.expansion(node, state, sdfg)
     inner = get_inner(expanded)
     assert inner.symbols["N"] == dace.int64
     assert inner.symbols["M"] == dace.int64
@@ -121,7 +122,7 @@ def test_cast_device_to_host_uses_host_dtype():
     sdfg, state, node = make_cast_sdfg_1d_to_host()
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        expanded = ExpandCastOnDevice.expansion(node, state, sdfg)
+        expanded = ExpandCast.expansion(node, state, sdfg)
     inner = get_inner(expanded)
     assert inner.symbols["N"] == dace.int64
     assert dace.symbolic.Predicate.NONNEGATIVE in inner.symbol_repo.params.predicates.get("N", frozenset())
@@ -140,7 +141,7 @@ def test_cast_never_declares_enclosing_map_param():
     sdfg, state, node = make_cast_sdfg_in_map()
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        expanded = ExpandCastOnDevice.expansion(node, state, sdfg)
+        expanded = ExpandCast.expansion(node, state, sdfg)
     assert "N" in expanded.symbols
     assert "i" not in expanded.symbols
     inner = get_inner(expanded)
