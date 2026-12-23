@@ -526,26 +526,28 @@ def test_an_ordering_edge_out_of_a_store_reads_nothing():
     assert not read_before_written(loop, OrderedSet(["row"]))
 
 
-def guarded_map(state, source, target, flag: str, load: str, store: str, flag_node=None) -> None:
+def guarded_map(state, source, target, flag: str, load: str, store: str, flag_node=None, inside: str = "") -> None:
     """``if flag: target[store] = source[load]`` for ``k`` in ``0:COLUMNS`` between two access nodes of ``state``. The flag
-    is read from ``flag_node``, by default a node of its own."""
+    is read from ``flag_node``, by default a node of its own, and named ``inside`` in the nested SDFG, by default as
+    outside."""
+    inside = inside or flag
     inner = dace.SDFG(f"guarded_{flag}_{target.data}")
     for symbol in ("i", "k"):
         inner.add_symbol(symbol, dace.int64)
-    inner.add_array(flag, [1], dace.bool_)
+    inner.add_array(inside, [1], dace.bool_)
     for name in (source.data, target.data):
         inner.add_array(name, state.sdfg.arrays[name].shape, dace.float64)
-    block, arm = branch_of(inner, "guard", flag)
+    block, arm = branch_of(inner, "guard", inside)
     leaf = arm.add_state("leaf", is_start_block=True)
     tasklet = leaf.add_tasklet("copy", {"x"}, {"y"}, "y = x")
     leaf.add_edge(leaf.add_read(source.data), None, tasklet, "x", dace.Memlet(f"{source.data}[{load}]"))
     leaf.add_edge(tasklet, "y", leaf.add_write(target.data), None, dace.Memlet(f"{target.data}[{store}]"))
     entry, leave = state.add_map(inner.name, {"k": f"0:{COLUMNS}"})
-    node = state.add_nested_sdfg(inner, {flag, source.data}, {target.data}, {"i": "i", "k": "k"})
+    node = state.add_nested_sdfg(inner, {inside, source.data}, {target.data}, {"i": "i", "k": "k"})
     outer_load, outer_store = (index.replace("k", f"0:{COLUMNS}") for index in (load, store))
     memlets = [dace.Memlet(f"{flag}[0]"), dace.Memlet(f"{source.data}[{outer_load}]", dynamic=True)]
     flag_node = flag_node or state.add_read(flag)
-    state.add_memlet_path(flag_node, entry, node, dst_conn=flag, memlet=memlets[0])
+    state.add_memlet_path(flag_node, entry, node, dst_conn=inside, memlet=memlets[0])
     state.add_memlet_path(source, entry, node, dst_conn=source.data, memlet=memlets[1])
     stored = dace.Memlet(f"{target.data}[{outer_store}]", dynamic=True)
     state.add_memlet_path(node, leave, target, src_conn=target.data, memlet=stored)
@@ -596,11 +598,13 @@ def test_a_guard_the_state_computes_ties_a_load_only_to_a_store_under_the_same_v
     assert ("row" in read_before_written(loop, OrderedSet(["row"]))) != private
 
 
+@pytest.mark.parametrize("renamed", [False, True])
 @pytest.mark.parametrize("crossed", [False, True])
-def test_each_load_in_the_state_of_its_store_is_judged_under_its_own_guard(crossed):
+def test_each_load_in_the_state_of_its_store_is_judged_under_its_own_guard(crossed, renamed):
     """``if f: row[0] = A[i]; if g: row[1] = A[i]; if f: B[i] = row[0]; if g: C[i] = row[1]`` in one state (CloudSC's
-    ``zlcust``). ``crossed`` swaps the guards of the two loads."""
-    sdfg = dace.SDFG(f"one_state_two_guards_{crossed}")
+    ``zlcust``). ``crossed`` swaps the guards of the two loads. ``renamed`` names the guard of a load inside its nested
+    SDFG after the other guard: the scalar outside decides, whatever the connector is called."""
+    sdfg = dace.SDFG(f"one_state_two_guards_{crossed}_{renamed}")
     for name in ("A", "B", "C"):
         sdfg.add_array(name, [ROWS, COLUMNS], dace.float64)
     for name in ("f", "g"):
@@ -612,8 +616,10 @@ def test_each_load_in_the_state_of_its_store_is_judged_under_its_own_guard(cross
     row = state.add_access("row")
     guarded_map(state, state.add_read("A"), row, "f", "i, k", "0, k")
     guarded_map(state, state.add_read("A"), row, "g", "i, k", "1, k")
-    guarded_map(state, row, state.add_write("B"), "g" if crossed else "f", "0, k", "i, k")
-    guarded_map(state, row, state.add_write("C"), "f" if crossed else "g", "1, k", "i, k")
+    first, second = ("g", "f") if crossed else ("f", "g")
+    inside = (second, first) if renamed else (first, second)
+    guarded_map(state, row, state.add_write("B"), first, "0, k", "i, k", inside=inside[0])
+    guarded_map(state, row, state.add_write("C"), second, "1, k", "i, k", inside=inside[1])
     sdfg.validate()
     assert ("row" in read_before_written(loop, OrderedSet(["row"]))) == crossed
 

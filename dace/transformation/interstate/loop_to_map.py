@@ -1730,45 +1730,57 @@ def nested_guards(state: SDFGState, edges: Iterable[gr.MultiConnectorEdge[memlet
     return common or set()
 
 
-def passes_scalar(state: SDFGState, node: nodes.NestedSDFG, name: str) -> bool:
-    """Whether ``name`` is one scalar container under the same name outside and inside ``node``, which reads the value
-    that ``state`` leaves in it: ``state`` does not write it, or does so ahead of the read alone."""
-    if name not in node.in_connectors or name in node.out_connectors or name not in state.sdfg.arrays:
-        return False
-    if state.sdfg.arrays[name].total_size != 1:
-        return False
-    sources = [state.memlet_path(edge)[0].src for edge in state.in_edges_by_connector(node, name)]
+def scalar_behind(state: SDFGState, node: nodes.NestedSDFG, connector: str) -> str | None:
+    """The scalar container of ``state`` that ``node`` reads through ``connector``, if it reads the value that ``state``
+    leaves in it: ``state`` does not write it, or does so ahead of the read alone."""
+    if connector not in node.in_connectors or connector in node.out_connectors:
+        return None
+    sources = [state.memlet_path(edge)[0].src for edge in state.in_edges_by_connector(node, connector)]
+    if len({src.data if isinstance(src, nodes.AccessNode) else None for src in sources}) != 1:
+        return None
+    if not isinstance(sources[0], nodes.AccessNode):
+        return None
+    desc = sources[0].desc(state.sdfg)
+    # A view changes with the container behind it
+    if desc.total_size != 1 or isinstance(desc, dt.View):
+        return None
+    name = sources[0].data
     written = [dn for dn in state.data_nodes() if dn.data == name and is_written(state, dn)]
-    return all(
-        isinstance(src, nodes.AccessNode)
-        and src.data == name
-        and all(dn is src or reaches(state, dn, src) for dn in written)
-        for src in sources
-    )
+    ahead = all(dn is src or reaches(state, dn, src) for dn in written for src in sources)
+    return name if ahead else None
 
 
-def names_kept_inside(state: SDFGState, node: nodes.NestedSDFG) -> Callable[[str], bool]:
-    """Whether a condition in ``node`` means the same in ``state``: each name in it holds its outer value."""
+def outer_condition(state: SDFGState, node: nodes.NestedSDFG) -> Callable[[str], str | None]:
+    """The function that writes a condition of ``node`` in the names of ``state``, where they hold the same values. None
+    if a name in it has no such counterpart."""
     rebound = {name for edge in node.sdfg.all_interstate_edges() for name in edge.data.assignments}
     rebound |= {r.loop_variable for r in node.sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)}
+    params: set[str] = set()
     scope = state.entry_node(node)
     while scope is not None:
-        rebound |= set(scope.map.params)
+        params |= set(scope.map.params)
         scope = state.entry_node(scope)
 
-    def kept(condition: str) -> bool:
-        free = {str(s) for s in properties.CodeBlock(condition).get_free_symbols()}
-        return not free & rebound and all(
-            str(node.symbol_mapping.get(s)) == s or passes_scalar(state, node, s) for s in free
-        )
+    def outer(name: str) -> str | None:
+        if name in rebound:
+            return None
+        found = name if str(node.symbol_mapping.get(name)) == name else scalar_behind(state, node, name)
+        return None if found in params else found
 
-    return kept
+    def written(condition: str) -> str | None:
+        names = {str(s): outer(str(s)) for s in properties.CodeBlock(condition).get_free_symbols()}
+        if None in names.values():
+            return None
+        tree = ast.parse(condition.strip(), mode="eval").body
+        return ast.unparse(astutils.ASTFindReplace(names).visit(tree))
+
+    return written
 
 
 def connector_guards(state: SDFGState, node: nodes.NestedSDFG, conn: str) -> set[str]:
-    """Conditions guarding identity-mapped accesses of ``conn`` inside ``node``."""
+    """The conditions, in the names of ``state``, that guard every access of ``conn`` inside ``node``."""
     inner = node.sdfg
-    kept = names_kept_inside(state, node)
+    outer = outer_condition(state, node)
     # A read on an edge or in a header sits under no branch checked below
     if conn in control_flow_reads(inner):
         return set()
@@ -1792,7 +1804,7 @@ def connector_guards(state: SDFGState, node: nodes.NestedSDFG, conn: str) -> set
                     if body is block and cond is not None:
                         conds |= guard_terms(cond.as_string)
                 block = parent
-            conds = {cond for cond in conds if kept(cond)}
+            conds = {text for cond in conds if (text := outer(cond)) is not None}
             common = conds if common is None else common & conds
             if not common:
                 return set()
@@ -1935,8 +1947,8 @@ def stored_by_nested(
 ) -> list[subsets.Range]:
     """Boxes every run of ``node`` stores through ``connector``, in the names of ``state``."""
     local = (node.sdfg.symbols.keys() | node.sdfg.arrays.keys()) - node.symbol_mapping.keys()
-    kept = names_kept_inside(state, node)
-    known = lambda condition: kept(condition) and holds(condition)
+    outer = outer_condition(state, node)
+    known = lambda condition: (text := outer(condition)) is not None and holds(text)
     boxes = [copy.deepcopy(box) for box in without_names(stored_by_run(node.sdfg, connector, facts, known), local)]
     for box in boxes:
         symbolic.safe_replace(node.symbol_mapping, box.replace)
