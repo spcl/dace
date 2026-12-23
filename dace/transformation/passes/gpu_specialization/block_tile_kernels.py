@@ -404,10 +404,13 @@ def strided_map_is_safe(state: SDFGState, entry: nodes.MapEntry, private: LanePr
     with a known identity (folded across the lanes), or nothing outside the map reads it."""
     inner = set(state.scope_subgraph(entry).nodes())
     params = set(entry.map.params)
-    for edge in state.out_edges(state.exit_node(entry)):
+    exit_node = state.exit_node(entry)
+    for edge in (*state.out_edges(exit_node), *state.in_edges(exit_node)):
         if edge.data.is_empty():
             continue
-        # A shared element one thread folds into over the whole map (OwnerAxesToThreads): lanes would update it at once
+        # A shared element one thread folds into over the whole map (OwnerAxesToThreads): lanes would update it at once.
+        # OwnerAxesToThreads marks the edges entering the reduced map's exit (and outer exit) non-atomic, leaving the
+        # edge leaving the reduced exit marked atomic so it still reads as a reduction.
         if (
             edge.data.wcr_nonatomic
             and edge.data.wcr is not None
@@ -415,6 +418,9 @@ def strided_map_is_safe(state: SDFGState, entry: nodes.MapEntry, private: LanePr
             and (edge.data.dynamic or not {str(s) for s in edge.data.subset.free_symbols} & params)
         ):
             return False
+    for edge in state.out_edges(exit_node):
+        if edge.data.is_empty():
+            continue
         if (state.sdfg, edge.data.data) not in private:
             continue
         if edge.data.wcr is not None:
