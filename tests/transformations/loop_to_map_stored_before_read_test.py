@@ -526,6 +526,51 @@ def test_an_ordering_edge_out_of_a_store_reads_nothing():
     assert not read_before_written(loop, OrderedSet(["row"]))
 
 
+def guarded_map(state, source, target, flag: str, load: str, store: str) -> None:
+    """``if flag: target[store] = source[load]`` for ``k`` in ``0:COLUMNS`` between two access nodes of ``state``."""
+    inner = dace.SDFG(f"guarded_{flag}_{target.data}")
+    for symbol in ("i", "k"):
+        inner.add_symbol(symbol, dace.int64)
+    inner.add_array(flag, [1], dace.bool_)
+    for name in (source.data, target.data):
+        inner.add_array(name, state.sdfg.arrays[name].shape, dace.float64)
+    block, arm = branch_of(inner, "guard", flag)
+    leaf = arm.add_state("leaf", is_start_block=True)
+    tasklet = leaf.add_tasklet("copy", {"x"}, {"y"}, "y = x")
+    leaf.add_edge(leaf.add_read(source.data), None, tasklet, "x", dace.Memlet(f"{source.data}[{load}]"))
+    leaf.add_edge(tasklet, "y", leaf.add_write(target.data), None, dace.Memlet(f"{target.data}[{store}]"))
+    entry, leave = state.add_map(inner.name, {"k": f"0:{COLUMNS}"})
+    node = state.add_nested_sdfg(inner, {flag, source.data}, {target.data}, {"i": "i", "k": "k"})
+    outer_load, outer_store = (index.replace("k", f"0:{COLUMNS}") for index in (load, store))
+    memlets = [dace.Memlet(f"{flag}[0]"), dace.Memlet(f"{source.data}[{outer_load}]", dynamic=True)]
+    state.add_memlet_path(state.add_read(flag), entry, node, dst_conn=flag, memlet=memlets[0])
+    state.add_memlet_path(source, entry, node, dst_conn=source.data, memlet=memlets[1])
+    stored = dace.Memlet(f"{target.data}[{outer_store}]", dynamic=True)
+    state.add_memlet_path(node, leave, target, src_conn=target.data, memlet=stored)
+
+
+@pytest.mark.parametrize("crossed", [False, True])
+def test_each_load_in_the_state_of_its_store_is_judged_under_its_own_guard(crossed):
+    """``if f: row[0] = A[i]; if g: row[1] = A[i]; if f: B[i] = row[0]; if g: C[i] = row[1]`` in one state (CloudSC's
+    ``zlcust``). ``crossed`` swaps the guards of the two loads."""
+    sdfg = dace.SDFG(f"one_state_two_guards_{crossed}")
+    for name in ("A", "B", "C"):
+        sdfg.add_array(name, [ROWS, COLUMNS], dace.float64)
+    for name in ("f", "g"):
+        sdfg.add_array(name, [1], dace.bool_)
+    sdfg.add_transient("row", [2, COLUMNS], dace.float64)
+    loop = LoopRegion("rows", f"i < {ROWS}", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("all", is_start_block=True)
+    row = state.add_access("row")
+    guarded_map(state, state.add_read("A"), row, "f", "i, k", "0, k")
+    guarded_map(state, state.add_read("A"), row, "g", "i, k", "1, k")
+    guarded_map(state, row, state.add_write("B"), "g" if crossed else "f", "0, k", "i, k")
+    guarded_map(state, row, state.add_write("C"), "f" if crossed else "g", "1, k", "i, k")
+    sdfg.validate()
+    assert ("row" in read_before_written(loop, OrderedSet(["row"]))) == crossed
+
+
 POINT = subsets.Range([(symbolic.pystr_to_symbolic("j + 1"),) * 2 + (1,)])
 WIDE = subsets.Range([(symbolic.pystr_to_symbolic("j"), symbolic.pystr_to_symbolic("j + 3"), 1)])
 

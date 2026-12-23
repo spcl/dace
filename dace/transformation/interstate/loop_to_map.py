@@ -1249,7 +1249,7 @@ def read_before_written(
 
     carried: OrderedSet[str] = OrderedSet()
     # Reads of an element that a store ahead of them can, but need not, hold
-    undecided: OrderedSet[tuple[SDFGState, nodes.AccessNode]] = OrderedSet()
+    undecided: OrderedSet[tuple[SDFGState, nodes.AccessNode, Any]] = OrderedSet()
     changes: dict[ControlFlowBlock, OrderedSet[str]] = {}
     moving = loop_varying_symbols(loop)
 
@@ -1281,9 +1281,6 @@ def read_before_written(
     def keyed(cond: str) -> str:
         """The key ``cond`` has in ``guarded``: its terms, each written by value where that is fixed."""
         return " and ".join(f"({guard_key(term) or term})" for term in sorted(guard_terms(cond)))
-
-    def terms_of(conds: Iterable[str]) -> frozenset[str]:
-        return frozenset(term for cond in conds for term in guard_terms(keyed(cond)))
 
     def stored_by(state: SDFGState, dn: nodes.AccessNode, held: str | None = None) -> OrderedSet[Store]:
         """What writes into ``dn`` guarantee: whole container, or ``(name, subset, scope_entry)`` elements. ``held`` is
@@ -1328,35 +1325,31 @@ def read_before_written(
                 return False
         return True
 
-    def read_covered(state: SDFGState, dn: nodes.AccessNode, stored: OrderedSet[Store]) -> bool:
-        """Whether ``stored`` holds what ``dn`` reads, widening scoped reads and handling unknown slots."""
+    def read_covered(state: SDFGState, read: gr.MultiConnectorEdge[memlet.Memlet], stored: OrderedSet[Store]) -> bool:
+        """Whether ``stored`` holds what the edge ``read`` out of an access node reads, widening scoped reads and
+        handling unknown slots."""
+        dn = read.src
         if dn.data in stored:
             return True
         entries = [entry for entry in stored if isinstance(entry, tuple) and entry[0] == dn.data]
         if not entries:
             return False
+        subset = read.data.get_src_subset(read, state)
+        if subset is None:
+            return True
         scope = state.entry_node(dn)
+        if scope is not None and any(
+            entry[2] is scope and subsets_cover([entry[1]], subset, symbolic.Facts.none()) for entry in entries
+        ):
+            return True
         parts = [entry[1] for entry in entries if entry[2] is None]
-        for e in state.out_edges(dn):
-            # An edge into a scope exit passes a write out; it reads nothing
-            if e.data.is_empty() or isinstance(e.dst, nodes.ExitNode):
-                continue
-            subset = e.data.get_src_subset(e, state)
-            if subset is None:
-                continue
-            if scope is not None and any(
-                entry[2] is scope and subsets_cover([entry[1]], subset, symbolic.Facts.none()) for entry in entries
-            ):
-                continue
-            subset = widened(state, dn, subset)
-            if fixed_subset(subset) and not any(part.free_symbols & moving for part in parts):
-                # Check reads under enclosing loop bounds (e.g. a guarded block fill).
-                if not subsets_cover(parts, subset, resolver.facts_at(state)):
-                    return False
-            elif not any(same_slot(part, subset) for part in parts):
-                return False
-            else:
-                undecided.add((state, dn))
+        subset = widened(state, dn, subset)
+        if fixed_subset(subset) and not any(part.free_symbols & moving for part in parts):
+            # Check reads under enclosing loop bounds (e.g. a guarded block fill).
+            return subsets_cover(parts, subset, resolver.facts_at(state))
+        if not any(same_slot(part, subset) for part in parts):
+            return False
+        undecided.add((state, dn, read))
         return True
 
     resolver = SymbolResolver() if symbols is None else symbols
@@ -1508,19 +1501,27 @@ def read_before_written(
                 reached = {writer: OrderedSet(block.bfs_nodes(writer)) for writer in stores}
                 for dn in accessed:
                     # An empty edge only orders ``dn`` before another node
-                    if not any(map(reads_through, block.out_edges(dn))):
+                    reading = [edge for edge in block.out_edges(dn) if reads_through(edge)]
+                    if not reading:
                         continue
                     # Read sees stores reaching it along state edges; unrelated ordering in-edges do not order it.
                     seen = written.union(*(s for writer, s in stores.items() if dn in reached[writer]))
-                    if read_covered(block, dn, seen):
-                        continue
-                    known = nested_read_guards(block, dn)
-                    if (
-                        not (known and read_covered(block, dn, seen | implied_stores(guarded, terms_of(known))))
-                        and not any(read_covered(block, dn, skips_first_stored(term, dn.data)) for term in known)
-                        and not nested_writes_first(block, dn)
-                    ):
-                        carried.add(dn.data)
+                    for read in reading:
+                        if read_covered(block, read, seen):
+                            continue
+                        known = nested_guards(block, [read], write=False)
+                        if known:
+                            # The stores under guards this read implies: ahead of the state, and of the read in it
+                            held = keyed(" and ".join(f"({term})" for term in sorted(known)))
+                            implied = implied_stores(guarded, guard_terms(held)).union(
+                                *(stored_by(block, writer, held) for writer in stores if dn in reached[writer])
+                            )
+                            if read_covered(block, read, seen | implied):
+                                continue
+                        if not any(read_covered(block, read, skips_first_stored(term, dn.data)) for term in known) and (
+                            not nested_writes_first(block, read)
+                        ):
+                            carried.add(dn.data)
                 written |= stored
                 set_flags(block, written, flags)
                 for dn in stores:
@@ -1592,15 +1593,15 @@ def read_before_written(
     outer = resolver.facts_at(loop) if isinstance(loop, LoopRegion) else symbolic.Facts.none()
     iteration = IterationStores(loop, guard_key, outer)
     same = functools.cache(lambda name: stores_same_elements(loop, name))
-    for state, dn in undecided:
+    for state, dn, read in undecided:
         if dn.data in carried:
             continue
         facts = resolver.facts_at(state)
-        boxes = iteration.stored_before(state, dn, facts)
-        reads = [e.data.get_src_subset(e, state) for e in state.out_edges(dn) if reads_through(e)]
+        boxes = iteration.stored_before(state, read, facts)
+        subset = read.data.get_src_subset(read, state)
         if state.entry_node(dn) is not None:
-            reads = [subsets.Range.from_array(state.sdfg.arrays[dn.data])]
-        if all(subset is not None and covers_read(boxes, subset, dn.desc(state.sdfg), facts) for subset in reads):
+            subset = subsets.Range.from_array(state.sdfg.arrays[dn.data])
+        if subset is not None and covers_read(boxes, subset, dn.desc(state.sdfg), facts):
             continue
         # One run of a nested SDFG reads what was there before it, whoever stored that
         if isinstance(loop, LoopRegion) and stored_ahead(loop, state, dn) and same(dn.data):
@@ -1706,25 +1707,15 @@ def guard_terms(cond: str) -> frozenset[str]:
     return frozenset(ast.unparse(term) for term in flat(ast.parse(cond.strip(), mode="eval").body))
 
 
-def nested_writes_first(state: SDFGState, dn: nodes.AccessNode) -> bool:
-    """Whether every use of ``dn`` ends in a NestedSDFG that overwrites the connector."""
-    leaves = [
-        leaf
-        for edge in state.out_edges(dn)
-        if not edge.data.is_empty() and not isinstance(edge.dst, nodes.ExitNode)
-        for leaf in state.memlet_tree(edge).leaves()
-    ]
+def nested_writes_first(state: SDFGState, read: gr.MultiConnectorEdge[memlet.Memlet]) -> bool:
+    """Whether every use of the edge ``read`` ends in a NestedSDFG that overwrites the connector."""
+    leaves = list(state.memlet_tree(read).leaves())
     return bool(leaves) and all(
         isinstance(leaf.dst, nodes.NestedSDFG)
         and leaf.dst_conn is not None
         and leaf.dst_conn not in read_before_written(leaf.dst.sdfg, {leaf.dst_conn})
         for leaf in leaves
     )
-
-
-def nested_read_guards(state: SDFGState, dn: nodes.AccessNode) -> set[str]:
-    """Outer-scope terms that hold wherever ``dn`` is used."""
-    return nested_guards(state, [edge for edge in state.out_edges(dn) if not edge.data.is_empty()], write=False)
 
 
 def nested_guards(state: SDFGState, edges: Iterable[gr.MultiConnectorEdge[memlet.Memlet]], write: bool) -> set[str]:
@@ -2113,11 +2104,13 @@ class IterationStores:
             self.bound[block] = interstate_bound_names(block)
         return self.bound[block]
 
-    def stored_before(self, state: SDFGState, node: nodes.AccessNode, facts: symbolic.Facts) -> list[subsets.Range]:
-        """Boxes of the container of ``node`` that an iteration certainly stored before ``state`` reads ``node``, in the
+    def stored_before(
+        self, state: SDFGState, read: gr.MultiConnectorEdge[memlet.Memlet], facts: symbolic.Facts
+    ) -> list[subsets.Range]:
+        """Boxes of the container the edge ``read`` of ``state`` reads that an iteration certainly stored before, in the
         values their names have at the read. ``facts`` hold at ``state``."""
-        name = node.data
-        texts = enclosing_conditions(self.loop, state) | nested_read_guards(state, node)
+        node, name = read.src, read.src.data
+        texts = enclosing_conditions(self.loop, state) | nested_guards(state, [read], write=False)
         conditions = frozenset(
             term for text in texts if (key := self.guard_key(text)) is not None for term in guard_terms(key)
         )
