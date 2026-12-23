@@ -107,6 +107,51 @@ def test_an_intermediate_written_again_only_past_the_second_map_stays_refused():
     assert not fusable(sdfg, first_exit, second_entry, relaxed=True)
 
 
+def test_an_intermediate_read_again_only_past_the_second_map_fuses():
+    """``T = A + 1; O = 2 T``, then ``R = T + O`` through a node of ``T`` that waits for the second Map: its read moves
+    onto the rebuilt ``T``, so all three Maps fuse."""
+    sdfg = dace.SDFG("mfv_downstream_read_through_second")
+    state = sdfg.add_state(is_start_block=True)
+    for arr in ("A", "O", "R"):
+        sdfg.add_array(arr, (10,), dace.float64)
+    sdfg.add_array("T", (10,), dace.float64, transient=True)
+    t, o, t_again = (state.add_access(n) for n in ("T", "O", "T"))
+    steps = (
+        ("producer", {"__a": Memlet("A[i]")}, "__a + 1.0", "T", {"A": state.add_access("A")}, t),
+        ("consumer", {"__t": Memlet("T[i]")}, "2.0 * __t", "O", {"T": t}, o),
+        ("reader", {"__t": Memlet("T[i]"), "__o": Memlet("O[i]")}, "__t + __o", "R", {"T": t_again, "O": o}, None),
+    )
+    exits = []
+    for name, inputs, value, target, sources, sink in steps:
+        tasklet, entry, map_exit = state.add_mapped_tasklet(
+            name,
+            {"i": "0:10"},
+            inputs=inputs,
+            code=f"__out = {value}",
+            outputs={"__out": Memlet(f"{target}[i]")},
+            input_nodes=sources,
+            output_nodes={target: sink or state.add_access(target)},
+            external_edges=True,
+        )
+        exits.append(map_exit)
+    state.add_order(exits[1], t_again)
+    sdfg.validate()
+    consumer = next(n for n in state.nodes() if isinstance(n, nodes.MapEntry) and n.map.label.startswith("consumer"))
+    assert fusable(sdfg, exits[0], consumer, relaxed=True)
+    MapFusionVertical.apply_to(
+        sdfg, options={"relaxed_dataflow": True}, first_map_exit=exits[0], array=t, second_map_entry=consumer
+    )
+    assert t_again not in state.nodes()
+    fuse_maps(sdfg)
+    sdfg.validate()
+    assert map_count(sdfg) == 1
+    a = np.random.default_rng(0).random(10)
+    o, r = np.zeros(10), np.zeros(10)
+    sdfg(A=a, O=o, R=r)
+    assert np.allclose(o, 2.0 * (a + 1.0))
+    assert np.allclose(r, 3.0 * (a + 1.0))
+
+
 def test_floor_and_py_floor_spell_one_range():
     parsed = subsets.Range.from_string("0:py_floor(H, 2)")[0]
     python = (0, sympy.floor(H / 2) - 1, 1)
@@ -179,6 +224,7 @@ def test_maps_over_different_floors_stay_apart():
 if __name__ == "__main__":
     test_an_intermediate_written_again_past_another_reader_fuses_under_relaxed_dataflow()
     test_an_intermediate_written_again_only_past_the_second_map_stays_refused()
+    test_an_intermediate_read_again_only_past_the_second_map_fuses()
     test_floor_and_py_floor_spell_one_range()
     test_maps_over_one_extent_in_two_spellings_fuse()
     test_maps_over_different_floors_stay_apart()

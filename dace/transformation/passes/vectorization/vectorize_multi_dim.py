@@ -73,6 +73,7 @@ from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNeste
 from dace.transformation.passes.analysis import scopes
 from dace.transformation.passes.canonicalize import prune_and_inline_nested_sdfgs as prune_and_inline
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
+from dace.transformation.passes.canonicalize.expand_fill_copy import expand_transfer_nodes
 from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeStridedMaps
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.pipeline import disable_openmp_sections
@@ -1027,6 +1028,10 @@ class VectorizeMultiDim(ppl.Pipeline):
 
     def vectorize(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """The body of :meth:`apply_pass`, once the input is equalized."""
+        # The tiler widens map bodies, and canonicalize lifts copies and fills to library nodes. On the GPU the offload
+        # has expanded those of the host, and one inside a kernel keeps the implementation chosen for it.
+        if self._device == DeviceType.CPU:
+            expand_transfer_nodes(sdfg)
         result = self._vectorize_once(sdfg, pipeline_results)
         # An empty emit is not a success: count it here, before tile nodes are expanded away.
         if not any(isinstance(node, EMITTABLE_TILE_NODE_TYPES) for node, _ in sdfg.all_nodes_recursive()):

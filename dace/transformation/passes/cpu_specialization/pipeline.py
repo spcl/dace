@@ -85,6 +85,7 @@ Order within the stage, and why:
 
 from dace import SDFG, dtypes
 from dace.sdfg import infer_types
+from dace.transformation.passes.canonicalize.expand_fill_copy import expand_transfer_nodes
 from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
 from dace.transformation.passes.canonicalize.privatize_reduction_accumulator import privatize_slot_reductions
 from dace.transformation.passes.cpu_specialization.choose_omp_schedule import ChooseOmpSchedule
@@ -120,6 +121,8 @@ def cpu_specialize(sdfg: SDFG) -> SDFG:
     :param sdfg: A canonicalized SDFG.
     :returns: The same ``sdfg`` instance, specialized.
     """
+    # On the CPU a copy or fill is a map: the passes below chunk it, and share it out inside a team
+    expand_transfer_nodes(sdfg)
     # An int64 index array a loop sweeps is read through an int32 copy where a premise proves that it fits, first, on
     # the canonical form
     DecideIndexWidths().apply_pass(sdfg, {})
