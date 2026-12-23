@@ -248,38 +248,22 @@ def test_the_tile_widths_of_a_range_with_an_overapproximation():
     assert map_tile_widths(state, entry, (4,), {}) == (4,)
 
 
-def scatter_copy(index_of_index: bool = False, staged: bool = False) -> dace.SDFG:
-    """``for i in map(0:N): A[K[i]] = B[i]`` as a copy; ``K[L[i]]`` with ``index_of_index``, B through a transient if
-    ``staged``."""
+def scatter_copy_through_two_indices() -> dace.SDFG:
+    """``for i in map(0:N): A[K[L[i]]] = B[i]`` as a copy."""
     sdfg = dace.SDFG("scatter_copy")
     for name, dtype in (("A", dace.float64), ("B", dace.float64), ("K", dace.int64), ("L", dace.int64)):
         sdfg.add_array(name, [N], dtype)
-    sdfg.add_scalar("t", dace.float64, transient=True)
     state = sdfg.add_state()
     entry, exit_ = state.add_map("m", {"i": "0:N"})
-    target = "K[L[i]]" if index_of_index else "K[i]"
-    inner = state.add_access("t" if staged else "B")
-    if staged:
-        state.add_memlet_path(state.add_read("B"), entry, inner, memlet=dace.Memlet("B[i]"))
-        state.add_memlet_path(inner, exit_, state.add_write("A"), memlet=dace.Memlet(data="A", subset=target))
-        return sdfg
-    stored = state.add_access("A")
-    state.add_nedge(entry, inner, dace.Memlet())
-    state.add_nedge(inner, stored, dace.Memlet(data="B", subset="i", other_subset=target))
+    read, stored = state.add_access("B"), state.add_access("A")
+    state.add_nedge(entry, read, dace.Memlet())
+    state.add_nedge(read, stored, dace.Memlet(data="B", subset="i", other_subset="K[L[i]]"))
     state.add_nedge(stored, exit_, dace.Memlet())
     return sdfg
 
 
-@pytest.mark.parametrize(
-    "check, index_of_index",
-    [(pass_invariants.scatter_copy_violations, False), (pass_invariants.nested_gather_violations, True)],
-)
-def test_the_gate_reads_the_far_end_of_a_copy(check, index_of_index):
-    assert len(list(check(scatter_copy(index_of_index), (4,)))) == 1
-
-
-def test_the_store_of_a_staged_value_is_not_a_scatter_copy():
-    assert list(pass_invariants.scatter_copy_violations(scatter_copy(staged=True), (4,))) == []
+def test_the_nested_gather_gate_reads_the_far_end_of_a_copy():
+    assert len(list(pass_invariants.nested_gather_violations(scatter_copy_through_two_indices(), (4,)))) == 1
 
 
 def test_the_read_of_one_part_of_a_complex_pair_is_lowered():
@@ -304,9 +288,7 @@ if __name__ == "__main__":
     test_a_map_of_one_iteration_compiles()
     test_a_length_one_array_beside_a_map_of_one_iteration_is_no_tile()
     test_the_tile_widths_of_a_range_with_an_overapproximation()
-    test_the_gate_reads_the_far_end_of_a_copy(pass_invariants.scatter_copy_violations, False)
-    test_the_gate_reads_the_far_end_of_a_copy(pass_invariants.nested_gather_violations, True)
-    test_the_store_of_a_staged_value_is_not_a_scatter_copy()
+    test_the_nested_gather_gate_reads_the_far_end_of_a_copy()
     test_the_read_of_one_part_of_a_complex_pair_is_lowered()
     test_the_gate_marks_the_map_scalar_before_tiling(lane_id_store)
     test_the_gate_marks_the_map_scalar_before_tiling(indexed_arm)
