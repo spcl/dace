@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Turn a host map that only launches device work into the kernel itself.
 
 The device offload never nests one kernel in another, so a parallel map whose body holds a device
@@ -106,6 +107,10 @@ def promotable(state: SDFGState, entry: nodes.MapEntry, scopes: list[Any], memo:
     if not any(launches_device_work(node, memo) for node in body) or not all(
         device_capable(node, state, False, memo) for node in [*body, *written]
     ):
+        return False
+    # What it reads from outside: the check of a nested body leaves its arguments' storage to this one
+    read = [state.memlet_path(edge)[0].src for edge in state.in_edges(entry) if not edge.data.is_empty()]
+    if not all(xfh.kernel_reads(state.sdfg, node.data) for node in read if isinstance(node, nodes.AccessNode)):
         return False
     return launch_bound(state, entry, body, memo)
 
