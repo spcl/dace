@@ -21,9 +21,9 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis.uneven_loops import data_bound_names, reads_data
 
 
-def reduces_data_dependent_rows(state: SDFGState, kernel: nodes.MapEntry) -> bool:
-    """Whether ``kernel`` holds, at any depth, a map whose bounds are read from data."""
-    data_bound = data_bound_names(state.sdfg)
+def reduces_data_dependent_rows(state: SDFGState, kernel: nodes.MapEntry, data_bound: set[str]) -> bool:
+    """Whether ``kernel`` holds, at any depth, a map whose bounds are read from data, directly or through a symbol of
+    ``data_bound`` (:func:`data_bound_names` of its SDFG)."""
     scope = state.scope_subgraph(kernel, include_entry=False, include_exit=False)
     return any(
         any(not connector.startswith("IN_") for connector in node.in_connectors)
@@ -48,11 +48,17 @@ class DecideLaunchBounds(ppl.Pass):
         """:returns: The number of kernels given the minimum, or ``None`` if none was. One whose launch bounds or
         registers are set keeps them."""
         decided = 0
+        names: dict[int, set[str]] = {}  # per SDFG: the names cost a walk over all of its edges
         for node, state in sdfg.all_nodes_recursive():
             if not isinstance(node, nodes.MapEntry) or node.map.schedule != dtypes.ScheduleType.GPU_Device:
                 continue
             unset = node.map.gpu_launch_bounds == "0" and not node.map.gpu_min_warps_per_eu and not node.map.gpu_maxnreg
-            if unset and reduces_data_dependent_rows(state, node):
+            if not unset:
+                continue
+            owner = state.sdfg
+            if id(owner) not in names:
+                names[id(owner)] = data_bound_names(owner)
+            if reduces_data_dependent_rows(state, node, names[id(owner)]):
                 node.map.gpu_min_warps_per_eu = 1
                 decided += 1
         return decided or None
