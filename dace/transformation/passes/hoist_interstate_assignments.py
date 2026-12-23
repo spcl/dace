@@ -381,11 +381,7 @@ class Hoister:
         parent = outer.parent_graph
         if not parent.in_edges(outer) and parent.start_block is not outer:
             return False
-        if not (
-            name in self.single
-            and not self.read_outside(name, region)
-            and speculation_safe(rhs, region.sdfg)
-        ):
+        if not (name in self.single and not self.read_outside(name, region) and speculation_safe(rhs, region.sdfg)):
             return False
         reads = self.effects(region)[0] | OrderedSet(outer.used_symbols(all_symbols=True, with_contents=False))
         if name in reads:
