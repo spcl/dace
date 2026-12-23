@@ -434,7 +434,7 @@ def test_refuses_an_accumulation_across_the_outer_axis():
 def test_an_ordering_edge_into_the_accumulator_read_does_not_hide_it():
     sdfg = _neighbour_accumulate.to_sdfg(simplify=True)
     ordered = 0
-    for state in sdfg.all_states():
+    for state in sdfg.states():
         for read in [n for n in state.data_nodes() if n.data == "acc" and state.in_degree(n) == 0]:
             state.add_nedge(state.add_access("w"), read, dace.Memlet())
             ordered += 1
