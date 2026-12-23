@@ -59,7 +59,7 @@ from dace.transformation import helpers
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, wcr_lambda, wcr_operator
 from dace.transformation.passes.analysis import array_facts, canon_stats, loop_analysis, smt_dependence
-from dace.transformation.passes.analysis.loop_analysis import innermost_loop
+from dace.transformation.passes.analysis.loop_analysis import innermost_loop, without_names
 from dace.transformation.passes.parallelization.facts import SolverFacts
 from dace.transformation.passes.scalar_fission import subsets_cover
 
@@ -1933,16 +1933,6 @@ def straight_line(region: ControlFlowRegion) -> list[ControlFlowBlock] | None:
     ):
         return None
     return list(cfg_analysis.blockorder_topological_sort(region, recursive=False, ignore_nonstate_blocks=False))
-
-
-def without_names(boxes: list[subsets.Range], names: set[str]) -> list[subsets.Range]:
-    """The ``boxes`` that name none of ``names``, neither as a symbol nor as a container their bounds read."""
-    return [
-        box
-        for box in boxes
-        if not names & {str(x) for x in box.free_symbols}
-        and not any(names & symbolic.arrays(bound) for axis in box.ranges for bound in axis)
-    ]
 
 
 def stored_by_nested(

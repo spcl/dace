@@ -61,15 +61,25 @@ def owner_axes(
     indexing = reduction_output_params(state, kernel)
     if indexing is None:
         return None
-    wcr = [e for e in state.in_edges(state.exit_node(kernel)) if not e.data.is_empty() and e.data.wcr is not None]
+    exit_node = state.exit_node(kernel)
+    wcr = [e for e in state.in_edges(exit_node) if not e.data.is_empty() and e.data.wcr is not None]
     if any(detect_reduction_type(e.data.wcr) != dtypes.ReductionType.Sum for e in wcr):
+        return None
+    # A non-WCR output indexed by a reduced axis loses its parallelism if that axis is serialized per owner thread.
+    reduced = set(kernel.map.params) - indexing
+    if any(
+        e.data.wcr is None and not e.data.is_empty() and ({str(s) for s in e.data.subset.free_symbols} & reduced)
+        for e in state.in_edges(exit_node)
+    ):
         return None
     scatters = injective_scatters(state, kernel, indexing)
     scattered = {name for _, _, name in scatters}
     owners = sorted(indexing)
     ranges = dict(zip(kernel.map.params, kernel.map.range.ndrange()))
     if not all(
-        e.data.data in scattered if e.data.dynamic else owned_by_iteration(e.data.subset, owners, ranges) for e in wcr
+        owned_by_iteration(e.data.subset, owners, ranges, allow_slice=True)
+        or (e.data.dynamic and e.data.data in scattered)
+        for e in wcr
     ):
         return None
     reads, writes = scope_accesses(state, kernel, state.exit_node(kernel))
@@ -155,9 +165,23 @@ class OwnerAxesToThreads(ppl.Pass):
             reduced_exit = isinstance(edge.src, nodes.MapExit) and edge.src is not exit_node
             if edge.data.wcr is not None and edge.data.data in names and not reduced_exit:
                 edge.data.wcr_nonatomic = True
+            if isinstance(edge.src, nodes.NestedSDFG) and edge.data.wcr is not None and edge.data.data in names:
+                mark_nested_wcr_nonatomic(edge.src.sdfg, edge.src_conn)
         if by_block and not self.tile_programs:
             reduce_across_block(state, kernel)
         return True
+
+
+def mark_nested_wcr_nonatomic(sdfg: SDFG, conn: str | None) -> None:
+    """Mark WCR edges writing ``conn`` inside ``sdfg`` (and nested SDFGs beneath it) as non-atomic."""
+    if conn is None:
+        return
+    for inner in sdfg.states():
+        for edge in inner.edges():
+            if edge.data.wcr is not None and edge.data.data == conn:
+                edge.data.wcr_nonatomic = True
+                if isinstance(edge.src, nodes.NestedSDFG):
+                    mark_nested_wcr_nonatomic(edge.src.sdfg, edge.src_conn)
 
 
 def wide_reduction(sizes: dict[str, Any], owners: set[str], facts: symbolic.Facts) -> bool:
