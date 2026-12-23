@@ -586,6 +586,16 @@ _DUPLICATE_ABORT_SCRIPT = textwrap.dedent(f"""
 """)
 
 
+def test_a_guard_that_aborts_accepts_a_permutation_on_one_thread():
+    """A one-thread run may report a duplicate unchecked only to a guard that keeps a sequential branch. An aborting
+    guard has none, and ended a correct program."""
+    script = _DUPLICATE_ABORT_SCRIPT.replace("[0, 1, 2, 3, 3, 5, 6, 7]", "[0, 1, 2, 4, 3, 5, 6, 7]")
+    assert script != _DUPLICATE_ABORT_SCRIPT
+    env = {**os.environ, "OMP_NUM_THREADS": "1"}
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, env=env)
+    assert proc.returncode == 0, proc.stderr[-400:]
+
+
 def test_duplicate_idx_aborts_the_process():
     """Running the guarded SDFG with a duplicate ``ip`` traps before returning.
 
@@ -624,6 +634,7 @@ if __name__ == "__main__":
     test_non_injective_producer_not_provably_injective()
     test_constant_permutation_idx_is_injective()
     test_constant_duplicate_idx_not_injective()
+    test_a_guard_that_aborts_accepts_a_permutation_on_one_thread()
     test_duplicate_idx_aborts_the_process()
     test_guard_splits_a_state_that_scatters_through_the_index_it_computes()
     for names in ({"N"}, {"K"}, {"M"}, {"i"}, {"a"}, {"undeclared"}, {"N", "K"}, set()):
