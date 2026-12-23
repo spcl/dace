@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``Sync``: a barrier among the threads of a warp, a thread block or a whole grid of a GPU kernel, or of an OpenMP
 team, or a host wait for a GPU stream or the whole device."""
 
@@ -297,6 +298,56 @@ def top_level_access(state: dace.SDFGState, node: nodes.Node) -> tuple[OrderedSe
     return reads, writes
 
 
+#: Operators whose atomic updates of one element give the same value in every order.
+COMMUTATIVE_FOLDS = (
+    dtypes.ReductionType.Sum,
+    dtypes.ReductionType.Product,
+    dtypes.ReductionType.Min,
+    dtypes.ReductionType.Max,
+    dtypes.ReductionType.Logical_And,
+    dtypes.ReductionType.Logical_Or,
+    dtypes.ReductionType.Logical_Xor,
+    dtypes.ReductionType.Bitwise_And,
+    dtypes.ReductionType.Bitwise_Or,
+    dtypes.ReductionType.Bitwise_Xor,
+)
+
+
+def atomic_fold(state: dace.SDFGState, node: nodes.Node, name: str) -> dtypes.ReductionType | None:
+    """The one commutative operator (:data:`COMMUTATIVE_FOLDS`) top-level work ``node`` (a map by its entry) folds
+    into ``name``, every update an atomic in the generated code, or ``None`` where it reads ``name`` or writes it in any
+    other way."""
+    reads, _ = top_level_access(state, node)
+    if name in reads:
+        return None
+    last = state.exit_node(node) if isinstance(node, nodes.EntryNode) else node
+    operators = OrderedSet()
+    if not atomic_updates(state, [e for e in state.out_edges(last) if e.data.data == name], operators):
+        return None
+    return operators[0] if len(operators) == 1 and operators[0] in COMMUTATIVE_FOLDS else None
+
+
+def atomic_updates(state: dace.SDFGState, edges: list, operators: OrderedSet) -> bool:
+    """Whether every write at the leaves of the memlet trees of ``edges``, through nested SDFGs, is one the code
+    generator emits as an atomic; their operators are added to ``operators``."""
+    # Imported here: the code generator imports the libraries
+    from dace.codegen.targets.cpp import is_write_conflicted
+    from dace.frontend.operations import detect_reduction_type
+
+    for edge in edges:
+        for leaf in state.memlet_tree(edge).leaves():
+            if isinstance(leaf.src, nodes.NestedSDFG):
+                for inner in leaf.src.sdfg.states():
+                    writes = [e for n in inner.data_nodes() if n.data == leaf.src_conn for e in inner.in_edges(n)]
+                    if not atomic_updates(inner, writes, operators):
+                        return False
+            elif leaf.data.wcr is None or not is_write_conflicted(state, leaf):
+                return False
+            else:
+                operators.add(detect_reduction_type(leaf.data.wcr))
+    return True
+
+
 def distance_zero_refusal(state: dace.SDFGState, entry: nodes.MapEntry, later: nodes.Node, name: str) -> str | None:
     """Why ``later`` may touch ``name`` before every thread finished the worksharing loop ``entry``, or ``None``: both
     are static worksharing loops over the same range, each touching ``name`` at one element, the same one at the same
@@ -345,7 +396,8 @@ def nowait_violations(state: dace.SDFGState) -> list[tuple[nodes.MapEntry, nodes
     """``(loop, later, container, why)`` for each worksharing loop of ``state`` (a state of a ``CPU_Persistent``
     region with explicit barriers, so the loop ends without its implicit one) and top-level work ``later`` that can
     run after it with no team barrier between them, sharing ``container`` (``later`` reads what the loop writes, or
-    writes what it reads or writes) at another element than the same iteration touched. A container each thread
+    writes what it reads or writes) at another element than the same iteration touched, unless both only fold into it
+    with atomics of one operator. A container each thread
     allocates for itself (:func:`thread_local`) races with nothing."""
     found = []
     for entry in [n for n in state.nodes() if is_worksharing(state, n)]:
@@ -368,6 +420,10 @@ def nowait_violations(state: dace.SDFGState) -> list[tuple[nodes.MapEntry, nodes
             their_reads, their_writes = top_level_access(state, later)
             shared = (writes & (their_reads | their_writes)) | (reads & their_writes)
             for name in sorted(n for n in shared if not thread_local(state.sdfg, n)):
+                # Atomic updates of one operator commute, so they need no order between them
+                operator = atomic_fold(state, entry, name)
+                if operator is not None and operator == atomic_fold(state, later, name):
+                    continue
                 why = distance_zero_refusal(state, entry, later, name)
                 if why is not None:
                     found.append((entry, later, name, why))

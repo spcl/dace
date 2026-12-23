@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Various utility functions to create, traverse, and modify SDFGs."""
 
 import collections
@@ -2538,7 +2539,8 @@ def prune_stale_symbol_mappings(sdfg: SDFG) -> int:
     fails validation with ``Missing symbols on nested SDFG: ['__map_fusion___tmp0', ...]``, one lift
     making the entry stale and a later one tripping over it.
 
-    A symbol the callee only declares, or assigns before use, needs no value: the test is the one validation warns by.
+    A symbol the callee only declares, or assigns before use, needs no value: the test is the one validation warns by
+    (:meth:`~dace.sdfg.nodes.NestedSDFG.symbols_to_map`).
     A dropped symbol loses its declaration in the callee too, which would otherwise count as a free symbol there.
     Bottom-up, because pruning a node's mapping can retire its parent's entry too.
 
@@ -2553,13 +2555,7 @@ def prune_stale_symbol_mappings(sdfg: SDFG) -> int:
             if not isinstance(node, nd.NestedSDFG):
                 continue
             removed += prune_stale_symbol_mappings(node.sdfg)
-            keep = node.sdfg.used_symbols(all_symbols=False) | node.sdfg.arrays.keys()
-            keep |= node.sdfg.symbols.keys() & node.sdfg.constants_prop.keys()
-            # A connector's descriptor is compared in the caller's symbols, so its symbols stay mapped even when
-            # the callee holds them as compile-time constants (``SDFG.specialize``), which ``free_symbols`` omits.
-            for conn in node.in_connectors.keys() | node.out_connectors.keys():
-                if conn in node.sdfg.arrays:
-                    keep |= {str(sym) for sym in node.sdfg.arrays[conn].free_symbols}
+            keep = node.symbols_to_map() | node.sdfg.arrays.keys()
             assigned = {name for edge in node.sdfg.all_interstate_edges() for name in edge.data.assignments}
             for key in [k for k in node.symbol_mapping if k not in keep]:
                 del node.symbol_mapping[key]
