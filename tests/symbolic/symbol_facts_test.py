@@ -14,6 +14,7 @@ from dace.symbolic_facts import (
     Relation,
     RelationKind,
     Truth,
+    as_relation,
     ask,
     comparison_relation,
     predicate_relation,
@@ -253,6 +254,26 @@ def test_comparisons_become_relations_with_the_smaller_side_first():
 def test_a_comparison_of_truth_values_is_no_relation():
     condition = symbolic.pystr_to_symbolic("(N == K) == M")
     assert comparison_relation(condition) is None
+
+
+@pytest.mark.parametrize("fact", [N > K, "N > K", Relation(RelationKind.LT, K, N)])
+def test_a_fact_is_a_comparison_its_text_or_a_relation(fact):
+    assert as_relation(fact) == Relation(RelationKind.LT, K, N)
+
+
+@pytest.mark.parametrize("fact", [N == K, N > N, N + K, "N"])
+def test_a_fact_without_a_comparison_of_symbols_is_refused(fact):
+    """``N == K`` compares the two objects in Python, so it must not pass as an equality."""
+    with pytest.raises(ValueError, match="not a comparison"):
+        as_relation(fact)
+
+
+def test_facts_between_symbols_and_constants_chain():
+    facts = facts_of(as_relation(N > K), as_relation(K > 2), as_relation(N < M))
+    assert ask(as_relation(N > 3), facts) is Truth.TRUE
+    assert ask(as_relation(M >= K + 2), facts) is Truth.TRUE
+    assert ask(as_relation(M <= 4), facts) is Truth.FALSE
+    assert ask(as_relation(M > 5), facts) is Truth.UNKNOWN
 
 
 def test_divisibility_fact_proves_divisibility_by_a_factor():
@@ -536,6 +557,11 @@ if __name__ == "__main__":
     test_facts_contradicting_in_one_group_of_symbols_know_their_fallback()
     test_comparisons_become_relations_with_the_smaller_side_first()
     test_a_comparison_of_truth_values_is_no_relation()
+    for fact in (N > K, "N > K", Relation(RelationKind.LT, K, N)):
+        test_a_fact_is_a_comparison_its_text_or_a_relation(fact)
+    for fact in (N == K, N > N, N + K, "N"):
+        test_a_fact_without_a_comparison_of_symbols_is_refused(fact)
+    test_facts_between_symbols_and_constants_chain()
     test_divisibility_fact_proves_divisibility_by_a_factor()
     test_exact_division_folds()
     test_numeric_divisibility_is_decided()
