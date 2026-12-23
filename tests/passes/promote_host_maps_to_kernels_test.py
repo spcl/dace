@@ -1,7 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """PromoteHostMapsToKernels: a host map that only relaunches device work becomes the kernel."""
 
+import pytest
+
 import dace
+from dace.libraries.blas.nodes.gemm import Gemm
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.gpu_specialization.promote_host_maps_to_kernels import PromoteHostMapsToKernels
 
@@ -61,5 +65,30 @@ def test_a_host_map_whose_nest_returns_a_register_scalar_becomes_the_kernel():
     assert host.map.schedule == dace.ScheduleType.GPU_Device
 
 
+@pytest.mark.parametrize("rows, promoted", [("1", 1), ("M", None)])
+def test_a_host_map_around_a_product_wider_than_the_map_stays_on_the_host(rows: str, promoted: int | None):
+    """qe_cegterg: the offload left the map over ``npol`` spinor components, a product each, on the host, and the
+    promotion made it a kernel again: one thread block per product, 37.6 of the run's 90 ms on an RTX 3090."""
+    sdfg = dace.SDFG("promote_wide_product")
+    for name in ("G", "M", "N", "K"):
+        sdfg.add_symbol(name, dace.int64)
+    for name, shape in {"A": ["G", rows, "K"], "B": ["G", "K", "N"], "C": ["G", rows, "N"]}.items():
+        sdfg.add_array(name, shape, dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    host, host_exit = state.add_map("groups", {"g": "0:G"}, schedule=dace.ScheduleType.Sequential)
+    gemm = Gemm("gemm")
+    gemm.schedule = dace.ScheduleType.GPU_Device
+    state.add_node(gemm)
+    state.add_memlet_path(state.add_read("A"), host, gemm, dst_conn="_a", memlet=dace.Memlet(f"A[g, 0:{rows}, 0:K]"))
+    state.add_memlet_path(state.add_read("B"), host, gemm, dst_conn="_b", memlet=dace.Memlet("B[g, 0:K, 0:N]"))
+    state.add_memlet_path(
+        gemm, host_exit, state.add_write("C"), src_conn="_c", memlet=dace.Memlet(f"C[g, 0:{rows}, 0:N]")
+    )
+
+    assert PromoteHostMapsToKernels().apply_pass(sdfg, {}) == promoted
+
+
 if __name__ == "__main__":
+    test_a_host_map_around_a_product_wider_than_the_map_stays_on_the_host("1", 1)
+    test_a_host_map_around_a_product_wider_than_the_map_stays_on_the_host("M", None)
     test_a_host_map_whose_nest_returns_a_register_scalar_becomes_the_kernel()

@@ -12,7 +12,8 @@ The map is parallel by definition, so it becomes the ``GPU_Device`` map: one ker
 scopes nested in it (serial per thread, or a block collective where the node has one).
 
 Only a launch-bound map is promoted (:func:`launch_bound`): an extent that is not ``SMALL`` whose body's device maps
-are ``SMALL`` or relaunched by a sequential loop; wide device maps already amortize their launches.
+are ``SMALL`` or relaunched by a sequential loop; wide device maps already amortize their launches, and so does a
+library call the offload issues from the host (:func:`~dace.transformation.passes.offloading.taskloop.is_device_wide_libnode`).
 
 Only a body the device can run is promoted: data in device-accessible storage (or transients the body
 owns, or scalars it only reads), Python tasklets (a native tasklet may call the host runtime, a copy among them), nested SDFGs of
@@ -31,6 +32,7 @@ from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis.kernel_access import kernel_can_address
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
+from dace.transformation.passes.offloading.taskloop import is_device_wide_libnode, sdfg_holds_device_wide_libnode
 
 #: Storage a transient the body owns can take inside a kernel (a per-thread value, or lifted out of it).
 BODY_LOCAL = (dtypes.StorageType.Register, dtypes.StorageType.Default, dtypes.StorageType.GPU_Global)
@@ -119,10 +121,11 @@ def promotable(state: SDFGState, entry: nodes.MapEntry, scopes: list[Any], memo:
 def launch_bound(state: SDFGState, entry: nodes.MapEntry, body: list[nodes.Node], memo: dict[Any, Any]) -> bool:
     """Whether the host map's launches cost more than one kernel over it: its extent is not ``SMALL``, and every device
     map in its body is ``SMALL`` or relaunched by a sequential loop. A body whose device maps are wide amortizes its
-    launches, and inside one kernel each thread would run them serially."""
+    launches, and inside one kernel each thread would run them serially. A device-wide library call does as well: one
+    thread block per iteration would run the whole product."""
     if symbolic.is_small_extent(map_extent(entry), state.sdfg.facts()):
         return False
-    return not any(wide_device_map(node, state, False, memo) for node in body)
+    return not any(wide_device_map(node, state, False, memo) or device_wide_call(node, state, memo) for node in body)
 
 
 def map_extent(entry: nodes.MapEntry) -> symbolic.SymbolicType:
@@ -145,6 +148,14 @@ def wide_device_map(node: nodes.Node, state: SDFGState, in_loop: bool, memo: dic
             for inner in inner_state.nodes()
         )
     return False
+
+
+@memoized
+def device_wide_call(node: nodes.Node, state: SDFGState, memo: dict[Any, Any]) -> bool:
+    """Whether ``node`` is, or nests, a library call the offload keeps on the host."""
+    if isinstance(node, nodes.NestedSDFG):
+        return sdfg_holds_device_wide_libnode(node.sdfg)
+    return is_device_wide_libnode(node, state)
 
 
 @properties.make_properties
