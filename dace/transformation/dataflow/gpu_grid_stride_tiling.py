@@ -151,6 +151,10 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
 
         # Set block size
         tile_i_entry.map.gpu_block_size = [self.block_dim, 1, 1]
+        # The new device map is the kernel now
+        tile_o_map.gpu_launch_bounds = o_entry.map.gpu_launch_bounds
+        tile_o_map.gpu_min_warps_per_eu = o_entry.map.gpu_min_warps_per_eu
+        tile_o_map.gpu_maxnreg = o_entry.map.gpu_maxnreg
 
         # Update Range and ScheduleType of the maps
         o_entry.map.range = subsets.Range([o_range_new])
