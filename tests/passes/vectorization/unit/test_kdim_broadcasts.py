@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """K=2 broadcast patterns inside an NSDFG body — descent contract.
 
 The K-dim descent (``PromoteNSDFGBodyToTiles`` + ``EmitTileOps``) must
@@ -35,7 +36,6 @@ import numpy as np
 import dace
 from dace.libraries.tileops import TileGather
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import is_assumption_guard_block
 from dace.transformation.passes.vectorization.bypass_trivial_assign_tasklets import is_assign_tasklet
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
@@ -54,15 +54,9 @@ def _count_tasklets(sdfg: dace.SDFG) -> int:
     collapsing them into AN -> AN would silently drop the source-side
     coordinates). They are semantically fine and lower to a one-element
     copy at codegen, so the K-dim tile-only contract is preserved as
-    "no NON-assign raw tasklets" rather than "zero tasklets total".
-
-    The runtime nonnegativity guard's ``std::abort`` tasklets (symbolic-size
-    kernels) are infrastructure, not compute, so they are excluded exactly as the
-    ``tile_runtime`` divisibility trip guards are."""
+    "no NON-assign raw tasklets" rather than "zero tasklets total"."""
     return sum(
-        1
-        for n, parent in sdfg.all_nodes_recursive()
-        if isinstance(n, dace.nodes.Tasklet) and not is_assign_tasklet(n) and not is_assumption_guard_block(parent)
+        1 for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet) and not is_assign_tasklet(n)
     )
 
 
@@ -78,9 +72,8 @@ def tile_loads(sdfg: dace.SDFG) -> list[TileGather]:
 
 def _vectorize_k2(sdfg: dace.SDFG) -> None:
     """Canonicalize, then run the K=2 (8, 8) orchestrator, leaving tile lib nodes intact."""
-    # The vectorizer's input contract: canonical form (it parallelizes nothing itself). ``lift_copy``
-    # off: the copy kernels here are the subject, not a memcpy library node.
-    canonicalize(sdfg, validate=True, lift_copy=False)
+    # The vectorizer's input contract: canonical form (it parallelizes nothing itself).
+    canonicalize(sdfg, validate=True)
     VectorizeCPUMultiDim(
         VectorizeConfig(
             widths=(8, 8),

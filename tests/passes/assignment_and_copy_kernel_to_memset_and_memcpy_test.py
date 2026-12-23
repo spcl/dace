@@ -1061,8 +1061,7 @@ def test_lifting_a_copy_keeps_a_connector_its_other_edge_still_uses():
     connector feeding both a copy and a compute tasklet counted as unshared. The lift then removed
     the shared outer read edge together with the ``IN_1`` / ``OUT_1`` pair, leaving the compute
     tasklet on a connector its map no longer had: ``InvalidSDFGNodeError: Memlet A_IN[i, j] coming
-    from nonexistent connector OUT_1``. Seen on CLOUDSC full_cpu (canon_cpu and canon_gpu) in the
-    parallelize phase's ``lift_copy`` stage, on two ``zqx`` edges sharing one MapEntry connector.
+    from nonexistent connector OUT_1``. Seen on CLOUDSC full_cpu (canon_cpu and canon_gpu), on two ``zqx`` edges sharing one MapEntry connector.
     """
     sdfg = _sdfg_with_shared_input_connector()
     entry = next(n for n in next(iter(sdfg.states())).nodes() if isinstance(n, dace.nodes.MapEntry))

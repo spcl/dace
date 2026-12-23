@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lower a map-body reduction WCR into the tile-foldable aug-assign form.
 
 Rewrites ``src -[wcr]-> acc`` to ``acc = acc <op> src`` so the tile emitter folds
@@ -12,6 +13,7 @@ from ordered_set import OrderedSet
 from dace import SDFG, subsets
 from dace.memlet import Memlet
 from dace.sdfg import nodes
+from dace.sdfg.state import is_read
 from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
 from dace.transformation.passes.vectorization.utils.map_predicates import is_scatter_add
 
@@ -38,7 +40,7 @@ def lower_reduction_wcr_in_body(inner_sdfg: SDFG, tiled: bool = True) -> int:
             if memlet is None or memlet.wcr is None:
                 continue
             dst = edge.dst
-            if not (isinstance(dst, nodes.AccessNode) and state.out_degree(dst) == 0) or is_scatter_add(state, edge):
+            if not (isinstance(dst, nodes.AccessNode) and not is_read(state, dst)) or is_scatter_add(state, edge):
                 continue
             desc = inner_sdfg.arrays.get(dst.data)
             if desc is None or desc.transient or not isinstance(edge.src, (nodes.AccessNode, nodes.Tasklet)):

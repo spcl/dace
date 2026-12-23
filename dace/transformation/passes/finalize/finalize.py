@@ -73,6 +73,7 @@ from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_m
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import StripMineInterchange
+from dace.transformation.passes.decide_index_widths import DecideIndexWidths
 from dace.transformation.passes.equalize_symbol_dtypes import equalized
 from dace.transformation.passes.finalize.beta_fold import BetaFold
 from dace.transformation.passes.finalize.hoist_loop_range_calls import HoistLoopRangeCalls
@@ -764,6 +765,9 @@ def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = Fal
 
 def specialize_before_offload(sdfg: SDFG) -> None:
     """The GPU rewrites of :func:`offload_to_gpu` that run while the schedules are still ``Default``."""
+    # An int64 index array a loop sweeps is read through an int32 copy where a premise proves that it fits, first, on
+    # the canonical form
+    DecideIndexWidths().apply_pass(sdfg, {})
     # Before the offload reads a map around a device-wide scan as a host loop of launches, and before the fission below
     # splits that map: ``BatchRowScans`` fissions it itself, around the staged rows it expands.
     BatchRowScans().apply_pass(sdfg, {})

@@ -5,9 +5,7 @@
 A loop data-parallel only under a runtime predicate (symbolic stride nonzero, wrap
 offset below the modulus) is replaced by a two-way conditional: true branch = parallel
 form, else = original sequential loop. Values satisfying the predicate take the fast
-path; violating ones still compute correctly on the fallback. Contrast the abort-only
-trap guard for whole-pipeline preconditions (symbol nonnegativity) with no sequential
-alternative.
+path; violating ones still compute correctly on the fallback.
 
 The parallel form comes from a caller-supplied callback mutating the true-branch clone
 in place (lift to Map, split into affine segments, ...): specialization owns the
@@ -351,11 +349,10 @@ def specialize_loop_under_condition(
     condition,
     parallelize: Callable[[LoopRegion, ControlFlowRegion, SDFG], None],
     owner_sdfg: SDFG | None = None,
-    assume: bool = False,
     pin: bool = True,
     labels: tuple[str, str] | None = None,
     premise: tuple[str, symbolic.Premise] | None = None,
-) -> ConditionalBlock | None:
+) -> ConditionalBlock:
     """Replace ``loop`` with ``if (condition) { parallel } else { original loop }``.
 
     :param loop: Loop to specialize; removed from its parent graph, deep-copied into each branch.
@@ -365,29 +362,16 @@ def specialize_loop_under_condition(
         into its parallel form (run ``LoopToMap``, split into affine segments, ...). Runs after
         the conditional is spliced in, so ``par_loop.parent_graph is par_region`` with SDFG links set.
     :param owner_sdfg: Top-level SDFG (derived from ``loop`` if omitted).
-    :param assume: When ``True``, the caller *asserts* ``condition`` always holds at runtime.
-        Skip the two-way conditional entirely and parallelize ``loop`` in place -- emit only the
-        parallel form, with no sequential fallback. Unsound if the condition is ever violated
-        (the caller owns that contract); returns ``None`` since no ``ConditionalBlock`` is built.
     :param pin: Pin the fallback sequential. A caller whose fallback the facts there (the failed ``condition``) keep
         it from specializing again, and which another pass may still parallelize, passes ``False``.
     :param labels: The class lines of the parallel and the fallback arm (see :func:`label_arms`).
     :param premise: The claim ``(container, fact)`` the check tests, recorded on the fast arm with
         ``source=CHECKED`` so ``data_facts_at`` returns it inside that arm only; nested versioning on the same claim
         then sees it and does not test it again.
-    :returns: The inserted :class:`ConditionalBlock`, or ``None`` in ``assume`` mode.
+    :returns: The inserted :class:`ConditionalBlock`.
     """
     if owner_sdfg is None:
         owner_sdfg = _owner_sdfg(loop)
-    # assume mode: the condition is taken as always-true, so there is no fallback to build --
-    # parallelize the original loop in its own parent graph and return (no ConditionalBlock).
-    if assume:
-        if premise is not None:
-            container, fact = premise
-            checked = dataclasses.replace(fact, source=symbolic.PremiseSource.CHECKED)
-            loop.sdfg.premise_repo.add(container, checked, at=loop)
-        parallelize(loop, loop.parent_graph, owner_sdfg)
-        return None
     if not isinstance(condition, CodeBlock):
         condition = CodeBlock(condition)
 

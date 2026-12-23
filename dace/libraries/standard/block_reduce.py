@@ -654,20 +654,9 @@ def block_tasklet_sdfg(
     return nsdfg
 
 
-def select_implementation_by_schedule(node: nodes.LibraryNode, parent_state: SDFGState) -> str:
-    """The lowering an ``'Auto'`` node takes: a thread-block collective inside a GPU kernel, else
-    :func:`implementation_by_schedule`. A query; :func:`schedule_dispatch` commits the pick.
-
-    :param node: the library node being expanded.
-    :param parent_state: state containing ``node``.
-    :returns: a key of the node's ``implementations``.
-    """
-    return in_kernel_block_implementation(node, parent_state) or implementation_by_schedule(node)
-
-
 def schedule_dispatch(node: nodes.LibraryNode, parent_state: SDFGState):
-    """Expand ``node`` through the lowering :func:`select_implementation_by_schedule` picks. The pick is a
-    delegation, so the expanded node carries the picked lowering's environments.
+    """Expand ``node`` through the thread-block collective inside a GPU kernel, else the lowering of its schedule.
+    The pick is a delegation, so the expanded node carries the picked lowering's environments.
 
     :param node: the library node being expanded.
     :param parent_state: state containing ``node``.

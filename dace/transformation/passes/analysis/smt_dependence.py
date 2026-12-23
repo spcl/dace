@@ -948,7 +948,7 @@ def table_term(values: tuple[int, ...]) -> Any:
 def element_range(fact: Any, sym_cache: dict[str, Any]) -> tuple[Any, Any] | None:
     """``(low, high)`` z3 bounds (``None`` for an open end) every element of the array of ``fact`` lies in, else None
     for a fact that is not a range."""
-    if fact.kind is not symbolic.PremiseKind.BOUND:
+    if fact.kind is not symbolic.FactKind.BOUND:
         return None
     bounds = [
         None if b is None else _sympy_to_z3(symbolic.pystr_to_symbolic(str(b)), sym_cache, {})
@@ -995,7 +995,7 @@ def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dic
                     for c in (bounds[0] is None or bounds[0] <= element, bounds[1] is None or element <= bounds[1])
                     if c is not True
                 ]
-        elif fact.kind is symbolic.PremiseKind.DISTINCT and fact.group is symbolic.DistinctGroup.ALL:
+        elif fact.kind is symbolic.FactKind.DISTINCT and fact.group is symbolic.DistinctGroup.ALL:
             low, high = declared_bound(fact.lo, sym_cache), declared_bound(fact.hi, sym_cache)
             for x in xs:
                 element = z.Select(array, x)
@@ -1007,7 +1007,14 @@ def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dic
                 left, right = z.Select(array, a), z.Select(array, b)
                 spared = [] if fact.sentinel is None else [left == fact.sentinel]
                 terms.append(z.Or(a == b, left != right, *spared))
-        elif fact.kind is symbolic.PremiseKind.ORDER:
+        elif fact.is_distinct(symbolic.DistinctGroup.SPAN):
+            low, high = declared_bound(fact.lo, sym_cache), declared_bound(fact.hi, sym_cache)
+            if low is None or high is None:
+                return None
+            for a, b in pairs:
+                covered = z.And(low <= a, a <= high, low <= b, b <= high, a != b)
+                terms.append(z.Implies(covered, z.Select(array, a) != z.Select(array, b)))
+        elif fact.kind is symbolic.FactKind.ORDER:
             low, high = (declared_bound(b, sym_cache) for b in (fact.lo, fact.hi))
             for a, b in pairs:
                 for first, second in ((a, b), (b, a)):

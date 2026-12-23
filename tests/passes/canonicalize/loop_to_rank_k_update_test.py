@@ -137,33 +137,6 @@ def test_canonicalize_pipeline_lifts(name, cls, other):
     assert_matches_baseline(kernel, arrays, psize, sdfg)
 
 
-@pytest.mark.parametrize("name", ["syrk", "syr2k"])
-def test_semantic_lifting_disabled_leaves_nest(name):
-    """``semantic_lifting=False`` (the vectorizer path) leaves the nest alone."""
-    kernel = corpus_kernel(name)[0]
-    sdfg = polybench.fresh_sdfg(kernel, simplify=False)
-    canonicalize(sdfg, semantic_lifting=False)
-    assert lifted(sdfg, Syrk) == [] and lifted(sdfg, Syr2k) == []
-
-
-SIZE = dace.symbol("SIZE", dtype=dace.int64)
-
-
-@dace.program
-def matrix_product_nest(C: dace.float64[SIZE, SIZE], A: dace.float64[SIZE, SIZE], B: dace.float64[SIZE, SIZE]):
-    for i in range(SIZE):
-        for j in range(SIZE):
-            for k in range(SIZE):
-                C[i, j] = C[i, j] + A[i, k] * B[k, j]
-
-
-@pytest.mark.parametrize("flag", ["lift", "semantic_lifting"])
-def test_lifting_off_leaves_a_matrix_product_a_nest(flag):
-    sdfg = matrix_product_nest.to_sdfg(simplify=False)
-    canonicalize(sdfg, **{flag: False})
-    assert not [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.LibraryNode)]
-
-
 def test_syr2k_nest_is_not_lifted_to_syrk():
     """syr2k's two cross-paired operands both reach the ``Syr2k`` node; no ``Syrk`` reads just one of them."""
     kernel = corpus_kernel("syr2k")[0]
@@ -658,8 +631,6 @@ if __name__ == "__main__":
     test_syr2k_nest_lifted_to_syr2k_node()
     test_canonicalize_pipeline_lifts("syrk", Syrk, Syr2k)
     test_canonicalize_pipeline_lifts("syr2k", Syr2k, Syrk)
-    test_semantic_lifting_disabled_leaves_nest("syrk")
-    test_semantic_lifting_disabled_leaves_nest("syr2k")
     test_syr2k_nest_is_not_lifted_to_syrk()
     test_syrk_nest_is_not_lifted_to_syr2k()
     test_rank_k_and_rank_2k_nests_lifted_in_one_run()
@@ -677,5 +648,3 @@ if __name__ == "__main__":
     for program in DEVIATING:
         test_deviating_rank_k_nests_not_lifted(program)
     test_a_scale_on_the_other_triangle_is_not_folded()
-    test_lifting_off_leaves_a_matrix_product_a_nest("lift")
-    test_lifting_off_leaves_a_matrix_product_a_nest("semantic_lifting")

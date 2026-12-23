@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Under one OpenMP team, a worksharing loop outlined into a nested function may not put a scalar that function binds
 by reference (``double& x``) into a ``reduction`` clause: clang refuses it ("reduction variable must be shared"),
 gcc accepts it. TSVC ``s118`` after canonicalize had ``#pragma omp for simd reduction(+:_priv_a_0_0)`` on such a
@@ -11,7 +12,6 @@ import re
 import dace
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
-from tests.corpus.parallelism import cpu_params
 from tests.corpus.tsvc import tsvc as TS
 
 FUNCTION = re.compile(r"^(?:inline |static |DACE_EXPORTED )*void (\w+)\(([^)]*)\)\s*\{", re.MULTILINE)
@@ -38,7 +38,7 @@ def reductions_on_references(code: str) -> tuple[list[tuple[str, str]], list[tup
 def s118() -> dace.SDFG:
     kernel = TS.collect(name="s118_d_single")[0]
     sdfg = TS.to_sdfg(kernel, tag="s118_team_reference", simplify=True)
-    canonicalize(sdfg, validate=True, validate_all=False, **cpu_params(4))
+    canonicalize(sdfg, target="cpu", validate=True)
     return finalize_for_target(sdfg, "cpu")
 
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import numpy
 import pytest
@@ -100,7 +101,6 @@ def test_memset_4d(remainder_strategy):
         },
         vector_width=8,
         sdfg_name="memset_4d",
-        canon_lift_copy=False,
         remainder_strategy=remainder_strategy,
     )
 
@@ -190,7 +190,6 @@ def test_memset(remainder_strategy):
         vector_width=8,
         sdfg_name="memset",
         exact=0.0,
-        canon_lift_copy=False,
         remainder_strategy=remainder_strategy,
     )
 
@@ -211,7 +210,6 @@ def test_nested_memset_with_fuse_and_copyin_enabled(remainder_strategy):
         sdfg_name="nested_memset_with_fuse_and_copy_in_enabled",
         simplify=False,
         exact=0.0,
-        canon_lift_copy=False,
         remainder_strategy=remainder_strategy,
     )
 

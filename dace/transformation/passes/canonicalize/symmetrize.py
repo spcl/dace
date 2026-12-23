@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lift triangular symmetrization nests to ``Symmetrize``; fold index-pair sums over a table symmetric in its last two axes onto ``j >= i``.
 
 The fold needs declared or runtime-checked symmetry; reassociation agrees to rounding, not bitwise."""
@@ -28,13 +29,13 @@ from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges
 from dace.subsets import Subset
 from dace.symbolic import as_basic, as_expr
-from dace.symbolic_facts import PremiseKind
+from dace.symbolic_facts import FactKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.contraction import match_copy_chain
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest, unit_stride
-from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
+from dace.transformation.passes.canonicalize.violation_count import count_violations
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -954,29 +955,18 @@ def add_symmetry_check(sdfg: SDFG, table: str) -> str:
     condition = f"{count} == 0"
     if count in sdfg.symbols:
         return condition
-    sdfg.add_symbol(count, dtypes.int64)
-    total = sdfg.add_array(f"{count}_total", [1], dtypes.int64, transient=True, find_new_name=True)[0]
-    first = sdfg.start_block
-    scan = sdfg.add_state_before(first, f"{count}_check", is_start_block=True, assignments={count: f"{total}[0]"})
-    zero = sdfg.add_state_before(scan, f"{count}_zero", is_start_block=True)
-    init = zero.add_tasklet(f"{count}_zero", {}, {"__out": None}, "__out = 0")
-    zero.add_edge(init, "__out", zero.add_write(total), None, Memlet(f"{total}[0]"))
-    shape = sdfg.arrays[table].shape
-    params = [f"{count}_d{k}" for k in range(len(shape))]
-    entry, exit_ = scan.add_map(f"{count}_scan", {p: f"0:{n}" for p, n in zip(params, shape)})
-    entry.specialization_hint = (
-        f"runtime check: one pass over {table} counts the entries that differ from their mirror across the last two "
-        f"axes into {count}; the folded pair sums run only when it is 0"
-    )
-    step = scan.add_tasklet(
-        f"{count}_step", {"__a": None, "__b": None}, {"__out": None}, "__out = 1 if __a != __b else 0"
-    )
-    source = scan.add_read(table)
-    mirror = [*params[:-2], params[-1], params[-2]]
-    scan.add_memlet_path(source, entry, step, dst_conn="__a", memlet=Memlet(f"{table}[{', '.join(params)}]"))
-    scan.add_memlet_path(source, entry, step, dst_conn="__b", memlet=Memlet(f"{table}[{', '.join(mirror)}]"))
-    scan.add_memlet_path(
-        step, exit_, scan.add_write(total), src_conn="__out", memlet=with_wcr(Memlet(f"{total}[0]"), "+")
+    params = {f"{count}_d{k}": f"0:{extent}" for k, extent in enumerate(sdfg.arrays[table].shape)}
+    *outer, row, col = params
+    count_violations(
+        sdfg,
+        sdfg.start_block,
+        count,
+        table,
+        params,
+        (", ".join(params), ", ".join([*outer, col, row])),
+        "__lo != __hi",
+        f"the entries that differ from their mirror across the last two axes into {count}; the folded pair sums run "
+        "only when it is 0",
     )
     return condition
 
@@ -1033,7 +1023,7 @@ def fold_pair_sums(sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         if not attached(host):
             continue
         facts = SymbolResolver().data_facts_at(host, fold.table)
-        if any(f.kind is PremiseKind.SYMMETRIC_LAST_TWO_AXES for f in facts):
+        if any(f.kind is FactKind.SYMMETRIC_LAST_TWO_AXES for f in facts):
             rewrite(fold, "declared")
         else:
 

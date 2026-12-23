@@ -182,11 +182,12 @@ class ConfigPropagation(ppl.Pass):
             root.add_symbol(name, sdfg.symbols[name], predicates=assumed.predicates.get(name, frozenset()))
         for relation in assumed.relations:
             if symbolic.relation_names(relation) <= root.symbols.keys():
-                root.add_symbol_relation(relation)
+                root.symbol_repo.add_relation(relation, source=assumed.source(relation))
         for name, desc in sdfg.arrays.items():
             if not desc.transient:
                 root.add_datadesc(name, copy.deepcopy(desc))
-                root.set_data_assumptions(name, sdfg.data_assumptions(name))
+                # The stored facts with their source, not premises stated anew
+                root.premise_repo.set(name, sdfg.premises(name))
         os.makedirs(self.output_dir, exist_ok=True)
         cond = ConditionalBlock("config_dispatch")
         root.add_node(cond, is_start_block=True)

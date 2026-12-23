@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end tests for lowering a CONDITIONAL reduction via a tree-reduction.
 
 A guarded accumulator ``if cond(i): acc OP= x`` lowers, by default, to a
@@ -87,8 +88,6 @@ def test_condsum_cpu_emits_reduction_clause_and_no_atomic():
     canonicalize(
         sdfg,
         target="cpu",
-        peel_limit=4,
-        interchange_carry_with_map=True,
     )
     code = _cpu_code(sdfg)
     assert re.search(r"#pragma omp[^\n]*reduction\(", code), (
@@ -110,8 +109,6 @@ def test_condsum_cpu_value_preserving():
     canonicalize(
         sdfg,
         target="cpu",
-        peel_limit=4,
-        interchange_carry_with_map=True,
     )
     out = np.zeros(1)
     sdfg(a=a, thresh=thresh, out=out, N=n)
@@ -131,8 +128,6 @@ def test_condsum_symbolic_threshold_cpu():
     canonicalize(
         sdfg,
         target="cpu",
-        peel_limit=4,
-        interchange_carry_with_map=True,
     )
     code = _cpu_code(sdfg)
     assert re.search(r"#pragma omp[^\n]*reduction\(", code)
@@ -160,8 +155,6 @@ def test_condprod_cpu_uses_multiplicative_identity():
     canonicalize(
         sdfg,
         target="cpu",
-        peel_limit=4,
-        interchange_carry_with_map=True,
     )
     code = _cpu_code(sdfg)
     assert re.search(r"#pragma omp[^\n]*reduction\(\*", code), "expected a multiplicative reduction clause"
@@ -184,8 +177,6 @@ def test_condsum_gpu_emits_block_reduce():
     canonicalize(
         sdfg,
         target="gpu",
-        peel_limit=4,
-        interchange_carry_with_map=False,
     )
     code = _gpu_code(sdfg)
     assert "BlockReduce" in code, "conditional sum should lower to a GPU block reduce"
@@ -204,8 +195,6 @@ def test_condsum_gpu_block_reduce_matches_numpy(n):
     canonicalize(
         sdfg,
         target="gpu",
-        peel_limit=4,
-        interchange_carry_with_map=False,
     )
     assert "BlockReduce" in _gpu_code(sdfg)
     a = np.random.default_rng(n).random(n)

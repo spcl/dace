@@ -61,9 +61,6 @@ from tests.corpus.tsvc import tsvc
 from tests.corpus.tsvc.tsvc_numpy import REFERENCES
 from tests.corpus.tsvc_2_5 import tsvc_2_5, tsvc_2_5_numpy
 
-#: The recipe settings the rest of this directory canonicalizes the corpora at.
-PEEL_LIMIT = 4
-UNROLL_LIMIT = 4
 TOL = 1e-9
 
 #: Kernel-name suffix that routes a table key to the TSVC corpus rather than to TSVC-2.5.
@@ -463,10 +460,10 @@ def canonical_sdfg(name: str) -> dace.SDFG:
     if name.endswith(TSVC_SUFFIX):
         kernel = tsvc.collect(name=name)[0]
         sdfg = tsvc.to_sdfg(kernel, "focus40", simplify=True)
-        canonicalize(sdfg, target="cpu", validate=True, peel_limit=PEEL_LIMIT)
+        canonicalize(sdfg, target="cpu", validate=True)
     else:
         sdfg = ext_program(name).to_sdfg(simplify=True)
-        canonicalize(sdfg, target="cpu", validate=True, peel_limit=PEEL_LIMIT, unroll_limit=UNROLL_LIMIT)
+        canonicalize(sdfg, target="cpu", validate=True)
         # A hoisted config guard (fuse_move_ifs' K) can stay free but unregistered.
         for symbol in sorted({str(s) for s in sdfg.free_symbols} - set(sdfg.symbols)):
             sdfg.add_symbol(symbol, dace.int64)

@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Shared helpers for the corpus parallelism tests: the CPU canonicalize knob set (:func:`cpu_params`), the
-structural counters (:func:`count`, :func:`guarded_fallback_loops`), the corpus cases (:data:`CORPORA`: polybench,
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Shared helpers for the corpus parallelism tests: the structural counters (:func:`count`,
+:func:`guarded_fallback_loops`), the corpus cases (:data:`CORPORA`: polybench,
 tsvc, tsvc_2_5, each a fresh SDFG and an output check against the corpus reference) and the pipeline configurations
 under comparison (:func:`apply_config`).
 
@@ -34,9 +35,7 @@ from dace.transformation.auto.auto_optimize import auto_optimize
 # ``dace.transformation.interstate`` before canonicalize can trip a circular
 # import through the vectorization pipeline's top-level interstate import.
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import is_assumption_guard_block
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
-from dace.transformation.passes.parallelization_prep import DEFAULT_PEEL_LIMIT
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
@@ -45,9 +44,6 @@ from tests.corpus.polybench import polybench as _PB
 from tests.corpus.tsvc import tsvc as _TS
 from tests.corpus.tsvc_2_5 import tsvc_2_5 as _T25
 
-#: The correct CPU canonicalize parameters (the numerical gate's ``_CPU`` set).
-#: ``peel_limit`` is overridable for the peel study (default: ``DEFAULT_PEEL_LIMIT``); the rest are the CPU defaults.
-
 # Every corpus compares through ``polybench.outputs_match``, whose tolerance is DTYPE-AWARE:
 # integers and bools exactly, fp32 with an fp32-appropriate tolerance, fp64 tightly. A single
 # global tolerance is wrong across a corpus that mixes precisions, and skipping integer arrays --
@@ -55,16 +51,12 @@ from tests.corpus.tsvc_2_5 import tsvc_2_5 as _T25
 # argmax and early-exit kernels exist to test index capture, and their index went unchecked.
 
 
-def cpu_params(peel_limit: int = DEFAULT_PEEL_LIMIT) -> dict:
-    return dict(target="cpu", peel_limit=peel_limit, interchange_carry_with_map=True)
-
-
 # #
 # Structural counters.                                                         #
 # #
 #: Column names of :func:`count`, in order -- the single source of truth for the
 #: report width, so a new counter needs no second literal kept in sync.
-COUNTERS = ("loops", "inmap", "maps", "reduce", "scan", "libnode", "states", "guards")
+COUNTERS = ("loops", "inmap", "maps", "reduce", "scan", "libnode", "states")
 
 
 def in_parallel_scope(loop: LoopRegion) -> bool:
@@ -94,16 +86,11 @@ def in_parallel_scope(loop: LoopRegion) -> bool:
 
 
 def count(sdfg) -> list[int]:
-    """``[loops, maps, reduces, scans, libnodes, states, guards]`` structural counts.
+    """``[loops, maps, reduces, scans, libnodes, states]`` structural counts.
 
     ``states`` tracks the standing invariant that an SDFG carries as few states as
     possible, so a fusion/coalesce regression is visible and not just inferred from
     the map count. Counted over nested SDFGs, matching the node counters' scope.
-
-    ``guards`` counts the assumption-guard states canonicalization appends last. They
-    are infrastructure, not payload, and every kernel gains one, so a raw ``states``
-    delta reads as fusion regression when it is only the guard: ``states - guards`` is
-    the number to compare against the baseline.
     """
     # Count loops at the SAME scope as the node counters below: ``all_control_flow_regions``
     # defaults to ``recursive=False``, which crosses nested REGIONS but not nested SDFGs, while
@@ -127,8 +114,7 @@ def count(sdfg) -> list[int]:
         1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nd.LibraryNode) and not isinstance(n, (Reduce, Scan))
     )
     all_states = [st for sd in sdfg.all_sdfgs_recursive() for st in sd.states()]
-    guards = sum(1 for st in all_states if is_assumption_guard_block(st))
-    return [loops, inmap, maps, reduces, scans, libnodes, len(all_states), guards]
+    return [loops, inmap, maps, reduces, scans, libnodes, len(all_states)]
 
 
 def guarded_fallback_loop_set(sdfg) -> list[LoopRegion]:
@@ -263,12 +249,11 @@ def _vectorize(sdfg):
     return sdfg
 
 
-def apply_config(sdfg, config: str, params: dict):
+def apply_config(sdfg, config: str):
     """Run one pipeline configuration over ``sdfg`` in place.
 
     :param sdfg: The SDFG to transform.
     :param config: One of :data:`CONFIGS`.
-    :param params: Canonicalize knob set from :func:`cpu_params`.
     :returns: The transformed SDFG.
     """
     # ``cpu_specialize`` after every canonicalize leg: it is a separate stage now, and the metric
@@ -277,10 +262,10 @@ def apply_config(sdfg, config: str, params: dict):
     # already made the CPU's fork/join decisions, and the canon legs would read higher than what
     # they actually emit.
     if config == "canon":
-        canonicalize(sdfg, validate=True, validate_all=False, **params)
+        canonicalize(sdfg, target="cpu", validate=True)
         cpu_specialize(sdfg)
     elif config == "canon+vec":
-        canonicalize(sdfg, validate=True, validate_all=False, **params)
+        canonicalize(sdfg, target="cpu", validate=True)
         cpu_specialize(sdfg)
         _vectorize(sdfg)
     elif config == "autoopt":

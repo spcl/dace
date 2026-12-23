@@ -1195,6 +1195,15 @@ def unclamped_whole(desc: dt.Data) -> subsets.Range:
     return subsets.Range(extents)
 
 
+def passes_through(state: SDFGState, e: gr.MultiConnectorEdge[memlet.Memlet], name: str) -> bool:
+    """Whether ``e`` hands the container ``name`` itself through a scope entry: a copy into ``name`` stores, whichever
+    of its two ends its memlet names."""
+    if not isinstance(e.src, nodes.EntryNode) or e.data.data != name:
+        return False
+    source = state.memlet_path(e)[0].src
+    return not isinstance(source, nodes.AccessNode) or source.data == name
+
+
 def read_before_written(
     loop: LoopRegion,
     candidates: OrderedSet[str],
@@ -1263,7 +1272,7 @@ def read_before_written(
         elements = [
             e.data.get_dst_subset(e, state)
             for e in state.in_edges(dn)
-            if not e.data.is_empty() and not (isinstance(e.src, nodes.EntryNode) and e.data.data == dn.data)
+            if not e.data.is_empty() and not passes_through(state, e, dn.data)
         ]
         if any(subset is None for subset in elements):
             return {dn.data}

@@ -21,8 +21,8 @@ from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize.normalization.normalize_integer_division import NormalizeIntegerDivision
-from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import AssumeSymbolConstraints
 from dace.transformation.passes.cpu_specialization.chunk_anti_dependence import ChunkAntiDependence
+from tests.helpers.premises import nonnegative
 
 N = dace.symbol("N")
 
@@ -505,9 +505,7 @@ def test_the_full_pipeline_reaches_the_seam_rewrite(prog, offset):
     cpu_specialize(sdfg)
     assert [n for n in sdfg.arrays if n.endswith("_antidep_seam")], "ChunkAntiDependence did not fire"
     assert not _snapshot_copies(sdfg), "the whole-window snapshot copy survived the rewrite"
-    # The prologue and seam states need no guard re-anchored, and no index is left a python ``//``: the CPU stage
-    # needs no second run of either canonical hygiene pass
-    assert AssumeSymbolConstraints().apply_pass(sdfg, {}) is None
+    # No index is left a python ``//``: the CPU stage needs no second run of the canonical hygiene pass
     assert NormalizeIntegerDivision().apply_pass(sdfg, {}) is None
 
     n = 4096
@@ -617,7 +615,7 @@ def test_read_behind_runs_a_reverse_sweep_and_is_bit_exact():
     """s112 reads behind its write: chunks run descending, and their first iterations read the seam last."""
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
-    sdfg = canonicalize(_shift_back.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
+    sdfg = canonicalize(_shift_back.to_sdfg(simplify=True), target="cpu", validate=True)
     assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert not _snapshot_copies(sdfg)
@@ -649,8 +647,8 @@ def test_chunking_scope_local_products_does_not_orphan_their_data_facts():
     """MapToForLoop moves cloned scalar descriptors into its body, so their old entry facts must move out with them."""
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
-    reference = canonicalize(_local_products.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
-    sdfg = canonicalize(_local_products.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
+    reference = canonicalize(_local_products.to_sdfg(simplify=True), target="cpu", validate=True)
+    sdfg = canonicalize(_local_products.to_sdfg(simplify=True), target="cpu", validate=True)
     assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert all(name in sdfg.arrays for name in sdfg.premise_repo.data)
@@ -678,7 +676,7 @@ def test_stepped_nested_body_chunks_one_boundary_iteration():
     """s116 steps by four: its stride and seam width are different, and its nested body follows the redirect."""
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
-    sdfg = canonicalize(_stepped_nested.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
+    sdfg = canonicalize(_stepped_nested.to_sdfg(simplify=True), target="cpu", validate=True)
     assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert not _snapshot_copies(sdfg)
@@ -704,7 +702,7 @@ def test_off_residue_stepped_ranges_use_the_last_executed_iteration_for_the_trai
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     for n, hi in ((9, 3), (40, 35)):
-        sdfg = canonicalize(_stepped_nested.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
+        sdfg = canonicalize(_stepped_nested.to_sdfg(simplify=True), target="cpu", validate=True)
         match = ChunkAntiDependence()._match(next(iter(sdfg.states())), sdfg)
         assert match is not None
         match[2].map.range = subsets.Range([(0, hi, 4)])
@@ -739,8 +737,8 @@ def test_three_statement_nested_body_redirects_its_snapshot_connector():
     """s243 keeps its body nested, including shared input/output connectors, but loses the full snapshot."""
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
-    reference = canonicalize(_three_statement_nested.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
-    sdfg = canonicalize(_three_statement_nested.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
+    reference = canonicalize(_three_statement_nested.to_sdfg(simplify=True), target="cpu", validate=True)
+    sdfg = canonicalize(_three_statement_nested.to_sdfg(simplify=True), target="cpu", validate=True)
     assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert not _snapshot_copies(sdfg)
@@ -770,8 +768,8 @@ def test_distributed_writer_chunks_without_cloning_its_reader_map():
     """s211's ``b`` writer chunks alone; the independent ``a`` map still runs once, after every ``b`` stage."""
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
-    reference = canonicalize(_distributed_read_ahead.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
-    sdfg = canonicalize(_distributed_read_ahead.to_sdfg(simplify=True), target="cpu", validate=True, peel_limit=4)
+    reference = canonicalize(_distributed_read_ahead.to_sdfg(simplify=True), target="cpu", validate=True)
+    sdfg = canonicalize(_distributed_read_ahead.to_sdfg(simplify=True), target="cpu", validate=True)
     assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert "b_split_snap" not in sdfg.arrays
@@ -815,8 +813,8 @@ def test_symbolic_read_behind_chunks_the_scicomp_subset_sum():
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
     from dace.transformation.passes.finalize.finalize import finalize_for_target
 
-    reference = canonicalize(_subset_sum.to_sdfg(simplify=True), target="cpu", validate=True, nonnegative_symbols=["N"])
-    sdfg = canonicalize(_subset_sum.to_sdfg(simplify=True), target="cpu", validate=True, nonnegative_symbols=["N"])
+    reference = canonicalize(nonnegative(_subset_sum.to_sdfg(simplify=True), ["N"]), target="cpu", validate=True)
+    sdfg = canonicalize(nonnegative(_subset_sum.to_sdfg(simplify=True), ["N"]), target="cpu", validate=True)
     assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
     assert len(_chunk_maps(sdfg)) == 1
     finalize_for_target(sdfg, "cpu")
