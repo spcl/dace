@@ -73,7 +73,7 @@ from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_m
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 from dace.transformation.passes.loop_fission import linear_blocks
 from dace.transformation.passes.loop_invariant_code_motion import subset_in_bounds
-from dace.transformation.passes.loop_specialization import own_map_transients
+from dace.transformation.passes.loop_specialization import own_local_transients
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 
 
@@ -1923,7 +1923,7 @@ def move_map_guard(st: SDFGState, me: nodes.MapEntry, ns: nodes.NestedSDFG, cb: 
     conditions = [None if cond is None else CodeBlock(outer_condition(st, ns, cond)) for cond, _ in cb.branches]
     # Keep the last branch as the original state; earlier branches are copies.
     copies = [copy.deepcopy(st) for _ in cb.branches[:-1]]
-    own_map_transients(st, copies)
+    own_local_transients(st, copies)
     states = [*copies, st]
     replace_conditional_with_branch(ns.sdfg, cb.label, cb.branches[-1][1])
     cfg, in_edges, out_edges, is_start = detach_state(st)
@@ -1984,7 +1984,7 @@ def move_equal_map_guards(st: SDFGState, me: nodes.MapEntry, guards: list[nodes.
     outer_cb.add_branch(cond, wrap)
 
     skipped = copy.deepcopy(st)
-    own_map_transients(st, [skipped])
+    own_local_transients(st, [skipped])
     # Detached copy still needs its SDFG for descriptor lookups.
     skipped.sdfg = st.sdfg
     for ns in [skipped.node(node_id) for node_id in conditionals]:
