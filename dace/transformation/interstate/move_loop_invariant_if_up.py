@@ -109,23 +109,23 @@ def _enclosing_loops(loop: LoopRegion, sdfg: SDFG) -> list[LoopRegion]:
     return out
 
 
-def _reads_outside(loop: LoopRegion, cb: ConditionalBlock) -> set[str]:
-    """Symbols read anywhere in ``loop`` outside the conditional block ``cb``.
+def _reads_outside(loop: LoopRegion, guards: list[ConditionalBlock]) -> set[str]:
+    """Symbols read anywhere in ``loop`` outside the conditional blocks ``guards``, which leave it together.
 
     Covers other body blocks, iedge conditions and RHSes, and the loop's own
     init/condition/update. Used to decide which non-invariant iedge
-    assignments may stay in the loop body when the guard ``cb`` is hoisted
+    assignments may stay in the loop body when ``guards`` are hoisted
     out: an assignment ``key = rhs`` whose ``key`` is NOT in this set is dead
-    outside ``cb`` s branch, so its per-iteration value would be unused under
+    outside their branches, so its per-iteration value would be unused under
     ``not cond`` and keeping it in the loop body is safe.
 
     :param loop: The loop being analyzed.
-    :param cb: The guarding conditional block being considered for hoisting.
-    :returns: The set of symbol names read outside ``cb``.
+    :param guards: The guarding conditional blocks being considered for hoisting.
+    :returns: The set of symbol names read outside ``guards``.
     """
     reads: set[str] = set()
     for blk in loop.nodes():
-        if blk is not cb:
+        if blk not in guards:
             reads |= {str(s) for s in blk.free_symbols}
     for e in loop.edges():
         reads |= {str(s) for s in e.data.condition.get_free_symbols()}
@@ -164,7 +164,12 @@ def strippable_prep(loop: LoopRegion, hoisted: list[tuple[str, str]]) -> dict[st
 
 
 def _hoistable(
-    sdfg: SDFG, loop: LoopRegion, cb: ConditionalBlock, require_full_hoist: bool, loop_w: set[str] | None = None
+    sdfg: SDFG,
+    loop: LoopRegion,
+    cb: ConditionalBlock,
+    require_full_hoist: bool,
+    loop_w: set[str] | None = None,
+    guards: list[ConditionalBlock] | None = None,
 ) -> tuple[CodeBlock, list[tuple[str, str]]] | None:
     """Whether the guard ``cb`` is loop-invariant enough to leave ``loop``.
 
@@ -181,6 +186,8 @@ def _hoistable(
         references that loop's variable or data it writes), do nothing at
         all. Used by the canonicalize pipeline, where a guard left stranded
         between not-perfectly-collapsed map levels is worse than not moving.
+    :param guards: The guards that leave the loop together with ``cb``, ``cb`` included; only ``cb`` when ``None``.
+        Each is judged by a call of its own.
     :returns: ``(cond, hoist_interstate_assignments)`` or ``None``. ``hoist_interstate_assignments``
         is the list of invariant ``(lhs, rhs)`` pairs that must move to the
         outer-guard's incoming edge; per-iteration assignments stay where they
@@ -194,7 +201,7 @@ def _hoistable(
     lvar = str(loop.loop_variable)
     if loop_w is None:
         loop_w = loop_analysis.written_names(loop)
-    outside_reads = _reads_outside(loop, cb)
+    outside_reads = _reads_outside(loop, guards or [cb])
     # Interstate-edge assignments on the loop's own chain. Split into:
     #   - invariant: hoist with the guard;
     #   - per-iteration: must be DEAD outside the branch (lhs not read
@@ -322,7 +329,7 @@ def match_equal_guards(
     written = loop_analysis.written_names(loop)
     hoisted: list[tuple[str, str]] = []
     for guard in guards:
-        verdict = _hoistable(sdfg, loop, guard, require_full_hoist, written)
+        verdict = _hoistable(sdfg, loop, guard, require_full_hoist, written, guards)
         if verdict is None:
             return None
         hoisted = verdict[1]

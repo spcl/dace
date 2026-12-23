@@ -221,12 +221,15 @@ class FuseScopes(ppl.Pass):
     perform_map_fusion = properties.Property(dtype=bool, default=True, desc="Fuse maps as well as loops.")
     partial_reduce_fusion = properties.Property(dtype=bool, default=False, desc="Forwarded to `FuseMaps`.")
     validate = properties.Property(dtype=bool, default=True, desc="Validate the SDFG after fusion.")
+    validate_all = properties.Property(dtype=bool, default=False, desc="Validate after each `FuseMaps` step.")
 
     def __init__(
         self,
         adjacent_only: bool | None = None,
         perform_map_fusion: bool | None = None,
         partial_reduce_fusion: bool | None = None,
+        validate: bool | None = None,
+        validate_all: bool | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -236,6 +239,10 @@ class FuseScopes(ppl.Pass):
             self.perform_map_fusion = perform_map_fusion
         if partial_reduce_fusion is not None:
             self.partial_reduce_fusion = partial_reduce_fusion
+        if validate is not None:
+            self.validate = validate
+        if validate_all is not None:
+            self.validate_all = validate_all
 
     def modifies(self) -> ppl.Modifies:
         return FUSION_MODIFIES
@@ -263,10 +270,11 @@ class FuseScopes(ppl.Pass):
                 allow_intermediates_with_symbolic_size=True,
                 partial_reduce_fusion=self.partial_reduce_fusion,
                 validate=self.validate,
+                validate_all=self.validate_all,
             ).apply_pass(sdfg, pipeline_results)
             fused += sum(len(found) for found in applied.values()) if applied is not None else 0
             fused += self.fuse_shared_axes(sdfg, pipeline_results)
-        if fused and self.validate:
+        if fused and self.validate and not self.validate_all:
             sdfg.validate()
         return fused or None
 
