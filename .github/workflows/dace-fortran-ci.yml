@@ -105,8 +105,8 @@ jobs:
         ulimit -s 65536 || true
         uv run pytest --tb=short --timeout_method thread --timeout=1800 -p no:cacheprovider -m "long" \
           tests/corpus/velocity/velocity_canonicalize_test.py
-    # QE newdxx_g through dace-fortran, canonicalized: structure only, nothing is run. No induction variable left, the
-    # block and atom loops one parallel map reducing into deexx, every CPF loop proven parallel.
+    # QE newdxx_g through dace-fortran, canonicalized: structure, and values against gfortran. The block indices folded,
+    # the block and atom loops one parallel map reducing into deexx, every CPF loop proven parallel.
     - name: QE newdxx canonical form
       if: always() && matrix.group == 'Velocity and QE'
       run: |

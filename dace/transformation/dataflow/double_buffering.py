@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains classes that implement the double buffering pattern."""
 
 import copy
@@ -7,8 +8,10 @@ from ordered_set import OrderedSet
 
 from dace import data, subsets, symbolic
 from dace import sdfg as sd
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, SymbolResolver
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 
@@ -74,6 +77,8 @@ class DoubleBuffering(transformation.SingleStateTransformation):
         # Change condition of loop to one fewer iteration (so that the
         # final one reads from the last buffer)
         map_rstart, map_rend, map_rstride = map_entry.map.range[0]
+        runs = symbolic.provably_le(map_rstart, map_rend, SymbolResolver().facts_at(graph, map_entry))
+        condition = f"({symbolic.symstr(map_rstart)}) <= ({symbolic.symstr(map_rend)})"
         map_rend = symbolic.pystr_to_symbolic(f"({map_rend}) - ({map_rstride})")
         map_entry.map.range = subsets.Range([(map_rstart, map_rend, map_rstride)])
 
@@ -217,7 +222,28 @@ class DoubleBuffering(transformation.SingleStateTransformation):
                 ):
                     node.integrate_into_parent()
 
+        if not runs:
+            self.guard_chain(region, (initial_state, loop, final_state), condition)
         return loop
+
+    @staticmethod
+    def guard_chain(region: ControlFlowRegion, chain: tuple[ControlFlowBlock, ...], condition: str) -> None:
+        """Move the consecutive blocks of ``chain`` into a conditional: the first read and the last computation stand
+        outside of the loop, so an empty range would run them."""
+        guard = ConditionalBlock(f"{chain[1].label}_runs")
+        region.add_node(guard, is_start_block=region.start_block is chain[0], ensure_unique_name=True)
+        for edge in region.in_edges(chain[0]):
+            region.add_edge(edge.src, guard, edge.data)
+        for edge in region.out_edges(chain[-1]):
+            region.add_edge(guard, edge.dst, edge.data)
+        inner = [region.edges_between(first, second)[0].data for first, second in zip(chain, chain[1:])]
+        region.remove_nodes_from(chain)
+        branch = ControlFlowRegion(f"{guard.label}_body")
+        guard.add_branch(CodeBlock(condition), branch)
+        for block in chain:
+            branch.add_node(block, is_start_block=block is chain[0])
+        for first, second, connection in zip(chain, chain[1:], inner):
+            branch.add_edge(first, second, connection)
 
     @staticmethod
     def _modify_memlet(sdfg: sd.SDFG, subset: subsets.Range, data_name: str) -> subsets.Range:

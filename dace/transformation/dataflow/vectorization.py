@@ -1,5 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains classes that implement the vectorization transformation."""
+
+import sympy
 
 from dace import data, dtypes, subsets, symbolic
 from dace.properties import Property, make_properties
@@ -150,18 +153,23 @@ class Vectorization(transformation.SingleStateTransformation):
             old_scope = graph.scope_subgraph(map_entry, True, True)
             new_scope: ScopeSubgraphView = replicate_scope(sdfg, graph, old_scope)
             new_begin = dim_from + (vector_size - (dim_from % vector_size))
-            map_entry.map.range[-1] = (dim_from, new_begin - 1, dim_skip)
+            # A range that ends before the first whole vector has no iteration past ``dim_to``
+            preamble_end = sympy.Min(symbolic.as_expr(new_begin) - 1, symbolic.as_expr(dim_to))
+            map_entry.map.range[-1] = (dim_from, preamble_end, dim_skip)
             # Replace map_entry with the replicated scope (so that the preamble
             # will usually come first in topological sort)
             map_entry = new_scope.entry
             tasklet = new_scope.nodes()[old_scope.nodes().index(tasklet)]
-            new_range[0] = new_begin
+            new_range[0] = new_begin if self.strided_map else symbolic.int_floor(new_begin, vector_size)
 
         # Create postamble non-vectorized map
         if create_postamble:
             new_scope: ScopeSubgraphView = replicate_scope(sdfg, graph, graph.scope_subgraph(map_entry, True, True))
             dim_to_ex = dim_to + 1
-            new_scope.entry.map.range[-1] = (dim_to_ex - (dim_to_ex % vector_size), dim_to, dim_skip)
+            # The last whole vector of a short or empty range ends below the first iteration that is left
+            first = symbolic.as_expr(new_begin if create_preamble else dim_from)
+            postamble_begin = sympy.Max(symbolic.as_expr(dim_to_ex - (dim_to_ex % vector_size)), first)
+            new_scope.entry.map.range[-1] = (postamble_begin, dim_to, dim_skip)
 
         # Change the step of the inner-most dimension.
         map_entry.map.range[-1] = tuple(new_range)

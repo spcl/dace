@@ -61,6 +61,7 @@ from dace.transformation.interstate.loop_to_map import Refusal, stores_may_meet
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.canonicalize.dependences import copied_side
 from dace.transformation.passes.canonicalize.guard_values import loop_guard_values
+from dace.transformation.passes.iteration_domain import executed_trip_count
 from dace.transformation.passes.loop_specialization import (
     SCATTER_FALLBACK_PIN,
     label_arms,
@@ -1325,12 +1326,11 @@ def joint_scatter_key(
               loop's trip count is not derivable.
     """
     sdfg = plan.host_sdfg
-    init = loop_analysis.get_init_assignment(loop)
-    end = loop_analysis.get_loop_end(loop)
-    lstride = loop_analysis.get_loop_stride(loop)
-    if init is None or end is None or lstride is None:
+    # The key array holds one element per iteration, so a range without any must not count below zero
+    trip = executed_trip_count(loop)
+    if trip is None:
         return None
-    trip = symbolic.simplify(symbolic.py_floor(end - init, lstride) + 1)
+    init, lstride = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_stride(loop)
     desc = sdfg.arrays[write.target]
     active_map_dims, kept_target_dims, row_dims = project_independent_map_dims(plan, loop, write)
     key_strides, domain = compact_projected_layout(desc, kept_target_dims)

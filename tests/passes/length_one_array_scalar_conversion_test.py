@@ -10,6 +10,8 @@ into a fresh transient scalar (copy-in in a new start state, copy-out in a new s
 classes, covering the staging, ``preserve_abi``, ``filter`` gating and ``opaque``/View exemptions.
 """
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -926,6 +928,38 @@ def test_a_device_array_that_may_alias_stays_an_array(may_alias: bool):
     assert isinstance(sdfg.arrays["cell"], dd.Array) == may_alias
 
 
+def test_a_symbol_only_a_dropped_accessor_read_leaves_the_mapping_of_its_nest():
+    """Reproducer (never remove): the nest kept mapping the symbol, which validation warns about (cloudsc_monolith)."""
+    body = dace.SDFG("body")
+    for name in ("i", "k"):
+        body.add_symbol(name, dace.int64)
+    body.add_array("a", [8], dace.float64)
+    body.add_transient("t", [1, 1], dace.float64)
+    state = body.add_state()
+    double = state.add_tasklet("double", {"x"}, {"y"}, "y = x * 2.0")
+    store = state.add_tasklet("store", {"x"}, {"y"}, "y = x + 1.0")
+    scratch = state.add_access("t")
+    state.add_edge(state.add_read("a"), None, double, "x", dace.Memlet("a[i]"))
+    state.add_edge(double, "y", scratch, None, dace.Memlet("t[k, 0]"))
+    state.add_edge(scratch, None, store, "x", dace.Memlet("t[k, 0]"))
+    state.add_edge(store, "y", state.add_write("a"), None, dace.Memlet("a[i]"))
+    sdfg = dace.SDFG("dropped_accessor")
+    sdfg.add_array("a", [8], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("cells", {"i": "0:8", "k": "0:1"})
+    nest = state.add_nested_sdfg(body, {"a"}, {"a"}, {"i": "i", "k": "k"})
+    state.add_memlet_path(state.add_read("a"), entry, nest, dst_conn="a", memlet=dace.Memlet("a[0:8]"))
+    state.add_memlet_path(nest, exit_node, state.add_write("a"), src_conn="a", memlet=dace.Memlet("a[0:8]"))
+
+    ConvertLengthOneArraysToScalars(single_element=True).apply_pass(sdfg, {})
+
+    assert isinstance(body.arrays["t"], dd.Scalar)
+    assert set(nest.symbol_mapping) == {"i"}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sdfg.validate()
+
+
 if __name__ == "__main__":
     test_default_scalarizes_transient_length_one_array()
     test_default_skips_signature_arrays()
@@ -976,3 +1010,4 @@ if __name__ == "__main__":
     test_arrayized_conditional_write_keeps_the_value_on_the_path_that_does_not_write()
     for may_alias in (False, True):
         test_a_device_array_that_may_alias_stays_an_array(may_alias)
+    test_a_symbol_only_a_dropped_accessor_read_leaves_the_mapping_of_its_nest()

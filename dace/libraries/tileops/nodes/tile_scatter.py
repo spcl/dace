@@ -123,6 +123,12 @@ class TileScatter(TileOp):
         "same destination address would race without WCR. Lowered to an atomic / "
         "reduction store by the per-arch expansion.",
     )
+    nonatomic = properties.Property(
+        dtype=bool,
+        default=False,
+        desc="Add each lane under ``wcr`` without an atomic: ``_dst`` is a copy only this thread writes. The lanes of "
+        "one tile run one after another, so two that name one element both land.",
+    )
     gather_dims = properties.ListProperty(
         element_type=int,
         default=[],
@@ -343,6 +349,8 @@ class TileScatter(TileOp):
             #   k mapped to tile dim d via dst_dims -> `coeff[d] * dst.strides[k] * __l<d>`
             #   otherwise (untouched by the tile) -> outer `_dst` memlet carries the base offset.
             gather_idx_ref = {}
+            # An index names a row of the array, ``_dst`` points at the first row its memlet covers
+            first = [symstr(begin, cpp_mode=True) for begin, _, _ in dst_edge.data.subset]
             for k in self.gather_dims:
                 conn = f"_idx_{k}"
                 edge = next(e for e in state.in_edges(self) if e.dst_conn == conn)
@@ -359,7 +367,8 @@ class TileScatter(TileOp):
             for k in range(ndim):
                 s = symstr(dst_arr.strides[k])
                 if k in gather_set:
-                    parts.append(f"(({gather_idx_ref[k]}) * ({s}))")
+                    row = gather_idx_ref[k] if first[k] == "0" else f"({gather_idx_ref[k]}) - ({first[k]})"
+                    parts.append(f"(({row}) * ({s}))")
                 elif k in dst_to_tile:
                     d = dst_to_tile[k]
                     parts.append(f"({coeff[d]} * ({s}) * __l{d})")
@@ -385,7 +394,11 @@ class TileScatter(TileOp):
         else:
             src_ref = f"_src[{src_off}]"
         store = f"_dst[{dst_off}] = {src_ref};"
-        if self.wcr:
+        if self.wcr and self.nonatomic:
+            if detect_reduction_type(self.wcr) is not dace.dtypes.ReductionType.Sum:
+                raise NotImplementedError(f"{self.label}: a scatter combines its lanes by a sum only, not {self.wcr}")
+            store = f"_dst[{dst_off}] += {src_ref};"
+        elif self.wcr:
             # Lanes that name one element add into it, from every thread and program, atomically
             if detect_reduction_type(self.wcr) is not dace.dtypes.ReductionType.Sum:
                 raise NotImplementedError(f"{self.label}: a scatter combines its lanes by a sum only, not {self.wcr}")

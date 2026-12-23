@@ -2235,6 +2235,8 @@ def _make_typecast_class(name: str) -> type:
     else:  # complex widths -- neither integer nor real
         return type(name, (DaceFunction,), {"nargs": 1})
     methods["_eval_evalf"] = evaluate_cast
+    # A new cast stays a cast: SymPy would replace ``float32(0.1)`` by its value at once, and the type would be lost
+    methods["_should_evalf"] = classmethod(lambda cls, argument: -1)
     return type(name, (DaceFunction,), methods)
 
 

@@ -57,6 +57,14 @@ def test_a_loop_that_rectifies_canonicalizes():
     np.testing.assert_array_equal(out, expected)
 
 
+def test_a_cast_of_a_real_constant_keeps_its_type():
+    """``float32(0.1) * x`` is a product in single precision: as ``0.100000001490116 * x`` it is one in double."""
+    for text in ("float32(0.1)*x", "float32(2.0)*x", "x + float16(0.5)"):
+        cast = text[text.index("float") : text.index(")") + 1]
+        assert cast in str(symbolic.pystr_to_symbolic(text))
+        assert cast in symbolic.symstr(symbolic.pystr_to_symbolic(text), cpp_mode=False)
+
+
 if __name__ == "__main__":
     for text in ("float32(0)", "float64(0)", "int32(0)", "uint8(0)", "bool_(1)", "bfloat16(0)"):
         test_an_extremum_takes_a_cast_constant_beside_a_symbol(text)
@@ -68,3 +76,4 @@ if __name__ == "__main__":
     for text in ("int8(300)", "float16(100000)", "uint8(-1)"):
         test_a_constant_the_type_cannot_hold_has_no_value(text)
     test_a_loop_that_rectifies_canonicalizes()
+    test_a_cast_of_a_real_constant_keeps_its_type()
