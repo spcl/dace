@@ -214,7 +214,54 @@ def test_part_of_overwritten_array():
     assert np.allclose(gradient, expected, atol=1e-6)
 
 
+def _gradient_and_finite_differences(program) -> tuple[np.ndarray, np.ndarray]:
+    values, step = np.random.default_rng(1).random((4, 4)), 1e-6
+    expected, gradient = np.zeros((4, 4)), np.zeros((4, 4))
+    for index in np.ndindex(4, 4):
+        above, below = values.copy(), values.copy()
+        above[index] += step
+        below[index] -= step
+        expected[index] = (program.f(above) - program.f(below)) / (2 * step)
+    sdfg = program.to_sdfg(simplify=True)
+    add_backward_pass(sdfg=sdfg, inputs=["a"], outputs=["__return"])
+    sdfg(a=values.copy(), gradient_a=gradient, gradient___return=np.ones(1))
+    return gradient, expected
+
+
+@dace.program
+def _copy_column(a: dace.float64[4, 4]):
+    a[:, -1] = a[:, -2]
+    return np.sum(a)
+
+
+@dace.program
+def _copy_and_clear_rows(a: dace.float64[4, 4]):
+    a[0, :] = a[1, :]
+    a[-1, :] = 0
+    return np.sum(a)
+
+
+@dace.program
+def _copy_all_boundaries(a: dace.float64[4, 4]):
+    for _ in range(2):
+        a[:, -1] = a[:, -2]
+        a[0, :] = a[1, :]
+        a[:, 0] = a[:, 1]
+        a[-1, :] = 0
+    return np.sum(a)
+
+
+@pytest.mark.autodiff
+@pytest.mark.parametrize("program", [_copy_column, _copy_and_clear_rows, _copy_all_boundaries])
+def test_copies_within_an_array(program):
+    """The backward pass reads and clears what a copy wrote, and adds it to what the copy read."""
+    gradient, expected = _gradient_and_finite_differences(program)
+    assert np.allclose(gradient, expected, atol=1e-5)
+
+
 if __name__ == "__main__":
+    for _program in [_copy_column, _copy_and_clear_rows, _copy_all_boundaries]:
+        test_copies_within_an_array(_program)
     test_nested()
     test_nested_forwarding()
     test_triple_nested_forwarding()

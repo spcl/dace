@@ -646,7 +646,27 @@ class BackwardPassGenerator:
 
         return False
 
-    def _zero_out_gradient(self, forward_state: SDFGState, forward_node: nodes.AccessNode, memlet: Memlet) -> None:
+    def _written_subset(self, state: SDFGState, edge: dstate.MultiConnectorEdge) -> subsets.Subset:
+        """
+        Returns the elements that an edge of the forward pass writes in the access node that it leads to.
+
+        ``Memlet.dst_subset`` is not set before the memlet has been initialized against its edge, which nothing
+        guarantees for an SDFG that was never simplified. The data name decides which side is written just as well,
+        unless both sides have the same name.
+
+        :param state: The forward state containing the edge.
+        :param edge: The edge, whose destination is an access node.
+        :return: The written subset.
+        """
+        memlet = edge.data
+        if ad_utils.is_copy_within_container(edge):
+            return memlet.get_dst_subset(edge, state)
+        subset = memlet.subset if memlet.data == edge.dst.data else memlet.other_subset
+        # A copy edge that names only its SOURCE (``b_0[0] -> b``) leaves the destination side implicit, which means the
+        # whole array.
+        return subset if subset is not None else subsets.Range.from_array(state.sdfg.arrays[edge.dst.data])
+
+    def _zero_out_gradient(self, forward_state: SDFGState, forward_edge: dstate.MultiConnectorEdge) -> None:
         """
         Zero out gradients for overwritten arrays in the forward pass.
 
@@ -661,9 +681,9 @@ class BackwardPassGenerator:
         The operation is skipped when possible to optimize performance.
 
         :param forward_state: The state in the forward pass containing the write.
-        :param forward_node: The access node being overwritten.
-        :param memlet: The memlet describing the write operation.
+        :param forward_edge: The edge that writes to the access node being overwritten.
         """
+        forward_node, memlet = forward_edge.dst, forward_edge.data
         # Extra checks to only do this if necessary
         # If this access node is not written to in the forward pass except for this one time, we don't need to zero it out
         # An exception is made for required gradients that can be read outside the scope of the SDFG
@@ -715,17 +735,8 @@ class BackwardPassGenerator:
             map_exit_memlet.data = backward_node.data
 
             # Create the tasklet to zero out only the section in the memlet.
-            # First, get the range that the zeroout map should iterate over: the
-            # subset the forward pass WRITES. `Memlet.dst_subset` cannot say which
-            # side that is until the memlet has been initialized against its edge,
-            # which nothing here guarantees -- an SDFG that was never simplified
-            # reaches this with the flag unset, and `dst_subset` is then None. The
-            # data name decides it just as well, and is what the copy below uses.
-            written_subset = memlet.subset if memlet.data == forward_node.data else memlet.other_subset
-            if written_subset is None:
-                # A copy edge that names only its SOURCE (``b_0[0] -> b``) leaves the
-                # destination side implicit, which means the whole array.
-                written_subset = subsets.Range.from_array(array_desc)
+            # First, get the range that the zeroout map should iterate over.
+            written_subset = self._written_subset(forward_state, forward_edge)
             ranges = []
             for iteration in written_subset:
                 if isinstance(iteration, tuple):
@@ -1682,9 +1693,7 @@ class BackwardPassGenerator:
 
                             # We need to zero out the same memlet accesses in the backward pass
                             if zero_out:
-                                self._zero_out_gradient(
-                                    forward_state=forward_state, forward_node=node, memlet=edge.data
-                                )
+                                self._zero_out_gradient(forward_state=forward_state, forward_edge=edge)
 
                 # Cleanup of isolated nodes
                 # We will have an isolated node if it is not connected to any other node in the state view
@@ -1805,7 +1814,7 @@ class BackwardPassGenerator:
                         zero_in_dege = backward_state.in_edges(node)
                         assert len(zero_in_dege) == 1
                         zeroed_memlet = zero_in_dege[0].data
-                        if zeroed_memlet.subset == edge.data.subset:
+                        if zeroed_memlet.subset == self._written_subset(forward_state, edge):
                             backward_dst_node = node
                             break
 
@@ -1830,11 +1839,11 @@ class BackwardPassGenerator:
                 # If this is a connection between two access nodes we need to flip the memlet subsets
                 if isinstance(forward_node, nodes.AccessNode):
                     # Special case for when the two access nodes are the same
-                    if forward_node.data == dest_node.data and fwd_memlet.other_subset is not None:
+                    if ad_utils.is_copy_within_container(edge):
                         new_memlet = dace.Memlet(
                             data=self.reverse_map[forward_node].data,
-                            subset=copy.deepcopy(fwd_memlet.other_subset),
-                            other_subset=copy.deepcopy(fwd_memlet.subset),
+                            subset=copy.deepcopy(fwd_memlet.get_src_subset(edge, forward_state)),
+                            other_subset=copy.deepcopy(fwd_memlet.get_dst_subset(edge, forward_state)),
                         )
                     else:
                         new_memlet = dace.Memlet(

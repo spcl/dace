@@ -28,6 +28,16 @@ from dace.sdfg.state import LoopRegion
 SYMBOL_TABLE_GLOBAL = "dace_ad_symbol_table"
 
 
+def is_copy_within_container(edge: dgraph.MultiConnectorEdge) -> bool:
+    """Whether an edge copies one part of a container to another part (``A[0] -> A[1]``)."""
+    return (
+        isinstance(edge.src, nd.AccessNode)
+        and isinstance(edge.dst, nd.AccessNode)
+        and edge.src.data == edge.dst.data
+        and edge.data.other_subset is not None
+    )
+
+
 def forward_in_desc_with_name(forward_node: nd.Node, context: BackwardContext, name: str) -> dt.Data:
     """Find the descriptor of the data that connects to input connector ``name``.
 
