@@ -34,7 +34,42 @@ from dace.transformation.passes.analysis import loop_analysis
 IndexExpr = str | int | symbolic.SymbolicType
 
 
-def _check_range(subset: subsets.Subset, a: IndexExpr, itersym: symbolic.symbol, b: IndexExpr, step: IndexExpr) -> bool:
+def _iterations_disjoint(
+    begin: IndexExpr, end: IndexExpr, itersym: symbolic.symbol, step: IndexExpr, extents: dict[str, IndexExpr | None]
+) -> bool:
+    """Whether ``begin:end`` moves by at least its width per iteration. ``extents`` is that of ``_varying_extents``."""
+    begin, itersym = symbolic.equalize_symbols(symbolic.pystr_to_symbolic(begin), itersym)
+    width = symbolic.pystr_to_symbolic(end) - begin + 1
+    for inner in [s for s in begin.free_symbols if s.name in extents]:
+        if extents[inner.name] is None or not begin.diff(inner).is_number:
+            return False
+        width += abs(begin.diff(inner)) * extents[inner.name]
+    # Each argument bounds a clamped end such as ``min(i + 4, N)``
+    clamp = next((term for term in sp.Add.make_args(width) if isinstance(term, sp.Min)), None)
+    widths = [width] if clamp is None else [width - clamp + arg for arg in clamp.args]
+    return any((symbolic.simplify(abs(begin.diff(itersym) * step) - w) >= 0) == True for w in widths)
+
+
+def _varying_extents(loop: LoopRegion) -> dict[str, IndexExpr | None]:
+    """``last - first`` of each symbol that varies inside an iteration of ``loop``, or None if unknown."""
+    extents: dict[str, IndexExpr | None] = dict.fromkeys(loop_varying_symbols(loop))
+    for inner in loop.all_control_flow_regions():
+        if isinstance(inner, LoopRegion) and inner is not loop and inner.loop_variable:
+            first, last = loop_analysis.get_init_assignment(inner), loop_analysis.get_loop_end(inner)
+            if None not in (first, last):
+                extents[inner.loop_variable] = sp.Max(extents[inner.loop_variable] or 0, abs(last - first))
+    return extents
+
+
+def _check_range(
+    subset: subsets.Subset,
+    a: IndexExpr,
+    itersym: symbolic.symbol,
+    b: IndexExpr,
+    step: IndexExpr,
+    extents: dict[str, IndexExpr | None] | None = None,
+) -> bool:
+    """Whether a dimension of ``subset`` moves with ``itersym``; given ``extents``, without overlap of iterations."""
     found = False
     for rb, re, _ in subset.ndrange():
         if rb != 0:
@@ -49,6 +84,8 @@ def _check_range(subset: subsets.Subset, a: IndexExpr, itersym: symbolic.symbol,
                 continue
             if (abs(m[a]) >= 1) != True:
                 continue
+        if extents is not None and not _iterations_disjoint(rb, re, itersym, step, extents):
+            continue
         found = True
         break
     return found
@@ -70,7 +107,13 @@ def _through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG
 
 
 def _nested_writes_iter_indexed(
-    nsdfg_node: nodes.NestedSDFG, conn: str, itersym: symbolic.symbol, a: IndexExpr, b: IndexExpr, step: IndexExpr
+    nsdfg_node: nodes.NestedSDFG,
+    conn: str,
+    itersym: symbolic.symbol,
+    a: IndexExpr,
+    b: IndexExpr,
+    step: IndexExpr,
+    extents: dict[str, IndexExpr | None],
 ) -> bool:
     """Every write to ``conn`` inside ``nsdfg_node`` is ``a*i+b``-indexed; the connector memlet is
     the union over the loop, so read the inner subsets through ``symbol_mapping``."""
@@ -83,7 +126,7 @@ def _nested_writes_iter_indexed(
                 if e.data is None or e.data.wcr is not None:
                     return False
                 if isinstance(e.src, nodes.NestedSDFG):
-                    if not _nested_writes_iter_indexed(e.src, e.src_conn, itersym, a, b, step):
+                    if not _nested_writes_iter_indexed(e.src, e.src_conn, itersym, a, b, step, extents):
                         return False
                     found = True
                     continue
@@ -91,7 +134,9 @@ def _nested_writes_iter_indexed(
                 if dst_subset is None:
                     return False
                 outer = _through_symbol_mapping(dst_subset, nsdfg_node)
-                if not _check_range(outer, a, itersym, b, step):
+                # The nested SDFG's own symbols may vary
+                own = dict.fromkeys({str(s) for s in dst_subset.free_symbols} - nsdfg_node.symbol_mapping.keys())
+                if not _check_range(outer, a, itersym, b, step, {**extents, **own}):
                     return False
                 found = True
     return found
@@ -505,6 +550,7 @@ class LoopToMap(xf.MultiStateTransformation):
         a = sp.Wild("a", exclude=[itersym])
         b = sp.Wild("b", exclude=[itersym])
 
+        extents = _varying_extents(self.loop)
         for state in loop_states:
             for dn in state.data_nodes():
                 if dn.data not in other_access_nodes:
@@ -517,16 +563,16 @@ class LoopToMap(xf.MultiStateTransformation):
                             continue
                         if e.data.dynamic and e.data.wcr is None:
                             dst_subset = e.data.get_dst_subset(e, state)
-                            if not (dst_subset and _check_range(dst_subset, a, itersym, b, step)):
+                            if not (dst_subset and _check_range(dst_subset, a, itersym, b, step, extents)):
                                 return False
 
                         # Unique per iteration: ``a*i+b`` with ``|a| >= 1`` and ``i`` used.
                         if e.data.wcr is None:
                             dst_subset = e.data.get_dst_subset(e, state)
-                            ok = bool(dst_subset) and _check_range(dst_subset, a, itersym, b, step)
+                            ok = bool(dst_subset) and _check_range(dst_subset, a, itersym, b, step, extents)
                             # The connector memlet hides the inner per-iteration write.
                             if not ok and isinstance(e.src, nodes.NestedSDFG):
-                                ok = _nested_writes_iter_indexed(e.src, e.src_conn, itersym, a, b, step)
+                                ok = _nested_writes_iter_indexed(e.src, e.src_conn, itersym, a, b, step, extents)
                                 if ok and not _nested_reads_match_writes(e.src, e.src_conn, itersym, a, b, step):
                                     ok = False
                             if not ok and not permissive:
