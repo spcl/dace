@@ -1567,7 +1567,8 @@ def from_schedule_tree(
     result.constants_prop = copy.deepcopy(frontend_nodes.serializable_constants(stree))
     result.callback_mapping = copy.deepcopy(stree.callback_mapping)
     result.callback_objects = stree.materialize_callbacks()  # Live Python objects, which are shared with the tree
-    result.callback_sources = {
+    result.callback_sources = dict(stree.callback_sources)
+    result.callback_sources |= {
         node.outlined_function_name: node.outlined_function_code
         for node in stree.preorder_traversal()
         if isinstance(node, tn.PythonCallbackNode)

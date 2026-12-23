@@ -768,6 +768,8 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
     stree.symbols = sdfg.symbols
     stree.constants = sdfg.constants_prop
     stree.callback_mapping = dict(sdfg.callback_mapping)
+    stree.callback_objects = dict(sdfg.callback_objects)
+    stree.callback_sources = dict(sdfg.callback_sources)
     stree.arg_names = list(sdfg.arg_names)
 
     # Since the SDFG is assumed to be de-aliased and contain unique names, we union the contents of
@@ -779,8 +781,13 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
         stree.containers.update(transients)
         stree.symbols.update(symbols)
         stree.constants.update(constants)
-        for name, callback in nsdfg.callback_mapping.items():
-            stree.callback_mapping.setdefault(name, callback)
+        for merged, callbacks in (
+            (stree.callback_mapping, nsdfg.callback_mapping),
+            (stree.callback_objects, nsdfg.callback_objects),
+            (stree.callback_sources, nsdfg.callback_sources),
+        ):
+            for name, callback in callbacks.items():
+                merged.setdefault(name, callback)
 
         # Code blocks of all SDFGs are merged per code generation target, without duplicates
         for merged, code in (

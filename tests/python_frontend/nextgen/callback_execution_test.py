@@ -408,6 +408,18 @@ class Scaling:
         a[:] = a * factor
 
 
+def test_callback_in_schedule_tree_of_sdfg():
+    """Programs can be optimized as schedule trees and converted back, which must not remove the callbacks."""
+    scaling = Scaling()
+    sdfg = scaling.scale.to_sdfg().as_schedule_tree().as_sdfg()
+    assert sdfg.callback_objects and sdfg.callback_sources
+    sdfg.name += "_from_tree"
+    a = np.ones(4)
+    sdfg(a=a, **scaling.scale.__sdfg_closure__())
+    assert np.all(a == 2)
+    assert scaling.factor.calls == 1
+
+
 def test_callback_in_loaded_sdfg(tmp_path):
     """
     A file cannot contain the Python functions, so the callback is created again from its source code and the function
@@ -452,8 +464,9 @@ def middle_program(a):
     a[2] = value
 
 
+@pytest.mark.parametrize("convert", [False, True])
 @pytest.mark.parametrize("load", [False, True])
-def test_callbacks_in_nested_sdfgs(load, tmp_path):
+def test_callbacks_in_nested_sdfgs(load, convert, tmp_path):
     """The callbacks of each program have the same names, before they are part of one program."""
 
     @dace.program
@@ -469,6 +482,9 @@ def test_callbacks_in_nested_sdfgs(load, tmp_path):
         sdfg.save(tmp_path / "nested.sdfg")
         sdfg = dace.SDFG.from_file(str(tmp_path / "nested.sdfg"))
         sdfg.name += "_loaded"
+    if convert:
+        sdfg = sdfg.as_schedule_tree().as_sdfg()
+        sdfg.name += "_from_tree"
     sdfg(a=a, **outer_program.__sdfg_closure__())
     assert np.allclose(a, [2, 20, 21])
     assert RECORD == ["first", "second", "first"]

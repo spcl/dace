@@ -461,6 +461,8 @@ class ScheduleTreeRoot(ScheduleTreeScope):
     #: comes from the program's closure. Not serializable: these are runtime
     #: objects, and a tree read back from disk has to materialize them again.
     callback_objects: dict[str, Any]
+    #: Source code of callbacks that are not nodes of the tree, because the tree was created from an SDFG
+    callback_sources: dict[str, str]
 
     def __init__(
         self,
@@ -477,6 +479,7 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         init_code: dict[str, CodeBlock] | None = None,
         exit_code: dict[str, CodeBlock] | None = None,
         callback_objects: dict[str, Any] | None = None,
+        callback_sources: dict[str, str] | None = None,
         folded_constants: set[str] | None = None,
     ) -> None:
         super().__init__(children=children, parent=None)
@@ -492,6 +495,7 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         self.init_code = init_code if init_code is not None else dict()
         self.exit_code = exit_code if exit_code is not None else dict()
         self.callback_objects = callback_objects if callback_objects is not None else dict()
+        self.callback_sources = callback_sources if callback_sources is not None else dict()
         #: Names in :attr:`constants` a frontend already substituted at every
         #: use. They stay here because a callback's namespace is built from all
         #: constants, but they are not carried into an SDFG's constant
