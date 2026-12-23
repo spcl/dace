@@ -3583,6 +3583,10 @@ class LoopLift:
         # Find read/write sets
         read_set, write_set = set(), set()
         for state in self.loop.states():
+            # A container that only orders is in neither set, so the nest would not get it: hand its order on instead
+            for node in state.data_nodes():
+                if all(edge.data.is_empty() for edge in state.all_edges(node)):
+                    state.remove_node(node)
             rset, wset = state.read_and_write_sets()
             read_set |= rset
             write_set |= wset

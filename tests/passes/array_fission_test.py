@@ -33,6 +33,7 @@ from dace.transformation.interstate import LoopToMap
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes import ArrayFission, PrivatizeScalarsAndArrays, ScalarFission
 from dace.transformation.passes.analysis import ArrayWriteShadowScopes, fully_overwritten_arrays
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = 16
 M = 8
@@ -808,7 +809,77 @@ def test_an_array_a_loop_overwrites_element_by_element_gets_a_version_there(shap
     assert np.array_equal(got, expected)
 
 
+@dace.program
+def stored_through_an_index(A: dace.float64[N, M], idx: dace.int64[2], out1: dace.float64[N, M]):
+    for i in range(N):
+        tmp = np.zeros(M)
+        tmp[idx] = A[i, 0:2]
+        out1[i, :] = tmp
+
+
+@dace.program
+def stored_under_a_condition(A: dace.float64[N, M], idx: dace.int64[2], out1: dace.float64[N, M]):
+    for i in range(N):
+        tmp = np.zeros(M)
+        for j in dace.map[0:M]:
+            with dace.tasklet:
+                a << A[i, j]
+                o >> tmp(-1)[j]
+                if a > 0.5:
+                    o = a
+        out1[i, :] = tmp
+
+
+@dace.program
+def added_to(A: dace.float64[N, M], idx: dace.int64[2], out1: dace.float64[N, M]):
+    for i in range(N):
+        tmp = np.ones(M)
+        for j in dace.map[0:M]:
+            with dace.tasklet:
+                a << A[i, j]
+                o >> tmp(1, lambda x, y: x + y)[j]
+                o = a
+        out1[i, :] = tmp
+
+
+def through_an_index(A: np.ndarray, idx: np.ndarray) -> np.ndarray:
+    expected = np.zeros((N, M))
+    expected[:, idx] = A[:, 0:2]
+    return expected
+
+
+PARTIAL_STORES = {
+    "index": (stored_through_an_index, through_an_index),
+    "dynamic": (stored_under_a_condition, lambda A, idx: np.where(A > 0.5, A, 0.0)),
+    "wcr": (added_to, lambda A, idx: 1.0 + A),
+}
+
+
+@pytest.mark.parametrize("whole_pipeline", [False, True])
+@pytest.mark.parametrize("store", PARTIAL_STORES)
+def test_a_store_that_leaves_old_values_starts_no_version(store: str, whole_pipeline: bool):
+    """The fill before the store is still read: both stay in one container, and the values hold."""
+    program, reference = PARTIAL_STORES[store]
+    A = np.random.default_rng(0).uniform(size=(N, M))
+    idx = np.array([M - 1, 1])
+    sdfg = program.to_sdfg(simplify=True)
+    sdfg.name = f"partial_store_{store}_{whole_pipeline}"
+    if whole_pipeline:
+        canonicalize(sdfg, target="cpu")
+    else:
+        PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
+        [tmp] = tmp_versions(sdfg)
+        stores = [state.in_degree(node) for state in sdfg.states() for node in state.data_nodes() if node.data == tmp]
+        assert sum(stores) >= 2
+    got = np.full((N, M), 7.0)
+    sdfg(A=A, idx=idx, out1=got)
+    assert np.allclose(got, reference(A, idx), rtol=1e-14, atol=0), got
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
     for refill in REFILLS:
         test_an_array_a_loop_overwrites_element_by_element_gets_a_version_there(refill)
+    for partial in PARTIAL_STORES:
+        for pipeline in (False, True):
+            test_a_store_that_leaves_old_values_starts_no_version(partial, pipeline)
