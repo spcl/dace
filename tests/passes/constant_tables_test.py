@@ -21,6 +21,7 @@ from dace.transformation.passes.constant_tables import (
     DecidedConditions,
     affine_table,
     constant_assignment,
+    fold_literal_fills,
     read_constant_tables,
 )
 from dace.transformation.passes.finalize.finalize import unroll_short_loops
@@ -105,6 +106,26 @@ def test_an_outlined_reader_of_the_constant_still_compiles_and_computes_the_same
     sdfg(out=out, first=first)
     assert np.array_equal(out, np.array([TABLE[i % 5] for i in range(N)], dtype=np.int32))
     assert first[0] == TABLE[1]
+
+
+@pytest.mark.parametrize("implementation", ["legacy", "experimental"])
+def test_a_folded_table_read_in_a_kernel_is_declared_there_and_not_passed(implementation: str):
+    """A kernel scheduled by hand: the offloading, which gives a constant a device copy, never runs."""
+    sdfg = table_then_lookup()
+    fold_literal_fills(sdfg)
+    for name in ("iphase", "out"):
+        sdfg.arrays[name].storage = dace.StorageType.GPU_Global
+    entry = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+    entry.map.schedule = dace.ScheduleType.GPU_Device
+    with (
+        dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation),
+        dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"),
+    ):
+        device = next(obj.clean_code for obj in sdfg.generate_code() if obj.title == "CUDA")
+    kernel = device[device.index("__global__") :]
+    assert "int iphase[5] = {" in kernel, kernel
+    signature = kernel[: kernel.index("{")]
+    assert "iphase" not in signature, signature
 
 
 def test_a_table_written_again_stays_a_container():
@@ -533,6 +554,8 @@ if __name__ == "__main__":
     test_a_literal_table_becomes_a_constant_and_computes_the_same(False)
     test_a_literal_table_becomes_a_constant_and_computes_the_same(True)
     test_an_outlined_reader_of_the_constant_still_compiles_and_computes_the_same()
+    test_a_folded_table_read_in_a_kernel_is_declared_there_and_not_passed("legacy")
+    test_a_folded_table_read_in_a_kernel_is_declared_there_and_not_passed("experimental")
     test_a_table_written_again_stays_a_container()
     test_a_literal_read_of_a_table_on_an_edge_becomes_its_value()
     test_a_read_at_a_literal_expression_becomes_its_value()
