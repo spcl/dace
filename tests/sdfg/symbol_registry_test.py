@@ -1,9 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import json
 import pathlib
 import re
 
+import numpy as np
 import pytest
 import sympy
 
@@ -417,6 +419,17 @@ def test_an_sdfg_saved_without_a_repository_loads_its_symbols():
         assert dict(dace.SDFG.from_json(saved).symbols) == {"N": dace.int64}
 
 
+def test_an_explicit_declaration_after_a_shape_is_kept():
+    """Reproducer: a map over ``N`` removed the ``N`` declared after a shape had named it."""
+    sdfg = dace.SDFG("declared_after_shape")
+    with pytest.warns(UserWarning, match="is not declared"):
+        sdfg.add_array("A", [dace.symbol("N")], dace.float64)
+    sdfg.add_symbol(dace.symbol("N", dace.int64, positive=True))
+    assert sdfg.symbols["N"] == dace.int64 and sdfg.symbol_repo.params.predicates["N"] == POSITIVE
+    sdfg.release_scope_bound_symbols(["N"])
+    assert "N" in sdfg.symbols
+
+
 def test_arglist_passes_a_scalar_argument_a_shape_names():
     sdfg = dace.SDFG("scalar_extent")
     sdfg.add_scalar("n", dace.int32)
@@ -499,18 +512,42 @@ def test_new_names_avoid_names_bound_after_the_last_lookup():
     assert sdfg.add_transient("y", [1], dace.float64, find_new_name=True)[0] != "y"
 
 
-def test_an_explicit_declaration_after_a_shape_is_kept():
-    """Reproducer: a map over ``N`` removed the ``N`` declared after a shape had named it."""
-    sdfg = dace.SDFG("declared_after_shape")
-    with pytest.warns(UserWarning, match="is not declared"):
-        sdfg.add_array("A", [dace.symbol("N")], dace.float64)
-    sdfg.add_symbol(dace.symbol("N", dace.int64, positive=True))
-    assert sdfg.symbols["N"] == dace.int64 and sdfg.symbol_repo.params.predicates["N"] == POSITIVE
-    sdfg.release_scope_bound_symbols(["N"])
-    assert "N" in sdfg.symbols
+@pytest.mark.parametrize(
+    "kind, lhs, rhs, accepted, refused",
+    [
+        (symbolic.RelationKind.LT, "M", "N", {"M": -1, "N": 5}, {"M": 5, "N": 5}),
+        (symbolic.RelationKind.LE, "M", "N - 1", {"M": 0, "N": 1}, {"M": 0, "N": 0}),
+        (symbolic.RelationKind.LE, "M / 2", "N", {"M": 4, "N": 2}, {"M": 5, "N": 2}),
+    ],
+)
+def test_entry_checks_compare_signed_and_unsigned_symbols_by_value(kind, lhs, rhs, accepted, refused):
+    """Reproducer: C++ converted ``-1`` to unsigned in ``M < N``, and ``N - 1`` wrapped for an unsigned ``N = 0``."""
+    sdfg = dace.SDFG("mixed_sign_fact")
+    sdfg.add_symbol("M", dace.int32)
+    sdfg.add_symbol("N", dace.uint32)
+    sdfg.add_symbol_relation(symbolic.Relation(kind, *(symbolic.pystr_to_symbolic(side) for side in (lhs, rhs))))
+    sdfg.add_array("A", [1], dace.int64)
+    state = sdfg.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("write", {}, {"out"}, "out = N + M")
+    state.add_edge(tasklet, "out", state.add_write("A"), None, dace.Memlet("A[0]"))
+    A = np.zeros(1, dtype=np.int64)
+    compiled = sdfg.compile()
+    compiled(A=A, **accepted)
+    assert A[0] == accepted["M"] + accepted["N"]
+    with pytest.raises(ValueError, match="does not hold"):
+        compiled(A=A, **refused)
 
 
 if __name__ == "__main__":
+    test_entry_checks_compare_signed_and_unsigned_symbols_by_value(
+        symbolic.RelationKind.LT, "M", "N", {"M": -1, "N": 5}, {"M": 5, "N": 5}
+    )
+    test_entry_checks_compare_signed_and_unsigned_symbols_by_value(
+        symbolic.RelationKind.LE, "M", "N - 1", {"M": 0, "N": 1}, {"M": 0, "N": 0}
+    )
+    test_entry_checks_compare_signed_and_unsigned_symbols_by_value(
+        symbolic.RelationKind.LE, "M / 2", "N", {"M": 4, "N": 2}, {"M": 5, "N": 2}
+    )
     test_an_explicit_declaration_after_a_shape_is_kept()
     test_loop_variable_cannot_be_a_symbol()
     test_scope_takes_over_a_symbol_a_shape_declared()

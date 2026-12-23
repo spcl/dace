@@ -310,13 +310,14 @@ def relation_of(text: str) -> symbolic.Relation:
 
 def relation_holds(premise: PremiseUse, inputs: Mapping[str, object]) -> bool:
     relation = relation_of(str(premise.args["expr"]))
-    lhs, rhs = (host_value(side, inputs) for side in (relation.lhs, relation.rhs))
+    # Exact: an integer ``host_value`` would truncate ``M / 2``
+    lhs, rhs = (side.subs({s: int(inputs[str(s)]) for s in side.free_symbols}) for side in (relation.lhs, relation.rhs))
     kinds = symbolic.RelationKind
     if relation.kind is kinds.DIVIDES:
-        return lhs != 0 and rhs % lhs == 0
+        return bool(rhs == 0 if lhs == 0 else rhs % lhs == 0)
     if relation.kind is kinds.MUCH_LT:
-        return lhs < SMALL_BOUND <= rhs
-    return {kinds.LT: lhs < rhs, kinds.LE: lhs <= rhs, kinds.EQ: lhs == rhs, kinds.NE: lhs != rhs}[relation.kind]
+        return bool(lhs < SMALL_BOUND <= rhs)
+    return bool({kinds.LT: lhs < rhs, kinds.LE: lhs <= rhs, kinds.EQ: lhs == rhs, kinds.NE: lhs != rhs}[relation.kind])
 
 
 def relation_assume(premise: PremiseUse, sdfg: SDFG) -> None:

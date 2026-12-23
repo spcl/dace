@@ -64,6 +64,8 @@ def dataclasses_replace(spec: premises.PremiseSpec) -> premises.PremiseSpec:
     [
         ("N % 64 == 0", {"N": 128}, True),
         ("N % 64 == 0", {"N": 100}, False),
+        ("N % K == 0", {"K": 0, "N": 0}, True),
+        ("M / 2 <= N", {"M": 5, "N": 2}, False),
         ("K < N", {"K": 3, "N": 4}, True),
         ("N >= 1", {"N": 0}, False),
         ("K << N", {"K": 3, "N": 64}, True),
@@ -184,6 +186,8 @@ if __name__ == "__main__":
     test_a_user_kind_registers_and_checks()
     test_relations_parse_and_check("N % 64 == 0", {"N": 128}, True)
     test_relations_parse_and_check("N % 64 == 0", {"N": 100}, False)
+    test_relations_parse_and_check("N % K == 0", {"K": 0, "N": 0}, True)
+    test_relations_parse_and_check("M / 2 <= N", {"M": 5, "N": 2}, False)
     test_relations_parse_and_check("K < N", {"K": 3, "N": 4}, True)
     test_relations_parse_and_check("N >= 1", {"N": 0}, False)
     test_relations_parse_and_check("K << N", {"K": 3, "N": 64}, True)

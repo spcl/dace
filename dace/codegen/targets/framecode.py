@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import collections
 import pathlib
 import re
@@ -514,7 +515,7 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
         # Rejects values that violate declared symbol facts
         assumptions = program_assumptions(sdfg)
         if assumptions:
-            readable = {name for name in self.free_symbols(sdfg) if not name.startswith("__dace")}
+            readable = {name: stype for name, stype in sdfg.symbols.items() if name in self.free_symbols(sdfg)}
             callsite_stream.write(assumption_check(sdfg.name, initparams, assumptions, readable), sdfg)
 
         callsite_stream.write(
