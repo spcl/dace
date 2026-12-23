@@ -82,6 +82,7 @@ from dace.transformation.passes.fuse_maps import FuseMaps
 from dace.transformation.passes.fusion_inline import FuseStates
 from dace.transformation.passes.gpu_block_size_selection import select_gpu_device_block_size
 from dace.transformation.passes.gpu_specialization.coarsen_scatter_kernels import CoarsenScatterKernels
+from dace.transformation.passes.gpu_specialization.decide_launch_bounds import DecideLaunchBounds
 from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels import FissionImperfectKernels
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import (
     GPUSpecializationOptions,
@@ -809,6 +810,7 @@ def specialize_after_offload(sdfg: SDFG, tile_programs: bool) -> None:
     owner_axes_to_threads.tile_programs = tile_programs
     owner_axes_to_threads.apply_pass(sdfg, {})
     select_gpu_device_block_size(sdfg)
+    DecideLaunchBounds().apply_pass(sdfg, {})
     # Sized by the block just chosen: a scatter kernel covers enough elements per block for its private copy
     if not tile_programs:
         CoarsenScatterKernels().apply_pass(sdfg, {})

@@ -15,7 +15,7 @@ from dace.libraries.tileops.environments import (
 from dace.libraries.tileops.expansions import ExpandTileIsa, ExpandTilePure
 from dace.libraries.tileops.isa import IsaCall, broadcast_ref, call_text, element_code, template_flag
 from dace.libraries.tileops.kinds import SYMBOL, TILE
-from dace.libraries.tileops.lanes import SEQUENTIAL, TileLowering, nested_loops, tile_offset
+from dace.libraries.tileops.lanes import SEQUENTIAL, TileLowering, masked_value, nested_loops, tile_offset
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.libraries.tileops.operands import (
     Operand,
@@ -202,10 +202,8 @@ class TileITE(TileOp):
             return f"({cast})({reference})" if cast else f"({reference})"
 
         condition, then, otherwise = operands
-        body = (
-            f"_o[{offset}] = ({lane_reference(condition, None)} ? {lane_reference(then, out_ctype)} : "
-            f"{lane_reference(otherwise, out_ctype)});"
-        )
+        arms = lane_reference(then, out_ctype), lane_reference(otherwise, out_ctype)
+        body = f"_o[{offset}] = {masked_value(lane_reference(condition, None), arms[0], out_ctype, arms[1])};"
         return nodes.Tasklet(
             label=f"{self.label}_pure",
             inputs=dict.fromkeys(input_connectors(operands, False)),

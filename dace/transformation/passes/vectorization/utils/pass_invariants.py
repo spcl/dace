@@ -403,19 +403,6 @@ def nested_gather_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tu
                     )
 
 
-def scatter_copy_violations(sdfg: SDFG, widths: tuple[int, ...]) -> Iterator[tuple[str, Map]]:
-    """Every direct copy of an innermost tile map from one array into an indirect element of another
-    (``b[i] -> a[idx[i]]``), as ``(message, map)``: only the store of a computed tile lowers to a scatter."""
-    for access in tile_body_accesses(sdfg, widths):
-        ends = (access.edge.src, access.edge.dst)
-        if (
-            access.stored
-            and all(isinstance(end, AccessNode) and not access.sdfg.arrays[end.data].transient for end in ends)
-            and PerDimKind.GATHER in access.kinds()
-        ):
-            yield f"{access}: a copy into an indirect element, which no tile op stores", access.entry.map
-
-
 def _reduction_chain_origin(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> MultiConnectorEdge[Memlet] | None:
     """Innermost ``body -> MapExit`` edge of the boundary chain ``edge`` sits on."""
     cur = edge
