@@ -24,6 +24,7 @@ from dace.transformation.passes.parallelization.contracts.guarded_scatter import
     ScatterToGuardedMaps,
     detect_scatter_idx_arrays,
     detect_scatter_loops_and_idx_arrays,
+    index_site,
     needs_contract,
 )
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, Verdict
@@ -939,11 +940,11 @@ def checked_windows(sdfg: dace.SDFG) -> list[tuple[str, str]]:
     return [(s.parent_graph.label, str(s.in_edges(n)[0].data)) for n, s in checks]
 
 
-def assert_rounds_are_right(sdfg: dace.SDFG, **more: np.ndarray) -> None:
-    """Rounds of distinct slots, of a slot written twice (the last write stays), and of distinct slots again."""
+def assert_rounds_are_right(sdfg: dace.SDFG, round_with_duplicate: int = 1, **more: np.ndarray) -> None:
+    """Rounds of distinct slots, and one of a slot written twice (the last write stays)."""
     rng = np.random.default_rng(11)
     ip0 = np.array([rng.permutation(SLOTS) for _ in range(ROUNDS)])
-    ip0[1, 3] = ip0[1, 9]
+    ip0[round_with_duplicate, 3] = ip0[round_with_duplicate, 9]
     b = rng.random((BANDS, SLOTS))
     a, ref = np.zeros((BANDS, SLOTS)), np.zeros((BANDS, SLOTS))
     sdfg(a=a, b=b, ip0=ip0, **more)
@@ -982,6 +983,38 @@ def test_a_rebuilt_index_that_is_one_row_of_a_table_is_checked_on_that_row():
     sdfg.validate()
     assert checked_windows(sdfg) == [("rounds", f"order[1, 0:{SLOTS}]")]
     assert_rounds_are_right(sdfg)
+
+
+@pytest.mark.parametrize("round_with_duplicate", [0, 2])
+def test_a_slice_passed_into_the_nest_is_checked_where_the_scatter_reads(round_with_duplicate: int):
+    """The edge names ``order[16:32]``, the scatter reads ``gmap[16 + i]``: a connector describes the whole container,
+    so both are the second half. The first half never holds a duplicate, the second half does in one round."""
+    sdfg = rounds_of_nested_scatters(
+        f"rebuilt_slice_{round_with_duplicate}", "order", [2 * SLOTS], f"j + {SLOTS}", f"i + {SLOTS}"
+    )
+    bands = next(s for s in sdfg.states() if s.label == "bands")
+    for edge in bands.edges():
+        if edge.data.data == "order":
+            edge.data = dace.Memlet(f"order[{SLOTS}:{2 * SLOTS}]")
+    fill = next(s for s in sdfg.states() if s.label == "fill")
+    ones = {"o": dace.Memlet("order[j]")}
+    fill.add_mapped_tasklet("first_half", {"j": f"0:{SLOTS}"}, {}, "o = j", ones, external_edges=True)
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert checked_windows(sdfg) == [("rounds", f"order[{SLOTS}:{2 * SLOTS}]")]
+    assert_rounds_are_right(sdfg, round_with_duplicate)
+
+
+def test_a_connector_that_is_not_the_whole_container_is_checked_in_the_nest():
+    """``order[8:24]`` passed as an array of 16: inner element 0 is outer element 8, so no window translates."""
+    sdfg = rounds_of_nested_scatters("rebuilt_part", "order", [2 * SLOTS], "j", "i")
+    nest = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
+    scatter = next(iter(nest.sdfg.nodes()))
+    whole = index_site(sdfg, scatter, "gmap", None)
+    assert (whole.anchor.label, whole.name) == ("bands", "order")
+    nest.sdfg.arrays["gmap"].set_shape([SLOTS])
+    part = index_site(sdfg, scatter, "gmap", None)
+    assert part.anchor is scatter and part.name == "gmap"
 
 
 def test_a_rebuilt_index_whose_row_moves_with_the_map_is_checked_in_the_map():

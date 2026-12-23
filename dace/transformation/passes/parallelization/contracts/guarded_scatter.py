@@ -1489,7 +1489,8 @@ def rebuilt_around(anchor: ControlFlowBlock, idx_name: str) -> bool:
 
 def passed_array(inner: SDFG, name: str) -> str | None:
     """The array of the enclosing SDFG that a connector passes into ``inner`` as ``name``. ``None`` for a transient, and
-    for an input that is not read straight from an array: a view, or a value computed in the map."""
+    for an input that is not that array as a whole: a view, a value computed in the map, or a connector of another
+    shape or other strides."""
     if inner.arrays[name].transient:
         return None
     state = inner.parent
@@ -1500,8 +1501,9 @@ def passed_array(inner: SDFG, name: str) -> str | None:
     if not isinstance(source, nodes.AccessNode) or edges[0].data.data != source.data:
         return None
     desc = state.sdfg.arrays[source.data]
-    same_rank = len(desc.shape) == len(inner.arrays[name].shape)
-    return source.data if type(desc) is data.Array and same_rank else None
+    # An index inside names the same element outside only while both describe one container: its shape and strides
+    whole = inner.arrays[name].is_equivalent(desc, symbol_mapping=inner.parent_nsdfg_node.symbol_mapping)
+    return source.data if type(desc) is data.Array and whole else None
 
 
 def window_outside(inner: SDFG, window: ScatterIndexSlice | None) -> ScatterIndexSlice | None:
