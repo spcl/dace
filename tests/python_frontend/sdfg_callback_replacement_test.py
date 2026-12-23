@@ -478,10 +478,11 @@ def test_distinct_lambdas_on_same_line():
         return apply_callback(add, values) - apply_callback(subtract, values)
 
     values = np.arange(4, dtype=np.float64)
-    if not hasattr(add.__code__, "co_positions"):
+    if not hasattr(add.__code__, "co_positions") and not dace.Config.get_bool("frontend", "use_nextgen"):
         with pytest.raises(TypeError, match="Cannot identify the source"):
             both.to_sdfg()
     else:
+        # Before Python 3.11, the lambdas cannot be told apart in the source code, and are called in Python
         np.testing.assert_allclose(both(values), np.full_like(values, 4))
 
 

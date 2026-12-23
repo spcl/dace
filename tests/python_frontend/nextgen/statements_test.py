@@ -6,6 +6,7 @@ Tests statements that have no equivalent in an SDFG, or that need the Python int
 
 import ast
 import copy
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -395,7 +396,10 @@ def test_unpack_unknown_type() -> None:
     (
         "match x:\n    case [1, *rest] if rest:\n        y = 1\n    case {'a': b}:\n        y = 2",
         "if x:\n    match x:\n        case 1:\n            y = 1",
-        "try:\n    x = 1\nexcept* ValueError:\n    y = 1",
+        pytest.param(
+            "try:\n    x = 1\nexcept* ValueError:\n    y = 1",
+            marks=pytest.mark.skipif(sys.version_info < (3, 11), reason="Syntax of Python 3.11"),
+        ),
     ),
 )
 def test_unparse(code: str) -> None:
