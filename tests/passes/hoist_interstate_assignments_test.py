@@ -749,6 +749,31 @@ def test_an_element_read_not_provably_in_bounds_stays_in_a_zero_trip_loop():
     assert np.array_equal(out, [13, 13, 13])
 
 
+def test_a_self_updating_recurrence_stays_at_the_end_of_its_loop():
+    # Reproducer: bitonic_sort's ``j = j >> 1`` was hoisted past intermediate maps and landed between
+    # the first map (which reads ``j``) and the rest, blocking state and map fusion.
+    sdfg = dace.SDFG("hoist_self_update_recurrence")
+    sdfg.add_array("a", [4], dace.int64)
+    sdfg.add_array("b", [4], dace.int64)
+    sdfg.add_symbol("j", dace.int64)
+    entry = sdfg.add_state("entry", is_start_block=True)
+    loop = LoopRegion("while_j", "j > 0", None, None, None)
+    sdfg.add_node(loop)
+    sdfg.add_edge(entry, loop, InterstateEdge(assignments={"j": "4"}))
+    s0, s1, post = loop.add_state("s0", is_start_block=True), loop.add_state("s1"), loop.add_state("post")
+    write_symbol(s0, "j", "a")
+    t1 = s1.add_tasklet("t1", {"x"}, {"y"}, "y = x + 1")
+    s1.add_edge(s1.add_read("a"), None, t1, "x", dace.Memlet("a[0]"))
+    s1.add_edge(t1, "y", s1.add_write("b"), None, dace.Memlet("b[0]"))
+    post.add_nedge(post.add_read("b"), post.add_write("a"), dace.Memlet("a[0]"))
+    loop.add_edge(s0, s1, InterstateEdge())
+    loop.add_edge(s1, post, InterstateEdge(assignments={"j": "j >> 1"}))
+    assert apply(sdfg) == 0
+    sdfg.validate()
+    assert not loop.edges_between(s0, s1)[0].data.assignments
+    assert loop.edges_between(s1, post)[0].data.assignments == {"j": "j >> 1"}
+
+
 if __name__ == "__main__":
     test_an_assignment_moves_to_the_head_of_the_chain()
     test_an_assignment_stops_below_a_state_writing_what_it_reads()
