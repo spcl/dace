@@ -4500,7 +4500,14 @@ class ConditionalBlock(AbstractControlFlowRegion):
     def branches(self) -> list[tuple[CodeBlock | None, ControlFlowRegion]]:
         return self._branches
 
-    def add_branch(self, condition: CodeBlock | str | None, branch: ControlFlowRegion):
+    def add_branch(self, condition: CodeBlock | str | None, branch: ControlFlowRegion, *, reset_cfg_list: bool = True):
+        """
+        Adds a branch to this conditional block.
+
+        :param condition: The condition of the branch, or None for the ``else`` branch.
+        :param branch: The region executed if the condition holds.
+        :param reset_cfg_list: If False, does not update the CFG list of the SDFG (see ``ControlFlowRegion.add_node``).
+        """
         if condition is not None and not isinstance(condition, CodeBlock):
             condition = CodeBlock(condition)
         self._branches.append([condition, branch])
@@ -4514,7 +4521,8 @@ class ConditionalBlock(AbstractControlFlowRegion):
             n.sdfg = self.sdfg
         if self.sdfg is not None:
             self.sdfg.drop_bound_names()
-        self.reset_cfg_list()
+        if reset_cfg_list:
+            self.reset_cfg_list()
 
     def remove_branch(self, branch: ControlFlowRegion):
         if self.sdfg is not None:

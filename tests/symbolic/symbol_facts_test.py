@@ -323,8 +323,8 @@ def test_a_strided_range_counts_whole_elements_on_both_sides_of_a_copy():
 def test_a_sum_of_quotients_divides_once():
     """``floor(x/2 + y/2)`` divides once."""
     x, y = symbolic.symbol("x"), symbolic.symbol("y")
-    assert symbolic.symstr(sympy.floor(x / 2 + y / 2), cpp_mode=True) == "(((x + y) / (2)))"
-    assert symbolic.symstr(sympy.ceiling(x / 2 + y / 2), cpp_mode=True) == "(int_ceil(x + y, 2))"
+    assert symbolic.symstr(sympy.floor(x / 2 + y / 2), cpp_mode=True) == "(py_floor(x + y, 2))"
+    assert symbolic.symstr(sympy.ceiling(x / 2 + y / 2), cpp_mode=True) == "(-py_floor(-x - y, 2))"
 
 
 def test_a_ceiling_of_a_quotient_truncates_like_int_ceil():
@@ -333,8 +333,8 @@ def test_a_ceiling_of_a_quotient_truncates_like_int_ceil():
     upper = symbolic.Relation(symbolic.RelationKind.LE, sympy.ceiling(x / 4), x / 4 + 1)
     assert symbolic.ask(upper, Facts.none()) is symbolic.Truth.UNKNOWN
     assert symbolic.holds(upper, Facts((predicate_relation(Predicate.NONNEGATIVE, x),), frozenset({"x"})))
-    # ``int_ceil`` is ``(x + y - 1) / y``, which holds for ``y > 0`` only
-    assert symbolic.symstr(sympy.ceiling(-x / 4), cpp_mode=True) == "(int_ceil(-x, 4))"
+    # ``int_ceil`` is ``(x + y - 1) / y``, which holds for a nonnegative dividend and ``y > 0`` only
+    assert "int_ceil" not in symbolic.symstr(sympy.ceiling(-x / 4), cpp_mode=True)
 
 
 def test_ceiling_div_takes_the_plain_integers_of_a_squeezed_range():

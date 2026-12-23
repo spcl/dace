@@ -319,6 +319,7 @@ class DaceProgram(pycommon.SDFGConvertible):
 
             # Add constant arguments to globals for caching
             self.global_vars.update(constant_args)
+            self._refresh_function_args(constant_args, specified)
 
             # Check cache for already-parsed SDFG
             cachekey = self._cache.make_key(
@@ -332,7 +333,10 @@ class DaceProgram(pycommon.SDFGConvertible):
         sdfg = self._parse(args, kwargs, simplify=simplify, save=save, validate=validate)
 
         if use_cache:
-            # Add to cache
+            # Parsing discovers the program's closure on the first call.
+            cachekey = self._cache.make_key(
+                argtypes, specified, self.closure_array_keys, self.closure_constant_keys, constant_args
+            )
             self._cache.add(cachekey, sdfg, None)
 
         return sdfg
@@ -368,6 +372,8 @@ class DaceProgram(pycommon.SDFGConvertible):
             result += self.f.__module__.replace(".", "_") + "_"
         if self._methodobj is not None:
             result += type(self._methodobj).__name__ + "_"
+        if self.f.__name__ == "<lambda>":
+            return result + f"lambda_{self.f.__code__.co_firstlineno}"
         return result + self.f.__name__
 
     def __sdfg_signature__(self) -> tuple[Sequence[str], Sequence[str]]:
@@ -398,6 +404,10 @@ class DaceProgram(pycommon.SDFGConvertible):
             return {k: eval(v, self.global_vars) if isinstance(v, str) else v for k, v in reevaluate.items()}
 
     def closure_resolver(self, constant_args, given_args, parent_closure=None):
+        _, closure = self._preprocess(constant_args, given_args, parent_closure)
+        return closure
+
+    def _preprocess(self, constant_args, given_args, parent_closure=None):
         # Parse allowed global variables
         # (for inferring types and values in the DaCe program)
         global_vars = copy.copy(self.global_vars)
@@ -429,7 +439,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         global_vars.update(gvars)
 
         # Parse AST to create the SDFG
-        _, closure = preprocessing.preprocess_dace_program(
+        return preprocessing.preprocess_dace_program(
             self.f,
             {},
             global_vars,
@@ -438,10 +448,35 @@ class DaceProgram(pycommon.SDFGConvertible):
             parent_closure=parent_closure,
             default_args=given_default_args.keys(),
         )
-        return closure
+
+    def _set_closure(self, closure, removed_args):
+        self.closure_arg_mapping = {k: get for k, (_, _, get, _) in closure.closure_arrays.items()}
+        self.closure_array_keys = self.closure_arg_mapping.keys() - removed_args
+        self.closure_constant_keys = closure.closure_constants.keys() - removed_args
+        if closure.function_args:
+            self.closure_constant_keys.add("<function arguments>")
+        self.resolver = closure
+
+    def _refresh_function_args(self, constants, specified):
+        # The same function object can acquire new nonlocals between calls.
+        if self.resolver is not None and self.resolver.function_args:
+            closure = self.closure_resolver(constants, specified)
+            self._set_closure(closure, self.default_args.keys() - specified)
+
+    @staticmethod
+    def _as_callback(value):
+        if inspect.isfunction(value):
+            return DaceProgram(value, [], {}, False, dtypes.DeviceType.CPU, ignore_type_hints=True)
+        if isinstance(value, DaceProgram):
+            value = copy.copy(value)
+            value.global_vars = _get_locals_and_globals(value.f)
+            value._cache = cached_program.DaceProgramCache(value._eval_closure)
+        return value
 
     def _eval_closure(self, arg: str, extra_constants: dict[str, Any] | None = None) -> Any:
         extra_constants = extra_constants or {}
+        if arg == "<function arguments>":
+            return tuple(self.resolver.function_args)
         if arg in self.closure_arg_mapping:
             return self.closure_arg_mapping[arg]()
         return eval(arg, self.global_vars, extra_constants)
@@ -509,6 +544,7 @@ class DaceProgram(pycommon.SDFGConvertible):
 
         # Add constant arguments to globals for caching
         self.global_vars.update(constant_args)
+        self._refresh_function_args(constant_args, specified)
 
         # Cache key
         cachekey = self._cache.make_key(
@@ -881,12 +917,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         unspecified_default_args = {k for k in self.default_args if k not in given_args}
         removed_args.update(unspecified_default_args)
 
-        # Create new argument mapping from closure arrays
-        arg_mapping = {k: v for k, (_, _, v, _) in closure.closure_arrays.items()}
-        self.closure_arg_mapping = arg_mapping
-        self.closure_array_keys = set(closure.closure_arrays.keys()) - removed_args
-        self.closure_constant_keys = set(closure.closure_constants.keys()) - removed_args
-        self.resolver = closure
+        self._set_closure(closure, removed_args)
 
         if sdfg is not None:
             # Set regenerate and recompile flags
@@ -1021,12 +1052,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             default_args=unspecified_default_args.keys(),
         )
 
-        # Create new argument mapping from closure arrays
-        arg_mapping = {k: v for k, (_, _, v, _) in closure.closure_arrays.items()}
-        self.closure_arg_mapping = arg_mapping
-        self.closure_array_keys = set(closure.closure_arrays.keys()) - removed_args
-        self.closure_constant_keys = set(closure.closure_constants.keys()) - removed_args
-        self.resolver = closure
+        self._set_closure(closure, removed_args)
 
         # If recreate flag is False, check and load from cache
         if not self.recreate_sdfg:

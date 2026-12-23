@@ -342,6 +342,17 @@ required:
                             generate "#pragma omp parallel sections" code around
                             them.
 
+                    hoist_persistent_pointers:
+                        type: bool
+                        default: true
+                        title: Load persistent data pointers once per call
+                        description: >
+                            If set to true, the program function loads the pointers to the
+                            persistent and external data of the top-level SDFG from the state
+                            struct into local constants on entry and accesses the data through
+                            them. Compilers then need not reload the pointers from the state
+                            struct, which they may fail to prove unchanged in large functions.
+
                     parallel_transfer_min_elements:
                         type: int
                         default: 262144
@@ -414,6 +425,16 @@ required:
                         description: >
                             If empty, the SDFG build will detect the local HIP architecture.
                         default: ''
+
+                    gpu_queue_timeout_ns:
+                        type: int
+                        default: 10000000000
+                        title: GPU queue wait timeout (ns)
+                        description: >
+                            How long a GPU work queue operation may wait before trapping, for example when pushing
+                            to a full queue.
+                            A trap can leave the GPU context unusable. Set to 0 to wait indefinitely.
+                            This setting is applied when compiling the SDFG.
 
                     default_block_size:
                         type: str

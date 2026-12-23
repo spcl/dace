@@ -324,65 +324,113 @@ dimensions:
 
 .. _division-modulo:
 
-Modulo Semantics
-^^^^^^^^^^^^^^^^
+Integer Division and Modulo Semantics
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Languages disagree on the sign of a remainder. C and Fortran's ``MOD`` truncate the quotient toward zero, so the
-remainder takes the sign of the dividend. Python, NumPy and Fortran's ``MODULO`` floor the quotient, so the remainder
-takes the sign of the divisor:
+Programming languages disagree on how integer division rounds when operands have opposite signs.
+C/C++ and Fortran's ``/`` and ``MOD`` truncate the quotient toward zero. Python, NumPy, and Fortran's
+``MODULO`` floor the quotient toward negative infinity:
+
++--------------+------------------+----------------------+-------+--------+--------+---------+
+| Language     | Operation        | Rounding             | 7, 3  | -7, 3  | 7, -3  | -7, -3  |
++==============+==================+======================+=======+========+========+=========+
+| C / C++      | ``a / b`` (int)  | toward zero (trunc.) | ``2`` | ``-2`` | ``-2`` | ``2``   |
+|              +------------------+----------------------+-------+--------+--------+---------+
+|              | ``a % b``        | toward zero (trunc.) | ``1`` | ``-1`` | ``1``  | ``-1``  |
++--------------+------------------+----------------------+-------+--------+--------+---------+
+| Fortran      | ``a / b`` (int)  | toward zero (trunc.) | ``2`` | ``-2`` | ``-2`` | ``2``   |
+|              +------------------+----------------------+-------+--------+--------+---------+
+|              | ``MOD(a, b)``    | toward zero (trunc.) | ``1`` | ``-1`` | ``1``  | ``-1``  |
+|              +------------------+----------------------+-------+--------+--------+---------+
+|              | ``MODULO(a, b)`` | toward -inf (floor)  | ``1`` | ``2``  | ``-2`` | ``-1``  |
++--------------+------------------+----------------------+-------+--------+--------+---------+
+| Python/NumPy | ``a // b``       | toward -inf (floor)  | ``2`` | ``-3`` | ``-3`` | ``2``   |
+|              +------------------+----------------------+-------+--------+--------+---------+
+|              | ``a % b``        | toward -inf (floor)  | ``1`` | ``2``  | ``-2`` | ``-1``  |
++--------------+------------------+----------------------+-------+--------+--------+---------+
+
+Both conventions agree whenever the dividend is nonnegative and the divisor is positive. Because SDFGs
+can be constructed by different frontends, manipulated symbolically with SymPy, or built directly
+through the Python API, integer division and modulo have different meanings depending on where they are
+written:
+
++-------------------------------------------+--------------------------------+-----------------------------------+
+| Context                                   | Integer division               | Modulo / remainder                |
++===========================================+================================+===================================+
+| SDFG IR symbolic expression (string)      | ``//``: floor (``py_floor``)   | ``%``: trunc. (``CMod``)          |
++-------------------------------------------+--------------------------------+-----------------------------------+
+| Hand-written Python tasklet               | ``//``: floor (``py_floor``)   | ``%``: trunc. (C++ ``%``)         |
++-------------------------------------------+--------------------------------+-----------------------------------+
+| SymPy in Python (``symbol``/``SymExpr``)  | ``//``: floor (``py_floor``)   | ``%``: floor (``sympy.Mod``)      |
++-------------------------------------------+--------------------------------+-----------------------------------+
+| Python frontend (``@dace.program``)       | ``//``: floor (``py_floor``)   | ``%``: floor (``PyMod``)          |
++-------------------------------------------+--------------------------------+-----------------------------------+
+| Fortran frontend (``dace-fortran``)       | ``/``: trunc. (``int_floor``)  | ``MOD``: trunc. (``FtnMod``);     |
+|                                           |                                | ``MODULO``: floor (``FtnModulo``) |
++-------------------------------------------+--------------------------------+-----------------------------------+
+
+Each frontend keeps its own spelling, so a call shows where it came from. Symbolically, ``Mod``, ``PyMod``
+and ``FtnModulo`` are one ``sympy.Mod`` (C++ ``py_mod``), and ``FtnMod`` is ``CMod`` (C++ ``%`` on
+integers, ``c_mod`` otherwise).
+
+In the SDFG IR
+^^^^^^^^^^^^^^
+
+Within the SDFG IR, each function and operator spelling has a fixed meaning:
 
 .. list-table::
    :header-rows: 1
 
-   * - Rounding of the quotient
-     - ``-7`` and ``3``
-     - ``7`` and ``-3``
-   * - truncating (C ``%``, Fortran ``MOD``)
-     - ``-1``
-     - ``1``
-   * - floored (Python ``%``, Fortran ``MODULO``)
-     - ``2``
-     - ``-2``
-
-The SDFG gives each spelling one meaning, wherever it appears: tasklet code, memlet subsets, map ranges, inter-state
-edge conditions and assignments, and any other symbolic expression. **A bare** ``%`` **is always C's modulo.** A
-frontend whose source language means something else emits the function for that language instead:
-
-.. list-table::
-   :header-rows: 1
-
-   * - Spelling
+   * - IR spelling
      - Semantics
-     - Emitted by
+     - Symbolic representation
      - Generated C++
+   * - ``int_floor(a, b)``
+     - truncating division (C ``/``)
+     - :class:`~dace.symbolic.int_floor`
+     - ``a / b`` on integers, else ``int_floor(a, b)``
+   * - ``a // b``, ``py_floor(a, b)``
+     - floored division (Python ``//``)
+     - :class:`~dace.symbolic.py_floor`
+     - ``py_floor(a, b)``
+   * - ``int_ceil(a, b)``
+     - ceiling division (nonnegative ``a``, positive ``b``)
+     - :class:`~dace.symbolic.int_ceil`
+     - ``int_ceil(a, b)`` (``(a + b - 1) / b`` on integers)
    * - ``a % b``, ``CMod(a, b)``
-     - truncating
-     - the default meaning of ``%``; ``numpy.fmod``
-     - ``a % b``, or ``c_mod(a, b)``, which also takes floating point
+     - truncating modulo (C ``%``)
+     - :class:`~dace.symbolic.CMod`
+     - ``a % b``, or ``c_mod(a, b)`` (also supports floats)
    * - ``PyMod(a, b)``, ``Mod(a, b)``
-     - floored
-     - Python frontend for ``%``, ``numpy.mod`` and ``numpy.remainder``
+     - floored modulo (Python ``%``)
+     - ``sympy.Mod``
      - ``py_mod(a, b)``
    * - ``FtnMod(a, b)``
-     - truncating
-     - Fortran frontend for ``MOD``, ``AMOD`` and ``DMOD``
+     - truncating modulo (Fortran ``MOD``)
+     - :class:`~dace.symbolic.CMod`
      - ``ftn_mod(a, b)``
    * - ``FtnModulo(a, b)``
-     - floored
-     - Fortran frontend for ``MODULO``
+     - floored modulo (Fortran ``MODULO``)
+     - ``sympy.Mod``
      - ``ftn_modulo(a, b)``
 
 Tasklet code does not inherit the semantics of the language it is written in. A tasklet created with
-:func:`~dace.sdfg.state.SDFGState.add_tasklet` whose Python code reads ``b = a % 3`` computes C's modulo; code that
-wants Python's modulo calls ``PyMod(a, 3)``. The Python frontend rewrites the ``%`` of a ``@dace.program`` into
-``PyMod`` before it creates tasklets or symbolic expressions, so a program keeps Python's semantics.
+:func:`~dace.sdfg.state.SDFGState.add_tasklet` whose Python code reads ``b = a % 3`` computes C's modulo (call
+``PyMod(a, 3)`` for Python's), while ``b = a // 3`` compiles to ``py_floor(a, 3)`` and ``b = a / 3`` to C's ``/``. The
+Python frontend preserves Python and NumPy semantics across tasklets and symbolic expressions by rewriting ``%`` to
+``PyMod`` and ``//`` to ``py_floor``. Other frontends emit the function matching their source language (e.g., Fortran
+passes integer ``/`` through and emits ``FtnMod`` for ``MOD`` and ``FtnModulo`` for ``MODULO``).
 
-In the symbolic engine, ``%`` and ``FtnMod`` parse to :class:`~dace.symbolic.CMod`, while ``PyMod`` and ``FtnModulo``
-parse to SymPy's ``Mod``, whose own rules (constant folding, ``Mod(i + N, N) == Mod(i, N)``) are the floored ones. A
-constant folds by its own rounding: ``CMod(-7, 3)`` is ``-1`` and ``Mod(-7, 3)`` is ``2``. When the dividend is
-provably nonnegative and the divisor provably positive the two agree, and ``CMod`` becomes SymPy's ``Mod``, so
-simplification sees a single form. Printed back, SymPy's ``Mod`` reads ``a % b`` only in that agreeing case and
-``Mod(a, b)`` otherwise, so a serialized SDFG loads with the meaning it was saved with.
+In the symbolic engine, ``%`` and ``FtnMod`` parse to :class:`~dace.symbolic.CMod`, ``PyMod`` and ``FtnModulo`` to
+SymPy's ``Mod``, and ``//`` to :class:`~dace.symbolic.py_floor` (floored), in every IR string: memlets, inter-state
+edges and tasklets follow the same rules. Truncating division is spelled ``int_floor(a, b)``. Using ``//`` or ``%`` on
+SymPy or DaCe symbols (or :class:`~dace.symbolic.SymExpr`) in Python keeps Python's floored semantics: ``sympy.floor``
+and ``SymExpr // x`` lower to :class:`~dace.symbolic.py_floor`, and ``%`` builds ``Mod``. Each function folds constants
+by its own rounding (``CMod(-7, 3) == -1``, ``Mod(-7, 3) == 2``; ``int_floor(-7, 2) == -3``, ``py_floor(-7, 2) == -4``).
+When the dividend is provably nonnegative and the divisor provably positive the two agree: ``CMod`` becomes ``Mod``
+(which prints back as ``a % b`` only in that case) and ``py_floor`` becomes ``int_floor`` (printing C++ ``a / b``; also
+when dividend is nonpositive and divisor negative). Otherwise ``Mod`` and ``py_floor`` keep their function names when
+printed back, so a serialized SDFG loads with the meaning it was saved with.
 
 
 .. _connectors:
@@ -585,9 +633,23 @@ functions (such as summation or product), replacing it with a built-in operator 
 about the function and can use fast version in libraries (for example, ``MPI_SUM`` in MPI). Note that Streams cannot use
 WCR.
 
-WCR updates can be implemented in a platform-dependent way, for example using atomic operations, one-sided communication,
-or different kinds of accumulators on FPGAs. It is thus important to differentiate updates from a simple read+write, since
-it can yield faster, more analyzable code.
+**Data dependencies.** A WCR memlet reads the incoming value and the old destination value, and writes the result to
+the destination: ``dst = wcr(dst, incoming)``. For example, a copy from ``A[i]`` to ``B[j]`` with addition reads
+both ``A[i]`` and ``B[j]`` and writes ``B[j]``. The destination is an input even when it is not connected to a separate
+tasklet input. Analysis must account for these reads and writes regardless of whether the backend uses a native atomic
+instruction, a compare-and-swap loop, or an accumulator.
+
+**Reading the old value.** When a tasklet writes through a dynamic WCR memlet (one with a ``-1`` volume), every
+assignment to its connector is an atomic read-modify-write, after which the connector holds the value that the data had
+*before* the update for a scalar connector. The tasklet may capture it in a chained assignment (``old = conn = value``
+or ``old = conn[i] = value``), or by reading a scalar connector after assigning it. Reading ``conn[i]`` separately reads
+the destination, not the value previously returned by the update. The old value lets tasklets coordinate: to claim a
+unique slot (``slot = count = 1``), or to let the last of many tasks continue the work of all of them
+(``remaining = pending = -1``, then ``if remaining == 1: ...``). Such an
+update is *acquire-release*: a tasklet that reads the old value sees every write that other tasklets made before their
+earlier updates of the same element, and its own writes made before the update are visible to the tasklets that update
+it later. An update whose old value is not read is relaxed: it is atomic, but orders no other memory access, which keeps
+reductions fast. On GPUs, the guarantee covers the whole device, or one thread block for data in shared memory.
 
 Like copies, WCR memlets are applied on the innermost scope of the memlet tree. This requires to exercise caution when
 using such memlets, as they can lead to excessive atomic operations or critical sections. There are, however, transformations
@@ -625,9 +687,10 @@ Maps have other properties that further control their behavior. For example, the
 
 **Consume** scopes are similar to maps, but are used to consume data from a stream. Their processing elements (``num_pes``)
 is a symbolic expression that governs the degree of parallelism during the scope. ``pe_index`` acts as a "thread index"
-variable. The quiescence ``condition`` property can be used to control when to end the scope's execution (by default,
-if ``condition`` is not given, the scope will run until the stream is empty). The ``chunksize`` property specifies
-the granularity of the stream consumption (how many elements to consume at once).
+variable. By default, the scope runs until the stream is empty and no task is still running. An explicit ``condition``
+stops consumption when it becomes true. It must not depend on ``pe_index`` or on other dataflow scope-local symbols
+such as an enclosing map index. If a GPU thread block acts as one PE, its threads stop together when any thread observes
+the condition. The ``chunksize`` property specifies how many elements to consume at once.
 
 
 .. figure:: images/scope-tree.svg
