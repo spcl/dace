@@ -46,7 +46,8 @@ def test_if_convert_self_copy_preserves_source_subset():
     # Check the compute_then state reads a[3, j], NOT a[0, j]
     ct_state = next(s for s in body.states() if s.label.startswith("compute_then_"))
     read_edges = [
-        e for e in ct_state.edges()
+        e
+        for e in ct_state.edges()
         if isinstance(e.src, dace.nodes.AccessNode) and e.src.data == "a" and not e.data.is_empty()
     ]
     assert len(read_edges) == 1

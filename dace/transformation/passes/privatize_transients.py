@@ -248,8 +248,8 @@ def reads_uncovered(
 ) -> str | None:
     accesses = [n for n in state.data_nodes() if n.data == name]
     for reader in accesses:
-        reads = [e.data.src_subset or full for e in state.out_edges(reader)]
-        reads += [e.data.dst_subset or full for e in state.in_edges(reader) if e.data.wcr is not None]
+        reads = [e.data.get_src_subset(e, state) or full for e in state.out_edges(reader)]
+        reads += [e.data.get_dst_subset(e, state) or full for e in state.in_edges(reader) if e.data.wcr is not None]
         if not reads:
             continue
         covering = written + [
