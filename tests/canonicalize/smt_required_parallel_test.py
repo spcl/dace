@@ -26,8 +26,7 @@ A solver proving a loop parallel only UNDER an assumption (case 2's uniqueness p
 the archetype) must not silently assume it: the assumption is a CONTRACT and belongs in the
 machinery that already exists for this --
 ``SymbolRepo.runtime_assumptions``, which the program checks on every call, the same way ``ScatterToGuardedMaps``
-(``assume_no_conflicts``) and ``VersionUnderConstraintPremises`` (``assume_constraints``) already
-turn an unprovable precondition into a checked one.
+and ``VersionUnderConstraintPremises`` already turn an unprovable precondition into a checked one.
 """
 
 import re
@@ -48,7 +47,6 @@ def cpu_canon(sdfg: dace.SDFG) -> dace.SDFG:
     canonicalize(
         sdfg,
         target="cpu",
-        interchange_carry_with_map=True,
         validate_all=False,
     )
     return sdfg

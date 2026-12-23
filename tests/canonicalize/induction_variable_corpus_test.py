@@ -51,7 +51,6 @@ from tests.corpus.tsvc.tsvc_numpy import REFERENCES
 from tests.corpus.tsvc_2_5 import tsvc_2_5, tsvc_2_5_numpy
 from tests.helpers.premises import known_nonnegative, nonnegative
 
-_PEEL_LIMIT = 4
 _TOL = 1e-9
 
 #: Every entry point through which IVS can perform a substitution -- see
@@ -168,7 +167,7 @@ def canonicalize_recording(sdfg: dace.SDFG) -> list[str]:
         setattr(ivs, ep, wrap(ep, originals[ep]))
     try:
         with contextlib.redirect_stdout(io.StringIO()):
-            canonicalize(sdfg, validate=True, peel_limit=_PEEL_LIMIT)
+            canonicalize(sdfg, validate=True)
     finally:
         for ep in IVS_ENTRY_POINTS:
             setattr(ivs, ep, originals[ep])
@@ -501,7 +500,7 @@ def test_s128_derived_iv_chain_parallelizes():
     Must reduce to affine k=2i and fully parallelize, value-preserving."""
     kernel = tsvc_kernel("s128_d_single")
     sdfg = tsvc.to_sdfg(kernel, "iv_s128_d_single", simplify=True)
-    canonicalize(nonnegative(sdfg, known_nonnegative(sdfg)), validate=True, peel_limit=_PEEL_LIMIT)
+    canonicalize(nonnegative(sdfg, known_nonnegative(sdfg)), validate=True)
 
     arrays, call_kwargs = tsvc.make_inputs(kernel)
     ref = {n: a.copy() for n, a in arrays.items()}
@@ -541,7 +540,7 @@ def test_two_level_counter_exit_value_is_exact():
         out[0] = k
 
     sdfg = two_level_counter_exit.to_sdfg(simplify=True)
-    canonicalize(nonnegative(sdfg, known_nonnegative(sdfg)), validate=True, peel_limit=_PEEL_LIMIT)
+    canonicalize(nonnegative(sdfg, known_nonnegative(sdfg)), validate=True)
 
     for n in (3, 5, 8):
         out = np.zeros(1, dtype=np.int64)

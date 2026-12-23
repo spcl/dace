@@ -417,6 +417,8 @@ def pairs_in_numpy(nh: np.ndarray, tvanp: np.ndarray, rows: int, columns: int) -
 def test_a_counter_bumped_in_inner_loops_scans_the_sum_of_each_iterations_bumps():
     sdfg = canonical(pair_segments)
     assert scanned(sdfg) and not guarded(sdfg)
+    # Reproducer: a width left as a symbol in a map body hid that the segments of two iterations are apart
+    assert not [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     rng = np.random.default_rng(6)
     nsp, nh_max, p = 9, 4, 5
     nh, tvanp = rng.integers(0, nh_max + 1, nsp), rng.integers(0, 2, nsp)

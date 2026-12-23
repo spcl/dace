@@ -253,7 +253,7 @@ def test_declared_unique_pairs_need_no_joint_key_guard():
         sdfg = coo_to_dense.to_sdfg(simplify=True)
         if declared:
             sdfg.add_premise("rows", P.UNIQUE_PAIRS(second="cols"))
-        guarded_scatter.ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+        guarded_scatter.ScatterToGuardedMaps().apply_pass(sdfg, {})
         return any(name.startswith("_scatter_joint_key") for sd in sdfg.all_sdfgs_recursive() for name in sd.arrays)
 
     assert keyed(declared=False) and not keyed(declared=True)

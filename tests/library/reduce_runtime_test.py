@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the ``dace::reduce`` runtime facility and the CPU expansion that calls it.
 
 Three gates. (1) ``dace/runtime/include/dace/reduction.h`` compiles warning-free under the
@@ -437,7 +438,7 @@ def test_sequential_expansion_connectors_survive_inlining_beside_same_named_arra
 def test_openmp_expansion_calls_dace_reduce():
     """A lifted sum loop lowers to a ``dace::reduce`` call, with no atomic anywhere."""
     sdfg = _sum_loop_sdfg()
-    assert lift_scalar_reductions(sdfg, prefer="reduce-libnode") == 1
+    assert lift_scalar_reductions(sdfg) == 1
     reduces = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Reduce)]
     assert len(reduces) == 1
     reduces[0].implementation = "CPU"

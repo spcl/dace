@@ -187,8 +187,9 @@ def test_the_shared_probes_after_a_declared_lift_answer_as_fresh_ones():
     # loop on a store the lift had turned into a map.
     sdfg = dace.program(premises={"nodelist": [P.INJECTIVE_FIRST_AXIS]})(two_scatters).to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu", validate=True, validate_all=False, stages=STAGES[:-1])
+    # The refusals a sweep that leaves these updates alone records
     results: dict = {}
-    ParallelizeLoops().apply_pass(sdfg, results)
+    ParallelizeLoops().lift_all(sdfg, results)
     session = probes_of(results)
     assert VersionUnderColumnPremises().apply_pass(sdfg, results) == 2
     for loop in loops(sdfg):

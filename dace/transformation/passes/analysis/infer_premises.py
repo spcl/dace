@@ -9,8 +9,8 @@ symbols that always-executed accesses imply), :class:`InferDtypeBounds` (unsigne
 sign facts of :class:`InferSignFacts` are dropped and rebuilt on a rerun, so one a later rewrite broke goes away; every
 other fact only grows, so a rerun adds nothing it already recorded. Canonicalization runs it at ingest and again once
 normalization has exposed accesses the frontend form hides. Properties of input values (injectivity, monotonicity,
-symmetry, zero tails,
-level schedules) are never inferred: only a declaration states them.
+symmetry, zero tails, level schedules) are never inferred: only a declaration states them, the caller's or a parallel
+map's (:class:`~dace.transformation.passes.canonicalize.premises.declare_map_premises.DeclareMapPremises`).
 """
 
 import dataclasses
@@ -22,7 +22,15 @@ import sympy
 from dace import SDFG, symbolic
 from dace.sdfg import facts_analysis, nodes
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.state import BreakBlock, ContinueBlock, ControlFlowBlock, LoopRegion, ReturnBlock, SDFGState
+from dace.sdfg.state import (
+    BreakBlock,
+    ContinueBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    ReturnBlock,
+    SDFGState,
+)
 from dace.sdfg.symbol_repo import UNSIGNED_TYPES
 from dace.subsets import as_range
 from dace.transformation import pass_pipeline as ppl
@@ -30,15 +38,15 @@ from dace.transformation import transformation
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 
 
+def range_runs(bounds: tuple[Any, Any, Any], facts: symbolic.Facts) -> bool:
+    """Whether the map range ``bounds`` provably holds a point (``0:M`` may hold none)."""
+    begin, end, step = map(sympy.sympify, bounds)
+    return bool(step.is_number and step > 0 and symbolic.provably_le(begin, end, facts))
+
+
 def map_runs(entry: nodes.EntryNode, facts: symbolic.Facts) -> bool:
-    """Whether ``entry`` is a map every dimension of which provably holds a point (``0:M`` may hold none)."""
-    if not isinstance(entry, nodes.MapEntry):
-        return False
-    for begin, end, step in entry.map.range:
-        step = sympy.sympify(step)
-        if not (step.is_number and step > 0 and symbolic.provably_le(sympy.sympify(begin), sympy.sympify(end), facts)):
-            return False
-    return True
+    """Whether ``entry`` is a map every dimension of which provably holds a point."""
+    return isinstance(entry, nodes.MapEntry) and all(range_runs(bounds, facts) for bounds in entry.map.range)
 
 
 def scope_runs(state: SDFGState, entry: nodes.EntryNode) -> bool:
@@ -53,37 +61,44 @@ def scope_runs(state: SDFGState, entry: nodes.EntryNode) -> bool:
     return True
 
 
+def running_scope(block: ControlFlowBlock) -> ControlFlowRegion | None:
+    """The outermost region of ``block``'s SDFG that runs ``block`` whenever it runs itself: past loops that provably
+    iterate, up to a branch, a loop that may be empty, or the SDFG. ``None`` when a conditional edge or an early exit
+    may skip ``block`` in its own region."""
+    held = None
+    region = block.parent_graph
+    while region is not None:
+        exits = ReturnBlock if isinstance(region, SDFG) else (BreakBlock, ContinueBlock, ReturnBlock)
+        if any(not e.data.is_unconditional() for e in region.edges()) or any(
+            isinstance(b, exits) for b in region.all_control_flow_blocks()
+        ):
+            return held
+        held = region
+        if not isinstance(region, LoopRegion) or not loop_analysis.loop_provably_at_least_one_iteration(region):
+            return held
+        region = region.parent_graph
+    return held
+
+
 def always_runs(block: ControlFlowBlock) -> bool:
     """Whether ``block`` runs on every execution of the root SDFG: no conditional around it, only loops and maps that
     provably iterate, no conditional edge or early exit in what holds it, up through every nested SDFG."""
-    region = block.parent_graph
-    while region is not None:
-        if isinstance(region, SDFG):
-            if any(not e.data.is_unconditional() for e in region.edges()):
+    while True:
+        sdfg = running_scope(block)
+        if not isinstance(sdfg, SDFG):
+            return False
+        node = sdfg.parent_nsdfg_node
+        if node is None:
+            return True
+        state = sdfg.parent
+        scopes = state.scope_dict()
+        entry = scopes[node]
+        while entry is not None:
+            assert isinstance(entry, nodes.EntryNode)
+            if not map_runs(entry, state.sdfg.facts()):
                 return False
-            if any(isinstance(b, ReturnBlock) for b in region.all_control_flow_blocks()):
-                return False
-            node = region.parent_nsdfg_node
-            if node is None:
-                return True
-            state = region.parent
-            scopes = state.scope_dict()
-            entry = scopes[node]
-            while entry is not None:
-                assert isinstance(entry, nodes.EntryNode)
-                if not map_runs(entry, state.sdfg.facts()):
-                    return False
-                entry = scopes[entry]
-            region = state.parent_graph
-            continue
-        if not isinstance(region, LoopRegion) or not loop_analysis.loop_provably_at_least_one_iteration(region):
-            return False
-        if any(not e.data.is_unconditional() for e in region.edges()):
-            return False
-        if any(isinstance(b, (BreakBlock, ContinueBlock, ReturnBlock)) for b in region.all_control_flow_blocks()):
-            return False
-        region = region.parent_graph
-    return False
+            entry = scopes[entry]
+        block = state
 
 
 def single_symbol_bound(slack: sympy.Expr, names: frozenset[str]) -> tuple[str, int] | None:

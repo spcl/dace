@@ -82,7 +82,7 @@ def reference_two_deep(b):
 def _canonicalized(program, label):
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = label
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     return sdfg
 
 

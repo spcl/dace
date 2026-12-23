@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """An index guard only blocks if-conversion when the arms actually NEED it for their range.
 
 If-conversion makes both arms' accesses unconditional, so it is unsound when the guard is what was
@@ -156,7 +157,7 @@ def test_s276_lowers_to_a_per_lane_blend():
 
     base, checker = mp.CORPORA["tsvc"][1]("s276_d_single")
     sd = copy.deepcopy(base)
-    mp.apply_config(sd, "canon+vec", mp.cpu_params(4))
+    mp.apply_config(sd, "canon+vec")
 
     blends = [n for n, _ in sd.all_nodes_recursive() if isinstance(n, TileITE)]
     assert blends, "s276 must lower its value-selecting guard to a per-lane blend, not stay scalar"

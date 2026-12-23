@@ -72,9 +72,8 @@ def tile_loads(sdfg: dace.SDFG) -> list[TileGather]:
 
 def _vectorize_k2(sdfg: dace.SDFG) -> None:
     """Canonicalize, then run the K=2 (8, 8) orchestrator, leaving tile lib nodes intact."""
-    # The vectorizer's input contract: canonical form (it parallelizes nothing itself). ``lift_copy``
-    # off: the copy kernels here are the subject, not a memcpy library node.
-    canonicalize(sdfg, validate=True, lift_copy=False)
+    # The vectorizer's input contract: canonical form (it parallelizes nothing itself).
+    canonicalize(sdfg, validate=True)
     VectorizeCPUMultiDim(
         VectorizeConfig(
             widths=(8, 8),

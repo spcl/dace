@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Shared helpers for the corpus parallelism tests: the CPU canonicalize knob set (:func:`cpu_params`), the
-structural counters (:func:`count`, :func:`guarded_fallback_loops`), the corpus cases (:data:`CORPORA`: polybench,
+"""Shared helpers for the corpus parallelism tests: the structural counters (:func:`count`,
+:func:`guarded_fallback_loops`), the corpus cases (:data:`CORPORA`: polybench,
 tsvc, tsvc_2_5, each a fresh SDFG and an output check against the corpus reference) and the pipeline configurations
 under comparison (:func:`apply_config`).
 
@@ -36,7 +36,6 @@ from dace.transformation.auto.auto_optimize import auto_optimize
 # import through the vectorization pipeline's top-level interstate import.
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
-from dace.transformation.passes.parallelization_prep import DEFAULT_PEEL_LIMIT
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
@@ -45,18 +44,11 @@ from tests.corpus.polybench import polybench as _PB
 from tests.corpus.tsvc import tsvc as _TS
 from tests.corpus.tsvc_2_5 import tsvc_2_5 as _T25
 
-#: The correct CPU canonicalize parameters (the numerical gate's ``_CPU`` set).
-#: ``peel_limit`` is overridable for the peel study (default: ``DEFAULT_PEEL_LIMIT``); the rest are the CPU defaults.
-
 # Every corpus compares through ``polybench.outputs_match``, whose tolerance is DTYPE-AWARE:
 # integers and bools exactly, fp32 with an fp32-appropriate tolerance, fp64 tightly. A single
 # global tolerance is wrong across a corpus that mixes precisions, and skipping integer arrays --
 # which the tsvc / tsvc_2_5 checkers used to do -- drops OUTPUTS, not just gather indices: the
 # argmax and early-exit kernels exist to test index capture, and their index went unchecked.
-
-
-def cpu_params(peel_limit: int = DEFAULT_PEEL_LIMIT) -> dict:
-    return dict(target="cpu", peel_limit=peel_limit, interchange_carry_with_map=True)
 
 
 # #
@@ -257,12 +249,11 @@ def _vectorize(sdfg):
     return sdfg
 
 
-def apply_config(sdfg, config: str, params: dict):
+def apply_config(sdfg, config: str):
     """Run one pipeline configuration over ``sdfg`` in place.
 
     :param sdfg: The SDFG to transform.
     :param config: One of :data:`CONFIGS`.
-    :param params: Canonicalize knob set from :func:`cpu_params`.
     :returns: The transformed SDFG.
     """
     # ``cpu_specialize`` after every canonicalize leg: it is a separate stage now, and the metric
@@ -271,10 +262,10 @@ def apply_config(sdfg, config: str, params: dict):
     # already made the CPU's fork/join decisions, and the canon legs would read higher than what
     # they actually emit.
     if config == "canon":
-        canonicalize(sdfg, validate=True, validate_all=False, **params)
+        canonicalize(sdfg, target="cpu", validate=True)
         cpu_specialize(sdfg)
     elif config == "canon+vec":
-        canonicalize(sdfg, validate=True, validate_all=False, **params)
+        canonicalize(sdfg, target="cpu", validate=True)
         cpu_specialize(sdfg)
         _vectorize(sdfg)
     elif config == "autoopt":

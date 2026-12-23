@@ -1007,6 +1007,13 @@ def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dic
                 left, right = z.Select(array, a), z.Select(array, b)
                 spared = [] if fact.sentinel is None else [left == fact.sentinel]
                 terms.append(z.Or(a == b, left != right, *spared))
+        elif fact.is_distinct(symbolic.DistinctGroup.SPAN):
+            low, high = declared_bound(fact.lo, sym_cache), declared_bound(fact.hi, sym_cache)
+            if low is None or high is None:
+                return None
+            for a, b in pairs:
+                covered = z.And(low <= a, a <= high, low <= b, b <= high, a != b)
+                terms.append(z.Implies(covered, z.Select(array, a) != z.Select(array, b)))
         elif fact.kind is symbolic.FactKind.ORDER:
             low, high = (declared_bound(b, sym_cache) for b in (fact.lo, fact.hi))
             for a, b in pairs:

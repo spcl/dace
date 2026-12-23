@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Map fusion with guarded map bodies, and merging same-condition in-map guards.
 
 Two separate loops guarded by the SAME condition
@@ -102,7 +103,7 @@ def test_mapfusion_fuses_then_merges_invariant_guard():
     canonicalize(sdfg, validate=True)
     hoist_invariant_guards(
         sdfg, require_full_hoist=False
-    )  # the specialization step hoists; canonicalize keeps guards pushed in
+    )  # the target specialization runs it on the canonical form again
 
     assert _num_condblocks(sdfg) == 1, "the two same-condition guards must merge into one"
     assert _guard_over_a_map(sdfg), "the merged map-invariant guard must hoist out of the map"

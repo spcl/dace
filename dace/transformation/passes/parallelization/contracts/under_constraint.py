@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING
 import sympy
 from ordered_set import OrderedSet
 
-from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
+from dace import SDFG, Memlet, data, subsets, symbolic
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
@@ -48,7 +48,7 @@ from dace.subsets import as_range
 from dace.symbolic import as_expr
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
+from dace.transformation.passes.canonicalize.violation_count import count_violations
 from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
 
 if TYPE_CHECKING:
@@ -462,32 +462,17 @@ def nondecreasing_check(sdfg: SDFG, before: LoopRegion, pointer: str, low: str, 
     """Count, in one parallel pass right before ``before``, the positions ``c`` in ``[low, high)`` where
     ``pointer[c + 1] < pointer[c]``; returns the new symbol holding the count."""
     count = sdfg.find_new_symbol(f"{pointer}_descents")
-    sdfg.add_symbol(count, dtypes.int64)
-    total, total_desc = sdfg.add_array(f"{count}_total", [1], dtypes.int64, transient=True, find_new_name=True)
-    region = before.parent_graph
-    scan = region.add_state_before(
-        before, f"{count}_check", is_start_block=region.start_block is before, assignments={count: f"{total}[0]"}
-    )
-    zero = region.add_state_before(scan, f"{count}_zero", is_start_block=region.start_block is scan)
-    # Dunder connector names: a kernel array may be called ``out``, ``lo`` or ``hi``
-    init = zero.add_tasklet(f"{count}_zero", {}, {"__out": None}, "__out = 0")
-    zero.add_edge(init, "__out", zero.add_write(total), None, Memlet(f"{total}[0]"))
     index = f"{count}_c"
-    entry, exit_ = scan.add_map(f"{count}_scan", {index: f"{low}:{high}"})
-    entry.specialization_hint = (
-        f"runtime check: one pass over {pointer}[{low}:{high} + 1] (O(n)) counts the positions where {pointer} "
-        f"decreases into {count}; the loops after it branch on {count}"
+    return count_violations(
+        sdfg,
+        before,
+        count,
+        pointer,
+        {index: f"{low}:{high}"},
+        (index, f"{index} + 1"),
+        "__hi < __lo",
+        f"the positions in [{low}, {high}) where {pointer} decreases into {count}; the loops after it branch on {count}",
     )
-    step = scan.add_tasklet(
-        f"{count}_step", {"__lo": None, "__hi": None}, {"__out": None}, "__out = 1 if __hi < __lo else 0"
-    )
-    source = scan.add_read(pointer)
-    scan.add_memlet_path(source, entry, step, dst_conn="__lo", memlet=Memlet(f"{pointer}[{index}]"))
-    scan.add_memlet_path(source, entry, step, dst_conn="__hi", memlet=Memlet(f"{pointer}[{index} + 1]"))
-    scan.add_memlet_path(
-        step, exit_, scan.add_write(total), src_conn="__out", memlet=with_wcr(Memlet(f"{total}[0]"), "+")
-    )
-    return count
 
 
 __all__ = [

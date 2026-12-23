@@ -86,7 +86,7 @@ def test_a_scatter_through_a_copied_row_maps_under_the_declared_fact():
 
 def test_the_row_guard_checks_every_row_once_at_the_entry_and_falls_back_on_a_repeat():
     sdfg = dace.program(scatter_one_row).to_sdfg(simplify=True)
-    ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
     guard = next(b for b in sdfg.successors(sdfg.start_block))
     assert isinstance(guard, LoopRegion) and guard.label == "_row_guard_idx"
     (dispatch,) = [b for b in sdfg.all_control_flow_regions() if isinstance(b, ConditionalBlock)]

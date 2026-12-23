@@ -123,7 +123,7 @@ def _canonicalized(name, tag="cvc"):
     """
     kernel = tsvc.collect(name=name)[0]
     sdfg = tsvc.to_sdfg(kernel, tag=tag, simplify=True)
-    canonicalize(nonnegative(sdfg, known_nonnegative(sdfg)), validate=True, peel_limit=4)
+    canonicalize(nonnegative(sdfg, known_nonnegative(sdfg)), validate=True)
     arrays, ck = tsvc.make_inputs(kernel, seed=1234)
     ref = {n: a.copy() for n, a in arrays.items()}
     REFERENCES[kernel.name](**ref, **ck)

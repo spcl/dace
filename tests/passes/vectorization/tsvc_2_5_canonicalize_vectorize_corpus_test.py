@@ -18,9 +18,7 @@ kernel the test:
    arm was dropped -- this corpus exercises only the multidim path.)
 
 ``nan``/``inf`` match as equal; integer index/permutation arrays are read-only
-inputs and skipped. Inner constant-tile loops (e.g. ``heat3d``'s tile size 8)
-would unroll 512x, so ``unroll_limit`` is capped, matching the canonicalize
-sibling canonicalize recipe in :mod:`tests.passes.canonicalize.canonicalize_numerical_corpus_test`.
+inputs and skipped.
 """
 
 import contextlib
@@ -52,8 +50,6 @@ from tests.corpus.tsvc_2_5 import tsvc_2_5, tsvc_2_5_numpy
 from tests.helpers.premises import known_nonnegative, nonnegative
 from tests.passes.vectorization.tile_assertions import assert_tiled_unless_pinned
 
-PEEL_LIMIT = 4
-UNROLL_LIMIT = 4
 TOL = 1e-9
 
 CORPUS = tsvc_2_5.collect()
@@ -140,8 +136,6 @@ def _canonicalized(program):
         canonicalize(
             nonnegative(cand, known_nonnegative(cand)),
             validate=True,
-            peel_limit=PEEL_LIMIT,
-            unroll_limit=UNROLL_LIMIT,
         )
     return cand
 
