@@ -2255,6 +2255,22 @@ def conflict_free_under_facts(
     seen = read_bounds(loop, name, bindings, assigned, copies, accumulating) if name in reads else []
     if seen is None:
         return None
+    # The accesses too are read in the values on entry, where the loop changes nothing such a value reads
+    changing = {loop.loop_variable, *assigned, *written}
+    entry = {
+        n: value
+        for n, value in values.items()
+        if not changing & {n, *map(str, value.free_symbols), *(str(a.args[0]) for a in value.atoms(symbolic.Subscript))}
+    }
+
+    def on_entry(expr: Any) -> Any:
+        restated = None if expr is None else bound_expression(expr, entry, Counter())
+        return expr if restated is None else restated
+
+    stores, seen = (
+        [([(on_entry(lo), on_entry(hi)) for lo, hi in box], on_entry(guard)) for box, guard in accesses]
+        for accesses in (stores, seen)
+    )
     exprs = [e for box, guard in stores + seen for e in [*(x for lh in box for x in lh), guard] if e is not None]
     exprs += list(bounds[:2])
     arrays = {str(a.args[0]) for e in exprs for a in e.atoms(symbolic.Subscript)}

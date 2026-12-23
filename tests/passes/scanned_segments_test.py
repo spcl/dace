@@ -20,11 +20,13 @@ def packed_rows(
     before_scan: str | None = None,
     width: str = "Max(0, m - i)",
     summed: str = "n",
+    extent: str = "nh[j]",
 ) -> tuple[dace.SDFG, LoopRegion]:
-    """``for j: n = nh[j]; width[i] = max(0, n - i) (``width``, over ``m = nh[j]``); start = scan(width); for k < n: out[start[k] : start[k] + n - k]``,
-    and the ``k`` loop. ``step`` is a value stored in a container before the ``j`` loop and added to every width,
-    ``rebound`` a value ``n`` takes between the scan and the ``k`` loop, ``before_scan`` one it takes between the widths
-    and the scan, which sums ``summed`` of them."""
+    """``for j: n = nh[j]; width[i] = max(0, n - i) (``width``, over ``m = nh[j]``); start = scan(width);
+    for k < n: out[start[k] : start[k] + n - k]``, and the ``k`` loop, whose rows are ``extent - k`` wide. ``step`` is a
+    value stored in a container before the ``j`` loop and added to every width, ``rebound`` a value ``n`` takes between
+    the scan and the ``k`` loop, ``before_scan`` one it takes between the widths and the scan, which sums ``summed`` of
+    them."""
     sdfg = dace.SDFG("packed_rows")
     for name in ("M", "NH", "n", "first"):
         sdfg.add_symbol(name, dace.int64)
@@ -65,7 +67,7 @@ def packed_rows(
     store = rows.add_state("store")
     rows.add_edge(bind, store, dace.InterstateEdge(assignments={"first": "start[k]"}))
     code, out = "o = j + l", {"o": dace.Memlet("out[first + l]")}
-    store.add_mapped_tasklet("store", {"l": "0:nh[j] - k"}, {}, code, out, external_edges=True)
+    store.add_mapped_tasklet("store", {"l": f"0:{extent} - k"}, {}, code, out, external_edges=True)
     return sdfg, rows
 
 
@@ -162,8 +164,14 @@ def test_segments_and_loop_range_are_read_under_the_same_names():
     assert rows_are_apart(*packed_rows(step="0"))
 
 
+# Reproducer: the segments were read as ``nh[j]`` and the stores as ``n`` (QE vexx vkbp, ``nhnt = nh(nt)``)
+def test_segments_and_stores_are_read_under_the_same_names():
+    assert rows_are_apart(*packed_rows(extent="n"))
+
+
 def test_segments_of_a_symbol_reassigned_since_the_scan_are_no_fact():
     assert not rows_are_apart(*packed_rows(rebound="2 * nh[j]"))
+    assert not rows_are_apart(*packed_rows(rebound="2 * nh[j]", extent="n"))
 
 
 # Reproducer: the width ``n - i`` was read under the ``n`` assigned after the widths were stored
