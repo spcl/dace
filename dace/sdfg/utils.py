@@ -963,8 +963,14 @@ def consolidate_edges_scope(
 
         def get_outer_data(e: MultiConnectorEdge[dace.Memlet]):
             mpath = state.memlet_path(e)
-            assert isinstance(mpath[-1].dst, nd.AccessNode)
-            return mpath[-1].dst.data
+            dst = mpath[-1].dst
+            assert isinstance(dst, nd.AccessNode)
+            # A read access node is its own program point: folding a write targeting it into a
+            # write targeting another access node of the same container would sever the dataflow
+            # edge to its readers.
+            if any(not oe.data.is_empty() for oe in state.out_edges(dst)):
+                return (dst.data, dst)
+            return (dst.data, None)
 
         def get_outer_subset(e: MultiConnectorEdge[dace.Memlet]):
             return e.data.get_dst_subset(e, state)
