@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the CPU ``thread_private`` ScatterReduce, the azimint-histogram scatter-reduction
 privatization.
 
@@ -52,6 +53,31 @@ def count_histogram(binidx: dace.int64[N]):
     for i in dace.map[0:N]:
         hist[binidx[i]] += 1
     return hist
+
+
+def store_beside_fold() -> dace.SDFG:
+    """``out[i] = 2 * weights[i]; out[N + i % bins] += weights[i]`` in one parallel map, each write with an exit
+    connector of its own: on a shared one the WCR would not reach the edge that leaves the map."""
+    sdfg = dace.SDFG("store_beside_fold")
+    sdfg.add_array("weights", [N], dace.float64)
+    sdfg.add_array("out", [N + bins], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("both", {"i": "0:N"}, schedule=dace.ScheduleType.CPU_Multicore)
+    read, write = state.add_read("weights"), state.add_write("out")
+    for label, code, target, wcr in (
+        ("store", "o = 2.0 * w", "i", None),
+        ("fold", "o = w", "N + i % bins", "lambda x, y: x + y"),
+    ):
+        tasklet = state.add_tasklet(label, {"w"}, {"o"}, code)
+        state.add_memlet_path(read, entry, tasklet, dst_conn="w", memlet=dace.Memlet("weights[i]"))
+        exit_node.add_in_connector(f"IN_{label}")
+        exit_node.add_out_connector(f"OUT_{label}")
+        state.add_edge(tasklet, "o", exit_node, f"IN_{label}", dace.Memlet(data="out", subset=target, wcr=wcr))
+        state.add_edge(
+            exit_node, f"OUT_{label}", write, None, dace.Memlet(data="out", subset="0:N + bins", wcr=wcr, volume=N)
+        )
+    sdfg.validate()
+    return sdfg
 
 
 def privatized_folds(sdfg: dace.SDFG) -> list:
@@ -191,6 +217,21 @@ def test_refuse_scalar_reduction():
     assert not thread_private_copies(dot.to_sdfg(simplify=True))
 
 
+def test_a_map_that_also_stores_into_the_array_keeps_its_atomic():
+    """A private copy cannot hold a stored value beside folded ones: the fold stays on the shared array."""
+    sdfg = store_beside_fold()
+    assert not thread_private_copies(sdfg)
+    rng = np.random.default_rng(0)
+    n, nb = 20000, 37
+    weights, start = rng.random(n), rng.random(n + nb)
+    out = start.copy()
+    sdfg(weights=weights, out=out, N=n, bins=nb)
+    expected = start.copy()
+    expected[:n] = 2.0 * weights
+    np.add.at(expected, n + np.arange(n) % nb, weights)
+    assert np.allclose(out, expected)
+
+
 # End-to-end: codegen shape + numerical correctness
 
 
@@ -321,6 +362,7 @@ if __name__ == "__main__":
     test_refuse_self_referential_accumulator()
     test_refuse_accumulator_sized_by_the_map()
     test_refuse_scalar_reduction()
+    test_a_map_that_also_stores_into_the_array_keeps_its_atomic()
     test_weighted_histogram_codegen_and_values()
     test_count_histogram_bit_exact()
     test_azimint_hist_end_to_end()

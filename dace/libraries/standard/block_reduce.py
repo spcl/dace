@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The block-strided reduction every in-kernel reduce-shaped library node lowers to.
 
 ``gpucub::BlockReduce`` reduces ONE value per thread. The shape a kernel actually presents is ``M``
@@ -261,7 +262,8 @@ def gpu_block_implementation(node: nodes.Node, state: SDFGState | None = None, s
     expansion = impls[block]
     if issubclass(expansion, tuple(REFUSING_BLOCK_EXPANSIONS)) and expansion.refusal(node, state, sdfg) is not None:
         return None
-    if isinstance(node, lane_map_nodes()) and holds_thread_block_maps(node, state):
+    # A tile node shares the thread-block maps of its kernel, a masked copy too, which is a copy by class
+    if isinstance(node, lane_map_nodes()) and not is_grouped(node) and holds_thread_block_maps(node, state):
         return None
     return block
 
@@ -269,6 +271,11 @@ def gpu_block_implementation(node: nodes.Node, state: SDFGState | None = None, s
 def lane_map_nodes() -> tuple[type, ...]:
     """The library nodes whose block lowering adds its own ``BLOCK_COLLECTIVE_THREADS``-lane map."""
     return tuple(LANE_MAP_NODES)
+
+
+def is_grouped(node: nodes.Node) -> bool:
+    """Whether ``node`` runs on the threads of the group it names (a tile node)."""
+    return isinstance(node, tuple(GROUP_NODES))
 
 
 def whole_array_nodes() -> tuple[type, ...]:
@@ -400,7 +407,7 @@ def in_kernel_block_implementation(
         state.sdfg, state, node
     ):
         return None
-    grouped = isinstance(node, tuple(GROUP_NODES))
+    grouped = is_grouped(node)
     # One thread's work: a block of lanes would idle over a handful of elements
     if not grouped and (small_operands(node, state) or accumulates_beside(node, state)):
         return None

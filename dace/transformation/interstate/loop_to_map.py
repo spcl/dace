@@ -4281,7 +4281,7 @@ class LoopLift:
                 name = root_data_name
             nsdfg.arrays[name] = copy.deepcopy(sdfg.arrays[name])
             nsdfg.arrays[name].transient = False
-        for name in unique_set | view_set | constant_set:
+        for name in sorted(unique_set | view_set | constant_set):
             if "." in name:
                 root_data_name = name.split(".")[0]
                 name = root_data_name

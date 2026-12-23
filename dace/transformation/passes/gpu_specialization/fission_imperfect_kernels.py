@@ -13,10 +13,14 @@ guard's ``y_index = y[i]``) first sinks into it, as ContiguousAxisToThreads sink
 kernel and an ``[N]`` buffer of its own.
 
 A zero-fill tasklet beside the reduction it seeds is decided after the offload, on the kernel's real arrays' strides
-(:func:`imperfect_after_offload`): the fill stays with the reduction iff every reduced axis has a unit-stride access
-in the inner body, so each thread folds the reduction in its own register loop; a strided axis splits the fill off so
-the reduced axes go to the block's lanes. A symbolic stride that is not provably 1, or does not compare with 1 at all,
-counts as strided: the split is correct at any stride.
+(:func:`imperfect_after_offload`): the fill stays with the reduction iff each thread can fold it in its own register
+loop. That holds when every reduced axis has a unit-stride access in the inner body, or when the fold has one axis
+that the kernel's own threads coalesce (a column-major row sum: adjacent threads read adjacent rows). Otherwise the
+fill splits off so the reduced axes go to the block's lanes. A symbolic stride that is not provably 1, or does not
+compare at all, counts as strided: the split is correct at any stride.
+
+A fill that stays only because the kernel's threads coalesce the fold is faster in one kernel with many threads and
+faster split with few: a kernel whose thread count is not a constant is versioned on it.
 """
 
 import copy
@@ -24,18 +28,21 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, Memlet, dtypes
+from dace import SDFG, Memlet, dtypes, properties, symbolic
+from dace.properties import CodeBlock
 from dace.sdfg import nodes, propagation
-from dace.sdfg.state import SDFGState
+from dace.sdfg.state import ConditionalBlock, SDFGState
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow import MapCollapse, MapFission
+from dace.transformation.passes.gpu_specialization.block_tile_kernels import coalesced_by_the_kernel
 from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import (
     rewire_forwarded,
     sink_node,
     sink_plan,
 )
+from dace.transformation.passes.loop_specialization import own_map_transients, version_block
 from dace.transformation.passes.minimize_access_strides import (
     UndecidableStride,
     score_indexed_strides,
@@ -60,18 +67,24 @@ def reduced_params(body_nodes: list[nodes.Node]) -> list[str]:
     return params
 
 
-def unit_stride_fold(state: SDFGState, inner_entries: list[nodes.MapEntry]) -> bool:
-    """Every reduced parameter indexes an array at unit stride, so each thread folds it in its own register loop."""
-    for inner in inner_entries:
-        body = state.scope_subgraph(inner, include_entry=True, include_exit=True)
-        params = reduced_params(body.nodes())
-        scores = score_indexed_strides(body.edges(), state.sdfg, params)
-        try:
-            if any(stride_difference_sign(scores[p][0], 1) != 0 for p in params):
-                return False
-        except UndecidableStride:
-            return False
-    return True
+def reads_unit_stride(state: SDFGState, inner: nodes.MapEntry) -> bool:
+    """Whether every parameter reduced by ``inner`` indexes an array at unit stride."""
+    body = state.scope_subgraph(inner, include_entry=True, include_exit=True)
+    params = reduced_params(body.nodes())
+    scores = score_indexed_strides(body.edges(), state.sdfg, params)
+    try:
+        return all(stride_difference_sign(scores[p][0], 1) == 0 for p in params)
+    except UndecidableStride:
+        return False
+
+
+def fold_stays_in_threads(state: SDFGState, kernel: nodes.MapEntry, inner: nodes.MapEntry) -> bool:
+    """Whether each thread of ``kernel`` folds ``inner`` in its own register loop: every reduced parameter indexes an
+    array at unit stride, or the one reduced axis is coalesced by the kernel's own threads."""
+    if reads_unit_stride(state, inner):
+        return True
+    body = state.scope_subgraph(inner, include_entry=True, include_exit=True)
+    return len(reduced_params(body.nodes())) == 1 and coalesced_by_the_kernel(state, kernel, inner)
 
 
 def imperfect(state: SDFGState, entry: nodes.MapEntry) -> bool:
@@ -98,32 +111,61 @@ def imperfect(state: SDFGState, entry: nodes.MapEntry) -> bool:
     return bool(leaving) and not any(reaches(state, x, n, members) for x in inner_exits for n in leaving)
 
 
-def imperfect_after_offload(state: SDFGState, entry: nodes.MapEntry) -> bool:
-    """Whether offloaded kernel ``entry`` must split off its zero fill before the block fold.
-
-    Premise: a zero fill stays with the inner reduction iff every reduced parameter has a unit-stride access in the
-    inner body (the real GPU arrays' strides), so each thread folds the reduction in its own register loop. A fold
-    over a strided axis cannot stay a per-thread loop and splits off so the reduced axes take the block's lanes.
-    """
+def work_beside_folds(state: SDFGState, entry: nodes.MapEntry) -> tuple[list[nodes.MapEntry], bool] | None:
+    """``(inner maps, fills only)`` of offloaded kernel ``entry`` holding work that leaves it beside inner maps, none
+    of it reading them; ``fills only`` if all of that work writes their outputs. ``None`` for any other map."""
     if state.entry_node(entry) is not None or entry.map.schedule not in dtypes.GPU_KERNEL_SCHEDULES:
-        return False
+        return None
     children = state.scope_children()[entry]
     inner_entries = [n for n in children if isinstance(n, nodes.MapEntry)]
     inner_exits = [state.exit_node(n) for n in inner_entries]
     if not inner_exits:
-        return False
+        return None
     exit_node = state.exit_node(entry)
     members = set(children)
     leaving = [
         n for n in children if isinstance(n, nodes.Tasklet) and any(e.dst is exit_node for e in state.out_edges(n))
     ]
     if not leaving or any(reaches(state, x, n, members) for x in inner_exits for n in leaving):
-        return False
+        return None
     folded = inner_outputs(state, inner_exits)
     fills = [n for n in leaving if any(e.dst is exit_node and e.data.data in folded for e in state.out_edges(n))]
-    if not fills:
-        return True
-    return not (fills == leaving and unit_stride_fold(state, inner_entries))
+    return inner_entries, fills == leaving
+
+
+def imperfect_after_offload(state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Whether offloaded kernel ``entry`` must split off its zero fill before the block fold.
+
+    Premise: a zero fill stays with the inner reduction iff :func:`fold_stays_in_threads` holds for every inner map
+    on the real GPU arrays' strides. Any other fold splits off so the reduced axes take the block's lanes.
+    """
+    found = work_beside_folds(state, entry)
+    if found is None:
+        return False
+    inners, fills_only = found
+    return not (fills_only and all(fold_stays_in_threads(state, entry, inner) for inner in inners))
+
+
+def stays_by_coalescing(state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Whether offloaded kernel ``entry`` keeps a zero fill beside a strided fold its threads coalesce."""
+    found = work_beside_folds(state, entry)
+    if found is None or imperfect_after_offload(state, entry):
+        return False
+    return any(not reads_unit_stride(state, inner) for inner in found[0])
+
+
+def proven_by_a_branch(state: SDFGState, condition: str) -> bool:
+    """Whether ``state`` sits in an arm of a conditional that tests ``condition``."""
+    spelled = CodeBlock(condition).as_string  # as a branch stores it
+    region = state.parent_graph
+    while not isinstance(region, SDFG):
+        parent = region.parent_graph
+        if isinstance(parent, ConditionalBlock) and any(
+            branch is region and test is not None and test.as_string == spelled for test, branch in parent.branches
+        ):
+            return True
+        region = parent
+    return False
 
 
 def reaches(state: SDFGState, start: nodes.Node, target: nodes.Node, members: set[nodes.Node]) -> bool:
@@ -212,11 +254,20 @@ def sink_inner_prep(sdfg: SDFG, state: SDFGState, outer: nodes.MapEntry) -> None
             state.add_edge(node, None, inner_exit, None, Memlet())
 
 
+@properties.make_properties
 @transformation.explicit_cf_compatible
 class FissionImperfectKernels(ppl.Pass):
     """Split every top-level map that holds an inner map beside work leaving the map; see the module docstring."""
 
     CATEGORY: str = "GPU Specialization"
+
+    # Column-major row sums of 2^24 doubles: one kernel beats the split from about 1400 rows on an RTX 3090 and from
+    # between 8192 and 16384 rows on an A100 (64 rows: 50 to 90 times slower).
+    coalesced_fold_min_threads = properties.Property(
+        dtype=int,
+        default=16384,
+        desc="Fewest kernel threads at which a zero fill stays with a strided fold the threads coalesce.",
+    )
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Scopes | ppl.Modifies.Nodes | ppl.Modifies.Memlets | ppl.Modifies.Descriptors
@@ -225,27 +276,19 @@ class FissionImperfectKernels(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        split = 0
         touched: list[SDFG] = []
         parts: list[tuple[SDFG, SDFGState, nodes.MapEntry]] = []
         for nested in sdfg.all_sdfgs_recursive():
-            for state in nested.states():
+            for state in list(nested.states()):
                 for entry in [
                     n
                     for n in state.nodes()
-                    if isinstance(n, nodes.MapEntry) and (imperfect(state, n) or imperfect_after_offload(state, n))
+                    if isinstance(n, nodes.MapEntry)
+                    and (imperfect(state, n) or imperfect_after_offload(state, n) or self.has_few_threads(state, n))
                 ]:
-                    sink_inner_prep(nested, state, entry)
-                    if MapFission.can_be_applied_to(nested, map_entry=entry):
-                        before = OrderedSet(state.nodes())
-                        MapFission.apply_to(nested, verify=False, annotate=False, map_entry=entry)
-                        parts.extend(
-                            (nested, state, n)
-                            for n in state.nodes()
-                            if isinstance(n, nodes.MapEntry) and n not in before
-                        )
-                        split += 1
-                        touched.append(nested)
+                    self.split_kernel(nested, state, entry, touched, parts)
+                self.version_by_threads(nested, state, touched, parts)
+        split = len(touched)
         # The split parts are perfect nests now. Propagated once per SDFG split, not after every split map
         for nested in dict.fromkeys(touched):
             propagation.propagate_memlets_sdfg(nested)
@@ -273,3 +316,58 @@ class FissionImperfectKernels(ppl.Pass):
         for nested in dict.fromkeys(touched):
             nested.apply_transformations_repeated(MapCollapse, validate=False)
         return split or None
+
+    def has_few_threads(self, state: SDFGState, entry: nodes.MapEntry) -> bool:
+        """Whether a fill kept by coalescing sits in a kernel with a constant thread count below the threshold."""
+        if not stays_by_coalescing(state, entry):
+            return False
+        threads = symbolic.simplify_ext(entry.map.range.num_elements())
+        return not symbolic.free_symbols_and_functions(threads) and threads < self.coalesced_fold_min_threads
+
+    def version_by_threads(
+        self,
+        sdfg: SDFG,
+        state: SDFGState,
+        touched: list[SDFG],
+        parts: list[tuple[SDFG, SDFGState, nodes.MapEntry]],
+    ) -> None:
+        """Version ``state`` on the thread counts that are not constants: one kernel each at or above the threshold,
+        the split below it."""
+        symbolic_kernels = {}
+        for node in state.nodes():
+            if isinstance(node, nodes.MapEntry) and stays_by_coalescing(state, node):
+                threads = symbolic.simplify_ext(node.map.range.num_elements())
+                if symbolic.free_symbols_and_functions(threads):
+                    symbolic_kernels[node] = f"({symbolic.symstr(threads)}) >= {self.coalesced_fold_min_threads}"
+        condition = " and ".join(dict.fromkeys(symbolic_kernels.values()))
+        if not condition or proven_by_a_branch(state, condition):
+            return
+        ids = [state.node_id(node) for node in symbolic_kernels]
+        split_state = copy.deepcopy(state)
+        own_map_transients(state, [split_state])
+        version_block(
+            state,
+            f"{state.label}_by_threads",
+            (condition, state, f"{state.label}_one_kernel"),
+            (None, split_state, f"{state.label}_split_fill"),
+        )
+        sdfg.root_sdfg.reset_cfg_list()
+        for node_id in ids:
+            self.split_kernel(sdfg, split_state, split_state.node(node_id), touched, parts)
+
+    def split_kernel(
+        self,
+        sdfg: SDFG,
+        state: SDFGState,
+        entry: nodes.MapEntry,
+        touched: list[SDFG],
+        parts: list[tuple[SDFG, SDFGState, nodes.MapEntry]],
+    ) -> None:
+        """Fission ``entry`` into one map per part, recording ``sdfg`` in ``touched`` and the new maps in ``parts``."""
+        sink_inner_prep(sdfg, state, entry)
+        if not MapFission.can_be_applied_to(sdfg, map_entry=entry):
+            return
+        before = OrderedSet(state.nodes())
+        MapFission.apply_to(sdfg, verify=False, annotate=False, map_entry=entry)
+        parts.extend((sdfg, state, n) for n in state.nodes() if isinstance(n, nodes.MapEntry) and n not in before)
+        touched.append(sdfg)

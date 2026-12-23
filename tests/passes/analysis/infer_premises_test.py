@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """InferPremises records what the program itself implies: always-executed accesses bound extent symbols, unsigned
 arrays are nonnegative."""
 
@@ -120,6 +121,21 @@ def test_an_unsigned_argument_array_is_nonnegative_and_a_signed_one_is_not():
     assert [f.kind for f in sdfg.data_assumptions("U")] == [dace.symbolic.PremiseKind.BOUND]
     assert sdfg.data_assumptions("S") == () and sdfg.data_assumptions("T") == ()
     assert InferPremises().apply_pass(sdfg, {}) is None
+
+
+def test_an_unsigned_dtype_bound_is_inferred_and_survives_a_rerun():
+    sdfg = dace.SDFG("dtype_origin")
+    sdfg.add_array("U", [4], dace.uint32)
+    sdfg.add_array("T", [4], dace.int32, transient=True)
+    state = sdfg.add_state()
+    state.add_edge(state.add_read("U"), None, state.add_write("T"), None, dace.Memlet("U[0:4]"))
+    for attempt in range(2):
+        InferPremises().apply_pass(sdfg, {})
+        (fact,) = sdfg.data_assumptions("U")
+        assert fact.source is dace.symbolic.PremiseSource.INFERRED and fact.origin == "unsigned dtype"
+        # What is derived from it rests on no declaration
+        (derived,) = sdfg.data_assumptions("T")
+        assert derived.origin == "every store is nonnegative"
 
 
 @dace.program
