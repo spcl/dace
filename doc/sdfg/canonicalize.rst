@@ -1,3 +1,6 @@
+.. Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+.. SPDX-License-Identifier: GPL-3.0-or-later
+
 .. _canonicalize:
 
 Canonicalization and the Canonical Parallel Form
@@ -100,7 +103,7 @@ inside the pipeline must preserve them.
    with an enclosing map, the chunk of a find-first search, and the tile a wavefront skew walks (64 by 64 on both
    targets, with a thread-block diagonal inside a GPU tile). Canonicalization does not tile any other nest.
 7. **Guards are hoisted.** A guard that no iteration changes sits around its map, with one map per branch, and is not
-   tested in every iteration. The guards sink into the maps before fusion, so that they do not block it, and leave
+   tested in every iteration. Hoisting it out of a loop is a step of the target specialization. The guards sink into the maps before fusion, so that they do not block it, and leave
    them afterwards.
 8. **Deterministic.** The same input SDFG and the same DaCe commit produce the same form, node for node.
 
@@ -145,7 +148,9 @@ labels in order:
        emit the entry check of the declared symbol facts, and spell floor division and modulo for the code
        generator.
    * - ``hoist_guards``
-     - Move every map-invariant guard out of its map (property 7). It runs in the middle of ``finish``.
+     - Move map-invariant guards out of their maps, one clean map per branch
+       (:class:`~dace.transformation.passes.canonicalize.guards.NormalizeGuards`). It runs inside ``finish``, after the
+       dead-store and symbol bookkeeping, so a ``stages`` selection that wants it names it too.
 
 No label before ``fuse`` recurs after it, so ``canonicalize(sdfg, stages=...)`` with a prefix or a suffix of the
 labels runs exactly that part of the recipe. A caller can run the stages up to a label, apply its own passes, and run

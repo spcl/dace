@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Passes that place the shared memory of GPU kernels, run by the CUDA code generator before code generation.
 
@@ -27,11 +28,19 @@ from dace.transformation import pass_pipeline as ppl
 #: Alignment of every container in dynamic shared memory, which suffices for all types up to 16-byte vectors
 DYNAMIC_SHARED_MEMORY_ALIGNMENT = 16
 
+#: Alignment of every container in static shared memory, which the memory engine (TMA) needs
+STATIC_SHARED_MEMORY_ALIGNMENT = 128
+
 #: Name of the symbol that holds the offset of a nested SDFG's part of dynamic shared memory, if not a constant
 DYNAMIC_SHARED_MEMORY_BASE = "__dace_dynsmem_base"
 
 #: Name of the flat dynamic shared memory buffers
 DYNAMIC_SHARED_MEMORY_BUFFER = "__dace_dynsmem"
+
+
+def _aligned(size: int) -> int:
+    """The bytes a static shared memory container of ``size`` bytes occupies."""
+    return -(-size // STATIC_SHARED_MEMORY_ALIGNMENT) * STATIC_SHARED_MEMORY_ALIGNMENT
 
 
 def _nested_sdfg_nodes(sdfg: SDFG) -> list[nodes.NestedSDFG]:
@@ -137,7 +146,8 @@ class PlanSharedMemory(ppl.Pass):
     each container. In dynamic shared memory, the containers of each SDFG are laid out contiguously, followed by those
     of its nested SDFGs; a nested SDFG receives the offset of its part as the symbol ``__dace_dynsmem_base`` unless the
     offset is a constant. The number of bytes to launch each kernel with is stored in the
-    ``_cuda_dynamic_shared_memory`` attribute of the kernel map entry, its static bytes in ``_cuda_static_shared_memory``.
+    ``_cuda_dynamic_shared_memory`` attribute of the kernel map entry, and its static shared memory in
+    ``_cuda_static_shared_memory``.
     """
 
     CATEGORY: str = "GPU"
@@ -195,11 +205,11 @@ class PlanSharedMemory(ppl.Pass):
                             "`StorageType.GPU_Shared(dynamic=True)`, or leave the placement to the code "
                             "generator with `StorageType.GPU_Shared`."
                         )
-                    plan.static_bytes += int(symbolic.evaluate(size, level_sdfg.constants))
+                    plan.static_bytes += _aligned(int(symbolic.evaluate(size, level_sdfg.constants)))
                 elif placement is True or is_symbolic:
                     dynamic.add((level_sdfg, name))
                 else:
-                    candidates.append((level_sdfg, name, int(symbolic.evaluate(size, level_sdfg.constants))))
+                    candidates.append((level_sdfg, name, _aligned(int(symbolic.evaluate(size, level_sdfg.constants)))))
 
         for level_sdfg, name, size in candidates:
             if plan.static_bytes + size <= limit:

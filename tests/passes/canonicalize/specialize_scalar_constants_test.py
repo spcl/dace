@@ -52,3 +52,8 @@ def test_a_specialized_flag_argument_lets_its_guarded_loop_become_a_map():
 def test_a_specialized_flag_argument_stays_in_the_signature():
     """Callers pass every argument of the unspecialized program, so the ABI must not change."""
     assert "flag" in canonicalized({"flag": 1}).arglist()
+
+
+if __name__ == "__main__":
+    test_a_specialized_flag_argument_lets_its_guarded_loop_become_a_map()
+    test_a_specialized_flag_argument_stays_in_the_signature()

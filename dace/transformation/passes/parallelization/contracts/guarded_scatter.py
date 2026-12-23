@@ -60,7 +60,12 @@ from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate.loop_to_map import Refusal, stores_may_meet
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.canonicalize.guard_values import loop_guard_values
-from dace.transformation.passes.loop_specialization import SCATTER_FALLBACK_PIN, label_arms, version_block
+from dace.transformation.passes.loop_specialization import (
+    SCATTER_FALLBACK_PIN,
+    label_arms,
+    own_local_transients,
+    version_block,
+)
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, parallelize_loop, probes_of
 from dace.transformation.passes.scatter_conflict_guard import (
     ScatterIndexSlice,
@@ -81,11 +86,8 @@ class ScatterToGuardedMaps(ppl.Pass):
     on the duplicate-count symbol. The ``True`` branch keeps a deep copy of the original sequential ``LoopRegion``; the
     ``False`` branch holds the parallel Map. A collision found at runtime runs the sequential branch.
 
-    Idempotence: the underlying guard utility refuses to emit a second guard for the
-    same ``idx`` array (the ``_scatter_guard_sorted_<name>`` transient acts as the
-    presence marker). Re-running this pass on an SDFG it has already guarded is a
-    no-op for the guard step; the ``LoopToMap`` step still re-applies and is itself
-    idempotent on already-lifted Maps.
+    Idempotence: a guarded loop is a map in one arm and pinned in the other, so a second run finds no scatter
+    loop to guard. A new loop that scatters through a window already checked reads the count of that check.
     """
 
     CATEGORY: str = "Optimization Preparation"
@@ -198,14 +200,14 @@ class ScatterToGuardedMaps(ppl.Pass):
         # Track each idx_array's duplicate-count symbol so the else-branch
         # dispatcher knows which symbol to gate on per scatter loop.
         dup_count_syms: dict = {}
+        # Index arrays that need no count: proven distinct at compile time
+        distinct: set[str] = set()
         for idx_name in sorted(hoisted_names):
-            try:
-                trap_sym = insert_scatter_guard(sdfg, idx_name, emit_trap=False)
-                if trap_sym is not None:
-                    dup_count_syms[idx_name] = trap_sym
-            except ValueError as exc:
-                if "already exists" not in str(exc):
-                    raise
+            trap_sym = insert_scatter_guard(sdfg, idx_name, emit_trap=False)
+            if trap_sym is not None:
+                dup_count_syms[idx_name] = trap_sym
+            else:
+                distinct.add(idx_name)
 
         # A rank>=2 idx array classified to a single contiguous varying dimension: guarded at
         # the loop's OWNING sdfg (may be nested -- the slice's fixed-dim expressions can
@@ -223,21 +225,17 @@ class ScatterToGuardedMaps(ppl.Pass):
             host_sdfg = host_region.sdfg
             if idx_name not in host_sdfg.arrays:
                 host_region, host_sdfg = owner_sdfg, owner_sdfg
-            try:
-                trap_sym = insert_scatter_guard(
-                    host_sdfg,
-                    idx_name,
-                    emit_trap=False,
-                    index_slice=index_slice,
-                    region=host_region,
-                )
-                if trap_sym is not None:
-                    sliced_dup_syms[(id(loop), idx_name)] = trap_sym
-                    # The dispatcher reading the count sits in owner_sdfg, below the hoisted guard.
-                    pass_symbol_down_to(owner_sdfg, host_sdfg, trap_sym)
-            except ValueError as exc:
-                if "already exists" not in str(exc):
-                    raise
+            trap_sym = insert_scatter_guard(
+                host_sdfg,
+                idx_name,
+                emit_trap=False,
+                index_slice=index_slice,
+                region=host_region,
+            )
+            if trap_sym is not None:
+                sliced_dup_syms[(id(loop), idx_name)] = trap_sym
+                # The dispatcher reading the count sits in owner_sdfg, below the hoisted guard.
+                pass_symbol_down_to(owner_sdfg, host_sdfg, trap_sym)
 
         for loop, idx_name, window in rebuilt_guards:
             owner_sdfg = _owning_sdfg(sdfg, loop)
@@ -270,27 +268,28 @@ class ScatterToGuardedMaps(ppl.Pass):
                 )
                 continue
 
-            if dup_count_syms or sliced_dup_syms:
-                # Find the dup-count symbol for any idx array this loop
-                # scatters into. Loops with multiple idx arrays would need ALL
-                # of them to be conflict-free for the parallel branch to be
-                # safe; we OR the counts together so any positive count routes
-                # to the sequential branch.
-                loop_idx = _scatter_idx_arrays_for_loop(loop, owner_sdfg)
-                loop_idx_syms = [
-                    dup_count_syms[i] for i in loop_idx if i in dup_count_syms and (id(loop), i) not in sliced_dup_syms
-                ]
-                # A hoisted guard binds its count in the root; a dispatcher in a nested owner reads it passed down
-                for sym in loop_idx_syms:
-                    pass_symbol_down_to(owner_sdfg, sdfg, sym)
-                loop_idx_syms += [sliced_dup_syms[(id(loop), i)] for i in loop_idx if (id(loop), i) in sliced_dup_syms]
-                if loop_idx_syms:
-                    cond = " + ".join(loop_idx_syms) + " > 0"
-                    guarded = [i for i in loop_idx if i in dup_count_syms or (id(loop), i) in sliced_dup_syms]
-                    meaning = guard_meaning(loop_idx_syms, f"{' or '.join(guarded)} holds a value twice")
-                    premises = index_guard_premises(loop, owner_sdfg, dup_count_syms)
-                    _wrap_loop_in_dispatcher(parent, loop, cond, targets, meaning=meaning, premises=premises)
-                    continue
+            # Find the dup-count symbol for any idx array this loop
+            # scatters into. Loops with multiple idx arrays would need ALL
+            # of them to be conflict-free for the parallel branch to be
+            # safe; we OR the counts together so any positive count routes
+            # to the sequential branch.
+            loop_idx = _scatter_idx_arrays_for_loop(loop, owner_sdfg)
+            loop_idx_syms = [
+                dup_count_syms[i] for i in loop_idx if i in dup_count_syms and (id(loop), i) not in sliced_dup_syms
+            ]
+            # A hoisted guard binds its count in the root; a dispatcher in a nested owner reads it passed down
+            for sym in loop_idx_syms:
+                pass_symbol_down_to(owner_sdfg, sdfg, sym)
+            loop_idx_syms += [sliced_dup_syms[(id(loop), i)] for i in loop_idx if (id(loop), i) in sliced_dup_syms]
+            if loop_idx_syms:
+                cond = " + ".join(loop_idx_syms) + " > 0"
+                guarded = [i for i in loop_idx if i in dup_count_syms or (id(loop), i) in sliced_dup_syms]
+                meaning = guard_meaning(loop_idx_syms, f"{' or '.join(guarded)} holds a value twice")
+                premises = index_guard_premises(loop, owner_sdfg, dup_count_syms)
+                _wrap_loop_in_dispatcher(parent, loop, cond, targets, meaning=meaning, premises=premises)
+                continue
+            unchecked = [i for i in loop_idx if i not in distinct]
+            assert not unchecked, f"{loop.label} scatters through {unchecked}, which no guard checks"
 
             parallelize_loop(sdfg, loop, proven=True, contract_arrays=targets, propagate=False)
         # One propagation for the whole pass: every lift above skips its own (45 whole-SDFG runs on ls3df_scf).
@@ -338,8 +337,11 @@ def updates_only(loop: LoopRegion, targets: Iterable[str]) -> bool:
 
 
 def scatter_targets(root: SDFG, loop: LoopRegion, joint_writes: list) -> set[str]:
-    """The containers the scatter writes of ``loop`` store into: the check keeps their slots distinct."""
+    """The containers whose slots the check of ``loop`` keeps distinct: those of its joint writes, whose key says
+    nothing of a store through another index beside them, else those its index arrays pick the slots of."""
     targets = {w.target for joint_loop, w in joint_writes if joint_loop is loop}
+    if targets:
+        return targets
     for scattered, _window in _scatter_idx_targets_for_loop(loop, _owning_sdfg(root, loop)).values():
         targets |= scattered
     return targets
@@ -572,6 +574,8 @@ def _scatter_idx_targets_for_loop(
     outside: set[str] | None = None
     read: set[str] = set()
     slots: dict[str, list[subsets.Subset]] = {}
+    # ``outer[inner[i]]``: distinct slots take distinct values of both
+    chains: list[tuple[str, str]] = []
     for state in region.states():
         for node in state.data_nodes():
             if not is_written(state, node):
@@ -616,6 +620,7 @@ def _scatter_idx_targets_for_loop(
                     if str(sym) not in bindings and str(sym) in chained:
                         outer, inner = chained[str(sym)]
                         found.setdefault(outer, None)
+                        chains.append((outer, bindings[inner][0]))
                         chain = [inner]
                     for name in chain:
                         binding = bindings.get(name)
@@ -671,6 +676,10 @@ def _scatter_idx_targets_for_loop(
         index_slice = _classify_index_slice(desc, dim_nodes, region)
         if index_slice is not None or one_dim:
             result[arr] = (tgts, index_slice)
+    for chain in chains:
+        if not all(arr in result for arr in chain):
+            for arr in chain:
+                result.pop(arr, None)
     return result
 
 
@@ -1737,41 +1746,6 @@ def row_guard_source(sdfg: SDFG, loop: LoopRegion, idx_name: str) -> str | None:
     return source if read_only_outward(sdfg, source) else None
 
 
-def privatize_clone_local_transients(owner_sdfg: SDFG, loop: LoopRegion, clone: LoopRegion) -> None:
-    """Give ``clone`` its own copy of every transient that only ``loop`` accesses.
-
-    A deep-copied loop still names the original's containers, so a scratch transient of the loop body
-    (``a_slice = b[i]; a[ip[i]] = a_slice``) gains an access node outside ``loop``. ``LoopToMap`` then no
-    longer sees it as loop-local, does not privatize it into the map body, and -- lifting under the
-    permissive scatter contract -- lets every iteration share one scalar. Renaming the clone's copy
-    keeps the transient loop-local for the lift; only one branch of the dispatcher ever runs.
-
-    :param owner_sdfg: The SDFG whose arrays ``loop`` accesses directly.
-    :param loop: The loop about to be lifted to a map.
-    :param clone: The deep copy of ``loop``, already placed in the dispatcher.
-    """
-    loop_states = set(loop.states())
-    clone_states = set(clone.states())
-    # A compile-time constant (a promoted lookup table) is read-only: a renamed copy would hold no values
-    loop_names = {
-        n.data
-        for st in loop_states
-        for n in st.data_nodes()
-        if owner_sdfg.arrays[n.data].transient and n.data not in owner_sdfg.constants_prop
-    }
-    outside_names = {
-        n.data
-        for st in owner_sdfg.states()
-        if st not in loop_states and st not in clone_states
-        for n in st.data_nodes()
-    }
-    repl: dict[str, str] = {}
-    for name in sorted(loop_names - outside_names):
-        repl[name] = owner_sdfg.add_datadesc(name + "_seq", copy.deepcopy(owner_sdfg.arrays[name]), find_new_name=True)
-    if repl:
-        clone.replace_dict(repl)
-
-
 def guard_meaning(symbols: list[str], fact: str) -> str:
     """What the scatter guard's ``symbols`` are, for the class lines of the two arms they decide."""
     which = symbols[0] if len(symbols) == 1 else f"each of {', '.join(symbols)}"
@@ -1899,9 +1873,8 @@ def _wrap_loop_in_dispatcher(
         (condition_expr, sequential_clone, loop.label + "_seq_branch"),
         (None, block, loop.label + "_par_branch"),
     )
-    if block is loop:
-        # A cloned state's nested sdfgs already carry their own descriptors; a cloned loop shares its owner's.
-        privatize_clone_local_transients(parent.sdfg, loop, sequential_clone)
+    # A transient both arms name stays outside the lifted map, so every iteration writes the same one
+    own_local_transients(block, [sequential_clone])
 
     # Lift the loop inside the False branch to a Map.
 

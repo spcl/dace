@@ -24,6 +24,7 @@ from dace.config import set_temporary
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.tasklet_utils import is_abort_guard
 from dace.transformation.passes.scatter_conflict_guard import (
     GuardScatterConflicts,
     insert_scatter_guard,
@@ -273,12 +274,16 @@ def test_guard_refuses_unknown_idx_name():
         insert_scatter_guard(sdfg, "nonexistent")
 
 
-def test_guard_refuses_double_emit():
-    """Calling the helper twice for the same idx raises -- guards are not re-emitted."""
+def test_a_second_guard_of_one_index_array_reads_the_count_of_the_first():
     sdfg = tsvc_vas.to_sdfg(simplify=True)
+    count = insert_scatter_guard(sdfg, "ip", emit_trap=False)
+    assert count is not None and insert_scatter_guard(sdfg, "ip", emit_trap=False) == count
+    checks = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ScatterConflictCheck)]
+    assert len(checks) == 1
+    # A guard that only counts does not answer for one that must abort
+    assert insert_scatter_guard(sdfg, "ip") is None
     insert_scatter_guard(sdfg, "ip")
-    with pytest.raises(ValueError, match="already exists"):
-        insert_scatter_guard(sdfg, "ip")
+    assert sum(is_abort_guard(n) for n, _ in sdfg.all_nodes_recursive()) == 1
 
 
 # Tag array: DaCe-owned transient, allocated outside the program body
@@ -608,7 +613,7 @@ if __name__ == "__main__":
     test_guard_pass_emits_for_each_named_idx()
     test_guard_refuses_non_integer_idx()
     test_guard_refuses_unknown_idx_name()
-    test_guard_refuses_double_emit()
+    test_a_second_guard_of_one_index_array_reads_the_count_of_the_first()
     test_tag_array_is_a_persistent_transient_sized_by_the_scatter_domain()
     test_generated_guard_has_no_raw_new_and_no_include_in_the_program_body()
     test_runtime_or_reduce_pass_carries_simd()

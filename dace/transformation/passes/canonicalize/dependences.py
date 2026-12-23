@@ -306,6 +306,12 @@ def charged_edge_accesses(
     return charged
 
 
+def copied_side(subset: subsets.Subset | None, node: nodes.AccessNode, state: SDFGState) -> subsets.Subset:
+    """What a copy touches of ``node``: ``subset``, or all of it where the memlet names the other side alone
+    (``v = t.ravel()`` as ``t -(v[0:n * m])-> v``)."""
+    return subsets.Range.from_array(state.sdfg.arrays[node.data]) if subset is None else subset
+
+
 def block_accesses(
     block: ControlFlowBlock,
     arrays: dict[str, object],
@@ -332,7 +338,7 @@ def block_accesses(
                     continue
                 if memlet_side_access(edge, state, read_side=False) is not None:
                     continue
-                subset = edge.data.get_dst_subset(edge, state)
+                subset = copied_side(edge.data.get_dst_subset(edge, state), node, state)
                 if isinstance(subset, subsets.Range):
                     writes.append((node.data, subset))
                     if wcr_writer(edge):
@@ -342,7 +348,7 @@ def block_accesses(
                     continue
                 if memlet_side_access(edge, state, read_side=True) is not None:
                     continue
-                subset = edge.data.get_src_subset(edge, state)
+                subset = copied_side(edge.data.get_src_subset(edge, state), node, state)
                 if isinstance(subset, subsets.Range):
                     reads.append((node.data, subset))
                     if wcr_writer(edge):

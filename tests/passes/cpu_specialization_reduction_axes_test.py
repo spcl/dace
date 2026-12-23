@@ -10,7 +10,7 @@ to ``a[i]`` over ``j``. Shared out by ``j``, every thread wrote every ``a[i]`` t
 import numpy as np
 
 import dace
-from dace import dtypes, symbolic
+from dace import dtypes, subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
 from dace.symbolic import Scale
@@ -507,6 +507,14 @@ def test_a_flattened_index_is_owned_only_when_the_strides_nest():
     assert not owned_by_iteration(dace.subsets.Range.from_string("4 * i + j"), ["i", "j"]), "extents unknown"
 
 
+def test_a_tiled_bound_owns_its_element_by_its_exact_form():
+    """CloudSC's finalization: a memlet bound that carries an overapproximation is a ``SymExpr``, which has no
+    ``free_symbols``."""
+    index = symbolic.SymExpr("i + 1", "i + 8")
+    assert owned_by_iteration(subsets.Range([(index, index, 1)]), ["i"])
+    assert not owned_by_iteration(subsets.Range([(index, index, 1)]), ["i", "j"])
+
+
 if __name__ == "__main__":
     test_the_reduced_axis_becomes_an_inner_sequential_loop_and_the_write_needs_no_atomic()
     test_every_indexing_axis_is_shared_out_in_one_collapsed_map()
@@ -523,3 +531,4 @@ if __name__ == "__main__":
     test_the_stripe_count_includes_the_indexing_axes_collapsed_with_the_stripes()
     test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic()
     test_a_flattened_index_is_owned_only_when_the_strides_nest()
+    test_a_tiled_bound_owns_its_element_by_its_exact_form()

@@ -94,7 +94,7 @@ def test_a_kernel_whose_accumulation_each_block_owns_claims_no_atomic():
     ]
     strided = lines[at]
     # The comment heads the strided loop: only its accumulator's load sits between them
-    assert any(line.startswith("for (int64_t k = j; k < M; k += 256)") for line in lines[at + 1 : at + 4]), lines[at:]
+    assert any(line.startswith("for (int64_t j = k; j < M; j += 256)") for line in lines[at + 1 : at + 4]), lines[at:]
     assert strided.startswith("// parallel -- reduction: + into"), strided
     assert "lane-strided" in strided and "a block reduction then combines the lanes' partials" in strided, strided
     assert "not parallelized" not in strided, strided
@@ -192,7 +192,7 @@ def test_a_gpu_fallback_arm_says_it_runs_on_the_host_and_what_it_copies():
     """Finding 8 (GPU): the fallback loop runs on the host between device copies, which its comment did not say."""
     host = render_gpu(scatter, "cpf_review2_scatter_gpu", "cuda").code
     (note,) = [line.strip() for line in host.splitlines() if "// runs on the host" in line]
-    assert note == "// runs on the host, after device-to-host copies of idx, a, b; then copies b back to the device"
+    assert note == "// runs on the host, after device-to-host copies of a, b, idx; then copies b back to the device"
 
 
 @pytest.mark.parametrize("dtype", [dace.float64, dace.complex128], ids=["real", "complex"])

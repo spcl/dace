@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Tests the placement of GPU shared memory in static or dynamic shared memory.
 
@@ -108,6 +109,17 @@ def two_large_arrays(A: dace.float64[N] @ S.GPU_Global, B: dace.float64[N] @ S.G
     for i in dace.map[0:N:32] @ dace.ScheduleType.GPU_Device:
         s1 = dace.define_local([KIB40], dace.float64, storage=S.GPU_Shared)
         s2 = dace.define_local([KIB40], dace.float64, storage=S.GPU_Shared)
+        for j in dace.map[0:32] @ dace.ScheduleType.GPU_ThreadBlock:
+            s1[j] = A[i + j]
+            s2[j] = s1[j] * 2
+            B[i + j] = s2[j] + 1
+
+
+@dace.program
+def static_and_dynamic(A: dace.float64[N] @ S.GPU_Global, B: dace.float64[N] @ S.GPU_Global):
+    for i in dace.map[0:N:32] @ dace.ScheduleType.GPU_Device:
+        s1 = dace.define_local([KIB32], dace.float64, storage=S.GPU_Shared)
+        s2 = dace.define_local([KIB32], dace.float64, storage=S.GPU_Shared)
         for j in dace.map[0:32] @ dace.ScheduleType.GPU_ThreadBlock:
             s1[j] = A[i + j]
             s2[j] = s1[j] * 2
@@ -274,6 +286,25 @@ def test_overflow_is_placed_dynamically():
     sdfg.validate()
 
 
+def test_static_and_dynamic_beyond_the_default_limit():
+    """32 KiB of static and 32 KiB of dynamic shared memory: each fits in the default limit, together they do not."""
+    sdfg = static_and_dynamic.to_sdfg(simplify=False)
+    code, _ = _generate(sdfg)
+    assert _placement(sdfg, "s1") is False and _placement(sdfg, "s2") is True
+    assert re.search(r'DACE_KERNEL_REQUEST_DYNAMIC_SHARED_MEMORY\((\w+), "\1", 32768\);', code)
+
+
+def test_static_containers_are_aligned():
+    """Static containers are aligned for the memory engine, whatever their type needs (here, two bytes would suffice)."""
+    sdfg = two_arrays.to_sdfg(simplify=False)
+    for nsdfg in sdfg.all_sdfgs_recursive():
+        for desc in nsdfg.arrays.values():
+            if desc.storage == S.GPU_Shared:
+                desc.dtype = dace.int16
+    code, _ = _generate(sdfg)
+    assert "__shared__ __align__(128) int16_t s1[2048];" in code
+
+
 def test_explicit_placement():
     sdfg = two_arrays.to_sdfg(simplify=False)
     _set_storage(sdfg, "s1", S.GPU_Shared(dynamic=True))
@@ -366,10 +397,8 @@ def test_placement_is_per_kernel():
 
 
 def test_hip_limit():
-    """
-    HIP allows 64 KiB of static shared memory, so two of the three containers are static. The 96 KiB in total exceed
-    the limit, so the third is requested.
-    """
+    """HIP allows 64 KiB of static shared memory, so two of the three containers are static. With the third, the kernel
+    uses more than that, and requests its dynamic shared memory."""
     sdfg = three_arrays.to_sdfg(simplify=False)
     code, shared_warnings = _generate(sdfg, backend="hip")
     assert len(shared_warnings) == 1
@@ -423,6 +452,12 @@ def test_dynamic_shared_memory_beyond_the_default_limit():
 def test_static_and_dynamic_beyond_the_limit(implementation):
     with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
         B = _run(two_large_arrays)
+    assert np.array_equal(B, np.arange(1024, dtype=np.float64) * 2 + 1)
+
+
+@pytest.mark.gpu
+def test_static_and_dynamic_shared_memory_beyond_the_default_limit():
+    B = _run(static_and_dynamic)
     assert np.array_equal(B, np.arange(1024, dtype=np.float64) * 2 + 1)
 
 
@@ -485,6 +520,8 @@ if __name__ == "__main__":
         test_storage_type_serialization(storage)
     test_fitting_containers_stay_static()
     test_overflow_is_placed_dynamically()
+    test_static_and_dynamic_beyond_the_default_limit()
+    test_static_containers_are_aligned()
     test_explicit_placement()
     test_inline_storage_constructor()
     test_static_placement_of_symbolic_size_raises()
@@ -496,6 +533,7 @@ if __name__ == "__main__":
     test_hip_limit()
     test_configured_limit()
     test_dynamic_shared_memory_beyond_the_default_limit()
+    test_static_and_dynamic_shared_memory_beyond_the_default_limit()
     test_symbolic_size()
     test_nested_sdfg_offset()
     test_kernels_with_separate_containers()

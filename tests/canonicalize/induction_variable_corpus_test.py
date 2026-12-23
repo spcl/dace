@@ -330,7 +330,7 @@ def check_s453_closed(sdfg: dace.SDFG) -> None:
     assert len(candidates) == 1, f"s453: expected one fused mult tasklet, got {len(candidates)}"
     full = symbolic.pystr_to_symbolic(candidates[0].code.as_string.split("=", 1)[1].strip())
     by_name = {str(s): s for s in full.free_symbols}
-    s_entry, b_in, it = by_name["__in1"], by_name["__in2"], by_name["_loop_it_0"]
+    s_entry, b_in, it = by_name["__in1"], by_name["__in2"], by_name["i"]
     expected = (s_entry + 2.0 * (it + 1)) * b_in
     assert symbolic.simplify(full - expected) == 0, f"s453: expected (s_entry+2.0*(i+1))*b[i], got {full}"
 
