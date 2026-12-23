@@ -308,6 +308,9 @@ class ProgramContext:
         #: Containers of closure arrays by ``id`` of the array object. Names are not unique, e.g., ``self.q`` in two
         #: objects.
         self.closure_identities: dict[int, str] = {}
+        #: Keeps the objects in :attr:`closure_identities` that this frontend looked up alive, as their ``id`` could be
+        #: reused otherwise.
+        self.closure_objects: list[Any] = []
 
         #: Prefix of the names of return containers, which is empty except in inlined functions.
         self.return_prefix: str = ""

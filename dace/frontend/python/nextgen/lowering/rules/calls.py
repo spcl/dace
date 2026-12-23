@@ -1028,6 +1028,7 @@ def _lower_sdfg_call(
         if name not in arguments and descriptor is not None and not descriptor.transient:
             descriptor = copy.deepcopy(descriptor)
             arguments[name] = state.context.register_closure_array(name, name, descriptor, id(array))
+            state.context.closure_objects.append(array)
 
     # Results that the caller ignores need a container as well. The caller can also pass one (``__return=result``).
     return_targets: list[str] = []
