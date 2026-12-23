@@ -116,7 +116,7 @@ if TYPE_CHECKING:
 
 def const_pos_int(value: symbolic.SymbolicType) -> int | None:
     """``value`` as a positive Python ``int`` if constant, else ``None``."""
-    s = symbolic.simplify(symbolic.pystr_to_symbolic(str(value)))
+    s = symbolic.simplify(symbolic.pystr_to_symbolic(str(as_basic(value))))
     return int(as_expr(s)) if as_basic(s).is_Integer and int(as_expr(s)) > 0 else None
 
 

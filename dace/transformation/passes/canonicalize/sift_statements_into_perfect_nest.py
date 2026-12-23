@@ -13,7 +13,7 @@ from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, is_read, is_written
 from dace.subsets import Subset
-from dace.symbolic import as_expr
+from dace.symbolic import as_basic, as_expr
 from dace.transformation.passes.analysis.loop_analysis import (
     get_init_assignment,
     get_loop_end,
@@ -52,7 +52,7 @@ def _has_outer_carry(subset: Subset | None, iv: str) -> bool:
     iv_sym = symbolic.pystr_to_symbolic(iv)
     for rb, re_, _ in subset.ndrange():
         for expr in (rb, re_):
-            e = symbolic.pystr_to_symbolic(str(expr))
+            e = symbolic.pystr_to_symbolic(str(as_basic(expr)))
             # Equalized: e is reparsed here while iv_sym is minted from the name, so membership by
             # identity misses the dependence and reports the index as independent of the loop.
             e, iv = symbolic.equalize_symbols_across(e, iv_sym)

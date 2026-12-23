@@ -1129,7 +1129,7 @@ def _other_indices_match_inner(other_indices: list[Any], inner_var: str) -> bool
     inner_sym = symbolic.pystr_to_symbolic(inner_var)
     inner_count = 0
     for _axis, expr in other_indices:
-        e_sym = symbolic.pystr_to_symbolic(str(expr))
+        e_sym = symbolic.pystr_to_symbolic(str(as_basic(expr)))
         is_inner = bool(symbolic.simplify(as_expr(e_sym) - as_expr(inner_sym)) == 0)
         if is_inner:
             inner_count += 1
@@ -1894,7 +1894,9 @@ def _nested_axis_kinds(info: _Scan, inner_var: str):
     inner_axis_idx = None
     const_axes = []
     for axis_idx, expr in info.other_indices:
-        is_inner = bool(symbolic.simplify(as_expr(symbolic.pystr_to_symbolic(str(expr))) - as_expr(inner_sym)) == 0)
+        is_inner = bool(
+            symbolic.simplify(as_expr(symbolic.pystr_to_symbolic(str(as_basic(expr)))) - as_expr(inner_sym)) == 0
+        )
         if is_inner:
             inner_axis_idx = axis_idx
         else:

@@ -85,7 +85,7 @@ def simplify_extrema(expr: symbolic.SymbolicType, facts: symbolic.Facts | None) 
 
 def symbolically_equal(a: symbolic.SymbolicType, b: symbolic.SymbolicType, facts: symbolic.Facts | None = None) -> bool:
     """Whether two symbolic expressions are provably equal, floor/ceil/facts-aware."""
-    pa, pb = symbolic.equalize_symbols_across(symbolic.pystr_to_symbolic(a), symbolic.pystr_to_symbolic(b))
+    pa, pb = symbolic.equalize_symbols_across(as_expr(a), as_expr(b))
     diff = symbolic.simplify(as_expr(pa) - as_expr(pb))
     if diff == 0:
         return True

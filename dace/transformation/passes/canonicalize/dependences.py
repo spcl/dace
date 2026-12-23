@@ -29,6 +29,7 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
 )
+from dace.symbolic import as_basic
 from dace.transformation.interstate.loop_to_map import smt_proves_disjoint_boxes
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.buffer_expansion import iteration_private_buffers
@@ -73,8 +74,8 @@ def empty_range() -> subsets.Range:
 
 @functools.lru_cache(maxsize=8192, typed=True)
 def parsed_bound(bound: object) -> sp.Basic:
-    """Bound re-parsed through DaCe parser for consistent division."""
-    return symbolic.pystr_to_symbolic(str(bound))
+    """Bound re-parsed through DaCe parser for consistent division, an approximated one by its exact form."""
+    return symbolic.pystr_to_symbolic(str(as_basic(bound)))
 
 
 def bound_names(expr: sp.Basic) -> set[str]:

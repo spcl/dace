@@ -29,9 +29,10 @@ from dace.sdfg.state import (
     is_read,
     is_written,
 )
-from dace.symbolic import as_expr
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.helpers import names_in
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.analysis.analysis import names_read_by_text
 
@@ -51,7 +52,7 @@ def per_iter_axes(subset, loop_var: str | None) -> frozenset[int]:
     for axis, (rb, re_, _) in enumerate(subset.ndrange()):
         if rb != re_:
             return frozenset()
-        expr = symbolic.pystr_to_symbolic(str(rb))
+        expr = symbolic.pystr_to_symbolic(str(as_basic(rb)))
         if loop_sym in expr.free_symbols:
             offset = symbolic.simplify(as_expr(expr) - as_expr(loop_sym))
             if not (isinstance(offset, sympy.Basic) and offset.is_number and offset == 0):
@@ -107,10 +108,9 @@ def _accesses_interfere_across_iterations(loop: LoopRegion, subset_a, subset_b, 
     start, end, step = _loop_bounds(loop) if bounds is None else bounds
     if start is None or end is None or step is None:
         return True
-    # No ``str()`` round trip -- printing loses the typed-symbol metadata, and
-    # ``pystr_to_symbolic`` passes an existing expression straight through.
-    box_a = [(symbolic.pystr_to_symbolic(rb), symbolic.pystr_to_symbolic(re_)) for rb, re_, _ in nd_a]
-    box_b = [(symbolic.pystr_to_symbolic(rb), symbolic.pystr_to_symbolic(re_)) for rb, re_, _ in nd_b]
+    # No ``str()`` round trip: printing loses the typed-symbol metadata
+    box_a = [(as_basic(rb), as_basic(re_)) for rb, re_, _ in nd_a]
+    box_b = [(as_basic(rb), as_basic(re_)) for rb, re_, _ in nd_b]
     with canon_stats.timed("z3", loop):
         disjoint = smt_dependence.prove_disjoint_access_boxes(box_a, box_b, loop.loop_variable, start, end, step)
     return disjoint is not True
@@ -480,7 +480,7 @@ def has_stateful_assignment(loop: LoopRegion) -> bool:
     """Whether a body edge assigns a symbol from itself (``k := k + 1``): every clone would repeat the increment."""
     for e in loop.edges():
         for lhs, rhs in (e.data.assignments or {}).items():
-            if lhs in names_read_by_text(rhs):
+            if lhs in names_in(rhs):
                 return True
     return False
 

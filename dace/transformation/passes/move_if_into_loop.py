@@ -62,10 +62,10 @@ from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import injective_entries
+from dace.transformation.helpers import names_in
 from dace.transformation.interstate.block_fusion import splice_empty_state
 from dace.transformation.interstate.state_fusion import keep_start_block
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.analysis.analysis import names_read_by_text
 from dace.transformation.passes.analysis.loop_analysis import upward_exposed_reads
 from dace.transformation.passes.canonicalize.guard_values import scalar_loads
 from dace.transformation.passes.loop_fission import linear_blocks
@@ -73,7 +73,7 @@ from dace.transformation.passes.loop_fission import linear_blocks
 
 def _free(expr: str) -> frozenset[str]:
     """The names an expression text reads, containers included."""
-    return names_read_by_text(expr)
+    return frozenset(names_in(expr))
 
 
 def scatters_injectively(loop: LoopRegion) -> bool:

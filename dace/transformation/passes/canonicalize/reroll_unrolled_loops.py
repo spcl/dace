@@ -154,8 +154,8 @@ def _const_int(value: symbolic.SymbolicType | int) -> int | None:
 
 def _offset_of_index(index_expr: str, loop_var: str) -> int | None:
     """Constant offset ``k`` of an index expression ``loop_var + k``."""
-    expr = symbolic.pystr_to_symbolic(index_expr)
-    if loop_var not in (str(s) for s in expr.free_symbols):
+    expr = parse_or_none.parse_or_none(index_expr)  # ``b[a[i]]`` hands over ``i]``
+    if expr is None or loop_var not in (str(s) for s in expr.free_symbols):
         return None
     return _const_int(as_expr(expr) - as_expr(symbolic.pystr_to_symbolic(loop_var)))
 
@@ -170,7 +170,7 @@ def _index_offset(subset: Subset, loop_var: str) -> int | None:
     return _offset_of_index(str(rb), loop_var)
 
 
-def _assignment_offset(rhs: str, loop_var: str) -> int | None:
+def assignment_offset(rhs: str, loop_var: str) -> int | None:
     """Offset ``k`` of an interstate-assignment RHS ``loop_var + k`` or ``arr[loop_var + k]``."""
     rhs = rhs.strip()
     index_expr = rhs
@@ -374,7 +374,7 @@ class RerollUnrolledLoops(ppl.Pass):
             for sym, rhs in edge.data.assignments.items():
                 if not word.search(str(rhs)):
                     continue
-                off = _assignment_offset(str(rhs), loop_var)
+                off = assignment_offset(str(rhs), loop_var)
                 if off is None:
                     return None
                 sym_offset[sym] = off

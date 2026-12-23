@@ -37,7 +37,7 @@ def classify_subset(subset: subsets.Subset | None, loop_var: str):
     for axis_idx, (lo, hi, st) in enumerate(subset.ranges):
         if lo != hi or st != 1:
             return None, None, None, 0
-        lo_sym = symbolic.pystr_to_symbolic(str(lo))
+        lo_sym = symbolic.pystr_to_symbolic(str(as_basic(lo)))
         if loop_var_sym in lo_sym.free_symbols:
             if scan_axis is not None:
                 return None, None, None, 0

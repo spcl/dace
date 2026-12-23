@@ -329,8 +329,7 @@ def classify_inner_range(
 def diff_is_zero(a: symbolic.SymbolicType, b: symbolic.SymbolicType) -> bool:
     """``simplify(a - b) == 0`` if both sides reduce to the same value, else ``False``."""
     # Sides reach here from different sources
-    if isinstance(a, sympy.Basic) and isinstance(b, sympy.Basic):
-        a, b = symbolic.equalize_symbols_across(a, b)
+    a, b = symbolic.equalize_symbols_across(as_expr(a), as_expr(b))
     diff = symbolic.simplify(a - b)
     if as_basic(diff).is_number:
         try:

@@ -56,8 +56,8 @@ from dace.sdfg.state import (
 )
 from dace.transformation import transformation
 from dace.transformation.dataflow import map_fusion_vertical
+from dace.transformation.helpers import names_in
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.analysis.analysis import names_read_by_text
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize.guarded_fusion import (
     adjacent_identical,
@@ -202,7 +202,7 @@ class LoopFusion(transformation.MultiStateTransformation):
             return False
         # Same start and stride: equal trip counts mean the iterators take the same values, however the
         #  last value is spelled (``i < 2*N`` and ``i <= 2*N - 1`` under stride 2).
-        return symbolically_equal(i1, i2) and symbolic.provably_equal(t1, t2)
+        return i1 is not None and i2 is not None and symbolically_equal(i1, i2) and symbolic.provably_equal(t1, t2)
 
     @staticmethod
     def _shares_symbols(first: LoopRegion, second: LoopRegion) -> bool:
@@ -274,7 +274,7 @@ class LoopFusion(transformation.MultiStateTransformation):
             if e.data.condition.as_string not in ("1", "True", "(1)"):
                 return None
             for lhs, rhs in (e.data.assignments or {}).items():
-                if lhs in names_read_by_text(rhs):
+                if lhs in names_in(rhs):
                     return None
         return order, [copy.deepcopy(e.data) for e in ordered_edges]
 
