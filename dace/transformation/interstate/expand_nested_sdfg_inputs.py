@@ -597,13 +597,15 @@ def _replace_desc_and_uncollapse_dims(
         if cb is None:
             return cb
         statement = cb.code[0]
-        if not isinstance(statement, ast.Assign):
+        if not isinstance(statement, (ast.Assign, ast.AugAssign)):
             return CodeBlock(symbolic.symstr(_rewrite_connector_refs(symbolic.pystr_to_symbolic(cb.as_string))))
         value = symbolic.pystr_to_symbolic(astutils.unparse(statement.value))
         rewritten = _rewrite_connector_refs(value)
         if rewritten == value:
             return cb
-        return CodeBlock(f"{astutils.unparse(statement.targets[0])} = {symbolic.symstr(rewritten)}")
+        statement = copy.deepcopy(statement)
+        statement.value = ast.parse(symbolic.symstr(rewritten), mode="eval").body
+        return CodeBlock(astutils.unparse(statement))
 
     for edge in inner_sdfg.all_interstate_edges():
         if not edge.data.is_unconditional():
