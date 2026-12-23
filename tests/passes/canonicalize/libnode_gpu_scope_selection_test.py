@@ -112,6 +112,22 @@ def test_a_loop_does_not_make_its_body_device_code():
     assert node.implementation == vendor_blas(), node.implementation
 
 
+def test_a_node_of_a_nested_sdfg_reads_the_descriptors_of_its_own_sdfg():
+    """The einsum shape: the operands of the vendor call have names only the nested SDFG knows."""
+    inner, node = dot_in_a_host_loop()
+    sdfg = dace.SDFG("dot_in_a_nested_sdfg")
+    for name, desc in inner.arrays.items():
+        sdfg.add_datadesc(f"outer_{name}", desc.clone())
+    state = sdfg.add_state()
+    nest = state.add_nested_sdfg(inner, ["x", "y"], ["out"])
+    for name in ("x", "y"):
+        state.add_edge(state.add_read(f"outer_{name}"), None, nest, name, sdfg.make_array_memlet(f"outer_{name}"))
+    state.add_edge(nest, "out", state.add_write("outer_out"), None, sdfg.make_array_memlet("outer_out"))
+    sdfg.validate()
+    canonicalize_set_fast_implementations(sdfg, dtypes.DeviceType.GPU)
+    assert node.implementation == vendor_blas(), node.implementation
+
+
 def merge_in_a_host_loop():
     """The npbench bfs shape: a pure-only node re-entered by a host loop over device memory.
 
@@ -219,4 +235,5 @@ if __name__ == "__main__":
     test_a_transformed_arg_reduce_gathers_through_its_transform()
     test_a_sequential_node_inside_a_kernel_takes_its_block_collective()
     test_a_loop_does_not_make_its_body_device_code()
+    test_a_node_of_a_nested_sdfg_reads_the_descriptors_of_its_own_sdfg()
     test_a_pure_only_node_in_a_host_loop_becomes_a_kernel()
