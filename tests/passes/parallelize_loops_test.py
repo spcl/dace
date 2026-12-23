@@ -380,7 +380,7 @@ def test_a_mapping_the_callee_stopped_needing_is_pruned():
     ['__map_fusion___tmp0', '__map_fusion___tmp1']``, one lift making the entry stale and a later
     one tripping over it.
     """
-    from dace.transformation.passes.parallelization.parallelize_loops import prune_stale_symbol_mappings
+    from dace.sdfg.utils import prune_stale_symbol_mappings
 
     inner = dace.SDFG("callee_binds_it")
     inner.add_array("a", (4,), dace.float64)

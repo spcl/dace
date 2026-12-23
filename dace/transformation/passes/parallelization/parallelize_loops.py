@@ -13,6 +13,7 @@ from ordered_set import OrderedSet
 from dace import properties, subsets, symbolic
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, nodes
+from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state
@@ -991,7 +992,7 @@ def loop_parallelizes(
 
 def finish(sdfg: SDFG, propagate: bool) -> None:
     """The post-lift steps: drop stale nested-SDFG symbol mappings, then propagate memlets if asked."""
-    prune_stale_symbol_mappings(sdfg)
+    sdutil.prune_stale_symbol_mappings(sdfg)
     if propagate:
         propagate_memlets_sdfg(sdfg)
 
@@ -1034,45 +1035,3 @@ def names_any(refusal: LoopRefusal, names: set[str]) -> bool:
         if subset is not None
         for sym in subset.free_symbols
     )
-
-
-def prune_stale_symbol_mappings(sdfg: SDFG) -> int:
-    """Drop nested-SDFG ``symbol_mapping`` entries the callee no longer needs.
-
-    A lift moves the loop's interstate assignments INTO the new body, so a symbol the enclosing
-    SDFG used to receive from outside can end up produced inside it and stop being free there. The
-    node wrapping that SDFG still maps it -- and a mapping's VALUE is what keeps a name alive in the
-    CALLER -- so the entry holds a symbol one level up that nothing defines any more. It sits
-    harmless until that scope is itself nested, which then has no value to pass for it: azimint_naive
-    fails validation with ``Missing symbols on nested SDFG: ['__map_fusion___tmp0', ...]``, one lift
-    making the entry stale and a later one tripping over it.
-
-    A symbol the callee only declares, or assigns before use, needs no value: the test is the one validation warns by.
-    A dropped symbol loses its declaration in the callee too, which would otherwise count as a free symbol there.
-    Bottom-up, because pruning a node's mapping can retire its parent's entry too.
-
-    :param sdfg: the SDFG to clean, recursively.
-    :returns: how many entries were dropped.
-    """
-    removed = 0
-    for block in sdfg.all_control_flow_blocks():
-        if not isinstance(block, SDFGState):
-            continue
-        for node in block.nodes():
-            if not isinstance(node, nodes.NestedSDFG):
-                continue
-            removed += prune_stale_symbol_mappings(node.sdfg)
-            keep = node.sdfg.used_symbols(all_symbols=False) | node.sdfg.arrays.keys()
-            keep |= node.sdfg.symbols.keys() & node.sdfg.constants_prop.keys()
-            # A connector's descriptor is compared in the caller's symbols, so its symbols stay mapped even when
-            # the callee holds them as compile-time constants (``SDFG.specialize``), which ``free_symbols`` omits.
-            for conn in node.in_connectors.keys() | node.out_connectors.keys():
-                if conn in node.sdfg.arrays:
-                    keep |= {str(sym) for sym in node.sdfg.arrays[conn].free_symbols}
-            assigned = {name for edge in node.sdfg.all_interstate_edges() for name in edge.data.assignments}
-            for key in [k for k in node.symbol_mapping if k not in keep]:
-                del node.symbol_mapping[key]
-                if key in node.sdfg.symbols and key not in assigned:
-                    node.sdfg.remove_symbol(key)
-                removed += 1
-    return removed
