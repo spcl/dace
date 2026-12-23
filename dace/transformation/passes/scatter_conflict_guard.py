@@ -399,6 +399,7 @@ def build_guard_states(
     region: SDFG | None = None,
     domain: symbolic.SymbolicType | None = None,
     rows: symbolic.SymbolicType = 1,
+    derive_domain: bool = True,
 ) -> tuple[SDFGState, SDFGState | None, str, str]:
     """Build (but do not splice) the guard states: check, [trap].
 
@@ -425,6 +426,8 @@ def build_guard_states(
         Defaults to deriving it from the scatter targets (:func:`scatter_index_domain`), which only
         works for an index array that literally appears in a write subset -- a synthesized key array
         does not, and must state its own bound.
+    :param derive_domain: ``False`` when the scatter names the array in a nested SDFG: the targets ``sdfg`` itself scatters
+        into through ``idx_name`` do not bound what that scatter reads, so the check sizes its buffer at run time.
     :param rows: Consecutive rows of ``idx_name`` checked each alone (``ScatterConflictCheck.rows``).
     :returns: ``(check_state, trap_state, count_name, trap_sym)``.
     """
@@ -457,7 +460,8 @@ def build_guard_states(
         None,
         mm.Memlet(data=count_name, subset="0"),
     )
-    _wire_owner_scratch(sdfg, idx_name, check_state, check_node, domain=domain)
+    if domain is not None or derive_domain:
+        _wire_owner_scratch(sdfg, idx_name, check_state, check_node, domain=domain)
 
     # trap: top-level tasklet reading only ``trap_sym`` (bound to the count on the incoming
     # edge), so no connectors. ``side_effects`` keeps DeadDataflowElimination from pruning it --

@@ -884,6 +884,130 @@ def test_an_index_rebuilt_every_round_is_guarded_before_the_map_that_scatters():
     assert np.array_equal(a, ref)
 
 
+ROUNDS, BANDS, SLOTS = 3, 4, 16
+
+
+def rounds_of_nested_scatters(name: str, index: str, shape: list[int], filled: str, read: str) -> dace.SDFG:
+    """``for t: index[filled] = ip0[t, j]; for band in map: for i: a[band, gmap[read]] = b[band, i] + t``. The scatter
+    loop sits in a nested SDFG that names ``index`` ``gmap``."""
+    inner = dace.SDFG("scatter_body")
+    inner.add_array("gmap", shape, dace.int64)
+    for array in "xy":
+        inner.add_array(array, [BANDS, SLOTS], dace.float64)
+    for symbol in ("t", "band"):
+        inner.add_symbol(symbol, dace.int64)
+    scatter = LoopRegion("scatter", f"i < {SLOTS}", "i", "i = 0", "i = i + 1")
+    inner.add_node(scatter, is_start_block=True)
+    bind, store = scatter.add_state("bind", is_start_block=True), scatter.add_state("store")
+    scatter.add_edge(bind, store, dace.InterstateEdge(assignments={"slot": f"gmap[{read}]"}))
+    add = store.add_tasklet("add", {"v"}, {"o"}, "o = v + t")
+    store.add_edge(store.add_read("x"), None, add, "v", dace.Memlet("x[band, i]"))
+    store.add_edge(add, "o", store.add_write("y"), None, dace.Memlet("y[band, slot]"))
+
+    sdfg = dace.SDFG(name)
+    for array in "ab":
+        sdfg.add_array(array, [BANDS, SLOTS], dace.float64)
+    sdfg.add_array("ip0", [ROUNDS, SLOTS], dace.int64)
+    sdfg.add_transient(index, shape, dace.int64)
+    rounds = LoopRegion("rounds", f"t < {ROUNDS}", "t", "t = 0", "t = t + 1")
+    sdfg.add_node(rounds, is_start_block=True)
+    fill, bands = rounds.add_state("fill", is_start_block=True), rounds.add_state("bands")
+    rounds.add_edge(fill, bands, dace.InterstateEdge())
+    ranges = {"j": f"0:{SLOTS}"} | ({"row": f"0:{shape[0]}"} if "row" in filled else {})
+    fill.add_mapped_tasklet(
+        "copy",
+        ranges,
+        {"v": dace.Memlet("ip0[t, j]")},
+        "o = v",
+        {"o": dace.Memlet(f"{index}[{filled}]")},
+        external_edges=True,
+    )
+    entry, exit_node = bands.add_map("bands", {"band": f"0:{BANDS}"})
+    body = bands.add_nested_sdfg(inner, {"gmap", "x"}, {"y"}, {"t": "t", "band": "band"})
+    whole = ", ".join(f"0:{size}" for size in shape)
+    bands.add_memlet_path(bands.add_read(index), entry, body, dst_conn="gmap", memlet=dace.Memlet(f"{index}[{whole}]"))
+    bands.add_memlet_path(bands.add_read("b"), entry, body, dst_conn="x", memlet=dace.Memlet(f"b[band, 0:{SLOTS}]"))
+    bands.add_memlet_path(
+        body, exit_node, bands.add_write("a"), src_conn="y", memlet=dace.Memlet(f"a[band, 0:{SLOTS}]")
+    )
+    return sdfg
+
+
+def checked_windows(sdfg: dace.SDFG) -> list[tuple[str, str]]:
+    """The loop each conflict check runs in and what it reads."""
+    checks = [(n, s) for n, s in sdfg.all_nodes_recursive() if isinstance(n, ScatterConflictCheck)]
+    return [(s.parent_graph.label, str(s.in_edges(n)[0].data)) for n, s in checks]
+
+
+def assert_rounds_are_right(sdfg: dace.SDFG, **more: np.ndarray) -> None:
+    """Rounds of distinct slots, of a slot written twice (the last write stays), and of distinct slots again."""
+    rng = np.random.default_rng(11)
+    ip0 = np.array([rng.permutation(SLOTS) for _ in range(ROUNDS)])
+    ip0[1, 3] = ip0[1, 9]
+    b = rng.random((BANDS, SLOTS))
+    a, ref = np.zeros((BANDS, SLOTS)), np.zeros((BANDS, SLOTS))
+    sdfg(a=a, b=b, ip0=ip0, **more)
+    for t in range(ROUNDS):
+        for i in range(SLOTS):
+            ref[:, ip0[t, i]] = b[:, i] + t
+    assert np.array_equal(a, ref)
+
+
+def test_a_rebuilt_index_is_checked_under_its_outer_name():
+    """The nest names the index ``gmap``, the loop that rebuilds it ``order``."""
+    sdfg = rounds_of_nested_scatters("rebuilt_under_another_name", "order", [SLOTS], "j", "i")
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert checked_windows(sdfg) == [("rounds", f"order[0:{SLOTS}]")]
+    assert not [s for s in sdfg.free_symbols if "scatter_guard" in str(s)]
+    assert_rounds_are_right(sdfg)
+
+
+def test_an_unrelated_outer_array_of_the_same_name_is_not_checked_instead():
+    """An outer ``gmap`` holds distinct values and feeds nothing: checking it would miss the duplicate in ``order``."""
+    sdfg = rounds_of_nested_scatters("rebuilt_beside_a_namesake", "order", [SLOTS], "j", "i")
+    sdfg.add_array("gmap", [SLOTS], dace.int64)
+    sdfg.add_array("seen", [1], dace.int64)
+    last = sdfg.add_state_after(next(iter(sdfg.nodes())), "last")
+    last.add_nedge(last.add_read("gmap"), last.add_write("seen"), dace.Memlet("gmap[2] -> [0]"))
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert checked_windows(sdfg) == [("rounds", f"order[0:{SLOTS}]")]
+    assert_rounds_are_right(sdfg, gmap=np.arange(SLOTS), seen=np.zeros(1, np.int64))
+
+
+def test_a_rebuilt_index_that_is_one_row_of_a_table_is_checked_on_that_row():
+    sdfg = rounds_of_nested_scatters("rebuilt_row", "order", [2, SLOTS], "1, j", "1, i")
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert checked_windows(sdfg) == [("rounds", f"order[1, 0:{SLOTS}]")]
+    assert_rounds_are_right(sdfg)
+
+
+def test_a_rebuilt_index_whose_row_moves_with_the_map_is_checked_in_the_map():
+    """Every band scatters through a row of its own: no one window ahead of the map holds them all."""
+    sdfg = rounds_of_nested_scatters("rebuilt_row_per_band", "order", [BANDS, SLOTS], "row, j", "band, i")
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert checked_windows(sdfg) == [("scatter_body", f"gmap[band, 0:{SLOTS}]")]
+    assert_rounds_are_right(sdfg)
+
+
+@pytest.mark.parametrize("read, checks", [("i", 1), ("band, i", 0)])
+def test_on_the_gpu_no_check_runs_inside_a_kernel(read: str, checks: int):
+    """In a kernel the check compares every pair on one thread: the loop whose row moves with the map stays a loop,
+    and the check ahead of the map stays."""
+    shape, filled = ([SLOTS], "j") if checks else ([BANDS, SLOTS], "row, j")
+    sdfg = rounds_of_nested_scatters(f"rebuilt_for_the_gpu_{checks}", "order", shape, filled, read)
+    ScatterToGuardedMaps(target="gpu").apply_pass(sdfg, {})
+    sdfg.validate()
+    assert [where for where, what in checked_windows(sdfg)] == ["rounds"] * checks
+    body = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
+    maps = [n for n, _ in body.sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    assert len(maps) == checks, "only a checked scatter is lifted"
+    assert_rounds_are_right(sdfg)
+
+
 # Reproducer (never remove): ScatterToGuardedMaps aborted on a colliding index by default instead of running the
 # original loop, though the paper's Guarded class selects the parallel or the original loop (camera-ready item 6)
 def test_by_default_a_colliding_index_runs_the_original_loop():
