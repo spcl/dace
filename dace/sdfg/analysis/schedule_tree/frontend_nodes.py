@@ -204,10 +204,10 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
         self._current_state = _end_of_chain(shim.last_block, set(created))
 
         # Views the replacement made of its operands are part of the expansion; its result cannot be one, as writes
-        # through the result would have to reach the operand
+        # through the result would have to reach the operand. A view of a copy that the replacement made can be copied.
         if isinstance(result, list) and len(result) == 1 and not node.extra_targets:
             result = result[0]
-        if isinstance(result, str) and result in shim.views:
+        if isinstance(result, str) and result in shim.views and viewed_container(result, shim.views) in imported:
             raise NotImplementedError(f"Replacement '{node.qualname}' returns a view of its operand.")
 
         if node.extra_targets:
@@ -312,6 +312,19 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
                         to_connect["inputs"].add(access.data)
                     if state.in_degree(access) > 0:
                         to_connect["outputs"].add(access.data)
+
+
+def viewed_container(name: str, views: Mapping[str, tuple[str, Memlet]]) -> str:
+    """
+    Returns the container that a view refers to, directly or through other views.
+
+    :param name: The name of the view.
+    :param views: All views, as view name -> (source name, memlet).
+    :return: The name of the container, or the given name if it is not a view.
+    """
+    while name in views:
+        name = views[name][0]
+    return name
 
 
 class ReplacementVisitorShim:

@@ -32,7 +32,7 @@ class ReplacementResult:
     value: Any
     #: The descriptors of the returned containers. Empty if the value is not a container.
     descriptors: list[data.Data] = field(default_factory=list)
-    #: The views that the replacement created, as view name -> (source container, memlet).
+    #: The views of arguments that the replacement created, as view name -> (source container, memlet).
     views: dict[str, tuple[str, Memlet]] = field(default_factory=dict)
     #: Whether the replacement created states or dataflow.
     has_dataflow: bool = False
@@ -217,4 +217,9 @@ def _run(
         for access in block.data_nodes()
         if access.data in call.data_arguments and block.in_degree(access) > 0
     }
-    return ReplacementResult(value, descriptors, shim.views, has_dataflow, retyped, written, callback_graphs)
+    views = {
+        name: view
+        for name, view in shim.views.items()
+        if frontend_nodes.viewed_container(name, shim.views) in arguments
+    }
+    return ReplacementResult(value, descriptors, views, has_dataflow, retyped, written, callback_graphs)

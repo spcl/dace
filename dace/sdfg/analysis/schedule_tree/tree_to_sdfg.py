@@ -7,6 +7,8 @@ from enum import Enum, auto
 from types import TracebackType
 from typing import Final
 
+import sympy
+
 from dace import data, subsets, symbolic, utils
 from dace.memlet import Memlet
 from dace.sdfg import memlet_utils as mmu
@@ -28,6 +30,7 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.write_conflict_resolution import ResolveWriteConflicts
 
 
@@ -1607,6 +1610,9 @@ def from_schedule_tree(
     for call in converter._sdfg_calls:
         call.integrate_into_parent()
 
+    for nested_sdfg in result.all_sdfgs_recursive():
+        _declare_symbol_types(nested_sdfg)
+
     # Whether writes conflict is a property of the finished dataflow, and is decided on the subsets of one iteration
     ResolveWriteConflicts().apply_pass(result, {})
     propagation.propagate_memlets_sdfg(result)
@@ -1618,6 +1624,60 @@ def from_schedule_tree(
                 node.setzero = True
 
     return result
+
+
+def _declare_symbol_types(sdfg: SDFG) -> None:
+    """
+    Gives the symbols in memlets, map ranges, and shapes the types that the SDFG declares.
+
+    Symbols compare by name and type, and those in expressions that were created from strings have the default type.
+    Without this, transformations consider ``0:N`` and the shape ``N`` to be different. Symbols that the SDFG assigns,
+    such as loop variables, do not change: transformations look for them with the default type.
+
+    :param sdfg: The SDFG, which is modified in-place, without its nested SDFGs.
+    """
+    maps = [node.map for state in sdfg.states() for node in state.nodes() if isinstance(node, nodes.MapEntry)]
+    assigned = {parameter for each in maps for parameter in each.params}
+    assigned.update(name for edge in sdfg.all_interstate_edges() for name in edge.data.assignments)
+    for region in sdfg.all_control_flow_regions():
+        if isinstance(region, LoopRegion):
+            assigned.add(region.loop_variable)
+            for statement in (region.init_statement, region.update_statement):
+                assigned.update(loop_analysis.get_assignments(statement))
+    declared = {name: dtype for name, dtype in sdfg.symbols.items() if name not in assigned}
+
+    def retyped(expression: symbolic.SymbolicType) -> symbolic.SymbolicType:
+        """Returns an expression whose symbols have the declared types."""
+        if not isinstance(expression, sympy.Basic):
+            return expression
+        replacements = {}
+        for symbol in expression.free_symbols:
+            if isinstance(symbol, symbolic.symbol) and symbol.dtype != declared.get(symbol.name, symbol.dtype):
+                assumptions = {name: value for name, value in symbol.assumptions0.items() if name != "commutative"}
+                replacements[symbol] = symbolic.symbol(symbol.name, declared[symbol.name], **assumptions)
+        return expression.xreplace(replacements) if replacements else expression
+
+    def retype_subset(subset: subsets.Subset | None) -> None:
+        """Changes the types of the symbols in a subset."""
+        if isinstance(subset, subsets.SubsetUnion):
+            for part in subset.subset_list:
+                retype_subset(part)
+        elif isinstance(subset, subsets.Range):
+            subset.ranges = [tuple(retyped(bound) for bound in dimension) for dimension in subset.ranges]
+            subset.tile_sizes = [retyped(size) for size in subset.tile_sizes]
+
+    for each in maps:
+        retype_subset(each.range)
+    for state in sdfg.states():
+        for edge in state.edges():
+            retype_subset(edge.data.subset)
+            retype_subset(edge.data.other_subset)
+    for descriptor in sdfg.arrays.values():
+        descriptor.shape = tuple(retyped(size) for size in descriptor.shape)
+        if isinstance(descriptor, data.Array):
+            descriptor.strides = tuple(retyped(stride) for stride in descriptor.strides)
+            descriptor.offset = tuple(retyped(offset) for offset in descriptor.offset)
+            descriptor.total_size = retyped(descriptor.total_size)
 
 
 def _code_output_key(code_node: nodes.CodeNode, connector: str | None, memlet: Memlet) -> tuple[int, str | int]:

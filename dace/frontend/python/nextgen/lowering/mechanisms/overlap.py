@@ -31,12 +31,30 @@ def read_before_write(read: DataAccess, write: DataAccess, state: LoweringState)
     """
     is_same_element = (
         not read.indirect
-        and read.container == write.container
-        and read.subset == write.subset
+        and _without_slice_view(read, state) == _without_slice_view(write, state)
         and read.reversed_axes == write.reversed_axes
         and list(read.numpy_shape) == list(write.numpy_shape)
     )
     return read if is_same_element or not may_overlap(read, write, state) else copy_to_temporary(read, state)
+
+
+def _without_slice_view(access: DataAccess, state: LoweringState) -> tuple[str, subsets.Subset]:
+    """
+    The container and elements that an access refers to, looking through a view of a slice with the same dimensions. The
+    elements of other views can be in another order.
+    """
+    view = state.emitter.views.get(access.container)
+    is_whole = access.subset == subsets.Range.from_array(access.descriptor)
+    if view is None or not is_whole or view.data not in state.context.containers:
+        return access.container, access.subset
+    source = state.context.containers[view.data]
+    steps = [step for _, _, step in view.subset.ranges] if isinstance(view.subset, subsets.Range) else []
+    is_slice = (
+        isinstance(source, data.Array)
+        and list(view.subset.size()) == list(access.descriptor.shape)
+        and [stride * step for stride, step in zip(source.strides, steps)] == list(access.descriptor.strides)
+    )
+    return (view.data, view.subset) if is_slice else (access.container, access.subset)
 
 
 def copy_to_temporary(access: DataAccess, state: LoweringState) -> DataAccess:

@@ -152,12 +152,27 @@ def _prepare(call: ResolvedCall, statement: ast.stmt | None, state: LoweringStat
         if access is None:
             return None
         if access.reversed_axes or str(access.subset) != str(subsets.Range.from_array(containers[access.container])):
-            aliased = aliased and not access.reversed_axes
-            access = create_view("__operand", access, state) if aliased else _copy_operand(access, statement, state)
+            aliased = aliased or not _is_written_by(statement, access.container, state)
+            use_view = aliased and not access.reversed_axes and isinstance(access.descriptor, data.Array)
+            access = create_view("__operand", access, state) if use_view else _copy_operand(access, statement, state)
         call.substitute(name, access.container)
         call.descriptors[access.container] = containers[access.container]
     call.expressions.clear()
     return _prepare(call, statement, state)  # The result refers to the new containers
+
+
+def _is_written_by(statement: ast.stmt | None, container: str, state: LoweringState) -> bool:
+    """Returns True if a statement writes to a part of a container, which its operands must not refer to then."""
+    if isinstance(statement, ast.Assign):
+        targets = statement.targets
+    elif isinstance(statement, ast.AugAssign):
+        targets = [statement.target]
+    else:
+        return False
+    accesses = [
+        resolve_access(target, state) for target in targets if isinstance(target, (ast.Subscript, ast.Attribute))
+    ]
+    return any(access is None or access.container == container for access in accesses)
 
 
 def _resolve_operand(expression: ast.expr, state: LoweringState) -> DataAccess | None:

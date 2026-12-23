@@ -122,7 +122,8 @@ def _cast_operands(code: str, value: ast.expr, state: LoweringState) -> str:
     Applies :func:`operand_casts` to the tasklet code of a binary operator or comparison.
 
     Literals and symbols do not need a cast if C++ converts them itself, i.e., if another operand already has the type
-    of the operation. This does not hold for types that are C++ classes (see :func:`_is_class`), and for powers.
+    of the operation. This does not hold for types that are C++ classes (see :func:`_is_class`), for powers, and for
+    literals that would change the type of the operation (see :func:`_is_wider_literal`).
     """
     if isinstance(value, ast.BoolOp):
         return astutils.unparse(_select_operand(ast.parse(code, mode="eval").body, value, state))
@@ -159,7 +160,8 @@ def _cast_operands(code: str, value: ast.expr, state: LoweringState) -> str:
     # Cast each side as a whole: In an indirect read (``__in0[__in1]``), casting the names would cast the index as well
     for operand, side, cast in zip(operand_values, ("left", "right"), casts):
         is_inline = not isinstance(operand, data.Data) and not state.inference.is_python_number(getattr(value, side))
-        if promotes and is_inline and not isinstance(value.op, ast.Pow):
+        is_converted = not isinstance(value.op, ast.Pow) and not _is_wider_literal(operand, operation_dtype)
+        if promotes and is_inline and is_converted:
             continue
         setattr(rewritten, side, _cast(getattr(rewritten, side), cast))
     return astutils.unparse(ast.fix_missing_locations(rewritten))
@@ -171,6 +173,11 @@ def _is_class(dtype: dtypes.typeclass | None) -> bool:
     support other types.
     """
     return dtype is not None and dtype.ctype.startswith("dace::")
+
+
+def _is_wider_literal(operand, dtype: dtypes.typeclass | None) -> bool:
+    """Whether C++ would compute in double precision because of a literal (``0.7 * a``), unlike NumPy."""
+    return isinstance(operand, float) and dtype == dtypes.float32
 
 
 def _select_operand(code: ast.expr, value: ast.expr, state: LoweringState) -> ast.expr:
@@ -197,8 +204,8 @@ def _cast(node: ast.expr, cast: str | None) -> ast.expr:
 
 def _comparison_needs_casts(operands: list, value: ast.Compare, state: LoweringState) -> bool:
     """
-    Whether C++ compares operands differently than NumPy: classes may not support operands of other types, and negative
-    numbers become large unsigned numbers.
+    Whether C++ compares operands differently than NumPy: classes may not support operands of other types, negative
+    numbers become large unsigned numbers, and literals are not rounded to single precision.
 
     :raises UnsupportedFeatureError: If the operator orders complex numbers, which C++ does not support.
     """
@@ -215,7 +222,8 @@ def _comparison_needs_casts(operands: list, value: ast.Compare, state: LoweringS
         raise state.context.unsupported("C++ cannot order complex numbers", value, "operator")
     dtypes_of_operands = [operand.dtype if isinstance(operand, data.Data) else operand for operand in operands]
     has_class = any(isinstance(dtype, dtypes.typeclass) and _is_class(dtype) for dtype in dtypes_of_operands)
-    return has_class or "c" in kinds or {"i", "u"} <= kinds
+    has_wider_literal = dtypes.float32 in dtypes_of_operands and any(isinstance(o, float) for o in operands)
+    return has_class or has_wider_literal or "c" in kinds or {"i", "u"} <= kinds
 
 
 def _carries_dtype(operand, dtype: dtypes.typeclass | None) -> bool:

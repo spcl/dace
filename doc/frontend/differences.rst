@@ -60,6 +60,9 @@ The classic frontend compiles the following programs without an error or a warni
    * - ``max(x, y)`` and ``min(x, y)``, where ``y`` is NaN
      - ``x``
      - NaN
+   * - ``a == 0.7``, where ``a`` is an array of 32-bit floating-point numbers
+     - Compares with the 32-bit number, as in NumPy
+     - Compares with the 64-bit number, which is never equal
    * - ``np.invert(a > 2)``
      - The logical negation
      - The bitwise negation of 0 and 1, which is always true

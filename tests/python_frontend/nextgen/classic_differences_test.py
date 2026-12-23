@@ -392,6 +392,11 @@ def comparison_chain(a: F4):
 
 
 @program("Expressions")
+def comparison_in_single_precision(x: dace.float64):
+    return np.full((2,), 0.7, dtype=np.float32) == 0.7
+
+
+@program("Expressions")
 def maximum_with_nan(a: F4):
     return max(a[0], a[1] * np.nan)
 

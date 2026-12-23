@@ -240,7 +240,7 @@ def _lower_registry_call(
             return True
         if qualname in ("min", "max") and len(call.args) > 1:
             target_access = replacement_calls.target_access(target, inferred, statement, state)
-            elementwise.emit_computation(target_access, _nested_extremum(call), statement, state)
+            elementwise.emit_computation(target_access, _nested_extremum(qualname, call), statement, state)
             return True
 
         # Modulo functions with explicit semantics are operators in tasklet code
@@ -289,16 +289,18 @@ def _lower_registry_call(
     return replacement_calls.lower_replacement(target, call, inferred, statement, state)
 
 
-def _nested_extremum(call: ast.Call) -> ast.expr:
+def _nested_extremum(name: str, call: ast.Call) -> ast.expr:
     """
-    Returns the code of ``min`` or ``max`` as calls with two arguments: ``max(c, max(b, a))`` for ``max(a, b, c)``.
+    Returns the code of ``min`` or ``max`` as calls with two arguments: ``max(c, max(b, a))`` for ``max(a, b, c)``. The
+    program can call the function by another name.
 
     Python returns the first argument unless another one is larger, whereas the C++ functions return the last argument
     unless another one is larger. This matters for NaN, which is not larger than any other value.
     """
     result = call.args[0]
     for argument in call.args[1:]:
-        result = ast.copy_location(ast.Call(func=call.func, args=[argument, result], keywords=[]), call)
+        function = ast.Name(id=name, ctx=ast.Load())
+        result = ast.copy_location(ast.Call(func=function, args=[argument, result], keywords=[]), call)
     return ast.fix_missing_locations(result)
 
 

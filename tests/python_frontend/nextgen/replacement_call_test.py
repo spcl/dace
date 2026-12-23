@@ -13,6 +13,7 @@ import dace
 from dace.frontend.python import nextgen
 from dace.frontend.python.common import InvalidProgram
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.transformation.dataflow import MapFusionVertical
 
 
 def _nodes_of_type(tree, node_type):
@@ -391,7 +392,117 @@ def test_reduce_with_output_argument_in_map_execution():
     assert np.allclose(out.squeeze(), A.sum(axis=1), rtol=1e-5)
 
 
+@dace.program
+def _reshape_transposed(a: dace.float64[4, 3, 2], b: dace.float64[24]):
+    result = np.reshape(np.transpose(a, axes=(1, 0, 2)), (6, 4))
+    result[0, 1] = 100  # NumPy makes a copy here, so ``a`` does not change
+    b[:] = np.reshape(result * 2, (24,))
+
+
+@dace.program
+def _reshape_columns(a: dace.float64[4, 3, 2], b: dace.float64[24]):
+    for k in range(2):
+        b[k * 12 : (k + 1) * 12] = np.reshape(a[:, :, k], (12,))
+
+
+@pytest.mark.parametrize("program", [_reshape_transposed, _reshape_columns])
+def test_reshape_that_copies_is_not_a_callback(program):
+    """If the elements are not in the order of the new shape, the result is a view of a copy, not of the argument."""
+    a, b, expected = np.random.rand(4, 3, 2), np.zeros(24), np.zeros(24)
+    a_expected = a.copy()
+    tree = nextgen.parse_program(program, a, b)
+    assert not any(isinstance(node, tn.PythonCallbackNode) for node in tree.preorder_traversal())
+    program(a, b)
+    program.f(a_expected, expected)
+    assert np.allclose(b, expected)
+    assert np.allclose(a, a_expected)
+
+
+@dace.program
+def _dot_of_slices(a: dace.float64[8, 8], b: dace.float64[8]):
+    for i in range(8):
+        b[i] = np.dot(a[i, :i], b[:i]) + 1
+
+
+def test_slices_as_operands_are_not_copied():
+    a, b, expected = np.random.rand(8, 8), np.zeros(8), np.zeros(8)
+    tree = nextgen.parse_program(_dot_of_slices, a, b)
+    created = [descriptor for descriptor in tree.containers.values() if descriptor.transient]
+    assert all(isinstance(descriptor, dace.data.View) or descriptor.total_size == 1 for descriptor in created)
+    _dot_of_slices(a, b)
+    _dot_of_slices.f(a, expected)
+    assert np.allclose(b, expected)
+
+
+@dace.program
+def _update_with_replacement(a: dace.float64[8, 8]):
+    for k in range(8):
+        a[:] = np.minimum(a[:], np.add.outer(a[:, k], a[k, :]))
+
+
+def test_elementwise_update_through_a_slice_is_not_copied():
+    a = np.random.rand(8, 8)
+    expected = a.copy()
+    tree = nextgen.parse_program(_update_with_replacement, a)
+    assert not any(name.startswith("__overlap") for name in tree.containers)
+    _update_with_replacement(a)
+    _update_with_replacement.f(expected)
+    assert np.allclose(a, expected)
+
+
+def test_update_of_a_named_slice_is_not_copied():
+
+    @dace.program
+    def update(a: dace.float64[8, 8]):
+        part = a[2:6, 1:5]
+        part *= 5
+
+    a = np.random.rand(8, 8)
+    expected = a.copy()
+    assert not any(name.startswith("__overlap") for name in nextgen.parse_program(update, a).containers)
+    update(a)
+    update.f(expected)
+    assert np.allclose(a, expected)
+
+
+@dace.program
+def _overwrite_argument(a: dace.float64[4, 4]):
+    a[:, 0:2] = np.dot(a[:, 1:3], a[1:3, 1:3])
+
+
+def test_overwritten_operand_is_read_first():
+    a = np.random.rand(4, 4)
+    expected = a.copy()
+    _overwrite_argument(a)
+    _overwrite_argument.f(expected)
+    assert np.allclose(a, expected)
+
+
+SIZE = dace.symbol("SIZE", dtype=dace.int64)
+
+
+@dace.program
+def _where(a: dace.float64[SIZE], b: dace.float64[SIZE]):
+    b[:] = np.where(a > 0, 0, a * 2)
+
+
+def test_symbols_have_the_declared_type():
+    """Otherwise, the range ``0:SIZE`` is not equal to the shape ``SIZE``, which prevents fusion."""
+    sdfg = _where.to_sdfg(simplify=True)
+    maps = [node.map for state in sdfg.states() for node in state.nodes() if isinstance(node, dace.nodes.MapEntry)]
+    assert len(maps) > 1
+    assert all(each.range == maps[0].range for each in maps)
+    assert sdfg.apply_transformations_repeated(MapFusionVertical) == len(maps) - 1
+
+
 if __name__ == "__main__":
+    test_reshape_that_copies_is_not_a_callback(_reshape_transposed)
+    test_reshape_that_copies_is_not_a_callback(_reshape_columns)
+    test_slices_as_operands_are_not_copied()
+    test_elementwise_update_through_a_slice_is_not_copied()
+    test_update_of_a_named_slice_is_not_copied()
+    test_overwritten_operand_is_read_first()
+    test_symbols_have_the_declared_type()
     test_sum_tuple_axis_structure()
     test_sum_tuple_axis_execution()
     test_max_tuple_axis_execution()
