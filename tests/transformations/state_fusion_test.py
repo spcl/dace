@@ -676,7 +676,7 @@ def test_a_read_through_an_output_node_orders_a_later_overwrite():
     assert B[0] == 7 and list(A) == [1, 5]
 
 
-def _two_writes_to_one_node() -> dace.SDFG:
+def _two_writes_to_one_node(unordered_element: int = 2) -> dace.SDFG:
     """The first state reads ``A`` twice, and the second state writes two elements of ``A`` in one access node."""
     sdfg = dace.SDFG("two_writes_to_one_node")
     sdfg.add_array("A", [20], dace.float64)
@@ -699,7 +699,7 @@ def _two_writes_to_one_node() -> dace.SDFG:
     # This write does not depend on "t", whose computation reads the same element
     one = second.add_tasklet("one", {"a"}, {"b"}, "b = a * 2")
     second.add_edge(s, None, one, "a", dace.Memlet("s[0]"))
-    second.add_edge(one, "b", target, None, dace.Memlet("A[2]"))
+    second.add_edge(one, "b", target, None, dace.Memlet(f"A[{unordered_element}]"))
     return sdfg
 
 
@@ -712,6 +712,14 @@ def test_each_write_to_a_node_is_ordered(fusion):
         labels = {node.label: node for node in state.nodes()}
         if "read_t" in labels and "one" in labels:
             assert nx.has_path(state.nx, labels["read_t"], labels["one"])
+
+
+@pytest.mark.parametrize("fusion", (StateFusion, StateFusionExtended))
+def test_unordered_write_to_another_element_is_fused(fusion):
+    """A write that is not ordered only matters if it overlaps, also if other writes to the node do."""
+    sdfg = _two_writes_to_one_node(unordered_element=5)
+    assert sdfg.apply_transformations_repeated(fusion) == 1
+    assert sdfg.number_of_nodes() == 1
 
 
 if __name__ == "__main__":
@@ -743,3 +751,5 @@ if __name__ == "__main__":
     test_a_read_through_an_output_node_orders_a_later_overwrite()
     test_each_write_to_a_node_is_ordered(StateFusion)
     test_each_write_to_a_node_is_ordered(StateFusionExtended)
+    test_unordered_write_to_another_element_is_fused(StateFusion)
+    test_unordered_write_to_another_element_is_fused(StateFusionExtended)

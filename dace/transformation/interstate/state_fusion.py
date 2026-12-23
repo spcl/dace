@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """State fusion transformation"""
 
-from collections.abc import Iterable
+from collections.abc import Container, Iterable
 
 import networkx as nx
 
@@ -108,6 +108,7 @@ class StateFusion(transformation.MultiStateTransformation):
         graph_b: SDFGState,
         group_b: list[nodes.AccessNode],
         inputs_b: bool,
+        ordered: Container[nodes.Node] = (),
     ) -> bool:
         """
         Performs an all-pairs check for subset intersection on two
@@ -120,6 +121,7 @@ class StateFusion(transformation.MultiStateTransformation):
         :param graph_b: The graph in which the second set of nodes reside.
         :param group_b: The second set of nodes to check.
         :param inputs_b: If True, checks inputs of the second group.
+        :param ordered: Nodes in the second graph whose outgoing edges are ordered in another way, and are not checked.
         :return: True if subsets intersect or result is indeterminate.
         """
 
@@ -144,6 +146,8 @@ class StateFusion(transformation.MultiStateTransformation):
         else:
             edges_b = [e for n in group_b for e in graph_b.in_edges(n)]
             subset_b = dst_subset
+
+        edges_b = [e for e in edges_b if e.src not in ordered]
 
         # Simple all-pairs check
         for ea in edges_a:
@@ -184,19 +188,17 @@ class StateFusion(transformation.MultiStateTransformation):
         # Every first-state node needs its own path to every second-state node. Each write to a node happens on its own,
         # so a path to the node through another write is not sufficient
         ends = nodes_second if second_read else writers_of(second_state, nodes_second)
-        unordered = [
-            node_a
-            for node_a in nodes_first
-            if not all(
-                self.has_path(first_state, second_state, match_nodes, sa, end)
+        for node_a in nodes_first:
+            successors = first_state.successors(node_a)
+            ordered = {
+                end
                 for end in ends
-                for sa in first_state.successors(node_a)
-            )
-        ]
-        if unordered and StateFusion.memlets_intersect(
-            first_state, unordered, first_read, second_state, nodes_second, second_read
-        ):
-            return False
+                if all(self.has_path(first_state, second_state, match_nodes, sa, end) for sa in successors)
+            }
+            if StateFusion.memlets_intersect(
+                first_state, [node_a], first_read, second_state, nodes_second, second_read, ordered
+            ):
+                return False
         return True
 
     def _check_paths(
@@ -210,31 +212,16 @@ class StateFusion(transformation.MultiStateTransformation):
         first_read: bool,
         second_read: bool,
     ) -> bool:
-        fail = False
         ends = nodes_second if second_read else writers_of(second_state, nodes_second)
-        ordered = set()  # One ordered node must not exempt its unordered siblings
-        for match in match_nodes:
-            for node in nodes_first:
-                path_to = nx.has_path(first_state._nx, node, match)
-                if not path_to:
-                    continue
-                ordered.add(node)
-                node2 = next(n for n in second_input if n.data == match.data)
-                if not all(nx.has_path(second_state._nx, node2, n) for n in ends):
-                    fail = True
-                    break
-            # We keep looking for a potential match with a path that fail to find
-            # a path to the second state to make sure we test memlet_intersections
-            # independent of the order of the access nodes in the lists
-            if fail:
-                break
-
-        # Check for intersection (if None, fusion is ok)
-        unordered = list(nodes_first) if fail else [node for node in nodes_first if node not in ordered]
-        if unordered and StateFusion.memlets_intersect(
-            first_state, unordered, first_read, second_state, nodes_second, second_read
-        ):
-            return False
+        for node in nodes_first:  # One ordered node must not exempt its unordered siblings
+            # A node can lead to a match through one of its uses only, so all matches that it leads to must order an end
+            matches = [match for match in match_nodes if nx.has_path(first_state._nx, node, match)]
+            starts = [next(n for n in second_input if n.data == match.data) for match in matches]
+            ordered = {end for end in ends if starts and all(nx.has_path(second_state._nx, n, end) for n in starts)}
+            if StateFusion.memlets_intersect(
+                first_state, [node], first_read, second_state, nodes_second, second_read, ordered
+            ):
+                return False
         return True
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
