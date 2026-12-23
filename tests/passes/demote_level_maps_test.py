@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A level map runs as a loop when its axis is the more contiguous one and its planes span every level: a gather by
 the level alone counts, a plane range read per level refuses."""
 
@@ -59,6 +60,42 @@ def column_minima(dist: dace.float64[N], graph: dace.float64[N, N], out: dace.fl
     for i in dace.map[0:N]:
         best = np.min(dist + graph[:, i])
         out[i] = best
+
+
+def column_sweeps(species=M) -> dace.SDFG:
+    """cloudsc_solver_carry's shape: a map over the columns ``p``, the contiguous axis, whose body carries a flux down
+    the levels ``k``, each level a plane over the species ``s``."""
+    shapes = {"q": [species, L, P], "w": [L, P], "flux": [species, L + 1, P]}
+    sdfg, body = dace.SDFG("column_sweeps"), dace.SDFG("column_body")
+    for graph in (sdfg, body):
+        for name, shape in shapes.items():
+            graph.add_array(name, shape, dace.float64)
+    body.add_symbol("p", dace.int64)
+    levels = LoopRegion("levels", "k < L", "k", "k = 0", "k = k + 1")
+    body.add_node(levels, is_start_block=True)
+    levels.add_state("level", is_start_block=True).add_mapped_tasklet(
+        "species",
+        {"s": f"0:{species}"},
+        {"x": dace.Memlet("q[s, k, p]"), "f": dace.Memlet("flux[s, k, p]"), "y": dace.Memlet("w[k, p]")},
+        "o = (x + f) * y",
+        {"o": dace.Memlet("flux[s, k + 1, p]")},
+        external_edges=True,
+    )
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("columns", {"p": "0:P"})
+    nested = state.add_nested_sdfg(body, {"q", "w", "flux"}, {"flux"}, {str(name): name for name in body.free_symbols})
+    for name, shape in shapes.items():
+        whole = dace.Memlet.from_array(name, sdfg.arrays[name])
+        state.add_memlet_path(state.add_read(name), entry, nested, dst_conn=name, memlet=whole)
+    state.add_memlet_path(
+        nested,
+        exit_,
+        state.add_write("flux"),
+        src_conn="flux",
+        memlet=dace.Memlet.from_array("flux", sdfg.arrays["flux"]),
+    )
+    sdfg.validate()
+    return sdfg
 
 
 def atom_gathers(atom_plane: bool = False) -> dace.SDFG:
@@ -193,6 +230,25 @@ def test_a_level_map_whose_only_plane_reduces_into_its_element_stays_a_map():
     assert np.allclose(out, np.min(dist[:, None] + graph, axis=0))
 
 
+# Reproducer: the columns ran in order around a team over the species per level, 3.6 times slower than 1.1.10
+def test_a_column_map_sweeping_its_levels_stays_a_map():
+    """Demoted, the level loop would still run between the columns and the species: the columns only lose their team."""
+    sdfg = column_sweeps()
+    assert demote_strided_level_maps(sdfg) == 0
+    rng = np.random.default_rng(2)
+    q, w, flux = rng.random((3, 6, 11)), rng.random((6, 11)), rng.random((3, 7, 11))
+    expected = flux.copy()
+    for k in range(6):
+        expected[:, k + 1] = (q[:, k] + expected[:, k]) * w[k]
+    sdfg(q=q, w=w, flux=flux, M=3, L=6, P=11)
+    np.testing.assert_allclose(flux, expected)
+
+
+def test_a_column_map_whose_repeated_plane_fills_the_team_is_demoted():
+    """The same nest over a million species: each run of the plane alone is worth a team."""
+    assert demote_strided_level_maps(column_sweeps(species=1 << 20)) == 1
+
+
 def test_a_level_map_over_contiguous_planes_is_demoted_for_the_gpu():
     """Offloaded as it is, the level map is the kernel and each thread walks whole planes; demoted, the planes are."""
     sdfg = level_planes.to_sdfg(simplify=True)
@@ -280,6 +336,8 @@ if __name__ == "__main__":
     test_an_atom_map_with_one_per_atom_plane_is_still_demoted()
     test_an_atom_map_whose_only_level_invariant_plane_is_small_stays_a_map()
     test_a_level_map_whose_only_plane_reduces_into_its_element_stays_a_map()
+    test_a_column_map_sweeping_its_levels_stays_a_map()
+    test_a_column_map_whose_repeated_plane_fills_the_team_is_demoted()
     test_a_level_map_over_contiguous_planes_is_demoted_for_the_gpu()
     test_the_offload_runs_a_demoted_level_loop_inside_its_plane_kernel()
     test_a_map_over_the_contiguous_axis_stays_the_gpu_kernel()
