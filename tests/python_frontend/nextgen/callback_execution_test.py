@@ -216,13 +216,13 @@ def test_serialization_drops_callbacks():
 
 def test_missing_callback_is_reported_as_a_callback():
     """
-    Callbacks are runtime objects: an SDFG that lost them (serialization is the
-    real case) must say what the missing argument is, not just name it.
+    An SDFG that lost its callbacks, for example by serialization, creates them again from their source code. If this is
+    not possible, because the function that they call is missing, the error message explains the missing argument.
     """
 
     @dace.program
     def program(A: dace.float64[2]):
-        print(A)
+        RECORD.append(A)
 
     sdfg = nextgen.parse_program(program).as_sdfg()
     (name,) = sdfg.callback_objects
@@ -386,6 +386,47 @@ def test_symbolic_value_as_argument():
     result = np.zeros(5)
     program(np.zeros(5), result)
     assert np.array_equal(result, [20, 21, 22, 0, 0])
+
+
+class Factor:
+    def __init__(self):
+        self.value = 2.0
+        self.calls = 0
+
+    def get(self) -> float:
+        self.calls += 1  # Programs cannot modify attributes that are numbers
+        return self.value
+
+
+class Scaling:
+    def __init__(self):
+        self.factor = Factor()
+
+    @dace.method
+    def scale(self, a: dace.float64[4]):
+        factor: dace.float64 = self.factor.get()
+        a[:] = a * factor
+
+
+def test_callback_in_loaded_sdfg(tmp_path):
+    """
+    A file cannot contain the Python functions, so the callback is created again from its source code and the function
+    that the caller passes.
+    """
+    scaling = Scaling()
+    scaling.scale.to_sdfg().save(tmp_path / "scale.sdfg")
+    sdfg = dace.SDFG.from_file(str(tmp_path / "scale.sdfg"))
+    assert sdfg.callback_sources and not sdfg.callback_objects
+    compiled = sdfg.compile()
+    a = np.ones(4)
+    compiled(a=a, **scaling.scale.__sdfg_closure__())
+    assert np.all(a == 2)
+    scaling.factor.value = 5.0
+    compiled(a=a, **scaling.scale.__sdfg_closure__())
+    assert np.all(a == 10)
+    assert scaling.factor.calls == 2
+    with pytest.raises(KeyError, match="it is a callback"):
+        compiled(a=a)
 
 
 if __name__ == "__main__":

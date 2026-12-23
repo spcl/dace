@@ -1,7 +1,9 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains functionality to load, use, and invoke compiled SDFG libraries."""
 
+import builtins
 import ctypes
+import dis
 import os
 import pathlib
 import pickle
@@ -12,7 +14,7 @@ import sys
 import tempfile
 import warnings
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -21,6 +23,9 @@ from dace import dtypes, hooks, symbolic
 from dace.codegen import exceptions as cgx
 from dace.config import Config
 from dace.sdfg import nodes
+
+if TYPE_CHECKING:  # Avoid import loop
+    from dace.sdfg import SDFG
 
 
 class ReloadableDLL:
@@ -187,6 +192,38 @@ class ReloadableDLL:
 
     def __deepcopy__(self, memodict={}):
         raise RuntimeError(f"Can not copy ReloadableDLL({self._library_filename})")
+
+
+def _rebuild_callbacks(sdfg: "SDFG", arguments: dict[str, Any]) -> dict[str, Callable]:
+    """
+    Creates the callbacks of an SDFG that was loaded from a file. The file contains their source code, but not the
+    functions in ``SDFG.callback_objects``.
+
+    A callback usually calls a function of the user, which the file cannot contain either. It uses the function with the
+    same name in the arguments, so programs must also pass the functions in their closure as arguments. If a name is not
+    defined, the callback is left out, since an exception for an undefined name would only occur while the program runs.
+
+    The source code is not executed: ``build_synthesized_callback`` only accepts a single function definition.
+
+    :param sdfg: The SDFG.
+    :param arguments: The arguments of the call.
+    :return: The callbacks by name.
+    """
+    from dace.sdfg.analysis.schedule_tree.treenodes import build_synthesized_callback  # Avoid import loop
+
+    result = {}
+    for name, source in sdfg.callback_sources.items():
+        environment = {**sdfg.constants, **arguments}
+        try:
+            callback = build_synthesized_callback(source, name, environment)
+        except Exception:
+            callback = None
+        if callback is None:
+            continue
+        names = {each.argval for each in dis.get_instructions(callback) if each.opname == "LOAD_GLOBAL"}
+        if all(each in environment or hasattr(builtins, each) for each in names):
+            result[name] = callback
+    return result
 
 
 class CompiledSDFG:
@@ -698,6 +735,8 @@ with open(r"{temp_path}", "wb") as f:
         # argument; an explicitly passed value still wins. Read per call, so
         # assigning them after compilation still takes effect.
         callbacks = self._sdfg.callback_objects
+        if self._sdfg.callback_sources.keys() - callbacks.keys() - kwargs.keys():
+            callbacks = {**_rebuild_callbacks(self._sdfg, kwargs), **callbacks}
         if len(kwargs) > 0 or callbacks:
             # Construct mapping from arguments to signature
             arglist = []
