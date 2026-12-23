@@ -983,6 +983,15 @@ class StateScan(nodes.LibraryNode):
             return own
         return own | (self.step.free_symbols - set(self.step.arrays) - {self.state, self.iterate})
 
+    def rename_symbols(self, repl: dict[str, str]) -> None:
+        """The step names the symbols it reads from outside as the caller does."""
+        if self.step is None:
+            return
+        own = {self.state, self.iterate, *self.step.arrays}
+        renames = {old: new for old, new in repl.items() if old in self.step.free_symbols and old not in own}
+        if renames:
+            self.step.replace_dict(renames)
+
     def validate(self, sdfg: SDFG, state: dace.SDFGState):
         connected = {edge.dst_conn for edge in state.in_edges(self)}
         if INIT_CONNECTOR not in connected or not state.out_edges(self):
