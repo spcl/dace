@@ -17,6 +17,7 @@ Both worksharing loops are ``schedule(static)`` over the same iterations, so a t
 """
 
 import copy
+import itertools
 
 from ordered_set import OrderedSet
 
@@ -109,11 +110,7 @@ def bound_writes(state: SDFGState, sink: nodes.AccessNode, lo: str, hi: str) -> 
             for edge in state.in_edges(dst):
                 for path_edge in state.memlet_path(edge):
                     path_edge.data.wcr_nonatomic = True
-    # A scope that read only through the removed paths keeps its place under its parent through an empty edge
-    entries = OrderedSet(
-        state.entry_node(edge.dst) for leaf in leaves for edge in state.memlet_path(leaf)[:-1] if edge.dst is not None
-    )
-    parents = [(entry, state.entry_node(entry)) for entry in entries]
+    parents = scope_parents(state)
     for edge in state.in_edges(sink):
         if edge.data.is_empty():
             state.add_nedge(edge.src, lo_node, Memlet())
@@ -123,10 +120,7 @@ def bound_writes(state: SDFGState, sink: nodes.AccessNode, lo: str, hi: str) -> 
         state.remove_memlet_path(leaf)
     if sink in state.nodes():
         state.remove_node(sink)
-    prune(state)
-    for entry, parent in parents:
-        if parent is not None and entry in state.nodes() and state.in_degree(entry) == 0:
-            state.add_nedge(parent, entry, Memlet())
+    prune(state, parents)
 
 
 def bound_nested(node: nodes.NestedSDFG, conn: str) -> tuple[str, str]:
@@ -142,7 +136,7 @@ def bound_nested(node: nodes.NestedSDFG, conn: str) -> tuple[str, str]:
     while True:
         count = sum(len(state.nodes()) for state in inner.states())
         for state in inner.states():
-            prune(state)
+            prune(state, scope_parents(state))
         if sum(len(state.nodes()) for state in inner.states()) == count:
             break
     # An index the removed writes read stays assigned on an interstate edge
@@ -154,48 +148,76 @@ def bound_nested(node: nodes.NestedSDFG, conn: str) -> tuple[str, str]:
     return lo, hi
 
 
-def prune(state: SDFGState) -> None:
+def scope_parents(state: SDFGState) -> dict[nodes.EntryNode, nodes.EntryNode]:
+    """The entry of the scope around each scope entry of ``state`` that is inside one."""
+    scopes = state.scope_dict()
+    return {n: scopes[n] for n in state.nodes() if isinstance(n, nodes.EntryNode) and scopes[n] is not None}
+
+
+def prune(state: SDFGState, parents: dict[nodes.EntryNode, nodes.EntryNode]) -> None:
     """Remove the code nodes whose writes were all removed, the transients written that nothing reads any more, and
-    the access nodes left without edges."""
+    the access nodes left without edges. An empty memlet reads nothing: what a removed node was ordered before stays
+    ordered after what fed the node. A scope that read only through removed paths keeps its place under its parent, as
+    ``parents`` (:func:`scope_parents`) names it, through an empty edge."""
+    while prune_once(state):
+        pass
+
+    def depth(entry: nodes.EntryNode) -> int:
+        return 1 + depth(parents[entry]) if entry in parents else 0
+
+    # Innermost first: a parent removed with its last edge comes back, and then needs its own parent
+    for entry in sorted(parents, key=depth, reverse=True):
+        if entry in state.nodes() and state.in_degree(entry) == 0:
+            state.add_nedge(parents[entry], entry, Memlet())
+
+
+def prune_once(state: SDFGState) -> bool:
+    """Remove the nodes :func:`prune` finds dead now; whether there were any."""
     sdfg = state.sdfg
-    while True:
-        # A loop or branch condition reads its data too, outside every edge and node
-        read = (
-            OrderedSet(name for edge in sdfg.all_interstate_edges() for name in edge.data.read_symbols())
-            | OrderedSet(
-                str(name)
-                for block in sdfg.all_control_flow_blocks()
-                for code in block.get_meta_codeblocks()
-                for name in code.get_free_symbols()
-            )
-        ) | OrderedSet(
-            node.data
-            for block in sdfg.states()
-            for node in block.data_nodes()
-            if any(not e.data.is_empty() for e in block.out_edges(node))
+    # A loop or branch condition reads its data too, outside every edge and node
+    read = (
+        OrderedSet(name for edge in sdfg.all_interstate_edges() for name in edge.data.read_symbols())
+        | OrderedSet(
+            str(name)
+            for block in sdfg.all_control_flow_blocks()
+            for code in block.get_meta_codeblocks()
+            for name in code.get_free_symbols()
         )
-        dead = [
-            n
-            for n in state.nodes()
-            if (isinstance(n, nodes.CodeNode) and state.out_degree(n) == 0)
-            or (isinstance(n, nodes.AccessNode) and state.degree(n) == 0)
-            or (
-                isinstance(n, nodes.AccessNode)
-                and state.out_degree(n) == 0
-                and sdfg.arrays[n.data].transient
-                and n.data not in read
-            )
-        ]
-        if not dead:
-            return
-        for node in dead:
-            for edge in list(state.in_edges(node)):
-                if edge.data.is_empty():
-                    state.remove_edge(edge)
-                else:
-                    state.remove_memlet_path(edge)
-            if node in state.nodes():
-                state.remove_node(node)
+    ) | OrderedSet(
+        node.data
+        for block in sdfg.states()
+        for node in block.data_nodes()
+        if any(not e.data.is_empty() for e in block.out_edges(node))
+    )
+    dead = [
+        n
+        for n in state.nodes()
+        if (isinstance(n, nodes.CodeNode) and all(e.data.is_empty() for e in state.out_edges(n)))
+        or (isinstance(n, nodes.AccessNode) and state.degree(n) == 0)
+        or (
+            isinstance(n, nodes.AccessNode)
+            and state.in_degree(n) > 0
+            and all(e.data.is_empty() for e in state.out_edges(n))
+            and sdfg.arrays[n.data].transient
+            and n.data not in read
+        )
+    ]
+    for node in dead:
+        if node not in state.nodes():
+            continue
+        before = OrderedSet(edge.src for edge in state.in_edges(node))
+        after = OrderedSet(edge.dst for edge in state.out_edges(node))
+        for edge in list(state.in_edges(node)):
+            if edge.data.is_empty():
+                state.remove_edge(edge)
+            else:
+                state.remove_memlet_path(edge)
+        if node in state.nodes():
+            state.remove_node(node)
+        for src, dst in itertools.product(before, after):
+            if src in state.nodes() and dst in state.nodes() and not state.edges_between(src, dst):
+                state.add_nedge(src, dst, Memlet())
+    return bool(dead)
 
 
 def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) -> dict[str, tuple[str, str]]:

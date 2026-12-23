@@ -756,6 +756,34 @@ def test_a_scan_behind_the_folded_values_leaves_the_row_pre_pass():
     check_nest(sdfg, val, [(j, sums_of[:, j]) for j in range(4)])
 
 
+def test_values_ordered_before_the_row_computation_leave_the_row_pre_pass():
+    """warpx_esirkepov_deposition: empty memlets order the tasklets of the folded values before a write that stays. The
+    pre-pass kept both tasklets for them, each with an ``o`` nothing took, and the code declared ``o`` twice."""
+    body = dace.SDFG("deposit")
+    body.add_array("ix", [N], dace.int64)
+    body.add_array("v", [N], dace.float64)
+    body.add_array("acc", [M], dace.float64)
+    body.add_scalar("row", dace.int64, transient=True)
+    values, write = body.add_state("values", is_start_block=True), body.add_state("write")
+    body.add_edge(values, write, dace.InterstateEdge(assignments={"a": "row"}))
+    index = values.add_tasklet("index", {"r"}, {"o"}, "o = r")
+    values.add_edge(values.add_access("ix"), None, index, "r", dace.Memlet("ix[i]"))
+    values.add_edge(index, "o", values.add_access("row"), None, dace.Memlet("row[0]"))
+    for k in range(2):
+        body.add_scalar(f"value_{k}", dace.float64, transient=True)
+        value = values.add_tasklet(f"value_{k}", {"w"}, {"o"}, f"o = w + {k}.0")
+        values.add_edge(values.add_access("v"), None, value, "w", dace.Memlet("v[i]"))
+        values.add_edge(value, "o", values.add_access(f"value_{k}"), None, dace.Memlet(f"value_{k}[0]"))
+        values.add_nedge(value, index, dace.Memlet())
+        fold = write.add_tasklet(f"fold_{k}", {"w"}, {"o"}, "o = w")
+        write.add_edge(write.add_access(f"value_{k}"), None, fold, "w", dace.Memlet(f"value_{k}[0]"))
+        memlet = dace.Memlet(f"acc[a + {k}]", wcr="lambda x, y: x + y")
+        write.add_edge(fold, "o", write.add_access("acc"), None, memlet)
+    sdfg = nest_over_particles("rp_ordered_values", body, {"val": ("v", [N])})
+    val = np.random.default_rng(1).random(NV)
+    check_nest(sdfg, val, [(0, val), (1, val + 1.0)])
+
+
 if __name__ == "__main__":
     for p, m in [("sorted", MV), ("random", MV), ("reversed", MV), ("equal", MV), ("extremes", MV), ("random", 100003)]:
         test_float_sum_matches_add_at(p, m)
@@ -791,3 +819,4 @@ if __name__ == "__main__":
     test_an_index_a_sequential_loop_computes_per_iteration_is_a_scatter_target()
     test_two_ordered_folds_of_one_nest_are_both_bounded()
     test_a_scan_behind_the_folded_values_leaves_the_row_pre_pass()
+    test_values_ordered_before_the_row_computation_leave_the_row_pre_pass()
