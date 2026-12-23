@@ -682,6 +682,10 @@ class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
             raise ValueError("Unsupported type for BLAS dot product: " + str(dtype))
         opt = _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, cdesc.dtype.ctype, func)
         opt["decls"] = decls
+        # Re-read operands in case ``densify_matrix_operands`` replaced a strided input with a dense transient.
+        adata, bdata, cdata = _get_matmul_operands(node, state, sdfg)
+        ashape, astrides = adata[2], adata[3]
+        bshape, bstrides = bdata[2], bdata[3]
 
         # Adaptations for MKL/BLAS API
         opt["ta"] = "CblasNoTrans" if opt["ta"] == "N" else "CblasTrans"
