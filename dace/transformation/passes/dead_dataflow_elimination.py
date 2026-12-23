@@ -4,6 +4,8 @@ import ast
 from collections import defaultdict
 from dataclasses import dataclass
 
+import networkx as nx
+
 from dace import SDFG, Memlet, SDFGState, data, dtypes, properties
 from dace.frontend.python import astutils
 from dace.sdfg import infer_types, nodes
@@ -156,6 +158,11 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
             #############################################
             # Removal
             #############################################
+            successors = {
+                node: state.successors(node)
+                for node in state.data_nodes()
+                if node not in dead_nodes and state.in_degree(node) > 0
+            }
             predecessor_nsdfgs: dict[nodes.NestedSDFG, set[str]] = defaultdict(set)
             for node in dead_nodes:
                 # Remove memlet paths and connectors pertaining to dead nodes
@@ -215,6 +222,8 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                     state.remove_node(node)
                     result[state].add(node)
 
+            self._keep_order_of_accesses(state, successors)
+
             # Prune now-dead connectors
             for node, dead_conns in predecessor_nsdfgs.items():
                 for conn in dead_conns:
@@ -236,6 +245,29 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
             access_sets[state] = (access_sets[state][0] - removed_data_containers, access_sets[state][1])
 
         return result or None
+
+    @staticmethod
+    def _keep_order_of_accesses(state: SDFGState, successors: dict[nodes.AccessNode, list[nodes.Node]]) -> None:
+        """
+        Adds empty memlets if a removed read was the only edge that orders a write before other accesses of the same
+        data. For example, a map can read an array that is set to zero before, for a value that is not used, and add
+        to the same array. Without the edge, the initialization would be unordered, and dead.
+
+        :param state: The state, after dead nodes were removed.
+        :param successors: The successors that written access nodes had before.
+        """
+        remaining = set(state.nodes())
+        for node, previous in successors.items():
+            if node not in remaining:
+                continue
+            for successor in dtypes.deduplicate(previous):
+                if successor not in remaining or successor in state.successors(node):
+                    continue
+                if any(
+                    isinstance(other, nodes.AccessNode) and other.data == node.data
+                    for other in nx.descendants(state.nx, successor)
+                ):
+                    state.add_nedge(node, successor, Memlet())
 
     def report(self, pass_retval: dict[SDFGState, set[str]]) -> str:
         n = sum(len(v) for v in pass_retval.values())
