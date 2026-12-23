@@ -1,6 +1,9 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import warnings
 from typing import Any
+
+from ordered_set import OrderedSet
 
 import dace
 from dace import properties, transformation
@@ -307,6 +310,10 @@ class MapFusionHorizontal(transformation.SingleStateTransformation):
             ordering_edges, inner_ordering_pairs = plan
             for ordering_edge in ordering_edges:
                 graph.remove_edge(ordering_edge)
+            # A node between the Maps that carried their order and no data is of no use to the fused one
+            for relay in OrderedSet(e.dst for e in ordering_edges) - {second_map_entry}:
+                if graph.in_degree(relay) == 0 and all(e.data.is_empty() for e in graph.out_edges(relay)):
+                    graph.remove_node(relay)
 
         # We have to get the scope_dict before we start mutating the graph.
         scope_dict: dict = graph.scope_dict().copy()
