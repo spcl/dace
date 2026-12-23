@@ -343,12 +343,14 @@ def cube_sweep(out: dace.float64[N, N, N, B], inp: dace.float64[N, N, N, B], w: 
 
 def test_a_short_constant_loop_over_a_cube_moves_into_the_map():
     """The four trips of ``r`` move into the cube map whole (``MoveLoopIntoMapGated``'s short constant trip): one
-    parallel sweep over the ``N^3 * B`` volume that accumulates in a register, instead of four strip-mined sweeps."""
+    parallel sweep over the ``N^3 * B`` volume, a stripe of ``B`` at a time, instead of four strip-mined sweeps."""
     sdfg = finalized(cube_sweep, "smi_cube_sweep")
     code = emitted(sdfg)
     body = code[code.index("_internal(") :]
     assert "__dace_tile" not in body, code
-    assert re.search(r"#pragma omp parallel for( if\(.*\))?( collapse\(\d\))?\s*\n\s*for \(int __i0", body), code
+    assert re.search(
+        r"#pragma omp parallel for( if\(.*\))?( collapse\(\d\))?\s*\n\s*for \(int (?:tile_)?__i\d", body
+    ), code
     n, b = 7, 3
     rng = np.random.default_rng(0)
     out, inp, w = rng.random((n, n, n, b)), rng.random((n, n, n, b)), rng.random(4)
