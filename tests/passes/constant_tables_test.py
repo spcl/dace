@@ -375,6 +375,16 @@ def test_a_nested_copy_whose_guard_folds_false_is_pruned_with_its_out_of_bounds_
     assert np.array_equal(q, want)
 
 
+@pytest.mark.parametrize("options", [{}, {"as_tasklet": True}, {"compared": True}])
+def test_no_access_at_the_index_of_a_species_that_never_melts_is_left(options: dict[str, bool]):
+    """Validation accepts the constant index ``-99`` inside a branch, so the pruning is asserted on its own."""
+    sdfg = melt_species_loop(False, **options)
+    ConstantTables().apply_pass(sdfg, {})
+    run_structural_cleanup(sdfg)
+    lows = [e.data.subset.min_element()[0] for state in sdfg.states() for e in state.edges() if e.data.data == "q"]
+    assert lows and all(low >= 0 for low in lows)
+
+
 NE = dace.symbol("N", dace.int64, positive=True)
 
 
@@ -545,6 +555,9 @@ if __name__ == "__main__":
     test_a_tasklet_of_literals_folds_to_the_value_its_scalar_holds("__out = 5 / 2", dace.int32, 2)
     test_a_tasklet_of_literals_folds_to_the_value_its_scalar_holds("__out = 1 // 0", dace.int32, None)
     test_a_tasklet_of_literals_folds_to_the_value_its_scalar_holds("__out = x == 2", dace.bool_, None)
+    test_no_access_at_the_index_of_a_species_that_never_melts_is_left({})
+    test_no_access_at_the_index_of_a_species_that_never_melts_is_left({"as_tasklet": True})
+    test_no_access_at_the_index_of_a_species_that_never_melts_is_left({"compared": True})
     test_a_face_scatter_through_a_corner_table_is_one_element_map()
     test_an_affine_table_reads_as_its_index_and_the_loop_stays_rolled()
     test_a_table_longer_than_the_unroll_limit_stays_read()
