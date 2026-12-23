@@ -189,7 +189,7 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
         nsdfg.sdfg.remove_node(nested_state)
         nsdfg.sdfg.add_node(inner_loop, is_start_block=True)
 
-        graph.add_node(body, is_start_block=(graph.start_block is self.loop))
+        graph.add_node(body, is_start_block=(graph.start_block is self.loop), ensure_unique_name=True)
         for ie in graph.in_edges(self.loop):
             graph.add_edge(ie.src, body, ie.data)
         for oe in graph.out_edges(self.loop):
@@ -198,11 +198,16 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
 
         if itervar in nsdfg.symbol_mapping:
             del nsdfg.symbol_mapping[itervar]
-        if itervar in sdfg.symbols:
+        if itervar in sdfg.symbols and helpers.is_symbol_unused(
+            sdfg, itervar
+        ):  # Other loops can have the same variable
             del sdfg.symbols[itervar]
 
-        # Add missing data/symbols
-        for s in nsdfg.sdfg.free_symbols:
+        # Add missing data/symbols. Other declared symbols (e.g., the variables of other loops) may not have a value here
+        used_symbols = nsdfg.sdfg.used_symbols(all_symbols=False)
+        for desc in nsdfg.sdfg.arrays.values():
+            used_symbols |= {str(s) for s in desc.free_symbols}
+        for s in sorted(used_symbols):
             if s in nsdfg.symbol_mapping:
                 continue
             if s in sdfg.symbols:
@@ -220,10 +225,12 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
                 raise NotImplementedError(f"Free symbol {s} is neither a symbol nor data.")
         to_delete = set()
         for s in nsdfg.symbol_mapping:
-            if s not in nsdfg.sdfg.free_symbols:
+            if s not in used_symbols:
                 to_delete.add(s)
         for s in to_delete:
             del nsdfg.symbol_mapping[s]
+            if s in nsdfg.sdfg.symbols:
+                nsdfg.sdfg.remove_symbol(s)
 
         # propagate scope for correct volumes
         scope_tree = ScopeTree(map_entry, map_exit)
@@ -233,7 +240,7 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
         propagation.propagate_memlets_scope(sdfg, body, scope_tree)
 
         for s in to_delete:
-            if helpers.is_symbol_unused(sdfg, s):
+            if s in sdfg.symbols and helpers.is_symbol_unused(sdfg, s):
                 sdfg.remove_symbol(s)
 
         sdfg.reset_cfg_list()
