@@ -113,8 +113,6 @@ def _one_elem(subset, facts: symbolic.Facts) -> int | None:
 
 
 def _uses(subset: subsets.Subset, sym: sympy.Symbol) -> bool:
-    # By name: ``free_symbols`` already yields names, and re-minting them would compare a default-typed
-    # instance against one carrying the loop variable's own dtype.
     return subset is not None and str(sym) in subset.free_symbols
 
 

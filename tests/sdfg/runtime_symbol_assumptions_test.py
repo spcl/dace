@@ -71,8 +71,7 @@ def test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry():
 
 def test_fast_call_names_the_values_of_a_broken_fact():
     compiled = ordered_symbols_program().compile()
-    values = {"M": 9, "P": 8}
-    initargs = tuple(ctypes.c_int64(values[name]) for name in compiled._initarg_names)
+    _, initargs = compiled.construct_arguments(A=np.zeros(1, dtype=np.int64), M=9, P=8)
     with pytest.raises(ValueError, match=r"M=9.*P=8"):
         compiled.fast_call((), initargs)
 

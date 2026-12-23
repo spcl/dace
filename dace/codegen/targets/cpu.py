@@ -56,7 +56,6 @@ def register_array_on_stack(sdfg: SDFG, nodedesc: data.Data, arrsize, lifetime, 
     if force or isinstance(nodedesc.dtype, dtypes.opaque):
         return True
     if isinstance(arrsize, symbolic.sympy.Basic):
-        # By name: the constant's symbol may have another dtype than the one in the shape.
         arrsize = arrsize.subs({sym: sdfg.constants[sym.name] for sym in arrsize.free_symbols})
     return int(arrsize) * nodedesc.dtype.bytes <= Config.get("compiler", "max_stack_array_size")
 

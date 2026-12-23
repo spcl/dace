@@ -785,18 +785,6 @@ def control_flow_region_work_depth(
             if not fallback:
                 # If static loop bounds are available, we can write the work and depth of the loop as a summation over the loop variable from the lower to the upper bound.
 
-                # to ensure that the summation works properly, we need to make sure that the symbol that is used as loop varaible
-                # is the same as the ones used in the inner expression
-                for var in loop_work.free_symbols:
-                    if var.name == loop_var.name:
-                        loop_var = var
-
-                # TEMPORARY FIX: with library nodes it can happen that we get two symbols (with the same name)
-                for var in loop_work.free_symbols:
-                    if var.name == loop_var.name and not var == loop_var:
-                        loop_work = loop_work.subs({var: loop_var})
-                        loop_depth = loop_depth.subs({var: loop_var})
-
                 # Accumulate the per-iteration work and depth over the loop range (shared with the
                 # map handler), so iteration-dependent work is summed rather than multiplied.
                 loop_work = accumulate_over_range(loop_work, loop_var, lower_bound, upper_bound, step)

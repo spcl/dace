@@ -398,20 +398,15 @@ class DaceNodeBackwardImplementations:
                 if isinstance(output_expr, numbers.Real):
                     output_expr = sp.Float(output_expr)
 
-                # Differentiate against the instance already inside the expression: a re-minted
-                # equivalent compares unequal to it while still substituting, so diff() returns a
-                # silent zero for a symbol and a KroneckerDelta for an Indexed. A connector absent
-                # from the expression falls back to a fresh symbol, where zero is the right answer.
-                indices = indexed_objects_map.get(inp)
-                if indices is None:
-                    occurrences = [s for s in output_expr.free_symbols if str(s) == inp]
-                else:
+                # An indexed input is differentiated against its occurrence in the expression
+                inp_expr = ad_utils.connector_symbol(inp)
+                if inp in indexed_objects_map:
                     occurrences = [
                         a
                         for a in output_expr.atoms(sp.Indexed)
-                        if str(a.base) == inp and tuple(str(i) for i in a.indices) == tuple(indices)
+                        if str(a.base) == inp and tuple(str(i) for i in a.indices) == tuple(indexed_objects_map[inp])
                     ]
-                inp_expr = min(occurrences, key=str) if occurrences else ad_utils.connector_symbol(inp)
+                    inp_expr = min(occurrences, key=str, default=inp_expr)
 
                 # symbolically differentiate the output w.r.t inp
                 diff_expr = output_expr.diff(inp_expr)

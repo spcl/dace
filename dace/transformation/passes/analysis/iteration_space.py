@@ -396,8 +396,7 @@ def reduced_loop_header(info: IterationSpace, interval: Interval) -> tuple[str |
 
 
 def reduced_map_range(map_range: subsets.Range, dim: int, info: IterationSpace, interval: Interval) -> subsets.Range:
-    """``map_range`` with dimension ``dim`` (the iteration space ``info``) restricted to ``interval``. The new bounds use
-    the symbols of the original ones, which may be declared with assumptions."""
+    """``map_range`` with dimension ``dim`` (the iteration space ``info``) restricted to ``interval``."""
     first = _first_iterate(info, interval)
     last = info.end if interval.hi is None else sympy.Min(info.end, interval.hi)
     new_ranges = [rng + (tile,) for rng, tile in zip(map_range.ranges, map_range.tile_sizes)]

@@ -414,13 +414,6 @@ def _connected_container(dependency: Memlet | nodes.Tasklet, connector: str) -> 
 ###############################################################
 
 
-def is_affine_in(expr, sym) -> bool:
-    """Returns True if ``expr`` is at most linear in the symbol named like ``sym``."""
-    expr = expr.expr if isinstance(expr, symbolic.SymExpr) else sympy.sympify(expr)
-    matches = [f for f in expr.free_symbols if str(f) == str(sym)]
-    return not matches or (expr.is_polynomial(matches[0]) and sympy.degree(expr, matches[0]) <= 1)
-
-
 def _rescale_by_outer_steps(irng: subsets.Range, orng: subsets.Range):
     for n, ostep in enumerate(orng.strides()):
         if ostep == 1:

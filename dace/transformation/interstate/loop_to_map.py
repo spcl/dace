@@ -308,7 +308,7 @@ def _collision_forces_same_iteration(
         if any(str(s) in varying for s in x1.free_symbols) or any(str(s) in varying for s in x2.free_symbols):
             return False
         eqs.append(sp.expand(x1.subs(itersym, p) - x2.subs(itersym, q)))
-        params |= {s for s in (set(x1.free_symbols) | set(x2.free_symbols)) if str(s) != str(itersym)}
+        params |= (x1.free_symbols | x2.free_symbols) - {itersym}
     monomials = [p, q] + list(params)
     # Affine only: on ``A[i*i]`` a linear certificate lies.
     for eq in eqs:

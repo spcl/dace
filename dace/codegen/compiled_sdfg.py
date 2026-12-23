@@ -283,8 +283,6 @@ class CompiledSDFG:
         self._typedict = self._sdfg.arglist()
         self._sig = self._sdfg.signature_arglist(with_types=False, arglist=self._typedict)
         self._free_symbols = self._sdfg.free_symbols
-        #: Names of the initialization arguments, in their order (``construct_arguments`` refines it)
-        self._initarg_names: tuple[str, ...] = tuple(name for name in self._sig if name in self._free_symbols)
         self._constants = self._sdfg.constants
         self.argnames = argnames
 
@@ -650,9 +648,10 @@ with open(r"{temp_path}", "wb") as f:
         if broken == 0:
             return
         relation = self._assumptions[broken - 1]
+        names = [name for name in self._sig if name in self._free_symbols]
         values = ", ".join(
             f"{name}={value.value if isinstance(value, ctypes._SimpleCData) else value}"
-            for name, value in zip(self._initarg_names, initargs)
+            for name, value in zip(names, initargs)
             if name in symbolic.relation_names(relation)
         )
         from dace.sdfg.symbol_repo import relation_text  # Avoid import loop

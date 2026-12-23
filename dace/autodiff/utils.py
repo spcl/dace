@@ -96,8 +96,7 @@ def add_backward_desc(
 def connector_symbol(name: str, dtype: dtypes.typeclass | None = None) -> symbolic.symbol:
     """Mint the DaCe symbol standing for a tasklet connector or an SDFG symbol.
 
-    Always a ``symbolic.symbol``, never a bare ``sympy.Symbol``: the two compare unequal while
-    still substituting for one another, which is what makes ``diff()`` return a silent zero.
+    Never a ``sympy.Symbol``, which compares unequal to it and makes ``diff()`` return zero.
     """
     return symbolic.symbol(name, dtype)
 

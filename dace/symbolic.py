@@ -148,7 +148,7 @@ class symbol(sympy.Symbol):
         _subs
         """
         try:
-            # Compare DaCe symbols by name rather than type/assumptions
+            # By name, so that a plain SymPy symbol matches too
             if self.name == old.name:
                 return new
             return None
@@ -2589,9 +2589,6 @@ def symbol_replacements(
     ``replace_symbols`` replaces all at once. For example, ``{'N': 'M', 'M': 'N'}`` swaps the two symbols rather than
     replacing both with one of them. Identity entries (e.g., ``{'N': 'N'}``) are left out.
 
-    The dictionary is keyed by symbol name: symbols are identified by name alone (e.g., ``symbol('N')`` equals
-    ``symbol('N', dtype=dace.int64)``), and their dtypes and assumptions live in the declaring SDFG's registry.
-
     :param symbol_mapping: A mapping from symbol names or symbols to expressions, or None.
     :return: The replacement dictionary, or None if the mapping replaces nothing.
     """
@@ -2610,8 +2607,7 @@ def symbol_replacements(
 
 def replace_symbols(expr: Any, replacements: Mapping[str, Any] | None) -> Any:
     """
-    Replaces the symbols of an expression named in ``replacements`` (see ``symbol_replacements``), all at once and
-    whatever their types.
+    Replaces the symbols of an expression named in ``replacements`` (see ``symbol_replacements``), all at once.
 
     :param expr: The expression, or a non-symbolic value, which is returned as is.
     :param replacements: Expressions to replace the symbols with, by symbol name, or None.

@@ -1129,24 +1129,14 @@ def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> di
     if remove_symbol_aliases(sdfg, folded):
         # Internal names that clashed were renamed, possibly along with entries of the mapping
         folded = foldable()
-    # Names, not dtypes, identify symbols; the parent's registry types them, so carry that type in the replacement
     if symbols is None:
         symbols = SymbolResolver()
     parent_types = symbols.defined_at(sdfg.parent, parent_node)
-    replacements = {}
-    for inner, outer in folded.items():
-        outer_expr = parent_node.symbol_mapping[inner]
-        if outer in parent_types and not isinstance(parent_types[outer], dtypes.callback):
-            replacements[outer] = symbolic.symbol(outer, parent_types[outer])
-        else:  # Callbacks (and symbols of unknown type) are passed along unchanged
-            replacements[outer] = outer_expr
-    typed = {inner: replacements[outer] for inner, outer in folded.items()}
-    symbolic.safe_replace(typed, lambda m: sdfg.replace_dict(m))
+    symbolic.safe_replace(folded, lambda m: sdfg.replace_dict(m))
 
-    for inner in folded:
-        del parent_node.symbol_mapping[inner]
-    for outer, replacement in replacements.items():
-        parent_node.symbol_mapping[outer] = replacement
+    folded_values = {outer: parent_node.symbol_mapping.pop(inner) for inner, outer in folded.items()}
+    for outer, value in folded_values.items():
+        parent_node.symbol_mapping[outer] = value
         if outer in parent_types and outer in sdfg.symbols:
             sdfg.set_symbol_type(outer, parent_types[outer])
 

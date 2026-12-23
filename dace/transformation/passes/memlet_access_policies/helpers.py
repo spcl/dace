@@ -22,10 +22,8 @@ from dace.transformation import gpu_helpers
 # ---------------------------------------------------------------------------------------------------------------
 def symbol_named(expr: sp.Basic, name: str) -> sp.Symbol | None:
     """The free symbol of ``expr`` called ``name``, or ``None``."""
-    for s in expr.free_symbols:
-        if str(s) == name:
-            return s
-    return None
+    named = symbolic.symbol(name)
+    return named if named in expr.free_symbols else None
 
 
 def symbol_names(expr: sp.Basic) -> set[str]:
