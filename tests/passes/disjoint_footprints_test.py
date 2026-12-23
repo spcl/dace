@@ -141,9 +141,22 @@ def test_overlapping_levels_take_the_original_nest():
 # Reproducer: mg_vcycle GPU canon 23.8 ms vs 1.04 ms auto_optimize, the prolongation ran as host loops launching
 # one kernel per fine element; the GPU form maps the whole nest behind the same check
 def test_the_gpu_form_maps_the_prolongation_whole():
-    parallel, fallback = specialized_arms(guarded_prolong("gpu"))
+    sdfg = guarded_prolong("gpu")
+    parallel, fallback = specialized_arms(sdfg)
     assert not [r for r in parallel.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     assert [r for r in fallback.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+    # The separation guard must bound the coarse read hull by the coarse offset ``offs[NL - lu - 1]`` rather than
+    # collapsing to the whole array ``[0, T - 1]`` (which makes the guard always false and forces the fallback loop).
+    (guard,) = [
+        b
+        for b, unused in sdfg.all_nodes_recursive()
+        if isinstance(b, ConditionalBlock) and b.label.endswith("_specialize")
+    ]
+    cond_str = guard.branches[0][0].as_string
+    assert "offs[((NL - lu) - 1)]" in cond_str or "offs[NL - lu - 1]" in cond_str, (
+        f"Separation guard collapsed coarse read hull: {cond_str}"
+    )
+    assert "(T - 1)" not in cond_str, f"Separation guard collapsed coarse read hull to [0, T-1]: {cond_str}"
 
 
 # Reproducer: integration-1207, cloudsc: clamp_bindings subtracted a flag's relation (symbol - StrictGreaterThan)
