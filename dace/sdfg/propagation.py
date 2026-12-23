@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Functionality relating to Memlet propagation (deducing external memlets
 from internal memory accesses and scope ranges).
@@ -1127,9 +1128,9 @@ def _collect_state_border_memlet_candidates(state: "SDFGState", border_memlets) 
 
 
 def _at_container(state: "SDFGState", edge, container: nodes.AccessNode) -> Memlet:
-    """``edge``'s memlet as an access to ``container``, one of its ends: a copy that names its other end is restated at
-    ``container``'s own subset, so the border memlet addresses the connector's data."""
-    if edge.data.data == container.data:
+    """``edge``'s memlet as an access to ``container``, one of its ends: a copy that carries the subset of its other end
+    is restated at ``container``'s own, so the border memlet addresses the connector's data."""
+    if edge.data.data == container.data and edge.data.other_subset is None:
         return edge.data
     side = edge.data.get_src_subset(edge, state) if edge.src is container else edge.data.get_dst_subset(edge, state)
     candidate = copy.deepcopy(edge.data)

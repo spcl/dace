@@ -408,6 +408,13 @@ class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for inst
     follow the DO rule: the exit value is one step past the last iteration, so after ``range(10)`` it is ``10``.
     """
 
+    only: list[LoopRegion] | None = None
+
+    def __init__(self, only: list[LoopRegion] | None = None) -> None:
+        """:param only: Give names to these loops and the loops inside them; the other loops keep theirs."""
+        super().__init__()
+        self.only = only
+
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.AccessNodes | ppl.Modifies.Memlets
 
@@ -463,7 +470,16 @@ class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for inst
         indexes: dict[int, tuple[set[str], dict[str, list[dace.SDFG]]]] = {}
         plan: list[tuple[LoopRegion, str, str]] = []
         renamed: set[str] = set()
-        for loop in loops:
+        named = loops
+        if self.only is not None:
+            inside = {
+                region
+                for loop in self.only
+                for region in (loop, *loop.all_control_flow_regions(recursive=True))
+                if isinstance(region, LoopRegion)
+            }
+            named = [loop for loop in loops if loop in inside]
+        for loop in named:
             old = self.original[loop]
             owner = loop.sdfg
             if id(owner) not in indexes:

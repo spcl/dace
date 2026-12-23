@@ -76,9 +76,6 @@ from dace.transformation.passes.canonicalize.empty_state_elimination import Empt
 from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeStridedMaps
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.pipeline import disable_openmp_sections
-from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import (
-    insert_assumption_guards,
-)
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
 from dace.transformation.passes.equalize_symbol_dtypes import equalized
 from dace.transformation.passes.gpu_shared_memory import is_shared_container
@@ -1051,8 +1048,6 @@ class VectorizeMultiDim(ppl.Pipeline):
         self._finalize_lifted_library_nodes(sdfg)
         if self._expand_tile_nodes:
             sdfg.expand_library_nodes(predicate=_expandable_during_vectorization)
-        # Runtime check of the declared nonnegativity of the symbols.
-        insert_assumption_guards(sdfg)
         # Exit sweep: minted nested SDFGs take the property default, which follows the global config.
         disable_openmp_sections(sdfg)
         assert not any(nested.openmp_sections for nested in sdfg.all_sdfgs_recursive())

@@ -99,6 +99,24 @@ def timed(kind: str, anchor: Any):
         stats.depth[kind] -= 1
 
 
+@contextlib.contextmanager
+def nested_unit(sdfg: SDFG, unit: Any):
+    """Attribute the loops the enclosed block settles to ``unit``, a pass that the current stage's unit runs."""
+    stats = of(sdfg)
+    if stats is None:
+        yield
+        return
+    outer = stats.stage
+    stats.stage_done(sdfg)
+    stats.stage_start(outer[0], unit)
+    try:
+        yield
+        stats.stage_done(sdfg)
+    finally:
+        stats.stage = outer
+        stats.stage_started = time.perf_counter()
+
+
 def lifted(loop: Any, used_solver: bool) -> None:
     """``LoopToMap`` lifts ``loop``; ``used_solver`` when a Z3 query proved a pair of its probe."""
     stats = of(loop)

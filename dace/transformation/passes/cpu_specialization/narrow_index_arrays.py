@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Read a 64-bit index array the program sweeps many times through a 32-bit copy.
 
 An ``int64`` input array whose entries a premise puts in ``[-2^31, 2^31)`` (a ``BOUND`` or ``DISTINCT`` fact with
@@ -22,7 +23,7 @@ import sympy
 from dace import SDFG, Memlet, data, dtypes, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.symbolic_facts import DistinctGroup, PremiseKind
+from dace.symbolic_facts import DistinctGroup, FactKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import names_in
 from dace.transformation.passes.analysis import array_facts, loop_analysis
@@ -41,8 +42,8 @@ NARROW_HINT = (
 
 def bounded_by_premise(sdfg: SDFG, name: str) -> tuple[int, int] | None:
     """The literal ``[lo, hi]`` a declared fact puts every entry of ``name`` in, when it fits ``int32``."""
-    for fact in sdfg.data_assumptions(name):
-        if not (fact.kind is PremiseKind.BOUND or fact.is_distinct(DistinctGroup.ALL)) or fact.sentinel is not None:
+    for fact in sdfg.premises(name):
+        if not (fact.kind is FactKind.BOUND or fact.is_distinct(DistinctGroup.ALL)) or fact.sentinel is not None:
             continue
         if fact.lo is None or fact.hi is None or not (fact.lo.is_Integer and fact.hi.is_Integer):
             continue

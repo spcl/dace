@@ -26,10 +26,6 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
-    AssignmentAndCopyKernelToMemsetAndMemcpy,
-)
-from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
 from dace.transformation.passes.canonicalize.pipeline import (
@@ -102,7 +98,8 @@ def cond_else(a: dace.float64[N], b: dace.float64[N], act: dace.int32[1]):
 
 @dace.program
 def scatter(a: dace.float64[N], idx: dace.int32[N], b: dace.float64[N], cc: dace.float64[N], e: dace.float64[N]):
-    for i in dace.map[0:N]:
+    # A loop: a ``dace.map`` here would declare ``idx`` injective, and need no guard
+    for i in range(N):
         b[idx[i]] = a[i] * 2.0
         e[idx[i]] = cc[i] + 1.0
 
@@ -268,7 +265,7 @@ def test_canonicalize_guarded_two_stencils(av):
     canonicalize(sdfg, validate=True)
     hoist_invariant_guards(
         sdfg, require_full_hoist=False
-    )  # the specialization step hoists; canonicalize keeps guards pushed in
+    )  # the target specialization runs it on the canonical form again
     assert nmaps(sdfg) == 1, f"the two stencils must fuse into one map, got {nmaps(sdfg)}"
     assert ntop_conds(sdfg) == 1, "the guard must survive as a single top-level ConditionalBlock"
     out_b, out_d = np.full(n, 5.0), np.full(n, 5.0)
@@ -281,18 +278,6 @@ def test_canonicalize_guarded_two_stencils(av):
         assert np.allclose(out_b, exp_b) and np.allclose(out_d, exp_d)
     else:
         assert np.allclose(out_b, 5.0) and np.allclose(out_d, 5.0)
-
-
-def test_fill_and_copy_lift_runs_once_after_fusion():
-    """The fill/copy lift has one slot, in recompose after maximal fusion and ExpandFillCopy."""
-    stages = [(label, type(unit)) for label, unit in build_stages(lift_copy=True)]
-    lifts = [i for i, (_, cls) in enumerate(stages) if cls is AssignmentAndCopyKernelToMemsetAndMemcpy]
-    assert len(lifts) == 1, f"expected one fill/copy lift slot, got {lifts}"
-    expand = next(i for i, (_, cls) in enumerate(stages) if cls is ExpandFillCopy)
-    fuse = next(i for i, (label, cls) in enumerate(stages) if label == "fuse" and cls is PhaseFixpoint)
-    assert expand < fuse < lifts[0]
-    assert stages[lifts[0]][0] == "recompose"
-    assert not any(cls is AssignmentAndCopyKernelToMemsetAndMemcpy for _, cls in build_stages(lift_copy=False))
 
 
 def collect_validating_units(unit: ppl.Pass) -> list[ppl.Pass]:
@@ -378,6 +363,5 @@ if __name__ == "__main__":
     test_canonicalize_indirect_scatter()
     test_canonicalize_guarded_two_stencils(1)
     test_canonicalize_guarded_two_stencils(0)
-    test_fill_and_copy_lift_runs_once_after_fusion()
     test_canonicalize_stage_units_leave_validation_to_the_pipeline()
     test_a_column_map_behind_nested_guards_joins_its_level_map()

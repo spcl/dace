@@ -19,11 +19,11 @@ import numpy as np
 import pytest
 
 import dace
+from dace import PremiseKind as P
 from dace import subsets, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.symbolic import permutation
 from dace.transformation.passes.analysis import scopes
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import (
     IDX_PREFIX,
@@ -1328,7 +1328,7 @@ def filter_clearing_through_the_state(
         enabled[s] = 0
 
 
-@dace.program(facts={"front": permutation(0, NV - 1)})
+@dace.program(premises={"front": [P.INJECTIVE(low=0, high="NV - 1")]})
 def filter_clearing_through_a_permutation(
     front: dace.int64[NF], keep: dace.int64[NV], out: dace.int64[NF], enabled: dace.int64[NV]
 ):
@@ -1399,7 +1399,7 @@ def test_refuse_cursor_read_in_the_tail():
     assert np.array_equal(out, want_out) and np.array_equal(last, want_last)
 
 
-@dace.program(premises={"row_ptr": ["nondecreasing"], "col_idx": [{"segment_injective": {"segments": "row_ptr"}}]})
+@dace.program(premises={"row_ptr": [P.NONDECREASING], "col_idx": [P.SEGMENT_INJECTIVE(segments="row_ptr")]})
 def csr_children_append(
     rows: dace.int64[NF],
     row_ptr: dace.int64[NV + 1],

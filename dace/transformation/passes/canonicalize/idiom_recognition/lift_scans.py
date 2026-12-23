@@ -512,7 +512,7 @@ def add_merge_check(loop: LoopRegion, node: StateScan, table: str, dim: int, pre
     no more than the iterations, and leaves the symbol at 1 elsewhere. It stays next to the loop, in reach of the pass
     that refuses the team when the loop ends up inside a parallel scope."""
     # avoid an import cycle
-    from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
+    from dace.transformation.passes.canonicalize.violation_count import count_violations
 
     sdfg = loop.sdfg
     shape = sdfg.arrays[table].shape
@@ -521,8 +521,6 @@ def add_merge_check(loop: LoopRegion, node: StateScan, table: str, dim: int, pre
     test = CodeBlock(f"{premise} and {pairs} <= {span}")
     merges = sdfg.find_new_symbol(f"{table}_merges")
     sdfg.add_symbol(merges, dtypes.int64)
-    total = sdfg.add_array(f"{merges}_total", [1], dtypes.int64, transient=True, find_new_name=True)[0]
-
     region = loop.parent_graph
     check = ConditionalBlock(f"{merges}_check", sdfg=sdfg)
     body = ControlFlowRegion(f"{merges}_pairs", sdfg=sdfg)
@@ -534,34 +532,24 @@ def add_merge_check(loop: LoopRegion, node: StateScan, table: str, dim: int, pre
     region.add_edge(check, loop, InterstateEdge())
     check.add_branch(test, body)
 
-    zero = body.add_state(f"{merges}_zero", is_start_block=True)
-    init = zero.add_tasklet(f"{merges}_zero", {}, {"__out": None}, "__out = 0")
-    zero.add_edge(init, "__out", zero.add_write(total), None, Memlet(f"{total}[0]"))
-    scan = body.add_state_after(zero, f"{merges}_scan")
     index = [f"{merges}_{axis}" for axis in range(len(shape))]
     other = f"{merges}_other"
     ranges = {name: f"0:{symbolic.symstr(extent, cpp_mode=False)}" for name, extent in zip(index, shape)}
     ranges[other] = f"0:{symbolic.symstr(shape[dim], cpp_mode=False)}"
-    entry, exit_ = scan.add_map(f"{merges}_pairs", ranges)
-    entry.specialization_hint = (
-        f"runtime check: compares the entries of {table} two states of one input lead to; {merges} counts the pairs "
-        f"that agree, and the loop after it branches on {merges}"
-    )
-    step = scan.add_tasklet(
-        f"{merges}_step", {"__a": None, "__b": None}, {"__out": None}, "__out = 1 if __a == __b else 0"
-    )
-    source = scan.add_read(table)
     partner = [other if axis == dim else name for axis, name in enumerate(index)]
-    scan.add_memlet_path(source, entry, step, dst_conn="__a", memlet=Memlet(f"{table}[{', '.join(index)}]"))
-    scan.add_memlet_path(source, entry, step, dst_conn="__b", memlet=Memlet(f"{table}[{', '.join(partner)}]"))
-    scan.add_memlet_path(
-        step, exit_, scan.add_write(total), src_conn="__out", memlet=with_wcr(Memlet(f"{total}[0]"), "+")
+    return count_violations(
+        sdfg,
+        body.add_state(f"{merges}_done", is_start_block=True),
+        merges,
+        table,
+        ranges,
+        (", ".join(index), ", ".join(partner)),
+        "__lo == __hi",
+        f"into {merges} the pairs of states that one input leads to the same state; the loop after it branches on "
+        f"{merges}",
+        # Each entry agrees with itself
+        expected=symbolic.symstr(sympy.prod(shape), cpp_mode=False),
     )
-    # each entry agrees with itself
-    entries = symbolic.symstr(sympy.prod(shape), cpp_mode=False)
-    done = body.add_state(f"{merges}_done")
-    body.add_edge(scan, done, InterstateEdge(assignments={merges: f"{total}[0] - ({entries})"}))
-    return merges
 
 
 class _Scan(NamedTuple):
@@ -3009,23 +2997,6 @@ class LiftScans(ppl.Pass):
         desc="Lift the general array-carried AFFINE/LINEAR_RECURRENCE and associative scan rows.",
     )
 
-    lift_nested_scan = properties.Property(
-        dtype=bool,
-        default=False,
-        desc=(
-            "Controls the NESTED (vector) scan shape ``for j: for i: a[j,i] = "
-            "a[j-1,i] OP b[j,i]`` -- a carry loop ``j`` wrapping a data-parallel "
-            "inner loop ``i``. With the default ``False`` the lift is REFUSED when "
-            "the inner loop is parallelizable: the carry loop is left as a plain "
-            "sequential ``LoopRegion`` and the inner loop is mapped by ``LoopToMap`` "
-            "(``for j(seq): map[i]``) -- a contiguous unit-stride map with no ``Scan`` "
-            "libnode, the preferred shape after ``MinimizeAccessStrides`` interchanges "
-            "the unit-stride axis innermost. Set ``True`` to still lift the vector "
-            "scan (a ``Scan`` with a Map over the inner axis). Non-parallelizable "
-            "inner loops are lifted regardless (there is no map to keep)."
-        ),
-    )
-
     lift_residual = properties.Property(
         dtype=bool,
         default=False,
@@ -3044,7 +3015,6 @@ class LiftScans(ppl.Pass):
         lift_finite: bool = True,
         lift_scan: bool = True,
         lift_residual: bool = False,
-        lift_nested_scan: bool = False,
         only: list[LoopRegion] | None = None,
     ) -> None:
         super().__init__()
@@ -3055,7 +3025,6 @@ class LiftScans(ppl.Pass):
         self.lift_finite = lift_finite
         self.lift_scan = lift_scan
         self.lift_residual = lift_residual
-        self.lift_nested_scan = lift_nested_scan
         # When given, only these loops are candidates (the segments a split left behind).
         self._only = only
 
@@ -3082,7 +3051,7 @@ class LiftScans(ppl.Pass):
         def _lift(par_loop: LoopRegion, par_region: ControlFlowRegion, owner: SDFG):
             par_infos = _match_all(par_loop, owner)
             par_infos = [info for info in par_infos if _masked_scan_has_known_identity(info, owner)]
-            if par_infos and not self.lift_nested_scan:
+            if par_infos:
                 par_infos = [
                     info
                     for info in par_infos
@@ -3278,9 +3247,9 @@ class LiftScans(ppl.Pass):
                         continue
                     # Not a clean forward-flat slot set: drop the match.
                     infos = []
-                # Nested vector scan: keep the inner map unless lift_nested_scan, avoiding a strided Scan
+                # Nested vector scan: keep the inner map, avoiding a strided Scan
                 # apply; a non-parallel inner loop has no map to keep and is lifted.
-                if infos and not self.lift_nested_scan:
+                if infos:
                     infos = [
                         info
                         for info in infos

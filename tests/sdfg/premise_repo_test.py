@@ -17,7 +17,7 @@ def scoped_sdfg() -> tuple[dace.SDFG, ControlFlowRegion, symbolic.Premise]:
     sdfg.add_node(region, is_start_block=True)
     region.add_state("body", is_start_block=True)
     checked = symbolic.Premise(
-        symbolic.PremiseKind.BOUND, sympy.Integer(0), source=symbolic.PremiseSource.CHECKED, origin="guarded"
+        symbolic.FactKind.BOUND, sympy.Integer(0), source=symbolic.PremiseSource.CHECKED, origin="guarded"
     )
     sdfg.premise_repo.add("idx", checked, at=region)
     return sdfg, region, checked
@@ -25,7 +25,7 @@ def scoped_sdfg() -> tuple[dace.SDFG, ControlFlowRegion, symbolic.Premise]:
 
 def test_scoped_premise_is_not_global_and_survives_copy_and_json():
     sdfg, region, checked = scoped_sdfg()
-    assert sdfg.data_assumptions("idx") == ()
+    assert sdfg.premises("idx") == ()
     assert sdfg.premise_repo.get("idx", at=region) == (checked,)
     sdfg.validate()
     copied = copy.deepcopy(sdfg)
@@ -62,7 +62,7 @@ def test_a_scoped_premise_ends_at_a_store_into_a_container_it_speaks_of(written)
     tasklet = store.add_tasklet("set", {}, {"out"}, "out = 0")
     store.add_edge(tasklet, "out", store.add_write(written), None, dace.Memlet(f"{written}[0]"))
     fact = symbolic.Premise(
-        symbolic.PremiseKind.DISTINCT,
+        symbolic.FactKind.DISTINCT,
         group=symbolic.DistinctGroup.SEGMENT,
         segments="starts",
         source=symbolic.PremiseSource.CHECKED,

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Expose wavefront parallelism by skewing an outer loop with a chain of statements.
 
 The outer loop ``u`` holds a chain of statements (inner loops, one-parameter maps, row copies), each
@@ -276,7 +277,7 @@ class WavefrontSkew(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Skew every eligible nest; the count, or ``None``. After :class:`ParallelizeLoops` in a pipeline, only the
-        loops it refused on a carried dependence, or held back for a sibling chain, are candidates."""
+        loops it refused on a carried dependence are candidates."""
         with symbolic.serialization_symbol_dtypes({}, inherit=True):
             return self.skew_all(sdfg, pipeline_results.get(REFUSALS), probes_of(pipeline_results))
 
@@ -647,11 +648,9 @@ class WavefrontSkew(ppl.Pass):
 
 def skewable_refusal(refusals: dict, loop: LoopRegion) -> bool:
     """Whether :class:`ParallelizeLoops` kept ``loop`` for a reason a skew can lift: a dependence between iterations,
-    a pin, or none (held back for a sibling chain)."""
-    if loop not in refusals:
-        return False
-    refusal = refusals[loop]
-    return refusal is None or refusal.kind.carried or refusal.kind is Refusal.PINNED
+    or a pin."""
+    refusal = refusals.get(loop)
+    return refusal is not None and (refusal.kind.carried or refusal.kind is Refusal.PINNED)
 
 
 def holds_wide_loop(st: Statement, resolver: SymbolResolver) -> bool:

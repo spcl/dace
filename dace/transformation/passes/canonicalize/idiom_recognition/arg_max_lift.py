@@ -395,18 +395,11 @@ def neutral_extreme(numeric_type: type, op: dtypes.ReductionType) -> int | float
 class ArgReductionLift:
     """Arg-reduction matching and rewriting mixed into ``LiftReductions``."""
 
-    tie_break: str
     _only: list[LoopRegion] | None
 
     def _resolve_last_wins(self, op_ast: CompareOp, has_index: bool) -> bool:
-        """Whether ties keep the last occurrence (True) or the first (False), from ``tie_break`` or guard strictness."""
-        if not has_index:
-            return False
-        if self.tie_break == "first":
-            return False
-        if self.tie_break == "last":
-            return True
-        return op_ast in (ast.GtE, ast.LtE)
+        """Whether ties keep the last occurrence (True) or the first (False), from the guard's strictness."""
+        return has_index and op_ast in (ast.GtE, ast.LtE)
 
     def _contains_break(self, block: ControlFlowBlock) -> bool:
         """Whether ``block`` contains a :class:`BreakBlock` anywhere beneath it."""
