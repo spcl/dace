@@ -147,8 +147,8 @@ def to_sdfg(
         capture_loops=capture_loops,
     )
     _check_inputs(program, model)
-    program.require_exportable()
     sdfg = program.import_graph(name or _default_name(model), return_arrays=True).sdfg
+    program.require_exportable()
     _specialize_random_seed(sdfg, random_seed)
     select_implementations(sdfg)
     return sdfg

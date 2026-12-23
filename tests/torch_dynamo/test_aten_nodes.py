@@ -120,23 +120,35 @@ def test_dispatcher_preserves_functionalized_mutation():
 
 
 @pytest.mark.torch
-def test_runtime_sized_opaque_output():
-    def f(x):
-        return torch.nonzero(x + 1)
+@pytest.mark.parametrize("op", ["aten.nonzero.default", "aten.index.Tensor"])
+def test_runtime_sized_opaque_output(op):
+    def f(x, mask):
+        y = x + 1
+        if op == "aten.index.Tensor":
+            return y[mask]
+        return torch.nonzero(y)
 
     x = torch.tensor([[-1, 0], [2, -1]], dtype=torch.float32)
+    mask = torch.tensor([True, False])
     with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
-        sdfg = capture(f, x).import_graph("nonzero").sdfg
+        sdfg = capture(f, x, mask).to_sdfg("runtime_sized_output")
         sdfg.validate()
         deepcopy = dace.SDFG.from_json(sdfg.to_json())
+        deepcopy.validate()
         (node,) = _library_nodes(deepcopy, ATenOp)
-        assert node.target == "aten.nonzero.default" and len(node.produced_extents) == 1
-        with pytest.raises(NotImplementedError, match="aten.nonzero.default"):
+        assert node.target == op and len(node.produced_extents) == 1
+        if op == "aten.index.Tensor":
+            assert node.input_tree["indices"] == [{"tensor": "indices_0"}]
+        with pytest.raises(NotImplementedError, match=op):
             deepcopy.expand_library_nodes()
         backend = DaceBackend()
         compiled = torch.compile(f, backend=backend, fullgraph=True)
-        torch.testing.assert_close(compiled(x), f(x))
+        torch.testing.assert_close(compiled(x, mask), f(x, mask))
+        if op == "aten.index.Tensor":
+            mask.fill_(False)
+            torch.testing.assert_close(compiled(x, mask), f(x, mask))
         assert backend.compile_count == 1
+        assert any(op in partition for partition in backend.torch_partitions)
 
 
 @pytest.mark.torch

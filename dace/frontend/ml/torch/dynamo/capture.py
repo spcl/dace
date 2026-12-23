@@ -27,6 +27,7 @@ from torch.fx.experimental import _config as symbolic_shapes_config
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from dace.frontend.python.parser import infer_symbols_from_datadescriptor
+from dace.libraries.torch.nodes.aten import ATenNode
 from dace.sdfg import SDFG
 
 from . import distributed, shapes
@@ -129,8 +130,9 @@ class CapturedProgram:
                 self.input_descriptors[position] = source.evaluate(None, arguments, {})
 
     def to_sdfg(self, name: str = "captured") -> SDFG:
+        result = self.import_graph(name)
         self.require_exportable()
-        return self.import_graph(name).sdfg
+        return result.sdfg
 
     def bind(self, *args, **kwargs) -> list[Any]:
         """
@@ -236,9 +238,18 @@ class CapturedProgram:
 
     def require_exportable(self) -> None:
         """Rejects shape specializations that require the Python capture wrapper to enforce."""
+        # Opaque operators own the bounds of the data-dependent extents they produce.
+        produced_extents = set()
+        if self.import_result is not None:
+            produced_extents = {
+                str(symbol)
+                for node, _ in self.import_result.sdfg.all_nodes_recursive()
+                if isinstance(node, ATenNode)
+                for symbol in node.produced_extents
+            }
         restricted = [a for a in self.assumptions if a.relation != sympy.true]
         for name, (lower, upper) in self.symbol_ranges.items():
-            if upper is not None or (lower is not None and lower > 0):
+            if name not in produced_extents and (upper is not None or (lower is not None and lower > 0)):
                 restricted.append(ShapeAssumption(f"{name} in [{lower}, {upper}]", "TorchDynamo shape range"))
         if restricted:
             raise ValueError(

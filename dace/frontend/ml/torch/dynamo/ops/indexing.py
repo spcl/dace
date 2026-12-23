@@ -40,7 +40,7 @@ def lower_index(ctx: LoweringContext, node, x: TensorValue, indices):
     if not active or len(indices) > x.rank or any(not isinstance(idx, TensorValue) for _, idx in active):
         raise UnsupportedOpError(node.target, "expected integer index tensors for dimensions of the input")
     if any(idx.torch_dtype not in (torch.int32, torch.int64) for _, idx in active):
-        raise UnsupportedOpError(node.target, "boolean/mask indexing with data-dependent output sizes is unsupported")
+        return NotImplemented
     val = node.meta["val"]
     out = ctx.add_tensor_like("t_" + node.name, val)
     params = [f"__i{k}" for k in range(out.rank)]
