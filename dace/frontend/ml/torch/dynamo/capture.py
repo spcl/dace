@@ -23,6 +23,7 @@ import torch
 from torch._dynamo.exc import BackendCompilerFailed
 from torch._guards import TracingContext
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+from torch.fx.experimental import _config as symbolic_shapes_config
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from dace.frontend.python.parser import infer_symbols_from_datadescriptor
@@ -237,7 +238,7 @@ class CapturedProgram:
         """Rejects shape specializations that require the Python capture wrapper to enforce."""
         restricted = [a for a in self.assumptions if a.relation != sympy.true]
         for name, (lower, upper) in self.symbol_ranges.items():
-            if upper is not None or (lower is not None and lower > 2):
+            if upper is not None or (lower is not None and lower > 0):
                 restricted.append(ShapeAssumption(f"{name} in [{lower}, {upper}]", "TorchDynamo shape range"))
         if restricted:
             raise ValueError(
@@ -384,10 +385,14 @@ def capture(
         bound.apply_defaults()
         shapes.check_export_dimensions(bound, spec)
         shapes.mark_arguments(bound, spec, static_by_default=spec != shapes.ALL)
+
     def invoke(*call_args, **call_kwargs):
         with (
             torch.no_grad(),
             torch._dynamo.config.patch(specialize_float=specialize_float, **CAPTURE_CONFIG),
+            # Keep zero and one in the symbolic size range so branches that
+            # exclude them leave explicit guards for standalone export to see.
+            symbolic_shapes_config.patch(backed_size_oblivious=True),
             without_conv_backend_guards(),
         ):
             return compiled(*call_args, **call_kwargs)
@@ -424,6 +429,7 @@ def capture(
         raise _specialization_error(strict) from None
 
     if _retain_callable:
+
         def replay(runtime, *call_args, **call_kwargs):
             backend.runtime = runtime
             program.check_call(program.bind(*call_args, **call_kwargs))

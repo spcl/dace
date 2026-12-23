@@ -56,7 +56,7 @@ def test_capture_conv_records_no_batch_heuristic():
     program = capture(_ConvNet().eval(), torch.randn(2, 3, 8, 10), dynamic_shapes={"x": {0: "N"}})
     assert program.symbol_names and set(program.symbol_names.values()) == {"N"}
     assert not _assumptions_on(program, "N"), [str(a) for a in program.assumptions]
-    assert program.symbol_ranges["N"] == (2, None)
+    assert program.symbol_ranges["N"] == (0, None)
     # The backend selection of torch is restored after capturing
     assert getattr(torch._C._select_conv_backend, "__wrapped__", None) is None
 
@@ -73,15 +73,15 @@ def test_program_conv_net_runs_on_both_sides_of_the_threshold():
     programs = []
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        for batch in (2, _CONV_BACKEND_THRESHOLD + 4):
+        for batch in (2, 1, _CONV_BACKEND_THRESHOLD + 4):
             x = np.random.rand(batch, 3, 8, 10).astype(np.float32)
             with torch.no_grad():
                 expected = model(torch.from_numpy(x)).numpy()
             np.testing.assert_allclose(prog(x), expected, rtol=1e-4, atol=1e-5)
             programs.append(convertible.as_sdfg_convertible(model).program)
-    assert programs[0] is programs[1], "the module was captured again for the larger batch"
+    assert all(program is programs[0] for program in programs), "the module was captured again"
     assert not _assumptions_on(programs[0], "N"), [str(a) for a in programs[0].assumptions]
-    assert programs[0].symbol_ranges["N"] == (2, None)
+    assert programs[0].symbol_ranges["N"] == (0, None)
     assert not [w for w in caught if "assumes" in str(w.message)], [str(w.message) for w in caught]
 
 
@@ -98,11 +98,45 @@ def test_real_assumption_is_reported_with_origin_and_range():
         prog(x)
     message = str(error.value)
     assert "if x.shape[0] > 4" in message and "in forward" in message, message
-    assert "N in [2, 4]" in message, message
+    assert "N in [0, 4]" in message, message
     program = convertible.as_sdfg_convertible(model).program
     (assumption,) = _assumptions_on(program, "N")
     assert str(assumption.relation) == "N <= 4" and "forward" in assumption.origin
-    assert program.symbol_ranges["N"] == (2, 4)
+    assert program.symbol_ranges["N"] == (0, 4)
+
+
+@pytest.mark.torch
+def test_singleton_specialization_cannot_escape_capture(tmp_path):
+    from dace import ml
+
+    class Singleton(nn.Module):
+        def forward(self, x):
+            if x.shape[0] == 1:
+                return x + 10
+            return x - 10
+
+    model = Singleton().eval()
+    desc = dace.float32[N, 3]
+
+    @dace.program
+    def nested(x: dace.float32[N, 3]):
+        return model(x)
+
+    x = torch.ones(1, 3)
+    with pytest.raises(ValueError, match="Cannot export.*Ne\\(N, 1\\)"):
+        nested(x.numpy().copy())
+    with pytest.raises(ValueError, match="Cannot export.*Ne\\(N, 1\\)"):
+        ml.to_sdfg(model, desc)
+    with pytest.raises(ValueError, match="Cannot export.*Ne\\(N, 1\\)"):
+        capture(model, torch.ones(3, 3), dynamic_shapes={"x": {0: "N"}}).to_sdfg()
+
+    compiled = ml.compile(model, desc)
+    regular = torch.ones(3, 3)
+    torch.testing.assert_close(compiled(regular), model(regular))
+    with pytest.raises(ValueError, match="Ne\\(N, 1\\)"):
+        compiled(x)
+    with pytest.raises(ValueError, match="Cannot export.*Ne\\(N, 1\\)"):
+        compiled.save(tmp_path / "singleton.sdfg")
 
 
 @pytest.mark.torch
