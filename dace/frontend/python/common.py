@@ -4,7 +4,7 @@ import collections
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from dace import data, utils
 from dace.sdfg.sdfg import SDFG
