@@ -3,7 +3,7 @@ import ast
 import copy
 import itertools
 from collections import defaultdict
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, KeysView
 from typing import Any, TypeVar
 
 from dace import Memlet, data, dtypes, subsets, symbolic
@@ -241,6 +241,10 @@ class MemletDict(dict[Memlet, T]):
 
     def clear(self) -> None:
         self.internal_dict.clear()
+
+    def containers(self) -> KeysView[str]:
+        """Returns the names of the data containers of all memlets."""
+        return self.internal_dict.keys()
 
     def update(self, mapping: dict[Memlet, T]) -> None:
         for key, value in mapping.items():

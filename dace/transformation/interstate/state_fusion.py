@@ -6,9 +6,9 @@ from collections.abc import Container, Iterable
 import networkx as nx
 
 from dace import data as dt
-from dace import sdfg, subsets
+from dace import subsets
 from dace.config import Config
-from dace.sdfg import nodes
+from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import SDFGState
 from dace.transformation import transformation
@@ -60,8 +60,8 @@ class StateFusion(transformation.MultiStateTransformation):
     access hazards are created.
     """
 
-    first_state = transformation.PatternNode(sdfg.SDFGState)
-    second_state = transformation.PatternNode(sdfg.SDFGState)
+    first_state = transformation.PatternNode(SDFGState)
+    second_state = transformation.PatternNode(SDFGState)
 
     @staticmethod
     def annotates_memlets():
@@ -99,6 +99,37 @@ class StateFusion(transformation.MultiStateTransformation):
             result.append(CCDesc(input1, output1, input2, output2))
 
         return result
+
+    @staticmethod
+    def references_conflict(sdfg: SDFG, first_state: SDFGState, second_state: SDFGState) -> bool:
+        """
+        Whether one state may write memory that the other state accesses under another name, through a reference.
+
+        :param sdfg: The SDFG that contains the states.
+        :param first_state: The first state.
+        :param second_state: The second state.
+        :return: True if the order of the states may matter.
+        """
+        references = {
+            node.data
+            for state in (first_state, second_state)
+            for node in state.data_nodes()
+            if isinstance(node.desc(sdfg), dt.Reference)
+        }
+        if not references:
+            return False
+
+        def accesses(state: SDFGState) -> tuple[set[str], set[str]]:
+            # Setting a reference does not access the memory it points to
+            edges = [e for e in state.edges() if e.dst_conn != "set" and not e.data.is_empty()]
+            reads = {e.src.data for e in edges if isinstance(e.src, nodes.AccessNode)}
+            return reads, {e.dst.data for e in edges if isinstance(e.dst, nodes.AccessNode)}
+
+        first_reads, first_writes = accesses(first_state)
+        second_reads, second_writes = accesses(second_state)
+        return sdutil.references_may_alias(
+            sdfg.arrays, first_writes, second_reads | second_writes, references
+        ) or sdutil.references_may_alias(sdfg.arrays, first_reads, second_writes, references)
 
     @staticmethod
     def memlets_intersect(
@@ -293,6 +324,10 @@ class StateFusion(transformation.MultiStateTransformation):
                 for node in state.nodes():
                     if isinstance(node, (nodes.LibraryNode, nodes.NestedSDFG)) and node.has_side_effects(sdfg):
                         return False
+
+            # The checks below compare names, but references access the memory of other containers
+            if StateFusion.references_conflict(sdfg, first_state, second_state):
+                return False
 
             # If second state has other input edges, there might be issues
             # Exceptions are when none of the states contain dataflow, unless

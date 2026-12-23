@@ -65,6 +65,39 @@ def test_frontend_reference():
     assert np.allclose(dat[8, :], 3) and np.allclose(dat[9, :], 3)
 
 
+@pytest.mark.parametrize("auto_optimize", [False, True])
+def test_order_of_writes_through_references(auto_optimize):
+    """The array and both references use the same memory, so that the order of the writes matters."""
+    N = dace.symbol("N")
+    descriptor = dace.data.Structure(
+        members={
+            "data": dace.data.Array(dace.float32, (N,)),
+            "first": dace.data.ArrayReference(dace.float32, (N,)),
+            "second": dace.data.ArrayReference(dace.float32, (N,)),
+        },
+        name="StructureWithReferences",
+    )
+
+    @dace.program(auto_optimize=auto_optimize)
+    def write_all(structure: descriptor) -> None:
+        structure.first = structure.data[:]
+        structure.second = structure.data[:]
+        structure.data[:] = 1
+        structure.first[:] = structure.first + 1
+        structure.data[:] = structure.data * 3
+        structure.second[:] = structure.first + 1
+
+    sdfg = write_all.to_sdfg()
+    names = {"structure.data", "structure.first", "structure.second"}
+    written = [{node.data for node in state.data_nodes() if state.in_degree(node)} for state in sdfg.states()]
+    assert sum(bool(each & names) for each in written) >= 4
+
+    values = np.zeros(10, dtype=np.float32)
+    argument = descriptor.dtype._typeclass.as_ctypes()(data=values.__array_interface__["data"][0])
+    write_all.compile()(structure=argument, N=10)
+    assert np.all(values == 7)
+
+
 def test_type_annotation_reference():
     N = dace.symbol("N")
 
@@ -867,6 +900,8 @@ def test_ref2view_reconnection():
 
 if __name__ == "__main__":
     test_frontend_reference()
+    test_order_of_writes_through_references(False)
+    test_order_of_writes_through_references(True)
     test_type_annotation_reference()
     test_unset_reference()
     test_reference_branch()

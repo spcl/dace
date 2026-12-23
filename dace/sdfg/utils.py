@@ -5,7 +5,7 @@ import collections
 import copy
 import time
 import warnings
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 import networkx as nx
@@ -1157,6 +1157,30 @@ def get_all_view_edges(state: SDFGState, view: nd.AccessNode) -> list[gr.MultiCo
         previous_node = next_node
 
     return result
+
+
+def references_may_alias(
+    arrays: Mapping[str, dt.Data], first: Iterable[str], second: Iterable[str], references: set[str]
+) -> bool:
+    """
+    Whether two groups of accesses can use the same memory under different names, because one of the names is a
+    reference. A reference can point to any array.
+
+    :param arrays: The descriptor repository.
+    :param first: The names of the containers in the first group.
+    :param second: The names of the containers in the second group.
+    :param references: The names of all references among them.
+    :return: True if two different names may refer to the same memory.
+    """
+    if not references:
+        return False
+    return any(
+        a != b
+        and (a in references or b in references)
+        and not any(name in arrays and isinstance(arrays[name], dt.Scalar) for name in (a, b))
+        for a in first
+        for b in second
+    )
 
 
 def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdge[mm.Memlet]:

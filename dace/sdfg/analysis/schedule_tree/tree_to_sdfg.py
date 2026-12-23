@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -14,6 +14,7 @@ from dace import data, dtypes, subsets, symbolic, utils
 from dace.memlet import Memlet
 from dace.sdfg import memlet_utils as mmu
 from dace.sdfg import nodes, propagation
+from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis.schedule_tree import frontend_nodes
 from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -2043,6 +2044,12 @@ def _unordered_access(
     return memlet in accesses and any(id(a) not in ordered_before for a in accesses[memlet])
 
 
+def _references(memlets: Sequence[Memlet], containers: Mapping[str, data.Data]) -> set[str]:
+    """Returns the names of the references among the containers of the given memlets."""
+    names = {memlet.data for memlet in memlets}
+    return {name for name in names if name in containers and isinstance(containers[name], data.Reference)}
+
+
 def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, views: dict[str, Memlet] | None = None):
     """
     Helper function that inserts boundaries after unmet memory dependencies.
@@ -2058,6 +2065,8 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
     parents: dict[int, set[int]] = defaultdict(set)
     boundaries_to_insert: list[int] = []
     views = dict(views) if views is not None else {}
+    containers = scope.get_root().containers
+    references: set[str] = set()  # References that the current state accesses
 
     for i, n in enumerate(scope.children):
         # Views do not move data, but define an alias for subsequent nodes
@@ -2069,6 +2078,7 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
             reads.clear()
             writes.clear()
             parents.clear()
+            references.clear()
             if isinstance(n, tn.ControlFlowScope):  # Insert memory boundaries recursively
                 _insert_memory_dependency_state_boundaries(n, views)
             continue
@@ -2080,7 +2090,6 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
 
             # Views defined inside the scope may depend on its parameters, assume the entire source is accessed
             scope_views = dict(views)
-            containers = scope.get_root().containers
             for child in n.preorder_traversal():
                 if type(child) is tn.ViewNode and child.source in containers:
                     scope_views[child.target] = Memlet.from_array(child.source, containers[child.source])
@@ -2105,6 +2114,16 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
             hazard = any(
                 _unordered_access(writes, o, node_parents) or _unordered_access(reads, o, node_parents) for o in outputs
             )
+            # References access the memory of containers with other names
+            references |= _references(inputs + outputs, containers)
+            if references and not isinstance(n, tn.RefSetNode):
+                input_names, output_names = {m.data for m in inputs}, {m.data for m in outputs}
+                hazard = (
+                    hazard
+                    or sdutil.references_may_alias(containers, output_names, reads.containers(), references)
+                    or sdutil.references_may_alias(containers, output_names, writes.containers(), references)
+                    or sdutil.references_may_alias(containers, input_names, writes.containers(), references)
+                )
 
         if hazard:
             # Insert a state boundary before this node, which then starts a new state
@@ -2113,6 +2132,7 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
             writes.clear()
             parents.clear()
             node_parents.clear()
+            references = _references(inputs + outputs, containers)
 
         # Register the accesses of this node, also when it starts a new state: later nodes in that state must be
         # ordered with respect to them
