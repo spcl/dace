@@ -724,8 +724,8 @@ def test_no_conflict_guard_survives_full_canonicalize(kernel):
 
     assert _count_guard_nodes(sdfg) == 1, "the conflict check must survive full canonicalize"
     (dispatch,) = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
-    (condition, parallel), (otherwise, fallback) = dispatch.branches
-    assert "conflicts" in condition.as_string and otherwise is None, condition.as_string
+    (condition, fallback), (otherwise, parallel) = dispatch.branches
+    assert "scatter_guard_count_ip > 0" in condition.as_string and otherwise is None, condition.as_string
     arms = [
         [n for st in arm.all_states() for n in st.nodes() if isinstance(n, nodes.MapEntry)]
         for arm in (parallel, fallback)

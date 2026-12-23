@@ -350,7 +350,8 @@ def privatize_interior_transients(owner: SDFG, state: SDFGState, entry: nodes.Ma
     declared once outside both: harmless while each map runs on one thread, a data race once one is shared out
     (``cloudsc_monolith``'s peeled level, ``__map_fusion_zmfdn_0``). A copy that every use in the scope writes
     before reading carries no value in from the other scope, and one that every other use writes too carries none
-    out, so renaming it there is exact.
+    out, so renaming it there is exact. An inout connector of a nested SDFG binds one container: a use in the scope
+    that is one side of it, where the other side enters or leaves the scope, keeps its name.
     """
     interior = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
     names: dict[str, list[nodes.AccessNode]] = {}
@@ -383,6 +384,15 @@ def privatize_interior_transients(owner: SDFG, state: SDFGState, entry: nodes.Ma
             isinstance(end, nodes.AccessNode) and end.data == name and id(end) not in inside
             for e in path_edges
             for end in (e.src, e.dst)
+        ):
+            return False
+        renamed = {id(e) for e in path_edges}
+        if any(
+            id(bound) not in renamed
+            for e in path_edges
+            for end, conn in ((e.src, e.src_conn), (e.dst, e.dst_conn))
+            if isinstance(end, nodes.NestedSDFG)
+            for bound in state.edges_by_connector(end, conn)
         ):
             return False
         shared.append((name, local, path_edges))

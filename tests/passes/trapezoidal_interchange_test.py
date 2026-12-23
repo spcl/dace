@@ -8,6 +8,9 @@ and ``MinimizeAccessStrides`` refused any nest whose strides are not concrete nu
 symbolic shapes is all of them. TSVC ``s1232`` therefore kept a stride-``LEN_2D`` innermost loop.
 """
 
+import os
+import tempfile
+
 import numpy as np
 import pytest
 
@@ -101,6 +104,31 @@ def test_a_plain_swap_still_refuses_a_trapezoid():
     )
 
 
+# Reproducer: the requirement ``V >= 1`` of the new bounds was an attribute of the SDFG object, gone after a save
+def test_the_slope_a_saved_interchange_requires_is_checked_on_every_call():
+    @dace.program
+    def trapez_saved_slope(aa: dace.float64[N, N], bb: dace.float64[N, N]):
+        for j in dace.map[0:N]:
+            for i in dace.map[V * j : N]:
+                aa[i, j] = bb[i, j] + 1.0
+
+    sdfg = trapez_saved_slope.to_sdfg(simplify=True)
+    outer, inner = nest(sdfg)
+    MapInterchange.apply_to(sdfg, options={"transform_bounds": True}, outer_map_entry=outer, inner_map_entry=inner)
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "interchanged.sdfg")
+        sdfg.save(path)
+        loaded = dace.SDFG.from_file(path)
+    loaded.validate()
+    n = 9
+    bb, aa = np.random.default_rng(0).random((n, n)), np.zeros((n, n))
+    compiled = loaded.compile()
+    compiled(aa=aa, bb=bb, N=n, V=1)
+    assert np.array_equal(aa, np.tril(bb + 1.0))
+    with pytest.raises(ValueError, match="1 <= V .*does not hold for V=0"):
+        compiled(aa=aa, bb=bb, N=n, V=0)
+
+
 def test_a_slope_positive_by_the_sdfg_facts_records_no_runtime_assumption():
     @dace.program
     def trapez_positive_slope_by_facts(aa: dace.float64[N, N], bb: dace.float64[N, N]):
@@ -152,6 +180,7 @@ if __name__ == "__main__":
     test_the_contiguous_parameter_ends_up_innermost()
     test_the_iteration_set_is_preserved(33, 4)
     test_a_plain_swap_still_refuses_a_trapezoid()
+    test_the_slope_a_saved_interchange_requires_is_checked_on_every_call()
     test_a_slope_positive_by_the_sdfg_facts_records_no_runtime_assumption()
     test_a_slope_negative_by_the_sdfg_facts_is_refused()
     test_stride_comparison_uses_the_shape_contract()

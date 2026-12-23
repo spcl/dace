@@ -4,6 +4,7 @@
 tile node. Every program runs in every dialect; the text each test asserts is the dialect's spelling of the node."""
 
 import contextlib
+import re
 from collections.abc import Iterator
 from unittest import mock
 
@@ -662,7 +663,8 @@ def test_a_kernel_inside_a_host_loop_reads_the_loop_iterator(dialect: str):
 
     assert np.array_equal(a.get(), np.repeat(np.arange(5.0)[:, None], 600, axis=1))
     signature = next(line for line in kernel_source(compiled).splitlines() if line.startswith("def kernel_"))
-    assert "_loop_it_0" in signature
+    assert re.search(r"\br\b", signature)
+    assert "_loop_it_" not in signature
 
 
 @dace.program

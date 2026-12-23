@@ -180,7 +180,12 @@ NON_CONFLICTING_WCR = [
     ("sub", "lambda p, q: p - q", "out[i] = (out[i] - (y));", lambda o, x: o - x),
     ("div", "lambda p, q: p / q", "out[i] = (out[i] / (y));", lambda o, x: o / x),
     ("exchange", "lambda p, q: q", "out[i] = (y);", lambda o, x: x),
-    ("xor", "lambda p, q: p != q", "out[i] = (out[i] != (y));", lambda o, x: (o != x).astype(np.float64)),
+    (
+        "xor",
+        "lambda p, q: p != q",
+        "out[i] = (!out[i] != !(y));",
+        lambda o, x: np.logical_xor(o, x).astype(np.float64),
+    ),
     ("custom", "lambda p, q: p * q + 1.0", "out[i] = ((out[i] * (y)) + 1.0);", lambda o, x: o * x + 1.0),
 ]
 
@@ -209,8 +214,9 @@ def test_non_conflicting_wcr_renders_without_the_reduction_runtime(label, resolu
 
     rng = np.random.default_rng(0)
     if label == "xor":  # a truth value, or the oracle is the constant 1.0 and asserts nothing
-        a, out = rng.integers(0, 2, 32).astype(np.float64), rng.integers(0, 2, 32).astype(np.float64)
-        assert (a == out).any() and (a != out).any(), "both xor outcomes have to occur in the inputs"
+        a, out = rng.integers(0, 2, 32).astype(np.float64), rng.integers(0, 3, 32).astype(np.float64)
+        assert {*np.logical_xor(out, a)} == {True, False}, "both xor outcomes have to occur in the inputs"
+        assert ((out == 2) & (a == 1)).any(), "a target of 2 is true, so a true term makes it false"
     else:
         a, out = rng.random(32) + 0.5, rng.random(32) + 0.5  # away from zero, so the division is conditioned
     expected = oracle(out.copy(), a)

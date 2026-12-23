@@ -140,6 +140,10 @@ The name decides where a premise goes, and whether it is checked:
   two iterations of a loop over an array falsely declared ``INJECTIVE`` race. ``dace.premises.check(premises, inputs)``
   tests the inputs of one call, for use in a test.
 
+A premise of an array speaks of the values the array has when the program is called, and one a check established of
+those it has when the checked branch starts. It ends at the first store into that array, or into another container the
+premise names (the ``row_ptr`` of a ``SEGMENT_INJECTIVE``): no proof after the store uses it.
+
 :class:`~dace.transformation.passes.analysis.infer_premises.InferPremises` adds the facts the program itself implies,
 and a loop versioned on a runtime check assumes what the check found inside its parallel branch only. Each stored fact
 names its source (:class:`~dace.symbolic_facts.PremiseSource`): the caller, a dtype, the program, or a check.

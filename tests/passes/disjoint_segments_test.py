@@ -185,23 +185,23 @@ def test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once():
     nested = nest.to_sdfg(simplify=True)
     outer = next(r for r in nested.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable == "i")
     fact = symbolic.disjoint_segments(0, 9, 1)
-    specialize_loop_under_condition(outer, "1 == 1", lambda *unused: None, nested, premise=("A", fact))
+    specialize_loop_under_condition(outer, "1 == 1", lambda *unused: None, nested, premise=("B", fact))
     (only,) = conditionals(nested)
     fast_arm = only.branches[0][1]
     for block in fast_arm.all_control_flow_blocks():
-        seen = SymbolResolver().data_facts_at(block, "A")
+        seen = SymbolResolver().data_facts_at(block, "B")
         assert any(f.kind is symbolic.FactKind.ORDER for f in seen)
         assert all(f.source is symbolic.PremiseSource.CHECKED for f in seen if f.kind is symbolic.FactKind.ORDER)
     slow_arm = only.branches[1][1]
     for block in slow_arm.all_control_flow_blocks():
-        assert not SymbolResolver().data_facts_at(block, "A")
+        assert not SymbolResolver().data_facts_at(block, "B")
     # No second test was needed: the single conditional above is the only one.
     assert len(conditionals(nested)) == 1
     loaded_nested = dace.SDFG.from_json(nested.to_json())
     (loaded_only,) = conditionals(loaded_nested)
     loaded_fast_arm = loaded_only.branches[0][1]
     for block in loaded_fast_arm.all_control_flow_blocks():
-        seen = SymbolResolver().data_facts_at(block, "A")
+        seen = SymbolResolver().data_facts_at(block, "B")
         assert any(f.kind is symbolic.FactKind.ORDER and f.source is symbolic.PremiseSource.CHECKED for f in seen)
 
 
