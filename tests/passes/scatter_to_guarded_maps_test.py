@@ -714,31 +714,37 @@ def test_assume_no_conflicts_skips_guard_and_lifts_unconditionally():
 
 @pytest.mark.parametrize("kernel", [tsvc_s4113, tsvc_s491, tsvc_vas])
 def test_no_conflict_guard_survives_full_canonicalize(kernel):
-    """The runtime no-conflict guard (``ScatterConflictCheck`` + ``std::abort``) must survive
-    the WHOLE canonicalize pipeline -- including the terminal SimplifyPass. The
-    trap tasklet has no data output, so unless it is marked side-effecting,
-    DeadDataflowElimination prunes it and the check/count chain feeding it looks
-    dead too, silently dropping the guard and leaving the scatter Map unguarded.
-    """
-    from dace.transformation.passes.canonicalize.pipeline import canonicalize
-
+    """The conflict check must survive the WHOLE canonicalize pipeline and still choose between the parallel map and the
+    loop in order. The abort this test used to look for was the ``N < 0`` guard state of the symbol premises, never
+    the scatter's: a repeated index takes the loop."""
     sdfg = kernel.to_sdfg(simplify=True)
     # The kernel's sizes, as a caller such as the benchmark declares them
     canonicalize(nonnegative(sdfg, known_nonnegative(sdfg)), validate=True)
     sdfg.validate()
 
-    has_check = _count_guard_nodes(sdfg) >= 1
-    has_trap = any(
-        isinstance(n, nodes.Tasklet) and "abort()" in n.code.as_string for st in sdfg.states() for n in st.nodes()
-    )
-    maps = sum(
-        1 for st in sdfg.states() for n in st.nodes() if isinstance(n, nodes.MapEntry) and st.entry_node(n) is None
-    )
-    assert maps >= 1, "the scatter must parallelize into a Map"
-    assert has_check and has_trap, (
-        "the no-conflict guard (ScatterConflictCheck + trap) must survive full "
-        f"canonicalize; got check={has_check} trap={has_trap}"
-    )
+    assert _count_guard_nodes(sdfg) == 1, "the conflict check must survive full canonicalize"
+    (dispatch,) = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
+    (condition, parallel), (otherwise, fallback) = dispatch.branches
+    assert "conflicts" in condition.as_string and otherwise is None, condition.as_string
+    arms = [
+        [n for st in arm.all_states() for n in st.nodes() if isinstance(n, nodes.MapEntry)]
+        for arm in (parallel, fallback)
+    ]
+    assert arms[0] and not arms[1], "the scatter is a map only where the check found no conflict"
+
+    n = 64
+    rng = np.random.default_rng(0)
+    inputs = {name: rng.random(n) for name in ("b", "c", "d") if name in sdfg.arrays}
+    b, c, d = (inputs.get(name, np.zeros(n)) for name in ("b", "c", "d"))
+    for ip in (_make_permutation(n, seed=3), rng.integers(0, 8, n).astype(np.int32)):
+        a, expected = np.zeros(n), np.zeros(n)
+        for i in range(n):
+            if kernel is tsvc_s4113:
+                expected[ip[i]] = b[ip[i]] + c[i]
+            else:
+                expected[ip[i]] = b[i] + (c[i] * d[i] if kernel is tsvc_s491 else 0.0)
+        sdfg(a=a, ip=ip, N=n, **inputs)
+        assert np.array_equal(a, expected)
 
 
 NB = dace.symbol("NB")
