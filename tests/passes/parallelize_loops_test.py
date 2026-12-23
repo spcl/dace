@@ -13,6 +13,7 @@ that let the pass reuse analysis across probes:
 """
 
 import copy
+import warnings
 from collections import Counter
 from typing import Any
 from unittest import mock
@@ -21,11 +22,14 @@ import numpy as np
 import pytest
 
 import dace
+from dace.libraries.blas import MatMul
+from dace.libraries.standard.nodes import FillLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.facts_analysis import FactsAnalysis
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver
+from dace.sdfg.utils import prune_stale_symbol_mappings
 from dace.transformation.interstate.loop_to_map import (
     LiftContext,
     LoopLift,
@@ -380,8 +384,6 @@ def test_a_mapping_the_callee_stopped_needing_is_pruned():
     ['__map_fusion___tmp0', '__map_fusion___tmp1']``, one lift making the entry stale and a later
     one tripping over it.
     """
-    from dace.sdfg.utils import prune_stale_symbol_mappings
-
     inner = dace.SDFG("callee_binds_it")
     inner.add_array("a", (4,), dace.float64)
     inner.add_symbol("k", dace.int64)
@@ -407,6 +409,92 @@ def test_a_mapping_the_callee_stopped_needing_is_pruned():
     assert "k" not in node.symbol_mapping
     assert "k" not in {str(s) for s in sdfg.free_symbols}, "pruning did not release the caller"
     sdfg.validate()
+
+
+def test_an_extent_only_a_library_node_needs_stays_mapped():
+    """A GEMM's summed extent stands in no code until the node is expanded. Pruned before that, it became a program
+    argument (qe_cegterg asked for ``K``)."""
+    fill = dace.SDFG("fill_rows")
+    for name in ("K", "C"):
+        fill.add_symbol(name, dace.int64)
+    fill.add_array("a", ["C", "C"], dace.float64)
+    fill.add_view("rows", ["K", "C"], dace.float64, strides=[dace.symbol("C"), 1])
+    state = fill.add_state()
+    three = FillLibraryNode("three", value=3.0)
+    rows = state.add_access("rows")
+    state.add_edge(three, FillLibraryNode.OUTPUT_CONNECTOR_NAME, rows, None, dace.Memlet("rows[0:K, 0:C]"))
+    state.add_edge(rows, "views", state.add_write("a"), None, dace.Memlet("a[0:C, 0:C]"))
+
+    middle = dace.SDFG("middle")
+    for name in ("rows_filled", "C"):
+        middle.add_symbol(name, dace.int64)
+    middle.add_array("a", ["C", "C"], dace.float64)
+    state = middle.add_state()
+    inner = state.add_nested_sdfg(fill, {}, {"a"}, {"K": "rows_filled", "C": "C"})
+    state.add_edge(inner, "a", state.add_write("a"), None, dace.Memlet("a[0:C, 0:C]"))
+
+    sdfg = dace.SDFG("caller_of_a_library_node")
+    for name in ("R", "C"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("a", ["C", "C"], dace.float64)
+    state = sdfg.add_state()
+    outer = state.add_nested_sdfg(middle, {}, {"a"}, {"rows_filled": "R - 1", "C": "C"})
+    state.add_edge(outer, "a", state.add_write("a"), None, dace.Memlet("a[0:C, 0:C]"))
+
+    assert "K" not in fill.used_symbols(all_symbols=False), "fixture broken: something but the library node uses K"
+    assert prune_stale_symbol_mappings(sdfg) == 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sdfg.validate()
+    a = np.zeros((5, 5))
+    sdfg(a=a, R=4, C=5)
+    assert np.array_equal(a, np.repeat([[3.0], [3.0], [3.0], [0.0], [0.0]], 5, axis=1))
+
+
+def test_a_symbol_only_the_shape_of_a_view_names_stays_mapped():
+    """Reproducer (never remove): the batch size of a product on views was pruned as unused, so the expanded product
+    ran with an unbound size (cp2k_density_matrix_trs4 crashed)."""
+    inner = dace.SDFG("product_on_views")
+    batch, size, total = (dace.symbol(name, dace.int64) for name in ("BATCH", "M", "TOTAL"))
+    for symbol in (batch, size, total):
+        inner.add_symbol(symbol.name, dace.int64)
+    state = inner.add_state()
+    product = MatMul("product")
+    state.add_node(product)
+    for name in ("a", "b", "c"):
+        inner.add_array(name, [total], dace.float64)
+        inner.add_view(f"{name}_view", [batch, size, size], dace.float64)
+        view, whole = state.add_access(f"{name}_view"), dace.Memlet(f"{name}_view[0:BATCH, 0:M, 0:M]")
+        if name == "c":
+            state.add_edge(product, "_c", view, None, whole)
+            state.add_edge(view, "views", state.add_write(name), None, dace.Memlet(f"{name}[0:TOTAL]"))
+        else:
+            state.add_edge(state.add_read(name), None, view, "views", dace.Memlet(f"{name}[0:TOTAL]"))
+            state.add_edge(view, None, product, f"_{name}", whole)
+    sdfg = dace.SDFG("caller_of_product")
+    for name in ("B", "M"):
+        sdfg.add_symbol(name, dace.int64)
+    state = sdfg.add_state()
+    mapping = {"BATCH": "B", "M": "M", "TOTAL": "B * M * M"}
+    node = state.add_nested_sdfg(inner, {"a", "b"}, {"c"}, mapping)
+    for name in ("a", "b", "c"):
+        sdfg.add_array(name, ["B * M * M"], dace.float64)
+        whole = dace.Memlet(f"{name}[0:B * M * M]")
+        if name == "c":
+            state.add_edge(node, name, state.add_write(name), None, whole)
+        else:
+            state.add_edge(state.add_read(name), None, node, name, whole)
+
+    assert prune_stale_symbol_mappings(sdfg) == 0
+    assert node.symbol_mapping.keys() == mapping.keys()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sdfg.validate()
+
+    rng = np.random.default_rng(3)
+    a, b, c = rng.random(36), rng.random(36), np.zeros(36)
+    sdfg(a=a, b=b, c=c, B=4, M=3)
+    assert np.allclose(c.reshape(4, 3, 3), a.reshape(4, 3, 3) @ b.reshape(4, 3, 3))
 
 
 @dace.program
@@ -1797,3 +1885,5 @@ if __name__ == "__main__":
     test_a_bitonic_stage_lifts_under_its_while_condition()
     test_updates_reduced_inside_a_lifted_row_keep_every_row()
     test_forgetting_a_nest_drops_the_body_facts_of_the_loop_around_it()
+    test_an_extent_only_a_library_node_needs_stays_mapped()
+    test_a_symbol_only_the_shape_of_a_view_names_stays_mapped()

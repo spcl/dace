@@ -359,6 +359,51 @@ def test_fill_kept_under_an_indirect_write():
     assert_all_live(zeroed_then_written(index="__k"), "tmp")
 
 
+def one_element_stored_per_row() -> dace.SDFG:
+    """``x = zeros(8, 4); x[i, idx[i]] = v[i]; out = x``; the store's subset is the row, its volume one element."""
+    sdfg = dace.SDFG("one_element_stored_per_row")
+    sdfg.add_array("idx", [8], dace.int64)
+    sdfg.add_array("v", [8], dace.float64)
+    sdfg.add_array("out", [8, 4], dace.float64)
+    sdfg.add_transient("x", [8, 4], dace.float64)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    fill.add_mapped_tasklet(
+        "zero", {"r": "0:8", "c": "0:4"}, {}, "o = 0.0", {"o": dace.Memlet("x[r, c]")}, external_edges=True
+    )
+    store = sdfg.add_state_after(fill, "store")
+    entry, exit_node = store.add_map("rows", {"i": "0:8"})
+    writer = store.add_tasklet("put", {"k", "a"}, {"row_out"}, "row_out[k] = a")
+    store.add_memlet_path(store.add_read("idx"), entry, writer, dst_conn="k", memlet=dace.Memlet("idx[i]"))
+    store.add_memlet_path(store.add_read("v"), entry, writer, dst_conn="a", memlet=dace.Memlet("v[i]"))
+    row = dace.Memlet("x[i, 0:4]", volume=1)
+    store.add_memlet_path(writer, exit_node, store.add_write("x"), src_conn="row_out", memlet=row)
+    read = sdfg.add_state_after(store, "read")
+    read.add_nedge(read.add_read("x"), read.add_write("out"), dace.Memlet("x[0:8, 0:4]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_fill_stays_when_each_row_gets_one_element():
+    sdfg = one_element_stored_per_row()
+    EliminateDeadStores().apply_pass(sdfg, {})
+    idx, v, out = np.arange(8) % 4, np.arange(8) + 1.0, np.full((8, 4), 7.0)
+    expected = np.zeros((8, 4))
+    expected[np.arange(8), idx] = v
+    sdfg(idx=idx, v=v, out=out)
+    assert np.array_equal(out, expected), out
+
+
+def test_a_nest_that_stores_one_element_of_its_output_does_not_cover_it():
+    for volume, covers in ((1, False), (4, True)):
+        body = dace.SDFG("row")
+        body.add_array("row", [4], dace.float64)
+        inner = body.add_state()
+        put = inner.add_tasklet("put", {}, {"row_out"}, "row_out[2] = 1.0")
+        inner.add_edge(put, "row_out", inner.add_write("row"), None, dace.Memlet("row[0:4]", volume=volume))
+        nest = dace.SDFG("outer").add_state().add_nested_sdfg(body, {}, {"row"})
+        assert dead_stores.nested_store_covers(nest) is covers, volume
+
+
 def test_fill_kept_when_the_map_reads_it():
     # The map reads the fill through a WCR-free read: the fill is observed.
     assert_all_live(zeroed_then_written(read_back=True), "tmp")
@@ -733,6 +778,8 @@ if __name__ == "__main__":
     test_overwritten_fill_is_dead()
     test_fill_kept_when_the_map_misses_elements()
     test_fill_kept_under_an_indirect_write()
+    test_a_fill_stays_when_each_row_gets_one_element()
+    test_a_nest_that_stores_one_element_of_its_output_does_not_cover_it()
     test_fill_kept_when_the_map_reads_it()
     test_dump_row_fill_is_dead_and_store_is_guarded()
     test_dump_row_read_keeps_every_write()
