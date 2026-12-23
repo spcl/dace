@@ -234,16 +234,16 @@ class LowerMaps(PatternApplyOnceEverywhere):
         lower = MapToForLoop()
         lower.keep_external_proofs = True
         super().__init__([lower], state_local=True)
-        self.lower = lower
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, list[Any]] | None:
         # Nothing but the lowering changes the SDFG during the sweep, so it may keep the names it collected
-        self.lower.keep_names = True
+        [lower] = self.transformations
+        lower.keep_names = True
         try:
             return super().apply_pass(sdfg, pipeline_results)
         finally:
-            self.lower.keep_names = False
-            self.lower.names = None
+            lower.keep_names = False
+            lower.names = None
 
 
 @properties.make_properties
