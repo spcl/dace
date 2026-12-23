@@ -5,7 +5,8 @@
 * :class:`LiftScatterToScatterReduce` replaces each GPU kernel with a scatter reduction by the node, and
   :class:`LiftCPUScatterToScatterReduce` each top-level parallel CPU map.
 * :class:`SpecializeScatterReduce` picks the implementation of each node: on the CPU a copy per thread where its
-  elements are no more than the thread's updates, a whole one where that is known ahead of the map; on the GPU by
+  elements are no more than the thread's updates, a whole one where that is known ahead of the map, and the map in
+  order on one thread; on the GPU by
   the size of its targets, a copy per warp in shared memory when the copies of all warps of a block fit
   ``SHARED_PRIVATE_ELEMENTS``, else a copy of the
   targets in shared memory when they hold at most ``SHARED_PRIVATE_ELEMENTS`` elements, in global memory when at most
@@ -49,6 +50,7 @@ SHARED = "block_private_shared"
 GLOBAL = "block_private_global"
 THREAD_PRIVATE = "thread_private"
 RANGE_PRIVATE = "range_private"
+ONE_THREAD = "one_thread"
 WARP = "warp_private"
 
 
@@ -321,35 +323,39 @@ class SpecializeScatterReduce(ppl.Pass):
         self.version(node, state, sizes, global_possible, shared_possible)
 
     def specialize_cpu(self, node: ScatterReduce, state: SDFGState) -> None:
-        """A copy of the whole target per thread where it is small and holds no more elements than the thread updates,
-        else each thread decides over the rows it writes; the atomics where the map allows no pre-pass for that."""
+        """A copy of the whole target per thread where it is small and holds no more elements than the thread updates;
+        else one thread folds in order, and a team decides per thread over the rows it writes, or takes the atomics
+        where the map allows no pre-pass for that."""
         body = node.body
         scatter, entry = find_parallel_map(body)
         descs = {target: body.arrays[target] for target in node.targets}
         supported = range_private_scatter.range_unsupported(body, list(descs)) is None
         last = RANGE_PRIVATE if supported else ATOMICS
-        if any(scatter_privatization.accumulator_scales_with_map(desc, entry) for desc in descs.values()):
-            node.implementation = last
-            return
-        sizes = [desc.total_size * desc.dtype.bytes for desc in descs.values()]
-        versions = by_capacity(sizes, [(THREAD_PRIVATE, scatter_privatization.THREAD_PRIVATE_BYTES)])
-        updates = {target: known_updates(scatter, entry, target) for target in descs}
-        if not versions or (supported and None in updates.values()):
-            node.implementation = last
-            return
-        [(implementation, small)] = versions
-        checks = [
-            f"({symbolic.symstr(desc.total_size)}) * {symbolic.NUM_THREADS_SYMBOL} <= {symbolic.symstr(updates[target])}"
-            for target, desc in descs.items()
-            if updates[target] is not None
-        ]
-        if checks:
+        # A team the map fixes has as many threads; else the thread count is known at run time
+        threads = entry.map.omp_num_threads or symbolic.NUM_THREADS_SYMBOL
+        versions = [] if entry.map.omp_num_threads else [(ONE_THREAD, f"{threads} == 1")]
+        if not any(scatter_privatization.accumulator_scales_with_map(desc, entry) for desc in descs.values()):
+            sizes = [desc.total_size * desc.dtype.bytes for desc in descs.values()]
+            updates = {target: known_updates(scatter, entry, target) for target in descs}
+            whole = by_capacity(sizes, [(THREAD_PRIVATE, scatter_privatization.THREAD_PRIVATE_BYTES)])
+            if whole and not (supported and None in updates.values()):
+                [(implementation, small)] = whole
+                trips = entry.map.range.num_elements()
+                # A target every iteration updates whole needs no check
+                checks = [
+                    f"({symbolic.symstr(desc.total_size)}) * {threads} <= {symbolic.symstr(updates[target])}"
+                    for target, desc in descs.items()
+                    if updates[target] is not None
+                    and not symbolic.simplify(updates[target] - desc.total_size * trips).is_nonnegative
+                ]
+                condition = " and ".join(filter(None, [small, *checks]))
+                if not condition:
+                    node.implementation = implementation
+                    return
+                versions.append((implementation, condition))
+        if versions:
             declare_thread_count(state.sdfg)
-        condition = " and ".join(filter(None, [small, *checks]))
-        if not condition:
-            node.implementation = implementation
-            return
-        self.branch(node, state, [(implementation, condition)], last)
+        self.branch(node, state, versions, last)
 
     def by_size(self, shape: lowering.KernelShape, size: int, global_possible: bool, shared_possible: bool) -> str:
         # The warps of a block contend less than its threads: a copy per warp where they all fit shared memory

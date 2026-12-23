@@ -3,6 +3,7 @@
 """At run time, each thread of a range-private CPU scatter takes its copy of the rows only if they are no more than its
 iterations, and adds straight into the target with atomics otherwise."""
 
+import re
 from unittest import mock
 
 import numpy as np
@@ -14,6 +15,7 @@ from dace.libraries.tileops.nodes.tile_scatter import TileScatter
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.analysis import scatter_privatization
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.cpu_specialization import range_private_scatter
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
 from dace.transformation.passes.vectorization.config import VectorizeConfig
@@ -22,6 +24,7 @@ from dace.transformation.passes.vectorization.vectorize_multi_dim import Vectori
 
 N = dace.symbol("N")
 M = dace.symbol("M")
+K = dace.symbol("K")
 
 #: Where adding one rounds away, so atomics leave a bin unchanged, and a copy that sums first does not.
 ABSORBING = 2.0**53
@@ -66,6 +69,13 @@ def rows_of_updates(ip: dace.int64[N, 64], src: dace.float64[N, 64], bins: dace.
         scale = src[i, 0]
         for j in range(64):
             bins[ip[i, j]] += src[i, j] * scale
+
+
+@dace.program
+def csr_transpose_sum(ptr: dace.int64[N + 1], ip: dace.int64[K], src: dace.float64[K], bins: dace.float64[M]):
+    for i in dace.map[0:N]:
+        for j in range(ptr[i], ptr[i + 1]):
+            bins[ip[j]] += src[j]
 
 
 def compiled(program, name: str, vectorized: bool = False):
@@ -252,3 +262,34 @@ def test_the_updates_of_an_inner_loop_count():
     bins = np.full(4, ABSORBING)
     sdfg(ip=ip, src=np.ones((4, 64)), bins=bins, N=4, M=4)
     assert np.all(bins > ABSORBING), bins - ABSORBING
+
+
+@pytest.mark.parametrize("supported", [True, False], ids=["each_thread_chooses", "atomics"])
+def test_threads_that_meet_on_an_element_lose_no_update(supported: bool):
+    """The version for one thread folds without atomics; a team must not run its function."""
+    unsupported = None if supported else "refused by the test"
+    with mock.patch.object(range_private_scatter, "range_unsupported", autospec=True, return_value=unsupported):
+        sdfg = lowered(indirect_sum_map, f"range_private_contended_{int(supported)}")
+    length, size = 1 << 18, 1 << 19
+    ip = np.where(np.arange(length) % 2 == 0, 0, size - 1).astype(np.int64)
+    bins = np.zeros(size)
+    for _ in range(5):
+        sdfg(ip=ip, src=np.ones(length), bins=bins, N=length, M=size)
+    assert (bins[0], bins[-1], bins.sum()) == (5 * length / 2, 5 * length / 2, 5 * length)
+
+
+def test_a_fold_nested_deeper_adds_to_the_copy_without_atomics():
+    """bicg_solvers' transposed CSR product: the fold sits in a loop body inside the map body."""
+    sdfg = compiled(csr_transpose_sum, "range_private_csr")
+    code = "".join(obj.clean_code for obj in sdfg.generate_code())
+    assert "bins_range_private" in code, code
+    folds = [line for line in code.splitlines() if re.search(r"reduce_atomic\(.*- \(?\w*first_row", line)]
+    assert not folds, folds
+    rng = np.random.default_rng(5)
+    ptr = np.arange(0, 8 * 513, 8).astype(np.int64)
+    ip = rng.integers(0, 16, 4096).astype(np.int64)
+    src = rng.integers(1, 100, 4096).astype(np.float64)
+    bins, expected = np.zeros(16), np.zeros(16)
+    np.add.at(expected, ip, src)
+    sdfg(ptr=ptr, ip=ip, src=src, bins=bins, N=512, K=4096, M=16)
+    np.testing.assert_array_equal(bins, expected)

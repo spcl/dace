@@ -798,10 +798,10 @@ def stripe_inside_reduced_axes(
 
 
 def version_map(
-    state: SDFGState, entry: nodes.MapEntry, condition: str, first: str, second: str
+    state: SDFGState, entry: nodes.MapEntry, condition: str, label: str, first: str, second: str
 ) -> tuple[ControlFlowRegion, ControlFlowRegion]:
     """Move the map ``entry`` into a nested SDFG whose one state becomes two copies of it, the first run where
-    ``condition``, over the thread count, holds.
+    ``condition``, over the thread count, holds; ``label`` ends the name of the conditional.
 
     :returns: the regions of the two copies, labeled ``first`` and ``second``.
     """
@@ -814,7 +814,7 @@ def version_map(
     body = inner.start_block
     conditional, first_region, second_region = version_block(
         body,
-        f"{entry.map.label}_{first}_or_{second}",
+        f"{entry.map.label}_{label}",
         (condition, copy.deepcopy(body), first),
         (None, copy.deepcopy(body), second),
     )
@@ -953,7 +953,7 @@ class DecideCpuParallelAxes(ppl.Pass):
         shares = [f"int_ceil({symbolic.symstr(sizes[axis])}, {symbolic.symstr(tile)})"]
         shares += [f"({symbolic.symstr(sizes[p])})" for p in entry.map.params if p in indexing and p != axis]
         condition = f"{' * '.join(shares)} >= {symbolic.NUM_THREADS_SYMBOL}"
-        striped, shared = version_map(state, entry, condition, "stripes", "per_thread_copies")
+        striped, shared = version_map(state, entry, condition, "stripes_or_copies", "stripes", "per_thread_copies")
         for region, share in ((striped, None), (shared, share_out_reduced_axes)):
             version = region.start_block
             top = next(n for n in version.nodes() if isinstance(n, nodes.MapEntry) and version.entry_node(n) is None)
@@ -967,7 +967,7 @@ class DecideCpuParallelAxes(ppl.Pass):
         """Version ``entry``, a map around the maps of :func:`owning_body_maps`: on fewer iterations than threads it
         runs sequentially and those maps share out, else it shares its own iterations out as any other map."""
         condition = f"{symbolic.symstr(entry.map.range.num_elements())} < {symbolic.NUM_THREADS_SYMBOL}"
-        few, many = version_map(state, entry, condition, "few_trips", "many_trips")
+        few, many = version_map(state, entry, condition, "few_or_many_trips", "few_trips", "many_trips")
         version = few.start_block
         children = version.scope_children()
         [top] = [n for n in children[None] if isinstance(n, nodes.MapEntry)]

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ScatterReduce``: a parallel map folding into an array at data-dependent indices, ``A[idx[i]] (op)= v``.
 
 The node holds the map, a GPU kernel or a parallel CPU map, as its ``body``, with the same connectors as the map's
@@ -7,6 +8,7 @@ pick differently. Its implementation is chosen by the device and the size of the
 (:class:`~dace.transformation.passes.gpu_specialization.scatter_reduce_passes.SpecializeScatterReduce`):
 
 * ``atomics``: the map as it is, one atomic per write.
+* ``one_thread`` (CPU): the map in order, without atomics or copies, where the team has one thread.
 * ``thread_private`` (CPU): each thread of one OpenMP team folds into a copy of its own and commits it with one atomic
   per element.
 * ``range_private`` (CPU): the same with a copy of only the rows the thread's share writes, found by a pre-pass over
@@ -22,7 +24,7 @@ import copy
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, SDFGState, library, properties
+from dace import SDFG, SDFGState, dtypes, library, properties
 from dace.sdfg import nodes
 from dace.transformation.transformation import ExpandTransformation
 
@@ -84,6 +86,36 @@ class ExpandBlockPrivateGlobal(ExpandTransformation):
 
 
 @library.expansion
+class ExpandOneThread(ExpandTransformation):
+    """The map run in order by the one thread there is."""
+
+    environments: list[type] = []
+
+    @staticmethod
+    def expansion(node: "ScatterReduce", state: SDFGState, sdfg: SDFG) -> SDFG:
+        # The lowering imports the transformations, which import this library
+        from dace.transformation.passes.cpu_specialization import thread_private_scatter
+
+        body = copy.deepcopy(node.body)
+        scatter, entry = thread_private_scatter.find_parallel_map(body)
+        entry.map.schedule = dtypes.ScheduleType.Sequential
+        entry.map.omp_parallel_if = None
+        entry.map.collapse = 1
+        # Two lanes of one vector may hit one element
+        entry.map.omp_simd = False
+        # Marked, not implied by the schedule: the code generator emits one function for nested SDFGs of equal content,
+        # and the versions a team runs need theirs with atomics
+        for nested in scatter.nodes():
+            if isinstance(nested, nodes.NestedSDFG):
+                thread_private_scatter.rename_nested(nested, "_one_thread")
+        for inner in body.all_sdfgs_recursive():
+            for inner_state in inner.states():
+                for edge in inner_state.edges():
+                    thread_private_scatter.mark_alone(edge)
+        return body
+
+
+@library.expansion
 class ExpandThreadPrivate(ExpandTransformation):
     """A copy of each target per thread of one OpenMP team."""
 
@@ -121,6 +153,7 @@ class ScatterReduce(nodes.LibraryNode):
 
     implementations = {
         "atomics": ExpandAtomics,
+        "one_thread": ExpandOneThread,
         "thread_private": ExpandThreadPrivate,
         "range_private": ExpandRangePrivate,
         "warp_private": ExpandWarpPrivate,
