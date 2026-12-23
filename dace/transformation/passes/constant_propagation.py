@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import ast
 from dataclasses import dataclass, field
@@ -18,7 +19,12 @@ from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, Control
 from dace.sdfg.utils import specialize_scalars
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.symbol_propagation import connector_shape_symbols, loop_bound_symbols, scope_bound_names
+from dace.transformation.passes.symbol_propagation import (
+    connector_shape_symbols,
+    loop_bound_symbols,
+    loop_header_targets,
+    scope_bound_names,
+)
 
 
 class _UnknownValue:
@@ -710,6 +716,13 @@ class ConstantPropagation(ppl.Pass):
                     if v is _UnknownValue:
                         symbols_in_data_with_multiple_values.add(k)
                     values[k] = v
+
+        # Symbols bound by a loop header or entry scope vary over iterations and cannot be folded into descriptors.
+        for blk in sdfg.all_control_flow_blocks():
+            if isinstance(blk, LoopRegion):
+                symbols_in_data_with_multiple_values |= loop_header_targets(blk) & symbols_in_data.keys()
+            elif isinstance(blk, SDFGState):
+                symbols_in_data_with_multiple_values |= scope_bound_names(blk) & symbols_in_data.keys()
 
         # A nested SDFG's connector keeps the shape of the container it is wired to, which this SDFG cannot restate.
         symbols_in_data_with_multiple_values |= connector_shape_symbols(sdfg) & symbols_in_data.keys()
