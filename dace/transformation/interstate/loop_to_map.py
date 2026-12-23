@@ -547,8 +547,10 @@ def exact_accesses(
             != [str(d) for d in outer_desc.shape]
         ):
             return None
-        assigned = {name for edge in ns.sdfg.all_interstate_edges() for name in edge.data.assignments}
-        bindings = nested_bindings(state, ns)
+        interstate = {name for edge in ns.sdfg.all_interstate_edges() for name in edge.data.assignments}
+        assigned = loop_varying_symbols(ns.sdfg)
+        scoped = assigned - interstate
+        bindings = {k: v for k, v in nested_bindings(state, ns).items() if k not in scoped}
         accessed: list[tuple[subsets.Subset | None, str | None, SDFGState | None, bool, sp.Basic | None]] = []
         for block in ns.sdfg.all_control_flow_blocks():
             if isinstance(block, SDFGState):
