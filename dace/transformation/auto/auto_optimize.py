@@ -530,6 +530,10 @@ def make_transients_persistent(
                 if dnode.data in nsdfg.constants_prop:
                     not_persistent.add(dnode.data)
                     continue
+                # The memory of persistent arrays is only allocated, and thus set to zero, before the first call
+                if dnode.setzero:
+                    not_persistent.add(dnode.data)
+                    continue
                 desc = dnode.desc(nsdfg)
                 # Only convert what is not a member of a non-persistent struct.
                 if (

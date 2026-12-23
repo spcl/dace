@@ -2024,6 +2024,9 @@ class RemoveSliceView(pm.SingleStateTransformation):
 
                 elif e.data.other_subset is not None:
                     e.data.other_subset = sdutil.compose_view_subset(mapping, subset, e.data.other_subset)
+                elif is_src and isinstance(e.src, nodes.ExitNode):
+                    # Outside of the scope of the view, the memlet describes the union over all iterations
+                    continue
                 elif subset is not None:
                     # Fill in the subset from the original memlet
                     e.data.other_subset = copy.deepcopy(subset)

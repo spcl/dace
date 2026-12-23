@@ -117,7 +117,7 @@ def _nested_reads_match_writes(
                 if src_subset is None:
                     return False
                 outer = _through_symbol_mapping(src_subset, nsdfg_node)
-                if itersym not in outer.free_symbols:
+                if str(itersym) not in outer.free_symbols:
                     continue
                 if not _check_range(outer, a, itersym, b, step):
                     return False
@@ -434,6 +434,13 @@ class LoopToMap(xf.MultiStateTransformation):
         if loop_analysis.loop_provably_at_most_one_iteration(self.loop):
             return True
 
+        # The order of side effects (e.g., of Python callbacks) must not change
+        if not permissive:
+            for loop_state in loop_states:
+                for node in loop_state.nodes():
+                    if isinstance(node, nodes.CodeNode) and node.has_side_effects(sdfg):
+                        return False
+
         symbols_that_may_be_used: OrderedSet[str] = OrderedSet([itervar])
         used_before_assignment: OrderedSet[str] = OrderedSet()
         if any(
@@ -545,7 +552,7 @@ class LoopToMap(xf.MultiStateTransformation):
                     src_subset = e.data.get_src_subset(e, state)
                     if src_subset is None:
                         continue
-                    if itersym not in src_subset.free_symbols:
+                    if itervar not in src_subset.free_symbols:
                         continue
                     if not _check_range(src_subset, a, itersym, b, step) and not permissive:
                         return False
@@ -678,7 +685,7 @@ class LoopToMap(xf.MultiStateTransformation):
             return False
         if not _check_range(src_subset, a, itersym, b, step):
             # A loop-invariant read conflicts only if it overlaps a write; defer to below.
-            if itersym in src_subset.free_symbols:
+            if itervar in src_subset.free_symbols:
                 return False
 
         # Always use the source data container for the memlet test

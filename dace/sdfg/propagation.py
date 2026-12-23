@@ -132,6 +132,17 @@ class SeparableMemlet(MemletPattern):
 
             result[i] = smpattern.propagate(array, dexprs, overapprox_range)
 
+            # Approximate bounds (e.g., of the last tile) can exceed the container, unlike the actual accesses
+            is_approximate = any(
+                isinstance(each, symbolic.SymExpr)
+                for expr in expressions
+                for each in (expr[i] if isinstance(expr[i], tuple) else (expr[i],))
+            )
+            if is_approximate:
+                last_index = array.shape[i] - 1 - array.offset[i]
+                if (result[i][1] > last_index) == True:
+                    result[i] = (result[i][0], last_index, *result[i][2:])
+
         # TODO(later): Not necessarily Range (general integer sets)
         return subsets.Range(result)
 
