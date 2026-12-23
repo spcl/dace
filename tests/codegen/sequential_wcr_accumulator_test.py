@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A WCR accumulator under a SEQUENTIAL map lives in a register, not in memory.
 
 A sequential map has no concurrency, so its conflict resolution needs no atomic -- but the plain
@@ -336,6 +337,31 @@ def test_two_held_elements_that_meet_at_run_time_keep_both_sums():
     want[3] += p.sum() + q.sum()
     sdfg(p=p, q=q, out=out, N=n, A=3, B=3)
     np.testing.assert_allclose(out, want)
+
+
+# Reproducer: a batched product with a one-column operand (lulesh), its column loop a map of its own
+def test_a_one_iteration_map_inside_the_sum_does_not_lose_it():
+    sdfg = dace.SDFG("seq_wcr_unit_inner")
+    sdfg.add_array("x", [M], dace.float64)
+    sdfg.add_array("out", [4], dace.float64)
+    state = sdfg.add_state()
+    outer_entry, outer_exit = state.add_map("terms", {"i": "0:M"}, schedule=dtypes.ScheduleType.Sequential)
+    inner_entry, inner_exit = state.add_map("column", {"k": "0:1"}, schedule=dtypes.ScheduleType.Sequential)
+    tasklet = state.add_tasklet("t", {"__x"}, {"__o"}, "__o = __x")
+    state.add_memlet_path(
+        state.add_read("x"), outer_entry, inner_entry, tasklet, dst_conn="__x", memlet=dace.Memlet("x[i]")
+    )
+    state.add_memlet_path(
+        tasklet,
+        inner_exit,
+        outer_exit,
+        state.add_write("out"),
+        src_conn="__o",
+        memlet=dace.Memlet("out[k]", wcr="lambda a, b: a + b"),
+    )
+    x, out = np.arange(1.0, 6.0), np.zeros(4)
+    sdfg(x=x, out=out, M=5)
+    assert out.tolist() == [15.0, 0.0, 0.0, 0.0]
 
 
 if __name__ == "__main__":
