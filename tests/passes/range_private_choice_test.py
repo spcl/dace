@@ -4,6 +4,7 @@
 iterations, and adds straight into the target with atomics otherwise."""
 
 import ctypes
+import re
 from unittest import mock
 
 import numpy as np
@@ -24,6 +25,7 @@ from dace.transformation.passes.vectorization.vectorize_multi_dim import Vectori
 
 N = dace.symbol("N")
 M = dace.symbol("M")
+K = dace.symbol("K")
 
 #: Where adding one rounds away, so atomics leave a bin unchanged, and a copy that sums first does not.
 ABSORBING = 2.0**53
@@ -47,6 +49,34 @@ def indirect_and_owned_sum(ip: dace.int64[N], src: dace.float64[N], bins: dace.f
     for i in dace.map[0:N]:
         bins[ip[i]] += src[i]
         bins[i] += src[i]
+
+
+@dace.program
+def indirect_sum_beside_a_store(ip: dace.int64[N], src: dace.float64[N], bins: dace.float64[M], twice: dace.float64[N]):
+    for i in dace.map[0:N]:
+        twice[i] = 2 * src[i]
+        bins[ip[i]] += src[i]
+
+
+@dace.program
+def indirect_sum_map(ip: dace.int64[N], src: dace.float64[N], bins: dace.float64[M]):
+    for i in dace.map[0:N]:
+        bins[ip[i]] += src[i]
+
+
+@dace.program
+def rows_of_updates(ip: dace.int64[N, 64], src: dace.float64[N, 64], bins: dace.float64[M]):
+    for i in dace.map[0:N]:
+        scale = src[i, 0]
+        for j in range(64):
+            bins[ip[i, j]] += src[i, j] * scale
+
+
+@dace.program
+def csr_transpose_sum(ptr: dace.int64[N + 1], ip: dace.int64[K], src: dace.float64[K], bins: dace.float64[M]):
+    for i in dace.map[0:N]:
+        for j in range(ptr[i], ptr[i + 1]):
+            bins[ip[j]] += src[j]
 
 
 def compiled(program, name: str, vectorized: bool = False):
@@ -196,4 +226,96 @@ def test_a_masked_tile_finds_its_rows_and_adds_only_its_lanes(length: int):
     expected = bins.copy()
     np.add.at(expected, ip, src)
     sdfg(ip=ip, src=src, bins=bins, N=length, M=4)
+    np.testing.assert_array_equal(bins, expected)
+
+
+def lowered(program, name: str) -> dace.SDFG:
+    """``program`` with its scatter lowered under the size limit in force."""
+    sdfg = program.to_sdfg(simplify=True)
+    sdfg.name = name
+    for node, _ in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.nodes.MapEntry) and node.map.params == ["i"]:
+            node.map.schedule = dace.ScheduleType.CPU_Multicore
+    assert privatize_cpu_scatters(sdfg)
+    sdfg.validate()
+    return sdfg
+
+
+def pre_pass_reads(sdfg: dace.SDFG) -> set[str]:
+    """The arrays the pre-passes that find the rows read."""
+    return {
+        edge.data.data
+        for graph in sdfg.all_sdfgs_recursive()
+        for state in graph.states()
+        if any("_no_rows" in node.label for node in state.nodes() if isinstance(node, dace.nodes.Tasklet))
+        for node in state.nodes()
+        if isinstance(node, dace.nodes.MapEntry)
+        for edge in state.in_edges(node)
+        if not edge.data.is_empty()
+    }
+
+
+def test_the_pre_pass_reads_the_indices_alone():
+    sdfg = lowered(indirect_sum_beside_a_store, "range_private_store_beside")
+    assert pre_pass_reads(sdfg) == {"ip"}
+    length = 4099
+    rng = np.random.default_rng(3)
+    ip = rng.integers(0, 64, length).astype(np.int64)
+    src = rng.integers(1, 100, length).astype(np.float64)
+    bins, twice = np.zeros(1 << 18), np.zeros(length)
+    expected = bins.copy()
+    np.add.at(expected, ip, src)
+    sdfg(ip=ip, src=src, bins=bins, twice=twice, N=length, M=1 << 18)
+    np.testing.assert_array_equal(bins, expected)
+    np.testing.assert_array_equal(twice, 2 * src)
+
+
+def test_a_small_target_larger_than_the_share_of_a_thread_takes_atomics():
+    """The whole target stays under the size limit, but a copy per thread costs more than the updates."""
+    sdfg = lowered(indirect_sum_map, "range_private_small_target")
+    length, size = 1 << 12, 1 << 16
+    ip = np.where(np.arange(length) % 2 == 0, 0, size - 1).astype(np.int64)
+    bins = np.full(size, ABSORBING)
+    sdfg(ip=ip, src=np.ones(length), bins=bins, N=length, M=size)
+    np.testing.assert_array_equal(bins, ABSORBING)
+
+
+def test_the_updates_of_an_inner_loop_count():
+    """Few iterations of the parallel map, each with 64 updates of the same four bins: the copy pays."""
+    with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+        sdfg = lowered(rows_of_updates, "range_private_inner_updates")
+    ip = np.tile(np.arange(64) % 4, (4, 1)).astype(np.int64)
+    bins = np.full(4, ABSORBING)
+    sdfg(ip=ip, src=np.ones((4, 64)), bins=bins, N=4, M=4)
+    assert np.all(bins > ABSORBING), bins - ABSORBING
+
+
+@pytest.mark.parametrize("supported", [True, False], ids=["each_thread_chooses", "atomics"])
+def test_threads_that_meet_on_an_element_lose_no_update(supported: bool):
+    """Every thread adds into the same two elements at once."""
+    unsupported = None if supported else "refused by the test"
+    with mock.patch.object(range_private_scatter, "range_unsupported", autospec=True, return_value=unsupported):
+        sdfg = lowered(indirect_sum_map, f"range_private_contended_{int(supported)}")
+    length, size = 1 << 18, 1 << 19
+    ip = np.where(np.arange(length) % 2 == 0, 0, size - 1).astype(np.int64)
+    bins = np.zeros(size)
+    for _ in range(5):
+        sdfg(ip=ip, src=np.ones(length), bins=bins, N=length, M=size)
+    assert (bins[0], bins[-1], bins.sum()) == (5 * length / 2, 5 * length / 2, 5 * length)
+
+
+def test_a_fold_nested_deeper_adds_to_the_copy_without_atomics():
+    """bicg_solvers' transposed CSR product: the fold sits in a loop body inside the map body."""
+    sdfg = compiled(csr_transpose_sum, "range_private_csr")
+    code = "".join(obj.clean_code for obj in sdfg.generate_code())
+    assert "bins_range_private" in code, code
+    folds = [line for line in code.splitlines() if re.search(r"reduce_atomic\(.*- \(?\w*first_row", line)]
+    assert not folds, folds
+    rng = np.random.default_rng(5)
+    ptr = np.arange(0, 8 * 513, 8).astype(np.int64)
+    ip = rng.integers(0, 16, 4096).astype(np.int64)
+    src = rng.integers(1, 100, 4096).astype(np.float64)
+    bins, expected = np.zeros(16), np.zeros(16)
+    np.add.at(expected, ip, src)
+    sdfg(ptr=ptr, ip=ip, src=src, bins=bins, N=512, K=4096, M=16)
     np.testing.assert_array_equal(bins, expected)

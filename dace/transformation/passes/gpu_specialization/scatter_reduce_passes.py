@@ -1,9 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The passes of :class:`~dace.libraries.standard.nodes.scatter_reduce.ScatterReduce`, in the order they run:
 
 * :class:`LiftScatterToScatterReduce` replaces each GPU kernel with a scatter reduction by the node, and
   :class:`LiftCPUScatterToScatterReduce` each top-level parallel CPU map.
-* :class:`SpecializeScatterReduce` picks the implementation of each node: a copy per thread on the CPU; on the GPU by
+* :class:`SpecializeScatterReduce` picks the implementation of each node: on the CPU a copy per thread where its
+  elements are no more than the thread's updates, a whole one where that is known ahead of the map; on the GPU by
   the size of its targets, a copy per warp in shared memory when the copies of all warps of a block fit
   ``SHARED_PRIVATE_ELEMENTS``, else a copy of the
   targets in shared memory when they hold at most ``SHARED_PRIVATE_ELEMENTS`` elements, in global memory when at most
@@ -13,20 +15,23 @@
 """
 
 import copy
+import math
 from typing import Any
 
-from dace import SDFG, dtypes, properties, subsets, symbolic
+from dace import SDFG, dtypes, properties, symbolic
 from dace.codegen.common import gpu_warp_size
 from dace.libraries.standard.nodes.scatter_reduce import ScatterReduce
+from dace.libraries.standard.nodes.state_scan import declare_thread_count
+from dace.libraries.tileops.nodes.tile_scatter import TileScatter
 from dace.sdfg import nodes
 from dace.sdfg.construction_utils import copy_state_contents
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes.analysis import block_private_scatter as bps
 from dace.transformation.passes.analysis import scatter_privatization
-from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
+from dace.transformation.passes.analysis.owner_axes import rows_owned
 from dace.transformation.passes.analysis.scatter_reductions import (
     PRIVATIZABLE_OPS,
     one_element,
@@ -154,19 +159,6 @@ def cpu_scatter_targets(state: SDFGState, entry: nodes.MapEntry) -> list[str]:
     ]
 
 
-def rows_owned(state: SDFGState, entry: nodes.MapEntry, name: str) -> bool:
-    """Whether every iteration of ``entry`` folds into rows of ``name`` no other iteration touches: the dimensions the
-    exit names by one index are owned by the map's parameters (``out[j, 0:M]`` in a map over ``j``)."""
-    ranges = dict(zip(entry.map.params, entry.map.range.ndrange()))
-    for edge in state.in_edges(state.exit_node(entry)):
-        if edge.data.data != name or edge.data.is_empty():
-            continue
-        fixed = [dim for dim in edge.data.subset.ndrange() if symbolic.equal(dim[0], dim[1]) is True]
-        if not fixed or not owned_by_iteration(subsets.Range(fixed), entry.map.params, ranges):
-            return False
-    return True
-
-
 def lift_scope(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) -> ScatterReduce:
     """Replace the scope of ``entry`` by a :class:`ScatterReduce` holding it, reducing into ``targets``."""
     sdfg = state.sdfg
@@ -231,6 +223,32 @@ class LiftCPUScatterToScatterReduce(ppl.Pass):
                 lift_scope(state, entry, targets)
                 count += 1
         return count or None
+
+
+def known_updates(state: SDFGState, entry: nodes.MapEntry, name: str) -> Any | None:
+    """The elements of ``name`` all iterations of the CPU map ``entry`` update, a guarded update counted as one, or
+    ``None`` where a loop or map in a nested SDFG of its body repeats an update."""
+    total = 0
+    for root in state.in_edges(state.exit_node(entry)):
+        if root.data.data != name:
+            continue
+        for leaf in state.memlet_tree(root).leaves():
+            count = 1
+            if isinstance(leaf.src, nodes.NestedSDFG):
+                inner = leaf.src.sdfg
+                if any(isinstance(region, LoopRegion) for region in inner.all_control_flow_regions(recursive=True)):
+                    return None
+                if any(isinstance(node, nodes.MapEntry) for node, unused_parent in inner.all_nodes_recursive()):
+                    return None
+            elif isinstance(leaf.src, TileScatter):
+                count = math.prod(leaf.src.widths)
+            for edge in state.memlet_path(leaf):
+                if isinstance(edge.dst, nodes.MapExit):
+                    count *= edge.dst.map.range.num_elements()
+            total += count
+    parameters = {str(param) for node in state.nodes() if isinstance(node, nodes.MapEntry) for param in node.map.params}
+    # An inner range that moves with an outer parameter has no count ahead of the map
+    return None if parameters & {str(s) for s in symbolic.as_expr(total).free_symbols} else total
 
 
 def by_capacity(sizes: list, candidates: list[tuple[str, int]]) -> list[tuple[str, str]]:
@@ -304,25 +322,39 @@ class SpecializeScatterReduce(ppl.Pass):
         self.version(node, state, sizes, global_possible, shared_possible)
 
     def specialize_cpu(self, node: ScatterReduce, state: SDFGState) -> None:
-        """A copy of the whole target per thread while the copies stay small, else a copy of only the rows each thread
-        writes; a target as large as the map's iterations takes only the rows, or atomics where those are refused."""
+        """A copy of the whole target per thread where it is small and holds no more elements than the thread updates;
+        else each thread decides over the rows it writes, or all take the atomics where the map allows no pre-pass for
+        that."""
         body = node.body
-        entry = find_parallel_map(body)[1]
-        unsupported = range_private_scatter.range_unsupported(body, list(node.targets))
-        descs = [body.arrays[target] for target in node.targets]
-        if any(scatter_privatization.accumulator_scales_with_map(desc, entry) for desc in descs):
-            node.implementation = RANGE_PRIVATE if unsupported is None else ATOMICS
-            return
-        if unsupported is not None:
-            node.implementation = THREAD_PRIVATE
-            return
-        capacity = scatter_privatization.THREAD_PRIVATE_BYTES
-        sizes = [desc.total_size * desc.dtype.bytes for desc in descs]
-        if not any(symbolic.issymbolic(size, state.sdfg.constants) for size in sizes):
-            fits = all(int(size) <= capacity for size in sizes)
-            node.implementation = THREAD_PRIVATE if fits else RANGE_PRIVATE
-            return
-        self.branch(node, state, by_capacity(sizes, [(THREAD_PRIVATE, capacity)]), RANGE_PRIVATE)
+        scatter, entry = find_parallel_map(body)
+        descs = {target: body.arrays[target] for target in node.targets}
+        supported = range_private_scatter.range_unsupported(body, list(descs)) is None
+        last = RANGE_PRIVATE if supported else ATOMICS
+        # A team the map fixes has as many threads; else the thread count is known at run time
+        threads = entry.map.omp_num_threads or symbolic.NUM_THREADS_SYMBOL
+        versions = []
+        if not any(scatter_privatization.accumulator_scales_with_map(desc, entry) for desc in descs.values()):
+            sizes = [desc.total_size * desc.dtype.bytes for desc in descs.values()]
+            updates = {target: known_updates(scatter, entry, target) for target in descs}
+            whole = by_capacity(sizes, [(THREAD_PRIVATE, scatter_privatization.THREAD_PRIVATE_BYTES)])
+            if whole and not (supported and None in updates.values()):
+                [(implementation, small)] = whole
+                trips = entry.map.range.num_elements()
+                # A target every iteration updates whole needs no check
+                checks = [
+                    f"({symbolic.symstr(desc.total_size)}) * {threads} <= {symbolic.symstr(updates[target])}"
+                    for target, desc in descs.items()
+                    if updates[target] is not None
+                    and not symbolic.simplify(updates[target] - desc.total_size * trips).is_nonnegative
+                ]
+                condition = " and ".join(filter(None, [small, *checks]))
+                if not condition:
+                    node.implementation = implementation
+                    return
+                versions.append((implementation, condition))
+                if checks and not entry.map.omp_num_threads:
+                    declare_thread_count(state.sdfg)
+        self.branch(node, state, versions, last)
 
     def by_size(self, shape: lowering.KernelShape, size: int, global_possible: bool, shared_possible: bool) -> str:
         # The warps of a block contend less than its threads: a copy per warp where they all fit shared memory

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The thread-private lowering of a CPU :class:`~dace.libraries.standard.nodes.scatter_reduce.ScatterReduce` body.
 
 The body is a parallel CPU map folding into a scatter target with a WCR. Each thread of one OpenMP team folds into a
@@ -19,6 +20,7 @@ from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
 from dace.frontend import operations
 from dace.libraries.tileops.nodes.tile_scatter import TileScatter
 from dace.sdfg import nodes
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
 from dace.transformation.interstate.move_loop_into_map import wrap_code_node_in_unit_map
 from dace.transformation.passes.analysis import block_private_scatter as bps
@@ -48,12 +50,6 @@ def sequential_walk(state: SDFGState, label: str, total) -> tuple[nodes.MapEntry
     param = f"{label}_k"
     entry, exit_node = state.add_map(label, {param: f"0:{total}"}, schedule=dtypes.ScheduleType.Sequential)
     return entry, exit_node, param
-
-
-def inner_tree(sdfg: SDFG, edge) -> list:
-    """The memlet path of ``edge``, a WCR write inside a nested SDFG, to the sink of its connector."""
-    state = next(st for st in sdfg.states() if edge in st.edges())
-    return list(state.memlet_path(edge))
 
 
 def fold_wcr(state: SDFGState, edge) -> str:
@@ -98,6 +94,29 @@ def rename_nested(node: nodes.NestedSDFG, suffix: str) -> None:
             inner.unique_name += suffix
 
 
+def mark_alone(edge: MultiConnectorEdge[Memlet]) -> None:
+    """Mark the fold ``edge`` makes non-atomic. A tile scatter holds its own fold and picks its elements at run time,
+    which its memlet has to say: two lanes may hit one element, so no SIMD loop may run it."""
+    if isinstance(edge.src, TileScatter):
+        edge.src.nonatomic = True
+        edge.data.wcr_nonatomic = True
+        edge.data.dynamic = True
+    elif edge.data.wcr is not None:
+        edge.data.wcr_nonatomic = True
+
+
+def fold_alone(node: nodes.NestedSDFG, conn: str) -> None:
+    """Mark non-atomic every fold ``node`` makes, at any depth, into the array behind its connector ``conn``, which one
+    thread alone writes."""
+    for state in node.sdfg.states():
+        for edge in state.edges():
+            if edge.data.data != conn:
+                continue
+            mark_alone(edge)
+            if isinstance(edge.src, nodes.NestedSDFG) and edge.src_conn is not None:
+                fold_alone(edge.src, edge.src_conn)
+
+
 def retype_nested(node: nodes.NestedSDFG, conn: str, private, desc, rows: tuple[str, str]) -> None:
     """Give the array of ``node`` behind ``conn``, which held all rows of ``desc``, the rows of ``private`` instead,
     in every SDFG nested below that passes it on."""
@@ -115,10 +134,6 @@ def retype_nested(node: nodes.NestedSDFG, conn: str, private, desc, rows: tuple[
             if edge.data.data != conn:
                 continue
             span_rows(edge.data, desc, lo, count)
-            # A tile scatter holds its own fold, and the copy is the thread's alone
-            if isinstance(edge.src, TileScatter):
-                edge.src.nonatomic = True
-                edge.data.wcr_nonatomic = True
             if isinstance(edge.src, nodes.NestedSDFG) and edge.src_conn is not None:
                 retype_nested(edge.src, edge.src_conn, private, desc, rows)
             if isinstance(edge.dst, nodes.NestedSDFG) and edge.dst_conn is not None:
@@ -192,10 +207,7 @@ def redirect_writes(
                 span_rows(written.data, desc, lo, count)
             # A nested scatter folds inside: its own WCR lands on the copy too
             if isinstance(written.src, nodes.NestedSDFG):
-                inner = data_dependent_scatter_wcr_edge(written.src, written.src_conn)
-                if inner is not None:
-                    for inner_edge in inner_tree(written.src.sdfg, inner):
-                        inner_edge.data.wcr_nonatomic = True
+                fold_alone(written.src, written.src_conn)
                 if whole:
                     rename_nested(written.src, "_range")
                     retype_nested(written.src, written.src_conn, sdfg.arrays[private], desc, rows)
