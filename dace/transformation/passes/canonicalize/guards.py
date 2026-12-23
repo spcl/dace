@@ -797,7 +797,7 @@ def merge_match(sdfg: SDFG, block: ConditionalBlock, arrays: set[str]) -> Branch
     cond_data = sorted(cond_names & arrays)
     if any(sdfg.arrays[name].total_size != 1 for name in cond_data):
         return None
-    if any(node.data in cond_data and state.in_degree(node) > 0 for st in (state, other) for node in st.data_nodes()):
+    if any(node.data in cond_data and st.in_degree(node) > 0 for st in (state, other) for node in st.data_nodes()):
         return None
     body_t = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
     body_f = other.scope_subgraph(entry_f, include_entry=False, include_exit=False).nodes()

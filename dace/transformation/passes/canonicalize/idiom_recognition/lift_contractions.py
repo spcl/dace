@@ -62,6 +62,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import CONTRACTION_TYPES
+from dace.transformation.passes.canonicalize.dependences import copied_side
 from dace.transformation.passes.canonicalize.guard_values import scalar_loads
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops, index_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.contraction import (
@@ -104,6 +105,7 @@ from dace.transformation.passes.canonicalize.loop_iteration_value import (
 )
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
 from dace.transformation.passes.canonicalize.zero_prior import fold_zero_beta, fold_zero_store, zero_before_scope
+from dace.transformation.passes.scalar_fission import edge_subset
 from dace.transformation.transformation import explicit_cf_compatible
 from dace.utils import find_new_name
 
@@ -224,9 +226,10 @@ def touched_elsewhere(
         n.data == name
         and n is not out_node
         and any(
-            e.data.data == name
-            and subsets.intersects(e.data.subset, out_subset, sdfg.facts()) is not symbolic.Truth.FALSE
+            subsets.intersects(copied_side(edge_subset(state, e, n), n, state), out_subset, sdfg.facts())
+            is not symbolic.Truth.FALSE
             for e in state.all_edges(n)
+            if not e.data.is_empty()
         )
         for n in state.data_nodes()
     )

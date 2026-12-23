@@ -1370,12 +1370,18 @@ def rewrite_copy_back(state: SDFGState, owner: SDFG, found: CopyBack) -> None:
     write = inner.data.get_dst_subset(inner, state)
     if not isinstance(write, subsets.Range):
         return
-    inner.data = Memlet(data=target.data, subset=placed(write, subset, found))
+    origin = (
+        copy_module.deepcopy(inner.data.get_src_subset(inner, state))
+        if isinstance(inner.src, nodes.AccessNode)
+        else copy_module.deepcopy(inner.data.other_subset)
+    )
+    inner.data = Memlet(data=target.data, subset=placed(write, subset, found), other_subset=origin)
     if isinstance(inner.src, nodes.NestedSDFG) and inner.src_conn in inner.src.sdfg.arrays:
         restate_connector(inner.src, inner.src_conn, owner.arrays[target.data], found, subset, owner)
     state.add_edge(
         found.map_exit, outer.src_conn, target, found.copy_edge.dst_conn, Memlet(data=target.data, subset=subset)
     )
+    inner.data.try_initialize(owner, state, inner)
     if found.transient in state.nodes():
         state.remove_node(found.transient)
 
