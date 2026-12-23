@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 name: dace-fortran
 
 # ICON velocity tendencies end to end: dace-fortran parses the Fortran, ConfigPropagation bakes the namelist
@@ -105,8 +106,8 @@ jobs:
         ulimit -s 65536 || true
         uv run pytest --tb=short --timeout_method thread --timeout=1800 -p no:cacheprovider -m "long" \
           tests/corpus/velocity/velocity_canonicalize_test.py
-    # QE newdxx_g through dace-fortran, canonicalized: structure only, nothing is run. No induction variable left, the
-    # block and atom loops one parallel map reducing into deexx, every CPF loop proven parallel.
+    # QE newdxx_g through dace-fortran, canonicalized: structure, and values against gfortran. The block indices folded,
+    # the block and atom loops one parallel map reducing into deexx, every CPF loop proven parallel.
     - name: QE newdxx canonical form
       if: always() && matrix.group == 'Velocity and QE'
       run: |

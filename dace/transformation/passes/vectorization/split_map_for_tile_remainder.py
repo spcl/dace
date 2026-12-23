@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Peel a K-dim tile map into a divisible interior plus masked boundary slabs.
 
 K-slab loop peeling (K+1 regions, not the 2**K corner split). Interior is
@@ -7,6 +8,8 @@ marked ``__tile_main`` (mask-free); each slab keeps its mask. Runs before
 """
 
 from typing import Any
+
+import sympy
 
 import dace
 from dace import properties, symbolic
@@ -236,7 +239,10 @@ class SplitMapForTileRemainder(ppl.Pass):
             trip = symbolic.simplify(ub - lb + 1)
             # ``py_floor`` (not ``//``) -> C++ codegen emits integer division
             # (see SplitMapForVectorRemainder for the full rationale).
-            main_end = lb + (symbolic.py_floor(trip, W) * W) - 1
+            # An empty range has a negative extent (a row a skewed tile misses), which floors to a point below ``lb``:
+            # the remainder would run iterations the map does not have.
+            extent = trip if symbolic.provably_le(sympy.Integer(0), trip, facts) else sympy.Max(0, trip)
+            main_end = lb + (symbolic.py_floor(extent, W) * W) - 1
             # Slab for dim ``d`` = copy of interior-so-far with dim d set to tail.
             # Replicate BEFORE tightening dim d on the interior.
             scope_view = state.scope_subgraph(map_entry, include_entry=True, include_exit=True)
