@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""``canonicalize(specialize_constants=...)`` naming a scalar argument, not a symbol.
+"""A scalar argument baked in with ``specialize_scalars`` before ``canonicalize``.
 
 CloudSC selects its supersaturation formula with ``yrecldp_nssopt``, a run-time ``int32`` argument.
 Its if/elif chain has no ``else``, so for an unlisted value the temporary keeps the previous column's
@@ -11,8 +11,8 @@ import numpy as np
 
 import dace
 from dace.sdfg.state import LoopRegion
-from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.canonicalize.pipeline import CanonicalizationPipeline, canonicalize
+from dace.sdfg.utils import specialize_scalars
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
 
@@ -30,7 +30,8 @@ def flag_selected_temporary(a: dace.float64[N], b: dace.float64[N], flag: dace.i
 
 def canonicalized(constants: dict) -> dace.SDFG:
     sdfg = flag_selected_temporary.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, validate_all=False, target="cpu", specialize_constants=constants)
+    specialize_scalars(sdfg, constants)
+    canonicalize(sdfg, target="cpu", validate=True)
     sdfg.validate()
     return sdfg
 
@@ -53,12 +54,6 @@ def test_a_specialized_flag_argument_stays_in_the_signature():
     assert "flag" in canonicalized({"flag": 1}).arglist()
 
 
-def test_the_specialized_constants_survive_serialization():
-    restored = ppl.Pass.from_json(CanonicalizationPipeline(specialize_constants={"flag": 1}).to_json())
-    assert restored.specialize_constants == {"flag": 1}
-
-
 if __name__ == "__main__":
     test_a_specialized_flag_argument_lets_its_guarded_loop_become_a_map()
     test_a_specialized_flag_argument_stays_in_the_signature()
-    test_the_specialized_constants_survive_serialization()

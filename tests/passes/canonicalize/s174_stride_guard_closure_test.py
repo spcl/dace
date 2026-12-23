@@ -37,18 +37,18 @@ from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
-from tests.corpus.parallelism import cpu_params, guarded_fallback_loops
+from tests.corpus.parallelism import guarded_fallback_loops
 from tests.corpus.tsvc import tsvc
 from tests.helpers.isolation import MISMATCH, exit_code
 
 ZERO_TRIP_LEN = 64
 
 
-def _canonicalized(name: str, tag: str, **options):
+def _canonicalized(name: str, tag: str):
     """The CPU-canonicalized SDFG for one TSVC kernel, plus its ``(arrays, call_kwargs)``."""
     kernel = tsvc.collect(name=name)[0]
     sdfg = tsvc.to_sdfg(kernel, tag=tag, simplify=True)
-    canonicalize(sdfg, validate=True, validate_all=False, **cpu_params(4), **options)
+    canonicalize(sdfg, target="cpu", validate=True)
     return sdfg, tsvc.make_inputs(kernel, seed=1234)
 
 
@@ -114,7 +114,7 @@ def test_an_unprovable_stride_guard_is_kept():
     """The counterpart soundness bound: ``INC != 0`` is NOT statically provable and the update is no reduction, so the
     guarded fallback must SURVIVE. Closing it would be a miscompile at ``INC == 0``."""
     sdfg = scaled_strided_update.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, validate_all=False, **cpu_params(4), lift=False)
+    canonicalize(sdfg, target="cpu", validate=True)
     assert guarded_fallback_loops(sdfg) == 1, "unprovable stride guard was wrongly dropped"
     for inc in (0, 3):
         a, b = np.arange(32.0), np.arange(1.0, 9.0)

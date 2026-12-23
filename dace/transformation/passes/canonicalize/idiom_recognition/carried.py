@@ -2284,35 +2284,16 @@ class LiftReductions(ArgReductionLift, ppl.Pass):
     CATEGORY: str = "Canonicalization"
 
     permissive = properties.Property(dtype=bool, default=False, desc="Use permissive scalar-reduction matching.")
-    prefer = properties.Property(
-        dtype=str, default="reduce-libnode", choices=["reduce-libnode", "wcr-scalar"], desc="Scalar reduction lowering."
-    )
-    tie_break = properties.Property(
-        dtype=str,
-        default="infer",
-        choices=["infer", "first", "last"],
-        desc="Which equal extreme's index an arg-reduction keeps: infer it from guard strictness, or pin first/last.",
-    )
 
-    def __init__(
-        self,
-        only: list[LoopRegion] | None = None,
-        permissive: bool = False,
-        prefer: str = "reduce-libnode",
-        tie_break: str = "infer",
-    ) -> None:
+    def __init__(self, only: list[LoopRegion] | None = None, permissive: bool = False) -> None:
         """Configure the reduction family.
 
         :param only: Restrict scalar or arg reductions to these loops.
         :param permissive: Permit the scalar row's less restrictive matching.
-        :param prefer: Scalar lowering, ``reduce-libnode`` or ``wcr-scalar``.
-        :param tie_break: Equal-extreme index rule: ``infer``, ``first``, or ``last``.
         """
         super().__init__()
         self._only = only
         self.permissive = permissive
-        self.prefer = prefer
-        self.tie_break = tie_break
 
     def modifies(self) -> ppl.Modifies:
         """:returns: the graph elements this pass may rewrite."""
@@ -2351,7 +2332,7 @@ class LiftReductions(ArgReductionLift, ppl.Pass):
             before = lifted
             lifted += self.lift_plain(sdfg, pipeline_results)
         else:
-            lifted += lift_scalar_reductions(sdfg, permissive=self.permissive, prefer=self.prefer, only=self._only) or 0
+            lifted += lift_scalar_reductions(sdfg, permissive=self.permissive, only=self._only) or 0
         created = lifted - before
         if Row.MASKED_REDUCE in rows:
             lifted += lift_masked(sdfg, pipeline_results)
@@ -2384,13 +2365,13 @@ class LiftReductions(ArgReductionLift, ppl.Pass):
 
         A refused first attempt retries after ``LiftPreprocess``.
         """
-        lifted = lift_scalar_reductions(sdfg, permissive=self.permissive, prefer=self.prefer, only=self._only) or 0
+        lifted = lift_scalar_reductions(sdfg, permissive=self.permissive, only=self._only) or 0
         if lifted:
             return lifted
         preprocessed = LiftPreprocess().apply_pass(sdfg, pipeline_results) or 0
         lifted += preprocessed
         if preprocessed:
-            lifted += lift_scalar_reductions(sdfg, permissive=self.permissive, prefer=self.prefer, only=self._only) or 0
+            lifted += lift_scalar_reductions(sdfg, permissive=self.permissive, only=self._only) or 0
         return lifted
 
     def lift_array(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int:

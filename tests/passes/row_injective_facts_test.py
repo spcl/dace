@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ROW_INJECTIVE``: the entries of each row of an index table are distinct, while two rows may share values (QE's
 per-k-point G-to-grid maps ``nlk``). Declared, it proves a scatter through one row conflict-free, read in place or
 through a whole copy of the row; undeclared, ``ScatterToGuardedMaps`` checks every row once at the entry."""
@@ -84,7 +85,7 @@ def test_a_scatter_through_a_copied_row_maps_under_the_declared_fact():
 
 def test_the_row_guard_checks_every_row_once_at_the_entry_and_falls_back_on_a_repeat():
     sdfg = dace.program(scatter_one_row).to_sdfg(simplify=True)
-    ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
     guard = next(b for b in sdfg.successors(sdfg.start_block))
     assert isinstance(guard, LoopRegion) and guard.label == "_row_guard_idx"
     (dispatch,) = [b for b in sdfg.all_control_flow_regions() if isinstance(b, ConditionalBlock)]

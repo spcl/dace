@@ -2975,23 +2975,6 @@ class LiftScans(ppl.Pass):
         desc="Lift the general array-carried AFFINE/LINEAR_RECURRENCE and associative scan rows.",
     )
 
-    lift_nested_scan = properties.Property(
-        dtype=bool,
-        default=False,
-        desc=(
-            "Controls the NESTED (vector) scan shape ``for j: for i: a[j,i] = "
-            "a[j-1,i] OP b[j,i]`` -- a carry loop ``j`` wrapping a data-parallel "
-            "inner loop ``i``. With the default ``False`` the lift is REFUSED when "
-            "the inner loop is parallelizable: the carry loop is left as a plain "
-            "sequential ``LoopRegion`` and the inner loop is mapped by ``LoopToMap`` "
-            "(``for j(seq): map[i]``) -- a contiguous unit-stride map with no ``Scan`` "
-            "libnode, the preferred shape after ``MinimizeAccessStrides`` interchanges "
-            "the unit-stride axis innermost. Set ``True`` to still lift the vector "
-            "scan (a ``Scan`` with a Map over the inner axis). Non-parallelizable "
-            "inner loops are lifted regardless (there is no map to keep)."
-        ),
-    )
-
     lift_residual = properties.Property(
         dtype=bool,
         default=False,
@@ -3010,7 +2993,6 @@ class LiftScans(ppl.Pass):
         lift_finite: bool = True,
         lift_scan: bool = True,
         lift_residual: bool = False,
-        lift_nested_scan: bool = False,
         only: list[LoopRegion] | None = None,
     ) -> None:
         super().__init__()
@@ -3021,7 +3003,6 @@ class LiftScans(ppl.Pass):
         self.lift_finite = lift_finite
         self.lift_scan = lift_scan
         self.lift_residual = lift_residual
-        self.lift_nested_scan = lift_nested_scan
         # When given, only these loops are candidates (the segments a split left behind).
         self._only = only
 
@@ -3048,7 +3029,7 @@ class LiftScans(ppl.Pass):
         def _lift(par_loop: LoopRegion, par_region: ControlFlowRegion, owner: SDFG):
             par_infos = _match_all(par_loop, owner)
             par_infos = [info for info in par_infos if _masked_scan_has_known_identity(info, owner)]
-            if par_infos and not self.lift_nested_scan:
+            if par_infos:
                 par_infos = [
                     info
                     for info in par_infos
@@ -3240,9 +3221,9 @@ class LiftScans(ppl.Pass):
                         continue
                     # Not a clean forward-flat slot set: drop the match.
                     infos = []
-                # Nested vector scan: keep the inner map unless lift_nested_scan, avoiding a strided Scan
+                # Nested vector scan: keep the inner map, avoiding a strided Scan
                 # apply; a non-parallel inner loop has no map to keep and is lifted.
-                if infos and not self.lift_nested_scan:
+                if infos:
                     infos = [
                         info
                         for info in infos

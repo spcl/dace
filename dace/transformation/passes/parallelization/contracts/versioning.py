@@ -96,11 +96,9 @@ CaseT = TypeVar("CaseT")
 
 @dataclass(frozen=True)
 class ContractContext:
-    """State shared by one versioning walk: probe session, assume/lift flags and per-loop cases."""
+    """State shared by one versioning walk: probe session and per-loop cases."""
 
     session: "ProbeSession"
-    assume: bool = False
-    lift_reductions: bool = True
     cases: dict[LoopRegion, Any] = field(default_factory=dict)
 
     def case(self, loop: LoopRegion, compute: Callable[[], CaseT]) -> CaseT:
@@ -122,8 +120,6 @@ class Contract:
 
     #: What the row versions.
     name: str
-    #: The premise kind the row versions under.
-    fact: FactKind
     #: Extra facts the dependence check may assume.
     hypothesis: Callable[[LoopRegion, ContractContext], list[Fact] | None]
     #: The run-time test for the assumed facts, or ``None`` when declared only.
@@ -134,8 +130,6 @@ class Contract:
     labels: Callable[[LoopRegion, ContractContext], tuple[str, str] | None] | None = None
     #: Pin the fallback sequential.
     pin: bool = False
-    #: Whether the walk's assume flag may specialize this loop in place.
-    assume: Callable[[LoopRegion, ContractContext], bool] | None = None
     #: Step after specialization on the emitted conditional and its condition.
     finalize: Callable[[ConditionalBlock, str, ContractContext], None] | None = None
     #: Lift a loop in place when its premise is declared, with no check; ``None`` when the row has no declared form.
@@ -357,7 +351,6 @@ def disjoint_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
 #: Disjoint-segment writes version on a segment check; disjoint read/write hulls on an O(1) check.
 DISJOINT_SEGMENTS_ROW = Contract(
     name="disjoint_segments",
-    fact=FactKind.ORDER,
     hypothesis=disjoint_hypothesis,
     check=disjoint_check,
     rewrite=disjoint_rewrite,
@@ -584,7 +577,6 @@ def column_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
 #: Corner scatters version on increasing index columns; declared facts map without a check.
 COLUMN_INJECTIVE_ROW = Contract(
     name="injective_columns",
-    fact=FactKind.DISTINCT,
     hypothesis=column_hypothesis,
     check=column_check,
     rewrite=column_rewrite,
@@ -1316,7 +1308,6 @@ def segment_declared(loop: LoopRegion) -> bool:
 #: Segment-confined loops version on the entry guard checking their pointer, index and CSR facts.
 SEGMENT_CONFINED_ROW = Contract(
     name="segment_confined",
-    fact=FactKind.ORDER,
     hypothesis=segment_hypothesis,
     check=segment_check,
     rewrite=segment_rewrite,
@@ -2336,7 +2327,6 @@ def level_rewrite(par_anchor: LoopRegion, context: ContractContext) -> bool:
 #: Level-scheduled row loops version on the cut-off and, undeclared, the validity check before their anchor.
 LEVEL_SCHEDULE_ROW = Contract(
     name="level_scheduled",
-    fact=FactKind.LEVEL_SCHEDULE,
     hypothesis=level_hypothesis,
     check=level_check,
     rewrite=level_rewrite,
@@ -2788,7 +2778,6 @@ def symmetric_declared(loop: LoopRegion) -> bool:
 #: declared ones gather in place (``symmetric_declared``).
 SYMMETRIC_ADJACENCY_ROW = Contract(
     name="symmetric_adjacency",
-    fact=FactKind.SYMMETRIC_ADJACENCY,
     hypothesis=symmetric_hypothesis,
     check=symmetric_check,
     rewrite=symmetric_rewrite,
@@ -2948,8 +2937,6 @@ def constraint_check(loop: LoopRegion, context: ContractContext) -> str | None:
         return None
     if case.kind == "carried":
         assert case.distance is not None
-        if context.assume:
-            return case.distance.condition
         host = invariant_host(loop, case.distance.condition)
         if host is None:
             return case.distance.condition
@@ -2968,7 +2955,7 @@ def constraint_labels(loop: LoopRegion, context: ContractContext) -> tuple[str, 
     case = constraint_case(loop, context)
     if case is not None and case.distance is not None:
         distance = case.distance
-        host = None if context.assume else invariant_host(loop, distance.condition)
+        host = invariant_host(loop, distance.condition)
         flag = None
         if host is not None:
             # The flag ``constraint_check`` saved before the host loop, found by its assignment value
@@ -3003,12 +2990,6 @@ def constraint_labels(loop: LoopRegion, context: ContractContext) -> tuple[str, 
     return None
 
 
-def constraint_assume(loop: LoopRegion, context: ContractContext) -> bool:
-    """Whether assuming the guard holds may specialize in place (all but invariant branches)."""
-    case = constraint_case(loop, context)
-    return case is not None and case.kind != "invariant"
-
-
 def constraint_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
     """Lift the clone proven; an invariant-branch clone first drops the branch it runs without."""
     if carried_distance(par_loop) is None and segment_write(par_loop, par_loop.sdfg) is None:
@@ -3022,8 +3003,8 @@ def constraint_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
 
 
 def constraint_finalize(conditional: ConditionalBlock, condition: str, context: ContractContext) -> None:
-    """Lift the resulting zero-stride fallback to a parallel reduction when reductions lift."""
-    if context.lift_reductions and zero_stride_symbol(condition) is not None:
+    """Lift the resulting zero-stride fallback to a parallel reduction."""
+    if zero_stride_symbol(condition) is not None:
         lift_zero_stride_reduction(conditional, condition, constraint_owner(conditional.sdfg))
 
 
@@ -3031,13 +3012,11 @@ def constraint_finalize(conditional: ConditionalBlock, condition: str, context: 
 #: pointer, or an invariant storing branch) version on that constraint; see ``constraint_case``.
 CONSTRAINT_ROW = Contract(
     name="constraint",
-    fact=FactKind.ORDER,
     hypothesis=constraint_hypothesis,
     check=constraint_check,
     rewrite=constraint_rewrite,
     labels=constraint_labels,
     pin=True,
-    assume=constraint_assume,
     finalize=constraint_finalize,
 )
 
@@ -3233,17 +3212,15 @@ def version_loops(
                 condition,
                 rewrite_callback(contract.rewrite, context),
                 loop.sdfg,
-                assume=bool(context.assume and contract.assume is not None and contract.assume(loop, context)),
                 pin=contract.pin,
                 premise=assumed[0] if assumed else None,
                 labels=labels,
             )
             context.session.forget(sdfg)
-            if conditional is not None and contract.finalize is not None:
+            if contract.finalize is not None:
                 contract.finalize(conditional, condition, context)
             # Nests sharing one check stay adjacent, and fusable, on both arms.
-            if conditional is not None:
-                fold_into_previous(conditional)
+            fold_into_previous(conditional)
             versioned += 1
     return versioned
 
@@ -3267,10 +3244,6 @@ class PremisePass(ppl.Pass):
     def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
         return set()
 
-    def context(self, session: "ProbeSession") -> ContractContext:
-        """The context of one walk that asks its probes of ``session``."""
-        return ContractContext(session)
-
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many loops were versioned or lifted, or ``None`` if none were."""
         # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
@@ -3281,7 +3254,7 @@ class PremisePass(ppl.Pass):
     def version(self, sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], bool] | None = None) -> int:
         """Version or lift the loops of ``sdfg`` (those ``among`` admits, when given) that are parallel under the
         premise; return how many."""
-        context = self.context(session)
+        context = ContractContext(session)
         # Declared nests need no check: the row's declared lift runs first, and the session forgets what it changed.
         lifted = [] if self.contract.declared is None else lift_declared(sdfg, self.contract.declared, among)
         if lifted:
@@ -3342,21 +3315,3 @@ class VersionUnderConstraintPremises(PremisePass):
     """Version loops that are parallel only under an algebraic constraint (carried distance, stride, pointer)."""
 
     contract = CONSTRAINT_ROW
-
-    assume_constraints = properties.Property(
-        dtype=bool,
-        default=False,
-        desc="Assume every constraint holds: emit only the parallel form (no if-else fallback).",
-    )
-    lift_reductions = properties.Property(
-        dtype=bool, default=True, desc="Lift a zero-stride fallback to a parallel reduction."
-    )
-
-    def __init__(self, assume_constraints: bool = False, lift_reductions: bool = True) -> None:
-        super().__init__()
-        self.assume_constraints = assume_constraints
-        self.lift_reductions = lift_reductions
-
-    def context(self, session: "ProbeSession") -> ContractContext:
-        """The walk's context with this pass's ``assume_constraints`` and ``lift_reductions``."""
-        return ContractContext(session, assume=self.assume_constraints, lift_reductions=self.lift_reductions)

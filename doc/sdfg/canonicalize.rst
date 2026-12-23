@@ -46,7 +46,7 @@ returns the same SDFG. ``canonicalize`` followed by ``finalize_for_target`` is t
 
     sdfg.compile()
 
-The arguments most callers set are:
+Every argument after the SDFG is keyword-only:
 
 .. list-table::
    :header-rows: 1
@@ -55,28 +55,24 @@ The arguments most callers set are:
    * - Argument
      - Effect
    * - ``target``
-     - ``'cpu'`` (default) or ``'gpu'``. Picks the target's defaults, for example whether a carried loop is interchanged
-       with an enclosing map (on for CPU, off for GPU).
-   * - ``lift``, ``lift_copy``, ``semantic_lifting``
-     - Recognize contractions, element-wise copies and fills, and the other library operators. ``lift`` and
-       ``semantic_lifting`` default on, while ``lift_copy`` defaults off (copies and fills stay maps and fuse with
-       their neighbours); ``semantic_lifting=False`` keeps every loop nest as plain maps (the vectorizer uses it).
+     - ``'cpu'`` (default) or ``'gpu'``. Decides the few choices that depend on the device (see property 6).
+   * - ``stages``
+     - Run only the listed stage labels (see below).
+   * - ``wavefront``
+     - Skew the loops refused on a dependence that spans two axes into wavefronts (on by default). Off, they stay
+       sequential loops, for a caller that applies the skew itself.
    * - ``nonnegative_symbols``
      - The symbols the caller knows are never negative. Every proof can use them, and the program checks them at
        entry. Any other symbol has an unknown sign.
-   * - ``specialize_constants``
-     - Symbol values to bake in before canonicalization, so constant trip counts unroll and small matrix extents
-       become concrete.
-   * - ``unroll_limit``, ``peel_limit``
-     - Unroll constant-trip loops up to this many iterations; peel up to this many iterations to expose a parallel
-       remainder. Zero disables either one.
+   * - ``stats``
+     - Record which stage settled each loop and the time spent in the solvers (see below).
    * - ``validate``, ``validate_all``
      - Validate the result, or the graph after every stage. Both are off by default, since validation is a
        whole-graph walk and the stage units do not validate themselves.
-   * - ``stages``
-     - Run only the listed stage labels (see below).
-   * - ``stats``
-     - Record which stage settled each loop and the time spent in the solvers (see below).
+
+Recognized computations always become library nodes. To bake in the value of a symbol or a scalar argument, so that a
+trip count or a matrix extent is concrete, call :func:`~dace.sdfg.utils.specialize_symbols` or
+:func:`~dace.sdfg.utils.specialize_scalars` before ``canonicalize``.
 
 
 What the Form Guarantees
@@ -93,8 +89,8 @@ inside the pipeline must preserve them.
    carried dependence is proven, or when no analysis reached a verdict. Making a parallel map sequential again for its
    size or its nesting is a decision of the CPU specialization, not of canonicalization.
 3. **Recognized computations are library nodes.** Reductions (argmax and argmin included), scans, tensor
-   contractions, transposes, symmetric products, rank-k updates, unpivoted LU factorizations, copies, and fills become
-   library nodes. Their ``implementation`` stays unset: ``finalize_for_target`` picks the fast implementation per
+   contractions, transposes, symmetric products, rank-k updates, and unpivoted LU factorizations become library
+   nodes. Copies and fills stay maps, which fuse with their neighbours. Their ``implementation`` stays unset: ``finalize_for_target`` picks the fast implementation per
    target, and code generation expands each node once.
 4. **One reduction shape.** A write-conflict resolution (WCR) appears at a map boundary (a tasklet writes a private
    scalar and the map-exit edge carries the WCR) or at the write of a data-dependent scatter. A WCR that is not a
@@ -105,13 +101,14 @@ inside the pipeline must preserve them.
    A ``dace.map`` that stores ``X[idx[i]] = v`` declares that ``idx`` holds no value twice in the map's range. This is
    trusted: the map stays parallel with no check, and an ``idx`` that breaks it gives undefined results. Write such a
    store as a ``for`` loop when indices may repeat.
-6. **Few target decisions.** The form contains no OpenMP or kernel-launch choices and no persistent kernels. Guards
-   leave the maps they are invariant over (stage ``hoist_guards``), and hoisting them out of loops is a step of the
-   target specialization. The
+6. **Few target decisions.** The form contains no OpenMP or kernel-launch choices and no persistent kernels. The
    ``target`` argument changes a few choices between equally parallel forms: whether a carried loop is interchanged
    with an enclosing map, the chunk of a find-first search, and the tile a wavefront skew walks (64 by 64 on both
    targets, with a thread-block diagonal inside a GPU tile). Canonicalization does not tile any other nest.
-7. **Deterministic.** The same input SDFG and the same DaCe commit produce the same form, node for node.
+7. **Guards are hoisted.** A guard that no iteration changes sits around its map, with one map per branch, and is not
+   tested in every iteration. Hoisting it out of a loop is a step of the target specialization. The guards sink into the maps before fusion, so that they do not block it, and leave
+   them afterwards.
+8. **Deterministic.** The same input SDFG and the same DaCe commit produce the same form, node for node.
 
 
 Pipeline Stages

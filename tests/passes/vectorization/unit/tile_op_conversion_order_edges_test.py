@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ConvertTaskletsToTileOps`` must not read an ordering edge as dataflow.
 
 An EMPTY memlet carries no data: ``StateFusionExtended`` mints one to sequence a WAR/WAW
@@ -44,7 +45,7 @@ def read_then_overwrite_both(
 def _vectorized(tag):
     sdfg = read_then_overwrite_both.to_sdfg(simplify=True)
     sdfg.name = tag
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     VectorizeCPUMultiDim(VectorizeConfig(widths=(8,), target_isa=ISA.SCALAR)).apply_pass(sdfg, {})
     sdfg.validate()
     return sdfg
@@ -85,7 +86,7 @@ def test_ordering_edges_survive_conversion():
     """
     sdfg = read_then_overwrite_both.to_sdfg(simplify=True)
     sdfg.name = "tileop_order_keep"
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     before = sum(
         1
         for sd in sdfg.all_sdfgs_recursive()
