@@ -1159,6 +1159,8 @@ class ProgramVisitor(ExtNodeVisitor):
         self.ended_loops: dict[str, list[tuple[LoopRegion, sympy.Expr, sympy.Expr, sympy.Expr]]] = {}
         self.iterator_copies: dict[str, symbolic.symbol] = {}
 
+        self.resolver = SymbolResolver()
+
         # Indirections
         self.indirections = dict()
         # Scalars already promoted to symbols here, so a second promotion reuses the symbol
@@ -1191,7 +1193,12 @@ class ProgramVisitor(ExtNodeVisitor):
                 node.lineno, node.col_offset, node.lineno, node.col_offset, self.filename
             )
         self.current_ast_stack.append(node)
+        # Facts are reused within one statement
+        if isinstance(node, ast.stmt):
+            self.resolver = SymbolResolver()
         result = super().visit(node)
+        if isinstance(node, ast.stmt):
+            self.resolver = SymbolResolver()
         self.current_ast_stack.pop()
         return result
 
@@ -1512,7 +1519,7 @@ class ProgramVisitor(ExtNodeVisitor):
 
     def facts(self) -> symbolic.Facts:
         """Facts at the current control-flow target."""
-        return SymbolResolver().facts_at(self.cfg_target)
+        return self.resolver.facts_at(self.cfg_target)
 
     def loop_never_runs(self, start: sympy.Expr, stop: sympy.Expr, step: sympy.Expr) -> bool:
         """Whether the specified loop has no iterations under the visible facts."""
