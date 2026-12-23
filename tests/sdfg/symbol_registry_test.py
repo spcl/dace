@@ -166,7 +166,8 @@ def test_sdfg_without_facts_serializes_no_fact_keys():
     sdfg = dace.SDFG("no_facts")
     sdfg.add_state(is_start_block=True)
     sdfg.add_symbol("N", dace.int64)
-    assert sdfg.to_json()["attributes"]["symbol_repo"] == {"params": {"types": {"N": "int64"}}}
+    attributes = sdfg.to_json()["attributes"]
+    assert attributes["symbols"] == {"N": "int64"} and attributes["symbol_repo"] == {"params": {}}
 
 
 def test_validation_rejects_facts_on_undeclared_symbols():
@@ -415,8 +416,7 @@ def test_an_sdfg_saved_without_a_repository_loads_its_symbols():
     saved = sdfg.to_json()
     del saved["attributes"]["symbol_repo"]
     saved["attributes"]["symbols"] = {"N": "int64"}
-    with pytest.warns(UserWarning, match="Unused properties: symbols"):
-        assert dict(dace.SDFG.from_json(saved).symbols) == {"N": dace.int64}
+    assert dict(dace.SDFG.from_json(saved).symbols) == {"N": dace.int64}
 
 
 def test_an_explicit_declaration_after_a_shape_is_kept():
@@ -428,6 +428,15 @@ def test_an_explicit_declaration_after_a_shape_is_kept():
     assert sdfg.symbols["N"] == dace.int64 and sdfg.symbol_repo.params.predicates["N"] == POSITIVE
     sdfg.release_scope_bound_symbols(["N"])
     assert "N" in sdfg.symbols
+
+
+def test_a_saved_sdfg_lists_its_symbols_and_loads_either_form():
+    sdfg = symbols_sdfg("viewer_symbols")
+    saved = sdfg.to_json()
+    assert saved["attributes"]["symbols"] == {"N": "int64", "K": "int64"}
+    assert dace.SDFG.from_json(saved).symbols == sdfg.symbols
+    saved["attributes"]["symbol_repo"]["params"]["types"] = saved["attributes"].pop("symbols")
+    assert dace.SDFG.from_json(saved).symbols == sdfg.symbols
 
 
 def test_arglist_passes_a_scalar_argument_a_shape_names():
@@ -549,6 +558,7 @@ if __name__ == "__main__":
         symbolic.RelationKind.LE, "M / 2", "N", {"M": 4, "N": 2}, {"M": 5, "N": 2}
     )
     test_an_explicit_declaration_after_a_shape_is_kept()
+    test_a_saved_sdfg_lists_its_symbols_and_loads_either_form()
     test_loop_variable_cannot_be_a_symbol()
     test_scope_takes_over_a_symbol_a_shape_declared()
     test_scope_keeps_an_explicitly_declared_symbol()
