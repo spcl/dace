@@ -15,6 +15,11 @@ import pytest
 
 import dace
 from dace.libraries.blas.nodes import Axpy, BatchedMatMul, Dot, Einsum, Gemm, Gemv, Ger, Scal, Symm, Symv, Syr2k, Syrk
+from dace.libraries.lapack.nodes import Getri
+from dace.libraries.lapack.nodes.getrf_nopivot import GetrfNoPivot
+from dace.libraries.linalg.nodes import Cholesky, Inv, TensorDot, TensorTranspose, Transpose
+from dace.libraries.linalg.nodes.lu import LU, LUSolve
+from dace.libraries.linalg.nodes.triangular_solve import TriangularSolve
 from dace.libraries.standard.nodes import Reduce
 from dace.libraries.standard.nodes.arg_reduce import ArgReduce
 from dace.libraries.standard.nodes.broadcast import Broadcast
@@ -120,6 +125,7 @@ def matrix(*names: str) -> dict[str, tuple]:
 VEC, MAT, CUBE = (4, F64), (3, 4, F64), (2, 3, 4, F64)
 BATCHED = ({"_a": CUBE, "_b": (2, 4, 5, F64)}, {"_c": (2, 3, 5, F64)})
 SCAN = ({"_scan_in": VEC}, {"_scan_out": VEC})
+CONTRACTED = ({"_left_tensor": CUBE, "_right_tensor": (4, 5, F64)}, {"_out_tensor": (2, 3, 5, F64)})
 CASES = {
     # BLAS in one thread block
     "scal_block": in_kernel(scaled(Scal, a=2), STRIDED, ["__i"], {"_x": VEC}, {"_res": VEC}),
@@ -182,6 +188,65 @@ CASES = {
         {"_in0": VEC, "_in1": VEC},
         {"_result": (1, F64)},
     ),
+    # Linear algebra
+    "tensordot_block": in_kernel(lambda n: TensorDot(n, left_axes=[2], right_axes=[0]), BLOCK, ["__lane"], *CONTRACTED),
+    "ttranspose_block": in_kernel(
+        lambda n: TensorTranspose(n, axes=[2, 0, 1]),
+        BLOCK,
+        ["__i0", "__lane"],
+        {"_inp_tensor": CUBE},
+        {"_out_tensor": (4, 2, 3, F64)},
+    ),
+    "ttranspose_beta": on_device(
+        lambda n: TensorTranspose(n, axes=[2, 0, 1], beta=2),
+        "cuTENSOR",
+        ["__i0", "__i2"],
+        {"_inp_tensor": CUBE},
+        {"_out_tensor": (4, 2, 3, F64)},
+    ),
+    "ttranspose": Case(
+        lambda n: TensorTranspose(n, axes=[2, 0, 1]),
+        "pure",
+        ["__i0", "__i1", "__i2"],
+        {"_inp_tensor": CUBE},
+        {"_out_tensor": (4, 2, 3, F64)},
+    ),
+    "transpose_block": in_kernel(
+        lambda n: Transpose(n, dtype=F64), BLOCK, ["__i0", "__i1", "__lane"], {"_inp": MAT}, {"_out": (4, 3, F64)}
+    ),
+    "cholesky": Case(Cholesky, "OpenBLAS", ["__i", "__j"], matrix("_a"), matrix("_b")),
+    "cholesky_pure": Case(Cholesky, "pure", ["i", "j", "k"], matrix("_a"), matrix("_b")),
+    "cholesky_block": in_kernel(Cholesky, BLOCK, ["__e", "__i", "__j"], {"_a": (P, P, F64)}, {"_b": (P, P, F64)}),
+    "inv": Case(
+        lambda n: Inv(n, use_getri=False),
+        "OpenBLAS",
+        ["__i"],
+        {"_ain": (P, P, F64)},
+        {"_aout": (P, P, F64)},
+        packed=True,
+    ),
+    "lu": Case(LU, "OpenBLAS", ["__i"], matrix("_a"), {**matrix("_lu"), "_piv": (3, INT)}),
+    "lu_pure": Case(LU, "pure", ["i", "j", "c"], matrix("_a"), {**matrix("_lu"), "_piv": (3, INT)}),
+    "lu_block": in_kernel(LU, BLOCK, ["__i"], matrix("_a"), {**matrix("_lu"), "_piv": (3, INT)}),
+    "lu_solve_pure": Case(LUSolve, "pure", ["i", "r"], {**matrix("_lu", "_b"), "_piv": (3, INT)}, matrix("_x")),
+    "lu_solve_block": in_kernel(LUSolve, BLOCK, ["__i"], {**matrix("_lu", "_b"), "_piv": (3, INT)}, matrix("_x")),
+    "getrf_nopivot": Case(GetrfNoPivot, "pure", ["__lu_k", "__lu_i", "__lu_j"], matrix("_x"), matrix("_x")),
+    "getri": on_device(
+        Getri,
+        "cuSolverDn",
+        ["__i0", "__i1"],
+        {**matrix("_xin"), "_ipiv": (3, INT)},
+        {**matrix("_xout"), "_res": (1, INT)},
+    ),
+    "triangular_solve": Case(
+        TriangularSolve,
+        "OpenBLAS",
+        ["__r", "__c"],
+        {"_a": (P, P, F64), "_b": (P, P, F64)},
+        {"_x": (P, P, F64)},
+        packed=True,
+    ),
+    "triangular_solve_pure": Case(TriangularSolve, "pure", ["r", "c"], matrix("_a", "_b"), matrix("_x")),
     # Sorts, scans and searches
     "scan": Case(Scan, "pure", ["scan_k"], *SCAN),
     "scan_strided": Case(scaled(Scan, stride=2), "pure", ["scan_r", "scan_k"], *SCAN),

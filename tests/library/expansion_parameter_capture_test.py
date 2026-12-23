@@ -11,7 +11,7 @@ import pytest
 
 import dace
 from dace.libraries.blas.nodes import Axpy, BatchedMatMul, Dot, Einsum, Gemm, Gemv, Ger, Scal, Symm, Symv, Syr2k, Syrk
-from dace.libraries.linalg.nodes import Transpose
+from dace.libraries.linalg.nodes import TensorDot, Transpose
 from dace.libraries.sparse.nodes import CSRMM
 from dace.libraries.standard.nodes import Reduce
 from dace.libraries.standard.nodes.argminmax import ArgMin
@@ -165,6 +165,14 @@ CASES = {
         ("_result", (ROWS, COLS)),
         np.multiply,
     ),
+    "tensordot": (
+        lambda n: TensorDot(n, left_axes=[2], right_axes=[0]),
+        "pure",
+        ["__oi0", "__oi2", "__ii0"],
+        {"_left_tensor": (2, 3, 4), "_right_tensor": (4, 5)},
+        ("_out_tensor", (2, 3, 5)),
+        lambda a, b: np.tensordot(a, b, ([2], [0])),
+    ),
     "merge": (
         MergeLibraryNode,
         "pure",
@@ -178,7 +186,7 @@ CASES = {
 
 
 #: The nodes whose result has the rank of its container, so it takes no slice of a larger one
-SAME_RANK = ("batched_matmul",)
+SAME_RANK = ("batched_matmul", "tensordot")
 
 
 @pytest.mark.parametrize("case, param", [(case, param) for case, spec in CASES.items() for param in spec[2]])

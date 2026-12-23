@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LAPACK ``?GETRI``: the inverse of a matrix from its ``getrf`` factors and pivots, in place (``_xin`` and
 ``_xout`` name one buffer).
 
@@ -20,7 +21,12 @@ from dace.libraries.lapack import block as lapack_block
 from dace.libraries.lapack import environments
 from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
 from dace.libraries.lapack.nodes.getrs import Getrs
-from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, call_scratch_lifetime, scratch_storage
+from dace.libraries.standard.helper import (
+    GPU_RESIDENT_STORAGES,
+    call_scratch_lifetime,
+    element_parameters,
+    scratch_storage,
+)
 from dace.libraries.standard.pure_components import operand_array
 from dace.transformation.transformation import ExpandTransformation
 
@@ -114,12 +120,13 @@ class ExpandGetriGPUSolver(ExpandTransformation):
         )[1]
         state = sdfg.add_state(f"{node.label}_state")
         on_device = desc_x.storage in GPU_RESIDENT_STORAGES
+        row, col = element_parameters(sdfg, eye_desc.shape)
         eye_exit = state.add_mapped_tasklet(
             "_eye_",
-            dict(__i0=f"0:{n}", __i1=f"0:{n}"),
+            {row: f"0:{n}", col: f"0:{n}"},
             {},
-            "_out = (__i0 == __i1) ? 1 : 0;",
-            dict(_out=Memlet("_eye[__i0, __i1]")),
+            f"_out = ({row} == {col}) ? 1 : 0;",
+            dict(_out=Memlet(f"_eye[{row}, {col}]")),
             language=dtypes.Language.CPP,
             schedule=dtypes.ScheduleType.GPU_Device if on_device else dtypes.ScheduleType.Default,
             external_edges=True,
