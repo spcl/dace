@@ -358,7 +358,7 @@ def test_fuse_then_refine() -> None:
 
 
 def test_renaming_the_loop_variable_keeps_the_memlet_set_of_a_library_call():
-    """Reproducer: the renamed ``MemletSet`` was built without its facts, which raised a TypeError."""
+    """Reproducer: a ``MemletSet`` keeps its type and renamed subsets."""
     memlets = MemletSet([dace.Memlet("A[k]")])
     call = tn.LibraryCall(node=dace.nodes.LibraryNode("call"), in_memlets=memlets, out_memlets=MemletSet())
     _rename_symbol(call, "k", "kk")

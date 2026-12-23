@@ -1473,7 +1473,7 @@ def write_clamped_tiles(A: dace.float64[40]):
     ],
 )
 def test_ranges_written_by_two_iterations_stay_a_loop(program, applications):
-    """Reproducer: a write range counted as unique per iteration if only one of its bounds moved with the loop."""
+    """Reproducer: a loop maps only if its iterations write disjoint ranges."""
     sdfg = program.to_sdfg(simplify=True)
     loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable == "i")
     transformation = LoopToMap()

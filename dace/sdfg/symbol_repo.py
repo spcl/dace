@@ -59,8 +59,7 @@ class OwnerKind(enum.Enum):
 
 
 class ScopeKey(NamedTuple):
-    """Where a scope owner sits in its SDFG: the block indices down to the region (or state) holding it, and its
-    position among the blocks (``LOOP``), nodes (``ENTRY``) or edges (``EDGE``) there."""
+    """Where a scope owner sits in its SDFG: the block indices down to its graph, and its position there."""
 
     kind: OwnerKind
     graph: tuple[int, ...]
@@ -105,8 +104,7 @@ def bound_names(owner: ScopeOwner) -> set[str]:
 
 
 def scope_bound_names(region: AbstractControlFlowRegion) -> set[str]:
-    """Names bound by ``region`` and the scopes in it, excluding nested SDFGs: variables of loops with an initializer,
-    map and consume parameters, and dynamic scope-entry connectors."""
+    """Names that ``region`` and the loops, maps and consume scopes in it bind, excluding nested SDFGs."""
     owners = [owner for _, owner in scope_owners(region)]
     if isinstance(region, LoopRegion):
         owners.append(region)
@@ -413,13 +411,12 @@ class SymbolRepo:
 
 
 def program_assumptions(sdfg: "SDFG") -> list[Relation]:
-    """Facts explicitly declared for symbols the program takes. Those of nested SDFGs follow from them, see
-    ``NestedSDFG.validate_assumed_facts``."""
+    """Facts declared for the symbols the program takes."""
     free = {str(name) for name in sdfg.free_symbols}
     taken = {name for name in sdfg.used_symbols(all_symbols=False) if name in free and not name.startswith("__dace")}
     constants = {name: value for name, value in sdfg.constants.items() if name not in sdfg.arrays}
     declared = sdfg.symbol_repo.params.declared_relations()
-    # Specialize before filtering: a constant is no name the program takes, but its value is checkable.
+    # Constants are checked by value
     specialized = OrderedSet(relation.replaced(constants) for relation in declared)
     return [relation for relation in specialized if relation_names(relation) <= taken]
 

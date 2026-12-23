@@ -374,8 +374,7 @@ def test_a_given_fact_stays_provable_beside_a_bound_that_mixes_its_symbols():
 
 
 def test_floor_and_ceiling_of_a_real_quotient_take_real_bounds():
-    """For a real ``x``, ``floor(x / 2)`` is 0 at ``x = 1.9`` and ``ceiling(x / 2)`` is 1 at ``x = 0.5``: the integer
-    division bounds would prove both wrong."""
+    """The integer division bounds do not apply to a real ``x``."""
     x = sympy.Symbol("x")
     two = sympy.Integer(2)
     above_one = Facts((Relation(RelationKind.LT, ONE, x),), frozenset())

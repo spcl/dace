@@ -2535,7 +2535,7 @@ class SDFG(ControlFlowRegion):
             ]
             if not new:
                 return
-            # Scope-bound names are never parameters. An assigned name still is one when control flow reads it first.
+            # An assigned name is a parameter only if control flow reads it first
             scoped = scope_bound_names(sdfg) | bound_names
             assigned = interstate_bound_names(sdfg)
             if assigned.intersection(sym.name for sym in new):
@@ -2549,7 +2549,7 @@ class SDFG(ControlFlowRegion):
                         f'Symbol "{sym.name}" of data descriptor "{name}" is not declared, so it gets the default type '
                         f"{symbolic.DEFAULT_SYMBOL_TYPE}; declare it with add_symbol first."
                     )
-                # SymPy may return cached instances of same-named symbols; only explicit add_symbol declares facts
+                # Only an explicit add_symbol declares facts
                 sdfg.add_symbol(sym.name, sym.declaration.dtype)
                 sdfg.symbol_repo.shape_declared.add(sym.name)
 

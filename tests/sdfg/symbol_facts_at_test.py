@@ -321,7 +321,7 @@ def test_a_nested_mapping_to_a_comparison_adds_no_fact():
 
 @pytest.mark.parametrize("text", ["la[k - 1] != 0 or k == 2", "k == 2 and la[0] > 0", "la is None", "la is not None"])
 def test_a_condition_is_no_numeric_expression(text: str):
-    """CloudSC's ``if_cond = llfall[it - 1] != 0 or it == 2`` became the fact ``if_cond == OR(...)``."""
+    """A boolean condition is no numeric expression."""
     assert numeric_expression(text) is None
 
 
@@ -340,7 +340,7 @@ def test_noninteger_enclosing_loop_bound_adds_no_inner_range_fact():
 
 
 def test_the_start_block_trusts_no_assignment_of_a_back_edge():
-    """Reproducer: ``i = 6`` on the back edge into the start state made its first visit divide a negative ``i`` as C."""
+    """Reproducer: the start block takes no fact from an incoming edge."""
     sdfg = dace.SDFG("start_block_back_edge")
     sdfg.add_symbol("i", dace.int64)
     sdfg.add_array("A", [16], dace.int64)
@@ -357,7 +357,7 @@ def test_the_start_block_trusts_no_assignment_of_a_back_edge():
 
 
 def test_an_assigned_division_is_no_exact_fact():
-    """Reproducer: ``i = N / 2`` truncates, yet the facts proved ``2 * i == N``."""
+    """Reproducer: ``i = N / 2`` gives no equality."""
     sdfg = dace.SDFG("truncated_assignment")
     for name in ("i", "N"):
         sdfg.add_symbol(name, dace.int64)

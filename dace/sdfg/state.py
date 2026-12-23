@@ -2801,7 +2801,7 @@ def numeric_expression(value: Any) -> sympy.Expr | None:
         expression = symbolic.pystr_to_symbolic(value)
     except (sympy.SympifyError, SyntaxError, TypeError):
         return None
-    # DaCe's ``OR``, ``AND``, ``Is`` and ``IsNot`` are functions, so Expr: a solve that substitutes into one meets True
+    # These are SymPy functions, but not numbers
     logical = (symbolic.OR, symbolic.AND, symbolic.Is, symbolic.IsNot)
     if not isinstance(expression, sympy.Expr) or isinstance(expression, logical):
         return None
@@ -2896,7 +2896,7 @@ class SymbolResolver:
                 assignments = incoming[0].data.assignments
                 for name, value in assignments.items():
                     expression = numeric_expression(value)
-                    # Skips right-hand sides that read an assigned name or an array element (it changes later)
+                    # Array elements and assigned names may change
                     if (
                         expression is not None
                         and not symbolic.arrays(expression)

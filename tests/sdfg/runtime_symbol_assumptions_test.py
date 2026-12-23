@@ -108,7 +108,7 @@ def test_constants_are_substituted_before_declared_facts_are_filtered():
 
 
 def test_a_fact_between_a_signed_and_an_unsigned_symbol_accepts_negative_values():
-    """Reproducer: C++ converts ``-1`` to unsigned in ``S < U``, so the entry check refused a valid call."""
+    """Reproducer: ``S < U`` holds for a negative ``S``."""
     S, U = dace.symbol("S", dace.int32), dace.symbol("U", dace.uint32)
 
     @dace.program
@@ -126,7 +126,7 @@ def test_a_fact_between_a_signed_and_an_unsigned_symbol_accepts_negative_values(
 
 
 def test_a_fact_with_a_fraction_is_checked_exactly():
-    """Reproducer: C++ truncated ``M / 2``, so the check accepted ``M=5, N=2`` under ``M / 2 <= N``."""
+    """Reproducer: ``M / 2 <= N`` is checked without truncation."""
 
     @dace.program
     def halved(A: dace.int64[1]):
@@ -139,7 +139,7 @@ def test_a_fact_with_a_fraction_is_checked_exactly():
 
 
 def test_a_nested_fact_is_not_checked_against_the_value_on_entry():
-    """Reproducer: ``N = 10`` before the nested SDFG proves its ``5 < m``, but the check refused a call with ``N=3``."""
+    """Reproducer: a nested fact holds at its node, not on entry."""
     inner = dace.SDFG("reassigned_inner")
     inner.add_symbol("m", dace.int64)
     inner.add_symbol_relation("m > 5")

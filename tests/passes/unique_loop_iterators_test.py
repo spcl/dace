@@ -232,9 +232,7 @@ def test_while_loop_no_induction_var():
 
 
 def test_no_postamble_drops_dead_symbol_declaration():
-    """Nothing reads ``i`` after the loops, so once the iterators are renamed no SDFG may still declare or bind ``i``.
-    A stale declaration would leak as a phantom free symbol on the enclosing NestedSDFG boundary (validation:
-    ``Missing symbols on nested SDFG: ['i']``)."""
+    """A renamed iterator that nothing reads later leaves no declaration of ``i``."""
 
     @dace.program
     def sibling_for_loops(x: dace.float64[10, 10]):

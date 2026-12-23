@@ -1003,7 +1003,7 @@ def test_a_symbolic_per_thread_array_moved_by_code_generation_computes_the_right
 
 @pytest.mark.parametrize("layout, stride", [("contiguous", 1), ("coalesced", 64)])
 def test_a_reshaping_view_scales_with_the_lifted_array(layout, stride):
-    """Reproducer: code generation refused ``tmp[2, 40]`` viewed as ``[80]``."""
+    """Reproducer: a view in another shape takes scaled strides."""
     sdfg = dace.SDFG(f"reshaping_view_{layout}")
     sdfg.add_array("out", [64, 80], dace.float64, storage=GLOBAL)
     sdfg.add_array("tmp", [2, 40], dace.float64, transient=True, storage=REGISTER)
@@ -1023,8 +1023,7 @@ def test_a_reshaping_view_scales_with_the_lifted_array(layout, stride):
 
 
 def test_a_view_dropping_a_unit_dimension_takes_the_lifted_strides():
-    """Reproducer: the copy nest views ``tmp[0, 0:NZ]`` as ``[NZ]`` with stride 1. Lifted coalesced, ``NZ`` is strided
-    by ``NX``; a view left at stride 1 read the other threads' slices (doitgen on GPU)."""
+    """Reproducer: a view that drops a unit dimension takes the lifted stride."""
     sdfg = kernel_with_a_unit_dimension_scratch(REGISTER)
     InsertExplicitCopies().apply_pass(sdfg, {})
     sdfg.expand_library_nodes()

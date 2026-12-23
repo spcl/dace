@@ -244,11 +244,7 @@ def test_removed_symbol_is_no_longer_shape_declared():
 
 
 def test_only_a_declaration_overrides_an_earlier_expression_of_a_shape_symbol():
-    """SymPy's cache may hand back an earlier expression whose symbol object has another dtype.
-
-    A declaration wins over it. Without one, the shape symbol takes the dtype of the object the
-    expression holds, which is the earlier one.
-    """
+    """A declared dtype wins over the dtype of the shape's symbol object."""
     first = dace.symbol("Nhist", dace.int32)
     assert 2 * first == 2 * first
     declared = dace.SDFG("declared_extent")
@@ -424,7 +420,7 @@ def test_attaching_a_block_releases_the_symbols_its_scopes_bind(in_loop):
 
 
 def test_an_explicit_declaration_after_a_shape_is_kept():
-    """Reproducer: a map over ``N`` removed the ``N`` declared after a shape had named it."""
+    """Reproducer: ``add_symbol`` after a shape makes the symbol explicit."""
     sdfg = dace.SDFG("declared_after_shape")
     with pytest.warns(UserWarning, match="is not declared"):
         sdfg.add_array("A", [dace.symbol("N")], dace.float64)

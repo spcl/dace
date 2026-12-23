@@ -205,7 +205,7 @@ def test_shape_symbols_take_predicates_only_from_explicit_declarations():
 
 
 def test_a_cached_shape_expression_declares_no_predicates():
-    """A cached ``R**M`` carries the poisoner's symbol objects; auto-declaration must ignore their declarations."""
+    """Declarations of symbol objects in a shape are ignored."""
     poison = dace.symbol("R", positive=True, integer=True) ** dace.symbol("M", positive=True, integer=True)
     shape = dace.symbol("R", positive=True, integer=True) ** dace.symbol("M", integer=True)
     assert shape is poison  # SymPy's construction cache returned the first expression

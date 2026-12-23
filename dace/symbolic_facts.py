@@ -116,11 +116,7 @@ Solution = tuple[
 
 
 class Facts:
-    """Relations that hold at one graph point, with integer names known from dtypes or scope declarations.
-
-    ``Facts.none()`` assumes nothing. Unsupported proofs return ``Truth.UNKNOWN``. Solutions rewrite symbols in
-    nonnegative slack variables and are cached explicitly.
-    """
+    """Relations that hold at one graph point, and the names known to be integers."""
 
     __slots__ = ("relations", "integers", "solution", "fallback", "memo")
 
@@ -424,8 +420,7 @@ class Division(NamedTuple):
     kind: DivisionKind
     numerator: sympy.Expr
     denominator: sympy.Expr
-    #: Whether both operands are integers. A ``floor`` or ``ceiling`` of other operands may be a real's: its quotient
-    #: then only lies within one of ``x / y``
+    #: Whether both operands are integers
     integral: bool = True
 
     def bounds(self, lower: bool) -> tuple[sympy.Expr, ...]:
@@ -597,7 +592,7 @@ def ask(query: Relation, facts: Facts) -> Truth:
     """Whether the query holds under the facts."""
     if query.kind is RelationKind.DIVIDES:
         return divides(query, facts)
-    # The elimination may have solved a fact's symbols away (``0 < R`` beside ``i <= N + 2 * R - 1``)
+    # Elimination may remove the symbols of a known fact
     if query in facts.known():
         return Truth.TRUE
     expr = cast(sympy.Expr, sympy.sympify(query.rhs - query.lhs))
@@ -639,8 +634,7 @@ def ask(query: Relation, facts: Facts) -> Truth:
 
 
 def ordered_equality(lhs: sympy.Expr, rhs: sympy.Expr, facts: Facts) -> bool | None:
-    """Whether ``lhs == rhs`` follows from order facts: False if one side is less than the other, True if each is at
-    most the other, None otherwise."""
+    """Whether ``lhs == rhs`` follows from order facts, or None if undecided."""
     if holds(Relation(RelationKind.LT, lhs, rhs), facts) or holds(Relation(RelationKind.LT, rhs, lhs), facts):
         return False
     if holds(Relation(RelationKind.LE, lhs, rhs), facts) and holds(Relation(RelationKind.LE, rhs, lhs), facts):

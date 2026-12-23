@@ -60,8 +60,7 @@ def _check_range(subset: subsets.Subset, a: IndexExpr, itersym: symbolic.symbol,
 def writes_disjoint_elements(
     subset: subsets.Subset, itervar: str, step: IndexExpr, varying: OrderedSet[str], facts: symbolic.Facts
 ) -> bool:
-    """Whether two iterations never write the same element: in some dimension, the range of a later iteration, whose
-    ``varying`` symbols may differ, lies beyond that of an earlier one."""
+    """Whether two iterations write disjoint ranges in some dimension. ``varying`` symbols may differ between them."""
     direction = step_direction(step, facts)
     names = {itervar, *varying, *(str(s) for s in subset.free_symbols if str(s).startswith(NESTED_PREFIX))}
     later = {name: sp.Symbol(f"later:{name}") for name in names}
@@ -94,8 +93,8 @@ NESTED_PREFIX = "nested:"
 
 
 def _through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG) -> subsets.Subset:
-    """Copy of an inner ``subset`` in terms of the outer symbols; matches by name, so the inner
-    symbol's dtype does not matter. Marks symbols of the nested SDFG's own, which may share an outer name."""
+    """Copy of an inner ``subset`` in terms of the outer symbols, matched by name. Unmapped symbols get
+    ``NESTED_PREFIX``."""
     outer = copy.deepcopy(subset)
     inner_syms = {s for rng in outer.ndrange() for x in rng if symbolic.issymbolic(x) for s in x.free_symbols}
     outer.replace(

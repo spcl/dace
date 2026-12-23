@@ -220,8 +220,7 @@ def test_constant_range_index_with_an_outer_parameter_covers_the_modulo():
 
 
 def test_multiplier_of_unknown_sign():
-    """``A[K * i]`` may run either way through ``A``, so it reads all of it; ``A[P * i]`` with a positive ``P`` reads
-    every ``P``-th element up to ``P * (N - 1)``."""
+    """The sign of a multiplier decides whether the subset is exact."""
     N = dace.symbol("N")
     K = dace.symbol("K")
     P = dace.symbol("P", positive=True)

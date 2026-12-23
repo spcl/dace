@@ -45,7 +45,7 @@ def test_floor_division_of_nonnegative_symbols_prints_division():
 
 
 def test_looking_up_the_printing_facts_may_print_a_division():
-    """Reproducer: type inference prints a map's range while its facts are derived, which recursed forever."""
+    """Reproducer: a fact lookup may print a division itself."""
 
     def lookup() -> symbolic.Facts:
         assert symstr(K // 4, cpp_mode=True) == "(py_floor(K, 4))"
@@ -172,7 +172,7 @@ def test_nested_ceiling_rounds_up_for_a_negative_divisor():
 
 
 def test_a_division_that_leaves_no_rounding_prints_no_rounding():
-    """Reproducer: ``(2 * N) // 2`` is ``floor(N)`` in SymPy, which C++ code called on an integer loop bound."""
+    """Reproducer: a quotient that is an integer prints without rounding."""
     for expr in ((2 * N) // 2, N // 1, (N * K) // K, sympy.ceiling(2 * N / 2)):
         assert symstr(expr, cpp_mode=True) == "N"
 
