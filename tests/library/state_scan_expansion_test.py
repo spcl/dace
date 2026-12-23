@@ -10,6 +10,7 @@ import pytest
 
 import dace
 from dace.libraries.standard.nodes.state_scan import StateScan
+from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
 
@@ -87,6 +88,21 @@ def test_a_scan_expands_when_an_operand_is_named_like_its_scratch(program, opera
     assert operand in sdfg.arrays
 
 
+# Reproducer: every step divided the iterations by the chunks to test for the chunk's end, which doubled the time of
+# aho_corasick's and huffman_decode's speculative runs
+@pytest.mark.parametrize("program", [crc16_full, dfa_table])
+def test_a_run_over_a_chunk_computes_the_end_of_the_chunk_once(program):
+    sdfg = expand_pure(program)
+    tests = [
+        region.loop_condition.as_string
+        for region in sdfg.all_control_flow_regions(recursive=True)
+        if isinstance(region, LoopRegion) and region.label.endswith("_iterations")
+    ]
+
+    assert tests
+    assert not any("int_ceil" in test or "min(" in test for test in tests)
+
+
 def test_a_scan_inside_a_map_runs_as_one_chunk_without_scratch():
     """The block tables used to be host heap arrays that a kernel around the scan could not see."""
     sdfg = expand_pure(dfa_per_row)
@@ -106,3 +122,5 @@ if __name__ == "__main__":
     for program, operand in [(crc16_full, "full"), (crc16_raw, "raw"), (dfa_table, "table")]:
         test_a_scan_expands_when_an_operand_is_named_like_its_scratch(program, operand)
     test_a_scan_inside_a_map_runs_as_one_chunk_without_scratch()
+    for program in (crc16_full, dfa_table):
+        test_a_run_over_a_chunk_computes_the_end_of_the_chunk_once(program)

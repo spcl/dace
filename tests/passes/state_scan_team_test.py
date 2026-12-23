@@ -234,6 +234,24 @@ def test_either_arm_counts_what_the_loop_counts(threads, length):
     assert crc[0] == reference_crc16(data[:length], 0x8408)
 
 
+@dace.program
+def packed_triangle(source: dace.float64[N, N], packed: dace.float64[N * N]):
+    for i in range(N):
+        k = (i + 1) * i // 2 + i
+        for j in range(i, N):
+            packed[k] = packed[k] + source[j, i]
+            k = k + j + 1
+
+
+# Reproducer: the test asked for ``N - i`` iterations to pay for ``128 * N**2`` states, so its scan arm never ran (tsvc s141)
+def test_a_loop_no_longer_than_its_states_cost_is_not_lifted():
+    sdfg = before_lifting(packed_triangle)
+    LiftScans().lift_finite_scans(sdfg, {})
+
+    assert not state_scans(sdfg)
+    assert not team_choices(sdfg)
+
+
 # Reproducer: one thread ran the scan and then the map of its states, two passes for the loop's one
 def test_a_loop_inside_a_parallel_map_stays_the_loop():
     rng = np.random.default_rng(9)
