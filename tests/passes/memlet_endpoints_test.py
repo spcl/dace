@@ -3,6 +3,8 @@
 """A copy edge's memlet names one of its two ends, and ``subset`` belongs to that end. Every pass that asks what a
 copy reads or writes must answer the same for both spellings."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from ordered_set import OrderedSet
@@ -13,6 +15,7 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import recurrence
 from dace.transformation.passes.canonicalize import dead_stores
+from dace.transformation.passes.canonicalize.idiom_recognition import lift_scans
 from dace.transformation.passes.canonicalize.induction_variable_substitution import ClosedFormSubstitution
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
 from dace.transformation.passes.loop_to_reduce import LoopToReduce
@@ -240,6 +243,49 @@ def test_value_walk_reads_the_carrier_through_a_staging_copy(names):
 
     _, _, _, carries, _ = walked
     assert [str(k) for k in carries] == ["-1"]
+
+
+@pytest.mark.parametrize("names", NAMES)
+def test_scan_hold_branch_is_read_through_a_staged_copy(names):
+    """``out[i] = out[i - 1]`` staged through a scalar holds the carry."""
+    sdfg = SDFG("hold")
+    sdfg.add_array("out", ["N"], dace.float64)
+    sdfg.add_transient("tmp", [1], dace.float64)
+    state = sdfg.add_state()
+    tmp = state.add_access("tmp")
+    write = state.add_write("out")
+    copy(state, state.add_read("out"), tmp, "i - 1", "0", names)
+    copy(state, tmp, write, "0", "i", names)
+    info = SimpleNamespace(
+        out_name="out", scan_axis=0, coef=1, k_r=dace.symbolic.pystr_to_symbolic("i - 1"), other_indices=()
+    )
+
+    assert lift_scans._writes_only_the_carry_slot(state, write, info, "i")
+
+
+@pytest.mark.parametrize("names", NAMES)
+def test_carriers_stored_through_a_staged_copy_are_sliced(names):
+    """Two prefix sums in one loop, the first stored as a copy of a staged scalar."""
+    sdfg = SDFG("two_carriers")
+    for name in ("p", "q", "x"):
+        sdfg.add_array(name, ["N"], dace.float64)
+    sdfg.add_transient("tmp", [1], dace.float64)
+    loop = LoopRegion("loop", "i < N", "i", "i = 1", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+    stored = state.add_access("p")
+    for out, carrier, operand, index in (("tmp", "p", "x", "i"), ("q", "q", "p", "i - 1")):
+        tasklet = state.add_tasklet(f"sum_{carrier}", {"u", "v"}, {"o"}, "o = u + v")
+        state.add_edge(state.add_read(carrier), None, tasklet, "u", Memlet(f"{carrier}[i - 1]"))
+        state.add_edge(state.add_read(operand), None, tasklet, "v", Memlet(f"{operand}[{index}]"))
+        target = state.add_access(out)
+        state.add_edge(tasklet, "o", target, None, Memlet(f"{out}[0]" if out == "tmp" else f"{out}[i]"))
+        if out == "tmp":
+            copy(state, target, stored, "0", "i", names)
+
+    slices = lift_scans.carrier_slices(loop, sdfg)
+
+    assert slices is not None and [name for name, _ in slices] == ["p", "q"]
 
 
 if __name__ == "__main__":
