@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``Norm2``: Fortran ``NORM2(X [, DIM])``, ``sqrt(sum(X**2))`` over the whole array or along ``DIM``."""
 
 import dace
@@ -16,7 +17,13 @@ from dace.libraries.standard.block_reduce import (
     linear_element,
 )
 from dace.libraries.standard.environments.cub import BlockCollectives
-from dace.libraries.standard.helper import connector_array, fortran_axis, map_ranges, reduced_coordinates
+from dace.libraries.standard.helper import (
+    connector_array,
+    element_parameters,
+    fortran_axis,
+    map_ranges,
+    reduced_coordinates,
+)
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation.transformation import ExpandTransformation
@@ -35,7 +42,8 @@ class ExpandNorm2Pure(ExpandTransformation):
         shape = connector_array(sdfg, "_x", sdutil.in_edge_with_name(node, parent_state, "_x").data, parent_sdfg)
         connector_array(sdfg, "_out", sdutil.out_edge_with_name(node, parent_state, "_out").data, parent_sdfg)
         axis = fortran_axis(node, node.dim, len(shape))
-        out_ranges, out = reduced_coordinates(shape, axis)
+        params = element_parameters(sdfg, shape)
+        out_ranges, out = reduced_coordinates(shape, axis, params)
         sdfg.add_transient("_sumsq", sdfg.arrays["_out"].shape, sdfg.arrays["_x"].dtype)
 
         init = sdfg.add_state(f"{node.label}_init")
@@ -43,10 +51,10 @@ class ExpandNorm2Pure(ExpandTransformation):
             "init", out_ranges, {}, "__out = 0", {"__out": dace.Memlet(f"_sumsq[{out}]")}, external_edges=True
         )
         squares = sdfg.add_state_after(init, f"{node.label}_squares")
-        element = ", ".join(f"__i{d}" for d in range(len(shape)))
+        element = ", ".join(params)
         squares.add_mapped_tasklet(
             "squares",
-            map_ranges(shape),
+            map_ranges(shape, params),
             {"__in": dace.Memlet(f"_x[{element}]")},
             "__out = __in * __in",
             {"__out": dace.Memlet(f"_sumsq[{out}]", wcr="lambda a, b: a + b")},
