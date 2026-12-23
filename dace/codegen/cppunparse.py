@@ -167,6 +167,10 @@ class CPPLocals(LocalScheme):
             del self.locals[var]
 
 
+def _is_string(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
 class CPPUnparser:
     """Methods in this class recursively traverse an AST and
     output C++ source code for the abstract syntax; original formatting
@@ -698,33 +702,28 @@ class CPPUnparser:
         result = tree.s
         self._write_constant(result)
 
-    format_conversions = {97: "a", 114: "r", 115: "s"}
+    def _JoinedStr(self, t):
+        """Generates a formatted string, whose memory is valid until the end of the statement that contains it."""
+        self.write('(std::string("")')
+        for part in t.values:
+            self.write(" + ")
+            if _is_string(part):
+                self._write_constant(part.value)
+            elif isinstance(part, ast.FormattedValue):
+                self.dispatch(part)
+            else:
+                raise NotImplementedError(f"Invalid part of a formatted string: {ast.dump(part)}")
+        self.write(").c_str()")
 
     def _FormattedValue(self, t):
-        # FormattedValue(expr value, int? conversion, expr? format_spec)
-        self.write("{")
+        if t.format_spec is not None or t.conversion not in (-1, None):
+            raise NotImplementedError("Format specifications of strings are not supported in tasklets")
+        if isinstance(t.value, ast.Constant):
+            self._write_constant(str(t.value.value))
+            return
+        self.write("dace::str(")
         self.dispatch(t.value)
-        if t.conversion is not None and t.conversion != -1:
-            self.write("!")
-            self.write(self.format_conversions[t.conversion])
-            # raise NotImplementedError(ast.dump(t, True, True))
-        if t.format_spec is not None:
-            self.write(":")
-            if isinstance(t.format_spec, ast.Str):
-                self.write(t.format_spec.s)
-            else:
-                self.dispatch(t.format_spec)
-        self.write("}")
-
-    def _JoinedStr(self, t):
-        # JoinedStr(expr* values)
-        self.write("f'''")
-        for value in t.values:
-            if isinstance(value, ast.Str):
-                self.write(value.s)
-            else:
-                self.dispatch(value)
-        self.write("'''")
+        self.write(")")
 
     def _Name(self, t):
         if t.id in _py2c_reserved:

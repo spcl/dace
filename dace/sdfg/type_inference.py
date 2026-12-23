@@ -394,13 +394,13 @@ def _FormattedValue(t, symbols, inferred_symbols):
     _dispatch(t.value, symbols, inferred_symbols)
 
     if t.format_spec is not None:
-        if not isinstance(t.format_spec, ast.Str):
+        if not isinstance(t.format_spec, ast.Constant):
             _dispatch(t.format_spec, symbols, inferred_symbols)
 
 
 def _JoinedStr(t, symbols, inferred_symbols):
     for value in t.values:
-        if not isinstance(value, ast.Str):
+        if not isinstance(value, ast.Constant):
             _dispatch(value, symbols, inferred_symbols)
     return dtypes.pointer(dtypes.int8)
 
