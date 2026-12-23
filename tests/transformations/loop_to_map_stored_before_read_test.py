@@ -12,7 +12,7 @@ import dace
 from dace import nodes, subsets, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.propagation import propagate_memlets_sdfg
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.transformation.interstate.loop_to_map import certain_sweep, read_before_written
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
@@ -377,6 +377,48 @@ def test_a_counter_read_ahead_of_its_loop_holds_what_the_iteration_before_left()
     b = np.zeros_like(a)
     sdfg(A=a.copy(), B=b)
     assert np.array_equal(b, expected)
+
+
+def fill_state(region, label: str, value: str, start: bool) -> dace.SDFGState:
+    state = region.add_state(label, is_start_block=start)
+    target = {"o": dace.Memlet("r[k]")}
+    state.add_mapped_tasklet(label, {"k": f"0:{COLUMNS}"}, {}, f"o = {value}", target, external_edges=True)
+    return state
+
+
+@pytest.mark.parametrize("skipped", [False, True])
+def test_a_called_function_that_returns_in_each_arm_stores_what_every_arm_stores(skipped):
+    """``row = f(A[i, 0])`` with ``f`` returning from both arms of an ``if``; ``skipped``: one arm returns first."""
+    sdfg = dace.SDFG(f"returning_callee_{skipped}")
+    for name in ("A", "B"):
+        sdfg.add_array(name, [ROWS, COLUMNS], dace.float64)
+    sdfg.add_transient("row", [COLUMNS], dace.float64)
+    loop = LoopRegion("rows", f"i < {ROWS}", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    called = dace.SDFG("called")
+    called.add_array("a", [ROWS, COLUMNS], dace.float64)
+    called.add_symbol("i", dace.int64)
+    called.add_array("r", [COLUMNS], dace.float64)
+    block = ConditionalBlock("choose")
+    called.add_node(block, is_start_block=True)
+    for label, condition in (("high", CodeBlock("a[i, 0] > 0.5")), ("low", None)):
+        arm = ControlFlowRegion(label, sdfg=called)
+        block.add_branch(condition, arm)
+        leave = ReturnBlock(f"leave_{label}")
+        if skipped and label == "low":
+            arm.add_node(leave, is_start_block=True)
+            arm.add_edge(leave, fill_state(arm, f"fill_{label}", "2.0", start=False), dace.InterstateEdge())
+        else:
+            stored = fill_state(arm, f"fill_{label}", "3.0" if condition else "2.0", start=True)
+            arm.add_node(leave)
+            arm.add_edge(stored, leave, dace.InterstateEdge())
+    store = loop.add_state("store", is_start_block=True)
+    node = store.add_nested_sdfg(called, {"a"}, {"r"}, {"i": "i"})
+    store.add_edge(store.add_read("A"), None, node, "a", dace.Memlet(f"A[0:{ROWS}, 0:{COLUMNS}]"))
+    store.add_edge(node, "r", store.add_write("row"), None, dace.Memlet(f"row[0:{COLUMNS}]", dynamic=True))
+    chained(loop, store, copied(loop, "read", "row[k]", "B[i, k]", bound=str(COLUMNS)))
+    sdfg.validate()
+    assert ("row" in read_before_written(loop, OrderedSet(["row"]))) == skipped
 
 
 POINT = subsets.Range([(symbolic.pystr_to_symbolic("j + 1"),) * 2 + (1,)])

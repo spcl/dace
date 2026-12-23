@@ -1864,6 +1864,15 @@ def certain_sweep(box: subsets.Range, name: str, bounds: tuple, facts: symbolic.
     return subsets.Range(ranges)
 
 
+def until_a_jump(blocks: Iterable[ControlFlowBlock]) -> Iterator[ControlFlowBlock]:
+    """``blocks`` up to and with the first one that holds a break, a continue or a return."""
+    for block in blocks:
+        yield block
+        inside = block.all_control_flow_blocks() if isinstance(block, AbstractControlFlowRegion) else [block]
+        if any(isinstance(b, (BreakBlock, ContinueBlock, ReturnBlock)) for b in inside):
+            return
+
+
 def straight_line(region: ControlFlowRegion) -> list[ControlFlowBlock] | None:
     """The blocks of ``region`` in order if every pass runs each of them once and to its end, else None."""
     if not array_facts.straight(region) or any(
@@ -1947,8 +1956,15 @@ def stored_by_run(
             return []
         first, *others = [stored_by_run(branch, name, facts, holds) for unused, branch in block.branches]
         return [box for box in first if all(box in boxes for boxes in others)]
-    if not isinstance(block, ControlFlowRegion) or (blocks := straight_line(block)) is None:
+    if not isinstance(block, ControlFlowRegion):
         return []
+    blocks = straight_line(block)
+    if blocks is None:
+        if isinstance(block, LoopRegion) or not array_facts.straight(block):
+            return []
+        # A block that may leave the region early still runs, with what it stores first. The blocks after it may not
+        order = cfg_analysis.blockorder_topological_sort(block, recursive=False, ignore_nonstate_blocks=False)
+        blocks = list(until_a_jump(order))
     boxes = [box for inner in blocks for box in stored_by_run(inner, name, facts, holds)]
     if not boxes:
         return []
