@@ -76,6 +76,27 @@ def test_induction_substitution_writes_the_slot_the_copy_writes(names):
 
 
 @pytest.mark.parametrize("names", NAMES)
+def test_induction_substitution_reads_the_element_the_staging_copy_reads(names):
+    """``A[0] = A[3] + 1`` through a staged scalar is no accumulation."""
+    sdfg = SDFG("iv_staged")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_transient("tmp", [1], dace.float64)
+    loop = one_loop(sdfg, "3")
+    state = loop.add_state("body", is_start_block=True)
+    tasklet = state.add_tasklet("inc", {"v"}, {"o"}, "o = v + 1.0")
+    tmp = state.add_access("tmp")
+    copy(state, state.add_read("A"), tmp, "3", "0", names)
+    state.add_edge(tmp, None, tasklet, "v", Memlet("tmp[0]"))
+    state.add_edge(tasklet, "o", state.add_write("A"), None, Memlet("A[0]"))
+
+    ClosedFormSubstitution().apply_pass(sdfg, {})
+    a = np.array([0.0, 0.0, 0.0, 5.0])
+    sdfg(A=a)
+
+    np.testing.assert_array_equal(a, [6.0, 0.0, 0.0, 5.0])
+
+
+@pytest.mark.parametrize("names", NAMES)
 def test_scatter_index_found_behind_a_copy_store(names):
     """``out[idx[i]] = tmp`` written as a copy scatters through ``idx``."""
     sdfg = SDFG("scatter_copy")
