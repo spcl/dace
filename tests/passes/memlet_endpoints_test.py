@@ -11,6 +11,7 @@ import dace
 from dace import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.analysis import recurrence
 from dace.transformation.passes.canonicalize import dead_stores
 from dace.transformation.passes.canonicalize.induction_variable_substitution import ClosedFormSubstitution
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
@@ -218,6 +219,27 @@ def test_loop_to_reduce_keeps_a_scan_output_written_by_a_copy(names):
     sdfg(A=np.arange(5.0), acc=acc, C=c, N=5)
 
     np.testing.assert_array_equal(c, np.cumsum(np.arange(5.0)))
+
+
+@pytest.mark.parametrize("names", NAMES)
+def test_value_walk_reads_the_carrier_through_a_staging_copy(names):
+    """``out[i] = out[i - 1] + 1`` with the carry staged into a scalar."""
+    sdfg = SDFG("staged_carry")
+    sdfg.add_array("out", ["N"], dace.float64)
+    sdfg.add_transient("tmp", [1], dace.float64)
+    loop = LoopRegion("loop", "i < N", "i", "i = 1", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+    tmp = state.add_access("tmp")
+    copy(state, state.add_read("out"), tmp, "i - 1", "0", names)
+    tasklet = state.add_tasklet("inc", {"v"}, {"o"}, "o = v + 1.0")
+    state.add_edge(tmp, None, tasklet, "v", Memlet("tmp[0]"))
+    write = state.add_edge(tasklet, "o", state.add_write("out"), None, Memlet("out[i]"))
+
+    walked = recurrence.value_walk(state, sdfg, write, "out", "i", dace.symbolic.symbol("i"))
+
+    _, _, _, carries, _ = walked
+    assert [str(k) for k in carries] == ["-1"]
 
 
 if __name__ == "__main__":
