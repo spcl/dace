@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the ``dace::reduce`` runtime facility and the CPU expansion that calls it.
 
 Three gates. (1) ``dace/runtime/include/dace/reduction.h`` compiles warning-free under the
@@ -493,3 +494,4 @@ def test_a_complex_atomic_sum_compiles_and_folds_under_openmp(tmp_path):
     env = dict(os.environ, OMP_NUM_THREADS="8")
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True, env=env).stdout.split()
     assert [float(v) for v in out] == [4096.0, 8192.0, 4096.0, -4096.0], out
+    assert b"GOMP_critical" not in exe.read_bytes(), "one lock would serialize updates of distinct elements"
