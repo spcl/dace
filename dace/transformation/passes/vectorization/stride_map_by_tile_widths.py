@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``StrideMapByTileWidths`` -- set inner map step to the per-dim tile width on
 every K-dim eligible inner map.
 
@@ -101,6 +102,8 @@ class StrideMapByTileWidths(ppl.Pass):
                 # step-1 loop and is no mask-free tile interior
                 n.map.label = n.map.label.removesuffix(TILE_MAIN_MARKER)
             if not tileable:
+                # The split recorded widths for it; the recorded maps are the ones that got a stride
+                self.tile_widths.pop(n, None)
                 continue
             if n.map.label.endswith(SCALAR_TAIL_MARKER):  # scalar_postamble tail: keep step 1
                 continue

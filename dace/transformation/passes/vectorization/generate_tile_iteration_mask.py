@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Attach a K-dim iteration mask to every K-dim eligible inner map.
 
 Adds a ``_tile_iter_mask`` register transient plus its ``TileMaskGen`` producer
@@ -176,7 +177,8 @@ class GenerateTileIterationMask(ppl.Pass):
             # bounds on every tiled dim, lowered with ``has_mask=False``).
             if n.map.label.endswith((SCALAR_TAIL_MARKER, TILE_K1_TAIL_MARKER, TILE_MAIN_MARKER)):
                 continue
-            if not is_vectorizable_map(g, n, len(self.widths), scan_cache=scan_cache):
+            # Asked again of a widened body, the gate may answer differently: a strided map is a tile map
+            if n not in self.tile_widths and not is_vectorizable_map(g, n, len(self.widths), scan_cache=scan_cache):
                 continue
             spec = specs[n] if specs is not None else self._spec_for(g, n)
             if spec is not None:

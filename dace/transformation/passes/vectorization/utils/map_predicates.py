@@ -429,15 +429,18 @@ def lane_widths(widths: tuple[int, ...], iter_vars: tuple[str, ...]) -> tuple[in
 
 
 def tile_body_nsdfgs(
-    sdfg: dace.SDFG, widths: tuple[int, ...]
+    sdfg: dace.SDFG, widths: tuple[int, ...], strided: TileWidthsState | None = None
 ) -> Iterator[tuple[SDFGState, dace.nodes.NestedSDFG, dace.nodes.MapEntry]]:
     """Yield ``(state, nsdfg_node, map_entry)`` for every tile-tagged body NSDFG.
 
-    Skips scalar and K=1 tails. All maps are gated on the graph as passed in,
+    Skips scalar and K=1 tails. All maps are selected on the graph as passed in,
     before the caller rewrites any body.
 
     :param sdfg: The SDFG to walk, recursively.
     :param widths: Per-dim tile widths, innermost-last.
+    :param strided: The maps the vectorizer gave a tile stride. They are the tile maps, whatever the gate says about a
+        body the passes since then rewrote: a copy between two widened transients looks like a slice copy of the
+        program. The gate selects only where nothing is recorded, for a pass that runs alone.
     """
     from dace.transformation.passes.vectorization.split_map_for_tile_remainder import (
         SCALAR_TAIL_MARKER,
@@ -450,7 +453,9 @@ def tile_body_nsdfgs(
         if not isinstance(node, dace.nodes.MapEntry) or not isinstance(parent, SDFGState):
             continue
         try:
-            if not is_vectorizable_map(parent, node, len(widths), scan_cache=scan_cache):
+            if not (
+                node in strided if strided else is_vectorizable_map(parent, node, len(widths), scan_cache=scan_cache)
+            ):
                 continue
         except (StopIteration, ValueError):
             continue

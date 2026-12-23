@@ -14,14 +14,17 @@ from dace.transformation.passes.vectorization.vectorize_multi_dim import (
 )
 from tests.corpus import corpus_suite
 
-#: Kernels that failed in this order
+#: Kernels that failed in this order, and whether they tile: huffman_decode scatters through an index of an index
 KERNELS = [
-    ("tsvc", "s116_d_single"),
+    ("tsvc", "s116_d_single", True),
+    ("tsvc", "s3111_d_single", True),
+    ("automata", "aho_corasick", True),
+    ("automata", "huffman_decode", False),
 ]
 
 
-@pytest.mark.parametrize("suite, name", KERNELS)
-def test_a_finalized_kernel_vectorizes_and_matches_its_reference(suite, name):
+@pytest.mark.parametrize("suite, name, tiles", KERNELS)
+def test_a_finalized_kernel_vectorizes_and_matches_its_reference(suite, name, tiles):
     def transform(sdfg):
         canonicalize(sdfg, target="cpu")
         finalize_for_target(sdfg, "cpu")
@@ -31,10 +34,10 @@ def test_a_finalized_kernel_vectorizes_and_matches_its_reference(suite, name):
     full_name = next(k for s, k in corpus_suite.kernels() if s == suite and k.endswith(name))
     context = corpus_suite.make(suite, full_name)
     sdfg = corpus_suite.build(context, transform, "finalized_vectorized")
-    assert any(isinstance(node, EMITTABLE_TILE_NODE_TYPES) for node, state in sdfg.all_nodes_recursive())
+    assert tiles == any(isinstance(node, EMITTABLE_TILE_NODE_TYPES) for node, state in sdfg.all_nodes_recursive())
     assert corpus_suite.run_matches(context, sdfg)
 
 
 if __name__ == "__main__":
-    for suite, name in KERNELS:
-        test_a_finalized_kernel_vectorizes_and_matches_its_reference(suite, name)
+    for suite, name, tiles in KERNELS:
+        test_a_finalized_kernel_vectorizes_and_matches_its_reference(suite, name, tiles)

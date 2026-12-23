@@ -882,7 +882,7 @@ class WidenAccesses(ppl.Pass):
         """
         widths = tile_widths_state(pipeline_results)
         total = 0
-        for state, nsdfg_node, map_entry in tile_body_nsdfgs(sdfg, self.widths):
+        for state, nsdfg_node, map_entry in tile_body_nsdfgs(sdfg, self.widths, widths):
             map_widths = map_tile_widths(state, map_entry, self.widths, widths)
             self.body_widths = map_widths
             K = len(map_widths)

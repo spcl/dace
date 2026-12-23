@@ -1552,7 +1552,7 @@ class InsertTileLoadStore(ppl.Pass):
         """
         widths = tile_widths_state(pipeline_results)
         total = 0
-        for _state, nsdfg_node, map_entry in tile_body_nsdfgs(sdfg, self.widths):
+        for _state, nsdfg_node, map_entry in tile_body_nsdfgs(sdfg, self.widths, widths):
             self.body_widths = map_tile_widths(_state, map_entry, self.widths, widths)
             params = map_entry.map.params
             iter_vars = tuple(params[len(params) - len(self.body_widths) :])
