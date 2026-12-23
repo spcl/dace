@@ -567,8 +567,10 @@ def exact_accesses(
                         if isinstance(peer, (nodes.NestedSDFG, nodes.MapExit if write else nodes.MapEntry)):
                             nested_found = exact_accesses(block, ne, symbols)
                             if nested_found is not None:
-                                for acc in nested_found:
-                                    accessed.append((acc.memlet.subset, acc.memlet.wcr, block, acc.update, acc.guard))
+                                accessed.extend(
+                                    (acc.memlet.subset, acc.memlet.wcr, block, acc.update, acc.guard)
+                                    for acc in nested_found
+                                )
                                 continue
                             if isinstance(peer, nodes.NestedSDFG):
                                 return None
