@@ -588,7 +588,7 @@ def derive_parallelism(target: str, validate: bool = False, wavefront: bool = Tr
     # A plain scatter lifts behind a check that its slots are distinct; on GPU after every other lift was tried.
     guarded_scatters: Stages = [
         (label, PropagateSymbols()),
-        (label, ScatterToGuardedMaps()),
+        (label, ScatterToGuardedMaps(target=target)),
     ]
     if target == "cpu":
         s += guarded_scatters
