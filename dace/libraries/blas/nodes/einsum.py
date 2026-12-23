@@ -15,6 +15,7 @@ from dace.libraries.blas import blas_helpers, block
 from dace.libraries.blas.blas_helpers import folds_by_beta
 from dace.libraries.blas.nodes.dot import Dot
 from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.helper import free_parameters
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.symbol_repo import declare_parent_symbols
 
@@ -327,9 +328,10 @@ class SpecializeEinsum(xf.ExpandTransformation):
             on_device = sdfg.arrays[output].storage == dtypes.StorageType.GPU_Global and not is_devicelevel_gpu(
                 parent_sdfg, parent_state, node
             )
+            (single,) = free_parameters(["__s"], [*sdfg.arrays.values(), node])
             state.add_mapped_tasklet(
                 "dot_scale",
-                {"__s": "0:1"},
+                {single: "0:1"},
                 scale_inputs,
                 code,
                 {"__o": Memlet(f"{output}[0]")},
@@ -420,7 +422,8 @@ class ExpandEinsumCUDABlock(xf.ExpandTransformation):
             sdfg.add_array(conn, shape, dtype, strides=strides, storage=storage)
             for letter, extent in zip(term, shape):
                 extents.setdefault(letter, extent)
-        index = {letter: f"__e{letter}" for letter in extents}
+        names = free_parameters([f"__e{letter}" for letter in extents], [*sdfg.arrays.values(), node])
+        index = dict(zip(extents, names))
         reduced = [letter for letter in extents if letter not in parsed.output]
         term = " * ".join(block.at(sdfg, c, *(index[x] for x in t)) for c, t in zip(inputs, parsed.inputs))
         out = block.at(sdfg, outputs[0], *(index[x] for x in parsed.output))

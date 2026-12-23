@@ -6,6 +6,7 @@ import ast
 import functools
 import operator
 import platform
+import re
 from collections.abc import Callable
 from copy import deepcopy as dcpy
 
@@ -1908,6 +1909,14 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
 
         nstate = nsdfg.add_state()
 
+        # Every map parameter below but ``tid`` starts with ``p``. The strides and extents come from outside of the
+        # maps, and may name a parameter of a map around the node
+        (tid,) = free_parameters(["tid"], nsdfg.arrays.values())
+        taken = {str(symbol) for desc in nsdfg.arrays.values() for symbol in desc.free_symbols}
+        p = "_"
+        while any(re.fullmatch(p + r"([abgijo]|bb|mwid|chunk)\d*", name) for name in taken):
+            p += "_"
+
         # Interleave input and output axes to match input memlet
         ictr, octr, actr = 0, 0, 0
         input_subset = []
@@ -1915,13 +1924,13 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
         for i in dims:
             if i in schedule.axes:
                 if i == schedule.axes[-1]:
-                    input_subset.append("_i%d" % ictr)
+                    input_subset.append(f"{p}i%d" % ictr)
                     ictr += 1
                 else:
-                    input_subset.append("_a%d" % actr)
+                    input_subset.append(f"{p}a%d" % actr)
                     actr += 1
             else:
-                input_subset.append("_o%d" % octr)
+                input_subset.append(f"{p}o%d" % octr)
                 octr += 1
 
         vectorize = schedule.vectorize
@@ -1931,9 +1940,11 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
         if schedule.contiguous_dim:
             # we are reducing the contiguous dimension
 
-            outm = dace.Memlet(f"_out[{','.join(['_o%d' % i for i in range(len(schedule.out_shape))])}]", dynamic=True)
+            outm = dace.Memlet(
+                f"_out[{','.join([f'{p}o%d' % i for i in range(len(schedule.out_shape))])}]", dynamic=True
+            )
             outm_wcr = dace.Memlet(
-                f"_out[{','.join(['_o%d' % i for i in range(len(schedule.out_shape))])}]", dynamic=True, wcr=node.wcr
+                f"_out[{','.join([f'{p}o%d' % i for i in range(len(schedule.out_shape))])}]", dynamic=True, wcr=node.wcr
             )
             inmm = dace.Memlet(f"_in[{','.join(input_subset)}]")
 
@@ -1947,7 +1958,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                 # Add initialization as a map
                 init_state.add_mapped_tasklet(
                     "reduce_init",
-                    {"_o": "0:1"},
+                    {f"{p}o": "0:1"},
                     {},
                     f"__out = {node.identity}",
                     {"__out": dace.Memlet("_out[0]")},
@@ -1963,7 +1974,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                 # Add initialization as a map
                 init_state.add_mapped_tasklet(
                     "reduce_init",
-                    {f"_o{i}": subsets.Range([(0, sz - 1, 1)]) for i, sz in enumerate(schedule.out_shape)},
+                    {f"{p}o{i}": subsets.Range([(0, sz - 1, 1)]) for i, sz in enumerate(schedule.out_shape)},
                     {},
                     f"__out = {node.identity}",
                     {"__out": outm},
@@ -1972,7 +1983,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                 )
 
                 # additional grid dims
-                add_prefix = "_chunk" if schedule.split_contiguous else "_a"
+                add_prefix = f"{p}chunk" if schedule.split_contiguous else f"{p}a"
                 add_me, add_mx = nstate.add_map(
                     "grid",
                     {
@@ -1985,7 +1996,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
             # add map, which corresponds to the CUDA grid
             ome, omx = nstate.add_map(
                 "grid",
-                {f"_o{i}": subsets.Range([(0, sz - 1, 1)]) for i, sz in enumerate(schedule.grid)},
+                {f"{p}o{i}": subsets.Range([(0, sz - 1, 1)]) for i, sz in enumerate(schedule.grid)},
                 schedule=dtypes.ScheduleType.GPU_Device,
             )
 
@@ -1996,7 +2007,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                 reduction_block[0] += warp_size - reduction_block[0] % warp_size
             bme, bmx = nstate.add_map(
                 "thread_block",
-                {"tid": subsets.Range([(0, sz - 1, 1)]) for sz in reduction_block},
+                {tid: subsets.Range([(0, sz - 1, 1)]) for sz in reduction_block},
                 schedule=dtypes.ScheduleType.GPU_ThreadBlock,
             )
 
@@ -2036,7 +2047,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
 
             output_is_seeded = schedule.one_d_reduction or schedule.multi_axes or schedule.split_contiguous
             lane_identity = (
-                partial_identity if output_is_seeded else f"{node.identity} if tid == 0 else {partial_identity}"
+                partial_identity if output_is_seeded else f"{node.identity} if {tid} == 0 else {partial_identity}"
             )
             init_scalar = nstate.add_tasklet("init_scalar", {}, {"__o_out"}, f"__o_out = {lane_identity}")
             nstate.add_edge(bme, None, init_scalar, None, dace.Memlet())
@@ -2045,18 +2056,18 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
             # Add inner map, which corresponds to the range to reduce, containing an identity tasklet
             # with vectorization we simply have different start and stride
             if schedule.one_d_reduction or schedule.split_contiguous:
-                chunk_var = "_o0" if schedule.one_d_reduction else "_chunk0"
+                chunk_var = f"{p}o0" if schedule.one_d_reduction else f"{p}chunk0"
                 chunks = schedule.grid[0] if schedule.one_d_reduction else schedule.additional_grid[0]
                 red_len = schedule.in_shape[0] if schedule.one_d_reduction else schedule.sequential[0][1]
                 ime, imx = nstate.add_map(
                     "reduce_values",
                     {
-                        "_j0": subsets.Range([(f"{chunk_var}*1024", red_len - 1, 1024 * chunks)]),
-                        "_i0": subsets.Range(
+                        f"{p}j0": subsets.Range([(f"{chunk_var}*1024", red_len - 1, 1024 * chunks)]),
+                        f"{p}i0": subsets.Range(
                             [
                                 (
-                                    f"{schedule.vec_len if vectorize else 1}*tid+_j0",
-                                    f"Min(_j0+1023, {red_len - 1})",
+                                    f"{schedule.vec_len if vectorize else 1}*{tid}+{p}j0",
+                                    f"Min({p}j0+1023, {red_len - 1})",
                                     schedule.sequential[0][2],
                                 )
                             ]
@@ -2068,7 +2079,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                 ime, imx = nstate.add_map(
                     "reduce_values",
                     {
-                        f"_i{i}": subsets.Range([(f"{schedule.vec_len if vectorize else 1}*tid", s[1] - 1, s[2])])
+                        f"{p}i{i}": subsets.Range([(f"{schedule.vec_len if vectorize else 1}*{tid}", s[1] - 1, s[2])])
                         for i, s in enumerate(schedule.sequential)
                     },
                     schedule=dtypes.ScheduleType.Sequential,
@@ -2156,28 +2167,28 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
             real_state = nested_sdfg.add_state("real_state")
 
             nested_sdfg.add_edge(
-                start_state, real_state, dace.InterstateEdge(f"_b1 + {warp_size} * _g < {schedule.in_shape[-1]}")
+                start_state, real_state, dace.InterstateEdge(f"{p}b1 + {warp_size} * {p}g < {schedule.in_shape[-1]}")
             )
 
-            reset_outm = dace.Memlet(f"_out[{','.join(['_o%d' % i for i in range(len(schedule.out_shape))])}]")
+            reset_outm = dace.Memlet(f"_out[{','.join([f'{p}o%d' % i for i in range(len(schedule.out_shape))])}]")
             if len(schedule.out_shape) > 1:
                 outm = dace.Memlet(
-                    f"_out[{','.join(['_o%d' % i for i in range(len(schedule.out_shape) - 1)])},_g * {warp_size} + _b]",
+                    f"_out[{','.join([f'{p}o%d' % i for i in range(len(schedule.out_shape) - 1)])},{p}g * {warp_size} + {p}b]",
                     dynamic=True,
                 )
                 outm_wcr = dace.Memlet(
-                    f"_out[{','.join(['_o%d' % i for i in range(len(schedule.out_shape) - 1)])},_g * {warp_size} + _b]",
+                    f"_out[{','.join([f'{p}o%d' % i for i in range(len(schedule.out_shape) - 1)])},{p}g * {warp_size} + {p}b]",
                     dynamic=True,
                     wcr=node.wcr,
                 )
 
             else:
-                outm = dace.Memlet(f"_out[_g * {warp_size} + _b]", dynamic=True)
-                outm_wcr = dace.Memlet(f"_out[_g * {warp_size} + _b]", dynamic=True, wcr=node.wcr)
+                outm = dace.Memlet(f"_out[{p}g * {warp_size} + {p}b]", dynamic=True)
+                outm_wcr = dace.Memlet(f"_out[{p}g * {warp_size} + {p}b]", dynamic=True, wcr=node.wcr)
 
             input_subset = input_subset[:-2]
             input_subset.append(f"0:{schedule.sequential[0]}")
-            input_subset.append(f"_g * {warp_size} + _b1")
+            input_subset.append(f"{p}g * {warp_size} + {p}b1")
             inmm = dace.Memlet(f"_in[{','.join(input_subset)}]", dynamic=True)
 
             if schedule.multi_axes:
@@ -2186,7 +2197,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                 nsdfg.add_edge(init_state, nstate, dace.InterstateEdge())
                 init_state.add_mapped_tasklet(
                     "reduce_init",
-                    {f"_o{i}": subsets.Range([(0, sz - 1, 1)]) for i, sz in enumerate(schedule.out_shape)},
+                    {f"{p}o{i}": subsets.Range([(0, sz - 1, 1)]) for i, sz in enumerate(schedule.out_shape)},
                     {},
                     f"__out = {node.identity}",
                     {"__out": reset_outm},
@@ -2197,43 +2208,43 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                 # additional grid dims
                 add_me, add_mx = nstate.add_map(
                     "grid",
-                    {f"_a{i}": subsets.Range([(0, sz - 1, 1)]) for i, sz in enumerate(schedule.additional_grid)},
+                    {f"{p}a{i}": subsets.Range([(0, sz - 1, 1)]) for i, sz in enumerate(schedule.additional_grid)},
                     schedule=dtypes.ScheduleType.GPU_Device,
                 )
 
             if len(schedule.grid) == 1:
                 ome, omx = nstate.add_map(
-                    "grid", {"_g": f"0:{schedule.grid[0]}"}, schedule=dtypes.ScheduleType.GPU_Device
+                    "grid", {f"{p}g": f"0:{schedule.grid[0]}"}, schedule=dtypes.ScheduleType.GPU_Device
                 )
 
             else:
-                grid_dict = {f"_o{i}": f"0:{sz}" for i, sz in enumerate(schedule.grid[:-1])}
-                grid_dict.update({"_g": f"0:{schedule.grid[-1]}"})
+                grid_dict = {f"{p}o{i}": f"0:{sz}" for i, sz in enumerate(schedule.grid[:-1])}
+                grid_dict.update({f"{p}g": f"0:{schedule.grid[-1]}"})
                 ome, omx = nstate.add_map("grid", grid_dict, schedule=dtypes.ScheduleType.GPU_Device)
 
             if mini_warps:
                 bme1, bmx1 = nstate.add_map(
-                    "block", {"_b": f"0:{schedule.block[1]}"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock
+                    "block", {f"{p}b": f"0:{schedule.block[1]}"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock
                 )
 
                 bme2, bmx2 = nstate.add_map(
                     "block",
                     {
-                        "_b0": f"0:{schedule.block[0]}",
-                        "_mwid": f"0:{schedule.num_mini_warps}",
-                        "_b1": f"0:{schedule.block[1]}",
+                        f"{p}b0": f"0:{schedule.block[0]}",
+                        f"{p}mwid": f"0:{schedule.num_mini_warps}",
+                        f"{p}b1": f"0:{schedule.block[1]}",
                     },
                     schedule=dtypes.ScheduleType.GPU_ThreadBlock,
                 )
 
             else:
                 bme1, bmx1 = nstate.add_map(
-                    "block", {"_b": f"0:{warp_size}"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock
+                    "block", {f"{p}b": f"0:{warp_size}"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock
                 )
 
                 bme2, bmx2 = nstate.add_map(
                     "block",
-                    {f"_b{i}": f"0:{sz}" for i, sz in enumerate(schedule.block)},
+                    {f"{p}b{i}": f"0:{sz}" for i, sz in enumerate(schedule.block)},
                     schedule=dtypes.ScheduleType.GPU_ThreadBlock,
                 )
 
@@ -2279,8 +2290,8 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
             init_smem = nstate.add_tasklet("reset_smem", {"__a_in"}, {"__o_out"}, f"__o_out = {shared_identity}")
             s_mem2 = nstate.add_access("s_mem")
 
-            nstate.add_memlet_path(s_mem1, bme1, init_smem, dst_conn="__a_in", memlet=dace.Memlet("s_mem[_b]"))
-            nstate.add_memlet_path(init_smem, bmx1, s_mem2, src_conn="__o_out", memlet=dace.Memlet("s_mem[_b]"))
+            nstate.add_memlet_path(s_mem1, bme1, init_smem, dst_conn="__a_in", memlet=dace.Memlet(f"s_mem[{p}b]"))
+            nstate.add_memlet_path(init_smem, bmx1, s_mem2, src_conn="__o_out", memlet=dace.Memlet(f"s_mem[{p}b]"))
 
             s_mem3 = nstate.add_access("s_mem")
 
@@ -2289,7 +2300,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                 ime, imx = real_state.add_map(
                     "reduce_values",
                     {
-                        "_i": f"_b0*{schedule.num_mini_warps}+_mwid:{schedule.sequential[0]}:"
+                        f"{p}i": f"{p}b0*{schedule.num_mini_warps}+{p}mwid:{schedule.sequential[0]}:"
                         f"{schedule.block[0] * schedule.num_mini_warps}"
                     },
                     schedule=dtypes.ScheduleType.Sequential,
@@ -2299,7 +2310,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                 # a block covers only part of the reduced axis and the rest is never summed.
                 ime, imx = real_state.add_map(
                     "reduce_values",
-                    {"_i": f"_b0:{schedule.sequential[0]}:{schedule.block[0]}"},
+                    {f"{p}i": f"{p}b0:{schedule.sequential[0]}:{schedule.block[0]}"},
                     schedule=dtypes.ScheduleType.Sequential,
                 )
 
@@ -2325,25 +2336,29 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
             else:
                 nstate.add_memlet_path(r, ome, bme2, actual_nested_sdfg, dst_conn="_in", memlet=inmm)
 
-            nstate.add_memlet_path(s_mem2, bme2, actual_nested_sdfg, dst_conn="s_mem", memlet=dace.Memlet("s_mem[_b1]"))
+            nstate.add_memlet_path(
+                s_mem2, bme2, actual_nested_sdfg, dst_conn="s_mem", memlet=dace.Memlet(f"s_mem[{p}b1]")
+            )
 
-            nstate.add_memlet_path(actual_nested_sdfg, bmx2, s_mem3, src_conn="s_mem", memlet=dace.Memlet("s_mem[_b1]"))
+            nstate.add_memlet_path(
+                actual_nested_sdfg, bmx2, s_mem3, src_conn="s_mem", memlet=dace.Memlet(f"s_mem[{p}b1]")
+            )
 
-            real_state.add_memlet_path(inner_in, ime, id, dst_conn="__b_in", memlet=dace.Memlet("_in[_i]"))
+            real_state.add_memlet_path(inner_in, ime, id, dst_conn="__b_in", memlet=dace.Memlet(f"_in[{p}i]"))
 
             if mini_warps:
                 cond_tasklet = nstate.add_tasklet(
                     "cond_write",
                     {"_input"},
                     {"_output"},
-                    f"if _b + {warp_size} * _g < {schedule.out_shape[-1]} and _bb == 0 and _mwid == 0: _output = _input",
+                    f"if {p}b + {warp_size} * {p}g < {schedule.out_shape[-1]} and {p}bb == 0 and {p}mwid == 0: _output = _input",
                 )
             else:
                 cond_tasklet = nstate.add_tasklet(
                     "cond_write",
                     {"_input"},
                     {"_output"},
-                    f"if _b + {warp_size} * _g < {schedule.out_shape[-1]} and _bb == 0: _output = _input",
+                    f"if {p}b + {warp_size} * {p}g < {schedule.out_shape[-1]} and {p}bb == 0: _output = _input",
                 )
 
             # connect accumulator to identity tasklet
@@ -2367,20 +2382,24 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                 bme3, bmx3 = nstate.add_map(
                     "block",
                     {
-                        "_bb": f"0:{schedule.block[0]}",
-                        "_mwid": f"0:{schedule.num_mini_warps}",
-                        "_b": f"0:{schedule.block[1]}",
+                        f"{p}bb": f"0:{schedule.block[0]}",
+                        f"{p}mwid": f"0:{schedule.num_mini_warps}",
+                        f"{p}b": f"0:{schedule.block[1]}",
                     },
                     schedule=dtypes.ScheduleType.GPU_ThreadBlock,
                 )
-                nstate.add_memlet_path(s_mem3, bme3, cond_tasklet, dst_conn="_input", memlet=dace.Memlet("s_mem[_b]"))
+                nstate.add_memlet_path(
+                    s_mem3, bme3, cond_tasklet, dst_conn="_input", memlet=dace.Memlet(f"s_mem[{p}b]")
+                )
             else:
                 bme3, bmx3 = nstate.add_map(
                     "block",
-                    {"_bb": f"0:{512 // warp_size}", "_b": f"0:{warp_size}"},
+                    {f"{p}bb": f"0:{512 // warp_size}", f"{p}b": f"0:{warp_size}"},
                     schedule=dtypes.ScheduleType.GPU_ThreadBlock,
                 )
-                nstate.add_memlet_path(s_mem3, bme3, cond_tasklet, dst_conn="_input", memlet=dace.Memlet("s_mem[_b]"))
+                nstate.add_memlet_path(
+                    s_mem3, bme3, cond_tasklet, dst_conn="_input", memlet=dace.Memlet(f"s_mem[{p}b]")
+                )
 
             if schedule.multi_axes:
                 nstate.add_memlet_path(cond_tasklet, bmx3, omx, add_mx, w, src_conn="_output", memlet=outm_wcr)

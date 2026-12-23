@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The ``TileOps`` expansions of the BLAS and reduction nodes: one GPU map of BLOCK tile ops.
 
 A GPU library node is no GPU map, so the Python backend ran it as a CuPy call, which leaves the generated module
@@ -27,6 +28,7 @@ from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.blas.nodes.gemv import Gemv
 from dace.libraries.blas.nodes.ger import Ger
 from dace.libraries.python_expansions import REDUCTIONS
+from dace.libraries.standard.helper import free_parameters
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.tileops.dispatch import TileGroup
@@ -248,6 +250,12 @@ class Expander:
         self.declare(*(str(sym) for sym in desc.shape), *(str(sym) for sym in desc.strides))
         return conn
 
+    def names(self, *wanted: str) -> list[str]:
+        """``wanted`` as the parameters of the maps, each changed if a mirrored operand, a window of one or a property
+        of the node names it."""
+        edges = [e for e in self.state.all_edges(self.node) if not e.data.is_empty()]
+        return free_parameters(wanted, [*self.inner.arrays.values(), *(e.data.subset for e in edges), self.node])
+
     def tile(self, name: str, shape: tuple[int, ...], dtype: dtypes.typeclass) -> str:
         """A register tile ``name`` of ``shape``."""
         return self.inner.add_array(name, shape, dtype, transient=True, storage=dtypes.StorageType.Register)[0]
@@ -365,12 +373,11 @@ def build_gemm(node: Gemm, state: SDFGState, sdfg: SDFG) -> SDFG:
     expander.mirror("_a", edge_a)
     expander.mirror("_b", edge_b)
     expander.mirror("_c", edge_c)
+    at_i, at_j, at_k = expander.names("tile_i", "tile_j", "tile_k")
     reg_a = expander.tile("tile_a", (tile_m, tile_k), dtype)
     reg_b = expander.tile("tile_b", (tile_k, tile_n), dtype)
     reg_acc = expander.tile("tile_acc", (tile_m, tile_n), dtype)
-    entry, exit_node = expander.gpu_map(
-        "gemm", {"tile_i": f"0:{expr(dim_m)}:{tile_m}", "tile_j": f"0:{expr(dim_n)}:{tile_n}"}
-    )
+    entry, exit_node = expander.gpu_map("gemm", {at_i: f"0:{expr(dim_m)}:{tile_m}", at_j: f"0:{expr(dim_n)}:{tile_n}"})
     iota = as_block(TileIota("zero", widths=(tile_m, tile_n), expr="0.0"))
     expander.body.add_node(iota)
     subset_acc = full_tile(expander, reg_acc)
@@ -378,11 +385,11 @@ def build_gemm(node: Gemm, state: SDFGState, sdfg: SDFG) -> SDFG:
     acc_out = expander.write(reg_acc)
     expander.path(iota, acc_in, name=reg_acc, subset=subset_acc, src_conn="_dst")
     expander.order(entry, iota)
-    k_entry, k_exit = expander.seq_map("gemm_k", {"tile_k": f"0:{expr(dim_k_a)}:{tile_k}"})
+    k_entry, k_exit = expander.seq_map("gemm_k", {at_k: f"0:{expr(dim_k_a)}:{tile_k}"})
 
     if node.transA:
-        range_a = tile_window(starts_a, {0: ("tile_k", tile_k), 1: ("tile_i", tile_m)})
-        bounds_a = [f"{expr(dim_m)} - tile_i", f"{expr(dim_k_a)} - tile_k"]
+        range_a = tile_window(starts_a, {0: (at_k, tile_k), 1: (at_i, tile_m)})
+        bounds_a = [f"{expr(dim_m)} - {at_i}", f"{expr(dim_k_a)} - {at_k}"]
         gather_a = as_block(
             TileGather(
                 "gather_a",
@@ -397,13 +404,13 @@ def build_gemm(node: Gemm, state: SDFGState, sdfg: SDFG) -> SDFG:
         load_a = gather_a
         conn_a_in, conn_a_out = "_src", "_dst"
     else:
-        range_a = tile_window(starts_a, {0: ("tile_i", tile_m), 1: ("tile_k", tile_k)})
-        bounds_a = [f"{expr(dim_m)} - tile_i", f"{expr(dim_k_a)} - tile_k"]
+        range_a = tile_window(starts_a, {0: (at_i, tile_m), 1: (at_k, tile_k)})
+        bounds_a = [f"{expr(dim_m)} - {at_i}", f"{expr(dim_k_a)} - {at_k}"]
         load_a = masked_copy(expander, "load_a", (tile_m, tile_k), "_a", range_a, bounds_a)
         conn_a_in, conn_a_out = CopyLibraryNode.INPUT_CONNECTOR_NAME, CopyLibraryNode.OUTPUT_CONNECTOR_NAME
     if node.transB:
-        range_b = tile_window(starts_b, {0: ("tile_j", tile_n), 1: ("tile_k", tile_k)})
-        bounds_b = [f"{expr(dim_k_b)} - tile_k", f"{expr(dim_n)} - tile_j"]
+        range_b = tile_window(starts_b, {0: (at_j, tile_n), 1: (at_k, tile_k)})
+        bounds_b = [f"{expr(dim_k_b)} - {at_k}", f"{expr(dim_n)} - {at_j}"]
         gather_b = as_block(
             TileGather(
                 "gather_b",
@@ -418,12 +425,12 @@ def build_gemm(node: Gemm, state: SDFGState, sdfg: SDFG) -> SDFG:
         load_b = gather_b
         conn_b_in, conn_b_out = "_src", "_dst"
     else:
-        range_b = tile_window(starts_b, {0: ("tile_k", tile_k), 1: ("tile_j", tile_n)})
-        bounds_b = [f"{expr(dim_k_b)} - tile_k", f"{expr(dim_n)} - tile_j"]
+        range_b = tile_window(starts_b, {0: (at_k, tile_k), 1: (at_j, tile_n)})
+        bounds_b = [f"{expr(dim_k_b)} - {at_k}", f"{expr(dim_n)} - {at_j}"]
         load_b = masked_copy(expander, "load_b", (tile_k, tile_n), "_b", range_b, bounds_b)
         conn_b_in, conn_b_out = CopyLibraryNode.INPUT_CONNECTOR_NAME, CopyLibraryNode.OUTPUT_CONNECTOR_NAME
-    range_c = tile_window(starts_c, {0: ("tile_i", tile_m), 1: ("tile_j", tile_n)})
-    bounds_c = [f"{expr(sizes_c[0])} - tile_i", f"{expr(sizes_c[1])} - tile_j"]
+    range_c = tile_window(starts_c, {0: (at_i, tile_m), 1: (at_j, tile_n)})
+    bounds_c = [f"{expr(sizes_c[0])} - {at_i}", f"{expr(sizes_c[1])} - {at_j}"]
 
     mma = as_block(TileMMA("mma", widths=(tile_m, tile_k, tile_n), alpha=1, beta=1))
     expander.body.add_node(mma)
@@ -555,13 +562,16 @@ def build_batched(node: BatchedMatMul, state: SDFGState, sdfg: SDFG) -> SDFG:
     expander.mirror("_a", edge_a)
     expander.mirror("_b", edge_b)
     expander.mirror("_c", edge_c)
+    batch = len(sizes_a) - 2
+    at_i, at_j, at_k, *at_batch = expander.names(
+        "tile_i", "tile_j", "tile_k", *(f"tile_b{dim}" for dim in range(batch))
+    )
     reg_a = expander.tile("tile_a", (tile_m, tile_k), dtype)
     reg_b = expander.tile("tile_b", (tile_k, tile_n), dtype)
     reg_acc = expander.tile("tile_acc", (tile_m, tile_n), dtype)
-    batch = len(sizes_a) - 2
-    ranges = {f"tile_b{dim}": f"0:{expr(size)}" for dim, size in enumerate(sizes_a[:-2])}
-    ranges["tile_i"] = f"0:{expr(sizes_c[-2])}:{tile_m}"
-    ranges["tile_j"] = f"0:{expr(sizes_c[-1])}:{tile_n}"
+    ranges = {at: f"0:{expr(size)}" for at, size in zip(at_batch, sizes_a)}
+    ranges[at_i] = f"0:{expr(sizes_c[-2])}:{tile_m}"
+    ranges[at_j] = f"0:{expr(sizes_c[-1])}:{tile_n}"
     entry, exit_node = expander.gpu_map("batched", ranges)
     iota = as_block(TileIota("zero", widths=(tile_m, tile_n), expr="0.0"))
     expander.body.add_node(iota)
@@ -570,12 +580,12 @@ def build_batched(node: BatchedMatMul, state: SDFGState, sdfg: SDFG) -> SDFG:
     acc_out = expander.write(reg_acc)
     expander.path(iota, acc_in, name=reg_acc, subset=subset_acc, src_conn="_dst")
     expander.order(entry, iota)
-    k_entry, k_exit = expander.seq_map("batched_k", {"tile_k": f"0:{expr(dim_k_a)}:{tile_k}"})
+    k_entry, k_exit = expander.seq_map("batched_k", {at_k: f"0:{expr(dim_k_a)}:{tile_k}"})
 
-    mapping_a = {dim: (f"tile_b{dim}", 1) for dim in range(batch)}
+    mapping_a = {dim: (at_batch[dim], 1) for dim in range(batch)}
     if node.transA:
-        mapping_a.update({batch: ("tile_k", tile_k), batch + 1: ("tile_i", tile_m)})
-        bounds_a = [f"{expr(dim_m)} - tile_i", f"{expr(dim_k_a)} - tile_k"]
+        mapping_a.update({batch: (at_k, tile_k), batch + 1: (at_i, tile_m)})
+        bounds_a = [f"{expr(dim_m)} - {at_i}", f"{expr(dim_k_a)} - {at_k}"]
         src_a = [batch + 1, batch]
         gather_a = as_block(
             TileGather(
@@ -592,26 +602,26 @@ def build_batched(node: BatchedMatMul, state: SDFGState, sdfg: SDFG) -> SDFG:
         range_a = tile_window(starts_a, mapping_a)
         conn_a_in, conn_a_out = "_src", "_dst"
     else:
-        mapping_a.update({batch: ("tile_i", tile_m), batch + 1: ("tile_k", tile_k)})
-        bounds_a = [f"{expr(dim_m)} - tile_i", f"{expr(dim_k_a)} - tile_k"]
+        mapping_a.update({batch: (at_i, tile_m), batch + 1: (at_k, tile_k)})
+        bounds_a = [f"{expr(dim_m)} - {at_i}", f"{expr(dim_k_a)} - {at_k}"]
         range_a = tile_window(starts_a, mapping_a)
         load_a = masked_copy(expander, "load_a", (tile_m, tile_k), "_a", range_a, bounds_a)
         conn_a_in, conn_a_out = CopyLibraryNode.INPUT_CONNECTOR_NAME, CopyLibraryNode.OUTPUT_CONNECTOR_NAME
     if dims_b == 2:
         if node.transB:
-            mapping_b = {0: ("tile_j", tile_n), 1: ("tile_k", tile_k)}
-            bounds_b = [f"{expr(dim_k_b)} - tile_k", f"{expr(dim_n)} - tile_j"]
+            mapping_b = {0: (at_j, tile_n), 1: (at_k, tile_k)}
+            bounds_b = [f"{expr(dim_k_b)} - {at_k}", f"{expr(dim_n)} - {at_j}"]
         else:
-            mapping_b = {0: ("tile_k", tile_k), 1: ("tile_j", tile_n)}
-            bounds_b = [f"{expr(dim_k_b)} - tile_k", f"{expr(dim_n)} - tile_j"]
+            mapping_b = {0: (at_k, tile_k), 1: (at_j, tile_n)}
+            bounds_b = [f"{expr(dim_k_b)} - {at_k}", f"{expr(dim_n)} - {at_j}"]
     else:
-        mapping_b = {dim: (f"tile_b{dim}", 1) for dim in range(batch)}
+        mapping_b = {dim: (at_batch[dim], 1) for dim in range(batch)}
         if node.transB:
-            mapping_b.update({batch: ("tile_j", tile_n), batch + 1: ("tile_k", tile_k)})
-            bounds_b = [f"{expr(dim_k_b)} - tile_k", f"{expr(dim_n)} - tile_j"]
+            mapping_b.update({batch: (at_j, tile_n), batch + 1: (at_k, tile_k)})
+            bounds_b = [f"{expr(dim_k_b)} - {at_k}", f"{expr(dim_n)} - {at_j}"]
         else:
-            mapping_b.update({batch: ("tile_k", tile_k), batch + 1: ("tile_j", tile_n)})
-            bounds_b = [f"{expr(dim_k_b)} - tile_k", f"{expr(dim_n)} - tile_j"]
+            mapping_b.update({batch: (at_k, tile_k), batch + 1: (at_j, tile_n)})
+            bounds_b = [f"{expr(dim_k_b)} - {at_k}", f"{expr(dim_n)} - {at_j}"]
     use_gather_b = (dims_b == 2 and node.transB) or (dims_b > 2 and node.transB)
     if use_gather_b:
         src_b = [dims_b - 1, dims_b - 2] if dims_b == 2 else [batch + 1, batch]
@@ -631,9 +641,9 @@ def build_batched(node: BatchedMatMul, state: SDFGState, sdfg: SDFG) -> SDFG:
     else:
         load_b = None
         conn_b_in, conn_b_out = CopyLibraryNode.INPUT_CONNECTOR_NAME, CopyLibraryNode.OUTPUT_CONNECTOR_NAME
-    mapping_c = {dim: (f"tile_b{dim}", 1) for dim in range(batch)}
-    mapping_c.update({batch: ("tile_i", tile_m), batch + 1: ("tile_j", tile_n)})
-    bounds_c = [f"{expr(sizes_c[-2])} - tile_i", f"{expr(sizes_c[-1])} - tile_j"]
+    mapping_c = {dim: (at_batch[dim], 1) for dim in range(batch)}
+    mapping_c.update({batch: (at_i, tile_m), batch + 1: (at_j, tile_n)})
+    bounds_c = [f"{expr(sizes_c[-2])} - {at_i}", f"{expr(sizes_c[-1])} - {at_j}"]
     range_b = tile_window(starts_b, mapping_b)
     range_c = tile_window(starts_c, mapping_c)
 
@@ -747,12 +757,13 @@ def build_gemv(node: Gemv, state: SDFGState, sdfg: SDFG) -> SDFG:
     expander.mirror("_A", edge_a)
     expander.mirror("_x", edge_x)
     expander.mirror("_y", edge_y)
+    at_i, at_k = expander.names("tile_i", "tile_k")
     reg_a = expander.tile("tile_a", (tile_m, tile_k), dtype)
     reg_acc = expander.tile("tile_acc", (tile_m,), dtype)
     reg_gx = expander.tile("tile_gx", (tile_m, tile_k), dtype)
     reg_mul = expander.tile("tile_mul", (tile_m, tile_k), dtype)
     reg_partial = expander.tile("tile_partial", (tile_m,), dtype)
-    entry, exit_node = expander.gpu_map("gemv", {"tile_i": f"0:{expr(dim_m)}:{tile_m}"})
+    entry, exit_node = expander.gpu_map("gemv", {at_i: f"0:{expr(dim_m)}:{tile_m}"})
     iota = as_block(TileIota("zero", widths=(tile_m,), expr="0.0"))
     expander.body.add_node(iota)
     subset_acc = full_tile(expander, reg_acc)
@@ -760,14 +771,14 @@ def build_gemv(node: Gemv, state: SDFGState, sdfg: SDFG) -> SDFG:
     acc_out = expander.write(reg_acc)
     expander.path(iota, acc_in, name=reg_acc, subset=subset_acc, src_conn="_dst")
     expander.order(entry, iota)
-    k_entry, k_exit = expander.seq_map("gemv_k", {"tile_k": f"0:{expr(dim_k)}:{tile_k}"})
+    k_entry, k_exit = expander.seq_map("gemv_k", {at_k: f"0:{expr(dim_k)}:{tile_k}"})
 
-    range_x = tile_window(starts_x, {0: ("tile_k", tile_k)})
-    range_y = tile_window(starts_y, {0: ("tile_i", tile_m)})
-    bounds_y = [f"{expr(dim_m)} - tile_i"]
+    range_x = tile_window(starts_x, {0: (at_k, tile_k)})
+    range_y = tile_window(starts_y, {0: (at_i, tile_m)})
+    bounds_y = [f"{expr(dim_m)} - {at_i}"]
     if node.transA:
-        range_a = tile_window(starts_a, {0: ("tile_k", tile_k), 1: ("tile_i", tile_m)})
-        bounds_a = [f"{expr(dim_m)} - tile_i", f"{expr(dim_k)} - tile_k"]
+        range_a = tile_window(starts_a, {0: (at_k, tile_k), 1: (at_i, tile_m)})
+        bounds_a = [f"{expr(dim_m)} - {at_i}", f"{expr(dim_k)} - {at_k}"]
         gather_a = as_block(
             TileGather(
                 "gather_a",
@@ -782,12 +793,12 @@ def build_gemv(node: Gemv, state: SDFGState, sdfg: SDFG) -> SDFG:
         load_a = gather_a
         conn_a_in, conn_a_out = "_src", "_dst"
     else:
-        range_a = tile_window(starts_a, {0: ("tile_i", tile_m), 1: ("tile_k", tile_k)})
-        bounds_a = [f"{expr(dim_m)} - tile_i", f"{expr(dim_k)} - tile_k"]
+        range_a = tile_window(starts_a, {0: (at_i, tile_m), 1: (at_k, tile_k)})
+        bounds_a = [f"{expr(dim_m)} - {at_i}", f"{expr(dim_k)} - {at_k}"]
         load_a = masked_copy(expander, "load_a", (tile_m, tile_k), "_A", range_a, bounds_a)
         conn_a_in, conn_a_out = CopyLibraryNode.INPUT_CONNECTOR_NAME, CopyLibraryNode.OUTPUT_CONNECTOR_NAME
     gather = as_block(TileGather("gather_x", widths=(tile_m, tile_k), src_dims=[0, 0], dim_strides=[0, starts_x[0][1]]))
-    gather.lane_bounds = [str(tile_m), f"{expr(dim_k)} - tile_k"]
+    gather.lane_bounds = [str(tile_m), f"{expr(dim_k)} - {at_k}"]
     expander.declare(gather.lane_bounds[0], gather.lane_bounds[1])
     expander.body.add_node(gather)
     subset_a = full_tile(expander, reg_a)
@@ -902,12 +913,13 @@ def build_dot(node: Dot, state: SDFGState, sdfg: SDFG) -> SDFG:
     expander.mirror("_x", edge_x)
     expander.mirror("_y", edge_y)
     expander.mirror("_result", edge_r)
+    at_p, at_c = expander.names("tile_p", "tile_c")
     reg_x = expander.tile("tile_x", (DOT_CHUNK,), dtype)
     reg_y = expander.tile("tile_y", (DOT_CHUNK,), dtype)
     reg_mul = expander.tile("tile_mul", (DOT_CHUNK,), dtype)
     reg_part = expander.tile("tile_part", (1,), dtype)
     reg_acc = expander.tile("tile_acc", (1,), dtype)
-    entry, exit_node = expander.gpu_map("dot", {"tile_p": "0:1"})
+    entry, exit_node = expander.gpu_map("dot", {at_p: "0:1"})
     iota = as_block(TileIota("zero", widths=(1,), expr="0.0"))
     expander.body.add_node(iota)
     subset_acc = full_tile(expander, reg_acc)
@@ -915,10 +927,10 @@ def build_dot(node: Dot, state: SDFGState, sdfg: SDFG) -> SDFG:
     acc_out = expander.write(reg_acc)
     expander.path(iota, acc_in, name=reg_acc, subset=subset_acc, src_conn="_dst")
     expander.order(entry, iota)
-    c_entry, c_exit = expander.seq_map("dot_c", {"tile_c": f"0:{expr(dim_n)}:{DOT_CHUNK}"})
-    range_x = tile_window(starts_x, {0: ("tile_c", DOT_CHUNK)})
-    range_y = tile_window(starts_y, {0: ("tile_c", DOT_CHUNK)})
-    bounds = [f"{expr(dim_n)} - tile_c"]
+    c_entry, c_exit = expander.seq_map("dot_c", {at_c: f"0:{expr(dim_n)}:{DOT_CHUNK}"})
+    range_x = tile_window(starts_x, {0: (at_c, DOT_CHUNK)})
+    range_y = tile_window(starts_y, {0: (at_c, DOT_CHUNK)})
+    bounds = [f"{expr(dim_n)} - {at_c}"]
     load_x = masked_copy(expander, "load_x", (DOT_CHUNK,), "_x", range_x, bounds)
     load_y = masked_copy(expander, "load_y", (DOT_CHUNK,), "_y", range_y, bounds)
     expander.path(
@@ -1006,18 +1018,17 @@ def build_ger(node: Ger, state: SDFGState, sdfg: SDFG) -> SDFG:
     expander.mirror("_y", edge_y)
     expander.mirror("_A", edge_a)
     expander.mirror("_res", edge_r)
+    at_i, at_j = expander.names("tile_i", "tile_j")
     reg_gx = expander.tile("tile_gx", (tile, tile), dtype)
     reg_gy = expander.tile("tile_gy", (tile, tile), dtype)
     reg_a = expander.tile("tile_a", (tile, tile), dtype)
     reg_mul = expander.tile("tile_mul", (tile, tile), dtype)
-    entry, exit_node = expander.gpu_map(
-        "ger", {"tile_i": f"0:{expr(dim_m)}:{tile}", "tile_j": f"0:{expr(dim_n)}:{tile}"}
-    )
-    range_x = tile_window(starts_x, {0: ("tile_i", tile)})
-    range_y = tile_window(starts_y, {0: ("tile_j", tile)})
-    range_a = tile_window(starts_a, {0: ("tile_i", tile), 1: ("tile_j", tile)})
-    range_store = tile_window(starts_r, {0: ("tile_i", tile), 1: ("tile_j", tile)})
-    bounds = [f"{expr(dim_m)} - tile_i", f"{expr(dim_n)} - tile_j"]
+    entry, exit_node = expander.gpu_map("ger", {at_i: f"0:{expr(dim_m)}:{tile}", at_j: f"0:{expr(dim_n)}:{tile}"})
+    range_x = tile_window(starts_x, {0: (at_i, tile)})
+    range_y = tile_window(starts_y, {0: (at_j, tile)})
+    range_a = tile_window(starts_a, {0: (at_i, tile), 1: (at_j, tile)})
+    range_store = tile_window(starts_r, {0: (at_i, tile), 1: (at_j, tile)})
+    bounds = [f"{expr(dim_m)} - {at_i}", f"{expr(dim_n)} - {at_j}"]
     gather_x = as_block(TileGather("gather_x", widths=(tile, tile), src_dims=[0, 0], dim_strides=[starts_x[0][1], 0]))
     gather_x.lane_bounds = [bounds[0], str(tile)]
     gather_y = as_block(TileGather("gather_y", widths=(tile, tile), src_dims=[0, 0], dim_strides=[0, starts_y[0][1]]))
@@ -1102,13 +1113,14 @@ def build_axpy(node: Axpy, state: SDFGState, sdfg: SDFG) -> SDFG:
     expander.mirror("_x", edge_x)
     expander.mirror("_y", edge_y)
     expander.mirror("_res", edge_r)
+    (at_i,) = expander.names("tile_i")
     reg_x = expander.tile("tile_x", (tile,), dtype)
     reg_y = expander.tile("tile_y", (tile,), dtype)
-    entry, exit_node = expander.gpu_map("axpy", {"tile_i": f"0:{expr(dim_n)}:{tile}"})
-    range_x = tile_window(starts_x, {0: ("tile_i", tile)})
-    range_y = tile_window(starts_y, {0: ("tile_i", tile)})
-    range_store = tile_window(starts_r, {0: ("tile_i", tile)})
-    bounds = [f"{expr(dim_n)} - tile_i"]
+    entry, exit_node = expander.gpu_map("axpy", {at_i: f"0:{expr(dim_n)}:{tile}"})
+    range_x = tile_window(starts_x, {0: (at_i, tile)})
+    range_y = tile_window(starts_y, {0: (at_i, tile)})
+    range_store = tile_window(starts_r, {0: (at_i, tile)})
+    bounds = [f"{expr(dim_n)} - {at_i}"]
     load_x = masked_copy(expander, "load_x", (tile,), "_x", range_x, bounds)
     load_y = masked_copy(expander, "load_y", (tile,), "_y", range_y, bounds)
     expander.path(
@@ -1222,24 +1234,22 @@ def build_reduce(node: Reduce, state: SDFGState, sdfg: SDFG) -> SDFG:
     expander = Expander(node, state, sdfg)
     expander.mirror(node.INPUT_CONNECTOR_NAME, edge_in)
     expander.mirror(node.OUTPUT_CONNECTOR_NAME, edge_out)
+    at_p, *at = expander.names("tile_p", *(f"tile_{'t' if dim in kept else 'c'}{dim}" for dim in range(len(sizes_in))))
     load_shape = reduce_tile_shape(sizes_in, kept)
     acc_shape = tuple(load_shape[dim] for dim in kept) or (1,)
     reg_load = expander.tile("tile_load", load_shape, dtype)
-    ranges = {f"tile_t{dim}": f"0:{expr(sizes_in[dim])}:{load_shape[dim]}" for dim in kept}
-    entry, exit_node = expander.gpu_map("reduce", ranges or {"tile_p": "0:1"})
-    chunk_ranges = {f"tile_c{dim}": f"0:{expr(sizes_in[dim])}:{load_shape[dim]}" for dim in reduced}
+    ranges = {at[dim]: f"0:{expr(sizes_in[dim])}:{load_shape[dim]}" for dim in kept}
+    entry, exit_node = expander.gpu_map("reduce", ranges or {at_p: "0:1"})
+    chunk_ranges = {at[dim]: f"0:{expr(sizes_in[dim])}:{load_shape[dim]}" for dim in reduced}
     chunk_entry, chunk_exit = expander.seq_map("reduce_c", chunk_ranges)
 
     load_mapping: dict[int, tuple[str, object]] = {}
     for dim in kept:
-        load_mapping[dim] = (f"tile_t{dim}", load_shape[dim])
+        load_mapping[dim] = (at[dim], load_shape[dim])
     for dim in reduced:
-        load_mapping[dim] = (f"tile_c{dim}", load_shape[dim])
+        load_mapping[dim] = (at[dim], load_shape[dim])
     range_load = tile_window(starts_in, load_mapping)
-    ordered_bounds = [
-        f"{expr(sizes_in[dim])} - tile_t{dim}" if dim in kept else f"{expr(sizes_in[dim])} - tile_c{dim}"
-        for dim in range(rank)
-    ]
+    ordered_bounds = [f"{expr(sizes_in[dim])} - {at[dim]}" for dim in range(rank)]
     load = masked_copy(expander, "load", load_shape, node.INPUT_CONNECTOR_NAME, range_load, ordered_bounds)
     subset_load = full_tile(expander, reg_load)
     tile_load = expander.read(reg_load)
@@ -1319,7 +1329,7 @@ def build_reduce(node: Reduce, state: SDFGState, sdfg: SDFG) -> SDFG:
             TileMaskGen(
                 "mask",
                 widths=tuple(load_shape),
-                iter_vars=[f"tile_t{dim}" if dim in kept else f"tile_c{dim}" for dim in range(rank)],
+                iter_vars=at,
                 global_ubs=[expr(sizes_in[dim]) for dim in range(rank)],
             )
         )
@@ -1354,9 +1364,9 @@ def build_reduce(node: Reduce, state: SDFGState, sdfg: SDFG) -> SDFG:
 
     store_mapping: dict[int, tuple[str, object]] = {}
     for pos, dim in enumerate(kept):
-        store_mapping[pos] = (f"tile_t{dim}", load_shape[dim])
+        store_mapping[pos] = (at[dim], load_shape[dim])
     range_store = tile_window(starts_out, store_mapping)
-    bounds_store = [f"{expr(sizes_in[dim])} - tile_t{dim}" for dim in kept] or ["1"]
+    bounds_store = [f"{expr(sizes_in[dim])} - {at[dim]}" for dim in kept] or ["1"]
     store = masked_copy(expander, "store", acc_shape, node.OUTPUT_CONNECTOR_NAME, range_store, bounds_store)
     expander.path(
         final_node, store, name=final_name, subset=final_subset, dst_conn=CopyLibraryNode.INPUT_CONNECTOR_NAME

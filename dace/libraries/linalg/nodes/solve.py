@@ -18,6 +18,7 @@ from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
 from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.standard.helper import (
     add_info_status,
+    adopt_descriptors,
     call_scratch_lifetime,
     host_accessible_info_storage,
     scratch_storage,
@@ -83,6 +84,7 @@ def restride(nsdfg, connectors, dtype):
     :param connectors: ``(name, shape, strides)`` per connector.
     :param dtype: element type of every connector.
     """
+    descriptors = {}
     for name, shape, strides in connectors:
         if len(strides) != len(shape):
             # The caller passed a slice of a higher-rank array whose descriptor was never squeezed
@@ -93,8 +95,8 @@ def restride(nsdfg, connectors, dtype):
                 "own rank." % (name, len(shape), len(strides))
             )
         transient = nsdfg.arrays[name].transient
-        nsdfg.remove_data(name, validate=False)
-        nsdfg.add_array(name, shape, dtype=dtype, strides=strides, transient=transient)
+        descriptors[name] = dace.data.Array(dtype, shape, strides=strides, transient=transient)
+    adopt_descriptors(nsdfg, descriptors)
 
 
 #: The vendor GPU solvers. The branches below are about whether the factorization runs ON THE
