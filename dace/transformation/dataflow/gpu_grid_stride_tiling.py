@@ -47,6 +47,10 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
         outer_map_entry = self.outer_map_entry
         inner_map_entry = self.inner_map_entry
 
+        # It rewrites a kernel. A host map has its arrays on the host, where the kernel made of it could not reach them
+        if outer_map_entry.map.schedule != dtypes.ScheduleType.GPU_Device:
+            return False
+
         # ``LowerStridedGPUMaps`` strides a map that asks for it
         if outer_map_entry.map.gpu_grid_strided or inner_map_entry.map.gpu_grid_strided:
             return False
