@@ -348,6 +348,7 @@ if __name__ == "__main__":
     test_forward_values_scopes_threading()
     test_fill_only_forwards_fills_never_copies()
     test_reaching_writes_scans_the_container_uses_once_per_sdfg()
+    test_a_read_moves_to_the_source_node_its_copy_reads()
 
 
 def nest_with_copy(name: str, read_by_condition: bool) -> dace.SDFG:
@@ -501,6 +502,41 @@ def test_a_map_filling_a_forwarded_transient_keeps_its_write_whole():
     a, b = np.arange(40.0), np.zeros(40)
     sdfg(A=a, B=b)
     assert np.array_equal(a, b)
+
+
+def test_a_read_moves_to_the_source_node_its_copy_reads():
+    """The state reads ``x`` again behind the reader of the copy, from a node that comes first in the state."""
+    sdfg = dace.SDFG("source_read_again")
+    for name in ("x", "y", "z"):
+        sdfg.add_array(name, [40], dace.float64)
+    sdfg.add_transient("row", [40], dace.float64)
+    state = sdfg.add_state()
+    again, first, row, y = (state.add_access(name) for name in ("x", "x", "row", "y"))
+    for source, target, code in (
+        (first, row, "o = i"),
+        (row, y, "o = 2.0 * i"),
+        (again, state.add_access("z"), "o = i + 1.0"),
+    ):
+        state.add_mapped_tasklet(
+            f"to_{target.data}",
+            {"k": "0:40"},
+            {"i": dace.Memlet(f"{source.data}[k]")},
+            code,
+            {"o": dace.Memlet(f"{target.data}[k]")},
+            external_edges=True,
+            input_nodes={source.data: source},
+            output_nodes={target.data: target},
+        )
+    state.add_nedge(y, again, dace.Memlet())
+    sdfg.validate()
+
+    assert ForwardValues().apply_pass(sdfg, {})
+
+    sdfg.validate()
+    assert "row" not in sdfg.arrays
+    x, y, z = np.arange(40.0), np.zeros(40), np.zeros(40)
+    sdfg(x=x, y=y, z=z)
+    assert np.array_equal(y, 2.0 * x) and np.array_equal(z, x + 1.0)
 
 
 def test_forwarding_in_one_nest_keeps_a_same_named_transient_of_another():

@@ -1700,14 +1700,17 @@ def forward_copy(
             state.remove_edge(read)
             return True
         if src_nodes:
-            src_node = src_nodes[0]
             # The source node that stores into the copied node holds this value: a scalar written again later in
-            # the state has other nodes, which hold other values
+            # the state has other nodes, which hold other values. A copy through a map reads its own source node.
             stores = [edge.src for edge in state.in_edges(copy_node) if not edge.data.is_empty()]
-            for cand in src_nodes:
-                if read in list(state.out_edges(cand)) or cand in stores:
-                    src_node = cand
-                    break
+            through_map = copy_map(owner, state, copy_node)
+            if through_map is not None:
+                stores.append(through_map.source)
+            src_node = next((cand for cand in src_nodes if cand is copy_node or cand in stores), None)
+            if src_node is None:
+                # Filled in another state: any node of the unchanged source that does not follow the reader
+                later = reachable_nodes(state, read.dst)
+                src_node = next((cand for cand in src_nodes if cand not in later), None) or state.add_read(source.src)
             if copy_node is not src_node:
                 state.add_edge(src_node, None, read.dst, read.dst_conn, read.data)
                 state.remove_edge(read)

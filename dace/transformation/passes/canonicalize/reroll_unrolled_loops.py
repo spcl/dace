@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Re-roll a manually-unrolled lane chain back into a step-``g`` loop."""
 
+import ast
 import copy
 import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+import sympy
 from ordered_set import OrderedSet
 
 import dace
@@ -154,8 +156,8 @@ def _const_int(value: symbolic.SymbolicType | int) -> int | None:
 
 def _offset_of_index(index_expr: str, loop_var: str) -> int | None:
     """Constant offset ``k`` of an index expression ``loop_var + k``."""
-    expr = parse_or_none.parse_or_none(index_expr)  # ``b[a[i]]`` hands over ``i]``
-    if expr is None or loop_var not in (str(s) for s in expr.free_symbols):
+    expr = parse_or_none.parse_or_none(index_expr)
+    if not isinstance(expr, sympy.Expr) or loop_var not in (str(s) for s in expr.free_symbols):
         return None
     return _const_int(as_expr(expr) - as_expr(symbolic.pystr_to_symbolic(loop_var)))
 
@@ -172,11 +174,10 @@ def _index_offset(subset: Subset, loop_var: str) -> int | None:
 
 def assignment_offset(rhs: str, loop_var: str) -> int | None:
     """Offset ``k`` of an interstate-assignment RHS ``loop_var + k`` or ``arr[loop_var + k]``."""
-    rhs = rhs.strip()
-    index_expr = rhs
-    if "[" in rhs and rhs.endswith("]"):
-        index_expr = rhs[rhs.rindex("[") + 1 : -1]
-    return _offset_of_index(index_expr, loop_var)
+    value = ast.parse(rhs.strip(), mode="eval").body
+    if isinstance(value, ast.Subscript):
+        value = value.slice
+    return None if isinstance(value, ast.Tuple) else _offset_of_index(ast.unparse(value), loop_var)
 
 
 def lane_signature(

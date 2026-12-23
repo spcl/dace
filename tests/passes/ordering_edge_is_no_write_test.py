@@ -45,7 +45,7 @@ def test_a_read_ordered_behind_a_write_of_its_state_carries_nothing():
     first = loop.start_block
     [read] = [node for node in first.data_nodes() if node.data == "x"]
     staged = first.add_write("x")
-    first.add_nedge(first.add_read("y"), staged, dace.Memlet("y[i]"))
+    first.add_nedge(first.add_read("z"), staged, dace.Memlet("z[i]"))
     first.add_nedge(staged, read, dace.Memlet())
     assert carriers(loop) == {}
 

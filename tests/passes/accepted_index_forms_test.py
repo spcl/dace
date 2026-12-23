@@ -25,12 +25,29 @@ def test_an_approximated_bound_is_read_by_its_exact_form():
     assert (axis, offset) == (0, 0)
 
 
-@pytest.mark.parametrize("rhs, offset", [("b[i + 2]", 2), ("i + 1", 1), ("b[a[i]]", None), ("b[i] < c[i]", None)])
+@pytest.mark.parametrize(
+    "rhs, offset",
+    [
+        ("b[i + 2]", 2),
+        ("i + 1", 1),
+        ("b[a[i]]", None),
+        ("b[i] < c[i]", None),
+        ("b[0, i + 1]", None),
+        ("b[i] + c[i + 1]", None),
+    ],
+)
 def test_an_assigned_value_has_an_offset_or_none(rhs, offset):
     assert assignment_offset(rhs, "i") == offset
 
 
 if __name__ == "__main__":
     test_an_approximated_bound_is_read_by_its_exact_form()
-    for case in (("b[i + 2]", 2), ("i + 1", 1), ("b[a[i]]", None), ("b[i] < c[i]", None)):
+    for case in (
+        ("b[i + 2]", 2),
+        ("i + 1", 1),
+        ("b[a[i]]", None),
+        ("b[i] < c[i]", None),
+        ("b[0, i + 1]", None),
+        ("b[i] + c[i + 1]", None),
+    ):
         test_an_assigned_value_has_an_offset_or_none(*case)
