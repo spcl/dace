@@ -211,7 +211,7 @@ def standalone_wcr_expression(
 
     ``Exchange`` and ``Logical_Xor`` are here rather than in :data:`REDUCTION_TO_OMP_OP` because no
     OpenMP clause spells either; both are still a plain expression in every dialect, and both match
-    the runtime functor exactly (``reduction.h``: Logical_Xor is ``a != b``, Exchange is ``b``).
+    the runtime functor (``reduction.h``) on truth values: Logical_Xor is ``a != b``, Exchange is ``b``.
 
     :param lhs: the accumulator operand, spelled as the caller wants to read it. Not parenthesized
                 here -- the caller passes a primary expression, and adding parentheses would change
