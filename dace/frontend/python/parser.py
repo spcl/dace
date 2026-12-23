@@ -17,10 +17,11 @@ import sympy
 from dace import data, dtypes, hooks, symbolic
 from dace.config import Config
 from dace.data import Data, create_datadescriptor
-from dace.frontend.python import cached_program, newast, preprocessing
+from dace.frontend.python import astutils, cached_program, newast, preprocessing
 from dace.frontend.python import common as pycommon
 from dace.sdfg import SDFG
 from dace.sdfg import utils as sdutils
+from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 
 if TYPE_CHECKING:
     from dace.codegen.compiled_sdfg import CompiledSDFG
@@ -1306,6 +1307,9 @@ class DaceProgram(pycommon.SDFGConvertible):
             # We might be in a parsing context (parsing a nested SDFG), do not reuse existing reference
             return copy.deepcopy(self._cache.get(cachekey).sdfg), True
 
+        # Parsing modifies the program, so its source code is only available before
+        verbose = Config.get_bool("frontend", "verbose_errors")
+        source = astutils.unparse(parsed_ast.preprocessed_ast) if verbose else None
         try:
             if Config.get_bool("frontend", "use_nextgen"):
                 # The next-generation frontend lowers to a schedule tree, which is
@@ -1313,16 +1317,19 @@ class DaceProgram(pycommon.SDFGConvertible):
                 # left to the caller (``_parse``), which applies them either way.
                 stree = self._schedule_tree_from_closure(parsed_ast, closure, argtypes, removed_args)
                 sdfg = stree.as_sdfg(validate=False, simplify=False)
+                # The tree contains all global symbols that the function could use, and the parameters of its maps
+                used = RemoveUnusedSymbols().used_symbols(sdfg)
+                used.update(*(edge.data.assignments for edge in sdfg.all_interstate_edges()))
+                for symbol in sdfg.symbols.keys() - used:
+                    sdfg.remove_symbol(symbol)
             else:
                 sdfg = newast.parse_dace_program(
                     self.name, parsed_ast, argtypes, self.dec_kwargs, closure, simplify=simplify
                 )
         except Exception:
-            if Config.get_bool("frontend", "verbose_errors"):
-                from dace.frontend.python import astutils
-
+            if verbose:
                 print("VERBOSE: Failed to parse the following program:")
-                print(astutils.unparse(parsed_ast.preprocessed_ast))
+                print(source)
             raise
 
         # Set SDFG argument names, filtering out constants

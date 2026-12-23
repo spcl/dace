@@ -147,7 +147,7 @@ def test_cond():
         # After condition, i is not constant and j is
         a[i, j] = 3
 
-    sdfg = program.to_sdfg()
+    sdfg = program.to_sdfg(simplify=True)
     ScalarToSymbolPromotion().apply_pass(sdfg, {})
     ConstantPropagation().apply_pass(sdfg, {})
 

@@ -508,6 +508,13 @@ def _argminmax(
         return nest, out
 
 
+def _store_result(nest: NestedCall, result: str, out: str) -> str:
+    """Copies the result of a function to the array in its ``out`` argument, which can have another type."""
+    from dace.frontend.python.replacements.misc import elementwise  # Avoid import loop
+
+    return nest(elementwise)("lambda x: x", result, out_array=out)
+
+
 @oprepo.replaces_method("Array", "argmax")
 @oprepo.replaces_method("Scalar", "argmax")
 @oprepo.replaces_method("View", "argmax")
@@ -515,12 +522,7 @@ def _ndarray_argmax(
     pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, axis: int = None, out: str = None
 ) -> tuple[NestedCall, str]:
     nest, newarr = _argmax(pv, sdfg, state, arr, axis)
-    if out:
-        copy_state = nest.add_state()
-        memlet = Memlet.from_array(newarr, sdfg.arrays[newarr])
-        copy_state.add_nedge(copy_state.add_read(newarr), copy_state.add_write(out), memlet)
-        newarr = out
-    return nest, newarr
+    return nest, newarr if out is None else _store_result(nest, newarr, out)
 
 
 @oprepo.replaces_method("Array", "argmin")
@@ -530,9 +532,4 @@ def _ndarray_argmin(
     pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, axis: int = None, out: str = None
 ) -> tuple[NestedCall, str]:
     nest, newarr = _argmin(pv, sdfg, state, arr, axis)
-    if out:
-        copy_state = nest.add_state()
-        memlet = Memlet.from_array(newarr, sdfg.arrays[newarr])
-        copy_state.add_nedge(copy_state.add_read(newarr), copy_state.add_write(out), memlet)
-        newarr = out
-    return nest, newarr
+    return nest, newarr if out is None else _store_result(nest, newarr, out)

@@ -246,7 +246,7 @@ def _create_einsum_internal(
         # noinspection PyTypeChecker
         _, path_info = oe.contract_path(einsum_string, *_build_einsum_views(einsum_string, chardict))
 
-        input_nodes = nodes or {arr: state.add_read(arr) for arr in arrays}
+        input_nodes = nodes or {arr: state.add_read(arr) for arr in dict.fromkeys(arrays)}
         result_node = None
 
         # Follow path and create a chain of operation SDFG states
@@ -272,7 +272,7 @@ def _create_einsum_internal(
         return arrays[0], result_node
         # END of einsum optimization
 
-    input_nodes = nodes or {arr: state.add_read(arr) for arr in arrays}
+    input_nodes = nodes or {arr: state.add_read(arr) for arr in dict.fromkeys(arrays)}
 
     # Get output shape from chardict, or [1] for a scalar output
     output_shape = [chardict[k] for k in einsum.output] or [1]

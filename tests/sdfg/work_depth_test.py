@@ -266,6 +266,9 @@ def test_work_depth(test_name):
     ]:
         pytest.skip("Malformed loop when not simplifying")
     test, correct = work_depth_test_cases[test_name]
+    if test_name == "multiple_array_sizes" and not dace.Config.get_bool("optimizer", "automatic_simplification"):
+        if dace.Config.get_bool("frontend", "use_nextgen"):
+            correct = (correct[0], 3)  # The statements of each branch are in one state, and partly independent
     w_d_map: dict[str, sp.Expr] = {}
     sdfg = test.to_sdfg()
     if "nested_sdfg" in test.name:

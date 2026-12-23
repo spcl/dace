@@ -195,10 +195,10 @@ def convert_return_values(root: tn.ScheduleTreeRoot, return_names: set[str]) -> 
                 continue
             if root.containers[node.memlet.data].dtype == root.containers[node.target].dtype:
                 continue
-            tasklet = nodes.Tasklet("convert_return_value", {"value"}, {"result"}, "result = value")
+            tasklet = nodes.Tasklet("convert_return_value", {"__value"}, {"__result"}, "__result = __value")
             source = Memlet(data=node.memlet.data, subset=node.memlet.subset)
             target = Memlet(data=node.target, subset="0")
-            conversion = tn.TaskletNode(tasklet, {"value": source}, {"result": target})
+            conversion = tn.TaskletNode(tasklet, {"__value": source}, {"__result": target})
             conversion.parent = scope
             scope.children[i] = conversion
 

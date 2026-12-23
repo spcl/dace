@@ -149,9 +149,9 @@ def assignment_node(target: str, source: str, containers: dict[str, data.Data]) 
     if isinstance(descriptor, data.Reference):
         return tn.RefSetNode(target, memlet, source_descriptor, copy.deepcopy(descriptor))
     if descriptor.dtype != source_descriptor.dtype:  # Copies do not convert values
-        tasklet = nodes.Tasklet(f"convert_{source}", {"value"}, {"result"}, "result = value")
+        tasklet = nodes.Tasklet(f"convert_{source}", {"__value"}, {"__result"}, "__result = __value")
         result = Memlet(data=target, subset=Range.from_array(descriptor))
-        return tn.TaskletNode(tasklet, {"value": memlet}, {"result": result})
+        return tn.TaskletNode(tasklet, {"__value": memlet}, {"__result": result})
     memlet.other_subset = Range.from_array(descriptor)
     return tn.CopyNode(target=target, memlet=memlet)
 
