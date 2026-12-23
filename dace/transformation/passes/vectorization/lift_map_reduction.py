@@ -500,10 +500,12 @@ def lift_batched_pure_wcr(state: dace.SDFGState, info: BatchedPureWCRInfo) -> No
     box_sizes = list(info.outer_box.size())
     bufshape = trips + box_sizes
     dtype = sdfg.arrays[acc].dtype
+    # A map over arrays of two devices has no schedule: the staging arrays live beside the accumulator
+    storage = sdfg.arrays[acc].storage
     wcr = _WCR_LAMBDA[op]
     identity_val = FLOAT_IDENTITY[op]
     inner_edge = info.links[-1]
-    buf, _ = sdfg.add_transient(f"_batched_red_buf_{acc}", bufshape, dtype, find_new_name=True)
+    buf, _ = sdfg.add_transient(f"_batched_red_buf_{acc}", bufshape, dtype, storage=storage, find_new_name=True)
     buf_an = state.add_access(buf)
     init_idx = ",".join(f"__b{i}" for i in range(len(bufshape)))
     _, _, init_exit = state.add_mapped_tasklet(
@@ -545,7 +547,7 @@ def lift_batched_pure_wcr(state: dace.SDFGState, info: BatchedPureWCRInfo) -> No
     out_box = copy.deepcopy(info.out_link.data.subset)
     state.remove_edge(info.out_link)
     partial, _ = sdfg.add_transient(
-        f"_batched_red_partial_{acc}", list(info.outer_box.size()), dtype, find_new_name=True
+        f"_batched_red_partial_{acc}", list(info.outer_box.size()), dtype, storage=storage, find_new_name=True
     )
     partial_an = state.add_access(partial)
     state.add_edge(

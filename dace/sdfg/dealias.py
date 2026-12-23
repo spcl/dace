@@ -748,6 +748,14 @@ def _restate_container(
                 isinstance(n, nd.AccessNode) and n.data == name
                 for n in (state.memlet_path(edge)[0].src, state.memlet_path(edge)[-1].dst)
             ):
+                # An edge on the far side of the scope that holds the container unites many copies: it names no subset
+                if memlet.other_subset is None and (
+                    isinstance(edge.src, nd.ExitNode) or isinstance(edge.dst, nd.EntryNode)
+                ):
+                    path = state.memlet_path(edge)
+                    end = path[0].src if isinstance(edge.src, nd.ExitNode) else path[-1].dst
+                    if isinstance(end, nd.AccessNode) and end.data == name:
+                        continue
                 # No other subset means the whole old container, which is no longer the whole new one
                 other = memlet.other_subset or subsets.Range.from_array(old_desc)
                 memlet.other_subset = move(Memlet(data=name, subset=copy.deepcopy(other))).subset
