@@ -750,7 +750,8 @@ def test_no_conflict_guard_survives_full_canonicalize(kernel):
             else:
                 expected[ip[i]] = b[i] + (c[i] * d[i] if kernel is tsvc_s491 else 0.0)
         sdfg(a=a, ip=ip, N=n, **inputs)
-        assert np.array_equal(a, expected)
+        # ``c * d + b`` is one fused operation in the compiled program, two rounded ones here
+        np.testing.assert_allclose(a, expected, rtol=1e-14)
 
 
 NB = dace.symbol("NB")
