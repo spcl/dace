@@ -13,7 +13,7 @@ import ast
 import functools
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import sympy
 
@@ -43,33 +43,6 @@ def relaxed_exponent(exp: sympy.Expr, facts: symbolic.Facts) -> sympy.Expr | Non
     return exp if integer and symbolic.provably_nonnegative(exp, facts) else None
 
 
-class PowToIpow(ast.NodeTransformer):
-    """Rewrites ``base ** exp`` to ``ipow(base, exp)`` where :func:`relaxed_exponent` proves ``exp`` a non-negative
-    integer."""
-
-    def __init__(self, relaxer: "PowerRelaxer", facts_of: FactsOf):
-        self.relaxer, self.facts_of = relaxer, facts_of
-
-    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
-        self.generic_visit(node)
-        if not isinstance(node.op, ast.Pow):
-            return node
-        try:
-            exp = symbolic.pystr_to_symbolic(ast.unparse(node.right))
-        except (sympy.SympifyError, SyntaxError, TypeError):  # a non-symbolic exponent stays a power
-            return node
-        if not isinstance(exp, sympy.Basic):
-            return node
-        result = relaxed_exponent(exp, self.facts_of())
-        if result is None:
-            return node
-        self.relaxer.relaxed += 1
-        power = node.right if result.free_symbols else ast.Constant(int(result))
-        return ast.copy_location(
-            ast.Call(func=ast.Name(id="ipow", ctx=ast.Load()), args=[node.left, power], keywords=[]), node
-        )
-
-
 @dataclass(slots=True)
 class PowerRelaxer:
     """One walk over an SDFG tree that rewrites every provable ``Pow`` in sizes, subscripts, bounds, conditions,
@@ -89,7 +62,7 @@ class PowerRelaxer:
             if result is None:
                 return base**exp
             self.relaxed += 1
-            return cast(sympy.Expr, ipow(base, result if not result.free_symbols else exp))
+            return ipow(base, result if not result.free_symbols else exp)
 
         relaxed = core.replace(sympy.Pow, to_ipow)
         # Drops a floor or ceiling around an integer ``ipow``
@@ -124,8 +97,26 @@ class PowerRelaxer:
             tree = ast.parse(text)
         except SyntaxError:
             return None
+        relaxer = self
+
+        class PowToIpow(ast.NodeTransformer):
+            def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+                self.generic_visit(node)
+                if not isinstance(node.op, ast.Pow):
+                    return node
+                try:
+                    exp = symbolic.pystr_to_symbolic(ast.unparse(node.right))
+                except (sympy.SympifyError, SyntaxError, TypeError):  # a non-symbolic exponent stays a power
+                    return node
+                result = relaxed_exponent(exp, facts_of()) if isinstance(exp, sympy.Expr) else None
+                if result is None:
+                    return node
+                relaxer.relaxed += 1
+                power = node.right if result.free_symbols else ast.Constant(int(result))
+                return ast.copy_location(ast.Call(ast.Name("ipow", ast.Load()), [node.left, power], []), node)
+
         before = self.relaxed
-        tree = PowToIpow(self, facts_of).visit(tree)
+        tree = PowToIpow().visit(tree)
         return ast.unparse(tree) if self.relaxed > before else None
 
     def relax_code(self, code: CodeBlock | None, facts_of: FactsOf) -> None:
@@ -156,10 +147,10 @@ class PowerRelaxer:
     def visit_sdfg(self, sdfg: SDFG) -> None:
         relaxed_arrays: set[str] = set()
         self.visit_region(sdfg, relaxed_arrays)
-        # Relaxes every descriptor, including those without access nodes
+        # A nested SDFG's argument may have no access node of its own; left as ``R**e`` it would no longer match
+        # the parent's relaxed descriptor, which validation compares it with.
         for name, desc in sdfg.arrays.items():
             if name not in relaxed_arrays and isinstance(desc, data.Array):
-                relaxed_arrays.add(name)
                 self.relax_descriptor(desc, lambda: self.resolver.facts_at(sdfg))
 
     def visit_region(self, region: ControlFlowRegion, relaxed_arrays: set[str]) -> None:
@@ -215,7 +206,7 @@ class PowerRelaxer:
             if edge.data is None:
                 continue
             for sub in (edge.data.subset, edge.data.other_subset):
-                if isinstance(sub, subsets.Subset):
+                if sub is not None:
                     self.relax_subset(sub, at(edge.dst))
 
 
@@ -231,8 +222,8 @@ class RelaxIntegerPowers(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
-    def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
-        return []
+    def depends_on(self) -> set:
+        return set()
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:return: The number of powers relaxed, or None if none was."""

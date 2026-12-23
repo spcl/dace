@@ -5,7 +5,6 @@ import pickle
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from collections.abc import Set as AbstractSet
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cache, lru_cache
@@ -1635,7 +1634,7 @@ def sympy_intdiv_fix(expr, facts: Facts = Facts.none()):
                 continue
             # Composite numerator or divisor (nested ceilings included); sympy also distributes a sum, e.g. "ceiling((N - 9) / 2)": recombine it
             numerator, denominator = sympy.fraction(sympy.together(ceil.args[0]))
-            if denominator != 1 and integer_operand(numerator) and integer_operand(denominator):
+            if integer_operand(numerator) and integer_operand(denominator):
                 nexpr = nexpr.subs(ceil, ceiling_division(numerator, denominator, facts))
                 processed += 1
                 continue
@@ -1648,7 +1647,7 @@ def sympy_intdiv_fix(expr, facts: Facts = Facts.none()):
                 continue
             # Composite numerator or divisor (nested floors included); sympy also distributes a sum, e.g. "(N - 9) // 2" is "floor(N/2 - 9/2)": recombine it
             numerator, denominator = sympy.fraction(sympy.together(floor.args[0]))
-            if denominator != 1 and integer_operand(numerator) and integer_operand(denominator):
+            if integer_operand(numerator) and integer_operand(denominator):
                 nexpr = nexpr.subs(floor, py_floor(numerator, denominator))
                 processed += 1
                 continue
@@ -3202,9 +3201,7 @@ def equal(a: SymbolicType, b: SymbolicType, is_length: bool = True) -> bool | No
         return sympy.ask(sympy.Q.is_true(sympy.Eq(*args)))
 
 
-def symbols_in_code(
-    code: str, potential_symbols: AbstractSet[str] | None = None, symbols_to_ignore: AbstractSet[str] | None = None
-) -> set[str]:
+def symbols_in_code(code: str, potential_symbols: set[str] = None, symbols_to_ignore: set[str] = None) -> set[str]:
     """
     Tokenizes a code string for symbols and returns a set thereof.
 

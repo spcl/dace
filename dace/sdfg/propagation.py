@@ -1223,7 +1223,7 @@ def _append_border_memlet_candidates(border_memlets, propagated_memlets) -> None
                 border_memlets[direction][connector].append(memlet)
 
 
-def _merge_border_memlet(existing: Memlet | None, incoming: Memlet, array: data.Data, facts: symbolic.Facts) -> Memlet:
+def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data, facts: symbolic.Facts) -> Memlet:
     """
     Merge two border memlets using union aggregation semantics.
 
@@ -1275,7 +1275,7 @@ def _merge_border_memlet(existing: Memlet | None, incoming: Memlet, array: data.
 
 
 def _merge_border_memlet_upper_bound(
-    existing: Memlet | None, incoming: Memlet, array: data.Data, facts: symbolic.Facts
+    existing: Memlet, incoming: Memlet, array: data.Data, facts: symbolic.Facts
 ) -> Memlet:
     """
     Merge two border memlets using upper-bound conditional semantics.

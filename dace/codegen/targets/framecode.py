@@ -28,7 +28,7 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.symbol_repo import assumption_check, program_assumptions
 from dace.sdfg.type_inference import infer_expr_type, infer_iteration_symbol_type
-from dace.sdfg.validation import validate_declared_symbols
+from dace.sdfg.validation import InvalidSDFGError
 from dace.transformation.passes.analysis import loop_analysis
 
 
@@ -87,7 +87,9 @@ class DaCeCodeGenerator:
         self._symbol_resolver = SymbolResolver()
         self._struct_types: dict[SDFG, dict[str, dtypes.struct]] = {}
         fsyms = self.free_symbols(sdfg)
-        validate_declared_symbols(sdfg, fsyms)
+        undeclared = sorted(name for name in fsyms - sdfg.symbols.keys() if not name.startswith("__dace"))
+        if undeclared:
+            raise InvalidSDFGError(f"Free symbols {undeclared} are not declared as SDFG symbols", sdfg, None)
         self.arglist = sdfg.arglist(scalars_only=False, free_symbols=fsyms)
 
         # resolve all symbols and constants
@@ -380,7 +382,7 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
         # Rejects values that violate declared symbol facts
         assumptions = program_assumptions(sdfg)
         if assumptions:
-            readable = {name for name in self.free_symbols(sdfg) if not name.startswith("__dace")}
+            readable = {name: t for name, t in sdfg.symbols.items() if name in self.free_symbols(sdfg)}
             callsite_stream.write(assumption_check(sdfg.name, initparams, assumptions, readable), sdfg)
 
         callsite_stream.write(

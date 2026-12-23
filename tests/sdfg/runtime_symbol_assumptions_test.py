@@ -101,7 +101,7 @@ def test_constants_are_substituted_before_declared_facts_are_filtered():
     sdfg.add_symbol_relation(unreadable)
     assert program_assumptions(sdfg) == [substituted]
     with pytest.raises(ValueError, match=r"names \['Z'\].*does not take"):
-        assumption_check(sdfg.name, "long long K", [substituted, unreadable], {"K"})
+        assumption_check(sdfg.name, "long long K", [substituted, unreadable], {"K": dace.int64})
 
 
 @pytest.mark.parametrize("guard", ["conditional", "loop"])
@@ -142,6 +142,24 @@ def test_a_nested_fact_that_may_not_run_is_not_checked_on_entry(guard: str):
     assert A[0] == 5
 
 
+def test_a_fact_between_a_signed_and_an_unsigned_symbol_accepts_negative_values():
+    """Reproducer: C++ converts ``-1`` to unsigned in ``M < N``, so the entry check refused a valid call."""
+    sdfg = dace.SDFG("mixed_sign_fact")
+    sdfg.add_symbol("M", dace.int32)
+    sdfg.add_symbol("N", dace.uint32)
+    sdfg.add_symbol_relation("M < N")
+    sdfg.add_array("A", [1], dace.int64)
+    state = sdfg.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("write", {}, {"out"}, "out = N + M")
+    state.add_edge(tasklet, "out", state.add_write("A"), None, dace.Memlet("A[0]"))
+    A = np.zeros(1, dtype=np.int64)
+    compiled = sdfg.compile()
+    compiled(A=A, M=-1, N=5)
+    assert A[0] == 4
+    with pytest.raises(ValueError, match="M < N"):
+        compiled(A=A, M=5, N=5)
+
+
 if __name__ == "__main__":
     test_a_broken_declared_fact_raises_on_initialize_and_on_every_call()
     test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry()
@@ -149,3 +167,4 @@ if __name__ == "__main__":
     test_constants_are_substituted_before_declared_facts_are_filtered()
     test_a_nested_fact_that_may_not_run_is_not_checked_on_entry("conditional")
     test_a_nested_fact_that_may_not_run_is_not_checked_on_entry("loop")
+    test_a_fact_between_a_signed_and_an_unsigned_symbol_accepts_negative_values()

@@ -1017,14 +1017,9 @@ class NestedSDFG(CodeNode):
         # Avoid import loop
         from dace.sdfg.state import SymbolResolver
 
-        params = self.sdfg.symbol_repo.params
-        assumed = [
-            dace.symbolic.predicate_relation(predicate, dace.symbolic.symbol(name))
-            for name, predicates in params.predicates.items()
-            for predicate in sorted(predicates, key=lambda p: p.name)
-        ]
+        assumed = self.sdfg.symbol_repo.params.declared_relations()
         mapped = {name: pystr_to_symbolic(value) for name, value in self.symbol_mapping.items()}
-        checked = [r for r in [*assumed, *params.relations] if dace.symbolic.relation_names(r) <= mapped.keys()]
+        checked = [r for r in assumed if dace.symbolic.relation_names(r) <= mapped.keys()]
         if not checked:
             return
         facts = SymbolResolver().facts_at(state, self)

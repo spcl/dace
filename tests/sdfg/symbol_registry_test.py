@@ -5,7 +5,6 @@ import sympy
 
 import dace
 from dace import symbolic
-from dace.sdfg.sdfg import NameCollisionError
 from dace.sdfg.state import LoopRegion
 from dace.sdfg.symbol_repo import scope_bound_names
 from dace.sdfg.type_inference import infer_types
@@ -96,9 +95,9 @@ def test_inlining_keeps_the_facts_a_nested_sdfg_declares(multistate):
 def test_symbol_and_descriptor_names_collide():
     sdfg = symbols_sdfg("name_collision")
     sdfg.add_array("A", [10], dace.float64)
-    with pytest.raises(NameCollisionError, match="used by a data descriptor"):
+    with pytest.raises(FileExistsError, match="used by a data descriptor"):
         sdfg.add_symbol("A", dace.int64)
-    with pytest.raises(NameCollisionError, match="used by a symbol"):
+    with pytest.raises(FileExistsError, match="used by a symbol"):
         sdfg.add_array("K", [10], dace.float64)
 
 
@@ -209,7 +208,7 @@ def test_loop_variable_cannot_be_added_as_symbol():
     loop = LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1")
     sdfg.add_node(loop, is_start_block=True)
     loop.add_state("body", is_start_block=True)
-    with pytest.raises(NameCollisionError, match="a loop or map scope binds it"):
+    with pytest.raises(FileExistsError, match="a loop or map scope binds it"):
         sdfg.add_symbol("i", dace.int64)
 
 

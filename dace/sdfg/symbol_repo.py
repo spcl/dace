@@ -34,11 +34,6 @@ ScopeOwner = Union[LoopRegion, nodes.EntryNode, "InterstateEdge"]
 UNSIGNED_TYPES = (dtypes.uint8, dtypes.uint16, dtypes.uint32, dtypes.uint64)
 
 
-class SymbolInfo(NamedTuple):
-    dtype: dtypes.typeclass
-    predicates: frozenset[Predicate]
-
-
 @dataclass(slots=True)
 class Scope:
     """Dtypes, sign predicates and relations declared in one scope. Nesting comes from the graph."""
@@ -46,6 +41,15 @@ class Scope:
     types: dict[str, dtypes.typeclass] = field(default_factory=dict)
     predicates: dict[str, frozenset[Predicate]] = field(default_factory=dict)
     relations: OrderedSet[Relation] = field(default_factory=lambda: OrderedSet[Relation]([]))
+
+    def declared_relations(self) -> list[Relation]:
+        """The sign predicates as relations, then the relations."""
+        signs = [
+            predicate_relation(predicate, symbolic.symbol(name))
+            for name, predicates in self.predicates.items()
+            for predicate in sorted(predicates, key=lambda predicate: predicate.name)
+        ]
+        return [*signs, *self.relations]
 
 
 class OwnerKind(enum.Enum):
@@ -195,14 +199,8 @@ def inherit_parameter_facts(source: "SDFG", target: "SDFG") -> None:
     """Declares in ``target`` the facts ``source`` declares for its parameters that name only parameters of
     ``target``, so inlining ``source`` (already written in ``target``'s names) keeps checking them on entry. Callers
     inline only a nested SDFG that ``runs_on_every_call``, since an entry check must not reject a call that skips it."""
-    params = source.symbol_repo.params
-    declared = [
-        predicate_relation(predicate, symbolic.symbol(name))
-        for name, predicates in params.predicates.items()
-        for predicate in sorted(predicates, key=lambda predicate: predicate.name)
-    ]
     visible = target.symbols.keys() - interstate_bound_names(target)
-    for relation in [*declared, *params.relations]:
+    for relation in source.symbol_repo.params.declared_relations():
         if relation_names(relation) <= visible:
             target.add_symbol_relation(relation)
 
@@ -218,15 +216,12 @@ def scope_facts(scope: Scope) -> Facts:
         if relation.kind is RelationKind.DIVIDES and not relation_names(relation) <= integers:
             raise TypeError(f"Divisibility relations require integer symbols: {relation}")
     # Unsigned types imply nonnegativity
-    unsigned = {
-        name: frozenset({Predicate.NONNEGATIVE}) for name, dtype in scope.types.items() if dtype in UNSIGNED_TYPES
-    }
-    signs = [
-        predicate_relation(predicate, symbolic.symbol(name))
-        for name, named in [*scope.predicates.items(), *unsigned.items()]
-        for predicate in named
+    unsigned = [
+        predicate_relation(Predicate.NONNEGATIVE, symbolic.symbol(name))
+        for name, dtype in scope.types.items()
+        if dtype in UNSIGNED_TYPES
     ]
-    return Facts((*signs, *scope.relations), integers)
+    return Facts((*unsigned, *scope.declared_relations()), integers)
 
 
 def relation_to_json(relation: Relation) -> dict[str, str]:
@@ -270,16 +265,6 @@ def scope_from_json(obj: dict[str, Any], context: dict[str, Any] | None) -> Scop
             for name, named in obj.get("predicates", {}).items()
         },
         OrderedSet(relation_from_json(relation) for relation in obj.get("relations", [])),
-    )
-
-
-def inconsistent(name: str, declared: SymbolInfo, added: SymbolInfo) -> InconsistentAssumptionsError:
-    return InconsistentAssumptionsError(
-        name,
-        [
-            f"declared {declared.dtype} {sorted(p.name for p in declared.predicates)}",
-            f"re-added as {added.dtype} {sorted(p.name for p in added.predicates)}",
-        ],
     )
 
 
@@ -328,11 +313,11 @@ class SymbolRepo:
         if predicates and not isinstance(at, (LoopRegion, nodes.EntryNode, type(None))):
             raise NotImplementedError("Facts declared for the names an interstate edge assigns are not supported")
         scope = self.scope(at)
-        added = SymbolInfo(dtype, predicates)
         if name in scope.types:
-            declared = SymbolInfo(scope.types[name], scope.predicates.get(name, frozenset()))
-            if declared != added:
-                raise inconsistent(name, declared, added)
+            declared = (scope.types[name], scope.predicates.get(name, frozenset()))
+            if declared != (dtype, predicates):
+                texts = [f"{t} {sorted(p.name for p in named)}" for t, named in (declared, (dtype, predicates))]
+                raise InconsistentAssumptionsError(name, [f"declared {texts[0]}", f"re-added as {texts[1]}"])
             return
         if predicates:
             if any(name in relation_names(relation) for relation in scope.relations):
@@ -493,52 +478,44 @@ def program_assumptions(sdfg: "SDFG") -> list[Relation]:
     """Facts explicitly declared for symbols the program takes, translated through nested symbol mappings."""
     free = {str(name) for name in sdfg.free_symbols}
     taken = {name for name in sdfg.used_symbols(all_symbols=False) if name in free and not name.startswith("__dace")}
-    params = sdfg.symbol_repo.params
     constants = {name: value for name, value in sdfg.constants.items() if name not in sdfg.arrays}
-
-    def specialized(relation: Relation) -> Relation:
-        # Specialize before filtering: a constant is no name the program takes, but its value is checkable.
-        return relation.replaced(constants)
-
-    declared = OrderedSet(
-        relation
-        for relation in (
-            specialized(predicate_relation(predicate, symbolic.symbol(name)))
-            for name, named in params.predicates.items()
-            for predicate in sorted(named, key=lambda predicate: predicate.name)
-        )
-        if relation_names(relation) <= taken
-    )
-    declared.update(relation for relation in map(specialized, params.relations) if relation_names(relation) <= taken)
+    declared = sdfg.symbol_repo.params.declared_relations()
     for state in sdfg.states():
         for node in state.nodes():
             if not isinstance(node, nodes.NestedSDFG) or not runs_on_every_call(state, node, sdfg):
                 continue
             mapped = {name: symbolic.pystr_to_symbolic(value) for name, value in node.symbol_mapping.items()}
-            declared.update(
-                [
-                    relation
-                    for relation in (specialized(rel.replaced(mapped)) for rel in program_assumptions(node.sdfg))
-                    if relation_names(relation) <= taken
-                ]
-            )
-    return list(declared)
+            declared += [relation.replaced(mapped) for relation in program_assumptions(node.sdfg)]
+    # Specialize before filtering: a constant is no name the program takes, but its value is checkable.
+    specialized = OrderedSet(relation.replaced(constants) for relation in declared)
+    return [relation for relation in specialized if relation_names(relation) <= taken]
 
 
-def assumption_check(name: str, params: str, assumptions: list[Relation], readable: set[str]) -> str:
+def assumption_check(
+    name: str, params: str, assumptions: list[Relation], readable: Mapping[str, dtypes.typeclass]
+) -> str:
     """C++ of ``__dace_check_assumptions_<name>``, which returns the 1-based index of the first assumption that does not
-    hold for the symbol values it is given (the parameters of ``__dace_init_<name>``), or 0.
+    hold for the symbol values it is given (the parameters of ``__dace_init_<name>``), or 0. Compares integers as
+    ``int64_t``: C++ would convert a negative ``int`` compared with an ``unsigned`` one.
+
+    :param readable: The symbols the program takes, with their types.
 
     :raise ValueError: If an assumption names a symbol the program does not take.
     """
-    lines = []
+    wide = {
+        symbol: symbolic.symbol(f"__dace_wide_{symbol}")
+        for symbol in sorted({symbol for relation in assumptions for symbol in relation_names(relation)})
+        if readable.get(symbol) in dtypes.INTEGER_TYPES
+    }
+    lines = [f"    const int64_t {copy} = {symbol};" for symbol, copy in wide.items()]
     for index, relation in enumerate(assumptions, start=1):
-        unreadable = relation_names(relation) - readable
+        unreadable = relation_names(relation) - readable.keys()
         if unreadable:
             raise ValueError(
                 f"Runtime assumption {relation_text(relation)} names {sorted(unreadable)}, which {name} does not take"
             )
-        lhs, rhs = (symbolic.symstr(side, cpp_mode=True) for side in (relation.lhs, relation.rhs))
+        widened = relation.replaced(wide)
+        lhs, rhs = (symbolic.symstr(side, cpp_mode=True) for side in (widened.lhs, widened.rhs))
         if relation.kind is RelationKind.DIVIDES:
             holds = f"({lhs}) == 0 ? ({rhs}) == 0 : ({rhs}) % ({lhs}) == 0"
         else:

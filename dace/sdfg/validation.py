@@ -1284,17 +1284,10 @@ def validate_state(
 # Exception classes
 
 
-def validate_declared_symbols(sdfg: "dace.sdfg.SDFG", used: set[str]) -> None:
-    """Raises if a symbol the SDFG uses is not declared. Ignores ``__dace`` names."""
-    undeclared = sorted(name for name in used - sdfg.symbols.keys() if not name.startswith("__dace"))
-    if undeclared:
-        raise InvalidSDFGError(f"Free symbols {undeclared} are not declared as SDFG symbols", sdfg, None)
-
-
 class InvalidSDFGError(Exception):
     """A class of exceptions thrown when SDFG validation fails."""
 
-    def __init__(self, message: str, sdfg: "SDFG", state_id: int | None):
+    def __init__(self, message: str, sdfg: "SDFG", state_id: int):
         self.message = message
         self.sdfg = sdfg
         self.state_id = state_id

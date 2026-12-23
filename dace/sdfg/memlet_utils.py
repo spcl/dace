@@ -99,7 +99,7 @@ class MemletSet(set[Memlet]):
         self,
         iterable: Iterable[Memlet] | None = None,
         *,
-        facts: symbolic.Facts,
+        facts: symbolic.Facts = symbolic.Facts.none(),
         intersection_is_contained: bool = True,
     ) -> None:
         """

@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 from typing import cast
 
+import numpy as np
 import pytest
 import sympy
 
@@ -360,6 +361,34 @@ def test_noninteger_enclosing_loop_bound_adds_no_inner_range_fact():
     assert symbolic.ask(le("j", "x - 1"), facts) is symbolic.Truth.UNKNOWN
 
 
+def test_the_start_block_trusts_no_assignment_of_a_back_edge():
+    """Reproducer: ``i = 6`` on the back edge into the start state made its first visit divide a negative ``i`` as C."""
+    sdfg = dace.SDFG("start_block_back_edge")
+    sdfg.add_symbol("i", dace.int64)
+    sdfg.add_array("A", [16], dace.int64)
+    first = sdfg.add_state("first", is_start_block=True)
+    check, last = sdfg.add_state("check"), sdfg.add_state("last")
+    tasklet = first.add_tasklet("one", {}, {"out"}, "out = 1")
+    first.add_edge(tasklet, "out", first.add_write("A"), None, dace.Memlet("A[i // 2 + 4]"))
+    sdfg.add_edge(first, check, dace.InterstateEdge())
+    sdfg.add_edge(check, first, dace.InterstateEdge("i < 0", {"i": "6"}))
+    sdfg.add_edge(check, last, dace.InterstateEdge("i >= 0"))
+    A = np.zeros(16, dtype=np.int64)
+    sdfg(A=A, i=-3)
+    assert list(np.nonzero(A)[0]) == [2, 7]
+
+
+def test_an_assigned_division_is_no_exact_fact():
+    """Reproducer: ``i = N / 2`` truncates, yet the facts proved ``2 * i == N``."""
+    sdfg = dace.SDFG("truncated_assignment")
+    for name in ("i", "N"):
+        sdfg.add_symbol(name, dace.int64)
+    first, second = sdfg.add_state(is_start_block=True), sdfg.add_state()
+    sdfg.add_edge(first, second, dace.InterstateEdge(assignments={"i": "N / 2"}))
+    facts = SymbolResolver().facts_at(second)
+    assert symbolic.ask(symbolic.as_relation("2 * i == N"), facts) is symbolic.Truth.UNKNOWN
+
+
 if __name__ == "__main__":
     test_loop_body_knows_the_iterator_range()
     test_loop_header_does_not_know_the_iterator_range()
@@ -405,3 +434,5 @@ if __name__ == "__main__":
     test_a_condition_is_no_numeric_expression("la is None")
     test_a_condition_is_no_numeric_expression("la is not None")
     test_noninteger_enclosing_loop_bound_adds_no_inner_range_fact()
+    test_the_start_block_trusts_no_assignment_of_a_back_edge()
+    test_an_assigned_division_is_no_exact_fact()

@@ -111,6 +111,12 @@ def relation_order(relation: Relation) -> tuple[str, str, str]:
     return relation_order_text(relation.kind, relation.lhs, relation.rhs)
 
 
+#: What ``solve`` returns: the substitution, the slacks, the residuals and the nonzero differences.
+Solution = tuple[
+    dict[sympy.Symbol, sympy.Expr], dict[sympy.Dummy, sympy.Expr], tuple[sympy.Expr, ...], tuple[sympy.Expr, ...]
+]
+
+
 class Facts:
     """Relations that hold at one graph point, with integer names known from dtypes or scope declarations.
 
@@ -142,11 +148,7 @@ class Facts:
             tuple[tuple[Relation, ...], list[tuple[Relation, frozenset[str]]], dict[frozenset[str], Facts]] | None
         ) = None
 
-    def solved(
-        self,
-    ) -> tuple[
-        dict[sympy.Symbol, sympy.Expr], dict[sympy.Dummy, sympy.Expr], tuple[sympy.Expr, ...], tuple[sympy.Expr, ...]
-    ]:
+    def solved(self) -> Solution:
         if self.solution is None:
             try:
                 self.solution = solve(self.relations, self.integers)
@@ -216,14 +218,11 @@ class Facts:
             return self
         return Facts(kept, self.integers & names, check=False)
 
-    def key(self) -> tuple[object, ...]:
-        return (self.relations, self.integers)
-
     def __eq__(self, other: object) -> bool:
-        return isinstance(other, Facts) and self.key() == other.key()
+        return isinstance(other, Facts) and (self.relations, self.integers) == (other.relations, other.integers)
 
     def __hash__(self) -> int:
-        return hash(self.key())
+        return hash((self.relations, self.integers))
 
     def assumptions(self, name: str) -> dict[str, bool]:
         """SymPy assumptions the facts prove for ``name``: integrality, and a sign or nonzero."""
@@ -283,36 +282,24 @@ def with_integers(expr: sympy.Expr, integers: frozenset[str]) -> sympy.Expr:
     )
 
 
-def linear_slacks(difference: sympy.Expr) -> list[sympy.Dummy]:
-    """The slacks ``difference`` is linear in, with a numeric coefficient, in creation order."""
-    return sorted(
-        (
-            free
-            for free in difference.free_symbols
-            if isinstance(free, sympy.Dummy)
-            and free.is_nonnegative  # Excludes divisibility quotients
-            and cast(sympy.Expr, difference.coeff(free)).is_number
-            and (poly := difference.as_poly(free)) is not None
-            and poly.degree() == 1
-        ),
-        key=lambda free: free.dummy_index,
-    )
-
-
-def linear_symbols(difference: sympy.Expr) -> list[sympy.Symbol]:
-    """The non-slack symbols ``difference`` is linear in, with a numeric coefficient, by name."""
-    symbols = [
-        free for free in difference.free_symbols if isinstance(free, sympy.Symbol) and not isinstance(free, sympy.Dummy)
+def linear_in(difference: sympy.Expr, candidates: list[sympy.Symbol]) -> list[sympy.Symbol]:
+    """The candidates ``difference`` is linear in, with a numeric coefficient."""
+    return [
+        free
+        for free in candidates
+        if cast(sympy.Expr, difference.coeff(free)).is_number
+        and (poly := difference.as_poly(free)) is not None
+        and poly.degree() == 1
     ]
-    return sorted(
-        (
-            free
-            for free in symbols
-            if cast(sympy.Expr, difference.coeff(free)).is_number
-            and (poly := difference.as_poly(free)) is not None
-            and poly.degree() == 1
-        ),
-        key=lambda free: free.name,
+
+
+def elimination_targets(difference: sympy.Expr) -> list[sympy.Symbol]:
+    """The program symbols (by name), else the slacks (by creation), that ``difference`` can be solved for."""
+    symbols = [free for free in difference.free_symbols if not isinstance(free, sympy.Dummy)]
+    # Excludes divisibility quotients
+    slacks = [free for free in difference.free_symbols if isinstance(free, sympy.Dummy) and free.is_nonnegative]
+    return linear_in(difference, sorted(symbols, key=lambda free: free.name)) or linear_in(
+        difference, sorted(slacks, key=lambda free: free.dummy_index)
     )
 
 
@@ -337,16 +324,14 @@ def split_extrema(relation: Relation) -> list[Relation]:
 
 
 @functools.lru_cache(maxsize=1 << 14, typed=True)
-def solve(
-    relations: tuple[Relation, ...], integers: frozenset[str]
-) -> tuple[
-    dict[sympy.Symbol, sympy.Expr], dict[sympy.Dummy, sympy.Expr], tuple[sympy.Expr, ...], tuple[sympy.Expr, ...]
-]:
+def solve(relations: tuple[Relation, ...], integers: frozenset[str]) -> Solution:
     """Immutable solution of ``Facts``: substitution, slacks, residuals, and ``!=`` facts reduced through the
     substitution."""
     substitution, slacks, residuals = eliminate(relations, integers)
     nonzero = tuple(
-        reduced(relation, integers, substitution) for relation in relations if relation.kind is RelationKind.NE
+        rewritten(relation.rhs - relation.lhs, integers, substitution)
+        for relation in relations
+        if relation.kind is RelationKind.NE
     )
     if any(difference.is_zero for difference in nonzero):
         raise InconsistentAssumptionsError(
@@ -388,7 +373,7 @@ def eliminate(
             kind = RelationKind.EQ
             slacks[quotient] = with_integers(cast(sympy.Expr, sympy.sympify(relation.rhs / relation.lhs)), integers)
         else:
-            difference = reduced(relation, integers, substitution)
+            difference = rewritten(relation.rhs - relation.lhs, integers, substitution)
         original = with_integers(cast(sympy.Expr, sympy.sympify(relation.rhs - relation.lhs)), integers)
         if kind is RelationKind.LT and difference.is_integer:
             difference -= 1
@@ -396,11 +381,11 @@ def eliminate(
         if difference.is_negative or (kind is RelationKind.EQ and difference.is_nonzero):
             raise InconsistentAssumptionsError("relations", [f"{relation.lhs} {relation.kind.name} {relation.rhs}"])
         # Solves for a program symbol, else for a slack
-        linear = linear_symbols(difference) or linear_slacks(difference)
+        linear = elimination_targets(difference)
         if not linear:
             continue
         target = linear[-1]
-        coefficient = cast(sympy.Expr, difference.coeff(target))  # numeric, checked by linear_symbols
+        coefficient = cast(sympy.Expr, difference.coeff(target))  # numeric, checked by linear_in
         slack = (
             sympy.Integer(0)
             if kind is RelationKind.EQ
@@ -420,11 +405,6 @@ def eliminate(
 def rewritten(expr: sympy.Expr, integers: frozenset[str], substitution: dict[sympy.Symbol, sympy.Expr]) -> sympy.Expr:
     """``expr`` rewritten through the substitution."""
     return sympy.expand(with_integers(sympy.sympify(expr), integers).xreplace(substitution))
-
-
-def reduced(relation: Relation, integers: frozenset[str], substitution: dict[sympy.Symbol, sympy.Expr]) -> sympy.Expr:
-    """``rhs - lhs`` of the relation, rewritten through the substitution."""
-    return rewritten(relation.rhs - relation.lhs, integers, substitution)
 
 
 class DivisionKind(enum.Enum):

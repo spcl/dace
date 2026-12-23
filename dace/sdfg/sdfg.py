@@ -156,10 +156,6 @@ def _nested_arrays_from_json(obj, context=None):
     return NestedDict({k: dace.serialize.from_json(v, context) for k, v in obj.items()})
 
 
-class NameCollisionError(NameError):
-    """Raised when a new symbol or data descriptor takes a name the SDFG already uses for the other kind."""
-
-
 def _replace_dict_keys(d, renames: Mapping) -> None:
     """Renames the keys of ``d`` simultaneously. Supports swaps (``a -> b``, ``b -> a``) and symbolic replacements."""
     renames = {str(old): str(new) for old, new in renames.items() if str(old) != str(new) and str(old) in d}
@@ -593,8 +589,8 @@ class _UsedNames:
     def __init__(self, sdfg: "SDFG") -> None:
         self.sdfg = sdfg
 
-    def __contains__(self, name: object) -> bool:
-        return isinstance(name, str) and self.sdfg.is_name_used(name)
+    def __contains__(self, name: str) -> bool:
+        return self.sdfg.is_name_used(name)
 
 
 @make_properties
@@ -1115,7 +1111,7 @@ class SDFG(ControlFlowRegion):
         :param predicates: Sign predicates assumed for the symbol. With a symbol object, they must be empty or the
                            object's declared predicates.
         :return: The declared symbol name.
-        :raise NameCollisionError: If the name is used by a data descriptor.
+        :raise FileExistsError: If the name is used by a data descriptor.
         :raise ValueError: If ``stype`` or ``predicates`` disagree with the declaration of a symbol object.
         :raise InconsistentAssumptionsError: If the symbol exists with another type or other predicates, or the
                                              predicates contradict the SDFG's facts.
@@ -1134,9 +1130,9 @@ class SDFG(ControlFlowRegion):
             name = self._find_new_name(name)
         elif name in self.arrays:
             # Data constants are not checked, as they are linked to the data descriptors.
-            raise NameCollisionError(f'Cannot create symbol "{name}", the name is used by a data descriptor.')
+            raise FileExistsError(f'Cannot create symbol "{name}", the name is used by a data descriptor.')
         elif name not in self.symbols and name in scope_bound_names(self):
-            raise NameCollisionError(
+            raise FileExistsError(
                 f'Cannot create symbol "{name}", a loop or map scope binds it; its facts come from the scope.'
             )
         self._symbol_repo.add(name, dtype, predicates)
@@ -2126,7 +2122,9 @@ class SDFG(ControlFlowRegion):
     def _find_new_name(self, name: str):
         """Tries to find a new name by adding an underscore and a number."""
 
-        # find_new_name only tests membership; avoid building the full name set per probe.
+        # ``find_new_name`` only ever tests membership, so the union set never has to be built:
+        # a view answering ``in`` from :meth:`is_name_used` costs three dict lookups per probe
+        # instead of one set the size of every name in the SDFG per call.
         return utils.find_new_name(name, _UsedNames(self))
 
     def is_name_used(self, name: str) -> bool:
@@ -2513,17 +2511,17 @@ class SDFG(ControlFlowRegion):
             #   to create names that are formally invalid. The above code reproduces the exact
             #   same behavior and is maintained for compatibility. This behavior is
             #   triggered by tests/python_frontend/structures/structure_python_test.py::test_rgf`.
-            used = _UsedNames(self)
-            name = utils.find_new_name(name, used).replace(".", "_")
-            if name in used:
-                name = utils.find_new_name(name, used)
+            name = self._find_new_name(name)
+            name = name.replace(".", "_")
+            if self.is_name_used(name):
+                name = self._find_new_name(name)
         else:
             # We do not check for data constant, because there is a link between the constants and
             #  the data descriptors.
             if name in self.arrays:
                 raise FileExistsError(f'Data descriptor "{name}" already exists in SDFG')
             if name in self.symbols:
-                raise NameCollisionError(f'Can not create data descriptor "{name}", the name is used by a symbol.')
+                raise FileExistsError(f'Can not create data descriptor "{name}", the name is used by a symbol.')
 
         def _add_symbols(sdfg: SDFG, desc: dt.Data):
             if isinstance(desc, dt.Structure):

@@ -171,6 +171,12 @@ def test_nested_ceiling_rounds_up_for_a_negative_divisor():
         assert rewritten.subs(positive, q) == -(-(-(-q // 3)) // -3)
 
 
+def test_a_division_that_leaves_no_rounding_prints_no_rounding():
+    """Reproducer: ``(2 * N) // 2`` is ``floor(N)`` in SymPy, which C++ code called on an integer loop bound."""
+    for expr in ((2 * N) // 2, N // 1, (N * K) // K, sympy.ceiling(2 * N / 2)):
+        assert symstr(expr, cpp_mode=True) == "N"
+
+
 def test_division_by_zero_stays_unevaluated():
     assert symbolic.int_floor(7, 0).func is symbolic.int_floor
     assert symbolic.py_floor(7, 0).func is symbolic.py_floor
@@ -198,4 +204,5 @@ if __name__ == "__main__":
     test_unit_divisor_does_not_drop_the_rounding_of_a_fraction()
     test_floor_over_a_product_divisor_recombines()
     test_nested_ceiling_rounds_up_for_a_negative_divisor()
+    test_a_division_that_leaves_no_rounding_prints_no_rounding()
     test_division_by_zero_stays_unevaluated()

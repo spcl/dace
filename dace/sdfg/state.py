@@ -149,6 +149,11 @@ class BlockGraphView:
     @property
     def sdfg(self) -> "SDFG": ...
 
+    def drop_bound_names(self) -> None:
+        """Drops the names cached for this graph's SDFG, if it has one; see ``SDFG.drop_bound_names``."""
+        if self.sdfg is not None:
+            self.sdfg.drop_bound_names()
+
     ###################################################################
     # Traversal methods
 
@@ -1124,8 +1129,7 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
     ):
         from dace.sdfg.replace import replace_dict
 
-        if self.sdfg is not None:
-            self.sdfg.drop_bound_names()
+        self.drop_bound_names()
         replace_dict(self, repl, symrepl)
 
 
@@ -1284,8 +1288,7 @@ class ControlGraphView(BlockGraphView, abc.ABC):
         replace_in_graph: bool = True,
         replace_keys: bool = False,
     ):
-        if self.sdfg is not None:
-            self.sdfg.drop_bound_names()
+        self.drop_bound_names()
         if symrepl is None:
             symrepl = {
                 symbolic.symbol(k): symbolic.pystr_to_symbolic(v) if isinstance(k, str) else v for k, v in repl.items()
@@ -1561,14 +1564,12 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
 
             self.sdfg.release_scope_bound_symbols(bound_names(node))
         self._clear_scopedict_cache()
-        if self.sdfg is not None:
-            self.sdfg.drop_bound_names()
+        self.drop_bound_names()
         return super().add_node(node)
 
     def remove_node(self, node):
         self._clear_scopedict_cache()
-        if self.sdfg is not None:
-            self.sdfg.drop_bound_names()
+        self.drop_bound_names()
         super().remove_node(node)
 
     def add_edge(self, u, u_connector, v, v_connector, memlet):
@@ -1589,9 +1590,9 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             v.add_in_connector(v_connector, force=True)
 
         self._clear_scopedict_cache()
-        if self.sdfg is not None:
-            self.sdfg.drop_bound_names()
-            if isinstance(v, nd.EntryNode) and v_connector and not v_connector.startswith("IN_"):
+        self.drop_bound_names()
+        if self.sdfg is not None and isinstance(v, nd.EntryNode):
+            if v_connector and not v_connector.startswith("IN_"):
                 self.sdfg.release_scope_bound_symbols([v_connector])
         result = super().add_edge(u, u_connector, v, v_connector, memlet)
         memlet.try_initialize(self.sdfg, self, result)
@@ -1599,14 +1600,12 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
 
     def remove_edge(self, edge):
         self._clear_scopedict_cache()
-        if self.sdfg is not None:
-            self.sdfg.drop_bound_names()
+        self.drop_bound_names()
         super().remove_edge(edge)
 
     def remove_edge_and_connectors(self, edge):
         self._clear_scopedict_cache()
-        if self.sdfg is not None:
-            self.sdfg.drop_bound_names()
+        self.drop_bound_names()
         super().remove_edge(edge)
         if edge.src_conn in edge.src.out_connectors:
             edge.src.remove_out_connector(edge.src_conn)
@@ -1947,10 +1946,11 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         :param location: Execution location descriptor for the nested SDFG.
         :param debuginfo: Debug information for the nested SDFG node.
         :param external_path: Path to an external SDFG file. Used when ``sdfg`` parameter is None.
-        :param defined_symbols: The result of ``self.defined_symbols()``, computed lazily if not given.
+        :param defined_symbols: The result of ``self.defined_symbols()``, for callers that add
+                                many nested SDFGs to one state while the SDFG does not change;
+                                it is computed here if not given.
         :param bound_inside: Free symbols of the nested SDFG that the caller binds inside it next (moving
                              a loop in); they are neither mapped nor declared.
-
         :return: The created NestedSDFG node.
         :raises ValueError: If neither sdfg nor external_path is provided.
         :note: Once the node's edges are connected, call ``NestedSDFG.integrate_into_parent()`` on the returned
@@ -2787,22 +2787,41 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         return node.expand(self, implementation, **expansion_kwargs)
 
 
+def may_be_start_block(block: "ControlFlowBlock") -> bool:
+    """Whether control may enter ``block`` first in its region, before any incoming edge runs."""
+    try:
+        return block.parent_graph.start_block is block
+    except ValueError:  # Ambiguous while the graph is being built
+        return True
+
+
 def numeric_expression(value: Any) -> sympy.Expr | None:
-    """``value`` as a number-valued expression the facts can relate, or None (a comparison, a library call)."""
+    """``value`` as an integer expression the facts can relate, or None: a comparison, a library call, or a division
+    such as ``N / 2``, which code generation truncates."""
     try:
         expression = symbolic.pystr_to_symbolic(value)
     except (sympy.SympifyError, SyntaxError, TypeError):
         return None
     # DaCe's ``OR``, ``AND``, ``Is`` and ``IsNot`` are functions, so Expr: a solve that substitutes into one meets True
     logical = (symbolic.OR, symbolic.AND, symbolic.Is, symbolic.IsNot)
-    return expression if isinstance(expression, sympy.Expr) and not isinstance(expression, logical) else None
+    if not isinstance(expression, sympy.Expr) or isinstance(expression, logical):
+        return None
+    return expression if symbolic.integral_quotient(expression) else None
 
 
 class SymbolResolver:
-    """Resolves visible symbols and facts, caching per-SDFG, per-state and per-scope results.
+    """Resolves the symbols visible at a node, reusing the part that only depends on the state.
 
-    A resolver is valid only while symbols, descriptors, control flow and scopes stay unchanged;
-    call :meth:`forget` after a change.
+    ``SDFGState.symbols_defined_at_state()`` is the same answer for every node of one state, and
+    callers such as memlet propagation ask for many nodes of the same state. Pass one resolver to
+    the entry points that belong together; each of them makes its own if it is not given one.
+
+    The reuse is per state on purpose: what a state sees depends on the control flow regions
+    around it and on the inter-state edges that lead to it. Only the state and the scope
+    asked about last are kept, one per SDFG: callers resolve the nodes of one state and one scope
+    together, and a copy of every symbol for every state of a large SDFG costs gigabytes. A resolver
+    is only valid while the symbols, data descriptors, control flow regions, inter-state edges and
+    scopes stay unchanged; call :meth:`forget` after a change. :meth:`facts_at` caches the facts of each scope.
     """
 
     def __init__(self) -> None:
@@ -2875,9 +2894,7 @@ class SymbolResolver:
         integers = outer_integers | own.integers
         if isinstance(block, SDFGState) and block.parent_graph is not None:
             incoming = block.parent_graph.in_edges(block)
-            # A self-loop of the start state has not run on the first visit, so its assignment is no fact yet.
-            # Any other state with only a self-loop as incoming edge is unreachable.
-            if len(incoming) == 1 and incoming[0].src is not block:
+            if len(incoming) == 1 and not may_be_start_block(block):
                 assignments = incoming[0].data.assignments
                 for name, value in assignments.items():
                     expression = numeric_expression(value)
@@ -3335,13 +3352,11 @@ class AbstractControlFlowRegion(
             raise TypeError("Expected InterstateEdge, got " + str(type(data)))
         if dst is self._cached_start_block:
             self._cached_start_block = None
-        if self.sdfg is not None:
-            self.sdfg.drop_bound_names()
+        self.drop_bound_names()
         return super().add_edge(src, dst, data)
 
     def remove_edge(self, edge):
-        if self.sdfg is not None:
-            self.sdfg.drop_bound_names()
+        self.drop_bound_names()
         super().remove_edge(edge)
 
     def _ensure_unique_block_name(self, proposed: str | None = None) -> str:
@@ -3383,8 +3398,7 @@ class AbstractControlFlowRegion(
         else:
             sdfg = self.sdfg
         node.sdfg = sdfg
-        if self.sdfg is not None:
-            self.sdfg.drop_bound_names()
+        self.drop_bound_names()
         if isinstance(node, SDFGState) and sdfg is not None:
             from dace.sdfg.symbol_repo import bound_names  # Avoid import loop
 
@@ -3423,8 +3437,7 @@ class AbstractControlFlowRegion(
         else:
             start_block = None
             self._start_block = None
-        if self.sdfg is not None:
-            self.sdfg.drop_bound_names()
+        self.drop_bound_names()
         super().remove_node(node)
         self._cached_start_block = None
         if start_block is node:
@@ -4519,14 +4532,12 @@ class ConditionalBlock(AbstractControlFlowRegion):
         # invalidate here instead. Without this the branch's blocks keep ``sdfg is None``.
         for n in branch.all_control_flow_blocks():
             n.sdfg = self.sdfg
-        if self.sdfg is not None:
-            self.sdfg.drop_bound_names()
+        self.drop_bound_names()
         if reset_cfg_list:
             self.reset_cfg_list()
 
     def remove_branch(self, branch: ControlFlowRegion):
-        if self.sdfg is not None:
-            self.sdfg.drop_bound_names()
+        self.drop_bound_names()
         self._branches = [(c, b) for c, b in self._branches if b is not branch]
 
     def get_meta_codeblocks(self):
