@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A column kernel (a level loop around maps over the columns) runs one block per kernel iteration, a lane per column,
 block-stride over columns in chunks of the lane count, with no barrier between its column maps. The structural checks
 need no GPU; the numeric ones run on the device, at column extents below, at, and above a block's lanes (1100 is above
@@ -231,6 +232,61 @@ def test_a_read_of_another_lanes_column_is_fenced_by_barriers_every_lane_reaches
     assert all(desc.storage == dtypes.StorageType.GPU_Global for desc in acc)
 
 
+def physics_then_flux_map() -> dace.SDFG:
+    """:func:`column_physics`'s level loop in a nested SDFG, then a map over its columns directly in the kernel that
+    reads the nest's result through a kernel-local ``flux``: what map fusion leaves of CloudSC's enthalpy fluxes."""
+    body = dace.SDFG("levels")
+    body.add_symbol("jb", dace.int64)
+    body.add_array("t", [KLON, KLEV, NB], dace.float64)
+    body.add_array("out", [KLON, KLEV], dace.float64)
+    loop = LoopRegion("jk_loop", "jk < KLEV", "jk", "jk = 1", "jk = jk + 1")
+    body.add_node(loop, is_start_block=True)
+    loop.add_state("level", is_start_block=True).add_mapped_tasklet(
+        "integrate",
+        {"jl": "0:KLON"},
+        {"a": Memlet("out[jl, jk - 1]"), "b": Memlet("t[jl, jk, jb]")},
+        "o = a + b",
+        {"o": Memlet("out[jl, jk]")},
+        schedule=dtypes.ScheduleType.Sequential,
+        external_edges=True,
+    )
+    sdfg = dace.SDFG("physics_then_flux_map")
+    for name in ("t", "enthalpy"):
+        sdfg.add_array(name, [KLON, KLEV, NB], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_transient("flux", [KLON, KLEV], dace.float64)
+    state = sdfg.add_state()
+    kernel, kernel_exit = state.add_map("blocks", {"jb": "0:NB"}, schedule=dtypes.ScheduleType.GPU_Device)
+    nest = state.add_nested_sdfg(body, {"t"}, {"out"}, {"jb": "jb", "KLON": KLON, "KLEV": KLEV, "NB": NB})
+    flux = state.add_access("flux")
+    state.add_memlet_path(state.add_read("t"), kernel, nest, dst_conn="t", memlet=Memlet("t[0:KLON, 0:KLEV, 0:NB]"))
+    state.add_edge(nest, "out", flux, None, Memlet("flux[0:KLON, 0:KLEV]"))
+    entry, exit_node = state.add_map(
+        "fluxes", {"jk": "0:KLEV", "jl": "0:KLON"}, schedule=dtypes.ScheduleType.Sequential
+    )
+    scale = state.add_tasklet("scale", {"a"}, {"o"}, "o = 2.0 * a")
+    state.add_memlet_path(flux, entry, scale, dst_conn="a", memlet=Memlet("flux[jl, jk]"))
+    write = state.add_write("enthalpy")
+    state.add_memlet_path(scale, exit_node, kernel_exit, write, src_conn="o", memlet=Memlet("enthalpy[jl, jk, jb]"))
+    return sdfg
+
+
+# Reproducer: CloudSC's block kernel got no lanes, its flux map writes through the kernel's own exit, and the
+# flux buffer beside it would have been one copy of all columns per lane
+def test_a_column_map_directly_in_the_kernel_gets_lanes_and_its_buffer_is_one_per_block():
+    sdfg = physics_then_flux_map()
+    assert ColumnLaneKernels().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert len(lane_maps(sdfg)) == 1
+    strided = column_maps(sdfg, "__tid")
+    assert len(strided) == 2 and all(entry.map.range[-1][2] == BLOCK_LANES for entry in strided)
+    flux = sdfg.arrays["flux"]
+    assert flux.storage == dtypes.StorageType.GPU_Global and [str(size) for size in flux.shape] == [
+        "NB",
+        "KLON",
+        "KLEV",
+    ]
+
+
 # Reproducer: ColumnLaneKernels: fixed lane count, block-stride over columns (c86f092947)
 def test_a_fill_inside_a_map_writes_only_its_lanes_columns():
     sdfg = offloaded(species_reset_per_level)
@@ -314,6 +370,7 @@ if __name__ == "__main__":
     test_a_level_loop_over_column_maps_runs_its_body_per_chunk_of_columns_without_barriers()
     test_a_constant_extent_up_to_the_lane_limit_is_one_chunk_of_a_lane_per_column()
     test_a_read_of_another_lanes_column_is_fenced_by_barriers_every_lane_reaches()
+    test_a_column_map_directly_in_the_kernel_gets_lanes_and_its_buffer_is_one_per_block()
     test_a_fill_inside_a_map_writes_only_its_lanes_columns()
     test_a_scalar_a_column_map_leaves_for_later_code_keeps_the_kernel_untiled()
     test_a_lane_temporary_read_after_an_ordering_edge_still_tiles_the_kernel()

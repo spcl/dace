@@ -7,13 +7,14 @@ dace-fortran parses ECMWF's ``cloudsc.F90`` (``CLOUDSCOUTER`` driving ``CLOUDSC`
 specializes ``nclv = 5``, and the GPU offload plus its finalization run it as a kernel. Structural only: nothing is
 compiled or run. After canonicalization few loops are left, each named below by what it carries; the block loop and
 the column loops are maps. After the offload one kernel runs the whole column physics, a thread block per block of
-columns and a lane per column (nproma), the level loops in step on every lane; the host copies in scalars once, at
-the start.
+columns and a lane per column (nproma), the level loops in step on every lane; the host reads back the start level
+once, at the start.
 
 The CPF rendering of the canonical form classes every loop (it raises on one without a class). The per-column 5x5
 solve -- the LU pivots over ``zqlhs`` and the forward and backward substitutions over ``zqxn`` -- is a genuine
-recurrence and must read ``sequential`` with a proof. ``UNKNOWN_BOUND`` is the number of loops still ``unknown``: a
-change may lower it, never raise it. One build serves both checks: the rendering reads a copy, the offload the original.
+recurrence over its columns and must read ``sequential`` with a proof. ``UNKNOWN_BOUND`` is the number of loops still
+``unknown``: a change may lower it, never raise it. One build serves both checks: the rendering reads a copy, the
+offload the original.
 
 The counts are pinned: a change to one is a change in what the pipeline does, to be explained in the commit.
 
@@ -41,7 +42,7 @@ from dace.transformation.passes.gpu_specialization.column_lane_kernels import BL
 
 pytestmark = [pytest.mark.long, pytest.mark.llvm22]
 
-#: The loops canonicalization leaves (measured 2026-12-03), as (Fortran loop variable, trip count) with what each
+#: The loops canonicalization leaves (measured 2026-12-22), as (Fortran loop variable, trip count) with what each
 #: carries; ``outer`` is the variable of the enclosing loop.
 LOOPS = Counter(
     {
@@ -50,10 +51,8 @@ LOOPS = Counter(
         # The fluxes down the column: pfsqlf(jk + 1) = pfsqlf(jk) + ...
         ("jk", "klev"): 1,
         # The per-column 5x5 solve: the LU pivot loop over zqlhs, the forward and backward substitutions over zqxn
-        # (an outer jn loop each, around a triangular jm loop); and the evaporation of small species amounts into
-        # vapour, which accumulates into zqxn(ncldqv)
-        ("jn", "4"): 4,
-        ("jm", "outer + 1"): 2,
+        # (an outer jn loop each; the triangular jm loop inside is a map that sums into the solved column)
+        ("jn", "4"): 3,
         # Over the five species: sedimentation accumulating zqpretot, the iorder selection sort (each pick excludes
         # the earlier ones), and the sink scaling in that order
         ("jm", "5"): 3,
@@ -63,25 +62,27 @@ LOOPS = Counter(
 #: Loops left ``unknown`` in the rendering's header (measured 2026-11-25): may go down, never up. All four are unproven
 #: loops over a small extent (j17, l19, k, k#3), which the CPF comments report as unknown, not sequential.
 UNKNOWN_BOUND = 4
-#: Loops of CloudSC's per-column 5x5 solve proven sequential, per array: the four substitution loops over ``zqxn``
-#: and the LU pivot loop over ``zqlhs``.
-SOLVE_PROOFS = {"zqxn": 4, "zqlhs": 1}
+#: Loops of CloudSC's per-column 5x5 solve proven sequential, per array: the outer loops of the two
+#: substitutions over ``zqxn`` and the LU pivot loop over ``zqlhs``.
+SOLVE_PROOFS = {"zqxn": 2, "zqlhs": 1}
 
 #: The loops left in the kernel after the offload: the level sweep and the flux scan. ShortLoopUnroll unrolls every
 #: short loop of the solve (the substitutions, the LU pivots, the evaporation, the species scans).
 KERNEL_LOOPS = Counter({("jk", "klev - scal_ncldtop + 1"): 1, ("jk", "klev"): 1})
 
 #: Maps over the columns (a unit-step ``0:klon`` dimension) inside the level sweep after canonicalization.
-SWEEP_COLUMN_MAPS = 52
+SWEEP_COLUMN_MAPS = 53
 
 #: GPU kernels after the offload: the block kernel and the prologue the host launches before it (the tendency
-#: initializations over (nblocks, klev, klon), the pextra fill, and the size-one kernel of the hoisted constants).
-KERNELS = 5
-#: Column maps the block kernel's lanes stride over, ``__tid : klon : BLOCK_LANES``.
-LANE_COLUMN_MAPS = 78
-#: Host to device copies, all in the start state: the scalars the kernel reads (ncldtop, rtt, ...). The arrays are
-#: device arguments: nothing is copied back at the end.
-COPIES_IN = 13
+#: initializations over (nblocks, klev, klon), the pextra fill, the zero of the top flux level over (nblocks, klon),
+#: and the size-one kernel of the hoisted constants).
+KERNELS = 6
+#: Column maps the block kernel's lanes stride over, ``__tid : klon : BLOCK_LANES``: the canonical
+#: ones inside the block map, with those of a short loop counted once per unrolled trip.
+LANE_COLUMN_MAPS = 85
+#: Copies between host and device, all in the start state: ncldtop, a device argument the host reads because it bounds
+#: the level sweep. The physics constants are length-1 device arguments only the kernels read.
+COPIES = 1
 
 
 def cloudsc_source() -> Path:
@@ -209,7 +210,7 @@ def test_cloudsc_monolith_canonicalizes_classes_every_loop_and_offloads_to_one_c
     assert all(state is host for node, state in kernels)
 
     copies = host_copies(sdfg)
-    assert copies == {sdfg.start_block.label: COPIES_IN}, copies
+    assert copies == {sdfg.start_block.label: COPIES}, copies
 
 
 if __name__ == "__main__":

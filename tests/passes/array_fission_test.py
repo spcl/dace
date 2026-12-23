@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ArrayFission`` / ``PrivatizeScalarsAndArrays`` may only version an array it can PROVE is fully overwritten.
 
 A transient array reused as a per-iteration scratch buffer is written before it is read on every
@@ -35,6 +36,66 @@ from dace.transformation.passes.analysis import ArrayWriteShadowScopes, fully_ov
 
 N = 16
 M = 8
+
+
+@dace.program
+def refilled_by_loops(A: dace.float64[N, M], out1: dace.float64[N, M], out2: dace.float64[N, M]):
+    """CloudSC's ``zdqs``: a loop fills ``tmp`` one element at a time, loops read it, a second loop fills it again."""
+    tmp = np.empty((M,), dtype=np.float64)
+    for i in range(N):
+        for j in range(M):
+            tmp[j] = A[i, j] * 2.0
+        for j in range(M):
+            out1[i, j] = tmp[j] + 1.0
+        for j in range(M):
+            tmp[j] = A[i, j] - 3.0
+        for j in range(M):
+            out2[i, j] = tmp[j] * tmp[j]
+
+
+@dace.program
+def refilled_in_part(A: dace.float64[N, M], out1: dace.float64[N, M], out2: dace.float64[N, M]):
+    """The second fill leaves the last element of the first."""
+    tmp = np.empty((M,), dtype=np.float64)
+    for i in range(N):
+        for j in range(M):
+            tmp[j] = A[i, j] * 2.0
+        for j in range(M):
+            out1[i, j] = tmp[j] + 1.0
+        for j in range(M - 1):
+            tmp[j] = A[i, j] - 3.0
+        for j in range(M):
+            out2[i, j] = tmp[j] * tmp[j]
+
+
+@dace.program
+def refilled_from_itself(A: dace.float64[N, M], out1: dace.float64[N, M], out2: dace.float64[N, M]):
+    """The second fill reads what the first stored."""
+    tmp = np.empty((M,), dtype=np.float64)
+    for i in range(N):
+        for j in range(M):
+            tmp[j] = A[i, j] * 2.0
+        for j in range(M):
+            out1[i, j] = tmp[j] + 1.0
+        for j in range(M):
+            tmp[j] = tmp[j] - 3.0
+        for j in range(M):
+            out2[i, j] = tmp[j] * tmp[j]
+
+
+@dace.program
+def refilled_for_the_next_iteration(A: dace.float64[N, M], out1: dace.float64[N, M], out2: dace.float64[N, M]):
+    """The last fill of an iteration is read at the top of the next."""
+    tmp = np.zeros((M,), dtype=np.float64)
+    for i in range(N):
+        for j in range(M):
+            out1[i, j] = tmp[j] + 1.0
+        for j in range(M):
+            tmp[j] = A[i, j] * 2.0
+        for j in range(M):
+            out2[i, j] = tmp[j]
+        for j in range(M):
+            tmp[j] = A[i, j] - 3.0
 
 
 @dace.program
@@ -718,5 +779,36 @@ def test_an_overwrite_read_after_the_loops_keeps_its_reader():
     assert np.array_equal(got, want) and np.array_equal(got_last, want_last)
 
 
+def tmp_versions(sdfg: dace.SDFG) -> set[str]:
+    names = {node.data for state in sdfg.states() for node in state.data_nodes()}
+    return {name for name in names if name.startswith("tmp") and sdfg.arrays[name].shape == (M,)}
+
+
+REFILLS = {
+    "whole": (refilled_by_loops, 2),
+    "in_part": (refilled_in_part, 1),
+    "from_itself": (refilled_from_itself, 1),
+    "for_the_next_iteration": (refilled_for_the_next_iteration, 1),
+}
+
+
+@pytest.mark.parametrize("shape", REFILLS)
+def test_an_array_a_loop_overwrites_element_by_element_gets_a_version_there(shape: str):
+    program, versions = REFILLS[shape]
+    A = np.random.default_rng(0).uniform(size=(N, M))
+    expected = [np.zeros((N, M)), np.zeros((N, M))]
+    program.f(A, *expected)
+    sdfg = program.to_sdfg(simplify=True)
+    sdfg.name = f"refill_{shape}"
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert len(tmp_versions(sdfg)) == versions
+    got = [np.zeros((N, M)), np.zeros((N, M))]
+    sdfg(A=A, out1=got[0], out2=got[1])
+    assert np.array_equal(got, expected)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+    for refill in REFILLS:
+        test_an_array_a_loop_overwrites_element_by_element_gets_a_version_there(refill)

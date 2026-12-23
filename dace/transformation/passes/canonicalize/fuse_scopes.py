@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fuse adjacent scopes: sequential loops, same-space maps, and maps over shared axes."""
 
 from typing import Any
@@ -102,6 +103,19 @@ def reads_whole_outputs(state: SDFGState, producer: nodes.MapEntry, consumer: no
     return True
 
 
+def writes_only_for(state: SDFGState, producer: nodes.MapEntry, consumer: nodes.MapEntry) -> bool:
+    """Whether nothing but ``consumer`` reads what ``producer`` writes. An output that outlives the fusion would be
+    written anew, whole, by every iteration of the axes the consumer brings: by all threads at once."""
+    fusion = dftrans.MapFusionVertical()
+    fusion._pipeline_results = None  # no analysis is cached here: the check scans the SDFG
+    return all(
+        isinstance(e.dst, nodes.AccessNode)
+        and all(read.dst is consumer for read in state.out_edges(e.dst))
+        and not fusion.is_shared_data(e.dst, state, state.sdfg)
+        for e in state.out_edges(state.exit_node(producer))
+    )
+
+
 def shared_axes_candidates(
     state: SDFGState, inner_axis: list | None = None
 ) -> list[tuple[nodes.MapEntry, nodes.AccessNode, nodes.MapEntry, list[str], bool]]:
@@ -124,7 +138,12 @@ def shared_axes_candidates(
                 if len(oe.dst.map.params) != len(producer.map.params):
                     axes = shared_axes(producer.map, oe.dst.map, {c: p for p, c in pairs.items()})
                     split_axes = shared_axes(oe.dst.map, producer.map, pairs)
-                if axes is None and reads_no_data(state, producer) and reads_whole_outputs(state, producer, oe.dst):
+                if (
+                    axes is None
+                    and reads_no_data(state, producer)
+                    and reads_whole_outputs(state, producer, oe.dst)
+                    and writes_only_for(state, producer, oe.dst)
+                ):
                     # The consumer's missing axes join the producer: each consumer iteration recomputes its slice.
                     axes = shared_axes(producer.map, oe.dst.map, {c: p for p, c in pairs.items()}, replicate=True)
                     if axes is not None and not names_in_scope(state, producer).isdisjoint(axes):

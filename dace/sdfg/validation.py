@@ -504,6 +504,12 @@ def in_branch(state: "dace.sdfg.SDFGState") -> bool:
     return False
 
 
+def constant_negative(state: "dace.sdfg.SDFGState", subset: sbs.Subset, offsets: Any) -> bool:
+    """Whether a lower bound of ``subset`` is negative without any facts. As in :func:`negative_under_facts`, nothing in
+    a branch is rejected: a table entry that marks "no index" (``-99``) folds into an arm its guard keeps from running."""
+    return any(itertools.starmap(_is_negative_index, zip(subset.min_element(), offsets))) and not in_branch(state)
+
+
 def negative_under_facts(
     state: "dace.sdfg.SDFGState", subset: sbs.Subset, offsets: Any, facts: Callable[[], symbolic.Facts]
 ) -> bool:
@@ -1266,8 +1272,10 @@ def validate_state(
                     )
 
                 # Bounds
-                if any(
-                    itertools.starmap(_is_negative_index, zip(e.data.subset.min_element(), arr.offset))  # type: ignore[union-attr]  # Array offset
+                if constant_negative(
+                    state,
+                    e.data.subset,
+                    arr.offset,  # type: ignore[union-attr]  # Array offset
                 ) or negative_under_facts(
                     state,
                     e.data.subset,
@@ -1305,8 +1313,10 @@ def validate_state(
                     )
 
                 # Bounds
-                if any(
-                    itertools.starmap(_is_negative_index, zip(e.data.other_subset.min_element(), arr.offset))  # type: ignore[union-attr]  # Array offset
+                if constant_negative(
+                    state,
+                    e.data.other_subset,
+                    arr.offset,  # type: ignore[union-attr]  # Array offset
                 ) or negative_under_facts(
                     state,
                     e.data.other_subset,

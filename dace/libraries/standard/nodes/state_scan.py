@@ -120,7 +120,9 @@ def run_sdfg(
     recording = record or sink is None
     for target in dict.fromkeys(name for name in (sink, OUT_CONNECTOR if recording else None) if name is not None):
         inner.add_datadesc(target, argument(outer, target))
-    loop = counted_loop(f"{label}_iterations", node.iterate, bounds[0], bounds[1])
+    # Bound once: a chunk's end divides by the number of chunks, and the loop tests it at every step
+    inner.add_symbol("__hi", dtypes.int64)
+    loop = counted_loop(f"{label}_iterations", node.iterate, bounds[0], "__hi")
     for block in list(step.nodes()):
         loop.add_node(block, is_start_block=not recording and block is step.start_block)
     for edge in step.edges():
@@ -133,7 +135,7 @@ def run_sdfg(
     runs = loop
     if speculative:
         inner.add_symbol("__pos", dtypes.int64)
-        runs = stay_in_range(node, loop, step.start_block, f"({bounds[1]})")
+        runs = stay_in_range(node, loop, step.start_block, "__hi")
     entry = dace.SDFGState(f"{label}_entry", sdfg=inner)
     if sink is not None:
         leave = store_state(node, inner, f"{label}_leave", f"{sink}[{index}]")
@@ -146,6 +148,7 @@ def run_sdfg(
     chain(inner, [*first, runs, leave])
     if speculative:
         inner.out_edges(entry)[0].data.assignments["__pos"] = bounds[0]
+    inner.out_edges(entry)[0].data.assignments["__hi"] = bounds[1]
     inner.out_edges(entry)[0].data.assignments["__seed" if node.state in step.arrays else node.state] = seed
     inner.reset_cfg_list()
     return inner
@@ -696,11 +699,27 @@ def pays_on_team(node: "StateScan", redone: bool, tables: bool = False) -> str:
     work = f"{3 if redone else 2}" + (f" - 4 * ({text(node.count)} + 1)" if tables else "")
     threads = symbolic.NUM_THREADS_SYMBOL
     span = text(node.end - node.begin)
+    return f"({threads} - {work}) * ({span}) > {threads} * ({text(serial_steps(node))})"
+
+
+def serial_steps(node: "StateScan") -> symbolic.SymbolicType | int:
+    """What the serial part of a scan on a CPU team costs, in steps of its loop."""
     if node.kind is StateScanKind.GF2_AFFINE:
-        overhead = f"{4 * node.bits**2}"
-    else:
-        overhead = f"({TEAM_OVERHEAD_STEPS} + {MEETING_STEPS_PER_STATE} * ({text(node.count)}))"
-    return f"({threads} - {work}) * ({span}) > {threads} * {overhead}"
+        return 4 * node.bits**2
+    return TEAM_OVERHEAD_STEPS + MEETING_STEPS_PER_STATE * node.count
+
+
+def never_pays_on_team(node: "StateScan", facts: symbolic.Facts) -> bool:
+    """Whether :func:`pays_on_team` is false for every team and size: the loop is no longer than the serial part."""
+    span = node.end - node.begin
+    if symbolic.provably_le(span, serial_steps(node), facts):
+        return True
+    # The prover takes no product of sizes: ``N * M`` states are at least ``N`` once ``M`` is positive
+    count = symbolic.pystr_to_symbolic(node.count)
+    return node.kind is StateScanKind.FINITE and any(
+        symbolic.provably_le(span, factor, facts) and symbolic.provably_positive(count / factor, facts)
+        for factor in count.as_powers_dict()
+    )
 
 
 def declare_thread_count(sdfg: SDFG) -> None:

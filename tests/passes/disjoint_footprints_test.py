@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``VersionUnderDisjointPremises``: a nest that reads one part of an array and writes another (mg's prolongation of a
 packed multigrid hierarchy, coarse level ``up + 1`` into fine level ``up``) is versioned on one ``O(1)`` check that
 the swept read and write hulls are apart; the parallel arm lifts the whole nest. Overlapping parts take the original
@@ -9,6 +10,7 @@ import functools
 import numpy as np
 
 import dace
+from dace import symbolic
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate import loop_to_map
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -105,6 +107,10 @@ def specialized_arms(sdfg: dace.SDFG) -> tuple[ControlFlowRegion, ControlFlowReg
     return parallel, fallback
 
 
+def condition_of(arm: ControlFlowRegion) -> str:
+    return next(condition.as_string for condition, branch in arm.parent_graph.branches if branch is arm)
+
+
 def run(sdfg: dace.SDFG, offs: np.ndarray) -> None:
     ns = np.array([8, 4, 2], dtype=np.int64)
     uh = np.random.default_rng(0).random(700)
@@ -119,6 +125,8 @@ def test_a_prolongation_of_a_packed_hierarchy_maps_behind_one_separation_check()
     parallel, fallback = specialized_arms(sdfg)
     assert not [r for r in parallel.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     assert [r for r in fallback.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+    # Reproducer: the check compared the stores with the whole array (up to ``T - 1``), so it never held
+    assert "T" not in symbolic.free_symbol_names([symbolic.pystr_to_symbolic(condition_of(parallel))])
     # Levels laid out as the program packs them: 512 + 64 + 8 elements, apart
     run(sdfg, np.array([0, 512, 576], dtype=np.int64))
 
@@ -133,9 +141,22 @@ def test_overlapping_levels_take_the_original_nest():
 # Reproducer: mg_vcycle GPU canon 23.8 ms vs 1.04 ms auto_optimize, the prolongation ran as host loops launching
 # one kernel per fine element; the GPU form maps the whole nest behind the same check
 def test_the_gpu_form_maps_the_prolongation_whole():
-    parallel, fallback = specialized_arms(guarded_prolong("gpu"))
+    sdfg = guarded_prolong("gpu")
+    parallel, fallback = specialized_arms(sdfg)
     assert not [r for r in parallel.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     assert [r for r in fallback.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+    # The separation guard must bound the coarse read hull by the coarse offset ``offs[NL - lu - 1]`` rather than
+    # collapsing to the whole array ``[0, T - 1]`` (which makes the guard always false and forces the fallback loop).
+    (guard,) = [
+        b
+        for b, unused in sdfg.all_nodes_recursive()
+        if isinstance(b, ConditionalBlock) and b.label.endswith("_specialize")
+    ]
+    cond_str = guard.branches[0][0].as_string
+    assert "offs[((NL - lu) - 1)]" in cond_str or "offs[NL - lu - 1]" in cond_str, (
+        f"Separation guard collapsed coarse read hull: {cond_str}"
+    )
+    assert "(T - 1)" not in cond_str, f"Separation guard collapsed coarse read hull to [0, T-1]: {cond_str}"
 
 
 # Reproducer: integration-1207, cloudsc: clamp_bindings subtracted a flag's relation (symbol - StrictGreaterThan)
