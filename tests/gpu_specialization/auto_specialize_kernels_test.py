@@ -233,6 +233,53 @@ def test_a_kernel_the_vectorizer_leaves_scalar_stays_scalar_and_is_reported():
     sdfg.validate()
 
 
+def border_row_copy() -> dace.SDFG:
+    """``p[0, i] = p[1, i]`` as copies through an access node of ``p`` in the kernel, with no tasklet."""
+    sdfg = dace.SDFG("border_row_copy")
+    sdfg.add_array("p", [NLEV, NPROMA], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("border", {"i": f"0:{NPROMA}"}, schedule=dace.ScheduleType.GPU_Device)
+    row = state.add_access("p")
+    state.add_memlet_path(state.add_read("p"), entry, row, memlet=dace.Memlet("p[1, i] -> [0, i]"))
+    state.add_memlet_path(row, exit_, state.add_write("p"), memlet=dace.Memlet("p[1, i] -> [0, i]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: the scope test admitted a body no tile pass takes, and the post-check raised (npbench channel_flow)
+def test_a_copy_inside_one_array_is_out_of_scope():
+    sdfg = border_row_copy()
+    report = AutoSpecializeKernels().apply_pass(sdfg, {})
+    assert report and [reason.startswith("the vectorizer refuses its body") for reason in report.values()] == [True]
+    assert kernel_steps(sdfg) == [1]
+    sdfg.validate()
+
+
+def unread_scratch_kernel() -> dace.SDFG:
+    """``b[i] = a[i] + 1`` that also stores into a scalar nothing reads."""
+    sdfg = dace.SDFG("unread_scratch_kernel")
+    for name in "ab":
+        sdfg.add_array(name, [NPROMA], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_scalar("scratch", dace.float64, transient=True, storage=dace.StorageType.Register)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("kernel", {"i": f"0:{NPROMA}"}, schedule=dace.ScheduleType.GPU_Device)
+    add = state.add_tasklet("add", {"x": None}, {"y": None, "z": None}, "y = x + 1.0\nz = x")
+    state.add_memlet_path(state.add_read("a"), entry, add, dst_conn="x", memlet=dace.Memlet("a[i]"))
+    state.add_memlet_path(add, exit_, state.add_write("b"), src_conn="y", memlet=dace.Memlet("b[i]"))
+    state.add_edge(add, "z", state.add_access("scratch"), None, dace.Memlet("scratch[0]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_kernel_no_tile_is_built_for_stays_scalar_with_a_warning():
+    sdfg = unread_scratch_kernel()
+    with pytest.warns(UserWarning, match="leaving kernel .* scalar: the vectorizer built no tile for its body"):
+        report = AutoSpecializeKernels().apply_pass(sdfg, {})
+    assert report and list(report.values()) == ["the vectorizer built no tile for its body"], report
+    assert set(kernel_steps(sdfg)) == {1}
+    sdfg.validate()
+
+
 def two_kernels_sharing_a_scalar(first_reads: bool = False) -> dace.SDFG:
     """``out0 = (a + 1) * 2`` and ``out1 = (a + 1) * 2`` as two kernels whose per-element value has one name, as map
     fusion leaves it. With ``first_reads`` the second kernel also reads the value before it writes it."""
@@ -291,6 +338,8 @@ if __name__ == "__main__":
     test_a_kernel_out_of_scope_is_unchanged_and_reported(column_sum, "write-conflict-resolved output s")
     test_a_coarsened_kernel_is_reported()
     test_a_kernel_the_vectorizer_leaves_scalar_stays_scalar_and_is_reported()
+    test_a_copy_inside_one_array_is_out_of_scope()
+    test_a_kernel_no_tile_is_built_for_stays_scalar_with_a_warning()
     test_two_kernels_sharing_the_name_of_a_per_element_scalar_both_vectorize()
     test_a_kernel_whose_scalar_another_kernel_reads_unwritten_stays_scalar()
     test_finalize_vectorizes_by_default_and_the_switch_turns_it_off()
