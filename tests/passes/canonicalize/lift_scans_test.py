@@ -268,6 +268,39 @@ def test_a_loop_carrying_two_states_is_not_sliced():
         assert sliced.called
 
 
+M = dace.symbol("M")
+K = dace.symbol("K")
+
+
+@dace.program
+def scan_in_2d_parallel_loops(inp: dace.float64[M, K, N], out: dace.float64[M, K, N + 1]):
+    for i in range(M):
+        for j in range(K):
+            for k in range(N):
+                out[i, j, k + 1] = max(out[i, j, k], inp[i, j, k])
+
+
+@dace.program
+def scan_in_1d_parallel_loop(inp: dace.float64[M, N], out: dace.float64[M, N + 1]):
+    for i in range(M):
+        for k in range(N):
+            out[i, k + 1] = max(out[i, k], inp[i, k])
+
+
+def test_lift_scans_gpu_skips_scan_inside_2d_parallel_loops():
+    """On GPU, a scan inside 2+ parallel outer loops stays sequential so it does not allocate 5D global staging buffers,
+    while a scan inside a single parallel outer loop still lifts (for BatchRowScans / block scan)."""
+    sdfg_2d = scan_in_2d_parallel_loops.to_sdfg(simplify=True)
+    assert LiftScans(target="gpu").apply_pass(sdfg_2d, {}) is None
+    sdfg_2d.validate()
+    assert not [node for node, _ in sdfg_2d.all_nodes_recursive() if isinstance(node, Scan)]
+
+    sdfg_1d = scan_in_1d_parallel_loop.to_sdfg(simplify=True)
+    assert LiftScans(target="gpu").apply_pass(sdfg_1d, {}) == 1
+    sdfg_1d.validate()
+    assert len([node for node, _ in sdfg_1d.all_nodes_recursive() if isinstance(node, Scan)]) == 1
+
+
 if __name__ == "__main__":
     test_classify_scan_affine_array()
     test_classify_scan_affine_scalar()
@@ -285,3 +318,4 @@ if __name__ == "__main__":
     test_lift_scans_lifts_a_compaction()
     test_lift_scans_lifts_the_affine_row()
     test_a_loop_carrying_two_states_is_not_sliced()
+    test_lift_scans_gpu_skips_scan_inside_2d_parallel_loops()
