@@ -120,16 +120,11 @@ def test_simplify_preserves_cloudsc_numerics_in_parallel():
         and name not in CLOUDSC_INT_RANGES
     ]
     assert outputs, "no output arrays to compare"
-    # The kernel computes a power of a negative number for some of the inputs, which are random. The result is NaN, and
-    # Python keeps it in ``min(nan, x)``. The classic frontend does not.
-    is_nextgen = dace.Config.get_bool("frontend", "use_nextgen")
     python_run = run_cloudsc_in_python(inputs)
     for name in outputs:
-        if is_nextgen:
-            expected, result = python_run[name].ravel(order="K"), ref_run[name].ravel(order="K")
-            assert np.allclose(result, expected, rtol=1e-10, atol=0, equal_nan=True), f"{name} differs from Python"
-        else:
-            assert np.all(np.isfinite(ref_run[name])), f"{name} is not finite"
+        assert np.all(np.isfinite(ref_run[name])), f"{name} is not finite"
+        expected, result = python_run[name].ravel(order="K"), ref_run[name].ravel(order="K")
+        assert np.allclose(result, expected, rtol=1e-10, atol=0), f"{name} differs from Python"
         if name not in UNWRITTEN_OUTPUTS:
             assert np.any(ref_run[name] != 0.0), f"{name} is still at its zero initialisation"
 
@@ -139,10 +134,9 @@ def test_simplify_preserves_cloudsc_numerics_in_parallel():
     failures = []
     for name in outputs:
         ref_val, cand_val = ref_run[name], cand_run[name]
-        scale = float(np.nanmax(np.abs(ref_val)))
-        tolerance = PARALLEL_NUMERIC_TOLERANCE
-        if not np.allclose(ref_val, cand_val, rtol=tolerance, atol=tolerance * scale, equal_nan=True):
-            worst = float(np.nanmax(np.abs(ref_val - cand_val)))
+        scale = float(np.max(np.abs(ref_val)))
+        if not np.allclose(ref_val, cand_val, rtol=PARALLEL_NUMERIC_TOLERANCE, atol=PARALLEL_NUMERIC_TOLERANCE * scale):
+            worst = float(np.max(np.abs(ref_val - cand_val)))
             failures.append(f"{name}: max_abs={worst:.3e} scale={scale:.3e} rel={worst / scale:.3e}")
     assert not failures, "simplify changed the answer:\n" + "\n".join(failures)
 
