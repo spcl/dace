@@ -677,7 +677,6 @@ class LoopPeelingPass(ppl.Pass):
         middle_singleton: bool = True,
         clamp: frozenset[str] = frozenset(),
         reuse_loop: bool = False,
-        freshen: bool = True,
     ) -> list[LoopRegion]:
         """Split unit-stride ``loop`` at iteration ``x`` into cloned segments wired in sequence.
 
@@ -687,7 +686,7 @@ class LoopPeelingPass(ppl.Pass):
         Contract: segments regroup the same iterations only while ``start <= x <= end``. Callers must
         either clamp uncovered sides (:meth:`_split_sides_needing_clamp`) or guard the split with the
         membership relations (:meth:`_split_range_relations`). ``reuse_loop`` keeps the original loop
-        only for throwaway probes; ``freshen`` renames earlier segments' iterators.
+        only for throwaway probes. The iterators of the earlier segments are renamed.
         """
         import copy
 
@@ -736,8 +735,7 @@ class LoopPeelingPass(ppl.Pass):
         if not reuse_loop:
             parent.remove_node(loop)
         # Rename earlier segments' iterators; the last keeps names read after the loop.
-        if freshen:
-            freshen_copied_loops(sdfg, chain[:-1])
+        freshen_copied_loops(sdfg, chain[:-1])
         return chain
 
     def _split_plan(
@@ -985,10 +983,10 @@ class LoopPeelingPass(ppl.Pass):
             prev = cur
         EmptyStateElimination().apply_pass(sdfg, {})
 
-    def _clean_peeled_remainder(self, sdfg: SDFG, collect: set | None = None):
-        """Prune dead boundary guards and fold modulo subsets made affine; collect relied-on relations."""
+    def _clean_peeled_remainder(self, sdfg: SDFG):
+        """Prune dead boundary guards and fold modulo subsets made affine."""
         self._prune_dead_loop_branches(sdfg)
-        self._rewrite_modulo_over_range(sdfg, collect)
+        self._rewrite_modulo_over_range(sdfg)
 
     @staticmethod
     def _provably_nonneg(x) -> bool:

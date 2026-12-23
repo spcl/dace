@@ -460,29 +460,22 @@ def prove_unsat(antecedent: Any, consequent: Any, rlimit: int = DEFAULT_RLIMIT) 
         return None
 
 
-def assumed(antecedent: Any, domain_assumptions: sp.Basic | None, facts: Any, terms: list[Any]) -> Any:
-    """``antecedent`` with the caller's ``domain_assumptions`` and what ``facts`` (a
+def assumed(antecedent: Any, facts: Any, terms: list[Any]) -> Any:
+    """``antecedent`` with what ``facts`` (a
     :class:`~dace.transformation.passes.parallelization.facts.SolverFacts`) let the solver assume about ``terms``."""
-    extra = []
-    if domain_assumptions is not None:
-        dom = _bool_to_z3(domain_assumptions, {}, {})
-        if dom is not None:
-            extra.append(dom)
-    if facts is not None:
-        extra += facts.axioms(terms)
+    extra = facts.axioms(terms) if facts is not None else []
     return required(z3).And(antecedent, *extra) if extra else antecedent
 
 
 def prove_assuming(
     antecedent: Any,
     consequent: Any,
-    domain_assumptions: sp.Basic | None,
     facts: Any,
     terms: list[Any],
     rlimit: int = DEFAULT_RLIMIT,
 ) -> bool | None:
     """:func:`prove_unsat` under :func:`assumed`; a proof tells ``facts`` that the facts it was offered held."""
-    result = prove_unsat(assumed(antecedent, domain_assumptions, facts, terms), consequent, rlimit)
+    result = prove_unsat(assumed(antecedent, facts, terms), consequent, rlimit)
     if result is True and facts is not None:
         facts.confirm()
     return result
@@ -494,7 +487,6 @@ def prove_injective_write(
     start: Any,
     end: Any,
     step: Any = 1,
-    domain_assumptions: sp.Basic | None = None,
     rlimit: int = DEFAULT_RLIMIT,
     facts: Any = None,
     guard: sp.Basic = sp.true,
@@ -533,7 +525,7 @@ def prove_injective_write(
             return None
         runs += [] if held is True else [held]
     antecedent = required(z3).And(i1 != i2, *bounds, *runs)
-    return prove_assuming(antecedent, w1 != w2, domain_assumptions, facts, [w1, w2, *bounds], rlimit)
+    return prove_assuming(antecedent, w1 != w2, facts, [w1, w2, *bounds], rlimit)
 
 
 def prove_disjoint_write_ranges(
@@ -543,7 +535,6 @@ def prove_disjoint_write_ranges(
     start: Any,
     end: Any,
     step: Any = 1,
-    domain_assumptions: sp.Basic | None = None,
     rlimit: int = DEFAULT_RLIMIT,
     facts: Any = None,
 ) -> bool | None:
@@ -587,7 +578,7 @@ def prove_disjoint_write_ranges(
 
     antecedent = required(z3).And(i1 != i2, *bounds)
     consequent = required(z3).Not(required(z3).And(lo1 <= hi2, lo2 <= hi1))
-    return prove_assuming(antecedent, consequent, domain_assumptions, facts, [lo1, hi1, lo2, hi2, *bounds], rlimit)
+    return prove_assuming(antecedent, consequent, facts, [lo1, hi1, lo2, hi2, *bounds], rlimit)
 
 
 def prove_disjoint_access_boxes(
@@ -597,8 +588,6 @@ def prove_disjoint_access_boxes(
     start: Any,
     end: Any,
     step: Any = 1,
-    domain_assumptions: sp.Basic | None = None,
-    rlimit: int = DEFAULT_RLIMIT,
     facts: Any = None,
 ) -> bool | None:
     """Prove that two MULTI-DIMENSIONAL range accesses never touch the same element on
@@ -665,7 +654,7 @@ def prove_disjoint_access_boxes(
 
     antecedent = required(z3).And(i1 != i2, *bounds)
     consequent = required(z3).Not(required(z3).And(*intersects))
-    return prove_assuming(antecedent, consequent, domain_assumptions, facts, [*intersects, *bounds], rlimit)
+    return prove_assuming(antecedent, consequent, facts, [*intersects, *bounds])
 
 
 def _overlap_pair(
@@ -677,7 +666,6 @@ def _overlap_pair(
     end: Any,
     step: Any,
     order: str,
-    domain_assumptions: sp.Basic | None = None,
     facts: Any = None,
     write_guard: sp.Basic | None = None,
     private: tuple[str, ...] = (),
@@ -725,7 +713,7 @@ def _overlap_pair(
     terms = [*wzs, *rzs, *bounds, *guards]
     antecedent = required(z3).And(order_cons, *bounds, *guards)
     differ = required(z3).Or(*[wd != rd for wd, rd in zip(wzs, rzs)])
-    return prove_assuming(antecedent, differ, domain_assumptions, facts, terms)
+    return prove_assuming(antecedent, differ, facts, terms)
 
 
 def prove_read_ahead(
@@ -736,7 +724,6 @@ def prove_read_ahead(
     end: Any,
     step: Any = 1,
     read_guard: sp.Basic | None = None,
-    domain_assumptions: sp.Basic | None = None,
     facts: Any = None,
 ) -> bool | None:
     """Prove that a read only ever touches elements no iteration up to and including its own
@@ -751,9 +738,7 @@ def prove_read_ahead(
     """
     if not _HAS_Z3:
         return None
-    return _overlap_pair(
-        write_expr, read_expr, read_guard, itervar, start, end, step, "raw_le", domain_assumptions, facts
-    )
+    return _overlap_pair(write_expr, read_expr, read_guard, itervar, start, end, step, "raw_le", facts)
 
 
 def prove_no_write_after_read(
@@ -764,7 +749,6 @@ def prove_no_write_after_read(
     end: Any,
     step: Any = 1,
     read_guard: sp.Basic | None = None,
-    domain_assumptions: sp.Basic | None = None,
     facts: Any = None,
 ) -> bool | None:
     """Prove that no iteration AFTER the reader's own writes the element it reads.
@@ -778,7 +762,7 @@ def prove_no_write_after_read(
     """
     if not _HAS_Z3:
         return None
-    return _overlap_pair(write_expr, read_expr, read_guard, itervar, start, end, step, "war", domain_assumptions, facts)
+    return _overlap_pair(write_expr, read_expr, read_guard, itervar, start, end, step, "war", facts)
 
 
 def classify_read_write_pair(
@@ -789,7 +773,6 @@ def classify_read_write_pair(
     end: Any,
     step: Any = 1,
     read_guard: sp.Basic | None = None,
-    domain_assumptions: sp.Basic | None = None,
     facts: Any = None,
     write_guard: sp.Basic | None = None,
     private: tuple[str, ...] = (),
@@ -817,7 +800,6 @@ def classify_read_write_pair(
         end,
         step,
         "raw",
-        domain_assumptions,
         facts,
         write_guard,
         private,
@@ -831,7 +813,6 @@ def classify_read_write_pair(
         end,
         step,
         "war",
-        domain_assumptions,
         facts,
         write_guard,
         private,

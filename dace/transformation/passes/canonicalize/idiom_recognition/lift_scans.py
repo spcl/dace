@@ -1919,18 +1919,16 @@ def nested_carrier_subset(
     scan_lo: Any,
     inner_var: str,
     inner_start: Any,
-    scan_hi: Any = None,
-    inner_end: Any = None,
 ) -> subsets.Range:
-    """Build an N-dim subset for a nested carrier on ``scan_axis`` and ``inner_var`` (point or range)."""
+    """Build an N-dim subset for a nested carrier at a point of ``scan_axis`` and ``inner_var``."""
     inner_axis_idx, const_axes = _nested_axis_kinds(info, inner_var)
     const_map = dict(const_axes)
     rng = []
     for axis_idx in range(len(desc.shape)):
         if axis_idx == info.scan_axis:
-            rng.append((scan_lo, scan_lo if scan_hi is None else scan_hi, 1))
+            rng.append((scan_lo, scan_lo, 1))
         elif axis_idx == inner_axis_idx:
-            rng.append((inner_start, inner_start if inner_end is None else inner_end, 1))
+            rng.append((inner_start, inner_start, 1))
         else:
             ex = const_map[axis_idx]
             rng.append((ex, ex, 1))

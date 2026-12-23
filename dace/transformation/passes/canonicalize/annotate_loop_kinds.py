@@ -948,9 +948,9 @@ def declared_conditions(loop: LoopRegion, traps: list[tuple[str, set[str]]]) -> 
     return tuple(declared)
 
 
-def witnessed_carrying_access(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = None) -> str | None:
+def witnessed_carrying_access(loop: LoopRegion) -> str | None:
     """``RAW on A[k, j] (witness: N=3, k=0 and k=1)`` when the solver finds two iterations of ``loop`` that touch one element of an argument array, choosing values for array sizes only; a parameter the caller fixes may appear when the conflict holds for every in-bounds value of it, and so may an array the program fills before the loop, when it holds for every content its range allows."""
-    return witness_search(loop, traps).label
+    return witness_search(loop).label
 
 
 def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = None) -> Search:

@@ -82,7 +82,7 @@ def interstate_reads(block: ControlFlowBlock) -> list[str]:
 
 
 def rw_subsets(
-    block: ControlFlowBlock, loop_var: str | None, expanded: dict[str, Any] | None = None, symbols: bool = True
+    block: ControlFlowBlock, loop_var: str | None
 ) -> tuple[dict[str, frozenset[int]], dict[str, frozenset[int]]]:
     """For every container ``block`` writes / reads, the axes ALL of its accesses index at ``loop_var`` itself
     (:func:`~dace.transformation.passes.loop_fission.per_iter_axes`)."""
@@ -90,8 +90,7 @@ def rw_subsets(
     reads: dict[str, frozenset[int]] = {}
 
     def narrow(found: dict[str, frozenset[int]], name: str, subset: Any) -> None:
-        slot = None if expanded is None else expanded.get(name)
-        axes = per_iter_axes(subset, loop_var, slot)
+        axes = per_iter_axes(subset, loop_var)
         found[name] = found[name] & axes if name in found else axes
 
     states = [block] if isinstance(block, SDFGState) else list(block.states())
@@ -115,7 +114,7 @@ def rw_subsets(
     if not isinstance(block, SDFGState):
         for edge in block.all_interstate_edges(recursive=True):
             writes.update(dict.fromkeys(edge.data.assignments, UNALIGNED))
-    for name in map(str, block.free_symbols) if symbols else ():
+    for name in map(str, block.free_symbols):
         if name not in block.sdfg.arrays:
             reads[name] = UNALIGNED
     return writes, reads
@@ -199,14 +198,6 @@ def level_parallel(blocks: list[ControlFlowBlock], loop_var: str | None, arrays:
     )
 
 
-def parallel_level_diagnostic(loop: LoopRegion, groups: list[list[ControlFlowBlock]]) -> tuple[int, int]:
-    """``(fused, distributed)`` parallel levels at ``loop``'s own level, for the split ``groups``."""
-    loop_var = loop.loop_variable
-    arrays = loop.sdfg.arrays
-    fused = int(level_parallel([block for group in groups for block in group], loop_var, arrays))
-    return fused, sum(int(level_parallel(group, loop_var, arrays)) for group in groups)
-
-
 def separates_ordered_side_effects(groups: list[list[ControlFlowBlock]]) -> bool:
     """Whether ``groups`` puts ordered side effects (:func:`~loop_analysis.ordered_side_effects`) into two loops: one
     loop would run all of its side effects before the other's, where the iterations interleaved them."""
@@ -275,7 +266,6 @@ def dependence_component_groups(
 
 def distribute_loops(
     sdfg: SDFG,
-    diagnostics: list[tuple[str, int, int]] | None = None,
     grouping: Callable[[LoopRegion, ProbeSession], list[list[ControlFlowBlock]] | None] = dependence_component_groups,
 ) -> int:
     """Distribute every loop of ``sdfg`` whose body splits into more than one dependence component."""
@@ -293,8 +283,6 @@ def distribute_loops(
             if groups is None or separates_ordered_side_effects(groups):
                 refused.add(loop)
                 continue
-            if diagnostics is not None:
-                diagnostics.append((loop.label,) + parallel_level_diagnostic(loop, groups))
             refused -= set(enclosing_loops(loop, across_nested=True))
             owner = loop.sdfg
             LoopFission._fission_blocks(loop, groups)
@@ -2085,7 +2073,6 @@ __all__ = [
     "drop_dataless_access_nodes",
     "eliminate_trivial_loops",
     "level_parallel",
-    "parallel_level_diagnostic",
     "separates_ordered_side_effects",
     "split_last_values",
     "split_statements",

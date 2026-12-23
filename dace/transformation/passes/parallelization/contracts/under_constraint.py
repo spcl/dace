@@ -130,7 +130,7 @@ class ScopeFacts:
         return self.bindings
 
 
-def symbolic_stride_condition(loop: LoopRegion, sdfg: SDFG, facts: ScopeFacts | None = None) -> str | None:
+def symbolic_stride_condition(loop: LoopRegion, sdfg: SDFG) -> str | None:
     """The parallel-validity condition for a symbolic-stride **injective write**: ``"(c) != 0"``.
 
     Admits an in-place read-modify-write (``a[c*i+d] = a[c*i+d] <op> ...``, TSVC ``s171``)
@@ -140,25 +140,23 @@ def symbolic_stride_condition(loop: LoopRegion, sdfg: SDFG, facts: ScopeFacts | 
 
     :param loop: The candidate loop region.
     :param sdfg: The SDFG owning ``loop``'s arrays.
-    :param facts: Cached whole-SDFG facts of an unmutated ``sdfg``; ``None`` builds fresh ones.
     :returns: The parallel-validity condition string, or ``None``.
     """
-    found = stride_coefficients(loop, sdfg, facts)
+    found = stride_coefficients(loop, sdfg)
     if found is None or len(set(found.values())) != 1:
         return None
     return f"({next(iter(found.values()))}) != 0"
 
 
-def strided_targets(loop: LoopRegion, sdfg: SDFG, facts: ScopeFacts | None = None) -> set[str]:
+def strided_targets(loop: LoopRegion, sdfg: SDFG) -> set[str]:
     """The arrays ``symbolic_stride_condition`` proves injective: the only ones whose conflicts it answers for."""
-    return set(stride_coefficients(loop, sdfg, facts) or ())
+    return set(stride_coefficients(loop, sdfg) or ())
 
 
-def stride_coefficients(loop: LoopRegion, sdfg: SDFG, facts: ScopeFacts | None = None) -> dict[str, str] | None:
+def stride_coefficients(loop: LoopRegion, sdfg: SDFG) -> dict[str, str] | None:
     """Array -> symbolic coefficient of every injective symbolic-stride write of ``loop``, keyed by SPELLING: two
     writes can carry the same coefficient as two symbol instances. ``None`` when a write fails closed."""
-    if facts is None:
-        facts = ScopeFacts(sdfg)
+    facts = ScopeFacts(sdfg)
     loop_var = symbolic.pystr_to_symbolic(loop.loop_variable)
     # (array, subset-string) pairs read from / written to non-transient arrays.
     # Resolve descriptors against each state's OWN SDFG -- ``loop.states()``

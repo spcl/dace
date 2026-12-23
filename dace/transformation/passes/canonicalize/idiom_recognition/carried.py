@@ -2281,17 +2281,13 @@ class LiftReductions(ArgReductionLift, ppl.Pass):
 
     CATEGORY: str = "Canonicalization"
 
-    permissive = properties.Property(dtype=bool, default=False, desc="Use permissive scalar-reduction matching.")
-
-    def __init__(self, only: list[LoopRegion] | None = None, permissive: bool = False) -> None:
+    def __init__(self, only: list[LoopRegion] | None = None) -> None:
         """Configure the reduction family.
 
         :param only: Restrict scalar or arg reductions to these loops.
-        :param permissive: Permit the scalar row's less restrictive matching.
         """
         super().__init__()
         self._only = only
-        self.permissive = permissive
 
     def modifies(self) -> ppl.Modifies:
         """:returns: the graph elements this pass may rewrite."""
@@ -2330,7 +2326,7 @@ class LiftReductions(ArgReductionLift, ppl.Pass):
             before = lifted
             lifted += self.lift_plain(sdfg, pipeline_results)
         else:
-            lifted += lift_scalar_reductions(sdfg, permissive=self.permissive, only=self._only) or 0
+            lifted += lift_scalar_reductions(sdfg, only=self._only) or 0
         created = lifted - before
         if Row.MASKED_REDUCE in rows:
             lifted += lift_masked(sdfg, pipeline_results)
@@ -2363,13 +2359,13 @@ class LiftReductions(ArgReductionLift, ppl.Pass):
 
         A refused first attempt retries after ``LiftPreprocess``.
         """
-        lifted = lift_scalar_reductions(sdfg, permissive=self.permissive, only=self._only) or 0
+        lifted = lift_scalar_reductions(sdfg, only=self._only) or 0
         if lifted:
             return lifted
         preprocessed = LiftPreprocess().apply_pass(sdfg, pipeline_results) or 0
         lifted += preprocessed
         if preprocessed:
-            lifted += lift_scalar_reductions(sdfg, permissive=self.permissive, only=self._only) or 0
+            lifted += lift_scalar_reductions(sdfg, only=self._only) or 0
         return lifted
 
     def lift_array(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int:

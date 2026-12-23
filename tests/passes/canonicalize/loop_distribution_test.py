@@ -48,7 +48,6 @@ from dace.transformation.passes.canonicalize.loop_distribution import (
     distribute_loops,
     eliminate_trivial_loops,
     level_parallel,
-    parallel_level_diagnostic,
 )
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.loop_fission import LoopFission, linear_blocks
@@ -74,16 +73,6 @@ SEPARABLE_IMPERFECT = ["s2275", "s235"]
 #: read off the SDFG rather than assumed -- see :func:`test_induction_variable_decides_the_verdict`.
 INDUCTION_VARIABLE_NESTS = ["s126", "s141"]
 
-
-#: ``kernel -> (fused, distributed)`` parallel levels AT THE PARENT LEVEL, reported by
-#: :func:`parallel_level_diagnostic` for the split the pass performs. A diagnostic, not a gate:
-#: ``s2233`` / ``s233`` gain a level, ``s2275`` / ``s235`` do not, and the pass splits all four.
-PARENT_LEVEL_DIAGNOSTIC = {
-    "s2233": (0, 1),
-    "s233": (0, 1),
-    "s2275": (1, 2),
-    "s235": (1, 2),
-}
 
 #: ``kernel -> ((parallel, total), (parallel, total))`` loop-nest levels of the WHOLE kernel,
 #: fused against distributed, once every liftable loop has become a Map. The two induction-variable
@@ -297,21 +286,6 @@ def test_separable_imperfect_nests_distribute_though_they_free_no_level(name):
     assert all(is_perfect_nest(r) for r in sdfg.nodes() if isinstance(r, LoopRegion)), (
         "each product must be a PERFECT nest -- that is the shape the later phases collapse"
     )
-
-
-@pytest.mark.parametrize("name", sorted(PARENT_LEVEL_DIAGNOSTIC))
-def test_parallel_level_diagnostic_is_reported_per_split(name):
-    """The parallel-level comparison survives as a REPORTED number, not a decision. Recorded per
-    split so a sweep can see which kernels a distribution actually freed a level for."""
-    kernel, sdfg = build(name, f"diag_{name}")
-    loop = only_loop(sdfg)
-    groups = dependence_component_groups(loop)
-    assert groups is not None
-    assert parallel_level_diagnostic(loop, groups) == PARENT_LEVEL_DIAGNOSTIC[name]
-
-    records = []
-    assert distribute_loops(sdfg, records) == 1
-    assert [(fused, distributed) for label, fused, distributed in records] == [PARENT_LEVEL_DIAGNOSTIC[name]]
 
 
 @pytest.mark.parametrize("name", sorted(WHOLE_KERNEL_LEVELS))
