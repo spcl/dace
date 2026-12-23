@@ -20,6 +20,7 @@ from dace.transformation.passes.canonicalize.induction_variable_substitution imp
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
 from dace.transformation.passes.loop_to_reduce import LoopToReduce
 from dace.transformation.passes.parallelization.contracts import guarded_scatter
+from dace.transformation.passes.parallelization_prep import LoopPeelingPass
 from dace.transformation.passes.vectorization.widen_accesses import WidenAccesses
 
 NAMES = ("source", "destination")
@@ -280,6 +281,21 @@ def test_scan_hold_branch_is_read_through_a_staged_copy(names):
     )
 
     assert lift_scans._writes_only_the_carry_slot(state, write, info, "i")
+
+
+@pytest.mark.parametrize("names", NAMES)
+def test_point_accesses_name_each_end_of_a_copy(names):
+    sdfg = SDFG("points")
+    sdfg.add_array("A", ["N"], dace.float64)
+    sdfg.add_array("B", ["N", 2], dace.float64)
+    loop = one_loop(sdfg)
+    state = loop.add_state("body", is_start_block=True)
+    copy(state, state.add_read("A"), state.add_write("B"), "i + 1", "i, 1", names)
+
+    reads, writes = LoopPeelingPass.point_accesses(loop)
+
+    assert [str(s) for s in reads["A"].values()] == ["i + 1"]
+    assert [str(s) for s in writes["B"].values()] == ["i, 1"]
 
 
 @pytest.mark.parametrize("names", NAMES)
