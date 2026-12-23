@@ -4,13 +4,13 @@
 
 * :class:`LiftScatterToScatterReduce` replaces each GPU kernel with a scatter reduction by the node, and
   :class:`LiftCPUScatterToScatterReduce` each top-level parallel CPU map.
-* :class:`SpecializeScatterReduce` picks the implementation of each node: on the CPU a copy per thread where its
-  elements are no more than the thread's updates, a whole one where that is known ahead of the map; on the GPU by
-  the size of its targets, a copy per warp in shared memory when the copies of all warps of a block fit
-  ``SHARED_PRIVATE_ELEMENTS``, else a copy of the
-  targets in shared memory when they hold at most ``SHARED_PRIVATE_ELEMENTS`` elements, in global memory when at most
-  ``GLOBAL_PRIVATE_ELEMENTS`` and a block covers many more writes than they have elements, else the atomics. Targets of
-  a size known at run time get one version of the node per implementation their size allows.
+* :class:`SpecializeScatterReduce` picks the implementation of each node: on the CPU a copy per thread where the
+  thread makes at least ``UPDATES_PER_COPIED_ELEMENT`` updates per element of it, a whole one where that is known ahead
+  of the map; on the GPU by the size of its targets, a copy per warp in shared memory when the copies of all warps of a
+  block fit ``SHARED_PRIVATE_ELEMENTS``, else a copy of the targets in shared memory when they hold at
+  most ``SHARED_PRIVATE_ELEMENTS`` elements, in global memory when at most ``GLOBAL_PRIVATE_ELEMENTS`` and a
+  block covers many more writes than they have elements, else the atomics. Targets of a size known at run time get one
+  version of the node per implementation their size allows.
 * :class:`ExpandScatterReduce` expands the nodes into plain SDFG nodes.
 """
 
@@ -322,9 +322,9 @@ class SpecializeScatterReduce(ppl.Pass):
         self.version(node, state, sizes, global_possible, shared_possible)
 
     def specialize_cpu(self, node: ScatterReduce, state: SDFGState) -> None:
-        """A copy of the whole target per thread where it is small and holds no more elements than the thread updates;
-        else each thread decides over the rows it writes, or all take the atomics where the map allows no pre-pass for
-        that."""
+        """A copy of the whole target per thread where it is small and the thread makes at least
+        ``UPDATES_PER_COPIED_ELEMENT`` updates per element of it; else each thread decides over the rows it writes, or
+        all take the atomics where the map allows no pre-pass for that."""
         body = node.body
         scatter, entry = find_parallel_map(body)
         descs = {target: body.arrays[target] for target in node.targets}
@@ -342,7 +342,8 @@ class SpecializeScatterReduce(ppl.Pass):
                 trips = entry.map.range.num_elements()
                 # A target every iteration updates whole needs no check
                 checks = [
-                    f"({symbolic.symstr(desc.total_size)}) * {threads} <= {symbolic.symstr(updates[target])}"
+                    f"{scatter_privatization.UPDATES_PER_COPIED_ELEMENT} * ({symbolic.symstr(desc.total_size)}) * {threads}"
+                    f" <= {symbolic.symstr(updates[target])}"
                     for target, desc in descs.items()
                     if updates[target] is not None
                     and not symbolic.simplify(updates[target] - desc.total_size * trips).is_nonnegative

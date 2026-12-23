@@ -288,7 +288,8 @@ def drop_dead_dataflow(state: SDFGState, live: set[str]) -> None:
         renamed[name] = sdfg.add_datadesc(f"{name}_rows", desc, find_new_name=True)
     state.replace_dict(renamed)
     while True:
-        for inner in list(sdfg.all_sdfgs_recursive()):
+        # Innermost first: a sweep may remove a nested SDFG as dead, which must have had its turn by then
+        for inner in reversed(list(sdfg.all_sdfgs_recursive())):
             ppl.Pipeline([DeadDataflowElimination()]).apply_pass(inner, {})
         # A nested SDFG that lost a write may no longer read what the write took
         if not sdfg.apply_transformations_repeated(PruneConnectors, validate=False):
@@ -302,8 +303,8 @@ def drop_dead_dataflow(state: SDFGState, live: set[str]) -> None:
 def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) -> tuple[dict, str]:
     """Ahead of ``state``, a copy of the map ``entry`` that finds the rows of each of ``targets`` the thread's share
     writes and counts the elements it updates; the edge into ``state`` sets per target the symbols ``(lo, n)`` and the
-    returned flag: whether the rows of no target hold more elements than the share updates. Where it does not hold,
-    ``n`` is 0."""
+    returned flag: whether the share makes at least ``UPDATES_PER_COPIED_ELEMENT`` updates per element of the rows, for
+    every target. Where it does not hold, ``n`` is 0."""
     sdfg = state.sdfg
     bounds, rows, assignments, spans, checks = {}, {}, {}, {}, []
     for name in targets:
@@ -316,7 +317,8 @@ def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) ->
         sdfg.add_symbol(n_sym, ROW_TYPE)
         bounds[name], rows[name] = (lo, hi, count), (lo_sym, n_sym)
         spans[name] = f"max(0, {hi} - {lo} + 1)"
-        checks.append(f"({spans[name]} * ({symbolic.symstr(sdfg.arrays[name].strides[0])}) <= {count})")
+        elements = f"{spans[name]} * ({symbolic.symstr(sdfg.arrays[name].strides[0])})"
+        checks.append(f"({scatter_privatization.UPDATES_PER_COPIED_ELEMENT} * {elements} <= {count})")
     flag = sdfg.find_new_symbol("private_fold")
     sdfg.add_symbol(flag, dtypes.int32)
     few = " and ".join(checks)
@@ -404,8 +406,8 @@ def version_fold(
 
 def privatize_ranges(body: SDFG, targets: list[str], inputs: set[str], outputs: set[str]) -> SDFG:
     """``body`` with each of ``targets`` folded into a copy per thread of only the rows the thread writes, or with
-    atomics where those rows hold more elements than the thread updates, nested in a unit ``CPU_Persistent`` map; ``inputs`` and
-    ``outputs`` are the arrays of the node holding ``body``."""
+    atomics where the thread makes fewer than ``UPDATES_PER_COPIED_ELEMENT`` updates per element of those rows, nested
+    in a unit ``CPU_Persistent`` map; ``inputs`` and ``outputs`` are the arrays of the node holding ``body``."""
     reason = range_unsupported(body, targets)
     if reason is not None:
         raise NotImplementedError(f"ScatterReduce {body.name} cannot take range_private: {reason}")

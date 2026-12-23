@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""At run time, each thread of a range-private CPU scatter takes its copy of the rows only if they are no more than its
-iterations, and adds straight into the target with atomics otherwise."""
+"""At run time, each thread of a range-private CPU scatter takes its copy of the rows only if it makes at least
+two updates per element of them, and adds straight into the target with atomics otherwise."""
 
 import ctypes
 import re
@@ -288,6 +288,38 @@ def test_the_updates_of_an_inner_loop_count():
     bins = np.full(4, ABSORBING)
     sdfg(ip=ip, src=np.ones((4, 64)), bins=bins, N=4, M=4)
     assert np.all(bins > ABSORBING), bins - ABSORBING
+
+
+def test_the_pre_pass_drops_a_dead_nested_sdfg():
+    """qe_vexx_k: a nested SDFG that computes only folded values goes as a whole."""
+    dead = dace.SDFG("dead")
+    dead.add_array("v", [1], dace.float64)
+    body = dead.add_state()
+    body.add_edge(body.add_tasklet("one", {}, {"o"}, "o = 1"), "o", body.add_write("v"), None, dace.Memlet("v[0]"))
+    sdfg = dace.SDFG("range_private_dead_nested")
+    sdfg.add_scalar("value", dace.float64, transient=True)
+    sdfg.add_array("row", [1], dace.int64)
+    state = sdfg.add_state()
+    nested = state.add_nested_sdfg(dead, {}, {"v"})
+    state.add_edge(nested, "v", state.add_write("value"), None, dace.Memlet("value[0]"))
+    bound = state.add_tasklet("bound", {}, {"o"}, "o = 3")
+    state.add_edge(bound, "o", state.add_write("row"), None, dace.Memlet("row[0]"))
+
+    range_private_scatter.drop_dead_dataflow(state, {"row"})
+
+    assert [node.data for node in state.data_nodes()] == ["row"]
+    assert nested not in state.nodes()
+
+
+@pytest.mark.parametrize("rows, copied", [(32, True), (33, False)])
+def test_the_copy_takes_two_updates_per_element(rows: int, copied: bool):
+    """One iteration makes 64 updates of ``rows`` bins, most of them of the first bin."""
+    with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+        sdfg = lowered(rows_of_updates, f"range_private_two_updates_{rows}")
+    ip = np.maximum(np.arange(64) - (64 - rows), 0).astype(np.int64)[np.newaxis].copy()
+    bins = np.full(rows, ABSORBING)
+    sdfg(ip=ip, src=np.ones((1, 64)), bins=bins, N=1, M=rows)
+    assert (bins[0] > ABSORBING) == copied, bins - ABSORBING
 
 
 @pytest.mark.parametrize("supported", [True, False], ids=["each_thread_chooses", "atomics"])
