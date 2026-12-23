@@ -3,6 +3,8 @@
 """Inline multi-state SDFGs."""
 
 import itertools
+from collections import Counter
+from collections.abc import Iterable
 from copy import deepcopy as dc
 from typing import Any
 
@@ -13,10 +15,10 @@ from dace import data, dtypes, symbolic, utils
 from dace.properties import CodeBlock, make_properties
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.replace import replace_datadesc_names, replace_dict, replace_properties_dict
 from dace.sdfg.sdfg import is_scope_bound_name
-from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion, ReturnBlock, cfg_tree_list
+from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, LoopRegion, ReturnBlock, cfg_tree_list
 from dace.sdfg.symbol_repo import move_scopes, scope_bound_names
 from dace.sdfg.tasklet_utils import tasklet_replace_code, token_replace_dict
 from dace.transformation import helpers, transformation
@@ -90,6 +92,75 @@ def outer_names(sdfg: SDFG) -> tuple[dict[str, Any], set[str], set[str]]:
         if own:
             assigned_in_region(region, assignments, symbols)
     return symbols, assignments, labels
+
+
+class OuterNames:
+    """What :func:`outer_names`, :func:`tasklet_connector_names` and ``is_scope_bound_name`` read off an SDFG, counted
+    per use. A sweep that inlines into one SDFG again and again walks it once: whoever changes a block discards it before
+    the change and adds it after, and counts the interstate edges it replaces."""
+
+    def __init__(self, sdfg: SDFG) -> None:
+        self.sdfg = sdfg
+        self.labels: Counter[str] = Counter()
+        self.assigned: Counter[str] = Counter()
+        self.defined: Counter[str] = Counter()
+        self.connectors: Counter[str] = Counter()
+        self.scoped: Counter[str] = Counter()
+        self.count_region(sdfg, 1, True)
+
+    def add(self, *blocks: ControlFlowBlock) -> None:
+        for block in blocks:
+            self.count_block(block, 1, True)
+
+    def discard(self, *blocks: ControlFlowBlock) -> None:
+        for block in blocks:
+            self.count_block(block, -1, True)
+
+    def count(self, uses: Counter[str], names: Iterable[str], sign: int) -> None:
+        for name in names:
+            left = uses[name] + sign
+            if left < 0:
+                raise RuntimeError(f"A block using {name!r} changed while its names were counted")
+            if left:
+                uses[name] = left
+            else:
+                del uses[name]
+
+    def count_edges(self, edges: Iterable[Edge[InterstateEdge]], sign: int) -> None:
+        for edge in edges:
+            if edge.data.assignments:
+                self.count(self.assigned, edge.data.assignments, sign)
+                self.count(self.defined, edge.data.new_symbol_names(), sign)
+
+    def count_block(self, block: ControlFlowBlock, sign: int, own: bool) -> None:
+        """Counts ``block`` and what is below it; a block of a nested SDFG (not ``own``) only contributes labels."""
+        self.count(self.labels, [block.label], sign)
+        if isinstance(block, AbstractControlFlowRegion):
+            self.count_region(block, sign, own)
+        elif isinstance(block, SDFGState):
+            for node in block.nodes():
+                if isinstance(node, nodes.NestedSDFG):
+                    if node.sdfg is not None:
+                        self.count_region(node.sdfg, sign, False)
+                elif own and isinstance(node, nodes.Tasklet):
+                    self.count(self.connectors, node.in_connectors.keys() | node.out_connectors.keys(), sign)
+                elif own and isinstance(node, nodes.EntryNode):
+                    self.count(self.scoped, scope_bindings(node), sign)
+
+    def count_region(self, region: AbstractControlFlowRegion, sign: int, own: bool) -> None:
+        if own:
+            if isinstance(region, LoopRegion) and region.loop_variable:
+                self.count(self.assigned, [region.loop_variable], sign)
+                if region.init_statement is not None:
+                    self.count(self.scoped, [region.loop_variable], sign)
+            self.count_edges(region.edges(), sign)
+        for block in region.nodes():
+            self.count_block(block, sign, own)
+
+    def outer(self) -> tuple[dict[str, Any], set[str], set[str]]:
+        """:func:`outer_names` of the SDFG."""
+        symbols = {**{str(k): v for k, v in self.sdfg.symbols.items()}, **dict.fromkeys(self.defined)}
+        return symbols, set(self.assigned), set(self.labels)
 
 
 def names_bound_at(state: SDFGState, node: nodes.Node) -> set[str]:
@@ -239,6 +310,9 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
 
     nested_sdfg = transformation.PatternNode(nodes.NestedSDFG)
 
+    #: The names of the SDFG inlined into, kept by a caller that inlines into it repeatedly; walked when ``None``.
+    names: OuterNames | None = None
+
     @staticmethod
     def annotates_memlets():
         return True
@@ -320,6 +394,9 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
     def apply(self, outer_state: SDFGState, sdfg: SDFG):
         nsdfg_node = self.nested_sdfg
         nsdfg: SDFG = nsdfg_node.sdfg
+        names = self.names
+        if names is not None:
+            names.discard(outer_state)
 
         # Says nothing the caller's state machine needs.
         for blk in _trailing_returns(nsdfg):
@@ -407,7 +484,12 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
 
         # One walk for every outer name below. Isolating the nested SDFG only moves interstate edges
         # (and adds assignment-free ones), so the symbols the edges define are the same here as before it.
-        outer_symbols, outer_assignments, node_names = outer_names(sdfg)
+        if names is None:
+            outer_symbols, outer_assignments, node_names = outer_names(sdfg)
+        else:
+            names.add(predecessor_state, nsdfg_state, successor_state)
+            outer_symbols, outer_assignments, node_names = names.outer()
+            names.discard(nsdfg_state)
 
         inner_assignments = set()
         for e in nsdfg.all_interstate_edges():
@@ -429,8 +511,14 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         allnames = set(outer_symbols.keys()) | set(sdfg.arrays.keys()) | outer_assignments
         # Declared in the parent below, which a scope binding the name there forbids, and so does a tasklet connector
         declared = (edge_assigned - loop_variables) | non_identity_mapping.keys()
-        parent_connectors = tasklet_connector_names(sdfg) if declared else set()
-        allnames |= {name for name in declared if name in parent_connectors or is_scope_bound_name(sdfg, name)}
+        parent_connectors: set[str] = set()
+        if declared:
+            parent_connectors = tasklet_connector_names(sdfg) if names is None else set(names.connectors)
+        allnames |= {
+            name
+            for name in declared
+            if name in parent_connectors or (is_scope_bound_name(sdfg, name) if names is None else name in names.scoped)
+        }
         assignments_to_replace = inner_assignments & (outer_assignments | allnames)
         # Inner symbols that received their value from an IDENTITY symbol-mapping entry
         # (outer ``K`` -> inner ``K``, lowered above via ``safe_replace`` as a no-op rename).
@@ -487,7 +575,8 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
                     if node.data not in transients and datadesc.transient:
                         new_name = node.data
                         if connectors is None:
-                            connectors = tasklet_connector_names(sdfg) | tasklet_connector_names(nsdfg)
+                            own = tasklet_connector_names(sdfg) if names is None else set(names.connectors)
+                            connectors = own | tasklet_connector_names(nsdfg)
                         if (
                             new_name in sdfg.arrays
                             or new_name in outer_symbols
@@ -607,6 +696,8 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         # non-identity symbol_mapping entries as interstate-edge assignments
         # on that edge. The inner code keeps its inner-symbol names and the
         # parent's state machine binds them on entry.
+        if names is not None:
+            names.count_edges(outer_state.parent_graph.all_edges(nsdfg_state), -1)
         for e in outer_state.parent_graph.in_edges(nsdfg_state):
             new_data = e.data
             if non_identity_mapping:
@@ -634,5 +725,8 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         #######################################################
         # Remove nested SDFG and state
         outer_state.parent_graph.remove_node(nsdfg_state)
+        if names is not None:
+            names.add(*nsdfg.nodes())
+            names.count_edges(outer_state.parent_graph.all_edges(*nsdfg.nodes()), 1)
 
         return nsdfg.nodes()

@@ -3,6 +3,7 @@
 """This module contains classes that implement a map->for loop transformation."""
 
 import copy
+from typing import TYPE_CHECKING, Optional
 
 import dace
 from dace import dtypes, properties, subsets, symbolic
@@ -14,6 +15,9 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion
 from dace.transformation import transformation
 from dace.transformation.dataflow.trivial_map_elimination import inline_freed_nested_sdfgs
+
+if TYPE_CHECKING:
+    from dace.transformation.interstate.multistate_inline import OuterNames
 
 
 def dynamic_range_ref(sdfg: SDFG, memlet: Memlet) -> str:
@@ -112,6 +116,10 @@ class MapToForLoop(transformation.SingleStateTransformation):
     #: State holding the dataflow that stayed outside the loop, set by ``apply``. When
     #: the wrapper is inlined that is a fresh successor of the state passed in, not the state itself.
     target_state: SDFGState | None = None
+
+    #: Set by a sweep that changes nothing between two applications: the names of the SDFG are collected once then.
+    keep_names: bool = False
+    names: Optional["OuterNames"] = None
 
     keep_external_proofs = properties.Property(
         dtype=bool,
@@ -217,6 +225,16 @@ class MapToForLoop(transformation.SingleStateTransformation):
 
         # Avoid import loop
         from dace.transformation.helpers import nest_state_subgraph
+        from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNestedSDFGInputs
+        from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG, OuterNames
+
+        names = None
+        if self.keep_names:
+            # A nested SDFG lowered in between changed the labels below this one: only the last SDFG's names are kept
+            if self.names is None or self.names.sdfg is not sdfg:
+                self.names = OuterNames(sdfg)
+            names = self.names
+            names.discard(graph)
 
         # Retrieve map entry and exit nodes.
         map_entry = self.map_entry
@@ -332,9 +350,6 @@ class MapToForLoop(transformation.SingleStateTransformation):
         # state. ``graph`` stays in place as an empty placeholder;
         # the parent CFR sees ``graph -> target_state`` and any
         # external interstate references to ``graph`` remain valid.
-        from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNestedSDFGInputs
-        from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
-
         parent_cfr = graph.parent_graph
 
         expand = ExpandNestedSDFGInputs()
@@ -370,6 +385,11 @@ class MapToForLoop(transformation.SingleStateTransformation):
                 if was_start:
                     parent_cfr.start_block = parent_cfr.node_id(graph)
                 self.target_state = target_state
+            if names is not None:
+                names.add(graph)
+                if target_state is not graph:
+                    names.add(target_state)
+                inline.names = names
             inline.apply(target_state, sdfg)
             # After inline, the NSDFG node is gone and the LoopRegion
             # has been hoisted into the parent CFR. Clear the stale
@@ -377,6 +397,9 @@ class MapToForLoop(transformation.SingleStateTransformation):
             # (it was reparented, not destroyed).
             self.nsdfg = None
 
+        wrapped = self.nsdfg is not None
         if self.inline_freed:
-            inline_freed_nested_sdfgs(sdfg, freed)
+            inline_freed_nested_sdfgs(sdfg, freed, None if wrapped else names)
+        if wrapped and names is not None:
+            names.add(graph)
         return node, nstate
