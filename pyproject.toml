@@ -75,7 +75,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-ml = ["onnx", "torch", "onnxsim", "onnxscript", "onnxruntime", "protobuf", "ninja"]
+ml = ["torch>=2.13"]
+legacy-ml = ["onnx", "torch>=2.13", "onnxsim", "onnxscript", "onnxruntime", "protobuf"]
 mpi = ["mpi4py", "pytest-mpi"]
 gpu = ["cupy-cuda13x", "cutensor-cu13"]
 agent-anthropic = ["anthropic>=1.0", "pydantic>=2"]
@@ -89,6 +90,10 @@ sdfgcc = "dace.cli.sdfgcc:main"
 sdfg-diff = "dace.cli.sdfg_diff:main"
 daceprof = "dace.cli.daceprof:main"
 dace-external-transformation-registry = "dace.cli.external_transformation_registry:main"
+
+# TorchDynamo discovers `torch.compile(backend='dace')` through this entry-point group
+[project.entry-points.torch_dynamo_backends]
+dace = "dace.frontend.ml.torch.dynamo.backend:dace_backend"
 
 [project.urls]
 Homepage = "https://github.com/spcl/dace"

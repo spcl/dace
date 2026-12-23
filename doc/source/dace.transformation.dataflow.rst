@@ -68,6 +68,14 @@ dace.transformation.dataflow.map\_fission module
    :undoc-members:
    :show-inheritance:
 
+dace.transformation.dataflow.map\_flattening module
+---------------------------------------------------
+
+.. automodule:: dace.transformation.dataflow.map_flattening
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 dace.transformation.dataflow.map\_for\_loop module
 --------------------------------------------------
 

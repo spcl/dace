@@ -201,7 +201,7 @@ class GPUDevice:
     """A GPU of this machine."""
 
     name: str
-    #: The compiler target, e.g. ``sm_86`` or ``gfx942``.
+    #: The compiler target in the GPU backend's architecture notation.
     architecture: str
 
 
@@ -322,8 +322,7 @@ def get_gpu_chiplet_count() -> int | None:
         warnings.warn(
             f"Could not determine the number of GPU chiplets through `amdsmi`: {e}. The "
             "distribution of thread-blocks over chiplets is disabled. Set the "
-            "`compiler.cuda.chiplet_number` configuration entry to the number of chiplets of "
-            "the GPU (6 on MI300A) to enable it."
+            "`compiler.cuda.chiplet_number` configuration entry to the target GPU's chiplet count to enable it."
         )
         return None
 

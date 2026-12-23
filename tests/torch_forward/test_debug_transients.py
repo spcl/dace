@@ -5,11 +5,11 @@ pytest.importorskip("torch", reason="PyTorch not installed. Please install with:
 import torch
 from torch import nn
 
-import dace
+from dace.frontend.ml.torch.interface import module as legacy_module
 from tests.utils import torch_tensors_close
 
 
-@dace.ml.module(debug_transients=True, sdfg_name="test_debug_transients")
+@legacy_module(debug_transients=True, sdfg_name="test_debug_transients")
 class Module(nn.Module):
     def forward(self, x):
         y = x + 3

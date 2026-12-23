@@ -12,7 +12,7 @@ Examples of frameworks that integrate with DaCe through this protocol include:
 * the built-in ``@dace.program`` and ``@dace.method`` decorators (a
   ``@dace.program`` is itself convertible, which is why one DaCe program
   can call another);
-* ``dace.ml.torch.module.DaceModule``, which exposes PyTorch
+* ``dace.ml.DaceModule``, which exposes PyTorch
   ``nn.Module`` instances as SDFG-convertible objects so they can be
   invoked from any ``@dace.program``;
 * `GT4Py <https://github.com/GridTools/gt4py>`_ stencils, whose backends

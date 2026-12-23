@@ -11,7 +11,7 @@ import torch
 from efficientnet_pytorch import get_model_params
 from efficientnet_pytorch.model import MBConvBlock
 
-from dace.ml import DaceModule
+from dace.frontend.ml.torch.module import DaceModule
 from dace.transformation.dataflow import TrivialMapElimination
 from dace.transformation.interstate import HoistState
 from tests.utils import torch_tensors_close

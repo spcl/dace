@@ -208,9 +208,12 @@ def _sdfg_build_folder_getter(sdfg: "SDFG") -> str:
         md5_hash = md5(str(os.getpid()).encode("utf-8")).hexdigest()
         return os.path.join(base_folder, f"{sdfg.name}_{md5_hash}")
     elif cache_config == "name":
-        # Overwrites previous invocations, and can clash with other programs
-        # if executed in parallel in the same working directory
-        return os.path.join(base_folder, sdfg.name)
+        # A name can be shared by different specializations. When loading a
+        # cached binary, its build folder must identify the graph as well.
+        name = sdfg.name
+        if Config.get_bool("compiler", "use_cache"):
+            name = f"{name}_{sdfg.hash_sdfg()}"
+        return os.path.join(base_folder, name)
     else:
         raise ValueError(f"Unknown cache configuration: {cache_config}")
 

@@ -5,31 +5,20 @@ from dace import data as dt
 from dace.autodiff.backward_pass_generator import BackwardPassGenerator
 from dace.autodiff.base_abc import AutoDiffException, BackwardResult
 
-try:
-    from dace.frontend.ml.onnx import ONNXModel
-    from dace.libraries.onnx.converters import clean_onnx_name
-
-    ONNX_AVAILABLE = True
-except ImportError:
-    ONNX_AVAILABLE = False
-    clean_onnx_name = None
-    ONNXModel = None
-
 
 def make_backward_function(
     model,  # ONNXModel type hint removed for optional import
     required_grads: list[str],
 ) -> tuple[dace.SDFG, dace.SDFG, BackwardResult, dict[str, dt.Data]]:
     """Convert an ONNXModel to a PyTorch differentiable function. This method should not be used on its own.
-    Instead use the ``backward=True`` parameter of :class:`dace.ml.DaceModule`.
+    Instead use ``backward=True`` with :class:`dace.frontend.ml.torch.module.DaceModule`.
 
     :param model: the model to convert.
     :param required_grads: the list of inputs names of the module that we must compute gradients for.
     :return: A 4-tuple of forward SDFG, backward SDFG, backward result, and input arrays for
              backward pass (as mapping of names to DaCe data descriptors).
     """
-    if not ONNX_AVAILABLE:
-        raise ImportError("make_backward_function requires ONNX. Install with: pip install dace[ml]")
+    from dace.libraries.onnx.converters import clean_onnx_name
 
     if len(model.sdfg.nodes()) != 1:
         raise AutoDiffException(f"Expected to find exactly one SDFGState, found {len(model.sdfg.nodes())}")

@@ -7,8 +7,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-import dace
-from dace.ml import DaceModule
+from dace.frontend.ml.torch.interface import module as legacy_module
+from dace.frontend.ml.torch.module import DaceModule
 
 
 @pytest.mark.torch
@@ -29,7 +29,7 @@ def test_conv2d(use_cpp_dispatcher: bool):
 
     dispatcher_suffix = "cpp" if use_cpp_dispatcher else "ctypes"
 
-    @dace.ml.module(sdfg_name=f"test_conv2d_decorator_{dispatcher_suffix}")
+    @legacy_module(sdfg_name=f"test_conv2d_decorator_{dispatcher_suffix}")
     class TestDecorator(Model):
         pass
 

@@ -39,11 +39,11 @@ def test_nvidia_gpus_without_pynvml(uncached, monkeypatch):
     monkeypatch.setattr(
         common,
         "_run_tool",
-        lambda args: "NVIDIA GeForce RTX 3070, 8.6\nNVIDIA H100, 9.0\n" if args[0] == "nvidia-smi" else "",
+        lambda args: "Test GPU A, 8.6\nTest GPU B, 8.9\n" if args[0] == "nvidia-smi" else "",
     )
     assert common.local_gpus() == (
-        common.GPUDevice("NVIDIA GeForce RTX 3070", "sm_86"),
-        common.GPUDevice("NVIDIA H100", "sm_90"),
+        common.GPUDevice("Test GPU A", "sm_86"),
+        common.GPUDevice("Test GPU B", "sm_89"),
     )
 
 

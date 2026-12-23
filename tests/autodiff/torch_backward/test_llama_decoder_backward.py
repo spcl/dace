@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from transformers.models.llama.modeling_llama import LlamaConfig, LlamaDecoderLayer
 
-from dace.ml import DaceModule
+from dace.frontend.ml.torch.module import DaceModule
 from tests.utils import torch_tensors_close
 
 

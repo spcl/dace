@@ -549,6 +549,7 @@ DACE_EXPORTED int __dace_gpu_last_error({sdfg_state_name} *__state);
 DACE_EXPORTED void __dace_gpu_drain_error({sdfg_state_name} *__state);
 DACE_EXPORTED bool __dace_gpu_set_stream({sdfg_state_name} *__state, int streamid, gpuStream_t stream);
 DACE_EXPORTED void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream);
+DACE_EXPORTED void __dace_gpu_reset_streams({sdfg_state_name} *__state);
 
 {other_globalcode}
 
@@ -659,6 +660,12 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
 {{
     for (int i = 0; i < {nstreams}; ++i)
         __state->gpu_context->streams[i] = stream;
+}}
+
+void __dace_gpu_reset_streams({sdfg_state_name} *__state)
+{{
+    for (int i = 0; i < {nstreams}; ++i)
+        __state->gpu_context->streams[i] = __state->gpu_context->internal_streams[i];
 }}
 
 {localcode}

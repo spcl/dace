@@ -5,6 +5,7 @@ Abstract Base Classes for Autodiff
 
 import abc
 import dataclasses
+import sys
 from typing import TYPE_CHECKING
 
 import dace.registry
@@ -16,13 +17,10 @@ from dace.sdfg import nodes as nd
 if TYPE_CHECKING:
     from dace.autodiff.backward_pass_generator import BackwardPassGenerator
 
-try:
-    from dace.libraries.onnx.nodes.onnx_op import ONNXOp
 
-    ONNX_AVAILABLE = True
-except ImportError:
-    ONNXOp = None
-    ONNX_AVAILABLE = False
+def is_onnx_node(node: nd.Node) -> bool:
+    module = sys.modules.get("dace.libraries.onnx.nodes.onnx_op")
+    return module is not None and isinstance(node, module.ONNXOp)
 
 
 class AutoDiffException(Exception):
@@ -134,6 +132,10 @@ def find_backward_implementation(
     :return: The BackwardImplementation for node if one is registered and can be applied, else None.
     """
     valid_impls = []
+    onnx = is_onnx_node(node)
+    if onnx:
+        from dace.autodiff.implementations import onnx_ops, pytorch_ops  # noqa: F401
+
     for impl, args in BackwardImplementation.extensions().items():
         if "name" not in args:
             raise ValueError(f"Expected name in arguments of implementation {impl}.")
@@ -141,14 +143,14 @@ def find_backward_implementation(
         if (
             "node_type" in args
             and isinstance(node, args["node_type"])
-            or (ONNX_AVAILABLE and isinstance(node, ONNXOp) and "op" in args and node.schema.name == args["op"])
+            or (onnx and "op" in args and node.schema.name == args["op"])
         ):
             if impl.backward_can_be_applied(node, forward_state, forward_sdfg):
                 valid_impls.append((args["name"], impl))
 
-    if ONNX_AVAILABLE and isinstance(node, ONNXOp) and node.backward_implementation:
+    if onnx and node.backward_implementation:
         implementation = node.backward_implementation
-    elif ONNX_AVAILABLE and isinstance(node, ONNXOp) and node.default_backward_implementation:
+    elif onnx and node.default_backward_implementation:
         implementation = node.default_backward_implementation
     else:
         implementation = None
