@@ -7,6 +7,7 @@ from dace import SDFG, InterstateEdge, data, dtypes, subsets, symbolic
 from dace import graphlib as nx
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import (
+    AbstractControlFlowRegion,
     BreakBlock,
     ConditionalBlock,
     ContinueBlock,
@@ -482,8 +483,8 @@ class RegionShapes:
 
     def assigned_by(self, block: ControlFlowBlock) -> set[str]:
         """The symbols a run of ``block`` can give another value."""
-        if isinstance(block, SDFGState):
-            return set()
+        if not isinstance(block, AbstractControlFlowRegion):
+            return set()  # a state, or a jump out of the loop
         if block not in self.assigned:
             self.assigned[block] = interstate_bound_names(block)
         return self.assigned[block]
