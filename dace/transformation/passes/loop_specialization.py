@@ -5,9 +5,7 @@
 A loop data-parallel only under a runtime predicate (symbolic stride nonzero, wrap
 offset below the modulus) is replaced by a two-way conditional: true branch = parallel
 form, else = original sequential loop. Values satisfying the predicate take the fast
-path; violating ones still compute correctly on the fallback. Contrast the abort-only
-trap guard for whole-pipeline preconditions (symbol nonnegativity) with no sequential
-alternative.
+path; violating ones still compute correctly on the fallback.
 
 The parallel form comes from a caller-supplied callback mutating the true-branch clone
 in place (lift to Map, split into affine segments, ...): specialization owns the

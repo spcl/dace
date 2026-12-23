@@ -3,6 +3,8 @@
 """InferPremises records what the program itself implies: always-executed accesses bound extent symbols, unsigned
 arrays are nonnegative."""
 
+import dataclasses
+
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg.premise_repo import premise_from_json, premise_to_json
@@ -32,6 +34,23 @@ def test_an_always_executed_access_bounds_its_extent():
     write_at(sdfg, "NZ - 2")
     assert infer_in_bounds_extents(sdfg) == {"NZ": 2}
     assert any("NZ" in str(relation) for relation in program_assumptions(sdfg))
+
+
+# Reproducer: the bound was stored as if the caller had declared it
+def test_an_inferred_extent_bound_names_its_source_until_the_caller_declares_it():
+    sdfg = sdfg_over("inferred_bound")
+    write_at(sdfg, "NZ - 2")
+    infer_in_bounds_extents(sdfg)
+    for params in (sdfg.symbol_repo.params, dace.SDFG.from_json(sdfg.to_json()).symbol_repo.params):
+        (relation,) = params.relations
+        assert params.source(relation) is dace.symbolic.PremiseSource.INFERRED
+    sdfg.replace_dict({"NZ": "NNZ"})
+    params = sdfg.symbol_repo.params
+    (relation,) = params.relations
+    assert params.source(relation) is dace.symbolic.PremiseSource.INFERRED
+    sdfg.add_premise("NNZ", dace.PremiseKind.BOUNDED(low=2))
+    assert list(params.relations) == [relation]
+    assert params.source(relation) is dace.symbolic.PremiseSource.DECLARED
 
 
 def test_an_access_in_a_branch_bounds_nothing():
@@ -118,24 +137,30 @@ def test_an_unsigned_argument_array_is_nonnegative_and_a_signed_one_is_not():
     sdfg.add_array("T", [4], dace.uint32, transient=True)
     sdfg.add_state()
     assert InferPremises().apply_pass(sdfg, {}) == {"InferDtypeBounds": 1}
-    assert [f.kind for f in sdfg.data_assumptions("U")] == [dace.symbolic.PremiseKind.BOUND]
-    assert sdfg.data_assumptions("S") == () and sdfg.data_assumptions("T") == ()
+    assert [f.kind for f in sdfg.premises("U")] == [dace.symbolic.FactKind.BOUND]
+    assert sdfg.premises("S") == () and sdfg.premises("T") == ()
     assert InferPremises().apply_pass(sdfg, {}) is None
 
 
-def test_an_unsigned_dtype_bound_is_inferred_and_survives_a_rerun():
-    sdfg = dace.SDFG("dtype_origin")
+# Reproducer: a rerun decided by the display text ``origin``, so without it the dtype bound was dropped
+def test_a_rerun_decides_by_the_source_of_a_fact_not_by_its_text():
+    sdfg = dace.SDFG("dtype_source")
     sdfg.add_array("U", [4], dace.uint32)
-    sdfg.add_array("T", [4], dace.int32, transient=True)
+    sdfg.add_array("S", [4], dace.int32)
+    sdfg.add_premise("S", dace.PremiseKind.NONNEGATIVE)
     state = sdfg.add_state()
-    state.add_edge(state.add_read("U"), None, state.add_write("T"), None, dace.Memlet("U[0:4]"))
+    for argument, copied in (("U", "T"), ("S", "V")):
+        sdfg.add_array(copied, [4], dace.int32, transient=True)
+        state.add_edge(state.add_read(argument), None, state.add_write(copied), None, dace.Memlet(f"{argument}[0:4]"))
+    source = dace.symbolic.PremiseSource
+    # The copy of ``U`` rests on no declaration, that of ``S`` does
+    expected = {"U": source.DTYPE, "S": source.DECLARED, "T": source.INFERRED, "V": source.DERIVED}
+    assert InferPremises().apply_pass(sdfg, {}) == {"InferDtypeBounds": 1, "InferSignFacts": 2}
     for attempt in range(2):
-        InferPremises().apply_pass(sdfg, {})
-        (fact,) = sdfg.data_assumptions("U")
-        assert fact.source is dace.symbolic.PremiseSource.INFERRED and fact.origin == "unsigned dtype"
-        # What is derived from it rests on no declaration
-        (derived,) = sdfg.data_assumptions("T")
-        assert derived.origin == "every store is nonnegative"
+        assert {name: fact.source for name in expected for fact in sdfg.premises(name)} == expected
+        for name in expected:
+            sdfg.premise_repo.set(name, [dataclasses.replace(fact, origin="") for fact in sdfg.premises(name)])
+        assert InferPremises().apply_pass(sdfg, {}) is None
 
 
 @dace.program
@@ -158,8 +183,8 @@ def test_sign_facts_record_nonnegative_squares():
     sdfg = squared.to_sdfg(simplify=False)
     assert InferPremises().apply_pass(sdfg, {}) == {"InferSignFacts": 5}
     for name in ("t", "u"):
-        (fact,) = sdfg.data_assumptions(name)
-        assert (fact.kind, fact.lo, fact.hi, fact.strict) == (dace.symbolic.PremiseKind.BOUND, 0, None, False)
+        (fact,) = sdfg.premises(name)
+        assert (fact.kind, fact.lo, fact.hi, fact.strict) == (dace.symbolic.FactKind.BOUND, 0, None, False)
         assert fact.source is dace.symbolic.PremiseSource.INFERRED
         assert premise_from_json(premise_to_json(fact)) == fact
         assert premise_to_json(fact)["source"] == "INFERRED"
@@ -170,15 +195,17 @@ def test_sign_facts_record_nonnegative_squares():
 def test_sign_facts_ignore_complex_squares():
     sdfg = complex_squared.to_sdfg(simplify=False)
     assert InferPremises().apply_pass(sdfg, {}) is None
-    assert sdfg.data_assumptions("t") == ()
+    assert sdfg.premises("t") == ()
 
 
 if __name__ == "__main__":
     test_an_always_executed_access_bounds_its_extent()
+    test_an_inferred_extent_bound_names_its_source_until_the_caller_declares_it()
     test_an_access_in_a_branch_bounds_nothing()
     test_an_access_after_a_possible_return_bounds_nothing()
     test_an_access_under_a_map_that_may_not_run_bounds_nothing()
     test_a_fact_hidden_by_a_region_is_inferred_only_after_normalization()
     test_an_unsigned_argument_array_is_nonnegative_and_a_signed_one_is_not()
+    test_a_rerun_decides_by_the_source_of_a_fact_not_by_its_text()
     test_sign_facts_record_nonnegative_squares()
     test_sign_facts_ignore_complex_squares()

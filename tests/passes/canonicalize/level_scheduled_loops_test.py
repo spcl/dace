@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The row loop of a level-scheduled sparse triangular solve is versioned: a doall when the levels hold enough rows
 and the schedule is valid (declared, or checked once at run time), else the sequential loop (sptrsv_level)."""
 
@@ -8,6 +9,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace import PremiseKind as P
 from dace import symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
@@ -19,7 +21,7 @@ from tests.helpers.isolation import exit_code
 N = dace.symbol("N")
 NNZ = dace.symbol("NNZ")
 
-SCHEDULE = ("L_indptr", "L_indices", "perm", "level_ptr")
+SCHEDULE = P.LEVEL_SCHEDULE(levels="level_ptr", indptr="L_indptr", indices="L_indices")
 
 
 def sptrsv_level(
@@ -81,8 +83,8 @@ def reference(args: dict[str, np.ndarray]) -> np.ndarray:
     return np.linalg.solve(dense, args["b"])
 
 
-def canonical(facts: dict) -> dace.SDFG:
-    sdfg = dace.program(facts=facts)(sptrsv_level).to_sdfg(simplify=False)
+def canonical(premises: dict) -> dace.SDFG:
+    sdfg = dace.program(premises=premises)(sptrsv_level).to_sdfg(simplify=False)
     canonicalize(sdfg, target="cpu")
     return sdfg
 
@@ -121,19 +123,17 @@ def solve(sdfg: dace.SDFG, args: dict[str, np.ndarray]) -> np.ndarray:
 
 # Reproducer: level-schedule premise kind (scifix-levels)
 def test_a_declared_level_schedule_is_two_facts_on_the_order_and_the_pattern():
-    sdfg = dace.program(facts={"level_schedule": [SCHEDULE]})(sptrsv_level).to_sdfg(simplify=False)
-    kind = symbolic.PremiseKind.LEVEL_SCHEDULE
-    assert [f.segments for f in sdfg.data_assumptions("perm") if f.kind is kind] == ["level_ptr"]
-    assert [f.segments for f in sdfg.data_assumptions("L_indices") if f.kind is kind] == ["L_indptr"]
+    sdfg = dace.program(premises={"perm": [SCHEDULE]})(sptrsv_level).to_sdfg(simplify=False)
+    kind = symbolic.FactKind.LEVEL_SCHEDULE
+    assert [f.segments for f in sdfg.premises("perm") if f.kind is kind] == ["level_ptr"]
+    assert [f.segments for f in sdfg.premises("L_indices") if f.kind is kind] == ["L_indptr"]
     with pytest.raises(KeyError):
-        dace.program(facts={"level_schedule": [("L_indptr", "L_indices", "order", "level_ptr")]})(sptrsv_level).to_sdfg(
-            simplify=False
-        )
+        dace.program(premises={"order": [SCHEDULE]})(sptrsv_level).to_sdfg(simplify=False)
 
 
 # Reproducer: level-schedule premise kind (scifix-levels)
 def test_a_declared_level_schedule_versions_the_row_loop_on_the_cutoff_alone():
-    sdfg = canonical({"level_schedule": [SCHEDULE]})
+    sdfg = canonical({"perm": [SCHEDULE]})
     assert len(level_maps(sdfg)) == 1 and "declared" in level_maps(sdfg)[0].specialization_hint
     assert checks(sdfg) == {"lvl_zero", "lvl_occupied"}
     for args in (inputs(), inputs(1200, width=600)):
@@ -202,7 +202,7 @@ def test_a_row_in_two_levels_sends_the_run_to_the_sequential_arm():
 
 # Reproducer: CPU cut-off (sptrsv_level at S: 85 rows a level, doall 0.13x on GH200, job 5556953)
 def test_the_doall_runs_only_when_the_levels_average_the_cutoff_rows():
-    sdfg = canonical({"level_schedule": [SCHEDULE]})
+    sdfg = canonical({"perm": [SCHEDULE]})
     [version] = versions(sdfg)
     condition = version.branches[0][0].as_string
     assert f"{ROWS_PER_LEVEL} * __lvl_nonempty" in condition
@@ -232,7 +232,7 @@ def test_the_validity_check_runs_only_when_the_cutoff_admits_the_doall():
 
 # Reproducer: an empty level cost its doall barrier (sptrsv_level CPU 1.5 ms -> 456 ms, GH200 job 5556811)
 def test_the_row_doall_runs_only_for_a_nonempty_level():
-    sdfg = canonical({"level_schedule": [SCHEDULE]})
+    sdfg = canonical({"perm": [SCHEDULE]})
     branches = [
         block
         for block in sdfg.all_control_flow_blocks()

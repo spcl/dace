@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 import os
 import uuid
@@ -4810,7 +4811,7 @@ def test_a_write_in_a_loop_that_always_runs_defines_the_intermediate():
 
 def test_exclusive_fusion_purges_removed_intermediate_data_facts() -> None:
     """Exclusive vertical fusion removing a transient must purge its ``premise_repo`` facts."""
-    from dace.symbolic import Premise, PremiseKind, PremiseSource
+    from dace.symbolic import FactKind, Premise, PremiseSource
 
     @dace.program
     def chain_with_fact(a: dace.float64[16], out: dace.float64[16]):
@@ -4821,7 +4822,7 @@ def test_exclusive_fusion_purges_removed_intermediate_data_facts() -> None:
             out[i] = t[i] + 1.0
 
     sdfg = chain_with_fact.to_sdfg(simplify=True)
-    sdfg.premise_repo.add("t", Premise(PremiseKind.BOUND, sympy.Integer(0), source=PremiseSource.INFERRED))
+    sdfg.premise_repo.add("t", Premise(FactKind.BOUND, sympy.Integer(0), source=PremiseSource.INFERRED))
     sdfg.validate()
     assert sdfg.apply_transformations_repeated(MapFusionVertical) == 1
     assert "t" not in sdfg.arrays

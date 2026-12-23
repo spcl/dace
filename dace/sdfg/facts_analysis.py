@@ -500,7 +500,8 @@ class FactsAnalysis(SymbolResolver):
 
     def scoped_data_facts(self, block: "ControlFlowBlock", name: str) -> list[symbolic.Premise]:
         """The data premises the region scopes enclosing ``block`` record (``CHECKED`` claims a run-time test
-        established for one arm only), innermost first."""
+        established for one arm only), innermost first, without those a store in the scope may have ended before
+        ``block``."""
         sdfg = block.sdfg
         repo = sdfg.premise_repo
         if not repo.scopes:
@@ -510,7 +511,7 @@ class FactsAnalysis(SymbolResolver):
         while current is not None:
             if isinstance(current, ControlFlowRegion):
                 for fact in repo.get(name, at=current):
-                    if fact not in found:
+                    if fact not in found and self.holds_since(current, block, name, fact):
                         found.append(fact)
             parent = current.parent_graph
             if parent is None or parent is sdfg:
@@ -520,8 +521,8 @@ class FactsAnalysis(SymbolResolver):
 
     @staticmethod
     def keep_stronger(found: list[symbolic.Premise], fact: symbolic.Premise) -> None:
-        """Adds ``fact`` to ``found``, keeping the stronger source when the same claim is already there (DECLARED over
-        INFERRED over CHECKED, by ``PremiseSource`` order)."""
+        """Adds ``fact`` to ``found``, keeping the stronger source when the same claim is already there (by ``PremiseSource``
+        order)."""
         for index, known in enumerate(found):
             if known == fact:
                 if fact.source.value < known.source.value:
@@ -530,22 +531,18 @@ class FactsAnalysis(SymbolResolver):
         found.append(fact)
 
     def derive_data_facts(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.Premise, ...]:
-        """:meth:`data_facts_at`, uncached. A premise the program itself establishes (``INFERRED``) holds at every
+        """:meth:`data_facts_at`, uncached. A premise the program itself establishes holds at every
         point its proof covers, so a write does not kill it; a declared one holds on entry only. A per-entry premise
         (a sign or bound) translates through any nested SDFG read of its container; any other premise only through a
         whole one."""
         from dace.transformation.passes.analysis.infer_premises import is_sign_premise
 
         sdfg = block.sdfg
-        inferred = tuple(
-            fact
-            for fact in sdfg.data_assumptions(name)
-            if fact.source is symbolic.PremiseSource.INFERRED and is_sign_premise(fact)
-        )
-        if not self.reaches_entry_unwritten(block, name):
+        inferred = tuple(fact for fact in sdfg.premises(name) if fact.source.by_program and is_sign_premise(fact))
+        if not self.unwritten_since(sdfg, block, name):
             found = list(inferred)
         else:
-            found = list(sdfg.data_assumptions(name))
+            found = [fact for fact in sdfg.premises(name) if self.holds_since(sdfg, block, name, fact)]
         for fact in self.scoped_data_facts(block, name):
             self.keep_stronger(found, fact)
         node, state = sdfg.parent_nsdfg_node, sdfg.parent
@@ -573,9 +570,9 @@ class FactsAnalysis(SymbolResolver):
             if not fact.names() <= inverse.keys() or fact.partners is not None:
                 continue
             if elementwise:
-                if fact.kind is not symbolic.PremiseKind.BOUND or fact.segments is not None:
+                if fact.kind is not symbolic.FactKind.BOUND or fact.segments is not None:
                     continue
-                if written and fact.source is not symbolic.PremiseSource.INFERRED:
+                if written and not fact.source.by_program:
                     continue
             segments = None
             if fact.segments is not None:
@@ -599,11 +596,17 @@ class FactsAnalysis(SymbolResolver):
             found = self._written[block] = written_containers(block)
         return found
 
-    def reaches_entry_unwritten(self, block: ControlFlowBlock, name: str) -> bool:
-        """Whether every path from the SDFG's entry to ``block`` runs the same blocks, none of which writes ``name``:
-        the walk back from ``block`` reaches the entry through single predecessors, out of branches and plain regions,
-        and never through the body of a loop. A container no block of the SDFG writes is unwritten on every path."""
-        if name not in self.written_in(block.sdfg):
+    def holds_since(self, scope: ControlFlowRegion, block: ControlFlowBlock, name: str, fact: symbolic.Premise) -> bool:
+        """Whether ``fact`` of ``name``, true where ``scope`` starts, still is on entry to ``block`` in it: neither
+        ``name`` nor another container the fact speaks of was written."""
+        return all(self.unwritten_since(scope, block, container) for container in (name, *fact.containers()))
+
+    def unwritten_since(self, scope: ControlFlowRegion, block: ControlFlowBlock, name: str) -> bool:
+        """Whether every path from the start of ``scope`` to ``block`` runs the same blocks, none of which writes
+        ``name``: the walk back from ``block`` reaches the start through single predecessors, out of branches and plain
+        regions, and never through the body of a loop. A container no block of ``scope`` writes is unwritten on every
+        path."""
+        if block is scope or name not in self.written_in(scope):
             return True
         current = block
         while True:
@@ -616,10 +619,10 @@ class FactsAnalysis(SymbolResolver):
                 if name in self.written_in(current):
                     return False
                 continue
-            if region is block.sdfg:
-                return True
             if isinstance(region, LoopRegion):
                 return False
+            if region is scope:
+                return True
             owner = region.parent_graph
             current = owner if isinstance(owner, ConditionalBlock) else region
 

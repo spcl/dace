@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`~dace.transformation.passes.parallelization_prep.ShortLoopUnroll`.
 SDFGs are produced through the DaCe Python frontend."""
 
@@ -198,7 +199,7 @@ def species_inputs(n: int) -> dict:
 def offloaded_species_sdfg() -> dace.SDFG:
     sdfg = species_sum.to_sdfg(simplify=True)
     sdfg.name = "species_sum_gpu"
-    canonicalize(sdfg, target="gpu", validate=True, nonnegative_symbols=[])
+    canonicalize(sdfg, target="gpu", validate=True)
     offload_to_gpu(sdfg)
     finalize_for_target(sdfg, target="gpu")
     return sdfg

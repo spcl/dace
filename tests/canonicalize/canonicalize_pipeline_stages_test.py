@@ -102,7 +102,8 @@ def cond_else(a: dace.float64[N], b: dace.float64[N], act: dace.int32[1]):
 
 @dace.program
 def scatter(a: dace.float64[N], idx: dace.int32[N], b: dace.float64[N], cc: dace.float64[N], e: dace.float64[N]):
-    for i in dace.map[0:N]:
+    # A loop: a ``dace.map`` here would declare ``idx`` injective, and need no guard
+    for i in range(N):
         b[idx[i]] = a[i] * 2.0
         e[idx[i]] = cc[i] + 1.0
 

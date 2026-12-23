@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A GPU kernel whose accumulations its threads can own runs the owner axis as its threads and the reduced axis as a
 loop in each, with no atomic (QE ``addusxx_g``'s ``rhoc[nl[ig]] += aux2(na, ig)``, ``nl`` declared ``INJECTIVE``);
 an index that may repeat keeps the device atomic."""
@@ -12,7 +13,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace import symbolic
+from dace import PremiseKind as P
 from tests.codegen.cpf.conftest import render_gpu, require_gpu_backend
 
 N = dace.symbol("N", dtype=dace.int64, positive=True)
@@ -27,8 +28,8 @@ def scatter_sum(out: dace.float64[N], a: dace.float64[M, K], perm: dace.int64[K]
 
 
 def program(injective: bool):
-    facts = {"perm": [symbolic.Premise(symbolic.PremiseKind.DISTINCT)]} if injective else {}
-    return dace.program(facts=facts)(scatter_sum)
+    premises = {"perm": [P.INJECTIVE]} if injective else {}
+    return dace.program(premises=premises)(scatter_sum)
 
 
 def kernels(device_code: str) -> list[str]:

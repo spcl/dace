@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import SDFGState, subsets, symbolic, symbolic_facts
@@ -384,7 +385,7 @@ def map_tile_widths(
     count = tiled_param_count(state, map_entry, len(widths))
     if count == 0:
         return ()
-    extents = [symbolic.simplify(ub - lb + 1) for lb, ub, step in map_entry.map.range[-count:]]
+    extents = [symbolic.simplify(as_expr(ub) - as_expr(lb) + 1) for lb, ub, step in map_entry.map.range[-count:]]
     constant = all(sympy.sympify(as_expr(extent)).is_number for extent in extents)
     facts = symbolic.Facts.none() if constant else SymbolResolver().facts_at(state, map_entry)
     return tuple(extent_tile_width(extent, w, facts) for extent, w in zip(extents, widths[-count:], strict=True))
@@ -530,6 +531,19 @@ def map_body_copies_a_slice(state: SDFGState, map_entry: dace.nodes.MapEntry) ->
             if all(copies_a_slice_per_lane(side, lanes) for side in sides):
                 return True
     return False
+
+
+def map_body_copies_within_one_array(state: SDFGState, map_entry: dace.nodes.MapEntry) -> bool:
+    """True if the map body is unconnected access nodes whose every edge names the node's own array: copies inside one
+    array (conv_2d's border rows, ``p[0, i] = p[1, i]``). Nesting such a body, which every tile pass needs, leaves an
+    isolated access node. A body the map entry feeds from another container is a copy into the array, and tiles."""
+    body = OrderedSet(map_scope.map_body_nodes(state, map_entry))
+    return (
+        bool(body)
+        and all(isinstance(node, dace.nodes.AccessNode) for node in body)
+        and not any(edge.dst in body for node in body for edge in state.out_edges(node))
+        and all(edge.data.is_empty() or edge.data.data == node.data for node in body for edge in state.all_edges(node))
+    )
 
 
 def map_body_has_library_node(state: SDFGState, map_entry: dace.nodes.MapEntry) -> bool:
@@ -750,7 +764,7 @@ def is_vectorizable_map(
         return False
     if map_body_has_foreign_language_tasklet(state, map_entry):
         return False
-    if map_body_copies_a_slice(state, map_entry):
+    if map_body_copies_a_slice(state, map_entry) or map_body_copies_within_one_array(state, map_entry):
         return False
     if map_body_has_lane_varying_loop(state, map_entry):
         return False

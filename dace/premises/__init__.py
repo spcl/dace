@@ -1,37 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Premises: input contracts of a program (:mod:`dace.premises.spec`), and the kinds DaCe defines
-(:mod:`dace.premises.builtin`)."""
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Premises: the input contracts of a program (:mod:`dace.premises.kinds`)."""
 
-from dace.premises.builtin import Builtin
-from dace.premises.spec import (
-    LeanRef,
-    PremiseSpec,
-    PremiseUse,
-    PremiseViolation,
-    PremisesSpec,
-    Subject,
-    assume,
-    check,
-    lookup,
-    parse,
-    register,
-    registered,
-    use,
-)
+from dace.premises.kinds import KindSpec, PremiseKind, PremisesSpec, PremiseUse, PremiseViolation, as_use, check, stated
 
-__all__ = [
-    "Builtin",
-    "LeanRef",
-    "PremiseSpec",
-    "PremiseUse",
-    "PremiseViolation",
-    "PremisesSpec",
-    "Subject",
-    "assume",
-    "check",
-    "lookup",
-    "parse",
-    "register",
-    "registered",
-    "use",
-]
+__all__ = ["KindSpec", "PremiseKind", "PremiseUse", "PremiseViolation", "PremisesSpec", "as_use", "check", "stated"]

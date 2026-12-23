@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A guarded scatter through an index array declared ``INJECTIVE`` is owned by the scatter's axis: the guard moves
 into that loop, the axis becomes the parallel one, and the other axes sum in each of its iterations without atomics
 or a private copy of the target (QE ``addusxx_g``'s ``rhoc[nl[ig]] += ...`` under ``if tvanp[nt]`` and
@@ -10,7 +11,7 @@ import re
 import numpy as np
 
 import dace
-from dace import symbolic
+from dace import PremiseKind as P
 from dace.codegen.cpf import render
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
@@ -42,8 +43,8 @@ def guarded_scatter(
 
 
 def program(injective: bool):
-    facts = {"perm": [symbolic.Premise(symbolic.PremiseKind.DISTINCT)]} if injective else {}
-    return dace.program(facts=facts)(guarded_scatter)
+    premises = {"perm": [P.INJECTIVE]} if injective else {}
+    return dace.program(premises=premises)(guarded_scatter)
 
 
 def render_cpu(injective: bool, name: str):

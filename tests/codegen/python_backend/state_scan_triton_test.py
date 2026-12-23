@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A Triton kernel keeps a loop-carried symbol at its declared type: the GPU StateScan expansion seeds its int64
 state from the int32 program id and a by-value scalar, and the step reassigns it from an int64 load."""
 
@@ -9,6 +10,7 @@ import dace
 from dace.libraries.standard.nodes.state_scan import StateScan
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import offload_to_gpu
+from tests.helpers.premises import nonnegative
 
 pytestmark = [
     pytest.mark.gpu,
@@ -37,7 +39,7 @@ def test_a_state_scan_kernel_carries_its_state_at_the_declared_type():
     import cupy
 
     sdfg = automaton_matches.to_sdfg(simplify=True)
-    canonicalize(sdfg, target="gpu", nonnegative_symbols=["N", "NS"])
+    canonicalize(nonnegative(sdfg, ["N", "NS"]), target="gpu")
     offload_to_gpu(sdfg, tile_programs=True)
     scans = [(node, parent) for node, parent in sdfg.all_nodes_recursive() if isinstance(node, StateScan)]
     assert len(scans) == 1, "the fixture is meant to lift its loop to one StateScan"
@@ -73,7 +75,7 @@ def test_the_python_backend_expands_a_host_state_scan_over_gpu_arrays_on_the_dev
     import cupy
 
     sdfg = automaton_matches.to_sdfg(simplify=True)
-    canonicalize(sdfg, target="gpu", nonnegative_symbols=["N", "NS"])
+    canonicalize(nonnegative(sdfg, ["N", "NS"]), target="gpu")
     offload_to_gpu(sdfg, tile_programs=True)
     assert sum(isinstance(node, StateScan) for node, parent in sdfg.all_nodes_recursive()) == 1
 

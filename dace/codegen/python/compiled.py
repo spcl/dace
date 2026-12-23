@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Load and call the module the Python backend writes."""
 
 import pathlib
@@ -9,6 +10,7 @@ import numpy as np
 
 from dace import SDFG, data, symbolic
 from dace.codegen.python import CUPY_STORAGES, arguments
+from dace.sdfg.symbol_repo import broken_assumption, program_assumptions, relation_holds
 
 __all__ = ["PythonCompiledSDFG", "array_types", "cupy_module", "float_pairs"]
 
@@ -44,11 +46,13 @@ class PythonCompiledSDFG:
     and returned: one array alone, several as a tuple; a scalar is a one-element array.
     """
 
-    __slots__ = ("sdfg", "path", "function", "argnames")
+    __slots__ = ("sdfg", "path", "function", "argnames", "assumptions")
 
     def __init__(self, sdfg: SDFG, path: pathlib.Path):
         self.sdfg = sdfg
         self.path = pathlib.Path(path)
+        #: What is assumed of the symbols, checked against their values on every call
+        self.assumptions = program_assumptions(sdfg)
         module = types.ModuleType(f"dace_python_{sdfg.name}")
         module.__file__ = str(self.path)
         # From the text, not ``__pycache__``: bytecode is keyed by mtime and size, so a same-size rewrite within one
@@ -82,6 +86,9 @@ class PythonCompiledSDFG:
         missing = [name for name in arglist if name not in kwargs]
         if missing:
             raise TypeError(f"{self.sdfg.name}: missing arguments {missing}")
+        for relation in self.assumptions:
+            if not relation_holds(relation, kwargs):
+                raise broken_assumption(self.sdfg.name, relation, kwargs)
         self.function(**{name: float_pairs(kwargs[name], desc) for name, desc in arglist.items()})
         values = [kwargs[name] for name in returns]
         if not values:

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Constant lookup tables: fold each table filled once with literals into an SDFG constant, then read every constant
 table as the values it holds.
 
@@ -30,8 +31,10 @@ import numpy as np
 from ordered_set import OrderedSet
 
 from dace import data, dtypes, properties, symbolic
+from dace.memlet import Memlet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_unroll import MapUnroll
@@ -196,9 +199,65 @@ class NameValues(ast.NodeTransformer):
         return node
 
 
+CONSTANT_EXPRESSION = (
+    ast.Constant,
+    ast.Compare,
+    ast.BoolOp,
+    ast.UnaryOp,
+    ast.BinOp,
+    ast.cmpop,
+    ast.boolop,
+    ast.unaryop,
+    ast.operator,
+)
+
+
+class DecidedConditions(ast.NodeTransformer):
+    """Write what literals alone decide: a comparison of literals, an ``and`` with a false term, an ``or`` with a true
+    one. A term that decides nothing goes when the others are truth values already."""
+
+    def visit_Compare(self, node: ast.Compare) -> ast.AST:
+        self.generic_visit(node)
+        if not all(isinstance(n, CONSTANT_EXPRESSION) for n in ast.walk(node)):
+            return node
+        try:
+            return ast.Constant(
+                bool(eval(compile(ast.fix_missing_locations(ast.Expression(node)), "<constant>", "eval")))
+            )
+        except (ArithmeticError, TypeError):
+            return node
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> ast.AST:
+        self.generic_visit(node)
+        decisive = isinstance(node.op, ast.Or)
+        literals = [term for term in node.values if isinstance(term, ast.Constant)]
+        if any(bool(term.value) is decisive for term in literals):
+            return ast.Constant(decisive)
+        rest = [term for term in node.values if not isinstance(term, ast.Constant)]
+        if not literals or not all(
+            isinstance(term, (ast.Compare, ast.BoolOp))
+            or (isinstance(term, ast.UnaryOp) and isinstance(term.op, ast.Not))
+            for term in rest
+        ):
+            return node
+        if not rest:
+            return ast.Constant(not decisive)
+        return rest[0] if len(rest) == 1 else ast.BoolOp(node.op, rest)
+
+
+def disconnect(state: SDFGState, edge: MultiConnectorEdge) -> None:
+    """Remove the input ``edge`` of a tasklet with its path; a tasklet left without inputs stays in its scope."""
+    tasklet, entry = edge.dst, state.entry_node(edge.dst)
+    sdutil.remove_edge_and_dangling_path(state, edge)
+    tasklet.remove_in_connector(edge.dst_conn)
+    if entry is not None and state.in_degree(tasklet) == 0:
+        state.add_nedge(entry, tasklet, Memlet())
+
+
 def read_constant_table_memlets(sdfg: SDFG) -> int:
     """Write each one-element read of a 1-D integer constant into a Python tasklet as its value (:func:`table_read`):
-    cp2k's ``__in2 = tmp1[j]`` over ``tmp1 = np.arange(3)`` becomes ``j``, and a literal index its element.
+    cp2k's ``__in2 = tmp1[j]`` over ``tmp1 = np.arange(3)`` becomes ``j``, and a literal index its element. A condition
+    the value decides folds (CloudSC's ``not llfall[4] and iphase[4] > 0`` is false), and what it no longer reads goes.
     :return: the number of reads rewritten."""
     rewritten = 0
     for nsdfg in sdfg.all_sdfgs_recursive():
@@ -208,7 +267,9 @@ def read_constant_table_memlets(sdfg: SDFG) -> int:
         for state in nsdfg.states():
             for edge in list(state.edges()):
                 tasklet = edge.dst
-                if edge.data.data not in tables or not isinstance(tasklet, nodes.Tasklet) or edge.dst_conn is None:
+                if edge.data.data not in tables or not isinstance(tasklet, nodes.Tasklet):
+                    continue
+                if edge.dst_conn not in tasklet.in_connectors:  # an ordering edge, or an input folded away above
                     continue
                 if tasklet.language != dtypes.Language.Python or edge.data.subset.num_elements() != 1:
                     continue
@@ -216,24 +277,51 @@ def read_constant_table_memlets(sdfg: SDFG) -> int:
                 value = table_read(nsdfg, edge.data.data, index)
                 if value is None:
                     continue
-                code = ast.parse(tasklet.code.as_string)
-                tasklet.code.as_string = ast.unparse(NameValues({edge.dst_conn: value}).visit(code))
-                connector = edge.dst_conn
-                sdutil.remove_edge_and_dangling_path(state, edge)
-                tasklet.remove_in_connector(connector)
+                code = NameValues({edge.dst_conn: value}).visit(ast.parse(tasklet.code.as_string))
+                code = DecidedConditions().visit(code)
+                tasklet.code.as_string = ast.unparse(code)
+                read = {n.id for n in ast.walk(code) if isinstance(n, ast.Name)}
+                # The value replaces its own read; a condition it decides leaves the other operands unread
+                for feed in list(state.in_edges(tasklet)):
+                    if feed.dst_conn is not None and feed.dst_conn not in read:
+                        disconnect(state, feed)
                 rewritten += 1
     return rewritten
 
 
+def constant_assignment(code: str, dtype: dtypes.typeclass) -> Any | None:
+    """The value a scalar of ``dtype`` holds after a tasklet ``__out = <expression of literals>`` (``__out = (0 == 2)``),
+    ``None`` for any other code and for an expression without a value (``1 // 0``)."""
+    try:
+        (statement,) = ast.parse(code.strip()).body
+    except (SyntaxError, ValueError):
+        return None
+    if not isinstance(statement, ast.Assign) or not all(
+        isinstance(n, CONSTANT_EXPRESSION) for n in ast.walk(statement.value)
+    ):
+        return None
+    try:
+        return dtype.type(eval(compile(ast.Expression(statement.value), "<constant>", "eval"))).item()
+    except (ArithmeticError, TypeError, ValueError):
+        return None
+
+
 def copied_table_element(state: SDFGState, name: str, tables: OrderedSet[str]) -> tuple[bool, Any | None]:
-    """Whether ``state`` writes the scalar ``name``, and the element it copies there when that one write is a copy of a
-    1-D integer constant at a literal index (``iphase[4] -> iphase_index_3``)."""
+    """Whether ``state`` writes the scalar ``name``, and the value it holds there when that one write is a copy of a
+    1-D integer constant at a literal index (``iphase[4] -> iphase_index_3``) or an input-less tasklet of literals
+    (``__out = (0 == 2)``, a comparison of a table element the reads above folded)."""
     writes = [edge for node in state.data_nodes() if node.data == name for edge in state.in_edges(node)]
     if not writes:
         return False, None
     edge = writes[0]
     if len(writes) != 1:
         return True, None
+    if (
+        isinstance(edge.src, nodes.Tasklet)
+        and not state.in_degree(edge.src)
+        and edge.src.language == dtypes.Language.Python
+    ):
+        return True, constant_assignment(edge.src.code.as_string, state.sdfg.arrays[name].dtype)
     # The canonical form spells a one-element copy as a ``__out = __in`` tasklet
     if isinstance(edge.src, nodes.Tasklet) and edge.src.code.as_string.strip() == "__out = __in":
         feeds = state.in_edges(edge.src)
@@ -250,23 +338,28 @@ def copied_table_element(state: SDFGState, name: str, tables: OrderedSet[str]) -
 
 
 def guard_table_element(region: Any, block: ConditionalBlock, name: str, tables: OrderedSet[str]) -> Any | None:
-    """The table element the scalar ``name`` holds when ``block`` runs: the states on the one path into it, the
-    nearest writer first, must end in a copy of a constant at a literal index."""
+    """The table element the scalar or symbol ``name`` holds when ``block`` runs: on the one path into it, the nearest
+    writer must be a copy of a constant at a literal index, or an interstate edge assigning literals."""
     seen: OrderedSet[Any] = OrderedSet()
-    before = region.predecessors(block)
-    while len(before) == 1 and isinstance(before[0], SDFGState) and before[0] not in seen:
-        state = before[0]
+    before = region.in_edges(block)
+    while len(before) == 1:
+        state, assignments = before[0].src, before[0].data.assignments
+        if name in assignments:
+            dtype = region.sdfg.symbols.get(name)
+            return None if dtype is None else constant_assignment(f"{name} = {assignments[name]}", dtype)
+        if not isinstance(state, SDFGState) or state in seen:
+            return None
         seen.add(state)
         writes, value = copied_table_element(state, name, tables)
         if writes:
             return value
-        before = region.predecessors(state)
+        before = region.in_edges(state)
     return None
 
 
 def read_constant_table_guards(sdfg: SDFG) -> int:
-    """Write each branch condition reading a scalar that the states on the one path into the branch copied from a 1-D
-    integer constant at a literal index as that element. An unrolled species loop indexes with ``imelt[4]``, which folds to
+    """Write each branch condition reading a scalar or symbol that the one path into the branch set from a 1-D integer
+    constant at a literal index as that element. An unrolled species loop indexes with ``imelt[4]``, which folds to
     ``-99``, under ``if iphase[4] == 2``, read through a copy: with the guard read too (``0 == 2``) the dead copy falls
     away instead of indexing out of bounds.
     :return: the number of conditions rewritten."""
@@ -282,9 +375,7 @@ def read_constant_table_guards(sdfg: SDFG) -> int:
                 if condition is None:
                     continue
                 code = ast.parse(condition.as_string, mode="eval")
-                names = dict.fromkeys(
-                    n.id for n in ast.walk(code) if isinstance(n, ast.Name) and n.id in region.sdfg.arrays
-                )
+                names = dict.fromkeys(n.id for n in ast.walk(code) if isinstance(n, ast.Name))
                 values = {name: guard_table_element(region, block, name, tables) for name in names}
                 values = {name: ast.Constant(value) for name, value in values.items() if value is not None}
                 if not values:

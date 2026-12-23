@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A triangular / trapezoidal nest must still be reordered for locality.
 
 Two gates kept every LLR nest in whatever order it was written. ``MapInterchange`` refused any nest
@@ -6,6 +7,9 @@ whose inner range mentions the outer parameter -- which is every triangular and 
 and ``MinimizeAccessStrides`` refused any nest whose strides are not concrete numbers, which on
 symbolic shapes is all of them. TSVC ``s1232`` therefore kept a stride-``LEN_2D`` innermost loop.
 """
+
+import os
+import tempfile
 
 import numpy as np
 import pytest
@@ -15,7 +19,6 @@ from dace.sdfg import nodes
 from dace.transformation.dataflow.map_interchange import MapInterchange
 from dace.transformation.passes.canonicalize import pipeline as canon
 from dace.transformation.passes.minimize_access_strides import UndecidableStride, stride_difference_sign
-from dace.transformation.tracked_assumptions import tracked_assumptions
 
 N = dace.symbol("N", dtype=dace.int64)
 V = dace.symbol("V", dtype=dace.int64)
@@ -101,6 +104,31 @@ def test_a_plain_swap_still_refuses_a_trapezoid():
     )
 
 
+# Reproducer: the requirement ``V >= 1`` of the new bounds was an attribute of the SDFG object, gone after a save
+def test_the_slope_a_saved_interchange_requires_is_checked_on_every_call():
+    @dace.program
+    def trapez_saved_slope(aa: dace.float64[N, N], bb: dace.float64[N, N]):
+        for j in dace.map[0:N]:
+            for i in dace.map[V * j : N]:
+                aa[i, j] = bb[i, j] + 1.0
+
+    sdfg = trapez_saved_slope.to_sdfg(simplify=True)
+    outer, inner = nest(sdfg)
+    MapInterchange.apply_to(sdfg, options={"transform_bounds": True}, outer_map_entry=outer, inner_map_entry=inner)
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "interchanged.sdfg")
+        sdfg.save(path)
+        loaded = dace.SDFG.from_file(path)
+    loaded.validate()
+    n = 9
+    bb, aa = np.random.default_rng(0).random((n, n)), np.zeros((n, n))
+    compiled = loaded.compile()
+    compiled(aa=aa, bb=bb, N=n, V=1)
+    assert np.array_equal(aa, np.tril(bb + 1.0))
+    with pytest.raises(ValueError, match="1 <= V .*does not hold for V=0"):
+        compiled(aa=aa, bb=bb, N=n, V=0)
+
+
 def test_a_slope_positive_by_the_sdfg_facts_records_no_runtime_assumption():
     @dace.program
     def trapez_positive_slope_by_facts(aa: dace.float64[N, N], bb: dace.float64[N, N]):
@@ -112,7 +140,7 @@ def test_a_slope_positive_by_the_sdfg_facts_records_no_runtime_assumption():
     outer, inner = nest(sdfg)
     options = {"transform_bounds": True}
     MapInterchange.apply_to(sdfg, options=options, outer_map_entry=outer, inner_map_entry=inner)
-    assert tracked_assumptions(sdfg) == []
+    assert not sdfg.symbol_repo.runtime_assumptions
 
 
 def test_a_slope_negative_by_the_sdfg_facts_is_refused():
@@ -152,6 +180,7 @@ if __name__ == "__main__":
     test_the_contiguous_parameter_ends_up_innermost()
     test_the_iteration_set_is_preserved(33, 4)
     test_a_plain_swap_still_refuses_a_trapezoid()
+    test_the_slope_a_saved_interchange_requires_is_checked_on_every_call()
     test_a_slope_positive_by_the_sdfg_facts_records_no_runtime_assumption()
     test_a_slope_negative_by_the_sdfg_facts_is_refused()
     test_stride_comparison_uses_the_shape_contract()

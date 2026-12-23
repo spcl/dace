@@ -7,15 +7,16 @@ through a whole copy of the row; undeclared, ``ScatterToGuardedMaps`` checks eve
 import numpy as np
 
 import dace
+from dace import PremiseKind as P
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.symbolic import DistinctGroup, Premise, PremiseKind
+from dace.symbolic import DistinctGroup, FactKind, Premise
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 R = dace.symbol("R")
 C = dace.symbol("C")
 N = dace.symbol("N")
-ROW = Premise(PremiseKind.DISTINCT, group=DistinctGroup.ROW)
+ROW = Premise(FactKind.DISTINCT, group=DistinctGroup.ROW)
 
 
 def loop_variables(sdfg: dace.SDFG) -> set[str]:
@@ -47,22 +48,22 @@ def table(repeat_in_row: bool) -> np.ndarray:
     return rows
 
 
-def parallelized(function, facts: dict) -> dace.SDFG:
-    sdfg = dace.program(facts=facts)(function).to_sdfg(simplify=True)
+def parallelized(function, premises: dict) -> dace.SDFG:
+    sdfg = dace.program(premises=premises)(function).to_sdfg(simplify=True)
     ParallelizeLoops().apply_pass(sdfg, {})
     return sdfg
 
 
 def test_a_row_injective_fact_holds_of_a_two_dimensional_table_and_serializes():
-    sdfg = dace.program(facts={"idx": ROW})(scatter_rows).to_sdfg(simplify=True)
-    assert sdfg.data_assumptions("idx") == (ROW,)
-    assert dace.SDFG.from_json(sdfg.to_json()).data_assumptions("idx") == (ROW,)
+    sdfg = dace.program(premises={"idx": [P.INJECTIVE_LAST_AXIS]})(scatter_rows).to_sdfg(simplify=True)
+    assert sdfg.premises("idx") == (ROW,)
+    assert dace.SDFG.from_json(sdfg.to_json()).premises("idx") == (ROW,)
 
 
 def test_a_scatter_through_one_row_maps_its_inner_loop_and_keeps_the_outer_one():
     """Rows share values, so the loop over rows stays sequential; within a row the stores are distinct."""
     assert loop_variables(parallelized(scatter_rows, {})) == {"r", "j"}
-    sdfg = parallelized(scatter_rows, {"idx": ROW})
+    sdfg = parallelized(scatter_rows, {"idx": [P.INJECTIVE_LAST_AXIS]})
     assert loop_variables(sdfg) == {"r"}
     idx, x = table(False), np.arange(12, dtype=np.float64).reshape(2, 6).copy()
     y = np.zeros(6)
@@ -76,7 +77,7 @@ def test_a_scatter_through_one_row_maps_its_inner_loop_and_keeps_the_outer_one()
 def test_a_scatter_through_a_copied_row_maps_under_the_declared_fact():
     """qe_cegterg's ``gmap = nlk[k, :npw]``: a whole copy of one row is injective."""
     assert loop_variables(parallelized(scatter_one_row, {})) == {"i"}
-    sdfg = parallelized(scatter_one_row, {"idx": ROW})
+    sdfg = parallelized(scatter_one_row, {"idx": [P.INJECTIVE_LAST_AXIS]})
     assert not loop_variables(sdfg)
     nodes = [node for node, parent in sdfg.all_nodes_recursive()]
     notes = [n.specialization_hint or "" for n in nodes if isinstance(n, dace.nodes.MapEntry)]

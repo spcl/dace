@@ -61,9 +61,6 @@ Every argument after the SDFG is keyword-only:
    * - ``wavefront``
      - Skew the loops refused on a dependence that spans two axes into wavefronts (on by default). Off, they stay
        sequential loops, for a caller that applies the skew itself.
-   * - ``nonnegative_symbols``
-     - The symbols the caller knows are never negative. Every proof can use them, and the program checks them at
-       entry. Any other symbol has an unknown sign.
    * - ``stats``
      - Record which stage settled each loop and the time spent in the solvers (see below).
    * - ``validate``, ``validate_all``
@@ -90,15 +87,19 @@ inside the pipeline must preserve them.
    size or its nesting is a decision of the CPU specialization, not of canonicalization.
 3. **Recognized computations are library nodes.** Reductions (argmax and argmin included), scans, tensor
    contractions, transposes, symmetric products, rank-k updates, unpivoted LU factorizations, copies, and zero
-   fills become library nodes. A copy or fill that fusion joined with a computation stays in that map. Their
-   ``implementation`` stays unset: ``finalize_for_target`` picks the fast implementation per target, and code
-   generation expands each node once.
+   fills become library nodes. Their ``implementation`` stays unset: ``finalize_for_target`` picks the fast
+   implementation per target, and code generation expands each node once. Copies and fills are lifted after fusion, so
+   one that fusion joined with a computation stays in that map.
 4. **One reduction shape.** A write-conflict resolution (WCR) appears at a map boundary (a tasklet writes a private
    scalar and the map-exit edge carries the WCR) or at the write of a data-dependent scatter. A WCR that is not a
    reduction is reverted to a plain write.
 5. **Guarded parallelism is explicit.** A loop that is parallel only under a runtime fact (no index conflicts in a
    scatter, a bound on a symbol) becomes a conditional block: the parallel map when the condition holds, the original
-   loop otherwise. Facts the caller declared (``nonnegative_symbols``) are checked once at program entry.
+   loop otherwise. What the caller states as a premise (see below) needs no
+   such version.
+   A ``dace.map`` that stores ``X[idx[i]] = v`` declares that ``idx`` holds no value twice in the map's range. This is
+   trusted: the map stays parallel with no check, and an ``idx`` that breaks it gives undefined results. Write such a
+   store as a ``for`` loop when indices may repeat.
 6. **Few target decisions.** The form contains no OpenMP or kernel-launch choices and no persistent kernels. The
    ``target`` argument changes a few choices between equally parallel forms: whether a carried loop is interchanged
    with an enclosing map, the chunk of a find-first search, and the tile a wavefront skew walks (64 by 64 on both
@@ -107,6 +108,47 @@ inside the pipeline must preserve them.
    tested in every iteration. Hoisting it out of a loop is a step of the target specialization. The guards sink into the maps before fusion, so that they do not block it, and leave
    them afterwards.
 8. **Deterministic.** The same input SDFG and the same DaCe commit produce the same form, node for node.
+
+
+Premises
+--------
+
+A premise is an input contract: something the caller knows of a symbol or an input array and the program does not
+show. Every proof can use it. Premises are stated per name, as members of :class:`dace.PremiseKind`, called with
+arguments where a kind takes any:
+
+.. code-block:: python
+
+    from dace import PremiseKind as P
+
+    @dace.program(premises={
+        'idx': [P.INJECTIVE, P.BOUNDED(low=0, high='N - 1')],
+        'col': [P.SEGMENT_INJECTIVE(segments='row_ptr')],
+        'K':   [P.SMALL, P.LESS_THAN('N')],
+        'N':   [P.POSITIVE, P.DIVISIBLE_BY(64)],
+    })
+    def program(...): ...
+
+A program that exists only as an SDFG states them with :meth:`SDFG.add_premise <dace.sdfg.sdfg.SDFG.add_premise>`,
+one at a time: ``sdfg.add_premise('N', P.NONNEGATIVE)``. Canonicalization assumes nothing it was not told: a symbol
+without a premise has an unknown sign.
+
+The name decides where a premise goes, and whether it is checked:
+
+* **A premise of a symbol is checked on every call.** The call raises a ``ValueError`` that names the premise and the
+  values that break it. The bounds that accesses of the program imply, and what an optimization assumed of a symbol
+  without a proof (a tile size that divides an extent), are checked the same way.
+* **A premise of an array or a scalar argument is trusted.** Nothing checks it, and a wrong one gives wrong results:
+  two iterations of a loop over an array falsely declared ``INJECTIVE`` race. ``dace.premises.check(premises, inputs)``
+  tests the inputs of one call, for use in a test.
+
+A premise of an array speaks of the values the array has when the program is called, and one a check established of
+those it has when the checked branch starts. It ends at the first store into that array, or into another container the
+premise names (the ``row_ptr`` of a ``SEGMENT_INJECTIVE``): no proof after the store uses it.
+
+:class:`~dace.transformation.passes.analysis.infer_premises.InferPremises` adds the facts the program itself implies,
+and a loop versioned on a runtime check assumes what the check found inside its parallel branch only. Each stored fact
+names its source (:class:`~dace.symbolic_facts.PremiseSource`): the caller, a dtype, the program, or a check.
 
 
 Pipeline Stages

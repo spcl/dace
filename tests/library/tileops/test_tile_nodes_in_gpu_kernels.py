@@ -11,8 +11,10 @@ import numpy as np
 import pytest
 
 import dace
-from dace.libraries.tileops import TileIota, TileMMA, TileScan, TileScatter
+from dace.libraries.standard.nodes import CopyLibraryNode
+from dace.libraries.tileops import TileIota, TileMMA, TileScan, TileScatter, TileUnop
 from dace.libraries.tileops.dispatch import ISA, TileGroup, select_tile_implementation
+from dace.libraries.tileops.nodes.masked_copy import MaskedCopyLibraryNode
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.transformation.passes.offloading.taskloop import is_device_wide_libnode, is_kernel_refused_libnode
 
@@ -222,6 +224,62 @@ def test_offloading_keeps_every_tile_node_in_its_kernel():
         assert not is_device_wide_libnode(node, state) and not is_kernel_refused_libnode(node, state)
 
 
+def loaded(load: TileOp, shape: tuple, window: str) -> dace.SDFG:
+    """``O[r, :] = load(A[window])`` for every ``r``, through a register tile of ``W`` lanes."""
+    sdfg = dace.SDFG("loaded_tile")
+    sdfg.add_array("A", shape, dace.float64)
+    sdfg.add_array("O", (L, W), dace.float64)
+    sdfg.add_array("tile", (W,), dace.float64, transient=True, storage=dace.StorageType.Register)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("columns", {"r": "0:L"})
+    tile = state.add_access("tile")
+    store = MaskedCopyLibraryNode("store", widths=(W,), has_mask=False)
+    (source,), (result,) = load.in_connectors, load.out_connectors
+    state.add_nodes_from([load, store])
+    state.add_memlet_path(state.add_read("A"), entry, load, dst_conn=source, memlet=dace.Memlet(f"A[{window}]"))
+    state.add_edge(load, result, tile, None, dace.Memlet(f"tile[0:{W}]"))
+    state.add_edge(tile, None, store, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet(f"tile[0:{W}]"))
+    state.add_memlet_path(
+        store,
+        exit_node,
+        state.add_write("O"),
+        src_conn=CopyLibraryNode.OUTPUT_CONNECTOR_NAME,
+        memlet=dace.Memlet(f"O[r, 0:{W}]"),
+    )
+    for node in (load, store):
+        node.lanes_per_thread = 2
+    return sdfg
+
+
+def transposed() -> dace.SDFG:
+    """``O[r, l] = A[l, r]``: every lane loads from a row of its own."""
+    return loaded(MaskedCopyLibraryNode("load", widths=(W,), has_mask=False), (W, L), f"0:{W}, r")
+
+
+# Reproducer: polybench adi in block tiles; thread t loaded element 2 t of row 0 instead of row 2 t
+def test_a_thread_offsets_its_lanes_by_the_stride_of_the_array():
+    sdfg = gpu_sdfg(transposed(), TileGroup.BLOCK, "tile_of_a_column_code")
+    with experimental_gpu_code():
+        code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
+    assert "__c * (L)" in code, code
+
+
+def test_lanes_over_two_dimensions_have_no_single_stride():
+    negated = loaded(TileUnop("negate", widths=(W,), op="neg"), (L, BM, 2 * BN), f"r, 0:{BM}, 0:{BN}")
+    sdfg = gpu_sdfg(negated, TileGroup.BLOCK, "tile_of_a_block_code")
+    with experimental_gpu_code(), pytest.raises(ValueError, match=r"negate: .*'_a' span 2 dimensions of A_gpu\["):
+        sdfg.generate_code()
+
+
+@pytest.mark.gpu
+def test_a_tile_of_a_column_on_a_gpu():
+    sdfg = gpu_sdfg(transposed(), TileGroup.BLOCK, "tile_of_a_column_gpu")
+    a, o = np.random.default_rng(0).random((W, 5)), np.zeros((5, W))
+    with experimental_gpu_code():
+        sdfg(A=a, O=o, L=5)
+    np.testing.assert_array_equal(o, a.T)
+
+
 # Reproducer: 64-lane tiles launched 128 threads, and the kernels took twice as long
 @pytest.mark.parametrize("program, threads", [(filled, W), (multiplied, BM * BN), (scanned, 128)])
 def test_a_kernel_launches_the_threads_its_widest_tile_node_needs(program, threads: int):
@@ -245,5 +303,8 @@ if __name__ == "__main__":
     all_groups(test_mma_in_a_gpu_kernel)
     all_groups(test_scatter_with_conflicts_in_a_gpu_kernel)
     test_offloading_keeps_every_tile_node_in_its_kernel()
+    test_a_thread_offsets_its_lanes_by_the_stride_of_the_array()
+    test_lanes_over_two_dimensions_have_no_single_stride()
+    test_a_tile_of_a_column_on_a_gpu()
     for kernel_program, launched in ((filled, W), (multiplied, BM * BN), (scanned, 128)):
         test_a_kernel_launches_the_threads_its_widest_tile_node_needs(kernel_program, launched)

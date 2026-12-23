@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """DaCe Python parsing functionality and entry point to Python frontend."""
 
 import ast
@@ -8,7 +9,7 @@ import os
 import sys
 import types as pytypes
 import warnings
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, ForwardRef, Union, get_args, get_origin
 
 import sympy
@@ -18,7 +19,7 @@ from dace.config import Config
 from dace.data import Data, create_datadescriptor
 from dace.frontend.python import cached_program, newast, preprocessing
 from dace.frontend.python import common as pycommon
-from dace.premises import spec as premise_spec
+from dace.premises import PremisesSpec, stated
 from dace.sdfg import SDFG
 from dace.sdfg import utils as sdutils
 
@@ -218,30 +219,6 @@ def infer_symbols_from_datadescriptor(
     }
 
 
-#: ``@dace.program(facts=...)``: a container name to the facts assumed of it, or ``"level_schedule"`` to the
-#: ``(row_ptr, col_idx, order, level_ptr)`` names of one valid level schedule or a list of them.
-FactsSpec = Mapping[str, symbolic.Premise | Sequence[symbolic.Premise] | Sequence[str] | Sequence[Sequence[str]]]
-
-
-def register_data_facts(sdfg: SDFG, facts: FactsSpec) -> None:
-    """Assumes ``facts`` of the containers ``sdfg`` takes (:meth:`SDFG.add_data_assumption`). A CSR pattern is stated
-    with premises instead (``nondecreasing`` row pointers, ``segment_injective`` columns). A ``"level_schedule"`` entry gives each ``(row_ptr, col_idx, order, level_ptr)`` group the two ``LEVEL_SCHEDULE``
-    facts: ``order`` cut at ``level_ptr`` is a valid level schedule of that CSR pattern.
-
-    :raise KeyError: If a fact names a container ``sdfg`` does not have.
-    :raise InconsistentAssumptionsError: If a fact cannot hold for its container.
-    """
-    for name, value in facts.items():
-        if name == "level_schedule" and name not in sdfg.arrays:
-            kind = symbolic.PremiseKind.LEVEL_SCHEDULE
-            for row_ptr, col_idx, order, level_ptr in [value] if isinstance(value[0], str) else value:
-                sdfg.add_data_assumption(order, symbolic.Premise(kind, segments=level_ptr))
-                sdfg.add_data_assumption(col_idx, symbolic.Premise(kind, segments=row_ptr))
-            continue
-        for fact in [value] if isinstance(value, symbolic.Premise) else value:
-            sdfg.add_data_assumption(name, fact)
-
-
 class DaceProgram(pycommon.SDFGConvertible):
     """A data-centric program object, obtained by decorating a function with
     ``@dace.program``."""
@@ -261,13 +238,12 @@ class DaceProgram(pycommon.SDFGConvertible):
         method: bool = False,
         use_explicit_cf: bool = True,
         ignore_type_hints: bool = False,
-        facts: FactsSpec | None = None,
-        premises: premise_spec.PremisesSpec | None = None,
+        premises: PremisesSpec | None = None,
     ):
 
         self.f = f
-        self.facts: FactsSpec = facts or {}
-        self.premises: list[premise_spec.PremiseUse] = premise_spec.parse(premises or {})
+        self.premises: PremisesSpec = premises or {}
+        stated(self.premises)  # Refuses a malformed premise where it is written
         self.dec_args = args
         self.dec_kwargs = kwargs
         self.resolve_functions = constant_functions
@@ -1178,8 +1154,8 @@ class DaceProgram(pycommon.SDFGConvertible):
 
             # Set SDFG argument names, filtering out constants
             sdfg.arg_names = [a for a in self.argnames if a in argtypes]
-            register_data_facts(sdfg, self.facts)
-            premise_spec.assume(self.premises, sdfg)
+            for name, premise in stated(self.premises):
+                sdfg.add_premise(name, premise)
 
             # TODO: Add to parsed SDFG cache
 

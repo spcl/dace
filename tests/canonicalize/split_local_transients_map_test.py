@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for :class:`SplitLocalTransients`: a map-local scratch shared by name across states is split per scope."""
 
 import re
@@ -163,6 +164,62 @@ def test_a_scratch_read_beyond_what_its_scope_writes_is_kept():
     assert SplitLocalTransients().apply_pass(sdfg, {}) is None
 
 
+def nested_scratch_sdfg(name: str, reads_first: bool) -> dace.SDFG:
+    """``if flag: B = 2 * A else: B = 3 * A``, each branch a parallel map whose nested SDFG takes and returns the scratch
+    ``t``. It writes ``t`` and then reads it, or with ``reads_first`` the other way around."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_symbol("flag", dace.int64)
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    init = sdfg.add_state("init", is_start_block=True)
+    for branch, condition, factor in (("yes", "flag != 0", 2.0), ("no", "flag == 0", 3.0)):
+        body = dace.SDFG(f"body_{branch}")
+        body.add_symbol("i", dace.int64)
+        body.add_array("A", [N], dace.float64)
+        body.add_array("B", [N], dace.float64)
+        body.add_scalar("t", dace.float64)
+        inner = body.add_state(is_start_block=True)
+        scale = inner.add_tasklet("scale", {"x"}, {"y"}, f"y = {factor} * x")
+        inner.add_edge(inner.add_read("A"), None, scale, "x", dace.Memlet("A[i]"))
+        written = inner.add_access("t")
+        inner.add_edge(scale, "y", written, None, dace.Memlet("t[0]"))
+        read = inner.add_read("t") if reads_first else written
+        inner.add_nedge(read, inner.add_write("B"), dace.Memlet(data="B", subset="i", other_subset="0"))
+        state = sdfg.add_state(branch)
+        sdfg.add_edge(init, state, dace.InterstateEdge(condition))
+        entry, exit_node = state.add_map(f"map_{branch}", {"i": f"0:{N}"}, schedule=dtypes.ScheduleType.CPU_Multicore)
+        nested = state.add_nested_sdfg(body, {"A", "t"}, {"B", "t"}, {"i": "i"})
+        before, after = state.add_access("t"), state.add_access("t")
+        state.add_nedge(entry, before, dace.Memlet())
+        state.add_edge(before, None, nested, "t", dace.Memlet("t[0]", dynamic=True))
+        state.add_edge(nested, "t", after, None, dace.Memlet("t[0]", dynamic=True))
+        state.add_nedge(after, exit_node, dace.Memlet())
+        state.add_memlet_path(state.add_read("A"), entry, nested, dst_conn="A", memlet=dace.Memlet(f"A[0:{N}]"))
+        state.add_memlet_path(nested, exit_node, state.add_write("B"), src_conn="B", memlet=dace.Memlet(f"B[0:{N}]"))
+    return sdfg
+
+
+# Reproducer: CloudSC ``pcovptot_slice``, one buffer for all threads of two maps, which the vectorizer could not widen
+def test_a_scratch_a_nested_body_writes_before_it_reads_is_split_per_map():
+    """The connector passes the scratch in, but the body never reads the value it had."""
+    sdfg = nested_scratch_sdfg("nested_scratch", reads_first=False)
+    assert SplitLocalTransients().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    outer = {n.data for state in sdfg.states() for n in state.data_nodes() if n.data.startswith("t")}
+    assert len(outer) == 2
+    A = np.random.default_rng(3).random(N)
+    for flag, factor in ((1, 2.0), (0, 3.0)):
+        B = np.zeros(N)
+        sdfg(A=A, B=B, flag=flag)
+        np.testing.assert_array_equal(B, factor * A)
+
+
+def test_a_scratch_a_nested_body_reads_before_it_writes_is_kept():
+    sdfg = nested_scratch_sdfg("nested_scratch_read_first", reads_first=True)
+    assert SplitLocalTransients().apply_pass(sdfg, {}) is None
+
+
 if __name__ == "__main__":
     test_shared_scratch_is_split_per_map_and_allocated_inside_it()
     test_a_scratch_read_before_its_write_in_a_scope_is_kept()
@@ -170,3 +227,5 @@ if __name__ == "__main__":
     test_a_wcr_read_before_a_later_plain_overwrite_keeps_the_shared_scratch()
     test_a_dynamic_write_before_a_read_and_a_later_plain_overwrite_keeps_the_shared_scratch()
     test_a_scratch_read_beyond_what_its_scope_writes_is_kept()
+    test_a_scratch_a_nested_body_writes_before_it_reads_is_split_per_map()
+    test_a_scratch_a_nested_body_reads_before_it_writes_is_kept()

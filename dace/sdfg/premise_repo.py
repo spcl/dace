@@ -14,7 +14,7 @@ from dace import symbolic
 from dace.sdfg.state import ControlFlowRegion
 from dace.sdfg.symbol_repo import ScopeKey, ScopeOwner, as_expr, bound_names, scope_owners
 from dace.sdfg.validation import InvalidSDFGError
-from dace.symbolic_facts import DistinctGroup, Premise, PremiseKind, PremiseSource
+from dace.symbolic_facts import DistinctGroup, FactKind, Premise, PremiseSource
 
 if TYPE_CHECKING:
     from dace.sdfg.sdfg import SDFG
@@ -55,7 +55,7 @@ def premise_from_json(obj: dict[str, Any]) -> Premise:
     partners = tuple(obj["partners"]) if "partners" in obj else None
     grid = tuple(as_expr(symbolic.deserialize_symbolic(e)) for e in obj["grid"]) if "grid" in obj else None
     return Premise(
-        PremiseKind[obj["kind"]],
+        FactKind[obj["kind"]],
         lo,
         hi,
         obj.get("sentinel"),
@@ -94,7 +94,7 @@ def validate_premise(
 ) -> None:
     """Raises ``InvalidSDFGError`` if ``fact`` cannot hold for container ``name`` with descriptor ``desc``.
     ``visible`` are the names a scoped fact may use (a scope's relations' rule); the parameters by default."""
-    if fact.kind is PremiseKind.SYMMETRIC_LAST_TWO_AXES:
+    if fact.kind is FactKind.SYMMETRIC_LAST_TWO_AXES:
         if len(desc.shape) < 2:
             raise InvalidSDFGError(f'{fact.kind.name} of "{name}" needs rank two or more', sdfg, None)
     elif not fact.any_rank() and len(desc.shape) != 1:
@@ -172,7 +172,7 @@ class PremiseRepo:
                 continue  # A transformation removed the owner; serialization drops the scope
             for name, facts in premises.items():
                 desc = sdfg.arrays.get(name)
-                derived = all(fact.source in (PremiseSource.INFERRED, PremiseSource.CHECKED) for fact in facts)
+                derived = all(fact.source is not PremiseSource.DECLARED for fact in facts)
                 if desc is None or (desc.transient and not derived):
                     raise InvalidSDFGError(
                         f'Data facts name "{name}", which is not a container the SDFG takes', sdfg, None
@@ -181,7 +181,7 @@ class PremiseRepo:
                     validate_premise(sdfg, name, desc, fact, visible)
         for name, facts in self.data.items():
             desc = sdfg.arrays.get(name)
-            inferred = all(fact.source is PremiseSource.INFERRED for fact in facts)
+            inferred = all(fact.source.by_program for fact in facts)
             if desc is None or (desc.transient and not inferred):
                 raise InvalidSDFGError(f'Data facts name "{name}", which is not a container the SDFG takes', sdfg, None)
             for fact in facts:

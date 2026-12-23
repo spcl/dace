@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A host map around device-wide dots accumulates each row's result through its exit; on the device that accumulation
 is a kernel, not a host read-modify-write of device memory (bdf_newton_krylov's weighted norm, unspecialized GPU)."""
 
@@ -11,6 +12,7 @@ from dace.libraries.blas import Dot
 from dace.sdfg import nodes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
+from tests.helpers.premises import nonnegative
 
 N = dace.symbol("N", dtype=dace.int64)
 
@@ -93,7 +95,7 @@ def test_an_unspecialized_weighted_norm_computes_what_numpy_computes():
 
     sdfg = weighted_norm.to_sdfg(simplify=True)
     sdfg.set_symbol_assumptions("N", frozenset({symbolic.Predicate.POSITIVE}))
-    canonicalize(sdfg, target="gpu", nonnegative_symbols=["N"])
+    canonicalize(nonnegative(sdfg, ["N"]), target="gpu")
     offload_to_gpu(sdfg, specialize=False)
     finalize_for_target(sdfg, target="gpu", specialize=False)
     rng = np.random.default_rng(0)

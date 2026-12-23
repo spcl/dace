@@ -49,6 +49,7 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.tsvc import tsvc
 from tests.corpus.tsvc.tsvc_numpy import REFERENCES
 from tests.corpus.tsvc_2_5 import tsvc_2_5, tsvc_2_5_numpy
+from tests.helpers.premises import known_nonnegative, nonnegative
 
 _TOL = 1e-9
 
@@ -494,19 +495,12 @@ def test_reduce_inner_carry_refuses():
         assert allclose(ref[n], got[n]), f"reduce_inner_carry/{n}: refusal changed the computed value"
 
 
-def known_nonnegative(sdfg: dace.SDFG) -> set[str]:
-    """What a caller such as the benchmark declares nonnegative: every size symbol and scalar argument."""
-    return set(sdfg.free_symbols) | {
-        n for n, d in sdfg.arrays.items() if isinstance(d, dace.data.Scalar) and not d.transient
-    }
-
-
 def test_s128_derived_iv_chain_parallelizes():
     """s128: derived-IV chain (k := j+1 before j := j+2, between content blocks).
     Must reduce to affine k=2i and fully parallelize, value-preserving."""
     kernel = tsvc_kernel("s128_d_single")
     sdfg = tsvc.to_sdfg(kernel, "iv_s128_d_single", simplify=True)
-    canonicalize(sdfg, validate=True, nonnegative_symbols=known_nonnegative(sdfg))
+    canonicalize(nonnegative(sdfg, known_nonnegative(sdfg)), validate=True)
 
     arrays, call_kwargs = tsvc.make_inputs(kernel)
     ref = {n: a.copy() for n, a in arrays.items()}
@@ -546,7 +540,7 @@ def test_two_level_counter_exit_value_is_exact():
         out[0] = k
 
     sdfg = two_level_counter_exit.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, nonnegative_symbols=known_nonnegative(sdfg))
+    canonicalize(nonnegative(sdfg, known_nonnegative(sdfg)), validate=True)
 
     for n in (3, 5, 8):
         out = np.zeros(1, dtype=np.int64)

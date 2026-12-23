@@ -3,7 +3,7 @@
 """SDFG canonicalization pipeline."""
 
 import contextlib
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from ordered_set import OrderedSet
@@ -62,10 +62,7 @@ from dace.transformation.passes.canonicalize.normalization.normalize_map_body im
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import RevertNonReductionWCR
 from dace.transformation.passes.canonicalize.one_element_copies_to_tasklets import OneElementCopiesToTasklets
-from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import (
-    AssumeSymbolConstraints,
-    declare_nonnegative_symbols,
-)
+from dace.transformation.passes.canonicalize.premises.declare_map_premises import DeclareMapPremises
 from dace.transformation.passes.canonicalize.prune_and_inline_nested_sdfgs import PruneAndInlineNestedSDFGs
 from dace.transformation.passes.canonicalize.reduce_absorbs_init import ReduceAbsorbsInit
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import RedundantOrderingEdgeElimination
@@ -412,16 +409,6 @@ def dead_dataflow_units() -> list[ppl.Pass]:
     ]
 
 
-def parallelize_lift(reduce_updates: bool = True) -> ParallelizeLoops:
-    """The one ParallelizeLoops configuration: LoopToMap on every loop it accepts, sibling chains held for
-    ``WavefrontSkew``; a loop refused on a scratch buffer lifts with the buffer expanded per iteration, and with
-    ``reduce_updates`` one refused only on in-place updates lifts with the updates as WCR at the map boundary."""
-    parallelize = ParallelizeLoops(propagate=False, hold_sibling_chains=True)
-    parallelize.expand_buffers = True
-    parallelize.reduce_updates = reduce_updates
-    return parallelize
-
-
 def statement_round(target: str = "cpu") -> list[ppl.Pass]:
     """One round of statement normalization: IV substitution, split, privatize, invariant motion, WCR normalization,
     dead dataflow."""
@@ -468,6 +455,8 @@ def ingest(target: str) -> Stages:
         # Pure maps from the start so normalization sees maps, not opaque library nodes.
         (INGEST, ExpandIndexRemaps()),
         (INGEST, SimplifyPass(pass_options=CANON_SIMPLIFY_OPTIONS)),
+        # A parallel map promises that its iterations store apart; the loop it lowers to is proven from that promise.
+        (INGEST, DeclareMapPremises()),
         # Constant table before fusion moves its fill into a loop.
         (INGEST, ConstantTables(expand=False)),
         # Scalar constants read as literals for folding and index tests.
@@ -487,7 +476,8 @@ def ingest(target: str) -> Stages:
 def normalize_statements(target: str) -> Stages:
     """Lower maps to loops, reroll/untile, statement fixpoint, perfect nesting, then SimplifyPass."""
     label = NORMALIZE_STATEMENTS
-    s: Stages = []
+    # One container per value before a guard is normalized: a guard nested with a scalar two statements share ties them.
+    s: Stages = [(label, PrivatizeScalarsAndArrays())]
     s += [
         (label, NormalizeGuards(final_distribute=True)),
         (label, ConvertLengthOneArraysToScalars()),
@@ -517,6 +507,8 @@ def normalize_statements(target: str) -> Stages:
     s += [(label, unit) for unit in normalize_symbols()]
     # Scratch arrays overwritten per iteration split per loop.
     s += [(label, SplitLocalTransients())]
+    # Unrolling copied the statements with the scalars they write.
+    s += [(label, PrivatizeScalarsAndArrays())]
     # If/else-if chain storing one element is one statement for the split below.
     s += [(label, NormalizeGuards(rows=(1, 4, 5)))]
     # ``acc = 0; for l: acc += t`` accumulates: single reduction spelling for the lifts.
@@ -572,8 +564,6 @@ def derive_parallelism(target: str, validate: bool = False, wavefront: bool = Tr
     segments: list = []
     # Symbol units tidy what a split, rotation or peel left; on an untouched graph they leave it as it is.
     s += [(label, ModuloBandSplit(DEFAULT_PEEL_LIMIT, segments=segments, validate=validate))]
-    # An update stays in place until the peel split its loop and the segment lift below made it a Reduce.
-    s += [(label, parallelize_lift(reduce_updates=False))]
     s += [(label, LoopPeelingPass(DEFAULT_PEEL_LIMIT, segments=segments, validate=validate))]
     s += [(label, unit) for unit in dead_dataflow_units()]
     s += [(label, PrivatizeScalarsAndArrays())]
@@ -581,40 +571,31 @@ def derive_parallelism(target: str, validate: bool = False, wavefront: bool = Tr
     s += [(label, PropagateSymbols()), *((label, unit) for unit in normalize_symbols())]
     # Split/peel recurrences lift on the split segments only, before levels sequentialize them.
     s += [(LIFT_SEMANTICS, IdiomRecognition(target, only=segments))]
-    # Versioning that yields a map without atomics runs before the reducing lift, which would give the update
-    # atomics: whole segments on a disjointness check, whole columns on a per-column injectivity check, and a strided
-    # update on its stride (``a[i * inc] += b[i]`` is 7 to 10 times slower as an atomic map on one thread).
+    # Lift what the splits and the segment lifts above left, then version the loops refused on another write or read:
+    # whole segments on a disjointness check, columns on an injectivity check, the rest on an algebraic constraint.
+    s += [(label, ParallelizeLoops(propagate=False))]
     s += [(label, VersionUnderDisjointPremises())]
     s += [(label, VersionUnderColumnPremises())]
     s += [(label, VersionUnderConstraintPremises())]
-    # The updates left are WCR maps, which need no conflict check, before the premises below version their loops.
-    s += [(label, parallelize_lift())]
+    # A map whose results nobody reads goes, and a symbol that only bounded it becomes a scalar the proofs read through
+    s += [(label, unit) for unit in (*dead_dataflow_units(), DemoteNonStructuralSymbols())]
     # First lift nests scratch scalars as symbols so dependence tests read table lookups.
     s += [(label, PropagateAndPrune())]
-    # CPU: scatter updates versioned on distinct slots before reductions; GPU: reductions first, guard the rest.
+    # A plain scatter lifts behind a check that its slots are distinct; on GPU after every other lift was tried.
     guarded_scatters: Stages = [
         (label, PropagateSymbols()),
-        (
-            label,
-            ScatterToGuardedMaps(
-                version_updates=target == "cpu",
-            ),
-        ),
+        (label, ScatterToGuardedMaps()),
     ]
     if target == "cpu":
         s += guarded_scatters
     # Accumulators become reduction loops, then derive again.
-    s += [
-        (label, CollapseAccumulatorChains()),
-        (label, parallelize_lift()),
-        (label, PrivatizeScalarsAndArrays()),
-    ]
+    s += [(label, CollapseAccumulatorChains()), (label, ParallelizeLoops(propagate=False))]
     # Inlined bodies expose in-place accumulations.
     s += [*_inline_single_state(label)]
     s += [(label, StructuralCleanup())]
     # A map the program declares reducing keeps its WCR: it moves to the map boundary, as a lift's does.
     s += [(label, NormalizeWCR())]
-    s += [(label, parallelize_lift()), (label, PrivatizeScalarsAndArrays())]
+    s += [(label, ParallelizeLoops(propagate=False)), (label, PrivatizeScalarsAndArrays())]
     if target != "cpu":
         s += guarded_scatters
     # Segment loops lift behind the guard checking their confinement facts.
@@ -627,7 +608,7 @@ def derive_parallelism(target: str, validate: bool = False, wavefront: bool = Tr
     s += [*_inline_single_state(label)]
     s += [(label, EliminateTrivialTasklets())]
     s += [(label, ppl.Pipeline([FuseScopes(perform_map_fusion=False)]))]
-    s += [(label, Parallelize(target=target, hold_sibling_chains=False, wavefront=wavefront))]
+    s += [(label, Parallelize(target=target, wavefront=wavefront))]
     return s
 
 
@@ -734,7 +715,6 @@ def finish() -> Stages:
         # Fusion writes later overwritten in the same map body.
         (FINISH, EliminateDeadStores()),
         (FINISH, InlineControlFlowRegions()),
-        (FINISH, AssumeSymbolConstraints()),
         # ``//`` on compound sympy leaves a floor; renormalize.
         (FINISH, NormalizeIntegerDivision()),
         # Runtime call opaque to symbolic/SMT reasoning; spell for codegen once analysis is done.
@@ -1000,7 +980,6 @@ def canonicalize(
     target: str = "cpu",
     stages: Sequence[str] | None = None,
     wavefront: bool = True,
-    nonnegative_symbols: Iterable[str] | None = None,
     stats: dict | str | None = None,
     validate: bool = False,
     validate_all: bool = False,
@@ -1012,8 +991,6 @@ def canonicalize(
     recorder = canon_stats.CanonStats(sdfg.name) if stats is not None else None
     recording = recorder.recording(sdfg) if recorder is not None else contextlib.nullcontext()
     with recording:
-        if nonnegative_symbols is not None:
-            declare_nonnegative_symbols(sdfg, nonnegative_symbols)
         InferPremises().apply_pass(sdfg, {})
         # Loop bounds are string-backed; re-parse them under the SDFG's symbol dtypes.
         authority = {name: dtype for nested in sdfg.all_sdfgs_recursive() for name, dtype in nested.symbols.items()}

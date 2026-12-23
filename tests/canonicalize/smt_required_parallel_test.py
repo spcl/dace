@@ -25,8 +25,7 @@ triangular nest where the solver found 6 reducible loops DaCe's heuristics misse
 A solver proving a loop parallel only UNDER an assumption (case 2's uniqueness precondition is
 the archetype) must not silently assume it: the assumption is a CONTRACT and belongs in the
 machinery that already exists for this --
-:func:`~dace.transformation.tracked_assumptions.record_assumption` plus the
-runtime trap emitted by ``AssumeSymbolConstraints``, the same way ``ScatterToGuardedMaps``
+``SymbolRepo.runtime_assumptions``, which the program checks on every call, the same way ``ScatterToGuardedMaps``
 and ``VersionUnderConstraintPremises`` already turn an unprovable precondition into a checked one.
 """
 

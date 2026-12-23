@@ -1,12 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A counterexample chooses the elements of the free inputs its branch conditions read. It may choose only contents the
 program declares possible: a guard ``p[i] < 0`` on a ``p`` declared nonnegative never fires, so the carried update
 under it is no witness of a carried dependence.
 """
 
-import sympy
-
 import dace
+from dace import PremiseKind as P
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import witnessed_carrying_access
 
@@ -32,7 +32,7 @@ def test_a_witness_chooses_only_declared_guard_inputs():
     assert witnessed_carrying_access(the_loop(undeclared)) is not None, "the undeclared guard input can fire"
 
     declared = carried_under_a_sign_test.to_sdfg(simplify=True)
-    declared.add_data_assumption("p", dace.symbolic.Premise(dace.symbolic.PremiseKind.BOUND, sympy.Integer(0)))
+    declared.add_premise("p", P.NONNEGATIVE)
     assert witnessed_carrying_access(the_loop(declared)) is None, "p >= 0 is declared: p[i] < 0 never holds"
 
 

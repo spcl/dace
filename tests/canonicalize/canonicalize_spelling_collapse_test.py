@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Regression tests for multi-spelling canonical collapse (CPF prime examples).
 
 Each test exercises distinct source spellings of the same computation -- reverse loops,
@@ -15,7 +16,7 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import declare_nonnegative_symbols
+from tests.helpers.premises import nonnegative
 
 N = dace.symbol("N")
 NBLK = dace.symbol("NBLK")
@@ -110,7 +111,7 @@ def test_sum_spellings_collapse_to_single_reduce():
         (sum_unrolled_counter, "NBLK", [1, 4, 25]),
     ):
         sdfg = prog.to_sdfg(simplify=False)
-        declare_nonnegative_symbols(sdfg, [sym])
+        nonnegative(sdfg, [sym])
         canonicalize(sdfg, target="cpu", validate=True)
         assert len(reduces_of(sdfg)) == 1, f"{prog.name}: expected 1 Reduce, got {len(reduces_of(sdfg))}"
         assert len(loops_of(sdfg)) == 0, f"{prog.name}: expected 0 residual loops"
@@ -171,7 +172,7 @@ def test_add_one_spellings_collapse_to_single_unit_map():
     rng = np.random.default_rng(102)
     for prog in (add_one_forward, add_one_reverse, add_one_prime17_while):
         sdfg = prog.to_sdfg(simplify=False)
-        declare_nonnegative_symbols(sdfg, ["N"])
+        nonnegative(sdfg, ["N"])
         canonicalize(sdfg, target="cpu", validate=True)
         maps = map_entries_of(sdfg)
         assert len(maps) == 1, f"{prog.name}: expected 1 Map, got {len(maps)} ({[m.map.range for m in maps]})"
@@ -203,7 +204,7 @@ def saxpy_unrolled_7(a: dace.float64[7 * NBLK], b: dace.float64[7 * NBLK]):
 def test_saxpy_reroll_simplifies_exact_multiple_bound():
     """Exact-multiple unrolled loops simplify ``7 * py_floor(7*NBLK - 1, 7) + 7`` to ``7*NBLK``."""
     sdfg = saxpy_unrolled_7.to_sdfg(simplify=False)
-    declare_nonnegative_symbols(sdfg, ["NBLK"])
+    nonnegative(sdfg, ["NBLK"])
     canonicalize(sdfg, target="cpu", validate=True)
     maps = map_entries_of(sdfg)
     assert len(maps) == 1
@@ -261,7 +262,7 @@ def multi_acc_split_outputs_must_not_reroll(a: dace.float64[N], out: dace.float6
 # Reproducer: CPF canonicalize: collapse prime-unrolled and split-accumulator spellings (E5) with regres... (74a4d75479)
 def test_unsound_accumulator_merges_refused(prog, check_fn):
     sdfg = prog.to_sdfg(simplify=False)
-    declare_nonnegative_symbols(sdfg, ["N"])
+    nonnegative(sdfg, ["N"])
     canonicalize(sdfg, target="cpu", validate=True)
     rng = np.random.default_rng(104)
     for n in (6, 14, 22):

@@ -35,7 +35,6 @@ from dace.transformation.auto.auto_optimize import auto_optimize
 # ``dace.transformation.interstate`` before canonicalize can trip a circular
 # import through the vectorization pipeline's top-level interstate import.
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import is_assumption_guard_block
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
@@ -57,7 +56,7 @@ from tests.corpus.tsvc_2_5 import tsvc_2_5 as _T25
 # #
 #: Column names of :func:`count`, in order -- the single source of truth for the
 #: report width, so a new counter needs no second literal kept in sync.
-COUNTERS = ("loops", "inmap", "maps", "reduce", "scan", "libnode", "states", "guards")
+COUNTERS = ("loops", "inmap", "maps", "reduce", "scan", "libnode", "states")
 
 
 def in_parallel_scope(loop: LoopRegion) -> bool:
@@ -87,16 +86,11 @@ def in_parallel_scope(loop: LoopRegion) -> bool:
 
 
 def count(sdfg) -> list[int]:
-    """``[loops, maps, reduces, scans, libnodes, states, guards]`` structural counts.
+    """``[loops, maps, reduces, scans, libnodes, states]`` structural counts.
 
     ``states`` tracks the standing invariant that an SDFG carries as few states as
     possible, so a fusion/coalesce regression is visible and not just inferred from
     the map count. Counted over nested SDFGs, matching the node counters' scope.
-
-    ``guards`` counts the assumption-guard states canonicalization appends last. They
-    are infrastructure, not payload, and every kernel gains one, so a raw ``states``
-    delta reads as fusion regression when it is only the guard: ``states - guards`` is
-    the number to compare against the baseline.
     """
     # Count loops at the SAME scope as the node counters below: ``all_control_flow_regions``
     # defaults to ``recursive=False``, which crosses nested REGIONS but not nested SDFGs, while
@@ -120,8 +114,7 @@ def count(sdfg) -> list[int]:
         1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nd.LibraryNode) and not isinstance(n, (Reduce, Scan))
     )
     all_states = [st for sd in sdfg.all_sdfgs_recursive() for st in sd.states()]
-    guards = sum(1 for st in all_states if is_assumption_guard_block(st))
-    return [loops, inmap, maps, reduces, scans, libnodes, len(all_states), guards]
+    return [loops, inmap, maps, reduces, scans, libnodes, len(all_states)]
 
 
 def guarded_fallback_loop_set(sdfg) -> list[LoopRegion]:

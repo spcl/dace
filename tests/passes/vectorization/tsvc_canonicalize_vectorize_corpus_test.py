@@ -35,7 +35,6 @@ import copy
 import numpy as np
 import pytest
 
-import dace
 from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.sdfg import nodes as nd
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -44,6 +43,7 @@ from dace.transformation.passes.vectorization.enums import ISA, BranchMode, Rema
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 from tests.corpus.tsvc import tsvc
 from tests.corpus.tsvc.tsvc_numpy import REFERENCES
+from tests.helpers.premises import known_nonnegative, nonnegative
 from tests.passes.vectorization.tile_assertions import assert_tiled_unless_pinned
 
 KERNELS = [k.name for k in tsvc.collect()]
@@ -55,6 +55,8 @@ UNTILED_KERNELS = frozenset(
         # ``b[i] = b[i-4] + a[i]``: one strided Scan reading its input in place, no map left to tile.
         "s1221_d_single",
         "s13110_d_single",
+        # A triangular recurrence over a packed array: LiftScans keeps the loop, as no team gains on a state scan
+        "s141_d_single",
         # Canonical as one (j, i) map whose a[i] reduces over j as a WCR, which the tile region refuses.
         "s176_d_single",
         "s2111_d_single",
@@ -97,13 +99,6 @@ FORCE_K1_KERNELS = {
 }
 
 
-def known_nonnegative(sdfg: dace.SDFG) -> set[str]:
-    """What a caller such as the benchmark declares nonnegative: every size symbol and scalar argument."""
-    return set(sdfg.free_symbols) | {
-        n for n, d in sdfg.arrays.items() if isinstance(d, dace.data.Scalar) and not d.transient
-    }
-
-
 def _assert_matches(name: str, got: dict, ref: dict, stage: str):
     """Assert every float output matches the reference, ``nan``/``inf`` equal.
 
@@ -130,7 +125,7 @@ def _canonicalized(name, tag="cvc"):
     """
     kernel = tsvc.collect(name=name)[0]
     sdfg = tsvc.to_sdfg(kernel, tag=tag, simplify=True)
-    canonicalize(sdfg, validate=True, nonnegative_symbols=known_nonnegative(sdfg))
+    canonicalize(nonnegative(sdfg, known_nonnegative(sdfg)), validate=True)
     arrays, ck = tsvc.make_inputs(kernel, seed=1234)
     ref = {n: a.copy() for n, a in arrays.items()}
     REFERENCES[kernel.name](**ref, **ck)

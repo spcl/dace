@@ -383,7 +383,11 @@ def select_implementation(
         and not libnode_is_device_code(node, state, sdfg)
     ):
         fast = next(
-            (impl for impl in gpu_priority if impl in impls and impls[impl].unsupported(node, state, sdfg) is None),
+            (
+                impl
+                for impl in gpu_priority
+                if impl in impls and impls[impl].unsupported(node, state, state.sdfg) is None
+            ),
             None,
         )
         if fast is not None:

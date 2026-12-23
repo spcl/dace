@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains functionality to perform find-and-replace of symbols in SDFGs."""
 
 import ast
@@ -308,8 +309,8 @@ def replace_in_codeblock(
                     continue
                 new_text = cppunparse.pyexpr2cpp(new_name)
                 if new_text == name:
-                    # A same-name rebind -- a symbol re-minted to carry new sympy assumptions
-                    # (``AssumeSymbolConstraints``) keeps its spelling. The C++ already names the
+                    # A same-name rebind -- a symbol re-minted to carry new sympy assumptions keeps
+                    # its spelling. The C++ already names the
                     # right thing, and shadowing it would emit ``int inc = inc;``: a local
                     # initialized from ITSELF, i.e. an uninitialized read.
                     continue

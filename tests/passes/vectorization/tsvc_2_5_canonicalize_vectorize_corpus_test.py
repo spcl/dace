@@ -47,6 +47,7 @@ from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 from tests.corpus.tsvc_2_5 import tsvc_2_5, tsvc_2_5_numpy
+from tests.helpers.premises import known_nonnegative, nonnegative
 from tests.passes.vectorization.tile_assertions import assert_tiled_unless_pinned
 
 TOL = 1e-9
@@ -91,13 +92,6 @@ MULTIDIM_KNOBS = [
 ]
 
 
-def known_nonnegative(sdfg: dace.SDFG) -> set[str]:
-    """What a caller such as the benchmark declares nonnegative: every size symbol and scalar argument."""
-    return set(sdfg.free_symbols) | {
-        n for n, d in sdfg.arrays.items() if isinstance(d, dace.data.Scalar) and not d.transient
-    }
-
-
 def _oracle(program):
     """The numpy oracle for a kernel: ``ref_`` + name with any ``ext_`` dropped."""
     base = program.name.rsplit("tsvc_2_5_", 1)[-1]
@@ -140,9 +134,8 @@ def _canonicalized(program):
     cand = program.to_sdfg(simplify=True)
     with contextlib.redirect_stdout(io.StringIO()):
         canonicalize(
-            cand,
+            nonnegative(cand, known_nonnegative(cand)),
             validate=True,
-            nonnegative_symbols=known_nonnegative(cand),
         )
     return cand
 

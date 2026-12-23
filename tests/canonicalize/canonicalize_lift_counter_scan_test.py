@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LiftScans (COUNTER row): a loop-carried counter ``c = c + s(i)`` becomes an exclusive scan of its increments.
 
 The lifts run through the whole canonicalize pipeline and are checked against NumPy; each refusal applies the pass alone
@@ -355,7 +356,7 @@ def test_the_scanned_counter_states_the_segments_each_iteration_owns():
         found += [f for loop in loops_after for f in array_facts.facts_at(sd, loop, ranks) if f.element]
     assert found, "no segment fact on the counter's ranks"
     for fact in found:
-        assert fact.kind is dace.symbolic.PremiseKind.ORDER
+        assert fact.kind is dace.symbolic.FactKind.ORDER
         widths = [dace.symbolic.replace_symbols(fact.width, {fact.element: x}) for x in range(3)]
         assert widths == [3, 5, 7], widths
 
@@ -416,6 +417,8 @@ def pairs_in_numpy(nh: np.ndarray, tvanp: np.ndarray, rows: int, columns: int) -
 def test_a_counter_bumped_in_inner_loops_scans_the_sum_of_each_iterations_bumps():
     sdfg = canonical(pair_segments)
     assert scanned(sdfg) and not guarded(sdfg)
+    # Reproducer: a width left as a symbol in a map body hid that the segments of two iterations are apart
+    assert not [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     rng = np.random.default_rng(6)
     nsp, nh_max, p = 9, 4, 5
     nh, tvanp = rng.integers(0, nh_max + 1, nsp), rng.integers(0, 2, nsp)

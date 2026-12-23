@@ -120,7 +120,7 @@ EXPECTED: dict[str, Form] = {
         "outer tile loop takes the threads and the inner extent rides along as a Sequential map",
     ),
     "s1244_d_single": Form(
-        2,
+        1,
         3,
         1,
         (),
@@ -128,7 +128,7 @@ EXPECTED: dict[str, Form] = {
         "d[i] = a[i] + a[i + 1] reads the a its own loop writes one AHEAD -- an anti dependence, not a "
         "recurrence -- so snapshotting a lets both statements share one parallel map. On the CPU that "
         "snapshot is the per-chunk seam rather than a copy of the whole array, which is the same "
-        "residual loop plus three Sequential seam maps ext_war_unit shows",
+        "residual loop plus three Sequential seam maps ext_war_unit shows, under one map over the chunks",
     ),
     "s13110_d_single": Form(
         0,
@@ -352,14 +352,15 @@ EXPECTED: dict[str, Form] = {
         "and c inside the chunk the search just streamed",
     ),
     "ext_war_unit": Form(
-        2,
+        1,
         3,
         1,
         (),
         None,
         "a[i] = a[i + 1] + b[i] is a pure anti dependence, which lifts once a is snapshotted; the "
         "residual loop and the three Sequential seam maps (prologue, chunk finisher, trailing copy) are that "
-        "snapshot's chunked copy, not the kernel",
+        "snapshot's chunked copy, not the kernel. A chunk's finisher touches that chunk and the seam only, so it runs "
+        "behind the chunk's loop in the one parallel map, with no barrier between the two",
     ),
     "fuse_diamond": Form(
         1,
