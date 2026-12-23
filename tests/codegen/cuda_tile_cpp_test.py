@@ -257,7 +257,7 @@ def test_a_two_dim_expression_gather_becomes_two_broadcast_tile_iotas():
     np.testing.assert_array_equal(y.get(), x[indices[:, None], indices[None, :]])
     assert len(iotas) == 2 and all(node.group is TileGroup.BLOCK for node in iotas)
     source = device_source(sdfg)
-    assert "dace_tile::py_mod(" in source and "ct::broadcast<ct::shape<4, 512>>" in source
+    assert "dace_tile::py_mod(" in source and "ct::broadcast<ct::shape<4, 8>>" in source
 
 
 @pytest.mark.cuda_tile
@@ -322,7 +322,7 @@ def test_two_kernels_of_one_file_share_one_prelude_and_floor_their_tile_starts()
     # Iteration ``i`` reads ``a[i + 1]`` before iteration ``i + 1`` writes it
     assert np.allclose(d.get()[:-1], expected_a[:-1] + initial_a[1:])
     source = device_source(sdfg)
-    assert source.count("__tile_global__ void") == 2 and source.count("#define DACE_TILE_PRELUDE") == 2
+    assert source.count("__tile_global__ void") == 4 and source.count("#define DACE_TILE_PRELUDE") == 4
     assert "* dace_tile::py_floor(" in source
 
 

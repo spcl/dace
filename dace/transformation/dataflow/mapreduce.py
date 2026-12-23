@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains classes and functions that implement the map-reduce-fusion
 transformation."""
 
@@ -27,6 +28,28 @@ def _subsets_equal(s1: subsets.Subset, s2: subsets.Subset) -> bool:
     return len(s1.ranges) == len(s2.ranges) and all(
         not symbolic.inequal_symbols(a, b) for r1, r2 in zip(s1.ranges, s2.ranges) for a, b in zip(r1, r2)
     )
+
+
+def output_axes(read: subsets.Subset, reduced: list[int], output: subsets.Subset) -> list[int | None] | None:
+    """The kept axis of ``read`` each dimension of ``output`` holds, in order, with ``None`` for a one-element
+    dimension the reduction does not index (``out[:, i, j, :]``, or a reduced axis kept as length one).
+    ``None`` when the kept axes do not fit the output."""
+    read_sizes, output_sizes = read.size(), output.size()
+    kept = [axis for axis in range(len(read_sizes)) if axis not in reduced]
+    extra = len(output_sizes) - len(kept)
+    if extra < 0:
+        return None
+    result: list[int | None] = []
+    for size in output_sizes:
+        single = symbolic.simplify(size) == 1
+        if extra and single and not (kept and symbolic.simplify(read_sizes[kept[0]]) == 1):
+            result.append(None)
+            extra -= 1
+        elif kept:
+            result.append(kept.pop(0))
+        else:
+            return None
+    return result if not kept else None
 
 
 @make_properties
@@ -125,7 +148,9 @@ class MapReduceFusion(pm.SingleStateTransformation):
         if not _subsets_equal(tout_memlet.subset, rin_memlet.subset):
             return False
 
-        return True
+        # Every kept axis needs its place in the output.
+        axes = reduce_node.axes or list(range(len(rin_memlet.subset)))
+        return output_axes(rin_memlet.subset, axes, graph.out_edges(reduce_node)[0].data.subset) is not None
 
     def match_to_str(self, graph):
         return " -> ".join(str(node) for node in [self.tasklet, self.tmap_exit, self.reduce])
@@ -185,21 +210,18 @@ class MapReduceFusion(pm.SingleStateTransformation):
                 except ValueError:
                     pass
 
-        # Filter out reduced dimensions from subset
-        filtered_subset = [dim for i, dim in enumerate(memlet_edge.data.subset) if i not in axes]
-        keepdims = len(array_edge.data.subset) == len(input_edge.data.subset)
-        if len(filtered_subset) == 0 and not keepdims:
-            filtered_subset = list(array_edge.data.subset.ndrange())
-        else:
-            # The kept dimensions index the intermediate; the output may write them at an offset (``out[4*b:4*b+4]``).
-            kept_in = [dim for i, dim in enumerate(input_edge.data.subset) if i not in axes]
-            kept_out = [dim for i, dim in enumerate(array_edge.data.subset) if not keepdims or i not in axes]
-            if len(kept_in) == len(kept_out):
-                offsets = [o[0] - k[0] for o, k in zip(kept_out, kept_in)]
-                filtered_subset = [(b + d, e + d, st) for (b, e, st), d in zip(filtered_subset, offsets)]
-            if keepdims:
-                kept = iter(filtered_subset)
-                filtered_subset = [next(kept) if i not in axes else dim for i, dim in enumerate(array_edge.data.subset)]
+        # The fused write: the kept axes of the intermediate at their place in the output
+        written = memlet_edge.data.subset.ndrange()
+        read, output = input_edge.data.subset.ndrange(), array_edge.data.subset.ndrange()
+        filtered_subset = []
+        for axis, dim in zip(output_axes(input_edge.data.subset, axes, array_edge.data.subset), output, strict=True):
+            if axis is None:
+                filtered_subset.append(dim)
+                continue
+            # The kept axis indexes the intermediate; the output may write it at an offset (``out[4*b:4*b+4]``).
+            offset = dim[0] - read[axis][0]
+            begin, end, step = written[axis]
+            filtered_subset.append((begin + offset, end + offset, step))
 
         # Modify edge from tasklet to map exit
         memlet_edge.data.data = array_edge.data.data

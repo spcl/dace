@@ -1,8 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import contextlib
 import io
 
 import numpy as np
+import pytest
 
 import dace
 import dace.libraries.standard as stdlib
@@ -501,6 +503,50 @@ def test_a_partial_reduction_preserves_singleton_output_axes():
     out = np.full((n, 1), np.nan)
     sdfg(a=a, out=out, N=n, M=m)
     np.testing.assert_allclose(out, np.sum(a * a, axis=1, keepdims=True))
+
+
+# Reproducer: npbench resnet's ``output[:, i, j, :] = np.sum(..., axis=(1, 2, 3))`` fused into the write
+# ``output[n, c]``, two dimensions short, and canonicalize ended in an invalid SDFG
+@pytest.mark.parametrize(
+    ("operand", "axis", "output", "target"),
+    [
+        (("N", "K", "M"), 1, ("N", "3", "4", "M"), "0:N, 1, 2, 0:M"),
+        (("K", "N"), 0, ("N", "3"), "0:N, 2"),
+    ],
+    ids=["elements_between_the_kept_axes", "as_many_dimensions_as_the_operand"],
+)
+def test_a_reduction_into_a_slice_keeps_the_fixed_elements(operand, axis, output, target):
+    sizes = {"N": 5, "K": 3, "M": 2}
+    sdfg = dace.SDFG("reduce_into_fixed_elements")
+    sdfg.add_array("a", operand, dace.float64)
+    sdfg.add_array("out", output, dace.float64)
+    sdfg.add_transient("sq", operand, dace.float64)
+    state = sdfg.add_state()
+    sq = state.add_access("sq")
+    point = ", ".join(f"i{d}" for d in range(len(operand)))
+    state.add_mapped_tasklet(
+        "square",
+        {f"i{d}": f"0:{size}" for d, size in enumerate(operand)},
+        {"inp": dace.Memlet(f"a[{point}]")},
+        "o = inp * inp",
+        {"o": dace.Memlet(f"sq[{point}]")},
+        output_nodes={"sq": sq},
+        external_edges=True,
+    )
+    red = state.add_reduce("lambda x, y: x + y", axes=[axis], identity=0)
+    state.add_edge(sq, None, red, "_in", dace.Memlet.from_array("sq", sdfg.arrays["sq"]))
+    state.add_edge(red, "_out", state.add_write("out"), None, dace.Memlet(f"out[{target}]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1
+    sdfg.validate()
+
+    a = np.random.default_rng(7).random([sizes[size] for size in operand])
+    out = np.full([sizes.get(size) or int(size) for size in output], -1.0)
+    expected = out.copy()
+    expected[(slice(None), 1, 2) if len(output) == 4 else (slice(None), 2)] = (a * a).sum(axis=axis)
+    sdfg(a=a.copy(), out=out, **{size: sizes[size] for size in operand})
+    np.testing.assert_allclose(out, expected)
 
 
 # Reproducer: a Reduce without identity folds into its zero fill, ordered by an empty edge the fusion dropped with the

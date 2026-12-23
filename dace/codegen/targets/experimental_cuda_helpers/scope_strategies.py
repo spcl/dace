@@ -389,7 +389,11 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
                 )
             else:
                 # A chiplet padding pads the first grid dimension; a fold (never with chiplets) its folded one
-                padded = 0 if kernel_spec.chiplets > 1 else kernel_spec.grid_folded
+                padded = (
+                    0
+                    if kernel_spec.chiplets > 1
+                    else (kernel_spec.grid_folded.folded_dim if kernel_spec.grid_folded is not None else None)
+                )
                 conditions = [] if padded is None else [chiplet_padding_condition(kernel_spec.kernel_map, padded)]
             for condition in filter(None, conditions):
                 scope_manager.open(condition=condition)

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from typing import cast
 
 import pytest
@@ -408,8 +409,10 @@ def test_a_strided_range_counts_whole_elements_on_both_sides_of_a_copy():
 def test_a_sum_of_quotients_divides_once():
     """``floor(x/2 + y/2)`` divides once, as an exact floor (``py_floor``) for operands of unknown sign."""
     x, y = symbolic.symbol("x"), symbolic.symbol("y")
-    assert symbolic.symstr(sympy.floor(x / 2 + y / 2), cpp_mode=True) == "(py_floor(x + y, 2))"
-    assert symbolic.symstr(sympy.ceiling(x / 2 + y / 2), cpp_mode=True) == "(int_ceil(x + y, 2))"
+    # The scope types the names: another test's float ``x`` may be the object SymPy hands back
+    with symbolic.serialization_symbol_dtypes({"x": dace.int64, "y": dace.int64}):
+        assert symbolic.symstr(sympy.floor(x / 2 + y / 2), cpp_mode=True) == "(py_floor(x + y, 2))"
+        assert symbolic.symstr(sympy.ceiling(x / 2 + y / 2), cpp_mode=True) == "(int_ceil(x + y, 2))"
 
 
 def test_a_ceiling_of_a_quotient_is_exact_like_int_ceil():
