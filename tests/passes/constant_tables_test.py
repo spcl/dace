@@ -42,18 +42,26 @@ def lookup(sdfg: dace.SDFG, state: dace.SDFGState) -> None:
     )
 
 
-def table_then_lookup(overwrite: bool = False, nested: bool = False) -> dace.SDFG:
+def table_then_lookup(overwrite: bool = False, nested: bool = False, looped: bool = False) -> dace.SDFG:
     """``iphase[0:5] = 1, 2, 1, 2, 0`` by input-less tasklets, then ``out[i] = iphase[i % 5]``, in a nested SDFG
-    that receives the table when ``nested``; ``overwrite`` writes ``iphase[0]`` again in the second state."""
-    sdfg = dace.SDFG("table_then_lookup" + ("_overwritten" if overwrite else "") + ("_nested" if nested else ""))
+    that receives the table when ``nested``; ``overwrite`` writes ``iphase[0]`` again in the second state, and
+    ``looped`` fills the table in a loop of two iterations."""
+    options = {"overwritten": overwrite, "nested": nested, "looped": looped}
+    sdfg = dace.SDFG("_".join(["table_then_lookup", *(name for name, is_set in options.items() if is_set)]))
     sdfg.add_array("iphase", [5], dace.int32, transient=True)
     sdfg.add_array("out", [N], dace.int32)
-    fill = sdfg.add_state("fill", is_start_block=True)
+    if looped:
+        filled = LoopRegion("twice", "r < 2", "r", "r = 0", "r = r + 1")
+        sdfg.add_node(filled, is_start_block=True)
+        fill = filled.add_state("fill", is_start_block=True)
+    else:
+        filled = fill = sdfg.add_state("fill", is_start_block=True)
     table = fill.add_write("iphase")
     for index, value in enumerate(TABLE):
         tasklet = fill.add_tasklet(f"set_{index}", {}, {"o"}, f"o = {value}")
         fill.add_edge(tasklet, "o", table, None, dace.Memlet(f"iphase[{index}]"))
-    use = sdfg.add_state_after(fill, "use")
+    use = sdfg.add_state("use")
+    sdfg.add_edge(filled, use, dace.InterstateEdge())
     if overwrite:
         tasklet = use.add_tasklet("reset", {}, {"o"}, "o = 7")
         use.add_edge(tasklet, "o", use.add_write("iphase"), None, dace.Memlet("iphase[0]"))
@@ -108,15 +116,20 @@ def test_an_outlined_reader_of_the_constant_still_compiles_and_computes_the_same
     assert first[0] == TABLE[1]
 
 
-@pytest.mark.parametrize("implementation", ["legacy", "experimental"])
-def test_a_folded_table_read_in_a_kernel_is_declared_there_and_not_passed(implementation: str):
-    """A kernel scheduled by hand: the offloading, which gives a constant a device copy, never runs."""
+def lookup_in_a_kernel_scheduled_by_hand() -> dace.SDFG:
+    """The lookup of the folded table as a kernel, without the offloading, which gives a constant a device copy."""
     sdfg = table_then_lookup()
     fold_literal_fills(sdfg)
     for name in ("iphase", "out"):
         sdfg.arrays[name].storage = dace.StorageType.GPU_Global
     entry = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
     entry.map.schedule = dace.ScheduleType.GPU_Device
+    return sdfg
+
+
+@pytest.mark.parametrize("implementation", ["legacy", "experimental"])
+def test_a_folded_table_read_in_a_kernel_is_declared_there_and_not_passed(implementation: str):
+    sdfg = lookup_in_a_kernel_scheduled_by_hand()
     with (
         dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation),
         dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"),
@@ -126,6 +139,37 @@ def test_a_folded_table_read_in_a_kernel_is_declared_there_and_not_passed(implem
     assert "int iphase[5] = {" in kernel, kernel
     signature = kernel[: kernel.index("{")]
     assert "iphase" not in signature, signature
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("implementation", ["legacy", "experimental"])
+def test_a_kernel_scheduled_by_hand_reads_the_folded_table(implementation: str):
+    import cupy  # Only present on GPU runners.
+
+    out = cupy.zeros(N, dtype=cupy.int32)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        lookup_in_a_kernel_scheduled_by_hand()(out=out)
+    assert cupy.asnumpy(out).tolist() == [TABLE[i % 5] for i in range(N)]
+
+
+def test_a_table_filled_in_a_loop_becomes_a_constant_and_computes_the_same():
+    """Every iteration writes the same literals and nothing else writes the table."""
+    sdfg = table_then_lookup(looped=True)
+    assert fold_literal_fills(sdfg) == ["iphase"]
+    sdfg.validate()
+    assert sdfg.constants["iphase"].tolist() == list(TABLE)
+    out = np.zeros(N, dtype=np.int32)
+    sdfg(out=out)
+    assert out.tolist() == [TABLE[i % 5] for i in range(N)]
+
+
+def test_a_table_filled_in_a_loop_and_written_again_stays_a_container():
+    sdfg = table_then_lookup(looped=True, overwrite=True)
+    assert fold_literal_fills(sdfg) == []
+    assert "iphase" not in sdfg.constants
+    out = np.zeros(N, dtype=np.int32)
+    sdfg(out=out)
+    assert out.tolist() == [(7, *TABLE[1:])[i % 5] for i in range(N)]
 
 
 def test_a_table_written_again_stays_a_container():
@@ -556,6 +600,9 @@ if __name__ == "__main__":
     test_an_outlined_reader_of_the_constant_still_compiles_and_computes_the_same()
     test_a_folded_table_read_in_a_kernel_is_declared_there_and_not_passed("legacy")
     test_a_folded_table_read_in_a_kernel_is_declared_there_and_not_passed("experimental")
+    # GPU: test_a_kernel_scheduled_by_hand_reads_the_folded_table("legacy" and "experimental")
+    test_a_table_filled_in_a_loop_becomes_a_constant_and_computes_the_same()
+    test_a_table_filled_in_a_loop_and_written_again_stays_a_container()
     test_a_table_written_again_stays_a_container()
     test_a_literal_read_of_a_table_on_an_edge_becomes_its_value()
     test_a_read_at_a_literal_expression_becomes_its_value()
