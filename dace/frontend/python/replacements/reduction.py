@@ -445,10 +445,6 @@ def _argminmax(
     # HACK: since identity cannot be specified for structs, we have to init the output array
     reduced_structs, reduced_struct_arr = pv.add_temp_transient(reduced_shape, val_and_idx)
 
-    code = "__init = _val_and_idx(val={}, idx=-1)".format(
-        dtypes.min_value(a_arr.dtype) if func == "max" else dtypes.max_value(a_arr.dtype)
-    )
-
     reduced_expr = ",".join("__i%d" % i for i in range(len(a_arr.shape)) if i != axis)
     reduced_maprange = {"__i%d" % i: f"0:{n}" for i, n in enumerate(a_arr.shape) if i != axis}
     if not reduced_expr:
@@ -457,8 +453,8 @@ def _argminmax(
     nest.add_state().add_mapped_tasklet(
         name=f"_arg{func}_convert_",
         map_ranges=reduced_maprange,
-        inputs={},
-        code=code,
+        inputs={"__in": Memlet.simple(a, ",".join("0" if i == axis else f"__i{i}" for i in range(len(a_arr.shape))))},
+        code="__init = _val_and_idx(val=__in, idx=0)",
         outputs={"__init": Memlet.simple(reduced_structs, reduced_expr)},
         external_edges=True,
     )
@@ -472,8 +468,10 @@ def _argminmax(
             "__out": Memlet.simple(
                 reduced_structs,
                 reduced_expr,
+                # The first of several equal values, independently of the order in which a parallel map finds them
                 wcr_str=(
-                    "lambda x, y:_val_and_idx(val={}(x.val, y.val), idx=(y.idx if x.val {} y.val else x.idx))"
+                    "lambda x, y: _val_and_idx(val={}(x.val, y.val), idx=(y.idx if x.val {} y.val or "
+                    "(x.val == y.val and y.idx < x.idx) else x.idx))"
                 ).format(func, "<" if func == "max" else ">"),
             )
         },
