@@ -347,7 +347,6 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
                 # resolved by explicitly adding inputs.
                 for memlet in input_memlets:
                     if memlet.data in self._internal_transients.get(id(sdfg), ()):
-                        # Internalized transient: already a transient of this nested SDFG, no input connector is needed
                         continue
                     # Copy data descriptor from parent SDFG and add input connector
                     if memlet.data not in sdfg.arrays:
@@ -435,7 +434,6 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         if isinstance(scope_node, SDFG):
             for memlet in memlets:
                 if memlet.data in self._internal_transients.get(id(sdfg), ()):
-                    # Internalized transient: already a transient of this nested SDFG, no input connector is needed
                     continue
                 # Copy data descriptor from parent SDFG and add input connector
                 if memlet.data not in sdfg.arrays:
@@ -930,7 +928,6 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             else:
                 if isinstance(outer_map_entry, SDFG):
                     if memlet_data in self._internal_transients.get(id(sdfg), ()):
-                        # Internalized transient: already a transient of this nested SDFG, no input connector is needed
                         pass
                     else:
                         # Copy data descriptor from parent SDFG and add input connector
@@ -1008,7 +1005,6 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
 
             if isinstance(outer_map_entry, SDFG):
                 if name in self._internal_transients.get(id(sdfg), ()):
-                    # Internalized transient: written locally within this nested SDFG, no output connector is needed
                     pass
                 else:
                     if name not in sdfg.arrays:
@@ -1102,7 +1098,6 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
 
         if isinstance(scope_node, SDFG):
             if name in self._internal_transients.get(id(sdfg), ()):
-                # Internalized transient: the descriptor is already a transient of this nested SDFG, so no input connector
                 # to the parent SDFG is needed
                 pass
             else:
@@ -1178,7 +1173,6 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
 
         if isinstance(scope_node, SDFG):
             if name in self._internal_transients.get(id(sdfg), ()):
-                # Internalized transient: written locally within this nested SDFG, no output connector is needed
                 pass
             else:
                 if name not in sdfg.arrays:
