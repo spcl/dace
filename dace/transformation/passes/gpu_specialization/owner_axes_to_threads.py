@@ -166,13 +166,13 @@ class OwnerAxesToThreads(ppl.Pass):
             if edge.data.wcr is not None and edge.data.data in names and not reduced_exit:
                 edge.data.wcr_nonatomic = True
             if isinstance(edge.src, nodes.NestedSDFG) and edge.data.wcr is not None and edge.data.data in names:
-                _mark_nested_wcr_nonatomic(edge.src.sdfg, edge.src_conn)
+                mark_nested_wcr_nonatomic(edge.src.sdfg, edge.src_conn)
         if by_block and not self.tile_programs:
             reduce_across_block(state, kernel)
         return True
 
 
-def _mark_nested_wcr_nonatomic(sdfg: SDFG, conn: str | None) -> None:
+def mark_nested_wcr_nonatomic(sdfg: SDFG, conn: str | None) -> None:
     """Mark WCR edges writing ``conn`` inside ``sdfg`` (and nested SDFGs beneath it) as non-atomic."""
     if conn is None:
         return
@@ -181,7 +181,7 @@ def _mark_nested_wcr_nonatomic(sdfg: SDFG, conn: str | None) -> None:
             if edge.data.wcr is not None and edge.data.data == conn:
                 edge.data.wcr_nonatomic = True
                 if isinstance(edge.src, nodes.NestedSDFG):
-                    _mark_nested_wcr_nonatomic(edge.src.sdfg, edge.src_conn)
+                    mark_nested_wcr_nonatomic(edge.src.sdfg, edge.src_conn)
 
 
 def wide_reduction(sizes: dict[str, Any], owners: set[str], facts: symbolic.Facts) -> bool:

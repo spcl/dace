@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Kernel code generation helpers of the experimental CUDA/HIP generator: launch geometry, thread and block
 indices, shared memory, memory pool release and CMake options. The legacy ``cuda.py`` stays as on main."""
 
