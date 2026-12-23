@@ -1,12 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The border memlet propagated out of a nested SDFG addresses the connector's own container, also where the access is
-a copy whose memlet names the other end."""
+a copy whose memlet names the other end or carries its subset."""
 
 import numpy as np
 
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.propagation import propagate_memlets_sdfg
+from dace.sdfg.state import LoopRegion
 
 N = 8
 
@@ -51,5 +53,43 @@ def test_the_border_memlet_of_a_copy_naming_the_other_end_addresses_the_connecto
     assert np.array_equal(b, a[::-1])
 
 
+def test_the_border_memlet_of_a_copy_carrying_the_other_subset_keeps_the_rank_of_the_connector():
+    """cloudsc_monolith: a loop stores a row by a copy that names the connector and carries the row's own subset. A
+    memlet put on an edge as it is does not say yet which end it names, and the row's subset was taken."""
+    inner = dace.SDFG("store_rows")
+    inner.add_array("a", [N, 3, 4], dace.float64)
+    inner.add_array("row", [4], dace.float64, transient=True)
+    loop = LoopRegion("rows", f"i < {N}", "i", "i = 0", "i = i + 1")
+    inner.add_node(loop, is_start_block=True)
+    body = loop.add_state(is_start_block=True)
+    row = body.add_access("row")
+    body.add_mapped_tasklet(
+        "fill",
+        {"j": "0:4"},
+        {},
+        "o = 2.0",
+        {"o": dace.Memlet("row[j]")},
+        output_nodes={"row": row},
+        external_edges=True,
+    )
+    for column in range(2):
+        copy = body.add_edge(row, None, body.add_write("a"), None, dace.Memlet())
+        copy.data = dace.Memlet(data="a", subset=f"i, {column}, 0:4", other_subset="0:4")
+    one = body.add_tasklet("one", {}, {"o"}, "o = 1.0")
+    body.add_edge(one, "o", body.add_write("a"), None, dace.Memlet("a[i, 2, 0]"))
+    sdfg = dace.SDFG("rows_through_a_copy")
+    sdfg.add_array("A", [N, 3, 4], dace.float64)
+    state = sdfg.add_state()
+    nsdfg = state.add_nested_sdfg(inner, {}, {"a"})
+    state.add_edge(nsdfg, "a", state.add_write("A"), None, dace.Memlet(f"A[0:{N}, 0:3, 0:4]"))
+    propagate_memlets_sdfg(sdfg)
+    (out_of,) = state.out_edges(nsdfg)
+    assert (out_of.data.data, str(out_of.data.subset)) == ("A", f"0:{N}, 0:3, 0:4"), out_of.data
+    a = np.zeros((N, 3, 4))
+    sdfg(A=a)
+    assert np.all(a[:, :2] == 2.0) and np.all(a[:, 2, 0] == 1.0) and np.all(a[:, 2, 1:] == 0.0)
+
+
 if __name__ == "__main__":
     test_the_border_memlet_of_a_copy_naming_the_other_end_addresses_the_connector()
+    test_the_border_memlet_of_a_copy_carrying_the_other_subset_keeps_the_rank_of_the_connector()
