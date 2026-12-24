@@ -34,6 +34,7 @@ its size):
 import dace
 from dace import dtypes, library, nodes, properties, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
+from dace.libraries.blas.blas_helpers import collapsible, stepped_strides
 from dace.libraries.standard.block_reduce import schedule_dispatch
 from dace.libraries.standard.environments.cub import DetectScratch
 from dace.libraries.standard.helper import free_parameters, single_core_expansion
@@ -267,6 +268,27 @@ class ExpandPure(ExpandTransformation):
         return nsdfg
 
 
+def require_contiguous_operands(node: "ScatterConflictCheck", state: dace.SDFGState, sdfg: dace.SDFG, backend: str):
+    """Refuse non-contiguous index or tag slices for flat-pointer backends (``CPU`` / ``CUDA``)."""
+    edges = [e for e in state.in_edges(node) if e.dst_conn == INPUT_CONNECTOR_NAME]
+    edges += [e for e in state.out_edges(node) if e.src_conn == SCRATCH_CONNECTOR_NAME]
+    for edge in edges:
+        desc = sdfg.arrays[required(edge.data.data)]
+        subset = required(edge.data.subset)
+        steps = stepped_strides(desc, subset)
+        kept = [dim for dim, rng in enumerate(subset.ranges) if rng[0] != rng[1]]
+        if not kept:
+            continue
+        shape = [subset.size()[dim] for dim in kept]
+        strides = [steps[dim] for dim in kept]
+        if symbolic.equal(strides[-1], 1) is not True or not collapsible(shape, strides, 0, len(shape)):
+            conn = edge.dst_conn or edge.src_conn
+            raise ValueError(
+                f"ScatterConflictCheck {node.label}: {backend} requires a contiguous '{conn}' slice, "
+                f"got shape {shape} and strides {strides}; use implementation='pure'."
+            )
+
+
 @library.expansion
 class ExpandCPU(ExpandTransformation):
     """Tagged-write + verify, OpenMP-parallel (2 passes ~= 2x the scatter's own cost). A ``Sequential``
@@ -277,6 +299,7 @@ class ExpandCPU(ExpandTransformation):
     @staticmethod
     def expansion(node: "ScatterConflictCheck", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
         in_desc, _in, _out, owner_desc = _validate(node, state, sdfg)
+        require_contiguous_operands(node, state, sdfg, "CPU")
         n = _length(node, state)
         owner = _owner(node, state, owner_desc)
         # The parallel form reports a collision without looking when the team has one thread
@@ -322,6 +345,7 @@ class ExpandCUDA(ExpandTransformation):
         if not ExpandCUDA.environments:
             ExpandCUDA.environments = [DetectScratch]
         in_desc, _in, _out, owner_desc = _validate(node, state, sdfg)
+        require_contiguous_operands(node, state, sdfg, "CUDA")
         n, ct = _length(node, state), in_desc.dtype.ctype
         owner = _owner(node, state, owner_desc)
         rows = node.rows != 1
