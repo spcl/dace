@@ -39,6 +39,7 @@ class ExpandGetrsOpenBLAS(ExpandTransformation):
         (desc_a, stride_a, rows_a, cols_a), (desc_rhs, stride_rhs, rows_rhs, cols_rhs), desc_ipiv, desc_res = (
             node.validate(parent_sdfg, parent_state)
         )
+        blas_helpers.require_rows(node, parent_state, parent_sdfg, "_a", "_rhs_in", "_ipiv")
         dtype = desc_a.dtype.base_type
         lapack_dtype = blas_helpers.to_blastype(dtype.type).lower()
         cast = ""
@@ -66,6 +67,7 @@ class ExpandGetrsMKL(ExpandTransformation):
         (desc_a, stride_a, rows_a, cols_a), (desc_rhs, stride_rhs, rows_rhs, cols_rhs), desc_ipiv, desc_res = (
             node.validate(parent_sdfg, parent_state)
         )
+        blas_helpers.require_rows(node, parent_state, parent_sdfg, "_a", "_rhs_in", "_ipiv")
         dtype = desc_a.dtype.base_type
         lapack_dtype = blas_helpers.to_blastype(dtype.type).lower()
         cast = ""
@@ -216,9 +218,9 @@ class Getrs(dace.sdfg.nodes.LibraryNode):
 
         # Squeeze input memlets
         squeezed1 = copy.deepcopy(in_memlets[0].subset)
-        sqdims1 = squeezed1.squeeze()
+        squeezed1.squeeze()
         squeezed2 = copy.deepcopy(in_memlets[1].subset)
-        sqdims2 = squeezed2.squeeze()
+        squeezed2.squeeze()
 
         desc_a, desc_rhs_in, desc_rhs_out, desc_ipiv, desc_res = None, None, None, None, None
         for e in state.in_edges(self):
@@ -240,12 +242,12 @@ class Getrs(dace.sdfg.nodes.LibraryNode):
         if desc_ipiv.dtype.base_type != dace.dtypes.int32:
             raise ValueError("Pivot input must be an integer array!")
 
-        stride_a = desc_a.strides[sqdims1[0]]
+        stride_a = blas_helpers.operand(self, state, sdfg, "_a").strides[0]
         shape_a = squeezed1.size()
         rows_a = shape_a[0]
         cols_a = shape_a[1]
 
-        stride_rhs = desc_rhs.strides[sqdims2[0]]
+        stride_rhs = blas_helpers.operand(self, state, sdfg, "_rhs_in").strides[0]
         shape_rhs = squeezed2.size()
         rows_rhs = shape_rhs[0]
         if len(shape_rhs) < 2:

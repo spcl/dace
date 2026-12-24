@@ -131,6 +131,8 @@ def test_reduce(implementation: str):
     [
         ("scan", "CPU", "stepped", "whole"),
         ("scan", "CPU", "whole", "stepped"),
+        ("scan", "CUDA", "stepped", "whole"),
+        ("scan", "CUDA", "whole", "before_index"),
         ("cholesky", "OpenBLAS", "whole", "stepped"),
     ],
 )
@@ -139,17 +141,33 @@ def test_a_call_that_needs_contiguous_elements_is_refused(name, implementation, 
         check(name, implementation, [(read_place, write_place)])
 
 
-def test_memcpy_between_storage_orders_is_refused():
-    sdfg = dace.SDFG("memcpy_orders")
-    sdfg.add_array("a", (M, K), dace.float64)
-    sdfg.add_array("b", (M, K), dace.float64, strides=(1, M))
+def copy_between_orders(implementation: str, a_strides: tuple[int, ...], b_strides: tuple[int, ...]) -> dace.SDFG:
+    """``b[:] = a`` for two packed arrays of the same shape ``(L, M, K)`` and the given strides."""
+    sdfg = dace.SDFG(f"copy_{implementation}_{'_'.join(map(str, (*a_strides, *b_strides)))}")
     state = sdfg.add_state()
     node = CopyLibraryNode("copy")
-    node.implementation = "MemcpyCPU"
-    state.add_edge(state.add_read("a"), None, node, "_cpy_in", dace.Memlet(f"a[0:{M}, 0:{K}]"))
-    state.add_edge(node, "_cpy_out", state.add_write("b"), None, dace.Memlet(f"b[0:{M}, 0:{K}]"))
+    node.implementation = implementation
+    for data, strides in (("a", a_strides), ("b", b_strides)):
+        sdfg.add_array(data, (L, M, K), dace.float64, strides=strides, total_size=L * M * K)
+    whole = f"0:{L}, 0:{M}, 0:{K}"
+    state.add_edge(state.add_read("a"), None, node, "_cpy_in", dace.Memlet(f"a[{whole}]"))
+    state.add_edge(node, "_cpy_out", state.add_write("b"), None, dace.Memlet(f"b[{whole}]"))
+    return sdfg
+
+
+ROW_MAJOR, COLUMN_MAJOR, PERMUTED = (M * K, K, 1), (1, L, L * M), (K, L * K, 1)
+
+
+@pytest.mark.parametrize("a_strides, b_strides", [(ROW_MAJOR, COLUMN_MAJOR), (COLUMN_MAJOR, PERMUTED)])
+def test_a_copy_between_storage_orders_moves_every_element(a_strides, b_strides):
+    """The second pair has no row-major side: each is packed, in an order of its own."""
     with pytest.raises(ValueError, match="order"):
-        sdfg.expand_library_nodes()
+        copy_between_orders("MemcpyCPU", a_strides, b_strides).expand_library_nodes()
+
+    a, b = RNG.random(L * M * K), np.zeros(L * M * K)
+    copy_between_orders("Auto", a_strides, b_strides)(a=a, b=b)
+    index = np.indices((L, M, K))
+    assert np.array_equal(b[np.tensordot(b_strides, index, 1)], a[np.tensordot(a_strides, index, 1)])
 
 
 @pytest.mark.gpu
@@ -176,4 +194,5 @@ if __name__ == "__main__":
         test_every_placement(node_name, lowering)
     for lowering in ("pure", "pure-seq", "CPU", "Auto"):
         test_reduce(lowering)
-    test_memcpy_between_storage_orders_is_refused()
+    test_a_copy_between_storage_orders_moves_every_element(ROW_MAJOR, COLUMN_MAJOR)
+    test_a_copy_between_storage_orders_moves_every_element(COLUMN_MAJOR, PERMUTED)

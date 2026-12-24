@@ -372,6 +372,19 @@ def matrix_layout(*matrices: Operand) -> MatrixLayout | None:
     return None
 
 
+def require_rows(node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace.SDFG", *connectors: str) -> None:
+    """Raise unless the operands on ``connectors`` are what a row-major host LAPACK call reads through a pointer and a
+    leading dimension: matrices with contiguous rows, one column of any stride, and contiguous pivots (``_ipiv``)."""
+    for connector in connectors:
+        found = operand(node, state, sdfg, connector)
+        one_column = len(found.shape) == 1 or symbolic.equal_valued(1, found.shape[-1])
+        if not symbolic.equal_valued(1, found.strides[-1]) and (connector == "_ipiv" or not one_column):
+            raise NotImplementedError(
+                f"{type(node).__name__} {node.label}: {connector} has strides {found.strides}, and the LAPACK call needs "
+                "contiguous rows. Copy it into an array of its own first."
+            )
+
+
 def stepped_strides(desc: "dace.data.Array", subset: "dace.subsets.Range") -> list:
     """The strides ``subset`` walks ``desc`` by: a memlet step scales them."""
     return [stride * rng[2] for stride, rng in zip(desc.strides, subset.ranges)]
