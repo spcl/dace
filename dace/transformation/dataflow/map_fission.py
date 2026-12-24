@@ -514,8 +514,13 @@ class MapFission(transformation.SingleStateTransformation):
                 edge.data.assignments = {k: rewrite(v) for k, v in edge.data.assignments.items()}
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
+        # Avoid import loop
+        from dace.transformation.passes.analysis import loop_analysis
+
         map_node = self.map_entry
         nsdfg_node = None
+        # The names in the body whose value follows a parameter of the map
+        parameter_symbols = set(map_node.map.params)
 
         # If the map is dynamic-ranged, the resulting border arrays would be
         # dynamically sized
@@ -534,6 +539,11 @@ class MapFission(transformation.SingleStateTransformation):
             if any(e.dst is not map_exit and e.dst not in reductions for e in graph.out_edges(nsdfg_node)):
                 return False
             inner_params = self.inner_parameters(nsdfg_node, map_node.map.params)
+            parameter_symbols |= {
+                inner
+                for inner, outer in nsdfg_node.symbol_mapping.items()
+                if not parameter_symbols.isdisjoint(symbolic.free_symbols_and_functions(outer))
+            }
 
             # Fissioning a component across a conditional needs the branch
             # condition replicated into each fissioned map, currently not supported.
@@ -674,6 +684,10 @@ class MapFission(transformation.SingleStateTransformation):
 
                 # A View owns no storage, so fission cannot widen it by the map extent.
                 if isinstance(ndesc, dt.View):
+                    return False
+
+                # Between the new maps the parameters have no value, so no array sized by one can live there
+                if loop_analysis.sized_by(ndesc, parameter_symbols):
                     return False
 
             # In subgraphs, make sure transients are not used/allocated

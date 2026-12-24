@@ -333,6 +333,7 @@ class BufferExpansion(ppl.Pass):
         candidates: list[str] = []
         library_operands: set[str] | None = None
         nested_operands: set[str] | None = None
+        varying = loop_analysis.assigned_symbols(loop)
         shapes = RegionShapes()
         # Nothing changes while the buffers are judged, so every cover test shares the facts of the SDFG.
         with memoize_facts(sdfg):
@@ -353,6 +354,9 @@ class BufferExpansion(ppl.Pass):
                 if desc.lifetime not in _REINDEXABLE_LIFETIMES:
                     continue
                 if len(desc.shape) < 1:
+                    continue
+                # One slot per iteration needs slots of one size (stockham_fft's ``tmp[R, R**i]``)
+                if loop_analysis.sized_by(desc, varying):
                     continue
                 if not index.confined_to(name, loop_states):
                     continue

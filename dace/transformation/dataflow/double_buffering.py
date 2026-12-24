@@ -52,6 +52,9 @@ class DoubleBuffering(transformation.SingleStateTransformation):
         if not m2for.can_be_applied(graph, expr_index, sdfg, permissive):
             return False
 
+        # Avoid import loop
+        from dace.transformation.passes.analysis import loop_analysis
+
         # Verify that all directly-connected internal access nodes point to
         # transient arrays
         first = True
@@ -59,6 +62,9 @@ class DoubleBuffering(transformation.SingleStateTransformation):
             if isinstance(edge.dst, nodes.AccessNode):
                 desc = sdfg.arrays[edge.dst.data]
                 if not isinstance(desc, data.Array) or not desc.transient:
+                    return False
+                # Both buffers live ahead of the loop, where its variable has no value
+                if loop_analysis.sized_by(desc, map_entry.map.params):
                     return False
                 else:
                     # To avoid duplicate matches, only match the first transient

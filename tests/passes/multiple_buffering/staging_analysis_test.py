@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Detection of the staged buffers of a loop, and multiple buffering through the frontend and code generation."""
 
 import numpy as np
@@ -42,6 +43,15 @@ def test_copy_using_body_symbol_is_rejected():
     staged, rejected = find_staged_buffers(loop, sdfg)
     assert not staged
     assert "assigns" in rejected["buf"]
+
+
+# Reproducer: the slots of one buffer were given the size of whichever iteration came last
+def test_a_buffer_sized_by_the_loop_variable_is_rejected():
+    sdfg = tiled_add("staged_growing_buffer", 2)
+    sdfg.arrays["buf"].set_shape([dace.symbol("t") + TILE])
+    staged, rejected = find_staged_buffers(_loop(sdfg), sdfg)
+    assert not staged
+    assert "size changes" in rejected["buf"]
 
 
 def test_codegen_lowers_pipeline_depth():
