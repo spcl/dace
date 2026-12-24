@@ -26,9 +26,8 @@ class CopyLibraryNode(nodes.LibraryNode):
     path), ``Tasklet`` (bare assignment, no map), ``MemcpyCPU`` (single ``std::memcpy``),
     ``MemcpyCUDA1D``/``2D`` (``gpuMemcpyAsync``/``cudaMemcpy2DAsync``), ``MemcpyCUDANDStrided``
     (Sequential map of ``gpuMemcpyAsync``), ``SharedMemoryCollective`` (block-collective
-    ``dace::GlobalToShared1D`` / ``dace::SharedToGlobal1D`` for a static 1-D transfer, else
-    ``dace::BlockCollective3D`` for rank 1-3, with a trailing ``__syncthreads()`` controlled
-    by ``sync``), ``Cast`` (the only implementation that may change dtype: an element-wise cast,
+    ``dace::BlockCollective3D``, loops around it above rank 3, with a trailing ``__syncthreads()``
+    controlled by ``sync``), ``Cast`` (the only implementation that may change dtype: an element-wise cast,
     staged through a pooled device buffer across the CPU/GPU boundary), ``MemoryEngineBulk``
     (block-collective TMA copy between ``GPU_Global`` and ``GPU_Shared`` on compute capability
     9.0+, leading ``__syncthreads()`` controlled by ``sync``, loads are asynchronous when
@@ -58,15 +57,6 @@ class CopyLibraryNode(nodes.LibraryNode):
         "all but the last so the chain costs one barrier.",
     )
 
-    aligned_words = properties.Property(
-        dtype=bool,
-        default=False,
-        category="Scheduling",
-        desc="SharedMemoryCollective only: when the rows of the region are contiguous on both sides, move "
-        "the global side in aligned 16-byte words (two doubles, four floats, eight halves), peeling the "
-        "unaligned head and tail of each row (dace::BlockCollective3DVec).",
-    )
-
     asynchronous = properties.Property(
         dtype=bool,
         default=True,
@@ -75,10 +65,9 @@ class CopyLibraryNode(nodes.LibraryNode):
         "first reader. Stores and other implementations ignore it, and so does a load whose wait was not placed.",
     )
 
-    def __init__(self, name, *args, sync=True, aligned_words=False, asynchronous=True, **kwargs):
+    def __init__(self, name, *args, sync=True, asynchronous=True, **kwargs):
         super().__init__(name, *args, inputs={INPUT_CONNECTOR_NAME}, outputs={OUTPUT_CONNECTOR_NAME}, **kwargs)
         self.sync = sync
-        self.aligned_words = aligned_words
         self.asynchronous = asynchronous
 
     def src_storage(self, state) -> dtypes.StorageType:

@@ -58,7 +58,7 @@ def test_loads_are_staged_with_one_barrier():
     shared = {name for name, desc in sdfg.arrays.items() if desc.storage == dtypes.StorageType.GPU_Shared}
     assert shared == {"shm_idx", "shm_w"}
     copies = nodes_of(sdfg, CopyLibraryNode)
-    assert len(copies) == 2 and all(not c.sync and c.aligned_words for c in copies)
+    assert len(copies) == 2 and all(not c.sync for c in copies)
     assert len([t for t in nodes_of(sdfg, dace.nodes.Tasklet) if is_barrier(t)]) == 1
     sdfg.validate()
 
