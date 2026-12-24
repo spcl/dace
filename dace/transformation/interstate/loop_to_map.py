@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import copy
 import enum
+import functools
 import itertools
 import warnings
 from collections import ChainMap, Counter, defaultdict
@@ -47,19 +48,26 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.symbol_repo import bound_names
 from dace.sdfg.type_inference import infer_expr_type
-from dace.sdfg.utils import data_in_edges
+from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.symbolic import Facts, as_basic, provably_nonnegative, simplify
 from dace.transformation import helpers
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, wcr_lambda, wcr_operator
 from dace.transformation.passes.analysis import array_facts, canon_stats, loop_analysis, smt_dependence
-from dace.transformation.passes.analysis.loop_analysis import innermost_loop
+from dace.transformation.passes.analysis.analysis import stores_whole_subset, writes_whole_array
+from dace.transformation.passes.analysis.loop_analysis import innermost_loop, without_names
 from dace.transformation.passes.parallelization.facts import SolverFacts
 from dace.transformation.passes.scalar_fission import subsets_cover
 
 IndexExpr = str | int | symbolic.SymbolicType
 #: What a write guarantees in :func:`read_before_written`: a container, or elements and their storing scope
 Store = str | tuple[str, subsets.Subset, nodes.EntryNode | None]
+
+
+class PossibleStore(NamedTuple):
+    """A store that an iteration makes only if the loop around it gets that far: it may make no trip, or leave early."""
+
+    store: Store
 
 
 def _align_itersym(expr, itersym):
@@ -1182,9 +1190,10 @@ def carried_local_transients(
     candidates: set[str],
     ctx: Optional["LiftContext"] = None,
     symbols: SymbolResolver | None = None,
+    from_outside: set[str] | None = None,
 ) -> set[str]:
     """Loop-local transients among candidates whose carried read is written first each iteration."""
-    carried = read_before_written(loop, candidates, ctx=ctx, symbols=symbols)
+    carried = read_before_written(loop, candidates, ctx=ctx, symbols=symbols, from_outside=from_outside)
     if not carried:
         return carried
     return carried & observable_locals(loop, candidates, ctx)
@@ -1198,6 +1207,11 @@ def unclamped_whole(desc: dt.Data) -> subsets.Range:
             extent = next(arg for arg in extent.args if arg != 0)
         extents.append((0, extent - 1, 1))
     return subsets.Range(extents)
+
+
+def reads_through(edge: gr.MultiConnectorEdge[memlet.Memlet]) -> bool:
+    """Whether ``edge`` out of an access node reads it: an edge into a scope exit passes a write out."""
+    return not edge.data.is_empty() and not isinstance(edge.dst, nodes.ExitNode)
 
 
 def passes_through(state: SDFGState, e: gr.MultiConnectorEdge[memlet.Memlet], name: str) -> bool:
@@ -1215,8 +1229,12 @@ def read_before_written(
     holders: Iterable[SDFGState] | None = None,
     ctx: Optional["LiftContext"] = None,
     symbols: SymbolResolver | None = None,
+    from_outside: set[str] | None = None,
 ) -> OrderedSet[str]:
-    """Candidates an iteration can read before writing, via guarded first trip and prior stores."""
+    """Candidates an iteration can read before writing, via guarded first trip and prior stores.
+
+    ``from_outside`` collects the other candidates that may read an element no iteration stores.
+    """
     if holders is None:
         holders = [
             block
@@ -1246,6 +1264,8 @@ def read_before_written(
         return OrderedSet()
 
     carried: OrderedSet[str] = OrderedSet()
+    # Reads of an element that a store ahead of them can, but need not, hold
+    undecided: OrderedSet[tuple[SDFGState, nodes.AccessNode, Any]] = OrderedSet()
     changes: dict[ControlFlowBlock, OrderedSet[str]] = {}
     moving = loop_varying_symbols(loop)
 
@@ -1272,20 +1292,52 @@ def read_before_written(
             ]
         )
 
-    def stored_by(state: SDFGState, dn: nodes.AccessNode) -> OrderedSet[Store]:
-        """What writes into ``dn`` guarantee: whole container, or ``(name, subset, scope_entry)`` elements."""
-        elements = [
-            e.data.get_dst_subset(e, state)
-            for e in state.in_edges(dn)
-            if not e.data.is_empty() and not passes_through(state, e, dn.data)
-        ]
+    guard_key = fixed_guard_key(loop, ctx)
+
+    def keyed(cond: str) -> str:
+        """The key ``cond`` has in ``guarded``: its terms, each written by value where that is fixed."""
+        return " and ".join(f"({guard_key(term) or term})" for term in sorted(guard_terms(cond)))
+
+    def stored_by(state: SDFGState, dn: nodes.AccessNode, held: str | None = None) -> OrderedSet[Store]:
+        """What writes into ``dn`` guarantee: whole container, or ``(name, subset, scope_entry)`` elements. ``held`` is
+        the key of a condition that is true."""
+        elements, bounds = [], []
+        for e in state.in_edges(dn):
+            if e.data.is_empty() or passes_through(state, e, dn.data):
+                continue
+            subset = e.data.get_dst_subset(e, state)
+            view = isinstance(e.src, nodes.AccessNode) and isinstance(e.src.desc(state.sdfg), dt.View)
+            copied = isinstance(e.src, (nodes.AccessNode, nodes.EntryNode)) and not view
+            if copied and not e.data.dynamic:
+                elements.append(subset)
+                continue
+            # The subset only bounds what is stored: around a map that a lifted loop left it is the whole container, and so
+            # it is at a store through an index array. The stores themselves tell
+            holds = lambda cond: held is not None and guard_terms(keyed(cond)) <= guard_terms(held)
+            elements += joined(stored_in_edge(state, e, resolver.facts_at(state), holds))
+            if not e.data.dynamic:
+                bounds.append(subset)
         if any(subset is None for subset in elements):
             return {dn.data}
         scope = state.entry_node(dn)
         whole = unclamped_whole(state.sdfg.arrays[dn.data])
         if scope is None and subsets_cover(elements, whole, symbolic.Facts.none()):
             return {dn.data}
-        return OrderedSet((dn.data, subset, scope) for subset in elements)
+        certain = OrderedSet((dn.data, subset, scope) for subset in elements)
+        return certain | OrderedSet(
+            PossibleStore(dn.data if subset is None else (dn.data, subset, scope)) for subset in bounds
+        )
+
+    def store_guards(state: SDFGState, dn: nodes.AccessNode) -> OrderedSet[str]:
+        """For each write into ``dn`` that nested SDFGs may skip, the key of the terms under which they make it. A term
+        with a name of several values in the iteration keeps that name: it holds until something changes the name, which
+        ``forget`` sees."""
+        found: OrderedSet[str] = OrderedSet()
+        for edge in state.in_edges(dn):
+            guards = nested_guards(state, [edge], write=True) if edge.data.dynamic else ()
+            if guards:
+                found.add(keyed(" and ".join(f"({term})" for term in sorted(guards))))
+        return found
 
     def same_slot(part: subsets.Subset, read: subsets.Subset) -> bool:
         """Whether ``part`` can hold ``read`` when elements are not both known."""
@@ -1299,33 +1351,47 @@ def read_before_written(
                 return False
         return True
 
-    def read_covered(state: SDFGState, dn: nodes.AccessNode, stored: OrderedSet[Store]) -> bool:
-        """Whether ``stored`` holds what ``dn`` reads, widening scoped reads and handling unknown slots."""
+    def read_covered(state: SDFGState, read: gr.MultiConnectorEdge[memlet.Memlet], stored: OrderedSet[Store]) -> bool:
+        """Whether ``stored`` holds what the edge ``read`` out of an access node reads. A read that only possible stores
+        hold is judged later (``undecided``)."""
+        certain = OrderedSet(entry for entry in stored if not isinstance(entry, PossibleStore))
+        if certainly_covered(state, read, certain):
+            return True
+        name = read.src.data
+        if any(
+            isinstance(e, PossibleStore) and name == (e.store if isinstance(e.store, str) else e.store[0])
+            for e in stored
+        ):
+            undecided.add((state, read.src, read))
+            return True
+        return False
+
+    def certainly_covered(
+        state: SDFGState, read: gr.MultiConnectorEdge[memlet.Memlet], stored: OrderedSet[Store]
+    ) -> bool:
+        """Whether the stores ``stored`` hold what ``read`` reads, widening scoped reads and handling unknown slots."""
+        dn = read.src
         if dn.data in stored:
             return True
         entries = [entry for entry in stored if isinstance(entry, tuple) and entry[0] == dn.data]
         if not entries:
             return False
+        subset = read.data.get_src_subset(read, state)
+        if subset is None:
+            return True
         scope = state.entry_node(dn)
+        if scope is not None and any(
+            entry[2] is scope and subsets_cover([entry[1]], subset, symbolic.Facts.none()) for entry in entries
+        ):
+            return True
         parts = [entry[1] for entry in entries if entry[2] is None]
-        for e in state.out_edges(dn):
-            # An edge into a scope exit passes a write out; it reads nothing
-            if e.data.is_empty() or isinstance(e.dst, nodes.ExitNode):
-                continue
-            subset = e.data.get_src_subset(e, state)
-            if subset is None:
-                continue
-            if scope is not None and any(
-                entry[2] is scope and subsets_cover([entry[1]], subset, symbolic.Facts.none()) for entry in entries
-            ):
-                continue
-            subset = widened(state, dn, subset)
-            if fixed_subset(subset) and not any(part.free_symbols & moving for part in parts):
-                # Check reads under enclosing loop bounds (e.g. a guarded block fill).
-                if not subsets_cover(parts, subset, resolver.facts_at(state)):
-                    return False
-            elif not any(same_slot(part, subset) for part in parts):
-                return False
+        subset = widened(state, dn, subset)
+        if fixed_subset(subset) and not any(part.free_symbols & moving for part in parts):
+            # Check reads under enclosing loop bounds (e.g. a guarded block fill).
+            return subsets_cover(parts, subset, resolver.facts_at(state))
+        if not any(same_slot(part, subset) for part in parts):
+            return False
+        undecided.add((state, dn, read))
         return True
 
     resolver = SymbolResolver() if symbols is None else symbols
@@ -1345,6 +1411,13 @@ def read_before_written(
                 )
             changes[block] = names
         return names
+
+    def makes_a_whole_trip(block: LoopRegion) -> bool:
+        """Whether ``block`` runs its body to the end at least once, wherever an iteration reaches it."""
+        if any(may_end(inner, block) for inner in block.nodes()):
+            return False
+        # The facts at the loop itself hold in its body, which only a running trip reaches
+        return block.inverted or loop_analysis.provably_runs(block, 1, resolver.facts_at(block.parent_graph))
 
     # Per enclosing nested loop: iterator, first value, and elements its body stores every iteration.
     earlier: list[tuple[str, sp.Basic, OrderedSet[Store]]] = []
@@ -1392,7 +1465,8 @@ def read_before_written(
         stores = OrderedSet(
             store
             for store in trial - written
-            if isinstance(store, str) or (store[2] is None and not {str(x) for x in store[1].free_symbols} & changed)
+            if not isinstance(store, PossibleStore)
+            and (isinstance(store, str) or store[2] is None and not {str(x) for x in store[1].free_symbols} & changed)
         )
         if stores:
             earlier.append((var, start, stores))
@@ -1420,7 +1494,8 @@ def read_before_written(
         return OrderedSet(
             store
             for store in stored
-            if isinstance(store, str) or (store[2] is None and not {str(x) for x in store[1].free_symbols} & changed)
+            if not isinstance(store, PossibleStore)
+            and (isinstance(store, str) or store[2] is None and not {str(x) for x in store[1].free_symbols} & changed)
         )
 
     def implied_stores(
@@ -1459,7 +1534,8 @@ def read_before_written(
                         else:
                             flags.pop(name, None)
             if flow_read:
-                carried.update(flow_reads(block) - {e[0] if isinstance(e, tuple) else e for e in written})
+                certain = [entry for entry in written if not isinstance(entry, PossibleStore)]
+                carried.update(flow_reads(block) - {e[0] if isinstance(e, tuple) else e for e in certain})
             if block not in relevant:
                 if guarded:
                     forget(guarded, changed_by(block))
@@ -1476,28 +1552,44 @@ def read_before_written(
                 stored = written.union(*stores.values())
                 reached = {writer: OrderedSet(block.bfs_nodes(writer)) for writer in stores}
                 for dn in accessed:
-                    if block.out_degree(dn) == 0:
+                    # An empty edge only orders ``dn`` before another node
+                    reading = [edge for edge in block.out_edges(dn) if reads_through(edge)]
+                    if not reading:
                         continue
                     # Read sees stores reaching it along state edges; unrelated ordering in-edges do not order it.
                     seen = written.union(*(s for writer, s in stores.items() if dn in reached[writer]))
-                    if read_covered(block, dn, seen):
-                        continue
-                    known = nested_read_guards(block, dn)
-                    if (
-                        not (known and read_covered(block, dn, seen | implied_stores(guarded, known)))
-                        and not any(read_covered(block, dn, skips_first_stored(term, dn.data)) for term in known)
-                        and not nested_writes_first(block, dn)
-                    ):
-                        carried.add(dn.data)
+                    for read in reading:
+                        if read_covered(block, read, seen):
+                            continue
+                        known = nested_guards(block, [read], write=False)
+                        if known:
+                            # The stores under guards this read implies: ahead of the state, and of the read in it
+                            held = keyed(" and ".join(f"({term})" for term in sorted(known)))
+                            # A guard recorded under a name this state writes held for the old value
+                            same = {k: v for k, v in guarded.items() if not v[0] & changed_by(block)}
+                            implied = implied_stores(same, guard_terms(held)).union(
+                                *(stored_by(block, writer, held) for writer in stores if dn in reached[writer])
+                            )
+                            if read_covered(block, read, seen | implied):
+                                continue
+                        if not any(read_covered(block, read, skips_first_stored(term, dn.data)) for term in known) and (
+                            not nested_writes_first(block, read)
+                        ):
+                            carried.add(dn.data)
                 written |= stored
                 set_flags(block, written, flags)
+                for dn in stores:
+                    for held in store_guards(block, dn):
+                        before = guarded[held][1] if held in guarded else written
+                        reads = {str(x) for x in properties.CodeBlock(held).get_free_symbols()}
+                        guarded[held] = (reads, before | stored_by(block, dn, held))
             elif isinstance(block, ConditionalBlock):
                 per_branch = []
                 per_branch_flags = []
                 per_branch_guarded = []
                 recorded = {}
                 for position, (cond, body) in enumerate(block.branches):
-                    key = None if cond is None else cond.as_string
+                    key = None if cond is None else keyed(cond.as_string)
                     branch_written = OrderedSet(written)
                     if key is not None:
                         branch_written |= implied_stores(guarded, guard_terms(key))
@@ -1519,7 +1611,8 @@ def read_before_written(
                     per_branch_guarded.append(branch_guarded)
                     # An ``elif`` arm also requires earlier conditions to be false.
                     if key is not None and position == 0:
-                        recorded[key] = ({str(name) for name in cond.get_free_symbols()}, branch_written)
+                        reads = {str(name) for name in properties.CodeBlock(key).get_free_symbols()}
+                        recorded[key] = (reads, branch_written)
                 exhaustive = any(cond is None for cond, branch in block.branches)
                 if exhaustive:
                     merge_guards(guarded, per_branch_guarded, per_branch)
@@ -1538,7 +1631,12 @@ def read_before_written(
                 for name in changed_by(block):
                     flags.pop(name, None)
                 pushed = bool(iteration_stores(block, written, inner))
+                ahead = OrderedSet(written)
                 scan(block, written, inner, dict(flags))
+                if not makes_a_whole_trip(block):
+                    made = written - ahead
+                    written -= made
+                    written |= OrderedSet(e if isinstance(e, PossibleStore) else PossibleStore(e) for e in made)
                 if pushed:
                     earlier.pop()
             elif isinstance(block, ControlFlowRegion):
@@ -1549,6 +1647,27 @@ def read_before_written(
                 forget(guarded, changed_by(block))
 
     scan(loop, OrderedSet(), {})
+    if not undecided:
+        return carried
+    outer = resolver.facts_at(loop) if isinstance(loop, LoopRegion) else symbolic.Facts.none()
+    iteration = IterationStores(loop, guard_key, outer)
+    same = functools.cache(lambda name: stores_same_elements(loop, name))
+    for state, dn, read in undecided:
+        if dn.data in carried:
+            continue
+        facts = resolver.facts_at(state)
+        boxes = iteration.stored_before(state, read, facts)
+        subset = read.data.get_src_subset(read, state)
+        if state.entry_node(dn) is not None:
+            subset = subsets.Range.from_array(state.sdfg.arrays[dn.data])
+        if subset is not None and covers_read(boxes, subset, dn.desc(state.sdfg), facts):
+            continue
+        # One run of a nested SDFG reads what was there before it, whoever stored that
+        if isinstance(loop, LoopRegion) and stored_ahead(loop, state, dn) and same(dn.data):
+            if from_outside is not None:
+                from_outside.add(dn.data)
+        else:
+            carried.add(dn.data)
     return carried
 
 
@@ -1647,14 +1766,9 @@ def guard_terms(cond: str) -> frozenset[str]:
     return frozenset(ast.unparse(term) for term in flat(ast.parse(cond.strip(), mode="eval").body))
 
 
-def nested_writes_first(state: SDFGState, dn: nodes.AccessNode) -> bool:
-    """Whether every use of ``dn`` ends in a NestedSDFG that overwrites the connector."""
-    leaves = [
-        leaf
-        for edge in state.out_edges(dn)
-        if not edge.data.is_empty() and not isinstance(edge.dst, nodes.ExitNode)
-        for leaf in state.memlet_tree(edge).leaves()
-    ]
+def nested_writes_first(state: SDFGState, read: gr.MultiConnectorEdge[memlet.Memlet]) -> bool:
+    """Whether every use of the edge ``read`` ends in a NestedSDFG that overwrites the connector."""
+    leaves = list(state.memlet_tree(read).leaves())
     return bool(leaves) and all(
         isinstance(leaf.dst, nodes.NestedSDFG)
         and leaf.dst_conn is not None
@@ -1663,49 +1777,96 @@ def nested_writes_first(state: SDFGState, dn: nodes.AccessNode) -> bool:
     )
 
 
-def nested_read_guards(state: SDFGState, dn: nodes.AccessNode) -> set[str]:
-    """Outer-scope terms that hold wherever ``dn`` is used."""
+def nested_guards(state: SDFGState, edges: Iterable[gr.MultiConnectorEdge[memlet.Memlet]], write: bool) -> set[str]:
+    """Outer-scope terms under which every nested SDFG ``edges`` lead to makes its access."""
     common: set[str] | None = None
-    for edge in state.out_edges(dn):
-        if edge.data.is_empty():
-            continue
+    for edge in edges:
         for leaf in state.memlet_tree(edge).leaves():
-            node = leaf.dst
-            if not isinstance(node, nodes.NestedSDFG) or leaf.dst_conn is None:
+            node, conn = (leaf.src, leaf.src_conn) if write else (leaf.dst, leaf.dst_conn)
+            if not isinstance(node, nodes.NestedSDFG) or conn is None:
                 return set()
-            conds = connector_guards(state, node, leaf.dst_conn)
+            conds = connector_guards(state, node, conn)
             common = conds if common is None else common & conds
             if not common:
                 return set()
     return common or set()
 
 
-def connector_guards(state: SDFGState, node: nodes.NestedSDFG, conn: str) -> set[str]:
-    """Terms guarding identity-mapped accesses of ``conn`` inside ``node``."""
-    inner = node.sdfg
-    rebound = {name for edge in inner.all_interstate_edges() for name in edge.data.assignments}
-    rebound |= {r.loop_variable for r in inner.all_control_flow_regions() if isinstance(r, LoopRegion)}
+def scalar_behind(state: SDFGState, node: nodes.NestedSDFG, connector: str) -> str | None:
+    """The scalar container of ``state`` that ``node`` reads through ``connector``, if it reads the value that ``state``
+    leaves in it: ``state`` does not write it, or does so ahead of the read alone."""
+    if connector not in node.in_connectors or connector in node.out_connectors:
+        return None
+    sources = [state.memlet_path(edge)[0].src for edge in state.in_edges_by_connector(node, connector)]
+    if len({src.data if isinstance(src, nodes.AccessNode) else None for src in sources}) != 1:
+        return None
+    if not isinstance(sources[0], nodes.AccessNode):
+        return None
+    desc = sources[0].desc(state.sdfg)
+    # A view changes with the container behind it
+    if desc.total_size != 1 or isinstance(desc, dt.View):
+        return None
+    name = sources[0].data
+    written = [dn for dn in state.data_nodes() if dn.data == name and is_written(state, dn)]
+    ahead = all(dn is src or reaches(state, dn, src) for dn in written for src in sources)
+    return name if ahead else None
+
+
+def outer_condition(state: SDFGState, node: nodes.NestedSDFG) -> Callable[[str], str | None]:
+    """The function that writes a condition of ``node`` in the names of ``state``, where they hold the same values. None
+    if a name in it has no such counterpart."""
+    rebound = {name for edge in node.sdfg.all_interstate_edges() for name in edge.data.assignments}
+    rebound |= {r.loop_variable for r in node.sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)}
+    params: set[str] = set()
     scope = state.entry_node(node)
     while scope is not None:
-        rebound |= set(scope.map.params)
+        params |= set(scope.map.params)
         scope = state.entry_node(scope)
+
+    def outer(name: str) -> str | None:
+        if name in rebound:
+            return None
+        found = name if str(node.symbol_mapping.get(name)) == name else scalar_behind(state, node, name)
+        return None if found in params else found
+
+    def written(condition: str) -> str | None:
+        names = {str(s): outer(str(s)) for s in properties.CodeBlock(condition).get_free_symbols()}
+        if None in names.values():
+            return None
+        tree = ast.parse(condition.strip(), mode="eval").body
+        return ast.unparse(astutils.ASTFindReplace(names).visit(tree))
+
+    return written
+
+
+def connector_guards(state: SDFGState, node: nodes.NestedSDFG, conn: str) -> set[str]:
+    """The conditions, in the names of ``state``, that guard every access of ``conn`` inside ``node``."""
+    inner = node.sdfg
+    outer = outer_condition(state, node)
+    # A read on an edge or in a header sits under no branch checked below
+    if conn in control_flow_reads(inner):
+        return set()
     common: set[str] | None = None
     for st in inner.states():
         for an in st.data_nodes():
             if an.data != conn:
                 continue
-            conds: set[str] = set()
+            # A guard one level further down holds here too
+            sides = [
+                nested_guards(st, edges, write)
+                for edges, write in ((data_in_edges(st, an), True), (data_out_edges(st, an), False))
+                if edges
+            ]
+            conds = set.intersection(*sides) if sides else set()
             block = st
             while block is not None and block is not inner:
                 parent = block.parent_graph
                 if isinstance(parent, ConditionalBlock) and len(parent.branches) == 1:
                     cond, body = parent.branches[0]
                     if body is block and cond is not None:
-                        for term in guard_terms(cond.as_string):
-                            free = {str(s) for s in properties.CodeBlock(term).get_free_symbols()}
-                            if not free & rebound and all(str(node.symbol_mapping.get(s)) == s for s in free):
-                                conds.add(term)
+                        conds |= guard_terms(cond.as_string)
                 block = parent
+            conds = {text for cond in conds if (text := outer(cond)) is not None}
             common = conds if common is None else common & conds
             if not common:
                 return set()
@@ -1796,6 +1957,504 @@ def dead_fill(state: SDFGState, name: str) -> bool:
     if not all(all(e.data.is_empty() for e in state.out_edges(n)) for n in state.data_nodes() if n.data == name):
         return False
     return PRIVATE_LARGE_FILLS.get() or not problem_sized(state.sdfg, name)
+
+
+def certain_sweep(box: subsets.Range, name: str, bounds: tuple, facts: symbolic.Facts) -> subsets.Range | None:
+    """The union of ``box`` over ``name`` in ``bounds`` (first, last, step) if it is a box without gaps.
+
+    None if a sweep of no trips would get a box that is not empty: ``box`` does not move with ``name``, or its moving
+    axis spans more than one element and neither the sweep nor that axis is proven non-empty.
+    """
+    first, last, step = bounds
+    if first is None or last is None or step != 1:
+        return None
+    moved = [k for k, axis in enumerate(box.ranges) if name in subsets.Range([axis]).free_symbols]
+    if len(moved) != 1:
+        return None
+    low, high, stride = map(sp.sympify, box.ranges[moved[0]])
+    symbol = next((s for s in low.free_symbols if str(s) == name), None)
+    if symbol is None or stride != 1:
+        return None
+    shift, shift_high = (symbolic.simplify(bound.subs(symbol, symbol + 1) - bound) for bound in (low, high))
+    if shift != shift_high or symbol in shift.free_symbols:
+        return None
+    if shift != 1:
+        # Blocks side by side, each as wide as the step to the next one: ``x[i * n + j]`` for all ``j`` in ``0:n``
+        if symbolic.simplify(high - low + 1 - shift) != 0 or not provably_nonnegative(shift, facts):
+            return None
+    elif symbolic.simplify(high - low) != 0 and not (
+        provably_nonnegative(sp.sympify(last - first), facts) and provably_nonnegative(high - low, facts)
+    ):
+        return None
+    ranges = list(box.ranges)
+    ranges[moved[0]] = (low.subs(symbol, first), high.subs(symbol, last), stride)
+    return subsets.Range(ranges)
+
+
+def may_end(block: ControlFlowBlock, region: ControlFlowRegion) -> bool:
+    """Whether a run of ``block``, one of the blocks of ``region``, can skip the blocks of ``region`` behind it: through a
+    return, or a break or continue of ``region`` itself or a loop around it. One of a loop in ``block`` ends only that."""
+    inside = [block, *block.all_control_flow_blocks()] if isinstance(block, AbstractControlFlowRegion) else [block]
+    return any(
+        isinstance(b, ReturnBlock) or (isinstance(b, (BreakBlock, ContinueBlock)) and innermost_loop(b) not in inside)
+        for b in inside
+    )
+
+
+def chain(region: ControlFlowRegion) -> list[ControlFlowBlock] | None:
+    """The blocks of ``region`` in the order every pass takes, up to a jump, or None if there is a choice between them."""
+    if not array_facts.straight(region):
+        return None
+    return list(cfg_analysis.blockorder_topological_sort(region, recursive=False, ignore_nonstate_blocks=False))
+
+
+def stored_by_nested(
+    state: SDFGState, node: nodes.NestedSDFG, connector: str, facts: symbolic.Facts, holds: Callable[[str], bool]
+) -> list[subsets.Range]:
+    """Boxes every run of ``node`` stores through ``connector``, in the names of ``state``."""
+    local = (node.sdfg.symbols.keys() | node.sdfg.arrays.keys()) - node.symbol_mapping.keys()
+    outer = outer_condition(state, node)
+    known = lambda condition: (text := outer(condition)) is not None and holds(text)
+    boxes = [copy.deepcopy(box) for box in without_names(stored_by_run(node.sdfg, connector, facts, known), local)]
+    for box in boxes:
+        symbolic.safe_replace(node.symbol_mapping, box.replace)
+    return boxes
+
+
+def stored_in_edge(
+    state: SDFGState, edge: gr.MultiConnectorEdge[memlet.Memlet], facts: symbolic.Facts, holds: Callable[[str], bool]
+) -> list[subsets.Range]:
+    """Boxes that one run of the scope around ``edge`` certainly stores through it, without gaps, where the conditions
+    that ``holds`` accepts are true."""
+    boxes: list[subsets.Range] = []
+    for leaf in state.memlet_tree(edge).leaves():
+        source, subset = leaf.src, leaf.data.get_dst_subset(leaf, state)
+        if subset is None or leaf.data.wcr is not None:
+            continue
+        if isinstance(edge.dst, nodes.AccessNode) and passes_through(state, leaf, edge.dst.data):
+            continue
+        # A store through an index array names all of the container and stores one element
+        if isinstance(source, nodes.Tasklet) and not stores_whole_subset(leaf):
+            continue
+        if isinstance(source, nodes.LibraryNode) and (leaf.data.dynamic or source.folds_onto_output()):
+            continue
+        # Its edge names all of the view, whatever was stored into it
+        if isinstance(source, nodes.AccessNode) and isinstance(view := source.desc(state.sdfg), dt.View):
+            if not any(writes_whole_array(state, e, view) for e in data_in_edges(state, source)):
+                continue
+        found = [subset if isinstance(subset, subsets.Range) else subsets.Range.from_indices(subset)]
+        if isinstance(source, nodes.NestedSDFG):
+            # Its connector names the whole container, whatever the body stores
+            found = stored_by_nested(state, source, leaf.src_conn, facts, holds)
+        # A copy out of a scope entry stores inside that scope
+        entry = source if isinstance(source, nodes.EntryNode) else state.entry_node(source)
+        scope = state.entry_node(edge.dst)
+        while entry is not scope:
+            if not isinstance(entry, nodes.MapEntry):
+                found = []
+                break
+            for param, bounds in reversed(list(zip(entry.map.params, entry.map.range.ranges))):
+                found = [box for old in found if (box := certain_sweep(old, param, bounds, facts)) is not None]
+            found = without_names(found, set(entry.in_connectors))
+            entry = state.entry_node(entry)
+        boxes += found
+    return boxes
+
+
+def stored_by_run(
+    block: ControlFlowBlock, name: str, facts: symbolic.Facts, holds: Callable[[str], bool]
+) -> list[subsets.Range]:
+    """Boxes of ``name`` that every run of ``block`` stores, without gaps, where the conditions ``holds`` accepts are
+    true."""
+    if isinstance(block, SDFGState):
+        return [
+            box
+            for node in block.data_nodes()
+            if node.data == name and block.entry_node(node) is None
+            for edge in block.in_edges(node)
+            if not edge.data.is_empty()
+            for box in stored_in_edge(block, edge, facts, holds)
+        ]
+    if isinstance(block, ConditionalBlock):
+        if block.branches and block.branches[0][0] is not None and holds(block.branches[0][0].as_string):
+            return stored_by_run(block.branches[0][1], name, facts, holds)
+        if not block.branches or block.branches[-1][0] is not None:
+            return []
+        first, *others = [stored_by_run(branch, name, facts, holds) for unused, branch in block.branches]
+        return [box for box in first if all(box in boxes for boxes in others)]
+    if not isinstance(block, ControlFlowRegion):
+        return []
+    # A block that may leave the region early still runs, with what it stores first. The trips of a loop may not
+    blocks = chain(block)
+    if blocks is None:
+        return []
+    jump = next((position for position, inner in enumerate(blocks) if may_end(inner, block)), None)
+    if jump is not None:
+        if isinstance(block, LoopRegion):
+            return []
+        blocks = blocks[: jump + 1]
+    boxes = [box for inner in blocks for box in stored_by_run(inner, name, facts, holds)]
+    if not boxes:
+        return []
+    if not isinstance(block, LoopRegion):
+        return without_names(boxes, interstate_bound_names(block))
+    boxes = without_names(boxes, interstate_bound_names(block, own_loop=block))
+    swept = trips_before(block, boxes, loop_analysis.get_loop_end(block), facts)
+    # The bounds of the loop may name what its body assigns
+    return without_names(swept, interstate_bound_names(block))
+
+
+def trips_before(loop: LoopRegion, boxes: list[subsets.Range], last: Any, facts: symbolic.Facts) -> list[subsets.Range]:
+    """What ``boxes`` of one trip of ``loop`` add up to from its first trip through the one at ``last``."""
+    if not loop.loop_variable or loop.inverted:
+        return []
+    first = loop_analysis.get_init_assignment(loop)
+    if first is None or loop.loop_variable in symbolic.free_symbols_and_functions(first):
+        return []  # ``j = j + 1`` reads the value ahead of the loop, which the name ``j`` has lost
+    bounds = (first, last, loop_analysis.get_loop_stride(loop))
+    return [swept for box in boxes if (swept := certain_sweep(box, loop.loop_variable, bounds, facts)) is not None]
+
+
+def joined(boxes: list[subsets.Range]) -> list[subsets.Range]:
+    """``boxes`` and the boxes that adjacent ones form. An empty one of a pair only makes the joined box smaller than
+    what is stored."""
+    known = list({str(box): box for box in boxes}.values())
+    names = {str(box) for box in known}
+    for first in known:
+        for second in list(known):
+            if first is second or first.dims() != second.dims():
+                continue
+            for low, high in ((first, second), (second, first)):
+                apart = [k for k, (a, b) in enumerate(zip(low.ranges, high.ranges)) if a != b]
+                if len(apart) != 1:
+                    continue
+                (a, b, step), (c, d, other) = low.ranges[apart[0]], high.ranges[apart[0]]
+                if step != 1 or other != 1 or symbolic.simplify(c - b) != 1:
+                    continue
+                box = subsets.Range([(a, d, 1) if k == apart[0] else axis for k, axis in enumerate(low.ranges)])
+                if str(box) not in names:
+                    names.add(str(box))
+                    known.append(box)
+    return known
+
+
+def covers_read(boxes: list[subsets.Range], read: subsets.Subset, desc: dt.Data, facts: symbolic.Facts) -> bool:
+    """Whether ``boxes`` hold ``read`` of a container ``desc``. A box that spans an axis whole holds every index of it
+    a read inside the bounds can have: ``t[j, 0:F]`` holds ``t[j, 1]`` whatever ``F`` is."""
+    if subsets_cover(boxes, read, facts):
+        return True
+    whole = unclamped_whole(desc)
+    if not isinstance(read, subsets.Range) or read.dims() != whole.dims():
+        return False
+    for box in boxes:
+        spans = [axis == full for axis, full in zip(box.ranges, whole.ranges)]
+        if any(spans):
+            inside = subsets.Range([axis if span else own for axis, span, own in zip(box.ranges, spans, read.ranges)])
+            if subsets_cover([box], inside, facts):
+                return True
+    return False
+
+
+class IterationStores:
+    """What the blocks of one iteration of ``loop`` store. The boxes of a block serve every read that asks, so they rest
+    on ``facts``, those at ``loop``, alone."""
+
+    def __init__(self, loop: ControlFlowRegion, guard_key: Callable[[str], str | None], facts: symbolic.Facts):
+        self.loop = loop
+        self.guard_key = guard_key
+        self.facts = facts
+        self.written = {n.data for state in loop.states() for n in state.data_nodes() if is_written(state, n)}
+        self.runs: dict[tuple, list[subsets.Range]] = {}
+        self.bound: dict[ControlFlowBlock, set[str]] = {}
+
+    def stored_in(self, block: ControlFlowBlock, name: str, conditions: frozenset[str]) -> list[subsets.Range]:
+        """Boxes of ``name`` that every run of ``block`` stores where ``conditions`` are true."""
+        key = (block, name, conditions)
+        if key not in self.runs:
+            self.runs[key] = stored_by_run(block, name, self.facts, lambda text: self.holds(text, conditions))
+        return self.runs[key]
+
+    def holds(self, condition: str, terms: frozenset[str]) -> bool:
+        """Whether ``condition`` is a conjunction of ``terms``, once its names are written by value."""
+        keys = [self.guard_key(term) for term in guard_terms(condition)]
+        return all(key is not None and guard_terms(key) <= terms for key in keys)
+
+    def assigned_by(self, block: ControlFlowBlock) -> set[str]:
+        """The symbols a run of ``block`` can give another value."""
+        if isinstance(block, SDFGState):
+            return set()
+        if block not in self.bound:
+            self.bound[block] = interstate_bound_names(block)
+        return self.bound[block]
+
+    def stored_before(
+        self, state: SDFGState, read: gr.MultiConnectorEdge[memlet.Memlet], facts: symbolic.Facts
+    ) -> list[subsets.Range]:
+        """Boxes of the container the edge ``read`` of ``state`` reads that an iteration certainly stored before, in the
+        values their names have at the read. ``facts`` hold at ``state``."""
+        node, name = read.src, read.src.data
+        texts = enclosing_conditions(self.loop, state) | nested_guards(state, [read], write=False)
+        conditions = frozenset(
+            term for text in texts if (key := self.guard_key(text)) is not None for term in guard_terms(key)
+        )
+        boxes = [
+            box
+            for other in state.data_nodes()
+            if other.data == name and state.entry_node(other) is None and (other is node or reaches(state, other, node))
+            for edge in state.in_edges(other)
+            if not edge.data.is_empty()
+            for box in stored_in_edge(state, edge, facts, lambda text: self.holds(text, conditions))
+        ]
+        # What the iteration assigns between a store and the read: a box over it names other elements at the read
+        reassigned: set[str] = set()
+        block: ControlFlowBlock = state
+        while block is not self.loop:
+            region = block.parent_graph
+            if isinstance(region, ConditionalBlock):
+                block = region
+                continue
+            # What is ahead of the read ran to its end: a jump taken there would have skipped the read
+            blocks = chain(region)
+            position = 0 if blocks is None else blocks.index(block)
+            for later in range(position, 0, -1):
+                for edge in region.in_edges(blocks[later]):
+                    reassigned |= edge.data.assignments.keys()
+                before = blocks[later - 1]
+                boxes += without_names(self.stored_in(before, name, conditions), reassigned)
+                reassigned |= self.assigned_by(before)
+            if region is self.loop:
+                break
+            # So did the trips before this one, up to a continue
+            skipping = any(
+                isinstance(b, ContinueBlock) and innermost_loop(b) is region for b in region.all_control_flow_blocks()
+            )
+            if blocks is not None and isinstance(region, LoopRegion) and region.loop_variable and not skipping:
+                body = interstate_bound_names(region, own_loop=region)
+                trip = [box for inner in blocks for box in self.stored_in(inner, name, conditions)]
+                counter = symbolic.pystr_to_symbolic(region.loop_variable)
+                swept = trips_before(region, without_names(trip, body), counter - 1, facts)
+                boxes += without_names(swept, body | reassigned)
+            reassigned |= self.assigned_by(region)
+            block = region
+        return joined(without_names(boxes, self.written))
+
+
+def reaches(state: SDFGState, source: nodes.Node, target: nodes.Node) -> bool:
+    """Whether a path of ``state`` leads from ``source`` to ``target``."""
+    return any(node is target for node in state.bfs_nodes(source))
+
+
+def enclosing_conditions(loop: ControlFlowRegion, state: SDFGState) -> set[str]:
+    """The terms of the conditions of the first branches around ``state`` in ``loop``."""
+    conditions: set[str] = set()
+    block: ControlFlowBlock = state
+    while block is not loop:
+        parent = block.parent_graph
+        if (
+            isinstance(parent, ConditionalBlock)
+            and parent.branches[0][1] is block
+            and parent.branches[0][0] is not None
+        ):
+            conditions |= guard_terms(parent.branches[0][0].as_string)
+        block = parent
+    return conditions
+
+
+def assigned_ahead(loop: ControlFlowRegion, name: str, ctx: Optional["LiftContext"]) -> bool:
+    """Whether each read of ``name`` in ``loop`` runs after its one assignment there, by an interstate edge or a store.
+    A read ahead of it sees the value of the iteration before."""
+    edges = [edge for edge in loop.all_interstate_edges() if name in edge.data.assignments]
+    writers = [st for st in loop.states() if any(n.data == name and is_written(st, n) for n in st.data_nodes())]
+    if len(edges) + len(writers) != 1 or (
+        isinstance(loop, LoopRegion) and any(name in code.get_free_symbols() for code in loop.get_meta_codeblocks())
+    ):
+        return False
+    readers = [edge.src for edge in loop.all_interstate_edges() if name in edge_read_symbols(edge.data, ctx)]
+    readers += [
+        block
+        for block in loop.all_control_flow_blocks()
+        if name in _own_reads(block, ctx)
+        or isinstance(block, SDFGState)
+        and any(n.data == name and any(map(reads_through, block.out_edges(n))) for n in block.data_nodes())
+    ]
+    for block in OrderedSet(readers):
+        before = array_facts.preceding_chain(block, stop=loop)[0]
+        if writers:
+            if block is not writers[0] and writers[0] not in before:
+                return False
+            continue
+        source, target = edges[0].src, edges[0].dst
+        entered = block is target or target in before
+        if not entered and isinstance(target, AbstractControlFlowRegion):
+            entered = in_region(block, target)
+        if source not in before or not entered:
+            return False
+    return True
+
+
+def fixed_guard_key(loop: ControlFlowRegion, ctx: Optional["LiftContext"] = None) -> Callable[[str], str | None]:
+    """The function that writes a condition over names that keep their value while an iteration of ``loop`` reads them,
+    with each symbol that a single edge assigns and each scalar that one plain copy fills replaced by its value. None
+    for a condition over a name that has two values in an iteration: one assigned twice or in an inner loop, or read
+    ahead of its assignment.
+
+    ``if m: ...`` and ``if m2: ...`` with ``m = c[i]`` and ``m2 = c[i]`` get one key.
+    """
+    edges = {name: edge for edge in loop.all_interstate_edges() for name in edge.data.assignments}
+    writers = {n.data: st for st in loop.states() for n in st.data_nodes() if is_written(st, n)}
+    counters = {b.loop_variable for b in loop.all_control_flow_blocks() if isinstance(b, LoopRegion)}
+    changed = writers.keys() | edges.keys() | counters
+    values = {name: symbolic.pystr_to_symbolic(edge.data.assignments[name]) for name, edge in edges.items()}
+    if isinstance(loop, LoopRegion):
+        copies = array_facts.loop_copies(loop, loop.read_and_write_sets()[1])
+        values |= {name: value for name, (unused, value) in copies.items()}
+    # More than one assignment also fails in ``assigned_ahead``
+    one_value = functools.cache(lambda name: assigned_ahead(loop, name, ctx))
+
+    @functools.cache
+    def fixed(name: str) -> bool:
+        """Whether ``name`` has one value at every read in an iteration."""
+        if name not in changed:
+            return True
+        if name in counters or not one_value(name):
+            return False
+        place = edges[name].src if name in edges else writers[name]
+        return not array_facts.inner_iterators(place, loop)
+
+    def substitutes(name: str) -> bool:
+        if name not in values or not one_value(name):
+            return False
+        read = symbolic.free_symbols_and_functions(values[name]) | symbolic.arrays(values[name])
+        return all(map(fixed, read))
+
+    @functools.cache
+    def key(condition: str) -> str | None:
+        text = symbolic.pystr_to_symbolic(condition)
+        for unused in range(len(values) + 1):
+            known = {x: values[str(x)] for x in text.free_symbols if substitutes(str(x))}
+            if not known:
+                break
+            text = text.subs(known)
+        text = symbolic.symstr(text)
+        return text if all(fixed(str(x)) for x in properties.CodeBlock(text).get_free_symbols()) else None
+
+    return key
+
+
+def stored_ahead(loop: LoopRegion, state: SDFGState, node: nodes.AccessNode) -> bool:
+    """Whether each store of the container of ``node`` in an iteration of ``loop`` is over when ``state`` reads it."""
+    above: list[ControlFlowBlock] = [state]
+    while above[-1] is not loop:
+        above.append(above[-1].parent_graph)
+    for other in loop.states():
+        writes = [n for n in other.data_nodes() if n.data == node.data and is_written(other, n)]
+        if not writes:
+            continue
+        if other is state:
+            if any(isinstance(b, LoopRegion) for b in above[:-1]) or not all(
+                n is node or reaches(state, n, node) for n in writes
+            ):
+                return False
+            continue
+        block: ControlFlowBlock = other
+        while block.parent_graph not in above:
+            block = block.parent_graph
+        region = block.parent_graph
+        depth = above.index(region)
+        if any(isinstance(b, LoopRegion) for b in above[depth:-1]):
+            return False
+        if isinstance(region, ConditionalBlock):
+            continue  # The other branch of the read's own conditional: it did not run
+        order = list(cfg_analysis.blockorder_topological_sort(region, recursive=False, ignore_nonstate_blocks=False))
+        if order.index(block) > order.index(above[depth - 1]):
+            return False
+    return True
+
+
+def names_moving_between_iterations(loop: LoopRegion) -> set[str]:
+    """Names whose value can differ between iterations of ``loop``. A counter of an inner loop or map whose bounds are
+    the same in every iteration takes the same values in each, so it is not one of them."""
+    moving = iteration_varying_symbols(loop) | {loop.loop_variable}
+    assigned = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
+    counters: dict[str, set[str]] = defaultdict(set)
+    for block in loop.all_control_flow_blocks():
+        if isinstance(block, LoopRegion) and block.loop_variable:
+            counters[block.loop_variable] |= header_reads(block)
+        if not isinstance(block, SDFGState):
+            continue
+        for node in block.nodes():
+            if isinstance(node, nodes.AccessNode) and is_written(block, node):
+                moving.add(node.data)
+            elif isinstance(node, nodes.MapEntry):
+                bounds = {str(x) for x in node.map.range.free_symbols}
+                for param in node.map.params:
+                    counters[param] |= bounds
+    counters = {name: reads - {name} for name, reads in counters.items() if name in moving - assigned}
+    # Two counters that bound each other keep each other moving
+    while fixed := {name for name, reads in counters.items() if name in moving and not reads & moving}:
+        moving -= fixed
+    return moving
+
+
+def stores_same_elements(loop: LoopRegion, name: str) -> bool:
+    """Whether every iteration of ``loop`` stores the same elements of ``name``, so what one leaves out all leave out.
+
+    That takes more than equal subsets: each store must also run in all iterations or in none.
+    """
+    if any(may_end(block, loop) for block in loop.nodes()):
+        return False
+    moving = names_moving_between_iterations(loop)
+    counters = {b.loop_variable for b in loop.all_control_flow_blocks() if isinstance(b, LoopRegion)}
+    if any(
+        str(x) in moving
+        for edge in loop.all_interstate_edges()
+        if not edge.data.is_unconditional()
+        for x in edge.data.condition.get_free_symbols()
+    ):
+        return False
+    stored = {
+        state: edges
+        for state in loop.states()
+        if (edges := [e for n in state.data_nodes() if n.data == name for e in data_in_edges(state, n)])
+    }
+    # A jump decides how often the stores in the loop it belongs to run
+    jumps = [
+        block
+        for block in loop.all_control_flow_blocks()
+        if isinstance(block, (BreakBlock, ContinueBlock))
+        and any(state in stored for state in innermost_loop(block).states())
+    ]
+    for block in [*stored, *jumps]:
+        region, around, named = block.parent_graph, set(), set()
+        while region is not loop:
+            if header_reads(region) & moving:
+                return False
+            if isinstance(region, LoopRegion):
+                around.add(region.loop_variable)
+            named |= header_reads(region)
+            region = region.parent_graph
+        # Outside its loop a counter holds what the iteration before left in it
+        stale = counters - around
+        if named & stale:
+            return False
+        if block in jumps:
+            continue
+        state = block
+        for leaf in (leaf for edge in stored[state] for leaf in state.memlet_tree(edge).leaves()):
+            subset = leaf.data.get_dst_subset(leaf, state)
+            # A nested SDFG may skip elements its connector names
+            if subset is None or leaf.data.dynamic or isinstance(leaf.src, nodes.NestedSDFG):
+                return False
+            if {str(x) for x in subset.free_symbols} & (moving | stale):
+                return False
+            entry = state.entry_node(leaf.src)
+            while entry is not None:
+                if not isinstance(entry, nodes.MapEntry) or moving.intersection(entry.map.params):
+                    return False
+                if {str(x) for x in entry.map.range.free_symbols} & (moving | stale | entry.in_connectors.keys()):
+                    return False
+                entry = state.entry_node(entry)
+    return True
 
 
 def split_loop_containers(sdfg: SDFG, loop_states: OrderedSet, ctx: "LiftContext") -> tuple[set[str], set[str]]:
@@ -3653,6 +4312,8 @@ class LoopLift:
         constant_set = {name for name in rw_set if name in sdfg.constants_prop and sdfg.arrays[name].transient}
         unique_set = set()
         filled: set[str] = set()
+        # Those the loop may read where it stores nothing: the private copy starts from what the fill left.
+        seeded: set[str] = set()
         outside_reads: set[str] | None = None
         for name in rw_set - constant_set:
             if not sdfg.arrays[name].transient:
@@ -3680,9 +4341,11 @@ class LoopLift:
             found = any(not dead_fill(st, name) for st in outside)
             # Written outside but never read there: copy into nest if every iteration writes before it reads.
             if outside and not found:
-                found = bool(carried_local_transients(self.loop, {name}, lift_ctx))
+                kept: set[str] = set()
+                found = bool(carried_local_transients(self.loop, {name}, lift_ctx, from_outside=kept))
                 if not found:
                     filled.add(name)
+                    seeded |= kept
 
             iatl_name = name
             if name in view_to_data:
@@ -3744,17 +4407,33 @@ class LoopLift:
                 name = root_data_name
             nsdfg.arrays[name] = copy.deepcopy(sdfg.arrays[name])
 
+        # The outside value enters through its own connector and is copied ahead of the body.
+        outside_value: dict[str, str] = {}
+        if seeded := sorted(seeded & unique_set):
+            seed = nsdfg.add_state_before(nsdfg.start_block, "outside_value", is_start_block=True)
+            for name in seeded:
+                desc = copy.deepcopy(sdfg.arrays[name])
+                desc.transient = False
+                outside_value[name] = nsdfg.add_datadesc(f"{name}_outside", desc, find_new_name=True)
+                seed.add_nedge(
+                    seed.add_read(outside_value[name]), seed.add_write(name), memlet.Memlet.from_array(name, desc)
+                )
+
         # Relaxed fill copies go to per-iteration heap, not pinned thread stack.
         if any(name in filled and problem_sized(sdfg, name) for name in unique_set):
             for name in unique_set:
                 if type(nsdfg.arrays.get(name)) is dt.Array and problem_sized(sdfg, name):
                     nsdfg.arrays[name].storage = dtypes.StorageType.CPU_Heap
                     nsdfg.arrays[name].lifetime = dtypes.AllocationLifetime.State
+            # The outside buffer the copies start from is as large as they are.
+            for name in outside_value:
+                if problem_sized(sdfg, name) and sdfg.arrays[name].storage is dtypes.StorageType.Default:
+                    sdfg.arrays[name].storage = dtypes.StorageType.CPU_Heap
 
         # Add NestedSDFG node
         declare_lifted_symbols(nsdfg, sdfg, self.loop, lift_ctx)
         read_set, write_set = dict.fromkeys(sorted(read_set)), dict.fromkeys(sorted(write_set))
-        cnode = body.add_nested_sdfg(nsdfg, read_set, write_set)
+        cnode = body.add_nested_sdfg(nsdfg, dict.fromkeys([*read_set, *outside_value.values()]), write_set)
         passed_on: dict[str, dtypes.typeclass] = {}
         if sdfg.parent:
             # Only what the loop body uses: a mapped symbol it never reads is an unused mapping
@@ -3768,6 +4447,9 @@ class LoopLift:
         for name in read_set:
             r = body.add_read(name)
             body.add_edge(r, None, cnode, name, memlet.Memlet.from_array(name, sdfg.arrays[name]))
+        for name, connector in outside_value.items():
+            r = body.add_read(name)
+            body.add_edge(r, None, cnode, connector, memlet.Memlet.from_array(name, sdfg.arrays[name]))
         for name in write_set:
             w = body.add_write(name)
             body.add_edge(cnode, name, w, None, memlet.Memlet.from_array(name, sdfg.arrays[name]))

@@ -11,6 +11,7 @@ from dace.properties import CodeBlock
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.buffer_expansion import BufferExpansion
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 ROWS, COLUMNS = 16, 40
 MOVED = ["edge", "branch", "inner", "counter", "swept"]
@@ -24,23 +25,36 @@ def copied(region, label: str, source: str, target: str, start: bool = False) ->
     return state
 
 
-def loop_that_moves_a_name(kind: str) -> tuple[dace.SDFG, LoopRegion]:
+def filled(region, start: bool = False) -> dace.SDFGState:
+    """A state of ``region`` that stores 1 into all of ``buf``."""
+    state = region.add_state("fill", is_start_block=start)
+    ones = {"o": dace.Memlet("buf[k]")}
+    state.add_mapped_tasklet("ones", {"k": f"0:{COLUMNS}"}, {}, "o = 1.0", ones, external_edges=True)
+    return state
+
+
+def loop_that_moves_a_name(kind: str, fill_inside: bool = False) -> tuple[dace.SDFG, LoopRegion]:
     """``m = P[i]; buf[0:m] = A[i, 0:m]; B[i, 0:m] = buf[0:m]`` over ``i``, with ``m`` moved to ``Q[i]`` between the two:
     on an ``edge``, in a ``branch``, by an ``inner`` loop around the read, as the ``counter`` of a loop, or in the body
-    of the loop that stores (``swept``). ``plain`` does not move it."""
+    of the loop that stores (``swept``). ``plain`` does not move it. All of ``buf`` is 1 before: from a state ahead of the
+    loop, or with ``fill_inside`` from its first iteration."""
     sdfg = dace.SDFG(f"definition_{kind}")
     for name in ("P", "Q"):
         sdfg.add_array(name, [ROWS], dace.int64)
     for name in ("A", "B"):
         sdfg.add_array(name, [ROWS, COLUMNS], dace.float64)
     sdfg.add_transient("buf", [COLUMNS], dace.float64)
-    fill = sdfg.add_state("fill", is_start_block=True)
-    ones = {"o": dace.Memlet("buf[k]")}
-    fill.add_mapped_tasklet("ones", {"k": f"0:{COLUMNS}"}, {}, "o = 1.0", ones, external_edges=True)
     loop = LoopRegion("rows", f"i < {ROWS}", "i", "i = 0", "i = i + 1")
-    sdfg.add_node(loop)
-    sdfg.add_edge(fill, loop, dace.InterstateEdge())
-    first = loop.add_state("first", is_start_block=True)
+    sdfg.add_node(loop, is_start_block=fill_inside)
+    first = loop.add_state("first", is_start_block=not fill_inside)
+    if fill_inside:
+        once, once_body = ConditionalBlock("once"), ControlFlowRegion("once_body", sdfg=sdfg)
+        loop.add_node(once, is_start_block=True)
+        once.add_branch(CodeBlock("i == 0"), once_body)
+        filled(once_body, start=True)
+        loop.add_edge(once, first, dace.InterstateEdge())
+    else:
+        sdfg.add_edge(filled(sdfg, start=True), loop, dace.InterstateEdge())
     moved = dace.InterstateEdge(assignments={"m": "Q[i]"})
     if kind == "swept":
         store = LoopRegion("store", "j < m", "j", "j = 0", "j = j + 1")
@@ -94,6 +108,18 @@ def test_a_write_covers_a_read_only_while_its_names_keep_their_values(kind):
     sdfg, loop = loop_that_moves_a_name(kind)
     sdfg.validate()
     assert BufferExpansion.defined_before_read(loop, "buf") == (kind == "plain")
+
+
+@pytest.mark.parametrize("kind", ["plain", *MOVED])
+def test_a_buffer_only_the_first_iteration_fills_keeps_its_loop(kind):
+    """Rows of ``buf`` beyond the moved bound come from iteration 0: as a map, other threads read them unset."""
+    expected = values(loop_that_moves_a_name(kind)[0])
+    sdfg = loop_that_moves_a_name(kind, fill_inside=True)[0]
+    sdfg.name += "_first_iteration"
+    ParallelizeLoops().apply_pass(sdfg, {})
+    kept = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable == "i"]
+    assert len(kept) == (0 if kind == "plain" else 1)
+    assert np.array_equal(values(sdfg), expected)
 
 
 def test_a_branch_that_leaves_the_loop_is_analyzed():

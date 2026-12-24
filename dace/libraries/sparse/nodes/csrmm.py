@@ -20,6 +20,7 @@ from dace.libraries.sparse.block import csr_block_sdfg
 from dace.libraries.sparse.staging import CONNECTORS, needs_copy, require_contiguous, stage_on_device
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.helper import free_parameters
+from dace.sdfg.utils import data_in_edges
 from dace.symbolic import symstr
 from dace.transformation.transformation import ExpandTransformation
 
@@ -527,7 +528,7 @@ class CSRMM(dace.sdfg.nodes.LibraryNode):
         self.beta = beta
 
     def validate(self, sdfg, state):
-        if len(state.in_edges(self)) not in [4, 5]:
+        if len(data_in_edges(state, self)) not in [4, 5]:
             raise ValueError("Expected 4 or 5 inputs to CSRMM")
         size_a_rowptr, _, _, size_b, size_out_c = (operand(self, state, sdfg, conn).shape for conn in CONNECTORS)
         size_in_c = operand(self, state, sdfg, "_cin").shape if "_cin" in self.in_connectors else None

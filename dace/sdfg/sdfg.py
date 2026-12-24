@@ -931,10 +931,8 @@ class SDFG(ControlFlowRegion):
             fixed = FixNestedSDFGReferences().apply_pass(result, {})
             if fixed:
                 warnings.warn(f"Fixed {fixed} nested SDFG parent references during deep copy.")
-        # A history entry's subgraph view names live graph objects, some of which a later pass removed. Copy it with
-        # its own memo, seeded with this SDFG so the view's back-reference terminates on the live copy: a detached
-        # snapshot must not resolve a shared nested SDFG onto a state that is no longer in the tree.
-        result._transformation_hist = copy.deepcopy(self._transformation_hist, {id(self): result})
+        # An entry holds no graph object (``append_transformation``), so it needs nothing of what was copied above
+        result._transformation_hist = copy.deepcopy(self._transformation_hist)
 
         return result
 
@@ -1704,25 +1702,28 @@ class SDFG(ControlFlowRegion):
 
     def append_transformation(self, transformation):
         """
-        Appends a transformation to the transformation history of this SDFG.
+        Appends a record of a transformation to the transformation history of this SDFG.
         If this is the first transformation being applied, it also saves the
         initial state of the SDFG to return to and play back the history.
 
         :param transformation: The transformation to append.
+        :return: The history entry (``TransformationBase.record``), or None if no history is kept.
         """
         if Config.get_bool("store_history") is False:
-            return
+            return None
         # Make sure the transformation is appended to the root SDFG.
         if self.cfg_id != 0:
-            self.cfg_list[0].append_transformation(transformation)
-            return
+            return self.cfg_list[0].append_transformation(transformation)
 
         if not self.orig_sdfg:
             clone = copy.deepcopy(self)
             clone.transformation_hist = []
             clone.orig_sdfg = None
             self.orig_sdfg = clone
-        self.transformation_hist.append(transformation)
+        entry = type(transformation).__new__(type(transformation))
+        entry.record(transformation)
+        self.transformation_hist.append(entry)
+        return entry
 
     ##########################################
     # Instrumentation-related methods
@@ -3876,7 +3877,9 @@ class SDFG(ControlFlowRegion):
             OffloadToAccelerator,
             fold_constant_tables,
         )
+        from dace.transformation.passes.undefined_stores import DropUndefinedStores
 
+        DropUndefinedStores().apply_pass(self, {})  # it would become a kernel of its own
         fold_constant_tables(self, host_maps)
         # The pipeline runs ControlFlowRaising first, which the offloading depends on.
         results = ppl.Pipeline([OffloadToAccelerator(host_maps=host_maps)]).apply_pass(self, {}) or {}

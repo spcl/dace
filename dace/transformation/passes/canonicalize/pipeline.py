@@ -125,6 +125,7 @@ from dace.transformation.passes.simplification.prune_empty_conditional_branches 
 from dace.transformation.passes.simplify import SimplifyPass
 from dace.transformation.passes.symbol_propagation import SymbolPropagation
 from dace.transformation.passes.symbol_ssa import SymbolSSA
+from dace.transformation.passes.undefined_stores import DropUndefinedStores
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 from dace.transformation.passes.vectorization.tasklet_preprocessing_passes import RewriteModuloToPyMod
 
@@ -639,7 +640,11 @@ def derive_parallelism(target: str, validate: bool = False, wavefront: bool = Tr
     s += [*_inline_single_state(label)]
     s += [(label, EliminateTrivialTasklets())]
     s += [(label, ppl.Pipeline([FuseScopes(perform_map_fusion=False)]))]
+    # Guards computed twice get one name, so a scratch stored under one and loaded under its twin is private.
+    s += [(label, EliminateCommonSubexpressions(reads=False))]
     s += [(label, Parallelize(target=target, wavefront=wavefront))]
+    # The last loops are lifted: ``np.empty`` in a loop body has nothing more to say, and its store would hold up fusion.
+    s += [(label, DropUndefinedStores())]
     return s
 
 
@@ -681,8 +686,7 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
 
 def after_fusion_units(target: str) -> list[ppl.Pass]:
     """Lift and tidy what fusion exposed; closes each maximal-fusion round."""
-    units: list[ppl.Pass] = [EliminateCommonSubexpressions(reads=False)]
-    units += [PatternApplyOnceEverywhere([TrivialMapElimination()])]
+    units: list[ppl.Pass] = [PatternApplyOnceEverywhere([TrivialMapElimination()])]
     # Fused map form needed before these matchers fire.
     units += [LiftContractions(after_fusion=target)]
     # Fusion joined a slice update's map with its result copy across frontend states.

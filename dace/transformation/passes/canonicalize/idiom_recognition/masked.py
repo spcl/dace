@@ -89,6 +89,12 @@ def same_element(memlet: Memlet, array: str, index: tuple[sympy.Basic, ...]) -> 
     return len(points) == len(index) and all(symbolic.simplify(p - i) == 0 for p, i in zip(points, index))
 
 
+def element_read(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> Memlet:
+    """What ``edge`` reads of the access node it leaves. A copy's memlet may name its destination (``x[1]``, the source
+    in ``other_subset``); the subset is ``None`` where the memlet does not say."""
+    return Memlet(data=edge.src.data, subset=copy.deepcopy(edge.data.get_src_subset(edge, state)))
+
+
 def value_of(
     state: SDFGState,
     edge: MultiConnectorEdge[Memlet],
@@ -101,8 +107,7 @@ def value_of(
     ``staged`` values of scalars set in earlier states, and an opaque symbol per other read."""
     source = edge.src
     if isinstance(source, nodes.AccessNode):
-        # The element read from ``source``: a copy's memlet may name its destination (``x[1]``, source in other_subset)
-        read = Memlet(data=source.data, subset=copy.deepcopy(edge.data.get_src_subset(edge, state)))
+        read = element_read(state, edge)
         if same_element(read, *coeff):
             return COEFF
         if prior is not None and same_element(read, prior.data, tuple(b for b, end, step in prior.subset.ndrange())):
@@ -248,10 +253,10 @@ def access_checked(
     """Whether read ``edge`` needs no guard at a loaded index: the branch never writes the data, and each such
     index matches the guard's element in a same-extent dimension (QE ``vkb[ig, ikb]`` by ``deexx[ikb]``)."""
     arrays = state.sdfg.arrays
-    if edge.data.data in written or coeff[0] not in arrays:
+    if edge.src.data in written or coeff[0] not in arrays:
         return False
     guard_extents = arrays[coeff[0]].shape
-    shape = arrays[edge.data.data].shape
+    shape = arrays[edge.src.data].shape
     for (begin, end, step), extent in zip(read_subset.ndrange(), shape):
         index = symbolic.pystr_to_symbolic(begin)
         if not {str(f) for f in index.free_symbols} & loaded:
@@ -276,11 +281,13 @@ def vanishes(
     written: set[str] | None = None,
 ) -> bool:
     """Whether every store in ``state`` keeps its element when the coefficient is zero; a loaded index is read
-    only when access-checked (:func:`access_checked`)."""
+    only when access-checked (:func:`access_checked`). A copy that does not say what it reads or writes may not."""
     for edge in state.edges():
         if not isinstance(edge.src, nodes.AccessNode) or edge.data.is_empty():
             continue
         read_subset = edge.data.get_src_subset(edge, state)
+        if read_subset is None:
+            return False
         expressions = [bound for dimension in read_subset.ndrange() for bound in dimension]
         indirect = {str(s) for expr in expressions for s in expr.free_symbols} & loaded
         if edge.data.dynamic or (
@@ -300,13 +307,14 @@ def vanishes(
         for edge in state.in_edges(node):
             if edge.data.is_empty():
                 continue  # an ordering edge stores nothing
-            if edge.data.dynamic or {str(f) for f in edge.data.subset.free_symbols} & loaded:
+            # The stored element is the destination's: a copy ``x_slice[0] -> x[1]`` names its source in ``data``
+            element = edge.data.get_dst_subset(edge, state)
+            if element is None or edge.data.dynamic or {str(f) for f in element.free_symbols} & loaded:
                 return False  # a scatter through an index array
             wcr = edge.data.wcr is not None
             if wcr and detect_reduction_type(edge.data.wcr) != dtypes.ReductionType.Sum:
                 return False
-            # The stored element is the destination's: a copy ``x_slice[0] -> x[1]`` names its source in ``data``
-            stored = Memlet(data=node.data, subset=copy.deepcopy(edge.data.get_dst_subset(edge, state)))
+            stored = Memlet(data=node.data, subset=copy.deepcopy(element))
             value = value_of(state, edge, coeff, None if wcr else stored, [], staged)
             try:
                 if value is None or symbolic.simplify(value.xreplace({COEFF: 0}) - (0 if wcr else PRIOR)) != 0:
@@ -363,7 +371,12 @@ def mask_reads(
     """Route every read of the coefficient element in ``state`` through ``__out = __in if P else 0``; ``P`` reads the
     ``scalars`` through connectors ``__in_<name>``."""
     sdfg = state.sdfg
-    for edge in [e for e in state.edges() if isinstance(e.src, nodes.AccessNode) and same_element(e.data, *coeff)]:
+    for edge in list(state.edges()):
+        if not isinstance(edge.src, nodes.AccessNode) or edge.data.is_empty():
+            continue
+        read = element_read(state, edge)
+        if not same_element(read, *coeff):
+            continue
         name, desc = sdfg.add_scalar("masked_coeff", sdfg.arrays[coeff[0]].dtype, transient=True, find_new_name=True)
         mask = state.add_tasklet(
             "mask_coeff",
@@ -374,15 +387,13 @@ def mask_reads(
         for scalar in scalars:
             state.add_edge(state.add_access(scalar), None, mask, f"__in_{scalar}", Memlet(f"{scalar}[0]"))
         masked = state.add_access(name)
-        # A copy's ``other_subset`` indexes its destination: the tasklet reads the source element only
-        state.add_edge(
-            edge.src, edge.src_conn, mask, "__in", Memlet(data=edge.data.data, subset=copy.deepcopy(edge.data.subset))
-        )
+        state.add_edge(edge.src, edge.src_conn, mask, "__in", read)
         state.add_edge(mask, "__out", masked, None, Memlet(f"{name}[0]"))
         destination = (
             copy.deepcopy(edge.data.get_dst_subset(edge, state)) if isinstance(edge.dst, nodes.AccessNode) else None
         )
-        state.add_edge(masked, None, edge.dst, edge.dst_conn, Memlet(data=name, subset="0", other_subset=destination))
+        value = Memlet(data=name, subset="0", other_subset=destination, wcr=edge.data.wcr)
+        state.add_edge(masked, None, edge.dst, edge.dst_conn, value)
         state.remove_edge(edge)
 
 

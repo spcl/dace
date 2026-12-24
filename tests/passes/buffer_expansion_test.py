@@ -28,7 +28,7 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.buffer_expansion import BufferExpansion
+from dace.transformation.passes.buffer_expansion import BufferExpansion, rescues
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -318,6 +318,19 @@ def test_guard_refuses_partial_fill_uninitialized_read():
     assert "buf" not in BufferExpansion()._privatizable_buffers(sdfg, loop)
 
 
+@pytest.mark.parametrize("filled, private", [("N", False), ("M", True)])
+def test_guard_reads_the_stores_inside_a_map(filled, private):
+    """The memlet behind the map names all of ``buf``, whatever part the map fills."""
+    sdfg, loop = _scratch_sdfg(buf_transient=True)
+    state = next(state for state in loop.states() if state.label == "write")
+    entry = next(node for node in state.nodes() if isinstance(node, nodes.MapEntry))
+    entry.map.range = dace.subsets.Range.from_string(f"0:{filled}")
+    store = next(e for e in state.edges() if isinstance(e.src, nodes.MapExit))
+    store.data = dace.Memlet("buf[0:M]")
+    sdfg.validate()
+    assert BufferExpansion.defined_before_read(loop, "buf") is private
+
+
 # Reproducer: buffer_expansion: fix off-by-one OOB + probe mappability before scanning buffers (93540823cf)
 def test_guard_refuses_gap_tiling():
     """``buf[0:M]`` and ``buf[M+1:2*M]`` leave a hole at index ``M``; the union does not cover
@@ -485,54 +498,38 @@ def test_view_operand_is_not_expanded():
             assert not (set(arrs) & set(views))
 
 
-def _ordering_read_sdfg(name: str, carried_acc: bool):
-    """``for i: (buf -> zero) ordering; out[i] = 0; buf[0:M] = 2 * a[i, :]; out[i] += sum(buf)`` -- the ordering edge
-    makes ``LoopToMap`` count ``buf`` as read before written (carried), while the define-before-read guard proves it
-    private. ``carried_acc`` adds a genuinely carried ``acc[0] += out[i]`` after it."""
+def forked_body_sdfg(name: str):
+    """``for i: m = M; buf[0:m] = 2 * a[i, :]; if i % 2 == 0: pass; out[i] = sum(buf[0:m])``, the ``if`` a fork of
+    interstate edges. ``LoopToMap`` follows no fork back to the store and counts ``buf`` as carried, the
+    define-before-read guard follows every path and proves it private."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("m", dace.int64)
     sdfg.add_array("a", [N, M], dace.float64)
     sdfg.add_array("out", [N], dace.float64)
-    sdfg.add_array("acc", [1], dace.float64)
     sdfg.add_transient("buf", [M], dace.float64)
     loop = LoopRegion("lp", "i < N", "i", "i = 0", "i = i + 1")
     sdfg.add_node(loop, is_start_block=True)
     head = loop.add_state("head", is_start_block=True)
-    ws = loop.add_state_after(head, "write")
-    rs = loop.add_state_after(ws, "read")
-    zero = head.add_tasklet("zero", {}, {"o": None}, "o = 0.0")
-    head.add_nedge(head.add_read("buf"), zero, dace.Memlet())
-    head.add_edge(zero, "o", head.add_write("out"), None, dace.Memlet("out[i]"))
-    ws.add_mapped_tasklet(
-        "w",
-        {"j": "0:M"},
-        {"x": dace.Memlet("a[i, j]")},
-        "y = 2.0 * x",
-        {"y": dace.Memlet("buf[j]")},
-        external_edges=True,
-    )
-    rs.add_mapped_tasklet(
-        "r",
-        {"j": "0:M"},
-        {"x": dace.Memlet("buf[j]")},
-        "y = x",
-        {"y": dace.Memlet("out[i]", wcr="lambda p, q: p + q")},
-        external_edges=True,
-    )
-    if carried_acc:
-        cs = loop.add_state_after(rs, "carry")
-        add = cs.add_tasklet("acc", {"p": None, "x": None}, {"n": None}, "n = p + x")
-        cs.add_edge(cs.add_read("acc"), None, add, "p", dace.Memlet("acc[0]"))
-        cs.add_edge(cs.add_read("out"), None, add, "x", dace.Memlet("out[i]"))
-        cs.add_edge(add, "n", cs.add_write("acc"), None, dace.Memlet("acc[0]"))
+    ws, even, odd, rs = (loop.add_state(label) for label in ("write", "even", "odd", "read"))
+    loop.add_edge(head, ws, dace.InterstateEdge(assignments={"m": "M"}))
+    loop.add_edge(ws, even, dace.InterstateEdge("i % 2 == 0"))
+    loop.add_edge(ws, odd, dace.InterstateEdge("i % 2 != 0"))
+    loop.add_edge(even, rs, dace.InterstateEdge())
+    loop.add_edge(odd, rs, dace.InterstateEdge())
+    source, target = {"x": dace.Memlet("a[i, j]")}, {"y": dace.Memlet("buf[j]")}
+    ws.add_mapped_tasklet("w", {"j": "0:m"}, source, "y = 2.0 * x", target, external_edges=True)
+    source, target = {"x": dace.Memlet("buf[j]")}, {"y": dace.Memlet("out[i]", wcr="lambda p, q: p + q")}
+    rs.add_mapped_tasklet("r", {"j": "0:m"}, source, "y = x", target, external_edges=True)
     sdfg.validate()
-    return sdfg, loop
+    return sdfg
 
 
 def test_parallelize_loops_lifts_a_loop_refused_on_its_scratch_buffer_by_expanding_it():
     """The loop maps only once the buffer has one copy per iteration, which the lift makes."""
     from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, loop_parallelizes
 
-    sdfg, loop = _ordering_read_sdfg("pl_expands_buffers", carried_acc=False)
+    sdfg = forked_body_sdfg("pl_expands_buffers")
+    loop = next(b for b in sdfg.nodes() if isinstance(b, LoopRegion))
     assert not loop_parallelizes(loop)
     ParallelizeLoops().apply_pass(sdfg, {})
     sdfg.validate()
@@ -540,8 +537,39 @@ def test_parallelize_loops_lifts_a_loop_refused_on_its_scratch_buffer_by_expandi
     n, m = 6, 5
     a = np.random.default_rng(7).random((n, m))
     out = np.zeros(n)
-    sdfg(a=a, out=out, acc=np.zeros(1), N=n, M=m)
+    sdfg(a=a, out=out, N=n, M=m)
     assert np.allclose(out, 2.0 * a.sum(axis=1))
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_buffer_a_nested_sdfg_reads_is_not_expanded(nested):
+    """The nested SDFG declares ``buf`` as ``[M]``: with ``buf`` expanded to ``[N, M]`` its connector named another
+    shape and propagation raised."""
+    sdfg = dace.SDFG(f"buffer_into_nested_{nested}")
+    sdfg.add_symbol("M", dace.int64)
+    for name in ("a", "out"):
+        sdfg.add_array(name, [N, M], dace.float64)
+    sdfg.add_transient("buf", [M], dace.float64)
+    loop = LoopRegion("rows", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    fill = loop.add_state("fill", is_start_block=True)
+    source, target = {"x": dace.Memlet("a[i, k]")}, {"y": dace.Memlet("buf[k]")}
+    fill.add_mapped_tasklet("fill", {"k": "0:M"}, source, "y = x", target, external_edges=True)
+    use = loop.add_state_after(fill, "use")
+    source, target = {"x": dace.Memlet("buf[k]")}, {"y": dace.Memlet("out[i, k]")}
+    if not nested:
+        use.add_mapped_tasklet("use", {"k": "0:M"}, source, "y = x", target, external_edges=True)
+    else:
+        body = dace.SDFG("body")
+        body.add_symbol("i", dace.int64)
+        body.add_array("buf", [M], dace.float64)
+        body.add_array("out", [N, M], dace.float64)
+        body.add_state().add_mapped_tasklet("use", {"k": "0:M"}, source, "y = x", target, external_edges=True)
+        node = use.add_nested_sdfg(body, {"buf"}, {"out"}, {"i": "i", "N": "N", "M": "M"})
+        use.add_edge(use.add_read("buf"), None, node, "buf", dace.Memlet("buf[0:M]"))
+        use.add_edge(node, "out", use.add_write("out"), None, dace.Memlet("out[0:N, 0:M]"))
+    sdfg.validate()
+    assert rescues(sdfg, loop, "buf") != nested
 
 
 def test_expansion_gives_a_copy_that_names_only_its_target_its_own_slot():

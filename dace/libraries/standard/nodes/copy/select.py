@@ -20,18 +20,11 @@ from dace.libraries.standard.nodes.copy.common import (
     _both_packed_same_layout,
     _is_cross_cpu_gpu,
     cuda2d_pitch_params,
-    hull_copy_is_safe,
-    strided_copy_calls,
 )
 from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
 
 if TYPE_CHECKING:
     from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
-
-
-# More gpuMemcpy calls than this for one strided host/device copy, or a count known only at run time, and the copy is
-# staged through a packed buffer: one transfer plus one copy on the device or host side.
-STAGED_COPY_MIN_CALLS = 5
 
 
 def select_copy_implementation(node: "CopyLibraryNode", parent_state: dace.SDFGState) -> str:
@@ -171,17 +164,16 @@ def _refine_cuda_impl_for_subsets(node: "CopyLibraryNode", parent_state: dace.SD
       collapsed rank 2, 2D pitched layout matches    -> ``MemcpyCUDA2D``
       collapsed rank 1, both sides equal length      -> ``MemcpyCUDA2D`` (degenerate ``(1, N)``)
       same-side (no CPU/GPU boundary)                -> ``MappedTasklet`` (per-element loop nest)
+      cross CPU/GPU, pooled HIP, common stride-1 axis -> ``MemcpyCUDANDStrided`` (one call per row)
+      cross CPU/GPU, same rank, common stride-1 axis -> ``MemcpyCUDANDStrided`` (a loop of pitched 2D/3D calls)
       cross CPU/GPU, no common stride-1 axis, or
-        a symbolic number of memcpy calls, or > 5
-        calls host to device or per-row (pooled HIP) -> ``MemcpyCUDAStaged`` (one memcpy, a GPU filter map)
-      cross CPU/GPU, same rank, common stride-1 axis -> ``MemcpyCUDANDStrided`` (one pitched 2D/3D call)
-      cross CPU/GPU, rank or shape mismatch          -> raise
+        rank mismatch                                -> raise
 
     :param node: the :class:`CopyLibraryNode` being expanded.
     :param parent_state: state containing ``node``.
     :returns: the refined impl name, or ``None`` when both subsets are contiguous (keeps
         ``MemcpyCUDA1D``).
-    :raises ValueError: cross-CPU/GPU strided pattern whose sides differ in rank or shape.
+    :raises ValueError: cross-CPU/GPU strided pattern without a common stride-1 axis, or whose sides differ in rank.
     """
     _, inp, in_subset, _, out, out_subset = node.validate(parent_state.sdfg, parent_state, allow_cross_storage=True)
 
@@ -201,32 +193,20 @@ def _refine_cuda_impl_for_subsets(node: "CopyLibraryNode", parent_state: dace.SD
         return "MappedTasklet"
 
     crosses_boundary = _is_cross_cpu_gpu(inp.storage, out.storage, node, parent_state)
-    # One flat copy of the span, where nothing reads the destination between the rows of the region.
-    if crosses_boundary and hull_copy_is_safe(node, parent_state):
-        return "MemcpyCUDAHull"
 
     in_shape_collapsed, in_strides_collapsed = collapse_shape_and_strides(in_subset, inp.strides)
     out_shape_collapsed, out_strides_collapsed = collapse_shape_and_strides(out_subset, out.strides)
 
-    # A strided copy that would take a loop of more than STAGED_COPY_MIN_CALLS gpuMemcpy calls -- or a number known only
-    # at run time -- moves as a packed buffer instead: one gpuMemcpyAsync and one copy on the strided side. HIP refuses
-    # pitched copies of pooled memory whose rows end at the pitch, so there a pooled operand counts one call per row.
-    # Device to host, the filter runs on the host: a known loop of pitched calls outruns it, so only a symbolic count
-    # or one call per row is staged there.
-    pooled_hip = get_gpu_backend() == "hip" and (getattr(inp, "pool", False) or getattr(out, "pool", False))
     src_rank, dst_rank = len(in_shape_collapsed), len(out_shape_collapsed)
-    same_shape = src_rank == dst_rank and all(
-        symbolic.equal(a, b) is True for a, b in zip(in_shape_collapsed, out_shape_collapsed)
+    common_row = src_rank == dst_rank and any(
+        a == 1 and b == 1 for a, b in zip(in_strides_collapsed, out_strides_collapsed)
     )
-    if crosses_boundary and same_shape:
-        calls = dace.symbolic.pystr_to_symbolic(
-            strided_copy_calls(in_shape_collapsed, in_strides_collapsed, out_strides_collapsed, pitched=not pooled_hip)
-        )
-        common_row = any(a == 1 and b == 1 for a, b in zip(in_strides_collapsed, out_strides_collapsed))
-        many_calls = not calls.is_number or int(calls) > STAGED_COPY_MIN_CALLS
-        to_device = out.storage == dace.dtypes.StorageType.GPU_Global
-        if not common_row or not calls.is_number or (many_calls and (to_device or pooled_hip)):
-            return "MemcpyCUDAStaged"
+
+    # HIP refuses pitched copies of pooled memory whose rows end at the pitch; ``MemcpyCUDANDStrided`` copies its rows
+    # one by one there.
+    pooled_hip = get_gpu_backend() == "hip" and (getattr(inp, "pool", False) or getattr(out, "pool", False))
+    if crosses_boundary and pooled_hip and common_row and src_rank >= 2:
+        return "MemcpyCUDANDStrided"
 
     if src_rank == 2 and dst_rank == 2:
         # Shared with the expander so selector and expander cannot disagree.
@@ -241,11 +221,7 @@ def _refine_cuda_impl_for_subsets(node: "CopyLibraryNode", parent_state: dace.SD
     if not crosses_boundary:
         return "MappedTasklet"
 
-    if (
-        len(in_shape_collapsed) == len(out_shape_collapsed)
-        and len(in_shape_collapsed) >= 1
-        and any(in_strides_collapsed[d] == 1 and out_strides_collapsed[d] == 1 for d in range(len(in_shape_collapsed)))
-    ):
+    if common_row:
         return "MemcpyCUDANDStrided"
 
     raise ValueError(

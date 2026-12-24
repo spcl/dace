@@ -1,18 +1,22 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A deep copy of a fissioned SDFG keeps its nested parents on the live tree.
 
-A transformation history entry holds a subgraph view of the graph as it was when the transformation applied. Its nodes
-and inner SDFGs are the live graph's own objects, so a pass that later removes a state leaves the snapshot naming a
-state no longer in the tree. Copying the snapshot with the same memo resolves a live nested SDFG's parent onto that
-removed state, which the deep-copy repair then announces with a warning.
+A transformation history entry holds the properties and the match of what was applied, by number. One that held graph
+objects, its own or those an analysis of its keeps, would name some that a later pass took out of the graph. Copying it
+then copied a graph whose nested SDFGs live elsewhere by now, which the deep-copy repair announces with a warning.
 """
 
 import copy
+import gc
 import warnings
+import weakref
 
 import dace
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.state import SymbolResolver
+from dace.transformation.dataflow import MapExpansion
 from dace.transformation.interstate import SubgraphFission
 from dace.transformation.passes.canonicalize.pipeline import StructuralCleanup
 
@@ -77,5 +81,60 @@ def test_deep_copy_of_a_fissioned_sdfg_needs_no_parent_repair():
     assert without_guids(cloned.to_json()) == without_guids(sdfg.to_json())
 
 
+def nest(state: dace.SDFGState, body: dace.SDFG) -> nodes.NestedSDFG:
+    """``body``, which fills ``out``, as a nested SDFG of ``state`` writing the container ``out``."""
+    node = state.add_nested_sdfg(body, {}, {"out"})
+    state.add_edge(node, "out", state.add_write("out"), None, dace.Memlet("out[0]"))
+    return node
+
+
+def with_out(name: str) -> dace.SDFG:
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("out", [1], dace.float64)
+    return sdfg
+
+
+# Reproducer: ExpandLoweredMaps shares one resolver between its expansions, and each entry of the history kept it. The
+# deep copy of the canonicalized CloudSC then warned (Tactics, three jobs, since e2bbfa9591)
+def test_the_history_keeps_no_analysis_of_what_was_applied():
+    """The resolver of an expansion knows a loop body that is inlined later: no copy follows it, and it is freed."""
+    sdfg = with_out("expanded")
+    sdfg.add_array("a", [4, 4], dace.float64)
+    state = sdfg.add_state()
+    _, entry, _ = state.add_mapped_tasklet(
+        "fill", {"i": "0:4", "j": "0:4"}, {}, "o = 1.0", {"o": dace.Memlet("a[i, j]")}, external_edges=True
+    )
+    body = with_out("loop_body")
+    work = body.add_state("work")
+    inner = nest(work, with_out("inner"))
+    taken_out = nest(sdfg.add_state_after(state, "loop"), body)
+
+    symbols = SymbolResolver()
+    symbols.facts_at(work)
+    expansion = MapExpansion()
+    expansion.symbols = symbols
+    expansion.setup_match(sdfg, sdfg.cfg_id, state.block_id, {MapExpansion.map_entry: state.node_id(entry)}, 0)
+    expansion.apply_pattern()
+    # As inlining does: the content of the body moves to the caller, the body is left
+    taken_out.sdfg.parent = taken_out.sdfg.parent_sdfg = taken_out.sdfg.parent_nsdfg_node = None
+    state_of_inner = sdfg.add_state("inlined")
+    state_of_inner.add_node(inner)
+    sdfg.remove_node(next(block for block in sdfg.nodes() if block.label == "loop"))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cloned = copy.deepcopy(sdfg)
+    assert not [w for w in caught if "nested SDFG parent references" in str(w.message)]
+
+    for (applied,) in (sdfg.transformation_hist, cloned.transformation_hist):
+        assert type(applied) is MapExpansion and list(applied.subgraph.values()) == [0]
+        assert applied.to_json() == expansion.to_json()
+    resolver = weakref.ref(symbols)
+    del symbols, expansion
+    gc.collect()
+    assert resolver() is None
+
+
 if __name__ == "__main__":
+    test_the_history_keeps_no_analysis_of_what_was_applied()
     test_deep_copy_of_a_fissioned_sdfg_needs_no_parent_repair()

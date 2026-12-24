@@ -349,7 +349,6 @@ _MARKER_NEEDS = {
     "scalapack": lambda: int(os.environ.get("OMPI_COMM_WORLD_SIZE", "1")) > 1,
     "sve": lambda: platform.machine() == "aarch64",
     "tensorflow": lambda: has_module("tensorflow"),
-    "tilelang": lambda: has_module("tilelang"),
     "triton": lambda: has_module("triton"),
 }
 

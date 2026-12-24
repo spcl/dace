@@ -1,4 +1,5 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from dace.sdfg import SDFGState, nodes, utils
 from dace.sdfg.graph import OrderedDiGraph
 from dace.sdfg.propagation import propagate_memlet
@@ -81,7 +82,7 @@ class InMergeArrays(transformation.SingleStateTransformation):
     def apply(self, graph, sdfg):
         array = self.array1
         map = self.map_entry
-        map_edge = next(e for e in graph.out_edges(array) if e.dst == map)
+        map_edge = next(e for e in utils.data_out_edges(graph, array) if e.dst == map)
         result_connector = map_edge.dst_conn[3:]
 
         # Find all other incoming access nodes without incoming edges
@@ -191,7 +192,7 @@ class OutMergeArrays(transformation.SingleStateTransformation):
     def apply(self, graph, sdfg):
         array = self.array1
         map = self.map_exit
-        map_edge = next(e for e in graph.in_edges(array) if e.src == map)
+        map_edge = next(e for e in utils.data_in_edges(graph, array) if e.src == map)
         result_connector = map_edge.src_conn[4:]
 
         # Find all other outgoing access nodes without outgoing edges

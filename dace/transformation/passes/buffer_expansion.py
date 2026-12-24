@@ -42,9 +42,9 @@ from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
 from dace.transformation.passes.scalar_fission import (
     AccessIndex,
+    DefiniteWrites,
     MustDefinition,
     RegionShapes,
-    SubsetAccesses,
     has_wcr_write,
 )
 
@@ -103,16 +103,7 @@ def iteration_private_buffers(sdfg: SDFG, loop: LoopRegion, only: set[str]) -> t
         and sdfg.arrays[name].transient
         and sdfg.arrays[name].lifetime in _REINDEXABLE_LIFETIMES
     }
-    # A nested SDFG's connector must see a descriptor equal to its own: ``x[i]`` of an expanded ``x`` would need a view
-    nested_operands = {
-        e.data.data
-        for state in loop.states()
-        for node in state.nodes()
-        if isinstance(node, nodes.NestedSDFG)
-        for e in state.all_edges(node)
-        if e.data is not None and e.data.data is not None
-    }
-    buffers = expander._privatizable_buffers(sdfg, loop, scalars=scalars, names=only - nested_operands)
+    buffers = expander._privatizable_buffers(sdfg, loop, scalars=scalars, names=only)
     return (buffers, ix[0]) if buffers else None
 
 
@@ -341,6 +332,7 @@ class BufferExpansion(ppl.Pass):
             loop_states = set(loop.states())
         candidates: list[str] = []
         library_operands: set[str] | None = None
+        nested_operands: set[str] | None = None
         shapes = RegionShapes()
         # Nothing changes while the buffers are judged, so every cover test shares the facts of the SDFG.
         with memoize_facts(sdfg):
@@ -375,6 +367,19 @@ class BufferExpansion(ppl.Pass):
                 if library_operands is None:
                     library_operands = self._library_node_operands(loop_states)
                 if name in library_operands:
+                    continue
+                # A nested SDFG's connector must see a descriptor equal to its own: ``x[i]`` of an expanded ``x``
+                # would need a view
+                if nested_operands is None:
+                    nested_operands = {
+                        e.data.data
+                        for state in loop_states
+                        for node in state.nodes()
+                        if isinstance(node, nodes.NestedSDFG)
+                        for e in state.all_edges(node)
+                        if e.data is not None and e.data.data is not None
+                    }
+                if name in nested_operands:
                     continue
                 if self.defined_before_read(loop, name, index, loop_states, shapes):
                     candidates.append(name)
@@ -419,7 +424,7 @@ class BufferExpansion(ppl.Pass):
         :param shapes: The region structure the queries of one unchanged graph share.
         """
         index = index or AccessIndex(loop.sdfg)
-        accesses = SubsetAccesses(name, loop.sdfg.facts())
+        accesses = DefiniteWrites(name, loop.sdfg.facts())
         saw_read = saw_write = False
         if loop_states is None:
             loop_states = loop.states()

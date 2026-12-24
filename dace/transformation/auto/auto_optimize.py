@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Automatic optimization routines for SDFGs."""
 
 import itertools
@@ -34,6 +35,7 @@ from dace.transformation.passes import FullMapFusion
 from dace.transformation.passes.canonicalize.libnode_parallelism import apply_cpu_library_parallelism
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 from dace.transformation.passes.persistent_transients import MakeTransientsPersistent
+from dace.transformation.passes.undefined_stores import DropUndefinedStores
 from dace.transformation.subgraph import helpers as xfsh
 from dace.transformation.subgraph.composite import CompositeFusion
 
@@ -763,6 +765,7 @@ def auto_optimize(
             if validate_all:
                 sdfg.validate()
             transformed = l2ms > 0
+    DropUndefinedStores().apply_pass(sdfg, {})
 
     # Collapse maps and eliminate trivial dimensions
     sdfg.simplify()

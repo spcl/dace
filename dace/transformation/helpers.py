@@ -651,7 +651,7 @@ def nest_state_subgraph(
             if node.has_reads(state):
                 input_arrays[node.data] = None
             if node.has_writes(state):
-                output_arrays[node.data] = state.in_edges(node)[0].data.wcr
+                output_arrays[node.data] = utils.data_in_edges(state, node)[0].data.wcr
     # One connector per (container, direction); a second interface would leave writebacks unordered.
     for edge in inputs:
         input_arrays.pop(edge.data.data, None)

@@ -39,7 +39,9 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDF
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_unroll import MapUnroll
 from dace.transformation.helpers import extract_map_dims
+from dace.transformation.passes.analysis.analysis import left_undefined, stores_undefined
 from dace.transformation.passes.parallelization_prep import DEFAULT_UNROLL_LIMIT, ShortLoopUnroll
+from dace.transformation.passes.undefined_stores import drop_undefined_store
 from dace.transformation.transformation import explicit_cf_compatible
 
 #: Per table: the state that fills it, and the fill tasklets with the index and value each writes.
@@ -105,6 +107,10 @@ def fold_literal_fills(sdfg: SDFG) -> list[str]:
             targets = [edge.dst for edge in state.out_edges(tasklet)]
             state.remove_node(tasklet)
             state.remove_nodes_from([target for target in targets if state.degree(target) == 0])
+    for state in sdfg.states() if fills else ():
+        for node in [node for node in state.nodes() if stores_undefined(state, node)]:
+            if any(edge.data.data in fills for edge in state.out_edges(node)):
+                drop_undefined_store(state, node)
     return list(fills)
 
 
@@ -397,6 +403,9 @@ def literal_fills(sdfg: SDFG) -> dict[str, Fill]:
             if type(desc) is not data.Array or not desc.transient or symbolic.issymbolic(desc.total_size):
                 continue
             for edge in state.in_edges(node):
+                # ``corners = np.empty(4)`` in a loop body, ahead of the literals
+                if stores_undefined(state, edge.src):
+                    continue
                 write = literal_write(state, edge, tuple(int(extent) for extent in desc.shape))
                 owner = fills.setdefault(node.data, (state, {}))[0]
                 if write is None or owner is not state:
@@ -416,7 +425,16 @@ def literal_write(state: SDFGState, edge, shape: tuple[int, ...]) -> tuple[int, 
     """``(flat row-major index, value)`` when ``edge`` comes from an input-less tasklet assigning a literal to one
     element of a table of ``shape``."""
     tasklet = edge.src
-    if not isinstance(tasklet, nodes.Tasklet) or state.in_degree(tasklet) or state.out_degree(tasklet) != 1:
+    if not isinstance(tasklet, nodes.Tasklet) or state.out_degree(tasklet) != 1:
+        return None
+    # Only a store that leaves the table undefined may run ahead of it, and it goes with the fill
+    if any(
+        not order.data.is_empty()
+        or not isinstance(order.src, nodes.AccessNode)
+        or order.src.data != edge.data.data
+        or not left_undefined(state, order.src)
+        for order in state.in_edges(tasklet)
+    ):
         return None
     if edge.data.subset is None or edge.data.subset.num_elements() != 1:
         return None
