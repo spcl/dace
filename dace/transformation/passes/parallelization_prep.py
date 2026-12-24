@@ -1340,7 +1340,7 @@ class LoopPeelingPass(ppl.Pass):
             relations: set = set()  # the branch condition
             if not self._folds_every_wrap(loop, [(init, condition, False) for init, condition, _ in plan], relations):
                 continue
-            if maps or self._mappable_segments(sdfg, loop, x, middle_singleton=False, clamp=frozenset()):
+            if maps or self._mappable_segments(loop.sdfg, loop, x, middle_singleton=False, clamp=frozenset()):
                 return x, frozenset(relations)
         return None
 
