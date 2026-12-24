@@ -8,6 +8,7 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 
 
 def _transient_in_map() -> dace.SDFG:
@@ -194,7 +195,184 @@ def test_maps_that_only_allocate_are_empty():
     assert not stpasses.remove_empty_scopes(tree).children
 
 
+def _add_control_flow(sdfg: dace.SDFG, kind: str) -> list[dace.SDFGState]:
+    """
+    Adds control flow to an SDFG. Returns the states to fill, which run in this order (for loops, with ``t`` from 0 to 2).
+
+    :param kind: A branch on ``i``, a loop region, or a cycle of states. The unstructured cycle cannot be converted to a
+                 loop region, as it assigns another symbol.
+    """
+    init = sdfg.add_state("init", is_start_block=True)
+    if kind == "branch":
+        conditional = ConditionalBlock("branch")
+        for condition in ("i % 2 == 0", None):
+            branch = ControlFlowRegion(f"branch_{condition is None}", sdfg=sdfg)
+            branch.add_state("body", is_start_block=True)
+            conditional.add_branch(None if condition is None else CodeBlock(condition), branch)
+        sdfg.add_node(conditional)
+        sdfg.add_edge(init, conditional, dace.InterstateEdge())
+        return [branch.nodes()[0] for _, branch in conditional.branches]
+
+    sdfg.add_symbol("t", dace.int64)
+    if kind == "loop":
+        loop = LoopRegion("loop", "t < 3", "t", "t = 0", "t = t + 1")
+        sdfg.add_node(loop)
+        sdfg.add_edge(init, loop, dace.InterstateEdge())
+        return [loop.add_state("body", is_start_block=True)]
+
+    guard, body, end = sdfg.add_state("guard"), sdfg.add_state("body"), sdfg.add_state("end")
+    other = {}
+    if kind == "unstructured cycle":
+        sdfg.add_symbol("other", dace.int64)
+        other = {"other": "0"}
+    sdfg.add_edge(init, guard, dace.InterstateEdge(assignments={"t": "0", **other}))
+    sdfg.add_edge(guard, body, dace.InterstateEdge("t < 3"))
+    sdfg.add_edge(guard, end, dace.InterstateEdge("t >= 3"))
+    other = {"other": "other + 1"} if other else {}
+    sdfg.add_edge(body, guard, dace.InterstateEdge(assignments={"t": "t + 1", **other}))
+    return [body]
+
+
+CONTROL_FLOW = ("branch", "loop", "cycle", "unstructured cycle")
+
+
+def _control_flow_in_map(kind: str) -> dace.SDFG:
+    """A map with control flow that uses an array of the iteration. Loops carry its contents."""
+    nested = dace.SDFG("nested")
+    nested.add_array("result", [16], dace.float64)
+    nested.add_symbol("i", dace.int64)
+    nested.add_transient("local", [2], dace.float64)
+    for index, state in enumerate(_add_control_flow(nested, kind)):
+        if kind == "branch":
+            compute = state.add_tasklet("compute", {}, {"out"}, f"out = 10 * i + {index}")
+        else:
+            compute = state.add_tasklet("compute", {"inp"}, {"out"}, "out = (i if t == 0 else inp) + 1")
+            state.add_edge(state.add_access("local"), None, compute, "inp", dace.Memlet("local[0]"))
+        access = state.add_access("local")
+        state.add_edge(compute, "out", access, None, dace.Memlet("local[0]"))
+        read = state.add_tasklet("read", {"inp"}, {"out"}, "out = inp")
+        state.add_edge(access, None, read, "inp", dace.Memlet("local[0]"))
+        state.add_edge(read, "out", state.add_access("result"), None, dace.Memlet("result[i]"))
+
+    sdfg = dace.SDFG(f"allocation_{kind.replace(' ', '_')}_in_map")
+    sdfg.add_array("A", [16], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("outer", {"i": "0:16"})
+    node = state.add_nested_sdfg(nested, {}, {"result"}, symbol_mapping={"i": "i"})
+    state.add_nedge(entry, node, dace.Memlet())
+    state.add_memlet_path(node, exit_node, state.add_access("A"), src_conn="result", memlet=dace.Memlet("A[0:16]"))
+    return sdfg
+
+
+def _map_in_control_flow(kind: str) -> dace.SDFG:
+    """
+    Control flow around maps. Every iteration of a map uses its own array ``local``, and loops carry the contents of
+    ``shared``, although only the map accesses it.
+    """
+    sdfg = dace.SDFG(f"allocation_map_in_{kind.replace(' ', '_')}")
+    sdfg.add_array("A", [16], dace.float64)
+    sdfg.add_transient("shared", [16], dace.float64)
+    sdfg.add_symbol("i", dace.int64)
+    for index, state in enumerate(_add_control_flow(sdfg, kind)):
+        name = f"local_{index}"
+        sdfg.add_transient(name, [2], dace.float64)
+        entry, exit_node = state.add_map("outer", {"j": "0:16"})
+        if kind == "branch":
+            compute = state.add_tasklet("compute", {}, {"out"}, f"out = 10 * j + {index}")
+            state.add_nedge(entry, compute, dace.Memlet())
+        else:
+            compute = state.add_tasklet("compute", {"inp"}, {"out"}, "out = (j if t == 0 else inp) + 1")
+            state.add_memlet_path(
+                state.add_access("shared"), entry, compute, dst_conn="inp", memlet=dace.Memlet("shared[j]")
+            )
+        access = state.add_access(name)
+        state.add_edge(compute, "out", access, None, dace.Memlet(f"{name}[0]"))
+        read = state.add_tasklet("read", {"inp"}, {"out", "keep"}, "out = inp; keep = inp")
+        state.add_edge(access, None, read, "inp", dace.Memlet(f"{name}[0]"))
+        state.add_memlet_path(read, exit_node, state.add_access("A"), src_conn="out", memlet=dace.Memlet("A[j]"))
+        state.add_memlet_path(
+            read, exit_node, state.add_access("shared"), src_conn="keep", memlet=dace.Memlet("shared[j]")
+        )
+    return sdfg
+
+
+def _run(sdfg: dace.SDFG) -> list[float]:
+    result = np.zeros(16)
+    sdfg(A=result, **({"i": 1} if "i" in sdfg.free_symbols else {}))
+    return result.tolist()
+
+
+@pytest.mark.parametrize("simplify", (False, True))
+@pytest.mark.parametrize("kind", CONTROL_FLOW)
+def test_control_flow_in_map(kind, simplify):
+    tree = _control_flow_in_map(kind).as_schedule_tree()
+    ((name, scope),) = _allocations(tree)
+    assert name == "local"
+    assert isinstance(scope, tn.MapScope)
+
+    expected = [10 * i + i % 2 if kind == "branch" else i + 3 for i in range(16)]
+    sdfg = tree.as_sdfg(simplify=simplify)
+    sdfg.name += f"_{simplify}"
+    assert _is_local_to_map(sdfg, "local")
+    assert _run(sdfg) == expected
+
+
+@pytest.mark.parametrize("simplify", (False, True))
+@pytest.mark.parametrize("kind", CONTROL_FLOW)
+def test_map_in_control_flow(kind, simplify):
+    tree = _map_in_control_flow(kind).as_schedule_tree()
+    allocations = dict(_allocations(tree))
+    assert allocations.keys() == ({"local_0", "local_1"} if kind == "branch" else {"local_0"})
+    assert all(isinstance(scope, tn.MapScope) for scope in allocations.values())
+
+    expected = [10 * j + 1 if kind == "branch" else j + 3 for j in range(16)]
+    sdfg = tree.as_sdfg(simplify=simplify)
+    sdfg.name += f"_{simplify}"
+    for name in allocations:
+        assert _is_local_to_map(sdfg, name)
+    assert _run(sdfg) == expected
+
+
+@pytest.mark.parametrize("scope_type", (tn.IfScope, tn.ForScope))
+def test_allocation_within_control_flow(scope_type):
+    """The dataflow scope owns the container, wherever the allocation is within the control flow of the scope."""
+    kind = "branch" if scope_type is tn.IfScope else "loop"
+    tree = _control_flow_in_map(kind).as_schedule_tree()
+    allocation = next(node for node in tree.preorder_traversal() if isinstance(node, tn.AllocNode))
+    allocation.parent.children.remove(allocation)
+    scope = next(node for node in tree.preorder_traversal() if type(node) is scope_type)
+    scope.children.insert(0, allocation)
+    allocation.parent = scope
+    assert _is_local_to_map(tree.as_sdfg(simplify=False), "local")
+
+
+@pytest.mark.parametrize("kind", ("loop", "cycle"))
+def test_allocation_without_dataflow_scope(kind):
+    """An allocation in a loop that is not in a dataflow scope only states that the loop carries no contents."""
+    sdfg = _map_in_control_flow(kind)
+    tree = sdfg.as_schedule_tree()
+    # A cycle of states is a block with labels and gotos in the tree
+    scope = next(node for node in tree.preorder_traversal() if isinstance(node, tn.MapScope)).parent
+    assert isinstance(scope, tn.LoopScope if kind == "loop" else tn.GBlock)
+    index = next(i for i, node in enumerate(scope.children) if isinstance(node, tn.MapScope))
+    scope.children.insert(index, tn.AllocNode(target="shared"))
+    scope.children[index].parent = scope
+    tree.containers["shared"].lifetime = dace.AllocationLifetime.Region
+    result = tree.as_sdfg(simplify=False)
+    assert result.arrays["shared"].transient
+    assert result.arrays["shared"].lifetime == dace.AllocationLifetime.Region
+    assert not _is_local_to_map(result, "shared")
+
+
 if __name__ == "__main__":
+    for control_flow in CONTROL_FLOW:
+        for simplified in (False, True):
+            test_control_flow_in_map(control_flow, simplified)
+            test_map_in_control_flow(control_flow, simplified)
+    test_allocation_within_control_flow(tn.IfScope)
+    test_allocation_within_control_flow(tn.ForScope)
+    test_allocation_without_dataflow_scope("loop")
+    test_allocation_without_dataflow_scope("cycle")
     for create_program in PROGRAMS:
         test_allocation_is_recorded(create_program)
         test_roundtrip(create_program, False)
