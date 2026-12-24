@@ -400,8 +400,12 @@ def test_a_nest_that_stores_one_element_of_its_output_does_not_cover_it():
         inner = body.add_state()
         put = inner.add_tasklet("put", {}, {"row_out"}, "row_out[2] = 1.0")
         inner.add_edge(put, "row_out", inner.add_write("row"), None, dace.Memlet("row[0:4]", volume=volume))
-        nest = dace.SDFG("outer").add_state().add_nested_sdfg(body, {}, {"row"})
-        assert dead_stores.nested_store_covers(nest) is covers, volume
+        outer = dace.SDFG("outer")
+        outer.add_array("a", [4], dace.float64)
+        state = outer.add_state()
+        nest = state.add_nested_sdfg(body, {}, {"row"})
+        leaf = state.add_edge(nest, "row", state.add_write("a"), None, dace.Memlet("a[0:4]"))
+        assert dead_stores.nested_store_covers(state, leaf) is covers, volume
 
 
 def test_fill_kept_when_the_map_reads_it():
