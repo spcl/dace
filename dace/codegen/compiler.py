@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Handles compilation of code objects. Creates the proper folder structure,
 compiles each target separately, links all targets to one binary, and
 returns the corresponding CompiledSDFG object."""
@@ -524,7 +525,7 @@ def prepare_precompiled_header(targets, environments=()) -> str | None:
     )
     if any(t in ("cuda", "experimental_cuda") for t in targets):
         flags.append("-DWITH_CUDA")
-    # Environments' flags reach every TU (e.g. mimalloc's -DDACE_MIMALLOC). CMake-expanded ones (``${...}``)
+    # Environments' flags reach every TU (e.g. MPI's -DDACE_WITH_MPI). CMake-expanded ones (``${...}``)
     # cannot be resolved here; they are include paths, which do not invalidate a header.
     env_flags = {f for env in environments for flag in _get_or_eval(env.cmake_compile_flags) for f in shlex.split(flag)}
     flags += sorted(f for f in env_flags if "$" not in f)

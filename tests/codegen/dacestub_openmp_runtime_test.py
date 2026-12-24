@@ -83,37 +83,20 @@ def test_the_openmp_runtime_a_program_links_stays_mapped_after_the_program_unloa
     assert sut.is_library_loaded(str(program).encode()) == 1
 
 
-#: An allocator that, like mimalloc 2.1, leaves a destructor behind for every thread that allocated.
-FAKE_ALLOCATOR = """
-#include <pthread.h>
-#include <cstdlib>
-static pthread_key_t key;
-static void thread_done(void *) {}
-__attribute__((constructor)) static void start() { pthread_key_create(&key, thread_done); }
-extern "C" void *mi_malloc_aligned(std::size_t size, std::size_t) {
-    pthread_setspecific(key, &key);
-    return std::malloc(size);
-}
-"""
-
-ALLOCATING_PROGRAM = """
-#include <cstddef>
-extern "C" void *mi_malloc_aligned(std::size_t size, std::size_t alignment);
-extern "C" void *allocate() { return mi_malloc_aligned(64, 64); }
-"""
-
-
-def test_the_allocator_a_program_links_stays_mapped_after_the_program_unloads(tmp_path: pathlib.Path):
-    """A pool thread that allocated exits long after the program is gone, and then runs the allocator's destructor."""
-    allocator_source, program_source = tmp_path / "allocator.cpp", tmp_path / "allocating.cpp"
-    allocator_source.write_text(FAKE_ALLOCATOR)
-    program_source.write_text(ALLOCATING_PROGRAM)
-    allocator = shared_library(tmp_path, "allocator", allocator_source, [], ["-pthread"])
-    program = shared_library(tmp_path, "allocating", program_source, [], [str(allocator)])
+def test_the_gpu_runtime_a_program_links_stays_mapped_after_the_program_unloads(tmp_path: pathlib.Path):
+    """Unmapped with the last program, HIP/HSA cannot start again in this process."""
+    runtime_source, program_source = tmp_path / "gpu_runtime.cpp", tmp_path / "gpu_program.cpp"
+    runtime_source.write_text('extern "C" int cudaGetDevice(int *device) { *device = 0; return 0; }')
+    program_source.write_text(
+        'extern "C" int cudaGetDevice(int *device);\n'
+        'extern "C" int device() { int found; cudaGetDevice(&found); return found; }'
+    )
+    runtime = shared_library(tmp_path, "gpu_runtime", runtime_source, [], [])
+    program = shared_library(tmp_path, "gpu_program", program_source, [], [str(runtime)])
     sut = stub_without_runtime(tmp_path)
     handle = sut.load_library(str(program).encode())
 
     sut.unload_library(handle)
 
     assert sut.is_library_loaded(str(program).encode()) == 0
-    assert sut.is_library_loaded(str(allocator).encode()) == 1
+    assert sut.is_library_loaded(str(runtime).encode()) == 1
