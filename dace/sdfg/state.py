@@ -978,7 +978,8 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
         self, defined_syms=None, shared_transients=None
     ) -> tuple[dict[str, dt.Data], dict[str, dt.Data]]:
         sdfg: SDFG = self.sdfg
-        shared_transients = shared_transients or sdfg.shared_transients()
+        if shared_transients is None:
+            shared_transients = sdfg.shared_transients()
         sdict = self.scope_dict()
 
         data_args = {}
@@ -1286,9 +1287,10 @@ class ControlGraphView(BlockGraphView, abc.ABC):
     def read_and_write_sets(self) -> tuple[set[AnyStr], set[AnyStr]]:
         read_set = set()
         write_set = set()
+        array_names = self.sdfg.arrays.keys()
         for block in self.nodes():
             for edge in self.in_edges(block):
-                read_set |= edge.data.free_symbols & self.sdfg.arrays.keys()
+                read_set |= edge.data.free_symbols & array_names
             rs, ws = block.read_and_write_sets()
             read_set.update(rs)
             write_set.update(ws)

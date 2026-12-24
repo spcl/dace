@@ -9,6 +9,7 @@ import pytest
 import dace
 from dace import subsets as sbs
 from dace.sdfg import utils as sdutil
+from dace.sdfg.scope import get_node_schedule, is_in_scope
 from dace.sdfg.state import BreakBlock, ContinueBlock, ControlFlowBlock, ControlFlowRegion, ReturnBlock, SDFGState
 
 
@@ -464,8 +465,45 @@ def test_a_state_moves_whole_into_an_empty_one():
         source.move_contents_to(target)
 
 
+def test_scope_schedule_queries_do_not_copy_the_scope_dict() -> None:
+    """get_node_schedule and is_in_scope ask for single parents: a copy of the whole map per query is quadratic."""
+    sdfg = dace.SDFG("scope_queries")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    state = sdfg.add_state("main", is_start_block=True)
+    tasklet, entry, _ = state.add_mapped_tasklet(
+        "work",
+        {"i": "0:4"},
+        {"x": dace.Memlet("A[i]")},
+        "y = x + 1.0",
+        {"y": dace.Memlet("B[i]")},
+        external_edges=True,
+    )
+    entry.map.schedule = dace.ScheduleType.GPU_Device
+    state.scope_dict()
+
+    with mock.patch.object(SDFGState, "scope_dict", autospec=True, side_effect=SDFGState.scope_dict) as copied:
+        assert get_node_schedule(sdfg, state, tasklet) == dace.ScheduleType.GPU_Device
+        assert is_in_scope(sdfg, state, tasklet, [dace.ScheduleType.GPU_Device])
+    assert copied.call_count == 0
+
+
+def test_unordered_arglist_with_empty_shared_transients_skips_recomputation() -> None:
+    """Passing an explicit empty shared_transients list does not recompute sdfg.shared_transients()."""
+    sdfg = dace.SDFG("empty_shared")
+    sdfg.add_array("A", [4], dace.float64)
+    state = sdfg.add_state("s0", is_start_block=True)
+    state.add_read("A")
+
+    with mock.patch.object(sdfg, "shared_transients", wraps=sdfg.shared_transients) as scanned:
+        state.unordered_arglist(shared_transients=[])
+    assert scanned.call_count == 0
+
+
 if __name__ == "__main__":
     test_a_state_moves_whole_into_an_empty_one()
+    test_scope_schedule_queries_do_not_copy_the_scope_dict()
+    test_unordered_arglist_with_empty_shared_transients_skips_recomputation()
     test_read_and_write_set_selection()
     test_read_and_write_set_filter()
     test_read_write_set()
