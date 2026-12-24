@@ -31,6 +31,7 @@ from dace.transformation.passes.gpu_specialization.grid_stride_kernels import Gr
 from dace.transformation.passes.gpu_specialization.kernel_loops_to_threads import KernelLoopsToThreads
 from dace.transformation.passes.gpu_specialization.promote_host_maps_to_kernels import PromoteHostMapsToKernels
 from dace.transformation.passes.gpu_specialization.read_range_elements_on_host import ReadRangeElementsOnHost
+from dace.transformation.passes.gpu_specialization.register_reductions import reduce_in_registers
 from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import (
     ExpandScatterReduce,
     LiftScatterToScatterReduce,
@@ -103,6 +104,8 @@ def gpu_specialize_offloaded(sdfg: SDFG, options: GPUSpecializationOptions = GPU
     # An explicit thread block along the coalesced axis, each thread several points of an outer axis.
     if options.coarsen_factor > 1:
         TileKernelsCoalesced(factor=options.coarsen_factor).apply_pass(sdfg, {})
+    # Every loop a thread runs is now sequential; a sum it computes in one stays in a register.
+    reduce_in_registers(sdfg)
     return sdfg
 
 
