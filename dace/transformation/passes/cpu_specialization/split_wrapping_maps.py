@@ -23,56 +23,48 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.helpers import replicate_scope
 from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_subset_expressions
-from dace.transformation.passes.parallelization_prep import DEFAULT_PEEL_LIMIT, LoopPeelingPass, unified
+from dace.transformation.passes.parallelization_prep import LoopPeelingPass
 
 
-def wrapped_ends(argument: sympy.Basic, modulus: sympy.Basic, entry: nodes.MapEntry) -> tuple[int, int] | None:
-    """How many iterations at the start and at the end of the map ``entry`` take ``argument`` below 0 and above
-    ``modulus - 1``, or None where that is not a constant."""
-    begin, end = entry.map.range[0][:2]
-    name = symbolic.pystr_to_symbolic(entry.map.params[0])
-    argument, modulus = (unified(expr, begin, end, modulus, argument) for expr in (argument, modulus))
-    begin, end = (unified(symbolic.pystr_to_symbolic(bound), modulus, argument) for bound in (begin, end))
-    shift = symbolic.simplify(argument - symbolic.free_symbol_like(argument, name))
-    if symbolic.free_symbol_like(shift, name) is not None:
-        return None
-    below = symbolic.simplify(-(begin + shift))
-    above = symbolic.simplify(end + shift - (modulus - 1))
-    if not (below.is_Integer and above.is_Integer):
-        return None
-    return max(0, int(below)), max(0, int(above))
-
-
-def wrapping_indices(state: SDFGState, entry: nodes.MapEntry) -> tuple[dict[sympy.Basic, sympy.Basic], int, int] | None:
-    """The modulos of the memlets in the scope of ``entry`` that name its parameter, each with its argument, and the
-    iterations at the start and the end where one of them wraps. None where a modulo wraps elsewhere."""
-    unwrapped: dict[sympy.Basic, sympy.Basic] = {}
-    front = back = 0
+def wrapping_modulos(state: SDFGState, entry: nodes.MapEntry) -> OrderedSet[sympy.Basic]:
+    """The modulos of the memlets in the scope of ``entry`` that name its parameter."""
     param = symbolic.pystr_to_symbolic(entry.map.params[0])
-    for edge in state.scope_subgraph(entry).edges():
-        for subset in (edge.data.subset, edge.data.other_subset):
-            if not isinstance(subset, subsets.Range):
-                continue
-            for expr in (e for dim in subset.ranges for e in dim if isinstance(e, sympy.Basic)):
-                for modulo in LoopPeelingPass.modulo_nodes(expr):
-                    if modulo in unwrapped or symbolic.free_symbol_like(modulo, param) is None:
-                        continue
-                    argument, modulus = LoopPeelingPass.modulo_operands(modulo)
-                    if symbolic.free_symbol_like(argument, param) is None:
-                        return None
-                    ends = wrapped_ends(argument, modulus, entry)
-                    if ends is None:
-                        return None
-                    unwrapped[modulo] = argument
-                    front, back = max(front, ends[0]), max(back, ends[1])
-    return unwrapped, front, back
+    return OrderedSet(
+        modulo
+        for edge in state.scope_subgraph(entry).edges()
+        for subset in (edge.data.subset, edge.data.other_subset)
+        if isinstance(subset, subsets.Range)
+        for dim in subset.ranges
+        for expr in dim
+        if isinstance(expr, sympy.Basic)
+        for modulo in sorted(LoopPeelingPass.modulo_nodes(expr), key=str)
+        if symbolic.free_symbol_like(modulo, param) is not None
+    )
+
+
+def wrapped_ends(
+    entry: nodes.MapEntry, modulos: OrderedSet[sympy.Basic]
+) -> tuple[int, int, dict[sympy.Basic, sympy.Basic]] | None:
+    """The fewest iterations to take off the start and the end of the map ``entry`` so that every one of ``modulos``
+    is affine over the rest, with those affine forms; None where the peel limit of the loop passes is not enough. The
+    proof is the one of ``ModuloBandSplit``, which peels loops."""
+    peeling = LoopPeelingPass()
+    begin, end = (symbolic.pystr_to_symbolic(bound) for bound in entry.map.range[0][:2])
+    param = symbolic.pystr_to_symbolic(entry.map.params[0])
+    for count in range(peeling.peel_limit + 1):
+        for front, back in ((count, 0), (0, count), (count, count)):
+            folded = [peeling.modulo_to_affine(modulo, {param: (begin + front, end - back)}) for modulo in modulos]
+            # A fold that relies on a relation of the sizes would need a run-time check
+            if all(fold is not None and not fold[1] for fold in folded):
+                return front, back, {modulo: fold[0] for modulo, fold in zip(modulos, folded, strict=True)}
+    return None
 
 
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class SplitWrappingMaps(ppl.Pass):
-    """Split the at most ``DEFAULT_PEEL_LIMIT`` iterations at each end whose index wraps off every top-level map over one
-    parameter with a straight-line body."""
+    """Split the few iterations at each end whose index wraps off every top-level map over one parameter with a
+    straight-line body."""
 
     CATEGORY: str = "Optimization Preparation"
 
@@ -99,12 +91,11 @@ class SplitWrappingMaps(ppl.Pass):
         begin, end, step = entry.map.range[0]
         if step != 1:
             return False
-        found = wrapping_indices(state, entry)
+        modulos = wrapping_modulos(state, entry)
+        found = wrapped_ends(entry, modulos) if modulos else None
         if found is None:
             return False
-        unwrapped, front, back = found
-        if not 0 < front + back or max(front, back) > DEFAULT_PEEL_LIMIT:
-            return False
+        front, back, affine = found
         trips = symbolic.simplify(end - begin + 1)
         if trips.is_number and trips <= 4 * (front + back):
             return False
@@ -122,6 +113,6 @@ class SplitWrappingMaps(ppl.Pass):
             wrapped.map.schedule = dtypes.ScheduleType.Sequential
             propagation.propagate_memlets_map_scope(state.sdfg, state, wrapped)
         entry.map.range = subsets.Range([(*inner, 1)])
-        replace_subset_expressions(scope, unwrapped)
+        replace_subset_expressions(scope, affine)
         propagation.propagate_memlets_map_scope(state.sdfg, state, entry)
         return True

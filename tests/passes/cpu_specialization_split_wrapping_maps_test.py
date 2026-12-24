@@ -28,6 +28,12 @@ def write_behind(a: dace.float64[N], b: dace.float64[N]):
 
 
 @dace.program
+def write_behind_plus_size(a: dace.float64[N], b: dace.float64[N]):
+    for i in range(N):
+        a[(i + N - 1) % N] = b[i]
+
+
+@dace.program
 def read_both_neighbours(a: dace.float64[N], b: dace.float64[N]):
     for i in range(N):
         a[i] = b[(i - 1) % N] + 2.0 * b[(i + 1) % N]
@@ -48,6 +54,7 @@ def read_every_third(a: dace.float64[N], b: dace.float64[N]):
 REFERENCE = {
     write_ahead: lambda b: np.roll(b, 1),
     write_behind: lambda b: np.roll(b * 2.0, -3),
+    write_behind_plus_size: lambda b: np.roll(b, -1),
     read_both_neighbours: lambda b: np.roll(b, 1) + 2.0 * np.roll(b, -1),
     write_symbolic_shift: lambda b: np.roll(b, 2),
     read_every_third: lambda b: b[np.arange(b.size) % 3],
@@ -55,7 +62,10 @@ REFERENCE = {
 
 
 # Reproducer: 390f8698a6 left the modulo in the one map, 1.22x of the time of two loops on one thread
-@pytest.mark.parametrize("program, parts", [(write_ahead, 2), (write_behind, 2), (read_both_neighbours, 3)])
+@pytest.mark.parametrize(
+    "program, parts",
+    [(write_ahead, 2), (write_behind, 2), (write_behind_plus_size, 2), (read_both_neighbours, 3)],
+)
 def test_the_long_map_has_no_modulo(program, parts):
     sdfg = program.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu")
