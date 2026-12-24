@@ -44,7 +44,9 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
 
     def visit_FunctionCallScope(self, node: tn.FunctionCallScope, sdfg: SDFG) -> None:
         # The arguments already resolve to shared containers; the region keeps the call and its bindings visible
-        region = FunctionCallRegion(f"{node.call.callee_name}_{id(node)}", arguments=dict(node.call.arguments))
+        region = FunctionCallRegion(
+            f"{node.call.callee_name}_{next(self._label_numbers)}", arguments=dict(node.call.arguments)
+        )
         self._convert_grouping_region(region, node, "call", sdfg)
 
     def visit_ReturnNode(self, node: tn.ReturnNode, sdfg: SDFG) -> None:
@@ -56,7 +58,7 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
             ancestor = ancestor.parent
         if node.parent is self._ctx.root and node.parent.children[-1] is node:
             return  # The program ends here in any case
-        self._insert_exit_block(ReturnBlock(f"return_{id(node)}"))
+        self._insert_exit_block(ReturnBlock(f"return_{next(self._label_numbers)}"))
 
     def visit_SDFGCallNode(self, node: tn.SDFGCallNode, sdfg: SDFG) -> None:
         """
@@ -157,7 +159,7 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
             return dtypes.pointer(descriptor.dtype) if by_pointer and tuple(descriptor.shape) == (1,) else None
 
         tasklet = nodes.Tasklet(
-            f"callback_{id(node)}",
+            f"callback_{next(self._label_numbers)}",
             {**{f"__in_{c}": connector_type(c, False) for c in node.read_containers}, "__istate": dtypes.int32},
             {
                 **{f"__out_{c}": connector_type(c, not returns_value) for c in written},

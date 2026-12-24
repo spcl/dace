@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
+import itertools
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -142,6 +143,9 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         self._consume_streams: dict[int, str] = {}
         """Mapping of id(ConsumeEntry) -> name of the stream it consumes."""
 
+        self._label_numbers = itertools.count()
+        """Numbers that make the labels of states and regions unique. The labels are the same in every run."""
+
         self._sdfg_calls: list[nodes.NestedSDFG] = []
         """Nested SDFGs of explicit SDFG calls, which are integrated into their parents after the conversion."""
 
@@ -228,7 +232,7 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         assert before_state is not None
         cf_region = before_state.parent_graph
 
-        region = UnstructuredControlFlow(f"gblock_{id(node)}", sdfg=sdfg)
+        region = UnstructuredControlFlow(f"gblock_{next(self._label_numbers)}", sdfg=sdfg)
         cf_region.add_node(region, ensure_unique_name=True)
         _insert_and_split_assignments(before_state, region, assignments=self._pending_interstate_assignments())
 
@@ -348,7 +352,7 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
             raise ValueError("Exit gotos inside dataflow scopes or nested SDFGs are not supported.")
 
         # Jumping to the end of the SDFG that is being built is equivalent to returning from it
-        self._insert_exit_block(ReturnBlock(f"return_{id(node)}"))
+        self._insert_exit_block(ReturnBlock(f"return_{next(self._label_numbers)}"))
 
     def visit_AssignNode(self, node: tn.AssignNode, sdfg: SDFG) -> None:
         # We just collect them here. They'll be added when state boundaries are added,
@@ -419,7 +423,7 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
 
         cf_region.add_node(loop_region, ensure_unique_name=True, reset_cfg_list=False)
         prefix = self._loop_state_name_prefix(node)
-        loop_state = loop_region.add_state(f"{prefix}_loop_state_{id(node)}", is_start_block=True)
+        loop_state = loop_region.add_state(f"{prefix}_loop_state_{next(self._label_numbers)}", is_start_block=True)
 
         _insert_and_split_assignments(current_state, loop_region)
 
@@ -464,7 +468,7 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         assert before_state is not None
         cf_region = before_state.parent_graph
 
-        conditional_block = ConditionalBlock(f"if_scope_{id(node)}")
+        conditional_block = ConditionalBlock(f"if_scope_{next(self._label_numbers)}")
         cf_region.add_node(conditional_block, reset_cfg_list=False)
         _insert_and_split_assignments(
             before_state,
@@ -539,11 +543,11 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         cf_region.add_node(region, ensure_unique_name=True)
         _insert_and_split_assignments(current_state, region, assignments=self._pending_interstate_assignments())
 
-        self._current_state = region.add_state(f"{prefix}_state_{id(node)}", is_start_block=True)
+        self._current_state = region.add_state(f"{prefix}_state_{next(self._label_numbers)}", is_start_block=True)
         self.visit(node.children, sdfg=sdfg)
-        self._flush_pending_assignments(f"{prefix}_end_{id(node)}")
+        self._flush_pending_assignments(f"{prefix}_end_{next(self._label_numbers)}")
 
-        self._current_state = _insert_and_split_assignments(region, label=f"{prefix}_after_{id(node)}")
+        self._current_state = _insert_and_split_assignments(region, label=f"{prefix}_after_{next(self._label_numbers)}")
 
     def visit_StateIfScope(self, node: tn.StateIfScope, sdfg: SDFG) -> None:
         # Outside of general blocks, a state transition condition is a regular conditional (e.g., around a goto)
@@ -562,10 +566,10 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         self._current_state = _insert_and_split_assignments(block, label=f"after_{block.label}")
 
     def visit_BreakNode(self, node: tn.BreakNode, sdfg: SDFG) -> None:
-        self._insert_exit_block(BreakBlock(f"break_{id(node)}"))
+        self._insert_exit_block(BreakBlock(f"break_{next(self._label_numbers)}"))
 
     def visit_ContinueNode(self, node: tn.ContinueNode, sdfg: SDFG) -> None:
-        self._insert_exit_block(ContinueBlock(f"continue_{id(node)}"))
+        self._insert_exit_block(ContinueBlock(f"continue_{next(self._label_numbers)}"))
 
     def visit_ElifScope(self, node: tn.ElifScope, sdfg: SDFG) -> None:
         # get ConditionalBlock and merge state from stack
