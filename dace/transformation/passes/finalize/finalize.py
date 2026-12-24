@@ -6,6 +6,7 @@ once, at codegen) and the storage of transients. ``canonicalize(s); finalize_for
 """
 
 import copy
+import warnings
 from collections.abc import Callable
 
 import sympy
@@ -35,6 +36,7 @@ from dace.sdfg import infer_types, nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, SDFGState
 from dace.sdfg.symbol_repo import bound_names
+from dace.sdfg.utils import get_last_view_node
 from dace.subsets import as_range
 from dace.transformation import helpers as xfh
 from dace.transformation.auto.auto_optimize import (
@@ -70,7 +72,7 @@ from dace.transformation.passes.cpu_specialization.demote_level_maps import (
     rejoin_block_maps,
     small_maps,
 )
-from dace.transformation.passes.cpu_specialization.hoist_parallel_region import HoistParallelRegion
+from dace.transformation.passes.cpu_specialization.hoist_parallel_region import SHARED_LIFETIMES, HoistParallelRegion
 from dace.transformation.passes.cpu_specialization.if_convert_map_bodies import IfConvertParallelMapBodies
 from dace.transformation.passes.cpu_specialization.interchange_column_folds import InterchangeColumnFolds
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import InterchangeLoopsIntoLaneMaps
@@ -862,11 +864,44 @@ def launches_kernel(node: nodes.Node) -> bool:
     return isinstance(node, nodes.LibraryNode) and node.schedule == dtypes.ScheduleType.GPU_Device
 
 
+def shared_writes(node: nodes.Node, state: SDFGState, team: nodes.MapEntry) -> list[str]:
+    """The containers ``node`` writes that all threads of the ``CPU_Persistent`` map ``team`` around it share: each write
+    is followed out of the nested SDFGs, until a transient of the thread's own ends it or it leaves the team."""
+    shared = []
+    for edge in state.out_edges(state.exit_node(node) if isinstance(node, nodes.MapEntry) else node):
+        if edge.data.is_empty():
+            continue
+        owner, written = state, state.memlet_path(edge)[-1].dst
+        while isinstance(written, nodes.AccessNode):
+            if team in owner.nodes() and written not in owner.scope_subgraph(team).nodes():
+                shared.append(written.data)
+                break
+            desc = written.desc(owner.sdfg)
+            if isinstance(desc, dt.View):
+                written = get_last_view_node(owner, written)
+                continue
+            if desc.transient:
+                if desc.lifetime in SHARED_LIFETIMES:
+                    shared.append(written.data)
+                break
+            holder, outer = owner.sdfg.parent_nsdfg_node, owner.sdfg.parent
+            leaving = next((e for e in outer.out_edges(holder) if e.src_conn == written.data), None)
+            if leaving is None:
+                break
+            owner, written = outer, outer.memlet_path(leaving)[-1].dst
+    return list(dict.fromkeys(shared))
+
+
 def assert_no_nested_parallel_maps(sdfg: SDFG, device: dtypes.DeviceType) -> None:
-    """Raise when a node that starts the device's parallelism (:func:`opens_team`, :func:`launches_kernel`) sits inside a
-    map that does, across nested SDFGs. The inner team has one thread, so each thread of an outer team would run all of
-    the inner iterations. A ``CPU_Multicore`` map right inside a ``CPU_Persistent`` one starts none: it shares its
-    iterations out among the threads of that team."""
+    """Judge every node that starts the device's parallelism (:func:`opens_team`, :func:`launches_kernel`) inside a map
+    that does, across nested SDFGs. A kernel in a kernel raises. A team in a team has one thread:
+
+    * inside a ``CPU_Persistent`` map every thread runs all of the node. This raises if the node writes memory the
+      threads share (:func:`shared_writes`), and warns if each thread only repeats work on memory of its own;
+    * inside a ``CPU_Multicore`` map one thread runs it per iteration, which is right and slow. This warns.
+
+    A ``CPU_Multicore`` map right inside a ``CPU_Persistent`` one starts no team: it shares its iterations out among the
+    threads of that one."""
     starts = launches_kernel if device == dtypes.DeviceType.GPU else opens_team
     for node, state in sdfg.all_nodes_recursive():
         if not starts(node):
@@ -874,18 +909,24 @@ def assert_no_nested_parallel_maps(sdfg: SDFG, device: dtypes.DeviceType) -> Non
         outer = next((scope for scope in enclosing_maps(node, state) if starts(scope)), None)
         if outer is None:
             continue
-        if (
-            isinstance(node, nodes.MapEntry)
-            and node.map.schedule == dtypes.ScheduleType.CPU_Multicore
-            and outer.map.schedule == dtypes.ScheduleType.CPU_Persistent
-        ):
-            continue
+        in_team = outer.map.schedule == dtypes.ScheduleType.CPU_Persistent
         inner = node.map if isinstance(node, nodes.MapEntry) else node
+        if in_team and isinstance(node, nodes.MapEntry) and inner.schedule == dtypes.ScheduleType.CPU_Multicore:
+            continue
         kind = "map" if isinstance(node, nodes.MapEntry) else type(node).__name__
-        raise ValueError(
+        nest = (
             f"Nested parallelism: {inner.schedule.name} {kind} '{inner.label}' is inside {outer.map.schedule.name} map "
-            f"'{outer.map.label}'. Only the outermost of them may start threads or a kernel."
+            f"'{outer.map.label}'."
         )
+        if device == dtypes.DeviceType.GPU:
+            raise ValueError(f"{nest} Only the outermost of them may launch a kernel.")
+        if not in_team:
+            warnings.warn(f"{nest} One thread runs it, once per iteration of the outer map.", stacklevel=2)
+            continue
+        shared = shared_writes(node, state, outer)
+        if shared:
+            raise ValueError(f"{nest} Every thread of the team would run all of it and write {', '.join(shared)}.")
+        warnings.warn(f"{nest} Every thread of the team repeats all of it on memory of its own.", stacklevel=2)
 
 
 def codegen_aids(sdfg: SDFG, device: dtypes.DeviceType) -> None:
@@ -914,8 +955,9 @@ def finalize_for_target(
             finalize_stages(sdfg, device, specialize, gpu)
     finally:
         CANONICAL_TENSOR_LIBRARY.reset(token)
-    # Always: a team inside a team gives wrong values, and no later stage sees it
-    assert_no_nested_parallel_maps(sdfg, device)
+    # On the CPU always: a team inside a team can give wrong values, and no later stage sees it
+    if validate or device == dtypes.DeviceType.CPU:
+        assert_no_nested_parallel_maps(sdfg, device)
     if validate:
         sdfg.validate()
     return sdfg
