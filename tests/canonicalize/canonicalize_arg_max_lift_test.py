@@ -15,10 +15,12 @@ import pytest
 
 import dace
 from dace.libraries.standard.nodes import Reduce
+from dace.libraries.standard.nodes.find_first import FindFirst
 from dace.libraries.standard.nodes.scan import Scan
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
+from dace.transformation.passes.canonicalize.idiom_recognition.find_first import LiftFindFirst
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.loop_to_reduce import lift_scalar_reductions
@@ -1300,18 +1302,6 @@ def test_shifted_gather_with_index_refused() -> None:
 # Predicate index, no value carrier (TSVC s331).
 
 
-def _num_wcr_max_maps(sdfg) -> int:
-    """Maps whose exit carries a max-WCR write -- the parallel form the s331 lift emits."""
-    count = 0
-    for state in sdfg.states():
-        for node in state.nodes():
-            if not isinstance(node, dace.sdfg.nodes.MapExit):
-                continue
-            if any(e.data.wcr is not None and "max" in e.data.wcr for e in state.out_edges(node)):
-                count += 1
-    return count
-
-
 def _run_s331(sdfg, a, n):
     out = np.zeros(2)
     sdfg(a=a.copy(), b=out, N=n)
@@ -1324,9 +1314,18 @@ def _reference_last_index(a) -> int:
     return int(hits[-1]) if len(hits) else -1
 
 
-def test_tsvc_s331_predicate_index_lifts_to_wcr_max_map() -> None:
-    """``j = -1; for i: if a[i] < 0.0: j = i`` is ``j = max{i : a[i] < 0}`` and lifts
-    to a parallel WCR-max map over the masked iteration index."""
+def lift_last_index(sdfg: dace.SDFG, searches: int = 1) -> None:
+    """No arg-reduction takes a loop that records only an index; the find-first lift takes ``searches`` of them."""
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
+    loops = _num_loops(sdfg)
+    assert LiftFindFirst().apply_pass(sdfg, {}) == searches
+    sdfg.validate()
+    assert _num_loops(sdfg) == loops - searches
+    assert sum(isinstance(n, FindFirst) for n, _ in sdfg.all_nodes_recursive()) == searches
+
+
+def test_tsvc_s331_last_index_lifts_to_one_search() -> None:
+    """``j = -1; for i: if a[i] < 0.0: j = i`` keeps the last match: a search from the end, which stops there."""
 
     @dace.program
     def s331(a: dace.float64[N], b: dace.float64[2]):
@@ -1338,14 +1337,9 @@ def test_tsvc_s331_predicate_index_lifts_to_wcr_max_map() -> None:
         b[0] = j
 
     sdfg = s331.to_sdfg(simplify=True)
-    assert _num_loops(sdfg) == 1
-    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
-    sdfg.validate()
-    assert _num_loops(sdfg) == 0
-    assert _num_wcr_max_maps(sdfg) == 1
+    lift_last_index(sdfg)
 
-    # Matches at both ends of the range plus one in the middle: a first-match lowering
-    # answers 5 and a min-reduction answers 5, only the max-reduction answers ``n - 2``.
+    # Matches at both ends of the range plus one in the middle: a first-match lowering answers 5
     n = 37
     rng = np.random.default_rng(331)
     a = np.abs(rng.standard_normal(n))
@@ -1355,7 +1349,7 @@ def test_tsvc_s331_predicate_index_lifts_to_wcr_max_map() -> None:
     assert _run_s331(sdfg, a, n) == _reference_last_index(a) == n - 2
 
 
-def test_predicate_index_empty_predicate_set_yields_the_seed() -> None:
+def test_last_index_empty_predicate_set_yields_the_seed() -> None:
     """No element satisfies the predicate -> the result is the pre-loop seed, and the
     seed is READ from the source, not assumed to be -1."""
 
@@ -1368,9 +1362,7 @@ def test_predicate_index_empty_predicate_set_yields_the_seed() -> None:
         b[0] = j
 
     sdfg = s331_seed.to_sdfg(simplify=True)
-    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
-    sdfg.validate()
-    assert _num_loops(sdfg) == 0
+    lift_last_index(sdfg)
 
     n = 24
     a = np.abs(np.random.default_rng(3311).standard_normal(n)) + 1.0
@@ -1380,10 +1372,8 @@ def test_predicate_index_empty_predicate_set_yields_the_seed() -> None:
     assert _run_s331(sdfg, a, n) == 11
 
 
-def test_predicate_index_offset_loop_and_threshold_scalar() -> None:
-    """A non-zero loop start with a runtime threshold read from a scalar container:
-    the threshold is wired as a second tasklet input, and the seed check is against
-    the loop's own start."""
+def test_last_index_offset_loop_and_threshold_scalar() -> None:
+    """A non-zero loop start with a runtime threshold read from a scalar container."""
 
     @dace.program
     def s331_thr(a: dace.float64[N], thr: dace.float64[1], b: dace.float64[2]):
@@ -1394,9 +1384,7 @@ def test_predicate_index_offset_loop_and_threshold_scalar() -> None:
         b[0] = j
 
     sdfg = s331_thr.to_sdfg(simplify=True)
-    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
-    sdfg.validate()
-    assert _num_loops(sdfg) == 0
+    lift_last_index(sdfg)
 
     n = 21
     a = np.linspace(-1.0, 1.0, n)
@@ -1411,32 +1399,29 @@ def test_predicate_index_offset_loop_and_threshold_scalar() -> None:
     assert int(out[0]) == -3, "no element above the threshold must return the seed"
 
 
-def test_predicate_index_refuses_seed_above_the_loop_start() -> None:
-    """``j = 5`` over ``range(N)``: masking non-matching iterations with the seed would
-    let the seed WIN over a real match below it (``max(5, 2) == 5`` where the loop says
-    ``2``). The pass must refuse, and the untouched loop must still be correct."""
+def test_last_index_below_a_high_seed_wins_over_the_seed() -> None:
+    """``j = 5`` over ``range(N)``: a match below the seed is the answer, not ``max(5, 2)``."""
 
     @dace.program
-    def high_seed_predicate_index_refuses_seed_above_the_loop_start(a: dace.float64[N], b: dace.float64[2]):
+    def last_index_high_seed(a: dace.float64[N], b: dace.float64[2]):
         j = 5
         for i in range(N):
             if a[i] < 0.0:
                 j = i
         b[0] = j
 
-    sdfg = high_seed_predicate_index_refuses_seed_above_the_loop_start.to_sdfg(simplify=True)
-    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
-    assert _num_loops(sdfg) == 1
+    sdfg = last_index_high_seed.to_sdfg(simplify=True)
+    lift_last_index(sdfg)
 
     n = 16
     a = np.abs(np.random.default_rng(3313).standard_normal(n)) + 1.0
+    assert _run_s331(sdfg, a, n) == 5
     a[2] = -1.0
     assert _run_s331(sdfg, a, n) == 2, "sequential answer is the last match, not the seed"
 
 
-def test_predicate_index_refuses_guard_reading_the_carrier() -> None:
-    """``if a[i] < 0 and j < 0`` is a find-FIRST search -- the guard stops firing after
-    the first hit -- so it is NOT a max over positions and must be refused."""
+def test_an_index_kept_while_it_is_unset_is_the_first_match() -> None:
+    """``if a[i] < 0 and j < 0`` stops firing after the first hit."""
 
     @dace.program
     def first_match(a: dace.float64[N], b: dace.float64[2]):
@@ -1447,8 +1432,7 @@ def test_predicate_index_refuses_guard_reading_the_carrier() -> None:
         b[0] = j
 
     sdfg = first_match.to_sdfg(simplify=True)
-    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
-    assert _num_loops(sdfg) == 1
+    lift_last_index(sdfg)
 
     n = 16
     a = np.abs(np.random.default_rng(3314).standard_normal(n)) + 1.0
@@ -1457,9 +1441,7 @@ def test_predicate_index_refuses_guard_reading_the_carrier() -> None:
     assert _run_s331(sdfg, a, n) == 4, "find-first keeps the FIRST match"
 
 
-def test_predicate_index_refuses_extra_true_branch_write() -> None:
-    """A second write in the true branch is dropped by the rewrite, so it is refused."""
-
+def test_two_indices_recorded_at_the_last_match_are_both_kept() -> None:
     @dace.program
     def two_writes(a: dace.float64[N], b: dace.float64[2]):
         j = -1
@@ -1468,33 +1450,18 @@ def test_predicate_index_refuses_extra_true_branch_write() -> None:
             if a[i] < 0.0:
                 j = i
                 k = i
-        b[0] = j + k
+        b[0] = j + 100 * k
 
     sdfg = two_writes.to_sdfg(simplify=True)
-    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
-    assert _num_loops(sdfg) == 1
+    lift_last_index(sdfg)
+
+    n = 16
+    a = np.ones(n)
+    a[3] = a[7] = -1.0
+    assert _run_s331(sdfg, a, n) == 707
 
 
-def test_predicate_index_refuses_break() -> None:
-    """A break makes the loop a find-FIRST search, which no arg-reduce can express."""
-
-    @dace.program
-    def with_break(a: dace.float64[N], b: dace.float64[2]):
-        j = -1
-        for i in range(N):
-            if a[i] < 0.0:
-                j = i
-                break
-        b[0] = j
-
-    sdfg = with_break.to_sdfg(simplify=True)
-    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
-    assert _num_loops(sdfg) == 1
-
-
-def test_predicate_index_refuses_indirect_guard_read() -> None:
-    """``a[b[i]]`` in the guard is not expressible as one memlet subset."""
-
+def test_last_index_of_an_indirect_guard_keeps_its_value() -> None:
     @dace.program
     def indirect(a: dace.float64[N], idx: dace.int64[N], b: dace.float64[2]):
         j = -1
@@ -1505,14 +1472,38 @@ def test_predicate_index_refuses_indirect_guard_read() -> None:
 
     sdfg = indirect.to_sdfg(simplify=True)
     assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
-    assert _num_loops(sdfg) == 1
+    LiftFindFirst().apply_pass(sdfg, {})
+    sdfg.validate()
+
+    n = 16
+    a, out = np.ones(n), np.zeros(2)
+    a[3] = -1.0
+    sdfg(a=a, idx=np.arange(n)[::-1].copy(), b=out, N=n)
+    assert out[0] == n - 1 - 3
 
 
-def test_predicate_index_refuses_stale_seed_behind_a_prior_loop() -> None:
-    """A LOOP sits between the ``j = -1`` seed and the matched loop and can rebind
-    ``j`` to a value above the iteration range. The collected pre-loop binding is then
-    stale, so the seed check must refuse rather than trust it. The prior loop stores
-    ``2 * k + 5``, which no lift takes (``k + 5`` is an index offset the lift now takes)."""
+def test_an_index_recorded_before_a_break_is_the_first_match() -> None:
+    @dace.program
+    def with_break(a: dace.float64[N], b: dace.float64[2]):
+        j = -1
+        for i in range(N):
+            if a[i] < 0.0:
+                j = i
+                break
+        b[0] = j
+
+    sdfg = with_break.to_sdfg(simplify=True)
+    lift_last_index(sdfg)
+
+    n = 16
+    a = np.ones(n)
+    a[3] = a[7] = -1.0
+    assert _run_s331(sdfg, a, n) == 3
+
+
+def test_last_index_behind_a_loop_that_rebinds_the_seed() -> None:
+    """A loop between the ``j = -1`` seed and the search rebinds ``j``: that value stays where nothing matches. The
+    prior loop stores ``2 * k + 5``."""
 
     @dace.program
     def stale_seed(a: dace.float64[N], b: dace.float64[2]):
@@ -1526,32 +1517,12 @@ def test_predicate_index_refuses_stale_seed_behind_a_prior_loop() -> None:
         b[0] = j
 
     sdfg = stale_seed.to_sdfg(simplify=True)
-    assert _num_loops(sdfg) == 2
-    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
-    assert _num_loops(sdfg) == 2
+    lift_last_index(sdfg, searches=2)
 
     n = 12
     a = np.abs(np.random.default_rng(3315).standard_normal(n)) + 1.0
     a[3] = 200.0
     assert _run_s331(sdfg, a, n) == 11, "the live seed comes from the prior loop, not from -1"
-
-
-def test_predicate_index_does_not_mutate_on_refusal() -> None:
-    """A refused match must leave the SDFG byte-identical -- the pass decides before
-    it touches anything."""
-
-    @dace.program
-    def high_seed_predicate_index_does_not_mutate_on_refusal(a: dace.float64[N], b: dace.float64[2]):
-        j = 5
-        for i in range(N):
-            if a[i] < 0.0:
-                j = i
-        b[0] = j
-
-    sdfg = high_seed_predicate_index_does_not_mutate_on_refusal.to_sdfg(simplify=True)
-    before = sdfg.to_json()
-    assert LiftReductions().apply_arg_reductions(sdfg, {}) is None
-    assert sdfg.to_json() == before
 
 
 # FRONTEND-shaped argmax coverage (TSVC s318) and the value+index / index-only
