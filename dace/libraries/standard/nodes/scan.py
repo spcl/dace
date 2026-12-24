@@ -1411,8 +1411,19 @@ class ExpandCPU(ExpandTransformation):
 
     environments = [CPUEnv]
 
+    @classmethod
+    def unsupported(cls, node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> str | None:
+        """The runtime walks every operand through one pointer, element by element."""
+        for edge in [*state.in_edges(node), *state.out_edges(node)]:
+            if not edge.data.is_empty() and not required(edge.data.subset).is_contiguous_subset(
+                sdfg.arrays[required(edge.data.data)]
+            ):
+                return f"operand {edge.data} is not contiguous in memory"
+        return None
+
     @staticmethod
     def expansion(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
+        ExpandCPU.require_supported(node, state, sdfg)
         refuse_segments(node, "CPU")
         refuse_unsupported_affine_flags(node)
         in_desc, out_desc, _in_edge, _out_edge = _validate_inputs_and_outputs(node, state, sdfg)
@@ -2140,6 +2151,8 @@ class ExpandAuto(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG):
+        if block_reduce.implementation_by_schedule(node) == "CPU" and ExpandCPU.unsupported(node, state, sdfg):
+            return ExpandPure.delegate(node, state, sdfg)
         return schedule_dispatch(node, state)
 
 

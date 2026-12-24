@@ -427,6 +427,14 @@ def _memcpy_kind(inp: data.Data, out: data.Data) -> str:
     return f"{backend}Memcpy{src_loc}To{dst_loc}"
 
 
+def row_major_box(subset: subsets.Range, desc: data.Data) -> bool:
+    """Whether the elements of a contiguous ``subset`` of ``desc`` follow each other in memory in row-major order. A box
+    with at most one dimension longer than 1 always does."""
+    kept = [d for d, extent in enumerate(subset.size()) if not symbolic.equal_valued(1, extent)]
+    strides, extents = [desc.strides[d] for d in kept], [subset.size()[d] for d in kept]
+    return all(symbolic.equal(strides[i], extents[i + 1] * strides[i + 1]) is True for i in range(len(kept) - 1))
+
+
 def _make_memcpy_tasklet(node: "CopyLibraryNode", parent_state: dace.SDFGState, *, cuda: bool) -> nodes.Tasklet:
     """Build a Tasklet emitting one contiguous-block copy. Raises ``ValueError`` on a
     non-contiguous subset (the single-call form would overrun the region; use ``MappedTasklet``).
@@ -453,6 +461,12 @@ def _make_memcpy_tasklet(node: "CopyLibraryNode", parent_state: dace.SDFGState, 
             f"{label} requires contiguous subsets; got src '{inp_name}' subset {in_subset} "
             f"(shape {inp.shape} strides {inp.strides}) and dst '{out_name}' subset {out_subset} "
             f"(shape {out.shape} strides {out.strides}). Use MappedTasklet for strided subsets."
+        )
+
+    if not single_elt and row_major_box(in_subset, inp) != row_major_box(out_subset, out):
+        raise ValueError(
+            f"{label} copies elements in memory order; src '{inp_name}' (strides {inp.strides}) and dst '{out_name}' "
+            f"(strides {out.strides}) order theirs differently. Use MappedTasklet."
         )
 
     in_conn = INPUT_CONNECTOR_NAME

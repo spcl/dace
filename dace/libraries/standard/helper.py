@@ -5,12 +5,15 @@
 import functools
 import operator
 from collections.abc import Callable, Iterable, Sequence
+from typing import Any
 
 import dace
 from dace import dtypes, library
 from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
 from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
+from dace.symbolic import equal_valued
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.transformation import ExpandTransformation
 from dace.utils import find_new_name
@@ -221,9 +224,75 @@ def adopt_descriptors(program: dace.SDFG, descriptors: dict[str, dace.data.Data]
         graph.replace_dict({name: find_new_name(name, taken) for name in own})
         for state in graph.states():
             rename_scope_params(state, set(outside))
+    moved = {name for name, desc in descriptors.items() if program.arrays[name].strides != desc.strides}
     for name, desc in descriptors.items():
         program.remove_data(name, validate=False)
         program.add_datadesc(name, desc)
+    push_strides(program, moved)
+
+
+def push_strides(program: dace.SDFG, moved: set[str]) -> None:
+    """Restride what reads the arrays ``moved`` of ``program`` through a descriptor of its own: the views of them, and
+    the connectors of nested SDFGs they or these views are passed to."""
+    for state in program.states():
+        reached = set(moved)
+        views = [node for node in state.data_nodes() if isinstance(node.desc(program), dace.data.View)]
+        pending = True
+        while pending:
+            pending = False
+            for node in views:
+                edge = sdutil.get_view_edge(state, node)
+                if node.data in reached or edge is None:
+                    continue
+                viewed = (edge.src if edge.dst is node else edge.dst).data
+                if viewed in reached:
+                    subset = edge.data.subset if edge.data.data == viewed else edge.data.other_subset
+                    view = node.desc(program)
+                    view.set_shape(view.shape, strides=box_strides(program.arrays[viewed], subset, view.shape))
+                    reached.add(node.data)
+                    pending = True
+        for node in state.nodes():
+            if not isinstance(node, dace.nodes.NestedSDFG):
+                continue
+            passed = {}
+            for edge in state.all_edges(node):
+                connector = edge.dst_conn if edge.dst is node else edge.src_conn
+                if edge.data.data in reached and isinstance(node.sdfg.arrays[connector], dace.data.Array):
+                    passed[connector] = edge.data
+            for connector, memlet in passed.items():
+                inner = node.sdfg.arrays[connector]
+                strides = box_strides(program.arrays[memlet.data], memlet.subset, inner.shape)
+                inner.set_shape(inner.shape, strides=[hand_in(program, node, stride) for stride in strides])
+            push_strides(node.sdfg, set(passed))
+
+
+def box_strides(desc: dace.data.Array, subset: dace.subsets.Subset | None, shape: Sequence[Any]) -> list[Any]:
+    """The strides of the box ``subset`` of ``desc`` (all of it for ``None``) seen as an array of ``shape``.
+
+    :raises NotImplementedError: If ``shape`` is no selection of the box's dimensions.
+    """
+    whole = dace.subsets.Range.from_array(desc) if subset is None else subset
+    strides = [stride * step for stride, (_, _, step) in zip(desc.strides, whole.ranges)]
+    if len(strides) != len(shape):
+        strides = [stride for stride, extent in zip(strides, whole.size()) if not equal_valued(1, extent)]
+    if len(strides) != len(shape):
+        raise NotImplementedError(f"an operand of strides {desc.strides} is reshaped to {tuple(shape)}")
+    return strides
+
+
+def hand_in(program: dace.SDFG, node: dace.nodes.NestedSDFG, value: Any) -> Any:
+    """``value`` of ``program`` in the symbols of the nested ``node``, which is passed those it does not have yet."""
+    names = {}
+    for name in sorted(str(symbol) for symbol in dace.symbolic.pystr_to_symbolic(value).free_symbols):
+        if str(node.symbol_mapping.get(name)) == name:
+            continue
+        inner = name
+        if name in node.sdfg.symbols or name in node.symbol_mapping or name in node.sdfg.arrays:
+            inner = node.sdfg.find_new_symbol(name)
+        node.sdfg.add_symbol(inner, program.symbols.get(name, dace.symbolic.DEFAULT_SYMBOL_TYPE))
+        node.symbol_mapping[inner] = dace.symbolic.pystr_to_symbolic(name)
+        names[name] = inner
+    return dace.symbolic.pystr_to_symbolic(value).subs(names) if names else value
 
 
 def element_map(
