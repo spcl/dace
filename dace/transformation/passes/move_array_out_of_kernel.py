@@ -589,7 +589,9 @@ def extent_bounds(
     result = []
     taken = OrderedSet((*kernel_sdfg.arrays, *kernel_sdfg.symbols, *(b.bound for b in planned or [])))
     facts = hierarchy[0].facts()
-    for sym in sorted({str(s) for d in desc.shape for s in symbolic.pystr_to_symbolic(d).free_symbols}):
+    # A loop around a nest is bounded where the array passes out of that nest (:func:`plan_hops`)
+    around = {loop.loop_variable for nest in hierarchy[:-2] for loop in loop_analysis.enclosing_loops(nest.parent)}
+    for sym in sorted({str(s) for d in desc.shape for s in symbolic.pystr_to_symbolic(d).free_symbols} - around):
         if not any(assigns_symbol(sdfg, sym) for sdfg in hierarchy[:-1]):
             continue
         # The maximum of ``sym`` bounds an extent that grows with it, the minimum one that shrinks

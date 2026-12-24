@@ -1385,13 +1385,13 @@ def kernel_with_a_triangular_scratch_in_a_loop(
     ``LoopRegion`` of the kernel's body (cp2k_grid_integrate's counter scans once their outer map is a loop). ``below``
     has a nest in the loop own ``buf``; the element accessed is the last one."""
     owner = dace.SDFG("loop_inner" if below else "loop_body")
-    for name in ("b", "NX", "t"):
+    for name in ("b", "NX", *(("t",) if below else ())):
         owner.add_symbol(name, dace.int64)
     owner.add_array("o", [NX], dace.float64, storage=GLOBAL)
     owner.add_transient("buf", [extent], dace.float64, storage=REGISTER)
     if below:
         body = dace.SDFG("loop_body")
-        for name in ("b", "NX", "t"):
+        for name in ("b", "NX"):
             body.add_symbol(name, dace.int64)
         body.add_array("o", [NX], dace.float64, storage=GLOBAL)
     else:
