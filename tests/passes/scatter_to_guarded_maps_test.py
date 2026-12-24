@@ -16,8 +16,9 @@ import pytest
 
 import dace
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
 from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -1108,6 +1109,42 @@ def test_a_rebuilt_index_is_checked_under_its_outer_name():
     sdfg.validate()
     assert checked_windows(sdfg) == [("rounds", f"order[0:{SLOTS}]")]
     assert not [s for s in sdfg.free_symbols if "scatter_guard" in str(s)]
+    assert_rounds_are_right(sdfg)
+
+
+@pytest.mark.parametrize("condition, region", [(None, "rounds"), ("t < 9", "scatter_body")], ids=["always", "maybe"])
+def test_an_index_copied_in_a_nested_sdfg_is_checked_before_the_map(condition: str | None, region: str):
+    """qe_cegterg fills ``gmap`` by a map whose body copies one element in a nested SDFG. The check runs once before the
+    band map. Where the body may skip the copy it runs in the map, right before the loop that reads the index."""
+    sdfg = rounds_of_nested_scatters("rebuilt_by_a_nested_copy", "order", [SLOTS], "j", "i")
+    fill = next(s for s in sdfg.states() if s.label == "fill")
+    fill.remove_nodes_from(list(fill.nodes()))
+    body = dace.SDFG("copy_one")
+    body.add_array("values", [ROUNDS, SLOTS], dace.int64)
+    body.add_array("order", [SLOTS], dace.int64)
+    for symbol in "tj":
+        body.add_symbol(symbol, dace.int64)
+    if condition is None:
+        copy_state = body.add_state()
+    else:
+        branch = ControlFlowRegion("copied", sdfg=body)
+        block = ConditionalBlock("maybe")
+        body.add_node(block, is_start_block=True)
+        block.add_branch(CodeBlock(condition), branch)
+        copy_state = branch.add_state()
+    copy_state.add_nedge(
+        copy_state.add_read("values"), copy_state.add_write("order"), dace.Memlet("values[t, j] -> [j]")
+    )
+    entry, exit_node = fill.add_map("copy", {"j": f"0:{SLOTS}"})
+    nest = fill.add_nested_sdfg(body, {"values"}, {"order"}, {"t": "t", "j": "j"})
+    read = dace.Memlet(f"ip0[0:{ROUNDS}, 0:{SLOTS}]")
+    fill.add_memlet_path(fill.add_read("ip0"), entry, nest, dst_conn="values", memlet=read)
+    fill.add_memlet_path(nest, exit_node, fill.add_write("order"), src_conn="order", memlet=dace.Memlet("order[j]"))
+    sdfg.validate()
+
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert [where for where, window in checked_windows(sdfg)] == [region]
     assert_rounds_are_right(sdfg)
 
 
