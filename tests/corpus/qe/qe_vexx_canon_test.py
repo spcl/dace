@@ -29,13 +29,27 @@ from dace.codegen.cpf import render
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from tests.corpus.parallel_work import parallel_work, sized
 
 pytestmark = [pytest.mark.long, pytest.mark.llvm22]
 
-#: Maps and loops after canonicalization (measured 2026-12-24). ``MAP_COUNT`` is a ceiling, like ``UNKNOWN_BOUND``: a
-#: change may lower it, never raise it. The exchange loop ``ijt_562`` and the band loop ``ii_567`` are loops: a buffer
+#: The size every extent gets for the numbers below, which are of the canonical form with 116 maps (e94b88fc79).
+SIZE = 8
+#: The share of the work inside parallel regions: may go up, never down.
+COVERAGE = 0.998
+#: How often a parallel region is entered: may go down, never up.
+REGION_ENTRIES = 262
+#: The sequential loops whose length comes from data, with the coverage and the region entries of one iteration, bound
+#: like the two above. No other loop may join them: a map over such a range that turns into a loop shows only here.
+OPEN_LOOPS = {
+    "loop_ii_1018": (0.952, 202),
+    "loop_ii_567": (0.978, 17),
+    "loop_ijt_562": (0.0, 0),
+    "while_1101": (0.0, 0),
+    "while_390": (0.0, 0),
+}
+#: Loops after canonicalization (measured 2026-12-24). The exchange loop ``ijt_562`` and the band loop ``ii_567`` are loops: a buffer
 #: reads columns that this iteration has not filled, and as maps they would hold the team for a few iterations.
-MAP_COUNT = 116
 LOOP_COUNT = 16
 #: Library nodes after canonicalization: FFTW, the two contractions, the counter scans and their totals, a lifted
 #: reduction, the scatter conflict checks guarding the indirect writes, the lifted fills and copies and one ``ALL``.
@@ -160,8 +174,14 @@ def parallel_loops(code: str) -> list[str]:
 def test_vexx_canonical_form_keeps_fftw_lifts_contractions_and_proves_its_loops():
     sdfg = canonical_vexx()
 
-    entries = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
-    assert len(entries) <= MAP_COUNT, len(entries)
+    work = parallel_work(sdfg, sized(sdfg, SIZE), every_branch=True)
+    report = "\n".join(work.lines())
+    assert work.coverage >= COVERAGE and work.entries <= REGION_ENTRIES, report
+    open_loops = work.sequential_loops()
+    assert open_loops.keys() <= OPEN_LOOPS.keys(), report
+    for name, iteration in open_loops.items():
+        coverage, entries = OPEN_LOOPS[name]
+        assert iteration.coverage >= coverage and iteration.entries <= entries, f"{name}\n{report}"
     loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     assert len(loops) == LOOP_COUNT
     libraries = [(n, state) for n, state in sdfg.all_nodes_recursive() if isinstance(n, nodes.LibraryNode)]

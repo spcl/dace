@@ -31,13 +31,12 @@ from dace.codegen.cpf import render
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from tests.corpus.parallel_work import parallel_work, sized
 
 pytestmark = [pytest.mark.long, pytest.mark.llvm22]
 
-#: Maps after canonicalization. The frontend folds ``flag == 'c'``, so ``add_complex``, ``add_real`` and
-#: ``add_imaginary`` each hold one literal, and of the three ``flag`` cases that fill ``auxvc`` only the complex one
-#: is left.
-MAP_COUNT = 10
+#: How often a parallel region is entered: may go down, never up. The size of the extents does not matter for it.
+REGION_ENTRIES = 2
 #: Loops the rendering's header lists as parallel.
 PARALLEL_LOOPS = 11
 #: Library nodes left: the complex ``DOT_PRODUCT`` stays a BLAS dot; the 3-element ``SUM`` of ``eigqts`` is a loop.
@@ -134,8 +133,9 @@ def test_newdxx_canonical_form_is_collapsed_parallel_and_free_of_induction_varia
     assert not INDUCTION_VARIABLES & set(map(str, sdfg.free_symbols))
 
     assert not [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
-    entries = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
-    assert len(entries) == MAP_COUNT
+    work = parallel_work(sdfg, sized(sdfg, 8), every_branch=True)
+    assert work.coverage == 1 and work.entries <= REGION_ENTRIES, "\n".join(work.lines())
+    assert not work.sequential_loops(), "\n".join(work.lines())
     libraries = collections.Counter(
         type(n).__name__ for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.LibraryNode)
     )
