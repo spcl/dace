@@ -33,7 +33,9 @@ MAPS = {(0, 1): 34, (0, 2): 26, (1, 1): 27, (1, 2): 19}
 #: counts are those of the arm that runs when the check holds, and every other loop is a map in both arms.
 FALLBACK = "loop_jb_187"
 #: Block maps kept on the host and the kernels they launch, per (lvn_only, istep).
-OFFLOADED = {(0, 1): (8, 27), (0, 2): (7, 20), (1, 1): (6, 22), (1, 2): (5, 15)}
+#: ``maxvcfl = 0`` and ``vcflmax[jb] = maxvcfl``, one element per block, are statements of the host block loop: the
+#: maximum over ``vcflmax`` is taken on the host, so a kernel for each would only add two launches per block and a copy.
+OFFLOADED = {(0, 1): (8, 25), (0, 2): (7, 18), (1, 1): (6, 20), (1, 2): (5, 13)}
 
 
 def launches(sdfg: dace.SDFG, host: dace.nodes.MapEntry) -> bool:
