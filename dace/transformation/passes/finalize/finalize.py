@@ -74,6 +74,7 @@ from dace.transformation.passes.cpu_specialization.demote_level_maps import (
     rejoin_block_maps,
     small_maps,
 )
+from dace.transformation.passes.cpu_specialization.fuse_iteration_chains import FuseConditionalWriters
 from dace.transformation.passes.cpu_specialization.hoist_parallel_region import SHARED_LIFETIMES, HoistParallelRegion
 from dace.transformation.passes.cpu_specialization.if_convert_map_bodies import IfConvertParallelMapBodies
 from dace.transformation.passes.cpu_specialization.interchange_column_folds import InterchangeColumnFolds
@@ -838,6 +839,9 @@ def specialize_before_offload(sdfg: SDFG) -> None:
     if demote_uncoalesced_level_maps(sdfg):
         # The level loops are new to the launch rule: one that can run inside its planes makes the nest one launch.
         MoveLoopIntoMapGated(target="gpu").apply_pass(sdfg, {})
+    # Last, so that no fission above undoes it: a map reading what another writes under a condition is one kernel with
+    # it, else the shared arrays go through memory twice
+    FuseConditionalWriters().apply_pass(sdfg, {})
 
 
 def specialize_after_offload(sdfg: SDFG, tile_programs: bool) -> None:
