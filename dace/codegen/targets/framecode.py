@@ -22,11 +22,12 @@ from dace.sdfg import scope as sdscope
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
+    BreakBlock,
     ConditionalBlock,
+    ContinueBlock,
     ControlFlowBlock,
     ControlFlowRegion,
     LoopRegion,
-    ReturnBlock,
     SymbolResolver,
 )
 from dace.sdfg.type_inference import infer_expr_type
@@ -1037,12 +1038,18 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                         else:
                             warn_adjusted_lifetime(name, desc, f"{top_storage} is allocated once per function")
                     elif level < len(around) or changing_sizes:
-                        # Allocating in a region is the same as allocating just before the next inner region
+                        # Allocating in a region is the same as allocating just before the next inner region. If control
+                        # flow leaves the region from there, the allocation has to be further out to be freed.
                         candidates = blocks_with_constant_size(states, changing_sizes)
                         if level > len(candidates):
                             level = len(candidates)
                             symbols = ", ".join(sorted(changing_sizes))
                             warn_adjusted_lifetime(name, desc, f"its size changes in the region (symbols: {symbols})")
+                        requested_level = level
+                        while 0 < level < len(candidates) and leaves_parent_region(candidates[level - 1]):
+                            level += 1
+                        if level != requested_level:
+                            warn_adjusted_lifetime(name, desc, "break or continue would skip its deallocation")
                         block = candidates[level - 1] if level > 0 else None
                         in_innermost_region = level == 0
 
@@ -1178,45 +1185,6 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         for instr in self._dispatcher.instrumentation.values():
             if instr is not None:
                 instr.on_deallocation_end(sdfg, scope, callsite_stream)
-
-    def deallocate_arrays_on_jump(
-        self, jump: ControlFlowBlock, function_stream: CodeIOStream, callsite_stream: CodeIOStream
-    ) -> None:
-        """
-        Dispatches deallocation of all arrays that are allocated when control flow reaches a jump, and that would be
-        deallocated in the blocks that the jump skips. Arrays that are deallocated at the end of the SDFG are not
-        included, as every jump ends up there.
-
-        :param jump: The break, continue, or return block.
-        :param function_stream: Stream to write to (global).
-        :param callsite_stream: Stream to write to (at call site).
-        """
-        sdfg = jump.sdfg
-        allocated_at: dict[str, ControlFlowBlock] = {}
-        deallocated_at: dict[str, tuple[ControlFlowBlock, SDFGState, nodes.AccessNode]] = {}
-        for block in sdfg.all_control_flow_blocks():
-            for owner, state, node, _, allocate, deallocate in self.to_allocate.get(block, ()):
-                if owner is not sdfg or isinstance(node.desc(sdfg), (data.View, data.Reference)):
-                    continue
-                if allocate:
-                    allocated_at[node.data] = block
-                if deallocate:
-                    deallocated_at[node.data] = (block, state, node)
-
-        # The code after the jump still uses the arrays
-        with self._dispatcher.declared_arrays.preserved():
-            for name, (block, state, node) in deallocated_at.items():
-                if is_allocated_at_jump(jump, allocated_at[name], block):
-                    self._dispatcher.dispatch_deallocate(
-                        sdfg,
-                        state.parent_graph,
-                        state,
-                        state.block_id,
-                        node,
-                        node.desc(sdfg),
-                        function_stream,
-                        callsite_stream,
-                    )
 
     def generate_code(
         self, sdfg: SDFG, schedule: dtypes.ScheduleType | None, cfg_id: str = ""
@@ -1559,55 +1527,15 @@ def blocks_with_constant_size(states: list[SDFGState], sizes: set[str]) -> list[
     return result
 
 
-def regions_left_by_jump(jump: ControlFlowBlock) -> list[ControlFlowRegion]:
-    """The control flow regions whose remaining blocks a break, continue, or return block skips, innermost first."""
-    regions = [jump.parent_graph]
-    while not isinstance(regions[-1], SDFG) and (
-        isinstance(jump, ReturnBlock) or not isinstance(regions[-1], LoopRegion)
-    ):
-        regions.append(regions[-1].parent_graph)
-    return regions
-
-
-def block_in_region(region: ControlFlowRegion, inner: ControlFlowBlock) -> ControlFlowBlock:
-    """The block of ``region`` that is or contains the block ``inner``."""
-    while inner.parent_graph is not region:
-        inner = inner.parent_graph
-    return inner
-
-
-def is_allocated_at_jump(jump: ControlFlowBlock, first: ControlFlowBlock, last: ControlFlowBlock) -> bool:
-    """
-    Whether a container is allocated when control flow reaches a jump that skips its deallocation.
-
-    :param jump: The break, continue, or return block.
-    :param first: The block that allocates the container on entry.
-    :param last: The block that deallocates the container on exit. In its region, it post-dominates the block that is or
-                 contains ``first``, which in turn dominates it (see :func:`paired_allocation_blocks`).
-    """
-    region = last.parent_graph
-    if not any(region is left for left in regions_left_by_jump(jump)):
-        return False  # The jump stays in the region, or is not in it
-    allocation, jump_block = block_in_region(region, first), block_in_region(region, jump)
-    while allocation is jump_block:
-        if allocation is first:
-            return True
-        region = allocation
-        allocation, jump_block = block_in_region(region, first), block_in_region(region, jump)
-
-    # Search for a path from the allocation to the jump on which the container is not deallocated
-    visited, stack = {allocation}, [allocation]
-    while stack:
-        block = stack.pop()
-        if block is jump_block:
-            return True
-        if block is last:
-            continue
-        for successor in block.parent_graph.successors(block):
-            if successor not in visited:
-                visited.add(successor)
-                stack.append(successor)
-    return False
+def leaves_parent_region(block: ControlFlowBlock) -> bool:
+    """Whether a ``break`` or ``continue`` in a block ends an iteration of a loop around the block."""
+    if isinstance(block, LoopRegion):
+        return False
+    if isinstance(block, (BreakBlock, ContinueBlock)):
+        return True
+    if isinstance(block, ConditionalBlock):
+        return any(leaves_parent_region(branch) for _, branch in block.branches)
+    return isinstance(block, ControlFlowRegion) and any(leaves_parent_region(inner) for inner in block.nodes())
 
 
 class DominatorTree:

@@ -5,8 +5,7 @@ flexible code generation with multiple backends by dispatching certain
 functionality to registered code generators based on user-defined predicates.
 """
 
-import contextlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from enum import auto
 
 from dace import attr_enum, config, dtypes, nodes
@@ -138,18 +137,6 @@ class DefinedMemlets:
                     return
 
         raise KeyError(f"Variable {name} has not been defined")
-
-    @contextlib.contextmanager
-    def preserved(self) -> Iterator[None]:
-        """
-        Undoes all changes to the variables on exit. Use this for code that leaves the current scope early, as the
-        code generated after it still uses the variables.
-        """
-        saved = [scope.copy() for _, scope, _ in self._scopes]
-        yield
-        for (_, scope, _), saved_scope in zip(self._scopes, saved, strict=True):
-            scope.clear()
-            scope.update(saved_scope)
 
 
 #############################################################################
