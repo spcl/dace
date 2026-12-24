@@ -1162,7 +1162,7 @@ def kernel_with_a_scaled_count(declare_positive: bool) -> dace.SDFG:
     sdfg.add_symbol("PPB", nest.sdfg.symbols["PPB"])
     if declare_positive:
         for declaring in (sdfg, nest.sdfg):
-            declaring.set_symbol_assumptions("PPB", frozenset({dace.symbolic.Predicate.POSITIVE}))
+            declaring.set_symbol_predicates("PPB", frozenset({dace.symbolic.Predicate.POSITIVE}))
     return sdfg
 
 
@@ -1376,6 +1376,190 @@ def test_an_extent_named_by_a_sequential_map_runs_on_the_device():
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
         sdfg(counts=cp.asarray(counts), out=out, NX=5)
     assert np.allclose(cp.asnumpy(out), np.where(counts > 0, 2.0, 0.0))
+
+
+def kernel_with_a_triangular_scratch_in_a_loop(
+    header: tuple[str, str, str] = ("t = 0", "t < n", "t = t + 1"), extent: str = "Max(0, t + 1)", below: bool = False
+) -> dace.SDFG:
+    """``for b: n = counts[b]; for t in range(n): buf = empty(t + 1); buf[t] = 2; out[b] = buf[t]``, the loop a
+    ``LoopRegion`` of the kernel's body (cp2k_grid_integrate's counter scans once their outer map is a loop). ``below``
+    has a nest in the loop own ``buf``; the element accessed is the last one."""
+    owner = dace.SDFG("loop_inner" if below else "loop_body")
+    for name in ("b", "NX", *(("t",) if below else ())):
+        owner.add_symbol(name, dace.int64)
+    owner.add_array("o", [NX], dace.float64, storage=GLOBAL)
+    owner.add_transient("buf", [extent], dace.float64, storage=REGISTER)
+    if below:
+        body = dace.SDFG("loop_body")
+        for name in ("b", "NX"):
+            body.add_symbol(name, dace.int64)
+        body.add_array("o", [NX], dace.float64, storage=GLOBAL)
+    else:
+        body = owner
+    body.add_symbol("n", dace.int64)
+    body.add_array("counts", [NX], dace.int32, storage=GLOBAL)
+    load = body.add_state("load", is_start_block=True)
+    start, condition, update = header
+    loop = LoopRegion("rows", condition, "t", start, update)
+    body.add_node(loop)
+    body.add_edge(load, loop, dace.InterstateEdge(assignments={"n": "counts[b]"}))
+    use = owner.add_state("use", is_start_block=True) if below else loop.add_state("use", is_start_block=True)
+    last = f"{extent} - 1"
+    buf = use.add_access("buf")
+    fill = use.add_tasklet("fill", {}, {"v"}, "v = 2.0")
+    use.add_edge(fill, "v", buf, None, dace.Memlet(f"buf[{last}]"))
+    take = use.add_tasklet("take", {"x"}, {"y"}, "y = x")
+    use.add_edge(buf, None, take, "x", dace.Memlet(f"buf[{last}]"))
+    use.add_edge(take, "y", use.add_write("o"), None, dace.Memlet("o[b]"))
+    if below:
+        state = loop.add_state("nest", is_start_block=True)
+        nest = state.add_nested_sdfg(owner, {}, {"o": None}, symbol_mapping={"b": "b", "NX": "NX", "t": "t"})
+        state.add_edge(nest, "o", state.add_write("o"), None, dace.Memlet("o[b]"))
+
+    sdfg = dace.SDFG("scratch_in_a_loop")
+    sdfg.add_array("counts", [NX], dace.int32, storage=GLOBAL)
+    sdfg.add_array("out", [NX], dace.float64, storage=GLOBAL)
+    state = sdfg.add_state("kernel")
+    me, mx = state.add_map("kernel", {"b": "0:NX"}, schedule=GPU_DEVICE)
+    me.map.gpu_block_size = [32, 1, 1]
+    nest = state.add_nested_sdfg(body, {"counts": None}, {"o": None}, symbol_mapping={"b": "b", "NX": "NX"})
+    state.add_memlet_path(state.add_read("counts"), me, nest, dst_conn="counts", memlet=dace.Memlet("counts[0:NX]"))
+    state.add_memlet_path(nest, mx, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[b]"))
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("below", [False, True], ids=["body", "nest"])
+@pytest.mark.parametrize(
+    "header, extent, needed",
+    [
+        pytest.param(("t = 0", "t < n", "t = t + 1"), "Max(0, t + 1)", "n_max", id="grows_upwards"),
+        pytest.param(("t = n - 1", "t >= 0", "t = t - 1"), "Max(0, t + 1)", "n_max", id="grows_downwards"),
+        pytest.param(("t = 0", "t < n", "t = t + 1"), "NX - t", "NX", id="shrinks_upwards"),
+    ],
+)
+def test_an_extent_named_by_a_loop_in_the_kernel_is_sized_by_its_largest_iteration(header, extent, needed, below):
+    """The iterations of a loop in the kernel reuse one slice, so ``buf`` takes the largest extent any of them has."""
+    sdfg = kernel_with_a_triangular_scratch_in_a_loop(header, extent, below)
+    assert lift(sdfg) == 1
+    own = dace.symbolic.pystr_to_symbolic(sdfg.arrays["buf"].shape[-1])
+    assert {str(sym) for sym in own.free_symbols} == {needed}, own
+    assert own.subs(dict.fromkeys(own.free_symbols, 7)) == 7
+    sdfg.validate()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("below", [False, True], ids=["body", "nest"])
+def test_an_extent_named_by_a_loop_in_the_kernel_runs_on_the_device(below):
+    """Every thread writes and reads the last element of its own slice in every iteration."""
+    cp = pytest.importorskip("cupy")
+    sdfg = kernel_with_a_triangular_scratch_in_a_loop(below=below)
+    counts = np.array([3, 0, 7, 1, 5], dtype=np.int32)
+    out = cp.zeros(5)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        sdfg(counts=cp.asarray(counts), out=out, NX=5)
+    assert np.allclose(cp.asnumpy(out), np.where(counts > 0, 2.0, 0.0))
+
+
+def kernel_with_a_scratch_of_a_nest_that_renames_its_extent(looped: bool, viewed: bool = False) -> dace.SDFG:
+    """A nest owns ``buf[n + 1]`` and is handed ``m`` as its ``n``, while the kernel's body has an ``n`` of its own:
+    two counts each thread reads, or (``looped``) the variables of two loops, ``n`` over 2 and ``m`` over a count.
+    ``viewed`` gives ``buf`` two rows and reads it through a view."""
+    owner = dace.SDFG("renaming_nest")
+    for name in ("b", "NX", "n"):
+        owner.add_symbol(name, dace.int64)
+    owner.add_array("o", [NX], dace.float64, storage=GLOBAL)
+    shape, last = ([2, "n + 1"], "1, n") if viewed else (["n + 1"], "n")
+    owner.add_transient("buf", shape, dace.float64, storage=REGISTER)
+    use = owner.add_state("use", is_start_block=True)
+    buf = use.add_access("buf")
+    fill = use.add_tasklet("fill", {}, {"v"}, "v = 2.0")
+    use.add_edge(fill, "v", buf, None, dace.Memlet(f"buf[{last}]"))
+    take = use.add_tasklet("take", {"x"}, {"y"}, "y = x")
+    if viewed:
+        owner.add_view("tab", shape, dace.float64, storage=REGISTER)
+        tab = use.add_access("tab")
+        use.add_edge(buf, None, tab, "views", dace.Memlet("buf[0:2, 0:n + 1]"))
+        use.add_edge(tab, None, take, "x", dace.Memlet("tab[1, n]"))
+    else:
+        use.add_edge(buf, None, take, "x", dace.Memlet("buf[n]"))
+    use.add_edge(take, "y", use.add_write("o"), None, dace.Memlet("o[b]"))
+
+    body = dace.SDFG("renaming_body")
+    for name in ("b", "NX", "few", "many"):
+        body.add_symbol(name, dace.int64)
+    for name in ("small", "large"):
+        body.add_array(name, [NX], dace.int32, storage=GLOBAL)
+    body.add_array("o", [NX], dace.float64, storage=GLOBAL)
+    load = body.add_state("load", is_start_block=True)
+    counts = {"few": "small[b]", "many": "large[b]"}
+    if looped:
+        outer = LoopRegion("outer", "n < 2", "n", "n = 0", "n = n + 1")
+        inner = LoopRegion("inner", "m < many", "m", "m = 0", "m = m + 1")
+        body.add_node(outer)
+        outer.add_node(inner, is_start_block=True)
+        body.add_edge(load, outer, dace.InterstateEdge(assignments=counts))
+        state = inner.add_state("nest", is_start_block=True)
+    else:
+        state = body.add_state("nest")
+        for name in ("n", "m"):
+            body.add_symbol(name, dace.int64)
+        body.add_edge(load, state, dace.InterstateEdge(assignments={"n": "small[b]", "m": "large[b]"}))
+    nest = state.add_nested_sdfg(owner, {}, {"o": None}, symbol_mapping={"b": "b", "NX": "NX", "n": "m"})
+    state.add_edge(nest, "o", state.add_write("o"), None, dace.Memlet("o[b]"))
+
+    sdfg = dace.SDFG("renamed_extent")
+    sdfg.add_array("out", [NX], dace.float64, storage=GLOBAL)
+    state = sdfg.add_state("kernel")
+    me, mx = state.add_map("kernel", {"b": "0:NX"}, schedule=GPU_DEVICE)
+    me.map.gpu_block_size = [32, 1, 1]
+    nest = state.add_nested_sdfg(
+        body, {"small": None, "large": None}, {"o": None}, symbol_mapping={"b": "b", "NX": "NX"}
+    )
+    for name in ("small", "large"):
+        sdfg.add_array(name, [NX], dace.int32, storage=GLOBAL)
+        state.add_memlet_path(state.add_read(name), me, nest, dst_conn=name, memlet=dace.Memlet(f"{name}[0:NX]"))
+    state.add_memlet_path(nest, mx, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[b]"))
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("looped, bound, size", [(False, "m_max", 8), (True, "many_max", 7)], ids=["counts", "loops"])
+def test_an_extent_a_nest_renames_is_sized_by_the_value_it_is_handed(looped, bound, size):
+    """The ``n`` of the body is another value than the nest's: ``buf`` sized by it would be too small. ``size`` is the
+    extent for a ``bound`` of 7."""
+    sdfg = kernel_with_a_scratch_of_a_nest_that_renames_its_extent(looped)
+    assert lift(sdfg) == 1
+    own = dace.symbolic.pystr_to_symbolic(sdfg.arrays["buf"].shape[-1])
+    assert {str(sym) for sym in own.free_symbols} == {bound}, own
+    assert own.subs(dict.fromkeys(own.free_symbols, 7)) == size
+    sdfg.validate()
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("looped", [False, True], ids=["counts", "loops"])
+def test_a_view_of_a_scratch_whose_extent_a_nest_renames_steps_as_the_scratch_does(looped, layout):
+    """The bound is found under the name the body uses: the view kept the thread's own ``n + 1`` as its row stride."""
+    sdfg = kernel_with_a_scratch_of_a_nest_that_renames_its_extent(looped, viewed=True)
+    assert lift(sdfg, layout) == 1
+    owner = next(nested for nested in sdfg.all_sdfgs_recursive() if "tab" in nested.arrays)
+    assert list(owner.arrays["tab"].strides) == list(owner.arrays["buf"].strides)[-2:], owner.arrays["tab"].strides
+    sdfg.validate()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("looped", [False, True], ids=["counts", "loops"])
+def test_a_scratch_whose_extent_a_nest_renames_runs_on_the_device(looped, layout):
+    """Every thread reads back through the view what it wrote to its own slice."""
+    cp = pytest.importorskip("cupy")
+    sdfg = kernel_with_a_scratch_of_a_nest_that_renames_its_extent(looped, viewed=True)
+    lift(sdfg, layout)
+    large = np.array([3, 0, 7, 1, 5], dtype=np.int32)
+    out = cp.zeros(5)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        sdfg(small=cp.ones(5, dtype=np.int32), large=cp.asarray(large), out=out, NX=5)
+    assert np.allclose(cp.asnumpy(out), np.where(large > 0, 2.0, 0.0) if looped else 2.0)
 
 
 def kernel_contracting_a_per_thread_array() -> dace.SDFG:
@@ -1874,6 +2058,17 @@ if __name__ == "__main__":
     test_a_library_node_reading_every_dimension_of_a_lifted_operand_is_expanded_first()
     test_an_extent_named_by_a_sequential_map_is_sized_by_its_last_iteration_and_folded()
     test_an_extent_named_by_a_sequential_map_runs_on_the_device()
+    test_an_extent_a_nest_renames_is_sized_by_the_value_it_is_handed(False, "m_max", 8)
+    test_an_extent_a_nest_renames_is_sized_by_the_value_it_is_handed(True, "many_max", 7)
+    for over_loops in (False, True):
+        for layout in LAYOUTS:
+            test_a_view_of_a_scratch_whose_extent_a_nest_renames_steps_as_the_scratch_does(over_loops, layout)
+            test_a_scratch_whose_extent_a_nest_renames_runs_on_the_device(over_loops, layout)
+    for nested in (False, True):
+        test_an_extent_named_by_a_loop_in_the_kernel_is_sized_by_its_largest_iteration(
+            ("t = 0", "t < n", "t = t + 1"), "Max(0, t + 1)", "n_max", nested
+        )
+        test_an_extent_named_by_a_loop_in_the_kernel_runs_on_the_device(nested)
     for layout in LAYOUTS:
         test_a_nest_behind_a_view_of_a_lifted_array_steps_as_the_view_does(layout)
     for layout in LAYOUTS:

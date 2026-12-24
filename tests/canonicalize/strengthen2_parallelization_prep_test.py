@@ -265,7 +265,7 @@ def test_split_point_past_the_end_by_the_sdfg_facts_is_refused():
     sdfg = dace.SDFG("split_past_end_by_facts")
     sdfg.add_symbol("K", dace.int64)
     sdfg.add_symbol("D", dace.int64)
-    sdfg.set_symbol_assumptions("D", frozenset({symbolic.Predicate.POSITIVE}))
+    sdfg.set_symbol_predicates("D", frozenset({symbolic.Predicate.POSITIVE}))
     sdfg.add_array("a", [dace.symbol("K")], dace.float64)
     loop = LoopRegion("l", "i < K", "i", "i = 0", "i = i + 1")
     sdfg.add_node(loop, is_start_block=True)

@@ -1258,7 +1258,9 @@ class SDFG(ControlFlowRegion):
                 reserved,
             )
             self._premise_repo.replace(
-                {name: symrepl[symbolic.pystr_to_symbolic(name)] for name in repldict_filtered}, renames
+                {name: symrepl[symbolic.pystr_to_symbolic(name)] for name in repldict_filtered},
+                renames,
+                in_scopes=not replace_in_graph,
             )
             renames = {name: new_name for name, new_name in repldict_filtered.items() if validate_name(str(new_name))}
             for d in (self._arrays, self.constants_prop, self.callback_mapping):
@@ -1296,7 +1298,7 @@ class SDFG(ControlFlowRegion):
         :param scale: ``Scale.SMALL`` makes the symbol much smaller than every default one; see ``set_symbol_scale``.
                       None keeps the scale of an existing symbol, and is ``Scale.DEFAULT`` for a new one.
         :raise NameCollisionError: If the name is used by a data descriptor, or a loop or map scope binds it.
-        :raise InconsistentAssumptionsError: If the symbol exists with another type, other predicates or another
+        :raise InconsistentPremisesError: If the symbol exists with another type, other predicates or another
                                              scale, or the predicates contradict the SDFG's facts.
         :raise ValueError: If ``name`` is a symbol object and ``stype``, ``predicates`` or ``scale`` contradict its
                            declaration.
@@ -1338,7 +1340,7 @@ class SDFG(ControlFlowRegion):
             return name
         declared = symbolic.Scale.SMALL if name in self._symbol_repo.small else symbolic.Scale.DEFAULT
         if existing and scale is not declared:
-            raise symbolic.InconsistentAssumptionsError(name, [f"declared {declared}", f"re-added as {scale}"])
+            raise symbolic.InconsistentPremisesError(name, [f"declared {declared}", f"re-added as {scale}"])
         self._symbol_repo.set_scale(name, scale)
         return name
 
@@ -1357,11 +1359,11 @@ class SDFG(ControlFlowRegion):
         """
         self._symbol_repo.set_scale(name, scale)
 
-    def set_symbol_assumptions(self, name: str, predicates: frozenset[symbolic.Predicate]) -> None:
+    def set_symbol_predicates(self, name: str, predicates: frozenset[symbolic.Predicate]) -> None:
         """Replaces the sign predicates assumed for a declared symbol.
 
         :raise KeyError: If the symbol is not declared.
-        :raise InconsistentAssumptionsError: If the predicates contradict the SDFG's facts.
+        :raise InconsistentPremisesError: If the predicates contradict the SDFG's facts.
         """
         self._symbol_repo.set_predicates(name, predicates)
 
@@ -1374,7 +1376,7 @@ class SDFG(ControlFlowRegion):
         :param relation: A comparison of two symbolic expressions, its text, or a ``Relation``.
         :raise ValueError: If ``relation`` is not a comparison.
         :raise KeyError: If the relation names an undeclared symbol.
-        :raise InconsistentAssumptionsError: If the relation contradicts the SDFG's facts.
+        :raise InconsistentPremisesError: If the relation contradicts the SDFG's facts.
         """
         self._symbol_repo.add_relation(symbolic.as_relation(relation))
 
@@ -1388,7 +1390,7 @@ class SDFG(ControlFlowRegion):
         :raise KeyError: If the SDFG has no such symbol or container.
         :raise TypeError: If ``premise`` is no premise kind.
         :raise ValueError: If the kind is not one a symbol, or a container, can have.
-        :raise InconsistentAssumptionsError: If the premise contradicts what is known of the symbol, or cannot hold
+        :raise InconsistentPremisesError: If the premise contradicts what is known of the symbol, or cannot hold
                                              for the container (see :meth:`check_premise`).
         """
         use = as_use(name, premise)
@@ -1435,7 +1437,7 @@ class SDFG(ControlFlowRegion):
         ``DISTINCT`` whose value range is provably smaller than the container's extent.
 
         :raise KeyError: If the container does not exist.
-        :raise InconsistentAssumptionsError: If the fact cannot hold.
+        :raise InconsistentPremisesError: If the fact cannot hold.
         """
         desc = self._arrays.get(name)
         if desc is None:
@@ -1475,7 +1477,7 @@ class SDFG(ControlFlowRegion):
         ):
             problems.append(f"{desc.shape[0]} distinct entries cannot lie in [{fact.lo}, {fact.hi}]")
         if problems:
-            raise symbolic.InconsistentAssumptionsError(name, [fact.text(name), *problems])
+            raise symbolic.InconsistentPremisesError(name, [fact.text(name), *problems])
 
     def premises(self, name: str) -> tuple[symbolic.Premise, ...]:
         """The facts assumed of the contents of container ``name`` when the program is called."""
@@ -1557,7 +1559,7 @@ class SDFG(ControlFlowRegion):
     @property
     def symbols(self) -> Mapping[str, dtypes.typeclass]:
         """Read-only view of the symbol types. Change symbols with ``add_symbol``, ``remove_symbol``,
-        ``set_symbol_type``, ``set_symbol_assumptions`` and ``add_symbol_relation``."""
+        ``set_symbol_type``, ``set_symbol_predicates`` and ``add_symbol_relation``."""
         return types.MappingProxyType(self._symbol_repo.params.types)
 
     def remove_symbol(self, name):

@@ -26,7 +26,7 @@ from dace.sdfg.utils import value_edges
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
-from dace.transformation.interstate.loop_peeling import LoopPeeling
+from dace.transformation.interstate.loop_peeling import LoopPeeling, peeled_sizes
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.recurrence import split_linear_in_carry
 from dace.transformation.passes.loop_fission import linear_blocks
@@ -1831,6 +1831,8 @@ def try_substitute_rotation(parent: ControlFlowRegion, loop: LoopRegion, sdfg: S
         try:
             symbolic.evaluate(start + stride, sdfg.constants)
         except Exception:
+            return False
+        if peeled_sizes(loop, loop.sdfg) is None:
             return False
         with memoize_facts(sdfg, active=False):
             # ``LoopPeeling`` names the peeled iteration after the loop, so a second peel on the same loop

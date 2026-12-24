@@ -94,7 +94,7 @@ def test_an_unspecialized_weighted_norm_computes_what_numpy_computes():
     import cupy
 
     sdfg = weighted_norm.to_sdfg(simplify=True)
-    sdfg.set_symbol_assumptions("N", frozenset({symbolic.Predicate.POSITIVE}))
+    sdfg.set_symbol_predicates("N", frozenset({symbolic.Predicate.POSITIVE}))
     canonicalize(nonnegative(sdfg, ["N"]), target="gpu")
     offload_to_gpu(sdfg, specialize=False)
     finalize_for_target(sdfg, target="gpu", specialize=False)

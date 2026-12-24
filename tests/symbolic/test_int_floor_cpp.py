@@ -393,3 +393,11 @@ if __name__ == "__main__":
     test_runtime_division_helpers_match_python_and_c("int_ceil(x, y)", lambda a, b: -((-a) // b))
     for a, b in [(-7, 2), (7, -3), (-7, -2), (-8, 4), (8, -4)]:
         test_generated_code_divides_negative_numbers_per_function(a, b)
+
+
+def test_a_clamped_extent_over_an_integer_symbol_divides_as_nonnegative_integers():
+    """A DaCe symbol carries its integer type in its dtype, not as a SymPy assumption. A tile DSL prints the truncating
+    ``int_floor(Max(0, N - 1), 512)`` as the floor only where the operands prove the two agree."""
+    n = symbolic.symbol("N", dace.int64)
+    assert symbolic.nonnegative_integers(sympy.Max(0, n - 1), sympy.Integer(512))
+    assert not symbolic.nonnegative_integers(n - 1, sympy.Integer(512))

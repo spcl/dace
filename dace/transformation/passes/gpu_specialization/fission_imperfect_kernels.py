@@ -358,13 +358,13 @@ class FissionImperfectKernels(ppl.Pass):
             return
         ids = [state.node_id(node) for node in symbolic_kernels]
         split_state = copy.deepcopy(state)
-        own_local_transients(state, [split_state])
         version_block(
             state,
             f"{state.label}_by_threads",
             (condition, state, f"{state.label}_one_kernel"),
             (None, split_state, f"{state.label}_split_fill"),
         )
+        own_local_transients(state, [split_state])
         sdfg.root_sdfg.reset_cfg_list()
         for node_id in ids:
             self.split_kernel(sdfg, split_state, split_state.node(node_id), touched, parts)

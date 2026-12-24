@@ -73,6 +73,7 @@ def loop_with_assignment(name: str, key: str, rhs: str, loop_var: str = "i") -> 
 
 def nested_loops(sdfg: dace.SDFG, key: str, rhs: str, loop_vars: list[str]) -> LoopRegion:
     """``for v0: for v1: ...: { body_pre -[key = rhs]-> body_post }`` directly under ``sdfg``; the innermost loop."""
+    sdfg.add_symbol("N", dace.int64)
     parent: ControlFlowRegion = sdfg
     for var in loop_vars:
         loop = LoopRegion(f"loop_{var}", f"{var} < N", var, f"{var} = 0", f"{var} = {var} + 1")
@@ -310,6 +311,7 @@ def test_a_branch_assignment_read_nowhere_else_leaves_the_branch_and_the_loop():
     sdfg.add_symbol("K", dace.int64)
     sdfg.add_symbol("c", dace.int64)
     sdfg.add_symbol("kp1", dace.int64)
+    sdfg.add_symbol("N", dace.int64)
     loop = LoopRegion("guard_loop", "i < N", "i", "i = 0", "i = i + 1")
     branch = ControlFlowRegion("branch_body")
     bs0 = branch.add_state("bs0", is_start_block=True)
@@ -345,6 +347,7 @@ def test_a_transitive_chain_leaves_the_loop():
     sdfg = dace.SDFG("transitive_chain")
     for name in ("K", "s1", "s2"):
         sdfg.add_symbol(name, dace.int64)
+    sdfg.add_symbol("N", dace.int64)
     loop = LoopRegion("chain_loop", "i < N", "i", "i = 0", "i = i + 1")
     s0, s1, s2 = loop.add_state("s0", is_start_block=True), loop.add_state("s1"), loop.add_state("s2")
     loop.add_edge(s0, s1, InterstateEdge(assignments={"s1": "K + 1"}))

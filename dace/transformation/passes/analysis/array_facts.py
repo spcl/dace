@@ -2532,8 +2532,8 @@ def prove_disjoint_under_facts(
     sym_cache: dict[str, Any] = {}
     arrays: dict[str, Any] = {}
     sides = []
-    for suffix, (box, guard) in (("_1", first), ("_2", second)):
-        i = z.Int(itervar + suffix)
+    for iteration, (box, guard) in (("1", first), ("2", second)):
+        i = smt_dependence.iteration_copy(itervar, iteration)
         sym_cache[itervar] = i
         dims = [
             (smt_dependence._sympy_to_z3(lo, sym_cache, arrays), smt_dependence._sympy_to_z3(hi, sym_cache, arrays))

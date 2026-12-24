@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ctypes
 import ctypes.util
 import functools
@@ -336,3 +337,27 @@ class OpenBLAS:
         # libopenblas elsewhere (Homebrew, source builds).
         lapacke = ctypes.util.find_library("lapacke") or ctypes.util.find_library("openblas")
         return lapacke is not None and OpenBLAS._mode() is not None
+
+
+@dace.library.environment
+class OpenBLASLapack:
+    """What a program calling the LAPACK of OpenBLAS sets up, listed next to :class:`OpenBLAS`, which links it."""
+
+    cmake_minimum_version = None
+    cmake_packages = []
+    cmake_variables = {}
+    cmake_includes = []
+    cmake_libraries = []
+    cmake_compile_flags = []
+    cmake_link_flags = []
+    cmake_files = []
+
+    headers = []
+    state_fields = []
+    # Works around a fault of the library: an OpenBLAS built without a Fortran compiler carries LAPACK translated to C,
+    # whose ``dlamch`` and ``slamch`` compute the machine constants in static variables on their first call, without a
+    # lock. When the threads of a team make that call at once, some read half-computed constants, and a wrong precision
+    # can stay for the whole process (``dsyevd`` then does not converge). One call ahead of every team computes them.
+    init_code = "LAPACKE_dlamch('E');\nLAPACKE_slamch('E');"
+    finalize_code = ""
+    dependencies = []
