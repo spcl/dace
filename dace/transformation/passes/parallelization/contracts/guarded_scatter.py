@@ -1455,14 +1455,25 @@ def holds_index(root: SDFG, loop: LoopRegion, site: IndexSite) -> bool:
         return guard_region(host.sdfg, host, site.name, guard_window(host.sdfg.arrays[site.name], sliced)) is not None
     if site.anchor is loop and site.window is not None and reads_every_iteration(loop, site.name):
         return True  # the loop reads the same elements itself
-    sdfg = site.anchor.sdfg
-    definitions = index_definitions(sdfg, site.name)
-    if definitions is None:
-        return True
-    # The writes of a state that holds the scatter's map are split off in front of the check
-    split = isinstance(site.anchor, SDFGState)
-    written = definitions.through(site.anchor) if split else definitions.before(site.anchor)
-    return definitions.accesses.covered(list(written.values()), guard_window(sdfg.arrays[site.name], site.window))
+    anchor, name, window = site
+    while True:
+        sdfg = anchor.sdfg
+        definitions = index_definitions(sdfg, name)
+        if definitions is None:
+            return True
+        # The writes of a state that holds the scatter's map are split off in front of the check
+        split = isinstance(anchor, SDFGState)
+        written = definitions.through(anchor) if split else definitions.before(anchor)
+        if definitions.accesses.covered(list(written.values()), guard_window(sdfg.arrays[name], window)):
+            return True
+        # A connector may bring the elements in written
+        source = passed_array(sdfg, name) if sdfg is not root else None
+        if source is None:
+            return False
+        window = window_outside(sdfg, window)
+        if window is None and len(sdfg.arrays[name].shape) != 1:
+            return False
+        anchor, name = sdfg.parent, source
 
 
 def reads_every_iteration(loop: LoopRegion, name: str) -> bool:
