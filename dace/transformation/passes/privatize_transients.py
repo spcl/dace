@@ -372,6 +372,71 @@ def may_read_from_scope(
     return entry in before or not reads_are_set_by([other for other in others if other in before])
 
 
+def interior_transients_to_privatize(
+    owner: SDFG,
+    state: SDFGState,
+    entry: nodes.MapEntry,
+    data_storages: Collection[dtypes.StorageType] = (),
+) -> list[tuple[str, list[nodes.AccessNode], list[MultiConnectorEdge[Memlet]]]] | None:
+    """The transients :func:`privatize_interior_transients` renames, each with its accesses inside ``entry``'s scope
+    and the edges that name it there; ``None`` if it refuses. Nothing is changed."""
+    interior = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
+    exit_node = state.exit_node(entry)
+    names: dict[str, list[nodes.AccessNode]] = {}
+    for node in interior:
+        if not isinstance(node, nodes.AccessNode):
+            continue
+        desc = owner.arrays[node.data]
+        if desc.transient and desc.storage not in data_storages:
+            names.setdefault(node.data, []).append(node)
+    inside = {id(node) for node in interior}
+    shared = []
+    for name, local in names.items():
+        others = [(st, n) for st in owner.states() for n in st.data_nodes() if n.data == name and id(n) not in inside]
+        if not others:
+            continue
+        # An access elsewhere that nothing writes may read what this scope left
+        if any(all(e.data.is_empty() for e in st.in_edges(n)) for st, n in others):
+            return None
+        if any(may_read_from_scope(st, n, [o for t, o in others if t is st], entry) for st, n in others):
+            # An array the scope also writes through its exit is its output: each iteration sets elements of its own
+            if owner.arrays[name].total_size != 1 and any(
+                isinstance(e.dst, nodes.AccessNode) and e.dst.data == name for e in state.out_edges(exit_node)
+            ):
+                continue
+            return None
+        written = [n for n in local if any(not e.data.is_empty() for e in state.in_edges(n))]
+        if isinstance(owner.arrays[name], data.View) or len(written) != len(local):
+            return None
+        # A memlet names its container on every edge of its path (a copy ``s -> map entry -> t`` is named ``t``
+        # through the entry), so the whole tree is renamed; one ending at an access of the container outside the
+        # scope would then name the wrong container.
+        path_edges = [
+            tree.edge
+            for node in local
+            for edge in state.all_edges(node)
+            for tree in state.memlet_tree(edge).root().traverse_children(include_self=True)
+            if tree.edge.data.data == name
+        ]
+        if any(
+            isinstance(end, nodes.AccessNode) and end.data == name and id(end) not in inside
+            for e in path_edges
+            for end in (e.src, e.dst)
+        ):
+            return None
+        renamed = {id(e) for e in path_edges}
+        if any(
+            id(bound) not in renamed
+            for e in path_edges
+            for end, conn in ((e.src, e.src_conn), (e.dst, e.dst_conn))
+            if isinstance(end, nodes.NestedSDFG)
+            for bound in state.edges_by_connector(end, conn)
+        ):
+            return None
+        shared.append((name, local, path_edges))
+    return shared
+
+
 def privatize_interior_transients(
     owner: SDFG,
     state: SDFGState,
@@ -394,60 +459,9 @@ def privatize_interior_transients(
     :param data_storages: A container in one of these storages is data every scope shares by design, no per-iteration
         temporary, and is left alone.
     """
-    interior = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
-    exit_node = state.exit_node(entry)
-    names: dict[str, list[nodes.AccessNode]] = {}
-    for node in interior:
-        if not isinstance(node, nodes.AccessNode):
-            continue
-        desc = owner.arrays[node.data]
-        if desc.transient and desc.storage not in data_storages:
-            names.setdefault(node.data, []).append(node)
-    inside = {id(node) for node in interior}
-    shared = []
-    for name, local in names.items():
-        others = [(st, n) for st in owner.states() for n in st.data_nodes() if n.data == name and id(n) not in inside]
-        if not others:
-            continue
-        # An access elsewhere that nothing writes may read what this scope left
-        if any(all(e.data.is_empty() for e in st.in_edges(n)) for st, n in others):
-            return False
-        if any(may_read_from_scope(st, n, [o for t, o in others if t is st], entry) for st, n in others):
-            # An array the scope also writes through its exit is its output: each iteration sets elements of its own
-            if owner.arrays[name].total_size != 1 and any(
-                isinstance(e.dst, nodes.AccessNode) and e.dst.data == name for e in state.out_edges(exit_node)
-            ):
-                continue
-            return False
-        written = [n for n in local if any(not e.data.is_empty() for e in state.in_edges(n))]
-        if isinstance(owner.arrays[name], data.View) or len(written) != len(local):
-            return False
-        # A memlet names its container on every edge of its path (a copy ``s -> map entry -> t`` is named ``t``
-        # through the entry), so the whole tree is renamed; one ending at an access of the container outside the
-        # scope would then name the wrong container.
-        path_edges = [
-            tree.edge
-            for node in local
-            for edge in state.all_edges(node)
-            for tree in state.memlet_tree(edge).root().traverse_children(include_self=True)
-            if tree.edge.data.data == name
-        ]
-        if any(
-            isinstance(end, nodes.AccessNode) and end.data == name and id(end) not in inside
-            for e in path_edges
-            for end in (e.src, e.dst)
-        ):
-            return False
-        renamed = {id(e) for e in path_edges}
-        if any(
-            id(bound) not in renamed
-            for e in path_edges
-            for end, conn in ((e.src, e.src_conn), (e.dst, e.dst_conn))
-            if isinstance(end, nodes.NestedSDFG)
-            for bound in state.edges_by_connector(end, conn)
-        ):
-            return False
-        shared.append((name, local, path_edges))
+    shared = interior_transients_to_privatize(owner, state, entry, data_storages)
+    if shared is None:
+        return False
     for name, local, path_edges in shared:
         fresh = owner.add_datadesc(name, copy.deepcopy(owner.arrays[name]), find_new_name=True)
         for node in local:
