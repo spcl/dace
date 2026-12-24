@@ -79,16 +79,20 @@ def view_source(sdfg: SDFG, name: str) -> bool:
     return isinstance(sdfg.arrays.get(name), data.View)
 
 
-def source_written_between(source: str, writer_state: SDFGState) -> bool:
-    """Whether ``source`` is written in any other state of the writer's SDFG."""
-    owner: SDFG = writer_state.sdfg
-    for state in owner.states():
-        if state is writer_state:
-            continue
+def accesses_of(sdfg: SDFG) -> dict[str, list[tuple[SDFGState, nodes.AccessNode]]]:
+    """The access nodes of each container in ``sdfg`` (not in its nested SDFGs), with their states."""
+    accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
+    for state in sdfg.states():
         for node in state.data_nodes():
-            if node.data == source and state.in_degree(node) > 0:
-                return True
-    return False
+            accesses.setdefault(node.data, []).append((state, node))
+    return accesses
+
+
+def source_written_between(
+    source: str, writer_state: SDFGState, accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]]
+) -> bool:
+    """Whether ``source`` is written in any other state of the writer's SDFG, whose :func:`accesses_of` are given."""
+    return any(state is not writer_state and state.in_degree(node) > 0 for state, node in accesses.get(source, ()))
 
 
 def nested_symbol_mapping_differs(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
@@ -1076,10 +1080,7 @@ def reaching_writes(
     found: dict[MultiConnectorEdge[Memlet], Source] = {}
     for owner in sdfg.all_sdfgs_recursive():
         named = loop_analysis.control_reads(owner)
-        accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
-        for state in owner.states():
-            for node in state.data_nodes():
-                accesses.setdefault(node.data, []).append((state, node))
+        accesses = accesses_of(owner)
         # Offset copies: each read of the copy at the shifted index reads the source.
         if not fill_only:
             for state in owner.states():
@@ -1089,7 +1090,7 @@ def reaching_writes(
                         continue
                     if wcr_writer(edge) or view_source(owner, edge.src.data):
                         continue
-                    if source_written_between(edge.src.data, state):
+                    if source_written_between(edge.src.data, state, accesses):
                         continue
                     uses = accesses.get(edge.dst.data, [])
                     for reader_state, reader_node in uses:
@@ -1141,7 +1142,7 @@ def reaching_writes(
                     roots = element_readers(state, node, cmap.source.data)
                     if roots is None or not copy_ordered(state, cmap, roots):
                         continue
-                    if source_written_between(cmap.source.data, state):
+                    if source_written_between(cmap.source.data, state, accesses):
                         continue
                     for root in roots:
                         if nested_symbol_mapping_differs(state, root):
@@ -1216,7 +1217,7 @@ def reaching_writes(
                             continue
                         found[read] = Store(tasklet=write.src, connector=write.src_conn)
                     continue
-                if source_written_between(node.data, state):
+                if source_written_between(node.data, state, accesses):
                     continue
                 # The read sees the element the store took from its source, not where the store put it
                 source_subset = write.data.get_src_subset(write, state)
@@ -1744,12 +1745,13 @@ def forward(
     return False
 
 
-def cleanup_copy_transient(owner: SDFG, transient_name: str) -> None:
-    """Drop the dead copy that filled ``transient_name``: the copy-map body or the plain copy edge."""
+def cleanup_copy_transient(owner: SDFG, transient_name: str, states: list[SDFGState]) -> None:
+    """Drop the dead copy that filled ``transient_name``: the copy-map body or the plain copy edge. No state but
+    ``states`` accesses it."""
     desc = owner.arrays.get(transient_name)
     if desc is None or not desc.transient:
         return
-    for state in list(owner.states()):
+    for state in states:
         nodes_here = [node for node in list(state.data_nodes()) if node.data == transient_name]
         if not nodes_here:
             continue
@@ -1773,7 +1775,7 @@ def cleanup_copy_transient(owner: SDFG, transient_name: str) -> None:
             # gone (CloudSC's local ``zfoeewmt``, read again in later states)
             if transient_name in loop_analysis.control_reads(owner) or any(
                 node is not transient and any(not edge.data.is_empty() for edge in inner.out_edges(node))
-                for inner in owner.states()
+                for inner in states
                 for node in inner.data_nodes()
                 if node.data == transient_name
             ):
@@ -1796,7 +1798,7 @@ def cleanup_copy_transient(owner: SDFG, transient_name: str) -> None:
         for node in list(state.nodes()):
             if state.degree(node) == 0:
                 state.remove_node(node)
-    still = any(node.data == transient_name for inner in owner.states() for node in inner.data_nodes())
+    still = any(node.data == transient_name for inner in states for node in inner.data_nodes())
     if not still and transient_name in owner.arrays:
         owner.remove_data(transient_name, validate=False)
 
@@ -1864,16 +1866,20 @@ class ForwardValues(ppl.Pass):
             if forward(state, read, source, matches, store_scalars):
                 forwarded += 1
         for owner, names in touched.values():
+            # The cleanup only removes nodes
+            holding = {
+                name: list(dict.fromkeys(state for state, node in held)) for name, held in accesses_of(owner).items()
+            }
             for name in list(names):
                 if name in owner.arrays:
-                    cleanup_copy_transient(owner, name)
+                    cleanup_copy_transient(owner, name, holding.get(name, []))
             for state in owner.states():
                 for node in list(state.data_nodes()):
                     if node.data in names and node in state.nodes() and state.degree(node) == 0:
                         state.remove_node(node)
             for name in list(names):
                 if name in owner.arrays:
-                    still = any(node.data == name for inner in owner.states() for node in inner.data_nodes())
+                    still = any(node.data == name for inner in holding.get(name, ()) for node in inner.data_nodes())
                     if not still:
                         owner.remove_data(name, validate=False)
         ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)]).apply_pass(sdfg, {})
