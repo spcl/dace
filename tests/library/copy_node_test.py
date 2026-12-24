@@ -663,8 +663,8 @@ def _interior_copy_sdfg(host_to_device: bool, pool: bool = False) -> tuple[dace.
 def test_interior_copy_across_the_boundary_is_one_pitched_copy(backend):
     """A 3D interior crossing the CPU/GPU boundary is one ``Memcpy3DAsync``, not one ``gpuMemcpyAsync`` per row.
 
-    A pooled device operand on HIP is staged instead: HIP refuses pitched copies of pooled memory whose rows end
-    at the pitch, so the region is packed and moved in one ``gpuMemcpyAsync``.
+    A pooled device operand on HIP moves row by row: HIP refuses pitched copies of pooled memory whose rows end at the
+    pitch.
     """
     with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
         sdfg, node = _interior_copy_sdfg(host_to_device=True)
@@ -675,16 +675,23 @@ def test_interior_copy_across_the_boundary_is_one_pitched_copy(backend):
         assert not any(isinstance(n, dace.nodes.MapEntry) for n, _ in sdfg.all_nodes_recursive())
 
         pooled, pooled_node = _interior_copy_sdfg(host_to_device=True, pool=True)
-        expected = "MemcpyCUDANDStrided" if backend == "cuda" else "MemcpyCUDAStaged"
-        assert select_copy_implementation(pooled_node, pooled.start_state) == expected
+        assert select_copy_implementation(pooled_node, pooled.start_state) == "MemcpyCUDANDStrided"
         pooled.expand_library_nodes()
         codes = [n.code.as_string for n, _ in pooled.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
-        assert any("Memcpy3DAsync(" in c for c in codes) == (backend == "cuda")
-        if backend == "hip":
-            # The span of the host interior is under twice the interior: it is sent whole and filtered on the GPU
-            schedules = [n.map.schedule for n, _ in pooled.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
-            assert schedules == [dace.dtypes.ScheduleType.GPU_Device]
-            assert sum("hipMemcpyAsync(" in c for c in codes) == 1
+        assert len(codes) == 1
+        assert ("Memcpy3DAsync(" if backend == "cuda" else "hipMemcpyAsync(") in codes[0]
+
+
+@pytest.mark.parametrize("backend", ["cuda", "hip"])
+def test_a_pooled_window_across_the_boundary_is_pitched_on_cuda_and_moves_row_by_row_on_hip(backend):
+    """A 2-D window of a pooled array is one ``cudaMemcpy2DAsync``, which HIP may refuse for pooled memory."""
+    host = _ArraySpec(shape=(4, 9), storage=dace.dtypes.StorageType.CPU_Heap, subset="0:4, 1:8", name="H")
+    device = _ArraySpec(shape=(4, 7), storage=dace.dtypes.StorageType.GPU_Global, name="D", transient=True)
+    sdfg, node = _make_copy_sdfg(host, device, name="copy_pooled_window", libnode_name="cp_window")
+    sdfg.arrays["D"].pool = True
+    with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
+        expected = "MemcpyCUDA2D" if backend == "cuda" else "MemcpyCUDANDStrided"
+        assert select_copy_implementation(node, sdfg.start_state) == expected
 
 
 @pytest.mark.gpu
@@ -737,35 +744,6 @@ def _mirror_interior_sdfg(read_halo: bool) -> tuple[dace.SDFG, CopyLibraryNode]:
     return sdfg, node
 
 
-@pytest.mark.parametrize("backend", ["cuda", "hip"])
-def test_interior_copy_with_unread_halo_selects_one_flat_copy(backend):
-    """A host interior copied into the same slots of a device transient whose halo nothing reads moves as one span
-    copy; with the halo read it stays pitched."""
-    with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
-        sdfg, node = _mirror_interior_sdfg(read_halo=False)
-        assert select_copy_implementation(node, sdfg.start_state) == "MemcpyCUDAHull"
-        read, read_node = _mirror_interior_sdfg(read_halo=True)
-        assert select_copy_implementation(read_node, read.start_state) == "MemcpyCUDANDStrided"
-
-
-def test_interior_copy_with_halo_and_without_facts_is_not_flat():
-    """A symbolic extent whose span cannot be bounded by twice the region keeps the pitched copy."""
-    sdfg = dace.SDFG("copy_mirror_symbolic")
-    sdfg.add_symbol("N", dace.int64)
-    sdfg.add_array("H", ("N", "N", "N"), dace.float64, storage=dace.dtypes.StorageType.CPU_Heap)
-    sdfg.add_array("D", ("N", "N", "N"), dace.float64, storage=dace.dtypes.StorageType.GPU_Global, transient=True)
-    state = sdfg.add_state(is_start_block=True)
-    node = CopyLibraryNode(name="cp_in")
-    state.add_node(node)
-    state.add_edge(
-        state.add_read("H"), None, node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("H[1:N-1, 1:N-1, 1:N-1]")
-    )
-    state.add_edge(
-        node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("D"), None, dace.Memlet("D[1:N-1, 1:N-1, 1:N-1]")
-    )
-    assert select_copy_implementation(node, state) == "MemcpyCUDANDStrided"
-
-
 def _interior_4d_sdfg(host_to_device: bool) -> tuple[dace.SDFG, CopyLibraryNode]:
     """Copy the interior of a host ``(8, 8, 8, 8)`` array to/from a device ``(6, 6, 6, 6)`` one: six pitched 3D copies."""
     host = _ArraySpec(
@@ -776,20 +754,16 @@ def _interior_4d_sdfg(host_to_device: bool) -> tuple[dace.SDFG, CopyLibraryNode]
     return _make_copy_sdfg(src, dst, name=f"copy_interior4d_{int(host_to_device)}", libnode_name="cp_interior4d")
 
 
-def test_interior_4d_copy_across_the_boundary_is_staged():
-    """A 4D interior needs more than five pitched copies: host to device it moves in one ``gpuMemcpyAsync`` through a
-    buffer allocated once for the program and is filtered on the GPU. Device to host the filter would run on the host,
-    so the known loop of pitched copies stays."""
-    d2h, d2h_node = _interior_4d_sdfg(host_to_device=False)
-    assert select_copy_implementation(d2h_node, d2h.start_state) == "MemcpyCUDANDStrided"
-    sdfg, node = _interior_4d_sdfg(host_to_device=True)
-    assert select_copy_implementation(node, sdfg.start_state) == "MemcpyCUDAStaged"
+@pytest.mark.parametrize("host_to_device", [True, False])
+def test_interior_4d_copy_across_the_boundary_is_a_loop_of_pitched_copies(host_to_device):
+    """A 4D interior is one ``Memcpy3DAsync`` per index of its outermost axis."""
+    sdfg, node = _interior_4d_sdfg(host_to_device)
+    assert select_copy_implementation(node, sdfg.start_state) == "MemcpyCUDANDStrided"
     sdfg.expand_library_nodes()
     codes = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
-    transfers = [c for c in codes if "MemcpyAsync(" in c]
-    assert len(transfers) == 1 and "Memcpy3D" not in transfers[0]
-    buffers = [d for _, name, d in sdfg.arrays_recursive() if name.startswith("__cpy_stage")]
-    assert buffers and all(d.lifetime == dace.dtypes.AllocationLifetime.Persistent for d in buffers)
+    assert len(codes) == 1 and "Memcpy3DAsync(" in codes[0]
+    entries = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    assert [n.map.range.size() for n in entries] == [[6]]
 
 
 @pytest.mark.gpu
@@ -809,7 +783,7 @@ def test_interior_copy_with_unread_halo_gpu(read_halo):
 @pytest.mark.gpu
 @pytest.mark.parametrize("host_to_device", [True, False])
 def test_interior_4d_copy_across_the_boundary_gpu(host_to_device):
-    """The 4D interior copy (staged to the device, pitched back) moves exactly the interior, in both directions."""
+    """The 4D interior copy moves exactly the interior, in both directions."""
     import cupy as cp
 
     sdfg, _ = _interior_4d_sdfg(host_to_device)
@@ -830,8 +804,7 @@ def test_interior_4d_copy_across_the_boundary_gpu(host_to_device):
 
 @pytest.mark.gpu
 def test_symbolic_interior_copy_round_trip_gpu():
-    """A symbolic 4D interior is a loop of pitched copies whose count is known only at run time: both directions are
-    staged, through buffers sized by ``__dace_init`` from ``N``."""
+    """A symbolic 4D interior is a loop of pitched copies whose count is known only at run time, in both directions."""
     sdfg = dace.SDFG("copy_symbolic_round_trip")
     sdfg.add_symbol("N", dace.int64)
     shape = ("N", "N", "N", "N")
@@ -853,7 +826,7 @@ def test_symbolic_interior_copy_round_trip_gpu():
             node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write(dst), None, dace.Memlet(f"{dst}[{interior}]")
         )
         copies.append((state, node))
-    assert [select_copy_implementation(n, st) for st, n in copies] == ["MemcpyCUDAStaged"] * 2
+    assert [select_copy_implementation(n, st) for st, n in copies] == ["MemcpyCUDANDStrided"] * 2
     sdfg.expand_library_nodes()
     exe = _compile_no_copynd(sdfg)
     n = 7
@@ -867,7 +840,7 @@ def test_symbolic_interior_copy_round_trip_gpu():
 
 @pytest.mark.gpu
 def test_pooled_interior_copy_across_the_boundary_gpu():
-    """A pooled device transient (staged on HIP) receives exactly the interior."""
+    """A pooled device transient receives exactly the interior."""
     sdfg = dace.SDFG("copy_pooled_interior")
     sdfg.add_array("H", (9, 9, 9), dace.float64, storage=dace.dtypes.StorageType.CPU_Heap)
     sdfg.add_array("D", (9, 9, 9), dace.float64, storage=dace.dtypes.StorageType.GPU_Global, transient=True)
@@ -1032,9 +1005,8 @@ def test_copy_fortran_packed_cpu_to_gpu_uses_outermost_chunk():
     cp.testing.assert_array_equal(dev, cp.asarray(host))
 
 
-def test_copy_no_common_stride1_axis_is_staged():
-    """A cross-CPU/GPU copy with no shared stride-1 axis has no pitched or per-row form; it is packed on the host,
-    moved in one ``gpuMemcpyAsync`` and unpacked on the device."""
+def test_copy_no_common_stride1_axis_raises():
+    """A cross-CPU/GPU copy with no shared stride-1 axis has no pitched or per-row form: the refusal names it."""
     # src C-packed (stride-1 innermost), dst Fortran-packed (stride-1
     # outermost): after the partial slice the two have no shared stride-1 axis.
     shape = (4, 5, 6)
@@ -1058,10 +1030,8 @@ def test_copy_no_common_stride1_axis_is_staged():
         libnode_name="cp_no_common",
     )
     sdfg.validate()
-    sdfg.expand_library_nodes()
-    sdfg.validate()
-    codes = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
-    assert len([c for c in codes if "MemcpyAsync(" in c]) == 1
+    with pytest.raises(ValueError, match="'cp_no_common' has a strided cross-CPU/GPU copy.*no common stride-1 axis"):
+        sdfg.expand_library_nodes()
 
 
 def test_copy_node_storage_from_edges():
@@ -3923,7 +3893,7 @@ if __name__ == "__main__":
     test_copy_pure_host_to_device_rejected()
     test_copy_pure_device_to_host_rejected()
     test_copy_fortran_packed_cpu_default_pure()
-    test_copy_no_common_stride1_axis_is_staged()
+    test_copy_no_common_stride1_axis_raises()
     test_copy_node_storage_from_edges()
     test_copy_node_storage_defaults_when_unattached()
     test_copy_cross_storage_validation_rejects_without_flag()
@@ -4006,10 +3976,10 @@ if __name__ == "__main__":
     test_interior_copy_across_the_boundary_is_one_pitched_copy("hip")
     test_interior_copy_across_the_boundary_gpu(True)
     test_interior_copy_across_the_boundary_gpu(False)
-    test_interior_copy_with_unread_halo_selects_one_flat_copy("cuda")
-    test_interior_copy_with_unread_halo_selects_one_flat_copy("hip")
-    test_interior_copy_with_halo_and_without_facts_is_not_flat()
-    test_interior_4d_copy_across_the_boundary_is_staged()
+    test_a_pooled_window_across_the_boundary_is_pitched_on_cuda_and_moves_row_by_row_on_hip("cuda")
+    test_a_pooled_window_across_the_boundary_is_pitched_on_cuda_and_moves_row_by_row_on_hip("hip")
+    test_interior_4d_copy_across_the_boundary_is_a_loop_of_pitched_copies(True)
+    test_interior_4d_copy_across_the_boundary_is_a_loop_of_pitched_copies(False)
     test_interior_copy_with_unread_halo_gpu(False)
     test_interior_copy_with_unread_halo_gpu(True)
     test_interior_4d_copy_across_the_boundary_gpu(True)
