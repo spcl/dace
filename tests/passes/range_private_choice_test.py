@@ -428,7 +428,7 @@ def test_the_copies_of_a_sum_are_added_without_atomics(threads: int):
     rng = np.random.default_rng(20261224)
     program = sdfg.compile()
     ctypes.CDLL("libgomp.so.1").omp_set_num_threads(threads)
-    for atoms, spread in ((5, 5), (300, 300), (3000, 40)):
+    for atoms, spread in ((5, 5), (300, 300), (3000, 40), (200000, 40)):
         near = np.sort(rng.integers(0, atoms, 2000))[:, np.newaxis] + rng.integers(0, spread, (2000, 16))
         ip, src = (near % atoms).astype(np.int64), rng.integers(1, 100, (2000, 16)).astype(np.float64)
         force = rng.integers(1, 100, (atoms, 3)).astype(np.float64)
@@ -436,6 +436,84 @@ def test_the_copies_of_a_sum_are_added_without_atomics(threads: int):
         np.add.at(expected, ip, src[..., np.newaxis] * [1.0, 2.0, 3.0])
         program(ip=ip, src=src, force=force, N=2000, M=atoms)
         np.testing.assert_array_equal(force, expected)
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        {"strides": [1, M]},
+        {"strides": [4, 1], "total_size": 4 * M},
+        {"start_offset": 3, "total_size": 3 * M + 3},
+    ],
+    ids=["columns_first", "padded_rows", "shifted_start"],
+)
+def test_rows_that_are_no_dense_block_take_no_range_copy(layout: dict):
+    """The commit takes rows as one dense block of the target. Padding, for one, may belong to other data."""
+    assert range_private_scatter.contiguous_rows(dace.data.Array(dace.float64, [M, 3]))
+    assert not range_private_scatter.contiguous_rows(dace.data.Array(dace.float64, [M, 3], **layout))
+    assert not range_private_scatter.contiguous_rows(dace.data.ArrayView(dace.float64, [M, 3]))
+
+
+def test_a_target_in_column_order_folds_with_atomics():
+    with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+        sdfg = forces_on_atoms.to_sdfg(simplify=True)
+        sdfg.name = "range_private_columns_first"
+        for _, name, desc in sdfg.arrays_recursive():
+            if name == "force":
+                desc.strides = [1, desc.shape[0]]
+        for node, _ in sdfg.all_nodes_recursive():
+            if isinstance(node, dace.nodes.MapEntry) and node.map.params == ["i"]:
+                node.map.schedule = dace.ScheduleType.CPU_Multicore
+        privatize_cpu_scatters(sdfg)
+    assert not any("_range_private" in name for _, name, _ in sdfg.arrays_recursive())
+    ip = np.random.default_rng(2).integers(0, 9, (64, 16)).astype(np.int64)
+    force = np.ones((9, 3), order="F")
+    expected = force.copy(order="F")
+    np.add.at(expected, ip, [1.0, 2.0, 3.0])
+    sdfg(ip=ip, src=np.ones((64, 16)), force=force, N=64, M=9)
+    np.testing.assert_array_equal(force, expected)
+
+
+def test_a_target_whose_rows_count_from_one_keeps_the_commit_through_memlets():
+    """The memlets of the commit know the shift, element counts from the start of the array do not."""
+    with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+        sdfg = forces_on_atoms.to_sdfg(simplify=True)
+        sdfg.name = "range_private_rows_from_one"
+        sdfg.arrays["force"].offset = [-1, 0]
+        for node, _ in sdfg.all_nodes_recursive():
+            if isinstance(node, dace.nodes.MapEntry) and node.map.params == ["i"]:
+                node.map.schedule = dace.ScheduleType.CPU_Multicore
+        assert privatize_cpu_scatters(sdfg)
+    assert "force_range_private_commit_k" in "".join(obj.clean_code for obj in sdfg.generate_code())
+    ip = np.random.default_rng(2).integers(0, 9, (64, 16)).astype(np.int64)
+    force = np.ones((9, 3))
+    expected = force.copy()
+    np.add.at(expected, ip, [1.0, 2.0, 3.0])
+    sdfg(ip=ip + 1, src=np.ones((64, 16)), force=force, N=64, M=9)
+    np.testing.assert_array_equal(force, expected)
+
+
+@dace.program
+def forces_on_some_rows(ip: dace.int64[N, 16], src: dace.float64[N, 16], rows: dace.float64[M + 5, 3]):
+    forces_on_atoms(ip, src, rows[2 : M + 2])
+
+
+def test_a_target_that_is_some_rows_of_an_outer_array_leaves_the_others_alone():
+    """The scatter sees a connector of a nested SDFG: rows 2 to M + 2 of the caller's array."""
+    with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+        sdfg = forces_on_some_rows.to_sdfg(simplify=False)
+        for node, _ in sdfg.all_nodes_recursive():
+            if isinstance(node, dace.nodes.MapEntry) and node.map.params == ["i"]:
+                node.map.schedule = dace.ScheduleType.CPU_Multicore
+        assert privatize_cpu_scatters(sdfg)
+    copies = {name for _, name, _ in sdfg.arrays_recursive() if "_range_private" in name}
+    assert copies and not any(name.startswith("rows") for name in copies), copies
+    ip = np.random.default_rng(4).integers(0, 40, (256, 16)).astype(np.int64)
+    rows = np.ones((45, 3))
+    expected = rows.copy()
+    np.add.at(expected, ip + 2, [1.0, 2.0, 3.0])
+    sdfg(ip=ip, src=np.ones((256, 16)), rows=rows, N=256, M=40)
+    np.testing.assert_array_equal(rows, expected)
 
 
 def test_a_fold_nested_deeper_adds_to_the_copy_without_atomics():
