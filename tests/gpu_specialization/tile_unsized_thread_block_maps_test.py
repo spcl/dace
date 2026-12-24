@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.transformation.passes.gpu_specialization.tile_unsized_thread_block_maps import TileUnsizedThreadBlockMaps
 
 GLOBAL = dace.StorageType.GPU_Global
 ROWS, COLS = 5, 80
@@ -111,9 +112,74 @@ def test_a_range_known_in_the_kernel_runs_every_iteration_once(source, implement
     np.testing.assert_array_equal(ones.get(), 1)
 
 
+def range_connector_program(nested: bool) -> dace.SDFG:
+    """``out[i, k] = 1`` for ``i`` in ``0:r`` and, in a thread-block map, ``k`` in ``0:c``. ``r`` and ``c`` are range
+    connectors of the kernel map, read from ``rows`` and ``cols``. ``nested``: the thread-block map is in a nested SDFG,
+    where ``c`` is ``count``; otherwise the connectors have the names of the data."""
+    sdfg = dace.SDFG(f"range_connectors_{'nested' if nested else 'flat'}")
+    sdfg.add_array("out", [8, 40], dace.float64, storage=GLOBAL)
+    r, c = ("r", "c") if nested else ("rows", "cols")
+    state = sdfg.add_state()
+    kernel, kernel_exit = state.add_map("kernel", {"i": f"0:{r}"}, schedule=dace.ScheduleType.GPU_Device)
+    for conn, name in ((r, "rows"), (c, "cols")):
+        sdfg.add_scalar(name, dace.int64)
+        kernel.add_in_connector(conn)
+        state.add_edge(state.add_read(name), None, kernel, conn, dace.Memlet(f"{name}[0]"))
+    if not nested:
+        entry, exit_node = state.add_map("block", {"k": f"0:{c}"}, schedule=dace.ScheduleType.GPU_ThreadBlock)
+        one = state.add_tasklet("one", {}, {"y"}, "y = 1")
+        state.add_nedge(kernel, entry, dace.Memlet())
+        state.add_nedge(entry, one, dace.Memlet())
+        path = (one, exit_node, kernel_exit, state.add_write("out"))
+        state.add_memlet_path(*path, src_conn="y", memlet=dace.Memlet("out[i, k]"))
+        return sdfg
+    body = dace.SDFG("body")
+    for name in ("i", "count"):
+        body.add_symbol(name, dace.int64)
+    body.add_array("o", [8, 40], dace.float64, storage=GLOBAL)
+    body.add_state().add_mapped_tasklet(
+        "block",
+        {"k": "0:count"},
+        {},
+        "y = 1",
+        {"y": dace.Memlet("o[i, k]")},
+        schedule=dace.ScheduleType.GPU_ThreadBlock,
+        external_edges=True,
+    )
+    node = state.add_nested_sdfg(body, {}, {"o"}, {"i": "i", "count": c})
+    state.add_nedge(kernel, node, dace.Memlet())
+    state.add_memlet_path(node, kernel_exit, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[0:8, 0:40]"))
+    return sdfg
+
+
+@pytest.mark.parametrize("backend", ["cuda", "hip"])
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
+@pytest.mark.parametrize("nested", [False, True])
+def test_range_connectors_of_the_kernel_are_declared_before_the_launch(nested, implementation, backend):
+    assert TileUnsizedThreadBlockMaps().apply_pass(range_connector_program(nested), {}) is None
+    with (
+        dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation),
+        dace.config.set_temporary("compiler", "cuda", "backend", value=backend),
+        dace.config.set_temporary("compiler", "cuda", "chiplet_number", value=1),
+    ):
+        code = "\n".join(obj.clean_code for obj in range_connector_program(nested).generate_code())
+    r, c = ("r", "c") if nested else ("rows", "cols")
+    wrapper = re.search(r"\nvoid __dace_runkernel_\w+\((.*?)\)\s*\{(.*?LaunchKernel\([^\n]*)", code, re.DOTALL)
+    assert f"dim3({r}, 1, 1), dim3({c}, 1, 1)" in wrapper[2]
+    for conn, name in ((r, "rows"), (c, "cols")):
+        assert re.search(rf"const int64_t {name}\b", wrapper[1])
+        if conn != name:
+            declared = wrapper[2].index(f"int64_t {conn} = {name};")
+            assert declared < re.search(rf"\({conn}\)|\({conn},", wrapper[2]).start()
+
+
 if __name__ == "__main__":
     for source in SOURCES:
         for implementation in IMPLEMENTATIONS:
             for backend in ("cuda", "hip"):
                 test_the_launch_names_no_symbol_of_the_kernel(source, implementation, backend)
             test_a_range_known_in_the_kernel_runs_every_iteration_once(source, implementation)
+    for nested in (False, True):
+        for implementation in IMPLEMENTATIONS:
+            for backend in ("cuda", "hip"):
+                test_range_connectors_of_the_kernel_are_declared_before_the_launch(nested, implementation, backend)
