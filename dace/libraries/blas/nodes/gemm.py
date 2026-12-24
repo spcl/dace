@@ -190,15 +190,19 @@ def _operand_window(edge, desc, shape, strides, split=0):
     matrix view (an ``(NQ, 1, NP)`` reshape) keeps the memlet's whole window, so the connector stays the container
     it is connected to rather than becoming a view of it.
 
-    :return: The shape and strides of the connector, and a function from a matrix row and column to its index.
+    :return: The shape and strides of the connector, and a function from a matrix row and column, each a list of the
+             positions in the dimensions it stands for (or one position in their row-major flattening), to its index.
     """
     window = edge.data.subset.size()
     if len(window) == 2:
-        return shape, strides, lambda row, col: f"{row}, {col}"
+        return shape, strides, lambda row, col: f"{row[0]}, {col[0]}"
     if split:
         # An N-D box read as a matrix: a row (column) is the row-major flattening of the dimensions before
         # (from) ``split``
-        def unflatten(position: str, dims: range) -> list[str]:
+        def unflatten(positions: list[str], dims: range) -> list[str]:
+            if len(positions) == len(dims):
+                return positions
+            [position] = positions
             below = 1
             parts = []
             for dim in reversed(dims):
@@ -206,18 +210,34 @@ def _operand_window(edge, desc, shape, strides, split=0):
                 below = below * window[dim]
             return parts[::-1]
 
-        def box_index(row: str, col: str) -> str:
+        def box_index(row: list[str], col: list[str]) -> str:
             return ", ".join(unflatten(row, range(split)) + unflatten(col, range(split, len(window))))
 
         return window, stepped_strides(desc, edge.data.subset), box_index
     _, dims = matrix_view(edge.data.subset)
 
-    def index(row: str, col: str) -> str:
+    def index(row: list[str], col: list[str]) -> str:
         idx = ["0"] * len(window)
-        idx[dims[0]], idx[dims[1]] = row, col
+        idx[dims[0]], idx[dims[1]] = row[0], col[0]
         return ", ".join(idx)
 
     return window, stepped_strides(desc, edge.data.subset), index
+
+
+def matrix_dimensions(window: list, shape: list, split: int) -> tuple[list, list]:
+    """The extents of the box dimensions that are the rows, and of those that are the columns, of an operand."""
+    if split and len(window) > 2:
+        return list(window[:split]), list(window[split:]) or [shape[1]]
+    return [shape[0]], [shape[1]]
+
+
+def shared_dimensions(extent, first: list, second: list) -> list:
+    """The extents to walk a matrix dimension of ``extent`` by: those of the box dimensions it stands for when both
+    operands have the same ones, else ``extent`` alone. With an index per dimension a write shows which iteration owns it,
+    and the innermost loop has no division."""
+    if len(first) == len(second) and all(equal(a, b) is True for a, b in zip(first, second)):
+        return first
+    return [extent]
 
 
 @dace.library.expansion
@@ -267,6 +287,16 @@ class ExpandGemmPure(ExpandTransformation):
         window_a, strides_a, index_a = _operand_window(edge_a, outer_array_a, shape_a, strides_a, node.a_split)
         window_b, strides_b, index_b = _operand_window(edge_b, outer_array_b, shape_b, strides_b, node.b_split)
         window_c, strides_c, index_c = _operand_window(edge_c, outer_array_c, shape_c, strides_c, node.c_split)
+        # The box dimensions behind the rows and the columns of each operand
+        rows_a, cols_a = matrix_dimensions(window_a, shape_a, node.a_split)
+        rows_b, cols_b = matrix_dimensions(window_b, shape_b, node.b_split)
+        rows_c, cols_c = matrix_dimensions(window_c, shape_c, node.c_split)
+        if node.transA:
+            rows_a, cols_a = cols_a, rows_a
+        if node.transB:
+            rows_b, cols_b = cols_b, rows_b
+        dims_m, dims_k = shared_dimensions(M, rows_a, rows_c), shared_dimensions(K, cols_a, rows_b)
+        dims_n = shared_dimensions(N, cols_b, cols_c)
         declare_parent_symbols(
             sdfg,
             parent_sdfg,
@@ -320,8 +350,27 @@ class ExpandGemmPure(ExpandTransformation):
             init_state = sdfg.add_state(node.label + "_initstate")
             state = sdfg.add_state_after(init_state, node.label + "_state")
 
-        params = free_parameters(["__i0", "__i1", "__i2"], [*sdfg.arrays.values(), node])
-        out = free_parameters(["_o0", "_o1"], [*sdfg.arrays.values(), node])
+        def iterators(names: list[str], dims: list[list]) -> list[list[str]]:
+            """One parameter per extent of each group of ``dims``, named after the group's name."""
+            wanted = [
+                [name] if len(group) == 1 else [f"{name}_{i}" for i in range(len(group))]
+                for name, group in zip(names, dims)
+            ]
+            free = iter(free_parameters([n for group in wanted for n in group], [*sdfg.arrays.values(), node]))
+            return [[next(free) for name in group] for group in wanted]
+
+        def ranges(*groups: tuple[list[str], list]) -> dict[str, str]:
+            return {i: f"0:{symstr(size)}" for names, dims in groups for i, size in zip(names, dims)}
+
+        rows, cols, inner = iterators(["__i0", "__i1", "__i2"], [dims_m, dims_n, dims_k])
+        init_rows, init_cols = iterators(["_o0", "_o1"], [dims_m, dims_n])
+
+        def add_map(where: dace.SDFGState, *args, **kwargs) -> dace.sdfg.nodes.MapEntry:
+            _, entry, _ = where.add_mapped_tasklet(*args, external_edges=True, **kwargs)
+            # The rows are shared out whole: one dimension of them alone may be short
+            entry.map.collapse = len(rows)
+            return entry
+
         mul_out = "_c"
         output_nodes = None
 
@@ -334,34 +383,34 @@ class ExpandGemmPure(ExpandTransformation):
             else:
                 add_program = f"__y = ({_cast_to_dtype_str(node.beta, dtype_a)} * __beta * __c)"
             if list(shape_c) == [M, N]:
-                memlet_idx = index_c(params[0], params[1])
+                memlet_idx = index_c(rows, cols)
             elif list(shape_c) == [1, N]:
-                memlet_idx = f"0, {params[1]}"
+                memlet_idx = f"0, {cols[0]}"
             elif list(shape_c) == [M, 1]:
-                memlet_idx = f"{params[0]}, 0"
+                memlet_idx = f"{rows[0]}, 0"
             elif list(shape_c) == [N]:
-                memlet_idx = params[1]
+                memlet_idx = cols[0]
             else:
                 raise ValueError(f"Could not broadcast input _c to ({M}, {N})")
-            init_state.add_mapped_tasklet(
+            add_map(
+                init_state,
                 "gemm_init",
-                {i: f"0:{s}" for i, s in zip(params, [M, N])},
+                ranges((rows, dims_m), (cols, dims_n)),
                 {
                     "__c": dace.Memlet.simple("_c", memlet_idx),
                     "__beta": dace.Memlet.simple("_beta", "0"),
                 },
                 add_program,
-                {"__y": dace.Memlet.simple("_c", index_c(params[0], params[1]))},
-                external_edges=True,
+                {"__y": dace.Memlet.simple("_c", index_c(rows, cols))},
             )
         elif equal_valued(0, node.beta):
-            init_state.add_mapped_tasklet(
+            add_map(
+                init_state,
                 "gemm_init",
-                {o: f"0:{symstr(d)}" for o, d in zip(out, shape_c)},
+                ranges((init_rows, dims_m), (init_cols, dims_n)),
                 {},
                 "out = 0",
-                {"out": dace.Memlet.simple(mul_out, index_c(*out))},
-                external_edges=True,
+                {"out": dace.Memlet.simple(mul_out, index_c(init_rows, init_cols))},
             )
         elif equal_valued(1, node.beta):
             # Do nothing for initialization, only update the values
@@ -372,25 +421,25 @@ class ExpandGemmPure(ExpandTransformation):
 
             # manually broadcasting C to [M, N]
             if list(shape_c) == [M, N]:
-                memlet_idx = index_c(params[0], params[1])
+                memlet_idx = index_c(rows, cols)
             elif list(shape_c) == [1, N]:
-                memlet_idx = f"0, {params[1]}"
+                memlet_idx = f"0, {cols[0]}"
             elif list(shape_c) == [M, 1]:
-                memlet_idx = f"{params[0]}, 0"
+                memlet_idx = f"{rows[0]}, 0"
             elif list(shape_c) == [N]:
-                memlet_idx = params[1]
+                memlet_idx = cols[0]
             else:
                 raise ValueError(f"Could not broadcast input _c to ({M}, {N})")
 
-            init_state.add_mapped_tasklet(
+            add_map(
+                init_state,
                 "gemm_init",
-                {i: f"0:{s}" for i, s in zip(params, [M, N])},
+                ranges((rows, dims_m), (cols, dims_n)),
                 {
                     "__c": dace.Memlet.simple("_c", memlet_idx),
                 },
                 add_program,
-                {"__y": dace.Memlet.simple("_c", index_c(params[0], params[1]))},
-                external_edges=True,
+                {"__y": dace.Memlet.simple("_c", index_c(rows, cols))},
             )
 
         # Multiplication map. The default (``rowwise=False``) form is a single 3D
@@ -402,44 +451,40 @@ class ExpandGemmPure(ExpandTransformation):
         # inner-K reduction. Used by canonicalize for known-small GEMMs, where a loop of tiny
         # BLAS calls is pure overhead and a fusible/vectorizable nest is faster.
         if rowwise:
-            _, mult_entry, _ = state.add_mapped_tasklet(
+            mult_entry = add_map(
+                state,
                 "gemm",
-                {i: f"0:{s}" for i, s in zip(params, [M, K, N])},
+                ranges((rows, dims_m), (inner, dims_k), (cols, dims_n)),
                 {
-                    "__a": dace.Memlet.simple(
-                        "_a", index_a(params[1], params[0]) if node.transA else index_a(params[0], params[1])
-                    ),
-                    "__b": dace.Memlet.simple(
-                        "_b", index_b(params[2], params[1]) if node.transB else index_b(params[1], params[2])
-                    ),
+                    "__a": dace.Memlet.simple("_a", index_a(inner, rows) if node.transA else index_a(rows, inner)),
+                    "__b": dace.Memlet.simple("_b", index_b(cols, inner) if node.transB else index_b(inner, cols)),
                     **({"__alpha": dace.Memlet.simple("_alpha", "0")} if rt_alpha else {}),
                 },
                 mul_program,
-                {"__out": dace.Memlet.simple(mul_out, index_c(params[0], params[2]), wcr_str="lambda x, y: x + y")},
-                external_edges=True,
+                {"__out": dace.Memlet.simple(mul_out, index_c(rows, cols), wcr_str="lambda x, y: x + y")},
                 output_nodes=output_nodes,
             )
             # Peel into i / k / j maps; inner (k, j) become Sequential (the MapExpansion
             # default), leaving the outer i-map parallel.
             from dace.transformation.dataflow.map_expansion import MapExpansion
 
+            if len(rows) > 1:
+                _, mult_entry = MapExpansion.apply_to(
+                    sdfg, verify=False, map_entry=mult_entry, options={"split_at": len(rows)}
+                )
             MapExpansion.apply_to(sdfg, verify=False, map_entry=mult_entry)
         else:
-            state.add_mapped_tasklet(
+            add_map(
+                state,
                 "gemm",
-                {i: f"0:{s}" for i, s in zip(params, [M, N, K])},
+                ranges((rows, dims_m), (cols, dims_n), (inner, dims_k)),
                 {
-                    "__a": dace.Memlet.simple(
-                        "_a", index_a(params[2], params[0]) if node.transA else index_a(params[0], params[2])
-                    ),
-                    "__b": dace.Memlet.simple(
-                        "_b", index_b(params[1], params[2]) if node.transB else index_b(params[2], params[1])
-                    ),
+                    "__a": dace.Memlet.simple("_a", index_a(inner, rows) if node.transA else index_a(rows, inner)),
+                    "__b": dace.Memlet.simple("_b", index_b(cols, inner) if node.transB else index_b(inner, cols)),
                     **({"__alpha": dace.Memlet.simple("_alpha", "0")} if rt_alpha else {}),
                 },
                 mul_program,
-                {"__out": dace.Memlet.simple(mul_out, index_c(params[0], params[1]), wcr_str="lambda x, y: x + y")},
-                external_edges=True,
+                {"__out": dace.Memlet.simple(mul_out, index_c(rows, cols), wcr_str="lambda x, y: x + y")},
                 output_nodes=output_nodes,
             )
 
