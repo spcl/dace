@@ -330,6 +330,30 @@ def test_the_pre_pass_drops_a_dead_nested_sdfg():
     assert nested not in state.nodes()
 
 
+def test_the_pre_pass_drops_a_value_copied_out_of_the_map():
+    """spgemm_hash: the value goes with the write it was computed for. Left in the map without a way to its exit, it was
+    generated behind the loop, where the parameter ``i`` it reads is not declared."""
+    sdfg = dace.SDFG("range_private_copied_value")
+    sdfg.add_array("src", [N], dace.float64)
+    sdfg.add_array("other", [N], dace.float64)
+    sdfg.add_array("row", [1], dace.int64)
+    sdfg.add_scalar("value", dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("rows", {"i": "0:N"})
+    value = state.add_access("value")
+    state.add_memlet_path(state.add_read("src"), entry, value, memlet=dace.Memlet("src[i]"))
+    state.add_memlet_path(value, exit_node, state.add_write("other"), memlet=dace.Memlet("other[i]"))
+    bound = state.add_tasklet("bound", {}, {"o"}, "o = i")
+    state.add_nedge(entry, bound, dace.Memlet())
+    largest = dace.Memlet("row[0]", wcr="lambda a, b: max(a, b)")
+    state.add_memlet_path(bound, exit_node, state.add_write("row"), src_conn="o", memlet=largest)
+
+    range_private_scatter.drop_dead_dataflow(state, {"row"})
+
+    assert [node.data for node in state.data_nodes()] == ["row"]
+    assert bound in state.nodes()
+
+
 @pytest.mark.parametrize("rows, copied", [(32, True), (33, False)])
 def test_the_copy_takes_two_updates_per_element(rows: int, copied: bool):
     """One iteration makes 64 updates of ``rows`` bins, most of them of the first bin."""
