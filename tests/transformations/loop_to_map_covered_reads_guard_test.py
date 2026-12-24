@@ -37,6 +37,48 @@ def two_column_ranges(a: dace.float64[B, N], out: dace.float64[B, N], block: dac
 
 
 @dace.program
+def bounds_from_branches(a: dace.float64[B, N], out: dace.float64[B, N], block: dace.int64[4], index: dace.int64[4]):
+    """:func:`two_column_ranges` as the Fortran source writes it: branches assign the bounds, the buffer has levels, so
+    that its maps are nested, and the loop also reads an array that a loop ahead fills."""
+    row, weight = np.empty((N, N)), np.empty((B, N))
+    first, last, first_2, last_2 = block[0], block[1], block[2], block[3]
+    start, end, start_2, end_2 = index[0], index[1], index[2], index[3]
+    for b in range(B):
+        for i in range(N):
+            weight[b, i] = 0.5 * a[b, i]
+    for b in range(first, last + 1):
+        if b == first:
+            low = start
+            high = N
+            if b == last:
+                high = end
+        elif b == last:
+            low = 0
+            high = end
+        else:
+            low = 0
+            high = N
+        for k in range(N):
+            for i in range(low, high):
+                row[i, k] = a[b, i] + k
+        if b >= first_2 and b <= last_2:
+            if b == first_2:
+                low_2 = start_2
+                high_2 = N
+                if b == last_2:
+                    high_2 = end_2
+            elif b == last_2:
+                low_2 = 0
+                high_2 = end_2
+            else:
+                low_2 = 0
+                high_2 = N
+            for k in range(1, N):
+                for j in range(low_2, high_2):
+                    out[b, j] = out[b, j] + row[j, k] * weight[b, j]
+
+
+@dace.program
 def read_from_a_column_on(a: dace.float64[B, N], out: dace.float64[B, N], block: dace.int64[4], index: dace.int64[4]):
     row = np.empty(N)
     low, high = index[0], index[1]
@@ -86,7 +128,8 @@ def versions(sdfg: dace.SDFG) -> list[ConditionalBlock]:
 
 def run(program, sdfg: dace.SDFG, block: list[int], index: list[int]) -> None:
     names = {**program.f.__globals__, "B": BLOCKS, "N": COLUMNS}
-    a = np.random.default_rng(0).random((BLOCKS, COLUMNS))
+    # Whole numbers: a sum of levels is exact in any order
+    a = np.random.default_rng(0).integers(1, 100, (BLOCKS, COLUMNS)).astype(np.float64)
     tables = np.array(block), np.array(index)
     expected, out = np.zeros_like(a), np.zeros_like(a)
     types.FunctionType(program.f.__code__, names)(a, expected, *tables)
@@ -105,9 +148,10 @@ MESHES = [
 ]
 
 
+@pytest.mark.parametrize("program", [two_column_ranges, bounds_from_branches])
 @pytest.mark.parametrize("flow", [lifted_then_versioned, canonicalize])
-def test_one_test_ahead_of_the_blocks_decides_between_a_map_and_the_loop(flow):
-    sdfg = two_column_ranges.to_sdfg(simplify=True)
+def test_one_test_ahead_of_the_blocks_decides_between_a_map_and_the_loop(flow, program):
+    sdfg = program.to_sdfg(simplify=True)
     sdfg.name += f"_{flow.__name__}"
     flow(sdfg)
     (version,) = versions(sdfg)
@@ -118,7 +162,7 @@ def test_one_test_ahead_of_the_blocks_decides_between_a_map_and_the_loop(flow):
     # Each iteration of the map has a buffer of its own
     assert not any(node.data.startswith("row") for state in parallel.states() for node in state.data_nodes())
     for block, index, unused in MESHES:
-        run(two_column_ranges, sdfg, block, index)
+        run(program, sdfg, block, index)
 
 
 @pytest.mark.parametrize("block, index, holds", MESHES)

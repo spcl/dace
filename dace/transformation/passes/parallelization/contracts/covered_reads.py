@@ -16,11 +16,14 @@ import sympy
 from ordered_set import OrderedSet
 
 from dace import subsets, symbolic
+from dace.sdfg import SDFG, nodes
+from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, is_written
 from dace.symbolic import IfExpr
 from dace.transformation.interstate import loop_to_map
 from dace.transformation.interstate.loop_to_map import MissedRead, Refusal
 from dace.transformation.passes.analysis import array_facts, loop_analysis
+from dace.transformation.passes.hoist_interstate_assignments import fold_all
 
 if TYPE_CHECKING:
     from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
@@ -44,18 +47,21 @@ def covered_reads(loop: LoopRegion, session: "ProbeSession") -> tuple[str, froze
     unused, local = loop_to_map.split_loop_containers(sdfg, states, context)
     missed: list[MissedRead] = []
     carried = loop_to_map.carried_local_transients(loop, local, context, probe.symbol_resolver, missed=missed)
-    # Every carried buffer has to be one of reads that the stores may cover, and live in the loop alone
-    if refusal.container not in carried or carried - {read.name for read in missed}:
+    # A buffer lives in the loop alone, and only reads that the stores may cover carry it. The verdict holds the other
+    # carried containers against the loop as it does any other
+    buffers = frozenset(
+        read.name
+        for read in missed
+        if read.name in carried and all(state in states for state in context.access_states.get(read.name, ()))
+    )
+    if refusal.container not in buffers:
         return None
-    if any(state not in states for name in carried for state in context.access_states.get(name, ())):
-        return None
-    buffers = frozenset(carried)
     if not session.verdict(loop, private=buffers).accepted:
         return None
     stated = OrderedSet()
     by_value = loop_to_map.fixed_guard_key(loop, context)
     for read in missed:
-        if read.name in carried:
+        if read.name in buffers:
             condition = holding_condition(loop, read, by_value)
             if condition is None:
                 return None
@@ -64,6 +70,41 @@ def covered_reads(loop: LoopRegion, session: "ProbeSession") -> tuple[str, froze
     start, last = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
     every = " and ".join(f"({condition})" for condition in stated)
     return f"({symbolic.symstr(last)}) < ({symbolic.symstr(start)}) or ({every})", buffers
+
+
+def prepare(sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], bool]) -> list[LoopRegion]:
+    """Bring the loops of ``sdfg`` that ``among`` admits and a scratch buffer keeps in order to the form
+    :func:`covered_reads` reads: a bound that branches assign is one conditional expression, and the maps in the loop
+    name what they access of the buffer, which a lift that does not propagate leaves whole. :returns: the loops
+    changed."""
+    # avoid an import cycle (parallelize_loops reaches this module through the versioning passes)
+    from dace.transformation.passes.parallelization.parallelize_loops import candidate_loops
+
+    changed: list[LoopRegion] = []
+    for loop in candidate_loops(sdfg):
+        if loop.pinned_by or not among(loop) or any(o in changed for o in loop_analysis.enclosing_loops(loop)):
+            continue
+        refusal = session.verdict(loop).refusal
+        if refusal is None or refusal.kind is not Refusal.NON_UNIQUE_WRITE:
+            continue
+        desc = loop.sdfg.arrays.get(refusal.container)
+        if desc is None or not desc.transient:
+            continue
+        folded = fold_all(loop)
+        whole = subsets.Range.from_array(desc)
+        wide = any(
+            isinstance(edge.dst, nodes.MapEntry) and edge.data.data == refusal.container and edge.data.subset == whole
+            for state in loop.states()
+            for edge in state.edges()
+        )
+        if wide:
+            for state in loop.states():
+                propagate_memlets_state(loop.sdfg, state)
+        if folded or wide:
+            changed.append(loop)
+    if changed:
+        session.forget(sdfg)
+    return changed
 
 
 def holding_condition(loop: LoopRegion, read: MissedRead, by_value: Callable[[str], str | None]) -> str | None:

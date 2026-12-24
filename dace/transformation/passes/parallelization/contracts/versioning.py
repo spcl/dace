@@ -67,7 +67,7 @@ from dace.transformation.passes.loop_specialization import (
     specialize_loop_under_condition,
 )
 from dace.transformation.passes.loop_to_reduce import only_read_modify_written
-from dace.transformation.passes.parallelization.contracts.covered_reads import covered_reads
+from dace.transformation.passes.parallelization.contracts.covered_reads import covered_reads, prepare
 from dace.transformation.passes.parallelization.contracts.under_constraint import (
     CarriedDistance,
     attached,
@@ -3397,7 +3397,16 @@ class VersionUnderConstraintPremises(PremisePass):
     contract = CONSTRAINT_ROW
 
     def version(self, sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], bool] | None = None) -> int:
-        versioned = super().version(sdfg, session, among)
+        # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+        from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
+
+        lifted = 0
+        for loop in prepare(sdfg, session, among or (lambda loop: True)):
+            # The exact form can be all the proof missed
+            if session.verdict(loop).accepted:
+                lifted += parallelize_loop(constraint_owner(loop.sdfg), loop, propagate=False)
+                session.forget(sdfg)
+        versioned = lifted + super().version(sdfg, session, among)
         if versioned:
             # Once for all lifts: a propagation walks the whole program
             propagate_memlets_sdfg(constraint_owner(sdfg))
