@@ -309,10 +309,11 @@ class AffineSMemlet(SeparableMemletPattern):
         # UNDER-approximates the write set (``C[2*i]`` over ``i=0:N`` became ``C[0:N]``).
         if self.multiplier == 1 and node_rb == result_begin and (re - rb + 1) == node_rs and rs == 1 and rt == 1:
             # The last window ends after the map, unless the windows divide the map or the array ends there
+            windows_divide_map = symbolic.Relation(symbolic.RelationKind.DIVIDES, node_rs, node_rlen)
             if (
                 node_rs != 1
-                and simplify((node_rlen / node_rs).expand()).is_integer is not True
-                and simplify(array.shape[self.dim_index] - 1 - node_re).is_nonpositive is not True
+                and not symbolic.holds(windows_divide_map, facts)
+                and not symbolic.provably_le(sympy.sympify(array.shape[self.dim_index] - 1), node_re, facts)
             ):
                 node_re = node_rb + (symbolic.int_floor(node_re - node_rb, node_rs) + 1) * node_rs - 1
             return (node_rb, node_re, 1, 1)
