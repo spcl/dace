@@ -25,13 +25,36 @@ class StateFacts:
         return self._accesses[node]
 
 
+def crosses_scopes_whole(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
+    """Whether the memlet path of ``edge`` reaches its two ends: a scope that is being taken apart has edges that stop
+    at its entry or exit, and :meth:`SDFGState.memlet_path` raises for them."""
+    inward, outward = edge, edge
+    while isinstance(inward.src, (nodes.EntryNode, nodes.ExitNode)):
+        conn = (inward.src_conn or "").replace("OUT_", "IN_", 1)
+        inward = next((e for e in state.in_edges(inward.src) if conn and e.dst_conn == conn), None)
+        if inward is None:
+            return False
+    while isinstance(outward.dst, (nodes.EntryNode, nodes.ExitNode)):
+        if outward.dst_conn and not outward.dst_conn.startswith("IN_"):
+            break  # a range connector ends the path
+        conn = (outward.dst_conn or "").replace("IN_", "OUT_", 1)
+        outward = next((e for e in state.out_edges(outward.dst) if conn and e.src_conn == conn), None)
+        if outward is None:
+            return False
+    return True
+
+
 def viewed_data(state: SDFGState) -> dict[str, str | None]:
     """The data each view of ``state`` aliases, by name; ``None`` where the chain does not resolve."""
+    views = [n for n in state.data_nodes() if isinstance(state.sdfg.arrays.get(n.data), data.View)]
+    # One chain leads through several views: a path that ends early in any leaves them all unknown
+    edges = [e for n in views for e in state.all_edges(n) if not e.data.is_empty()]
+    if not all(crosses_scopes_whole(state, e) for e in edges):
+        return dict.fromkeys((n.data for n in views), None)
     roots: dict[str, str | None] = {}
-    for node in state.data_nodes():
-        if isinstance(state.sdfg.arrays.get(node.data), data.View):
-            root = sdutil.get_last_view_node(state, node)
-            roots[node.data] = root.data if root is not None else None
+    for node in views:
+        root = sdutil.get_last_view_node(state, node)
+        roots[node.data] = root.data if root is not None else None
     return roots
 
 
@@ -50,8 +73,10 @@ def accesses(state: SDFGState, node: nodes.Node, roots: dict[str, str | None]) -
     if isinstance(node, nodes.CodeNode) and node.has_side_effects(state.sdfg):
         return None
     if isinstance(node, nodes.AccessNode):
-        binding = sdutil.get_view_edge(state, node) if node.data in roots else None
         carrying = [e for e in state.all_edges(node) if not e.data.is_empty()]
+        if carrying and roots.get(node.data, node.data) is None:
+            return None
+        binding = sdutil.get_view_edge(state, node) if node.data in roots else None
         names = [node.data] if carrying else []
         # A copy into the node runs there: the node reads the copy's source too
         names += [
