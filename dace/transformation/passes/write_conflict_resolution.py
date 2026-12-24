@@ -61,6 +61,7 @@ classic Python frontend's table, which is why that frontend miscompiles it.
 import ast
 import copy
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from dace import SDFG, SDFGState, data, dtypes, properties, symbolic
@@ -165,12 +166,23 @@ class ResolveWriteConflicts(ppl.Pass):
         :return: ``{'resolved': [...], 'unresolved': [...]}`` describing the
                  conflicting writes found, or None if there were none.
         """
+        # The scopes in a nested SDFG can conflict in their own right, for example on containers of the nested SDFG
+        return self.resolve(list(sdfg.all_sdfgs_recursive()))
+
+    def resolve(self, sdfgs: Sequence[SDFG]) -> dict[str, list[ConflictReport]] | None:
+        """
+        Resolves the conflicts of the scopes in the given SDFGs.
+
+        :param sdfgs: The SDFGs. Writes in the SDFGs nested in them are considered for the scopes around these SDFGs,
+                      but not for the scopes that they contain.
+        :return: See :meth:`apply_pass`.
+        """
+        modified = list(sdfgs)
         resolved: list[ConflictReport] = []
         unresolved: list[ConflictReport] = []
         undecidable: list[ConflictReport] = []
 
-        # The scopes in a nested SDFG can conflict in their own right, for example on containers of the nested SDFG
-        for nested_sdfg in sdfg.all_sdfgs_recursive():
+        for nested_sdfg in sdfgs:
             aliased = _reference_targets(nested_sdfg)
             for state in nested_sdfg.states():
                 conflicting = _conflicting_writes(state, nested_sdfg)
@@ -180,6 +192,7 @@ class ResolveWriteConflicts(ppl.Pass):
                     # The resolution of another write may have replaced the edge
                     if write.edge in write.state.edges():
                         reports.append(_classify_and_resolve(write.state, write.edge, write.state.sdfg, aliased))
+                        modified.append(write.state.sdfg)
                 for report in reports:
                     if report is None:
                         continue
@@ -188,7 +201,7 @@ class ResolveWriteConflicts(ppl.Pass):
                     else:
                         (resolved if report.resolved else unresolved).append(report)
         if resolved:
-            for nested_sdfg in sdfg.all_sdfgs_recursive():
+            for nested_sdfg in dict.fromkeys(modified):
                 for state in nested_sdfg.states():
                     _connect_updates_to_exit(state)
 
@@ -465,6 +478,11 @@ def _iterations_collide(
     """
     if first.subset.dims() != second.subset.dims():
         return None
+    # Many programs write constant positions, for example the corners of a domain. They do not need a symbolic analysis
+    for (begin, end, _), (other_begin, other_end, _) in zip(first.subset.ndrange(), second.subset.ndrange()):
+        bounds = [symbolic.as_integer(each) for each in (begin, end, other_begin, other_end)]
+        if None not in bounds and (bounds[1] < bounds[2] or bounds[3] < bounds[0]):
+            return False
     # Parse the subsets again, since symbols of the same name but different types are not equal
     subsets = [Range.from_string(str(write.subset)) for write in (first, second)]
 

@@ -9,6 +9,7 @@ import functools
 import itertools
 import warnings
 from collections import deque
+from collections.abc import Set as AbstractSet
 from typing import TYPE_CHECKING, Optional
 
 import sympy
@@ -1614,10 +1615,15 @@ def reset_state_annotations(sdfg: "SDFG"):
         state.ranges = {}
 
 
-def propagate_memlets_sdfg(sdfg: "SDFG", symbols: Optional["SymbolResolver"] = None):
+def propagate_memlets_sdfg(
+    sdfg: "SDFG",
+    symbols: Optional["SymbolResolver"] = None,
+    propagated: AbstractSet[nodes.NestedSDFG] = frozenset(),
+):
     """Propagates memlets throughout an entire given SDFG.
 
     :param symbols: The ``SymbolResolver`` of the ongoing propagation, one is made if not given.
+    :param propagated: Nested SDFGs whose memlets are already propagated, so that only the memlets around them change.
     :note: This is an in-place operation on the SDFG.
     """
     # Reset previous annotations first
@@ -1628,17 +1634,23 @@ def propagate_memlets_sdfg(sdfg: "SDFG", symbols: Optional["SymbolResolver"] = N
 
         symbols = SymbolResolver()
     for state in sdfg.states():
-        propagate_memlets_state(sdfg, state, symbols)
+        propagate_memlets_state(sdfg, state, symbols, propagated)
 
     propagate_states(sdfg)
 
 
-def propagate_memlets_state(sdfg: "SDFG", state: "SDFGState", symbols: Optional["SymbolResolver"] = None):
+def propagate_memlets_state(
+    sdfg: "SDFG",
+    state: "SDFGState",
+    symbols: Optional["SymbolResolver"] = None,
+    propagated: AbstractSet[nodes.NestedSDFG] = frozenset(),
+):
     """Propagates memlets throughout one SDFG state.
 
     :param sdfg: The SDFG in which the state is situated.
     :param state: The state to propagate in.
     :param symbols: The ``SymbolResolver`` of the ongoing propagation, one is made if not given.
+    :param propagated: See :func:`propagate_memlets_sdfg`.
     :note: This is an in-place operation on the SDFG state.
     """
     # Algorithm:
@@ -1673,7 +1685,8 @@ def propagate_memlets_state(sdfg: "SDFG", state: "SDFGState", symbols: Optional[
     for node in state.nodes():
         if isinstance(node, nodes.NestedSDFG):
             # Propagate memlets inside the nested SDFG.
-            propagate_memlets_sdfg(node.sdfg, symbols)
+            if node not in propagated:
+                propagate_memlets_sdfg(node.sdfg, symbols, propagated)
 
             # Propagate memlets out of the nested SDFG.
             propagate_memlets_nested_sdfg(sdfg, state, node, symbols)

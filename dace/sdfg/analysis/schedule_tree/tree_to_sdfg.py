@@ -1627,7 +1627,9 @@ def from_schedule_tree(
 
     # Memlet directions (src/dst subsets) are determined when edges are added. Scope pass-through edges are
     # connected later than the edges inside the scope, so re-initialize them before propagation.
-    for nested_sdfg in result.all_sdfgs_recursive():
+    calls = set(converter._sdfg_calls)
+    created = list(_created_sdfgs(result, calls))
+    for nested_sdfg in created:
         for state in nested_sdfg.states():
             for edge in state.edges():
                 edge.data.try_initialize(nested_sdfg, state, edge)
@@ -1637,8 +1639,9 @@ def from_schedule_tree(
     _declare_symbol_types(result)
 
     # Whether writes conflict is a property of the finished dataflow, and is decided on the subsets of one iteration
-    ResolveWriteConflicts().apply_pass(result, {})
-    propagation.propagate_memlets_sdfg(result)
+    ResolveWriteConflicts().resolve(created)
+    propagated = {call for call in calls if any(state.executions != 0 for state in call.sdfg.states())}
+    propagation.propagate_memlets_sdfg(result, propagated=propagated)
 
     # Zero-initialized containers: code generation zeroes an array where it allocates it, at one of its access nodes
     if zeroed:
@@ -1647,6 +1650,21 @@ def from_schedule_tree(
                 node.setzero = True
 
     return result
+
+
+def _created_sdfgs(sdfg: SDFG, calls: AbstractSet[nodes.NestedSDFG]) -> Iterable[SDFG]:
+    """
+    The SDFGs that the conversion created. Those of explicit SDFG calls are complete already: programs that call each
+    other would otherwise process the innermost ones again at every level.
+
+    :param sdfg: The SDFG, which is the first result.
+    :param calls: The explicit SDFG calls.
+    """
+    yield sdfg
+    for state in sdfg.states():
+        for node in state.nodes():
+            if isinstance(node, nodes.NestedSDFG) and node not in calls:
+                yield from _created_sdfgs(node.sdfg, calls)
 
 
 def _declare_symbol_types(sdfg: SDFG, assigned_by_parent: AbstractSet[str] = frozenset()) -> None:

@@ -9,6 +9,7 @@ import sys
 import types as pytypes
 import warnings
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, ForwardRef, Union, get_args, get_origin
 
 import sympy
@@ -34,6 +35,11 @@ except ImportError:
     mpi4py = None
 
 ArgTypes = dict[str, Data]
+
+#: The SDFGs of the programs that were parsed for the current outermost program, which can call them many times
+_PARSED_PROGRAMS: ContextVar["dict[DaceProgram, dict[cached_program.ProgramCacheKey, SDFG]] | None"] = ContextVar(
+    "parsed_programs", default=None
+)
 
 
 def _get_argnames(f) -> list[str]:
@@ -1223,6 +1229,34 @@ class DaceProgram(pycommon.SDFGConvertible):
     def _generate_pdp(
         self, args: tuple[Any], kwargs: dict[str, Any], simplify: bool | None = None
     ) -> tuple[SDFG, bool]:
+        """
+        Generates the SDFG of a DaCe program, or copies it if the program that is being parsed already called this
+        program with the same argument types and closure. See :meth:`_generate_new_pdp`.
+        """
+        parsed = _PARSED_PROGRAMS.get()
+        if parsed is None or not Config.get_bool("frontend", "use_nextgen"):
+            token = _PARSED_PROGRAMS.set({})
+            try:
+                return self._generate_new_pdp(args, kwargs, simplify)
+            finally:
+                _PARSED_PROGRAMS.reset(token)
+
+        sdfgs = parsed.setdefault(self, {})
+        if sdfgs:  # The closure is only known after parsing the program once
+            existing = sdfgs.get(self._parsed_key(args, kwargs))
+            if existing is not None:
+                return copy.deepcopy(existing), False
+        sdfg, cached = self._generate_new_pdp(args, kwargs, simplify)
+        if not cached:
+            sdfgs[self._parsed_key(args, kwargs)] = copy.deepcopy(sdfg)  # The caller can modify the result
+        return sdfg, cached
+
+    def _parsed_key(self, args: tuple[Any], kwargs: dict[str, Any]) -> cached_program.ProgramCacheKey:
+        """The key of a parsed program, which contains the current types and values of its closure."""
+        argtypes, _, constants, specified = self._get_type_annotations(args, kwargs)
+        return self._cache.make_key(argtypes, specified, self.closure_array_keys, self.closure_constant_keys, constants)
+
+    def _generate_new_pdp(self, args: tuple[Any], kwargs: dict[str, Any], simplify: bool | None) -> tuple[SDFG, bool]:
         """Generates the parsed AST representation of a DaCe program.
 
         :param args: The given arguments to the program.
