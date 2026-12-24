@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Triton has no complex type: ``ComplexToRealPairs`` stores complex data as float pairs and rewrites the code on it,
 so a complex program runs as Triton tile kernels over the caller's complex buffers and matches NumPy."""
 
@@ -143,13 +144,12 @@ def test_a_complex_tile_is_loaded_and_stored_whole_as_a_pair_tile():
 
 
 # Reproducer: the unlowerable-subscript entry gate refused the pair part ``part = pair[0]``, so nothing was tiled
-@pytest.mark.parametrize("dialect", ["cutile", "tilelang"])
-def test_a_tile_dsl_without_split_and_join_refuses_a_pair_tile(dialect: str):
+def test_a_tile_dsl_without_split_and_join_refuses_a_pair_tile():
     sdfg = triton_program(square_plus_i)
 
     with (
         dace.config.set_temporary("compiler", "backend", value="python"),
-        dace.config.set_temporary("compiler", "python", "tile_dialect", value=dialect),
+        dace.config.set_temporary("compiler", "python", "tile_dialect", value="cutile"),
         pytest.raises(dace.codegen.exceptions.CodegenError, match="moves a pair tile, which this tile DSL cannot"),
     ):
         sdfg.compile()
@@ -612,8 +612,7 @@ if __name__ == "__main__":
     test_a_complex_tile_is_loaded_and_stored_whole_as_a_pair_tile()
     test_a_complex_buffer_of_one_element_splits_into_a_value_per_part()
     test_a_complex_element_a_kernel_adds_outside_its_tiles_is_added_part_by_part()
-    test_a_tile_dsl_without_split_and_join_refuses_a_pair_tile("cutile")
-    test_a_tile_dsl_without_split_and_join_refuses_a_pair_tile("tilelang")
+    test_a_tile_dsl_without_split_and_join_refuses_a_pair_tile()
     test_a_pair_accumulator_in_a_scalar_map_adds_each_part_atomically()
     test_a_complex_sum_reduction_accumulates_both_components()
     test_a_complex_matmul_runs_as_four_real_products()

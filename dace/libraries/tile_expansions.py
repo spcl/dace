@@ -5,12 +5,12 @@
 A GPU library node is no GPU map, so the Python backend ran it as a CuPy call, which leaves the generated module
 without a tile kernel. These expansions build a nested SDFG holding a ``GPU_Device`` map over BLOCK tile ops
 (``TileMMA``, ``TileReduce``, ``TileBinop``, ``TileGather``, ``TileIota``, ``MaskedCopy``), the form ``VectorizeGPU``
-produces, so the shared tile walker writes it in every dialect (Triton, cuTile, TileLang).
+produces, so the shared tile walker writes it in every dialect (Triton, cuTile).
 
 Each expansion refuses with ``NotImplementedError`` what no kernel covers, and the caller falls back to the ``CuPy``
 expansion: an integer or complex type, mixed precisions, an unexpected rank, a one-element operand where a tile is
-needed, a host operand, a runtime ``_alpha`` / ``_beta`` connector, or a TileLang product reduction (which that DSL
-has no spelling for). A mixed host/device operand is refused the same way.
+needed, a host operand, or a runtime ``_alpha`` / ``_beta`` connector. A mixed host/device operand is refused the
+same way.
 """
 
 import math
@@ -19,7 +19,6 @@ from collections.abc import Callable
 import dace
 from dace import dtypes, library, symbolic
 from dace.codegen.python.emit import expr
-from dace.config import Config
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.blas.nodes.axpy import Axpy
 from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
@@ -1224,8 +1223,6 @@ def build_reduce(node: Reduce, state: SDFGState, sdfg: SDFG) -> SDFG:
     op = reduce_op(node)
     if node.identity is None:
         refuse(node, "a reduction without an identity folds into the output in CuPy")
-    if op == "*" and Config.get("compiler", "python", "tile_dialect") == "tilelang":
-        refuse(node, "TileLang has no tile product reduction")
     starts_in = window_starts(edge_in)
     starts_out = window_starts(edge_out)
     sizes_in = list(edge_in.data.subset.size())
