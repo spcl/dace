@@ -329,6 +329,15 @@ def _sdfg_call() -> tn.ScheduleTreeRoot:
     return _program("sdfg_call", ["A"], [call])
 
 
+def _alloc() -> tn.ScheduleTreeRoot:
+    stree = _map_sdfg().as_schedule_tree()
+    stree.containers["local"] = dace.data.Array(dace.float64, [2], transient=True)
+    scope = next(node for node in stree.preorder_traversal() if isinstance(node, tn.MapScope))
+    scope.children.insert(0, tn.AllocNode(target="local"))
+    scope.children[0].parent = scope
+    return stree
+
+
 FACTORIES: dict[type[tn.ScheduleTreeNode], Callable[[], tn.ScheduleTreeRoot]] = {
     tn.ScheduleTreeRoot: _root,
     tn.GBlock: lambda: _unstructured_sdfg().as_schedule_tree(),
@@ -346,6 +355,7 @@ FACTORIES: dict[type[tn.ScheduleTreeNode], Callable[[], tn.ScheduleTreeRoot]] = 
     tn.ElifScope: lambda: _conditional_sdfg(["N > 0", "N < -5"]).as_schedule_tree(),
     tn.ElseScope: lambda: _conditional_sdfg(["N > 0", None]).as_schedule_tree(),
     tn.MapScope: lambda: _map_sdfg().as_schedule_tree(),
+    tn.AllocNode: _alloc,
     tn.ConsumeScope: _consume,
     tn.TaskletNode: _tasklet,
     tn.LibraryCall: _library_call,

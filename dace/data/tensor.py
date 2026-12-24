@@ -558,7 +558,7 @@ class Tensor(Structure):
         transient: bool = False,
         storage: dtypes.StorageType = dtypes.StorageType.Default,
         location: dict[str, str] = None,
-        lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Scope,
+        lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Automatic,
         debuginfo: dtypes.DebugInfo = None,
     ):
         """

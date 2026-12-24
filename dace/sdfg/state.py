@@ -936,6 +936,8 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
     def unordered_arglist(
         self, defined_syms=None, shared_transients=None
     ) -> tuple[dict[str, dt.Data], dict[str, dt.Data]]:
+        from dace.sdfg import scope as sdscope  # Avoid import loop
+
         sdfg: SDFG = self.sdfg
         shared_transients = shared_transients or sdfg.shared_transients()
         sdict = self.scope_dict()
@@ -1028,26 +1030,51 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
             # If array/stream is not transient, then it is external
             elif not desc.transient:
                 data_args[name] = desc
+            # A chosen lifetime determines the scope that allocates the container
+            elif (
+                isinstance(self, SubgraphView)
+                and desc.lifetime
+                in (
+                    dtypes.AllocationLifetime.Scope,
+                    dtypes.AllocationLifetime.Region,
+                    dtypes.AllocationLifetime.State,
+                    dtypes.AllocationLifetime.SDFG,
+                )
+                and name not in sdfg.shared_transients(check_toplevel=False)
+            ):
+                parents = self.graph.scope_dict()
+                entry = parents[descs_with_nodes[name]]
+                for node in self.graph.data_nodes():
+                    if node.root_data == name and entry is not None:
+                        entry = sdscope.common_parent_scope(parents, entry, parents[node]) if parents[node] else None
+                entries = []
+                while entry is not None:
+                    entries.append(entry)
+                    entry = parents[entry]
+                level = sdscope.allocating_scope_level(entries, desc)
+                if level == len(entries) or entries[level] not in self.nodes():
+                    data_args[name] = desc
             # Check for shared transients
             elif name in shared_transients:
                 data_args[name] = desc
             # Check allocation lifetime for external transients:
             #   1. If a full state, Global, SDFG, and Persistent
             elif not isinstance(self, SubgraphView) and desc.lifetime not in (
+                dtypes.AllocationLifetime.Automatic,
                 dtypes.AllocationLifetime.Scope,
                 dtypes.AllocationLifetime.State,
             ):
                 data_args[name] = desc
             #   2. If a subgraph, State also applies
             elif isinstance(self, SubgraphView):
-                if desc.lifetime != dtypes.AllocationLifetime.Scope:
+                if desc.lifetime != dtypes.AllocationLifetime.Automatic:
                     data_args[name] = desc
                 # Views allocate no memory, so their storage does not move them outside the subgraph
                 elif isinstance(desc, dt.View):
                     continue
                 # Check for allocation constraints that would
                 # enforce array to be allocated outside subgraph
-                elif desc.lifetime == dtypes.AllocationLifetime.Scope:
+                elif desc.lifetime == dtypes.AllocationLifetime.Automatic:
                     curnode = sdict[descs_with_nodes[name]]
                     while curnode is not None:
                         if dtypes.can_allocate(desc.storage, curnode.schedule):
@@ -2602,7 +2629,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         transient=False,
         strides=None,
         offset=None,
-        lifetime=dtypes.AllocationLifetime.Scope,
+        lifetime=dtypes.AllocationLifetime.Automatic,
         debuginfo=None,
         total_size=None,
         find_new_name=False,
@@ -2641,7 +2668,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         storage=dtypes.StorageType.Default,
         transient=False,
         offset=None,
-        lifetime=dtypes.AllocationLifetime.Scope,
+        lifetime=dtypes.AllocationLifetime.Automatic,
         debuginfo=None,
     ):
         """:note: This function is deprecated."""
@@ -2671,7 +2698,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         dtype,
         storage=dtypes.StorageType.Default,
         transient=False,
-        lifetime=dtypes.AllocationLifetime.Scope,
+        lifetime=dtypes.AllocationLifetime.Automatic,
         debuginfo=None,
     ):
         """:note: This function is deprecated."""
@@ -2693,7 +2720,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         storage=dtypes.StorageType.Default,
         strides=None,
         offset=None,
-        lifetime=dtypes.AllocationLifetime.Scope,
+        lifetime=dtypes.AllocationLifetime.Automatic,
         debuginfo=None,
         total_size=None,
         alignment=0,

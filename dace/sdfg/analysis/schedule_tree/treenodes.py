@@ -1712,6 +1712,44 @@ class StateBoundaryNode(ScheduleTreeNode):
         return MemletSet()
 
 
+@dataclass
+class AllocNode(ScheduleTreeNode):
+    """
+    Creates a transient data container with undefined contents.
+
+    The container belongs to the innermost dataflow scope around this node: every iteration of the scope has its own
+    instance, which exists until the iteration ends. If the node runs again (e.g., in the next iteration of a loop), the
+    previous contents are lost. If a control flow scope (e.g., a loop or a branch) contains this node and, after it, all
+    uses of the container, the memory is freed at the end of every execution of that scope. In an SDFG, this is the
+    ``Region`` allocation lifetime. Thus, moving this node chooses where the container is allocated.
+
+    Transients without such a node are created once, when the program starts, and are shared by all iterations of the
+    dataflow scopes that use them.
+    """
+
+    target: str  #: Name of the created container
+
+    @property
+    def assigned_name(self) -> str:
+        return self.target
+
+    def as_string(self, indent: int = 0):
+        try:
+            descriptor = self.get_root().containers.get(self.target)
+        except ValueError:  # Not part of a full tree
+            descriptor = None
+        if descriptor is None:
+            return indent * INDENTATION + f"{self.target} = alloc"
+        shape = ", ".join(str(size) for size in descriptor.shape)
+        return indent * INDENTATION + f"{self.target} = alloc {descriptor.dtype.to_string()}[{shape}]"
+
+    def input_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
+        return MemletSet()
+
+    def output_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
+        return MemletSet()
+
+
 # Classes based on Python's AST NodeVisitor/NodeTransformer for schedule tree nodes
 class ScheduleNodeVisitor:
     def visit(self, node: ScheduleTreeNode | list[ScheduleTreeNode], **kwargs: Any):

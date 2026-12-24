@@ -308,7 +308,7 @@ def _owning_scope(sdfg: SDFG, data_name: str) -> nodes.EntryNode | None:
     write the same element concurrently.
     """
     descriptor = sdfg.arrays.get(data_name)
-    if descriptor is None or not descriptor.transient or descriptor.lifetime != dtypes.AllocationLifetime.Scope:
+    if descriptor is None or not descriptor.transient or descriptor.lifetime != dtypes.AllocationLifetime.Automatic:
         return None
     common: list[nodes.EntryNode] | None = None
     for state in sdfg.states():
@@ -390,7 +390,7 @@ def _is_scope_private(state: SDFGState, sdfg: SDFG, data_name: str, writer: node
     """
     Whether a container is per-iteration storage rather than shared memory.
 
-    A transient with the default ``AllocationLifetime.Scope`` is allocated in
+    A transient with the default ``AllocationLifetime.Automatic`` is allocated in
     the innermost scope that uses it (see
     ``codegen/targets/framecode.py``), so if every access lies inside the
     writer's own innermost parallel scope, each iteration gets its own copy and
@@ -401,7 +401,7 @@ def _is_scope_private(state: SDFGState, sdfg: SDFG, data_name: str, writer: node
     descriptor = sdfg.arrays.get(data_name)
     if descriptor is None or not descriptor.transient:
         return False
-    if descriptor.lifetime != dtypes.AllocationLifetime.Scope:
+    if descriptor.lifetime != dtypes.AllocationLifetime.Automatic:
         return False
     scope = state.entry_node(writer)
     if scope is None:

@@ -91,7 +91,7 @@ class ExpandCSRMMPure(ExpandTransformation):
                 ndesc = desc.as_array()
             else:
                 ndesc = dc(desc)
-            ndesc.lifetime = dtypes.AllocationLifetime.Scope
+            ndesc.lifetime = dtypes.AllocationLifetime.Automatic
             ndesc.transient = False
             nsdfg.add_datadesc(name, ndesc)
 
@@ -519,7 +519,7 @@ class ExpandCSRMMCuSPARSE(ExpandTransformation):
                     dcopy = desc.as_array()
                 else:
                     dcopy = dc(desc)
-                dcopy.lifetime = dtypes.AllocationLifetime.Scope
+                dcopy.lifetime = dtypes.AllocationLifetime.Automatic
                 dcopy_gpu = dc(dcopy)
                 dcopy.transient = False
                 nsdfg.add_datadesc(name, dcopy)

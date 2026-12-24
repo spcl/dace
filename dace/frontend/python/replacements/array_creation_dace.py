@@ -271,7 +271,7 @@ def _define_local_ex(
     dtype: dtypes.typeclass,
     strides: Shape | None = None,
     storage: dtypes.StorageType = dtypes.StorageType.Default,
-    lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Scope,
+    lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Automatic,
 ):
     """Defines a local array in a DaCe program."""
     if not isinstance(shape, (list, tuple)):
@@ -301,7 +301,7 @@ def _define_local_scalar(
     state: SDFGState,
     dtype: dtypes.typeclass,
     storage: dtypes.StorageType = dtypes.StorageType.Default,
-    lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Scope,
+    lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Automatic,
 ):
     """Defines a local scalar in a DaCe program."""
     name = pv.get_target_name()
@@ -317,7 +317,7 @@ def _define_local_structure(
     state: SDFGState,
     dtype: data.Structure,
     storage: dtypes.StorageType = dtypes.StorageType.Default,
-    lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Scope,
+    lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Automatic,
 ):
     """Defines a local structure in a DaCe program."""
     name = pv.get_target_name()

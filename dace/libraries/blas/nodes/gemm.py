@@ -424,7 +424,7 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
         # If buffers are not on the GPU, copy them
         if needs_copy:
             nsdfg = dace.SDFG("nested_gemm")
-            lifetime = dtypes.AllocationLifetime.Scope
+            lifetime = dtypes.AllocationLifetime.Automatic
             # Each connector points at its operand's window, and densification may have rewired the edges
             for name, operand in zip(("_a", "_b", "_c"), _get_matmul_operands(node, state, sdfg)):
                 edge, desc, shape, strides = _matrix_operand(operand)

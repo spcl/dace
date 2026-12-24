@@ -8,15 +8,16 @@ from collections import defaultdict
 import networkx as nx
 
 import dace
-from dace import data, symbolic, utils
+from dace import data, dtypes, symbolic, utils
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import negate_expr
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
-from dace.sdfg import dealias
+from dace.sdfg import dealias, scope
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil
+from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.memlet_utils import MemletReplacer
@@ -450,12 +451,89 @@ def _prepare_schedule_tree_edges(
     return result, scope_to_edges
 
 
-def _state_schedule_tree(state: SDFGState) -> list[tn.ScheduleTreeNode]:
+def _find_allocations(
+    sdfg: SDFG, in_dataflow_scope: bool = False, allocations: dict[int, list[str]] | None = None
+) -> dict[int, list[str]]:
+    """
+    Finds the transients of an SDFG, and of all SDFGs nested in it, that are allocated in a dataflow scope or a control
+    flow region. These are the transients of nested SDFGs that run in a dataflow scope, transients that are only accessed
+    within one scope, and transients with a ``Region`` lifetime.
+
+    :param sdfg: The SDFG to search.
+    :param in_dataflow_scope: Whether the SDFG itself runs in a dataflow scope.
+    :param allocations: The result of the calling function, which is extended.
+    :return: The names of the transients by the ID of the nested SDFG, scope entry node, or region that allocates them.
+    """
+    allocations = allocations if allocations is not None else {}
+
+    def is_allocated_locally(name: str) -> bool:
+        desc = sdfg.arrays[name]
+        return (
+            desc.transient
+            and not isinstance(desc, (data.View, data.Reference))
+            and desc.lifetime
+            in (
+                dtypes.AllocationLifetime.Automatic,
+                dtypes.AllocationLifetime.Scope,
+                dtypes.AllocationLifetime.State,
+                dtypes.AllocationLifetime.Region,
+                dtypes.AllocationLifetime.SDFG,
+            )
+        )
+
+    # As in code generation, transients of a single state are allocated in the innermost scope around all accesses
+    scope_of: dict[str, nd.EntryNode | None] = {}
+    states_of: dict[str, list[SDFGState]] = defaultdict(list)
+    shared = set(sdfg.shared_transients(check_toplevel=False))
+    for state in sdfg.states():
+        parents = state.scope_dict()
+        for node in state.nodes():
+            if isinstance(node, nd.AccessNode):
+                name = node.root_data
+                if not states_of[name] or states_of[name][-1] is not state:
+                    states_of[name].append(state)
+                if name in scope_of:
+                    in_scope = parents[node] is not None and scope_of[name] is not None
+                    scope_of[name] = (
+                        scope.common_parent_scope(parents, parents[node], scope_of[name])
+                        if in_scope and name not in shared
+                        else None
+                    )
+                else:
+                    scope_of[name] = parents[node] if name not in shared else None
+            elif isinstance(node, nd.NestedSDFG):
+                _find_allocations(node.sdfg, in_dataflow_scope or parents[node] is not None, allocations)
+
+    for name, entry in scope_of.items():
+        if not is_allocated_locally(name):
+            continue
+        lifetime = sdfg.arrays[name].lifetime
+        if lifetime == dtypes.AllocationLifetime.Region:
+            blocks = cfg_analysis.blocks_around(states_of[name])
+            level = scope.nesting_level(lifetime.levels_up, len(blocks) + 1)
+            if level < len(blocks):
+                region = blocks[level]
+                if isinstance(region, ConditionalBlock):
+                    region = states_of[name][0].parent_graph
+                    while region.parent_graph is not blocks[level]:
+                        region = region.parent_graph
+                allocations.setdefault(id(region), []).append(name)
+                continue
+        if entry is not None and lifetime == dtypes.AllocationLifetime.Automatic:
+            allocations.setdefault(id(entry), []).append(name)
+        elif in_dataflow_scope:
+            allocations.setdefault(id(sdfg.parent_nsdfg_node), []).append(name)
+
+    return allocations
+
+
+def _state_schedule_tree(state: SDFGState, allocations: dict[int, list[str]]) -> list[tn.ScheduleTreeNode]:
     """
     Use scope-aware topological sort to get nodes by scope and return the schedule tree of this state.
 
     :param state: The state.
-    :return: A string for the whole state
+    :param allocations: Transients to allocate in nested SDFGs and scopes (see :func:`_find_allocations`).
+    :return: A list of schedule tree nodes for the whole state.
     """
     result: list[tn.ScheduleTreeNode] = []
     sdfg = state.parent
@@ -490,7 +568,7 @@ def _state_schedule_tree(state: SDFGState) -> list[tn.ScheduleTreeNode]:
 
             # Create scope node and add to stack
             scopes.append(result)
-            subnodes = []
+            subnodes = [tn.AllocNode(target=name) for name in allocations.get(id(node), [])]
             scope_node: tn.DataflowScope = NODE_TO_SCOPE_TYPE[type(node)](state=state, node=node, children=subnodes)
             result.append(scope_node)
             result = subnodes
@@ -519,8 +597,9 @@ def _state_schedule_tree(state: SDFGState) -> list[tn.ScheduleTreeNode]:
             _replace_memlets(node.sdfg, nested_array_mapping_input, nested_array_mapping_output)
 
             # Insert the nested SDFG flattened
-            nested_stree = as_schedule_tree(node.sdfg, in_place=True, toplevel=False)
+            nested_stree = _nested_schedule_tree(node.sdfg, allocations)
             _bind_exits_to_label(nested_stree, state, node)
+            result.extend(tn.AllocNode(target=name) for name in allocations.get(id(node), []))
             result.extend(nested_stree.children)
 
         elif isinstance(node, dace.nodes.Tasklet):
@@ -625,7 +704,7 @@ def _isedge_schedule_tree(
     return result
 
 
-def _block_schedule_tree(block: ControlFlowBlock) -> list[tn.ScheduleTreeNode]:
+def _block_schedule_tree(block: ControlFlowBlock, allocations: dict[int, list[str]]) -> list[tn.ScheduleTreeNode]:
     if isinstance(block, ControlFlowRegion):
         children: list[tn.ScheduleTreeNode] = []
 
@@ -638,7 +717,7 @@ def _block_schedule_tree(block: ControlFlowBlock) -> list[tn.ScheduleTreeNode]:
             start_block = block.start_block
             for n in [start_block] + [n for n in block.nodes() if n is not start_block]:
                 subnodes.append(tn.StateLabel(state=n))
-                subnodes.extend(_block_schedule_tree(n))
+                subnodes.extend(_block_schedule_tree(n, allocations))
                 # Conditional transitions come first, such that an unconditional transition does not shadow them
                 for oe in sorted(block.out_edges(n), key=lambda e: e.data.is_unconditional()):
                     subnodes.extend(_isedge_schedule_tree(oe, emit_goto_for_successors=True))
@@ -648,13 +727,15 @@ def _block_schedule_tree(block: ControlFlowBlock) -> list[tn.ScheduleTreeNode]:
             # No unstructured control flow present - traverse in a linear fashion.
             pivot = block.start_block
             while pivot is not None:
-                children.extend(_block_schedule_tree(pivot))
+                children.extend(_block_schedule_tree(pivot, allocations))
                 oedges = block.out_edges(pivot)
                 if len(oedges) == 1:
                     pivot = oedges[0].dst
                     children.extend(_isedge_schedule_tree(oedges[0], emit_goto_for_successors=False))
                 else:
                     pivot = None
+
+        children = [tn.AllocNode(target=name) for name in allocations.get(id(block), [])] + children
 
         # Function call regions derive from named regions, but are flattened like any other region
         if isinstance(block, NamedRegion) and not isinstance(block, FunctionCallRegion):
@@ -679,19 +760,21 @@ def _block_schedule_tree(block: ControlFlowBlock) -> list[tn.ScheduleTreeNode]:
 
     if isinstance(block, ConditionalBlock):
         result: list[tn.ScheduleTreeNode] = []
-        if_node = tn.IfScope(condition=block.branches[0][0], children=_block_schedule_tree(block.branches[0][1]))
+        if_node = tn.IfScope(
+            condition=block.branches[0][0], children=_block_schedule_tree(block.branches[0][1], allocations)
+        )
         result.append(if_node)
         for cond, branch_body in block.branches[1:]:
             if cond is not None:
-                elif_node = tn.ElifScope(condition=cond, children=_block_schedule_tree(branch_body))
+                elif_node = tn.ElifScope(condition=cond, children=_block_schedule_tree(branch_body, allocations))
                 result.append(elif_node)
             else:
-                else_node = tn.ElseScope(children=_block_schedule_tree(branch_body))
+                else_node = tn.ElseScope(children=_block_schedule_tree(branch_body, allocations))
                 result.append(else_node)
         return result
 
     if isinstance(block, SDFGState):
-        return _state_schedule_tree(block)
+        return _state_schedule_tree(block, allocations)
 
     if isinstance(block, BreakBlock):
         return [tn.BreakNode()]
@@ -802,7 +885,27 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
                     merged[target] = CodeBlock(merged[target].as_string + "\n" + block.as_string, block.language)
 
 
-def as_schedule_tree(sdfg: SDFG, *, in_place: bool = False, toplevel: bool = True) -> tn.ScheduleTreeRoot:
+def _nested_schedule_tree(sdfg: SDFG, allocations: dict[int, list[str]]) -> tn.ScheduleTreeScope:
+    """
+    Converts a nested SDFG into a scope that holds its contents. The nested SDFG is modified in-place.
+
+    :param sdfg: The nested SDFG, whose names were already made unique in the top-level SDFG.
+    :param allocations: Transients to allocate in nested SDFGs and scopes (see :func:`_find_allocations`).
+    :return: A scope with the contents of the nested SDFG.
+    """
+    _prepare_sdfg_for_conversion(sdfg, toplevel=False)
+    return _finalize_tree(tn.ScheduleTreeScope(children=_block_schedule_tree(sdfg, allocations)), toplevel=False)
+
+
+def _finalize_tree(tree: tn.ScheduleTreeScope, *, toplevel: bool) -> tn.ScheduleTreeScope:
+    """Validates and cleans up a newly created (part of a) schedule tree."""
+    tn.validate_has_no_other_node_types(tree)
+    tn.validate_children_and_parents_align(tree, root=toplevel)
+    stpasses.remove_unused_and_duplicate_labels(tree)
+    return tree
+
+
+def as_schedule_tree(sdfg: SDFG, *, in_place: bool = False) -> tn.ScheduleTreeRoot:
     """
     Converts an SDFG into a schedule tree. The schedule tree is a tree of nodes that represent the execution order of
     the SDFG.
@@ -822,22 +925,13 @@ def as_schedule_tree(sdfg: SDFG, *, in_place: bool = False, toplevel: bool = Tru
     if not in_place:
         sdfg = copy.deepcopy(sdfg)
 
-    _prepare_sdfg_for_conversion(sdfg, toplevel=toplevel)
+    _prepare_sdfg_for_conversion(sdfg, toplevel=True)
 
-    if toplevel:
-        result = tn.ScheduleTreeRoot(name=sdfg.name, children=[])
-        _create_unified_descriptor_repository(sdfg, result)
-        result.add_children(_block_schedule_tree(sdfg))
-    else:
-        result = tn.ScheduleTreeScope(children=_block_schedule_tree(sdfg))
+    result = tn.ScheduleTreeRoot(name=sdfg.name, children=[])
+    _create_unified_descriptor_repository(sdfg, result)
+    result.add_children(_block_schedule_tree(sdfg, _find_allocations(sdfg)))
 
-    tn.validate_has_no_other_node_types(result)
-    tn.validate_children_and_parents_align(result, root=toplevel)
-
-    # Clean up tree
-    stpasses.remove_unused_and_duplicate_labels(result)
-
-    return result
+    return _finalize_tree(result, toplevel=True)
 
 
 if __name__ == "__main__":

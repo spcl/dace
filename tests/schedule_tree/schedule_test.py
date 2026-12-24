@@ -45,6 +45,9 @@ def test_for_in_map_in_for():
     assert isinstance(mapnode, tn.MapScope)
     # Without simplification the slice ``A[i]`` is a view node ahead of the copy
     children = [c for c in mapnode.children if not isinstance(c, tn.ViewNode)]
+    allocation = children.pop(0)
+    assert isinstance(allocation, tn.AllocNode)
+    assert allocation.target == "atile"
     assert len(children) == 2  # copy, for
     copynode, fornode = children
     assert isinstance(copynode, tn.CopyNode)

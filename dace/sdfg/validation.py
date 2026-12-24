@@ -407,10 +407,10 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
             if name is not None and not dtypes.validate_name(name):
                 raise InvalidSDFGError(f"Invalid array name {name}", sdfg, None)
             # Allocation lifetime checks
-            if isinstance(desc, (dt.View, dt.Reference)) and desc.lifetime != dtypes.AllocationLifetime.Scope:
+            if isinstance(desc, (dt.View, dt.Reference)) and desc.lifetime != dtypes.AllocationLifetime.Automatic:
                 raise InvalidSDFGError(
                     f'View or reference "{name}" has {desc.lifetime} allocation lifetime; views and references '
-                    "only support Scope lifetime",
+                    "only support Automatic lifetime",
                     sdfg,
                     None,
                 )

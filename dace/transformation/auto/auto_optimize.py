@@ -408,7 +408,7 @@ def move_small_arrays_to_stack(sdfg: SDFG) -> None:
         if (
             array.transient
             and array.storage == dtypes.StorageType.Default
-            and array.lifetime == dtypes.AllocationLifetime.Scope
+            and array.lifetime == dtypes.AllocationLifetime.Automatic
         ):
             if not symbolic.issymbolic(array.total_size, sd.constants):
                 eval_size = symbolic.evaluate(array.total_size, sd.constants)
@@ -561,7 +561,7 @@ def make_transients_persistent(
                     if toplevel_only:
                         not_persistent.add(dnode.data)
                         continue
-                    elif desc.lifetime == dtypes.AllocationLifetime.Scope:
+                    elif desc.lifetime == dtypes.AllocationLifetime.Automatic:
                         not_persistent.add(dnode.data)
                         continue
 

@@ -1130,7 +1130,7 @@ class SubgraphFusion(transformation.SubgraphTransformation):
                     strides=new_data_strides,
                     total_size=new_data_totalsize,
                     offset=new_data_offset,
-                    lifetime=dtypes.AllocationLifetime.Scope,
+                    lifetime=dtypes.AllocationLifetime.Automatic,
                     storage=self.transient_allocation,
                 )
 
@@ -1139,8 +1139,8 @@ class SubgraphFusion(transformation.SubgraphTransformation):
 
             # hack: set lifetime to State if allocation has only been
             # scope so far to avoid allocation issues
-            elif sdfg.data(data_name).lifetime == dtypes.AllocationLifetime.Scope:
-                sdfg.data(data_name).lifetime = dtypes.AllocationLifetime.State
+            elif sdfg.data(data_name).lifetime == dtypes.AllocationLifetime.Automatic:
+                sdfg.data(data_name).lifetime = dtypes.AllocationLifetime.Scope(levels_up=-1)
 
         # do one pass to adjust strides and the memlets of in-between transients
         for node in intermediate_nodes:

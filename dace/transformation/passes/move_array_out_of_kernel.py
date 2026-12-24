@@ -25,6 +25,7 @@ from dace.memlet import Memlet
 from dace.sdfg import dealias, is_devicelevel_gpu, nodes, propagation
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import replace_properties_dict
+from dace.sdfg.scope import allocating_scope_level, common_parent_scope
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -516,6 +517,22 @@ def collect_users(
                     found.append(kernel)
 
 
+def allocated_outside(name: str, owner: SDFG, kernels: list[Scope]) -> bool:
+    """Whether the allocation lifetime of an array requests an allocation outside of the kernels that use it."""
+    for kernel, state in kernels:
+        if state.sdfg is not owner:
+            return False  # Allocated in a nested SDFG in the kernel
+        parents = state.scope_dict()
+        scopes = [parents[node] for node in state.data_nodes() if node.root_data == name]
+        innermost = scopes[0]
+        for scope in scopes[1:]:
+            innermost = common_parent_scope(parents, innermost, scope)
+        entries = enclosing_entries(parents, innermost, None)
+        if allocating_scope_level(entries, owner.arrays[name]) <= entries.index(kernel):
+            return False
+    return True
+
+
 def move_candidates(sdfg: SDFG, register_limit: int) -> list[tuple[str, dt.Array, SDFG, list[Scope]]]:
     """Transients that :func:`is_move_candidate`, accessed only inside GPU kernels, with those kernels."""
     users: dict[tuple[SDFG, str], list[Scope | None]] = {}
@@ -627,13 +644,23 @@ class MoveArrayOutOfKernel(ppl.Pass):
         )
         handled = 0
         for name, desc, owner, kernels in candidates:
-            if name not in accumulated and fits_registers(desc, self.register_limit):
+            if (
+                name not in accumulated
+                and fits_registers(desc, self.register_limit)
+                and not allocated_outside(name, owner, kernels)
+            ):
                 desc.storage = dtypes.StorageType.Register
                 handled += 1
                 continue
             plan = self.plan_or_refuse(name, owner, kernels)
             if plan is None:
                 continue
+            is_requested_inside = desc.lifetime in (dtypes.AllocationLifetime.Scope, dtypes.AllocationLifetime.Region)
+            if is_requested_inside and not allocated_outside(name, owner, kernels):
+                warnings.warn(
+                    f'Array "{name}" is allocated outside of a GPU kernel instead of the scope or region that its '
+                    "lifetime chooses, as the kernel cannot allocate it."
+                )
             desc.storage = dtypes.StorageType.GPU_Global
             move_array(plan)
             # Nests now take one slice of the lifted array; restate them as the whole array they are connected to.

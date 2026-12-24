@@ -16,6 +16,7 @@ _ONCE_LIFETIMES = (
     dtypes.AllocationLifetime.Persistent,
     dtypes.AllocationLifetime.Global,
     dtypes.AllocationLifetime.SDFG,
+    dtypes.AllocationLifetime.Region(levels_up=-1),
     dtypes.AllocationLifetime.External,
 )
 

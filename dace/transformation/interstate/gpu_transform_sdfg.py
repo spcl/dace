@@ -532,7 +532,7 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
                             and not isinstance(nodedesc, (data.Stream, data.View))
                             and len(dsyms - const_syms) == 0
                         ):
-                            nodedesc.lifetime = dtypes.AllocationLifetime.SDFG
+                            nodedesc.lifetime = dtypes.AllocationLifetime.Region(levels_up=-1)
                     elif nodedesc.storage not in gpu_storage:
                         # Make internal transients registers
                         if self.register_trans:
