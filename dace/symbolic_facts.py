@@ -294,7 +294,7 @@ class Truth(enum.Enum):
     UNKNOWN = enum.auto()
 
 
-class InconsistentAssumptionsError(ValueError):
+class InconsistentPremisesError(ValueError):
     """Raised when registered facts contradict each other."""
 
     def __init__(self, subject: str, facts: list[str]) -> None:
@@ -399,7 +399,7 @@ class Facts:
         check: bool = True,
         fallback: Iterable[Relation] | None = None,
     ) -> None:
-        """:param check: Solve the relations now, raising ``InconsistentAssumptionsError`` if they contradict; without,
+        """:param check: Solve the relations now, raising ``InconsistentPremisesError`` if they contradict; without,
         they are solved by the first proof that needs them.
         :param fallback: The relations solved instead when ``relations`` contradict (``check`` off only): a subset that
             is sound to know where they do."""
@@ -425,7 +425,7 @@ class Facts:
             try:
                 self.solution = solve(self.relations, self.integers)
                 self.fallback = None
-            except InconsistentAssumptionsError:
+            except InconsistentPremisesError:
                 if self.fallback is None:
                     raise
                 # ``relations`` stay the key: equal facts share their proofs either way
@@ -659,7 +659,7 @@ def consistent(relations: tuple[Relation, ...], integers: frozenset[str]) -> boo
         for names, members in groups:
             # In the order of ``relations``, as the whole would solve them
             solve(tuple(relations[index] for index in sorted(members)), integers & names)
-    except InconsistentAssumptionsError:
+    except InconsistentPremisesError:
         return False
     return True
 
@@ -677,7 +677,7 @@ def solve(
         reduced(relation, integers, substitution) for relation in relations if relation.kind is RelationKind.NE
     )
     if any(difference.is_zero for difference in nonzero):
-        raise InconsistentAssumptionsError(
+        raise InconsistentPremisesError(
             "relations", [f"{lhs} != {rhs}" for kind, lhs, rhs in relations if kind is RelationKind.NE]
         )
     return substitution, slacks, residuals, nonzero
@@ -710,7 +710,7 @@ def eliminate(
             divisor, multiple = (rewritten(side, integers, substitution) for side in (relation.lhs, relation.rhs))
             if divisor.is_number and multiple.is_number:
                 if not (multiple.is_zero if divisor.is_zero else (multiple / divisor).is_integer):
-                    raise InconsistentAssumptionsError("relations", [f"{relation.lhs} DIVIDES {relation.rhs}"])
+                    raise InconsistentPremisesError("relations", [f"{relation.lhs} DIVIDES {relation.rhs}"])
                 continue
             quotient = sympy.Dummy("quotient", integer=True)
             difference = sympy.expand(multiple - divisor * quotient)
@@ -724,7 +724,7 @@ def eliminate(
             difference -= 1
             original -= 1
         if difference.is_negative or (kind is RelationKind.EQ and difference.is_nonzero):
-            raise InconsistentAssumptionsError("relations", [f"{relation.lhs} {relation.kind.name} {relation.rhs}"])
+            raise InconsistentPremisesError("relations", [f"{relation.lhs} {relation.kind.name} {relation.rhs}"])
         # A relation over slacks only constrains earlier relations; solving it for a slack keeps it, and forgetting
         # that slack's own bound only proves less
         linear = linear_symbols(difference) or linear_slacks(difference)
@@ -965,7 +965,7 @@ def by_cases(expr: sympy.Expr, kind: RelationKind, extremum: sympy.Expr, facts: 
         ]
         try:
             case_facts = facts.with_relations(case)
-        except InconsistentAssumptionsError:
+        except InconsistentPremisesError:
             continue  # The argument is never the extremum
         truths.add(ask(Relation(kind, sympy.Integer(0), cast(sympy.Expr, expr.xreplace({extremum: arg}))), case_facts))
         # An unknown case, or two cases that disagree, decide the answer: the remaining cases cannot change it

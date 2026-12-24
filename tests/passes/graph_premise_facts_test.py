@@ -275,7 +275,7 @@ def test_a_pair_fact_with_another_partner_keeps_the_scatter_sequential():
 
 def test_a_pair_fact_must_name_an_existing_partner():
     sdfg = coo_to_dense.to_sdfg(simplify=True)
-    with pytest.raises(symbolic.InconsistentAssumptionsError):
+    with pytest.raises(symbolic.InconsistentPremisesError):
         sdfg.add_premise("rows", P.UNIQUE_PAIRS(second="missing"))
 
 

@@ -28,7 +28,7 @@ from dace.sdfg.state import (
 from dace.sdfg.validation import InvalidSDFGError
 from dace.symbolic_facts import (
     Facts,
-    InconsistentAssumptionsError,
+    InconsistentPremisesError,
     Predicate,
     PremiseSource,
     Relation,
@@ -234,7 +234,7 @@ def integer_names(types: dict[str, dtypes.typeclass]) -> frozenset[str]:
 def symbol_facts(
     types: dict[str, dtypes.typeclass], predicates: dict[str, frozenset[Predicate]], relations: Iterable[Relation]
 ) -> Facts:
-    """The facts of a symbol table; raises ``InconsistentAssumptionsError`` if they contradict."""
+    """The facts of a symbol table; raises ``InconsistentPremisesError`` if they contradict."""
     integers = integer_names(types)
     for relation in relations:
         if relation.kind is RelationKind.DIVIDES and not relation_names(relation) <= integers:
@@ -301,8 +301,8 @@ def scope_from_json(obj: dict[str, Any], context: dict[str, Any] | None) -> Scop
     )
 
 
-def inconsistent(name: str, declared: SymbolInfo, added: SymbolInfo) -> InconsistentAssumptionsError:
-    return InconsistentAssumptionsError(
+def inconsistent(name: str, declared: SymbolInfo, added: SymbolInfo) -> InconsistentPremisesError:
+    return InconsistentPremisesError(
         name,
         [
             f"declared {declared.dtype} {sorted(p.name for p in declared.predicates)}",
@@ -371,7 +371,7 @@ class SymbolRepo:
         """Declares a name in the scope of ``at``. Declaring it again with the same dtype and predicates does nothing.
 
         :raise ValueError: If ``at`` does not bind the name.
-        :raise InconsistentAssumptionsError: If the name is declared there with another dtype or other predicates,
+        :raise InconsistentPremisesError: If the name is declared there with another dtype or other predicates,
                                              or the predicates contradict the facts there.
         """
         if dtype.type is None:
@@ -538,7 +538,7 @@ class SymbolRepo:
             )
         try:
             self.facts()
-        except InconsistentAssumptionsError as error:
+        except InconsistentPremisesError as error:
             raise InvalidSDFGError(str(error), sdfg, None) from error
 
     def to_json(self, sdfg: "SDFG") -> dict[str, Any]:

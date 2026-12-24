@@ -9,7 +9,7 @@ import dace
 from dace import dtypes, subsets, symbolic, symbolic_facts
 from dace.symbolic_facts import (
     Facts,
-    InconsistentAssumptionsError,
+    InconsistentPremisesError,
     Predicate,
     Relation,
     RelationKind,
@@ -222,12 +222,12 @@ def test_tiled_range_bounds_the_index():
 
 
 def test_contradicting_predicates_raise():
-    with pytest.raises(InconsistentAssumptionsError, match="Inconsistent facts about relations"):
+    with pytest.raises(InconsistentPremisesError, match="Inconsistent facts about relations"):
         facts_of(predicate_relation(Predicate.POSITIVE, N), predicate_relation(Predicate.NEGATIVE, N))
 
 
 def test_contradicting_relations_raise():
-    with pytest.raises(InconsistentAssumptionsError, match="Inconsistent facts about relations"):
+    with pytest.raises(InconsistentPremisesError, match="Inconsistent facts about relations"):
         facts_of(Relation(RelationKind.LT, N, K), Relation(RelationKind.LT, K, N))
 
 
@@ -291,7 +291,7 @@ def test_exact_division_folds():
 
 def test_numeric_divisibility_is_decided():
     assert ask(Relation(RelationKind.DIVIDES, sympy.Integer(3), sympy.Integer(7)), Facts.none()) is Truth.FALSE
-    with pytest.raises(InconsistentAssumptionsError):
+    with pytest.raises(InconsistentPremisesError):
         facts_of(Relation(RelationKind.DIVIDES, sympy.Integer(3), sympy.Integer(7)))
 
 
@@ -347,7 +347,7 @@ def test_extremum_only_inside_a_division_is_generalized_away_without_error():
     ],
 )
 def test_contradicting_nonzero_facts(relations):
-    with pytest.raises(InconsistentAssumptionsError):
+    with pytest.raises(InconsistentPremisesError):
         Facts(relations, INTEGERS)
 
 

@@ -77,7 +77,7 @@ def test_a_store_injective_only_for_a_positive_coefficient_lifts_under_that_fact
     assert not loop_parallelizes(only_loop(free)), "without K > 0 the store may repeat"
 
     sdfg = program.to_sdfg(simplify=True)
-    sdfg.set_symbol_assumptions("K", frozenset({symbolic.Predicate.POSITIVE}))
+    sdfg.set_symbol_predicates("K", frozenset({symbolic.Predicate.POSITIVE}))
     ParallelizeLoops().apply_pass(sdfg, {})
     assert not any(isinstance(r, LoopRegion) for r in sdfg.all_control_flow_regions())
 
@@ -94,7 +94,7 @@ def test_a_store_injective_only_for_a_positive_coefficient_lifts_under_that_fact
 
 def test_a_relation_on_a_symbol_the_body_reassigns_is_not_assumed():
     sdfg = strided_store.to_sdfg(simplify=True)
-    sdfg.set_symbol_assumptions("K", frozenset({symbolic.Predicate.POSITIVE}))
+    sdfg.set_symbol_predicates("K", frozenset({symbolic.Predicate.POSITIVE}))
     loop = only_loop(sdfg)
     facts = loop.sdfg.facts()
     assert SolverFacts(loop, facts, set()).symbol_axioms({"K"}), "K > 0 is assumed while K is fixed"
