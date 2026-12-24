@@ -20,6 +20,7 @@ from typing import Any
 
 from dace import SDFG, dtypes, properties, symbolic
 from dace.codegen.common import gpu_warp_size
+from dace.libraries.standard.block_reduce import enclosing_maps
 from dace.libraries.standard.nodes.scatter_reduce import ScatterReduce
 from dace.libraries.standard.nodes.state_scan import declare_thread_count
 from dace.libraries.tileops.nodes.tile_scatter import TileScatter
@@ -131,15 +132,12 @@ class LiftScatterToScatterReduce(ppl.Pass):
 
 def runs_on_threads(state: SDFGState, entry: nodes.MapEntry) -> bool:
     """Whether the CPU map ``entry`` shares its iterations out among threads: its schedule is not ``Sequential`` and
-    every map enclosing it is (a map inside a parallel one runs on the one thread of its outer iteration)."""
-    if entry.map.schedule == dtypes.ScheduleType.Sequential:
-        return False
-    scope = state.entry_node(entry)
-    while scope is not None:
-        if scope.map.schedule != dtypes.ScheduleType.Sequential:
-            return False
-        scope = state.entry_node(scope)
-    return True
+    every map enclosing it is, across nested SDFGs too. A map inside a parallel one runs on the one thread of its outer
+    iteration, and one inside a team shares out over that team: a second team around it would run all its iterations
+    on every thread of the first."""
+    return entry.map.schedule != dtypes.ScheduleType.Sequential and all(
+        scope.map.schedule == dtypes.ScheduleType.Sequential for scope in enclosing_maps(entry, state)
+    )
 
 
 def cpu_scatter_targets(state: SDFGState, entry: nodes.MapEntry) -> list[str]:

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Native Discrete Fourier Transform (DFT) implementations: one-dimensional programs and a separable N-D builder.
 """
@@ -11,6 +12,7 @@ import sympy
 
 import dace
 from dace.libraries.fft.nodes.fft import normalize_fft_axes
+from dace.libraries.standard.helper import free_parameters
 
 
 # Native, naive version of the Discrete Fourier Transform
@@ -112,8 +114,11 @@ def real_of(complex_type: dace.typeclass) -> dace.typeclass:
     return {dace.complex64: dace.float32, dace.complex128: dace.float64}.get(complex_type, complex_type)
 
 
-def index_ranges(shape: Sequence, prefix: str) -> dict[str, str]:
-    return {f"{prefix}{d}": f"0:{dace.symbolic.symstr(extent)}" for d, extent in enumerate(shape)}
+def index_ranges(sdfg: dace.SDFG, shape: Sequence, prefix: str, factor=1) -> dict[str, str]:
+    """The ranges of a map over ``shape``, its parameters free in the arrays of ``sdfg`` and in ``factor``."""
+    used = [*sdfg.arrays.values(), dace.symbolic.pystr_to_symbolic(factor)]
+    params = free_parameters([f"{prefix}{d}" for d in range(len(shape))], used)
+    return {p: f"0:{dace.symbolic.symstr(extent)}" for p, extent in zip(params, shape)}
 
 
 def add_elementwise_state(
@@ -191,14 +196,15 @@ def add_twiddle_state(
     name = sdfg.add_transient(f"__twiddle{axis}", [length], element, storage=storage, find_new_name=True)[0]
     real = real_of(element).to_string()
     sign = "" if inverse else "-"
-    angle = f"{2.0 * math.pi!r} * float64(__m) / float64({dace.symbolic.symstr(length)})"
+    (m,) = free_parameters(["__m"], sdfg.arrays.values())
+    angle = f"{2.0 * math.pi!r} * float64({m}) / float64({dace.symbolic.symstr(length)})"
     state = sdfg.add_state_after(after, f"twiddle_axis{axis}")
     state.add_mapped_tasklet(
         "twiddle",
-        {"__m": f"0:{dace.symbolic.symstr(length)}"},
+        {m: f"0:{dace.symbolic.symstr(length)}"},
         {},
         f"o = dace.{element.to_string()}({real}(math.cos({angle})), {real}({sign}math.sin({angle})))",
-        {"o": dace.Memlet(data=name, subset="__m")},
+        {"o": dace.Memlet(data=name, subset=m)},
         external_edges=True,
     )
     return name, state
@@ -218,17 +224,16 @@ def add_dft_axis_state(
     :return: The new state.
     """
 
-    ndim = len(shape)
     length = dace.symbolic.symstr(shape[axis])
     element = sdfg.arrays[dst].dtype
     real = real_of(element).to_string()
     # A FLOATING factor in the element's precision: ``1/(M*N)`` over integer symbols is C integer division, i.e. zero,
     # and ``complex64 * double`` has no operator.
     scale = "" if is_unit(factor) else f" * {real}({dace.symbolic.symstr(in_floating_point(factor))})"
-    index = ", ".join(f"__i{d}" for d in range(ndim))
+    ranges = index_ranges(sdfg, shape, "__i", factor)
+    index = ", ".join(ranges)
     if dace.symbolic.equal_valued(1, shape[axis]):
         # A one-point DFT is a (scaled) copy
-        ranges = index_ranges(shape, "__i")
         if not scale:
             return add_copy_state(sdfg, after, f"dft_axis{axis}", src, dst, ", ".join(ranges.values()))
         return add_elementwise_state(sdfg, after, f"dft_axis{axis}", src, dst, ranges, index, index, f"o = i{scale}")
@@ -236,12 +241,14 @@ def add_dft_axis_state(
     # Each output sums its line in a sequential inner map into its own accumulator, so no complex atomics are needed.
     # The exponent is reduced modulo the length, as an FFT's twiddle factors are: one table entry per residue.
     acc = sdfg.add_scalar("__dft_sum", element, transient=True, find_new_name=True)[0]
-    term_line = [f"__i{d}" for d in range(ndim)]
-    term_line[axis] = "__n"
+    (n,) = free_parameters(["__n"], sdfg.arrays.values())
+    term_line = list(ranges)
+    at = term_line[axis]
+    term_line[axis] = n
     state = sdfg.add_state_after(after, f"dft_axis{axis}")
-    outer_entry, outer_exit = state.add_map(f"dft_axis{axis}", index_ranges(shape, "__i"))
+    outer_entry, outer_exit = state.add_map(f"dft_axis{axis}", ranges)
     inner_entry, inner_exit = state.add_map(
-        f"dft_axis{axis}_terms", {"__n": f"0:{length}"}, schedule=dace.ScheduleType.Sequential
+        f"dft_axis{axis}_terms", {n: f"0:{length}"}, schedule=dace.ScheduleType.Sequential
     )
     zero = state.add_tasklet("dft_zero", {}, {"o"}, f"o = dace.{element.to_string()}(0)")
     term = state.add_tasklet("dft_term", {"tw", "inp"}, {"o"}, "o = tw * inp")
@@ -264,7 +271,7 @@ def add_dft_axis_state(
         inner_entry,
         term,
         dst_conn="tw",
-        memlet=dace.Memlet(data=twiddles, subset=f"(__i{axis} * __n) % ({length})"),
+        memlet=dace.Memlet(data=twiddles, subset=f"({at} * {n}) % ({length})"),
     )
     state.add_memlet_path(
         term, inner_exit, summed, src_conn="o", memlet=dace.Memlet(data=acc, subset="0", wcr="lambda a, b: a + b")
@@ -325,17 +332,18 @@ def dft_nd_sdfg(indesc, outdesc, factor, inverse, axes, half_spectrum=False, nam
         "_out", outdesc.shape, outdesc.dtype, storage=outdesc.storage, strides=outdesc.strides, offset=outdesc.offset
     )
     storage = outdesc.storage
-    in_index = ", ".join(f"__c{d}" for d in range(ndim))
     # Copy _inp into the complex scratch (decoupled from any in-place _inp == _out alias). The cast names the
     # type: the write is inlined, so ``decltype(o)`` would become a reference to the target element.
     sdfg.add_transient("__ping", indesc.shape, complex_type, storage=storage)
+    ranges = index_ranges(sdfg, indesc.shape, "__c")
+    in_index = ", ".join(ranges)
     state = add_elementwise_state(
         sdfg,
         None,
         "cast_in",
         "_inp",
         "__ping",
-        index_ranges(indesc.shape, "__c"),
+        ranges,
         in_index,
         in_index,
         f"o = dace.{complex_type.to_string()}(i)",
@@ -347,7 +355,7 @@ def dft_nd_sdfg(indesc, outdesc, factor, inverse, axes, half_spectrum=False, nam
         sdfg.add_transient("__spectrum", indesc.shape, complex_type, storage=storage)
         state = add_dft_passes(sdfg, state, "__ping", "__spectrum", indesc.shape, axes, inverse, factor)
         add_copy_state(
-            sdfg, state, "keep_half", "__spectrum", "_out", ", ".join(index_ranges(outdesc.shape, "__c").values())
+            sdfg, state, "keep_half", "__spectrum", "_out", ", ".join(index_ranges(sdfg, outdesc.shape, "__c").values())
         )
         return sdfg
     # Inverse: the axes before the last one are complex transforms over the half spectrum.
@@ -361,13 +369,13 @@ def dft_nd_sdfg(indesc, outdesc, factor, inverse, axes, half_spectrum=False, nam
     sdfg.add_transient("__spectrum", outdesc.shape, complex_type, storage=storage)
     length = outdesc.shape[last]
     kept = indesc.shape[last]
-    ranges = index_ranges(outdesc.shape, "__c")
-    index = [f"__c{d}" for d in range(ndim)]
-    ranges[f"__c{last}"] = f"0:{kept}"
+    ranges = index_ranges(sdfg, outdesc.shape, "__c")
+    index = list(ranges)
+    ranges[index[last]] = f"0:{kept}"
     state = add_copy_state(sdfg, state, "positive_frequencies", half, "__spectrum", ", ".join(ranges.values()))
-    ranges[f"__c{last}"] = f"{kept}:{length}"
+    ranges[index[last]] = f"{kept}:{length}"
     mirrored = list(index)
-    mirrored[last] = f"{dace.symbolic.symstr(length)} - __c{last}"
+    mirrored[last] = f"{dace.symbolic.symstr(length)} - {index[last]}"
     state = add_elementwise_state(
         sdfg,
         state,
@@ -387,7 +395,7 @@ def dft_nd_sdfg(indesc, outdesc, factor, inverse, axes, half_spectrum=False, nam
         "real_part",
         "__signal",
         "_out",
-        index_ranges(outdesc.shape, "__c"),
+        index_ranges(sdfg, outdesc.shape, "__c"),
         ", ".join(index),
         ", ".join(index),
         "o = i.real",
