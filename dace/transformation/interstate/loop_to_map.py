@@ -1286,23 +1286,30 @@ def read_before_written(
     def stored_by(state: SDFGState, dn: nodes.AccessNode, held: str | None = None) -> OrderedSet[Store]:
         """What writes into ``dn`` guarantee: whole container, or ``(name, subset, scope_entry)`` elements. ``held`` is
         the key of a condition that is true."""
-        elements = []
+        elements, bounds = [], []
         for e in state.in_edges(dn):
             if e.data.is_empty() or (isinstance(e.src, nodes.EntryNode) and e.data.data == dn.data):
                 continue
-            if e.data.dynamic:
-                # Its subset only bounds what is stored
-                holds = lambda cond: held is not None and guard_terms(keyed(cond)) <= guard_terms(held)
-                elements += joined(stored_in_edge(state, e, resolver.facts_at(state), holds))
-            else:
-                elements.append(e.data.get_dst_subset(e, state))
+            subset = e.data.get_dst_subset(e, state)
+            if not e.data.dynamic and not isinstance(e.src, (nodes.MapExit, nodes.NestedSDFG)):
+                elements.append(subset)
+                continue
+            # Around a map or a nested SDFG the subset only bounds what is stored: lifting a loop alone leaves the whole
+            # container there. The stores inside tell
+            holds = lambda cond: held is not None and guard_terms(keyed(cond)) <= guard_terms(held)
+            elements += joined(stored_in_edge(state, e, resolver.facts_at(state), holds))
+            if not e.data.dynamic:
+                bounds.append(subset)
         if any(subset is None for subset in elements):
             return {dn.data}
         scope = state.entry_node(dn)
         whole = unclamped_whole(state.sdfg.arrays[dn.data])
         if scope is None and subsets_cover(elements, whole, symbolic.Facts.none()):
             return {dn.data}
-        return OrderedSet((dn.data, subset, scope) for subset in elements)
+        certain = OrderedSet((dn.data, subset, scope) for subset in elements)
+        return certain | OrderedSet(
+            PossibleStore(dn.data if subset is None else (dn.data, subset, scope)) for subset in bounds
+        )
 
     def store_guards(state: SDFGState, dn: nodes.AccessNode) -> OrderedSet[str]:
         """For each write into ``dn`` that nested SDFGs may skip, the key of the terms under which they make it. A term

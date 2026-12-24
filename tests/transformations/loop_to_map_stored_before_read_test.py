@@ -16,6 +16,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, Ret
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.interstate.loop_to_map import assigned_ahead, certain_sweep, read_before_written
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 N, M = dace.symbol("N"), dace.symbol("M")
 ROWS, COLUMNS = 16, 40
@@ -350,6 +351,69 @@ def test_the_trips_before_a_read_stored_theirs_unless_a_continue_skipped_it(prog
     sdfg = program.to_sdfg(simplify=True)
     rows = next(r for r in sdfg.nodes() if isinstance(r, LoopRegion) and r.loop_variable == "i")
     assert ("row" not in read_before_written(rows, OrderedSet(["row"]))) == private
+
+
+# Reproducer: v1.1.10 and v1.2.0 before the exposed-read proof mapped the rows: wrong values from row 1 on
+@dace.program
+def refilled_by_count(a: dace.float64[N, M], b: dace.float64[N, M], n: dace.int64[N], flag: dace.int64):
+    t = np.empty(M)
+    for i in range(N):
+        for j in range(n[i]):
+            t[j] = a[i, j] * 2
+        for k in range(M):
+            b[i, k] = t[k] + 1
+
+
+@dace.program
+def refilled_by_count_under_a_flag(a: dace.float64[N, M], b: dace.float64[N, M], n: dace.int64[N], flag: dace.int64):
+    t = np.empty(M)
+    for i in range(N):
+        if flag > 0:
+            for j in range(n[i]):
+                t[j] = a[i, j] * 2
+            for k in range(M):
+                b[i, k] = t[k] + 1
+
+
+# Reproducer: 383f9d59a5: the band loop became a map although each fill is shorter than the one before
+@dace.program
+def refilled_by_a_shrinking_fill(a: dace.float64[N, M], b: dace.float64[N, M], n: dace.int64[N], flag: dace.int64):
+    t = np.empty(M)
+    for i in range(N):
+        if flag > 0:
+            for j in range(M - i):
+                t[j] = a[i, j] * 2
+            for k in range(M):
+                b[i, k] = t[k] + 1
+
+
+def lifted_alone(sdfg: dace.SDFG) -> None:
+    sdfg.apply_transformations_repeated(LoopToMap)
+
+
+def lifted_with_expanded_buffers(sdfg: dace.SDFG) -> None:
+    parallelize = ParallelizeLoops()
+    parallelize.expand_buffers = True
+    parallelize.apply_pass(sdfg, {})
+
+
+@pytest.mark.parametrize("lift", [canonicalize, lifted_alone, lifted_with_expanded_buffers])
+@pytest.mark.parametrize("program", [refilled_by_count, refilled_by_count_under_a_flag, refilled_by_a_shrinking_fill])
+def test_a_buffer_a_later_row_refills_in_part_keeps_the_rows_in_order(program, lift):
+    """``t`` is created once. Row 0 fills it whole, later rows only in part and read what an earlier row left there.
+    LoopToMap alone leaves whole-container memlets around the inner loops it lifts first."""
+    sdfg = program.to_sdfg(simplify=True)
+    sdfg.name += f"_{lift.__name__}"
+    lift(sdfg)
+    assert not lifted_over_rows(sdfg)
+    rng = np.random.default_rng(0)
+    a, n = rng.random((ROWS, COLUMNS)), rng.integers(0, COLUMNS, ROWS)
+    n[0] = COLUMNS
+    names = {**program.f.__globals__, "N": ROWS, "M": COLUMNS}
+    expected, b = np.zeros_like(a), np.zeros_like(a)
+    types.FunctionType(program.f.__code__, names)(a, expected, n, 1)
+    sdfg(a=a, b=b, n=n, flag=1, N=ROWS, M=COLUMNS)
+    assert np.array_equal(b, expected)
 
 
 def loop_with_a_store_that_may_be_skipped(nested: bool, skipped: bool) -> dace.SDFG:
