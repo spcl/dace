@@ -1109,11 +1109,13 @@ def by_cases(expr: sympy.Expr, kind: RelationKind, extremum: sympy.Expr, facts: 
             case_facts = facts.with_relations(case)
         except InconsistentPremisesError:
             continue  # The argument is never the extremum
-        query = Relation(kind, sympy.Integer(0), cast(sympy.Expr, expr.xreplace({extremum: arg})))
+        chosen = cast(sympy.Expr, expr.xreplace({extremum: arg}))
+        query = Relation(kind, sympy.Integer(0), chosen)
         answer = ask(query, case_facts)
-        if answer is Truth.UNKNOWN:
+        if answer is Truth.UNKNOWN and not chosen.has(sympy.Min, sympy.Max):
             # What holds without the case's relation holds with it, and solved with it, the elimination may no longer
-            # reach the proof (a second name for ``N`` beside ``N - 256 * i`` under ``i <= int_floor(N + 255, 256) - 1``)
+            # reach the proof (a second name for ``N`` beside ``N - 256 * i`` under ``i <= int_floor(N + 255, 256) - 1``).
+            # Only for the last extremum: asked at each, every further one would double the questions
             answer = ask(query, facts)
         truths.add(answer)
         # An unknown case, or two cases that disagree, decide the answer: the remaining cases cannot change it
