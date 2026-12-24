@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``TileScan``: the inclusive scan of a one-dim tile."""
 
 import math
@@ -87,7 +88,7 @@ class TileScan(TileOp):
         items = math.ceil(width / threads)
         scan = f"dace::tileops::BlockScan<{ctype}, {threads}>"
         combine = f"dace::tileops::tile_combine<{ctype}, '{BINARY_OPS[self.op].isa_code}'>()"
-        lane = f"{THREAD_INDEX} * {items} + __j"
+        lane = f"{THREAD_INDEX} * {items} + __scan_at"
         valid = f"{lane} < {width}"
         if lowering.bounds is not None:
             valid = f"({valid}) && ({lowering.bounds.of_element(lane)})"
@@ -95,11 +96,11 @@ class TileScan(TileOp):
         identity = identity_literal(self.op, ctype)
         code = (
             f"{ctype} __items[{items}];\n"
-            f"for (int __j = 0; __j < {items}; ++__j) "
-            f"__items[__j] = ({valid}) ? _src[{lane}] : {identity};\n"
+            f"for (int __scan_at = 0; __scan_at < {items}; ++__scan_at) "
+            f"__items[__scan_at] = ({valid}) ? _src[{lane}] : {identity};\n"
             f"__shared__ typename {scan}::TempStorage __scan_storage;\n"
             f"{scan}(__scan_storage).InclusiveScan(__items, __items, {combine});\n"
-            f"for (int __j = 0; __j < {items}; ++__j) if ({valid}) _dst[{lane}] = __items[__j];\n"
+            f"for (int __scan_at = 0; __scan_at < {items}; ++__scan_at) if ({valid}) _dst[{lane}] = __items[__scan_at];\n"
             "__syncthreads();"
         )
         tasklet = nodes.Tasklet(

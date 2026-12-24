@@ -141,7 +141,7 @@ def mpi_average(op: str, buffer: str, count: str, comm: str, root: str | None = 
             MPI_Comm_size({comm}, &__avg_size);
             MPI_Comm_rank({comm}, &__avg_rank);
             if ({condition}) {{
-                for (long long __i = 0; __i < ({count}); ++__i) ({buffer})[__i] /= __avg_size;
+                for (long long __avg_at = 0; __avg_at < ({count}); ++__avg_at) ({buffer})[__avg_at] /= __avg_size;
             }}
         }}
         """

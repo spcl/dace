@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LU`` and ``LUSolve``: ``scipy.linalg.lu_factor`` and ``scipy.linalg.lu_solve``.
 
 ``LU`` factors an ``m x n`` matrix ``A`` with partial pivoting into one ``m x n`` array ``lu`` (``L`` below the
@@ -33,6 +34,7 @@ from dace.libraries.standard.helper import (
     GPU_RESIDENT_STORAGES,
     add_info_status,
     call_scratch_lifetime,
+    free_parameters,
     host_accessible_info_storage,
     scratch_storage,
 )
@@ -50,12 +52,13 @@ def matrix_strides(op: blas_helpers.Operand) -> list:
 def shift_pivots(state: SDFGState, source: str, target: str, count, by: int, storage: dtypes.StorageType) -> None:
     """``target[i] = source[i] + by`` for ``i < count``: between LAPACK's 1-based pivots and scipy's 0-based ones."""
     schedule = dtypes.ScheduleType.GPU_Device if storage in GPU_RESIDENT_STORAGES else dtypes.ScheduleType.Default
+    (i,) = free_parameters(["__i"], state.sdfg.arrays.values())
     state.add_mapped_tasklet(
         f"pivots_{target}",
-        {"__i": f"0:{count}"},
-        {"__p": Memlet(f"{source}[__i]")},
+        {i: f"0:{count}"},
+        {"__p": Memlet(f"{source}[{i}]")},
         f"__q = __p + ({by})",
-        {"__q": Memlet(f"{target}[__i]")},
+        {"__q": Memlet(f"{target}[{i}]")},
         schedule=schedule,
         external_edges=True,
     )
@@ -325,7 +328,7 @@ class ExpandLUBlock(ExpandLapackBlock):
             lapack_block.copy_code(ops, "_a", "_lu")
             + f"(void)dace::block_lapack::getrf({lapack_block.mat(ops, '_lu')}, {lapack_block.order(ops, '_a')}, "
             + f"{lapack_block.columns(ops, '_a')}, {piv}, {stride});\n"
-            + f"for (long __i = threadIdx.x; __i < {count}; __i += blockDim.x) {piv}[__i * {stride}] -= 1;\n"
+            + f"for (long __lu_at = threadIdx.x; __lu_at < {count}; __lu_at += blockDim.x) {piv}[__lu_at * {stride}] -= 1;\n"
             + "__syncthreads();\n"
         )
 
@@ -355,7 +358,7 @@ class ExpandLUSolveBlock(ExpandLapackBlock):
         return (
             lapack_block.scratch_code("int", pivots, size)
             + lapack_block.copy_code(ops, "_b", "_x")
-            + f"for (long __i = threadIdx.x; __i < {n}; __i += blockDim.x) {pivots}[__i] = {lapack_block.pointer('_piv', True)}[__i * {stride}] + 1;\n"
+            + f"for (long __lu_at = threadIdx.x; __lu_at < {n}; __lu_at += blockDim.x) {pivots}[__lu_at] = {lapack_block.pointer('_piv', True)}[__lu_at * {stride}] + 1;\n"
             + "__syncthreads();\n"
             + f"dace::block_lapack::getrs({lapack_block.mat(ops, '_lu', True)}, {n}, {pivots}, 1L, "
             + f"{lapack_block.mat(ops, '_x')}, {lapack_block.columns(ops, '_b')});\n"

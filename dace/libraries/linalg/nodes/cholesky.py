@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 import math
 
@@ -21,6 +22,7 @@ from dace.libraries.standard.helper import (
     GPU_RESIDENT_STORAGES,
     add_info_status,
     call_scratch_lifetime,
+    free_parameters,
     scratch_storage,
 )
 from dace.transformation.transformation import ExpandTransformation
@@ -118,15 +120,16 @@ def _make_sdfg(node, parent_state, parent_sdfg, implementation):
     # POTRF leaves the other triangle as it was: a map over that strict triangle writes its zeros. Over device
     # memory the map is a kernel: host code writing GPU_Global memory fails validation (cegterg's canon GPU run).
     n = out_shape[0]
+    i, j = free_parameters(["__i", "__j"], sdfg.arrays.values())
     zero = sdfg.add_state_after(state, f"{node.label}_zero_triangle")
     blas_helpers.add_nested_mapped_tasklet(
         zero,
         "_zero_",
-        dict(__i=f"0:{n}"),
-        dict(__j=f"__i + 1:{n}" if node.lower else "0:__i"),
+        {i: f"0:{n}"},
+        {j: f"{i} + 1:{n}" if node.lower else f"0:{i}"},
         {},
         "_out = 0",
-        {"_out": Memlet.simple("_b", "__i, __j")},
+        {"_out": Memlet.simple("_b", f"{i}, {j}")},
         schedule=dtypes.ScheduleType.GPU_Device if storage in GPU_RESIDENT_STORAGES else dtypes.ScheduleType.Default,
     )
 
@@ -239,14 +242,14 @@ class ExpandCholeskyBlock(ExpandLapackBlock):
     @classmethod
     def body(cls, node, ops, uid):
         n = lapack_block.order(ops, "_a")
-        other = "__i < __j" if node.lower else "__i > __j"
+        other = "__chol_i < __chol_j" if node.lower else "__chol_i > __chol_j"
         return (
             lapack_block.copy_code(ops, "_a", "_b")
             + f"const auto __f = {lapack_block.mat(ops, '_b')};\n"
             + f"dace::block_lapack::potrf(__f, {n}, {'true' if node.lower else 'false'});\n"
-            + f"for (long __e = threadIdx.x; __e < {n} * {n}; __e += blockDim.x) {{\n"
-            + f"    const long __i = __e / {n}, __j = __e % {n};\n"
-            + f"    if ({other}) __f(__i, __j) = 0;\n"
+            + f"for (long __chol_e = threadIdx.x; __chol_e < {n} * {n}; __chol_e += blockDim.x) {{\n"
+            + f"    const long __chol_i = __chol_e / {n}, __chol_j = __chol_e % {n};\n"
+            + f"    if ({other}) __f(__chol_i, __chol_j) = 0;\n"
             + "}\n__syncthreads();\n"
         )
 

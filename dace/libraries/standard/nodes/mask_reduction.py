@@ -19,7 +19,13 @@ from dace.libraries.standard.block_reduce import (
     linear_element,
 )
 from dace.libraries.standard.environments.cub import BlockCollectives
-from dace.libraries.standard.helper import connector_array, element_parameters, fortran_axis, map_ranges
+from dace.libraries.standard.helper import (
+    adopt_descriptors,
+    connector_array,
+    element_parameters,
+    fortran_axis,
+    map_ranges,
+)
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import utils as sdutil
 from dace.transformation.transformation import ExpandTransformation
@@ -98,7 +104,11 @@ class ExpandMaskShortCircuit(ExpandTransformation):
         nsdfg = dace.SDFG(f"{node.label}_sdfg")
         connector_array(nsdfg, "_mask", in_edge.data, parent_sdfg)
         connector_array(nsdfg, "_out", sdutil.out_edge_with_name(node, parent_state, "_out").data, parent_sdfg)
-        return short_circuit.to_sdfg(_mask=nsdfg.arrays["_mask"], _out=nsdfg.arrays["_out"], simplify=True)
+        operands = {name: nsdfg.arrays[name] for name in ("_mask", "_out")}
+        packed = {name: dace.data.Array(d.dtype, d.shape, storage=d.storage) for name, d in operands.items()}
+        result = short_circuit.to_sdfg(**packed, simplify=True)
+        adopt_descriptors(result, operands)
+        return result
 
 
 class ExpandMaskCUDABlock(ExpandTransformation):

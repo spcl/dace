@@ -24,6 +24,7 @@ from dace.libraries.standard.helper import (
     collapse_to_elements,
     element_map,
     exact_element_count,
+    free_parameters,
     transfer_runs_on_one_core,
 )
 from dace.sdfg.propagation import propagate_memlets_state
@@ -447,7 +448,7 @@ def _make_mapped_tasklet_expansion(
         # Product of the collapsed shape, not ``num_elements_exact`` -- the latter is a BOUNDING BOX
         # (``subsets.py``), which overcounts a strided or tiled subset.
         total = functools.reduce(operator.mul, in_shape, 1)
-        b_i_name = "__b_i"
+        (b_i_name,) = free_parameters(["__b_i"], (inp, out, ctx.in_subset, ctx.out_subset))
         b_i = symbolic.symbol(b_i_name)
         map_rng = {b_i_name: (0, total - 1, 1)}
 
@@ -462,10 +463,11 @@ def _make_mapped_tasklet_expansion(
     if lanes:
         innermost = list(map_rng)[-1]
         begin, end, _ = map_rng[innermost]
-        map_rng[innermost] = (begin + symbolic.symbol("__lane"), end, lanes)
+        (lane,) = free_parameters(["__lane"], (inp, out, ctx.in_subset, ctx.out_subset))
+        map_rng[innermost] = (begin + symbolic.symbol(lane), end, lanes)
         state = ctx.state
         lane_entry, lane_exit = state.add_map(
-            f"{node.label}_lanes", {"__lane": f"0:{lanes}"}, dtypes.ScheduleType.GPU_ThreadBlock
+            f"{node.label}_lanes", {lane: f"0:{lanes}"}, dtypes.ScheduleType.GPU_ThreadBlock
         )
         lane_entry.map.gpu_force_syncthreads = True
         entry, leave = state.add_map(f"{node.label}_elements", map_rng, dtypes.ScheduleType.Sequential)
@@ -755,7 +757,7 @@ def _build_shmem_collective_copy_code(
     # A region of rank above 3 is a loop nest over its outer axes, each iteration one rank-3 collective. Every thread
     # runs the same trip counts, so the collectives stay block-uniform; one barrier follows the whole nest.
     outer = len(shape) - 3
-    loop_vars = [f"__cpy_o{d}" for d in range(outer)]
+    loop_vars = free_parameters([f"__cpy_o{d}" for d in range(outer)], (inp, out, in_subset, out_subset))
     src_off = " + ".join([in_conn] + [f"{v} * ({sym2cpp(s)})" for v, s in zip(loop_vars, src_ord)])
     dst_off = " + ".join([out_conn] + [f"{v} * ({sym2cpp(s)})" for v, s in zip(loop_vars, dst_ord)])
     shape, src_ord, dst_ord = shape[outer:], src_ord[outer:], dst_ord[outer:]
