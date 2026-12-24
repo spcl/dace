@@ -708,16 +708,42 @@ def with_integers(expr: sympy.Expr, integers: frozenset[str]) -> sympy.Expr:
     )
 
 
+def linear_coeff(expr: sympy.Expr, free: sympy.Symbol) -> sympy.Expr | None:
+    """The coefficient of ``free`` if ``expr`` (expanded) is degree 1 in ``free``, else ``None``.
+
+    Walks the top-level sum in O(terms) instead of constructing a multivariate :class:`sympy.Poly`, falling back to
+    ``as_poly`` only when an unexpanded factor contains ``free`` inside a sum."""
+    if free not in expr.free_symbols:
+        return None
+    coeffs: list[sympy.Expr] = []
+    for term in sympy.Add.make_args(expr):
+        if free not in term.free_symbols:
+            continue
+        if term == free:
+            coeffs.append(sympy.S.One)
+        elif isinstance(term, sympy.Mul):
+            if free in term.args:
+                others = [arg for arg in term.args if arg is not free]
+                if any(free in arg.free_symbols for arg in others):
+                    return None
+                coeffs.append(sympy.Mul(*others) if others else sympy.S.One)
+            elif any(isinstance(arg, sympy.Add) and free in arg.free_symbols for arg in term.args):
+                poly = expr.as_poly(free)
+                return cast(sympy.Expr, poly.coeff_monomial(free)) if poly is not None and poly.degree() == 1 else None
+            else:
+                return None
+        else:
+            return None
+    if not coeffs:
+        return None
+    coeff = sympy.Add(*coeffs)
+    return None if coeff == 0 else coeff
+
+
 def linear_in(difference: sympy.Expr, free: sympy.Symbol) -> bool:
-    """Whether ``difference`` is of degree 1 in ``free``, with a numeric coefficient. A term of ``free`` alone settles
-    it, without the ``Poly`` of ``as_poly``, most of a solve."""
-    coefficient = cast(sympy.Expr, difference.coeff(free))
-    if not coefficient.is_number:
-        return False
-    if coefficient != 0 and difference.as_independent(free, as_Add=True)[1] == coefficient * free:
-        return True
-    poly = difference.as_poly(free)
-    return poly is not None and poly.degree() == 1
+    """Whether ``difference`` is of degree 1 in ``free``, with a numeric coefficient."""
+    coefficient = linear_coeff(difference, free)
+    return coefficient is not None and bool(coefficient.is_number)
 
 
 def linear_slacks(difference: sympy.Expr) -> list[sympy.Dummy]:
@@ -862,10 +888,11 @@ def eliminate(
         else:
             difference = reduced(relation, integers, substitution)
         original = with_integers(cast(sympy.Expr, sympy.sympify(relation.rhs - relation.lhs)), integers)
-        if kind is RelationKind.LT and difference.is_integer:
+        diff_is_int = is_provably_integer(difference)
+        if kind is RelationKind.LT and diff_is_int:
             difference -= 1
             original -= 1
-        if difference.is_negative or (kind is RelationKind.EQ and difference.is_nonzero):
+        if leaf_proves_sign(-difference, True) or (kind is RelationKind.EQ and difference.is_nonzero):
             raise InconsistentPremisesError("relations", [f"{relation.lhs} {relation.kind.name} {relation.rhs}"])
         # A relation over slacks only constrains earlier relations; solving it for a slack keeps it, and forgetting
         # that slack's own bound only proves less
@@ -880,7 +907,7 @@ def eliminate(
         slack = (
             sympy.Integer(0)
             if kind is RelationKind.EQ
-            else sympy.Dummy("slack", integer=difference.is_integer, nonnegative=True)
+            else sympy.Dummy("slack", integer=diff_is_int or None, nonnegative=True)
         )
         if isinstance(slack, sympy.Dummy):
             slacks[slack] = original
@@ -1047,51 +1074,230 @@ def lowered(
     return expr
 
 
-def proves_sign(expr: sympy.Expr, divisions: dict[sympy.Symbol, Division], strict: bool) -> bool:
+def is_provably_integer(expr: sympy.Expr) -> bool:
+    """Whether ``expr`` is provably an integer without invoking SymPy's expensive parity/fraction assumptions on
+    expanded sums with symbolic denominators (which always return ``None``)."""
+    if isinstance(expr, sympy.Integer):
+        return True
+    if isinstance(expr, sympy.Rational):
+        return False
+    if isinstance(expr, sympy.Symbol):
+        return expr.is_integer is True
+    if isinstance(expr, sympy.Pow):
+        if expr.exp.is_negative:
+            return False
+        if isinstance(expr.exp, sympy.Integer) and expr.exp > 0:
+            return is_provably_integer(expr.base)
+        return expr.is_integer is True
+    if isinstance(expr, sympy.Mul):
+        has_sym_denom = False
+        all_int = True
+        for arg in expr.args:
+            if isinstance(arg, sympy.Pow) and arg.exp.is_negative:
+                if arg.base.is_Integer is not True:
+                    has_sym_denom = True
+                all_int = False
+            elif not is_provably_integer(arg):
+                all_int = False
+        if all_int:
+            return True
+        if has_sym_denom:
+            return False
+        return expr.is_integer is True
+    if isinstance(expr, sympy.Add):
+        has_non_int = False
+        for term in expr.args:
+            if not is_provably_integer(term):
+                has_non_int = True
+                # An expanded sum with a symbolic-denominator term (e.g. ``_slack / (_slack + 1)``) never proves
+                # integral in SymPy without ``together``/``cancel``.
+                if any(
+                    isinstance(f, sympy.Pow) and f.exp.is_negative and f.base.is_Integer is not True
+                    for f in sympy.Mul.make_args(term)
+                ):
+                    return False
+        if not has_non_int:
+            return True
+        return expr.is_integer is True
+    return expr.is_integer is True
+
+
+def term_sign(expr: sympy.Expr) -> int | None:
+    """Fast sound sign classification of ``expr`` over nonnegative slacks and real symbols:
+    ``2`` (provably > 0), ``1`` (provably >= 0), ``0`` (zero), ``-1`` (provably <= 0), ``-2`` (provably < 0),
+    or ``None`` (unknown). Avoids SymPy's ``Add._eval_is_extended_positive``/``_monotonic_sign`` fallback on
+    multi-variable mixed-sign sums."""
+    if expr.is_Number:
+        if expr.is_zero:
+            return 0
+        return 2 if expr.is_positive else -2
+    if isinstance(expr, sympy.Symbol):
+        if expr.is_positive is True:
+            return 2
+        if expr.is_nonnegative is True:
+            return 1
+        if expr.is_negative is True:
+            return -2
+        if expr.is_nonpositive is True:
+            return -1
+        return None
+    if isinstance(expr, sympy.Pow):
+        base_s = term_sign(expr.base)
+        if isinstance(expr.exp, sympy.Integer):
+            if expr.exp.is_even:
+                if base_s in (2, -2):
+                    return 2
+                if expr.exp > 0 and expr.base.is_real is True:
+                    return 1
+            elif base_s is not None:
+                return base_s
+        if base_s == 2 and expr.exp.is_real is True:
+            return 2
+        return None
+    if isinstance(expr, sympy.Mul):
+        sign = 2
+        for arg in expr.args:
+            arg_s = term_sign(arg)
+            if arg_s is None:
+                return None
+            if arg_s == 0:
+                return 0
+            if arg_s < 0:
+                sign = -sign
+                arg_s = -arg_s
+            if arg_s == 1:
+                sign = 1 if sign > 0 else -1
+        return sign
+    if isinstance(expr, sympy.Add):
+        saw_pos = False
+        saw_neg = False
+        saw_nonneg = False
+        saw_nonpos = False
+        for term in expr.args:
+            s = term_sign(term)
+            if s is None:
+                return None
+            if s == 2:
+                saw_pos = True
+            elif s == 1:
+                saw_nonneg = True
+            elif s == -2:
+                saw_neg = True
+            elif s == -1:
+                saw_nonpos = True
+        if not saw_neg and not saw_nonpos:
+            return 2 if saw_pos else 1 if saw_nonneg else 0
+        if not saw_pos and not saw_nonneg:
+            return -2 if saw_neg else -1 if saw_nonpos else 0
+        return None
+    if isinstance(expr, symbolic.IntegerDivision):
+        if term_sign(expr.args[0]) in (0, 1, 2) and term_sign(expr.args[1]) == 2:
+            return 1
+        return None
+    if isinstance(expr, symbolic.ipow):
+        if expr.is_positive is True:
+            return 2
+        if expr.is_nonnegative is True:
+            return 1
+        return None
+    return None
+
+
+def leaf_proves_sign(expr: sympy.Expr, strict: bool) -> bool:
+    """Whether a placeholder-free expanded ``expr`` is provably nonnegative (or positive if ``strict``)."""
+    sign = term_sign(expr)
+    if sign is not None:
+        return sign == 2 if strict else sign >= 0
+    if isinstance(expr, sympy.Add) and len(expr.free_symbols) >= 2:
+        # SymPy's ``Add._eval_is_extended_{positive,nonnegative}`` only proves a multi-variable sum with a
+        # nonzero constant ``c + a`` when ``a`` itself is nonnegative; if any non-constant term is not >= 0,
+        # SymPy only burns time in ``_monotonic_sign``/``_eval_is_odd``/``random.shuffle`` to return ``None``.
+        const, rest = expr.as_coeff_Add()
+        if const.is_zero or term_sign(rest) not in (0, 1, 2):
+            return False
+    return (expr.is_positive if strict else expr.is_nonnegative) is True
+
+
+def proves_sign(
+    expr: sympy.Expr,
+    divisions: dict[sympy.Symbol, Division],
+    strict: bool,
+    memo: dict[tuple[sympy.Expr, bool], bool] | None = None,
+) -> bool:
     """
     Whether ``expr`` is provably nonnegative (positive if ``strict``). A placeholder it is linear in is replaced by
     each bound of its division in turn, the lower ones if its coefficient is nonnegative and the upper ones if it is
     nonpositive, outermost first; for an integer ``expr``, a bound above -1 suffices.
     """
-    expr = sympy.expand(expr)
-    if strict and expr.is_integer:
-        expr, strict = expr - 1, False
-    placeholder = next((known for known in reversed(divisions) if known in expr.free_symbols), None)
+    if memo is None:
+        memo = {}
+    key = (expr, strict)
+    cached = memo.get(key)
+    if cached is not None:
+        return cached
+    if expr.is_number:
+        result = (expr.is_positive if strict else expr.is_nonnegative) is True
+        memo[key] = result
+        return result
+    expanded = sympy.expand(expr)
+    if strict and is_provably_integer(expanded):
+        expanded, strict = expanded - 1, False
+    expanded_key = (expanded, strict)
+    cached = memo.get(expanded_key)
+    if cached is not None:
+        memo[key] = cached
+        return cached
+    expr_symbols = expanded.free_symbols
+    placeholder = next((known for known in reversed(divisions) if known in expr_symbols), None)
     if placeholder is None:
-        return (expr.is_positive if strict else expr.is_nonnegative) is True
+        result = leaf_proves_sign(expanded, strict)
+        memo[key] = memo[expanded_key] = result
+        return result
     division = divisions[placeholder]
-    poly = expr.as_poly(placeholder)
-    if poly is None or poly.degree() != 1:
+    coefficient = linear_coeff(expanded, placeholder)
+    if coefficient is None:
+        memo[key] = memo[expanded_key] = False
         return False
-    positive = proves_sign(division.denominator, divisions, True)
-    known = division.kind.exact or (
-        positive and (division.kind is DivisionKind.FLOOR or proves_sign(division.numerator, divisions, False))
-    )
-    coefficient = cast(sympy.Expr, poly.coeff_monomial(placeholder))
-    if proves_sign(coefficient, divisions, False):
+    positive = proves_sign(division.denominator, divisions, True, memo)
+    nonneg_num: bool | None = None
+    if division.kind.exact:
+        known = True
+    elif not positive:
+        known = False
+    elif division.kind is DivisionKind.FLOOR:
+        known = True
+    else:
+        nonneg_num = proves_sign(division.numerator, divisions, False, memo)
+        known = nonneg_num
+    if proves_sign(coefficient, divisions, False, memo):
         if known:
             bounds = division.bounds(lower=True)
             # A floored quotient of a nonnegative numerator by a positive denominator is nonnegative
-            if division.kind in (DivisionKind.FLOOR, DivisionKind.TRUNC) and proves_sign(
-                division.numerator, divisions, False
-            ):
-                bounds = (*bounds, sympy.Integer(0))
+            if division.kind in (DivisionKind.FLOOR, DivisionKind.TRUNC):
+                if nonneg_num is None:
+                    nonneg_num = proves_sign(division.numerator, divisions, False, memo)
+                if nonneg_num:
+                    bounds = (*bounds, sympy.Integer(0))
         elif positive and division.kind is DivisionKind.CEIL:
             # ``x / y`` is a lower bound of ``int_ceil(x, y)`` for any ``x``
             bounds = (division.numerator / division.denominator,)
         else:
+            memo[key] = memo[expanded_key] = False
             return False
-    elif known and proves_sign(-coefficient, divisions, False):
+    elif known and proves_sign(-coefficient, divisions, False, memo):
         bounds = division.bounds(lower=False)
     else:
+        memo[key] = memo[expanded_key] = False
         return False
-    integer = not strict and expr.is_integer
-    return any(
-        proves_sign(expr.xreplace({placeholder: bound}) + 1, divisions, True)
+    integer = not strict and is_provably_integer(expanded)
+    result = any(
+        proves_sign(expanded.xreplace({placeholder: bound}) + 1, divisions, True, memo)
         if integer
-        else proves_sign(expr.xreplace({placeholder: bound}), divisions, strict)
+        else proves_sign(expanded.xreplace({placeholder: bound}), divisions, strict, memo)
         for bound in bounds
     )
+    memo[key] = memo[expanded_key] = result
+    return result
 
 
 def by_cases(expr: sympy.Expr, kind: RelationKind, extremum: sympy.Expr, facts: Facts) -> Truth:
@@ -1289,25 +1495,57 @@ def prove(query: Relation, facts: Facts) -> Truth:
             if generalized is not expr:
                 answer = prove(Relation(query.kind, sympy.Integer(0), generalized), facts)
         return answer
+    return prove_extremum_free(query.kind, expr, facts.relations, facts.integers)
+
+
+@functools.lru_cache(maxsize=1 << 13)
+def prove_extremum_free(
+    kind: RelationKind, expr: sympy.Expr, relations: tuple[Relation, ...], integers: frozenset[str]
+) -> Truth:
+    """Prove an extremum-free ``0 <kind> expr`` from ``relations`` and ``integers`` alone (pure and cached)."""
+    substitution, unused_slacks, residuals, nonzero = solve(relations, integers)
     divisions: dict[sympy.Symbol, Division] = {}
-    difference = lowered(expr, facts.integers, facts.substitution, divisions)
-    difference = with_integers(difference, facts.integers | {placeholder.name for placeholder in divisions})
+    difference = lowered(expr, integers, substitution, divisions)
+    difference = with_integers(difference, integers | {placeholder.name for placeholder in divisions})
     # The substitution may bring in divisions of its own
-    difference = lowered(sympy.expand(difference.xreplace(facts.substitution)), facts.integers, {}, divisions)
-    if query.kind in (RelationKind.EQ, RelationKind.NE):
+    difference = lowered(sympy.expand(difference.xreplace(substitution)), integers, {}, divisions)
+    if kind in (RelationKind.EQ, RelationKind.NE):
         equal = difference.is_zero
-        if equal is None and (difference in facts.nonzero or -difference in facts.nonzero):
+        if equal is None and (difference in nonzero or -difference in nonzero):
             equal = False
         if equal is None:
-            equal = ordered_equality(query.lhs, query.rhs, facts)
-        answer = None if equal is None else equal is (query.kind is RelationKind.EQ)
+            if (
+                prove_extremum_free(RelationKind.LT, expr, relations, integers) is Truth.TRUE
+                or prove_extremum_free(RelationKind.LT, -expr, relations, integers) is Truth.TRUE
+            ):
+                equal = False
+            elif (
+                prove_extremum_free(RelationKind.LE, expr, relations, integers) is Truth.TRUE
+                and prove_extremum_free(RelationKind.LE, -expr, relations, integers) is Truth.TRUE
+            ):
+                equal = True
+        answer = None if equal is None else equal is (kind is RelationKind.EQ)
     else:
-        strict = query.kind is RelationKind.LT
+        strict = kind is RelationKind.LT
+        active_symbols = set(difference.free_symbols)
+        for div in divisions.values():
+            active_symbols.update(div.numerator.free_symbols)
+            active_symbols.update(div.denominator.free_symbols)
+        relevant_residuals = tuple(
+            res
+            for res in residuals
+            if not res.free_symbols.isdisjoint(active_symbols) and term_sign(res) not in (0, 1, 2)
+        )
+        memo: dict[tuple[sympy.Expr, bool], bool] = {}
         # A difference that is at least a nonnegative multiple of a residual (or nothing) has the residual's sign
-        if any(proves_sign(difference - bound, divisions, strict) for bound in residual_bounds(difference, facts)):
+        if any(
+            proves_sign(difference - bound, divisions, strict, memo)
+            for bound in residual_bounds(difference, relevant_residuals, active_symbols)
+        ):
             return Truth.TRUE
         if any(
-            proves_sign(-difference - bound, divisions, not strict) for bound in residual_bounds(-difference, facts)
+            proves_sign(-difference - bound, divisions, not strict, memo)
+            for bound in residual_bounds(-difference, relevant_residuals, active_symbols)
         ):
             return Truth.FALSE
         return Truth.UNKNOWN
@@ -1316,28 +1554,24 @@ def prove(query: Relation, facts: Facts) -> Truth:
     return Truth.TRUE if answer else Truth.FALSE
 
 
-def ordered_equality(lhs: sympy.Expr, rhs: sympy.Expr, facts: Facts) -> bool | None:
-    """Whether ``lhs == rhs`` follows from order facts: False if one side is less than the other, True if each is at
-    most the other, None otherwise."""
-    if (
-        prove(Relation(RelationKind.LT, lhs, rhs), facts) is Truth.TRUE
-        or prove(Relation(RelationKind.LT, rhs, lhs), facts) is Truth.TRUE
-    ):
-        return False
-    if (
-        prove(Relation(RelationKind.LE, lhs, rhs), facts) is Truth.TRUE
-        and prove(Relation(RelationKind.LE, rhs, lhs), facts) is Truth.TRUE
-    ):
-        return True
-    return None
-
-
-def residual_bounds(difference: sympy.Expr, facts: Facts) -> list[sympy.Expr]:
+def residual_bounds(
+    difference: sympy.Expr, residuals: Iterable[sympy.Expr], active_symbols: AbstractSet[sympy.Symbol] | None = None
+) -> list[sympy.Expr]:
     """Zero, and each residual (``>= 0``) scaled by 1 and by every positive factor that cancels one of its terms in
     ``difference``: the slack ``N - 1 - i`` of ``i <= N - 1`` bounds ``2 * N - 2`` only twice over, and ``2 * a[k] - 1``
     bounds ``a[k]`` half over (``0 <= a[k]`` once ``x = a[k]`` and ``0 <= 2 * x - 1``)."""
     bounds: list[sympy.Expr] = [sympy.Integer(0)]
-    for residual in facts.residuals:
+    for residual in residuals:
+        # Subtracting a residual that carries a positive term over symbols absent from ``difference`` and its divisions
+        # leaves an uncancelled negative term in those symbols, so ``proves_sign`` cannot prove it nonnegative.
+        if active_symbols is not None:
+            unmatched_pos = False
+            for term in sympy.Add.make_args(residual):
+                if term_sign(term) in (1, 2) and not (term.free_symbols <= active_symbols):
+                    unmatched_pos = True
+                    break
+            if unmatched_pos:
+                continue
         terms = [term.as_coeff_Mul() for term in sympy.Add.make_args(residual)]
         factors = {difference.coeff(rest) / scale for scale, rest in terms if not rest.is_number and scale != 0}
         bounds += [factor * residual for factor in [sympy.Integer(1), *factors] if factor.is_positive]
