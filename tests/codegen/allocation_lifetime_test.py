@@ -2,6 +2,7 @@
 """Tests different allocation lifetimes."""
 
 import json
+import os
 import re
 import warnings
 
@@ -15,12 +16,14 @@ from dace.dtypes import AllocationLifetime
 from dace.properties import CodeBlock
 from dace.sdfg import infer_types
 from dace.sdfg.state import (
+    BreakBlock,
     ConditionalBlock,
     ContinueBlock,
     ControlFlowRegion,
     FunctionCallRegion,
     LoopRegion,
     NamedRegion,
+    ReturnBlock,
 )
 
 
@@ -1159,8 +1162,147 @@ def test_region_kinds(kind):
         assert result[0] == 2
 
 
+JUMPS = {"break": BreakBlock, "continue": ContinueBlock, "return": ReturnBlock}
+JUMP_ARRAY_SIZE = 1 << 17  # Elements, i.e., one megabyte
+
+
+def _sdfg_with_jump(name: str, kind: str, size: str, lifetime: AllocationLifetime) -> dace.SDFG:
+    """
+    A loop that adds ``3 * (i + 1)`` to ``A[0]``, or jumps after adding the first third if ``i >= stop``. Of its
+    arrays, ``before`` is only used before the jump, ``around`` before and after it, and ``after`` only after it. The
+    last state adds 100.
+    """
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_symbol("i", dace.int64)
+    sdfg.add_symbol("stop", dace.int64)
+    loop = LoopRegion("loop", "i < 4", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+
+    def add_state(writes: str = "", reads: str = "") -> dace.SDFGState:
+        state = loop.add_state(f"write_{writes}_read_{reads}", is_start_block=loop.number_of_nodes() == 0)
+        if reads:
+            add = state.add_tasklet("add", {"value", "total"}, {"out"}, "out = total + value")
+            state.add_edge(state.add_access(reads), None, add, "value", dace.Memlet(f"{reads}[{size} - 1]"))
+            state.add_edge(state.add_access("A"), None, add, "total", dace.Memlet("A[0]"))
+            state.add_edge(add, "out", state.add_access("A"), None, dace.Memlet("A[0]"))
+        if writes:  # All elements, as memory that is not used does not count towards the memory of the process
+            state.add_mapped_tasklet(
+                "fill", {"j": f"0:{size}"}, {}, "out = i + 1", {"out": dace.Memlet(f"{writes}[j]")}, external_edges=True
+            )
+        return state
+
+    for array in ("before", "around", "after"):
+        sdfg.add_transient(array, [dace.symbolic.pystr_to_symbolic(size)], dace.float64, lifetime=lifetime)
+    conditional = ConditionalBlock("conditional")
+    branch = ControlFlowRegion("branch", sdfg=sdfg)
+    conditional.add_branch(CodeBlock("i >= stop"), branch)
+    branch.add_node(JUMPS[kind]("jump"), is_start_block=True)
+    blocks = [add_state(writes="before"), add_state(reads="before", writes="around")]
+    loop.add_node(conditional)
+    blocks += [conditional, add_state(reads="around", writes="after"), add_state(reads="after")]
+    for source, destination in zip(blocks[:-1], blocks[1:]):
+        loop.add_edge(source, destination, dace.InterstateEdge())
+
+    last = sdfg.add_state_after(loop, "last")
+    add = last.add_tasklet("add", {"total"}, {"out"}, "out = total + 100")
+    last.add_edge(last.add_access("A"), None, add, "total", dace.Memlet("A[0]"))
+    last.add_edge(add, "out", last.add_access("A"), None, dace.Memlet("A[0]"))
+    return sdfg
+
+
+def _python_with_jump(kind: str, stop: int) -> float:
+    """The result of the program that :func:`_sdfg_with_jump` creates."""
+    total = 0
+    for i in range(4):
+        total += i + 1
+        if i >= stop:
+            if kind == "return":
+                return total
+            if kind == "break":
+                break
+            continue
+        total += 2 * (i + 1)
+    return total + 100
+
+
+def _memory_of_process() -> int:
+    """The number of bytes of physical memory that this process uses."""
+    with open("/proc/self/statm") as statistics:
+        return int(statistics.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+
+
+def _check_jumps(sdfg: dace.SDFG, kind: str, offset: int = 0) -> None:
+    """Checks the results of an SDFG with a jump, and that it frees its arrays."""
+    program = sdfg.compile()
+    for stop in (0, 1, 4):
+        for run in range(12):
+            if run == 2:
+                memory = _memory_of_process()
+            result = np.zeros(1)
+            program(A=result, stop=stop)
+            assert result[0] == _python_with_jump(kind, stop) + offset
+        leaked_arrays = (_memory_of_process() - memory) / (JUMP_ARRAY_SIZE * 8)
+        assert leaked_arrays < 5, f"Leaks memory if stop is {stop}"  # At least one in each of ten runs
+
+
+@pytest.mark.parametrize("kind", ("break", "continue", "return"))
+@pytest.mark.parametrize(
+    "size, lifetime",
+    (
+        (f"{JUMP_ARRAY_SIZE}", AllocationLifetime.Automatic),
+        (f"(i + {JUMP_ARRAY_SIZE})", AllocationLifetime.Automatic),
+        (f"{JUMP_ARRAY_SIZE}", AllocationLifetime.Region(levels_up=0)),
+    ),
+    ids=("before_loop", "size_changes_in_loop", "in_region"),
+)
+def test_jump_frees_arrays(kind, size, lifetime):
+    """A jump out of a region frees the arrays that are allocated at that point, and no others."""
+    name = f"jump_{kind}_{'changes' if 'i' in size else 'fixed'}_{'automatic' if lifetime.is_automatic else 'region'}"
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*cannot have the lifetime.*")
+        _check_jumps(_sdfg_with_jump(name, kind, size, lifetime), kind)
+
+
+@pytest.mark.parametrize("inline", (False, True))
+def test_return_in_nested_sdfg(inline):
+    """A return only leaves the nested SDFG, also if its code is inlined, and frees the arrays of both SDFGs."""
+    nested = _sdfg_with_jump("nested", "return", f"(i + {JUMP_ARRAY_SIZE})", AllocationLifetime.Automatic)
+    nested.replace("A", "B")
+    sdfg = dace.SDFG(f"return_in_nested_sdfg_{inline}")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_transient("tmp", [JUMP_ARRAY_SIZE], dace.float64)
+    sdfg.add_symbol("stop", dace.int64)
+    state = sdfg.add_state()
+    node = state.add_nested_sdfg(nested, {"B"}, {"B"}, symbol_mapping={"stop": "stop"})
+    access = state.add_access("A")
+    state.add_edge(state.add_access("A"), None, node, "B", dace.Memlet("A[0]"))
+    state.add_edge(node, "B", access, None, dace.Memlet("A[0]"))
+    fill, fill_exit = state.add_map("fill", {"j": f"0:{JUMP_ARRAY_SIZE}"})
+    add = state.add_tasklet("add", {"total"}, {"out"}, "out = total + 1000")
+    state.add_memlet_path(access, fill, add, dst_conn="total", memlet=dace.Memlet("A[0]"))
+    tmp = state.add_access("tmp")
+    state.add_memlet_path(add, fill_exit, tmp, src_conn="out", memlet=dace.Memlet("tmp[j]"))
+    state.add_nedge(tmp, state.add_access("A"), dace.Memlet("tmp[3] -> [0]"))
+    with dace.config.set_temporary("compiler", "inline_sdfgs", value=inline):
+        _check_jumps(sdfg, "return", offset=1000)
+
+
+def test_return_saves_instrumentation_report():
+    """A return leads to the end of the SDFG, where, e.g., the instrumentation report is saved."""
+    sdfg = _sdfg_with_jump("return_with_report", "return", "4", AllocationLifetime.Automatic)
+    sdfg.instrument = dace.InstrumentationType.Timer
+    for state in sdfg.states():
+        state.instrument = dace.InstrumentationType.Timer
+    sdfg.clear_instrumentation_reports()
+    result = np.zeros(1)
+    sdfg(A=result, stop=1)
+    assert result[0] == _python_with_jump("return", 1)
+    assert sdfg.get_latest_report() is not None
+
+
 def test_region_with_continue():
-    """If a branch may end the iteration, an allocation before the branch would not be freed."""
+    """An array can be allocated before a branch that may end the iteration, as the branch frees the array."""
     sdfg = dace.SDFG("region_with_continue")
     sdfg.add_array("A", [1], dace.float64)
     sdfg.add_symbol("i", dace.int64)
@@ -1176,8 +1318,14 @@ def test_region_with_continue():
     skip = ContinueBlock("skip")
     branch.add_node(skip)
     branch.add_edge(body, skip, dace.InterstateEdge())
-    with pytest.warns(UserWarning, match="break or continue would skip its deallocation"):
-        assert _loops_around_allocation(sdfg) == 0
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*cannot have the lifetime.*")
+        assert _loops_around_allocation(sdfg) == 1
+    code = sdfg.generate_code()[0].clean_code
+    assert re.search(r"(delete\[\] tmp|aligned_delete_array\(tmp, \d+\));\s*continue;", re.sub(r"////.*", "", code))
+    result = np.zeros(1)
+    sdfg(A=result)
+    assert result[0] == 2
 
 
 @pytest.mark.parametrize("consume", (False, True))
@@ -1395,6 +1543,13 @@ if __name__ == "__main__":
     for region_kind in ("branch", "named region", "function call"):
         test_region_kinds(region_kind)
     test_region_with_continue()
+    for jump_kind in ("break", "continue", "return"):
+        test_jump_frees_arrays(jump_kind, f"{JUMP_ARRAY_SIZE}", AllocationLifetime.Automatic)
+        test_jump_frees_arrays(jump_kind, f"(i + {JUMP_ARRAY_SIZE})", AllocationLifetime.Automatic)
+        test_jump_frees_arrays(jump_kind, f"{JUMP_ARRAY_SIZE}", AllocationLifetime.Region(levels_up=0))
+    test_return_in_nested_sdfg(False)
+    test_return_in_nested_sdfg(True)
+    test_return_saves_instrumentation_report()
     test_scope_levels(False)
     test_scope_levels(True)
     test_scope_lifetime_in_several_states()
