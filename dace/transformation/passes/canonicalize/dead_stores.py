@@ -132,7 +132,13 @@ def certain_boxes(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> list[Ra
 
 
 def nested_store_covers(state: SDFGState, leaf: MultiConnectorEdge[Memlet]) -> bool:
-    """Whether every run of the nested SDFG at the source of ``leaf`` stores all of the subset of ``leaf``."""
+    """Whether every run of the nested SDFG at the source of ``leaf``, one without loops and branches, stores all of the
+    subset of ``leaf``."""
+    child = leaf.src.sdfg
+    if child is None or any(
+        isinstance(block, (LoopRegion, ConditionalBlock)) for block in child.all_control_flow_regions(recursive=True)
+    ):
+        return False
     return subsets_cover(certain_boxes(state, leaf), leaf.data.get_dst_subset(leaf, state), state.sdfg.facts())
 
 

@@ -2021,6 +2021,8 @@ def stored_in_edge(
         source, subset = leaf.src, leaf.data.get_dst_subset(leaf, state)
         if subset is None or leaf.data.wcr is not None:
             continue
+        if isinstance(edge.dst, nodes.AccessNode) and passes_through(state, leaf, edge.dst.data):
+            continue
         # A store through an index array names all of the container and stores one element
         if isinstance(source, nodes.Tasklet) and not stores_whole_subset(leaf):
             continue
@@ -2034,7 +2036,9 @@ def stored_in_edge(
         if isinstance(source, nodes.NestedSDFG):
             # Its connector names the whole container, whatever the body stores
             found = stored_by_nested(state, source, leaf.src_conn, facts, holds)
-        entry, scope = state.entry_node(source), state.entry_node(edge.dst)
+        # A copy out of a scope entry stores inside that scope
+        entry = source if isinstance(source, nodes.EntryNode) else state.entry_node(source)
+        scope = state.entry_node(edge.dst)
         while entry is not scope:
             if not isinstance(entry, nodes.MapEntry):
                 found = []

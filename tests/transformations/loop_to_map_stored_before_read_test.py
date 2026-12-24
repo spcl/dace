@@ -457,6 +457,21 @@ def test_a_library_node_that_adds_to_its_output_stores_nothing_new(beta, boxes):
     assert certain_boxes(state, edge) == boxes
 
 
+@pytest.mark.parametrize("copied, boxes", [("a", ["i"]), ("t", [])])
+def test_a_copy_out_of_a_map_entry_stores_and_the_container_handed_in_does_not(copied, boxes):
+    """``t[i] = a[i]`` through the map entry stores, an edge that brings ``t`` itself into the scope does not."""
+    sdfg = dace.SDFG(f"copy_of_{copied}_in_a_map")
+    for name in "at":
+        sdfg.add_array(name, [8], dace.float64)
+    state = sdfg.add_state()
+    entry, leave = state.add_map("rows", {"i": "0:8"})
+    inside = state.add_access("t")
+    memlet = dace.Memlet(data=copied, subset="i", other_subset="i")
+    state.add_memlet_path(state.add_read(copied), entry, inside, memlet=memlet)
+    state.add_memlet_path(inside, leave, state.add_write("t"), memlet=dace.Memlet("t[i]"))
+    assert certain_boxes(state, state.in_edges(inside)[0]) == boxes
+
+
 @pytest.mark.parametrize("stored, boxes", [(8, ["0:8"]), (5, [])])
 def test_a_view_stores_its_array_only_if_all_of_the_view_was_stored(stored, boxes):
     sdfg = dace.SDFG(f"view_{stored}")
