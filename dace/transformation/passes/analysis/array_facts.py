@@ -1964,6 +1964,7 @@ def tasklet_point_store(state: SDFGState, edge: Any) -> subsets.Range | None:
 def write_bounds(
     loop: LoopRegion,
     state: SDFGState,
+    edge: Any,
     bindings: dict[str, Any],
     assigned: Counter,
     subset: subsets.Subset,
@@ -2179,7 +2180,7 @@ def read_bounds(
                 ]:
                     if accumulating and update:
                         continue
-                    read = None if subset is None else write_bounds(loop, st, names, counts, subset, inner)
+                    read = None if subset is None else write_bounds(loop, st, e, names, counts, subset, inner)
                     if read is None:
                         return None
                     found.append(read)
@@ -2244,7 +2245,7 @@ def conflict_free_under_facts(
         names, counts = bindings_at(loop, state, bindings, assigned, copies)
         for subset, inner, wcr, update in stored_accesses(state, edge):
             wcr = wcr or ("update" if accumulating and update else None)
-            store = None if subset is None else write_bounds(loop, state, names, counts, subset, inner)
+            store = None if subset is None else write_bounds(loop, state, edge, names, counts, subset, inner)
             if store is None or len(store[0]) != len(sdfg.arrays[name].shape):
                 return None
             stores.append(store)
@@ -2365,7 +2366,7 @@ def segment_hypotheses(sdfg: SDFG, loop: LoopRegion, name: str) -> list[Fact]:
     for state, edge in write_edges(loop, name):
         known, counts = bindings_at(loop, state, bindings, assigned, copies)
         for subset, inner, *unused in stored_accesses(state, edge):
-            store = None if subset is None else write_bounds(loop, state, known, counts, subset, inner)
+            store = None if subset is None else write_bounds(loop, state, edge, known, counts, subset, inner)
             for lo, hi in store[0] if store is not None else ():
                 for load in sorted(lo.atoms(symbolic.Subscript), key=str):
                     table = str(load.args[0])
