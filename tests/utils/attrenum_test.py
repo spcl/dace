@@ -7,6 +7,8 @@ import pickle
 from dataclasses import dataclass
 from enum import Enum, auto
 
+import pytest
+
 from dace import serialize
 from dace.attr_enum import ExtensibleAttributeEnum
 
@@ -197,6 +199,29 @@ def test_serialization_nestedclass():
     assert plane_restored == plane
 
 
+def test_alias():
+    """An alias is another name of the same object, and not a member of its own."""
+
+    class Fruit(ExtensibleAttributeEnum):
+        APPLE = auto()
+
+        @dataclass(frozen=True)
+        class BERRY:
+            color: str
+
+    members = list(Fruit)
+    assert Fruit.register_alias("BLUEBERRY", Fruit.BERRY(color="blue")) is Fruit.BERRY(color="blue")
+    Fruit.register_alias("POMME", Fruit.APPLE)
+    assert Fruit.BLUEBERRY is Fruit["BLUEBERRY"] is Fruit.BERRY(color="blue")
+    assert Fruit.BLUEBERRY.name == "BERRY"
+    assert Fruit.POMME is Fruit["POMME"] is Fruit.APPLE
+    assert list(Fruit) == members
+    with pytest.raises(ValueError):
+        Fruit.register_alias("POMME", Fruit.APPLE)
+    with pytest.raises(TypeError):
+        Fruit.register_alias("CAR", Vehicle.UNKNOWN)
+
+
 def test_pickling():
     """Templates, their instances and plain members pickle back to the same object; a nested dataclass alone does
     not, since the enum member took its name."""
@@ -220,4 +245,5 @@ if __name__ == "__main__":
     test_attrenum_add_member()
     test_serialization()
     test_serialization_nestedclass()
+    test_alias()
     test_pickling()
