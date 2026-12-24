@@ -9,12 +9,10 @@ from dace.memlet import Memlet
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.memlet_access_policy import MemletAccessPolicy
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.memlet_access_policies.helpers import leaf_edges
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class LowerMemletAccessPolicies(ppl.Pass):
     """Lower every non-default memlet access policy to ordinary SDFG constructs by dispatching to the policy kind's
     :meth:`~dace.sdfg.memlet_access_policy.MemletAccessPolicy.lower`. Meant to run on the code-generation copy of the

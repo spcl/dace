@@ -17,7 +17,6 @@ from dace.transformation.subgraph.stencil_tiling import StencilTiling
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class CompositeFusion(transformation.SubgraphTransformation):
     """MultiExpansion + SubgraphFusion in one Transformation
     Additional StencilTiling is also possible as a canonicalizing

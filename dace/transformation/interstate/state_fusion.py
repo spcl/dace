@@ -44,7 +44,6 @@ def read_only_data_nodes(state: SDFGState) -> set[nodes.AccessNode]:
     }
 
 
-@transformation.explicit_cf_compatible
 class StateFusion(transformation.MultiStateTransformation):
     """Implements the state-fusion transformation.
 

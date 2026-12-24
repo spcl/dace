@@ -29,7 +29,6 @@ from dace import memlet as mm
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.symbolic import AND, OR, Subscript, bitwise_and, bitwise_or
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
 
 # Ops in these tables are commutative by construction, so we skip calling
@@ -65,7 +64,6 @@ class _Reduction(NamedTuple):
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class LoopToReduce(ppl.Pass):
     """Lift scalar-accumulator loops to Reduction library nodes."""
 

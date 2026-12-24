@@ -11,7 +11,6 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg
 from dace.sdfg.state import ControlFlowBlock
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
 
 PROTECTED_NAMES = {"__pystate"}  #: A set of names that are not allowed to be erased
@@ -19,7 +18,6 @@ PROTECTED_NAMES = {"__pystate"}  #: A set of names that are not allowed to be er
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class DeadDataflowElimination(ppl.ControlFlowRegionPass):
     """
     Removes unused computations from SDFG states.

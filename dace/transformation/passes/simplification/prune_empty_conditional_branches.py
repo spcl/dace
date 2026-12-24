@@ -5,11 +5,9 @@ from dace.frontend.python import astutils
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class PruneEmptyConditionalBranches(ppl.ControlFlowRegionPass):
     """
     Prunes empty (or no-op) conditional branches from conditional blocks.

@@ -15,7 +15,6 @@ from dace.transformation import helpers, transformation
 from dace.transformation.passes.analysis import loop_analysis
 
 
-@transformation.explicit_cf_compatible
 class LoopOverwriteElimination(transformation.MultiStateTransformation):
     """
     Eliminates loops which write to the same location in each iteration by replacing the loop with the last iteration.

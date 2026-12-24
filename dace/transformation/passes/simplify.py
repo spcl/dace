@@ -1,12 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-import warnings
 from dataclasses import dataclass
 from typing import Any
 
 from dace import SDFG, config, properties
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.array_elimination import ArrayElimination
 from dace.transformation.passes.consolidate_edges import ConsolidateEdges
 from dace.transformation.passes.constant_propagation import ConstantPropagation
@@ -57,7 +55,6 @@ _recursive_passes = [
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SimplifyPass(ppl.FixedPointPipeline):
     """
     A pipeline that simplifies an SDFG by applying a series of simplification passes.
@@ -131,22 +128,6 @@ class SimplifyPass(ppl.FixedPointPipeline):
         """
         Apply a pass from the pipeline. This method is meant to be overridden by subclasses.
         """
-        if sdfg.root_sdfg.using_explicit_control_flow:
-            if not p.__explicit_cf_compatible__:
-                warnings.warn(
-                    p.__class__.__name__
-                    + " is not being applied due to incompatibility with "
-                    + "experimental control flow blocks. If the SDFG does not contain experimental blocks, "
-                    + "ensure the top level SDFG does not have `SDFG.using_explicit_control_flow` set to "
-                    + "True. If "
-                    + p.__class__.__name__
-                    + " is compatible with experimental blocks, "
-                    + "please annotate it with the class decorator "
-                    + "`@dace.transformation.explicit_cf_compatible`. see "
-                    + "`https://github.com/spcl/dace/wiki/Experimental-Control-Flow-Blocks` "
-                    + "for more information."
-                )
-                return None
 
         if type(p) in _recursive_passes:  # If pass needs to run recursively, do so and modify return value
             ret: dict[int, Any] = {}

@@ -6,7 +6,7 @@ import pytest
 
 import dace
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.state import BreakBlock, LoopRegion
+from dace.sdfg.state import BreakBlock, LoopRegion, ReturnBlock
 from dace.transformation.subgraph import GPUPersistentKernel
 
 N = dace.symbol("N")
@@ -381,7 +381,56 @@ def test_persistent_fusion_interstate():
     assert np.allclose(A, aref)
 
 
+def _kernel_before_loop(with_return: bool) -> tuple[dace.SDFG, list[dace.sdfg.state.ControlFlowBlock]]:
+    """A kernel state that writes a register transient, followed by a loop region that reads it."""
+    sdfg = dace.SDFG("persistent_kernel_before_loop")
+    sdfg.add_array("out", [10], dace.float64)
+    sdfg.add_transient("acc", [1], dace.float64, storage=dace.StorageType.Register)
+    init = sdfg.add_state("init", is_start_block=True)
+    kernel = sdfg.add_state("kernel")
+    tasklet = kernel.add_tasklet("set", {}, {"y"}, "y = 1")
+    kernel.add_edge(tasklet, "y", kernel.add_write("acc"), None, dace.Memlet("acc[0]"))
+    sdfg.add_edge(init, kernel, dace.InterstateEdge())
+    kernel_blocks = [kernel]
+    if with_return:
+        early_return = ReturnBlock("early_return")
+        sdfg.add_node(early_return)
+        sdfg.add_edge(kernel, early_return, dace.InterstateEdge("acc[0] > 1"))
+        kernel_blocks.append(early_return)
+
+    loop = LoopRegion("after_kernel", "k < 10", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop)
+    body = loop.add_state("body", is_start_block=True)
+    use = body.add_tasklet("use", {"x"}, {"y"}, "y = x")
+    body.add_edge(body.add_read("acc"), None, use, "x", dace.Memlet("acc[0]"))
+    body.add_edge(use, "y", body.add_write("out"), None, dace.Memlet("out[k]"))
+    sdfg.add_edge(kernel, loop, dace.InterstateEdge("acc[0] <= 1" if with_return else None))
+    return sdfg, kernel_blocks
+
+
+def test_persistent_fusion_keeps_data_used_in_regions_outside():
+    """Data the kernel shares with a state nested in a region outside it stays in the outer SDFG."""
+    sdfg, kernel_blocks = _kernel_before_loop(with_return=False)
+    subgraph = SubgraphView(sdfg, kernel_blocks)
+    assert GPUPersistentKernel.can_be_applied(sdfg, subgraph)
+
+    transform = GPUPersistentKernel()
+    transform.setup_match(subgraph)
+    transform.apply(sdfg)
+
+    assert "acc" in sdfg.arrays
+    sdfg.validate()
+
+
+def test_persistent_fusion_rejects_return():
+    """A return inside the kernel would only leave the nested kernel SDFG."""
+    sdfg, kernel_blocks = _kernel_before_loop(with_return=True)
+    assert not GPUPersistentKernel.can_be_applied(sdfg, SubgraphView(sdfg, kernel_blocks))
+
+
 # Actual execution
 if __name__ == "__main__":
     test_persistent_fusion()
     test_persistent_fusion_interstate()
+    test_persistent_fusion_keeps_data_used_in_regions_outside()
+    test_persistent_fusion_rejects_return()

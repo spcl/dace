@@ -6,11 +6,9 @@ from dace import SDFG, InterstateEdge
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
 
 
-@transformation.explicit_cf_compatible
 class ScalarFission(ppl.Pass):
     """
     Fission transient scalars or arrays of size 1 that are dominated by a write into separate data containers.

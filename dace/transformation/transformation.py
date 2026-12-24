@@ -23,7 +23,6 @@ import copy
 import inspect
 import pydoc
 import warnings
-from collections.abc import Callable
 from typing import Any, Generic, TypeVar
 
 from dace import serialize
@@ -41,7 +40,19 @@ PassT = TypeVar("PassT", bound=ppl.Pass)
 
 
 def explicit_cf_compatible(cls: PassT) -> PassT:
-    cls.__explicit_cf_compatible__ = True
+    """
+    Deprecated no-op class decorator. Control flow regions are always used since DaCe 2.0, so every pass and
+    transformation must support them, and this marker is no longer needed.
+
+    :param cls: The pass or transformation class.
+    :return: The class, unchanged.
+    """
+    warnings.warn(
+        "`dace.transformation.explicit_cf_compatible` is deprecated and has no effect: every pass and transformation "
+        "must support control flow regions. Remove the decorator from " + cls.__name__ + ".",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     return cls
 
 
@@ -521,7 +532,6 @@ class PatternTransformation(TransformationBase):
 
 
 @make_properties
-@explicit_cf_compatible
 class SingleStateTransformation(PatternTransformation, abc.ABC):
     """
     Base class for pattern-matching transformations that find matches within a single SDFG state.
@@ -1078,69 +1088,3 @@ class SubgraphTransformation(TransformationBase):
         context["transformation"] = ret
         serialize.set_properties_from_json(ret, json_obj, context=context, ignore_properties={"transformation", "type"})
         return ret
-
-
-def _make_function_blocksafe(cls: ppl.Pass, function_name: str, get_sdfg_arg: Callable[[Any], SDFG | None]):
-    if hasattr(cls, function_name):
-        vanilla_method = getattr(cls, function_name)
-
-        def blocksafe_wrapper(tgt, *args, **kwargs):
-            if isinstance(tgt, SDFG):
-                sdfg = tgt
-            elif kwargs and "sdfg" in kwargs:
-                sdfg = kwargs["sdfg"]
-            else:
-                sdfg = get_sdfg_arg(tgt, *args)
-            if sdfg and isinstance(sdfg, SDFG):
-                root_sdfg: SDFG = sdfg.cfg_list[0]
-                if not root_sdfg.using_explicit_control_flow:
-                    return vanilla_method(tgt, *args, **kwargs)
-                else:
-                    warnings.warn(
-                        "Skipping "
-                        + function_name
-                        + " from "
-                        + cls.__name__
-                        + " due to incompatibility with experimental control flow blocks"
-                    )
-
-        setattr(cls, function_name, blocksafe_wrapper)
-
-
-def _subgraph_transformation_extract_sdfg_arg(*args) -> SDFG:
-    subgraph = args[1]
-    if isinstance(subgraph, SDFG):
-        return subgraph
-    elif isinstance(subgraph, SDFGState):
-        return subgraph.sdfg
-    elif isinstance(subgraph, gr.SubgraphView):
-        if isinstance(subgraph.graph, SDFGState):
-            return subgraph.graph.sdfg
-        elif isinstance(subgraph.graph, SDFG):
-            return subgraph.graph
-        raise TypeError(f'Unrecognized graph type "{type(subgraph.graph).__name__}"')
-    raise TypeError(f'Unrecognized graph type "{type(subgraph).__name__}"')
-
-
-def single_level_sdfg_only(cls: PassT) -> PassT:
-
-    for function_name in ["apply_pass", "apply_to"]:
-        _make_function_blocksafe(cls, function_name, lambda *args: args[1])
-
-    if issubclass(cls, SubgraphTransformation):
-        _make_function_blocksafe(cls, "apply", lambda *args: args[1])
-        _make_function_blocksafe(cls, "can_be_applied", lambda *args: args[1])
-        _make_function_blocksafe(cls, "setup_match", _subgraph_transformation_extract_sdfg_arg)
-    elif issubclass(cls, ppl.StatePass):
-        _make_function_blocksafe(cls, "apply", lambda *args: args[1].sdfg)
-    elif issubclass(cls, ppl.ScopePass):
-        _make_function_blocksafe(cls, "apply", lambda *args: args[2].sdfg)
-    else:
-        _make_function_blocksafe(cls, "apply", lambda *args: args[2])
-        _make_function_blocksafe(cls, "can_be_applied", lambda *args: args[3])
-        _make_function_blocksafe(cls, "setup_match", lambda *args: args[1])
-
-    if issubclass(cls, PatternTransformation):
-        _make_function_blocksafe(cls, "apply_pattern", lambda *args: args[0]._sdfg)
-
-    return cls

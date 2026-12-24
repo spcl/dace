@@ -79,9 +79,6 @@ class Pass:
 
     CATEGORY: str = "Helper"
 
-    #: Set to True by the ``dace.transformation.explicit_cf_compatible`` decorator
-    __explicit_cf_compatible__: bool = False
-
     def depends_on(self) -> list[Union[type["Pass"], "Pass"]]:
         """
         If in the context of a ``Pipeline``, which other Passes need to run first.

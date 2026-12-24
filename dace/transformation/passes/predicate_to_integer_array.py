@@ -18,7 +18,6 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 def _output_assignments(tasklet: nodes.Tasklet, connector: str) -> list[ast.Assign] | None:
@@ -149,7 +148,6 @@ def _predicate_containers(sdfg: SDFG) -> set[str]:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class PredicateToIntegerArray(ppl.Pass):
     """
     Store transient boolean arrays that act as predicates in loops as integers (``dtype``), so that vectorized loops

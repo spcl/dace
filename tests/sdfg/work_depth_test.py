@@ -366,8 +366,6 @@ def test_work_depth_bails_on_unstructured_control_flow():
     is not supported; the analysis must warn and produce a zero (work, depth) result."""
     sdfg = single_for_loop.to_sdfg()
     inline_control_flow_regions(sdfg)
-    for sd in sdfg.all_sdfgs_recursive():
-        sd.using_explicit_control_flow = False
     w_d_map: dict[str, sp.Expr] = {}
     with pytest.warns(UserWarning, match="structured control flow"):
         analyze_sdfg(sdfg, w_d_map, get_tasklet_work_depth, [], False)

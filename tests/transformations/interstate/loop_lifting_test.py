@@ -46,7 +46,6 @@ def test_lift_regular_for_loop():
     sdfg(A=A_valid, N=N)
     sdfg.apply_transformations_repeated([LoopLifting])
 
-    assert sdfg.using_explicit_control_flow == True
     assert any(isinstance(x, LoopRegion) for x in sdfg.nodes())
 
     sdfg(A=A, N=N)
@@ -102,7 +101,6 @@ def test_lift_loop_llvm_canonical(increment_before_condition):
     sdfg(A=A_valid, N=N)
     sdfg.apply_transformations_repeated([LoopLifting])
 
-    assert sdfg.using_explicit_control_flow == True
     assert any(isinstance(x, LoopRegion) for x in sdfg.nodes())
 
     sdfg(A=A, N=N)
@@ -161,7 +159,6 @@ def test_lift_loop_llvm_canonical_while():
     sdfg(A=A_valid, N=N)
     sdfg.apply_transformations_repeated([LoopLifting])
 
-    assert sdfg.using_explicit_control_flow == True
     assert any(isinstance(x, LoopRegion) for x in sdfg.nodes())
 
     sdfg(A=A, N=N)
@@ -204,7 +201,6 @@ def test_do_while():
     sdfg(A=A_valid, N=N)
     sdfg.apply_transformations_repeated([LoopLifting])
 
-    assert sdfg.using_explicit_control_flow == True
     assert any(isinstance(x, LoopRegion) for x in sdfg.nodes())
 
     sdfg(A=A, N=N)
@@ -245,7 +241,6 @@ def test_inverted_loop_with_additional_increment_assignment():
 
     sdfg.apply_transformations_repeated([LoopLifting])
 
-    assert sdfg.using_explicit_control_flow == True
     assert any(isinstance(x, LoopRegion) for x in sdfg.nodes())
 
     sdfg(A=A, N=N)
@@ -308,7 +303,6 @@ def test_lift_for_loop_with_dataflow_guard():
     main_state.add_edge(bt, "out", ba, None, Memlet("C[i]"))
 
     sdfg.apply_transformations_repeated([LoopLifting])
-    assert sdfg.using_explicit_control_flow == True
     assert any(isinstance(x, LoopRegion) for x in sdfg.all_control_flow_regions())
 
     A = np.full((11,), -1, dtype=np.int32)
@@ -441,7 +435,6 @@ def test_lift_nested_data_dependent_loops(extra_state):
     # BOTH loops must lift - the outer lift used to mangle the inner one out of
     # any liftable shape, leaving a single (wrong) region behind.
     assert sdfg.apply_transformations_repeated([LoopLifting]) == 2
-    assert sdfg.using_explicit_control_flow == True
     assert len([x for x in sdfg.all_control_flow_regions() if isinstance(x, LoopRegion)]) == 2
     for region in sdfg.all_control_flow_regions():
         if isinstance(region, ConditionalBlock):
@@ -508,7 +501,6 @@ def test_lift_nested_for_loops_with_dataflow_guards():
     count_executions(main_state, "C", "i, j")  # body: j = 0..NJ-1, per i
 
     assert sdfg.apply_transformations_repeated([LoopLifting]) == 2
-    assert sdfg.using_explicit_control_flow == True
     assert len([x for x in sdfg.all_control_flow_regions() if isinstance(x, LoopRegion)]) == 2
     for region in sdfg.all_control_flow_regions():
         if isinstance(region, ConditionalBlock):
