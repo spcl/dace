@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""DecideLaunchBounds: a kernel that reduces rows whose length is read from data asks for one block per processor."""
+"""DecideLaunchBounds: a kernel that reduces rows whose length is read from data, or that loads more values together than
+the registers of two resident blocks hold, asks for one block per processor."""
 
 import pytest
 
@@ -71,6 +72,77 @@ def test_a_kernel_without_an_independent_data_dependent_row_keeps_the_default(pr
 
     assert "for (" in code  # In the function the kernel calls
     assert kernel.gpu_min_warps_per_eu == 0
+
+
+def point_kernel(reads: int, dtype=dace.float64, block=(16, 16, 1), split: bool = False, in_place: bool = False):
+    """A kernel that sums ``reads`` numbers per point ``i``; with ``split`` half of them in the states of a nested SDFG
+    each, with ``in_place`` numbers of an array it also writes."""
+    sdfg = dace.SDFG("points")
+    gpu = dace.StorageType.GPU_Global
+    sdfg.add_array("a", [reads, N], dtype, gpu)
+    sdfg.add_array("out", [2, N], dtype, gpu)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("points", {"i": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
+    entry.map.gpu_block_size = list(block)
+
+    def total(parent, numbers, target):
+        names = [f"x{n}" for n in numbers]
+        return parent.add_tasklet(f"sum_{target}", set(names), {"y"}, "y = " + " + ".join(names)), names
+
+    if split:
+        inner = dace.SDFG("halves")
+        inner.add_array("a", [reads, N], dtype, gpu)
+        inner.add_array("out", [2, N], dtype, gpu)
+        inner.add_symbol("i", dace.int64)
+        previous = None
+        for half in range(2):
+            part = inner.add_state(f"half_{half}", is_start_block=half == 0)
+            numbers = range(half * reads // 2, (half + 1) * reads // 2)
+            work, names = total(part, numbers, half)
+            read = part.add_read("a")
+            for n, name in zip(numbers, names):
+                part.add_edge(read, None, work, name, dace.Memlet(f"a[{n}, i]"))
+            part.add_edge(work, "y", part.add_write("out"), None, dace.Memlet(f"out[{half}, i]"))
+            if previous is not None:
+                inner.add_edge(previous, part, dace.InterstateEdge())
+            previous = part
+        nested = state.add_nested_sdfg(inner, {"a"}, {"out"}, {"N": "N", "i": "i"})
+        whole = {name: dace.Memlet.from_array(name, sdfg.arrays[name]) for name in ("a", "out")}
+        state.add_memlet_path(state.add_read("a"), entry, nested, dst_conn="a", memlet=whole["a"])
+        state.add_memlet_path(nested, exit_node, state.add_write("out"), src_conn="out", memlet=whole["out"])
+    else:
+        work, names = total(state, range(reads), 0)
+        read = state.add_read("a")
+        for n, name in enumerate(names):
+            state.add_memlet_path(read, entry, work, dst_conn=name, memlet=dace.Memlet(f"a[{n}, i]"))
+        target = "a" if in_place else "out"
+        state.add_memlet_path(
+            work, exit_node, state.add_write(target), src_conn="y", memlet=dace.Memlet(f"{target}[0, i]")
+        )
+    sdfg.validate()
+    return sdfg, entry.map
+
+
+@pytest.mark.parametrize(
+    "kernel, one_block",
+    [
+        ({"reads": 65}, True),
+        ({"reads": 64}, False),
+        ({"reads": 65, "dtype": dace.float32}, False),
+        ({"reads": 65, "block": (128, 1, 1)}, False),
+        ({"reads": 65, "split": True}, False),
+        ({"reads": 65, "in_place": True}, False),
+    ],
+    ids=["65 doubles", "64 doubles fit", "65 floats fit", "smaller block", "two states", "array written in place"],
+)
+def test_a_kernel_that_loads_more_than_two_blocks_can_hold_asks_for_one_block(kernel: dict, one_block: bool) -> None:
+    # 256 threads, two blocks per processor: 65536 / 512 = 128 registers per thread, 64 doubles
+    sdfg, scope = point_kernel(**kernel)
+
+    decided = DecideLaunchBounds().apply_pass(sdfg, {})
+
+    assert decided == (1 if one_block else None)
+    assert scope.gpu_min_warps_per_eu == (1 if one_block else 0)
 
 
 @pytest.mark.parametrize(

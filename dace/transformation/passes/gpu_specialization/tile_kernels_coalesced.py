@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Give every GPU kernel an explicit thread-block map along its coalesced axis, and each thread several elements of
 an outer axis.
 
@@ -96,7 +97,8 @@ class TileKernelsCoalesced(ppl.Pass):
             ):
                 continue
             coalesced = coalesced_param(state, kernel, state.sdfg)
-            outer = next(p for p in params if p != coalesced)
+            block_params = params[-3:] if kernel.map.gpu_block_size and coalesced in params[-3:] else params
+            outer = next(p for p in block_params if p != coalesced)
             if self.tile(state, kernel, coalesced, outer):
                 tiled[kernel.map.label] = (coalesced, outer, self.factor)
         return tiled or None
@@ -107,10 +109,10 @@ class TileKernelsCoalesced(ppl.Pass):
         # threadIdx.x is the last parameter of the thread-block map, .y the one before it.
         rest = [p for p in kernel.map.params if p not in (coalesced, outer)]
         preset = kernel.map.gpu_block_size
-        if preset:
+        threads = dict(zip(kernel.map.params[::-1], (int(b) for b in preset))) if preset else {}
+        if coalesced in threads and outer in threads:
             # A selected block is in CUDA order, the reversed map parameters: read each parameter's own threads
-            threads = dict(zip(kernel.map.params[::-1], (int(b) for b in preset)))
-            bx, by, bz = threads[coalesced], threads[outer], threads[rest[-1]] if rest else 1
+            bx, by, bz = threads[coalesced], threads[outer], threads.get(rest[-1], 1) if rest else 1
         else:
             lanes = coalesced_lane_floor()
             bx, by, bz = lanes, max(1, self.block_threads // lanes), 1

@@ -252,3 +252,16 @@ def owned_by_iteration(
                 return False
         owners.extend(str(s) for s in named)
     return sorted(owners) == sorted(params)
+
+
+def rows_owned(state: SDFGState, entry: nodes.MapEntry, name: str) -> bool:
+    """Whether every iteration of ``entry`` folds into rows of ``name`` no other iteration touches: the dimensions the
+    exit names by one index are owned by the map's parameters (``out[j, 0:M]`` in a map over ``j``)."""
+    ranges = dict(zip(entry.map.params, entry.map.range.ndrange()))
+    for edge in state.in_edges(state.exit_node(entry)):
+        if edge.data.data != name or edge.data.is_empty():
+            continue
+        fixed = [dim for dim in edge.data.subset.ndrange() if symbolic.equal(dim[0], dim[1]) is True]
+        if not fixed or not owned_by_iteration(subsets.Range(fixed), entry.map.params, ranges):
+            return False
+    return True

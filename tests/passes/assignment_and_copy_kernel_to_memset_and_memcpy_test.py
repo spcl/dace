@@ -1381,7 +1381,9 @@ def nested_transfer_sdfg(kind: str, depth: int = 2, siblings: int = 2, dynamic: 
             bound, scalar = f"bound_{axis}", f"extent_{axis}"
             sdfg.add_scalar(scalar, dace.int64)
             entry.add_in_connector(bound)
-            state.add_edge(state.add_read(scalar), None, entry, bound, dace.Memlet(f"{scalar}[0]"))
+            state.add_memlet_path(
+                state.add_read(scalar), *entries[:axis], entry, dst_conn=bound, memlet=dace.Memlet(f"{scalar}[0]")
+            )
 
     indices = ", ".join(params)
     shape = extents

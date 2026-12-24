@@ -363,11 +363,13 @@ class SlotAccesses(Accesses):
 
 class SubsetAccesses(Accesses):
     """Memlet subsets of an array: every incoming memlet writes its destination subset, every outgoing one
-    reads its source subset, and a read is covered when the writes together tile it (:func:`subsets_cover`)."""
+    reads its source subset, and a read is covered when the writes together tile it (:func:`subsets_cover`).
+    With ``one_element``, the container holds one element, so code that names it reads that element."""
 
-    def __init__(self, name: str, facts: symbolic.Facts) -> None:
+    def __init__(self, name: str, facts: symbolic.Facts, one_element: bool = False) -> None:
         super().__init__(name)
         self.facts = facts
+        self.named = subsets.Range([(0, 0, 1)]) if one_element else ANY_ELEMENT
 
     def writes(self, state: SDFGState, node: nd.AccessNode) -> list:
         found = (edge_subset(state, e, node) for e in state.in_edges(node) if not e.data.is_empty())
@@ -378,7 +380,7 @@ class SubsetAccesses(Accesses):
         return [r for r in found if r is not None]
 
     def read_by(self, names: set[str]) -> list:
-        return [ANY_ELEMENT] if self.name in names else []
+        return [self.named] if self.name in names else []
 
     def covered(self, writes: list, read) -> bool:
         return read is not ANY_ELEMENT and subsets_cover(writes, read, self.facts)
@@ -544,10 +546,44 @@ class MustDefinition:
         """The writes every path through ``region`` has made at its exit."""
         return self.analyze(region, defined or {})[0]
 
+    def before(self, block: ControlFlowBlock) -> dict:
+        """The writes every path from the start of the SDFG to ``block`` has made."""
+        region = block.parent_graph
+        if isinstance(region, SDFG):
+            return self.flow(region, {})[0][block]
+        entry = self.before(region)
+        if isinstance(region, ConditionalBlock):
+            return entry
+        # Later iterations see the names the loop assigns in earlier ones
+        if isinstance(region, LoopRegion):
+            entry = self.unmoved(entry, self.shapes.assigned_by(region))
+        return self.flow(region, entry)[0][block]
+
+    def through(self, block: ControlFlowBlock) -> dict:
+        """The writes every path from the start of the SDFG to the end of ``block`` has made."""
+        return self.after(block, {block: self.before(block)}, {block: self.gen(block)})
+
     def analyze(self, region: ControlFlowRegion, entry: dict) -> tuple[dict, bool]:
-        blocks, start, entering, order, sinks = self.shapes.of(region)
+        blocks, *unused_order, sinks = self.shapes.of(region)
         if not blocks:
             return dict(entry), False
+        defs, gen = self.flow(region, entry)
+        exposed = any(self.block_exposed(b, defs[b]) for b in blocks)
+        if not exposed:
+            for edge in region.edges():
+                reads = self.accesses.read_by(self.shapes.edge_names(edge))
+                if not reads:
+                    continue
+                after = list(self.after(edge.src, defs, gen).values())
+                if any(not self.accesses.covered(after, r) for r in reads):
+                    exposed = True
+                    break
+        exit_defs = self.meet([self.after(b, defs, gen) for b in sinks]) if sinks else {}
+        return exit_defs, exposed
+
+    def flow(self, region: ControlFlowRegion, entry: dict) -> tuple[dict, dict]:
+        """Per block of ``region``, the writes made on every path to it from ``entry`` on, and those it makes itself."""
+        blocks, start, entering, order, unused_sinks = self.shapes.of(region)
         gen = {b: self.gen(b) for b in blocks}
         defs: dict[ControlFlowBlock, dict] = {b: {} for b in blocks}
         # A cycle may enter the start block again, with other values of the names the region assigns
@@ -570,18 +606,7 @@ class MustDefinition:
                     changed = True
             if not changed:
                 break
-        exposed = any(self.block_exposed(b, defs[b]) for b in blocks)
-        if not exposed:
-            for edge in region.edges():
-                reads = self.accesses.read_by(self.shapes.edge_names(edge))
-                if not reads:
-                    continue
-                after = list(self.after(edge.src, defs, gen).values())
-                if any(not self.accesses.covered(after, r) for r in reads):
-                    exposed = True
-                    break
-        exit_defs = self.meet([self.after(b, defs, gen) for b in sinks]) if sinks else {}
-        return exit_defs, exposed
+        return defs, gen
 
     def names_of(self, key: str, write: subsets.Range) -> set[str]:
         """The symbols of ``write`` and the containers its bounds read."""

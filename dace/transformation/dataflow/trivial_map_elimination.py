@@ -61,6 +61,7 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
 
     There are some special cases:
     - GPU maps are ignored as they are syntactically needed.
+    - A ``CPU_Persistent`` map is a thread team, whatever it iterates: each thread runs its body once.
     - If all map ranges are trivial and the map has dynamic map ranges,
         the map is not removed, and one map parameter is retained.
     """
@@ -78,7 +79,7 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         map_entry = self.map_entry
 
-        if map_entry.map.schedule in dace.dtypes.GPU_SCHEDULES:
+        if map_entry.map.schedule in (*dace.dtypes.GPU_SCHEDULES, dace.dtypes.ScheduleType.CPU_Persistent):
             return False
         if not any(r[0] == r[1] for r in map_entry.map.range):
             return False

@@ -414,12 +414,12 @@ def test_loops_that_differ_in_names_ask_the_solver_once():
     dependence_analysis.boxes_apart.cache_clear()
     solver = dependence_analysis.smt_proves_disjoint_boxes
     with mock.patch.object(dependence_analysis, "smt_proves_disjoint_boxes", side_effect=solver) as solved:
-        assert not overlap("i", "i, i:M", "i:M, i", "M - 1")
-        assert not overlap("a", "a, a:P", "a:P, a", "P - 1")
+        assert not overlap("i", "i, i:M", "i:M, i", "N")
+        assert not overlap("a", "a, a:P", "a:P, a", "Q")
         assert solved.call_count == 1
-        # The same expressions with the iterator elsewhere, or over another domain, are other questions
-        assert overlap("M", "i, i:M", "i:M, i", "i - 1")
-        assert overlap("i", "i, 0:M", "0:M, i", "M - 1")
+        # The same text with M as the iterator is another question: every M above i touches [i, i]
+        assert overlap("M", "i, i:M", "i:M, i", "N")
+        assert overlap("i", "i, 0:M", "0:M, i", "N")
         assert solved.call_count == 3
 
 

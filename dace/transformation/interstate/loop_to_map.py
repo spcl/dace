@@ -469,6 +469,9 @@ def resolved(expr: sp.Basic, bindings: dict[str, sp.Basic], assigned: set[str]) 
         pending = {s: bindings[s.name] for s in expr.free_symbols if s.name in bindings}
         if not pending:
             break
+        flags = array_facts.truth_values({s.name: value for s, value in pending.items()})
+        if flags and (expr := array_facts.compared_flags(expr, flags)) is None:
+            return None
         expr = expr.xreplace(pending)
     return None if {s.name for s in expr.free_symbols} & assigned else expr
 
@@ -547,8 +550,10 @@ def exact_accesses(
             != [str(d) for d in outer_desc.shape]
         ):
             return None
-        assigned = {name for edge in ns.sdfg.all_interstate_edges() for name in edge.data.assignments}
-        bindings = nested_bindings(state, ns)
+        interstate = {name for edge in ns.sdfg.all_interstate_edges() for name in edge.data.assignments}
+        assigned = loop_varying_symbols(ns.sdfg)
+        scoped = assigned - interstate
+        bindings = {k: v for k, v in nested_bindings(state, ns).items() if k not in scoped}
         accessed: list[tuple[subsets.Subset | None, str | None, SDFGState | None, bool, sp.Basic | None]] = []
         for block in ns.sdfg.all_control_flow_blocks():
             if isinstance(block, SDFGState):

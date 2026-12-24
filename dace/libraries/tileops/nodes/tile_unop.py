@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``TileUnop``: a unary op on K-dim register tiles."""
 
 import dace
@@ -172,12 +173,12 @@ class TileUnop(TileOp):
     def can_lower_to_isa(self, state: dace.SDFGState, sdfg: dace.SDFG) -> bool:
         operands = self.operands()
         if self.op in CAST_OPS:
-            # A conversion of a tile is a CPU tile function (``tile_cvt_*``); the SVE and CUDA headers have none. The
-            # function converts straight to the output type, so the cast must name it: a cast through another type
+            # A conversion of a tile is a CPU tile function (``tile_cvt_*``) or the SVE header's ``tile_cvt``; the CUDA
+            # header has none. The function converts straight to the output type, so the cast must name it: a cast through another type
             # would round twice.
             target = detect_host_isa() if self.target_isa is ISA.AUTO else self.target_isa
             return (
-                target in FUNCTION_ISAS
+                (target in FUNCTION_ISAS or target is ISA.ARM_SVE)
                 and self.kind_a == TILE
                 and TYPECLASS_BY_NAME[self.op].ctype == edge_ctype(sdfg, output_edge(state, self, "_c"))
             )
@@ -232,7 +233,12 @@ class TileUnop(TileOp):
             # The operand keeps its element type, which the function converts from.
             broadcast, pointer = call.operand(operands[0], promote_tile=False)
             source = element_code(edge_ctype(sdfg, call.in_edges["_a"]))
-            name = TileFunction("cvt", backend, call.element, call.vlen, "", broadcast, self.has_mask, source).name
+            if call.functions:
+                name = TileFunction("cvt", backend, call.element, call.vlen, "", broadcast, self.has_mask, source).name
+            else:
+                types = f"{call.ctype}, {edge_ctype(sdfg, call.in_edges['_a'])}, {call.vlen}"
+                masked = "true" if self.has_mask else "false"
+                name = f"dace::tileops::tile_cvt<{types}, {template_flag(broadcast)}, {masked}>"
             text = call_text(name, [call.output("_c"), pointer, *call.mask(self.has_mask)])
             return call.tasklet(self, backend, operands, "_c", text, self.has_mask)
         broadcast, pointer = call.operand(operands[0])

@@ -908,12 +908,11 @@ def is_double_expression(node: ast.AST, doubles: OrderedSet[str]) -> bool:
 
 
 class TeamSafeTrivialMapElimination(TrivialMapElimination):
-    """:class:`TrivialMapElimination` that keeps thread-team maps intact."""
+    """:class:`TrivialMapElimination` that keeps the one-iteration maps inside a thread team too: a worksharing map is
+    what runs its body on one thread of the team."""
 
     def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool:
         entry = self.map_entry
-        if entry.map.schedule == dtypes.ScheduleType.CPU_Persistent:
-            return False
         whole = all(begin == end for begin, end, step in entry.map.range)
         if whole and is_in_scope(sdfg, graph, entry, [dtypes.ScheduleType.CPU_Persistent]):
             return False

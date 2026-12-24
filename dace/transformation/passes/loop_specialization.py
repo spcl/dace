@@ -278,6 +278,20 @@ def version_block(
     return conditional, *regions
 
 
+def proven_by_a_branch(state: SDFGState, condition: str) -> bool:
+    """Whether ``state`` sits in an arm of a conditional that tests ``condition``."""
+    spelled = CodeBlock(condition).as_string  # as a branch stores it
+    region = state.parent_graph
+    while not isinstance(region, SDFG):
+        parent = region.parent_graph
+        if isinstance(parent, ConditionalBlock) and any(
+            branch is region and test is not None and test.as_string == spelled for test, branch in parent.branches
+        ):
+            return True
+        region = parent
+    return False
+
+
 def blocks_of(root: ControlFlowBlock) -> list[ControlFlowBlock]:
     """``root`` and every block inside it, of its own SDFG."""
     return [root] if isinstance(root, SDFGState) else [root, *root.all_control_flow_blocks()]
@@ -309,8 +323,9 @@ def own_local_transients(block: ControlFlowBlock, copies: list[ControlFlowBlock]
     whose value a loop around the block may carry from one copy to another (:func:`carried_between`).
 
     :param block: The original, a block of its SDFG. It keeps its names.
-    :param copies: Its copies, placed in the SDFG or not. Either one of them and ``block`` runs, or a copy runs before
-                   ``block`` (a pre-pass): each writes what it reads, so no value passes between them.
+    :param copies: Its copies, placed in the SDFG or not; one with GPU kernels must be placed, a kernel's writes are
+                   looked up in its SDFG. Either one of them and ``block`` runs, or a copy runs before ``block`` (a
+                   pre-pass): each writes what it reads, so no value passes between them.
     """
     sdfg = block.sdfg
     held = names_of(blocks_of(block))
@@ -355,7 +370,8 @@ def carried_between(copies: list[ControlFlowBlock], name: str) -> bool:
     if all(st.entry_node(n) is not None for st in states for n in st.data_nodes() if n.data == name):
         return False
     sdfg = copies[0].sdfg
-    definitions = MustDefinition(DefiniteWrites(name, sdfg.facts()), AccessIndex(sdfg))
+    accesses = DefiniteWrites(name, sdfg.facts(), one_element=sdfg.arrays[name].total_size == 1)
+    definitions = MustDefinition(accesses, AccessIndex(sdfg))
     return any(definitions.block_exposed(root, {}) for root in copies)
 
 

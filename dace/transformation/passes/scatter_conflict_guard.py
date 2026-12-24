@@ -35,12 +35,13 @@ from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.state import ControlFlowBlock, LoopRegion, is_written
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, is_written
 from dace.symbolic import as_expr
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
-from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis import analysis, loop_analysis
+from dace.transformation.passes.scalar_fission import AccessIndex, DefiniteWrites, MustDefinition
 from dace.utils import find_new_name
 
 #: Prefix for the collision-count scalar the guard allocates (one per guarded idx).
@@ -249,6 +250,8 @@ def insert_scatter_guard(
         wrapper NestedSDFG must stay a trivial single-state body for a later inline+collapse
         pass to fuse -- ``index_slice.fixed`` expressions only need to resolve against
         ``region``, not the innermost owning sdfg.
+        The guard goes into the branch that writes ``idx_name`` where only that one does (:func:`guard_region`). The
+        count is then 1 on the other paths: nothing was compared, so the caller takes its fallback.
     :returns: ``None`` when ``emit_trap=True`` OR when the guard was elided as provably
               conflict-free; the duplicate-count symbol name
               (``__scatter_guard_check_<count>``) when ``emit_trap=False`` and a guard was
@@ -256,7 +259,7 @@ def insert_scatter_guard(
               there means "no dispatch needed -- proven safe, lift unconditionally". A guard that
               already checks the same window at the same point is reused (:func:`placed_guard`).
     :raises ValueError: If ``idx_name`` is not an integer Array in ``sdfg.arrays`` (1-D unless
-        ``index_slice`` is given).
+        ``index_slice`` is given), or if the elements to compare are written on every path to no place for the guard.
     """
     region = sdfg if region is None else region
 
@@ -280,11 +283,13 @@ def insert_scatter_guard(
     if index_slice is None and scatter_index_is_provably_injective(sdfg, idx_name):
         return None
 
+    around, region = region, guard_region(sdfg, region, idx_name, guard_window(desc, index_slice))
+    if region is None:
+        raise ValueError(f"insert_scatter_guard: '{idx_name}' may be unwritten wherever a guard could read it.")
+
     # Capture the original CFG entry + definer states BEFORE adding the guard states, whose
     # new states would otherwise pollute the source-node set both queries depend on.
-    def_states = {
-        top_level_block(state, region) for state in _find_definition_states(sdfg, idx_name) & set(region.states())
-    }
+    def_states = definers(sdfg, region, idx_name)
     placed = placed_guard(region, idx_name, guard_window(desc, index_slice), def_states, emit_trap)
     if placed is not None:
         return None if emit_trap else placed
@@ -295,7 +300,61 @@ def insert_scatter_guard(
         sdfg, idx_name, emit_trap=emit_trap, index_slice=index_slice, region=region
     )
     _splice_guard_into_cfg(region, check_state, trap_state, count_name, trap_sym, def_states, original_start)
+    if region is not around and not emit_trap:
+        branches = top_level_block(region, around)
+        around.add_state_before(
+            branches,
+            f"_scatter_guard_unchecked_{idx_name}",
+            is_start_block=around.start_block is branches,
+            assignments={trap_sym: "1"},
+        )
     return None if emit_trap else trap_sym
+
+
+class IndexWrites(DefiniteWrites):
+    """Definite writes of an index array, those of a map body or a library node that fill all of it included."""
+
+    def writes(self, state: SDFGState, node: nodes.AccessNode) -> list:
+        desc = state.sdfg.arrays[node.data]
+        filled = any(analysis.writes_whole_array(state, e, desc) for e in state.in_edges(node) if not e.data.is_empty())
+        return super().writes(state, node) + ([subsets.Range.from_array(desc)] if filled else [])
+
+
+def index_definitions(sdfg: SDFG, idx_name: str) -> MustDefinition | None:
+    """What is written of ``idx_name`` where in ``sdfg``; ``None`` for a constant or an input of the program, which hold
+    their values from the start."""
+    if idx_name in sdfg.constants_prop or (sdfg.parent_sdfg is None and not sdfg.arrays[idx_name].transient):
+        return None
+    return MustDefinition(IndexWrites(idx_name, sdfg.facts()), AccessIndex(sdfg))
+
+
+def definers(sdfg: SDFG, region: ControlFlowRegion, idx_name: str) -> set[ControlFlowBlock]:
+    """The blocks of ``region`` itself that write ``idx_name``, at any depth."""
+    return {top_level_block(state, region) for state in _find_definition_states(sdfg, idx_name) & set(region.states())}
+
+
+def guard_region(
+    sdfg: SDFG, region: ControlFlowRegion, idx_name: str, window: subsets.Range
+) -> ControlFlowRegion | None:
+    """The region to check ``window`` of ``idx_name`` in, behind its last writer there: ``region``, or where only one
+    branch of a conditional writes the elements, that branch. ``None`` when no such place has all of them written on
+    every path to it: the check would read what the heap held."""
+    definitions = index_definitions(sdfg, idx_name)
+    while definitions is not None:
+        blocks = definers(sdfg, region, idx_name)
+        if blocks:
+            last = max(blocks, key=list(region.bfs_nodes(region.start_block)).index)
+            written = definitions.through(last)
+        else:
+            last, written = None, definitions.before(region.start_block)
+        if definitions.accesses.covered(list(written.values()), window):
+            break
+        branches = [branch for _, branch in last.branches] if isinstance(last, ConditionalBlock) else []
+        writing = [branch for branch in branches if definers(sdfg, branch, idx_name)]
+        if len(writing) != 1:
+            return None
+        region = writing[0]
+    return region
 
 
 def guard_window(desc: data.Array, index_slice: ScatterIndexSlice | None) -> subsets.Range:
@@ -644,6 +703,9 @@ def _splice_guard_into_cfg(
     if def_states:
         topo_order = list(region.bfs_nodes(original_start))
         last_def = max(def_states, key=topo_order.index)
+        if region.out_degree(last_def) == 0:
+            # The count is bound on the edge out of the check, also at the end of a branch
+            region.add_state_after(last_def, f"{check_state.label}_done")
         for e in list(region.out_edges(last_def)):
             region.remove_edge(e)
             if downstream_iedge_assignments is not None:
@@ -666,6 +728,9 @@ __all__ = [
     "GuardScatterConflicts",
     "ScatterIndexSlice",
     "build_guard_states",
+    "guard_region",
+    "guard_window",
+    "index_definitions",
     "insert_row_injective_guard",
     "insert_scatter_guard",
     "names_are_free_symbols",

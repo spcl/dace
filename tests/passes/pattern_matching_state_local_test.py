@@ -10,9 +10,10 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow.map_collapse import MapCollapse
+from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.interstate.multistate_inline import OuterNames
-from dace.transformation.passes.canonicalize.pipeline import ExpandLoweredMaps, LowerMaps, after_fusion_units
+from dace.transformation.passes.canonicalize.pipeline import LowerMaps, after_fusion_units
 from dace.transformation.passes.pattern_matching import PatternApplyOnceEverywhere
 
 N = dace.symbol("N")
@@ -205,7 +206,9 @@ def test_the_pipeline_collapses_nests_without_walking_the_program_again(monkeypa
             {"o": dace.Memlet(f"{name}[i, j]")},
             external_edges=True,
         )
-    ExpandLoweredMaps().apply_pass(sdfg, {})
+        # One schedule for both maps: nests of two schedules do not collapse
+        (entry,) = [node for node in last.nodes() if isinstance(node, nodes.MapEntry)]
+        MapExpansion.apply_to(sdfg, options={"inner_schedule": None}, map_entry=entry)
     reference = copy.deepcopy(sdfg)
     PatternApplyOnceEverywhere([MapCollapse()]).apply_pass(reference, {})
     probes = []

@@ -1019,7 +1019,10 @@ class SDFG(ControlFlowRegion):
         # restored on exit.
         with symbolic.serialization_symbol_dtypes(self.symbols):
             tmp = super().to_json()
-        tmp["attributes"]["symbol_repo"] = self._symbol_repo.to_json(self)
+        repo_json = self._symbol_repo.to_json(self)
+        # Readers of SDFG files, such as the viewer, find the types under ``symbols``
+        tmp["attributes"]["symbols"] = repo_json["params"].pop("types")
+        tmp["attributes"]["symbol_repo"] = repo_json
         tmp["attributes"]["premise_repo"] = self._premise_repo.to_json(self)
         if is_root:
             tmp["source_files"] = source_files
@@ -1064,8 +1067,9 @@ class SDFG(ControlFlowRegion):
             raise TypeError("Class type mismatch")
 
         attrs = dict(json_obj["attributes"])
-        # Supports files with a plain ``symbols`` table
-        repo_json = attrs.pop("symbol_repo", None) or {"params": {"types": attrs.get("symbols", {})}}
+        # A file may hold the types under ``symbols``, inside the repository, or have no repository
+        repo_json = attrs.pop("symbol_repo", None) or {"params": {}}
+        repo_json = {**repo_json, "params": {"types": attrs.pop("symbols", {}), **repo_json["params"]}}
         premise_json = attrs.pop("premise_repo", None) or {}
         json_obj = dict(json_obj)
         json_obj["attributes"] = attrs
@@ -1258,7 +1262,9 @@ class SDFG(ControlFlowRegion):
                 reserved,
             )
             self._premise_repo.replace(
-                {name: symrepl[symbolic.pystr_to_symbolic(name)] for name in repldict_filtered}, renames
+                {name: symrepl[symbolic.pystr_to_symbolic(name)] for name in repldict_filtered},
+                renames,
+                in_scopes=not replace_in_graph,
             )
             renames = {name: new_name for name, new_name in repldict_filtered.items() if validate_name(str(new_name))}
             for d in (self._arrays, self.constants_prop, self.callback_mapping):

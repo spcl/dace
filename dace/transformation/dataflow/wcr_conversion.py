@@ -7,6 +7,7 @@ import copy
 from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
 import sympy
 from ordered_set import OrderedSet
 
@@ -859,6 +860,31 @@ def private_relay(graph: SDFGState, sdfg: SDFG, node: nodes.AccessNode) -> bool:
     return desc is not None and desc.transient and graph.in_degree(node) == 1 and graph.out_degree(node) == 1
 
 
+def fits_integer(
+    name: str,
+    dtype: dtypes.typeclass,
+    symbols: dict[str, dtypes.typeclass],
+    bounds: dict[str, tuple[symbolic.SymbolicType | None, ...]],
+    sdfg: SDFG,
+) -> bool:
+    """Whether every value of the symbol or container ``name`` is one of the integer type ``dtype``: by its own type,
+    or, for an iterator of ``bounds``, by those of its bounds (``k = 0; k < n`` is an int64 ``k``, for an int32 ``n``)."""
+    own = sdfg.arrays[name].dtype if name in sdfg.arrays else symbols.get(name)
+    if own in dtypes.INTEGER_TYPES and dtypes.result_type_of(dtype, own) == dtype:
+        return True
+    outer = {iterator: ends for iterator, ends in bounds.items() if iterator != name}
+    limits = np.iinfo(dtype.type)
+    return name in bounds and all(
+        end is not None
+        and all(limits.min <= int(number) <= limits.max for number in end.atoms(sympy.Integer))
+        and all(
+            fits_integer(read, dtype, symbols, outer, sdfg)
+            for read in sorted(symbolic.free_symbols_and_functions(end) | symbolic.arrays(end))
+        )
+        for end in bounds[name]
+    )
+
+
 class AugAssignToWCR(transformation.SingleStateTransformation):
     """Convert augmented assignment (``a += b``, ``a = a + b``) into a tasklet + WCR.
 
@@ -1074,10 +1100,34 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
             return found is not None
         # Integers wrap: a sum, difference or product has the same low bits whether its integer increment is cut to the
         # accumulator's type before or after. One that is not an integer (``y * 0.5``) would lose its fraction first
-        types = dict(sdfg.symbols)
-        types |= {e.dst_conn: sdfg.arrays[e.data.data].dtype for e in graph.in_edges(tasklet) if not e.data.is_empty()}
-        increment = infer_expr_type(ast.unparse(found[2]), types)
-        return increment in dtypes.INTEGER_TYPES and (not wider or found[0] in ("+", "-", "*"))
+        symbols = graph.symbols_defined_at(tasklet)
+        inputs = {e.dst_conn: sdfg.arrays[e.data.data].dtype for e in graph.in_edges(tasklet) if not e.data.is_empty()}
+        increment = infer_expr_type(ast.unparse(found[2]), {**symbols, **inputs})
+        if increment not in dtypes.INTEGER_TYPES:
+            return False
+        if found[0] in ("+", "-", "*"):
+            return True
+        if wider:
+            return False
+        called = {node.func for node in ast.walk(found[2]) if isinstance(node, ast.Call)}
+        names = {node.id for node in ast.walk(found[2]) if isinstance(node, ast.Name) and node not in called}
+        bounds = self.iterator_bounds(graph)
+        return all(fits_integer(name, acc, symbols, bounds, sdfg) for name in sorted(names - inputs.keys()))
+
+    def iterator_bounds(self, state: SDFGState) -> dict[str, tuple[symbolic.SymbolicType | None, ...]]:
+        """The first and last value of every iterator around the update; ``None`` for one that cannot be read."""
+        from dace.transformation.passes.analysis import loop_analysis  # Avoid import cycle
+
+        bounds = {}
+        if self.expr_index == 1:
+            bounds |= {p: (r[0], r[1]) for p, r in zip(self.map_entry.map.params, self.map_entry.map.range.ranges)}
+        region = state.parent_graph
+        while region is not None and region is not state.sdfg:
+            if isinstance(region, LoopRegion) and region.loop_variable:
+                ends = (loop_analysis.get_init_assignment(region), loop_analysis.get_loop_end(region))
+                bounds.setdefault(region.loop_variable, ends)
+            region = region.parent_graph
+        return bounds
 
     def apply(self, state: SDFGState, sdfg: SDFG):
         if self.expr_index == 2:

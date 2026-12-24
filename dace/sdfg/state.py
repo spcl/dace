@@ -1348,6 +1348,14 @@ class ControlGraphView(BlockGraphView, abc.ABC):
                 symbolic.symbol(k): symbolic.pystr_to_symbolic(v) if isinstance(k, str) else v for k, v in repl.items()
             }
 
+        # What a run-time check states inside this region names the same symbols and containers as its blocks
+        if self.sdfg is not None:
+            self.sdfg.premise_repo.replace_at(
+                self,
+                {str(k): v for k, v in symrepl.items()},
+                {k: str(v) for k, v in repl.items() if dtypes.validate_name(str(v))},
+            )
+
         if replace_in_graph:
             # Replace in inter-state edges
             for edge in self.edges():
@@ -3245,7 +3253,8 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
 
 
 def numeric_expression(value: Any) -> sympy.Expr | None:
-    """``value`` as a number-valued expression facts can relate, or None (a comparison, a ternary, a library call)."""
+    """``value`` as an integer expression facts can relate, or None: a comparison, a ternary, a library call, or a
+    division such as ``N / 2``, which the generated code truncates. Array elements count as integers."""
     try:
         # A sympy value keeps its symbols: parsing its text again would mint symbols the outer facts do not name
         expression = value if isinstance(value, sympy.Basic) else symbolic.pystr_to_symbolic(str(value))
@@ -3264,7 +3273,19 @@ def numeric_expression(value: Any) -> sympy.Expr | None:
     )
     if not isinstance(expression, sympy.Expr) or isinstance(expression, boolean):
         return None
-    return expression
+    reads = {read: sympy.Dummy(integer=True) for read in expression.atoms(symbolic.Subscript)}
+    return expression if symbolic.integral_quotient(expression.xreplace(reads)) else None
+
+
+def range_relations(name: str, low: Any, high: Any) -> list[symbolic.Relation]:
+    """``low <= name <= high``, without a side that truncates (see :func:`numeric_expression`)."""
+    iterator = symbolic.symbol(name)
+    sides = ((low, low, iterator), (high, iterator, high))
+    return [
+        symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(lhs), sympy.sympify(rhs))
+        for bound, lhs, rhs in sides
+        if numeric_expression(sympy.sympify(bound)) is not None
+    ]
 
 
 class SymbolResolver:
@@ -3415,10 +3436,7 @@ class SymbolResolver:
                 low, high = (low, high) if sign.is_positive else (high, low) if sign.is_negative else (None, None)
                 # Skips provably empty ranges
                 if low is not None and not (sympy.sympify(high) - sympy.sympify(low)).is_negative:
-                    bounds = [
-                        symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(low), symbolic.symbol(name)),
-                        symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol(name), sympy.sympify(high)),
-                    ]
+                    bounds = range_relations(name, low, high)
                     relations += bounds
                     from_ranges += bounds
             if owner in sdfg.symbol_repo.scopes:
@@ -5142,14 +5160,23 @@ class LoopRegion(ControlFlowRegion):
         if self.loop_variable and self.loop_variable in cond_free_syms:
             cond_free_syms.remove(self.loop_variable)
 
+        partially_defined = set() if partially_defined is None else partially_defined
+        partial_in_body: set[str] = set()
         b_free_symbols, b_defined_symbols, b_used_before_assignment = super()._used_symbols_internal(
-            all_symbols, keep_defined_in_mapping=keep_defined_in_mapping, with_contents=with_contents
+            all_symbols,
+            keep_defined_in_mapping=keep_defined_in_mapping,
+            with_contents=with_contents,
+            partially_defined=partial_in_body,
         )
-        outside_defined = (
-            defined_syms - used_before_assignment - (set() if partially_defined is None else partially_defined)
-        )
+        outside_defined = defined_syms - used_before_assignment - partially_defined
         used_before_assignment |= (b_used_before_assignment - {self.loop_variable}) - outside_defined
         free_syms |= b_free_symbols
+        # After the loop a read still needs the value from before it where no iteration assigned the symbol: one that
+        # only some paths of the body assign, and, if the caller passes a value, any (the loop may run no iteration)
+        nest = self.sdfg.parent_nsdfg_node if self.sdfg is not None else None
+        passed = nest.symbol_mapping.keys() if nest is not None and not self.inverted else ()
+        unassigned = partial_in_body | {name for name in b_defined_symbols if name in passed}
+        partially_defined |= unassigned - outside_defined
         defined_syms |= b_defined_symbols
 
         defined_syms -= used_before_assignment

@@ -8,6 +8,7 @@ by a single pass invocation. Per-array detection is checked (multiple distinct
 an already-processed SDFG is a no-op for the guard step).
 """
 
+import copy
 from unittest import mock
 
 import numpy as np
@@ -15,11 +16,13 @@ import pytest
 
 import dace
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal
 from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.parallelization.contracts import guarded_scatter
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import (
     ScatterToGuardedMaps,
     detect_scatter_idx_arrays,
@@ -36,6 +39,7 @@ N = dace.symbol("N")
 K = dace.symbol("K")
 
 C = dace.symbol("C")
+M = dace.symbol("M")
 
 # TSVC scatter kernels
 
@@ -853,6 +857,105 @@ def test_lifting_one_scatter_of_a_map_keeps_the_count_the_next_one_reads(repeate
     np.testing.assert_allclose(dst, expected, rtol=1e-14)
 
 
+@dace.program
+def index_filled_on_a_condition(a: dace.float64[N], b: dace.float64[M], c: dace.int64[M], kind: dace.int64):
+    ip = np.empty(M, dtype=np.int64)
+    if kind < 3:
+        for i in range(M):
+            ip[i] = c[i] + 1
+    a[0] = 0.0
+    if kind < 3:
+        for i in range(M):
+            a[ip[i]] = b[i]
+
+
+@dace.program
+def index_filled_in_part(a: dace.float64[N], b: dace.float64[M], c: dace.int64[M], kind: dace.int64):
+    ip = np.empty(N, dtype=np.int64)
+    for i in range(M):
+        ip[i] = c[i] + 1
+    for i in range(M):
+        a[ip[i]] = b[i]
+
+
+def compiled_with_large_leftovers(sdfg: dace.SDFG, **arguments):
+    """``sdfg`` compiled, its checked index arrays in memory that holds large values when the program starts. The check
+    is the one that reads its input at any thread count, with a buffer it sizes by the largest value, as for a target
+    of several dimensions."""
+    checked = set()
+    for node, state in sdfg.all_nodes_recursive():
+        if isinstance(node, ScatterConflictCheck):
+            node.implementation = "pure"
+            (read,) = state.in_edges(node)
+            assert state.sdfg is sdfg and sdfg.arrays[read.data.data].transient
+            checked.add(read.data.data)
+            for scratch in state.out_edges_by_connector(node, ScatterConflictCheck.SCRATCH_CONNECTOR_NAME):
+                state.remove_edge_and_connectors(scratch)
+                state.remove_node(scratch.dst)
+    assert checked
+    for name in checked:
+        sdfg.arrays[name].lifetime = dace.AllocationLifetime.External
+    program = sdfg.compile()
+    program.initialize(**arguments)
+    size = program.get_workspace_sizes()[dace.StorageType.CPU_Heap]
+    leftovers = np.full(size // 8, 1 << 58, dtype=np.int64)
+    program.set_workspace(dace.StorageType.CPU_Heap, leftovers)
+    return program, leftovers
+
+
+@pytest.mark.parametrize("full", [False, True], ids=["pass", "canonicalize"])
+@pytest.mark.parametrize("program", [index_filled_on_a_condition, index_filled_in_part], ids=["condition", "part"])
+def test_a_guard_reads_only_what_is_written_on_every_path_to_it(program, full: bool):
+    """fv3_dycore fills its index under a condition and scatters under the same one, but the guard ran outside. Like
+    the guard of an array filled in part, it took the largest value the heap held as the size of its buffer."""
+    sdfg = program.to_sdfg(simplify=True)
+    if full:
+        canonicalize(sdfg)
+    else:
+        ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    n, m = 64, 40
+    b = np.random.default_rng(3).random(m)
+    for kind, repeated in ((3, False), (0, False), (0, True)):
+        c = np.random.default_rng(4).permutation(m).astype(np.int64)
+        c[1] = c[0] if repeated else c[1]
+        a, expected = np.zeros(n), np.zeros(n)
+        if kind < 3 or program is index_filled_in_part:
+            for i in range(m):
+                expected[c[i] + 1] = b[i]
+        arguments = dict(a=a, b=b, c=c, kind=kind, N=n, M=m)
+        run, leftovers = compiled_with_large_leftovers(copy.deepcopy(sdfg), **arguments)
+        run(**arguments)
+        np.testing.assert_array_equal(a, expected)
+
+
+def test_a_scatter_whose_index_may_be_unwritten_stays_sequential():
+    """The loop reads the index only where ``on`` holds, and it is filled on a condition: no check can read it."""
+
+    @dace.program
+    def maybe_unwritten(a: dace.float64[N], b: dace.float64[M], c: dace.int64[M], on: dace.int64[M], kind: dace.int64):
+        ip = np.empty(M, dtype=np.int64)
+        if kind < 3:
+            for i in range(M):
+                ip[i] = c[i] + 1
+        else:
+            ip[0] = 7
+        for i in range(M):
+            if on[i] > 0:
+                a[ip[i]] = b[i]
+
+    sdfg = maybe_unwritten.to_sdfg(simplify=True)
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert not any(isinstance(n, ScatterConflictCheck) for n, unused in sdfg.all_nodes_recursive())
+    scatters = [
+        r
+        for r in sdfg.all_control_flow_regions()
+        if isinstance(r, LoopRegion) and any(n.data == "a" for st in r.states() for n in st.data_nodes())
+    ]
+    assert len(scatters) == 1
+
+
 NW = dace.symbol("NW")
 NT = dace.symbol("NT")
 
@@ -1009,6 +1112,42 @@ def test_a_rebuilt_index_is_checked_under_its_outer_name():
     assert_rounds_are_right(sdfg)
 
 
+@pytest.mark.parametrize("condition, region", [(None, "rounds"), ("t < 9", "scatter_body")], ids=["always", "maybe"])
+def test_an_index_copied_in_a_nested_sdfg_is_checked_before_the_map(condition: str | None, region: str):
+    """qe_cegterg fills ``gmap`` by a map whose body copies one element in a nested SDFG. The check runs once before the
+    band map. Where the body may skip the copy it runs in the map, right before the loop that reads the index."""
+    sdfg = rounds_of_nested_scatters("rebuilt_by_a_nested_copy", "order", [SLOTS], "j", "i")
+    fill = next(s for s in sdfg.states() if s.label == "fill")
+    fill.remove_nodes_from(list(fill.nodes()))
+    body = dace.SDFG("copy_one")
+    body.add_array("values", [ROUNDS, SLOTS], dace.int64)
+    body.add_array("order", [SLOTS], dace.int64)
+    for symbol in "tj":
+        body.add_symbol(symbol, dace.int64)
+    if condition is None:
+        copy_state = body.add_state()
+    else:
+        branch = ControlFlowRegion("copied", sdfg=body)
+        block = ConditionalBlock("maybe")
+        body.add_node(block, is_start_block=True)
+        block.add_branch(CodeBlock(condition), branch)
+        copy_state = branch.add_state()
+    copy_state.add_nedge(
+        copy_state.add_read("values"), copy_state.add_write("order"), dace.Memlet("values[t, j] -> [j]")
+    )
+    entry, exit_node = fill.add_map("copy", {"j": f"0:{SLOTS}"})
+    nest = fill.add_nested_sdfg(body, {"values"}, {"order"}, {"t": "t", "j": "j"})
+    read = dace.Memlet(f"ip0[0:{ROUNDS}, 0:{SLOTS}]")
+    fill.add_memlet_path(fill.add_read("ip0"), entry, nest, dst_conn="values", memlet=read)
+    fill.add_memlet_path(nest, exit_node, fill.add_write("order"), src_conn="order", memlet=dace.Memlet("order[j]"))
+    sdfg.validate()
+
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert [where for where, window in checked_windows(sdfg)] == [region]
+    assert_rounds_are_right(sdfg)
+
+
 def test_an_unrelated_outer_array_of_the_same_name_is_not_checked_instead():
     """An outer ``gmap`` holds distinct values and feeds nothing: checking it would miss the duplicate in ``order``."""
     sdfg = rounds_of_nested_scatters("rebuilt_beside_a_namesake", "order", [SLOTS], "j", "i")
@@ -1055,10 +1194,11 @@ def test_a_connector_that_is_not_the_whole_container_is_checked_in_the_nest():
     sdfg = rounds_of_nested_scatters("rebuilt_part", "order", [2 * SLOTS], "j", "i")
     nest = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
     scatter = next(iter(nest.sdfg.nodes()))
-    whole = index_site(sdfg, scatter, "gmap", None)
+    window = guarded_scatter._scatter_idx_targets_for_loop(scatter, nest.sdfg, window_1d=True)["gmap"][1]
+    whole = index_site(sdfg, scatter, "gmap", window)
     assert (whole.anchor.label, whole.name) == ("bands", "order")
     nest.sdfg.arrays["gmap"].set_shape([SLOTS])
-    part = index_site(sdfg, scatter, "gmap", None)
+    part = index_site(sdfg, scatter, "gmap", window)
     assert part.anchor is scatter and part.name == "gmap"
 
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A map index read as a ``double`` converts the whole tile at once, not one lane at a time.
 
 ``out[i] = a[i] + (i + off)`` fills an int64 index tile ``base + lane`` and converts it to ``double`` with a cast
@@ -38,7 +39,9 @@ def test_lane_index_tile_converts_with_simd(isa):
         VectorizeConfig(widths=(8,), target_isa=isa, remainder_strategy=RemainderStrategy.MASKED_TAIL)
     ).apply_pass(sdfg, {})
     code = sdfg.generate_code()[0].clean_code
-    assert "tile_cvt_f64x8_i64_" in code, "the int64 -> double cast of the index tile is no tile function call"
+    # SVE calls its header's template, the other ISAs a function that spells its signature
+    call = "dace::tileops::tile_cvt<double, int64_t, 8" if isa is ISA.ARM_SVE else "tile_cvt_f64x8_i64_"
+    assert call in code, "the int64 -> double cast of the index tile is no tile function call"
     assert "dace::float64(_a[" not in code, "a cast still lowers to the per-lane loop"
     assert "DACE_LANE_SIMD" in code, "the index tile is not filled by a SIMD lane loop"
 

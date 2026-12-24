@@ -21,6 +21,7 @@ from dace.sdfg.state import (
     SymbolResolver,
     is_written,
     numeric_expression,
+    range_relations,
     written_containers,
 )
 from dace.subsets import Range
@@ -250,10 +251,7 @@ class FactsAnalysis(SymbolResolver):
                 low, high = (low, high) if positive else (high, low) if negative else (None, None)
                 # The body of a provably empty range never runs, so its bounds, which contradict, are not facts
                 if low is not None and not (sympy.sympify(high) - sympy.sympify(low)).is_negative:
-                    bounds = [
-                        symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(low), symbolic.symbol(name)),
-                        symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol(name), sympy.sympify(high)),
-                    ]
+                    bounds = range_relations(name, low, high)
                     relations += bounds
                     contingent += bounds
             # What the scope declares for its names

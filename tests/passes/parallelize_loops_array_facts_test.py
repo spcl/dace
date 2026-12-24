@@ -707,6 +707,71 @@ def test_an_order_out_of_a_nested_sdfg_is_no_container_to_prove():
     assert array_facts.nonnegative_containers(sdfg) == {"o"}
 
 
+def stores_under_a_compared_flag(test: str, flag: str) -> tuple[dace.SDFG, LoopRegion]:
+    """``for i: on = kind[i] == 1; if <test>: a[i] = 1; if kind[i + 1] == 1: a[i + 1] = 1``: where ``test`` holds for
+    kind 1, iterations i and i + 1 both store a[i + 1]. ``on`` is a ``scalar``, a ``symbol`` an edge assigns, or such a
+    symbol in a ``nested`` SDFG."""
+    sdfg = dace.SDFG("stores_under_a_compared_flag")
+    sdfg.add_symbol("N", dace.int64)
+    owner = dace.SDFG("iteration") if flag == "nested" else sdfg
+    for graph in {sdfg.name: sdfg, owner.name: owner}.values():
+        graph.add_array("kind", [N + 1], dace.int64)
+        graph.add_array("a", [N + 1], dace.float64)
+    for name in (
+        "kind_here",
+        "kind_next",
+        *([] if flag == "scalar" else ["on"]),
+        *(["i", "N"] if flag == "nested" else []),
+    ):
+        if name not in owner.symbols:
+            owner.add_symbol(name, dace.int64)
+    loop = LoopRegion("rows", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = owner if flag == "nested" else loop
+    last = body.add_state("compare", is_start_block=True)
+    if flag == "scalar":
+        sdfg.add_scalar("on", dace.int64, transient=True)
+        compare = last.add_tasklet("compare", {"k"}, {"o"}, "o = k == 1")
+        last.add_edge(last.add_read("kind"), None, compare, "k", dace.Memlet("kind[i]"))
+        last.add_edge(compare, "o", last.add_write("on"), None, dace.Memlet("on[0]"))
+    assignments = {"kind_here": "kind[i]", "kind_next": "kind[i + 1]"}
+    if flag != "scalar":
+        assignments["on"] = "kind[i] == 1"
+    for label, condition, element in (("own", test, "i"), ("ahead", "kind_next == 1", "i + 1")):
+        guard = ConditionalBlock(label)
+        body.add_edge(last, guard, dace.InterstateEdge(assignments=assignments if label == "own" else {}))
+        arm = ControlFlowRegion(f"{label}_arm")
+        guard.add_branch(CodeBlock(condition), arm)
+        state = arm.add_state(f"{label}_store", is_start_block=True)
+        one = state.add_tasklet("one", {}, {"o"}, "o = 1.0")
+        state.add_edge(one, "o", state.add_write("a"), None, dace.Memlet(f"a[{element}]"))
+        last = guard
+    if flag == "nested":
+        call = loop.add_state("call", is_start_block=True)
+        node = call.add_nested_sdfg(owner, {"kind"}, {"a"}, {"i": "i", "N": "N"})
+        call.add_edge(call.add_read("kind"), None, node, "kind", dace.Memlet("kind[0:N + 1]"))
+        call.add_edge(node, "a", call.add_write("a"), None, dace.Memlet("a[0:N + 1]"))
+    return sdfg, loop
+
+
+# Reproducer: ``on == 1`` with ``on = kind[i] == 1`` became ``Eq(Eq(kind[i], 1), 1)``, which sympy folds to False. The
+# term left the ``or``, and the two stores counted as exclusive
+@pytest.mark.parametrize("flag", ["scalar", "symbol", "nested"])
+@pytest.mark.parametrize("term", ["on", "on == 1", "on != 0", "on > 0"])
+def test_a_store_under_a_flag_compared_with_a_number_still_counts(term: str, flag: str):
+    sdfg, loop = stores_under_a_compared_flag(f"{term} or kind_here == 5", flag)
+    sdfg.validate()
+    assert array_facts.conflict_free_under_facts(sdfg, loop, "a") is None
+
+
+@pytest.mark.parametrize("flag", ["scalar", "symbol", "nested"])
+@pytest.mark.parametrize("term", ["not on", "on == 0", "on != 1"])
+def test_a_flag_compared_with_a_number_parts_the_stores_it_excludes(term: str, flag: str):
+    sdfg, loop = stores_under_a_compared_flag(term, flag)
+    sdfg.validate()
+    assert array_facts.conflict_free_under_facts(sdfg, loop, "a") is not None
+
+
 def store_at_a_computed_scalar(defect: str | None = None) -> tuple[dace.SDFG, LoopRegion]:
     """``for r: s = perm[r] - 1; j = s + 1; out[j] = val[r]``, ``s`` a transient scalar a tasklet writes and ``perm`` a
     declared permutation. ``defect`` breaks one condition for reading ``s`` as ``perm[r] - 1`` at the store."""
@@ -791,6 +856,85 @@ def test_a_scalar_that_may_hold_another_value_at_its_use_is_not_read_through(def
     sdfg, loop = store_at_a_computed_scalar(defect)
     sdfg.validate()
     assert array_facts.conflict_free_under_facts(sdfg, loop, "out") is None
+
+
+def overlapping_inner_loop_scatter() -> tuple[dace.SDFG, LoopRegion]:
+    """``for ky in 0:K: map b in 0:B: for i in 0:H: out[b, i + ky] += val[b, i]`` (convt2d shape).
+
+    Iterations of ``ky`` update overlapping rows of ``out`` as the inner loop ``i`` sweeps ``0:H``.
+    """
+    b_sym, h_sym, k_sym = dace.symbol("B"), dace.symbol("H"), dace.symbol("K")
+    sdfg = dace.SDFG("overlapping_inner_loop_scatter")
+    sdfg.add_symbol("B", dace.int64)
+    sdfg.add_symbol("H", dace.int64)
+    sdfg.add_symbol("K", dace.int64)
+    sdfg.add_array("val", [b_sym, h_sym], dace.float64)
+    sdfg.add_array("out", [b_sym, h_sym + k_sym - 1], dace.float64)
+
+    loop = LoopRegion("outer_ky", "ky < K", "ky", "ky = 0", "ky = ky + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+
+    inner_sdfg = dace.SDFG("inner_body")
+    inner_sdfg.add_symbol("B", dace.int64)
+    inner_sdfg.add_symbol("H", dace.int64)
+    inner_sdfg.add_symbol("K", dace.int64)
+    inner_sdfg.add_symbol("b", dace.int64)
+    inner_sdfg.add_symbol("ky", dace.int64)
+    inner_sdfg.add_array("val", [b_sym, h_sym], dace.float64)
+    inner_sdfg.add_array("out", [b_sym, h_sym + k_sym - 1], dace.float64)
+    inner_loop = LoopRegion("inner_i", "i < H", "i", "i = 0", "i = i + 1")
+    inner_sdfg.add_node(inner_loop, is_start_block=True)
+    inner_state = inner_loop.add_state("add", is_start_block=True)
+    tasklet = inner_state.add_tasklet("add", {"a", "v"}, {"o"}, "o = a + v")
+    inner_state.add_edge(inner_state.add_read("out"), None, tasklet, "a", dace.Memlet("out[b, i + ky]"))
+    inner_state.add_edge(inner_state.add_read("val"), None, tasklet, "v", dace.Memlet("val[b, i]"))
+    inner_state.add_edge(tasklet, "o", inner_state.add_write("out"), None, dace.Memlet("out[b, i + ky]"))
+
+    entry, exit_node = state.add_map("batches", {"b": "0:B"})
+    ns = state.add_nested_sdfg(
+        inner_sdfg,
+        {"val", "out"},
+        {"out"},
+        symbol_mapping={"B": "B", "H": "H", "K": "K", "b": "b", "ky": "ky"},
+    )
+    state.add_memlet_path(state.add_read("val"), entry, ns, dst_conn="val", memlet=dace.Memlet("val[b, 0:H]"))
+    state.add_memlet_path(state.add_read("out"), entry, ns, dst_conn="out", memlet=dace.Memlet("out[b, ky:ky + H]"))
+    state.add_memlet_path(
+        ns, exit_node, state.add_write("out"), src_conn="out", memlet=dace.Memlet("out[b, ky:ky + H]")
+    )
+    return sdfg, loop
+
+
+def test_an_inner_loop_index_added_to_the_outer_iterator_is_not_proven_conflict_free():
+    # Reproducer (convt2d_maxpool_htanh_mean_tanh): exact_accesses left inner loop variables unresolved,
+    # so conflict_free_under_facts treated them as loop-invariant constants and lifted ``ky`` without a WCR.
+    sdfg, loop = overlapping_inner_loop_scatter()
+    sdfg.validate()
+    assert array_facts.conflict_free_under_facts(sdfg, loop, "out") is None
+
+    ParallelizeLoops().apply_pass(sdfg, {})
+    sdfg.validate()
+    if "ky" not in loop_variables(sdfg):
+        # If lifted by reduce_accumulations, every map exit writing ``out`` must carry a WCR.
+        wcr_writes = [
+            edge.data.wcr
+            for sd in sdfg.all_sdfgs_recursive()
+            for st in sd.states()
+            for edge in st.edges()
+            if isinstance(edge.src, dace.nodes.MapExit) and edge.data.data == "out"
+        ]
+        assert wcr_writes and all(wcr is not None for wcr in wcr_writes)
+
+    rng = np.random.default_rng(11)
+    b_val, h_val, k_val = 4, 12, 3
+    val = rng.standard_normal((b_val, h_val))
+    out = np.zeros((b_val, h_val + k_val - 1))
+    sdfg(val=val, out=out, B=b_val, H=h_val, K=k_val)
+    expected = np.zeros_like(out)
+    for ky in range(k_val):
+        expected[:, ky : ky + h_val] += val
+    assert np.allclose(out, expected, rtol=1e-12, atol=1e-12)
 
 
 if __name__ == "__main__":

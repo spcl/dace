@@ -729,14 +729,16 @@ class OffloadToAccelerator(ppl.Pass):
     ) -> dict[str, list[tuple[SDFGState, MultiConnectorEdge]]]:
         """``{argument: outermost edges}`` of the host loads of single elements that can read a copy made at entry.
 
-        The argument is one no code writes, the element's index depends on arguments and constants only, and the
-        argument is read on every run: one that only a branch or a loop reads may be absent (an optional argument,
-        a pointer guarded by ``is_associated``) and is loaded where it is.
+        A kernel reads the argument itself, so a load inside one is not among them. The argument is one no code
+        writes, the element's index depends on arguments and constants only, and the argument is read on every run:
+        one that only a branch or a loop reads may be absent (an optional argument, a pointer guarded by
+        ``is_associated``) and is loaded where it is.
         """
-        arguments = {str(symbol) for symbol in sdfg.free_symbols}
+        arguments = {str(symbol) for symbol in sdfg.free_symbols} - loop_analysis.assigned_symbols(sdfg)
         found: dict[str, list[tuple[SDFGState, MultiConnectorEdge]]] = {}
         unconditional: OrderedSet[str] = OrderedSet()
         for state in sdfg.states():
+            scopes = state.scope_dict()
             for node in state.data_nodes():
                 name = node.data
                 desc = sdfg.arrays[name]
@@ -745,6 +747,8 @@ class OffloadToAccelerator(ppl.Pass):
                 for edge in state.out_edges(node):
                     # Every use the edge fans out to must be such a load, or it would move a kernel's read
                     leaves = state.memlet_tree(edge).leaves()
+                    if any(enclosing_kernel(scopes, leaf.dst) is not None for leaf in leaves):
+                        continue
                     loads = [self.loads_element(state, state.memlet_path(leaf), arguments) for leaf in leaves]
                     if None not in loads:
                         found.setdefault(name, []).append((state, edge))
@@ -760,13 +764,14 @@ class OffloadToAccelerator(ppl.Pass):
         whether a load runs whenever ``state.sdfg`` does.
         """
         sdfg, source, target = state.sdfg, path[0].src, path[-1].dst
-        subset = path[-1].data.subset
+        # The memlet may name the scalar (``a[0] <- table[i]``), so its own subset need not be the element read
+        subset = path[-1].data.get_src_subset(path[-1], state)
         if subset is None or not {str(symbol) for symbol in subset.free_symbols} <= arguments:
             return None
         if isinstance(target, nodes.AccessNode):
             desc = sdfg.arrays[target.data]
             element = sdfg.arrays[source.data].total_size != 1 and desc.transient and desc.total_size == 1
-            return runs_on_every_path(state) if element and path[0].data.num_elements() == 1 else None
+            return runs_on_every_path(state) if element and subset.num_elements() == 1 else None
         if not isinstance(target, nodes.NestedSDFG) or path[-1].dst_conn in target.out_connectors:
             return None
         body, name = target.sdfg, path[-1].dst_conn
@@ -784,7 +789,7 @@ class OffloadToAccelerator(ppl.Pass):
             str(symbol)
             for symbol, value in target.symbol_mapping.items()
             if {str(free) for free in symbolic.pystr_to_symbolic(value).free_symbols} <= arguments
-        }
+        } - loop_analysis.assigned_symbols(body)
         loads = [self.loads_element(body_state, inner_path, bound) for body_state, inner_path in inner]
         if not loads or None in loads:
             return None

@@ -454,7 +454,7 @@ def test_a_state_moves_whole_into_an_empty_one():
     with mock.patch.object(SDFGState, "add_edge", autospec=True) as added:
         source.move_contents_to(target)
     assert not added.called
-    assert source.is_empty() and not source.edges() and source.scope_children() == {}
+    assert source.is_empty() and not source.edges() and source.scope_children() == {None: []}
     assert target.nodes() == nodes and target.edges() == edges and target.node_id(nodes[-1]) == len(nodes) - 1
     assert all(nest.sdfg.parent is target and nest.sdfg.parent_sdfg is sdfg for nest in nests)
     kept = list(sdfg.cfg_list)

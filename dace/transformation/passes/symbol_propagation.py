@@ -26,7 +26,14 @@ from dace.sdfg.state import (
     LoopRegion,
     is_written,
 )
-from dace.symbolic import SymbolicType, equalize_symbols_across, pystr_to_symbolic, serialization_symbol_dtypes
+from dace.symbolic import (
+    SymbolicType,
+    equalize_symbols_across,
+    pystr_to_symbolic,
+    replace_symbols,
+    serialization_symbol_dtypes,
+    symbol_replacements,
+)
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 
@@ -275,6 +282,16 @@ def nested_sdfg_shape_symbols(state: SDFGState) -> set[str]:
             if not edge.data.is_empty():
                 names |= {str(s) for s in state.sdfg.arrays[edge.data.data].free_symbols}
     return names
+
+
+def restate_symbol_mappings(state: SDFGState, values: dict[str, str]) -> None:
+    """Replace the symbols ``values`` in what the nested SDFGs of ``state`` map their symbols to, after the shapes of the
+    containers connected to them took those values."""
+    replacements = symbol_replacements(values)
+    for node in state.nodes():
+        if values and isinstance(node, nodes.NestedSDFG):
+            for name, value in node.symbol_mapping.items():
+                node.symbol_mapping[name] = replace_symbols(pystr_to_symbolic(value), replacements)
 
 
 def connector_shape_symbols(sd: SDFG) -> set[str]:
@@ -582,7 +599,11 @@ class SymbolPropagation(ppl.Pass):
 
         if safe_subs:
             self._arm_invariant(sd)
+            # The state substitution left the names these shapes use in the symbol mappings of the nested SDFGs
+            restated = {state: nested_sdfg_shape_symbols(state) & safe_subs.keys() for state in sd.states()}
             sd.replace_dict(safe_subs, replace_keys=False, replace_in_graph=False)
+            for state, names in restated.items():
+                restate_symbol_mappings(state, {name: safe_subs[name] for name in names})
             for state in sd.states():
                 self._state_reads.pop(state, None)
 
