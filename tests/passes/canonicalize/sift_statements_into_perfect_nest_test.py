@@ -431,6 +431,17 @@ def test_refuses_an_accumulation_across_the_outer_axis():
     assert np.allclose(out, expected)
 
 
+def test_an_ordering_edge_into_the_accumulator_read_does_not_hide_it():
+    sdfg = _neighbour_accumulate.to_sdfg(simplify=True)
+    ordered = 0
+    for state in sdfg.states():
+        for read in [n for n in state.data_nodes() if n.data == "acc" and state.in_degree(n) == 0]:
+            state.add_nedge(state.add_access("w"), read, dace.Memlet())
+            ordered += 1
+    assert ordered
+    assert sift_imperfect_nests(sdfg) == 0
+
+
 def test_new_start_block_set_correctly():
     """After a pre-sift the inner loop's start block must BE the pre-guard ConditionalBlock, so
     dominator-based analysis stays correct: simplify() runs without KeyError and stays bit-exact."""
@@ -575,6 +586,7 @@ if __name__ == "__main__":
     test_cpu_target_noop()
     test_refuses_outer_axis_carry()
     test_refuses_an_accumulation_across_the_outer_axis()
+    test_an_ordering_edge_into_the_accumulator_read_does_not_hide_it()
     test_new_start_block_set_correctly()
     for target in ("cpu", "gpu"):
         test_aligned_pre_shape_is_distributed_not_sunk(target)

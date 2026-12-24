@@ -94,7 +94,7 @@ def extend_structural_symbols(sd: SDFG, found: StructuralSymbols) -> None:
                 stack.append(name)
 
 
-def is_boolean_value(sd: SDFG, value: ast.expr, connectors: dict[str, bool] | None = None) -> bool:
+def is_boolean_value(sd: SDFG, value: ast.expr) -> bool:
     """Whether an expression assigned to a symbol is boolean: a comparison, ``not``/``and``/``or``, a bool literal, or a read of a ``bool`` container."""
     if isinstance(value, (ast.Compare, ast.BoolOp)):
         return True
@@ -105,8 +105,6 @@ def is_boolean_value(sd: SDFG, value: ast.expr, connectors: dict[str, bool] | No
     if isinstance(value, ast.Subscript):
         value = value.value
     if isinstance(value, ast.Name):
-        if connectors is not None and value.id in connectors:
-            return connectors[value.id]
         return value.id in sd.arrays and sd.arrays[value.id].dtype == dtypes.bool
     return False
 

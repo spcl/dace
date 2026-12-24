@@ -15,7 +15,7 @@ from dace import SDFG, SDFGState, data, dtypes, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
 from dace.memlet import Memlet
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, is_read
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -584,7 +584,7 @@ class NormalizeWCR(ppl.Pass):
             # A body that reads back what it folds into its out-only scalar connector reads the private: start it at
             #  the identity. A body that only accumulates by WCR stays one state, the shape reductions are lowered from.
             if isinstance(src, nodes.NestedSDFG) and any(
-                isinstance(n, nodes.AccessNode) and n.data == src_conn and st.out_degree(n) > 0
+                isinstance(n, nodes.AccessNode) and n.data == src_conn and is_read(st, n)
                 for st in src.sdfg.states()
                 for n in st.nodes()
             ):

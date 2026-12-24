@@ -2744,9 +2744,9 @@ class LoopLift:
     lifted_entry: nodes.MapEntry | None = None
     lifted_state: SDFGState | None = None
 
-    def probe(self, permissive: bool = False) -> bool:
+    def probe(self) -> bool:
         """Whether :attr:`loop` lifts as the graph stands; on a refusal, :attr:`last_refusal` says why."""
-        return self.can_lift(self.loop.parent_graph, self.loop.sdfg, permissive)
+        return self.can_lift(self.loop.parent_graph, self.loop.sdfg)
 
     def rewrite(self) -> None:
         """Lift :attr:`loop`, which :meth:`probe` accepted on the current graph."""

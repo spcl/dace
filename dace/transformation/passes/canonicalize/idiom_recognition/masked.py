@@ -27,9 +27,17 @@ from dace.frontend.python import astutils
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import (
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SDFGState,
+    is_written,
+)
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
 from dace.transformation.passes.canonicalize.guard_values import guard_source
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
@@ -102,7 +110,7 @@ def value_of(
         desc = state.sdfg.arrays[source.data]
         if desc.transient and desc.total_size == 1 and state.in_degree(source) == 1:
             return value_of(state, state.in_edges(source)[0], coeff, prior, leaves, staged)
-        if state.in_degree(source) == 0 and source.data in staged:
+        if not is_written(state, source) and source.data in staged:
             return staged[source.data]  # set by a hoisted invariant (a loop preheader)
         leaves.append(sympy.Symbol(f"__masked_leaf{len(leaves)}"))
         return leaves[-1]
@@ -132,14 +140,7 @@ def readers_follow_writer(
     dominators: dict[ControlFlowBlock, set[ControlFlowBlock]],
 ) -> bool:
     """Whether one writer reaches every bare read of ``name`` on every control-flow path."""
-    readers = [
-        state
-        for state in states
-        if any(
-            node.data == name and state.in_degree(node) == 0 and state.out_degree(node) > 0
-            for node in state.data_nodes()
-        )
-    ]
+    readers = [state for state in states if name in loop_analysis.upward_exposed_reads(state)]
     return write_state not in readers and all(write_state in dominators.get(state, ()) for state in readers)
 
 
@@ -149,7 +150,7 @@ def staged_values(states: list[SDFGState], coeff: tuple[str, tuple[sympy.Basic, 
     for state in states:
         for node in state.data_nodes():
             desc = state.sdfg.arrays[node.data]
-            if desc.transient and desc.total_size == 1 and state.in_degree(node):
+            if desc.transient and desc.total_size == 1 and is_written(state, node):
                 writers.setdefault(node.data, []).append((state, node))
     dominators = {}
     if writers and states:
@@ -276,7 +277,7 @@ def vanishes(
         return False  # a map, nested SDFG or library node: not checked
     for node in state.data_nodes():
         desc = state.sdfg.arrays[node.data]
-        if state.in_degree(node) == 0 or (desc.transient and desc.total_size == 1):
+        if not is_written(state, node) or (desc.transient and desc.total_size == 1):
             continue  # a read, or a staged value
         for edge in state.in_edges(node):
             if edge.data.is_empty():
@@ -497,7 +498,7 @@ def unguard(sdfg: SDFG, cond: ConditionalBlock) -> ControlFlowRegion | None:
         return None
     staged = staged_values(states, coeff)
     loaded = loaded_symbols(sdfg)
-    written = {n.data for state in states for n in state.data_nodes() if state.in_degree(n)}
+    written = {n.data for state in states for n in state.data_nodes() if is_written(state, n)}
     if set(scalars) & written:
         return None  # the masked read would see an operand the body has changed
     assigned = {
@@ -505,7 +506,7 @@ def unguard(sdfg: SDFG, cond: ConditionalBlock) -> ControlFlowRegion | None:
     }
     if not all(vanishes(state, coeff, staged, loaded, assigned, written) for state in states):
         return None
-    if any(node.data == coeff[0] and state.in_degree(node) for state in states for node in state.data_nodes()):
+    if any(node.data == coeff[0] and is_written(state, node) for state in states for node in state.data_nodes()):
         return None  # the body writes the coefficient array
     # The guard's symbols die with it unless something else reads them
     read = names_used(sdfg, cond)

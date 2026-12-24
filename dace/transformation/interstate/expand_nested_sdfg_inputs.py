@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Widen a top-level NSDFG's in/out subsets to the full outer arrays so
 :class:`~dace.transformation.interstate.multistate_inline.InlineMultistateSDFG` can inline it.
 
@@ -30,7 +31,7 @@ from dace.codegen.common import CodeBlock
 from dace.frontend.python import astutils
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
-from dace.properties import Property, make_properties
+from dace.properties import make_properties
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
@@ -317,7 +318,6 @@ def window_steps(
 
 
 def widen_far_side_of_copy(
-    state: SDFGState,
     edge: MultiConnectorEdge,
     inner_name: str,
     inner_shape: tuple,
@@ -396,7 +396,7 @@ def _rewrite_memlets_with_offset(
             if memlet is None or memlet.is_empty():
                 continue
             if memlet.data != inner_name:
-                widen_far_side_of_copy(state, edge, inner_name, inner_shape, outer_ranges)
+                widen_far_side_of_copy(edge, inner_name, inner_shape, outer_ranges)
                 continue
             new_range_list, inner_is_full_rank = outer_ranges(as_range(memlet.subset).ranges)
             if not inner_is_full_rank:
@@ -748,13 +748,6 @@ class ExpandNestedSDFGInputs(transformation.SingleStateTransformation):
 
     nested_sdfg = transformation.PatternNode(nodes.NestedSDFG)
 
-    top_level_only = Property(
-        dtype=bool,
-        default=False,
-        desc="If True, only apply to top-level NSDFGs, i.e. NSDFGs that are "
-        "not nested inside a Map scope (their enclosing scope entry is None).",
-    )
-
     @classmethod
     def expressions(cls):
         return [sdutil.node_path_graph(cls.nested_sdfg)]
@@ -766,9 +759,6 @@ class ExpandNestedSDFGInputs(transformation.SingleStateTransformation):
     def can_be_applied(self, state: SDFGState, expr_index, sdfg: SDFG, permissive=False) -> bool:
         nsdfg_node = self.nested_sdfg
         if nsdfg_node.no_inline:
-            return False
-        # Restrict to top-level NSDFGs (no enclosing Map) when requested.
-        if self.top_level_only and state.entry_node(nsdfg_node) is not None:
             return False
         # Refuse when every in/out edge already reads the full outer array -- nothing to widen,
         # and re-applying would spin ``apply_transformations_repeated`` forever.

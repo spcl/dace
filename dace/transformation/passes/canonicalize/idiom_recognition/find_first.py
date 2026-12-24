@@ -28,6 +28,7 @@ from dace.sdfg.state import (
 )
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import names_in
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import (
     get_init_assignment,
     get_loop_end,
@@ -468,18 +469,13 @@ class FindFirstLift:
         for state in effect_chain:
             if state.free_symbols & assigned:
                 return False
+            if loop_analysis.upward_exposed_reads(state) & written:
+                return False  # reads what an earlier record wrote
             for node in state.nodes():
                 if isinstance(node, nodes.NestedSDFG) or (
                     isinstance(node, nodes.CodeNode) and node.has_side_effects(sdfg)
                 ):
                     return False
-                if (
-                    isinstance(node, nodes.AccessNode)
-                    and state.in_degree(node) == 0
-                    and state.out_degree(node)
-                    and node.data in written
-                ):
-                    return False  # reads what an earlier record wrote
             for edge in state.edges():
                 if edge.data.is_empty() or not isinstance(edge.dst, nodes.AccessNode):
                     continue

@@ -226,11 +226,11 @@ def insert_scatter_guard(
     sdfg: SDFG,
     idx_name: str,
     emit_trap: bool = True,
-    elide_if_injective: bool = True,
     index_slice: ScatterIndexSlice | None = None,
     region: SDFG | None = None,
 ) -> str | None:
-    """Emit a tag+verify+abort guard for ``idx_name`` at the earliest legal CFG point.
+    """Emit a tag+verify+abort guard for ``idx_name`` at the earliest legal CFG point, or none when a whole 1-D index
+    array is distinct at compile time (:func:`scatter_index_is_provably_injective`).
 
     :param sdfg: The data-owning SDFG: ``idx_name`` and the new count/tag descriptors are
         resolved and added here. Normally the root SDFG.
@@ -241,14 +241,6 @@ def insert_scatter_guard(
         symbol is returned for the caller to thread into its own runtime
         check (e.g. a ``ConditionalBlock`` selecting between a parallel and
         a fallback sequential branch).
-    :param elide_if_injective: When ``True`` (default -- *Lever 1*), first run the
-        compile-time injectivity analysis (:func:`scatter_index_is_provably_injective`).
-        If it proves ``idx_name``'s runtime values are all distinct, no guard is emitted
-        at all (a plain scatter with no runtime check): the runtime ``ScatterConflictCheck``
-        would inevitably find a zero duplicate-count, so the O(n) passes it runs are
-        pure overhead. Pass ``False`` to force a guard regardless (e.g. structural tests).
-        Ignored (no elision) when ``index_slice`` is given -- the injectivity analysis only
-        covers a 1-D full-array producer.
     :param index_slice: When given, ``idx_name`` may be a rank>=2 Array: the guard scans only
         the 1-D window ``index_slice`` describes instead of requiring the whole array be 1-D.
     :param region: The control-flow region the new guard STATES are placed into (its own
@@ -285,7 +277,7 @@ def insert_scatter_guard(
 
     # Lever 1: static-injective elision. When the index array is provably a set of distinct
     # values at compile time, the runtime conflict check is dead weight -- drop it entirely.
-    if index_slice is None and elide_if_injective and scatter_index_is_provably_injective(sdfg, idx_name):
+    if index_slice is None and scatter_index_is_provably_injective(sdfg, idx_name):
         return None
 
     # Capture the original CFG entry + definer states BEFORE adding the guard states, whose
@@ -302,7 +294,7 @@ def insert_scatter_guard(
     check_state, trap_state, count_name, trap_sym = build_guard_states(
         sdfg, idx_name, emit_trap=emit_trap, index_slice=index_slice, region=region
     )
-    _splice_guard_into_cfg(region, idx_name, check_state, trap_state, count_name, trap_sym, def_states, original_start)
+    _splice_guard_into_cfg(region, check_state, trap_state, count_name, trap_sym, def_states, original_start)
     return None if emit_trap else trap_sym
 
 
@@ -623,7 +615,6 @@ def top_level_block(block, region):
 
 def _splice_guard_into_cfg(
     region: SDFG,
-    idx_name: str,
     check_state: SDFGState,
     trap_state: SDFGState | None,
     count_name: str,

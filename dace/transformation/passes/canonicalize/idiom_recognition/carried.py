@@ -35,6 +35,7 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
     SDFGState,
+    is_written,
 )
 from dace.sdfg.tasklet_utils import copy_input_connector, tasklet_assignment
 from dace.sdfg.utils import value_edges
@@ -399,10 +400,7 @@ def convert_logical_updates(loop: LoopRegion) -> int:
                 ]
                 ast.fix_missing_locations(ast.Module(body=renamed, type_ignores=[]))
                 tasklet.code.code = renamed
-            try:
-                found = AugAssignToWCR.update(tasklet, value_edges(state.in_edges(tasklet)), write)
-            except Exception:
-                found = None
+            found = AugAssignToWCR.update(tasklet, value_edges(state.in_edges(tasklet)), write)
             if found is None or found[0] not in ("or", "and") or found[1].data.data != name:
                 tasklet.code = original_code
                 if temp_edge is not None:
@@ -538,7 +536,7 @@ def names_seen_outside(state: SDFGState, sdfg: SDFG) -> dict[str, None]:
         for c in r.get_meta_codeblocks()
         for s in c.get_free_symbols()
     ]
-    seen += [dn.data for dn in state.data_nodes() if state.in_degree(dn) == 0]
+    seen += [dn.data for dn in state.data_nodes() if not is_written(state, dn)]
     return dict.fromkeys(seen)
 
 
@@ -646,7 +644,7 @@ def masked_accumulator(true_state: SDFGState, sdfg: SDFG) -> tuple[str, nodes.Ac
     for n in true_state.data_nodes():
         if (
             n is not sink_ans[0]
-            and true_state.in_degree(n) > 0
+            and is_written(true_state, n)
             and (not sdfg.arrays[n.data].transient or n.data in seen_elsewhere)
         ):
             return None
@@ -964,7 +962,7 @@ def resolve_guard_cond(match: MaskedMatch, sdfg: SDFG, guard_inputs: dict[str, t
     # A read that is neither the addend nor a wireable ``__guardN`` input lands in ``unwireable``: a refusal.
     unwireable: list[ast.AST] = []
     resolving: dict[str, None] = {}
-    written = {n.data for n in match.true_state.data_nodes() if match.true_state.in_degree(n) > 0}
+    written = {n.data for n in match.true_state.data_nodes() if is_written(match.true_state, n)}
 
     class GuardSubst(ast.NodeTransformer):
         """Inline interstate bindings, remap the addend's element, and wire other guard reads as mask inputs."""
@@ -1029,7 +1027,7 @@ def guard_read_is_wireable(match: MaskedMatch, sdfg: SDFG, arr_name: str, idx: a
     desc = sdfg.arrays.get(arr_name)
     if desc is None:
         return False
-    if arr_name in {n.data for n in match.true_state.data_nodes() if match.true_state.in_degree(n) > 0}:
+    if arr_name in {n.data for n in match.true_state.data_nodes() if is_written(match.true_state, n)}:
         return False
     available = available_symbols(match, sdfg)
     for sub in ast.walk(idx):
@@ -1340,7 +1338,7 @@ def carried_values(loop: LoopRegion) -> list[Carried]:
             for edge in state.in_edges(node):
                 if edge.data.is_empty():
                     continue
-                found = update_of(state, node, edge, guard, facts, copies, entries)
+                found = update_of(state, node, edge, facts, copies, entries)
                 if found is None:
                     continue
                 final, subset, tasklet, out_conn, update = found
@@ -1432,7 +1430,6 @@ def update_of(
     state: SDFGState,
     node: nodes.AccessNode,
     edge: MultiConnectorEdge[Memlet],
-    guard: sympy.Basic | None,
     facts: Any,
     copies: dict[str, tuple[str, Any]],
     entries: list[tuple[SDFGState, sympy.Basic | None]],
@@ -1861,7 +1858,6 @@ class ChainStep:
 
     binop: nodes.Tasklet
     acc_read_node: nodes.AccessNode  # AccessNode(acc) feeding the accumulator connector
-    acc_read_edge: MultiConnectorEdge[Memlet]  # acc_read_node -> binop (accumulator operand)
     inc_edge: MultiConnectorEdge[Memlet]  # <src> -> binop (increment operand)
     write_final: nodes.AccessNode  # AccessNode(acc) this step ultimately writes
     write_intermediates: list[nodes.AccessNode]  # transient staging nodes to delete
@@ -1976,7 +1972,7 @@ def accumulation_step(sdfg: SDFG, st: SDFGState, tasklet: nodes.Tasklet) -> Chai
     if sdfg.arrays.get(acc_name) is None:
         return None
     return ChainStep(
-        tasklet, acc_edge.src, acc_edge, inc_edge, write_final, intermediates, copies, acc_name, write_subset, op_type
+        tasklet, acc_edge.src, inc_edge, write_final, intermediates, copies, acc_name, write_subset, op_type
     )
 
 
@@ -2284,17 +2280,13 @@ class LiftReductions(ArgReductionLift, ppl.Pass):
 
     CATEGORY: str = "Canonicalization"
 
-    permissive = properties.Property(dtype=bool, default=False, desc="Use permissive scalar-reduction matching.")
-
-    def __init__(self, only: list[LoopRegion] | None = None, permissive: bool = False) -> None:
+    def __init__(self, only: list[LoopRegion] | None = None) -> None:
         """Configure the reduction family.
 
         :param only: Restrict scalar or arg reductions to these loops.
-        :param permissive: Permit the scalar row's less restrictive matching.
         """
         super().__init__()
         self._only = only
-        self.permissive = permissive
 
     def modifies(self) -> ppl.Modifies:
         """:returns: the graph elements this pass may rewrite."""
@@ -2333,7 +2325,7 @@ class LiftReductions(ArgReductionLift, ppl.Pass):
             before = lifted
             lifted += self.lift_plain(sdfg, pipeline_results)
         else:
-            lifted += lift_scalar_reductions(sdfg, permissive=self.permissive, only=self._only) or 0
+            lifted += lift_scalar_reductions(sdfg, only=self._only) or 0
         created = lifted - before
         if Row.MASKED_REDUCE in rows:
             lifted += lift_masked(sdfg, pipeline_results)
@@ -2366,13 +2358,13 @@ class LiftReductions(ArgReductionLift, ppl.Pass):
 
         A refused first attempt retries after ``LiftPreprocess``.
         """
-        lifted = lift_scalar_reductions(sdfg, permissive=self.permissive, only=self._only) or 0
+        lifted = lift_scalar_reductions(sdfg, only=self._only) or 0
         if lifted:
             return lifted
         preprocessed = LiftPreprocess().apply_pass(sdfg, pipeline_results) or 0
         lifted += preprocessed
         if preprocessed:
-            lifted += lift_scalar_reductions(sdfg, permissive=self.permissive, only=self._only) or 0
+            lifted += lift_scalar_reductions(sdfg, only=self._only) or 0
         return lifted
 
     def lift_array(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int:

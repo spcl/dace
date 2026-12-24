@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LoopFusion``: the single-pair transformation form of loop fusion -- the LoopRegion analogue of
 ``MapFusionVertical``, for the residual sequential loops left after ``LoopToMap``.
 
@@ -55,6 +56,7 @@ from dace.sdfg.state import (
 )
 from dace.transformation import transformation
 from dace.transformation.dataflow import map_fusion_vertical
+from dace.transformation.helpers import names_in
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize.guarded_fusion import (
@@ -73,7 +75,7 @@ from dace.transformation.passes.parallelization.parallelize_loops import loop_pa
 class LoopFusion(transformation.MultiStateTransformation):
     """Fuse one consecutive same-range sequential sibling loop pair into a single loop.
 
-    Applicable only where the fusion is provably value-preserving, and (``defer_doall``) never on a
+    Applicable only where the fusion is provably value-preserving, and never on a
     loop that is independently parallel, which is left to ``LoopToMap``. ``first`` is the surviving
     loop; ``second``'s body is appended to it per iteration and ``second`` is spliced out.
     """
@@ -83,12 +85,6 @@ class LoopFusion(transformation.MultiStateTransformation):
     # Only in the split-accumulator expression: the state setting the remainder's fresh accumulator, and the one folding it
     init_state = transformation.PatternNode(SDFGState)
     post_state = transformation.PatternNode(SDFGState)
-
-    defer_doall = properties.Property(
-        dtype=bool,
-        default=True,
-        desc="Refuse a pair with an independently parallel loop: serializing it is LoopToMap's work undone.",
-    )
 
     @classmethod
     def expressions(cls):
@@ -144,7 +140,7 @@ class LoopFusion(transformation.MultiStateTransformation):
             return False
         # Never serialize a loop that could parallelize on its own -- leave it to LoopToMap. Post-LoopToMap
         # this is already true of every candidate; the guard keeps it correct if it runs earlier.
-        if self.defer_doall and (loop_parallelizes(first) or loop_parallelizes(second)):
+        if loop_parallelizes(first) or loop_parallelizes(second):
             return False
         return self._fusion_legal(first, second, acc1, acc2) and not self._iterator_read_after(graph, first, second)
 
@@ -177,7 +173,7 @@ class LoopFusion(transformation.MultiStateTransformation):
         if not self._same_iteration_space(first, second):
             merge_adjacent(graph, first, second)
             return
-        self._merge(sdfg, graph, first, second)
+        self._merge(graph, first, second)
         self._contract_localized_intermediates(sdfg, first)
 
     # legality kernel (shared source of truth; the FuseScopes pass calls this transformation)
@@ -206,7 +202,7 @@ class LoopFusion(transformation.MultiStateTransformation):
             return False
         # Same start and stride: equal trip counts mean the iterators take the same values, however the
         #  last value is spelled (``i < 2*N`` and ``i <= 2*N - 1`` under stride 2).
-        return symbolically_equal(i1, i2) and symbolic.provably_equal(t1, t2)
+        return i1 is not None and i2 is not None and symbolically_equal(i1, i2) and symbolic.provably_equal(t1, t2)
 
     @staticmethod
     def _shares_symbols(first: LoopRegion, second: LoopRegion) -> bool:
@@ -278,11 +274,7 @@ class LoopFusion(transformation.MultiStateTransformation):
             if e.data.condition.as_string not in ("1", "True", "(1)"):
                 return None
             for lhs, rhs in (e.data.assignments or {}).items():
-                try:
-                    rhs_free = {str(s) for s in symbolic.pystr_to_symbolic(rhs).free_symbols}
-                except Exception:  # noqa: BLE001 -- unparsable RHS: assume self-reference, refuse
-                    rhs_free = {lhs}
-                if lhs in rhs_free:
+                if lhs in names_in(rhs):
                     return None
         return order, [copy.deepcopy(e.data) for e in ordered_edges]
 
@@ -542,7 +534,7 @@ class LoopFusion(transformation.MultiStateTransformation):
         return True
 
     @staticmethod
-    def _merge(sdfg: SDFG, cfg: ControlFlowRegion, first: LoopRegion, second: LoopRegion):
+    def _merge(cfg: ControlFlowRegion, first: LoopRegion, second: LoopRegion):
         """Append ``second``'s body to ``first``'s and splice ``second`` out.
 
         ``first`` keeps its header and iterator; ``second``'s body blocks (``_body_chain`` -- a linear

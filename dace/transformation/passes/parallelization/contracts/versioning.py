@@ -871,7 +871,7 @@ class SegmentLoop:
 
     def accesses_confined(self, members, counters, worklists, base_symbols, ranges) -> bool:
         """Whether every access to a container the loop writes is confined to the iteration's segment."""
-        written = {node.data for state in self.states() for node in state.data_nodes() if state.in_degree(node) > 0}
+        written = {node.data for state in self.states() for node in state.data_nodes() if is_written(state, node)}
         for state in self.states():
             for edge in state.edges():
                 if edge.data.is_empty():
@@ -2387,7 +2387,7 @@ def row_table(slot: LoopRegion, name: str, extents: list[symbolic.SymbolicType])
         (state, node)
         for state in sdfg.states()
         for node in state.data_nodes()
-        if node.data == name and state.in_degree(node) > 0
+        if node.data == name and is_written(state, node)
     ]
     if len(writers) != 1 or writers[0][0].parent_graph is not slot:
         return None

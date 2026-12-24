@@ -166,7 +166,7 @@ def test_a_floored_modulo_on_a_mapped_loop_is_left_to_py_mod(program):
     # The remaining loop, and the peeled iteration only when its body holds a loop that could keep a wrap.
     assert len(peel._peel_segments(loop, 1, "back")) == (2 if nested else 1)
     before = _json_digest(sdfg)
-    assert peel._best_modulo_peel_for(loop, sdfg) is None
+    assert peel._best_modulo_peel_for(loop) is None
     assert peel.apply_pass(sdfg, {}) is None
     assert _json_digest(sdfg) == before
 
@@ -194,7 +194,7 @@ def test_a_negative_truncating_modulo_is_peeled_even_when_the_loop_maps():
     assert loop_parallelizes(loop)
     peel = ModuloBandSplit(peel_limit=4)
     assert peel.has_negative_truncating_wrap(loop)
-    assert peel._best_modulo_peel_for(loop, sdfg)[:2] == (1, "front")
+    assert peel._best_modulo_peel_for(loop)[:2] == (1, "front")
     assert peel.apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert not any(
@@ -219,8 +219,8 @@ def test_a_floored_symbolic_wrap_on_a_mapped_loop_is_left_alone():
     peel = ModuloBandSplit(peel_limit=4)
     before = _json_digest(sdfg)
     assert loop_parallelizes(loop)
-    assert peel._best_modulo_peel_for(loop, sdfg) is None
-    assert peel._best_modulo_split_for(loop, sdfg) is None
+    assert peel._best_modulo_peel_for(loop) is None
+    assert peel._best_modulo_split_for(loop) is None
     assert peel.apply_pass(sdfg, {}) is None
     assert _json_digest(sdfg) == before
 
@@ -318,8 +318,8 @@ def test_a_truncating_symbolic_wrap_splits_at_its_band_crossing_and_keeps_the_va
     peel = ModuloBandSplit(peel_limit=4)
     before = _json_digest(sdfg)
     assert loop_parallelizes(loop)
-    assert peel._best_modulo_peel_for(loop, sdfg) is None
-    found = peel._best_modulo_split_for(loop, sdfg)
+    assert peel._best_modulo_peel_for(loop) is None
+    found = peel._best_modulo_split_for(loop)
     assert _json_digest(sdfg) == before
     assert found is not None
     x, relations = found

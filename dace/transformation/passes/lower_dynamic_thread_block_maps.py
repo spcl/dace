@@ -488,7 +488,7 @@ class KernelLowering:
         # What the map is only ordered against stays ordered against the nested SDFG
         before = [e.src for e in state.in_edges(entry) if e.data.is_empty()]
         after = [e.dst for e in state.out_edges(exit_) if e.data.is_empty()]
-        self.move_scope(state, entry, exit_, program.batch)
+        self.move_scope(state, entry, program.batch)
         program.batch.replace(self.param, OWNER)
         self.add_block_rounds(program)
         self.add_warp_and_thread_rounds(program)
@@ -690,7 +690,7 @@ class KernelLowering:
             state.add_edge(reads[edge.data.data], None, tasklet, edge.dst_conn, copy.deepcopy(edge.data))
 
     @staticmethod
-    def move_scope(state: SDFGState, entry: nodes.MapEntry, exit_: nodes.MapExit, target: SDFGState) -> None:
+    def move_scope(state: SDFGState, entry: nodes.MapEntry, target: SDFGState) -> None:
         """Moves the map scope into ``target``, where its data is read and written through access nodes of its own."""
         scope = state.scope_subgraph(entry).nodes()
         inside = set(scope)

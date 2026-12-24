@@ -770,7 +770,6 @@ class ArgReductionLift:
         self,
         rhs: str,
         loop: LoopRegion,
-        sdfg: SDFG,
         array: str,
         base: Any,
         coeff: Any,
@@ -832,7 +831,7 @@ class ArgReductionLift:
         writes = state_scalar_writes(state, sdfg)
         if writes is None or carrier not in writes:
             return False, None, 0
-        if not self.scalar_value_matches(writes[carrier], loop, sdfg, array, base, coeff, transform, prep):
+        if not self.scalar_value_matches(writes[carrier], loop, array, base, coeff, transform, prep):
             return False, None, 0
         others = [name for name in writes if name != carrier]
         if len(others) > 1:
