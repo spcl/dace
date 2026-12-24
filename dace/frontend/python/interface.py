@@ -118,7 +118,12 @@ def method(f: F) -> parser.DaceProgram: ...
 
 @overload
 def method(
-    *args, auto_optimize=False, device=dtypes.DeviceType.CPU, constant_functions=False, **kwargs
+    *args,
+    auto_optimize=False,
+    device=dtypes.DeviceType.CPU,
+    constant_functions=False,
+    inline: bool = True,
+    **kwargs,
 ) -> parser.DaceProgram: ...
 
 
@@ -132,6 +137,7 @@ def method(
     regenerate_code: bool = True,
     recompile: bool = True,
     constant_functions=False,
+    inline: bool = True,
     **kwargs,
 ) -> parser.DaceProgram:
     """
@@ -183,6 +189,7 @@ def method(
                 regenerate_code=regenerate_code,
                 recompile=recompile,
                 method=True,
+                inline=inline,
             )
             prog.methodobj = obj
             self.wrapped[objid] = prog
@@ -202,6 +209,7 @@ def method(
                     regenerate_code=regenerate_code,
                     recompile=recompile,
                     method=False,
+                    inline=inline,
                 )
                 self.wrapped[None] = prog
             else:
