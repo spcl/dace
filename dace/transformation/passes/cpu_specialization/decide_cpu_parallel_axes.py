@@ -391,8 +391,8 @@ def release_few_trips(
     """Make the unscheduled top-level map ``wrapper`` ``Sequential``, and hand the team to the maps directly in its body
     (or at the top of a nested SDFG there), when it runs at most one iteration, or fewer than a team has
     threads (:func:`few_trips`) or indexes ``SMALL`` dimensions only (:func:`~dace.transformation.helpers.small_map_axes`),
-    and one of those maps shares out more (:func:`wider`). A body map whose scope reads a shared transient before writing it stays unscheduled, and so sequential
-    (:func:`privatize_interior_transients`).
+    and one of those maps shares out more (:func:`wider`). A body map whose scope reads a shared transient before
+    writing it stays unscheduled, and so sequential (:func:`privatize_interior_transients`).
 
     :returns: the body maps to schedule, each with its state, or ``None`` when ``wrapper`` keeps the team.
     """

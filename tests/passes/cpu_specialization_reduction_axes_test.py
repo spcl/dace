@@ -682,7 +682,7 @@ def test_a_released_map_hands_the_team_on_past_an_inner_map_of_few_iterations():
     few = next(region for region in sdfg.all_control_flow_regions(recursive=True) if region.label == "few_trips")
     schedules = {
         tuple(node.map.params): node.map.schedule
-        for node, _ in few.all_nodes_recursive()
+        for node, unused_state in few.all_nodes_recursive()
         if isinstance(node, nodes.MapEntry)
     }
     assert schedules[("n",)] == dtypes.ScheduleType.Sequential
