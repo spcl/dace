@@ -4,7 +4,8 @@
 
 import ast
 import copy
-from collections.abc import Callable, Iterable
+import functools
+from collections.abc import Callable, Container, Iterable
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -67,6 +68,20 @@ class _UnwrapTypecasts(ast.NodeTransformer):
         return node
 
 
+class FreeSymbolNames(Container[str]):
+    """``sdfg.free_symbols``, collected when the first name is looked up. Valid until the SDFG changes."""
+
+    def __init__(self, sdfg: SDFG) -> None:
+        self.sdfg = sdfg
+
+    @functools.cached_property
+    def names(self) -> set[str]:
+        return self.sdfg.free_symbols
+
+    def __contains__(self, name: object) -> bool:
+        return name in self.names
+
+
 @properties.make_properties
 @xf.explicit_cf_compatible
 class ClosedFormSubstitution(ppl.Pass):
@@ -83,8 +98,8 @@ class ClosedFormSubstitution(ppl.Pass):
         count = 0
         for _round in range(1000):
             progressed = False
-            # Cache free_symbols once per SDFG and round.
-            free_symbols_of: dict[int, set[str]] = {}
+            # One walk per SDFG and round, and only if a name is not in the symbol table
+            free_symbols_of: dict[int, FreeSymbolNames] = {}
             for node, _parent in list(sdfg.all_nodes_recursive()):
                 if not isinstance(node, LoopRegion):
                     continue
@@ -93,7 +108,7 @@ class ClosedFormSubstitution(ppl.Pass):
                     continue
                 owner = node.sdfg
                 if id(owner) not in free_symbols_of:
-                    free_symbols_of[id(owner)] = owner.free_symbols
+                    free_symbols_of[id(owner)] = FreeSymbolNames(owner)
                 owner_free_symbols = free_symbols_of[id(owner)]
                 region = node.parent_graph
                 if (
@@ -181,7 +196,9 @@ def move_update_to_bottom(
     loop.add_edge(order[-1], bottom, InterstateEdge(assignments={name: bumped}))
 
 
-def merge_ssa_increments(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> bool:
+def merge_ssa_increments(
+    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]
+) -> bool:
     """Collapse a cycle of SSA-versioned increments into one counter update on the carried base name."""
     if not loop.loop_variable:
         return False
@@ -301,7 +318,7 @@ def merge_ssa_increments(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG
 
 
 def merge_split_increments(
-    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
+    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]
 ) -> bool:
     """Fold two bumps of one counter into the second; one writer per counter for edge-IV matching."""
     if not loop.loop_variable:
@@ -335,7 +352,7 @@ def merge_split_increments(
     return False
 
 
-def _try_substitute(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> bool:
+def _try_substitute(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]) -> bool:
     """Replace a matching loop with its closed form."""
     info = _extract_iv(loop, sdfg, sdfg_free_symbols)
     if info is None:
@@ -349,7 +366,7 @@ def _try_substitute(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdf
     return True
 
 
-def _is_loop_invariant_symbol(name: str, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> bool:
+def _is_loop_invariant_symbol(name: str, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]) -> bool:
     """Whether a name is an SDFG symbol the loop never redefines."""
     if name == loop.loop_variable:
         return False
@@ -360,7 +377,7 @@ def _is_loop_invariant_symbol(name: str, loop: LoopRegion, sdfg: SDFG, sdfg_free
 
 
 def step_is_loop_invariant(
-    step_names: Iterable[object], loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
+    step_names: Iterable[object], loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]
 ) -> bool:
     """Whether a candidate step is loop-invariant."""
     return all(_is_loop_invariant_symbol(str(s), loop, sdfg, sdfg_free_symbols) for s in step_names)
@@ -429,7 +446,7 @@ def carried_closed_form(loop: LoopRegion, iv: TaskletIV, sdfg: SDFG) -> type[ast
 
 
 def _extract_iv(
-    loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
+    loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]
 ) -> tuple[str, str, type, object, object] | None:
     """Pattern-match a SINGLE-tasklet loop body."""
     if not loop.loop_variable:
@@ -479,7 +496,7 @@ def trip_count(
 
 
 def tasklet_increment(
-    tasklet: nodes.Tasklet, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
+    tasklet: nodes.Tasklet, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]
 ) -> tuple[type, str, Any] | None:
     """Operator, carrier and loop-invariant step of a Python tasklet."""
     if tasklet.code.language != dtypes.Language.Python:
@@ -526,7 +543,7 @@ def tasklet_increment(
 
 
 def extract_tasklet_iv(
-    tasklet: nodes.Tasklet, state: SDFGState, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
+    tasklet: nodes.Tasklet, state: SDFGState, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]
 ) -> TaskletIV | None:
     """Match one tasklet against the __out = __in OP const shape."""
     increment = tasklet_increment(tasklet, loop, sdfg, sdfg_free_symbols)
@@ -748,7 +765,7 @@ def plan_use_site_substitution(state: SDFGState, sdfg: SDFG, iv: TaskletIV) -> U
 
 
 def try_substitute_use_site_iv(
-    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
+    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]
 ) -> bool:
     """Expand a data accumulator closed form at use sites."""
     if not loop.loop_variable:
@@ -858,7 +875,7 @@ def uniform_increment(
     per: list[dict],
     sym: str,
     sdfg: SDFG,
-    sdfg_free_symbols: set[str],
+    sdfg_free_symbols: Container[str],
 ) -> tuple[Any, str] | None:
     """Common step every branch adds and which side the hoist goes on."""
     if sym == loop.loop_variable or (sym not in sdfg.symbols and sym not in sdfg_free_symbols):
@@ -908,7 +925,7 @@ def hoist_increment(loop: LoopRegion, cb: ConditionalBlock, per: list[dict], sym
 
 
 def _hoist_branch_uniform_iv(
-    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
+    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]
 ) -> bool:
     """Hoist a branch-uniform increment onto one interstate edge."""
     for cb in [b for b in loop.nodes() if isinstance(b, ConditionalBlock)]:
@@ -1007,7 +1024,7 @@ def _preloop_symbol_value(parent: ControlFlowRegion, loop: LoopRegion, sym_name:
 
 
 def derived_definition(
-    loop: LoopRegion, e: Any, sdfg: SDFG, sdfg_free_symbols: set[str]
+    loop: LoopRegion, e: Any, sdfg: SDFG, sdfg_free_symbols: Container[str]
 ) -> tuple[str, symbolic.SymbolicType] | None:
     """Single unconditional sym := f(i) definition from loop invariants."""
     loop_var = loop.loop_variable
@@ -1093,7 +1110,7 @@ def materialize_derived_value(
 
 
 def _try_substitute_derived_symbol(
-    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
+    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]
 ) -> bool:
     """Inline a loop-variable-defined symbol."""
     if not loop.loop_variable:
@@ -1143,7 +1160,7 @@ def staged_iedge_rhs(rhs: str, src_state: SDFGState, sdfg: SDFG) -> symbolic.Sym
         return None
 
 
-def iedge_iv(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> tuple[Any, str, Any] | None:
+def iedge_iv(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]) -> tuple[Any, str, Any] | None:
     """Single unconditional sym := sym + step edge with SDFG-symbol sym, else None."""
     iv_candidate = None
     for e in loop.edges():
@@ -1162,7 +1179,9 @@ def iedge_iv(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> tuple
     return iv_candidate
 
 
-def edge_step(lhs: str, rhs: str, edge: Any, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> Any | None:
+def edge_step(
+    lhs: str, rhs: str, edge: Any, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]
+) -> Any | None:
     """Step of lhs := lhs + step with an admissible invariant step, else None."""
     try:
         staged = staged_iedge_rhs(rhs, edge.src, sdfg)
@@ -1244,7 +1263,7 @@ def iedge_body_offset(loop: LoopRegion, iv_edge: Any, sym_name: str, norm_iter: 
 
 
 def _try_substitute_iedge_iv(
-    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
+    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: Container[str]
 ) -> bool:
     """Substitute an interstate-edge IV by its closed form."""
     if not loop.loop_variable:

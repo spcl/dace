@@ -33,6 +33,7 @@ from dace.sdfg.propagation import (
     reset_state_annotations,
 )
 from dace.sdfg.scope import is_devicelevel_gpu
+from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import (
     ConditionalBlock,
     ControlFlowBlock,
@@ -2157,8 +2158,11 @@ def guard_maps(match: GuardMatch, label: str, conditions: list[str], states: lis
             for out in state.out_edges(nsdfg):
                 for edge in state.memlet_path(out):
                     edge.data.dynamic = True
-        # Propagate per-element guarded bodies for downstream fusion.
-        propagate_guarded_bodies(state)
+    # Propagate per-element guarded bodies for downstream fusion. Propagation changes no symbol, descriptor or
+    # assignment, so every nest shares one derivation of the facts of the SDFGs around it.
+    with memoize_facts(match.enclosing):
+        for state in states:
+            propagate_guarded_bodies(state)
 
 
 def propagate_guarded_bodies(state: SDFGState) -> None:

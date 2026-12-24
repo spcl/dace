@@ -225,6 +225,29 @@ class DeadStateEliminationEverywhere(ppl.Pass):
 
 @properties.make_properties
 @transformation.explicit_cf_compatible
+class LowerMaps(PatternApplyOnceEverywhere):
+    """Turns every map whose parallelism can be proven again on a loop into that loop."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def __init__(self) -> None:
+        lower = MapToForLoop()
+        lower.keep_external_proofs = True
+        super().__init__([lower], state_local=True)
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, list[Any]] | None:
+        # Nothing but the lowering changes the SDFG during the sweep, so it may keep the names it collected
+        [lower] = self.transformations
+        lower.keep_names = True
+        try:
+            return super().apply_pass(sdfg, pipeline_results)
+        finally:
+            lower.keep_names = False
+            lower.names = None
+
+
+@properties.make_properties
+@transformation.explicit_cf_compatible
 class ExpandLoweredMaps(ppl.Pass):
     """One map per dimension for every map the lowering takes, so each dimension lowers to its own loop; a map whose
     proof no loop redoes (:func:`proven_beyond_loops`) stays whole."""
@@ -484,8 +507,6 @@ def normalize_statements(target: str) -> Stages:
         # Frontend ``+=`` in a map body is WCR; conflict-free ones are plain updates.
         (label, RevertNonReductionWCR()),
     ]
-    lower_maps = MapToForLoop()
-    lower_maps.keep_external_proofs = True
     # While updates are still maps, so lowering cannot strand add and copy-back in different states.
     s += [(label, ForwardValues())]
     # A gather through a flat View (``np.take(A.reshape(-1), idx)``) splits while its iterator is a map's: lowered, the
@@ -494,7 +515,7 @@ def normalize_statements(target: str) -> Stages:
     s += [
         # One map per dimension, so every dimension lowers to its own loop.
         (label, ExpandLoweredMaps()),
-        (label, PatternApplyOnceEverywhere([lower_maps], state_local=True)),
+        (label, LowerMaps()),
         (label, PruneAndInlineNestedSDFGs(multistate=True)),
         # Maps are loops now: every update is plain, and ParallelizeLoops makes the WCR again where a map needs it.
         (label, RevertNonReductionWCR()),

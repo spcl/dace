@@ -111,15 +111,20 @@ def is_boolean_value(sd: SDFG, value: ast.expr, connectors: dict[str, bool] | No
     return False
 
 
-def is_boolean_symbol(sd: SDFG, name: str) -> bool:
-    """Whether ``name`` is declared ``bool``, or every value ``sd``'s interstate edges assign it is boolean."""
+def assigned_values(sd: SDFG) -> dict[str, list[str]]:
+    """Every value the interstate edges of ``sd`` assign, by symbol."""
+    values: dict[str, list[str]] = {}
+    for edge in sd.all_interstate_edges():
+        for name, value in edge.data.assignments.items():
+            values.setdefault(name, []).append(value)
+    return values
+
+
+def is_boolean_symbol(sd: SDFG, name: str, assigned: dict[str, list[str]]) -> bool:
+    """Whether ``name`` is declared ``bool``, or every value ``assigned`` to it (:func:`assigned_values`) is boolean."""
     if sd.symbols[name] == dtypes.bool:
         return True
-    values = [
-        ast.parse(edge.data.assignments[name], mode="eval").body
-        for edge in sd.all_interstate_edges()
-        if name in edge.data.assignments
-    ]
+    values = [ast.parse(value, mode="eval").body for value in assigned.get(name, ())]
     return bool(values) and all(is_boolean_value(sd, value) for value in values)
 
 
@@ -134,8 +139,13 @@ def demote_symbols(sdfg: SDFG, candidates: Callable[[SDFG], Iterable[str]], bool
         structural: StructuralSymbols | None = None
         structural_stale = False
         free_syms: set[str] | None = None
+        assigned: dict[str, list[str]] | None = None
         for name in candidates(sd):
-            if name not in sd.symbols or (not booleans and is_boolean_symbol(sd, name)):
+            if name not in sd.symbols:
+                continue
+            if assigned is None:
+                assigned = assigned_values(sd)
+            if not booleans and is_boolean_symbol(sd, name, assigned):
                 continue
             if structural is None:
                 structural = StructuralSymbols()
@@ -158,6 +168,7 @@ def demote_symbols(sdfg: SDFG, candidates: Callable[[SDFG], Iterable[str]], bool
             demote_symbol_to_scalar(sd, name, sd.symbols[name], None, free_symbols=free_syms)
             demoted += 1
             structural_stale = True
+            assigned = None  # the demotion rewrites assignments
             # ``free_syms`` stays valid: the demoted symbol was defined inside ``sd``, so it was
             # never free, and replacing its reads by a scalar frees no other candidate.
     return demoted

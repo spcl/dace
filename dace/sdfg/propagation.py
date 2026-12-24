@@ -1232,6 +1232,8 @@ def _merge_meta_read_candidates(region, border_memlets, arrays, symbols: "Symbol
     """
     candidates = _make_border_memlets(border_memlets, as_lists=True)
     _collect_region_meta_read_candidates(region, candidates)
+    if not any(candidates["in"].values()):
+        return  # Deriving the facts walks the enclosing SDFGs, once per nest and region
     facts = symbols.facts_at(region)
     for connector in border_memlets["in"]:
         propagated = _propagate_border_memlet_candidates(candidates, arrays, "in", connector, facts)
@@ -1948,6 +1950,15 @@ def align_memlet(state, e: gr.MultiConnectorEdge[Memlet], dst: bool) -> Memlet:
 
 
 # External API
+def names_only_constant_params(entry: nodes.MapEntry, memlets: list[Memlet], arr: data.Data, sdfg: "SDFG") -> bool:
+    """Whether the range of ``entry`` is constant and ``memlets`` and the shape of ``arr`` name nothing but its
+    parameters, about which nothing is declared: then no fact from outside the map says anything about them."""
+    if entry.map.range.free_symbols or entry in sdfg.symbol_repo.scopes or arr.free_symbols:
+        return False
+    names = set().union(*(memlet.free_symbols for memlet in memlets))
+    return names <= set(entry.map.params)
+
+
 def propagate_memlet(
     dfg_state,
     memlet: Memlet,
@@ -1994,14 +2005,6 @@ def propagate_memlet(
         raise TypeError("Trying to propagate through a non-scope node")
 
     sdfg = dfg_state.parent
-    scope_node_symbols = {conn for conn in entry_node.in_connectors if not conn.startswith("IN_")}
-    if defined_variables is None:
-        defined_variables = (
-            symbols.defined_at(dfg_state, entry_node)
-            if symbols is not None
-            else dfg_state.symbols_defined_at(entry_node)
-        ).keys() | sdfg.constants.keys()
-    defined_vars = set(defined_variables) - scope_node_symbols
 
     # Find other adjacent edges within the connected to the scope node
     # and union their subsets
@@ -2027,14 +2030,35 @@ def propagate_memlet(
 
         arr = sdfg.arrays[memlet.data]
 
+    # Without symbols from outside the map, neither what is defined there nor its facts matter: deriving them walks the
+    # whole SDFG, for every map the frontend adds
+    self_contained = (
+        defined_variables is None
+        and isinstance(entry_node, nodes.MapEntry)
+        and names_only_constant_params(entry_node, aggdata, arr, sdfg)
+    )
+    if self_contained:
+        defined_variables = set()
+    elif defined_variables is None:
+        defined_variables = (
+            symbols.defined_at(dfg_state, entry_node)
+            if symbols is not None
+            else dfg_state.symbols_defined_at(entry_node)
+        ).keys() | sdfg.constants.keys()
+    defined_vars = set(defined_variables) - {conn for conn in entry_node.in_connectors if not conn.startswith("IN_")}
+
     # Propagate subset
     if isinstance(entry_node, nodes.MapEntry):
+        from dace.sdfg.facts_analysis import FactsAnalysis
         from dace.sdfg.state import StateSubgraphView, SymbolResolver
 
         # Facts inside the map
         state = dfg_state.graph if isinstance(dfg_state, StateSubgraphView) else dfg_state
-        facts = (symbols if symbols is not None else SymbolResolver()).facts_in_scope(state, entry_node)
         mapnode = entry_node.map
+        if self_contained:
+            facts = FactsAnalysis.constant_range_facts(entry_node)
+        else:
+            facts = (symbols if symbols is not None else SymbolResolver()).facts_in_scope(state, entry_node)
         return propagate_subset(
             aggdata, arr, mapnode.params, mapnode.range, facts, defined_variables=defined_vars, use_dst=use_dst
         )

@@ -4359,7 +4359,9 @@ class AbstractControlFlowRegion(
                     state_symbols = block.used_symbols(all_symbols, keep_defined_in_mapping, with_contents)
                     free_syms |= state_symbols
                     # A block reading a symbol nothing has assigned yet needs the caller's value
-                    used_before_assignment.update(state_symbols - (defined_syms - partially_defined))
+                    used_before_assignment.update(
+                        s for s in state_symbols if s not in defined_syms or s in partially_defined
+                    )
 
                 # Add free inter-state symbols
                 for e in self.out_edges(block):
@@ -4372,7 +4374,7 @@ class AbstractControlFlowRegion(
                     for d in dsyms:
                         efsyms |= {str(sym) for sym in self.sdfg.arrays[d].used_symbols(all_symbols)}
                     assigned = set(e.data.assignments.keys()) - (efsyms | state_symbols)
-                    used_before_assignment.update(efsyms - (defined_syms - partially_defined))
+                    used_before_assignment.update(s for s in efsyms if s not in defined_syms or s in partially_defined)
                     defined_syms |= assigned
                     partially_defined -= assigned
                     free_syms |= efsyms

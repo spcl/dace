@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Fusion of sibling loops over adjacent ranges (identical bodies, or guarded differing ones), and the symbolic and
 value-key helpers they share."""
 
@@ -523,8 +524,9 @@ def scratch_index_of(sdfg: dace.SDFG) -> ScratchIndex:
     return index
 
 
-def adjacent_identical(first: LoopRegion, second: LoopRegion) -> bool:
-    """Whether ``first`` then ``second`` are unit-stride, identical, and cover adjacent ranges."""
+def adjacent_identical(first: LoopRegion, second: LoopRegion, symbols: SymbolResolver) -> bool:
+    """Whether ``first`` then ``second`` are unit-stride, identical, and cover adjacent ranges. ``symbols`` holds the
+    facts of the unchanged SDFG."""
     for loop in (first, second):
         if not loop.loop_variable or loop.inverted:
             return False
@@ -533,7 +535,7 @@ def adjacent_identical(first: LoopRegion, second: LoopRegion) -> bool:
             return False
         if loop_analysis.get_init_assignment(loop) is None or loop_analysis.get_loop_end(loop) is None:
             return False
-    facts = SymbolResolver().facts_at(first.parent_graph)
+    facts = symbols.facts_at(first.parent_graph)
     first_end_excl = symbolic.simplify(as_expr(symbolic.pystr_to_symbolic(loop_analysis.get_loop_end(first))) + 1)
     if not symbolically_equal(first_end_excl, loop_analysis.get_init_assignment(second), facts):
         return False

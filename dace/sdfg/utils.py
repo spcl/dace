@@ -54,13 +54,13 @@ class UsedNamesAndConnectors:
 
     def __init__(self, sdfg: SDFG) -> None:
         self.sdfg = sdfg
-        self.connectors = OrderedSet(
+        self.connectors = {
             conn
             for state in sdfg.states()
             for node in state.nodes()
             if isinstance(node, nd.CodeNode)
             for conn in (*node.in_connectors, *node.out_connectors)
-        )
+        }
 
     def __contains__(self, name: str) -> bool:
         return name in self.connectors or self.sdfg.is_name_used(name)
