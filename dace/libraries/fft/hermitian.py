@@ -157,12 +157,14 @@ class Lattice:
             return False
         entry = state.entry_node(tasklet)
         params = [] if entry is None else list(entry.map.params)
-        out = next(e for e in state.out_edges(tasklet))
-        if not covers(self.sdfg.arrays[name], out.data, params, entry):
+        # The write itself: the tasklet may have other outputs, and edges that only order it
+        if not covers(self.sdfg.arrays[name], state.memlet_path(edge)[0].data, params, entry):
             return False
         for e in state.in_edges(tasklet):
             if e.data.is_empty():
                 continue
+            if e.data.subset is None:
+                return False
             if e.data.volume == 1 and not set(params) & {str(s) for s in e.data.subset.free_symbols}:
                 if not self.is_real(e.data.data):
                     return False
@@ -305,8 +307,11 @@ def called_name(func: ast.AST) -> str:
 
 
 def identity(memlet: Memlet, params: list[str]) -> bool:
-    """Whether ``memlet`` reads exactly ``params`` in order, one element each."""
-    return [str(r[0]) for r in memlet.subset.ndrange()] == params and all(r[0] == r[1] for r in memlet.subset.ndrange())
+    """Whether ``memlet`` moves exactly the element at ``params``, in order; an unknown subset proves nothing."""
+    if memlet.subset is None:
+        return False
+    ranges = memlet.subset.ndrange()
+    return [str(r[0]) for r in ranges] == params and all(r[0] == r[1] for r in ranges)
 
 
 def covers(desc: data.Data, memlet: Memlet, params: list[str], entry: nodes.MapEntry | None) -> bool:
@@ -351,7 +356,10 @@ def scatter_of(state: SDFGState, edge: Any) -> Scatter | None:
 
 def value_of(state: SDFGState, memlet: Memlet, param: str, depth: int = 2) -> tuple[bool, str, str] | None:
     """``(conjugated, container, subset over __k)`` of the value ``memlet`` reads at map parameter ``param``, looking
-    through a transient another map of ``state`` fills elementwise with ``conj`` of a container."""
+    through a transient another map of ``state`` fills elementwise with ``conj`` of a container. ``None`` when the
+    subset is unknown."""
+    if memlet.subset is None:
+        return None
     leaf = (False, memlet.data, re.sub(rf"\b{param}\b", "__k", str(memlet.subset)))
     writers = [e for n in state.data_nodes() if n.data == memlet.data for e in state.in_edges(n)]
     if depth == 0 or len(writers) != 1 or not identity(memlet, [param]):
@@ -360,6 +368,8 @@ def value_of(state: SDFGState, memlet: Memlet, param: str, depth: int = 2) -> tu
     entry = None if tasklet is None else state.entry_node(tasklet)
     body = None if tasklet is None else tasklet.code.code
     if entry is None or len(entry.map.params) != 1 or len(body) != 1 or not isinstance(body[0], ast.Assign):
+        return leaf
+    if not covers(state.sdfg.arrays[memlet.data], state.memlet_path(writers[0])[0].data, list(entry.map.params), entry):
         return leaf
     call = body[0].value
     if not (isinstance(call, ast.Call) and called_name(call.func) == "conj" and isinstance(call.args[0], ast.Name)):
