@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``nest_state_subgraph`` must nest a subgraph that leaves and re-enters through an access node as one body.
 
 A subgraph is not convex when a path leaves it and comes back: here the tasklets of one statement write an array
@@ -9,6 +10,8 @@ folded edge as an ordering edge: ``access node -> nest`` for the reads, then ``n
 state came out cyclic (``NetworkXUnfeasible`` in the canonicalization passes that sort it) and the write-then-read
 order inside the nest was lost. The nest must include the access nodes the path crosses.
 """
+
+from unittest import mock
 
 import networkx as nx
 import numpy as np
@@ -92,7 +95,27 @@ def test_two_statements_nest_one_after_the_other():
     sdfg.validate()
 
 
+def test_nesting_lists_the_nodes_of_the_subgraph_a_fixed_number_of_times():
+    """Every membership test listed them again, quadratic in the size of a map body."""
+
+    def listings(tasklets: int) -> int:
+        sdfg = dace.SDFG(f"wide_{tasklets}")
+        sdfg.add_array("a", [4], dace.float64)
+        sdfg.add_array("b", [4], dace.float64)
+        state = sdfg.add_state()
+        members = [state.add_tasklet(f"t{k}", {"v"}, {"o"}, "o = v") for k in range(tasklets)]
+        for tasklet in members:
+            state.add_edge(state.add_access("a"), None, tasklet, "v", dace.Memlet("a[0]"))
+            state.add_edge(tasklet, "o", state.add_access("b"), None, dace.Memlet("b[0]"))
+        with mock.patch.object(SubgraphView, "nodes", autospec=True, side_effect=SubgraphView.nodes) as listed:
+            nest_state_subgraph(sdfg, state, SubgraphView(state, members))
+        return listed.call_count
+
+    assert listings(2) == listings(9)
+
+
 if __name__ == "__main__":
+    test_nesting_lists_the_nodes_of_the_subgraph_a_fixed_number_of_times()
     test_a_chain_through_a_global_array_nests_without_a_cycle()
     test_the_nest_keeps_the_write_then_read_order_and_the_values()
     test_a_node_off_every_path_stays_outside_the_nest()

@@ -19,9 +19,11 @@ import os
 import platform
 import subprocess
 import sys
+from unittest import mock
 
 import numpy as np
 import pytest
+from ordered_set import OrderedSet
 
 import dace
 from dace import dtypes
@@ -29,7 +31,12 @@ from dace.libraries.standard.environments.mimalloc import MiMalloc
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.auto.auto_optimize import auto_optimize
-from dace.transformation.interstate.loop_to_map import LoopToMap, carried_local_transients
+from dace.transformation.interstate.loop_to_map import (
+    LoopToMap,
+    build_lift_context,
+    carried_local_transients,
+    split_loop_containers,
+)
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.parallelization.wavefront.statements import state_accesses
 
@@ -569,7 +576,27 @@ def test_a_copy_through_a_map_entry_stores_into_the_container_its_memlet_names()
     assert ["i - 1", "j"] in [[str(x) for x in a.lo] for a in accesses if a.data == "A" and not a.write]
 
 
+def test_the_buffers_of_a_loop_are_held_against_one_record_of_the_facts():
+    """The facts walk the whole SDFG, and were derived for every buffer filled ahead of the loop."""
+    sdfg = dace.SDFG("filled_ahead")
+    ahead = sdfg.add_state("ahead")
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(ahead, loop, dace.InterstateEdge())
+    body = loop.add_state("body")
+    for name in ("first", "second", "third"):
+        sdfg.add_transient(name, [M], dace.float64)
+        for state in (ahead, body):
+            fill = state.add_tasklet(f"fill_{name}", {}, {"o"}, "o = 0.0")
+            state.add_edge(fill, "o", state.add_access(name), None, dace.Memlet(f"{name}[0]"))
+    context = build_lift_context(sdfg)
+    with mock.patch.object(dace.SDFG, "derive_facts", autospec=True, side_effect=dace.SDFG.derive_facts) as derived:
+        assert split_loop_containers(sdfg, OrderedSet([body]), context) == ({"first", "second", "third"}, set())
+    assert derived.call_count == 1
+
+
 if __name__ == "__main__":
+    test_the_buffers_of_a_loop_are_held_against_one_record_of_the_facts()
     test_guarded_write_carry_is_refused()
     test_private_scratch_still_maps()
     test_exhaustive_branches_still_map()

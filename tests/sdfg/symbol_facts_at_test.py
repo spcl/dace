@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
 from typing import cast
+from unittest import mock
 
 import pytest
 import sympy
@@ -649,7 +650,18 @@ def test_noninteger_enclosing_loop_bound_adds_no_inner_range_fact():
     assert symbolic.ask(le("j", "x - 1"), facts) is symbolic.Truth.UNKNOWN
 
 
+def test_the_facts_at_a_node_do_not_copy_the_scopes_of_its_state():
+    state, tasklet = map_state("1")[1::2]
+    state.scope_dict()
+    with mock.patch.object(
+        dace.SDFGState, "scope_dict", autospec=True, side_effect=dace.SDFGState.scope_dict
+    ) as copied:
+        assert SymbolResolver().facts_at(state, tasklet).relations
+    assert not copied.called
+
+
 if __name__ == "__main__":
+    test_the_facts_at_a_node_do_not_copy_the_scopes_of_its_state()
     test_an_assigned_division_is_no_exact_fact()
     for scope_kind in ("loop", "map"):
         test_a_truncated_range_bound_is_no_fact(scope_kind, "N / 2", "N", ("N", "2 * i"))

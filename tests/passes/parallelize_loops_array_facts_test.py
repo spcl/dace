@@ -707,6 +707,71 @@ def test_an_order_out_of_a_nested_sdfg_is_no_container_to_prove():
     assert array_facts.nonnegative_containers(sdfg) == {"o"}
 
 
+def stores_under_a_compared_flag(test: str, flag: str) -> tuple[dace.SDFG, LoopRegion]:
+    """``for i: on = kind[i] == 1; if <test>: a[i] = 1; if kind[i + 1] == 1: a[i + 1] = 1``: where ``test`` holds for
+    kind 1, iterations i and i + 1 both store a[i + 1]. ``on`` is a ``scalar``, a ``symbol`` an edge assigns, or such a
+    symbol in a ``nested`` SDFG."""
+    sdfg = dace.SDFG("stores_under_a_compared_flag")
+    sdfg.add_symbol("N", dace.int64)
+    owner = dace.SDFG("iteration") if flag == "nested" else sdfg
+    for graph in {sdfg.name: sdfg, owner.name: owner}.values():
+        graph.add_array("kind", [N + 1], dace.int64)
+        graph.add_array("a", [N + 1], dace.float64)
+    for name in (
+        "kind_here",
+        "kind_next",
+        *([] if flag == "scalar" else ["on"]),
+        *(["i", "N"] if flag == "nested" else []),
+    ):
+        if name not in owner.symbols:
+            owner.add_symbol(name, dace.int64)
+    loop = LoopRegion("rows", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = owner if flag == "nested" else loop
+    last = body.add_state("compare", is_start_block=True)
+    if flag == "scalar":
+        sdfg.add_scalar("on", dace.int64, transient=True)
+        compare = last.add_tasklet("compare", {"k"}, {"o"}, "o = k == 1")
+        last.add_edge(last.add_read("kind"), None, compare, "k", dace.Memlet("kind[i]"))
+        last.add_edge(compare, "o", last.add_write("on"), None, dace.Memlet("on[0]"))
+    assignments = {"kind_here": "kind[i]", "kind_next": "kind[i + 1]"}
+    if flag != "scalar":
+        assignments["on"] = "kind[i] == 1"
+    for label, condition, element in (("own", test, "i"), ("ahead", "kind_next == 1", "i + 1")):
+        guard = ConditionalBlock(label)
+        body.add_edge(last, guard, dace.InterstateEdge(assignments=assignments if label == "own" else {}))
+        arm = ControlFlowRegion(f"{label}_arm")
+        guard.add_branch(CodeBlock(condition), arm)
+        state = arm.add_state(f"{label}_store", is_start_block=True)
+        one = state.add_tasklet("one", {}, {"o"}, "o = 1.0")
+        state.add_edge(one, "o", state.add_write("a"), None, dace.Memlet(f"a[{element}]"))
+        last = guard
+    if flag == "nested":
+        call = loop.add_state("call", is_start_block=True)
+        node = call.add_nested_sdfg(owner, {"kind"}, {"a"}, {"i": "i", "N": "N"})
+        call.add_edge(call.add_read("kind"), None, node, "kind", dace.Memlet("kind[0:N + 1]"))
+        call.add_edge(node, "a", call.add_write("a"), None, dace.Memlet("a[0:N + 1]"))
+    return sdfg, loop
+
+
+# Reproducer: ``on == 1`` with ``on = kind[i] == 1`` became ``Eq(Eq(kind[i], 1), 1)``, which sympy folds to False. The
+# term left the ``or``, and the two stores counted as exclusive
+@pytest.mark.parametrize("flag", ["scalar", "symbol", "nested"])
+@pytest.mark.parametrize("term", ["on", "on == 1", "on != 0", "on > 0"])
+def test_a_store_under_a_flag_compared_with_a_number_still_counts(term: str, flag: str):
+    sdfg, loop = stores_under_a_compared_flag(f"{term} or kind_here == 5", flag)
+    sdfg.validate()
+    assert array_facts.conflict_free_under_facts(sdfg, loop, "a") is None
+
+
+@pytest.mark.parametrize("flag", ["scalar", "symbol", "nested"])
+@pytest.mark.parametrize("term", ["not on", "on == 0", "on != 1"])
+def test_a_flag_compared_with_a_number_parts_the_stores_it_excludes(term: str, flag: str):
+    sdfg, loop = stores_under_a_compared_flag(term, flag)
+    sdfg.validate()
+    assert array_facts.conflict_free_under_facts(sdfg, loop, "a") is not None
+
+
 def store_at_a_computed_scalar(defect: str | None = None) -> tuple[dace.SDFG, LoopRegion]:
     """``for r: s = perm[r] - 1; j = s + 1; out[j] = val[r]``, ``s`` a transient scalar a tasklet writes and ``perm`` a
     declared permutation. ``defect`` breaks one condition for reading ``s`` as ``perm[r] - 1`` at the store."""

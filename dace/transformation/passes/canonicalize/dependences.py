@@ -13,13 +13,14 @@ import enum
 import functools
 import math
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import sympy as sp
 
 from dace import SDFG, Memlet, subsets, symbolic
 from dace import graphlib as nx
+from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import (
@@ -31,6 +32,7 @@ from dace.sdfg.state import (
     SDFGState,
 )
 from dace.symbolic import as_basic
+from dace.symbolic_facts import expression_shape
 from dace.transformation.interstate.loop_to_map import smt_proves_disjoint_boxes
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.buffer_expansion import iteration_private_buffers
@@ -431,6 +433,36 @@ def indices_disjoint(first: sp.Basic, second: sp.Basic, axis_names: set[str], pa
     return (int(offset_second - offset_first) % math.gcd(int(slope_first), int(slope_second))) != 0
 
 
+@dataclass(frozen=True)
+class BoxQuestion:
+    """Whether two accesses are apart in different iterations, asked without facts. The solver reads of a name only
+    where else it occurs, so ``key`` holds the bounds without the names and the place of each: questions of loops that
+    differ in the names of their iterators are equal, and the first one's answer holds for all."""
+
+    key: tuple[object, ...]
+    asked: tuple[object, ...] = field(compare=False)
+
+
+def box_question(
+    first: subsets.Range, second: subsets.Range, itersym: str, start: object, end: object, step: object
+) -> BoxQuestion | None:
+    """The question for :func:`boxes_apart`, None when a bound has a symbol that is not known by its name."""
+    bounds = [parsed_bound(bound) for dims in (first, second) for lo, hi, _ in dims.ndrange() for bound in (lo, hi)]
+    shapes = [expression_shape(bound) for bound in (*bounds, *map(parsed_bound, (start, end, step)))]
+    if None in shapes:
+        return None
+    places = {itersym: 0}
+    occurring = [places.setdefault(symbol.name, len(places)) for shape in shapes for symbol in required(shape)[1]]
+    key = (first.dims(), tuple(required(shape)[0] for shape in shapes), tuple(occurring))
+    return BoxQuestion(key, (first, second, itersym, start, end, step))
+
+
+@functools.lru_cache(maxsize=8192)
+def boxes_apart(question: BoxQuestion) -> bool:
+    """:func:`smt_proves_disjoint_boxes` without varying names, solved once for all equal questions."""
+    return smt_proves_disjoint_boxes(*question.asked, varying=set())
+
+
 def subsets_may_overlap(
     write_sub: subsets.Range,
     read_sub: subsets.Range,
@@ -456,8 +488,13 @@ def subsets_may_overlap(
         return True
     if smt is not None:
         start, end, step, varying, itersym = smt
-        if smt_proves_disjoint_boxes(write_sub, read_sub, itersym, start, end, step, varying):
-            return False
+        names = set().union(*(bound_names(parsed_bound(b)) for lo, hi, _ in write_dims + read_dims for b in (lo, hi)))
+        if names & varying:
+            return True
+        question = box_question(write_sub, read_sub, itersym, start, end, step)
+        if question is None:
+            return not smt_proves_disjoint_boxes(write_sub, read_sub, itersym, start, end, step, varying)
+        return not boxes_apart(question)
     return True
 
 

@@ -31,6 +31,7 @@ from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -225,7 +226,15 @@ def segment_case(loop: LoopRegion, context: ContractContext) -> SegmentCase | No
         if refusal is not None
         else [name for name in sorted(loop.read_and_write_sets()[1]) if name in sdfg.arrays]
     )
+    parallel = context.session.verdict(loop).accepted
     for name in names:
+        # The plain stores of a loop that maps are proven already: a check on them would test nothing
+        if parallel and not any(
+            wcr is not None
+            for state, edge in array_facts.write_edges(loop, name)
+            for _, _, wcr, _ in array_facts.stored_accesses(state, edge)
+        ):
+            continue
         contract = frozenset({name})
         if not context.session.verdict(loop, contract, contract).accepted:
             continue
@@ -3033,7 +3042,7 @@ def constraint_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
     # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
     from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
 
-    return parallelize_loop(constraint_owner(par_loop.sdfg), par_loop, proven=True)
+    return parallelize_loop(constraint_owner(par_loop.sdfg), par_loop, proven=True, propagate=False)
 
 
 def constraint_finalize(conditional: ConditionalBlock, condition: str, context: ContractContext) -> None:
@@ -3373,3 +3382,11 @@ class VersionUnderConstraintPremises(PremisePass):
     """Version loops that are parallel only under an algebraic constraint (carried distance, stride, pointer)."""
 
     contract = CONSTRAINT_ROW
+
+    def version(self, sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], bool] | None = None) -> int:
+        versioned = super().version(sdfg, session, among)
+        if versioned:
+            # Once for all lifts: a propagation walks the whole program
+            propagate_memlets_sdfg(constraint_owner(sdfg))
+            session.forget(sdfg)
+        return versioned

@@ -33,7 +33,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.analysis.injectivity import wrapped_write_is_injective
 from dace.sdfg.propagation import align_memlet, propagate_memlet, propagate_subset
-from dace.sdfg.sdfg import interstate_bound_names, scope_bound_names
+from dace.sdfg.sdfg import interstate_bound_names, memoize_facts, scope_bound_names
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -477,6 +477,9 @@ def resolved(expr: sp.Basic, bindings: dict[str, sp.Basic], assigned: set[str]) 
         pending = {s: bindings[s.name] for s in expr.free_symbols if s.name in bindings}
         if not pending:
             break
+        flags = array_facts.truth_values({s.name: value for s, value in pending.items()})
+        if flags and (expr := array_facts.compared_flags(expr, flags)) is None:
+            return None
         expr = expr.xreplace(pending)
     return None if {s.name for s in expr.free_symbols} & assigned else expr
 
@@ -2451,17 +2454,21 @@ def split_loop_containers(sdfg: SDFG, loop_states: OrderedSet, ctx: "LiftContext
     """Containers accessed by loop states, split into outside-live and loop-local."""
     shared: set[str] = set()
     local: set[str] = set()
-    for state in loop_states:
-        for n in state.data_nodes():
-            if not sdfg.arrays[n.data].transient:
-                shared.add(n.data)  # non-transients are shared by definition
-            elif n.data not in shared and n.data not in local:
-                # ``access_states`` is a ``defaultdict``; use ``.get`` so probes do not insert entries.
-                holders = ctx.access_states.get(n.data)
-                if holders is not None and any(st not in loop_states and not dead_fill(st, n.data) for st in holders):
-                    shared.add(n.data)
-                else:
-                    local.add(n.data)
+    # Each container filled outside the loop is held against the same facts
+    with memoize_facts(sdfg):
+        for state in loop_states:
+            for n in state.data_nodes():
+                if not sdfg.arrays[n.data].transient:
+                    shared.add(n.data)  # non-transients are shared by definition
+                elif n.data not in shared and n.data not in local:
+                    # ``access_states`` is a ``defaultdict``; use ``.get`` so probes do not insert entries.
+                    holders = ctx.access_states.get(n.data)
+                    if holders is not None and any(
+                        st not in loop_states and not dead_fill(st, n.data) for st in holders
+                    ):
+                        shared.add(n.data)
+                    else:
+                        local.add(n.data)
     return shared, local
 
 

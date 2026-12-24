@@ -5,7 +5,7 @@ import pytest
 
 import dace
 from dace.properties import CodeBlock
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.dataflow import AugAssignToWCR, WCRToAugAssign
 
 
@@ -370,6 +370,39 @@ def test_an_integer_update_converts_only_where_cutting_the_increment_first_chang
     assert results[0] == results[1]
 
 
+@pytest.mark.parametrize(
+    "code, bound, converts",
+    [
+        ("o = min(x, k)", dace.int32, True),
+        ("o = x + k", dace.int32, True),
+        ("o = x + k", dace.int64, True),
+        ("o = max(x, k)", dace.int64, False),
+    ],
+)
+def test_an_integer_update_by_a_loop_iterator_converts_where_the_iterator_fits(code, bound, converts):
+    """``acc = min(acc, k)`` in a loop over ``k``: the iterator is no SDFG symbol, and an int64 one that may pass the
+    int32 range would be cut before the comparison."""
+    first = 2**33 + 5 if bound == dace.int64 else 2
+    results = []
+    for convert in (False, True):
+        sdfg = dace.SDFG(f"integer_update_by_iterator_{convert}")
+        sdfg.add_array("acc", [1], dace.int32)
+        sdfg.add_symbol("first", bound)
+        sdfg.add_symbol("last", bound)
+        loop = LoopRegion("over_k", "k < last", "k", "k = first", "k = k + 1")
+        sdfg.add_node(loop, is_start_block=True)
+        state = loop.add_state(is_start_block=True)
+        update = state.add_tasklet("update", {"x": None}, {"o": None}, code)
+        state.add_edge(state.add_read("acc"), None, update, "x", dace.Memlet("acc[0]"))
+        state.add_edge(update, "o", state.add_write("acc"), None, dace.Memlet("acc[0]"))
+        if convert:
+            assert sdfg.apply_transformations_repeated(AugAssignToWCR) == converts
+        acc = np.array([7], np.int32)
+        sdfg(acc=acc, first=first, last=first + 1)
+        results.append(acc[0])
+    assert results[0] == results[1]
+
+
 def test_aug_assign_same_inconns():
 
     @dace.program
@@ -454,7 +487,6 @@ def test_aug_assign_copy_wrapped_rmw_value_and_parallelize():
     conflict-resolved)."""
     import numpy as np
 
-    from dace.sdfg.state import LoopRegion
     from dace.transformation.interstate import LoopToMap
 
     rng = np.random.default_rng(0)
@@ -1116,6 +1148,10 @@ if __name__ == "__main__":
     test_aug_assign_free_map()
     test_aug_assign_state_fission_map()
     test_free_map_permissive()
+    test_an_integer_update_by_a_loop_iterator_converts_where_the_iterator_fits("o = min(x, k)", dace.int32, True)
+    test_an_integer_update_by_a_loop_iterator_converts_where_the_iterator_fits("o = x + k", dace.int32, True)
+    test_an_integer_update_by_a_loop_iterator_converts_where_the_iterator_fits("o = x + k", dace.int64, True)
+    test_an_integer_update_by_a_loop_iterator_converts_where_the_iterator_fits("o = max(x, k)", dace.int64, False)
     test_aug_assign_same_inconns()
     test_aug_assign_copy_wrapped_rmw_match()
     test_aug_assign_copy_wrapped_rmw_value_and_parallelize()

@@ -101,9 +101,10 @@ from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
 )
 from dace.transformation.passes.canonicalize.idiom_recognition.find_first import linear_chain, names_in, written_data
 from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import demote_symbol_to_scalar
-from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
+from dace.transformation.passes.loop_specialization import own_local_transients, specialize_loop_under_condition
 from dace.transformation.passes.loop_to_reduce import only_read_modify_written
 from dace.transformation.passes.parallelization.parallelize_loops import (
+    ProbeSession,
     all_convertible,
     convert_updates,
     loop_parallelizes,
@@ -1385,22 +1386,20 @@ def residue_classes_too_narrow_for_gpu(infos: list["_Scan"]) -> bool:
     return bool(infos) and all(isinstance(i.scan_stride, int) and i.scan_stride > 1 for i in infos)
 
 
-def enclosed_by_2d_parallel_loops(loop: LoopRegion) -> bool:
+def enclosed_by_2d_parallel_loops(loop: LoopRegion, session: ProbeSession) -> bool:
     """Whether ``loop`` sits inside at least two parallelizable enclosing loops.
 
     On GPU, two or more parallel outer axes already form a 2D+ thread grid; neither ``BatchRowScans``
     (1D outer maps) nor a block-collective scan can parallelize an inner ``Scan`` there, so lifting
     lowers back to a serial ``pure`` loop with per-thread staging buffers promoted to global memory.
+
+    :param session: What the probes of the caller's walk share while the graph stands.
     """
-    parallel_ancestors = 0
-    parent = loop.parent_graph
-    while parent is not None:
-        if isinstance(parent, LoopRegion) and loop_parallelizes(parent):
-            parallel_ancestors += 1
-            if parallel_ancestors >= 2:
-                return True
-        parent = parent.parent_graph
-    return False
+    left = loop_analysis.enclosing_loops(loop)
+    needed = 2
+    while len(left) >= needed > 0:
+        needed -= session.verdict(left.pop(0)).accepted
+    return needed == 0
 
 
 def _stride_disproven(infos: list["_Scan"], facts: symbolic.Facts) -> bool:
@@ -3213,17 +3212,24 @@ class LiftScans(ppl.Pass):
         # The general SCAN row: array-carried and affine shapes, matcher-decided. The carried plan
         # misses computed deltas and conditional bodies that ``_match_all`` handles, so it cannot gate this walk.
         if self.lift_scan:
+            # The loops around neighbouring candidates are the same: probed once until a rewrite changes the graph
+            session = ProbeSession()
+            rewritten: SDFG | None = None
             # Use owner, not sdfg: loops in nested SDFGs name their own arrays.
             for loop, parent, owner in selected_loop_candidates(index_loops(sdfg), self._only):
+                if rewritten is not None:
+                    session.forget(rewritten)
+                    rewritten = None
                 if loop.pinned_by:
                     # Deliberate sequential fallback from stride specialization; do not re-match.
                     continue
-                if self.target == "gpu" and enclosed_by_2d_parallel_loops(loop):
+                if self.target == "gpu" and enclosed_by_2d_parallel_loops(loop, session):
                     # 2D+ parallel outer loops already saturate the GPU grid; lifting an inner scan
                     # falls back to a serial pure loop with per-thread staging buffers in global memory.
                     continue
                 infos = _match_all(loop, owner, allow_multi_slot=True)
                 if not infos and fission_blocked_scan_tasklets(loop, owner):
+                    rewritten = owner
                     infos = _match_all(loop, owner, allow_multi_slot=True)
                 infos = [info for info in infos if _masked_scan_has_known_identity(info, owner)]
                 if self.target == "gpu" and residue_classes_too_narrow_for_gpu(infos):
@@ -3236,6 +3242,7 @@ class LiftScans(ppl.Pass):
                             parent, loop, owner, lambda region: _rewrite_multi_slot(region, loop, infos, owner)
                         )
                         lifted += 1
+                        rewritten = owner
                         continue
                     # Not a clean forward-flat slot set: drop the match.
                     infos = []
@@ -3261,6 +3268,7 @@ class LiftScans(ppl.Pass):
                             lambda region: self.specialize_scan_under_stride_guard(loop, guard, owner, infos),
                         )
                         lifted += 1
+                        rewritten = owner
                         continue
 
                     def rewrite_all(region: ControlFlowRegion) -> None:
@@ -3269,13 +3277,17 @@ class LiftScans(ppl.Pass):
 
                     _lift_nonempty(parent, loop, owner, rewrite_all)
                     lifted += len(infos)
+                    rewritten = owner
                     continue
                 # The AFFINE shape, the first-order LINEAR recurrence the matcher above
                 # refuses on purpose. Tried only after it declines, so a loop the scalar ops
                 # can lift keeps its existing lowering unchanged.
                 aff = match_affine_scan(loop, owner)
                 # Several carried arrays: the affine match needs exactly one, so at most one of the two applies
-                lifted += lift_split_carriers(parent, loop, owner)
+                split = lift_split_carriers(parent, loop, owner)
+                lifted += split
+                if split or aff is not None:
+                    rewritten = owner
                 if aff is not None:
                     if carry_distance_kind(aff.stride, SymbolResolver().facts_at(loop)) == "guard":
                         rewrite = lambda region: self.specialize_affine_by_distance(loop, aff, owner)
@@ -4009,6 +4021,8 @@ class LiftScans(ppl.Pass):
             parent.remove_edge(edge)
 
         increments_loop = self.increments_loop(sdfg, match, increments, step, position)
+        # A guard scalar both phases compute would look shared to the lift of phase 3
+        own_local_transients(loop, [increments_loop])
         scan = parent.add_state(f"{loop.label}_counter_scan")
         self.emit_scan_and_count(scan, increments, rank, total, shape)
         parent.add_edge(entry, increments_loop, InterstateEdge(assignments={base: counter}))
@@ -4084,6 +4098,8 @@ class LiftScans(ppl.Pass):
         exit_state.add_edge(finalize, "_out", counter_write, None, mm.Memlet(data=counter, subset=copy.deepcopy(zero)))
 
         increments_loop = self.scalar_increments_loop(match, increments, position)
+        # A guard scalar both phases compute would look shared to the lift of phase 3
+        own_local_transients(loop, [increments_loop])
         scan = parent.add_state(f"{loop.label}_counter_scan")
         self.emit_scan_and_count(scan, increments, rank, total, shape)
         parent.add_edge(entry, increments_loop, InterstateEdge())

@@ -363,11 +363,13 @@ class SlotAccesses(Accesses):
 
 class SubsetAccesses(Accesses):
     """Memlet subsets of an array: every incoming memlet writes its destination subset, every outgoing one
-    reads its source subset, and a read is covered when the writes together tile it (:func:`subsets_cover`)."""
+    reads its source subset, and a read is covered when the writes together tile it (:func:`subsets_cover`).
+    With ``one_element``, the container holds one element, so code that names it reads that element."""
 
-    def __init__(self, name: str, facts: symbolic.Facts) -> None:
+    def __init__(self, name: str, facts: symbolic.Facts, one_element: bool = False) -> None:
         super().__init__(name)
         self.facts = facts
+        self.named = subsets.Range([(0, 0, 1)]) if one_element else ANY_ELEMENT
 
     def writes(self, state: SDFGState, node: nd.AccessNode) -> list:
         found = (edge_subset(state, e, node) for e in state.in_edges(node) if not e.data.is_empty())
@@ -378,7 +380,7 @@ class SubsetAccesses(Accesses):
         return [r for r in found if r is not None]
 
     def read_by(self, names: set[str]) -> list:
-        return [ANY_ELEMENT] if self.name in names else []
+        return [self.named] if self.name in names else []
 
     def covered(self, writes: list, read) -> bool:
         return read is not ANY_ELEMENT and subsets_cover(writes, read, self.facts)

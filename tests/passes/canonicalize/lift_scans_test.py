@@ -12,6 +12,7 @@ import dace
 from dace import symbolic
 from dace.libraries.standard.nodes.scan import Scan, ScanOp
 from dace.sdfg.state import LoopRegion
+from dace.transformation.interstate.loop_to_map import LoopLift
 from dace.transformation.passes.canonicalize.idiom_recognition import lift_scans
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     ScanRow,
@@ -303,6 +304,35 @@ def test_lift_scans_gpu_skips_scan_inside_2d_parallel_loops():
     assert len([node for node, _ in sdfg_1d.all_nodes_recursive() if isinstance(node, Scan)]) == 1
 
 
+@dace.program
+def three_scans_in_2d_parallel_loops(inp: dace.float64[M, K, N], out: dace.float64[3, M, K, N + 1]):
+    for i in range(M):
+        for j in range(K):
+            for k in range(N):
+                out[0, i, j, k + 1] = max(out[0, i, j, k], inp[i, j, k])
+            for k in range(N):
+                out[1, i, j, k + 1] = min(out[1, i, j, k], inp[i, j, k])
+            for k in range(N):
+                out[2, i, j, k + 1] = out[2, i, j, k] + inp[i, j, k]
+
+
+def test_loops_around_several_scans_are_probed_once():
+    """The outer loops were probed again for every loop inside them, 87 % of bout_elm_pb's transform for the GPU."""
+    sdfg = three_scans_in_2d_parallel_loops.to_sdfg(simplify=True)
+    outer = [loop for loop in loops_of(sdfg) if loop.loop_variable in ("i", "j")]
+    probed = []
+    probe = LoopLift.probe
+
+    def recorded(self, *args):
+        probed.append(self.loop)
+        return probe(self, *args)
+
+    with mock.patch.object(LoopLift, "probe", recorded):
+        lifts = LiftScans(target="gpu").lift_general_scans(sdfg)
+    assert lifts == 0 and not [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Scan)]
+    assert len(outer) == 2 and [sum(loop is seen for seen in probed) for loop in outer] == [1, 1]
+
+
 def ascending_scan(size):
     @dace.program
     def ascending(b: dace.float64[size], c: dace.float64[size], out: dace.float64[size]):
@@ -380,6 +410,7 @@ def test_a_scan_in_a_loop_named_like_a_parameter_of_the_lift_stays_in_its_row():
 
 
 if __name__ == "__main__":
+    test_loops_around_several_scans_are_probed_once()
     test_classify_scan_affine_array()
     test_classify_scan_affine_scalar()
     test_classify_scan_doubled_carry_is_affine()

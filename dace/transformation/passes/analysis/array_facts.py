@@ -887,6 +887,38 @@ def nonnegative_width(value: Any, facts: symbolic.Facts) -> bool:
     return symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, zero, value), facts)
 
 
+def staged_scalars(loop: LoopRegion, name: str, value: Any) -> dict[str, Any]:
+    """The transient scalars of ``value``, stored into ``name``, that each iteration of ``loop`` computes once, before
+    its last store into ``name``: their value, over the elements it reads (``c = keep[i]; if c: w[i] = v``)."""
+    order = list(graphlib.topological_sort(loop.nx))
+
+    def position(state: SDFGState) -> int:
+        top = state
+        while top.parent_graph is not loop:
+            top = top.parent_graph
+        return order.index(top)
+
+    last = max(position(state) for state, _ in write_edges(loop, name))
+    copies = loop_copies(loop, loop.read_and_write_sets()[1])
+    found = {}
+    for scalar in sorted(str(s) for s in value.free_symbols):
+        desc = loop.sdfg.arrays.get(scalar)
+        if not isinstance(desc, dt.Scalar) or not desc.transient:
+            continue
+        edges = write_edges(loop, scalar)
+        if len(edges) != 1:
+            continue
+        state, edge = edges[0]
+        if edge.data.wcr is not None or not runs_once(state, loop) or position(state) >= last:
+            continue
+        what = stored(state, edge, reads=True)
+        if scalar in copies:
+            found[scalar] = copies[scalar][1]
+        elif what is not None and what[0] is not None:
+            found[scalar] = what[0]
+    return found
+
+
 def scan_segments(
     chain: list[ControlFlowBlock], state: SDFGState, name: str, checked: str | None = None
 ) -> symbolic.Premise | None:
@@ -936,6 +968,8 @@ def scan_segments(
     if isinstance(writers[0], LoopRegion):
         # A symbol the iteration binds once from an array it does not write (``c_index = c[i]``) stands for that read
         bindings, _ = loop_bindings(writers[0])
+        # and a scalar it computes once stands for its value
+        bindings |= staged_scalars(writers[0], widths, store.value)
         value = bound_expression(store.value, bindings, assigned)
         if value is None:
             return None
@@ -1772,6 +1806,34 @@ def sympy_logic(value: Any) -> Any:
     return value.replace(symbolic.AND, sympy.And).replace(symbolic.OR, sympy.Or)
 
 
+def truth_values(bindings: dict[str, Any]) -> dict[str, Any]:
+    """The ``bindings`` whose value is a truth value (``on = kind[i] == 1``), in sympy's logic."""
+    logic = {name: sympy_logic(value) for name, value in bindings.items()}
+    return {
+        name: value
+        for name, value in logic.items()
+        if isinstance(value, sympy.logic.boolalg.Boolean) and not value.is_Symbol
+    }
+
+
+def compared_flags(expr: Any, flags: dict[str, Any]) -> Any | None:
+    """``expr`` with every test ``flag == 0`` or ``flag == 1`` (or ``!=``) of a name of ``flags``, which holds a truth
+    value, as that value or its negation; ``None`` if a flag is used as a number elsewhere. sympy keeps truth values and
+    numbers apart: it folds ``Eq(x > 0, 1)`` to False."""
+    for test in expr.atoms(sympy.Eq, sympy.Ne):
+        for flag, number in (test.args, test.args[::-1]):
+            if flag.is_Symbol and str(flag) in flags and number in (0, 1):
+                holds = flags[str(flag)]
+                expr = expr.xreplace({test: holds if (number == 1) == isinstance(test, sympy.Eq) else sympy.Not(holds)})
+    as_number = (
+        name
+        for node in sympy.preorder_traversal(expr)
+        if not isinstance(node, sympy.logic.boolalg.BooleanFunction | symbolic.AND | symbolic.OR)
+        for name in (node.args[1:] if isinstance(node, symbolic.IfExpr) else node.args)
+    )
+    return None if any(name.is_Symbol and str(name) in flags for name in as_number) else expr
+
+
 def bound_expression(expr: Any, bindings: dict[str, Any], assigned: Counter) -> Any | None:
     """``expr`` with every name the loop assigns once replaced by its value, until only the iterator and names the
     loop does not assign remain; ``None`` if a name the loop assigns more than once is left."""
@@ -1780,6 +1842,9 @@ def bound_expression(expr: Any, bindings: dict[str, Any], assigned: Counter) -> 
         pending = {n: sympy_logic(bindings[n]) for n in names if n in bindings}
         if not pending:
             break
+        flags = truth_values(pending)
+        if flags and (expr := compared_flags(expr, flags)) is None:
+            return None
         try:
             expr = expr.subs({symbolic.symbol(n): v for n, v in pending.items()})
         except TypeError:
@@ -1806,7 +1871,8 @@ def loop_bindings(loop: LoopRegion) -> tuple[dict[str, Any], Counter]:
 
 def loop_copies(loop: LoopRegion, written: Collection[str]) -> dict[str, tuple[SDFGState, Any]]:
     """The single-element transients ``loop`` writes once per iteration, each by a copy of one element of a container it
-    does not write (``c_index = c[i]``) or by a tasklet computing an integer from such elements (``j = rank[i] - 1``):
+    does not write (``c_index = c[i]``) or by a tasklet computing an integer or a comparison from such elements
+    (``j = rank[i] - 1``):
     the writing state and the value, over the loop's names. Every condition and assignment that reads one runs after
     the write, and so does the write after every assignment its value reads: before it, either is the value of the
     iteration before."""
@@ -1846,8 +1912,8 @@ def loop_copies(loop: LoopRegion, written: Collection[str]) -> dict[str, tuple[S
 
 def scalar_term(state: SDFGState, edge: Any, dtype: dtypes.typeclass) -> Any | None:
     """What ``edge`` stores into a single-element container of ``dtype``: the element ``A[e]`` a copy reads, or the
-    integer polynomial a tasklet computes from elements of ``dtype``. A float or a wider integer would be converted by
-    the store, so the container would hold another value."""
+    integer polynomial a tasklet computes from elements of ``dtype``, or a comparison of integers. A float or a wider
+    integer would be converted by the store, so the container would hold another value."""
     source = copied_read(state, edge, dtype)
     if source is not None:
         origin = source.src.data if isinstance(source.src, nodes.AccessNode) else source.data.data
@@ -1857,10 +1923,14 @@ def scalar_term(state: SDFGState, edge: Any, dtype: dtypes.typeclass) -> Any | N
         return symbolic.pystr_to_symbolic(f"{origin}[{', '.join(str(r[0]) for r in read.ndrange())}]")
     if not isinstance(edge.src, nodes.Tasklet) or dtype not in dtypes.INTEGER_TYPES:
         return None
-    if any(state.sdfg.arrays[e.data.data].dtype != dtype for e in state.in_edges(edge.src) if not e.data.is_empty()):
-        return None
     what = stored(state, edge, reads=True)
     if what is None or what[0] is None:
+        return None
+    read = {state.sdfg.arrays[e.data.data].dtype for e in state.in_edges(edge.src) if not e.data.is_empty()}
+    if isinstance(what[0], sympy.logic.boolalg.Boolean):
+        # A comparison is 0 or 1 in every type. One of floats is no order: NaN fails both ``x > 0`` and ``x <= 0``
+        return what[0] if read <= set(dtypes.INTEGER_TYPES) else None
+    if read - {dtype}:
         return None
     loads = sorted(what[0].atoms(symbolic.Subscript), key=str)
     names = {load: symbolic.symbol(f"__load{k}") for k, load in enumerate(loads)}
@@ -2255,6 +2325,22 @@ def conflict_free_under_facts(
     seen = read_bounds(loop, name, bindings, assigned, copies, accumulating) if name in reads else []
     if seen is None:
         return None
+    # The accesses too are read in the values on entry, where the loop changes nothing such a value reads
+    changing = {loop.loop_variable, *assigned, *written}
+    entry = {
+        n: value
+        for n, value in values.items()
+        if not changing & {n, *map(str, value.free_symbols), *(str(a.args[0]) for a in value.atoms(symbolic.Subscript))}
+    }
+
+    def on_entry(expr: Any) -> Any:
+        restated = None if expr is None else bound_expression(expr, entry, Counter())
+        return expr if restated is None else restated
+
+    stores, seen = (
+        [([(on_entry(lo), on_entry(hi)) for lo, hi in box], on_entry(guard)) for box, guard in accesses]
+        for accesses in (stores, seen)
+    )
     exprs = [e for box, guard in stores + seen for e in [*(x for lh in box for x in lh), guard] if e is not None]
     exprs += list(bounds[:2])
     arrays = {str(a.args[0]) for e in exprs for a in e.atoms(symbolic.Subscript)}
@@ -2382,6 +2468,8 @@ def segment_hypotheses(sdfg: SDFG, loop: LoopRegion, name: str) -> list[Fact]:
                         or width.atoms(symbolic.Subscript)
                         or loop.loop_variable in names
                         or names & assigned.keys()
+                        # A bare container name is a data read, which a fact cannot name as a symbol
+                        or names & sdfg.arrays.keys()
                     ):
                         continue
                     last = symbolic.pystr_to_symbolic(f"({desc.shape[0]}) - 1")
