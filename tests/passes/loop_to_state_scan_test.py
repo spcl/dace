@@ -3,6 +3,7 @@
 """Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans` (FINITE_STATE row) and the finite-state analysis."""
 
 import ctypes
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -824,6 +825,31 @@ def test_a_run_from_a_guess_on_the_gpu_does_not_branch_on_its_state():
     }
     assert len(runs) == 2
     assert not [label for label, names in runs.items() if state in names]
+
+
+def test_a_run_from_a_guess_on_the_gpu_clamps_its_state_with_one_comparison():
+    """aho_corasick on an RTX 3090: a minimum and a maximum per step cost 1.25 times the time of one comparison."""
+    sdfg = before_lifting(last_state)
+    LiftScans().apply_pass(sdfg, {})
+    (node,) = state_scans(sdfg)
+    node.schedule = dace.ScheduleType.GPU_Device
+    node.implementation = "CUDA"
+
+    sdfg.expand_library_nodes(recursive=False)
+
+    clamps = {
+        edge.data.assignments[node.state]
+        for sd in sdfg.all_sdfgs_recursive()
+        for edge in sd.all_interstate_edges()
+        if edge.src.label.endswith("_head") and node.state in edge.data.assignments
+    }
+    assert len(clamps) == 1
+    (clamp,) = clamps
+    assert clamp.count("min(") == 1 and "max(" not in clamp
+    casts = SimpleNamespace(uint64=lambda value: value % 2**64, int64=int)
+    for state in (0, 1, 3, 4, -1, 10**12, -(10**12), 2**32 + 2):
+        kept = eval(clamp, {"dace": casts, "min": min, "NS": 4, node.state: state})
+        assert kept == state if 0 <= state < 4 else 0 <= kept < 4
 
 
 def test_the_chunks_of_a_gpu_scan_count_the_moved_ones_together():
