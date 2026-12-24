@@ -23,6 +23,8 @@ STRUCTURE -- how many nests, which of their levels are parallel -- plus the valu
 speedup.
 """
 
+import weakref
+
 import numpy as np
 import pytest
 import sympy as sp
@@ -34,6 +36,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
+from dace.transformation.passes.canonicalize import loop_distribution
 from dace.transformation.passes.canonicalize.dependences import (
     Dependence,
     DepKind,
@@ -874,6 +877,27 @@ def test_a_copy_that_names_only_its_target_still_reads_its_source():
         expected = expected * 0.5 + 2.0 * row.ravel()
     sdfg(a=a, out=out, N_RAVEL=4, M_RAVEL=5)
     np.testing.assert_allclose(out, expected)
+
+
+def test_a_loop_that_stays_whole_is_analysed_once(monkeypatch):
+    """The first round repeats neither the split nor the guard motion that just left the graph as it was."""
+
+    @dace.program
+    def recurrence(x: dace.float64[20]):
+        for i in range(1, 20):
+            x[i] = x[i - 1] * 0.5 + x[i]
+
+    sdfg = recurrence.to_sdfg(simplify=True)
+    asked = []
+    judge = loop_distribution.dependence_component_groups
+
+    def counted(loop, *args, **kwargs):
+        asked.append(loop)
+        return judge(loop, *args, **kwargs)
+
+    monkeypatch.setattr(loop_distribution, "dependence_component_groups", counted)
+    DistributeLoops().distribution_fixpoint(sdfg, weakref.WeakSet(), {})
+    assert len(asked) == 1
 
 
 if __name__ == "__main__":

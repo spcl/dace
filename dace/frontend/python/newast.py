@@ -70,7 +70,7 @@ numpy_version = numpy.lib.NumpyVersion(numpy.__version__)
 # The following line registers replacements in oprepo
 import dace.frontend.python.replacements
 from dace.frontend.python.memlet_parser import DaceSyntaxError
-from dace.frontend.python.replacements.utils import broadcast_to, broadcast_together, sym_type
+from dace.frontend.python.replacements.utils import broadcast_to, broadcast_together, extents_need_facts, sym_type
 
 # Type hints
 Size = int | dace.symbolic.symbol
@@ -6310,8 +6310,8 @@ class ProgramVisitor(ExtNodeVisitor):
 
         result = []
         for operand in operands:
-            if isinstance(operand, str) and operand in self.sdfg.process_grids:
-                result.append((operand, type(self.sdfg.process_grids[operand]).__name__))
+            if isinstance(operand, str) and isinstance(self.sdfg.arrays.get(operand), data.ProcessGrid):
+                result.append((operand, type(self.sdfg.arrays[operand]).__name__))
             elif isinstance(operand, str) and operand in self.sdfg.arrays:
                 result.append((operand, type(self.sdfg.arrays[operand])))
             elif isinstance(operand, str) and operand in self.scope_arrays:
@@ -6772,12 +6772,14 @@ class ProgramVisitor(ExtNodeVisitor):
         """The pairs of ``sizes`` and ``others`` not provably equal, after ``proven`` already replaced what a memlet
         may name and :meth:`proven_symbol_values` with stand-ins the rest."""
         stand_in = {sym: value for sym, value in self.proven_symbol_values(stand_ins=True).items() if sym not in proven}
-        facts = self.proof_facts()
 
         def proved(size: symbolic.SymbolicType) -> symbolic.SymbolicType:
             return size.xreplace(stand_in) if stand_in and symbolic.issymbolic(size) else size
 
-        return [(s, o) for s, o in zip(sizes, others) if inequal_symbols(proved(s), proved(o), facts)]
+        pairs = [(proved(s), proved(o)) for s, o in zip(sizes, others)]
+        # Deriving facts walks the SDFG built so far, once per assignment
+        facts = self.proof_facts() if any(extents_need_facts([s], [o], self.sdfg) for s, o in pairs) else None
+        return [(s, o) for (s, o), pair in zip(zip(sizes, others), pairs) if inequal_symbols(*pair, facts)]
 
     def proof_facts(self) -> symbolic.Facts:
         """:meth:`facts` for comparing extents through :meth:`proven_symbol_values`: the integer scalars recorded

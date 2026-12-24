@@ -194,6 +194,7 @@ def distribute_accumulator_loops(sdfg: SDFG) -> int:
     changed = True
     while changed:
         changed = False
+        in_order: dict[LoopRegion, bool] = {}  # the loops asked for an early exit, until a split
         for loop in list(sdfg.all_control_flow_regions(recursive=True)):
             if not isinstance(loop, LoopRegion):
                 continue
@@ -203,8 +204,11 @@ def distribute_accumulator_loops(sdfg: SDFG) -> int:
                 continue
             # Splitting inside an outer loop leaves its body sequential unless the outer loop breaks out.
             outer = innermost_loop(nest[-1])
-            if outer is not None and not breaks_out(outer):
-                continue
+            if outer is not None:
+                if outer not in in_order:
+                    in_order[outer] = breaks_out(outer)
+                if not in_order[outer]:
+                    continue
             if writes_only_accumulators(loop) and LoopFission.can_fission(loop) and LoopFission.fission(loop):
                 # Split enclosing levels in turn after the innermost.
                 for level in nest[1:]:

@@ -153,11 +153,12 @@ def pays(cb: ConditionalBlock, loops: list[LoopRegion]) -> bool:
 
 
 def match_guard(
-    cb: ConditionalBlock, payoff: bool = False
+    cb: ConditionalBlock, payoff: bool = False, block_symbols: dict[ControlFlowBlock, set[str]] | None = None
 ) -> tuple[ConditionalBlock, CodeBlock, ControlFlowRegion] | None:
     """Match ``cb`` as a guard over (loop-invariant prep then) a loop.
 
     :param cb: The conditional block to match.
+    :param block_symbols: The symbols of the blocks seen so far, see :func:`symbol_use_sites`.
     :returns: ``(cb, condition, region)`` or ``None``.
     """
     if len(cb.branches) != 1:
@@ -225,7 +226,8 @@ def match_guard(
     if prep_written & cfree or read_when_loop_is_empty(cb, loop, prep_written):
         return None
     # The moved loop runs under a false guard too: its counter must not leak where the old value was read
-    if loop_analysis.counter_used_outside_loop(lvar, loop, cb.sdfg):
+    uses = loop_analysis.symbol_use_sites(cb.sdfg, block_symbols)
+    if loop_analysis.counter_used_outside_loop(lvar, loop, cb.sdfg, *uses):
         return None
     return cb, cond, region
 
@@ -478,7 +480,10 @@ def splice_empty_prep_states(parent: ControlFlowRegion, block: ControlFlowBlock)
 
 
 def match_imperfect(
-    cb: ConditionalBlock, use_index: dict[SDFG, tuple], payoff: bool = False
+    cb: ConditionalBlock,
+    use_index: dict[SDFG, tuple],
+    payoff: bool = False,
+    block_symbols: dict[ControlFlowBlock, set[str]] | None = None,
 ) -> tuple[ConditionalBlock, CodeBlock, ControlFlowRegion] | None:
     """Match ``cb`` as a guard over a *heterogeneous* body: a linear chain of ``LoopRegion`` and bare ``SDFGState``
     blocks with at least one of each (a frontend imperfect nest, e.g. ``if c: { for j: body1 ; s }``).
@@ -493,6 +498,7 @@ def match_imperfect(
 
     :param cb: The conditional block to match.
     :param use_index: Per SDFG, its :func:`symbol_use_sites` and :func:`rebinding_loops`; filled on first need.
+    :param block_symbols: The symbols of the blocks seen so far, see :func:`symbol_use_sites`.
     :returns: ``(cb, condition, region)`` or ``None``.
     """
     if len(cb.branches) != 1:
@@ -550,7 +556,10 @@ def match_imperfect(
         return None
     sdfg = cb.sdfg
     if sdfg not in use_index:
-        use_index[sdfg] = (*loop_analysis.symbol_use_sites(sdfg), loop_analysis.rebinding_loops(sdfg))
+        use_index[sdfg] = (
+            *loop_analysis.symbol_use_sites(sdfg, block_symbols),
+            loop_analysis.rebinding_loops(sdfg),
+        )
     if any(loop_analysis.counter_used_outside_loop(str(lp.loop_variable), lp, sdfg, *use_index[sdfg]) for lp in loops):
         return None
     return cb, cond, region
@@ -629,22 +638,34 @@ class MoveIfIntoLoop(ppl.Pass):
         :returns: Number of guards moved, or ``None`` if none.
         """
         count = 0
+        # A move hands blocks over whole and copies a loop it replaces: of the blocks that stay, only the states that
+        # nest its SDFG use other symbols afterwards
+        block_symbols: dict[ControlFlowBlock, set[str]] = {}
+
+        def forget_nesting_states(moved_in: SDFG) -> None:
+            nested = moved_in
+            while nested.parent is not None:
+                block_symbols.pop(nested.parent, None)
+                nested = nested.parent_sdfg
+
         # One sweep per round: a move keeps every block alive, so the rest of the snapshot stays valid and a guard
         # the move stacked on another is reached by the next sweep.
         while True:
             guards = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, ConditionalBlock)]
             moved = 0
             for cb in guards:
-                m = match_guard(cb, self.payoff)
+                m = match_guard(cb, self.payoff, block_symbols)
                 if m is not None:
+                    forget_nesting_states(cb.sdfg)
                     self._move(*m)
                     moved += 1
             if not moved:
                 # A move hoists the loops whole and adds no use of their counters, so one index serves the sweep
                 use_index: dict[SDFG, tuple] = {}
                 for cb in guards:
-                    m = match_imperfect(cb, use_index, self.payoff)
+                    m = match_imperfect(cb, use_index, self.payoff, block_symbols)
                     if m is not None:
+                        forget_nesting_states(cb.sdfg)
                         self._move_imperfect(*m)
                         moved += 1
             if not moved:

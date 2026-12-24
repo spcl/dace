@@ -734,9 +734,22 @@ def statement_dependences(
             frozenset(write_params | read_params | (bound & used)),
         )
 
+    readers: dict[str, list[int]] = {}
+    writers: dict[str, list[int]] = {}
+    for users, accesses_of in ((readers, reads_of), (writers, writes_of)):
+        for index, accesses in enumerate(accesses_of):
+            for name in accesses:
+                users.setdefault(name, []).append(index)
+
     found: list[Dependence] = []
     for src in range(len(statements)):
-        for dst in range(src, len(statements)):
+        # Only a statement that shares a container with ``src``, written by one of the two, can depend on it
+        related = {src}
+        for name in writes_of[src]:
+            related.update(readers.get(name, ()), writers[name])
+        for name in reads_of[src]:
+            related.update(writers.get(name, ()))
+        for dst in sorted(index for index in related if index >= src):
             if src == dst:
                 for name in sorted(set(reads_of[src]) & set(writes_of[src])):
                     distances = [

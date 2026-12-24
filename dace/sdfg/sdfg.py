@@ -662,7 +662,9 @@ class InterstateEdge:
         # Symbols already defined
         rhs_symbols = set()
         for lhs, rhs in self.assignments.items():
-            rhs_symbols |= symbolic.free_symbols_and_functions(rhs)
+            # A right-hand side whose text holds no assigned name reads none, which spares its parse
+            if any(name in str(rhs) for name in self.assignments):
+                rhs_symbols |= symbolic.free_symbols_and_functions(rhs)
             # Only add LHS to the set of candidate newly defined symbols if it has not been defined yet
             if lhs not in rhs_symbols:
                 lhs_symbols[lhs] = None

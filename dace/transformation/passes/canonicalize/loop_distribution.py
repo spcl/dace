@@ -350,18 +350,23 @@ class DistributeLoops(ppl.Pass):
             sinking changed anything)``.
         """
         grouping = functools.partial(dependence_component_groups, tried=tried, expanded_buffers=expanded_buffers)
+        expanded = len(tried)
         distributed = distribute_loops(sdfg, grouping=grouping)
         guard_changed = bool(MoveIfIntoLoop(payoff=True).apply_pass(sdfg, {}))
+        # Both refused all of a graph neither changed (an expansion that splits nothing is one in ``tried``)
+        settled = not distributed and not guard_changed and len(tried) == expanded
         uniq = UniqueLoopIterators()
         verdicts: dict[LoopHeader, bool] = {}
         for round_index in range(MAX_ROUNDS):
             changed = False
-            round_distributed = distribute_loops(sdfg, grouping=grouping)
-            if round_distributed:
-                distributed += round_distributed
-                changed = True
-            if MoveIfIntoLoop(payoff=True).apply_pass(sdfg, {}):
-                changed = True
+            if not settled:
+                round_distributed = distribute_loops(sdfg, grouping=grouping)
+                if round_distributed:
+                    distributed += round_distributed
+                    changed = True
+                if MoveIfIntoLoop(payoff=True).apply_pass(sdfg, {}):
+                    changed = True
+            settled = False
             if eliminate_trivial_loops(sdfg, verdicts):
                 changed = True
             # Sink last so distribution can separate statements before imperfect-nest sinking. A guard's loads sink on

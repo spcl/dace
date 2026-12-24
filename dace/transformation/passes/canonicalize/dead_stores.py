@@ -1363,10 +1363,21 @@ def nest_last_subset(subset: Range | None, ends: dict[str, Any], assigned: Order
     return Range(points)
 
 
+def flow_of(sdfg: SDFG, flow: dict[int, tuple[Any, ...]]) -> tuple[Any, ...]:
+    """The accesses of ``sdfg`` by container, the names and array reads of its control flow (:func:`control_flow_reads`)
+    and the symbols it assigns; collected once per SDFG in ``flow``, which holds while no graph changes."""
+    if id(sdfg) not in flow:
+        accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
+        for state in sdfg.states():
+            for node in state.data_nodes():
+                accesses.setdefault(node.data, []).append((state, node))
+        flow[id(sdfg)] = (accesses, *control_flow_reads(sdfg), loop_analysis.assigned_symbols(sdfg))
+    return flow[id(sdfg)]
+
+
 def nested_parent(sdfg: SDFG, child_name: str, flow: dict[int, tuple[Any, ...]]) -> dict[str, Any] | None:
     """The parent scope writing the nested ``child_name`` whole through one output connector, or ``None``. ``flow``
-    holds the facts of each parent SDFG already analysed (its accesses by name, control-flow reads, assigned symbols),
-    so a sweep over many outputs analyses each parent once."""
+    is that of :func:`flow_of`, so a sweep over many outputs analyses each parent once."""
     parent_state = sdfg.parent
     nested = sdfg.parent_nsdfg_node
     if parent_state is None or nested is None or child_name not in nested.out_connectors:
@@ -1396,17 +1407,7 @@ def nested_parent(sdfg: SDFG, child_name: str, flow: dict[int, tuple[Any, ...]])
         symbolic.equal(a, b) is not True for a, b in zip(child_shape, parent_desc.shape)
     ):
         return None
-    if id(parent_sdfg) not in flow:
-        parent_accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
-        for state in parent_sdfg.states():
-            for node in state.data_nodes():
-                parent_accesses.setdefault(node.data, []).append((state, node))
-        flow[id(parent_sdfg)] = (
-            parent_accesses,
-            *control_flow_reads(parent_sdfg),
-            loop_analysis.assigned_symbols(parent_sdfg),
-        )
-    parent_accesses, named, edge_reads, assigned = flow[id(parent_sdfg)]
+    parent_accesses, named, edge_reads, assigned = flow_of(parent_sdfg, flow)
     return {
         "sdfg": parent_sdfg,
         "state": parent_state,
@@ -1420,14 +1421,13 @@ def nested_parent(sdfg: SDFG, child_name: str, flow: dict[int, tuple[Any, ...]])
 
 
 def stored_accesses(
-    sdfg: SDFG,
+    sdfg: SDFG, flow: dict[int, tuple[Any, ...]]
 ) -> tuple[dict[str, list[tuple[SDFGState, nodes.AccessNode]]], dict[str, dict[str, Any]]]:
     """Accesses of every transient array and of every output of ``sdfg`` that a parent transient receives, with the
-    parent facts of each such output. The parent analysis runs once per array and once per parent SDFG."""
+    parent facts of each such output. The parent analysis runs once per array and once per parent SDFG (``flow``)."""
     accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
     nested_parents: dict[str, dict[str, Any]] = {}
     rejected: OrderedSet[str] = OrderedSet()
-    flow: dict[int, tuple[Any, ...]] = {}
     for state in sdfg.states():
         for node in state.data_nodes():
             desc = sdfg.arrays[node.data]
@@ -1487,11 +1487,11 @@ def independent_last_subset(sdfg: SDFG, last: Range, scan_axis: int) -> Range | 
 
 def sink_apply_sdfg(sdfg: SDFG, loops: list[LoopRegion]) -> int:
     """Move every last-only scan store of ``loops`` after its loop; how many stores moved."""
-    accesses, nested_parents = stored_accesses(sdfg)
+    flow: dict[int, tuple[Any, ...]] = {}
+    accesses, nested_parents = stored_accesses(sdfg, flow)
     if not accesses:
         return 0
-    named, edge_reads = control_flow_reads(sdfg)
-    assigned = loop_analysis.assigned_symbols(sdfg)
+    named, edge_reads, assigned = flow_of(sdfg, flow)[1:]
     count = 0
     for loop in loops:
         count += sink_apply_loop(sdfg, loop, accesses, named, edge_reads, assigned, nested_parents)
@@ -2169,13 +2169,14 @@ def nested_store_liveness(
     return found
 
 
-def scan_sink_stores(sdfg: SDFG) -> dict[int, subsets.Range]:
-    """The loop stores only the last iteration's value of which a later read observes, by write edge id."""
-    accesses, nested_parents = stored_accesses(sdfg)
+def scan_sink_stores(sdfg: SDFG, flow: dict[int, tuple[Any, ...]] | None = None) -> dict[int, subsets.Range]:
+    """The loop stores only the last iteration's value of which a later read observes, by write edge id. ``flow`` is
+    shared by the calls for the SDFGs of one unchanged tree (:func:`flow_of`)."""
+    flow = {} if flow is None else flow
+    accesses, nested_parents = stored_accesses(sdfg, flow)
     if not accesses:
         return {}
-    named, edge_reads = control_flow_reads(sdfg)
-    assigned = loop_analysis.assigned_symbols(sdfg)
+    named, edge_reads, assigned = flow_of(sdfg, flow)[1:]
     found: dict[int, subsets.Range] = {}
     for loop in [region for region in sdfg.all_control_flow_regions() if isinstance(region, LoopRegion)]:
         nest = perfect_nest(loop)
@@ -2271,13 +2272,18 @@ def scan_sink_stores(sdfg: SDFG) -> dict[int, subsets.Range]:
     return found
 
 
-def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
+def element_liveness(
+    sdfg: SDFG, peel: bool = True, loop_stores: dict[int, tuple[dict[int, bool], dict[int, Range]]] | None = None
+) -> list[Liveness]:
     """Return every write with the part some later read can observe.
 
     Reads only; never rewrites. Empty memlets get no entry; WCR, dynamic and
     non-range writes are reported whole.
+
+    :param loop_stores: Filled with the :func:`peeled_edges` and :func:`scan_sink_stores` of every SDFG, by its id.
     """
     found: list[Liveness] = []
+    flow: dict[int, tuple[Any, ...]] = {}
     handled: dict[int, bool] = {}
     for sd in sdfg.all_sdfgs_recursive():
         reads = Reads(sd)
@@ -2314,7 +2320,9 @@ def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
 
         peeled: dict[int, bool] = peeled_edges(sd) if peel else {}
 
-        sunk = scan_sink_stores(sd)
+        sunk = scan_sink_stores(sd, flow)
+        if loop_stores is not None:
+            loop_stores[id(sd)] = (peeled, sunk)
 
         fill_left: dict[int, tuple[int, tuple]] = {}
         for state in sd.states():
@@ -2446,14 +2454,11 @@ def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
     return found
 
 
-def locate_edge(sdfg: SDFG, edge: MultiConnectorEdge[Memlet]) -> tuple[SDFG, SDFGState] | None:
-    """The SDFG and state owning ``edge``, by identity, or ``None`` when a rewrite already removed it."""
-    for sd in sdfg.all_sdfgs_recursive():
-        for state in sd.states():
-            for candidate in state.edges():
-                if candidate is edge:
-                    return sd, state
-    return None
+def edge_owners(sdfg: SDFG) -> dict[int, tuple[SDFG, SDFGState]]:
+    """The SDFG and state owning each edge, by the edge's id."""
+    return {
+        id(edge): (sd, state) for sd in sdfg.all_sdfgs_recursive() for state in sd.states() for edge in state.edges()
+    }
 
 
 def peeled_edges(sd: SDFG) -> dict[int, bool]:
@@ -2627,9 +2632,10 @@ class EliminateDeadStores(ppl.Pass):
         count = 0
         while True:
             while True:
+                loop_stores: dict[int, tuple[dict[int, bool], dict[int, Range]]] = {}
                 with memoize_facts(sdfg):
-                    rows = element_liveness(sdfg, peel=self.peel)
-                made = self.apply_one(sdfg, rows)
+                    rows = element_liveness(sdfg, peel=self.peel, loop_stores=loop_stores)
+                made = self.apply_one(sdfg, rows, loop_stores)
                 if not made:
                     break
                 count += made
@@ -2639,27 +2645,32 @@ class EliminateDeadStores(ppl.Pass):
             if not dropped:
                 return count or None
 
-    def apply_one(self, sdfg: SDFG, rows: list[Liveness]) -> int:
-        """Rewrite the first actionable row of one cached liveness."""
-        peeled: dict[int, dict[int, bool]] = {}
-        sunk: dict[int, dict[int, subsets.Range]] = {}
+    def apply_one(
+        self,
+        sdfg: SDFG,
+        rows: list[Liveness],
+        loop_stores: dict[int, tuple[dict[int, bool], dict[int, Range]]],
+    ) -> int:
+        """Rewrite the first actionable row of one cached liveness, which filled ``loop_stores``."""
+        owners: dict[int, tuple[SDFG, SDFGState]] | None = None
         for row in rows:
-            located = locate_edge(sdfg, row.write)
+            if owners is None:
+                owners = edge_owners(sdfg)
+            located = owners.get(id(row.write))
             if located is None:
                 continue
             sd, state = located
-            if id(sd) not in peeled:
-                peeled[id(sd)] = peeled_edges(sd) if self.peel else {}
-                sunk[id(sd)] = scan_sink_stores(sd)
+            peeled, sunk = loop_stores[id(sd)]
             if row.guard is not None:
                 if guarded(state, row.guard):
                     continue
                 guard(state, row.guard)
                 return 1
             if not row.live:
-                if id(row.write) in peeled[id(sd)]:
+                if id(row.write) in peeled:
                     if peel_and_drop(sd, state, row.write):
                         return 1
+                    owners = None  # it may have peeled before it gave up
                     continue
                 if delete_write(state, row.write):
                     return 1
@@ -2671,11 +2682,12 @@ class EliminateDeadStores(ppl.Pass):
                 continue
             if same_subset(row.live[0], whole_of(desc)):
                 continue
-            if id(row.write) in sunk[id(sd)]:
+            if id(row.write) in sunk:
                 loops = [region for region in sd.all_control_flow_regions() if isinstance(region, LoopRegion)]
                 moved = sink_apply_sdfg(sd, loops)
                 if moved:
                     return moved
+                owners = None
                 continue
             if shrink_write(sd, state, row.write, row.live[0]):
                 return 1

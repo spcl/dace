@@ -258,14 +258,27 @@ class SplitLocalTransients(ppl.Pass):
         mentioned = {str(s) for e in sdfg.all_interstate_edges() for s in e.data.free_symbols}
         for loop in loops:
             mentioned |= {str(s) for s in loop.free_symbols}
+        # A rename below moves uses of its own name only, to a fresh one that is not visited
+        users: dict[str, OrderedSet[SDFGState]] = {}
+        for state in sdfg.states():
+            for node in state.data_nodes():
+                users.setdefault(node.data, OrderedSet()).add(state)
         split = 0
         for name, desc in list(sdfg.arrays.items()):
             if not desc.transient or name in mentioned:
                 continue
-            states = [s for s in sdfg.states() if any(n.data == name for n in s.data_nodes())]
-            if not states:
+            states = users.get(name, ())
+            # Two owners that do not nest each store ``name`` in a state of their own
+            if len(states) < 2:
                 continue
-            owners = [loop for loop in loops if owning_loop(loop, sdfg, name)]
+            around: set[LoopRegion] = set()
+            for state in states:
+                region = state.parent_graph
+                while region is not None and region is not sdfg:
+                    if isinstance(region, LoopRegion):
+                        around.add(region)
+                    region = region.parent_graph
+            owners = [loop for loop in loops if loop in around and owning_loop(loop, sdfg, name)]
             # The outermost owners: an owner inside another owner is covered by it
             owners = [o for o in owners if not any(p is not o and self.encloses(p, o) for p in owners)]
             homes = {s: next((o for o in owners if self.encloses(o, s)), None) for s in states}
