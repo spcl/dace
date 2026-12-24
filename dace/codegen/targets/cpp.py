@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Helper functions for C++ code generation.
 NOTE: The C++ code generator is currently located in cpu.py.
@@ -57,10 +58,11 @@ def mangle_dace_state_struct_name(sdfg: SDFG | str) -> str:
     return type_name
 
 
-def const_scalar_by_value() -> bool:
-    """Whether a read-only scalar binds by const value (``const T x``) instead of by const reference. True for
-    standalone C, which has no reference spelling."""
-    return cpf_lowering.standalone_c()
+def const_scalar_by_value(dtype: dtypes.typeclass) -> bool:
+    """Whether a read-only scalar of ``dtype`` binds by const value (``const T x``) instead of by const reference. True
+    in standalone C, which has no references, and for an integer: read through a reference, tsvc s272's ``threshold``
+    was loaded and converted to double in every iteration of a parallel loop, which AVX2 cannot vectorize."""
+    return cpf_lowering.standalone_c() or dtype in dtypes.INTEGER_TYPES
 
 
 def copy_expr(
@@ -386,7 +388,7 @@ def emit_memlet_reference(
             defined_type = DefinedType.Scalar
             if is_write is False:
                 typedef = make_const(typedef)
-            ref = "" if (is_write is False and const_scalar_by_value()) else "&"
+            ref = "" if (is_write is False and const_scalar_by_value(conntype)) else "&"
         else:
             # A constexpr array is registered with its pointer ctype in ``typedef`` and takes no ``&``
             if memlet.data in dispatcher.frame.symbols_and_constants(sdfg):
@@ -397,7 +399,9 @@ def emit_memlet_reference(
     elif defined_type == DefinedType.Scalar:
         typedef = defined_ctype if is_scalar else (defined_ctype + "* __restrict__")
         # A read-only scalar binds per const_scalar_by_value(); a written scalar keeps its reference
-        by_value = is_scalar and is_write is False and not isinstance(desc, data.Structure) and const_scalar_by_value()
+        by_value = (
+            is_scalar and is_write is False and not isinstance(desc, data.Structure) and const_scalar_by_value(conntype)
+        )
         if is_write is False and not isinstance(desc, data.Structure):
             typedef = make_const(typedef)
         ref = "" if by_value else ("&" if is_scalar else "")
