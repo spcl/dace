@@ -51,6 +51,56 @@ def squeezed_shape(shape: Sequence[symbolic.SymbolicType]) -> list[symbolic.Symb
     return squeezed or [1]
 
 
+def aligned_dims(a_sizes: Sequence, b_sizes: Sequence) -> list[tuple[int, int]] | None:
+    """The dimensions of the two sizes that a copy pairs index by index, size-1 ones left out, or ``None`` when the
+    copy reshapes."""
+    a_dims = [i for i, size in enumerate(a_sizes) if size != 1]
+    b_dims = [i for i, size in enumerate(b_sizes) if size != 1]
+    if len(a_dims) != len(b_dims):
+        return None
+    pairs = list(zip(a_dims, b_dims))
+    if any(symbolic.equal(a_sizes[i], b_sizes[j]) is False for i, j in pairs):
+        return None
+    return pairs
+
+
+def reshape_keeps_memory_order(packed: data.Data, desc: data.Data, subset: subsets.Range) -> bool:
+    """Whether a reshaping copy of all of ``packed`` into ``subset`` of ``desc`` keeps every element's place in memory.
+
+    Code generation moves the elements of a Fortran array in Fortran order and all others, one-dimensional arrays
+    included, in the C order of the target."""
+    fortran = packed.is_packed_fortran_strides() and not packed.is_packed_c_strides()
+    if not fortran and not packed.is_packed_c_strides():
+        return False
+    sizes = subset.size_exact()
+    run = 1
+    for dim in range(len(sizes)) if fortran else reversed(range(len(sizes))):
+        if sizes[dim] == 1:
+            continue
+        if symbolic.equal(desc.strides[dim] * subset.ranges[dim][2], run, is_length=False) is not True:
+            return False
+        run *= sizes[dim]
+    return True
+
+
+def view_strides_into(
+    in_desc: data.Data, copied: subsets.Range, out_desc: data.Data, subset: subsets.Range
+) -> list | None:
+    """The strides of a view with the shape of ``in_desc`` onto the elements a copy of its ``copied`` part writes to
+    ``subset`` of ``out_desc``, or ``None`` when no strides express them."""
+    a_sizes, b_sizes = copied.size_exact(), subset.size_exact()
+    pairs = aligned_dims(a_sizes, b_sizes)
+    if pairs is None or not all(same_extent(a_sizes[i], b_sizes[j]) for i, j in pairs):
+        if reshape_keeps_memory_order(in_desc, out_desc, subset):
+            return list(in_desc.strides)
+    if pairs is None:
+        return None
+    strides = list(in_desc.strides)
+    for i, j in pairs:
+        strides[i] = out_desc.strides[j] * subset.ranges[j][2]
+    return strides
+
+
 def _validate_subsets(
     edge: graph.MultiConnectorEdge, arrays: dict[str, data.Data], src_name: str = None, dst_name: str = None
 ) -> tuple[subsets.Subset, ...]:
@@ -723,6 +773,10 @@ class RedundantArray(pm.SingleStateTransformation):
                 return False
             return True
 
+        # A copy that reshapes into scattered elements has to stay: neither a memlet nor a view expresses it
+        if view_strides_into(in_desc, a1_subset, out_desc, b_subset) is None:
+            return False
+
         # Find occurrences in this and other states
         occurrences = [n for n in sdfg.data_nodes() if n.data == in_array.data]
         occurrences.extend(
@@ -790,8 +844,8 @@ class RedundantArray(pm.SingleStateTransformation):
         in_array: nodes.AccessNode,
         out_array: nodes.AccessNode,
         e1: graph.MultiConnectorEdge[mm.Memlet],
+        a1_subset: subsets.Subset,
         b_subset: subsets.Subset,
-        b_dims_to_pop: list[int],
     ):
         in_desc = sdfg.arrays[in_array.data]
         out_desc = sdfg.arrays[out_array.data]
@@ -825,15 +879,6 @@ class RedundantArray(pm.SingleStateTransformation):
                 sdfg.remove_data(in_array.data, validate=False)
             return
 
-        # NOTE: This is probably wrong! Since we replace `in_array` with a View the view must
-        #   follow the strides of `out_array`, since `in_array` views the memory of `out_array`.
-        #   Furthermore, `RedundantSecondArray` makes a case distinction here, when it composes
-        #   the strides for the view which is not done here. However, there is the
-        #   `_is_reshaping_memlet()` function that should handle some cases.
-        view_strides = in_desc.strides
-        if b_dims_to_pop and len(b_dims_to_pop) == len(out_desc.shape) - len(in_desc.shape):
-            view_strides = [s for i, s in enumerate(out_desc.strides) if i not in b_dims_to_pop]
-
         sdfg.arrays[in_array.data] = data.ArrayView(
             in_desc.dtype,
             in_desc.shape,
@@ -841,7 +886,7 @@ class RedundantArray(pm.SingleStateTransformation):
             in_desc.allow_conflicts,
             out_desc.storage,
             out_desc.location,
-            view_strides,
+            view_strides_into(in_desc, a1_subset, out_desc, b_subset),
             in_desc.offset,
             out_desc.may_alias,
             dtypes.AllocationLifetime.Scope,
@@ -975,10 +1020,16 @@ class RedundantArray(pm.SingleStateTransformation):
         # 1. A reduce node is involved; or
         # 2. A NestedSDFG or Library node is involved and the arrays have different dimensionality; or
         # 3. The memlet does not cover the removed array; or
-        # 4. Dimensions are mismatching (all dimensions are popped);
+        # 4. Dimensions are mismatching (all dimensions are popped); or
+        # 5. The copy reshapes, which composing memlets dimension by dimension would not;
         # create a view.
-        if reduction or len(a_dims_to_pop) == len(in_desc.shape) or not _subset_has_shape(a1_subset, in_desc.shape):
-            self._make_view(sdfg, graph, in_array, out_array, e1, b_subset, b_dims_to_pop)
+        if (
+            reduction
+            or len(a_dims_to_pop) == len(in_desc.shape)
+            or not _subset_has_shape(a1_subset, in_desc.shape)
+            or aligned_dims(a1_subset.size_exact(), b_subset.size_exact()) is None
+        ):
+            self._make_view(sdfg, graph, in_array, out_array, e1, a1_subset, b_subset)
             return in_array
 
         # TODO: Fix me.
@@ -990,7 +1041,7 @@ class RedundantArray(pm.SingleStateTransformation):
         #  fail. For that reason such Memlets are transformed to Views.
         #  This is a fix and it should be addressed.
         if self._is_reshaping_memlet(graph=graph, edge=e1):
-            self._make_view(sdfg, graph, in_array, out_array, e1, b_subset, b_dims_to_pop)
+            self._make_view(sdfg, graph, in_array, out_array, e1, a1_subset, b_subset)
             return in_array
 
         # Validate that subsets are composable. If not, make a view
@@ -1016,7 +1067,7 @@ class RedundantArray(pm.SingleStateTransformation):
 
                     compose_and_push_back(bset, aset, b_dims_to_pop, popped)
         except (ValueError, NotImplementedError):
-            self._make_view(sdfg, graph, in_array, out_array, e1, b_subset, b_dims_to_pop)
+            self._make_view(sdfg, graph, in_array, out_array, e1, a1_subset, b_subset)
             return in_array
 
         # A nested SDFG's connector is its whole container (No-View), so its edge names the image of the WHOLE removed
@@ -1336,6 +1387,10 @@ class RedundantSecondArray(pm.SingleStateTransformation):
         elif isinstance(in_desc, data.View):
             return False
 
+        # Folding a reshape out of another array is not supported
+        if aligned_dims(a_subset.size_exact(), b1_subset.size_exact()) is None:
+            return False
+
         # Find occurrences in this and other states
         occurrences = [n for n in sdfg.data_nodes() if n.data == out_array.data]
         occurrences.extend(
@@ -1475,37 +1530,6 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                     graph.remove_node(in_array)
                 return
 
-            # We now need to figuring out which stride we are using. Since we replace `out_array`
-            #  with a view, we must use the same strides for it as `in_array`. But depending on
-            #  the situation, we need to modify them a bit.
-            in_dim = len(in_desc.shape)
-            out_dim = len(out_desc.shape)
-            if in_dim < out_dim:
-                # `out_array` has more dimensions, we thus have to replace the some strides
-                #  in `out_array` with the ones from `in_array` the extra ones will remain.
-                assert len(b_dims_to_pop) == out_dim - in_dim
-                view_strides = []
-                in_index = 0
-                for out_index in range(out_dim):
-                    if out_index in b_dims_to_pop:
-                        # The dimension is additional, thus we use the original value.
-                        view_strides.append(out_desc.strides[out_index])
-                    else:
-                        view_strides.append(in_desc.strides[in_index])
-                        in_index += 1
-                assert in_index == in_dim
-                assert len(view_strides) == out_dim
-                view_strides = tuple(view_strides)
-            elif in_dim > out_dim:
-                # `in_array` has more dimensions, thus we can simply remove the ones that we
-                #  no longer need.
-                assert len(a_dims_to_pop) == in_dim - out_dim
-                view_strides = tuple(s for i, s in enumerate(in_desc.strides) if i not in a_dims_to_pop)
-            else:
-                # The two have the same dimensionality, thus there is no modifications
-                assert in_dim == out_dim
-                view_strides = in_desc.strides
-
             sdfg.arrays[out_array.data] = data.ArrayView(
                 out_desc.dtype,
                 out_desc.shape,
@@ -1513,7 +1537,7 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                 out_desc.allow_conflicts,
                 in_desc.storage,
                 in_desc.location,
-                view_strides,
+                view_strides_into(out_desc, b1_subset, in_desc, a_subset),
                 out_desc.offset,
                 in_desc.may_alias,
                 dtypes.AllocationLifetime.Scope,
