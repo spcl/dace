@@ -621,6 +621,42 @@ def any_moved_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
     return inner
 
 
+def count_moved(
+    node: "StateScan", sdfg: SDFG, schedule: dtypes.ScheduleType, single: dtypes.ScheduleType
+) -> list[dace.SDFGState]:
+    """States that leave the number of chunks whose end state moved in ``__scan_flag[0]``.
+
+    One thread counts the few hundred chunks of a CPU team. A GPU scan has up to 126000 chunks: one thread of an RTX 4050 took
+    4 ms a round, a fifth of a scan of 64 million iterations, so there every chunk adds to the count."""
+    o = own_names(node, sdfg)
+    count = dace.SDFGState("any_moved", sdfg=sdfg)
+    if schedule != dtypes.ScheduleType.GPU_Device:
+        nest(count, sdfg, any_moved_sdfg(node, sdfg), ["__scan_moved"], ["__scan_flag"], {o.unit: "0:1"}, single)
+        return [count]
+    clear = dace.SDFGState("clear_moved", sdfg=sdfg)
+    unit = clear.add_mapped_tasklet(
+        "clear_moved",
+        {o.unit: "0:1"},
+        {},
+        "f = 0",
+        {"f": Memlet("__scan_flag[0]")},
+        schedule=single,
+        external_edges=True,
+    )[1]
+    unit.map.gpu_block_size = [1, 1, 1]
+    chunks = count.add_mapped_tasklet(
+        "any_moved",
+        {o.c: f"1:{text(node.chunks)}"},
+        {"m": Memlet(f"__scan_moved[{o.c}]")},
+        "f = m",
+        {"f": Memlet("__scan_flag[0]", wcr="lambda a, b: a + b")},
+        schedule=schedule,
+        external_edges=True,
+    )[1]
+    chunks.map.gpu_block_size = [GPU_BLOCK_THREADS, 1, 1]
+    return [clear, count]
+
+
 def final_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
     """One thread: the state after the last iteration into ``_out``."""
     inner = SDFG("final")
@@ -733,9 +769,7 @@ def speculate(
     )[1]
     if schedule == dtypes.ScheduleType.GPU_Device:
         entry.map.gpu_block_size = [GPU_BLOCK_THREADS, 1, 1]
-    check = dace.SDFGState("any_moved", sdfg=sdfg)
-    nest(check, sdfg, any_moved_sdfg(node, sdfg), ["__scan_moved"], ["__scan_flag"], {o.unit: "0:1"}, single)
-    body = [fix, advance, check]
+    body = [fix, advance, *count_moved(node, sdfg, schedule, single)]
     if flag != "__scan_flag":
         fetch = dace.SDFGState("fetch_flag", sdfg=sdfg)
         fetch.add_nedge(fetch.add_read("__scan_flag"), fetch.add_write(flag), Memlet("__scan_flag[0:2]"))
