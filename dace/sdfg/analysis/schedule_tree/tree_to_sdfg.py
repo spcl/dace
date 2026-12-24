@@ -1773,7 +1773,7 @@ def _extract_allocations(
 
     def lifetime_of(key: int | None, name: str) -> dtypes.AllocationLifetime:
         lifetime = stree.containers[name].lifetime
-        if lifetime not in (dtypes.AllocationLifetime.Automatic, dtypes.AllocationLifetime.Region):
+        if not lifetime.is_automatic and not lifetime.is_region:
             return lifetime
         if len(allocations[key, name]) == 1 and (key, name) in first_use:
             ((position, allocation),) = allocations[key, name]
@@ -1790,6 +1790,8 @@ def _extract_allocations(
             for levels_up, region in enumerate(reversed(regions)):
                 if region is allocation.parent and position < first_use[key, name]:
                     return dtypes.AllocationLifetime.Region(levels_up=levels_up)
+        if lifetime.is_region and lifetime.levels_up == -1:
+            return lifetime  # Not in a region
         return dtypes.AllocationLifetime.Automatic
 
     result: dict[int | None, dict[str, dtypes.AllocationLifetime]] = defaultdict(dict)

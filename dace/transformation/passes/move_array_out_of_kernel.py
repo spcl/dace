@@ -76,7 +76,7 @@ def tile_extent(max_elem: symbolic.SymbolicType, min_elem: symbolic.SymbolicType
 
 def fits_registers(desc: dt.Data, register_limit: int) -> bool:
     """A constant size of at most ``register_limit`` elements; persistent and external arrays outlive a thread."""
-    if desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
+    if desc.lifetime.outlives_call:
         return False
     total = utils.prod(desc.shape)
     return isinstance(total, numbers.Integral) and total <= register_limit
@@ -655,7 +655,7 @@ class MoveArrayOutOfKernel(ppl.Pass):
             plan = self.plan_or_refuse(name, owner, kernels)
             if plan is None:
                 continue
-            is_requested_inside = desc.lifetime in (dtypes.AllocationLifetime.Scope, dtypes.AllocationLifetime.Region)
+            is_requested_inside = desc.lifetime.is_scope or desc.lifetime.is_region
             if is_requested_inside and not allocated_outside(name, owner, kernels):
                 warnings.warn(
                     f'Array "{name}" is allocated outside of a GPU kernel instead of the scope or region that its '

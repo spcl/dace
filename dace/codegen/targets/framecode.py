@@ -660,7 +660,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             if (
                 not desc.transient
                 or type(desc) is not data.Array
-                or desc.lifetime not in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External)
+                or not desc.lifetime.outlives_call
                 or desc.storage
                 not in (dtypes.StorageType.Default, dtypes.StorageType.CPU_Heap, dtypes.StorageType.CPU_Pinned)
             ):
@@ -789,9 +789,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             # Look for all states in which a scope-allocated array is used in
             instances: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = collections.defaultdict(list)
             code_uses: dict[str, list[tuple[SDFGState, nodes.Node]]] = collections.defaultdict(list)
-            array_names = (
-                sdfg.arrays.keys()
-            )  # set(k for k, v in sdfg.arrays.items() if v.lifetime == dtypes.AllocationLifetime.Scope)
+            array_names = sdfg.arrays.keys()  # set(k for k, v in sdfg.arrays.items() if v.lifetime.is_automatic)
             # A use with no access node of its own is stood in for by an access node that is in no state; a view's
             # pointer comes from its viewed edge, so a view is never stood in for
             standin_names = {n for n in array_names if not isinstance(sdfg.arrays[n], data.View)}
@@ -838,14 +836,9 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             top_transient = top_desc.transient
             top_storage = top_desc.storage
             top_lifetime = top_desc.lifetime
-            if top_lifetime is dtypes.AllocationLifetime.State:
-                top_lifetime = dtypes.AllocationLifetime.Scope(levels_up=-1)
-            elif top_lifetime is dtypes.AllocationLifetime.SDFG or (
+            if top_lifetime.is_region and top_lifetime.levels_up != -1 and not isinstance(desc, data.Array):
                 # Only arrays can be declared and allocated at different locations
-                top_lifetime == dtypes.AllocationLifetime.Region and not isinstance(desc, data.Array)
-            ):
-                if top_lifetime == dtypes.AllocationLifetime.Region and top_lifetime.levels_up != -1:
-                    warn_adjusted_lifetime(name, desc, "only arrays can be allocated within the regions of an SDFG")
+                warn_adjusted_lifetime(name, desc, "only arrays can be allocated within the regions of an SDFG")
                 top_lifetime = dtypes.AllocationLifetime.Region(levels_up=-1)
             if not top_transient:
                 continue
@@ -869,7 +862,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             last_state_instance, last_node_instance = access_instances[sdfg.cfg_id].get(name, [(None, None)])[-1]
 
             # Cases
-            if top_lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
+            if top_lifetime.outlives_call:
                 # Persistent memory is allocated in initialization code and
                 # exists in the library state structure
 
@@ -915,11 +908,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 # If unused, skip
                 if first_node_instance is None:
                     continue
-            elif top_lifetime in (
-                dtypes.AllocationLifetime.Automatic,
-                dtypes.AllocationLifetime.Scope,
-                dtypes.AllocationLifetime.Region,
-            ):
+            elif top_lifetime.is_automatic or top_lifetime.is_scope or top_lifetime.is_region:
                 # Scope memory (default) is either allocated in the innermost
                 # scope (e.g., Map, Consume) it is used in (i.e., greatest
                 # common denominator), or in the SDFG if used in multiple states
@@ -988,7 +977,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 else:
                     alloc_scope = curscope
                     alloc_state = curstate
-                    if top_lifetime is not dtypes.AllocationLifetime.Automatic and curstate is not None:
+                    if not top_lifetime.is_automatic and curstate is not None:
                         # The scopes around all accesses, starting with the innermost
                         entries = []
                         while isinstance(curscope, nodes.EntryNode):
@@ -997,7 +986,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                         num_levels = len(entries) + 1
                         level = sdscope.allocating_scope_level(entries, desc)
                         requested_level = num_levels - 1
-                        if top_lifetime == dtypes.AllocationLifetime.Scope:
+                        if top_lifetime.is_scope:
                             requested_level = sdscope.nesting_level(top_lifetime.levels_up, num_levels)
                             if not -num_levels <= top_lifetime.levels_up < num_levels:
                                 warn_adjusted_lifetime(name, desc, f"there are {num_levels} levels")
@@ -1006,7 +995,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                         if level < len(entries):
                             alloc_scope = entries[level]
                         else:
-                            alloc_scope = curstate if top_lifetime == dtypes.AllocationLifetime.Scope else sdfg
+                            alloc_scope = curstate if top_lifetime.is_scope else sdfg
             else:
                 raise TypeError(f'Unrecognized allocation lifetime "{desc.lifetime}"')
 
@@ -1042,7 +1031,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
 
             if curscope is None:
                 curscope = top_sdfg
-            if curscope is not alloc_scope and top_lifetime is not dtypes.AllocationLifetime.Automatic:
+            if curscope is not alloc_scope and not top_lifetime.is_automatic:
                 warn_adjusted_lifetime(name, desc, f"{top_storage} memory cannot be allocated there")
 
             # Allocating in every iteration of a loop loses the values that the loop carries. Thus, by default, allocate
@@ -1050,14 +1039,12 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             # values, as the contents of a new allocation are undefined. Containers with defined contents (zeroed memory,
             # streams) are allocated where they are used.
             in_innermost_region = False
-            is_automatic = top_lifetime is dtypes.AllocationLifetime.Automatic or (
-                top_lifetime == dtypes.AllocationLifetime.Scope and alloc_scope is sdfg
-            )
-            if top_lifetime == dtypes.AllocationLifetime.Scope and alloc_scope is sdfg:
+            is_automatic = top_lifetime.is_automatic or (top_lifetime.is_scope and alloc_scope is sdfg)
+            if top_lifetime.is_scope and alloc_scope is sdfg:
                 warn_adjusted_lifetime(name, desc, "it is used in several states")
             is_zeroed = any(node.setzero for _, node in access_instances[sdfg.cfg_id].get(name, []))
             if (
-                ((is_automatic and not is_zeroed) or top_lifetime == dtypes.AllocationLifetime.Region)
+                ((is_automatic and not is_zeroed) or top_lifetime.is_region)
                 and isinstance(desc, (data.Array, data.Scalar))
                 and not isinstance(desc, (data.View, data.Reference))
                 and first_state_instance is not None
@@ -1563,7 +1550,7 @@ def in_unstructured_loop(states: list[SDFGState], sizes: set[str]) -> bool:
 def warn_adjusted_lifetime(name: str, desc: data.Data, reason: str) -> None:
     """Warns that a data container is allocated at a different level than its lifetime requests."""
     lifetime = str(desc.lifetime).removeprefix("AllocationLifetime.")
-    if desc.lifetime in (dtypes.AllocationLifetime.Scope, dtypes.AllocationLifetime.Region):
+    if desc.lifetime == dtypes.AllocationLifetime.Scope or desc.lifetime == dtypes.AllocationLifetime.Region:
         lifetime = f"{desc.lifetime.name}(levels_up={desc.lifetime.levels_up})"
     warnings.warn(f'Container "{name}" cannot have the lifetime {lifetime}, using the closest one: {reason}.')
 

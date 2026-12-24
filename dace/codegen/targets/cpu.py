@@ -47,18 +47,7 @@ def register_array_on_stack(sdfg: SDFG, nodedesc: data.Data, arrsize, lifetime, 
         return False
     force = nodedesc.storage.force
     if symbolic.issymbolic(arrsize, sdfg.constants):
-        return (
-            force
-            and not declared
-            and lifetime
-            in (
-                dtypes.AllocationLifetime.Automatic,
-                dtypes.AllocationLifetime.Scope,
-                dtypes.AllocationLifetime.State,
-                dtypes.AllocationLifetime.Region,
-                dtypes.AllocationLifetime.SDFG,
-            )
-        )
+        return force and not declared and not lifetime.outlives_sdfg
     if force or isinstance(nodedesc.dtype, dtypes.opaque):
         return True
     if isinstance(arrsize, symbolic.sympy.Basic):
@@ -502,7 +491,7 @@ class CPUCodeGen(TargetCodeGenerator):
             declared = self._dispatcher.declared_arrays.has(name)
 
         define_var = self._dispatcher.defined_vars.add
-        if top_lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
+        if top_lifetime.outlives_call:
             define_var = self._dispatcher.defined_vars.add_global
             nodedesc = update_persistent_desc(nodedesc, sdfg)
 
@@ -731,11 +720,7 @@ class CPUCodeGen(TargetCodeGenerator):
 
         declared = self._dispatcher.declared_arrays.has(alloc_name)
         if declared:
-            is_global = nodedesc.lifetime in (
-                dtypes.AllocationLifetime.Global,
-                dtypes.AllocationLifetime.Persistent,
-                dtypes.AllocationLifetime.External,
-            )
+            is_global = nodedesc.lifetime.outlives_sdfg
             self._dispatcher.declared_arrays.remove(alloc_name, is_global=is_global)
 
         if isinstance(nodedesc, (data.Scalar, data.View, data.Stream, data.Reference)):
@@ -1329,11 +1314,7 @@ class CPUCodeGen(TargetCodeGenerator):
                             continue
                         desc = sdfg.arrays[memlet.data]
                         ptrname = codegen.ptr(memlet.data, desc, sdfg)
-                        is_global = desc.lifetime in (
-                            dtypes.AllocationLifetime.Global,
-                            dtypes.AllocationLifetime.Persistent,
-                            dtypes.AllocationLifetime.External,
-                        )
+                        is_global = desc.lifetime.outlives_sdfg
                         try:
                             defined_type, _ = self._dispatcher.declared_arrays.get(ptrname, is_global=is_global)
                         except KeyError:
@@ -1509,7 +1490,7 @@ class CPUCodeGen(TargetCodeGenerator):
             and not isinstance(desc, data.View)
             and any(str(s) not in self._frame.symbols_and_constants(sdfg) for s in self._frame.free_symbols(desc))
         )
-        declared_separately = dependent_shape or desc.lifetime == dtypes.AllocationLifetime.Region
+        declared_separately = dependent_shape or desc.lifetime.is_region
         if (declared_separately or isinstance(desc, data.View)) and self._dispatcher.declared_arrays.has(ptr):
             return self._dispatcher.declared_arrays.get(ptr)
         return self._dispatcher.defined_vars.get(ptr, is_global=is_global)
@@ -1874,11 +1855,7 @@ class CPUCodeGen(TargetCodeGenerator):
 
             if not is_refset and not isinstance(desc.dtype, dtypes.pointer):
                 ptrname = self.ptr(edge.data.data, desc, sdfg)
-                is_global = desc.lifetime in (
-                    dtypes.AllocationLifetime.Global,
-                    dtypes.AllocationLifetime.Persistent,
-                    dtypes.AllocationLifetime.External,
-                )
+                is_global = desc.lifetime.outlives_sdfg
                 defined_type, _ = self.defined_type(sdfg, ptrname, desc, is_global)
                 base_ptr = cpp.cpp_ptr_expr(sdfg, edge.data, defined_type, codegen=self)
                 callsite_stream.write(f"{cdtype.ctype} {edge.src_conn} = {base_ptr};", cfg, state_id, src_node)
@@ -2011,10 +1988,7 @@ class CPUCodeGen(TargetCodeGenerator):
 
         # Transients of the nested SDFG that the frame allocated in an ancestor scope must be passed in
         for aname, adesc in node.sdfg.arrays.items():
-            if not adesc.transient or adesc.lifetime in (
-                dtypes.AllocationLifetime.Persistent,
-                dtypes.AllocationLifetime.External,
-            ):
+            if not adesc.transient or adesc.lifetime.outlives_call:
                 continue
             allocated_in = self._frame.where_allocated.get((node.sdfg, aname))
             if allocated_in is None or allocated_in is node.sdfg:

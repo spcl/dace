@@ -139,7 +139,7 @@ def find_promotable_scalars(sdfg: sd.SDFG, transients_only: bool = True, integer
             continue
         if desc.total_size != 1:
             continue
-        if desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
+        if desc.lifetime.outlives_call:
             continue
         candidates.add(aname)
 

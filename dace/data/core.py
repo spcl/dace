@@ -98,7 +98,7 @@ def infer_structured_class_members(cls: type[Any], **overrides) -> dict[str, Any
 def _set_lifetime(descriptor: "Data", lifetime: dtypes.AllocationLifetime) -> None:
     """Sets the lifetime of a data descriptor. ``Scope`` without a level was the name of ``Automatic``."""
     if lifetime.is_template:
-        if lifetime != dtypes.AllocationLifetime.Scope:
+        if not lifetime.is_automatic:
             raise TypeError("The Region lifetime needs a level, e.g., AllocationLifetime.Region(levels_up=0)")
         lifetime = dtypes.AllocationLifetime.Automatic
     descriptor._lifetime = lifetime
@@ -175,7 +175,7 @@ class Data:
 
     @property
     def toplevel(self):
-        return self.lifetime is not dtypes.AllocationLifetime.Automatic
+        return not self.lifetime.is_automatic
 
     def is_equivalent(self, other: "Data", symbol_mapping: SymbolMapping | None = None) -> bool:
         """
@@ -1543,10 +1543,10 @@ class ArrayView(Array, View):
     def validate(self):
         super().validate()
 
-        # We ensure that allocation lifetime is always set to Scope, since the
+        # We ensure that allocation lifetime is always set to Automatic, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Automatic:
-            raise ValueError("Only Scope allocation lifetime is supported for Views")
+        if not self.lifetime.is_automatic:
+            raise ValueError("Only Automatic allocation lifetime is supported for Views")
 
     def as_array(self):
         copy = cp.deepcopy(self)
@@ -1574,10 +1574,10 @@ class StructureView(Structure, View):
     def validate(self):
         super().validate()
 
-        # We ensure that allocation lifetime is always set to Scope, since the
+        # We ensure that allocation lifetime is always set to Automatic, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Automatic:
-            raise ValueError("Only Scope allocation lifetime is supported for Views")
+        if not self.lifetime.is_automatic:
+            raise ValueError("Only Automatic allocation lifetime is supported for Views")
 
     def as_structure(self):
         copy = cp.deepcopy(self)
@@ -1634,10 +1634,10 @@ class ContainerView(ContainerArray, View):
     def validate(self):
         super().validate()
 
-        # We ensure that allocation lifetime is always set to Scope, since the
+        # We ensure that allocation lifetime is always set to Automatic, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Automatic:
-            raise ValueError("Only Scope allocation lifetime is supported for ContainerViews")
+        if not self.lifetime.is_automatic:
+            raise ValueError("Only Automatic allocation lifetime is supported for ContainerViews")
 
     def as_array(self):
         copy = cp.deepcopy(self)
@@ -1656,10 +1656,10 @@ class ArrayReference(Array, Reference):
     def validate(self):
         super().validate()
 
-        # We ensure that allocation lifetime is always set to Scope, since the
+        # We ensure that allocation lifetime is always set to Automatic, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Automatic:
-            raise ValueError("Only Scope allocation lifetime is supported for References")
+        if not self.lifetime.is_automatic:
+            raise ValueError("Only Automatic allocation lifetime is supported for References")
 
     def as_array(self):
         copy = cp.deepcopy(self)
@@ -1678,10 +1678,10 @@ class StructureReference(Structure, Reference):
     def validate(self):
         super().validate()
 
-        # We ensure that allocation lifetime is always set to Scope, since the
+        # We ensure that allocation lifetime is always set to Automatic, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Automatic:
-            raise ValueError("Only Scope allocation lifetime is supported for References")
+        if not self.lifetime.is_automatic:
+            raise ValueError("Only Automatic allocation lifetime is supported for References")
 
         if "set" in self.members:
             raise NameError('A structure that is referenced may not contain a member called "set" (reserved keyword).')
@@ -1704,10 +1704,10 @@ class ContainerArrayReference(ContainerArray, Reference):
     def validate(self):
         super().validate()
 
-        # We ensure that allocation lifetime is always set to Scope, since the
+        # We ensure that allocation lifetime is always set to Automatic, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Automatic:
-            raise ValueError("Only Scope allocation lifetime is supported for References")
+        if not self.lifetime.is_automatic:
+            raise ValueError("Only Automatic allocation lifetime is supported for References")
 
     def as_array(self):
         copy = cp.deepcopy(self)

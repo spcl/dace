@@ -93,11 +93,7 @@ def copy_expr(
         offset_cppstr = "0"
     dt = ""
 
-    is_global = data_desc.lifetime in (
-        dtypes.AllocationLifetime.Global,
-        dtypes.AllocationLifetime.Persistent,
-        dtypes.AllocationLifetime.External,
-    )
+    is_global = data_desc.lifetime.outlives_sdfg
     defined_types = None
     # Non-free symbol dependent Arrays due to their shape
     dependent_shape = (
@@ -268,17 +264,13 @@ def ptr(name: str, desc: data.Data, sdfg: SDFG = None, framecode: "DaCeCodeGener
 
     if isinstance(desc, data.DistributedDescriptor):  # Skip CFG ID mangling for distributed descriptors
         name = desc.name
-        if (
-            desc.transient
-            and desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External)
-            and not is_cuda_codegen_in_device(framecode)
-        ):
+        if desc.transient and desc.lifetime.outlives_call and not is_cuda_codegen_in_device(framecode):
             return f"__state->{name}"
         return name
 
     # Special case: If memory is persistent and defined in this SDFG, add state
     # struct to name
-    if desc.transient and desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
+    if desc.transient and desc.lifetime.outlives_call:
         if desc.storage == dtypes.StorageType.CPU_ThreadLocal:  # Use unambiguous name for thread-local arrays
             return f"__{sdfg.cfg_id}_{name}"
         elif not is_cuda_codegen_in_device(framecode):  # GPU kernels cannot access state

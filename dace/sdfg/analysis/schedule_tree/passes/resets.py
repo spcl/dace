@@ -10,15 +10,13 @@ from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import ancestors, names_written
 
-# Storage and lifetimes of containers allocated at most once per call, so that their values stay between resets
+# Storage of containers allocated at most once per call, so that their values stay between resets
 _ONCE_STORAGE = (dtypes.StorageType.Default, dtypes.StorageType.CPU_Heap, dtypes.StorageType.CPU_Pinned)
-_ONCE_LIFETIMES = (
-    dtypes.AllocationLifetime.Persistent,
-    dtypes.AllocationLifetime.Global,
-    dtypes.AllocationLifetime.SDFG,
-    dtypes.AllocationLifetime.Region(levels_up=-1),
-    dtypes.AllocationLifetime.External,
-)
+
+
+def _is_allocated_once(lifetime: dtypes.AllocationLifetime) -> bool:
+    """Whether data is allocated at most once per call of the SDFG."""
+    return lifetime.outlives_sdfg or (lifetime.is_region and lifetime.levels_up == -1)
 
 
 def _perfect_nest(loop: tn.ForScope) -> list[tn.ForScope]:
@@ -131,7 +129,7 @@ def skip_redundant_resets(stree: tn.ScheduleTreeScope) -> int:
             containers[c].transient
             and type(containers[c]) is data.Array
             and containers[c].storage in _ONCE_STORAGE
-            and containers[c].lifetime in _ONCE_LIFETIMES
+            and _is_allocated_once(containers[c].lifetime)
             for c in reset_containers
         ):
             continue

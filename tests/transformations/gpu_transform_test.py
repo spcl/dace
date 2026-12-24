@@ -25,9 +25,9 @@ def test_toplevel_transient_lifetime():
 
     for name, desc in sdfg.arrays.items():
         if name == "tmp2" and type(desc) is dace.data.Array:
-            assert desc.lifetime is dace.AllocationLifetime.SDFG
+            assert desc.lifetime.is_region and desc.lifetime.levels_up == -1
         else:
-            assert desc.lifetime is not dace.AllocationLifetime.SDFG
+            assert not desc.lifetime.is_region
 
 
 @pytest.mark.gpu
