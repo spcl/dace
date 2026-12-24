@@ -4,15 +4,19 @@
 the level alone counts, a plane range read per level refuses."""
 
 import numpy as np
+import pytest
 
 import dace
+from dace import dtypes
+from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.demote_level_maps import (
+    collapse_with_repeated_fold,
     demote_strided_level_maps,
     demote_uncoalesced_level_maps,
 )
-from dace.transformation.passes.finalize.finalize import offload_to_gpu
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 
 N = dace.symbol("N")
 K = dace.symbol("K")
@@ -22,6 +26,7 @@ M = dace.symbol("M")
 B = dace.symbol("B")
 L = dace.symbol("L")
 P = dace.symbol("P")
+SUM = "lambda a, b: a + b"
 
 
 @dace.program
@@ -329,6 +334,98 @@ def test_a_plane_map_sequential_inside_the_level_map_is_rescheduled_once_demoted
     assert np.allclose(c, 2.0 * a)
 
 
+def repeated_fold(name: str, trips: str = "5", target: str = "rho[g]") -> dace.SDFG:
+    """``map a: { s = 2 * w[a]; map g: target += s * p[g, a] }``, the few ``a`` contiguous in ``p``."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("w", [trips], dace.float64)
+    sdfg.add_array("p", [N, trips], dace.float64)
+    sdfg.add_array("rho", [trips, N] if "a," in target else [N], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    state = sdfg.add_state()
+    atoms, atoms_exit = state.add_map("atoms", {"a": f"0:{trips}"}, schedule=dtypes.ScheduleType.Default)
+    grid, grid_exit = state.add_map("grid", {"g": "0:N"}, schedule=dtypes.ScheduleType.Default)
+    weight = state.add_tasklet("weight", {"i"}, {"o"}, "o = 2 * i")
+    fold = state.add_tasklet("fold", {"x", "y"}, {"o"}, "o = x * y")
+    value = state.add_access("s")
+    state.add_memlet_path(state.add_read("w"), atoms, weight, dst_conn="i", memlet=dace.Memlet("w[a]"))
+    state.add_edge(weight, "o", value, None, dace.Memlet("s[0]"))
+    state.add_memlet_path(value, grid, fold, dst_conn="x", memlet=dace.Memlet("s[0]"))
+    state.add_memlet_path(state.add_read("p"), atoms, grid, fold, dst_conn="y", memlet=dace.Memlet("p[g, a]"))
+    memlet = dace.Memlet(target, wcr=SUM)
+    state.add_memlet_path(fold, grid_exit, atoms_exit, state.add_write("rho"), src_conn="o", memlet=memlet)
+    sdfg.validate()
+    return sdfg
+
+
+def map_params(sdfg: dace.SDFG) -> list[tuple[str, ...]]:
+    return sorted(tuple(n.map.params) for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+
+
+def test_the_team_shares_the_long_axis_out_once_and_repeats_inside():
+    sdfg = repeated_fold("few_trips_inside")
+    finalize_for_target(sdfg, "cpu", validate=True)
+    teams = [
+        (tuple(n.map.params), state.entry_node(n), state.parent_graph)
+        for n, state in sdfg.all_nodes_recursive()
+        if isinstance(n, nodes.MapEntry) and n.map.schedule == dtypes.ScheduleType.CPU_Multicore
+    ]
+    # One team, opened once: no map and no loop around it
+    assert len(teams) == 1 and "a" not in teams[0][0] and teams[0][1:] == (None, sdfg), teams
+
+    rng = np.random.default_rng(0)
+    w, p, rho = rng.random(5), rng.random((1000, 5)), np.ones(1000)
+    sdfg(w=w, p=p, rho=rho, N=1000)
+    np.testing.assert_allclose(rho, 1 + 2 * p @ w, rtol=1e-12)
+
+
+# Reproducer: the atoms stayed outside as a loop, each trip read the whole table again (qe_addusxx_g, 64 threads: 8.1 ms,
+# 5.9 ms in 1.1.10)
+def test_few_iterations_that_repeat_a_long_fold_are_no_level_loop():
+    sdfg = repeated_fold("few_trips_values")
+    assert demote_strided_level_maps(sdfg) == 0
+    sdfg.validate()
+    assert map_params(sdfg) == [("a",), ("a", "g")]
+
+
+def assert_refused_unchanged(sdfg: dace.SDFG) -> None:
+    [state] = sdfg.states()
+    atoms = next(n for n in state.scope_children()[None] if isinstance(n, nodes.MapEntry))
+    before = sdfg.hash_sdfg()
+    assert not collapse_with_repeated_fold(sdfg, state, atoms)
+    assert sdfg.hash_sdfg() == before
+
+
+@pytest.mark.parametrize(
+    ("trips", "target"),
+    [("N", "rho[g]"), ("5", "rho[a, g]"), ("5", "rho[0]")],
+    ids=["many_trips", "own_rows", "shared_element"],
+)
+def test_other_nests_stay(trips: str, target: str):
+    """Many iterations feed the team themselves, a target they index is no repetition, and a fold into one element
+    is no share of the long map."""
+    sdfg = repeated_fold(f"few_trips_stay_{trips}_{len(target)}", trips, target)
+    assert_refused_unchanged(sdfg)
+
+
+def test_a_value_the_values_read_too_leaves_the_graph_as_it_was():
+    """``s`` also feeds a second value: nested, the values would write and read it."""
+    sdfg = repeated_fold("few_trips_shared_value")
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    [state] = sdfg.states()
+    value = next(n for n in state.data_nodes() if n.data == "s")
+    grid = next(n for n in state.nodes() if isinstance(n, nodes.MapEntry) and n.map.label == "grid")
+    fold = next(n for n in state.nodes() if isinstance(n, nodes.Tasklet) and n.label == "fold")
+    square, second = state.add_tasklet("square", {"i"}, {"o"}, "o = i * i"), state.add_access("t")
+    state.add_edge(value, None, square, "i", dace.Memlet("s[0]"))
+    state.add_edge(square, "o", second, None, dace.Memlet("t[0]"))
+    fold.add_in_connector("z")
+    fold.code.as_string = "o = x * y + z"
+    state.add_memlet_path(second, grid, fold, dst_conn="z", memlet=dace.Memlet("t[0]"))
+    sdfg.validate()
+    assert_refused_unchanged(sdfg)
+
+
 if __name__ == "__main__":
     test_a_row_map_over_csr_segments_stays_a_map()
     test_an_atom_map_over_small_planes_stays_a_map()
@@ -343,3 +440,8 @@ if __name__ == "__main__":
     test_a_map_over_the_contiguous_axis_stays_the_gpu_kernel()
     test_a_row_map_reducing_into_its_own_element_stays_the_gpu_kernel()
     test_a_level_map_with_per_level_work_feeding_its_plane_collapses_for_the_gpu()
+    test_the_team_shares_the_long_axis_out_once_and_repeats_inside()
+    test_few_iterations_that_repeat_a_long_fold_are_no_level_loop()
+    for case in (("N", "rho[g]"), ("5", "rho[a, g]"), ("5", "rho[0]")):
+        test_other_nests_stay(*case)
+    test_a_value_the_values_read_too_leaves_the_graph_as_it_was()
