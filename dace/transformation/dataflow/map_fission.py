@@ -372,7 +372,9 @@ class MapFission(transformation.SingleStateTransformation):
                 return subset
             inner = mm.Memlet(data=name, subset=dcpy(subset))
             inner.subset.offset(inner_desc.offset, False)
-            return helpers.unsqueeze_memlet(inner, outer[name]).subset
+            return helpers.unsqueeze_memlet(
+                inner, helpers.window_as_counted(outer[name], inner_desc, outer_desc)
+            ).subset
 
         found = []
         for st in states:
@@ -1226,6 +1228,7 @@ class MapFission(transformation.SingleStateTransformation):
 
                         # Modify shape of internal array to match outer one
                         outer_desc = sdfg.arrays[outer_edge.data.data]
+                        window = helpers.window_as_counted(outer_edge.data, desc, outer_desc)
                         # An integrated nested SDFG already uses the outer coordinate system, up to the ``offset``
                         # it may keep to name the origin of its index space (e.g., one-based indices)
                         already_integrated = desc.is_equivalent(outer_desc)
@@ -1254,10 +1257,10 @@ class MapFission(transformation.SingleStateTransformation):
                                     if on_other_subset:
                                         side = mm.Memlet(data=node.data, subset=dcpy(e.data.other_subset))
                                         side.subset.offset(desc.offset, False)
-                                        e.data.other_subset = helpers.unsqueeze_memlet(side, outer_edge.data).subset
+                                        e.data.other_subset = helpers.unsqueeze_memlet(side, window).subset
                                     else:
                                         e.data.subset.offset(desc.offset, False)
-                                        e.data.subset = helpers.unsqueeze_memlet(e.data, outer_edge.data).subset
+                                        e.data.subset = helpers.unsqueeze_memlet(e.data, window).subset
                                 # NOTE: If the edge is outside of the new Map scope, then try to propagate it. This is
                                 # needed for edges directly connecting AccessNodes, because the standard memlet
                                 # propagation will stop at the first AccessNode outside the Map scope. For example, see
