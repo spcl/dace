@@ -23,8 +23,13 @@ from dace.libraries.blas.nodes.gemm import PLANNED_GEMM_TYPES, Gemm
 from dace.libraries.blas.nodes.matmul import MatMul, _get_matmul_operands, _matrix_operand
 from dace.libraries.fft.environments import fftw3
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
-from dace.libraries.standard.block_reduce import in_kernel_block_implementation, release_kernel_block_size
+from dace.libraries.standard.block_reduce import (
+    enclosing_maps,
+    in_kernel_block_implementation,
+    release_kernel_block_size,
+)
 from dace.libraries.standard.nodes.scan import Scan
+from dace.libraries.standard.nodes.scatter_reduce import ScatterReduce
 from dace.libraries.standard.nodes.symmetrize import Symmetrize
 from dace.sdfg import infer_types, nodes
 from dace.sdfg.scope import is_devicelevel_gpu
@@ -41,7 +46,6 @@ from dace.transformation.auto.auto_optimize import (
 )
 from dace.transformation.dataflow import OTFMapFusion, RedundantArray, RedundantSecondArray
 from dace.transformation.dataflow.nested_map_fission import NestedMapFission
-from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate import InlineSDFG
 from dace.transformation.passes.analysis.kernel_access import HOST_HEAP, host_touched, is_kernel_scope
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
@@ -89,7 +93,11 @@ from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline i
     gpu_specialize_offloaded,
 )
 from dace.transformation.passes.gpu_specialization.owner_axes_to_threads import OwnerAxesToThreads
-from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
+from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import (
+    RANGE_PRIVATE,
+    THREAD_PRIVATE,
+    privatize_cpu_scatters,
+)
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 from dace.transformation.passes.minimize_transients import MinimizeTransients
 from dace.transformation.passes.offloading.batch_map_products import BatchMapProducts
@@ -837,26 +845,47 @@ def assert_offloaded(sdfg: SDFG) -> None:
     )
 
 
+def opens_team(node: nodes.Node) -> bool:
+    """Whether the CPU code of ``node`` starts an OpenMP team where it stands: a parallel map or a thread team, a library
+    node on the parallel schedule, or a scatter with a copy per thread."""
+    if isinstance(node, nodes.MapEntry):
+        return node.map.schedule in (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent)
+    if isinstance(node, ScatterReduce):
+        return node.implementation in (THREAD_PRIVATE, RANGE_PRIVATE)
+    return isinstance(node, nodes.LibraryNode) and node.schedule == dtypes.ScheduleType.CPU_Multicore
+
+
+def launches_kernel(node: nodes.Node) -> bool:
+    """Whether ``node`` is a map or library node on the ``GPU_Device`` schedule."""
+    if isinstance(node, nodes.MapEntry):
+        return node.map.schedule == dtypes.ScheduleType.GPU_Device
+    return isinstance(node, nodes.LibraryNode) and node.schedule == dtypes.ScheduleType.GPU_Device
+
+
 def assert_no_nested_parallel_maps(sdfg: SDFG, device: dtypes.DeviceType) -> None:
-    """Raise when a map or library node on the device's parallel schedule (``CPU_Multicore``, ``GPU_Device``) sits inside a map of the same schedule, across nested SDFGs: only top-level maps parallelize."""
-    parallel = dtypes.ScheduleType.GPU_Device if device == dtypes.DeviceType.GPU else dtypes.ScheduleType.CPU_Multicore
+    """Raise when a node that starts the device's parallelism (:func:`opens_team`, :func:`launches_kernel`) sits inside a
+    map that does, across nested SDFGs. The inner team has one thread, so each thread of an outer team would run all of
+    the inner iterations. A ``CPU_Multicore`` map right inside a ``CPU_Persistent`` one starts none: it shares its
+    iterations out among the threads of that team."""
+    starts = launches_kernel if device == dtypes.DeviceType.GPU else opens_team
     for node, state in sdfg.all_nodes_recursive():
-        if isinstance(node, nodes.MapEntry):
-            label, node_sched = node.map.label, node.map.schedule
-        elif isinstance(node, nodes.LibraryNode):
-            label, node_sched = node.label, node.schedule
-        else:
+        if not starts(node):
             continue
-        if node_sched != parallel:
+        outer = next((scope for scope in enclosing_maps(node, state) if starts(scope)), None)
+        if outer is None:
             continue
-        for scope in get_parent_map_and_loop_scopes(sdfg, node, state):
-            if isinstance(scope, nodes.MapEntry) and scope.map.schedule == parallel:
-                kind = "map" if isinstance(node, nodes.MapEntry) else "library node"
-                raise ValueError(
-                    f"Nested {parallel.name}: {kind} '{label}' is nested inside {parallel.name} map "
-                    f"'{scope.map.label}'. Inner maps / library nodes must not carry the device parallel "
-                    f"schedule (only top-level maps parallelize) -- nesting emits stacked parallel regions."
-                )
+        if (
+            isinstance(node, nodes.MapEntry)
+            and node.map.schedule == dtypes.ScheduleType.CPU_Multicore
+            and outer.map.schedule == dtypes.ScheduleType.CPU_Persistent
+        ):
+            continue
+        inner = node.map if isinstance(node, nodes.MapEntry) else node
+        kind = "map" if isinstance(node, nodes.MapEntry) else type(node).__name__
+        raise ValueError(
+            f"Nested parallelism: {inner.schedule.name} {kind} '{inner.label}' is inside {outer.map.schedule.name} map "
+            f"'{outer.map.label}'. Only the outermost of them may start threads or a kernel."
+        )
 
 
 def codegen_aids(sdfg: SDFG, device: dtypes.DeviceType) -> None:
@@ -885,8 +914,9 @@ def finalize_for_target(
             finalize_stages(sdfg, device, specialize, gpu)
     finally:
         CANONICAL_TENSOR_LIBRARY.reset(token)
+    # Always: a team inside a team gives wrong values, and no later stage sees it
+    assert_no_nested_parallel_maps(sdfg, device)
     if validate:
-        assert_no_nested_parallel_maps(sdfg, device)
         sdfg.validate()
     return sdfg
 
