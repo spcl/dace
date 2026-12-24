@@ -9,10 +9,11 @@ import pytest
 import dace
 from dace import symbolic
 from dace.frontend.python.replacements.utils import extents_need_facts
+from dace.sdfg import utils as sdutil
 from dace.sdfg.facts_analysis import FactsAnalysis
 from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.state import SDFGState, SymbolResolver
-from dace.transformation.interstate import loop_fusion
+from dace.transformation.interstate import InlineSDFG, loop_fusion
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 
 
@@ -102,7 +103,27 @@ def test_the_transient_split_reads_each_state_once():
     assert walked.call_count == len(states)
 
 
+def test_an_inlining_that_names_nothing_reads_no_connectors():
+    sdfg, nested = dace.SDFG("caller"), dace.SDFG("callee")
+    for owner in (sdfg, nested):
+        owner.add_array("A", [4], dace.float64)
+    inner = nested.add_state()
+    inner.add_edge(inner.add_tasklet("t", {}, {"o"}, "o = 1"), "o", inner.add_write("A"), None, dace.Memlet("A[0]"))
+    state = sdfg.add_state()
+    node = state.add_nested_sdfg(nested, set(), {"A"})
+    state.add_edge(node, "A", state.add_write("A"), None, dace.Memlet("A[0:4]"))
+    collect = sdutil.UsedNamesAndConnectors.connectors.func
+    with mock.patch.object(
+        sdutil.UsedNamesAndConnectors, "connectors", property(mock.Mock(side_effect=collect))
+    ) as collected:
+        InlineSDFG.apply_to(sdfg, nested_sdfg=node)
+    assert collected.fget.call_count == 0
+    sdfg.validate()
+    assert not any(isinstance(n, dace.nodes.NestedSDFG) for n in state.nodes())
+
+
 if __name__ == "__main__":
+    test_an_inlining_that_names_nothing_reads_no_connectors()
     test_the_transient_split_reads_each_state_once()
     test_statements_over_constant_extents_derive_no_facts()
     test_a_broadcast_over_a_plain_symbol_needs_no_facts()
