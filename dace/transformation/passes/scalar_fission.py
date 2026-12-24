@@ -22,7 +22,7 @@ from dace.symbolic_facts import Relation, RelationKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
-from dace.transformation.passes.analysis.loop_analysis import control_reads, innermost_loop, without_names
+from dace.transformation.passes.analysis.loop_analysis import control_reads, innermost_loop
 
 #: A write or read of the whole container (the subset of every access to a scalar).
 WHOLE = "whole"
@@ -530,6 +530,8 @@ class MustDefinition:
         self.index = index
         self.shapes = RegionShapes() if shapes is None else shapes
         self.gen_cache: dict[ControlFlowBlock, dict] = {}
+        #: Per write, by :meth:`Accesses.key`, the names its subset reads.
+        self.names_cache: dict[str, set[str]] = {}
 
     def exposed(self, region: ControlFlowRegion, defined: dict | None = None) -> bool:
         """Whether a read in ``region`` may see a value from before ``region`` was entered.
@@ -572,6 +574,8 @@ class MustDefinition:
         if not exposed:
             for edge in region.edges():
                 reads = self.accesses.read_by(self.shapes.edge_names(edge))
+                if not reads:
+                    continue
                 after = list(self.after(edge.src, defs, gen).values())
                 if any(not self.accesses.covered(after, r) for r in reads):
                     exposed = True
@@ -579,13 +583,21 @@ class MustDefinition:
         exit_defs = self.meet([self.after(b, defs, gen) for b in sinks]) if sinks else {}
         return exit_defs, exposed
 
-    @staticmethod
-    def unmoved(defined: dict, assigned: set[str]) -> dict:
+    def names_of(self, key: str, write: subsets.Range) -> set[str]:
+        """The symbols of ``write`` and the containers its bounds read."""
+        names = self.names_cache.get(key)
+        if names is None:
+            names = {str(x) for x in write.free_symbols}
+            names.update(*(symbolic.arrays(bound) for bounds in write.ndrange() for bound in bounds))
+            self.names_cache[key] = names
+        return names
+
+    def unmoved(self, defined: dict, assigned: set[str]) -> dict:
         """``defined`` without the writes whose subset names one of ``assigned``. The dictionaries are never updated in
         place, so one that keeps every write is returned as it is."""
         if not assigned or not defined:
             return defined
-        kept = {k: w for k, w in defined.items() if w is WHOLE or without_names([w], assigned)}
+        kept = {k: w for k, w in defined.items() if w is WHOLE or not assigned & self.names_of(k, w)}
         return defined if len(kept) == len(defined) else kept
 
     def after(self, block: ControlFlowBlock, defs: dict, gen: dict) -> dict:
