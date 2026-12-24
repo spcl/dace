@@ -163,13 +163,13 @@ class OwnerAxesToThreads(ppl.Pass):
             arms = [(state, True)]
         elif condition:
             threads = copy.deepcopy(state)
-            own_local_transients(state, [threads])
             version_block(
                 state,
                 f"{state.label}_by_owners",
                 (condition, state, f"{state.label}_block_per_owner"),
                 (None, threads, f"{state.label}_thread_per_owner"),
             )
+            own_local_transients(state, [threads])
             sdfg.root_sdfg.reset_cfg_list()
             arms = [(state, True), (threads, False)]
         for version, undecided in arms:
