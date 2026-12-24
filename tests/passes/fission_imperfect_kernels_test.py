@@ -182,8 +182,8 @@ def kernel_entries_of(region: ControlFlowRegion) -> list[nodes.MapEntry]:
 @pytest.mark.parametrize("strides", [["1", "N"], ["1", "S"]])
 def test_a_coalesced_row_sum_is_versioned_on_its_thread_count(strides: list[str]):
     sdfg = row_sums_sdfg(strides)
-    # The split fold then takes a block per row or, for short or very many rows, a thread per row
-    arms = [("(N >= 16384)", 1), ("((N < 622592) and (M >= 256))", 2), (None, 2)]
+    # The split fold then takes a block per row or, for short rows, a thread per row. Below 16384 rows never fill a device
+    arms = [("(N >= 16384)", 1), ("(M >= 256)", 2), (None, 2)]
     assert arm_kernels(sdfg) == arms
     assert FissionImperfectKernels().apply_pass(sdfg, {}) is None
     assert arm_kernels(sdfg) == arms

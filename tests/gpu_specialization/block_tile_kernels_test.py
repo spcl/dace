@@ -13,6 +13,7 @@ from ordered_set import OrderedSet
 
 import dace
 from dace import dtypes
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.gpu_block_size_selection import TREE_REDUCTION_BLOCK_SIZE
@@ -238,6 +239,20 @@ def any_over_blocks(m: dace.int32[NB, K], out: dace.int32[K], first: dace.int64,
         out[k] = np.max(m[first:last, k])
 
 
+@dace.program
+def seeded_near_sums(x: dace.float64[M, K, N], w: dace.float64[NB], out: dace.float64[M, K, N]):
+    """A star stencil: each point starts from its own value and adds ``NB`` neighbours."""
+    total = w[0] * x
+    near = np.empty_like(total)
+    for r in range(NB):
+        for i in range(M):
+            for j in range(K):
+                for k in range(N):
+                    near[i, j, k] = w[r] * x[max(i - r, 0), j, k]
+        total[:] = total + near
+    out[:] = total * x
+
+
 def canonical_gpu(program) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
     canonicalize(sdfg, target="gpu")
@@ -246,12 +261,36 @@ def canonical_gpu(program) -> dace.SDFG:
     return sdfg
 
 
-def maps_by_schedule(sdfg: dace.SDFG, schedule: dtypes.ScheduleType) -> list:
+def maps_by_schedule(sdfg: dace.SDFG | ControlFlowRegion, schedule: dtypes.ScheduleType) -> list:
     return [
         node
         for node, parent in sdfg.all_nodes_recursive()
         if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == schedule
     ]
+
+
+def by_owners(sdfg: dace.SDFG) -> list[ConditionalBlock]:
+    """The run-time choices between a block and a thread per iteration of a kernel."""
+    return [
+        block
+        for block in sdfg.all_control_flow_blocks(recursive=True)
+        if isinstance(block, ConditionalBlock) and block.label.endswith("_by_owners")
+    ]
+
+
+def block_version(sdfg: dace.SDFG) -> ControlFlowRegion:
+    """The version of the one such choice that gives each iteration a block."""
+    [versions] = by_owners(sdfg)
+    [blocks] = [region for condition, region in versions.branches if condition is not None]
+    return blocks
+
+
+def gpucub_folds(region: ControlFlowRegion) -> int:
+    """The folds of the lanes' partials ``WarpTiling`` puts behind a lane map."""
+    return sum(
+        isinstance(node, dace.nodes.Tasklet) and "BlockReduce" in node.code.as_string
+        for node, parent in region.all_nodes_recursive()
+    )
 
 
 def library_nodes(sdfg: dace.SDFG) -> dict:
@@ -274,8 +313,9 @@ def test_a_zero_filled_matvec_and_gemm_lift_to_blas():
 
 def test_an_inner_reduction_runs_across_the_lanes_of_one_block():
     sdfg = canonical_gpu(matvec_abs)
-    kernels = maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_Device)
-    lanes = maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
+    blocks = block_version(sdfg)
+    kernels = maps_by_schedule(blocks, dtypes.ScheduleType.GPU_Device)
+    lanes = maps_by_schedule(blocks, dtypes.ScheduleType.GPU_ThreadBlock)
     assert len(kernels) == 1 and kernels[0].map.gpu_block_size is None
     assert len(lanes) == 1 and lanes[0].map.range.size() == [256]
     code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
@@ -336,16 +376,20 @@ def test_a_dot_over_a_gathered_row_fuses_into_one_warp_reduction():
 def test_an_in_place_update_outside_the_inner_map_runs_on_lane_zero_between_barriers():
     """``b[i] -= s`` read-modify-writes shared memory: once per lane would subtract ``s`` 256 times."""
     sdfg = canonical_gpu(subtract_rowsum)
-    assert len(maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)) == 1
+    blocks = block_version(sdfg)
+    assert len(maps_by_schedule(blocks, dtypes.ScheduleType.GPU_ThreadBlock)) == 1
     guards = [
         b
-        for nested in sdfg.all_sdfgs_recursive()
-        for b in nested.all_control_flow_blocks()
-        if isinstance(b, dace.sdfg.state.ConditionalBlock)
+        for node, parent in blocks.all_nodes_recursive()
+        if isinstance(node, dace.nodes.NestedSDFG)
+        for b in node.sdfg.all_control_flow_blocks()
+        if isinstance(b, ConditionalBlock)
     ]
     assert [c.as_string for g in guards for c, body in g.branches] == ["(__tid == 0)"]
     barriers = [
-        n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet) and n.label == "lane_barrier"
+        n
+        for n, parent in blocks.all_nodes_recursive()
+        if isinstance(n, dace.nodes.Tasklet) and n.label == "lane_barrier"
     ]
     assert len(barriers) == 2
     # A side effect: fusion keeps the states fencing the guard apart
@@ -415,6 +459,48 @@ def test_a_maximum_folded_outside_the_inner_maps_matches_numpy():
     np.testing.assert_array_equal(cupy.asnumpy(lev), clip.any(axis=1).astype(np.int32))
     np.testing.assert_allclose(cupy.asnumpy(vmax)[0], np.abs(v[clip]).max())
     np.testing.assert_allclose(cupy.asnumpy(w_d), expected_w)
+
+
+# Reproducer: vector_stencil_4d_vc's sum over R neighbours gave each grid point a block (RTX: 382 ms, 8.6 ms in 1.1.10)
+def test_a_block_serves_one_sum_only_if_the_sums_are_few_and_long():
+    """Only the run knows both counts, so the kernel has a version for each answer."""
+    sdfg = canonical_gpu(seeded_near_sums)
+    [versions] = by_owners(sdfg)
+    [(condition, blocks), (otherwise, threads)] = versions.branches
+    assert otherwise is None and gpucub_folds(blocks) == 1 and gpucub_folds(threads) == 0
+    test = dace.symbolic.pystr_to_symbolic(condition.as_string)
+
+    def block_per_sum(**sizes: int) -> bool:
+        return bool(test.subs({symbol: sizes[str(symbol)] for symbol in test.free_symbols}))
+
+    assert block_per_sum(M=8, K=8, N=8, NB=4096)
+    assert not block_per_sum(M=8, K=8, N=8, NB=6)
+    assert not block_per_sum(M=512, K=512, N=512, NB=4096)
+
+
+@pytest.mark.parametrize("bound, folds", [({"high": 8}, 0), ({"low": 256}, 1)])
+def test_a_stated_sum_length_decides_the_block_without_a_second_version_where_it_can(bound: dict[str, int], folds: int):
+    """A short sum never fills a block. A long one still depends on how many sums there are."""
+    sdfg = seeded_near_sums.to_sdfg(simplify=True)
+    sdfg.add_premise("NB", dace.PremiseKind.BOUNDED(**bound))
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu")
+    versions = by_owners(sdfg)
+    assert len(versions) == folds and gpucub_folds(sdfg) == folds
+    assert all("NB" not in condition.as_string for b in versions for condition, _ in b.branches if condition)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("terms", [3, 300])
+def test_both_versions_of_a_seeded_sum_match_numpy(terms: int):
+    cupy = pytest.importorskip("cupy")
+    rng = np.random.default_rng(5)
+    x, w = rng.random((6, 5, 7)), rng.random(terms)
+    out = cupy.zeros((6, 5, 7))
+    canonical_gpu(seeded_near_sums)(x=cupy.asarray(x), w=cupy.asarray(w), out=out, M=6, K=5, N=7, NB=terms)
+    rows = np.maximum(np.arange(6)[:, None] - np.arange(terms)[None, :], 0)
+    np.testing.assert_allclose(cupy.asnumpy(out), (w[0] * x + np.einsum("r,irjk->ijk", w, x[rows])) * x)
 
 
 def small_block_reduction() -> dace.SDFG:
@@ -883,8 +969,13 @@ if __name__ == "__main__":
     test_a_dot_over_a_gathered_row_fuses_into_one_warp_reduction()
     test_an_in_place_update_outside_the_inner_map_runs_on_lane_zero_between_barriers()
     test_a_body_that_accumulates_outside_the_inner_map_keeps_one_thread_per_iteration()
-    test_a_maximum_folded_outside_the_inner_maps_still_tiles_the_kernel()
+    test_a_maximum_folded_outside_the_inner_maps_gives_each_level_a_block()
     test_a_maximum_folded_outside_the_inner_maps_matches_numpy()
+    test_a_block_serves_one_sum_only_if_the_sums_are_few_and_long()
+    test_a_stated_sum_length_decides_the_block_without_a_second_version_where_it_can({"high": 8}, 0)
+    test_a_stated_sum_length_decides_the_block_without_a_second_version_where_it_can({"low": 256}, 1)
+    for terms in (3, 300):
+        test_both_versions_of_a_seeded_sum_match_numpy(terms)
     test_a_reduction_along_a_small_axis_is_each_threads_loop()
     test_a_reduction_along_a_small_axis_matches_numpy()
     test_a_per_thread_scratch_read_after_the_inner_map_keeps_one_thread_per_iteration()
