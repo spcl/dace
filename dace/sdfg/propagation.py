@@ -304,7 +304,7 @@ class AffineSMemlet(SeparableMemletPattern):
                 and simplify((node_rlen / node_rs).expand()).is_integer is not True
                 and simplify(array.shape[self.dim_index] - 1 - node_re).is_nonpositive is not True
             ):
-                node_re = node_rb + (symbolic.int_floor(node_re - node_rb, node_rs) + 1) * node_rs - 1
+                node_re = node_rb + symbolic.int_floor(node_rlen + node_rs - 1, node_rs) * node_rs - 1
             return (node_rb, node_re, 1, 1)
 
         # Experimental
