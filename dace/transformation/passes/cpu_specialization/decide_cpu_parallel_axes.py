@@ -679,13 +679,18 @@ def copies_pay(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> b
     return not any(isinstance(state.memlet_path(e)[0].src, nodes.NestedSDFG) for e in folds)
 
 
-def stripe_tile(state: SDFGState, entry: nodes.MapEntry, shared: list[str], axis: str) -> Any:
-    """The stripe width :func:`stripe_inside_reduced_axes` cuts ``axis`` into: the strip-mined tile of
+def stripe_tile(state: SDFGState, entry: nodes.MapEntry, shared: list[str], block: list[str]) -> Any:
+    """The stripe width :func:`stripe_inside_reduced_axes` cuts the last axis of ``block`` into: the strip-mined tile of
     :func:`~dace.transformation.passes.cpu_specialization.strip_mine_interchange.tile_size`. The ``shared``
-    axes are shared out with the stripes, so ``axis`` serves only the threads they leave idle: cut for the whole team,
-    a stencil's rows of 96 became eight strips, each of them a walk over the whole grid."""
+    axes are shared out with the stripes, so that axis serves only the threads they leave idle: cut for the whole team,
+    a stencil's rows of 96 became eight strips, each of them a walk over the whole grid.
+
+    With a second axis in ``block``, each step of the reduced axes walks a plane, and a narrower stripe starts more and
+    shorter rows in it without a reuse of the cache. The stripe is then one share per idle thread, the whole row if
+    there is none (conv_3d with rows of 287, 1 thread: 1716 ms in stripes of 144, 1245 ms whole)."""
     from dace.transformation.passes.cpu_specialization.strip_mine_interchange import THREADS_SYMBOL, Cut, tile_size
 
+    axis = block[-1]
     body = state.scope_subgraph(entry)
     per_position = sum(
         state.sdfg.arrays[e.data.data].dtype.bytes
@@ -694,7 +699,7 @@ def stripe_tile(state: SDFGState, entry: nodes.MapEntry, shared: list[str], axis
     )
     sizes = dict(zip(entry.map.params, entry.map.range.size(), strict=True))
     team = symbolic.int_ceil(THREADS_SYMBOL, sympy.Mul(*(sizes[p] for p in shared)))
-    return tile_size(Cut([], sizes[axis], True, per_position), team)
+    return tile_size(Cut([], sizes[axis], True, per_position), team, one_per_thread=len(block) > 1)
 
 
 def share_out_reduced_axes(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> nodes.MapEntry:
@@ -787,7 +792,7 @@ def stripe_inside_reduced_axes(
         state,
         f"{state.label}_stripe_width",
         is_start_block=region.start_block is state,
-        assignments={width: symbolic.symstr(stripe_tile(state, entry, shared, axis))},
+        assignments={width: symbolic.symstr(stripe_tile(state, entry, shared, block))},
     )
     StripMining.apply_to(
         sdfg,
@@ -984,7 +989,7 @@ class DecideCpuParallelAxes(ppl.Pass):
         sdfg = state.sdfg
         sizes = dict(zip(entry.map.params, entry.map.range.size(), strict=True))
         axis, shared_axes = block[-1], [p for p in entry.map.params if p in indexing and p not in block]
-        tile = stripe_tile(state, entry, shared_axes, axis)
+        tile = stripe_tile(state, entry, shared_axes, block)
         # The other indexing axes collapse with the stripes and share out with them: qe_regterg's S[k, i] over k and
         # a few stripes of i fills the team
         shares = [f"int_ceil({symbolic.symstr(sizes[axis])}, {symbolic.symstr(tile)})"]

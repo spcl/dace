@@ -388,6 +388,39 @@ def test_a_second_axis_runs_inside_a_sum_whose_reads_move_between_rows(read: str
     np.testing.assert_allclose(out, sum(w[r, :, None] * x[source[r]] for r in range(taps)), rtol=1e-12)
 
 
+# Reproducer: the rows of 287 of conv_3d were cut in two for the cache although the planes fill 64 threads, and every
+# step of the window walked half rows (64 threads: 63 ms, 44 ms in 1.1.10)
+def test_the_rows_of_a_plane_walked_inside_a_sum_are_cut_for_idle_threads_only():
+    """``out[i, k, b] += w[r] * x[Max(i - r, 0), k, b]``: with 287 planes for 64 threads ``b`` stays whole, with 4 planes
+    it is cut into 16 shares."""
+    sdfg = dace.SDFG("cpu_reduction_axes_whole_rows_of_a_plane")
+    for name in ("P", "C", symbolic.NUM_THREADS_SYMBOL):
+        sdfg.add_symbol(name, dace.int64)
+    for name in ("x", "out"):
+        sdfg.add_array(name, ["P", "C", "C"], dace.float64)
+    sdfg.add_array("w", [5], dace.float64)
+    sdfg.add_state().add_mapped_tasklet(
+        "stencil",
+        {"i": "0:P", "k": "0:C", "b": "0:C", "r": "0:5"},
+        {"a": dace.Memlet("w[r]"), "v": dace.Memlet("x[Max(i - r, 0), k, b]")},
+        "o = a * v",
+        {"o": dace.Memlet("out[i, k, b]", wcr="lambda p, q: p + q")},
+        schedule=dtypes.ScheduleType.CPU_Multicore,
+        external_edges=True,
+    )
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
+    [width] = [
+        symbolic.pystr_to_symbolic(value)
+        for nested in sdfg.all_sdfgs_recursive()
+        for edge in nested.all_interstate_edges()
+        for name, value in edge.data.assignments.items()
+        if name == "b_stripe_width"
+    ]
+    at = {symbolic.symbol("C"): 287, symbolic.symbol(symbolic.NUM_THREADS_SYMBOL): 64}
+    stripes = [-(-287 // int(width.subs(at | {symbolic.symbol("P"): planes}))) for planes in (287, 4)]
+    assert stripes[0] == 1 and 8 < stripes[1] <= 16, width
+
+
 # Reproducer: conv_3d summed its window in a register and opened every row of the window for each element (24 threads:
 # 184 ms, 82 ms in 1.1.10)
 @pytest.mark.parametrize(("rows", "striped"), [(3, True), (1, False)])
@@ -721,6 +754,7 @@ if __name__ == "__main__":
     test_an_axis_beside_enough_rows_is_not_cut_for_the_team()
     test_a_second_axis_runs_inside_a_sum_whose_reads_move_between_rows("x[Max(i - r, 0), k, b]", ["r", "k", "b"])
     test_a_second_axis_runs_inside_a_sum_whose_reads_move_between_rows("x[i, k, b]", ["k", "r", "b"])
+    test_the_rows_of_a_plane_walked_inside_a_sum_are_cut_for_idle_threads_only()
     for contiguous_axis in ("l", "k"):
         test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic(contiguous_axis)
     test_a_flattened_index_is_owned_only_when_the_strides_nest()
