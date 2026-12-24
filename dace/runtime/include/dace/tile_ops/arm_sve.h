@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 #include "dace/tile_ops/common.h"
@@ -219,6 +220,16 @@ namespace dace {
             }
         }
 
+        // Load int32 / int64 elements into s64 lanes, sign-extending int32 ones.
+        template <typename IdxT>
+        inline svint64_t sve_load_idx64(svbool_t pg, const IdxT *__restrict__ idx, int i) {
+            if constexpr (std::is_same<IdxT, std::int64_t>::value) {
+                return svld1_s64(pg, idx + i);
+            } else {
+                return svld1sw_s64(pg, (const std::int32_t *)(idx + i));
+            }
+        }
+
         // tile_binop : out[i] = a-operand <op> b-operand
         // PRODUCER -> ZERO-FILL inactive (operand reads are in-tile, always safe).
         template <typename T, char Op, bool BroadcastA, bool BroadcastB, bool Masked>
@@ -254,6 +265,37 @@ namespace dace {
         inline void tile_binop(T *__restrict__ out, const T *__restrict__ a, const T *__restrict__ b,
                                const bool *__restrict__ mask) {
             tile_binop<T, Op, BroadcastA, BroadcastB, Masked>(out, a, b, mask, VLEN);
+        }
+
+        // tile_cvt : out[i] = (T)a[i], rounded as the C cast rounds it
+        // PRODUCER -> ZERO-FILL inactive. int64 / int32 to double and int32 to float convert whole lanes.
+        template <typename T, typename S, int VLEN, bool Broadcast, bool Masked>
+        inline void tile_cvt(T *__restrict__ out, const S *__restrict__ a, const bool *__restrict__ mask) {
+            constexpr bool to_double = std::is_same<T, double>::value &&
+                                       (std::is_same<S, std::int64_t>::value || std::is_same<S, std::int32_t>::value);
+            constexpr bool to_float = std::is_same<T, float>::value && std::is_same<S, std::int32_t>::value;
+            if constexpr (Broadcast || !(to_double || to_float)) {
+                DACE_LANE_SIMD
+                for (int i = 0; i < VLEN; ++i) {
+                    const S av = Broadcast ? a[0] : a[i];
+                    if constexpr (Masked)
+                        out[i] = mask[i] ? static_cast<T>(av) : T(0);
+                    else
+                        out[i] = static_cast<T>(av);
+                }
+            } else {
+                for (int i = 0; i < VLEN; i += sve_cnt<T>()) {
+                    svbool_t pg = sve_whilelt<T>(i, VLEN);
+                    svbool_t rp = pg;
+                    if constexpr (Masked)
+                        rp = sve_mask<T>(pg, mask, i);
+                    if constexpr (to_float) {
+                        sve_st1(pg, out + i, svcvt_f32_s32_z(rp, svld1_s32(rp, a + i)));
+                    } else {
+                        sve_st1(pg, out + i, svcvt_f64_s64_z(rp, sve_load_idx64<S>(rp, a, i)));
+                    }
+                }
+            }
         }
 
         // tile_fma: out[i] = fma(a, b, c) = a*b + c (single rounding). Producer, zero-fill inactive.
@@ -340,6 +382,13 @@ namespace dace {
             tile_ite<T, CondT, BroadcastThen, BroadcastElse, Masked>(out, cond, t, e, mask, VLEN);
         }
 
+        // Whether the gather / scatter indices ``i * stride`` of a tile fit their lanes: 32-bit data takes int32 ones.
+        template <typename T>
+        inline bool sve_index_lanes_hold(std::int64_t stride, int vlen) {
+            const std::int64_t limit = std::numeric_limits<std::int32_t>::max() / vlen;
+            return sizeof(T) != 4 || (stride >= -limit && stride <= limit);
+        }
+
         // tile_load : dst[i] = src[i * stride]
         // PRODUCER -> ZERO-FILL inactive + GUARDED read (predicated load never
         // dereferences an inactive lane, so an OOB tail lane is safe). A stride != 1
@@ -347,13 +396,18 @@ namespace dace {
         template <typename T, bool Masked>
         inline void tile_load(T *__restrict__ dst, const T *__restrict__ src, const bool *__restrict__ mask, int vlen,
                               std::int64_t stride = 1) {
-            if constexpr (!sve_native<T>) {
+            const auto per_lane = [&] {
                 for (int i = 0; i < vlen; ++i) {
                     if constexpr (Masked)
                         dst[i] = mask[i] ? src[i * stride] : T(0);
                     else
                         dst[i] = src[i * stride];
                 }
+            };
+            if constexpr (!sve_native<T>) {
+                per_lane();
+            } else if (!sve_index_lanes_hold<T>(stride, vlen)) {
+                per_lane();
             } else {
                 using VecT = decltype(sve_dup(T(0)));  // vec type for T, from the sve_dup overload set
                 const VecT zero = sve_dup(T(0));
@@ -401,7 +455,7 @@ namespace dace {
         template <typename T, bool Masked>
         inline void tile_store(T *__restrict__ dst, const T *__restrict__ src, const bool *__restrict__ mask, int vlen,
                                std::int64_t stride = 1) {
-            if constexpr (!sve_native<T>) {
+            const auto per_lane = [&] {
                 for (int i = 0; i < vlen; ++i) {
                     if constexpr (Masked) {
                         if (mask[i])
@@ -410,6 +464,11 @@ namespace dace {
                         dst[i * stride] = src[i];
                     }
                 }
+            };
+            if constexpr (!sve_native<T>) {
+                per_lane();
+            } else if (!sve_index_lanes_hold<T>(stride, vlen)) {
+                per_lane();
             } else {
                 for (int i = 0; i < vlen; i += sve_cnt<T>()) {
                     svbool_t pg = sve_whilelt<T>(i, vlen);
@@ -443,17 +502,6 @@ namespace dace {
         inline void tile_store(T *__restrict__ dst, const T *__restrict__ src, const bool *__restrict__ mask,
                                std::int64_t stride = 1) {
             tile_store<T, Masked>(dst, src, mask, VLEN, stride);
-        }
-
-        // Load an int32 / int64 index tile into the s64 lane vector of 64-bit data, sign-extending
-        // 32-bit indices.
-        template <typename IdxT>
-        inline svint64_t sve_load_idx64(svbool_t pg, const IdxT *__restrict__ idx, int i) {
-            if constexpr (std::is_same<IdxT, std::int64_t>::value) {
-                return svld1_s64(pg, idx + i);
-            } else {
-                return svld1sw_s64(pg, (const std::int32_t *)(idx + i));
-            }
         }
 
         // tile_gather : dst[i] = src[idx[i]]

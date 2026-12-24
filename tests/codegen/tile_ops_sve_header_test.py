@@ -58,6 +58,10 @@ void all(T *o, T *a, const T *b, const T *e, const bool *m, const std::int32_t *
     ite<T, std::int64_t>(o, c64, b, e, m);
     ite<T, float>(o, cf, b, e, m);
     ite<T, double>(o, cd, b, e, m);
+    tile_cvt<T, std::int64_t, 8, false, false>(o, i64, m);
+    tile_cvt<T, std::int32_t, 8, false, true>(o, i32, m);
+    tile_cvt<T, bool, 8, true, true>(o, cb, m);
+    tile_cvt<T, float, 8, false, false>(o, cf, m);
     tile_fma<T, 8, false, false, false, false>(o, a, b, e, m);
     tile_fma<T, 8, true, true, false, true>(o, a, b, e, m);
     tile_load<T, 8, false>(o, b, m);
