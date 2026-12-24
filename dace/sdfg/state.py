@@ -5160,14 +5160,23 @@ class LoopRegion(ControlFlowRegion):
         if self.loop_variable and self.loop_variable in cond_free_syms:
             cond_free_syms.remove(self.loop_variable)
 
+        partially_defined = set() if partially_defined is None else partially_defined
+        partial_in_body: set[str] = set()
         b_free_symbols, b_defined_symbols, b_used_before_assignment = super()._used_symbols_internal(
-            all_symbols, keep_defined_in_mapping=keep_defined_in_mapping, with_contents=with_contents
+            all_symbols,
+            keep_defined_in_mapping=keep_defined_in_mapping,
+            with_contents=with_contents,
+            partially_defined=partial_in_body,
         )
-        outside_defined = (
-            defined_syms - used_before_assignment - (set() if partially_defined is None else partially_defined)
-        )
+        outside_defined = defined_syms - used_before_assignment - partially_defined
         used_before_assignment |= (b_used_before_assignment - {self.loop_variable}) - outside_defined
         free_syms |= b_free_symbols
+        # After the loop a read still needs the value from before it where no iteration assigned the symbol: one that
+        # only some paths of the body assign, and, if the caller passes a value, any (the loop may run no iteration)
+        nest = self.sdfg.parent_nsdfg_node if self.sdfg is not None else None
+        passed = nest.symbol_mapping.keys() if nest is not None and not self.inverted else ()
+        unassigned = partial_in_body | {name for name in b_defined_symbols if name in passed}
+        partially_defined |= unassigned - outside_defined
         defined_syms |= b_defined_symbols
 
         defined_syms -= used_before_assignment

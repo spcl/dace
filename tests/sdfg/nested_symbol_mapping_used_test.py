@@ -6,6 +6,9 @@ import pytest
 
 import dace
 from dace.frontend.common.einsum import create_batch_gemm_sdfg
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.utils import prune_stale_symbol_mappings
 
 
 def _interleaved():
@@ -47,6 +50,46 @@ def test_accumulating_interleaved_accepts_exact_mapping_and_computes():
     expected = C + np.einsum("ijk,lkm->iljm", A, B)
     sdfg(A=A, B=B, C=C)
     assert np.allclose(C, expected)
+
+
+# Reproducer: mixed_precision_ir (RTX): the pivot search in a kernel lost its start value, a garbage row index crashed
+@pytest.mark.parametrize("guard", ["a[i] > 0.5", None])
+def test_the_start_value_of_a_symbol_a_loop_may_leave_alone_stays_mapped(guard: str | None):
+    """The nest returns ``k`` after a loop that assigns it for some elements, or for every element of an empty range."""
+    body = dace.SDFG("last_index")
+    body.add_array("a", [4], dace.float64)
+    body.add_array("found", [1], dace.int64)
+    for name in ("n", "k"):
+        body.add_symbol(name, dace.int64)
+    loop = LoopRegion("loop", "i < n", "i", "i = 0", "i = i + 1")
+    body.add_node(loop, is_start_block=True)
+    region = loop
+    if guard is not None:
+        block = ConditionalBlock("if_region", sdfg=body)
+        region = ControlFlowRegion("then", sdfg=body, parent=block)
+        block.add_branch(CodeBlock(guard), region)
+        loop.add_node(block, is_start_block=True)
+    first = region.add_state("first", is_start_block=True)
+    region.add_edge(first, region.add_state("second"), dace.InterstateEdge(assignments={"k": "i"}))
+    after = body.add_state_after(loop, "after")
+    tasklet = after.add_tasklet("store", {}, {"o"}, "o = k")
+    after.add_edge(tasklet, "o", after.add_write("found"), None, dace.Memlet("found[0]"))
+
+    sdfg = dace.SDFG(f"start_value_{guard is None}")
+    sdfg.add_array("a", [4], dace.float64)
+    sdfg.add_array("found", [1], dace.int64)
+    for name in ("n", "start"):
+        sdfg.add_symbol(name, dace.int64)
+    state = sdfg.add_state()
+    nest = state.add_nested_sdfg(body, {"a"}, {"found"}, {"n": "n", "k": "start"})
+    state.add_edge(state.add_read("a"), None, nest, "a", dace.Memlet("a[0:4]"))
+    state.add_edge(nest, "found", state.add_write("found"), None, dace.Memlet("found[0]"))
+
+    assert prune_stale_symbol_mappings(sdfg) == 0
+    assert set(nest.symbol_mapping) == {"n", "k"}
+    found = np.zeros(1, dtype=np.int64)
+    sdfg(a=np.zeros(4), found=found, n=0 if guard is None else 4, start=7)
+    assert found[0] == 7
 
 
 def test_symbolic_extents_and_coefficient_are_mapped():
