@@ -1001,7 +1001,11 @@ def state_fission(
 
     # The new state must be first/top even when subgraph covers the whole state; relocate rather than reuse.
     second_state = state
-    first_state = state.parent_graph.add_state_before(state, label=label)
+    parent_graph = state.parent_graph
+    was_start = (
+        parent_graph.in_degree(state) == 0 or parent_graph._start_block is not None
+    ) and parent_graph.start_block is state
+    first_state = parent_graph.add_state_before(state, label=label, is_start_block=was_start)
 
     # Map original nodes to first-state nodes: pure shared, boundary copied; preserve node order for determinism.
     first_nodes_map: dict[nodes.Node, nodes.Node] = {
