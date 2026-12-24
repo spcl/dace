@@ -133,6 +133,28 @@ def test_inputs_of_nested_sdfg(program, inputs):
     _check_results(program, sdfg)
 
 
+def test_push_is_not_an_input():
+    """A consume scope that pushes to its stream in a branch only passes the consumed element to the nested SDFG."""
+
+    @dace.program
+    def program(a: dace.int64[4], total: dace.int64[1]):
+        stream = dace.define_stream(dace.int64, 16)
+        for i in dace.map[0:4]:
+            stream.append(a[i])
+        for element, _ in dace.consume(stream, 2):
+            total[0] += element
+            if element > 1:
+                stream.append(element - 1)
+
+    sdfg = program.to_sdfg(simplify=False)
+    nested = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.NestedSDFG)]
+    assert any("stream" in node.out_connectors for node in nested)
+    assert not any("stream" in node.in_connectors for node in nested)
+    total = np.zeros(1, np.int64)
+    sdfg(a=np.arange(1, 5), total=total)
+    assert total[0] == 1 + 3 + 6 + 10
+
+
 @pytest.mark.gpu
 def test_input_is_copied_to_gpu():
     """If the array is not an input of the nested SDFG, the GPU transformations do not copy it to the GPU."""
@@ -298,6 +320,7 @@ def test_read_after_write_of_view():
 if __name__ == "__main__":
     for tested_program, expected_inputs in PROGRAMS:
         test_inputs_of_nested_sdfg(tested_program, expected_inputs)
+    test_push_is_not_an_input()
     test_input_is_copied_to_gpu()
     test_accesses_in_branch_are_ordered()
     test_accesses_of_scopes_without_range()

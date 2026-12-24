@@ -643,10 +643,11 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         assert len(self._dataflow_stack) == dataflow_stack_size
 
         # The first access of a container that is read may be a write, which does not run every time or only writes other
-        # elements. The value from outside is then still necessary.
+        # elements. The value from outside is then still necessary. The inner SDFG shows whether a container is really
+        # read, as nodes that call replacements consider all of their arguments as inputs (e.g., to append to a stream).
         views = {name: Memlet(data=view.source) for name, view in self._views.items()}
         read = {tn.resolve_views(memlet, views).data for memlet in node.input_memlets(self._ctx.root)}
-        connectors["inputs"] |= read & inner_sdfg.arrays.keys()
+        connectors["inputs"] |= read & inner_sdfg.read_and_write_sets()[0]
         connectors = {direction: names - local_containers.keys() for direction, names in connectors.items()}
 
         # insert nested SDFG
