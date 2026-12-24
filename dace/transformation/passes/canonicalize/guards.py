@@ -45,7 +45,7 @@ from dace.sdfg.state import (
     rehome_claimed_block,
 )
 from dace.sdfg.tasklet_utils import integer_division
-from dace.symbolic_facts import DistinctGroup, PremiseKind
+from dace.symbolic_facts import DistinctGroup, FactKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.helpers import nest_state_subgraph, state_fission
@@ -1220,7 +1220,7 @@ def scalar_load(inner: SDFG, name: str, param: str) -> tuple[str, subsets.Subset
 def bounded_within(inner: SDFG, array: str, low: Any, high: Any) -> bool:
     """Whether a data fact bounds every array entry in [low, high]."""
     for fact in SymbolResolver().data_facts_at(inner.start_block, array):
-        if not (fact.kind is PremiseKind.BOUND or fact.is_distinct(DistinctGroup.ALL)) or fact.sentinel is not None:
+        if not (fact.kind is FactKind.BOUND or fact.is_distinct(DistinctGroup.ALL)) or fact.sentinel is not None:
             continue
         if fact.lo is None or fact.hi is None:
             continue
@@ -2030,9 +2030,14 @@ def move_equal_map_guards(st: SDFGState, me: nodes.MapEntry, guards: list[nodes.
 def hoist_map_invariant_guards(
     sdfg: SDFG, require_full_hoist: bool = False, target: nodes.MapEntry | None = None
 ) -> int | None:
-    """Hoist map-invariant guards out of maps to a fixpoint (row 2)."""
+    """Hoist map-invariant guards out of maps to a fixpoint (row 2).
+
+    :returns: the number of guards hoisted, plus one for a map isolation that lifting then refused. ``0`` if no
+        guard moved but states were split or a map isolated on the way, ``None`` if the SDFG is unchanged.
+    """
     count = 0
     structural_changes = 0
+    reshaped = False
     isolated: set[tuple[int, str]] = set()
     while True:
         m = sole_map_hoist_candidate(sdfg, require_full_hoist, target)
@@ -2045,9 +2050,10 @@ def hoist_map_invariant_guards(
             move_equal_map_guards(*equal)
             count += 1
             continue
-        if split_map_producers(sdfg, require_full_hoist, target):
-            continue
-        if split_off_first_map(sdfg, require_full_hoist, target):
+        if split_map_producers(sdfg, require_full_hoist, target) or split_off_first_map(
+            sdfg, require_full_hoist, target
+        ):
+            reshaped = True
             continue
         # Expose an inner chain map as a single-map state by isolating it in a nested SDFG.
         inner = inner_hoist_candidate(sdfg, require_full_hoist, target)
@@ -2059,10 +2065,12 @@ def hoist_map_invariant_guards(
             break
         isolated.add(key)
         progressed = isolate_inner_map(*inner)
+        reshaped = True
         if not progressed:
             structural_changes += 1
             break
-    return (count + structural_changes) or None
+    total = count + structural_changes
+    return total if total or reshaped else None
 
 
 def hoist_invariant_guards(sdfg: SDFG, require_full_hoist: bool) -> None:

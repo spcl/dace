@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace import PremiseKind as P
 from dace import graphlib as nx
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -38,12 +39,12 @@ def triton_backend() -> Iterator[None]:
         yield
 
 
-def tile_program_sdfg(program, positive: tuple[str, ...] = (), **canonicalize_args) -> dace.SDFG:
+def tile_program_sdfg(program, positive: tuple[str, ...] = ()) -> dace.SDFG:
     """``program`` as the tournament builds it: canonical, on the GPU, vectorized into tile programs."""
     sdfg = program.to_sdfg(simplify=True)
     for name in positive:
-        sdfg.set_symbol_assumptions(name, frozenset({dace.symbolic.Predicate.POSITIVE}))
-    canonicalize(sdfg, target="gpu", **canonicalize_args)
+        sdfg.add_premise(name, P.POSITIVE)
+    canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg, tile_programs=True)
     VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
     return sdfg
@@ -128,7 +129,7 @@ def test_a_map_body_of_one_pass_through_array_is_not_nested():
     nesting it left an isolated access node, which staging refuses."""
     from dace.transformation.passes.analysis.map_scope import map_body_nodes
 
-    sdfg = tile_program_sdfg(edge_padded_conv, positive=("N", "R"), nonnegative_symbols=["N", "R"])
+    sdfg = tile_program_sdfg(edge_padded_conv, positive=("N", "R"))
     bare = []
     for node, state in sdfg.all_nodes_recursive():
         if not isinstance(node, dace.nodes.MapEntry):
@@ -151,7 +152,7 @@ def test_a_map_copying_a_column_per_iteration_stays_scalar():
     out_grid = cupy.zeros((n, n))
 
     with triton_backend():
-        sdfg = tile_program_sdfg(edge_padded_conv, positive=("N", "R"), nonnegative_symbols=["N", "R"])
+        sdfg = tile_program_sdfg(edge_padded_conv, positive=("N", "R"))
         sdfg.compile()(in_grid=cupy.asarray(in_grid), out_grid=out_grid, w_box=cupy.asarray(w_box), N=n, R=r)
 
     padded = np.pad(in_grid, r, mode="edge")
@@ -389,7 +390,7 @@ def stencil_3d(in_grid: dace.float64[N, N, N], out_grid: dace.float64[N, N, N], 
 # Reproducer: the fused remainder body did not declare the ``R > 0`` its reused bodies assume ("tile_main_body assumes
 # 0 < R, which is not provable"), found when the vectorizer validated its result
 def test_a_fused_remainder_keeps_the_positive_extents_its_bodies_assume():
-    sdfg = tile_program_sdfg(stencil_3d, positive=("N", "R"), nonnegative_symbols=["N", "R"])
+    sdfg = tile_program_sdfg(stencil_3d, positive=("N", "R"))
 
     sdfg.validate()
     assert any(
@@ -410,7 +411,7 @@ def test_a_buffer_only_a_kernel_uses_is_allocated_by_the_host():
     out = cupy.zeros_like(cupy.asarray(in_grid))
 
     with triton_backend():
-        sdfg = tile_program_sdfg(stencil_3d, positive=("N", "R"), nonnegative_symbols=["N", "R"])
+        sdfg = tile_program_sdfg(stencil_3d, positive=("N", "R"))
         sdfg.compile()(in_grid=cupy.asarray(in_grid), out_grid=out, w_dist=cupy.asarray(w_dist), N=12, R=2)
 
     assert np.allclose(out.get(), expected)

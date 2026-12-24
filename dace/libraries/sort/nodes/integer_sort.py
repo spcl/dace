@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``IntegerSort`` library node: sort a 1-D integer array ascending.
 
 The node is deliberately specialised: integer keys, ascending order, no values, no
@@ -261,20 +262,20 @@ class ExpandCUDABlock(ExpandTransformation):
         largest = f"{np.iinfo(in_desc.dtype.type).max}{'U' if np.dtype(in_desc.dtype.type).kind == 'u' else ''}LL"
 
         def code(arrays: dict[str, dace.data.Data]) -> str:
-            read = f"__b{INPUT_CONNECTOR_NAME}[__g * ({sym2cpp(arrays[INPUT_CONNECTOR_NAME].strides[-1])})]"
-            write = f"__b{OUTPUT_CONNECTOR_NAME}[__g * ({sym2cpp(arrays[OUTPUT_CONNECTOR_NAME].strides[-1])})]"
+            read = f"__b{INPUT_CONNECTOR_NAME}[__is_g * ({sym2cpp(arrays[INPUT_CONNECTOR_NAME].strides[-1])})]"
+            write = f"__b{OUTPUT_CONNECTOR_NAME}[__is_g * ({sym2cpp(arrays[OUTPUT_CONNECTOR_NAME].strides[-1])})]"
             return f"""{{
     typedef gpucub::BlockRadixSort<{ctype}, {BLOCK_COLLECTIVE_THREADS}, {items}> __is_sort_t;
     __shared__ typename __is_sort_t::TempStorage __is_storage;
     {ctype} __is_keys[{items}];
-    for (int __k = 0; __k < {items}; ++__k) {{
-        const long __g = (long)threadIdx.x * {items} + __k;
-        __is_keys[__k] = __g < {count} ? {read} : ({ctype}){largest};
+    for (int __is_k = 0; __is_k < {items}; ++__is_k) {{
+        const long __is_g = (long)threadIdx.x * {items} + __is_k;
+        __is_keys[__is_k] = __is_g < {count} ? {read} : ({ctype}){largest};
     }}
     __is_sort_t(__is_storage).Sort(__is_keys);
-    for (int __k = 0; __k < {items}; ++__k) {{
-        const long __g = (long)threadIdx.x * {items} + __k;
-        if (__g < {count}) {write} = __is_keys[__k];
+    for (int __is_k = 0; __is_k < {items}; ++__is_k) {{
+        const long __is_g = (long)threadIdx.x * {items} + __is_k;
+        if (__is_g < {count}) {write} = __is_keys[__is_k];
     }}
     __syncthreads();
 }}

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``FuseMapsAtSharedAxes``: a producer map over ``(i, k)`` fuses into a consumer map over ``i`` that reads one
 producer iteration row, as an inner map over ``k``; a consumer reading another row keeps the producer as it was."""
 
@@ -8,6 +9,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace import Memlet
 from dace.sdfg import nodes
 from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -511,6 +513,56 @@ def test_a_row_reset_fuses_with_the_collapsed_nest_that_accumulates_into_it():
     np.testing.assert_array_equal(unset, (~expected).astype(np.int32))
 
 
+def test_a_producer_whose_result_is_read_again_later_is_not_split():
+    """``T = A + 1``, one row of ``T`` into ``O``, then all of ``T`` through a node that waits for ``O``: ``T`` stays
+    whole, so splitting its producer at ``k`` saves no storage and only walks ``T`` by columns (jfnk_bratu)."""
+    sdfg = dace.SDFG("row_then_whole")
+    state = sdfg.add_state(is_start_block=True)
+    for name, shape in (("A", (10, 8)), ("O", (8,)), ("R", (10, 8))):
+        sdfg.add_array(name, shape, dace.float64)
+    sdfg.add_array("T", (10, 8), dace.float64, transient=True)
+    t, o, t_again = (state.add_access(n) for n in ("T", "O", "T"))
+    whole = {"i": "0:10", "k": "0:8"}
+    steps = (
+        ("producer", whole, {"__a": Memlet("A[i, k]")}, "__a + 1.0", "T[i, k]", {"A": state.add_access("A")}, t),
+        ("row", {"k": "0:8"}, {"__t": Memlet("T[0, k]")}, "2.0 * __t", "O[k]", {"T": t}, o),
+        (
+            "reader",
+            whole,
+            {"__t": Memlet("T[i, k]"), "__o": Memlet("O[k]")},
+            "__t + __o",
+            "R[i, k]",
+            {"T": t_again, "O": o},
+            state.add_access("R"),
+        ),
+    )
+    exits = []
+    for name, ranges, inputs, value, target, sources, sink in steps:
+        exits.append(
+            state.add_mapped_tasklet(
+                name,
+                ranges,
+                inputs=inputs,
+                code=f"__out = {value}",
+                outputs={"__out": Memlet(target)},
+                input_nodes=sources,
+                output_nodes={sink.data: sink},
+                external_edges=True,
+            )[2]
+        )
+    state.add_order(exits[1], t_again)
+    sdfg.validate()
+    FuseScopes().apply_pass(sdfg, {})
+    sdfg.validate()
+    writes = [e for n in state.data_nodes() if n.data == "T" for e in state.in_edges(n) if not e.data.is_empty()]
+    assert [len(e.src.map.params) for e in writes] == [2], [e.src.map for e in writes]
+    a = np.random.default_rng(8).random((10, 8))
+    out, r = np.zeros(8), np.zeros((10, 8))
+    sdfg(A=a, O=out, R=r)
+    assert np.allclose(out, 2.0 * (a[0] + 1.0))
+    assert np.allclose(r, a + 1.0 + out)
+
+
 if __name__ == "__main__":
     test_a_producer_over_more_axes_fuses_as_an_inner_map()
     test_the_fused_map_drops_a_thread_block_sized_for_the_split_axes()
@@ -531,3 +583,4 @@ if __name__ == "__main__":
     test_the_fused_tap_gather_matches_numpy_on_the_gpu()
     test_a_pair_inside_an_enclosing_map_fuses_like_a_top_level_one()
     test_a_row_reset_fuses_with_the_collapsed_nest_that_accumulates_into_it()
+    test_a_producer_whose_result_is_read_again_later_is_not_split()

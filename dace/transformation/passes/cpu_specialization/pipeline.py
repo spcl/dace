@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The CPU specialization stage: the one place a canonical parallel scope is made sequential.
 
 Canonicalization and specialization are two stages, in that order, and this module is the second
@@ -36,9 +37,9 @@ only fuse maps of equal schedule.
 
 Order within the stage, and why:
 
-0. :class:`~dace.transformation.passes.cpu_specialization.narrow_index_arrays.NarrowIndexArrays` reads a
-   premise-bounded ``int64`` index array a loop sweeps through an ``int32`` copy, on the canonical form, before any
-   map or loop shape changes.
+0. :class:`~dace.transformation.passes.decide_index_widths.DecideIndexWidths` reads an
+   ``int64`` index array a loop sweeps through an ``int32`` copy where a premise proves that every entry fits, on the
+   canonical form, before any map or loop shape changes.
 1. The fork/join thresholds are read from the config as they stand: the schema defaults unless pinned.
    Then map-invariant guards are hoisted
    (:func:`~dace.transformation.passes.canonicalize.guards.hoist_invariant_guards`),
@@ -62,7 +63,11 @@ Order within the stage, and why:
 4. :class:`~dace.transformation.passes.cpu_specialization.pad_transient_rows.PadTransientRows` -- pads each row of a
    transient one parallel iteration reads row by row (``sx[k, i]`` for every ``k``) by a cache line, so a
    power-of-two row length does not put all of them into one cache set.
-5. :class:`~dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes.DecideCpuParallelAxes`
+5. :class:`~dace.transformation.passes.cpu_specialization.expand_loop_nest_einsums.ExpandLoopNestEinsums` -- expands
+   a contraction no library serves into its map, so the decision below reads it like any other fold.
+   :class:`~dace.transformation.passes.cpu_specialization.split_seeded_folds.SplitSeededFolds` -- splits a fold off
+   the fill it was fused with, when it would walk its reduced axes across the array layout.
+   :class:`~dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes.DecideCpuParallelAxes`
    -- the one decision on parallel axes, top-down, while the schedules are still unset: a one- or few-trip map
    hands the team to its body maps, a reducing map shares out the axes its outputs are indexed by and walks the
    reduced ones inside, small maps and data segments under a long loop run sequentially, and a map's leading
@@ -80,23 +85,27 @@ Order within the stage, and why:
 
 from dace import SDFG, dtypes
 from dace.sdfg import infer_types
+from dace.transformation.passes.canonicalize.expand_fill_copy import expand_transfer_nodes
 from dace.transformation.passes.canonicalize.guards import hoist_invariant_guards
 from dace.transformation.passes.canonicalize.privatize_reduction_accumulator import privatize_slot_reductions
 from dace.transformation.passes.cpu_specialization.choose_omp_schedule import ChooseOmpSchedule
 from dace.transformation.passes.cpu_specialization.chunk_anti_dependence import ChunkAntiDependence
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
+from dace.transformation.passes.cpu_specialization.expand_loop_nest_einsums import ExpandLoopNestEinsums
 from dace.transformation.passes.cpu_specialization.fold_symbol_clamps import FoldSymbolClamps
 from dace.transformation.passes.cpu_specialization.fuse_iteration_chains import FuseIterationChains
 from dace.transformation.passes.cpu_specialization.fuse_scan_chains import FuseScanChains
-from dace.transformation.passes.cpu_specialization.narrow_index_arrays import NarrowIndexArrays
 from dace.transformation.passes.cpu_specialization.pad_transient_rows import PadTransientRows
 from dace.transformation.passes.cpu_specialization.recompute_index_tables import RecomputeIndexTables
 from dace.transformation.passes.cpu_specialization.recompute_oversized_intermediates import (
     RecomputeIntermediates,
 )
 from dace.transformation.passes.cpu_specialization.split_invariant_map_nests import SplitInvariantMapNests
+from dace.transformation.passes.cpu_specialization.split_seeded_folds import SplitSeededFolds
 from dace.transformation.passes.cpu_specialization.split_segment_scatters import SplitSegmentScatters
 from dace.transformation.passes.cpu_specialization.unroll_straight_line_maps import UnrollStraightLineMaps
+from dace.transformation.passes.decide_index_widths import DecideIndexWidths
+from dace.transformation.passes.finalize.beta_fold import BetaFold
 from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
 from dace.transformation.passes.specialize_small_gemms import SpecializeSmallGemms
 from dace.transformation.passes.vectorization.split_constant_indexed_buffers import SplitConstantIndexedBuffers
@@ -112,9 +121,11 @@ def cpu_specialize(sdfg: SDFG) -> SDFG:
     :param sdfg: A canonicalized SDFG.
     :returns: The same ``sdfg`` instance, specialized.
     """
-    # A premise-bounded int64 index array a loop sweeps reads through an int32 copy, first, on the canonical form
-    # the pass was written for; 15% rule: the full-sweep gain measurement is pending (no ault from here).
-    NarrowIndexArrays().apply_pass(sdfg, {})
+    # On the CPU a copy or fill is a map: the passes below chunk it, and share it out inside a team
+    expand_transfer_nodes(sdfg)
+    # An int64 index array a loop sweeps is read through an int32 copy where a premise proves that it fits, first, on
+    # the canonical form
+    DecideIndexWidths().apply_pass(sdfg, {})
     hoist_invariant_guards(sdfg, require_full_hoist=False)
     # Guarded per-element work between same-range maps joins them: its intermediates stay in the iteration
     FuseIterationChains().apply_pass(sdfg, {})
@@ -132,6 +143,11 @@ def cpu_specialize(sdfg: SDFG) -> SDFG:
     # output states its verdicts outright instead of leaving half of them implicit in a codegen rule.
     # A scatter whose rows segments of its iteration space own splits into them: the segments share out, no atomics
     SplitSegmentScatters().apply_pass(sdfg, {})
+    # A contraction without a library form becomes the maps it is, with its scalings folded in first
+    BetaFold().apply_pass(sdfg, {})
+    ExpandLoopNestEinsums().apply_pass(sdfg, {})
+    # A fold across the array layout leaves the fill it was fused with, so its contiguous axis can go innermost
+    SplitSeededFolds().apply_pass(sdfg, {})
     DecideCpuParallelAxes().apply_pass(sdfg, {})
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
     # Small loops of an iteration's own values unrolled, their buffers scalars: the enclosing loop vectorizes

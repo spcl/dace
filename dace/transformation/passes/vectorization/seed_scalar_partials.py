@@ -16,6 +16,7 @@ import dace
 from dace import dtypes, properties
 from dace.frontend.operations import detect_reduction_type
 from dace.sdfg import nodes
+from dace.sdfg.state import is_read
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR, accumulates_into
 from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsupported
@@ -33,8 +34,7 @@ def stores_first(body: dace.SDFG, name: str) -> bool:
             break
         block = following[0]
     return bool(accesses) and not any(
-        block.out_degree(node) > 0 or any(edge.data.wcr is not None for edge in block.in_edges(node))
-        for node in accesses
+        is_read(block, node) or any(edge.data.wcr is not None for edge in block.in_edges(node)) for node in accesses
     )
 
 

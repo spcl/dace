@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shapes that LOOK like induction variables and must NOT be substituted.
 
 ``k = k + 1`` and ``sum = sum + a[i]`` are the same shape to a structural matcher. Only the STEP
@@ -65,7 +66,7 @@ def canonicalize_recording_ivs(name, monkeypatch):
 
     kernel = [k for k in tsvc.collect() if k.name == name][0]
     sdfg = tsvc.to_sdfg(kernel, "refuse_" + name, simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
 
     arrays, call_kwargs = tsvc.make_inputs(kernel)
     ref = {n: a.copy() for n, a in arrays.items()}

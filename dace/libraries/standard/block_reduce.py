@@ -21,7 +21,7 @@ import sympy
 
 from dace import SDFG, data, dtypes, library, nodes, subsets, symbolic
 from dace.codegen.common import sym2cpp
-from dace.libraries.standard.helper import auto_dispatch, connector_array, implementation_by_schedule
+from dace.libraries.standard.helper import auto_dispatch, connector_array, free_parameters, implementation_by_schedule
 from dace.libraries.standard.nodes.sync import in_grid_synchronized_kernel
 from dace.memlet import Memlet
 from dace.sdfg.propagation import propagate_memlets_state
@@ -145,7 +145,7 @@ def block_allreduce_code(idstr: str, ctype: str, lanes: int, value_expr: str, re
 }}"""
 
 
-def add_block_lane_map(state, label: str, lanes: int = BLOCK_COLLECTIVE_THREADS):
+def add_block_lane_map(state, label: str, lanes: int = BLOCK_COLLECTIVE_THREADS, used=()):
     """The ``GPU_ThreadBlock`` map that supplies a collective's threads.
 
     Its parameter is deliberately unused by the emitted code: the collective indexes threads through
@@ -154,7 +154,9 @@ def add_block_lane_map(state, label: str, lanes: int = BLOCK_COLLECTIVE_THREADS)
     per thread, and how wide the block is (``get_kernel_dimensions`` reads the block size off the
     thread-block maps a kernel contains).
     """
-    return state.add_map(label, {"__lane": f"0:{lanes}"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+    # What runs on the lanes may name a ``__lane`` of its surroundings: in an array, or in ``used``
+    (lane,) = free_parameters(["__lane"], [*state.sdfg.arrays.values(), *used])
+    return state.add_map(label, {lane: f"0:{lanes}"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
 
 
 #: The in-kernel lowering key a library node registers when it can run as a BLOCK collective, most
@@ -551,9 +553,9 @@ def spread_over_lanes(sdfg: SDFG, label: str) -> SDFG:
     (:func:`stride_over_lanes`); a barrier after the lane map publishes the writes to every lane."""
     for state in sdfg.states():
         for entry in [n for n in state.scope_children()[None] if isinstance(n, nodes.MapEntry)]:
-            lanes, lanes_exit = add_block_lane_map(state, f"{label}_lanes")
+            lanes, lanes_exit = add_block_lane_map(state, f"{label}_lanes", used=[state.scope_subgraph(entry)])
             lanes.map.gpu_force_syncthreads = True
-            stride_over_lanes(state, entry)
+            stride_over_lanes(state, entry, lanes.map.params[0])
             entry.map.schedule = dtypes.ScheduleType.Sequential
             reroute_through(state, entry, lanes, inward=True)
             reroute_through(state, state.exit_node(entry), lanes_exit, inward=False)
@@ -561,16 +563,18 @@ def spread_over_lanes(sdfg: SDFG, label: str) -> SDFG:
     return sdfg
 
 
-def stride_over_lanes(state: SDFGState, entry: nodes.MapEntry) -> None:
-    """Stride the whole iteration space of ``entry``, linearized row-major, across the lanes: lane ``t`` takes flat
+def stride_over_lanes(state: SDFGState, entry: nodes.MapEntry, lane_param: str) -> None:
+    """Stride the whole iteration space of ``entry``, linearized row-major, across the lanes, which ``lane_param`` counts: lane ``t`` takes flat
     iterations ``t, t + B, ...``, so adjacent lanes touch adjacent innermost elements and a map of several narrow
     axes (3 x 5) still fills the block instead of its innermost axis alone."""
-    lane = symbolic.pystr_to_symbolic("__lane")
+    lane = symbolic.pystr_to_symbolic(lane_param)
     if len(entry.map.params) == 1:
         begin, end, step = entry.map.range[0]
         entry.map.range[0] = (begin + lane * step, end, step * BLOCK_COLLECTIVE_THREADS)
         return
-    flat = symbolic.pystr_to_symbolic(state.sdfg.find_new_symbol("__lane_iter"))
+    names = [state.sdfg.find_new_symbol("__lane_iter")]
+    (flat_name,) = free_parameters(names, [*state.sdfg.arrays.values(), state.scope_subgraph(entry)])
+    flat = symbolic.pystr_to_symbolic(flat_name)
     repl, inner = {}, 1
     axes = list(zip(entry.map.params, entry.map.range, entry.map.range.size()))
     for axis, (param, (begin, _, step), size) in reversed(list(enumerate(axes))):
@@ -654,20 +658,9 @@ def block_tasklet_sdfg(
     return nsdfg
 
 
-def select_implementation_by_schedule(node: nodes.LibraryNode, parent_state: SDFGState) -> str:
-    """The lowering an ``'Auto'`` node takes: a thread-block collective inside a GPU kernel, else
-    :func:`implementation_by_schedule`. A query; :func:`schedule_dispatch` commits the pick.
-
-    :param node: the library node being expanded.
-    :param parent_state: state containing ``node``.
-    :returns: a key of the node's ``implementations``.
-    """
-    return in_kernel_block_implementation(node, parent_state) or implementation_by_schedule(node)
-
-
 def schedule_dispatch(node: nodes.LibraryNode, parent_state: SDFGState):
-    """Expand ``node`` through the lowering :func:`select_implementation_by_schedule` picks. The pick is a
-    delegation, so the expanded node carries the picked lowering's environments.
+    """Expand ``node`` through the thread-block collective inside a GPU kernel, else the lowering of its schedule.
+    The pick is a delegation, so the expanded node carries the picked lowering's environments.
 
     :param node: the library node being expanded.
     :param parent_state: state containing ``node``.

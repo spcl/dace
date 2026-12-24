@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The Python backend runs an SDFG as one Python function: the numbers match NumPy and the code is plain Python."""
 
 import contextlib
@@ -47,6 +48,20 @@ def test_loops_maps_and_branches_compute_what_numpy_does():
         scaled_accumulate(a, b, 2.0)
 
     assert np.array_equal(b, [101.0, 7.0, 13.0, 19.0, 25.0])
+
+
+# Reproducer: the backend's programs checked symbol facts in a guard state only
+def test_a_broken_symbol_premise_raises_at_the_call():
+    sdfg = scaled_accumulate.to_sdfg()
+    sdfg.name = "scaled_accumulate_multiple_of_four"
+    sdfg.add_premise("N", dace.PremiseKind.DIVISIBLE_BY(4))
+    a, b = np.arange(4.0), np.ones(4)
+    with python_backend():
+        compiled = sdfg.compile()
+        compiled(A=a, B=b, s=2.0, N=4)
+        assert np.array_equal(b, [101.0, 7.0, 13.0, 19.0])
+        with pytest.raises(ValueError, match="4 divides N .*does not hold for N=5"):
+            compiled(A=np.arange(5.0), B=np.ones(5), s=2.0, N=5)
 
 
 def test_a_counted_loop_is_a_python_for_over_a_range():
@@ -549,6 +564,7 @@ def test_a_symbolic_right_shift_reaches_python_as_an_operator():
 
 if __name__ == "__main__":
     test_loops_maps_and_branches_compute_what_numpy_does()
+    test_a_broken_symbol_premise_raises_at_the_call()
     test_a_counted_loop_is_a_python_for_over_a_range()
     test_a_write_conflict_accumulates_every_iteration()
     test_a_while_loop_with_a_break_stops_at_the_first_hit()

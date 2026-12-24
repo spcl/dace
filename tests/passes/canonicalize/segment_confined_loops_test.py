@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 
 import dace
+from dace import PremiseKind as P
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
@@ -240,10 +241,7 @@ def test_a_declared_nondecreasing_pointer_drops_its_entry_check():
     nfa_frontier manifest's facts) need no monotone check; the confinement checks stay."""
     sdfg = frontier_walk.to_sdfg(simplify=False)
     for pointer in ("comp_ptr", "start_ptr"):
-        sdfg.add_data_assumption(
-            pointer,
-            dace.symbolic.Premise(dace.symbolic.PremiseKind.ORDER, dace.symbolic.pystr_to_symbolic(0), C),
-        )
+        sdfg.add_premise(pointer, P.NONDECREASING)
     canonicalize(sdfg, target="cpu")
     (entry,) = segment_maps(sdfg)
     guards = check_labels(sdfg)

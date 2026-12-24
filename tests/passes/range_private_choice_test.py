@@ -133,6 +133,25 @@ def test_a_scattered_and_an_owned_write_of_one_row_both_count():
     np.testing.assert_array_equal(bins, expected)
 
 
+@pytest.mark.parametrize("threads", [1, 4])
+def test_a_second_run_leaves_the_atomics_of_a_team_to_that_team(threads: int):
+    """The finalization privatizes again after it strip-mines. The atomics a thread falls back to are a fold like any
+    other, and a team of their own inside the first ran every iteration once per thread, past the end of its copy."""
+    sdfg = indirect_sum.to_sdfg(simplify=True)
+    sdfg.name = f"range_private_second_run_{threads}"
+    canonicalize(sdfg, validate=True, target="cpu")
+    with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+        assert privatize_cpu_scatters(sdfg) == 1
+    assert privatize_cpu_scatters(sdfg) is None
+    program = sdfg.compile()
+    ctypes.CDLL("libgomp.so.1").omp_set_num_threads(threads)
+    # Each thread's share writes rows of its own, so a copy holds only those
+    length = 1 << 12
+    bins = np.zeros(length)
+    program(ip=np.arange(length), src=np.ones(length), bins=bins, N=length, M=length)
+    np.testing.assert_array_equal(bins, 1)
+
+
 @pytest.mark.parametrize("threads", [1, 8])
 def test_a_vectorized_copy_adds_every_lane_where_the_compiler_sees_no_atomics(threads: int):
     """With the choice a constant the loop holds no atomic, so nothing but the pass keeps ``omp simd`` off it: tiles

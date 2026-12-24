@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A loop whose only cross-iteration writes are ``X[s] = X[s] + r`` at a data-dependent slice maps once the updates
 are WCR, and the result is the same whichever slices overlap (lavamd's box loop stayed sequential)."""
 
@@ -82,21 +83,14 @@ def update_loop(recurrence: bool) -> dace.SDFG:
     return sdfg
 
 
-def reducing() -> ParallelizeLoops:
-    """The sweep that turns a refused loop's in-place updates into WCR when that rescues it."""
-    lift = ParallelizeLoops()
-    lift.reduce_updates = True
-    return lift
-
-
 def test_an_update_of_a_loop_a_recurrence_keeps_sequential_stays_plain():
     """With ``c[b + 1] = 0.5 * c[b]`` beside it the loop stays a loop whatever the update is, so it stays plain
     (vexx_k's ``result`` update); alone the loop maps and the update becomes its WCR."""
     sdfg = update_loop(recurrence=True)
-    assert reducing().apply_pass(sdfg, {}) is None
+    assert ParallelizeLoops().apply_pass(sdfg, {}) is None
     assert not [e for st in sdfg.states() for e in st.edges() if e.data.wcr]
     alone = update_loop(recurrence=False)
-    assert reducing().apply_pass(alone, {}) == 1
+    assert ParallelizeLoops().apply_pass(alone, {}) == 1
     assert [e for e, graph in alone.all_edges_recursive() if isinstance(e.data, mm.Memlet) and e.data.wcr]
 
 
@@ -113,7 +107,7 @@ def test_a_loop_rescued_only_by_an_update_that_stays_plain_converts_nothing():
     square.add_edge(tasklet, "__out", square.add_write("c"), None, mm.Memlet("c[b // 2]"))
     sdfg.reset_cfg_list()
 
-    assert reducing().apply_pass(sdfg, {}) is None
+    assert ParallelizeLoops().apply_pass(sdfg, {}) is None
     assert not [e for st in sdfg.states() for e in st.edges() if e.data.wcr]
 
 
@@ -142,7 +136,7 @@ def test_updates_under_two_operators_are_no_reduction():
     assert rescuing_wcr(loop, lambda refusal: True) == {"out"}
     sdfg, loop = two_updates("*")
     assert rescuing_wcr(loop, lambda refusal: True) is None
-    assert reducing().apply_pass(sdfg, {}) is None
+    assert ParallelizeLoops().apply_pass(sdfg, {}) is None
     assert not [e for st in sdfg.states() for e in st.edges() if e.data.wcr]
 
 

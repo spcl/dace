@@ -116,9 +116,7 @@ def test_a_buffer_only_the_first_iteration_fills_keeps_its_loop(kind):
     expected = values(loop_that_moves_a_name(kind)[0])
     sdfg = loop_that_moves_a_name(kind, fill_inside=True)[0]
     sdfg.name += "_first_iteration"
-    parallelize = ParallelizeLoops()
-    parallelize.expand_buffers = True
-    parallelize.apply_pass(sdfg, {})
+    ParallelizeLoops().apply_pass(sdfg, {})
     kept = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable == "i"]
     assert len(kept) == (0 if kind == "plain" else 1)
     assert np.array_equal(values(sdfg), expected)

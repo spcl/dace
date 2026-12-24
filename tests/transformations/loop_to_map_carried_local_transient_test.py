@@ -29,8 +29,9 @@ from dace.libraries.standard.environments.mimalloc import MiMalloc
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.auto.auto_optimize import auto_optimize
-from dace.transformation.interstate.loop_to_map import LoopToMap
+from dace.transformation.interstate.loop_to_map import LoopToMap, carried_local_transients
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.parallelization.wavefront.statements import state_accesses
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -542,6 +543,32 @@ def test_a_zero_fill_the_loop_reads_before_writing_keeps_its_value():
     assert np.array_equal(b, np.concatenate(([0.0], a[:-1])))
 
 
+# Reproducer: the copy's memlet names ``t``, so it read as ``t`` handed through the map entry: ``t`` counted as read
+# before it was written, and the wavefront model lost the read of ``A``
+def test_a_copy_through_a_map_entry_stores_into_the_container_its_memlet_names():
+    sdfg = dace.SDFG("copy_named_by_its_target")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", ["N", "N"], dace.float64)
+    sdfg.add_transient("t", [1], dace.float64)
+    loop = LoopRegion("rows", "i < N", "i", "i = 1", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("row", is_start_block=True)
+    entry, exit_ = state.add_map("cells", {"j": "0:N"})
+    scratch = state.add_access("t")
+    halve = state.add_tasklet("halve", {"x": None}, {"y": None}, "y = 0.5 * x")
+    entry.add_in_connector("IN_A")
+    entry.add_out_connector("OUT_A")
+    state.add_edge(state.add_read("A"), None, entry, "IN_A", dace.Memlet("A[i - 1, 0:N]"))
+    state.add_edge(entry, "OUT_A", scratch, None, dace.Memlet(data="t", subset="0", other_subset="i - 1, j"))
+    state.add_edge(scratch, None, halve, "x", dace.Memlet("t[0]"))
+    state.add_memlet_path(halve, exit_, state.add_write("A"), src_conn="y", memlet=dace.Memlet("A[i, j]"))
+    sdfg.validate()
+
+    assert not carried_local_transients(loop, {"t"})
+    accesses = state_accesses(state, list(state.scope_subgraph(entry).edges()), entry, [], [])
+    assert ["i - 1", "j"] in [[str(x) for x in a.lo] for a in accesses if a.data == "A" and not a.write]
+
+
 if __name__ == "__main__":
     test_guarded_write_carry_is_refused()
     test_private_scratch_still_maps()
@@ -563,3 +590,4 @@ if __name__ == "__main__":
     test_an_array_produced_outside_the_loop_and_read_in_it_stays_shared()
     test_a_zero_fill_the_loop_reads_before_writing_keeps_its_value()
     test_the_zero_fill_of_a_privatized_buffer_stays_where_its_element_is_read()
+    test_a_copy_through_a_map_entry_stores_into_the_container_its_memlet_names()

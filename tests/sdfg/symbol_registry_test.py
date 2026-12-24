@@ -1,9 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import json
 import pathlib
 import re
 
+import numpy as np
 import pytest
 import sympy
 
@@ -11,7 +13,7 @@ import dace
 from dace import symbolic
 from dace.sdfg.sdfg import NameCollisionError
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.symbol_repo import scope_bound_names
+from dace.sdfg.symbol_repo import assumption_check, program_assumptions, scope_bound_names
 from dace.sdfg.type_inference import infer_types
 from dace.sdfg.validation import InvalidSDFGError
 
@@ -49,7 +51,7 @@ def test_identical_readd_is_a_no_op():
 @pytest.mark.parametrize("name, dtype, predicates", [("N", dace.int64, NONNEGATIVE), ("K", dace.int32, frozenset())])
 def test_readd_with_other_type_or_predicates_raises(name, dtype, predicates):
     sdfg = symbols_sdfg("readd")
-    with pytest.raises(symbolic.InconsistentAssumptionsError, match=f"Inconsistent facts about {name}"):
+    with pytest.raises(symbolic.InconsistentPremisesError, match=f"Inconsistent facts about {name}"):
         sdfg.add_symbol(name, dtype, predicates=predicates)
 
 
@@ -74,7 +76,7 @@ def test_symbol_and_descriptor_names_collide():
 
 def test_contradicting_add_leaves_sdfg_unchanged():
     sdfg = symbols_sdfg("contradicting_add")
-    with pytest.raises(symbolic.InconsistentAssumptionsError):
+    with pytest.raises(symbolic.InconsistentPremisesError):
         sdfg.add_symbol(
             "M", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE, symbolic.Predicate.NEGATIVE})
         )
@@ -90,22 +92,22 @@ def test_symbol_predicates_check_existing_scope_relations():
     repo = sdfg.symbol_repo
     repo.add_relation(less_than("0", "i"), at=loop)
     negative = frozenset({symbolic.Predicate.NEGATIVE})
-    with pytest.raises(symbolic.InconsistentAssumptionsError):
+    with pytest.raises(symbolic.InconsistentPremisesError):
         repo.add("i", dace.int32, predicates=negative, at=loop)
     assert "i" not in repo.scopes[loop].types
 
     repo.add("i", dace.int32, at=loop)
-    with pytest.raises(symbolic.InconsistentAssumptionsError):
+    with pytest.raises(symbolic.InconsistentPremisesError):
         repo.set_predicates("i", negative, at=loop)
     assert "i" not in repo.scopes[loop].predicates
 
 
-def test_set_symbol_assumptions():
+def test_set_symbol_predicates():
     sdfg = symbols_sdfg("set_assumptions")
     with pytest.raises(KeyError, match="not declared"):
-        sdfg.set_symbol_assumptions("M", POSITIVE)
-    sdfg.set_symbol_assumptions("K", NONNEGATIVE)
-    sdfg.set_symbol_assumptions("N", frozenset())
+        sdfg.set_symbol_predicates("M", POSITIVE)
+    sdfg.set_symbol_predicates("K", NONNEGATIVE)
+    sdfg.set_symbol_predicates("N", frozenset())
     assert sdfg.symbol_repo.params.predicates == {"K": NONNEGATIVE}
 
 
@@ -116,7 +118,7 @@ def test_add_symbol_relation():
     sdfg.add_symbol_relation(less_than("K", "N"))
     sdfg.add_symbol_relation(less_than("K", "N"))
     assert sdfg.symbol_repo.params.relations == [less_than("K", "N")]
-    with pytest.raises(symbolic.InconsistentAssumptionsError):
+    with pytest.raises(symbolic.InconsistentPremisesError):
         sdfg.add_symbol_relation(less_than("N", "K"))
     assert sdfg.symbol_repo.params.relations == [less_than("K", "N")]
 
@@ -177,11 +179,34 @@ def test_validation_rejects_facts_on_undeclared_symbols():
 def test_loop_variable_cannot_be_a_symbol():
     sdfg = dace.SDFG("loop_variable_symbol")
     loop = LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1")
+    sdfg.add_symbol("i", dace.int64)
     sdfg.add_node(loop, is_start_block=True)
     loop.add_state("body", is_start_block=True)
-    sdfg.add_symbol("i", dace.int64)
     with pytest.raises(InvalidSDFGError, match="bound by a loop or map scope"):
         sdfg.validate()
+
+
+@pytest.mark.parametrize("name", ["i", "j"])
+def test_a_scope_bound_name_cannot_be_added_as_symbol(name):
+    sdfg = dace.SDFG("scope_bound_name")
+    loop = LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    loop.add_state("body", is_start_block=True).add_map("m", {"j": "0:i"})
+    with pytest.raises(NameCollisionError, match="loop or map scope binds it"):
+        sdfg.add_symbol(name, dace.int64)
+    assert name not in sdfg.symbols
+    assert sdfg.add_symbol(name, dace.int64, find_new_name=True) != name
+
+
+@pytest.mark.parametrize(
+    "stype, predicates, match",
+    [(dace.int64, frozenset(), "int64"), (None, NONNEGATIVE, "NONNEGATIVE")],
+)
+def test_add_symbol_refuses_a_symbol_whose_declaration_the_arguments_contradict(stype, predicates, match):
+    sdfg = dace.SDFG("contradicting_object")
+    with pytest.raises(ValueError, match=match):
+        sdfg.add_symbol(dace.symbol("Px", dtype=dace.int32, positive=True), stype, predicates=predicates)
+    assert "Px" not in sdfg.symbols
 
 
 def test_scope_takes_over_a_symbol_a_shape_declared():
@@ -468,13 +493,13 @@ def test_a_rounding_of_a_float_or_a_fraction_stays():
 
 def test_readd_with_other_predicates_raises():
     sdfg = symbols_sdfg("readd_other_predicates")
-    with pytest.raises(symbolic.InconsistentAssumptionsError, match="Inconsistent facts about N"):
+    with pytest.raises(symbolic.InconsistentPremisesError, match="Inconsistent facts about N"):
         sdfg.add_symbol("N", dace.int64, predicates=NONNEGATIVE)
 
 
 def test_readd_with_other_type_raises():
     sdfg = symbols_sdfg("readd_other_type")
-    with pytest.raises(symbolic.InconsistentAssumptionsError, match="re-added as int"):
+    with pytest.raises(symbolic.InconsistentPremisesError, match="re-added as int"):
         sdfg.add_symbol("K", dace.int32)
 
 
@@ -499,8 +524,84 @@ def test_new_names_avoid_names_bound_after_the_last_lookup():
     assert sdfg.add_transient("y", [1], dace.float64, find_new_name=True)[0] != "y"
 
 
+def test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry():
+    A, B, X = (symbolic.symbol(name, dace.int64) for name in ("A", "B", "X"))
+    sdfg = dace.SDFG("comparison_facts")
+    for symbol in (A, B, X):
+        sdfg.add_symbol(symbol)
+    sdfg.add_array("out", [1], dace.int64)
+    state = sdfg.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("write", {}, {"o"}, "o = A + B + X")
+    state.add_edge(tasklet, "o", state.add_write("out"), None, dace.Memlet("out[0]"))
+    for fact in (A > B, A > 2, A < X):
+        sdfg.add_symbol_relation(fact)
+    sdfg = dace.SDFG.from_json(sdfg.to_json())
+    assert symbolic.holds(symbolic.as_relation(X > B + 1), sdfg.facts())
+
+    compiled = sdfg.compile()
+    out = np.zeros(1, dtype=np.int64)
+    compiled(out=out, A=4, B=3, X=5)
+    assert out[0] == 12
+    for broken, values in (("B < A", (4, 4, 5)), ("2 < A", (2, 1, 5)), ("A < X", (4, 3, 4))):
+        with pytest.raises(ValueError, match=broken):
+            compiled(out=out, **dict(zip("ABX", values)))
+
+
+def test_a_name_bound_after_a_lookup_is_used():
+    """``is_name_used`` caches the names scopes and edges bind: binding one after a lookup must still count."""
+    sdfg = dace.SDFG("bound_after_lookup")
+    sdfg.add_array("A", [4], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    assert all(sdfg.is_name_free(name) for name in ("k", "k2", "l", "m"))
+    state.add_mapped_tasklet(
+        "t", {"k": "0:4"}, {"a": dace.Memlet("A[k]")}, "b = a", {"b": dace.Memlet("A[k]")}, external_edges=True
+    )
+    assert sdfg.is_name_used("k")
+    loop = LoopRegion("loop", "l < 4", "l", "l = 0", "l = l + 1")
+    loop.add_state(is_start_block=True)
+    sdfg.add_node(loop)
+    sdfg.add_edge(state, loop, dace.InterstateEdge(assignments={"m": "1"}))
+    assert sdfg.is_name_used("l") and sdfg.is_name_used("m")
+    state.replace_dict({"k": "k2"})
+    assert sdfg.is_name_used("k2")
+
+
+def test_constants_are_substituted_before_declared_facts_are_filtered():
+    """``K <= N`` with ``N`` specialized to 5 is checked on entry; an unreadable fact is still refused."""
+    sdfg = dace.SDFG("declared_constant_check")
+    for name in ("N", "K", "Z"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("A", [1], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("write", {}, {"out"}, "out = N + K")
+    state.add_edge(tasklet, "out", state.add_write("A"), None, dace.Memlet("A[0]"))
+    k, n, z = (symbolic.symbol(name) for name in ("K", "N", "Z"))
+    sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LE, k, n))
+    sdfg.add_constant("N", 5)
+    substituted = symbolic.Relation(symbolic.RelationKind.LE, k, symbolic.pystr_to_symbolic("5"))
+    assert program_assumptions(sdfg) == [substituted]
+
+    compiled = sdfg.compile()
+    A = np.zeros(1, dtype=np.float64)
+    with pytest.raises(ValueError, match=r"K <= 5.*K=10"):
+        compiled(A=A, K=10)
+    compiled(A=A, K=3)
+    assert A[0] == 8
+
+    # A relation still naming a symbol outside the signature stays out of the checks and is refused loudly.
+    unreadable = symbolic.Relation(symbolic.RelationKind.LE, k, z)
+    sdfg.add_symbol_relation(unreadable)
+    assert program_assumptions(sdfg) == [substituted]
+    with pytest.raises(ValueError, match=r"names \['Z'\].*does not take"):
+        assumption_check(sdfg.name, "long long K", [substituted, unreadable], {"K"})
+
+
 if __name__ == "__main__":
     test_loop_variable_cannot_be_a_symbol()
+    test_a_scope_bound_name_cannot_be_added_as_symbol("i")
+    test_a_scope_bound_name_cannot_be_added_as_symbol("j")
+    test_add_symbol_refuses_a_symbol_whose_declaration_the_arguments_contradict(dace.int64, frozenset(), "int64")
+    test_add_symbol_refuses_a_symbol_whose_declaration_the_arguments_contradict(None, NONNEGATIVE, "NONNEGATIVE")
     test_scope_takes_over_a_symbol_a_shape_declared()
     test_scope_keeps_an_explicitly_declared_symbol()
     test_frontend_loop_iterators_are_not_symbols()
@@ -515,7 +616,7 @@ if __name__ == "__main__":
     test_symbol_and_descriptor_names_collide()
     test_contradicting_add_leaves_sdfg_unchanged()
     test_symbol_predicates_check_existing_scope_relations()
-    test_set_symbol_assumptions()
+    test_set_symbol_predicates()
     test_add_symbol_relation()
     test_remove_symbol_drops_predicates_and_refuses_named_ones()
     test_rename_moves_predicates_and_rewrites_relations()
@@ -538,3 +639,6 @@ if __name__ == "__main__":
     test_arglist_passes_a_scalar_argument_a_shape_names()
     test_a_rounding_folds_once_substitution_leaves_an_integer()
     test_a_rounding_of_a_float_or_a_fraction_stays()
+    test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry()
+    test_a_name_bound_after_a_lookup_is_used()
+    test_constants_are_substituted_before_declared_facts_are_filtered()

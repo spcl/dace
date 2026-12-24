@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LoopToScan`` on the first-order LINEAR recurrence ``x[i] = c[i]*x[i-1] + d[i]``."""
 
 from pathlib import Path
@@ -281,9 +282,9 @@ def apply_recipe(sdfg: dace.SDFG, config: str) -> dace.SDFG:
     import sys
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from corpus.parallelism import apply_config, cpu_params
+    from corpus.parallelism import apply_config
 
-    apply_config(sdfg, config, cpu_params())
+    apply_config(sdfg, config)
     return sdfg
 
 

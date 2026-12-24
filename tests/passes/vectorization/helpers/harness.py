@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared imports, symbols, and reusable SDFG fixtures for the topical
 vectorization test files in this directory.
 
@@ -18,6 +19,7 @@ from dace import InterstateEdge
 from dace.properties import CodeBlock
 from dace.sdfg.sdfg import scope_bound_names
 from dace.sdfg.state import ConditionalBlock
+from dace.transformation.passes.canonicalize.expand_fill_copy import expand_transfer_nodes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 from dace.transformation.passes.vectorization.config import VectorizeConfig
@@ -232,7 +234,6 @@ def run_vectorization_test(
     vectorize_config: str = "tile_nodes",
     scalar_remainder_emit: str = "scalar",
     expect_no_tiling: bool = False,
-    canon_lift_copy: bool = True,
 ):
 
     import pytest
@@ -387,14 +388,9 @@ def run_vectorization_test(
     # so or not; that entry call is gone -- it cost 98% of the pass -- and the prerequisite is now
     # the caller's. Only the copy is canonicalized: the reference stays the plain scalar oracle the
     # numbers are compared against.
-    #
-    # ``canon_lift_copy=False`` hands the tiler the raw map a pure copy / zero-init kernel would
-    # otherwise lose: canonicalize's ``lift_copy`` stage rewrites ``for i, j: A[i, j] = 0.0`` into a
-    # ``FillLibraryNode``, an opaque library node with no per-lane body to widen
-    # (``map_predicates.map_body_has_library_node``), so every tile pass skips the map and the
-    # vectorizer emits nothing. The knob is the documented escape hatch for exactly that -- a
-    # constant-store kernel is the SUBJECT of these tests, so they must not let the lift consume it.
-    canonicalize(copy_sdfg, validate=True, lift_copy=canon_lift_copy)
+    canonicalize(copy_sdfg, validate=True)
+    # As the vectorizer does first: the tile widths below are chosen from the innermost maps
+    expand_transfer_nodes(copy_sdfg)
     if loop_to_map_permissive:
         # The vectorizer parallelizes nothing itself; a scatter loop only the caller can vouch for
         # is made a map here, as the caller's parallelization step would.

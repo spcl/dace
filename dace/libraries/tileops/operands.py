@@ -14,6 +14,7 @@ from dace.libraries.tileops.lanes import (
     TileLowering,
     half_disambiguated,
     lane_invariant_assign,
+    masked_value,
     nested_loops,
     tile_offset,
 )
@@ -230,7 +231,7 @@ def elementwise_tasklet(
         code = lane_invariant_assign(out_conn, rhs, out_ctype, widths, mask_elements, lowering=lowering)
     else:
         if node.has_mask:
-            body = f"{out_conn}[{offset}] = _mask[{offset}] ? ({rhs}) : {out_ctype}(0);"
+            body = f"{out_conn}[{offset}] = {masked_value(f'_mask[{offset}]', rhs, out_ctype)};"
         else:
             body = f"{out_conn}[{offset}] = {rhs};"
         code = nested_loops(widths, body, lowering=lowering)

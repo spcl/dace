@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The statement model of a wavefront candidate: an outer loop whose body is a chain of statements.
 
 A statement is an inner ``LoopRegion``, a one-parameter top-level Map, or a top-level copy with one
@@ -195,11 +196,18 @@ def edge_accesses(state: SDFGState, e: MultiConnectorEdge[Memlet]) -> list[tuple
     elif isinstance(src, nodes.CodeNode) and isinstance(dst, nodes.ExitNode):
         out = [(m.data, True, m.subset)]
     elif isinstance(src, nodes.EntryNode) and dst_an:
-        if m.data != dst.data:  # copy-in to a scope-local container
-            out = [(m.data, False, m.subset), (dst.data, True, m.get_dst_subset(e, state))]
+        # The memlet of a copy may name either end
+        source = state.memlet_path(e)[0].src
+        if not isinstance(source, nodes.AccessNode):
+            return None
+        if source.data != dst.data:  # copy-in to a scope-local container
+            out = [(source.data, False, m.get_src_subset(e, state)), (dst.data, True, m.get_dst_subset(e, state))]
     elif src_an and isinstance(dst, nodes.ExitNode):
-        if m.data != src.data:  # copy-out of a scope-local container
-            out = [(src.data, False, m.get_src_subset(e, state)), (m.data, True, m.subset)]
+        sink = state.memlet_path(e)[-1].dst
+        if not isinstance(sink, nodes.AccessNode):
+            return None
+        if sink.data != src.data:  # copy-out of a scope-local container
+            out = [(src.data, False, m.get_src_subset(e, state)), (sink.data, True, m.get_dst_subset(e, state))]
     elif not (isinstance(src, nodes.EntryNode) or isinstance(dst, nodes.ExitNode)):
         return None
     full = []

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A hand-unrolled sum keeps one accumulator per lane; every one of them is a reduction.
 
 The WCR retargeting once privatized only the first chain of a loop (``s0``), so ``s1 .. s3`` kept the loop
@@ -13,7 +14,6 @@ import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target
-from tests.corpus.parallelism import cpu_params
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -42,7 +42,7 @@ def unrolled_sum(a: dace.float64[N], out: dace.float64[1]):
 def test_every_lane_accumulator_is_a_reduction():
     sdfg = unrolled_sum.to_sdfg(simplify=True)
     sdfg.name = "unrolled_accumulators"
-    canonicalize(sdfg, validate=True, validate_all=False, **cpu_params())
+    canonicalize(sdfg, target="cpu", validate=True)
     loops = [region.label for region in sdfg.all_control_flow_regions(recursive=True) if isinstance(region, LoopRegion)]
     assert not loops, loops
     compiled = finalize_for_target(copy.deepcopy(sdfg), "cpu").compile()
@@ -72,7 +72,7 @@ def test_a_scalar_accumulator_of_a_nested_sum_reduces_over_every_loop():
     write in the outer loop's body that kept the row loop sequential (Rodinia srad's ROI sum). Both loops map."""
     sdfg = nested_two_sums.to_sdfg(simplify=True)
     sdfg.name = "nested_scalar_accumulators"
-    canonicalize(sdfg, validate=True, validate_all=False, **cpu_params())
+    canonicalize(sdfg, target="cpu", validate=True)
     loops = [region.label for region in sdfg.all_control_flow_regions(recursive=True) if isinstance(region, LoopRegion)]
     assert not loops, loops
     compiled = finalize_for_target(copy.deepcopy(sdfg), "cpu").compile()
@@ -97,7 +97,7 @@ def test_a_nested_sum_is_one_reduce_over_both_axes():
     sequential loop opening one parallel reduction per row. The row loop widens that ``Reduce`` to the whole array."""
     sdfg = nested_sum.to_sdfg(simplify=True)
     sdfg.name = "nested_sum_reduce"
-    canonicalize(sdfg, validate=True, validate_all=False, **cpu_params())
+    canonicalize(sdfg, target="cpu", validate=True)
     loops = [region.label for region in sdfg.all_control_flow_regions(recursive=True) if isinstance(region, LoopRegion)]
     assert not loops, loops
     compiled = finalize_for_target(copy.deepcopy(sdfg), "cpu").compile()

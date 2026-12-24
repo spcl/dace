@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A conditional guarding a TILED map's own param keeps that map scalar only when the arms NEED it.
 
 Striding rebinds a map's params from per-iteration index to TILE BASE, so a guard over one that
@@ -74,7 +75,7 @@ def outer_param_guard_kernel(a: dace.float64[M, N], b: dace.float64[M, N], c: da
 def vectorized(prog, tag):
     sdfg = prog.to_sdfg(simplify=True)
     sdfg.name = tag
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     VectorizeCPUMultiDim(
         VectorizeConfig(
             widths=(W,),

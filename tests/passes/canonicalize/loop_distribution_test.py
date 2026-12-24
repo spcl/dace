@@ -863,6 +863,31 @@ def test_distributes_forward_carried():
 
 
 @dace.program
+def guarded_recurrence(x: dace.float64[N, N], y: dace.float64[N, N], b: dace.float64[N, N]):
+    for i in range(N):
+        if i == 0:
+            for j in range(N):
+                x[i, j] = b[i, j]
+        else:
+            for k in range(N):
+                x[i, k] = 0.5 * x[i - 1, k] + b[i, k]
+        for m in range(N):
+            y[i, m] = x[i, m] * 2.0
+
+
+def test_distributes_a_reader_of_a_guarded_recurrence():
+    """The loops inside a conditional bind their own iterators: ``x[i, k]`` written there and ``x[i, m]`` read after it
+    meet in the same ``i``, so the reader leaves the recurrence."""
+    sdfg = guarded_recurrence.to_sdfg(simplify=True)
+    groups = dependence_component_groups(only_loop(sdfg))
+    assert groups is not None and [len(group) for group in groups] == [1, 1]
+    assert DistributeLoops().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+    assert top_level_nests(sdfg) == 2
+    assert run_matches_untransformed(guarded_recurrence, sdfg)
+
+
+@dace.program
 def raveled_row_table(a: dace.float64[N_RAVEL, 2, M_RAVEL], out: dace.float64[2 * M_RAVEL]):
     for j in range(N_RAVEL):
         table = np.empty((2, M_RAVEL), dtype=np.float64)

@@ -21,7 +21,7 @@ from dace.sdfg import SDFG
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.nodes import AccessNode, Map, NestedSDFG, Tasklet
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, SDFGState
+from dace.sdfg.state import ConditionalBlock, SDFGState, is_read
 from dace.subsets import as_range
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
@@ -846,7 +846,7 @@ class WidenAccesses(ppl.Pass):
                     m = edge.data
                     if m is None or m.wcr is not None or m.subset is None:
                         continue
-                    if not (isinstance(edge.dst, AccessNode) and edge.dst.data == oc and ist.out_degree(edge.dst) == 0):
+                    if not (isinstance(edge.dst, AccessNode) and edge.dst.data == oc and not is_read(ist, edge.dst)):
                         continue
                     if not isinstance(edge.src, AccessNode):
                         continue

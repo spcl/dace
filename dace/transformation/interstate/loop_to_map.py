@@ -1209,6 +1209,15 @@ def reads_through(edge: gr.MultiConnectorEdge[memlet.Memlet]) -> bool:
     return not edge.data.is_empty() and not isinstance(edge.dst, nodes.ExitNode)
 
 
+def passes_through(state: SDFGState, e: gr.MultiConnectorEdge[memlet.Memlet], name: str) -> bool:
+    """Whether ``e`` hands the container ``name`` itself through a scope entry: a copy into ``name`` stores, whichever
+    of its two ends its memlet names."""
+    if not isinstance(e.src, nodes.EntryNode) or e.data.data != name:
+        return False
+    source = state.memlet_path(e)[0].src
+    return not isinstance(source, nodes.AccessNode) or source.data == name
+
+
 def read_before_written(
     loop: LoopRegion,
     candidates: OrderedSet[str],
@@ -1289,10 +1298,11 @@ def read_before_written(
         the key of a condition that is true."""
         elements, bounds = [], []
         for e in state.in_edges(dn):
-            if e.data.is_empty() or (isinstance(e.src, nodes.EntryNode) and e.data.data == dn.data):
+            if e.data.is_empty() or passes_through(state, e, dn.data):
                 continue
             subset = e.data.get_dst_subset(e, state)
-            copied = isinstance(e.src, nodes.AccessNode) and not isinstance(e.src.desc(state.sdfg), dt.View)
+            view = isinstance(e.src, nodes.AccessNode) and isinstance(e.src.desc(state.sdfg), dt.View)
+            copied = isinstance(e.src, (nodes.AccessNode, nodes.EntryNode)) and not view
             if copied and not e.data.dynamic:
                 elements.append(subset)
                 continue

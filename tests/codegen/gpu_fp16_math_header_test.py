@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """dace/math.h's CPU-emulated fp16 ``exp`` fallback used to duplicate the native
 ``dace::math::exp(half)`` that dace/cuda/halfvec.cuh already defines under CUDA
 (``dace::float16`` IS ``half`` there, not a distinct type). Both were unconditionally
@@ -43,15 +44,9 @@ def test_the_dace_header_compiles_for_float16_device_code(tmp_path):
     assert result.returncode == 0, f"dace/dace.h failed to compile for CUDA float16:\n{result.stderr}"
 
 
-# ``dace::float16`` IS the native CUDA ``half``, which non-explicitly converts to float, every
-# integer width, and char -- a dozen built-in targets. A BARE ``sqrt(half_value)`` -- what the
-# numpy frontend's ``simple_call`` used to emit for ``np.sqrt``: ``__out = sqrt(__inp)``, no module
-# qualifier -- resolves through ordinary unqualified lookup to ``std::sqrt``'s float/double/long
-# double overloads, each reachable through a DIFFERENT one of those conversion operators; two
-# candidates tie for best and nvcc refuses the call as ambiguous. ``dace::math::sqrt`` already
-# carries a non-template ``dace::float16`` overload (dace/math.h, ``DACE_MATH_UNARY_LP``) that is
-# an exact-type match and so unambiguously wins, but nothing reaches it unless the call is
-# qualified -- which is what ``cppunparse.py``'s ``renamed_calls`` now does for ``sqrt``.
+# ``dace::float16`` IS the native CUDA ``half``, which converts to float, every integer width, and char, so a BARE
+# ``sqrt(half_value)`` reaches the float, double and long double ``std::sqrt`` equally well and nvcc refuses the call.
+# dace/math.h gives the global namespace an exact match (``DACE_HALF_UNARY(sqrt)``), which wins.
 NAKED_SQRT_KERNEL_SRC = """
 #include <dace/dace.h>
 
@@ -62,18 +57,10 @@ __global__ void k(dace::float16* o, const dace::float16* a) {
 
 
 @pytest.mark.gpu
-@pytest.mark.host_gcc11
-def test_a_naked_sqrt_of_float16_is_ambiguous_on_the_device(tmp_path):
-    """Documents *why* codegen must never emit a bare ``sqrt(dace::float16)`` on CUDA: unlike the
-    ``dace::math::exp`` case above (a header-only fix), a naked call is inherently ambiguous
-    because ``half`` converts implicitly to a dozen built-in types -- there is no way to make this
-    particular spelling compile without either qualifying the call or making ``dace::float16``
-    stop converting implicitly. This is the negative control for
-    ``test_generated_float16_sqrt_is_qualified_and_compiles`` below: if this ever starts compiling,
-    the class of bug changed and the codegen-side fix may no longer be required."""
+def test_a_naked_sqrt_of_float16_compiles_on_the_device(tmp_path):
+    """A bare ``sqrt(dace::float16)``, as a hand-written tasklet may spell it, finds the overload of dace/math.h."""
     result = device_compile(NAKED_SQRT_KERNEL_SRC, tmp_path).result
-    assert AMBIGUOUS_CALL[get_gpu_backend()] in result.stderr
-    assert result.returncode != 0
+    assert result.returncode == 0, f"a bare sqrt(dace::float16) failed to compile:\n{result.stderr}"
 
 
 @pytest.mark.gpu
@@ -81,7 +68,7 @@ def test_generated_float16_sqrt_is_qualified_and_compiles(tmp_path):
     """End-to-end regression for the reported bug: ``np.sqrt`` on a ``dace.float16`` array, lowered
     for GPU (``apply_gpu_transformations``), used to generate a bare ``sqrt(...)`` tasklet call and
     fail to compile with nvcc's "more than one instance of overloaded function \\"sqrt\\" matches
-    the argument list" (matching ``test_a_naked_sqrt_of_float16_is_ambiguous_on_the_device`` above).
+    the argument list", before dace/math.h had an overload for it.
     Asserts BOTH the generated source text (the call must be qualified, not bare -- a structural
     check, not just "it compiled") and that the generated CUDA translation unit actually builds."""
     N = dace.symbol("N")
@@ -120,7 +107,7 @@ if __name__ == "__main__":
 
     for test in (
         test_the_dace_header_compiles_for_float16_device_code,
-        test_a_naked_sqrt_of_float16_is_ambiguous_on_the_device,
+        test_a_naked_sqrt_of_float16_compiles_on_the_device,
         test_generated_float16_sqrt_is_qualified_and_compiles,
     ):
         with tempfile.TemporaryDirectory() as d:

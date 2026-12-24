@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 import numpy as np
@@ -19,6 +20,7 @@ from dace.libraries.standard.helper import (
     GPU_RESIDENT_STORAGES,
     add_info_status,
     call_scratch_lifetime,
+    free_parameters,
     host_accessible_info_storage,
     scratch_storage,
 )
@@ -183,12 +185,13 @@ def _make_sdfg_getrs(node, parent_state, parent_sdfg, implementation):
         if operand_storage in GPU_RESIDENT_STORAGES
         else dace.dtypes.ScheduleType.Default
     )
+    (i,) = free_parameters(["__i"], sdfg.arrays.values())
     _, _, mx = state.add_mapped_tasklet(
         "_eye_",
-        dict(__i=f"0:{n}"),
+        {i: f"0:{n}"},
         {},
         "_out = 1",
-        dict(_out=Memlet.simple(bin_name, "__i, __i")),
+        dict(_out=Memlet.simple(bin_name, f"{i}, {i}")),
         schedule=eye_schedule,
         external_edges=True,
     )

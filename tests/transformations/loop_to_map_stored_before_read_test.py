@@ -409,9 +409,7 @@ def lifted_alone(sdfg: dace.SDFG) -> None:
 
 
 def lifted_with_expanded_buffers(sdfg: dace.SDFG) -> None:
-    parallelize = ParallelizeLoops()
-    parallelize.expand_buffers = True
-    parallelize.apply_pass(sdfg, {})
+    ParallelizeLoops().apply_pass(sdfg, {})
 
 
 def lifted_alone_then_expanded(sdfg: dace.SDFG) -> None:

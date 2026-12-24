@@ -229,6 +229,13 @@ def tile_offset(widths: Sequence[int], lanes: Sequence[str] | None = None) -> st
     return " + ".join(reversed(terms))
 
 
+def masked_value(mask: str, value: str, ctype: str, fallback: str = "0") -> str:
+    """The C++ choice of ``value`` where ``mask`` holds and of ``fallback`` elsewhere, both converted to ``ctype``, the
+    type of the output they are assigned to. Arithmetic promotes (a sum of ``dace::float16`` is a ``float``), and ``?:``
+    refuses two class types, or a class and an arithmetic type, that convert to each other."""
+    return f"{mask} ? {ctype}({value}) : {ctype}({fallback})"
+
+
 def lane_invariant_assign(
     out_conn: str,
     rhs_expr: str,
@@ -254,11 +261,11 @@ def lane_invariant_assign(
     if mask_elements is None:
         return f"{out_conn} = {rhs_expr};"
     if mask_elements == 1:
-        return f"{out_conn} = _mask ? ({rhs_expr}) : {out_dtype}(0);"
+        return f"{out_conn} = {masked_value('_mask', rhs_expr, out_dtype)};"
     # Every lane is read by the one thread that writes the lane-invariant output
     one_thread = dataclasses.replace(lowering, distribution=None)
     any_lane = nested_loops(widths, f"__any_lane = __any_lane || _mask[{tile_offset(widths)}];", lowering=one_thread)
-    return f"bool __any_lane = false;\n{any_lane}\n{out_conn} = __any_lane ? ({rhs_expr}) : {out_dtype}(0);"
+    return f"bool __any_lane = false;\n{any_lane}\n{out_conn} = {masked_value('__any_lane', rhs_expr, out_dtype)};"
 
 
 def offset_via_strides(

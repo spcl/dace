@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Structural and numerical tests for loop distribution on TSVC kernels.
 
 Structure is asserted alongside values because a numeric comparison alone also passes on an
@@ -28,7 +29,7 @@ def canonicalized(name):
     """``(kernel, sdfg)`` for one TSVC kernel put through the production canonicalize recipe."""
     kernel = tsvc.collect(name=name)[0]
     sdfg = tsvc.to_sdfg(kernel, "dist_" + name, simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     return kernel, sdfg
 
 
@@ -227,15 +228,6 @@ def test_s2251_carried_scalar_stays_with_its_reader_and_then_rotates():
     kernel, sdfg = canonicalized("s2251_d_single")
     assert residual_loops(sdfg) == [], "s2251 must lose its carried scalar and fully parallelize"
     assert num_maps(sdfg) >= 2
-    assert_matches_reference(kernel, sdfg)
-
-
-def test_s2251_peel_limit_zero_keeps_the_carried_loop():
-    kernel = tsvc.collect(name="s2251_d_single")[0]
-    sdfg = tsvc.to_sdfg(kernel, "dist_s2251_peel0", simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=0)
-    loops = residual_loops(sdfg)
-    assert len(loops) == 1 and written_arrays(loops[0]) == ["a"]
     assert_matches_reference(kernel, sdfg)
 
 

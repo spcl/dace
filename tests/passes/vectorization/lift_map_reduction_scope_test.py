@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``LiftMapReductionToReduce`` must not size its staging buffer by an enclosing map's param.
 
 The lift stages per-iteration products in a transient sized ``(trip,)``, added to the state's SDFG.
@@ -80,7 +81,7 @@ def test_trmm_has_no_map_param_in_its_signature():
     for config in ("canon+vec",):
         base, checker = mp.CORPORA["poly"][1]("trmm")
         sd = copy.deepcopy(base)
-        mp.apply_config(sd, config, mp.cpu_params(4))
+        mp.apply_config(sd, config)
         assert "i" not in {str(s) for s in sd.free_symbols}, "a map param must not escape into the signature"
         fin = finalize_for_target(copy.deepcopy(sd), "cpu")
         fin.name = "trmm_" + config.replace("+", "_")
