@@ -23,6 +23,15 @@ FAMILY_MACROS: tuple[tuple[str, str], ...] = (
 #: Used when the compiler cannot be probed; the shipped defaults are the GNU ones.
 FALLBACK_FAMILY: str = "gnu"
 
+#: Flags that a compiler needs to generate correct code, by family. They precede all other flags, so that
+#: ``compiler.cpu.args`` can revert them.
+#:
+#: GCC (seen with 13.3) breaks parallel loops that write to two locations at a small constant distance, such as
+#: ``x[i] = a; x[i + 3] = b``. Predictive commoning, a part of ``-O3``, removes one of the two writes if a later
+#: iteration overwrites it. For this, each thread reads elements that belong to other threads, and writes the old values
+#: back at the end of its iterations.
+REQUIRED_ARGS: dict[str, str] = {"gnu": "-fno-predictive-commoning"}
+
 
 def host_compiler() -> str:
     """The C++ compiler DaCe pins CMake to."""
@@ -59,11 +68,12 @@ def cpu_args() -> str:
 
     Substitutes the default as a prefix rather than the whole string: DaCe appends to these args
     itself, so an appended flag must not drag the GCC defaults back in. A value that does not start
-    with the shipped default was hand-written and is returned untouched.
+    with the shipped default was hand-written and is returned as it is, after the flags in :data:`REQUIRED_ARGS`.
     """
     configured = Config.get("compiler", "cpu", "args")
     shipped = Config.get_default("compiler", "cpu", "args")
-    family = Config.get_metadata("compiler", "cpu", "args").get("default_" + detect(host_compiler()))
-    if family is None or not configured.startswith(shipped):
-        return configured
-    return family + configured[len(shipped) :]
+    family = detect(host_compiler())
+    family_default = Config.get_metadata("compiler", "cpu", "args").get("default_" + family)
+    if family_default is not None and configured.startswith(shipped):
+        configured = family_default + configured[len(shipped) :]
+    return " ".join(args for args in (REQUIRED_ARGS.get(family), configured) if args)
