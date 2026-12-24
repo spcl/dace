@@ -90,7 +90,7 @@ def test_a_contradiction_is_reported_in_the_names_given() -> None:
         Relation(RelationKind.LE, length, sympy.Integer(3)),
         Relation(RelationKind.LT, sympy.Integer(5), length),
     )
-    with pytest.raises(symbolic.InconsistentAssumptionsError, match="length"):
+    with pytest.raises(symbolic.InconsistentPremisesError, match="length"):
         Facts(contradiction, frozenset({"length"}))
 
 
