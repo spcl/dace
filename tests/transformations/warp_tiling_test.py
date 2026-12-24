@@ -193,6 +193,55 @@ def test_warp_reduction_leaving_the_kernel_counts_the_global_once():
     np.testing.assert_allclose(y.get(), initial + A @ x, rtol=1e-12)
 
 
+def warp_two_sums_through_one_connector() -> tuple[dace.SDFG, dace.nodes.MapEntry]:
+    """``y[i] += A[i, :] @ x + B[i, :] @ x`` with both tasklets folding through one exit connector of the inner map."""
+    sdfg = dace.SDFG("warp_two_sums_through_one_connector")
+    for name, shape in (("A", ["M", "N"]), ("B", ["M", "N"]), ("x", ["N"]), ("y", ["M"])):
+        sdfg.add_array(name, shape, dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    rows, rows_exit = state.add_map("rows", dict(i="0:M"), schedule=dace.ScheduleType.GPU_Device)
+    cols, cols_exit = state.add_map("cols", dict(j="0:N"))
+    x, y = state.add_access("x"), state.add_access("y")
+    rows_exit.add_in_connector("IN_y")
+    rows_exit.add_out_connector("OUT_y")
+    cols_exit.add_in_connector("IN_y")
+    cols_exit.add_out_connector("OUT_y")
+    total = "lambda a, b: a + b"
+    for name in "AB":
+        mult = state.add_tasklet(f"mult_{name}", {"a", "v"}, {"out"}, "out = a * v")
+        state.add_memlet_path(state.add_read(name), rows, cols, mult, dst_conn="a", memlet=dace.Memlet(f"{name}[i, j]"))
+        state.add_memlet_path(x, rows, cols, mult, dst_conn="v", memlet=dace.Memlet("x[j]"))
+        state.add_edge(mult, "out", cols_exit, "IN_y", dace.Memlet("y[i]", wcr=total))
+    state.add_edge(cols_exit, "OUT_y", rows_exit, "IN_y", dace.Memlet("y[i]", wcr=total))
+    state.add_edge(rows_exit, "OUT_y", y, None, dace.Memlet("y[0:M]", wcr=total))
+    sdfg.validate()
+    return sdfg, rows
+
+
+def test_warp_reduction_moves_every_edge_of_a_shared_connector_to_the_partial():
+    """Every tasklet behind the connector folds into the lane partial, not only the first."""
+    # Reproducer: a fused multi-direction stencil raised InvalidSDFGEdgeError in the lane version
+    sdfg, rows = warp_two_sums_through_one_connector()
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+    sdfg.validate()
+
+
+@pytest.mark.gpu
+def test_warp_reduction_through_a_shared_connector_adds_every_sum():
+    """One lane partial holds both sums and the global is counted once."""
+    import cupy as cp
+
+    sdfg, rows = warp_two_sums_through_one_connector()
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+
+    m, n = 37, 300
+    rng = np.random.default_rng(0)
+    A, B, x, initial = rng.random((m, n)), rng.random((m, n)), rng.random(n), rng.random(m)
+    y = cp.asarray(initial)
+    sdfg(A=cp.asarray(A), B=cp.asarray(B), x=cp.asarray(x), y=y, M=m, N=n)
+    np.testing.assert_allclose(y.get(), initial + A @ x + B @ x, rtol=1e-12)
+
+
 def test_warp_tiling_skips_an_ordering_edge_into_a_tasklet():
     """An inner map exit ordered before a tasklet by an empty edge (bout_arakawa's GPU kernel) is lane-strided."""
     sdfg = dace.SDFG("warp_ordering_edge_into_tasklet")
@@ -220,4 +269,6 @@ if __name__ == "__main__":
     test_warp_reduction_counts_the_initial_value_once()
     test_warp_reduction_into_a_length_one_array_writes_a_value()
     test_warp_reduction_leaving_the_kernel_counts_the_global_once()
+    test_warp_reduction_moves_every_edge_of_a_shared_connector_to_the_partial()
+    test_warp_reduction_through_a_shared_connector_adds_every_sum()
     test_warp_tiling_skips_an_ordering_edge_into_a_tasklet()
