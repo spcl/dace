@@ -6,11 +6,13 @@ import dataclasses
 from unittest import mock
 
 import numpy as np
+import pytest
 
 import dace
 from dace import symbolic
 from dace.libraries.standard.nodes.scan import Scan, ScanOp
 from dace.sdfg.state import LoopRegion
+from dace.transformation.interstate.loop_to_map import LoopLift
 from dace.transformation.passes.canonicalize.idiom_recognition import lift_scans
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     ScanRow,
@@ -301,7 +303,83 @@ def test_lift_scans_gpu_skips_scan_inside_2d_parallel_loops():
     assert len([node for node, _ in sdfg_1d.all_nodes_recursive() if isinstance(node, Scan)]) == 1
 
 
+@dace.program
+def three_scans_in_2d_parallel_loops(inp: dace.float64[M, K, N], out: dace.float64[3, M, K, N + 1]):
+    for i in range(M):
+        for j in range(K):
+            for k in range(N):
+                out[0, i, j, k + 1] = max(out[0, i, j, k], inp[i, j, k])
+            for k in range(N):
+                out[1, i, j, k + 1] = min(out[1, i, j, k], inp[i, j, k])
+            for k in range(N):
+                out[2, i, j, k + 1] = out[2, i, j, k] + inp[i, j, k]
+
+
+def test_loops_around_several_scans_are_probed_once():
+    """The outer loops were probed again for every loop inside them, 87 % of bout_elm_pb's transform for the GPU."""
+    sdfg = three_scans_in_2d_parallel_loops.to_sdfg(simplify=True)
+    outer = [loop for loop in loops_of(sdfg) if loop.loop_variable in ("i", "j")]
+    probed = []
+    probe = LoopLift.probe
+
+    def recorded(self, *args):
+        probed.append(self.loop)
+        return probe(self, *args)
+
+    with mock.patch.object(LoopLift, "probe", recorded):
+        lifts = LiftScans(target="gpu").lift_general_scans(sdfg)
+    assert lifts == 0 and not [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Scan)]
+    assert len(outer) == 2 and [sum(loop is seen for seen in probed) for loop in outer] == [1, 1]
+
+
+def ascending_scan(size):
+    @dace.program
+    def ascending(b: dace.float64[size], c: dace.float64[size], out: dace.float64[size]):
+        for i in range(size - 1):
+            out[i + 1] = out[i] + b[i]
+
+    return ascending
+
+
+def carried_scalar_scan(size):
+    @dace.program
+    def carried_scalar(b: dace.float64[size], c: dace.float64[size], out: dace.float64[size]):
+        s = 0.0
+        for i in range(size):
+            out[i] = s
+            s = s + b[i]
+
+    return carried_scalar
+
+
+def descending_scan(size):
+    @dace.program
+    def descending(b: dace.float64[size], c: dace.float64[size], out: dace.float64[size]):
+        for i in range(size - 2, -1, -1):
+            out[i] = c[i] * out[i + 1] + b[i]
+
+    return descending
+
+
+@pytest.mark.parametrize("name", ["_i", "_k", "__k", "L"])
+@pytest.mark.parametrize("program", [ascending_scan, carried_scalar_scan, descending_scan])
+def test_a_scan_length_named_like_a_parameter_of_the_lift_keeps_its_value(program, name: str):
+    """The maps around a scan run over ``_i`` or ``_k``: a length of that name was hidden by the parameter."""
+    sdfg = program(dace.symbol(name)).to_sdfg(simplify=True)
+    sdfg.name = f"{sdfg.name}_{name}"
+    assert LiftScans().apply_pass(sdfg, {})
+    assert [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Scan)]
+    sdfg.validate()
+    rng = np.random.default_rng(0)
+    b, c, out = rng.random(9), rng.random(9), rng.random(9)
+    expected = out.copy()
+    program(9).f(b, c, expected)
+    sdfg(b=b, c=c, out=out, **{name: 9})
+    assert np.allclose(out, expected, rtol=1e-14)
+
+
 if __name__ == "__main__":
+    test_loops_around_several_scans_are_probed_once()
     test_classify_scan_affine_array()
     test_classify_scan_affine_scalar()
     test_classify_scan_doubled_carry_is_affine()

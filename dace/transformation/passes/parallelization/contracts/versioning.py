@@ -31,6 +31,7 @@ from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -871,7 +872,7 @@ class SegmentLoop:
 
     def accesses_confined(self, members, counters, worklists, base_symbols, ranges) -> bool:
         """Whether every access to a container the loop writes is confined to the iteration's segment."""
-        written = {node.data for state in self.states() for node in state.data_nodes() if state.in_degree(node) > 0}
+        written = {node.data for state in self.states() for node in state.data_nodes() if is_written(state, node)}
         for state in self.states():
             for edge in state.edges():
                 if edge.data.is_empty():
@@ -2387,7 +2388,7 @@ def row_table(slot: LoopRegion, name: str, extents: list[symbolic.SymbolicType])
         (state, node)
         for state in sdfg.states()
         for node in state.data_nodes()
-        if node.data == name and state.in_degree(node) > 0
+        if node.data == name and is_written(state, node)
     ]
     if len(writers) != 1 or writers[0][0].parent_graph is not slot:
         return None
@@ -3033,7 +3034,7 @@ def constraint_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
     # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
     from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
 
-    return parallelize_loop(constraint_owner(par_loop.sdfg), par_loop, proven=True)
+    return parallelize_loop(constraint_owner(par_loop.sdfg), par_loop, proven=True, propagate=False)
 
 
 def constraint_finalize(conditional: ConditionalBlock, condition: str, context: ContractContext) -> None:
@@ -3373,3 +3374,11 @@ class VersionUnderConstraintPremises(PremisePass):
     """Version loops that are parallel only under an algebraic constraint (carried distance, stride, pointer)."""
 
     contract = CONSTRAINT_ROW
+
+    def version(self, sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], bool] | None = None) -> int:
+        versioned = super().version(sdfg, session, among)
+        if versioned:
+            # Once for all lifts: a propagation walks the whole program
+            propagate_memlets_sdfg(constraint_owner(sdfg))
+            session.forget(sdfg)
+        return versioned

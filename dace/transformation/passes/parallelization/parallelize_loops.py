@@ -299,9 +299,6 @@ class ParallelizeLoops(ppl.Pass):
 
     CATEGORY: str = "Optimization Preparation"
 
-    permissive = properties.Property(
-        dtype=bool, default=False, desc="Probe loops in permissive mode, skipping the conservative refusals."
-    )
     propagate = properties.Property(
         dtype=bool,
         default=True,
@@ -309,8 +306,7 @@ class ParallelizeLoops(ppl.Pass):
         "Set False only if the caller propagates itself.",
     )
 
-    def __init__(self, permissive: bool = False, propagate: bool = True):
-        self.permissive = permissive
+    def __init__(self, propagate: bool = True):
         self.propagate = propagate
 
     def modifies(self) -> ppl.Modifies:
@@ -462,7 +458,6 @@ class ParallelizeLoops(ppl.Pass):
                 loop,
                 before_apply=lambda: sites.append(LiftSite.capture(loop)),
                 unpropagated=unpropagated,
-                permissive=self.permissive,
                 expand_buffers=True,
                 reduce_updates=reduce_updates,
             ):
@@ -567,7 +562,6 @@ def lift(
     proven: bool = False,
     before_apply: Callable[[], None] | None = None,
     unpropagated: list[SDFGState] | None = None,
-    permissive: bool = False,
     expand_buffers: bool = False,
     reduce_updates: bool = False,
 ) -> bool:
@@ -578,7 +572,6 @@ def lift(
     :param before_apply: called once the probe accepted, just before the graph changes.
     :param unpropagated: where to leave the states of the lifted map for the caller to propagate; ``None``
                          propagates them here.
-    :param permissive: probe in permissive mode, skipping the conservative refusals.
     :param expand_buffers: lift a refused loop that an iteration-private expansion of its scratch buffers rescues.
     :param reduce_updates: lift a refused loop that turning its in-place updates into WCR rescues.
     :returns: whether ``loop`` was lifted.
@@ -589,9 +582,9 @@ def lift(
     vouched: list[str] = []
     expanded: list[str] | None = None
     reduced = False
-    if not proven and not probe(xform, loop, facts, vouched, permissive):
-        expanded = rescuing_buffers(xform, loop, facts, permissive) if expand_buffers else None
-        reduced = reduce_updates and expanded is None and reduce_accumulations(xform, loop, facts, vouched, permissive)
+    if not proven and not probe(xform, loop, facts, vouched):
+        expanded = rescuing_buffers(xform, loop, facts) if expand_buffers else None
+        reduced = reduce_updates and expanded is None and reduce_accumulations(xform, loop, facts, vouched)
         if expanded is None and not reduced:
             return False
     if expanded:
@@ -648,9 +641,7 @@ def lift(
     return True
 
 
-def rescuing_buffers(
-    xform: LoopLift, loop: LoopRegion, facts: list[array_facts.Fact], permissive: bool = False
-) -> list[str] | None:
+def rescuing_buffers(xform: LoopLift, loop: LoopRegion, facts: list[array_facts.Fact]) -> list[str] | None:
     """After :func:`probe` refused ``loop``: the buffers whose expansion makes the probe accept it, each one a
     refusal named and :func:`~dace.transformation.passes.buffer_expansion.rescues` admits; ``None`` if there are none.
     Changes nothing."""
@@ -667,7 +658,7 @@ def rescuing_buffers(
                 return None
             buffers.append(name)
             xform.assume_private = assumed | frozenset(buffers)
-            if probe(xform, loop, facts, permissive=permissive):
+            if probe(xform, loop, facts):
                 return buffers
     finally:
         xform.assume_private = assumed
@@ -680,9 +671,7 @@ def refused_on_updates(loop: LoopRegion, refusal: LoopRefusal | None) -> bool:
     return any(updates_of(state, refusal.container) for state in loop.states())
 
 
-def reduce_accumulations(
-    xform: LoopLift, loop: LoopRegion, facts: list[array_facts.Fact], vouched: list[str], permissive: bool = False
-) -> bool:
+def reduce_accumulations(xform: LoopLift, loop: LoopRegion, facts: list[array_facts.Fact], vouched: list[str]) -> bool:
     """Whether ``loop``, refused only on read-modify-write updates, lifts once those updates are WCR writes: the one
     place an update becomes a reduction, and only when that makes its loop a map. Converts the updates and probes
     again; a loop that still does not lift gets its updates back, unchanged.
@@ -703,7 +692,7 @@ def reduce_accumulations(
         xform.lift_context = None
     if xform.symbol_resolver is not None:
         xform.symbol_resolver.forget_within(loop.sdfg)
-    if probe(xform, loop, facts, vouched, permissive):
+    if probe(xform, loop, facts, vouched):
         return True
     revert_updates(loop, before)
     return False
@@ -739,16 +728,6 @@ def reduce_at_boundary(state: SDFGState, entry: nodes.MapEntry) -> int:
         if write_once and boundary.seedable_accumulator(sdfg, name, plain):
             boundary.seed_accumulator(sdfg, name, wcr, states)
     return moved
-
-
-def updated_containers(loop: LoopRegion) -> set[str]:
-    """Containers a tasklet in ``loop`` both reads and writes: the candidates for an in-place update."""
-    names: set[str] = set()
-    for state in loop.states():
-        for tasklet in [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]:
-            reads = {e.data.data for e in state.in_edges(tasklet) if not e.data.is_empty()}
-            names |= reads & {e.data.data for e in state.out_edges(tasklet) if not e.data.is_empty()}
-    return names
 
 
 def updates_of(state: SDFGState, name: str) -> list[tuple[SDFGState, nodes.Tasklet, AugAssignToWCR | None]]:
@@ -913,13 +892,12 @@ def probe(
     loop: LoopRegion,
     facts: list[array_facts.Fact],
     vouched: list[str] | None = None,
-    permissive: bool = False,
 ) -> bool:
     """``LoopToMap``'s probe of the matched ``loop``, retried with each container it refuses on for non-unique
     stores that the array facts prove conflict-free (:func:`array_facts.conflict_free_under_facts`) vouched
     for. The facts used are appended to ``facts``, the containers they vouched for to ``vouched``."""
     sd = loop.sdfg
-    if xform.probe(permissive):
+    if xform.probe():
         if xform.solver_facts is not None:
             facts.extend(xform.solver_facts.used)
         return True
@@ -942,7 +920,7 @@ def probe(
             # The proof also shows every read clear of the stores of other iterations (``read_bounds``)
             xform.contract_arrays = xform.contract_arrays | {name}
             xform.contract_reads = xform.contract_reads | {name}
-            if xform.probe(permissive):
+            if xform.probe():
                 # The contract's disjointness is a Z3 proof
                 xform.used_solver = True
                 facts.extend(used)

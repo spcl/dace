@@ -43,10 +43,11 @@ from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlet
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState, is_written
 from dace.subsets import as_range
 from dace.symbolic import as_expr
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.violation_count import count_violations
 from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
@@ -57,10 +58,7 @@ if TYPE_CHECKING:
 
 def zero_stride_symbol(condition: str) -> str | None:
     """Symbol name when ``condition`` is ``sym != 0``, else ``None``."""
-    try:
-        expr = symbolic.pystr_to_symbolic(condition)
-    except Exception:  # pylint: disable=broad-exception-caught
-        return None
+    expr = parse_or_none.parse_or_none(condition)
     if not isinstance(expr, sympy.Ne):
         return None
     lhs, rhs = expr.args
@@ -130,7 +128,7 @@ class ScopeFacts:
         return self.bindings
 
 
-def symbolic_stride_condition(loop: LoopRegion, sdfg: SDFG, facts: ScopeFacts | None = None) -> str | None:
+def symbolic_stride_condition(loop: LoopRegion, sdfg: SDFG) -> str | None:
     """The parallel-validity condition for a symbolic-stride **injective write**: ``"(c) != 0"``.
 
     Admits an in-place read-modify-write (``a[c*i+d] = a[c*i+d] <op> ...``, TSVC ``s171``)
@@ -140,25 +138,23 @@ def symbolic_stride_condition(loop: LoopRegion, sdfg: SDFG, facts: ScopeFacts | 
 
     :param loop: The candidate loop region.
     :param sdfg: The SDFG owning ``loop``'s arrays.
-    :param facts: Cached whole-SDFG facts of an unmutated ``sdfg``; ``None`` builds fresh ones.
     :returns: The parallel-validity condition string, or ``None``.
     """
-    found = stride_coefficients(loop, sdfg, facts)
+    found = stride_coefficients(loop, sdfg)
     if found is None or len(set(found.values())) != 1:
         return None
     return f"({next(iter(found.values()))}) != 0"
 
 
-def strided_targets(loop: LoopRegion, sdfg: SDFG, facts: ScopeFacts | None = None) -> set[str]:
+def strided_targets(loop: LoopRegion, sdfg: SDFG) -> set[str]:
     """The arrays ``symbolic_stride_condition`` proves injective: the only ones whose conflicts it answers for."""
-    return set(stride_coefficients(loop, sdfg, facts) or ())
+    return set(stride_coefficients(loop, sdfg) or ())
 
 
-def stride_coefficients(loop: LoopRegion, sdfg: SDFG, facts: ScopeFacts | None = None) -> dict[str, str] | None:
+def stride_coefficients(loop: LoopRegion, sdfg: SDFG) -> dict[str, str] | None:
     """Array -> symbolic coefficient of every injective symbolic-stride write of ``loop``, keyed by SPELLING: two
     writes can carry the same coefficient as two symbol instances. ``None`` when a write fails closed."""
-    if facts is None:
-        facts = ScopeFacts(sdfg)
+    facts = ScopeFacts(sdfg)
     loop_var = symbolic.pystr_to_symbolic(loop.loop_variable)
     # (array, subset-string) pairs read from / written to non-transient arrays.
     # Resolve descriptors against each state's OWN SDFG -- ``loop.states()``
@@ -503,7 +499,7 @@ def invariant_branch_storing(loop: LoopRegion, container: str) -> tuple[int, str
         block
         for block in blocks
         if isinstance(block, SDFGState)
-        and any(dn.data == container and block.in_degree(dn) > 0 for dn in block.data_nodes())
+        and any(dn.data == container and is_written(block, dn) for dn in block.data_nodes())
     ]
     if not holders:
         return None
@@ -526,7 +522,11 @@ def invariant_branch_storing(loop: LoopRegion, container: str) -> tuple[int, str
     condition = guard.branches[0][0]
     names = {str(name) for name in condition.get_free_symbols()}
     written = {
-        dn.data for block in blocks if isinstance(block, SDFGState) for dn in block.data_nodes() if block.in_degree(dn)
+        dn.data
+        for block in blocks
+        if isinstance(block, SDFGState)
+        for dn in block.data_nodes()
+        if is_written(block, dn)
     }
     if names & (loop_varying_symbols(loop) | {loop.loop_variable} | written):
         return None

@@ -179,6 +179,29 @@ def test_lifts_abs_transform_s3113() -> None:
     assert np.isclose(out[0], np.max(np.abs(a))), f"got {out[0]}, expected {np.max(np.abs(a))}"
 
 
+def test_a_length_named_like_the_parameter_of_the_transform_map_keeps_its_value() -> None:
+    """The map that fills the buffer of ``abs(a[_j])`` runs over ``_j``: a length ``_j`` was hidden by it."""
+    size = dace.symbol("_j")
+
+    @dace.program
+    def largest_magnitude(a: dace.float64[size], b: dace.float64[2]):
+        largest = abs(a[0])
+        for i in range(size):
+            magnitude = abs(a[i])
+            if magnitude > largest:
+                largest = magnitude
+        b[0] = largest
+
+    sdfg = largest_magnitude.to_sdfg(simplify=True)
+    assert LiftReductions().apply_arg_reductions(sdfg, {}) == 1
+    sdfg.validate()
+    a = np.random.default_rng(3113).standard_normal(20)
+    a[13] = -9.0
+    out = np.zeros(2)
+    sdfg(a=a, b=out, _j=20)
+    assert out[0] == 9.0
+
+
 # Reproducer: Fix the extended canon/vectorize corpus failures: dominators, distribution order, renamed... (a4cd2cc99f)
 def test_lifts_a_seed_bound_through_a_renamed_copy():
     """TSVC s3113 as the corpus spells it: a dead ``maxv = 0`` renames the live seed, ``maxv := maxv_0``."""

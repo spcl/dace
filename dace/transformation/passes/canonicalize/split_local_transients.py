@@ -22,7 +22,14 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState
+from dace.sdfg.state import (
+    AbstractControlFlowRegion,
+    ConditionalBlock,
+    ControlFlowBlock,
+    LoopRegion,
+    SDFGState,
+    is_read,
+)
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
@@ -222,7 +229,7 @@ class SplitLocalTransients(ppl.Pass):
             ):
                 return None
             writes = [s for s in uses if any(surely_written_subsets(s, n) for n in s.data_nodes() if n.data == name)]
-            reads = [s for s in uses if any(s.out_degree(n) > 0 for n in s.data_nodes() if n.data == name)]
+            reads = [s for s in uses if any(is_read(s, n) for n in s.data_nodes() if n.data == name)]
             # Over the reads: each needs a write of this block ahead of it, else it reads the previous block's values
             if not all(any(loop_analysis.precedes(w, r) for w in writes) for r in reads):
                 return None
@@ -300,7 +307,7 @@ class SplitLocalTransients(ppl.Pass):
 KEEP_LIFETIMES = (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.Global)
 
 
-def reads_value(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
+def reads_value(edge: MultiConnectorEdge[Memlet]) -> bool:
     """Whether ``edge`` out of an access node reads its value: an ordering edge does not, nor does one into a nested
     SDFG that writes the container before it reads it."""
     if edge.data.is_empty():
@@ -315,7 +322,7 @@ def reads_value(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
 def written_before_read(state: SDFGState, group: list[nodes.AccessNode]) -> bool:
     """Every read of ``group`` is reachable from and covered by a write of the scope that surely writes it."""
     accumulated = any(not e.data.is_empty() and e.data.wcr is not None for n in group for e in state.in_edges(n))
-    if not accumulated and not any(reads_value(state, e) for n in group for e in state.out_edges(n)):
+    if not accumulated and not any(reads_value(e) for n in group for e in state.out_edges(n)):
         return True
     writes = [n for n in group if surely_written_subsets(state, n)]
     if not writes:
@@ -324,12 +331,12 @@ def written_before_read(state: SDFGState, group: list[nodes.AccessNode]) -> bool
     for w in writes:
         if w not in reached:
             reached.update(state.bfs_nodes(w))
-    if not all(n in reached for n in group if any(reads_value(state, e) for e in state.out_edges(n))):
+    if not all(n in reached for n in group if any(reads_value(e) for e in state.out_edges(n))):
         return False
     # A read of what no write of the scope covers takes its value from another scope
     written = [subset for w in writes for subset in surely_written_subsets(state, w)]
     facts = state.sdfg.facts()
-    reads = [e.data.get_src_subset(e, state) for n in group for e in state.out_edges(n) if reads_value(state, e)]
+    reads = [e.data.get_src_subset(e, state) for n in group for e in state.out_edges(n) if reads_value(e)]
     reads += [
         e.data.get_dst_subset(e, state)
         for n in group

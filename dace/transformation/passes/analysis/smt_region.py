@@ -67,7 +67,7 @@ class RegionEncoder:
     :ivar raw: the free variable under each input.
     """
 
-    def __init__(self, loop: LoopRegion, step: StepSlice, width: int = smt_body.DEFAULT_WIDTH):
+    def __init__(self, loop: LoopRegion, step: StepSlice):
         sdfg = loop.sdfg
         self.values = step.values
         self.arrays = {
@@ -75,7 +75,7 @@ class RegionEncoder:
         }
         self.symbols = {loop.loop_variable: dtypes.int64, **sdfg.symbols}
         self.iterate = loop.loop_variable
-        self.width = width
+        self.width = smt_body.DEFAULT_WIDTH
         self.slices: dict[SDFGState, StateSubgraphView] = {}
         self.inputs: dict[str, Any] = {}
         self.raw: dict[str, Any] = {}

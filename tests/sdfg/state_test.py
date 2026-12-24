@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import warnings
 from copy import deepcopy
+from unittest import mock
 
 import pytest
 
@@ -433,7 +434,38 @@ def test_a_local_transient_scalar_a_tasklet_names_is_no_argument() -> None:
     assert list(state.arglist()) == ["B"]
 
 
+def test_a_state_moves_whole_into_an_empty_one():
+    """The lowering of a map moves the state around it: as many nodes and edges as there are, once per map."""
+    sdfg = dace.SDFG("moves_whole")
+    for name in "AB":
+        sdfg.add_array(name, [4], dace.float64)
+    source = sdfg.add_state("source", is_start_block=True)
+    target = sdfg.add_state_after(source, "target")
+    nests = []
+    for name in ("first", "second"):
+        inner = dace.SDFG(name)
+        for data in "ab":
+            inner.add_array(data, [4], dace.float64)
+        inner.add_loop(None, inner.add_state(), None, "i", "i < 2", "0", "i + 1")
+        nests.append(source.add_nested_sdfg(inner, {"a"}, {"b"}))
+        source.add_edge(source.add_read("A"), None, nests[-1], "a", dace.Memlet("A[0:4]"))
+        source.add_edge(nests[-1], "b", source.add_write("B"), None, dace.Memlet("B[0:4]"))
+    nodes, edges = source.nodes(), source.edges()
+    with mock.patch.object(SDFGState, "add_edge", autospec=True) as added:
+        source.move_contents_to(target)
+    assert not added.called
+    assert source.is_empty() and not source.edges() and source.scope_children() == {}
+    assert target.nodes() == nodes and target.edges() == edges and target.node_id(nodes[-1]) == len(nodes) - 1
+    assert all(nest.sdfg.parent is target and nest.sdfg.parent_sdfg is sdfg for nest in nests)
+    kept = list(sdfg.cfg_list)
+    sdfg.reset_cfg_list()
+    assert kept == sdfg.cfg_list and len(kept) == 5
+    with pytest.raises(ValueError, match="not an empty state"):
+        source.move_contents_to(target)
+
+
 if __name__ == "__main__":
+    test_a_state_moves_whole_into_an_empty_one()
     test_read_and_write_set_selection()
     test_read_and_write_set_filter()
     test_read_write_set()

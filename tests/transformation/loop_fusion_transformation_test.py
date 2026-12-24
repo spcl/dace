@@ -10,6 +10,7 @@ fuses them, the result is bit-exact to the un-fused program, and no input crashe
 """
 
 import os
+import unittest.mock
 
 os.environ.setdefault("MPI4PY_RC_INITIALIZE", "0")
 os.environ.setdefault("OMPI_MCA_pml", "ob1")
@@ -21,6 +22,7 @@ import pytest
 
 import dace
 from dace.sdfg.state import LoopRegion
+from dace.transformation.interstate import loop_fusion
 from dace.transformation.interstate.loop_fusion import LoopFusion
 from tests.cfg_tree import assert_tree_matches_a_reset, spy_on_resets
 
@@ -283,10 +285,9 @@ def doall_2d_map_pair(a: f64[N, N], b: f64[N, N], c: f64[N, N]):
             c[i, j] = a[i, j] + 1.0
 
 
-def test_doall_map_bodied_pair_is_refused_and_fuses_only_on_opt_in():
+def test_doall_map_bodied_pair_is_refused_though_its_fusion_is_legal():
     # Their only shared array (a) is read by both, so the dependence check clears the pair -- but the
-    # second loop is DOALL, and serializing a loop LoopToMap could map is not LoopFusion' call unless
-    # ``defer_doall`` is off.
+    # second loop is DOALL, and serializing a loop LoopToMap could map is not LoopFusion's call.
     before, after, applied, exact = run_fused(doall_2d_map_pair, mk2d(names=("a", "b", "c")), 24)
     assert exact
     assert applied == 0 and after == before
@@ -303,8 +304,8 @@ def test_doall_map_bodied_pair_is_refused_and_fuses_only_on_opt_in():
     xform = LoopFusion()
     xform.first, xform.second = first, second
     assert xform.can_be_applied(graph, 0, sdfg) is False
-    xform.defer_doall = False
-    assert xform.can_be_applied(graph, 0, sdfg) is True
+    with unittest.mock.patch.object(loop_fusion, "loop_parallelizes", autospec=True, return_value=False):
+        assert xform.can_be_applied(graph, 0, sdfg) is True
 
     xform.apply(graph, sdfg)
     assert nloops(sdfg) == before - 1

@@ -1582,6 +1582,21 @@ def sdfg_scope_symbols(sdfg) -> dict[str, dtypes.typeclass]:
     return symbols
 
 
+#: What a state holds of its graph alone: the nodes and edges, their positions, and the scopes read off them.
+GRAPH_CONTENTS = (
+    "_nx",
+    "_nodes",
+    "_edges",
+    "_node_indices",
+    "_node_list",
+    "_scope_dict_toparent_cached",
+    "_scope_dict_tochildren_cached",
+    "_scope_tree_cached",
+    "_scope_leaves_cached",
+    "_entry_nodes_cached",
+)
+
+
 @make_properties
 class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlock, DataflowGraphView):
     """An acyclic dataflow multigraph in an SDFG, corresponding to a
@@ -1874,16 +1889,25 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         unregister_regions(self, node, released)
 
     def move_contents_to(self, target: "SDFGState") -> None:
-        """Moves every node and edge of this state into ``target`` of the same SDFG. A move removes nothing: no
-        ordering is added (as :meth:`remove_node` adds for a removed node)."""
-        edges = [(e.src, e.src_conn, e.dst, e.dst_conn, e.data) for e in self.edges()]
-        moved = list(self.nodes())
-        for node in moved:
-            self.release_node(node)
-        for node in moved:
-            target.add_node(node)
-        for edge in edges:
-            target.add_edge(*edge)
+        """Moves every node and edge of this state into ``target``, an empty state of the same SDFG. The two exchange
+        their graphs whole, so nothing is removed and no ordering is added (as :meth:`remove_node` adds for a removed
+        node)."""
+        if target.sdfg is not self.sdfg or not target.is_empty():
+            raise ValueError(f"Cannot move {self.label} into {target.label}: not an empty state of the same SDFG")
+        nested = [
+            (node, subtree_regions(node))
+            for node in self.nodes()
+            if isinstance(node, nd.NestedSDFG) and node.sdfg is not None
+        ]
+        for node, regions in nested:
+            unregister_regions(self, node, regions)
+        for name in GRAPH_CONTENTS:
+            mine, theirs = getattr(self, name), getattr(target, name)
+            setattr(self, name, theirs)
+            setattr(target, name, mine)
+        for node, regions in nested:
+            node.sdfg.parent = target
+            register_regions(target, node, regions)
 
     def add_edge(self, u, u_connector, v, v_connector, memlet):
         if not isinstance(u, nd.Node):

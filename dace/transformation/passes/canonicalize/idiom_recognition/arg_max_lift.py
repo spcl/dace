@@ -49,6 +49,7 @@ from dace.transformation.passes.canonicalize import guard_values
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.induction_variable_substitution import staged_iedge_rhs
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
+from dace.utils import find_new_name
 
 #: ``(start, end, conditional block, guard, true branch)`` of an ascending, break-free guarded loop.
 LoopSkeleton = tuple[
@@ -769,7 +770,6 @@ class ArgReductionLift:
         self,
         rhs: str,
         loop: LoopRegion,
-        sdfg: SDFG,
         array: str,
         base: Any,
         coeff: Any,
@@ -831,7 +831,7 @@ class ArgReductionLift:
         writes = state_scalar_writes(state, sdfg)
         if writes is None or carrier not in writes:
             return False, None, 0
-        if not self.scalar_value_matches(writes[carrier], loop, sdfg, array, base, coeff, transform, prep):
+        if not self.scalar_value_matches(writes[carrier], loop, array, base, coeff, transform, prep):
             return False, None, 0
         others = [name for name in writes if name != carrier]
         if len(others) > 1:
@@ -1886,15 +1886,18 @@ class ArgReductionLift:
 
         buf, _ = sdfg.add_array(f"_argf_buf_{m.loop.label}", [n_elems], arr_dtype, transient=True, find_new_name=True)
 
-        # Materialize ``buf[_j] = f(input_array[slice_lo + _j])``.
+        # Materialize ``buf[_j] = f(input_array[slice_lo + _j])``; a length or an index named ``_j`` is a value from
+        # outside of the map.
         mat_state = m.parent.add_state(m.loop.label + "_argf")
-        gather = self._gather_range(m, slice_lo, slice_lo)[0] + symbolic.symbol("_j")
+        first = self._gather_range(m, slice_lo, slice_lo)[0]
+        element = find_new_name("_j", symbolic.free_symbol_names([first, n_elems]))
+        gather = first + symbolic.symbol(element)
         mat_state.add_mapped_tasklet(
             name="transform_gather",
-            map_ranges={"_j": (0, n_elems - 1, 1)},
+            map_ranges={element: (0, n_elems - 1, 1)},
             inputs={"__in": mm.Memlet(data=m.input_array, subset=subsets.Range([(gather, gather, 1)]))},
             code=f"__out = {m.transform}(__in)",
-            outputs={"__out": mm.Memlet(data=buf, subset="_j")},
+            outputs={"__out": mm.Memlet(data=buf, subset=element)},
             external_edges=True,
         )
 

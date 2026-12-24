@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loop Invariant Code Motion (LICM).
 
 Hoists invariant computations out of ``LoopRegion`` bodies to a preheader state,
@@ -373,10 +374,7 @@ def _move_region_before(parent: ControlFlowRegion, loop: Any, child: Any) -> int
 
 
 def _region_free_symbols(region: Any) -> set[str]:
-    try:
-        return {str(s) for s in region.free_symbols}
-    except Exception:
-        return set()
+    return {str(s) for s in region.free_symbols}
 
 
 def _region_rw_sets(region: Any) -> tuple[set[str], set[str]]:

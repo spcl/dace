@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shrink map-body-local transients to the box the body touches."""
 
 import re
@@ -13,6 +14,7 @@ from dace.optionals import required
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
 from dace.sdfg.scope import is_devicelevel_gpu
+from dace.sdfg.state import is_read, is_written
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent
@@ -279,7 +281,7 @@ def map_bound_nest(uses: Uses, name: str) -> NestBinding | None:
         return None
     ((state, _, nodes_here),) = uses[name]
     sdict = state.scope_dict()
-    if any(sdict[n] is not None or (state.in_degree(n) > 0 and state.out_degree(n) > 0) for n in nodes_here):
+    if any(sdict[n] is not None or (is_written(state, n) and is_read(state, n)) for n in nodes_here):
         return None
     leaves = path_leaves(state, name)
     # Straight from the map into the body: a nested map would split the iterations further

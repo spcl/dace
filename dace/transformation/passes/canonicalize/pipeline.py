@@ -10,7 +10,7 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, nodes, properties, symbolic
 from dace.libraries.fft.hermitian import MarkHermitianInputs
-from dace.sdfg.state import ControlFlowRegion
+from dace.sdfg.state import ControlFlowRegion, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_collapse import MapCollapse
@@ -265,11 +265,17 @@ class ExpandLoweredMaps(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         expanded = 0
+        # Nothing but the expanded maps changes, so all expansions read one record of the facts
+        symbols = SymbolResolver()
         for sd in sdfg.all_sdfgs_recursive():
             for state in sd.states():
                 for entry in [n for n in state.nodes() if isinstance(n, nodes.MapEntry) and len(n.map.params) > 1]:
                     if not proven_beyond_loops(state, entry):
-                        MapExpansion.apply_to(sd, map_entry=entry, verify=False)
+                        expansion = MapExpansion()
+                        expansion.symbols = symbols
+                        match = {MapExpansion.map_entry: state.node_id(entry)}
+                        expansion.setup_match(sd, state.parent_graph.cfg_id, state.block_id, match, 0)
+                        expansion.apply_pattern()
                         expanded += 1
         return expanded or None
 
@@ -464,7 +470,7 @@ def normalize_symbols(copies: list | None = None) -> list[ppl.Pass]:
     ]
 
 
-def ingest(target: str) -> Stages:
+def ingest() -> Stages:
     """Raise control flow and settle one spelling, then first SimplifyPass and cleanup."""
     s: Stages = [
         # Frontend integer ``/`` is C's, not sympy's.
@@ -647,7 +653,7 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             FuseStates(aggressive_merges=True, order_array_seeds=True),
             # A guard operand loaded between the two maps of a nest rides into the inner one so the nest collapses.
             PatternApplyOnceEverywhere([SinkLoadIntoMap()]),
-            PatternApplyOnceEverywhere([MapCollapse()]),
+            PatternApplyOnceEverywhere([MapCollapse()], state_local=True),
             DetachDisjointReads(),
             # Free tasklets blocking fusion distribute first.
             ppl.Pipeline([FuseScopes(partial_reduce_fusion=True)]),
@@ -690,7 +696,7 @@ def after_fusion_units(target: str) -> list[ppl.Pass]:
         RematerializeDerivedTemporaries(),
         # Zero-seeded scalar sum into one element collapses the outer map.
         ForwardToElement(),
-        PatternApplyOnceEverywhere([MapCollapse()]),
+        PatternApplyOnceEverywhere([MapCollapse()], state_local=True),
     ]
     return units
 
@@ -710,7 +716,7 @@ def recompose(target: str) -> Stages:
         (label, EmptyLoopElimination()),
         # Lifted maps are one-dimensional nests: collapse them so arms merge into one selecting map before the guards
         # sink into each.
-        (label, PatternApplyOnceEverywhere([MapCollapse()])),
+        (label, PatternApplyOnceEverywhere([MapCollapse()], state_local=True)),
         (label, NormalizeGuards(rows=(1, 4, 5))),
         (label, NormalizeGuards(final_distribute=True)),
     ]
@@ -752,7 +758,7 @@ def finish() -> Stages:
         # Forwarding leaves one-element copies as tasklets; lowering earlier blocks perfect-nest collapse.
         (FINISH, OneElementCopiesToTasklets()),
         # Terminal inlining leaves nests perfect that fusion saw imperfect.
-        (FINISH, PatternApplyOnceEverywhere([MapCollapse()])),
+        (FINISH, PatternApplyOnceEverywhere([MapCollapse()], state_local=True)),
         # Collapsed row-write-only nests shrink their row axis.
         (FINISH, EliminateDeadStores()),
         # Cut rows leave one-iteration maps; drop the trivial parameter.
@@ -777,7 +783,7 @@ def finish() -> Stages:
 
 def build_stages(*, target: str = "cpu", validate: bool = False, wavefront: bool = True) -> Stages:
     """Build the canonicalization recipe: the paper's phases in order (see the section comment above)."""
-    s = ingest(target)
+    s = ingest()
     s += normalize_statements(target)
     s += lift_semantics(target)
     s += rail()
@@ -790,10 +796,10 @@ def build_stages(*, target: str = "cpu", validate: bool = False, wavefront: bool
 
 def disable_unit_validation(unit: ppl.Pass) -> None:
     """Turn off a stage unit's own validation, nested pipeline members included."""
-    if isinstance(unit, (PatternMatchAndApply, FuseScopes)):
+    if isinstance(unit, PatternMatchAndApply):
         unit.validate = False
         unit.validate_all = False
-    if isinstance(unit, NormalizeWCR):
+    if isinstance(unit, (FuseScopes, NormalizeWCR)):
         unit.validate = False
     if isinstance(unit, ppl.Pipeline):
         for member in unit.passes:
