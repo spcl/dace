@@ -1862,14 +1862,15 @@ def test_a_library_node_folding_onto_its_output_has_it_copied_in():
     assert copied_in == {"A", "B", "C"}
 
 
-def flags_from_array_elements() -> dace.SDFG:
-    """``flag = on[0]; active = flag != 0 and w[0] > 0``, then a map that reads ``active``."""
+def flags_from_array_elements(blocks: bool) -> dace.SDFG:
+    """``flag = on[0]; active = flag != 0 and w[0] > 0``, then a map that reads ``active``, in a map over ``blocks``."""
     sdfg = dace.SDFG("flags_from_array_elements")
     sdfg.add_array("on", [1], dace.int32)
     sdfg.add_array("A", [20], dace.float64)
     sdfg.add_array("B", [20], dace.float64)
     sdfg.add_scalar("flag", dace.int32, transient=True)
     sdfg.add_scalar("active", dace.bool_, transient=True)
+    sdfg.add_array("C", [2, 20], dace.float64)
     state = sdfg.add_state()
     flag, active = state.add_access("flag"), state.add_access("active")
     load = state.add_tasklet("load_flag", {"inp"}, {"out"}, "out = inp")
@@ -1879,6 +1880,16 @@ def flags_from_array_elements() -> dace.SDFG:
     state.add_edge(flag, None, combine, "inp", dace.Memlet("flag[0]"))
     state.add_edge(state.add_read("A"), None, combine, "w", dace.Memlet("A[0]"))
     state.add_edge(combine, "out", active, None, dace.Memlet("active[0]"))
+    if blocks:
+        scale = state.add_tasklet("scale", {"a", "c"}, {"b"}, "b = a if c else 0.0")
+        outer_entry, outer_exit = state.add_map("blocks", {"b": "0:2"})
+        entry, exit_node = state.add_map("scale_map", {"i": "0:20"})
+        for node, connector, memlet in ((state.add_read("A"), "a", "A[i]"), (active, "c", "active[0]")):
+            state.add_memlet_path(node, outer_entry, entry, scale, dst_conn=connector, memlet=dace.Memlet(memlet))
+        state.add_memlet_path(
+            scale, exit_node, outer_exit, state.add_write("C"), src_conn="b", memlet=dace.Memlet("C[b, i]")
+        )
+        return sdfg
     state.add_mapped_tasklet(
         "scale",
         {"i": "0:20"},
@@ -1891,18 +1902,25 @@ def flags_from_array_elements() -> dace.SDFG:
     return sdfg
 
 
-def test_scalar_flags_computed_from_array_elements_stay_on_the_host():
-    """A kernel takes a scalar by value, so the tasklets that compute the flags need no kernel of their own."""
-    sdfg = flags_from_array_elements()
+@pytest.mark.parametrize("blocks", (False, True))
+def test_scalar_flags_computed_from_array_elements_stay_on_the_host(blocks):
+    """A kernel takes a scalar by value, so the tasklets that compute the flags need no kernel of their own, also where a
+    host map launches the kernels."""
+    sdfg = flags_from_array_elements(blocks)
     # The signature arrays arrive on the device, as a GPU caller passes them
-    for name in ("on", "A", "B"):
+    for name in ("on", "A", "B", "C"):
         sdfg.arrays[name].storage = dtypes.StorageType.GPU_Global
+    host = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and n.map.label == "blocks"]
 
-    OffloadToAccelerator().apply_pass(sdfg, {})
+    OffloadToAccelerator(host_maps=host).apply_pass(sdfg, {})
     sdfg.validate()
 
-    maps = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
-    assert [entry.map.label for entry in maps] == ["scale_map"]
+    kernels = [
+        node.map.label
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry) and node.map.schedule in dtypes.GPU_SCHEDULES
+    ]
+    assert kernels == ["scale_map"]
     assert isinstance(sdfg.arrays["flag"], dace.data.Scalar)
     assert isinstance(sdfg.arrays["active"], dace.data.Scalar)
 

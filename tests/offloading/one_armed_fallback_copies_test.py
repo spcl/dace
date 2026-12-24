@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A conditional without an ``else`` whose only arm is a pinned sequential fallback copies only inside that arm.
 
 ``__populate_open_node_sets`` places a conditional for its one real arm, since the fall-through arm added for the
@@ -26,15 +27,19 @@ from dace.transformation.passes.offloading.offload_to_accelerator import Offload
 N = dace.symbol("N")
 
 
-def one_armed_fallback(nested_conditional: bool = False) -> dace.SDFG:
+def one_armed_fallback(
+    nested_conditional: bool = False, condition: str = "flag != 0", kernel_arm: bool = False
+) -> dace.SDFG:
     """``C = 2 * A`` in a kernel; ``if flag != 0`` a pinned loop ``C[idx[j]] += A[j]``; ``out = C + 1`` in a kernel.
 
     With ``nested_conditional``, the loop's body is itself an ``if`` (``j >= 0``, always taken), as canonicalization
-    leaves qe_vexx_k's scatter."""
+    leaves qe_vexx_k's scatter. With ``kernel_arm``, a kernel adds ``A`` where ``condition`` holds, and the loop runs
+    where it does not."""
     sdfg = dace.SDFG("one_armed_fallback")
     sdfg.add_array("A", [N], dace.float64)
     sdfg.add_array("idx", [N], dace.int64)
     sdfg.add_array("out", [N], dace.float64)
+    sdfg.add_array("table", [4], dace.int64)
     sdfg.add_symbol("flag", dace.int32)
     sdfg.add_transient("C", [N], dace.float64)
     write = sdfg.add_state("write_C", is_start_block=True)
@@ -45,7 +50,18 @@ def one_armed_fallback(nested_conditional: bool = False) -> dace.SDFG:
     sdfg.add_node(guard)
     sdfg.add_edge(write, guard, InterstateEdge())
     arm = ControlFlowRegion("arm", sdfg=sdfg)
-    guard.add_branch(CodeBlock("flag != 0"), arm)
+    if kernel_arm:
+        kernel = ControlFlowRegion("kernel_arm", sdfg=sdfg)
+        guard.add_branch(CodeBlock(condition), kernel)
+        kernel.add_state("add_A", is_start_block=True).add_mapped_tasklet(
+            "add",
+            {"i": "0:N"},
+            {"a": Memlet("A[i]"), "b": Memlet("C[i]")},
+            "c = a + b",
+            {"c": Memlet("C[i]")},
+            external_edges=True,
+        )
+    guard.add_branch(None if kernel_arm else CodeBlock(condition), arm)
     loop = LoopRegion("scatter", "j < N", "j", "j = 0", "j = j + 1")
     loop.pinned_by = SPECIALIZATION_FALLBACK_PIN
     arm.add_node(loop, is_start_block=True)
@@ -75,8 +91,8 @@ def one_armed_fallback(nested_conditional: bool = False) -> dace.SDFG:
     return sdfg
 
 
-def offloaded(nested_conditional: bool = False) -> dace.SDFG:
-    sdfg = one_armed_fallback(nested_conditional)
+def offloaded(nested_conditional: bool = False, **options) -> dace.SDFG:
+    sdfg = one_armed_fallback(nested_conditional, **options)
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
     sdfg.validate()
     return sdfg
@@ -114,6 +130,13 @@ def test_the_fallback_arm_copies_only_inside_itself(nested_conditional: bool) ->
     assert not any(in_loop for name, inside_arm, in_loop in copies), copies
 
 
+@pytest.mark.parametrize("kernel_arm", [False, True])
+def test_a_check_that_reads_an_array_leaves_the_copies_in_the_arm(kernel_arm: bool) -> None:
+    """ICON's cell loop: the check compares elements of index tables, which the host reads ahead of either arm."""
+    copies = copies_of(offloaded(condition="table[0] <= table[1]", kernel_arm=kernel_arm), "C")
+    assert copies and all(inside_arm and not in_loop for name, inside_arm, in_loop in copies), copies
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("flag", [0, 1])
 @pytest.mark.parametrize("nested_conditional", [False, True])
@@ -127,7 +150,7 @@ def test_the_one_armed_fallback_computes_what_numpy_computes(flag: int, nested_c
     A = np.arange(1, n + 1, dtype=np.float64)
     idx = (np.arange(n, dtype=np.int64) * 5) % n
     out = np.zeros(n)
-    sdfg(A=A, idx=idx, out=out, N=n, flag=flag)
+    sdfg(A=A, idx=idx, out=out, table=np.zeros(4, np.int64), N=n, flag=flag)
     C = 2 * A
     if flag:
         np.add.at(C, idx, A)
