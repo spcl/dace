@@ -359,7 +359,8 @@ def carried_between(copies: list[ControlFlowBlock], name: str) -> bool:
     if all(st.entry_node(n) is not None for st in states for n in st.data_nodes() if n.data == name):
         return False
     sdfg = copies[0].sdfg
-    definitions = MustDefinition(DefiniteWrites(name, sdfg.facts()), AccessIndex(sdfg))
+    accesses = DefiniteWrites(name, sdfg.facts(), one_element=sdfg.arrays[name].total_size == 1)
+    definitions = MustDefinition(accesses, AccessIndex(sdfg))
     return any(definitions.block_exposed(root, {}) for root in copies)
 
 
