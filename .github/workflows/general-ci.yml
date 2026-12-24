@@ -68,10 +68,11 @@ jobs:
         # tests/passes/vectorization/passes/test_tile_ops_isa_backends.py.
         # libfftw3-dev: FFTW3 headers for the few unmarked tests that lower FFT nodes; the
         # backend-marked FFT/BLAS suites themselves run in the libnode job.
+        # libomp-dev: the OpenMP runtime of the image's clang++, for tests/codegen/stack_limit_test.py.
         apt-packages: >-
           libyaml-dev cmake
           libblas-dev libopenblas-dev liblapacke-dev liblapack-dev libfftw3-dev
-          libpapi-dev papi-tools g++-aarch64-linux-gnu
+          libpapi-dev papi-tools g++-aarch64-linux-gnu libomp-dev
         pip-packages: flake8 pytest-xdist coverage
         codecov: 'true'
 
