@@ -636,6 +636,53 @@ def test_a_column_a_tile_owns_takes_no_copy_per_thread():
     np.testing.assert_allclose(tmp, expected, rtol=1e-12)
 
 
+def test_a_short_axis_under_the_columns_leaves_them_the_vector():
+    """Columns that also sum five species are still the innermost axis: cut into blocks, not moved out whole."""
+    sdfg = dace.SDFG("columns_over_species")
+    sdfg.add_symbol("K", dace.int64)
+    sdfg.add_symbol("NL", dace.int64)
+    k, nl = dace.symbol("K", dace.int64), dace.symbol("NL", dace.int64)
+    sdfg.add_array("a", [k, nl], dace.float64)
+    sdfg.add_array("b", [5, nl], dace.float64)
+    loop = LoopRegion("levels", "k < K", "k", "k = 1", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("sum", is_start_block=True)
+    state.add_mapped_tasklet(
+        "sum",
+        {"i": "0:NL", "o": "0:5"},
+        {"x": dace.Memlet("b[o, i]")},
+        "y = x",
+        {"y": dace.Memlet("a[k, i]", wcr="lambda u, v: u + v")},
+        schedule=dace.ScheduleType.CPU_Multicore,
+        external_edges=True,
+    )
+    carry = loop.add_state_after(state, "carry")
+    carry.add_mapped_tasklet(
+        "carry",
+        {"i": "0:NL"},
+        {"x": dace.Memlet("a[k - 1, i]"), "z": dace.Memlet("a[k, i]")},
+        "y = x + z",
+        {"y": dace.Memlet("a[k, i]")},
+        schedule=dace.ScheduleType.CPU_Multicore,
+        external_edges=True,
+    )
+    SupplyNumThreads().apply_pass(sdfg, {})
+    assert smi.StripMineInterchange().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+
+    code = emitted(sdfg)
+    assert re.search(r"__dace_tile\)? \* ", code), code
+
+    rng = np.random.default_rng(0)
+    a, b = rng.random((4, 700)), rng.random((5, 700))
+    expected = a.copy()
+    for level in range(1, 4):
+        expected[level] += b.sum(axis=0) + expected[level - 1]
+    sdfg(a=a, b=b, K=4, NL=700)
+    np.testing.assert_allclose(a, expected)
+
+
 if __name__ == "__main__":
     test_a_column_a_tile_owns_takes_no_copy_per_thread()
     test_a_fold_a_nested_sdfg_writes_into_the_tile_s_own_column_needs_no_atomic()
+    test_a_short_axis_under_the_columns_leaves_them_the_vector()

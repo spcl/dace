@@ -113,6 +113,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import memlets_in_ast
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic import as_basic
+from dace.symbolic_facts import is_small_extent
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.owner_axes import injective_scatter_params, owned_by_iteration
@@ -823,7 +824,15 @@ def axis_choices(shapes: list[Shape], facts: symbolic.Facts | None = None) -> li
 
     def innermost(shape: Shape, size: Any) -> bool:
         nests = [shape.axes] if count_axis(shape.axes, size) else [inner.axes for inner in shape.inner or []]
-        unsmall = [[axis for axis in axes if not small(axis[2])] for axes in nests]
+        # A literal hides nothing either: CLOUDSC's 5 species summed under the columns leave the columns innermost
+        unsmall = [
+            [
+                axis
+                for axis in axes
+                if same_extent(axis[2], size) or facts is None or not is_small_extent(axis[2], facts)
+            ]
+            for axes in nests
+        ]
         return all(axes and same_extent(axes[-1][2], size) for axes in unsmall)
 
     outer = [(size, False) for size in candidates if not all(innermost(shape, size) for shape in shapes)]
