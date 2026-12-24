@@ -12,7 +12,7 @@ from dace import SDFG, Memlet, SDFGState, dtypes, library, nodes, properties, sy
 from dace import transformation as xf
 from dace.frontend.common import einsum
 from dace.libraries.blas import blas_helpers, block
-from dace.libraries.blas.blas_helpers import folds_by_beta
+from dace.libraries.blas.blas_helpers import folds_by_beta, stepped_strides
 from dace.libraries.blas.nodes.dot import Dot
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.helper import free_parameters
@@ -238,7 +238,8 @@ class SpecializeEinsum(xf.ExpandTransformation):
                 continue
             inputs.append(e.dst_conn)
             size, isqdim = node.operand_window(e.dst_conn, e.data.src_subset)
-            strides = [desc.strides[i] for i in isqdim]
+            steps = stepped_strides(desc, e.data.src_subset)
+            strides = [steps[i] for i in isqdim]
             in_infos.append((e.dst_conn, size, desc.dtype, strides, desc.storage))
         for e in parent_state.out_edges(node):
             if e.data.is_empty():
@@ -246,7 +247,8 @@ class SpecializeEinsum(xf.ExpandTransformation):
             output = e.src_conn
             desc = parent_sdfg.arrays[e.data.data]
             size, osqdim = node.operand_window(output, e.data.dst_subset)
-            strides = [desc.strides[i] for i in osqdim]
+            steps = stepped_strides(desc, e.data.dst_subset)
+            strides = [steps[i] for i in osqdim]
             out_infos.append((output, size, desc.dtype, strides, desc.storage))
 
         declare_parent_symbols(

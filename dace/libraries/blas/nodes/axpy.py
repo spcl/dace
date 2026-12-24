@@ -1,6 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-import copy
 
 import dace.library
 import dace.properties
@@ -84,20 +83,6 @@ def axpy_unsupported(node, state, sdfg, library: str) -> str | None:
     return None
 
 
-def _axpy_strides(node, parent_sdfg, parent_state):
-    """Extract the leading-dim strides from the ``_x`` and ``_y`` memlets."""
-    sx = sy = None
-    for e in blas_helpers.data_in_edges(node, parent_state):
-        sq = copy.deepcopy(e.data.subset)
-        dims = sq.squeeze()
-        desc = parent_sdfg.arrays[e.data.data]
-        if e.dst_conn == "_x":
-            sx = desc.strides[dims[0]]
-        elif e.dst_conn == "_y":
-            sy = desc.strides[dims[0]]
-    return sx, sy
-
-
 @dace.library.expansion
 class ExpandAxpyOpenBLAS(ExpandTransformation):
     """``cblas_?axpy(N, alpha, X, incX, Y, incY)`` -- writes the result back into ``_res``.
@@ -118,23 +103,23 @@ class ExpandAxpyOpenBLAS(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
         ExpandAxpyOpenBLAS.require_supported(node, parent_state, parent_sdfg)
-        x_outer = parent_sdfg.arrays[next(parent_state.in_edges_by_connector(node, "_x")).data.data]
-        dtype = x_outer.dtype.base_type
+        x, y, res = (blas_helpers.operand(node, parent_state, parent_sdfg, c) for c in ("_x", "_y", "_res"))
+        dtype = x.desc.dtype.base_type
         func = blas_helpers.cublas_type_metadata(dtype)[0]
-        sx, sy = _axpy_strides(node, parent_sdfg, parent_state)
+        sx, sy, sres = (sym2cpp(vector.strides[0]) for vector in (x, y, res))
         prefix = func.lower()
         n = node.n
         a = blas_helpers.scale_text(node, "alpha", node.a)
         if dtype in (dace.complex64, dace.complex128):
             code = f"""
             {dtype.ctype} __alpha = {dtype.ctype}({a});
-            cblas_{prefix}copy({sym2cpp(n)}, _y, {sym2cpp(sy)}, _res, {sym2cpp(sy)});
-            cblas_{prefix}axpy({sym2cpp(n)}, &__alpha, _x, {sym2cpp(sx)}, _res, {sym2cpp(sy)});
+            cblas_{prefix}copy({sym2cpp(n)}, _y, {sy}, _res, {sres});
+            cblas_{prefix}axpy({sym2cpp(n)}, &__alpha, _x, {sx}, _res, {sres});
             """
         else:
             code = f"""
-            cblas_{prefix}copy({sym2cpp(n)}, _y, {sym2cpp(sy)}, _res, {sym2cpp(sy)});
-            cblas_{prefix}axpy({sym2cpp(n)}, ({dtype.ctype})({a}), _x, {sym2cpp(sx)}, _res, {sym2cpp(sy)});
+            cblas_{prefix}copy({sym2cpp(n)}, _y, {sy}, _res, {sres});
+            cblas_{prefix}axpy({sym2cpp(n)}, ({dtype.ctype})({a}), _x, {sx}, _res, {sres});
             """
         return dace.sdfg.nodes.Tasklet(
             node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
