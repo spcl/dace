@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import gzip
 import json
@@ -192,8 +193,7 @@ def test_legacy_typed_symbol_loads_by_name():
     del saved["attributes"]["symbol_repo"]
     saved["attributes"]["symbols"] = {"N": "int16"}
 
-    with pytest.warns(UserWarning, match="Unused properties: symbols"):
-        restored = dace.SDFG.from_json(saved)
+    restored = dace.SDFG.from_json(saved)
 
     assert restored.symbols == {"N": dace.int16}
     assert restored.arrays["A"].shape == (symbolic.symbol("N") + 1,)

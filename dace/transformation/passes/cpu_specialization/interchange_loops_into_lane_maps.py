@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Interchange a sequential loop over parallel maps into one map over the axis they share.
 
 ``for k: { map b, j: A; map b: B; ... }`` becomes ``map b: { for k: { map j: A; B; ... } }`` when every map of the
@@ -29,7 +30,7 @@ blocks, every map over ``(nblocks, klon)``, becomes one kernel with every level 
 
 from typing import Any
 
-from dace import SDFG, nodes, properties, symbolic
+from dace import SDFG, dtypes, nodes, properties, symbolic
 from dace.sdfg import propagation
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
@@ -57,7 +58,8 @@ def holds_maps(state: SDFGState, entry: nodes.MapEntry) -> bool:
 
 def unfold_small_maps(loop: LoopRegion, axis: tuple | None, facts: symbolic.Facts) -> int:
     """Turn every small top-level map of ``loop``'s body that lacks ``axis`` (any, without one) and holds maps into a
-    loop, its nest inlined; how many."""
+    loop, its nest inlined; how many. A ``CPU_Persistent`` map is a thread team and no loop: without it, each worksharing
+    map inside would open a team, and what each thread holds alone would be shared."""
     unfolded = 0
     while True:
         found = next(
@@ -67,6 +69,7 @@ def unfold_small_maps(loop: LoopRegion, axis: tuple | None, facts: symbolic.Fact
                 for entry in state.nodes()
                 if isinstance(entry, nodes.MapEntry)
                 and state.entry_node(entry) is None
+                and entry.map.schedule != dtypes.ScheduleType.CPU_Persistent
                 and (axis is None or mlim.axis_dim(entry, axis) is None)
                 and all(symbolic.is_small_extent(e - b + 1, facts) for b, e, s in entry.map.range)
                 and holds_maps(state, entry)

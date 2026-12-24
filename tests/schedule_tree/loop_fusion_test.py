@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for fusing coarse loops for data reuse, and refining loop-local transients, in schedule trees."""
 
 from collections.abc import Callable
@@ -7,8 +8,10 @@ import numpy as np
 import pytest
 
 import dace
+from dace import symbolic
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.analysis.schedule_tree.passes import fuse_loops_for_reuse, refine_loop_local_transients
+from dace.sdfg.analysis.schedule_tree.passes import fuse_loops_for_reuse, loop_fusion, refine_loop_local_transients
+from dace.sdfg.memlet_utils import MemletSet
 
 NI, NJ, NK = 4, 4, 16
 
@@ -354,7 +357,18 @@ def test_fuse_then_refine() -> None:
     _run_equal(stree, reference)
 
 
+def test_renaming_the_loop_variable_keeps_the_memlet_set_of_a_library_call():
+    """Reproducer: the renamed ``MemletSet`` was built without its facts, which raised a TypeError."""
+    facts = symbolic.Facts.none()
+    memlets = MemletSet([dace.Memlet("A[k]")], facts=facts)
+    call = tn.LibraryCall(node=dace.nodes.LibraryNode("call"), in_memlets=memlets, out_memlets={})
+    loop_fusion._rename_symbol(call, "k", "kk")
+    assert [str(memlet.subset) for memlet in call.in_memlets] == ["kk"]
+    assert call.in_memlets.facts is facts
+
+
 if __name__ == "__main__":
+    test_renaming_the_loop_variable_keeps_the_memlet_set_of_a_library_call()
     test_fuse_producer_consumer("B[i, j, k - 1]")
     test_fuse_renames_loop_variable_and_guards_range()
     test_fuse_not_forward_read()

@@ -1019,7 +1019,10 @@ class SDFG(ControlFlowRegion):
         # restored on exit.
         with symbolic.serialization_symbol_dtypes(self.symbols):
             tmp = super().to_json()
-        tmp["attributes"]["symbol_repo"] = self._symbol_repo.to_json(self)
+        repo_json = self._symbol_repo.to_json(self)
+        # Readers of SDFG files, such as the viewer, find the types under ``symbols``
+        tmp["attributes"]["symbols"] = repo_json["params"].pop("types")
+        tmp["attributes"]["symbol_repo"] = repo_json
         tmp["attributes"]["premise_repo"] = self._premise_repo.to_json(self)
         if is_root:
             tmp["source_files"] = source_files
@@ -1064,8 +1067,9 @@ class SDFG(ControlFlowRegion):
             raise TypeError("Class type mismatch")
 
         attrs = dict(json_obj["attributes"])
-        # Supports files with a plain ``symbols`` table
-        repo_json = attrs.pop("symbol_repo", None) or {"params": {"types": attrs.get("symbols", {})}}
+        # A file may hold the types under ``symbols``, inside the repository, or have no repository
+        repo_json = attrs.pop("symbol_repo", None) or {"params": {}}
+        repo_json = {**repo_json, "params": {"types": attrs.pop("symbols", {}), **repo_json["params"]}}
         premise_json = attrs.pop("premise_repo", None) or {}
         json_obj = dict(json_obj)
         json_obj["attributes"] = attrs
@@ -1288,6 +1292,7 @@ class SDFG(ControlFlowRegion):
         find_new_name: bool = False,
         predicates: frozenset[symbolic.Predicate] = frozenset(),
         scale: symbolic.Scale | None = None,
+        scope_bound: Iterable[str] | None = None,
     ):
         """Adds a symbol to the SDFG. Adding a symbol again with the same type, predicates and scale does nothing.
 
@@ -1297,6 +1302,7 @@ class SDFG(ControlFlowRegion):
         :param predicates: Sign predicates assumed for the symbol.
         :param scale: ``Scale.SMALL`` makes the symbol much smaller than every default one; see ``set_symbol_scale``.
                       None keeps the scale of an existing symbol, and is ``Scale.DEFAULT`` for a new one.
+        :param scope_bound: ``scope_bound_names(self)``, when the caller keeps it up to date; walked otherwise.
         :raise NameCollisionError: If the name is used by a data descriptor, or a loop or map scope binds it.
         :raise InconsistentPremisesError: If the symbol exists with another type, other predicates or another
                                              scale, or the predicates contradict the SDFG's facts.
@@ -1330,7 +1336,9 @@ class SDFG(ControlFlowRegion):
         elif name in self.arrays:
             # Data constants are not checked, as they are linked to the data descriptors.
             raise NameCollisionError(f'Cannot create symbol "{name}", the name is used by a data descriptor.')
-        elif name not in self.symbols and is_scope_bound_name(self, name):
+        elif name not in self.symbols and (
+            is_scope_bound_name(self, name) if scope_bound is None else name in scope_bound
+        ):
             raise NameCollisionError(
                 f'Cannot create symbol "{name}", a loop or map scope binds it; its facts come from the scope.'
             )

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import re
 
 from ordered_set import OrderedSet
@@ -147,7 +148,10 @@ class PruneConnectors(pm.SingleStateTransformation):
         else:
             nsdfg_state = state
 
-        # Read before the pruning: an access node inside the scope whose only reader goes would end inside it
+        # Read before the pruning: a node it leaves without input breaks the scope dictionary
+        exit_node = nsdfg_state.exit_node(scope) if scope is not None else None
+
+        # An access node inside the scope whose only reader goes would end inside it
         read = (
             [e.src for conn in prune_in for e in nsdfg_state.in_edges_by_connector(nsdfg, conn)]
             if scope is not None
@@ -163,14 +167,12 @@ class PruneConnectors(pm.SingleStateTransformation):
                 and nsdfg_state.out_degree(node) == 0
                 and nsdfg_state.in_degree(node) > 0
             ):
-                nsdfg_state.add_nedge(node, nsdfg_state.exit_node(scope), Memlet())
+                nsdfg_state.add_nedge(node, exit_node, Memlet())
 
         # The node's only tie to its scope may be the edge just removed
         if scope is not None and nsdfg_state.in_degree(nsdfg) == 0:
             nsdfg_state.add_nedge(scope, nsdfg, Memlet())
 
-        # Read before the pruning: an access node it leaves without input breaks the scope dictionary
-        exit_node = nsdfg_state.exit_node(scope) if scope is not None else None
         written: list[nodes.AccessNode] = []
         for conn in prune_out:
             for e in nsdfg_state.out_edges_by_connector(nsdfg, conn):

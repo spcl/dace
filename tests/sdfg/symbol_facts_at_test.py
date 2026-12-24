@@ -602,6 +602,40 @@ def test_a_nested_mapping_to_a_comparison_or_a_ternary_adds_no_fact(mapped):
     assert symbolic.ask(le("1", "N"), SymbolResolver().facts_at(inner_state)) is symbolic.Truth.TRUE
 
 
+def test_an_assigned_division_is_no_exact_fact():
+    """Reproducer: ``i = N / 2`` truncates, yet the facts proved ``2 * i == N``."""
+    sdfg = dace.SDFG("truncated_assignment")
+    for name in ("i", "N"):
+        sdfg.add_symbol(name, dace.int64)
+    first, second = sdfg.add_state(is_start_block=True), sdfg.add_state()
+    sdfg.add_edge(first, second, dace.InterstateEdge(assignments={"i": "N / 2"}))
+    facts = SymbolResolver().facts_at(second)
+    doubled, extent = (symbolic.pystr_to_symbolic(side) for side in ("2 * i", "N"))
+    exact = symbolic.Relation(symbolic.RelationKind.EQ, doubled, extent)
+    assert symbolic.ask(exact, facts) is symbolic.Truth.UNKNOWN
+
+
+@pytest.mark.parametrize("scope", ["loop", "map"])
+@pytest.mark.parametrize("low, high, claim", [("N / 2", "N", ("N", "2 * i")), ("0", "N / 2", ("2 * i + 2", "N"))])
+def test_a_truncated_range_bound_is_no_fact(scope: str, low: str, high: str, claim: tuple[str, str]):
+    sdfg = dace.SDFG("truncated_bound")
+    sdfg.add_symbol("N", dace.int64)
+    if scope == "loop":
+        loop = LoopRegion("loop", f"i < {high}", "i", f"i = {low}", "i = i + 1")
+        sdfg.add_node(loop, is_start_block=True)
+        facts = SymbolResolver().facts_at(loop.add_state("body", is_start_block=True))
+    else:
+        state = sdfg.add_state(is_start_block=True)
+        entry, _ = state.add_map("map", {"i": f"{low}:{high}"})
+        facts = SymbolResolver().facts_in_scope(state, entry)
+    assert symbolic.ask(le(*claim), facts) is symbolic.Truth.UNKNOWN
+
+
+@pytest.mark.parametrize("text, exact", [("N / 2", False), ("N // 2", True), ("idx[i] + 1", True)])
+def test_a_truncating_division_is_no_numeric_expression(text: str, exact: bool):
+    assert (numeric_expression(text) is not None) is exact
+
+
 def test_noninteger_enclosing_loop_bound_adds_no_inner_range_fact():
     sdfg = dace.SDFG("facts_at_float_enclosing")
     outer = LoopRegion("outer", "x < 10.0", "x", "x = 0.0", "x = x + 0.25")
@@ -628,6 +662,13 @@ def test_the_facts_at_a_node_do_not_copy_the_scopes_of_its_state():
 
 if __name__ == "__main__":
     test_the_facts_at_a_node_do_not_copy_the_scopes_of_its_state()
+    test_an_assigned_division_is_no_exact_fact()
+    for scope_kind in ("loop", "map"):
+        test_a_truncated_range_bound_is_no_fact(scope_kind, "N / 2", "N", ("N", "2 * i"))
+        test_a_truncated_range_bound_is_no_fact(scope_kind, "0", "N / 2", ("2 * i + 2", "N"))
+    test_a_truncating_division_is_no_numeric_expression("N / 2", False)
+    test_a_truncating_division_is_no_numeric_expression("N // 2", True)
+    test_a_truncating_division_is_no_numeric_expression("idx[i] + 1", True)
     test_loop_body_knows_the_iterator_range()
     test_loop_header_does_not_know_the_iterator_range()
     test_map_body_knows_the_parameter_range()
