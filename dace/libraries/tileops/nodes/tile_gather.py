@@ -30,6 +30,7 @@ from dace.libraries.tileops.lanes import (
     TileLowering,
     gather_lane_offset,
     index_tile_shape,
+    masked_value,
     nested_loops,
     offset_via_strides,
     resolve_gather_deps,
@@ -527,7 +528,7 @@ class TileGather(TileOp):
                 src_off = " + ".join(parts) if parts else "0"
             src_ref = f"_src[{src_off}]"
         if self.has_mask:
-            body = f"_dst[{dst_off}] = _mask[{dst_off}] ? {src_ref} : {dst_dtype}(0);"
+            body = f"_dst[{dst_off}] = {masked_value(f'_mask[{dst_off}]', src_ref, dst_dtype)};"
         else:
             body = f"_dst[{dst_off}] = {src_ref};"
         code = nested_loops(widths, body, lowering=lowering)

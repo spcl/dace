@@ -439,11 +439,11 @@ class ExpandTransposeCUDABlock(ExpandTransformation):
         nstate = nsdfg.add_state(node.label + "_state")
         nsdfg.add_array("_inp", in_shape, node.dtype, strides=in_strides, storage=in_outer.storage)
         nsdfg.add_array("_out", out_shape, node.dtype, strides=out_strides, storage=out_outer.storage)
-        params = [f"__i{i}" for i in range(len(in_shape))]
+        *params, lane = free_parameters([*(f"__i{i}" for i in range(len(in_shape))), "__lane"], nsdfg.arrays.values())
         ranges = {param: (0, extent - 1, 1) for param, extent in zip(params, in_shape)}
-        ranges[params[-1]] = ("__lane", in_shape[-1] - 1, BLOCK_COLLECTIVE_THREADS)
+        ranges[params[-1]] = (lane, in_shape[-1] - 1, BLOCK_COLLECTIVE_THREADS)
         lanes, lanes_exit = nstate.add_map(
-            node.label + "_lanes", {"__lane": f"0:{BLOCK_COLLECTIVE_THREADS}"}, dace.ScheduleType.GPU_ThreadBlock
+            node.label + "_lanes", {lane: f"0:{BLOCK_COLLECTIVE_THREADS}"}, dace.ScheduleType.GPU_ThreadBlock
         )
         lanes.map.gpu_force_syncthreads = True
         entry, leave = nstate.add_map(node.label + "_elements", ranges, dace.ScheduleType.Sequential)

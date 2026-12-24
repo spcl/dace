@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``Symmetrize`` library node: mirror one triangle of a square matrix into the
 other across the main diagonal.
 
@@ -22,6 +23,7 @@ from dace.codegen.common import global_code_id, sym2cpp
 from dace.libraries.blas import blas_helpers
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
+from dace.libraries.standard.helper import free_parameters
 from dace.sdfg.symbol_repo import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
 
@@ -49,6 +51,7 @@ class ExpandSymmetrizePure(ExpandTransformation):
             d.transient = False
             nsdfg.add_datadesc(conn, d)
         nstate = nsdfg.add_state(f"{node.label}_state")
+        i, j = free_parameters(["__i", "__j"], [*nsdfg.arrays.values(), node])
 
         # The ROW map carries the parallelism and is left at ``Default`` for each target to
         # schedule. The column map is pinned Sequential, and that is a launch-model constraint
@@ -62,17 +65,17 @@ class ExpandSymmetrizePure(ExpandTransformation):
         # inside a kernel. A host-level node on a GPU target picks ``ExpandSymmetrizeCUDA`` instead,
         # which keeps both axes parallel.
         ome, omx = nstate.add_map(
-            f"{node.label}_row", {"__i": f"{node.row_lo}:{node.row_hi}"}, schedule=dace.dtypes.ScheduleType.Default
+            f"{node.label}_row", {i: f"{node.row_lo}:{node.row_hi}"}, schedule=dace.dtypes.ScheduleType.Default
         )
         ime, imx = nstate.add_map(
             f"{node.label}_col",
-            {"__j": f"__i + {node.col_offset}:{node.col_hi}"},
+            {j: f"{i} + {node.col_offset}:{node.col_hi}"},
             schedule=dace.dtypes.ScheduleType.Sequential,
         )
         # source_upper: read the upper element X[i, j] (i < j), write the lower
         # mirror X[j, i]. Otherwise read the lower and write the upper.
-        read_idx = "__i, __j" if node.source_upper else "__j, __i"
-        write_idx = "__j, __i" if node.source_upper else "__i, __j"
+        read_idx = f"{i}, {j}" if node.source_upper else f"{j}, {i}"
+        write_idx = f"{j}, {i}" if node.source_upper else f"{i}, {j}"
 
         r = nstate.add_read("_in")
         w = nstate.add_write("_out")
@@ -122,10 +125,11 @@ class ExpandSymmetrizeBoundingBox(ExpandTransformation):
             d.transient = False
             nsdfg.add_datadesc(conn, d)
         nstate = nsdfg.add_state(f"{node.label}_gpu_state")
+        i, jj = free_parameters(["__i", "__jj"], [*nsdfg.arrays.values(), node])
 
         # The longest row is the first one, so its length bounds every other row.
         width = f"({node.col_hi}) - ({node.row_lo}) - {node.col_offset}"
-        column = f"min(__i + {node.col_offset} + __jj, ({node.col_hi}) - 1)"
+        column = f"min({i} + {node.col_offset} + {jj}, ({node.col_hi}) - 1)"
         # ONE 2-D map, not a nest. Both extents are now independent of each other, which is what
         # lets the GPU tiler split the space into grid and block itself with constant tile sizes.
         # A nest would hand the inner map's FULL width to the launch as the block dimension --
@@ -135,13 +139,13 @@ class ExpandSymmetrizeBoundingBox(ExpandTransformation):
             f"{node.label}_row",
             {
                 # A row at or past ``col_hi - col_offset`` has no columns: the clamp would copy one it never had.
-                "__i": f"{node.row_lo}:min({node.row_hi}, ({node.col_hi}) - {node.col_offset})",
-                "__jj": f"0:{width}",
+                i: f"{node.row_lo}:min({node.row_hi}, ({node.col_hi}) - {node.col_offset})",
+                jj: f"0:{width}",
             },
             schedule=dace.dtypes.ScheduleType.Default,
         )
-        read_idx = f"__i, {column}" if node.source_upper else f"{column}, __i"
-        write_idx = f"{column}, __i" if node.source_upper else f"__i, {column}"
+        read_idx = f"{i}, {column}" if node.source_upper else f"{column}, {i}"
+        write_idx = f"{column}, {i}" if node.source_upper else f"{i}, {column}"
 
         r = nstate.add_read("_in")
         w = nstate.add_write("_out")

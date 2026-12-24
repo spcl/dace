@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LU factorization WITHOUT pivoting, in place: ``A = L @ U`` with ``L`` unit lower triangular.
 
 The factors overwrite the operand the way LAPACK's ``getrf`` leaves them: ``U`` on and above the diagonal, the
@@ -36,6 +37,7 @@ from dace.libraries.lapack import block as lapack_block
 from dace.libraries.lapack import environments
 from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
 from dace.libraries.standard import pure_components
+from dace.libraries.standard.helper import free_parameters
 from dace.memlet import Memlet
 from dace.transformation.transformation import ExpandTransformation
 
@@ -64,7 +66,7 @@ class ExpandGetrfNoPivotPure(ExpandTransformation):
         _, n = node.validate(parent_sdfg, parent_state)
         sdfg = dace.SDFG(node.label + "_sdfg")
         pure_components.operand_array(sdfg, OPERAND, _edge(node, parent_state), parent_sdfg)
-        k, i, j = "__lu_k", "__lu_i", "__lu_j"
+        k, i, j = free_parameters(["__lu_k", "__lu_i", "__lu_j"], sdfg.arrays.values())
 
         def at(row: str, col: str) -> Memlet:
             return Memlet(f"{OPERAND}[{row}, {col}]")

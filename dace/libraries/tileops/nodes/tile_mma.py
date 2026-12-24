@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tile MMA (matrix-multiply-accumulate) library node.
 
 K-dim register-tile MMA with GEMM-style ``alpha`` / ``beta`` scalar prefactors (matching
@@ -171,38 +172,40 @@ class TileMMA(TileOp):
         # unnecessary ``* 1`` / ``+ 0`` arithmetic the compiler would otherwise
         # have to fold (and which obscures the generated code).
         if alpha == 1 and beta == 0:
-            update = f"_c[i * {N} + j] = acc;"
+            update = f"_c[__mi * {N} + __mj] = acc;"
         elif alpha == 1 and beta == 1:
-            update = f"_c[i * {N} + j] = acc + _cin[i * {N} + j];"
+            update = f"_c[__mi * {N} + __mj] = acc + _cin[__mi * {N} + __mj];"
         elif beta == 0:
-            update = f"_c[i * {N} + j] = {out_dtype}({alpha}) * acc;"
+            update = f"_c[__mi * {N} + __mj] = {out_dtype}({alpha}) * acc;"
         elif alpha == 1:
-            update = f"_c[i * {N} + j] = acc + {out_dtype}({beta}) * _cin[i * {N} + j];"
+            update = f"_c[__mi * {N} + __mj] = acc + {out_dtype}({beta}) * _cin[__mi * {N} + __mj];"
         else:
-            update = f"_c[i * {N} + j] = {out_dtype}({alpha}) * acc + {out_dtype}({beta}) * _cin[i * {N} + j];"
+            update = (
+                f"_c[__mi * {N} + __mj] = {out_dtype}({alpha}) * acc + {out_dtype}({beta}) * _cin[__mi * {N} + __mj];"
+            )
         output_lowering = lowering
         k_end = str(K_inner)
         output_guard = None
         if lowering.bounds is not None:
             output_bounds = LaneBounds((M, N), (lowering.bounds.bounds[0], lowering.bounds.bounds[2]))
             output_lowering = dataclasses.replace(lowering, bounds=output_bounds)
-            k_end = f"{K_inner} && k < ({lowering.bounds.bounds[1]})"
-            output_guard = f"i < ({lowering.bounds.bounds[0]}) && j < ({lowering.bounds.bounds[2]})"
+            k_end = f"{K_inner} && __mk < ({lowering.bounds.bounds[1]})"
+            output_guard = f"__mi < ({lowering.bounds.bounds[0]}) && __mj < ({lowering.bounds.bounds[2]})"
         # ``M`` / ``N`` / ``K_inner`` are compile-time-constant tile widths, so every loop
         # (including the ``k`` dot-product accumulation) carries ``DACE_UNROLL`` -- the
         # accumulator stays in a register and the compiler can re-vectorise the fold.
         dot = [
             f"{out_dtype} acc = {out_dtype}(0);",
             "DACE_UNROLL",
-            f"for (std::size_t k = 0; k < {k_end}; ++k) {{",
-            f"    acc += _a[i * {K_inner} + k] * _b[k * {N} + j];",
+            f"for (std::size_t __mk = 0; __mk < {k_end}; ++__mk) {{",
+            f"    acc += _a[__mi * {K_inner} + __mk] * _b[__mk * {N} + __mj];",
             "}",
             update,
         ]
         # Spread over a thread group, each thread computes the dot products of its own (i, j) elements
         code = distributed_element_loop(
             M * N,
-            [f"const std::size_t i = __e / {N};", f"const std::size_t j = __e % {N};"],
+            [f"const std::size_t __mi = __e / {N};", f"const std::size_t __mj = __e % {N};"],
             "\n".join(dot),
             lowering=output_lowering,
         )
@@ -210,9 +213,9 @@ class TileMMA(TileOp):
             guard = [] if output_guard is None else [f"        if (!({output_guard})) continue;"]
             lines = [
                 "DACE_UNROLL",
-                f"for (std::size_t i = 0; i < {M}; ++i) {{",
+                f"for (std::size_t __mi = 0; __mi < {M}; ++__mi) {{",
                 "    DACE_UNROLL",
-                f"    for (std::size_t j = 0; j < {N}; ++j) {{",
+                f"    for (std::size_t __mj = 0; __mj < {N}; ++__mj) {{",
                 *guard,
                 *(f"        {line}" for line in dot),
                 "    }",
