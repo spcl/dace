@@ -923,6 +923,33 @@ def test_nested_sdfg_mapping_keeps_matching_the_connected_shape():
     sdfg.validate()
 
 
+def test_a_value_folded_into_a_shape_reaches_the_mapping_of_the_nested_sdfg():
+    """huffman_decode: the shape took the value of the block count, and the nested SDFG that is given the array kept the
+    symbol."""
+    inner = dace.SDFG("inner")
+    inner.add_symbol("m", dace.int64)
+    inner.add_array("a", ["m"], dace.float64)
+    body = inner.add_state()
+    body.add_mapped_tasklet("t", {"i": "0:m"}, {}, "y = i", {"y": dace.Memlet("a[i]")}, external_edges=True)
+
+    sdfg = dace.SDFG("value_in_shape_and_mapping")
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_symbol("m", dace.int64)
+    sdfg.add_array("A", ["m"], dace.float64, transient=True)
+    sdfg.add_array("B", ["n"], dace.float64)
+    call_state = sdfg.add_state_after(sdfg.add_state("init"), "call", assignments={"m": "(n if (n >= 4) else 1)"})
+    call = call_state.add_nested_sdfg(inner, {}, {"a"}, {"m": "m"})
+    whole = call_state.add_access("A")
+    call_state.add_edge(call, "a", whole, None, dace.Memlet("A[0:m]"))
+    call_state.add_edge(whole, None, call_state.add_write("B"), None, dace.Memlet("A[0:m] -> [0:m]"))
+    sdfg.validate()
+
+    SymbolPropagation().apply_pass(sdfg, {})
+
+    assert "m" not in {str(s) for s in sdfg.arrays["A"].free_symbols}
+    sdfg.validate()
+
+
 def test_a_value_naming_a_symbol_the_loop_rebinds_does_not_cross_the_loop():
     sdfg = dace.SDFG("value_across_rebinding_loop")
     sdfg.add_array("out", [2], dace.int64)
