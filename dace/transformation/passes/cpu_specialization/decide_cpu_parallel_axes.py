@@ -15,7 +15,10 @@ level, in order:
    vertical level of ``cloudsc_monolith``, and ``newdxx_g``'s map over 5 atoms around its ``ngms`` maps.
    A map of unknown length that only reduces what maps in its body each own the elements of (contour_integral's
    ``Tz[i, j] += zz[n] * Ham[n, i, j]`` over ``n``) is versioned: on fewer iterations than threads it runs
-   sequentially and those maps share out, without a copy or an atomic (:func:`owning_body_maps`).
+   sequentially and those maps share out, without a copy or an atomic (:func:`owning_body_maps`). It also runs
+   sequentially when the buffers an iteration fills, divided by the threads, exceed
+   ``compiler.max_stack_array_size`` (a convolution's product over the whole batch, per tap of its kernel): every
+   thread would hold them all.
 2. **A reducing map.** A map whose write-conflict-resolved outputs are indexed by some of its axes shares those
    out, all of them (an OpenMP ``collapse``), and walks the reduced ones in an inner sequential map, so no write
    needs an atomic (tsvc ``s176``: 7.1 s of ``omp atomic`` against numba's 1.0 s; gem's blocks and points). When
@@ -53,6 +56,7 @@ from typing import Any
 import sympy
 
 from dace import SDFG, cpf_lowering, data, dtypes, properties, subsets, symbolic
+from dace.config import Config
 from dace.libraries.standard.helper import is_reentered_cpu_transfer
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
@@ -69,6 +73,7 @@ from dace.transformation.helpers import (
     share_out_past_leading_small_axes,
     small_map_axes,
 )
+from dace.transformation.interstate.loop_to_map import problem_sized
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.analysis.owner_axes import (
@@ -88,7 +93,10 @@ from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER
 from dace.transformation.passes.cpu_specialization.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.loop_specialization import version_block
 from dace.transformation.passes.minimize_access_strides import access_begins, as_basic, strided_accesses
-from dace.transformation.passes.privatize_transients import privatize_interior_transients
+from dace.transformation.passes.privatize_transients import (
+    interior_transients_to_privatize,
+    privatize_interior_transients,
+)
 from dace.transformation.passes.split_reduced_axes import mark_nonatomic, split_off_reduced_axes
 
 #: Schedules a CPU map or library node still parallelizes under. ``Default`` is included because
@@ -429,17 +437,11 @@ def holds_library_nodes(state: SDFGState, wrapper: nodes.MapEntry) -> bool:
 
 
 def map_to_loops(sdfg: SDFG, entry: nodes.MapEntry) -> None:
-    """Turn the map at ``entry``, at the top of a state of ``sdfg``, into one loop per axis."""
-    # An earlier map of the same state left a loop between the states it was split into
-    state = next(state for state in sdfg.states() if entry in state.nodes())
-    axes = [entry]
-    if len(entry.map.params) > 1:
-        count = len(entry.map.params)
-        MapExpansion.apply_to(sdfg, map_entry=entry, verify=False)
-        while len(axes) < count:
-            axes.append(next(n for n in state.scope_children()[axes[-1]] if isinstance(n, nodes.MapEntry)))
-    for axis in reversed(axes):
-        MapToForLoop.apply_to(sdfg, map_entry=axis, verify=False)
+    """Turn the map at ``entry``, at the top of a state of ``sdfg``, into one loop per dimension."""
+    # MapToForLoop takes one dimension. The innermost goes first: the wrapper it leaves under a map goes with that map
+    entries = MapExpansion.apply_to(sdfg, map_entry=entry) if len(entry.map.params) > 1 else [entry]
+    for level in reversed(entries):
+        MapToForLoop.apply_to(sdfg, map_entry=level)
 
 
 def body_maps(
@@ -500,6 +502,16 @@ def owning_body_maps(
     if any(small_count(entry.map.range.num_elements(), resolver.facts_at(inner)) for inner, entry in maps):
         return []
     return maps
+
+
+def filled_bytes(state: SDFGState, entry: nodes.MapEntry, children: dict[Any, list[nodes.Node]]) -> Any:
+    """The bytes an iteration of ``entry`` fills in transient arrays of a size neither literal nor ``SMALL``."""
+    buffers = {node.data: node.desc(state) for node in children[entry] if isinstance(node, nodes.AccessNode)}
+    return sum(
+        desc.total_size * desc.dtype.bytes
+        for name, desc in buffers.items()
+        if desc.transient and type(desc) is data.Array and problem_sized(state.sdfg, name)
+    )
 
 
 def fills_team(trips: Any, team: int, facts: symbolic.Facts) -> bool:
@@ -1078,14 +1090,21 @@ class DecideCpuParallelAxes(ppl.Pass):
     def version_few_trips(self, state: SDFGState, entry: nodes.MapEntry) -> SDFG | None:
         """Version ``entry`` when it holds the maps of :func:`owning_body_maps`: on fewer iterations than
         threads it runs in order and those maps share out, else it shares its own iterations out as any other map.
+        Buffers larger than ``compiler.max_stack_array_size`` per thread (:func:`filled_bytes`) keep it in order too.
 
         :returns: the nested SDFG of the two versions, not yet visited, or ``None`` when ``entry`` is no such map.
         """
-        maps = owning_body_maps(state, entry, state.scope_children(), self.resolver)
-        if not maps or not all(privatize_interior_transients(inner.sdfg, inner, entry) for inner, entry in maps):
+        children = state.scope_children()
+        maps = owning_body_maps(state, entry, children, self.resolver)
+        if not maps or any(interior_transients_to_privatize(inner.sdfg, inner, entry) is None for inner, entry in maps):
             return None
+        for inner, body_map in maps:
+            privatize_interior_transients(inner.sdfg, inner, body_map)
         SupplyNumThreads().apply_pass(state.sdfg, {})
         condition = f"{symbolic.symstr(entry.map.range.num_elements())} < {symbolic.NUM_THREADS_SYMBOL}"
+        if (filled := filled_bytes(state, entry, children)) != 0:
+            limit = Config.get("compiler", "max_stack_array_size")
+            condition += f" or {symbolic.symstr(filled)} > {limit} * {symbolic.NUM_THREADS_SYMBOL}"
         few, many = version_map(state, entry, condition, "few_or_many_trips", "few_trips", "many_trips")
         for region in (few, many):
             version = region.start_block
