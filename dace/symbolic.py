@@ -4049,8 +4049,8 @@ def nonnegative_integers(dividend, divisor) -> bool:
     divisor. A zero divisor is excluded, where the floored helpers give 0 and C traps. Without SymPy assumptions, the
     proof uses the facts set by :func:`printing_facts`."""
     if (
-        dividend.is_integer
-        and divisor.is_integer
+        integer_operand(dividend)
+        and integer_operand(divisor)
         and divisor.is_positive
         and (dividend.is_nonnegative or (has_rounding(dividend) and provably_nonnegative(dividend, Facts.none())))
     ):
