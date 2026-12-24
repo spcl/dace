@@ -228,7 +228,7 @@ def segments_from_a_base() -> dace.SDFG:
 # Reproducer: QE init_us_2_acc, whose proven atom loop got a second check, on segments of width jkb + nhnt
 def test_a_loop_its_facts_already_prove_gets_no_check():
     sdfg = segments_from_a_base()
-    sdfg.add_data_assumption("off", symbolic.disjoint_segments(0, N - 1, dace.symbol("W")))
+    sdfg.add_premise("off", P.DISJOINT_SEGMENTS(width="W"))
     assert VersionUnderDisjointPremises().apply_pass(sdfg, {}) is None
     assert not conditionals(sdfg)
 
