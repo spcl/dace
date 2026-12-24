@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests that schedule trees record which dataflow scope allocates a container."""
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -167,8 +169,35 @@ def test_transient_outside_of_maps_is_shared():
 def test_access_outside_of_the_allocating_scope():
     tree = _transient_in_map().as_schedule_tree()
     tree.add_child(tn.CopyNode(target="A", memlet=dace.Memlet("local[0:2] -> [0:2]")))
-    with pytest.raises(ValueError, match="accessed outside of the dataflow scope"):
-        tree.as_sdfg()
+    with pytest.warns(UserWarning, match='"local" is accessed outside of the dataflow scope'):
+        sdfg = tree.as_sdfg(simplify=False)
+    assert "local" in sdfg.arrays
+    assert not _is_local_to_map(sdfg, "local")
+
+
+def test_split_of_the_allocating_scope():
+    """If a pass splits a map without copying its allocations, both parts share the container."""
+    write = _tasklet("out = 5", {}, "local[0]")
+    parts = [
+        _map(
+            "j",
+            4,
+            dace.ScheduleType.Sequential,
+            [_tasklet(f"out = inp + {k}", {"inp": "local[0]"}, f"A[4 * i + j + {8 * k}]")],
+        )
+        for k in range(2)
+    ]
+    tree = tn.ScheduleTreeRoot(
+        name="allocation_split",
+        containers={"A": data.Array(dace.float64, [16]), "local": data.Scalar(dace.float64, transient=True)},
+        children=[
+            _map("i", 2, dace.ScheduleType.Sequential, [tn.AllocNode(target="local"), write, parts[0]]),
+            _map("i", 2, dace.ScheduleType.Sequential, [parts[1]]),
+        ],
+    )
+    with pytest.warns(UserWarning, match='"local" is accessed outside of the dataflow scope'):
+        sdfg = tree.as_sdfg()
+    assert _run(sdfg) == [5] * 8 + [6] * 8
 
 
 def test_copies_of_maps_have_their_own_containers():
@@ -585,6 +614,39 @@ def test_missing_allocation_with_explicit_lifetime(lifetime):
     assert "inner" not in sdfg.arrays
 
 
+def test_unused_scalar_is_removed():
+    """Simplification removes scalars that an iteration allocates, but does not read."""
+    computation = nodes.Tasklet("compute", set(), {"out", "unused"}, "out = i; unused = i + 1")
+    tasklet = tn.TaskletNode(
+        node=computation, in_memlets={}, out_memlets={"out": dace.Memlet("A[i]"), "unused": dace.Memlet("local[0]")}
+    )
+    tree = tn.ScheduleTreeRoot(
+        name="allocation_unused_scalar",
+        containers={"A": data.Array(dace.float64, [16]), "local": data.Scalar(dace.float64, transient=True)},
+        children=[_map("i", 16, dace.ScheduleType.CPU_Multicore, [tasklet])],
+    )
+    sdfg = tree.as_sdfg()
+    assert all("local" not in nested.arrays for nested in sdfg.all_sdfgs_recursive())
+    assert _run(sdfg) == list(range(16))
+
+
+def test_scalar_allocation_in_branch():
+    """Passes may move the contents of a map, including its allocations, to a branch. Scalars do not depend on it."""
+    tree = _scalars_without_allocation(dace.ScheduleType.CPU_Multicore, 16)
+    (scope,) = [node for node in tree.children if isinstance(node, tn.MapScope)]
+    guard = tn.IfScope(condition=CodeBlock("i >= 2"), children=[tn.AllocNode(target="outer"), *scope.children])
+    guard.parent = scope
+    for child in guard.children:
+        child.parent = guard
+    scope.children = [guard]
+    sdfg = tree.as_sdfg()
+    sdfg.name += "_branch"
+    assert sdfg.arrays.keys() == {"A"}
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*cannot have the lifetime.*")
+        sdfg.generate_code()
+
+
 @pytest.mark.parametrize("simplify", (False, True))
 def test_loop_carries_array_through_map(simplify):
     """An array that only a map uses may carry values between the iterations of a loop around the map."""
@@ -623,5 +685,9 @@ if __name__ == "__main__":
     test_missing_allocation_in_sequential_scope(dace.ScheduleType.CPU_Multicore, 1)
     test_missing_allocation_with_explicit_lifetime(dace.AllocationLifetime.SDFG)
     test_missing_allocation_with_explicit_lifetime(dace.AllocationLifetime.Persistent)
+    test_access_outside_of_the_allocating_scope()
+    test_split_of_the_allocating_scope()
+    test_unused_scalar_is_removed()
+    test_scalar_allocation_in_branch()
     test_loop_carries_array_through_map(False)
     test_loop_carries_array_through_map(True)

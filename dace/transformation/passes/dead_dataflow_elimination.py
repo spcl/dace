@@ -258,8 +258,19 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         # * Library nodes being dead depend on configuration (and side-effects)
 
         # Check that all successors are dead
-        if any(succ not in dead_nodes for succ in state.successors(node)):
-            return False
+        live_edges = [e for e in state.out_edges(node) if e.dst not in dead_nodes]
+        if live_edges:
+            # An empty memlet from data to a scope exit does not read the data, but only keeps the node in the scope
+            if not isinstance(node, nodes.AccessNode) or any(
+                not isinstance(e.dst, nodes.ExitNode) or not e.data.is_empty() for e in live_edges
+            ):
+                return False
+            # Other nodes of the same data may read it
+            if any(
+                other is not node and other.root_data == node.root_data and state.out_degree(other) > 0
+                for other in state.data_nodes()
+            ):
+                return False
 
         # Determine on a case-by-case basis
         if isinstance(node, nodes.LibraryNode):

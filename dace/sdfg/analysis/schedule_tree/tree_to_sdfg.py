@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
+import warnings
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -976,7 +977,9 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             access_node, memlet = to_connect[name]
             # Special case: connect tasklets without outputs via an empty Memlet to the MapExit node.
             if isinstance(memlet, Memlet) and memlet.is_empty():
-                self._current_state.add_nedge(access_node, map_exit, memlet)
+                # Nodes with successors already run before the exit
+                if self._current_state.out_degree(access_node) == 0:
+                    self._current_state.add_nedge(access_node, map_exit, memlet)
                 continue
 
             in_connector_name = f"{PREFIX_PASSTHROUGH_IN}{name}"
@@ -1555,10 +1558,12 @@ def _extract_allocations(
     """
     Removes the allocation nodes from a schedule tree, and returns which containers every dataflow scope allocates.
 
+    Passes may move or split scopes without regard to the allocation nodes. If a container that a scope allocates is also
+    accessed outside of such scopes, its allocation nodes are ignored (with a warning), so that all accesses share it.
+
     :param stree: The schedule tree, which is modified in-place.
     :return: Pairs of a dataflow scope and the containers it allocates, with their lifetimes. Allocations that are not in
              a dataflow scope are returned with None instead of the scope.
-    :raises ValueError: If a container that a scope allocates is also accessed outside of such scopes.
     """
     owners: dict[int | None, tn.DataflowScope | None] = {}
     allocations: dict[tuple[int | None, str], list[tuple[int, tn.AllocNode]]] = defaultdict(list)
@@ -1577,6 +1582,7 @@ def _extract_allocations(
     # Find the scopes around all uses of the containers, from the outermost to the innermost, and the first use
     scopes_around_uses: dict[tuple[int | None, str], list[tn.ScheduleTreeScope]] = {}
     first_use: dict[tuple[int | None, str], int] = {}
+    shared: set[str] = set()
     for position, node in enumerate(all_nodes):
         if isinstance(node, tn.AllocNode):
             continue
@@ -1584,15 +1590,24 @@ def _extract_allocations(
             path = _ancestors(node)[::-1]
             key = next((id(scope) for scope in reversed(path) if (id(scope), name) in allocations), None)
             if key is None and (None, name) not in allocations:
-                raise ValueError(f'Container "{name}" is accessed outside of the dataflow scope that allocates it')
+                shared.add(name)
+                continue
             first_use.setdefault((key, name), position)
             previous = scopes_around_uses.get((key, name), path)
             scopes_around_uses[key, name] = [a for a, b in zip(previous, path) if a is b]
+
+    for name in sorted(shared):
+        warnings.warn(
+            f'Container "{name}" is accessed outside of the dataflow scope that allocates it. It is allocated once '
+            "instead, and shared by all iterations."
+        )
 
     def lifetime_of(key: int | None, name: str) -> dtypes.AllocationLifetime:
         lifetime = stree.containers[name].lifetime
         if not lifetime.is_automatic and not lifetime.is_region:
             return lifetime
+        if lifetime.is_automatic and isinstance(stree.containers[name], data.Scalar):
+            return lifetime  # Code generation declares scalars and cannot allocate them in regions
         if len(allocations[key, name]) == 1 and (key, name) in first_use:
             ((position, allocation),) = allocations[key, name]
             # Control flow scopes between the allocating dataflow scope and the next inner one
@@ -1614,7 +1629,8 @@ def _extract_allocations(
 
     result: dict[int | None, dict[str, dtypes.AllocationLifetime]] = defaultdict(dict)
     for key, name in allocations:
-        result[key][name] = lifetime_of(key, name)
+        if name not in shared:
+            result[key][name] = lifetime_of(key, name)
     for node in all_nodes:
         if isinstance(node, tn.AllocNode):
             del node.parent.children[_list_index(node.parent.children, node)]
