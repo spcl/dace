@@ -729,7 +729,7 @@ def recompute_fuse_for_gpu(sdfg: SDFG) -> int:
 
 
 def unroll_short_loops(sdfg: SDFG) -> None:
-    """Fully unroll every constant-trip loop of at most ``optimizer.canonicalization.unroll_limit`` iterations (``ShortLoopUnroll``), in every SDFG, the innermost f."""
+    """Fully unroll every short constant-trip loop (``ShortLoopUnroll``) in every SDFG, the innermost first."""
     for nested in reversed(list(sdfg.all_sdfgs_recursive())):
         ShortLoopUnroll().apply_pass(nested, {})
     # A copy reads its tables at a literal index, its guard too: the copies a guard rules out go before the indices

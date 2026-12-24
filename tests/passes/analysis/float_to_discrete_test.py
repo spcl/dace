@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``FloatToDiscreteFlow`` names each reassociated float result (a summing Reduce or Scan, a WCR sum out of a map)
-that reaches an integer or boolean container, a symbol, or a branch or loop condition; ``optimizer.canonicalization.
-fp_stable`` rules what happens then -- a warning by default (the lift stays permitted), a refusal when false."""
+that reaches an integer or boolean container, a symbol, or a branch or loop condition, in a warning. The lift stays."""
 
 import warnings
 

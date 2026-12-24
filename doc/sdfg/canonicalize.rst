@@ -46,7 +46,10 @@ returns the same SDFG. ``canonicalize`` followed by ``finalize_for_target`` is t
 
     sdfg.compile()
 
-Every argument after the SDFG is keyword-only:
+The GPU decisions can be steered with the ``gpu`` argument of ``finalize_for_target``, a
+:class:`~dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline.GPUSpecializationOptions`.
+
+Every argument of ``canonicalize`` after the SDFG is keyword-only:
 
 .. list-table::
    :header-rows: 1
@@ -105,8 +108,8 @@ inside the pipeline must preserve them.
    with an enclosing map, the chunk of a find-first search, and the tile a wavefront skew walks (64 by 64 on both
    targets, with a thread-block diagonal inside a GPU tile). Canonicalization does not tile any other nest.
 7. **Guards are hoisted.** A guard that no iteration changes sits around its map, with one map per branch, and is not
-   tested in every iteration. Hoisting it out of a loop is a step of the target specialization. The guards sink into the maps before fusion, so that they do not block it, and leave
-   them afterwards.
+   tested in every iteration. Hoisting it out of a loop is a step of the target specialization. The guards sink into
+   the maps before fusion, so that they do not block it, and leave them afterwards.
 8. **No shared temporaries.** Two map scopes, or two loops, that each write a temporary before they read it use two
    containers. A pass that copies a scope gives the copy its own temporaries.
 9. **Deterministic.** The same input SDFG and the same DaCe commit produce the same form, node for node.
@@ -116,7 +119,8 @@ Premises
 --------
 
 A premise is an input contract: something the caller knows of a symbol or an input array and the program does not
-show. Every proof can use it. Premises are stated per name, as members of :class:`dace.PremiseKind`, called with
+show. Every proof can use it. Premises are stated per name, as members of ``dace.PremiseKind``
+(:class:`~dace.premises.kinds.PremiseKind` describes each kind), called with
 arguments where a kind takes any:
 
 .. code-block:: python
@@ -247,7 +251,5 @@ the form gets the class its rendering comment states, for example ``sequential_w
 known), ``guarded_fallback``, or ``never_examined``. A dict argument is filled with the record; a path gets the
 record appended as one JSON line. Without ``stats``, the pipeline does the same work and records nothing.
 
-To find the stage that broke a program, pass ``validate_all=True`` to
-:class:`~dace.transformation.passes.canonicalize.pipeline.CanonicalizationPipeline`: it validates after every stage
-that reported a modification and so pinpoints the stage that produced an invalid SDFG, and ``validate=True``
-validates the final result.
+To find the stage that broke a program, pass ``validate_all=True``: the SDFG is validated after every stage that
+reported a modification, which names the stage that produced an invalid one.

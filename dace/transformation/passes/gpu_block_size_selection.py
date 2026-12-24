@@ -27,7 +27,6 @@ axes of the smallest strides last, the contiguous one on ``x``.
 The coalesced axis -- the one indexing the most accesses at unit stride, ``x`` on a tie -- starts
 at half a warp (:func:`coalesced_lane_floor`: 16 on NVIDIA, 32 on a CDNA wavefront), so a warp's
 load covers at most two contiguous runs; a square or cube would split it into 8-element pieces.
-``compiler.cuda.block_min_lanes`` raises the floor, never lowers it.
 
 The block is grown one doubling at a time, always on the axis with the most domain left to cover
 (``extent / block``), so a skewed domain gets a matching rectangle (``8 x 1024`` ->
