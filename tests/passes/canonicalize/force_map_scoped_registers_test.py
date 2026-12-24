@@ -66,7 +66,7 @@ def test_a_dynamically_sized_map_scoped_transient_is_a_stack_array_that_computes
     storage = storage_of(sdfg, "tmp")
     assert storage == dace.StorageType.Register and storage.force
     code = cpf(sdfg)
-    assert "double tmp[cpf_max(1, M)];" in code
+    assert "double tmp[(size_t)(cpf_max(1, M))];" in code
     assert "new double" not in code
     A = np.random.default_rng(0).random((5, 7))
     out = np.zeros_like(A)
