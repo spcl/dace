@@ -636,7 +636,7 @@ def dead_part_of_fill_map(
 def fill_index(state: SDFGState, entry: nodes.MapEntry, axis: int) -> tuple[str, symbolic.SymbolicType] | None:
     """The parameter of ``entry`` whose value plus an offset is the one row the fill writes along ``axis``, with that
     offset; ``None`` when the map's body writes the axis some other way, as a nested body writing it whole does."""
-    begin, end, _ = next(iter(state.in_edges(state.exit_node(entry)))).data.subset.ranges[axis]
+    begin, end, _ = data_in_edges(state, state.exit_node(entry))[0].data.subset.ranges[axis]
     index = symbolic.pystr_to_symbolic(begin)
     params = [sym for sym in index.free_symbols if str(sym) in entry.map.params]
     if begin != end or len(params) != 1:
@@ -673,7 +673,7 @@ def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, left: Kept) -> None
         entry.map.range[entry.map.params.index(param)] = (kept[0] - offset, kept[1] - offset, 1)
     else:
         # A fill node writes what its memlet names
-        inner = state.in_edges(exit_node)[0]
+        inner = data_in_edges(state, exit_node)[0]
         inner.data.subset[axis] = kept
         inner.data.volume = inner.data.subset.num_elements()
     outer.data.subset[axis] = kept

@@ -89,7 +89,7 @@ class MapReduceFusion(pm.SingleStateTransformation):
         tmap_exit = self.tmap_exit
         in_array = self.in_array
         reduce_node = self.reduce
-        out_data = graph.out_edges(reduce_node)[0].data.data
+        out_data = reduce_node.output_edge(graph).data.data
 
         # `shared_transients()` below only ever reports transients, so a non-transient `in_array`
         # passes every remaining check and silently loses the producer this fusion deletes.
@@ -150,7 +150,7 @@ class MapReduceFusion(pm.SingleStateTransformation):
 
         # Every kept axis needs its place in the output.
         axes = reduce_node.axes or list(range(len(rin_memlet.subset)))
-        return output_axes(rin_memlet.subset, axes, graph.out_edges(reduce_node)[0].data.subset) is not None
+        return output_axes(rin_memlet.subset, axes, reduce_node.output_edge(graph).data.subset) is not None
 
     def match_to_str(self, graph):
         return " -> ".join(str(node) for node in [self.tasklet, self.tmap_exit, self.reduce])
@@ -175,7 +175,7 @@ class MapReduceFusion(pm.SingleStateTransformation):
         # Find which indices should be removed from new memlet
         input_edge = reduce_node.input_edge(graph)
         axes = reduce_node.axes or list(range(len(input_edge.data.subset)))
-        array_edge = graph.out_edges(reduce_node)[0]
+        array_edge = reduce_node.output_edge(graph)
 
         # The fused map takes the removed nodes' ordering: a Reduce without identity folds into what an earlier
         # write (its zero fill) left, ordered by an empty edge only
