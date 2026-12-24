@@ -214,7 +214,7 @@ def _local_state_fusion(sdfg: SDFG, region) -> int:
     cfrs = [region] + list(region.all_control_flow_regions(recursive=True))
     # Reuse one configured instance; state-object override avoids per-pair id lookups.
     xform = StateFusionExtended()
-    xform.region_facts = {}
+    xform.resolver = SymbolResolver()
     xform.side_effect_cache = {}
     xform.shape_cache = {}
     for cfr in cfrs:
