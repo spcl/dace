@@ -20,6 +20,7 @@ from dace.frontend.operations import detect_reduction_type
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.state import is_read, is_written
 from dace.sdfg.tasklet_utils import single_assignment
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
@@ -760,7 +761,7 @@ class LiftMapReductionToReduce(ppl.Pass):
         renamed = False
         for st in inner.states():
             for an in list(st.data_nodes()):
-                if an.data == conn and st.in_degree(an) >= 1 and st.out_degree(an) == 0:
+                if an.data == conn and is_written(st, an) and not is_read(st, an):
                     an.data = new_inner
                     for e in st.in_edges(an):
                         if e.data is not None and e.data.data == conn:

@@ -32,7 +32,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.analysis.injectivity import wrapped_write_is_injective
 from dace.sdfg.propagation import align_memlet, propagate_memlet, propagate_subset
-from dace.sdfg.sdfg import interstate_bound_names, scope_bound_names
+from dace.sdfg.sdfg import interstate_bound_names, memoize_facts, scope_bound_names
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -469,6 +469,9 @@ def resolved(expr: sp.Basic, bindings: dict[str, sp.Basic], assigned: set[str]) 
         pending = {s: bindings[s.name] for s in expr.free_symbols if s.name in bindings}
         if not pending:
             break
+        flags = array_facts.truth_values({s.name: value for s, value in pending.items()})
+        if flags and (expr := array_facts.compared_flags(expr, flags)) is None:
+            return None
         expr = expr.xreplace(pending)
     return None if {s.name for s in expr.free_symbols} & assigned else expr
 
@@ -547,8 +550,10 @@ def exact_accesses(
             != [str(d) for d in outer_desc.shape]
         ):
             return None
-        assigned = {name for edge in ns.sdfg.all_interstate_edges() for name in edge.data.assignments}
-        bindings = nested_bindings(state, ns)
+        interstate = {name for edge in ns.sdfg.all_interstate_edges() for name in edge.data.assignments}
+        assigned = loop_varying_symbols(ns.sdfg)
+        scoped = assigned - interstate
+        bindings = {k: v for k, v in nested_bindings(state, ns).items() if k not in scoped}
         accessed: list[tuple[subsets.Subset | None, str | None, SDFGState | None, bool, sp.Basic | None]] = []
         for block in ns.sdfg.all_control_flow_blocks():
             if isinstance(block, SDFGState):
@@ -1195,6 +1200,15 @@ def unclamped_whole(desc: dt.Data) -> subsets.Range:
     return subsets.Range(extents)
 
 
+def passes_through(state: SDFGState, e: gr.MultiConnectorEdge[memlet.Memlet], name: str) -> bool:
+    """Whether ``e`` hands the container ``name`` itself through a scope entry: a copy into ``name`` stores, whichever
+    of its two ends its memlet names."""
+    if not isinstance(e.src, nodes.EntryNode) or e.data.data != name:
+        return False
+    source = state.memlet_path(e)[0].src
+    return not isinstance(source, nodes.AccessNode) or source.data == name
+
+
 def read_before_written(
     loop: LoopRegion,
     candidates: OrderedSet[str],
@@ -1263,7 +1277,7 @@ def read_before_written(
         elements = [
             e.data.get_dst_subset(e, state)
             for e in state.in_edges(dn)
-            if not e.data.is_empty() and not (isinstance(e.src, nodes.EntryNode) and e.data.data == dn.data)
+            if not e.data.is_empty() and not passes_through(state, e, dn.data)
         ]
         if any(subset is None for subset in elements):
             return {dn.data}
@@ -1788,17 +1802,21 @@ def split_loop_containers(sdfg: SDFG, loop_states: OrderedSet, ctx: "LiftContext
     """Containers accessed by loop states, split into outside-live and loop-local."""
     shared: set[str] = set()
     local: set[str] = set()
-    for state in loop_states:
-        for n in state.data_nodes():
-            if not sdfg.arrays[n.data].transient:
-                shared.add(n.data)  # non-transients are shared by definition
-            elif n.data not in shared and n.data not in local:
-                # ``access_states`` is a ``defaultdict``; use ``.get`` so probes do not insert entries.
-                holders = ctx.access_states.get(n.data)
-                if holders is not None and any(st not in loop_states and not dead_fill(st, n.data) for st in holders):
-                    shared.add(n.data)
-                else:
-                    local.add(n.data)
+    # Each container filled outside the loop is held against the same facts
+    with memoize_facts(sdfg):
+        for state in loop_states:
+            for n in state.data_nodes():
+                if not sdfg.arrays[n.data].transient:
+                    shared.add(n.data)  # non-transients are shared by definition
+                elif n.data not in shared and n.data not in local:
+                    # ``access_states`` is a ``defaultdict``; use ``.get`` so probes do not insert entries.
+                    holders = ctx.access_states.get(n.data)
+                    if holders is not None and any(
+                        st not in loop_states and not dead_fill(st, n.data) for st in holders
+                    ):
+                        shared.add(n.data)
+                    else:
+                        local.add(n.data)
     return shared, local
 
 
@@ -2735,9 +2753,9 @@ class LoopLift:
     lifted_entry: nodes.MapEntry | None = None
     lifted_state: SDFGState | None = None
 
-    def probe(self, permissive: bool = False) -> bool:
+    def probe(self) -> bool:
         """Whether :attr:`loop` lifts as the graph stands; on a refusal, :attr:`last_refusal` says why."""
-        return self.can_lift(self.loop.parent_graph, self.loop.sdfg, permissive)
+        return self.can_lift(self.loop.parent_graph, self.loop.sdfg)
 
     def rewrite(self) -> None:
         """Lift :attr:`loop`, which :meth:`probe` accepted on the current graph."""

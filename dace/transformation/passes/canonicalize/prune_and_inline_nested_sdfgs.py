@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Prune dead connectors and inline single-state nested SDFGs, in the order the matcher applied them."""
 
 from dataclasses import dataclass, field
@@ -7,7 +8,6 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import SDFG
-from dace.config import Config
 from dace.properties import Property, make_properties
 from dace.sdfg import nodes
 from dace.sdfg.propagation import propagate_memlets_state
@@ -94,16 +94,7 @@ def accepts(
     owner = state.sdfg
     # Bound by node OBJECT: ``PatternNode.__get__`` returns a non-int as-is, so no node index is resolved.
     xform.setup_match(owner, 0, -1, {pattern_node: node}, 0, override=True)
-    try:
-        return xform.can_be_applied(state, 0, owner, permissive=False)
-    except Exception as exception:
-        if Config.get_bool("optimizer", "match_exception"):
-            raise
-        print(
-            f"WARNING: {type(xform).__name__}::can_be_applied triggered a "
-            f"{type(exception).__name__} exception: {exception}"
-        )
-        return False
+    return xform.can_be_applied(state, 0, owner, permissive=False)
 
 
 @make_properties

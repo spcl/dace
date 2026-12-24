@@ -35,12 +35,14 @@ from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.state import ControlFlowBlock, LoopRegion, is_written
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, is_written
 from dace.symbolic import as_expr
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
-from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis import analysis, loop_analysis
+from dace.transformation.passes.scalar_fission import AccessIndex, DefiniteWrites, MustDefinition
+from dace.utils import find_new_name
 
 #: Prefix for the collision-count scalar the guard allocates (one per guarded idx).
 _COUNT_PREFIX = "_scatter_guard_count_"
@@ -225,11 +227,11 @@ def insert_scatter_guard(
     sdfg: SDFG,
     idx_name: str,
     emit_trap: bool = True,
-    elide_if_injective: bool = True,
     index_slice: ScatterIndexSlice | None = None,
     region: SDFG | None = None,
 ) -> str | None:
-    """Emit a tag+verify+abort guard for ``idx_name`` at the earliest legal CFG point.
+    """Emit a tag+verify+abort guard for ``idx_name`` at the earliest legal CFG point, or none when a whole 1-D index
+    array is distinct at compile time (:func:`scatter_index_is_provably_injective`).
 
     :param sdfg: The data-owning SDFG: ``idx_name`` and the new count/tag descriptors are
         resolved and added here. Normally the root SDFG.
@@ -240,14 +242,6 @@ def insert_scatter_guard(
         symbol is returned for the caller to thread into its own runtime
         check (e.g. a ``ConditionalBlock`` selecting between a parallel and
         a fallback sequential branch).
-    :param elide_if_injective: When ``True`` (default -- *Lever 1*), first run the
-        compile-time injectivity analysis (:func:`scatter_index_is_provably_injective`).
-        If it proves ``idx_name``'s runtime values are all distinct, no guard is emitted
-        at all (a plain scatter with no runtime check): the runtime ``ScatterConflictCheck``
-        would inevitably find a zero duplicate-count, so the O(n) passes it runs are
-        pure overhead. Pass ``False`` to force a guard regardless (e.g. structural tests).
-        Ignored (no elision) when ``index_slice`` is given -- the injectivity analysis only
-        covers a 1-D full-array producer.
     :param index_slice: When given, ``idx_name`` may be a rank>=2 Array: the guard scans only
         the 1-D window ``index_slice`` describes instead of requiring the whole array be 1-D.
     :param region: The control-flow region the new guard STATES are placed into (its own
@@ -256,6 +250,8 @@ def insert_scatter_guard(
         wrapper NestedSDFG must stay a trivial single-state body for a later inline+collapse
         pass to fuse -- ``index_slice.fixed`` expressions only need to resolve against
         ``region``, not the innermost owning sdfg.
+        The guard goes into the branch that writes ``idx_name`` where only that one does (:func:`guard_region`). The
+        count is then 1 on the other paths: nothing was compared, so the caller takes its fallback.
     :returns: ``None`` when ``emit_trap=True`` OR when the guard was elided as provably
               conflict-free; the duplicate-count symbol name
               (``__scatter_guard_check_<count>``) when ``emit_trap=False`` and a guard was
@@ -263,7 +259,7 @@ def insert_scatter_guard(
               there means "no dispatch needed -- proven safe, lift unconditionally". A guard that
               already checks the same window at the same point is reused (:func:`placed_guard`).
     :raises ValueError: If ``idx_name`` is not an integer Array in ``sdfg.arrays`` (1-D unless
-        ``index_slice`` is given).
+        ``index_slice`` is given), or if the elements to compare are written on every path to no place for the guard.
     """
     region = sdfg if region is None else region
 
@@ -284,14 +280,16 @@ def insert_scatter_guard(
 
     # Lever 1: static-injective elision. When the index array is provably a set of distinct
     # values at compile time, the runtime conflict check is dead weight -- drop it entirely.
-    if index_slice is None and elide_if_injective and scatter_index_is_provably_injective(sdfg, idx_name):
+    if index_slice is None and scatter_index_is_provably_injective(sdfg, idx_name):
         return None
+
+    around, region = region, guard_region(sdfg, region, idx_name, guard_window(desc, index_slice))
+    if region is None:
+        raise ValueError(f"insert_scatter_guard: '{idx_name}' may be unwritten wherever a guard could read it.")
 
     # Capture the original CFG entry + definer states BEFORE adding the guard states, whose
     # new states would otherwise pollute the source-node set both queries depend on.
-    def_states = {
-        top_level_block(state, region) for state in _find_definition_states(sdfg, idx_name) & set(region.states())
-    }
+    def_states = definers(sdfg, region, idx_name)
     placed = placed_guard(region, idx_name, guard_window(desc, index_slice), def_states, emit_trap)
     if placed is not None:
         return None if emit_trap else placed
@@ -301,8 +299,62 @@ def insert_scatter_guard(
     check_state, trap_state, count_name, trap_sym = build_guard_states(
         sdfg, idx_name, emit_trap=emit_trap, index_slice=index_slice, region=region
     )
-    _splice_guard_into_cfg(region, idx_name, check_state, trap_state, count_name, trap_sym, def_states, original_start)
+    _splice_guard_into_cfg(region, check_state, trap_state, count_name, trap_sym, def_states, original_start)
+    if region is not around and not emit_trap:
+        branches = top_level_block(region, around)
+        around.add_state_before(
+            branches,
+            f"_scatter_guard_unchecked_{idx_name}",
+            is_start_block=around.start_block is branches,
+            assignments={trap_sym: "1"},
+        )
     return None if emit_trap else trap_sym
+
+
+class IndexWrites(DefiniteWrites):
+    """Definite writes of an index array, those of a map body or a library node that fill all of it included."""
+
+    def writes(self, state: SDFGState, node: nodes.AccessNode) -> list:
+        desc = state.sdfg.arrays[node.data]
+        filled = any(analysis.writes_whole_array(state, e, desc) for e in state.in_edges(node) if not e.data.is_empty())
+        return super().writes(state, node) + ([subsets.Range.from_array(desc)] if filled else [])
+
+
+def index_definitions(sdfg: SDFG, idx_name: str) -> MustDefinition | None:
+    """What is written of ``idx_name`` where in ``sdfg``; ``None`` for a constant or an input of the program, which hold
+    their values from the start."""
+    if idx_name in sdfg.constants_prop or (sdfg.parent_sdfg is None and not sdfg.arrays[idx_name].transient):
+        return None
+    return MustDefinition(IndexWrites(idx_name, sdfg.facts()), AccessIndex(sdfg))
+
+
+def definers(sdfg: SDFG, region: ControlFlowRegion, idx_name: str) -> set[ControlFlowBlock]:
+    """The blocks of ``region`` itself that write ``idx_name``, at any depth."""
+    return {top_level_block(state, region) for state in _find_definition_states(sdfg, idx_name) & set(region.states())}
+
+
+def guard_region(
+    sdfg: SDFG, region: ControlFlowRegion, idx_name: str, window: subsets.Range
+) -> ControlFlowRegion | None:
+    """The region to check ``window`` of ``idx_name`` in, behind its last writer there: ``region``, or where only one
+    branch of a conditional writes the elements, that branch. ``None`` when no such place has all of them written on
+    every path to it: the check would read what the heap held."""
+    definitions = index_definitions(sdfg, idx_name)
+    while definitions is not None:
+        blocks = definers(sdfg, region, idx_name)
+        if blocks:
+            last = max(blocks, key=list(region.bfs_nodes(region.start_block)).index)
+            written = definitions.through(last)
+        else:
+            last, written = None, definitions.before(region.start_block)
+        if definitions.accesses.covered(list(written.values()), window):
+            break
+        branches = [branch for _, branch in last.branches] if isinstance(last, ConditionalBlock) else []
+        writing = [branch for branch in branches if definers(sdfg, branch, idx_name)]
+        if len(writing) != 1:
+            return None
+        region = writing[0]
+    return region
 
 
 def guard_window(desc: data.Array, index_slice: ScatterIndexSlice | None) -> subsets.Range:
@@ -399,6 +451,7 @@ def build_guard_states(
     region: SDFG | None = None,
     domain: symbolic.SymbolicType | None = None,
     rows: symbolic.SymbolicType = 1,
+    derive_domain: bool = True,
 ) -> tuple[SDFGState, SDFGState | None, str, str]:
     """Build (but do not splice) the guard states: check, [trap].
 
@@ -425,13 +478,21 @@ def build_guard_states(
         Defaults to deriving it from the scatter targets (:func:`scatter_index_domain`), which only
         works for an index array that literally appears in a write subset -- a synthesized key array
         does not, and must state its own bound.
+    :param derive_domain: ``False`` when the scatter names the array in a nested SDFG: the targets ``sdfg`` itself scatters
+        into through ``idx_name`` do not bound what that scatter reads, so the check sizes its buffer at run time.
     :param rows: Consecutive rows of ``idx_name`` checked each alone (``ScatterConflictCheck.rows``).
     :returns: ``(check_state, trap_state, count_name, trap_sym)``.
     """
     region = sdfg if region is None else region
     desc = sdfg.arrays[idx_name]
     idx_subset = guard_window(desc, index_slice)
-    count_name = sdfg.add_scalar(f"{_COUNT_PREFIX}{idx_name}", dtypes.int64, transient=True, find_new_name=True)[0]
+    root = sdfg
+    while root.parent_sdfg is not None:
+        root = root.parent_sdfg
+    # One name per count in the whole graph: a dispatcher in a nested SDFG reads the count under this name
+    taken = {name for nested in root.all_sdfgs_recursive() for name in nested.arrays}
+    count_name = find_new_name(f"{_COUNT_PREFIX}{idx_name}", taken)
+    sdfg.add_scalar(count_name, dtypes.int64, transient=True)
     trap_sym = f"__scatter_guard_check_{count_name}"
     sdfg.add_symbol(trap_sym, dtypes.int64)
 
@@ -457,7 +518,8 @@ def build_guard_states(
         None,
         mm.Memlet(data=count_name, subset="0"),
     )
-    _wire_owner_scratch(sdfg, idx_name, check_state, check_node, domain=domain)
+    if domain is not None or derive_domain:
+        _wire_owner_scratch(sdfg, idx_name, check_state, check_node, domain=domain)
 
     # trap: top-level tasklet reading only ``trap_sym`` (bound to the count on the incoming
     # edge), so no connectors. ``side_effects`` keeps DeadDataflowElimination from pruning it --
@@ -612,7 +674,6 @@ def top_level_block(block, region):
 
 def _splice_guard_into_cfg(
     region: SDFG,
-    idx_name: str,
     check_state: SDFGState,
     trap_state: SDFGState | None,
     count_name: str,
@@ -642,6 +703,9 @@ def _splice_guard_into_cfg(
     if def_states:
         topo_order = list(region.bfs_nodes(original_start))
         last_def = max(def_states, key=topo_order.index)
+        if region.out_degree(last_def) == 0:
+            # The count is bound on the edge out of the check, also at the end of a branch
+            region.add_state_after(last_def, f"{check_state.label}_done")
         for e in list(region.out_edges(last_def)):
             region.remove_edge(e)
             if downstream_iedge_assignments is not None:
@@ -664,6 +728,9 @@ __all__ = [
     "GuardScatterConflicts",
     "ScatterIndexSlice",
     "build_guard_states",
+    "guard_region",
+    "guard_window",
+    "index_definitions",
     "insert_row_injective_guard",
     "insert_scatter_guard",
     "names_are_free_symbols",

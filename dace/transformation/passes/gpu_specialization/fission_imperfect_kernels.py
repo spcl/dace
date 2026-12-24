@@ -29,9 +29,8 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, dtypes, properties, symbolic
-from dace.properties import CodeBlock
 from dace.sdfg import nodes, propagation
-from dace.sdfg.state import ConditionalBlock, SDFGState
+from dace.sdfg.state import SDFGState
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -42,7 +41,7 @@ from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads im
     sink_node,
     sink_plan,
 )
-from dace.transformation.passes.loop_specialization import own_local_transients, version_block
+from dace.transformation.passes.loop_specialization import own_local_transients, proven_by_a_branch, version_block
 from dace.transformation.passes.minimize_access_strides import (
     UndecidableStride,
     score_indexed_strides,
@@ -154,20 +153,6 @@ def stays_by_coalescing(state: SDFGState, entry: nodes.MapEntry) -> bool:
     return any(not reads_unit_stride(state, inner) for inner in found[0])
 
 
-def proven_by_a_branch(state: SDFGState, condition: str) -> bool:
-    """Whether ``state`` sits in an arm of a conditional that tests ``condition``."""
-    spelled = CodeBlock(condition).as_string  # as a branch stores it
-    region = state.parent_graph
-    while not isinstance(region, SDFG):
-        parent = region.parent_graph
-        if isinstance(parent, ConditionalBlock) and any(
-            branch is region and test is not None and test.as_string == spelled for test, branch in parent.branches
-        ):
-            return True
-        region = parent
-    return False
-
-
 def reaches(state: SDFGState, start: nodes.Node, target: nodes.Node, members: set[nodes.Node]) -> bool:
     """Whether ``target`` is reachable from ``start`` through ``members``."""
     seen, frontier = {start}, [start]
@@ -252,6 +237,20 @@ def sink_inner_prep(sdfg: SDFG, state: SDFGState, outer: nodes.MapEntry) -> None
             state.add_edge(inner, None, node, None, Memlet())
         if state.out_degree(node) == 0:
             state.add_edge(node, None, inner_exit, None, Memlet())
+
+
+def split_imperfect_map(state: SDFGState, entry: nodes.MapEntry) -> list[nodes.MapEntry]:
+    """Fission ``entry`` into one map per part of its body, what feeds only its inner map sunk into that first. The CPU
+    splits a fill off a fold with it too (``SplitSeededFolds``). The memlets are left to propagate.
+
+    :returns: The new maps, empty if ``entry`` cannot be split."""
+    sdfg = state.sdfg
+    sink_inner_prep(sdfg, state, entry)
+    if not MapFission.can_be_applied_to(sdfg, map_entry=entry):
+        return []
+    before = OrderedSet(state.nodes())
+    MapFission.apply_to(sdfg, verify=False, annotate=False, map_entry=entry)
+    return [n for n in state.nodes() if isinstance(n, nodes.MapEntry) and n not in before]
 
 
 @properties.make_properties
@@ -344,13 +343,13 @@ class FissionImperfectKernels(ppl.Pass):
             return
         ids = [state.node_id(node) for node in symbolic_kernels]
         split_state = copy.deepcopy(state)
-        own_local_transients(state, [split_state])
         version_block(
             state,
             f"{state.label}_by_threads",
             (condition, state, f"{state.label}_one_kernel"),
             (None, split_state, f"{state.label}_split_fill"),
         )
+        own_local_transients(state, [split_state])
         sdfg.root_sdfg.reset_cfg_list()
         for node_id in ids:
             self.split_kernel(sdfg, split_state, split_state.node(node_id), touched, parts)
@@ -364,10 +363,7 @@ class FissionImperfectKernels(ppl.Pass):
         parts: list[tuple[SDFG, SDFGState, nodes.MapEntry]],
     ) -> None:
         """Fission ``entry`` into one map per part, recording ``sdfg`` in ``touched`` and the new maps in ``parts``."""
-        sink_inner_prep(sdfg, state, entry)
-        if not MapFission.can_be_applied_to(sdfg, map_entry=entry):
-            return
-        before = OrderedSet(state.nodes())
-        MapFission.apply_to(sdfg, verify=False, annotate=False, map_entry=entry)
-        parts.extend((sdfg, state, n) for n in state.nodes() if isinstance(n, nodes.MapEntry) and n not in before)
-        touched.append(sdfg)
+        new_maps = split_imperfect_map(state, entry)
+        if new_maps:
+            parts.extend((sdfg, state, n) for n in new_maps)
+            touched.append(sdfg)

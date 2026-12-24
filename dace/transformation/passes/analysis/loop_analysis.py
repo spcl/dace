@@ -32,7 +32,9 @@ if TYPE_CHECKING:
     from dace.properties import CodeBlock
 
 
-def symbol_use_sites(sdfg: "SDFG") -> tuple[dict[str, set[int]], set[str]]:
+def symbol_use_sites(
+    sdfg: "SDFG", block_symbols: dict[ControlFlowBlock, set[str]] | None = None
+) -> tuple[dict[str, set[int]], set[str]]:
     """One walk of ``sdfg`` indexing where each symbol is used: name -> ``id()`` of every block and
     inter-state edge that references it, plus the set of names any data descriptor's shape or strides
     mention (anywhere in the SDFG tree, since a nested descriptor is materialised just as eagerly).
@@ -44,11 +46,17 @@ def symbol_use_sites(sdfg: "SDFG") -> tuple[dict[str, set[int]], set[str]]:
     itself (``with_contents=False`` -- its condition / init / update); its contents arrive as their own
     blocks. A state must be asked WITH contents: ``SDFGState.used_symbols(with_contents=False)`` returns
     the empty set, which would silently hide every real use.
+
+    :param block_symbols: What earlier walks found each block to use, extended here. For a caller that moves blocks
+                          between walks: it drops a block whose own contents it changes.
     """
+    block_symbols = {} if block_symbols is None else block_symbols
     uses: dict[str, set[int]] = {}
     for block in sdfg.all_control_flow_blocks():
-        with_contents = not isinstance(block, AbstractControlFlowRegion)
-        for name in block.used_symbols(all_symbols=True, with_contents=with_contents):
+        if block not in block_symbols:
+            with_contents = not isinstance(block, AbstractControlFlowRegion)
+            block_symbols[block] = block.used_symbols(all_symbols=True, with_contents=with_contents)
+        for name in block_symbols[block]:
             uses.setdefault(name, set()).add(id(block))
     for edge in sdfg.all_interstate_edges():
         for name in set(edge.data.free_symbols) | set(edge.data.assignments):
@@ -270,9 +278,19 @@ def range_holds(loop: LoopRegion, bounds: tuple, sdfg: "SDFG", facts: symbolic.F
         return False
     if interstate_bound_names(loop, loop) & (reads | {iterator}):
         return False
-    if loop.new_symbols(sdfg.symbols).get(iterator) not in dtypes.INTEGER_TYPES or end.atoms(sympy.Float):
+    # An enclosing loop binds its iterator with a type of its own, which may be no integer one
+    enclosing = []
+    region = loop.parent_graph
+    while region is not None and region is not sdfg:
+        if isinstance(region, LoopRegion) and region.loop_variable:
+            enclosing.append(region)
+        region = region.parent_graph
+    types = dict(sdfg.symbols)
+    for outer in reversed(enclosing):
+        types.update(outer.new_symbols(types))
+    if loop.new_symbols(types).get(iterator) not in dtypes.INTEGER_TYPES or end.atoms(sympy.Float):
         return False
-    if any(sdfg.symbols.get(name, dtypes.int64) not in dtypes.INTEGER_TYPES for name in reads - containers):
+    if any(types.get(name, dtypes.int64) not in dtypes.INTEGER_TYPES for name in reads - containers):
         return False
     forward = step.is_positive
     if forward is None and facts is not None:

@@ -18,9 +18,7 @@ kernel the test:
    arm was dropped -- this corpus exercises only the multidim path.)
 
 ``nan``/``inf`` match as equal; integer index/permutation arrays are read-only
-inputs and skipped. Inner constant-tile loops (e.g. ``heat3d``'s tile size 8)
-would unroll 512x, so ``unroll_limit`` is capped, matching the canonicalize
-sibling canonicalize recipe in :mod:`tests.passes.canonicalize.canonicalize_numerical_corpus_test`.
+inputs and skipped.
 """
 
 import contextlib
@@ -49,10 +47,9 @@ from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 from tests.corpus.tsvc_2_5 import tsvc_2_5, tsvc_2_5_numpy
+from tests.helpers.premises import known_nonnegative, nonnegative
 from tests.passes.vectorization.tile_assertions import assert_tiled_unless_pinned
 
-PEEL_LIMIT = 4
-UNROLL_LIMIT = 4
 TOL = 1e-9
 
 CORPUS = tsvc_2_5.collect()
@@ -93,13 +90,6 @@ MULTIDIM_KNOBS = [
     dict(target_isa=HOST_ISA, remainder_strategy=RemainderStrategy.FULL_MASK, branch_mode=BranchMode.MERGE),
     dict(target_isa=ISA.SCALAR, remainder_strategy=RemainderStrategy.MASKED_TAIL, branch_mode=BranchMode.FP_FACTOR),
 ]
-
-
-def known_nonnegative(sdfg: dace.SDFG) -> set[str]:
-    """What a caller such as the benchmark declares nonnegative: every size symbol and scalar argument."""
-    return set(sdfg.free_symbols) | {
-        n for n, d in sdfg.arrays.items() if isinstance(d, dace.data.Scalar) and not d.transient
-    }
 
 
 def _oracle(program):
@@ -144,11 +134,8 @@ def _canonicalized(program):
     cand = program.to_sdfg(simplify=True)
     with contextlib.redirect_stdout(io.StringIO()):
         canonicalize(
-            cand,
+            nonnegative(cand, known_nonnegative(cand)),
             validate=True,
-            peel_limit=PEEL_LIMIT,
-            unroll_limit=UNROLL_LIMIT,
-            nonnegative_symbols=known_nonnegative(cand),
         )
     return cand
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Flatten residual ``ConditionalBlock`` s into ``ITE``-tasklet form.
 
 Runs after ``SameWriteSetIfElseToITECFG`` (handles identical-write arms).
@@ -6,7 +7,7 @@ Single-arm ``if`` -> ``arr = ITE(cond, expr, arr)``; a two-arm ``if/else`` whose
 -> split into two sequential single-arm conditionals on the frozen guard + re-normalize;
 ``>=3`` arms or ``if/elif`` without ``else`` -> a chain of single-arm blocks, arm ``k``
 guarded by ``not c0 and ... and ck`` (first-match semantics);
-No ``ConditionalBlock`` remains afterwards.
+No ``ConditionalBlock`` the lanes disagree on remains afterwards; one every lane takes alike stays a branch.
 """
 
 import ast
@@ -28,7 +29,7 @@ from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg.construction_utils import assert_connector_role_matches_edges
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, is_written
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.fuse_identical_connectors import fuse_identical_connectors_around_branches
@@ -37,6 +38,7 @@ from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg 
     SameWriteSetIfElseToITECFG,
     arm_accesses_are_in_range_unguarded,
     condition_guards_iteration_symbol,
+    lanes_agree,
 )
 from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsupported
 from dace.transformation.passes.vectorization.utils.queries import collect_element_write_subsets
@@ -254,6 +256,8 @@ class BranchNormalization(ppl.Pass):
 
     def try_rewrite(self, cb: ConditionalBlock) -> bool:
         # Dispatch ``cb`` to the single-arm or disjoint two-arm rewrite.
+        if lanes_agree(cb):
+            return False
         if self.is_multi_arm(cb) and self.flatten_multi_arm_block(cb):
             return True
         # Hoist branch-invariant bindings (frontend ``__sym_z1 = z1`` alias state) out of arms so an arm
@@ -395,7 +399,7 @@ class BranchNormalization(ppl.Pass):
             ):
                 return False
         read = names & set(sdfg.arrays)
-        return not any(n.data in read and state.in_degree(n) > 0 for state in sdfg.states() for n in state.data_nodes())
+        return not any(n.data in read and is_written(state, n) for state in sdfg.states() for n in state.data_nodes())
 
     @staticmethod
     def _symbol_read_outside_arm(sym: str, arm_body: ControlFlowRegion) -> bool:
@@ -616,8 +620,10 @@ class BranchNormalization(ppl.Pass):
         return len(branches) == 2 and branches[0][0] is not None and branches[1][0] is not None
 
     def flatten_multi_arm_blocks(self, sdfg: dace.SDFG) -> int:
-        """Flatten every multi-arm ``ConditionalBlock`` into single-arm blocks; returns the count."""
-        return rewrite_blocks_to_fixpoint(sdfg, lambda cb: self.is_multi_arm(cb) and self.flatten_multi_arm_block(cb))
+        """Flatten every multi-arm ``ConditionalBlock`` the lanes disagree on into single-arm blocks; returns the count."""
+        return rewrite_blocks_to_fixpoint(
+            sdfg, lambda cb: self.is_multi_arm(cb) and not lanes_agree(cb) and self.flatten_multi_arm_block(cb)
+        )
 
     def arm_binds_symbol_read_outside(self, cb: ConditionalBlock) -> bool:
         """Whether an arm of ``cb`` binds a symbol a block outside the arm reads: split into one guarded block per

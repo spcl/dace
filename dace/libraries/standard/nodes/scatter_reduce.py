@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ScatterReduce``: a parallel map folding into an array at data-dependent indices, ``A[idx[i]] (op)= v``.
 
 The node holds the map, a GPU kernel or a parallel CPU map, as its ``body``, with the same connectors as the map's

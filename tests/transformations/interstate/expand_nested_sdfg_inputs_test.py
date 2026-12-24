@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 import pytest
 
@@ -498,7 +499,7 @@ def test_a_slice_view_feeding_a_nested_sdfg_is_bypassed_so_the_nested_sdfg_inlin
     sdfg.validate()
     rows = np.arange(12, dtype=np.float64).reshape(4, 3)
 
-    widened = sdfg.apply_transformations_repeated(ExpandNestedSDFGInputs, options={"top_level_only": True})
+    widened = sdfg.apply_transformations_repeated(ExpandNestedSDFGInputs)
     inlined = sdfg.apply_transformations_repeated(InlineMultistateSDFG)
 
     assert widened > 0 and inlined == 1
@@ -531,7 +532,7 @@ def test_a_slice_view_whose_connector_a_deeper_nested_sdfg_takes_is_kept():
     first.add_edge(call, "dst", first.add_write("x_copy"), None, dace.Memlet("x_copy[0:3]"))
     sdfg.validate()
 
-    sdfg.apply_transformations_repeated(ExpandNestedSDFGInputs, options={"top_level_only": True})
+    sdfg.apply_transformations_repeated(ExpandNestedSDFGInputs)
     sdfg.apply_transformations_repeated(InlineMultistateSDFG)
 
     assert "row" in {n.data for state in sdfg.states() for n in state.data_nodes()}

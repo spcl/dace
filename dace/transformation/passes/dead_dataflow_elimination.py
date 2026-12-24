@@ -36,9 +36,30 @@ __all__ = [
 PROTECTED_NAMES = {"__pystate"}  #: A set of names that are not allowed to be erased
 
 
-def refresh_enclosing_reads(
-    sdfg: SDFG, state: SDFGState, access_sets: dict[ControlFlowBlock, tuple[OrderedSet[str], OrderedSet[str]]]
-) -> None:
+class Readers:
+    """Per container, the blocks whose ``AccessSets`` entry reads it, kept while the read sets shrink or are renewed."""
+
+    def __init__(self, access_sets: dict[ControlFlowBlock, tuple[OrderedSet[str], OrderedSet[str]]]) -> None:
+        self.access_sets = access_sets
+        self.blocks: dict[str, dict[ControlFlowBlock, None]] = defaultdict(dict)
+        for block, (reads, _) in access_sets.items():
+            for name in reads:
+                self.blocks[name][block] = None
+
+    def replace(self, block: ControlFlowBlock, reads: OrderedSet[str]) -> None:
+        """Set the read set of ``block``."""
+        old, writes = self.access_sets[block]
+        for name in old - reads:
+            del self.blocks[name][block]
+        for name in reads - old:
+            self.blocks[name][block] = None
+        self.access_sets[block] = (reads, writes)
+
+    def read_in(self, name: str, blocks: set[ControlFlowBlock]) -> bool:
+        return any(block in blocks for block in self.blocks.get(name, ()))
+
+
+def refresh_enclosing_reads(sdfg: SDFG, state: SDFGState, readers: Readers) -> None:
     """Replace the read sets of ``state`` and of every region enclosing it in ``sdfg`` with fresh ``AccessSets`` ones.
 
     A loop body's descendants include its enclosing regions, whose read sets still name what the body just stopped
@@ -47,7 +68,7 @@ def refresh_enclosing_reads(
     fresh = ap.AccessSets().apply_pass(sdfg, {})
     block = state
     while block is not None and block is not sdfg and block in fresh:
-        access_sets[block] = (fresh[block][0], access_sets[block][1])
+        readers.replace(block, fresh[block][0])
         block = block.parent_graph
 
 
@@ -156,6 +177,8 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
     reachable_by_region: dict | None = field(default=None, init=False, hash=False, compare=False, repr=False)
     #: Per SDFG, its rebound symbols and interstate reads, walked once per application (removals only shrink them).
     shared_by_sdfg: dict = field(default_factory=dict, init=False, hash=False, compare=False, repr=False)
+    #: The readers of each container, of the ``AccessSets`` result of the running application.
+    readers: Readers | None = field(default=None, init=False, hash=False, compare=False, repr=False)
 
     skip_library_nodes = properties.Property(
         dtype=bool,
@@ -209,6 +232,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                 cfg: reachability[cfg_id] for cfg_id, cfg in enumerate(sdfg.cfg_list) if cfg_id in reachability
             }
         self.shared_by_sdfg = {}
+        self.readers = None
         # Only dataflow is removed: no symbol, descriptor or interstate edge changes, so the facts derived once per
         # SDFG of the tree serve every coverage proof of every region (a per-region memo re-derived them per region)
         with memoize_facts(sdfg):
@@ -244,6 +268,9 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         access_sets: dict[ControlFlowBlock, tuple[set[str], set[str]]] = pipeline_results[ap.AccessSets.__name__]
         result: dict[SDFGState, set[str]] = defaultdict(set)
         shared = self.shared_by_sdfg.setdefault(sdfg, {})
+        if self.readers is None or self.readers.access_sets is not access_sets:
+            self.readers = Readers(access_sets)
+        readers = self.readers
 
         # Traverse region backwards
         try:
@@ -259,20 +286,10 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                 # Compute states where memory will no longer be read
                 writes = access_sets[state][1]
                 descendants = reachable[state]
-                # A union has no order, so a deferred reach set is read off its bitset, not laid out.
-                members = descendants.unordered() if isinstance(descendants, ReachSet) else descendants
-                # Only whether a descendant reads each written container matters, so the walk stops once every one
-                # of them is read somewhere below, instead of uniting every descendant's reads.
-                unread = set(writes)
-                for succ in members:
-                    if not unread:
-                        break
-                    unread -= access_sets[succ][0]
-                no_longer_used: set[str] = {data for data in writes if data in unread}
+                no_longer_used: set[str] = {name for name in writes if not readers.read_in(name, descendants)}
 
                 # Subset liveness: a write into a transient that no later read can see is dead on its own
-                later_blocks = list(descendants.unordered() if isinstance(descendants, ReachSet) else descendants)
-                removed_writes = self.remove_unread_writes(sdfg, state, later_blocks, access_sets, shared)
+                removed_writes = self.remove_unread_writes(sdfg, state, descendants, access_sets, shared)
                 if removed_writes:
                     result[state].update(removed_writes)
 
@@ -468,7 +485,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                     and n not in remaining_access_nodes
                     and n.data not in remaining_data_containers
                 }
-                access_sets[state] = (access_sets[state][0] - removed_data_containers, access_sets[state][1])
+                readers.replace(state, access_sets[state][0] - removed_data_containers)
                 # A loop body is its own descendant: its refreshed reads can expose the next dead link now. Only a
                 # state that lost nodes goes again, so the loop ends.
                 if (
@@ -477,7 +494,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                     or state.number_of_nodes() == nodes_before
                 ):
                     break
-                refresh_enclosing_reads(sdfg, state, access_sets)
+                refresh_enclosing_reads(sdfg, state, readers)
 
         return result or None
 
@@ -485,7 +502,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         self,
         sdfg: SDFG,
         state: SDFGState,
-        descendants: list[ControlFlowBlock],
+        descendants: set[ControlFlowBlock],
         access_sets: dict[ControlFlowBlock, tuple[set[str], set[str]]],
         shared: dict[str, set[str]],
     ) -> list[MultiConnectorEdge]:
@@ -559,7 +576,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         state: SDFGState,
         node: nodes.AccessNode,
         bound: set[str],
-        descendants: list[ControlFlowBlock],
+        descendants: set[ControlFlowBlock],
         access_sets: dict[ControlFlowBlock, tuple[set[str], set[str]]],
         later: dict[str, list[subsets.Range] | None],
     ) -> list[subsets.Range] | None:
@@ -567,7 +584,8 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         name = node.data
         if name not in later:
             found: list[subsets.Range] | None = []
-            for block in descendants:
+            # Their order does not reach the verdict, so a deferred reach set is read off its bitset
+            for block in descendants.unordered() if isinstance(descendants, ReachSet) else descendants:
                 if found is None:
                     break
                 if block is state or name not in access_sets[block][0]:

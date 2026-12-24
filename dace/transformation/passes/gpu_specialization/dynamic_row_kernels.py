@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Load-balance a kernel's inner map whose range is read from memory: a ``GPU_ThreadBlock_Dynamic`` map.
 
 After the device offload a CSR kernel runs one thread per row, and the row's range is read from ``row_ptr``::
@@ -28,6 +29,7 @@ from typing import Any
 
 from dace import SDFG, Memlet, SDFGState, dtypes, symbolic
 from dace.sdfg import nodes
+from dace.sdfg.state import is_written
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import (
@@ -82,7 +84,7 @@ def initialized_from(state: SDFGState, priv: nodes.AccessNode, element: Memlet) 
     (``priv = s[j]``)."""
     nodes_in: list[nodes.AccessNode] = []
     for node in state.data_nodes():
-        if node is priv or node.data != priv.data or state.in_degree(node) == 0:
+        if node is priv or node.data != priv.data or not is_written(state, node):
             continue
         sources = [edge for edge in state.in_edges(node) if not edge.data.is_empty()]
         if len(sources) != 1 or not isinstance(sources[0].src, nodes.AccessNode):

@@ -9,11 +9,12 @@ import dace
 from dace import dtypes, subsets, symbolic, symbolic_facts
 from dace.symbolic_facts import (
     Facts,
-    InconsistentAssumptionsError,
+    InconsistentPremisesError,
     Predicate,
     Relation,
     RelationKind,
     Truth,
+    as_relation,
     ask,
     comparison_relation,
     predicate_relation,
@@ -221,12 +222,12 @@ def test_tiled_range_bounds_the_index():
 
 
 def test_contradicting_predicates_raise():
-    with pytest.raises(InconsistentAssumptionsError, match="Inconsistent facts about relations"):
+    with pytest.raises(InconsistentPremisesError, match="Inconsistent facts about relations"):
         facts_of(predicate_relation(Predicate.POSITIVE, N), predicate_relation(Predicate.NEGATIVE, N))
 
 
 def test_contradicting_relations_raise():
-    with pytest.raises(InconsistentAssumptionsError, match="Inconsistent facts about relations"):
+    with pytest.raises(InconsistentPremisesError, match="Inconsistent facts about relations"):
         facts_of(Relation(RelationKind.LT, N, K), Relation(RelationKind.LT, K, N))
 
 
@@ -255,6 +256,26 @@ def test_a_comparison_of_truth_values_is_no_relation():
     assert comparison_relation(condition) is None
 
 
+@pytest.mark.parametrize("fact", [N > K, "N > K", Relation(RelationKind.LT, K, N)])
+def test_a_fact_is_a_comparison_its_text_or_a_relation(fact):
+    assert as_relation(fact) == Relation(RelationKind.LT, K, N)
+
+
+@pytest.mark.parametrize("fact", [N == K, N > N, N + K, "N"])
+def test_a_fact_without_a_comparison_of_symbols_is_refused(fact):
+    """``N == K`` compares the two objects in Python, so it must not pass as an equality."""
+    with pytest.raises(ValueError, match="not a comparison"):
+        as_relation(fact)
+
+
+def test_facts_between_symbols_and_constants_chain():
+    facts = facts_of(as_relation(N > K), as_relation(K > 2), as_relation(N < M))
+    assert ask(as_relation(N > 3), facts) is Truth.TRUE
+    assert ask(as_relation(M >= K + 2), facts) is Truth.TRUE
+    assert ask(as_relation(M <= 4), facts) is Truth.FALSE
+    assert ask(as_relation(M > 5), facts) is Truth.UNKNOWN
+
+
 def test_divisibility_fact_proves_divisibility_by_a_factor():
     facts = facts_of(Relation(RelationKind.DIVIDES, sympy.Integer(4), N))
     assert ask(Relation(RelationKind.DIVIDES, sympy.Integer(2), N + 6), facts) is Truth.TRUE
@@ -270,7 +291,7 @@ def test_exact_division_folds():
 
 def test_numeric_divisibility_is_decided():
     assert ask(Relation(RelationKind.DIVIDES, sympy.Integer(3), sympy.Integer(7)), Facts.none()) is Truth.FALSE
-    with pytest.raises(InconsistentAssumptionsError):
+    with pytest.raises(InconsistentPremisesError):
         facts_of(Relation(RelationKind.DIVIDES, sympy.Integer(3), sympy.Integer(7)))
 
 
@@ -326,7 +347,7 @@ def test_extremum_only_inside_a_division_is_generalized_away_without_error():
     ],
 )
 def test_contradicting_nonzero_facts(relations):
-    with pytest.raises(InconsistentAssumptionsError):
+    with pytest.raises(InconsistentPremisesError):
         Facts(relations, INTEGERS)
 
 
@@ -536,6 +557,11 @@ if __name__ == "__main__":
     test_facts_contradicting_in_one_group_of_symbols_know_their_fallback()
     test_comparisons_become_relations_with_the_smaller_side_first()
     test_a_comparison_of_truth_values_is_no_relation()
+    for fact in (N > K, "N > K", Relation(RelationKind.LT, K, N)):
+        test_a_fact_is_a_comparison_its_text_or_a_relation(fact)
+    for fact in (N == K, N > N, N + K, "N"):
+        test_a_fact_without_a_comparison_of_symbols_is_refused(fact)
+    test_facts_between_symbols_and_constants_chain()
     test_divisibility_fact_proves_divisibility_by_a_factor()
     test_exact_division_folds()
     test_numeric_divisibility_is_decided()

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPF lowers BLAS, LAPACK and FFT library nodes to the one vendor library family of the architecture.
 
 On the host that is OpenBLAS (CBLAS and LAPACKE) and FFTW3: a matrix product is ``cblas_dgemm``, a Cholesky
@@ -189,6 +190,14 @@ def test_the_openblas_unit_keeps_a_pthreads_build_off_the_openmp_team():
     code = render(vendor_gemm.to_sdfg(simplify=True), language="c", check_compiles=False).code
     assert "__attribute__((constructor)) static void cpf_defer_openblas_threads" in code
     assert "dace_openblas.h" not in code and "dace_blas.h" not in code
+
+
+# Reproducer: ls3df_scf died when all threads made the first LAPACK call at once (``OpenBLASLapack`` has the reason)
+@pytest.mark.parametrize("label, calls_lapack", [("cholesky", True), ("gemm", False)])
+def test_only_a_unit_calling_lapack_computes_its_constants_at_load_time(label, calls_lapack):
+    code = render(CASES[label][0].to_sdfg(simplify=True), language="c", check_compiles=False).code
+    assert ("__attribute__((constructor)) static void cpf_compute_lapack_constants" in code) == calls_lapack
+    assert ("LAPACKE_dlamch('E');" in code) == calls_lapack
 
 
 def test_the_rendering_names_the_include_directory_of_an_openblas_off_the_default_paths(monkeypatch, tmp_path):

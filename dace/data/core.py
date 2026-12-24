@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Core data descriptor classes.
 
@@ -133,6 +134,9 @@ class Data:
                 ):
                     names.add(base.name)
             self._scaled_symbols = (shape, frozenset(names))
+        elif self._scaled_symbols[0] is not shape:
+            # The next call finds the very same extents: comparing symbolic ones by value is slow
+            self._scaled_symbols = (shape, self._scaled_symbols[1])
         return self._scaled_symbols[1]
 
     def validate(self):

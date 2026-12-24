@@ -1310,8 +1310,8 @@ def same_extent(left: Any, right: Any) -> bool:
     return str(left) == str(right) or symbolic.equal(left, right) is True
 
 
-def tile_size(cut: Cut) -> Any:
-    """How many positions of the cut axis one tile owns.
+def tile_size(cut: Cut, team: Any = THREADS_SYMBOL, one_per_thread: bool = False) -> Any:
+    """How many positions of the cut axis one tile owns, when the axis has ``team`` threads to give work to.
 
     An axis moved outside the carry whole takes one position per tile: the innermost axis inside is the
     vector, and many tiles per thread balance the load. An innermost axis is strip-mined: the tile is the
@@ -1324,6 +1324,8 @@ def tile_size(cut: Cut) -> Any:
     237 ms on 24); the cache tile alone leaves threads idle -- 768 columns are three tiles of 256 for twelve
     threads on ``s231``, twice as slow -- or a round half full: 4096 columns are sixteen for twelve. An axis with
     fewer than ``MIN_TILE`` positions per thread takes ``ceil(size / P)`` instead, so every thread gets a tile.
+
+    :param one_per_thread: leave the cache out (``r = 1``), for a body that gains nothing from a tile that fits it.
     """
     if not cut.innermost:
         return 1
@@ -1331,13 +1333,13 @@ def tile_size(cut: Cut) -> Any:
     tile = MIN_TILE
     while tile * 2 <= min(positions, MAX_TILE):
         tile *= 2
-    rounds = symbolic.int_ceil(cut.size, THREADS_SYMBOL * tile)
+    rounds = 1 if one_per_thread else symbolic.int_ceil(cut.size, team * tile)
     # A tile of ``MIN_TILE * ceil(size / (P * r * MIN_TILE))`` positions: one ceiling, as
     # ceil(ceil(size / (P * r)) / MIN_TILE) is ceil(size / (P * r * MIN_TILE)) for positive divisors. Where a thread's
     # share is below ``MIN_TILE`` positions the vector is that share instead (rounding it up left 4 tiles of 16 for
     # 53 levels, four threads of 24 busy), and the tile is the share itself.
-    vector = symbolic.sympy.Min(MIN_TILE, symbolic.int_ceil(cut.size, THREADS_SYMBOL * rounds))
-    return vector * symbolic.int_ceil(cut.size, THREADS_SYMBOL * rounds * vector)
+    vector = symbolic.sympy.Min(MIN_TILE, symbolic.int_ceil(cut.size, team * rounds))
+    return vector * symbolic.int_ceil(cut.size, team * rounds * vector)
 
 
 def cut_into_tiles(statement: Statement, tile: Any, size: Any) -> None:

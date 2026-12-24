@@ -14,8 +14,6 @@ import keyword
 from collections import Counter
 from collections.abc import Callable, Iterator
 
-from ordered_set import OrderedSet
-
 import dace
 from dace import data, dtypes, nodes, symbolic
 from dace.properties import CodeBlock
@@ -289,17 +287,6 @@ def rename_iterators(cfg: ControlFlowRegion, repl: dict[str, str]) -> None:
     if containers:
         rewrite_flow_code(cfg, lambda code: code.replace(CONTAINER_MARK, ""))
     if not isinstance(cfg, dace.SDFG):  # ``SDFG.replace_dict`` renames its own descriptors and the repository's facts
-        # A premise a region inside records (a checked arm's) may name an enclosing iterator
-        scopes = cfg.sdfg.premise_repo.scopes
-        mapping = {old: symbolic.pystr_to_symbolic(new) for old, new in repl.items()}
-        for region in cfg.all_control_flow_regions():
-            if not isinstance(region, (LoopRegion, ControlFlowRegion)):
-                continue
-            premises = scopes.get(region)
-            if premises:
-                scopes[region] = {
-                    name: OrderedSet(f.replaced(mapping) for f in facts) for name, facts in premises.items()
-                }
         accessed = {n.data for state in cfg.states() for n in state.data_nodes()}
         for name in accessed:
             desc = cfg.sdfg.arrays[name]
@@ -408,6 +395,13 @@ class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for inst
     follow the DO rule: the exit value is one step past the last iteration, so after ``range(10)`` it is ``10``.
     """
 
+    only: list[LoopRegion] | None = None
+
+    def __init__(self, only: list[LoopRegion] | None = None) -> None:
+        """:param only: Give names to these loops and the loops inside them; the other loops keep theirs."""
+        super().__init__()
+        self.only = only
+
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.AccessNodes | ppl.Modifies.Memlets
 
@@ -463,7 +457,16 @@ class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for inst
         indexes: dict[int, tuple[set[str], dict[str, list[dace.SDFG]]]] = {}
         plan: list[tuple[LoopRegion, str, str]] = []
         renamed: set[str] = set()
-        for loop in loops:
+        named = loops
+        if self.only is not None:
+            inside = {
+                region
+                for loop in self.only
+                for region in (loop, *loop.all_control_flow_regions(recursive=True))
+                if isinstance(region, LoopRegion)
+            }
+            named = [loop for loop in loops if loop in inside]
+        for loop in named:
             old = self.original[loop]
             owner = loop.sdfg
             if id(owner) not in indexes:

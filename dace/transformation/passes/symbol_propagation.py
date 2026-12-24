@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import ast
 import itertools
@@ -25,7 +26,14 @@ from dace.sdfg.state import (
     LoopRegion,
     is_written,
 )
-from dace.symbolic import SymbolicType, equalize_symbols_across, pystr_to_symbolic, serialization_symbol_dtypes
+from dace.symbolic import (
+    SymbolicType,
+    equalize_symbols_across,
+    pystr_to_symbolic,
+    replace_symbols,
+    serialization_symbol_dtypes,
+    symbol_replacements,
+)
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 
@@ -179,6 +187,14 @@ def assign_targets(code) -> set[str]:
     return names
 
 
+def loop_header_targets(loop: LoopRegion) -> set[str]:
+    """Symbols assigned by ``loop``'s header: its loop variable, init statement, and update statement."""
+    targets = assign_targets(loop.init_statement) | assign_targets(loop.update_statement)
+    if loop.loop_variable:
+        targets.add(loop.loop_variable)
+    return targets
+
+
 def loop_bound_symbols(loop: LoopRegion) -> set[str]:
     """Symbols a loop rebinds per iteration: its interstate-edge assignments plus what the meta
     code of it and of any loop nested in it binds. ``replace_meta_accesses`` rewrites the init and
@@ -186,19 +202,17 @@ def loop_bound_symbols(loop: LoopRegion) -> set[str]:
     ``(- 1) = ((- 1) + 1)``."""
     bound = {s for e in loop.all_interstate_edges() for s in e.data.assignments.keys()}
     for blk in itertools.chain((loop,), loop.all_control_flow_blocks()):
-        if not isinstance(blk, LoopRegion):
-            continue
-        if blk.loop_variable:
-            bound.add(blk.loop_variable)
-        bound |= assign_targets(blk.init_statement)
-        bound |= assign_targets(blk.update_statement)
+        if isinstance(blk, LoopRegion):
+            bound |= loop_header_targets(blk)
     return bound
 
 
 def rebound_names(sd: SDFG) -> set[str]:
-    """The names ``sd``'s control flow assigns, on an interstate edge or as a loop variable."""
+    """The names ``sd``'s control flow assigns, on an interstate edge or by a loop header."""
     rebound = {lhs for e in sd.all_interstate_edges() for lhs in e.data.assignments}
-    rebound |= {blk.loop_variable for blk in sd.all_control_flow_blocks() if isinstance(blk, LoopRegion)}
+    for blk in sd.all_control_flow_blocks():
+        if isinstance(blk, LoopRegion):
+            rebound |= loop_header_targets(blk)
     return rebound
 
 
@@ -270,6 +284,16 @@ def nested_sdfg_shape_symbols(state: SDFGState) -> set[str]:
     return names
 
 
+def restate_symbol_mappings(state: SDFGState, values: dict[str, str]) -> None:
+    """Replace the symbols ``values`` in what the nested SDFGs of ``state`` map their symbols to, after the shapes of the
+    containers connected to them took those values."""
+    replacements = symbol_replacements(values)
+    for node in state.nodes():
+        if values and isinstance(node, nodes.NestedSDFG):
+            for name, value in node.symbol_mapping.items():
+                node.symbol_mapping[name] = replace_symbols(pystr_to_symbolic(value), replacements)
+
+
 def connector_shape_symbols(sd: SDFG) -> set[str]:
     """Symbols in the shapes of the connector arrays of a nested ``sd``: the parent's container has that shape, so a
     substitution into the nested descriptor alone would leave the connector describing a window of it."""
@@ -287,12 +311,14 @@ def scope_bound_names(state: SDFGState) -> set[str]:
 def reads_data(value, owner: SDFG, data_bound: set[str] = frozenset()) -> bool:
     """``value`` names a data container of ``owner``, or one of its ``data_bound`` symbols."""
     names = free_symbol_names(value)
-    return bool(names & owner.arrays.keys() or names & data_bound)
+    arrays = owner.arrays
+    return any(name in arrays or name in data_bound for name in names)
 
 
 def consistent_bindings(sd: SDFG | ControlFlowRegion) -> dict[str, str | None]:
     """Every symbol ``sd``'s interstate edges bind, mapped to the RHS all its binding edges agree
-    on -- or ``None`` where they disagree or the binding is self-referential (``i = i + 1``).
+    on -- or ``None`` where they disagree, the binding is self-referential (``i = i + 1``), or a
+    loop header or entry scope also binds the symbol.
 
     Collection only; it says what a symbol IS, not whether substituting it is safe. The
     elimination round below adds its own scope guard on top, and
@@ -307,6 +333,15 @@ def consistent_bindings(sd: SDFG | ControlFlowRegion) -> dict[str, str | None]:
             if lhs not in bindings:
                 bindings[lhs] = rhs
             elif bindings[lhs] is not None and bindings[lhs] != rhs:
+                bindings[lhs] = None
+    if not bindings:
+        return bindings
+    for blk in itertools.chain((sd,), sd.all_control_flow_blocks()):
+        if isinstance(blk, LoopRegion):
+            for lhs in loop_header_targets(blk) & bindings.keys():
+                bindings[lhs] = None
+        elif isinstance(blk, SDFGState):
+            for lhs in scope_bound_names(blk) & bindings.keys():
                 bindings[lhs] = None
     return bindings
 
@@ -564,7 +599,11 @@ class SymbolPropagation(ppl.Pass):
 
         if safe_subs:
             self._arm_invariant(sd)
+            # The state substitution left the names these shapes use in the symbol mappings of the nested SDFGs
+            restated = {state: nested_sdfg_shape_symbols(state) & safe_subs.keys() for state in sd.states()}
             sd.replace_dict(safe_subs, replace_keys=False, replace_in_graph=False)
+            for state, names in restated.items():
+                restate_symbol_mappings(state, {name: safe_subs[name] for name in names})
             for state in sd.states():
                 self._state_reads.pop(state, None)
 

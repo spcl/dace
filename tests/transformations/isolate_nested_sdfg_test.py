@@ -1,4 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import random
+from unittest import mock
 
 import dace
 from dace import nodes as dace_nodes
@@ -1131,7 +1135,65 @@ def test_an_order_read_on_both_sides_of_the_isolated_node_leaves_with_its_writer
     sdfg.validate()
 
 
+def test_the_part_that_moved_out_leaves_at_once():
+    """Removed one by one, each node handed the order it carried to the next node to remove."""
+    sdfg, state, nest = _make_non_empty_pre_set_sdfg()
+    source = next(edge.dst for edge in state.out_edges(nest))
+    for name in "CD":
+        sdfg.add_array(name, [10], dace.float64)
+        target = state.add_access(name)
+        state.add_mapped_tasklet(
+            f"to_{name}",
+            {"i": "0:10"},
+            {"v": dace.Memlet(f"{source.data}[i]")},
+            "o = v",
+            {"o": dace.Memlet(f"{name}[i]")},
+            external_edges=True,
+            input_nodes={source.data: source},
+            output_nodes={name: target},
+        )
+        source = target
+    with mock.patch.object(dace.SDFGState, "keep_order_through", autospec=True) as kept:
+        pre, middle, post = isolate_nested_sdfg(state, nest)
+    assert post is state and kept.call_count == 1
+    sdfg.validate()
+    assert [count_node(part, dace_nodes.MapEntry) for part in (pre, middle, post)] == [1, 0, 2]
+    assert not [node for node in post.nodes() if post.degree(node) == 0]
+
+
+def test_the_writers_of_one_container_keep_one_order_in_the_pre_state():
+    """They were visited in the order of their addresses, so two runs of one program numbered the nodes differently."""
+
+    shuffled = random.Random(0)
+
+    def pre_state_order() -> list[str]:
+        sdfg, state, nest = _make_non_empty_pre_set_sdfg()
+        # Nodes whose addresses are in another order each time
+        writes = [dace_nodes.AccessNode("T") for _ in range(9)]
+        shuffled.shuffle(writes)
+        for k, write in enumerate(writes):
+            fill = state.add_tasklet(f"fill_{k}", {}, {"o"}, "o = 0.0")
+            state.add_node(write)
+            state.add_edge(fill, "o", write, None, dace.Memlet(f"T[{k}]"))
+        # The larger part stays in its state as it is: more nodes after the nested SDFG, so the part before it moves
+        source = next(edge.dst for edge in state.out_edges(nest))
+        for k in range(20):
+            sdfg.add_scalar(f"after_{k}", dace.float64)
+            use = state.add_tasklet(f"use_{k}", {"v"}, {"o"}, "o = v")
+            state.add_edge(source, None, use, "v", dace.Memlet(f"{source.data}[0]"))
+            state.add_edge(use, "o", state.add_access(f"after_{k}"), None, dace.Memlet(f"after_{k}[0]"))
+        pre, _, post = isolate_nested_sdfg(state, nest)
+        assert post is state
+        return [node.label for node in pre.nodes()]
+
+    orders = [pre_state_order() for _ in range(10)]
+    assert sum(label.startswith("fill_") for label in orders[0]) == 9
+    assert all(order == orders[0] for order in orders)
+
+
 if __name__ == "__main__":
+    test_the_writers_of_one_container_keep_one_order_in_the_pre_state()
+    test_the_part_that_moved_out_leaves_at_once()
     test_already_isolated_sdfg()
     test_non_empty_pre_set()
     test_non_empty_pre_set_2()

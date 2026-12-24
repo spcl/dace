@@ -12,6 +12,8 @@ import numpy as np
 import pytest
 
 import dace
+from dace.libraries.tileops.nodes import TileITE
+from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.gpu_specialization.auto_specialize_kernels import AutoSpecializeKernels
@@ -77,6 +79,23 @@ def masked_update(a: dace.float64[NPROMA], b: dace.float64[NPROMA], c: dace.floa
             a[jc] = c[jc]
 
 
+STEPS = dace.symbol("STEPS", dace.int64)
+MODE = dace.symbol("MODE", dace.int64)
+NPROMA_EVEN = 96
+
+
+@dace.program
+def push(e: dace.float64[NPROMA_EVEN], u: dace.float64[NPROMA_EVEN]):
+    """The shape of WarpX's Boris push: a loop per element with a branch on which part of the update runs."""
+    for jc in dace.map[0:NPROMA_EVEN]:
+        for step in range(STEPS):
+            if MODE == 0:
+                u[jc] = u[jc] + e[jc]
+            elif MODE == 1:
+                u[jc] = np.sqrt(u[jc] * u[jc] + 1.0)
+            u[jc] = u[jc] * 0.5
+
+
 def offloaded(program, name: str) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = name
@@ -121,6 +140,38 @@ def test_a_kernel_out_of_scope_is_unchanged_and_reported(program, reason):
     report = AutoSpecializeKernels().apply_pass(sdfg, {})
     assert report and len(report) == 1 and next(iter(report.values())).startswith(reason), report
     assert sdfg.to_json() == before
+
+
+ROWS, COLUMNS = dace.symbol("ROWS"), dace.symbol("COLUMNS")
+
+
+@dace.program
+def scaled_rows(a: dace.float16[ROWS, COLUMNS], b: dace.float16[ROWS, COLUMNS]):
+    for i, j in dace.map[0:ROWS, 0:COLUMNS]:
+        b[i, j] = a[i, j] * dace.float16(2.0)
+
+
+# Reproducer: the vectorizer checks the row length at run time, in a state ahead of the kernel. InlineSDFG refused the
+# nested kernel for that second state ("can_be_applied failed"), and the check would abort at an odd row length
+def test_float16_rows_of_a_length_only_the_run_knows_stay_scalar():
+    sdfg = offloaded(scaled_rows, "auto_scaled_rows")
+    report = AutoSpecializeKernels().apply_pass(sdfg, {})
+    assert report and [line.split(" of ")[0] for line in report.values()] == ["the row length COLUMNS"], report
+    assert kernel_steps(sdfg) == [1]
+    sdfg.validate()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("columns", [6, 7])
+def test_float16_rows_of_any_length_compute_what_numpy_does(columns):
+    import cupy as cp
+
+    sdfg = offloaded(scaled_rows, "auto_scaled_rows_run")
+    finalize_for_target(sdfg, "gpu", validate=True)
+    a = np.random.default_rng(0).random((5, columns)).astype(np.float16)
+    b = cp.zeros((5, columns), dtype=cp.float16)
+    sdfg(a=cp.asarray(a), b=b, ROWS=5, COLUMNS=columns)
+    np.testing.assert_array_equal(cp.asnumpy(b), a * np.float16(2.0))
 
 
 def test_a_coarsened_kernel_is_reported():
@@ -255,6 +306,33 @@ def test_a_copy_inside_one_array_is_out_of_scope():
     sdfg.validate()
 
 
+def reduction_init() -> dace.SDFG:
+    """``s[i] = 0`` for ``i`` in ``0:N``, the init map of a reduction, with ``N`` declared nonnegative."""
+    sdfg = dace.SDFG("reduction_init")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_premise("N", dace.PremiseKind.NONNEGATIVE)
+    sdfg.add_array("s", ["N"], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("init", {"i": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
+    zero = state.add_tasklet("zero", {}, {"o": None}, "o = 0.0")
+    state.add_edge(entry, None, zero, None, dace.Memlet())
+    state.add_memlet_path(zero, exit_, state.add_write("s"), src_conn="o", memlet=dace.Memlet("s[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: icon_velocity_tendencies, the check of N went into the SDFG that held the kernel alone, which then had two
+# states and was not inlined back
+def test_a_kernel_over_a_nonnegative_symbol_is_vectorized_and_inlined_back():
+    sdfg = reduction_init()
+    report = AutoSpecializeKernels().apply_pass(sdfg, {})
+    assert report and list(report.values()) == ["vectorized, 2 elements per thread"], report
+    assert not any(
+        isinstance(node, dace.nodes.NestedSDFG) and node.label.endswith("_word") for node in sdfg.start_state
+    )
+    sdfg.validate()
+
+
 def unread_scratch_kernel() -> dace.SDFG:
     """``b[i] = a[i] + 1`` that also stores into a scalar nothing reads."""
     sdfg = dace.SDFG("unread_scratch_kernel")
@@ -328,6 +406,69 @@ def test_a_kernel_whose_scalar_another_kernel_reads_unwritten_stays_scalar():
     assert report and all("shares a temporary" in line for line in report.values()), report
 
 
+@dace.program
+def spread(data: dace.float64[NPROMA_EVEN], width: dace.float64[NPROMA_EVEN]):
+    value = np.sqrt(data)
+    value[value <= 0.5] = 1.0
+    width[:] = 2.0 * value
+
+
+# Reproducer: the kernel took a private copy of ``value`` for its root, and the guarded store kept what the array held
+# before (polybench correlation, every element wrong)
+@pytest.mark.gpu
+def test_a_kernel_with_a_guarded_store_computes_what_numpy_does():
+    import cupy  # Only present on GPU runners.
+
+    sdfg = offloaded(spread, "auto_specialize_spread_run")
+    finalize_for_target(sdfg, "gpu")
+    data = np.linspace(0.0, 2.0, NPROMA_EVEN)
+    root = np.sqrt(data)
+    expected = 2.0 * np.where(root <= 0.5, 1.0, root)
+    actual = cupy.zeros(NPROMA_EVEN)
+
+    sdfg(data=cupy.asarray(data), width=actual)
+
+    np.testing.assert_allclose(cupy.asnumpy(actual), expected, rtol=1e-14)
+
+
+def test_a_branch_every_lane_takes_alike_stays_a_branch():
+    """Both arms of WarpX's push type were computed for every element, which took twice the time of the scalar form."""
+    sdfg = offloaded(push, "auto_specialize_push")
+
+    AutoSpecializeKernels().apply_pass(sdfg, {})
+
+    assert kernel_steps(sdfg) == [2]
+    kept = {
+        condition.as_string
+        for region in sdfg.all_control_flow_regions(recursive=True)
+        if isinstance(region, ConditionalBlock)
+        for condition, body in region.branches
+        if condition is not None and "MODE" in condition.as_string
+    }
+    assert kept == {"(MODE == 0)", "(MODE == 1)"}
+    assert not [node for node, parent in sdfg.all_nodes_recursive() if isinstance(node, TileITE)]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("mode", [0, 1, 2])
+def test_a_kernel_with_a_branch_every_lane_takes_alike_computes_what_numpy_does(mode):
+    import cupy  # Only present on GPU runners.
+
+    sdfg = offloaded(push, f"auto_specialize_push_{mode}")
+    finalize_for_target(sdfg, "gpu")
+    rng = np.random.default_rng(3)
+    e, u = rng.random(NPROMA_EVEN), rng.random(NPROMA_EVEN)
+    expected = u.copy()
+    for step in range(3):
+        expected = expected + e if mode == 0 else np.sqrt(expected * expected + 1.0) if mode == 1 else expected
+        expected = expected * 0.5
+    actual = cupy.asarray(u)
+
+    sdfg(e=cupy.asarray(e), u=actual, STEPS=3, MODE=mode)
+
+    np.testing.assert_allclose(cupy.asnumpy(actual), expected, rtol=1e-14)
+
+
 if __name__ == "__main__":
     for t in (dace.float64, dace.float32, dace.float16):
         test_each_thread_takes_one_16_byte_word_of_the_unit_stride_axis(t)
@@ -336,13 +477,21 @@ if __name__ == "__main__":
     )
     test_a_kernel_out_of_scope_is_unchanged_and_reported(transpose, "b is not unit stride along jc")
     test_a_kernel_out_of_scope_is_unchanged_and_reported(column_sum, "write-conflict-resolved output s")
+    test_float16_rows_of_a_length_only_the_run_knows_stay_scalar()
+    for columns in (6, 7):
+        test_float16_rows_of_any_length_compute_what_numpy_does(columns)
     test_a_coarsened_kernel_is_reported()
     test_a_kernel_the_vectorizer_leaves_scalar_stays_scalar_and_is_reported()
     test_a_copy_inside_one_array_is_out_of_scope()
+    test_a_kernel_over_a_nonnegative_symbol_is_vectorized_and_inlined_back()
     test_a_kernel_no_tile_is_built_for_stays_scalar_with_a_warning()
     test_two_kernels_sharing_the_name_of_a_per_element_scalar_both_vectorize()
     test_a_kernel_whose_scalar_another_kernel_reads_unwritten_stays_scalar()
+    test_a_kernel_with_a_guarded_store_computes_what_numpy_does()
     test_finalize_vectorizes_by_default_and_the_switch_turns_it_off()
     test_a_masked_store_stays_ordered_after_the_copy_of_its_destination()
     for t in (dace.float64, dace.float32, dace.float16):
         test_a_vectorized_zekin_computes_what_numpy_does(t)
+    test_a_branch_every_lane_takes_alike_stays_a_branch()
+    for value in range(3):
+        test_a_kernel_with_a_branch_every_lane_takes_alike_computes_what_numpy_does(value)

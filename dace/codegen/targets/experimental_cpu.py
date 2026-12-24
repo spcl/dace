@@ -44,7 +44,6 @@ from dace.cpf_lowering import LoopClass, Reason
 from dace.frontend import operations
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import rname
-from dace.libraries.standard.environments.mimalloc import MiMalloc
 from dace.libraries.standard.nodes.sync import omp_nowait, validate_explicit_barriers
 from dace.optionals import required
 from dace.properties import CodeBlock
@@ -61,6 +60,7 @@ from dace.transformation.passes.analysis.loop_analysis import counter_used_outsi
 from dace.transformation.passes.analysis.scatter_reductions import one_element
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import MAP_DIMENSIONS, PARALLEL
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import NESTED_REASON
+from dace.transformation.passes.mark_simd_maps import lanes_fold_apart
 from dace.utils import find_new_name
 
 
@@ -1296,8 +1296,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 count = "%s(%s)" % (fnname, ", ".join(call_args))
         if not cpf_lowering.standalone():
             if nodedesc is not None and cpu._use_aligned_operator_new(nodedesc):
-                if MiMalloc.enabled():
-                    self._dispatcher.used_environments.add(MiMalloc.full_class_path())
                 return f"{alloc_name} = dace::aligned_new_array<{ctype}>({count}, {aligned_new_value(nodedesc)});\n"
             return f"{alloc_name} = new {ctype}[{count}];\n"
         # A persistent transient without a workspace lives in a file-scope ``static`` pointer: allocated by the first
@@ -3667,7 +3665,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
     def simd_reduction_clause(self, state: SDFGState, map_entry: nodes.MapEntry) -> str | None:
         """The ``reduction`` clauses of a sequential map's ``simd`` loop: one variable per accumulation its exit takes,
         each held in a register by this map or one around it (:meth:`collect_sequential_accumulators`). ``""``
-        for a map that accumulates nothing, ``None`` if an accumulation still goes to memory."""
+        for a map that accumulates nothing or only into another element per lane, without atomics; ``None`` if an
+        accumulation still goes to memory."""
         by_op: dict[str, list[str]] = {}
         for edge in state.in_edges(state.exit_node(map_entry)):
             if edge.data.is_empty() or edge.data.wcr is None:
@@ -3680,6 +3679,10 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 ),
                 None,
             )
+            if held is None and lanes_fold_apart(state, edge, map_entry.map.params[-1]):
+                if cpp.is_write_conflicted(state, edge, sdfg_schedule=self._toplevel_schedule):
+                    return None
+                continue
             # OpenMP defines the clause for the arithmetic types only (no std::complex)
             if held is None or state.sdfg.arrays[edge.data.data].dtype not in SIMD_REDUCTION_TYPES:
                 return None

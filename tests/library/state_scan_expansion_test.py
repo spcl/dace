@@ -118,6 +118,21 @@ def test_a_scan_inside_a_map_runs_as_one_chunk_without_scratch():
         assert np.array_equal(visited[:, i], state)
 
 
+def test_renaming_a_symbol_around_a_scan_renames_it_in_the_step():
+    """The step is an SDFG of its own that reads ``symbols[r, i]`` in the row ``r`` of the map around the scan."""
+    sdfg = dfa_per_row.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    ((scan, state),) = [(n, parent) for n, parent in sdfg.all_nodes_recursive() if isinstance(n, StateScan)]
+    (row,) = state.entry_node(scan).map.params
+    assert row in scan.free_symbols
+
+    state.replace_dict({row: "line"})
+
+    assert "line" in scan.free_symbols
+    assert row not in scan.free_symbols
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     for program, operand in [(crc16_full, "full"), (crc16_raw, "raw"), (dfa_table, "table")]:
         test_a_scan_expands_when_an_operand_is_named_like_its_scratch(program, operand)

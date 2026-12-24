@@ -147,11 +147,37 @@ def test_a_three_dimensional_kernel_keeps_the_threads_its_block_gave_each_axis()
     offload_to_gpu(sdfg)
     kernel = schedules(sdfg)[dtypes.ScheduleType.GPU_Device]
     selected = dict(zip(kernel.map.params[::-1], kernel.map.gpu_block_size))
-    (_, (coalesced, outer, factor)), *_ = TileKernelsCoalesced(factor=4).apply_pass(sdfg, {}).items()
+    (unused_label, (coalesced, outer, factor)), *unused_rest = (
+        TileKernelsCoalesced(factor=4).apply_pass(sdfg, {}).items()
+    )
     assert (coalesced, outer) == ("c", "e")
     grid = schedules(sdfg)[dtypes.ScheduleType.GPU_Device]
     bx, by, _ = grid.map.gpu_block_size
     assert (bx, by) == (selected["c"], selected["e"]), (grid.map.gpu_block_size, selected)
+    sdfg.validate()
+
+
+@dace.program
+def batched_3d_scale(A: dace.float64[M, N, N, N], B: dace.float64[M, N, N, N]):
+    for b, i, j, k in dace.map[0:M, 0:N, 0:N, 0:N]:
+        B[b, i, j, k] = 2.0 * A[b, i, j, k]
+
+
+def test_a_four_dimensional_kernel_tiles_its_three_innermost_block_axes():
+    """A 4-D kernel carries a 3-D domain-matched block over its three innermost axes; TileKernelsCoalesced coarsens
+    the outermost of those three axes (``i``) while leaving the batch axis (``b``) on the grid."""
+    sdfg = batched_3d_scale.to_sdfg(simplify=True)
+    sdfg.name = "tile_coalesced_4d"
+    offload_to_gpu(sdfg)
+    kernel = schedules(sdfg)[dtypes.ScheduleType.GPU_Device]
+    selected = dict(zip(kernel.map.params[::-1], kernel.map.gpu_block_size))
+    assert set(selected) == {"k", "j", "i"}
+    (unused_label, (coalesced, outer, factor)), *unused_rest = (
+        TileKernelsCoalesced(factor=4).apply_pass(sdfg, {}).items()
+    )
+    assert (coalesced, outer, factor) == ("k", "i", 4)
+    grid = schedules(sdfg)[dtypes.ScheduleType.GPU_Device]
+    assert list(grid.map.gpu_block_size) == [selected["k"], selected["i"], selected["j"]]
     sdfg.validate()
 
 
@@ -179,5 +205,6 @@ if __name__ == "__main__":
     test_a_one_dimensional_kernel_keeps_its_selected_block()
     test_a_kernel_that_is_one_tile_is_left_alone()
     test_a_three_dimensional_kernel_keeps_the_threads_its_block_gave_each_axis()
+    test_a_four_dimensional_kernel_tiles_its_three_innermost_block_axes()
     test_tiled_kernels_compute_what_numpy_does(scaled_rows)
     test_tiled_kernels_compute_what_numpy_does(scaled_columns_transposed)

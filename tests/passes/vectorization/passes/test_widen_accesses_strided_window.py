@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Widened tile windows must carry the per-lane stride, not assume contiguity.
 
 Lane ``l`` of a ``W``-wide tile evaluates the index expression at ``iter_var + l``, so
@@ -24,16 +25,10 @@ from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 from dace.transformation.passes.vectorization.widen_accesses import WidenAccesses
+from tests.helpers.premises import known_nonnegative, nonnegative
 from tests.passes.vectorization.tile_assertions import masked_stores
 
 N = dace.symbol("N")
-
-
-def known_nonnegative(sdfg: dace.SDFG) -> set[str]:
-    """What a caller such as the benchmark declares nonnegative: every size symbol and scalar argument."""
-    return set(sdfg.free_symbols) | {
-        n for n, d in sdfg.arrays.items() if isinstance(d, dace.data.Scalar) and not d.transient
-    }
 
 
 def widened(index: str, iter_var: str = "i", width: int = 8):
@@ -91,7 +86,7 @@ def assert_window_strides_by(edge, stride_name: str, width: int = 8):
 def canonicalized_and_vectorized(prog):
     """Canonicalize + vectorize ``prog``, returning the SDFG and any refusal messages."""
     sdfg = prog.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4, nonnegative_symbols=known_nonnegative(sdfg))
+    canonicalize(nonnegative(sdfg, known_nonnegative(sdfg)), validate=True)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         VectorizeCPUMultiDim(
@@ -179,7 +174,7 @@ def test_linearized_multi_var_index_is_refused_not_broadcast():
     is a ``W x W`` box at strides ``(N, 1)`` over ONE array dim, which a per-array-dim tile window
     cannot spell, so the kernel must stay un-tiled and correct."""
     sdfg = linearized_write.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, peel_limit=4, nonnegative_symbols=known_nonnegative(sdfg))
+    canonicalize(nonnegative(sdfg, known_nonnegative(sdfg)), validate=True)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         VectorizeCPUMultiDim(

@@ -1,24 +1,32 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``COLUMN_INJECTIVE``: each column of an index table holds distinct entries, while two columns may share values
 (LULESH's ``nodelist``: corner ``c`` of every element is a distinct node). The scatter ``for e: for c: f[idx[e, c]]
 += v[e, c]`` then runs its corner loop outside and maps each corner's element loop without atomics: declared, or
 behind a hoisted check that every column increases."""
 
+from unittest import mock
+
 import numpy as np
 import pytest
 
 import dace
+from dace import PremiseKind as P
+from dace.sdfg import propagation
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.symbolic import DistinctGroup, Premise, PremiseKind
+from dace.symbolic import DistinctGroup, FactKind, Premise, PremiseSource
 from dace.transformation.interstate.move_loop_into_map import MoveLoopIntoMap
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
+from dace.transformation.passes.parallelization import parallelize_loops
+from dace.transformation.passes.parallelization.contracts import versioning
 from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderColumnPremises
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, ProbeSession, probes_of
+from tests.helpers.premises import stored_facts
 
 E = dace.symbol("E")
 N = dace.symbol("N")
-COLUMN = Premise(PremiseKind.DISTINCT, group=DistinctGroup.COLUMN)
+COLUMN = Premise(FactKind.DISTINCT, group=DistinctGroup.COLUMN)
 STAGES = ["ingest", "lift_semantics", "normalize_statements", "cleanup", "derive_parallelism"]
 
 
@@ -63,9 +71,9 @@ def loops(sdfg: dace.SDFG) -> list[LoopRegion]:
     return [r for sd in sdfg.all_sdfgs_recursive() for r in sd.all_control_flow_regions() if isinstance(r, LoopRegion)]
 
 
-def derived(facts: dict, program=corner_scatter) -> dace.SDFG:
+def derived(premises: dict, program=corner_scatter) -> dace.SDFG:
     """The scatter through canonicalization's parallelism derivation, where :class:`InjectiveColumnScatters` runs."""
-    sdfg = dace.program(facts=facts)(program).to_sdfg(simplify=True)
+    sdfg = dace.program(premises=premises)(program).to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu", validate=True, validate_all=False, stages=STAGES)
     return sdfg
 
@@ -79,15 +87,15 @@ def run(sdfg: dace.SDFG, nodelist: np.ndarray, n: int) -> np.ndarray:
 
 
 def test_a_column_injective_fact_holds_of_a_two_dimensional_table_and_serializes():
-    sdfg = dace.program(facts={"nodelist": COLUMN})(corner_scatter).to_sdfg(simplify=True)
-    assert sdfg.data_assumptions("nodelist") == (COLUMN,)
-    assert dace.SDFG.from_json(sdfg.to_json()).data_assumptions("nodelist") == (COLUMN,)
+    sdfg = dace.program(premises={"nodelist": [P.INJECTIVE_FIRST_AXIS]})(corner_scatter).to_sdfg(simplify=True)
+    assert sdfg.premises("nodelist") == (COLUMN,)
+    assert dace.SDFG.from_json(sdfg.to_json()).premises("nodelist") == (COLUMN,)
     assert COLUMN.text("nodelist") == "nodelist injective within each column"
 
 
 def test_the_declared_fact_runs_the_corner_loop_outside_and_maps_each_corner():
     """With the fact the corner loop runs outside, pinned, around a map over the elements."""
-    sdfg = derived({"nodelist": COLUMN})
+    sdfg = derived({"nodelist": [P.INJECTIVE_FIRST_AXIS]})
     (corner,) = loops(sdfg)
     assert corner.pinned_by and "InjectiveColumnScatters" in corner.pinned_by
     (entry,) = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
@@ -107,6 +115,9 @@ def test_the_guard_checks_the_columns_once_and_falls_back_on_a_repeat():
     assert len(scan.map.params) == 1, "one flat dimension: a GPU grid caps y at 65535"
     (parallel,) = [r for r in loops(sdfg) if r.pinned_by]
     assert parallel.parent_graph is dispatch.branches[0][1]
+    # The caller declared nothing: what the element body assumes, the check established
+    distinct = [fact for fact in stored_facts(sdfg) if fact.is_distinct(DistinctGroup.COLUMN)]
+    assert distinct and {fact.source for fact in distinct} == {PremiseSource.CHECKED}
     nodelist, n = hex_mesh(3)
     run(sdfg, nodelist, n)
     repeated = nodelist.copy()
@@ -153,7 +164,7 @@ def test_the_guarded_scatter_runs_on_the_gpu_with_more_rows_than_a_grid_spans_in
 def test_canonicalize_keeps_each_corner_a_plain_store_map_inside_the_pinned_corner_loop():
     """The proven stores lose their WCR (no atomics), and the corner loop is not moved into the element map, where
     two elements' different corners would meet."""
-    sdfg = dace.program(facts={"nodelist": COLUMN})(corner_scatter).to_sdfg(simplify=True)
+    sdfg = dace.program(premises={"nodelist": [P.INJECTIVE_FIRST_AXIS]})(corner_scatter).to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu", validate=True, validate_all=False)
     assert not any(
         e.data.wcr is not None and e.data.data == "fx"
@@ -169,7 +180,7 @@ def test_canonicalize_keeps_each_corner_a_plain_store_map_inside_the_pinned_corn
 
 def test_a_corner_loop_does_not_move_into_a_map_storing_through_its_column():
     """The element map stores through ``nodelist[e, c]`` conflict-free for one ``c`` only."""
-    sdfg = derived({"nodelist": COLUMN})
+    sdfg = derived({"nodelist": [P.INJECTIVE_FIRST_AXIS]})
     (corner,) = loops(sdfg)
     corner.pinned_by = ""
     assert not MoveLoopIntoMap.can_be_applied_to(corner.sdfg, loop=corner)
@@ -179,10 +190,11 @@ def test_the_shared_probes_after_a_declared_lift_answer_as_fresh_ones():
     # Reproducer: the declared lift mapped and pinned corner nests in place without telling the shared probe session,
     # so it kept answering from the sweep's record: a pinned corner loop still refused on its scatter, and the time
     # loop on a store the lift had turned into a map.
-    sdfg = dace.program(facts={"nodelist": COLUMN})(two_scatters).to_sdfg(simplify=True)
+    sdfg = dace.program(premises={"nodelist": [P.INJECTIVE_FIRST_AXIS]})(two_scatters).to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu", validate=True, validate_all=False, stages=STAGES[:-1])
+    # The refusals a sweep that leaves these updates alone records
     results: dict = {}
-    ParallelizeLoops().apply_pass(sdfg, results)
+    ParallelizeLoops().lift_all(sdfg, results)
     session = probes_of(results)
     assert VersionUnderColumnPremises().apply_pass(sdfg, results) == 2
     for loop in loops(sdfg):
@@ -193,7 +205,24 @@ def test_the_shared_probes_after_a_declared_lift_answer_as_fresh_ones():
         ), loop.label
 
 
+def test_the_column_pass_propagates_once_for_all_corner_nests_it_lifts():
+    """A propagation walks the whole program, and ran after every lifted corner nest: most of lulesh's lift time."""
+    sdfg = dace.program(premises={"nodelist": [P.INJECTIVE_FIRST_AXIS]})(two_scatters).to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True, validate_all=False, stages=STAGES[:-1])
+    results: dict = {}
+    ParallelizeLoops().lift_all(sdfg, results)
+    whole = mock.Mock(wraps=propagation.propagate_memlets_sdfg)
+    with (
+        mock.patch.object(versioning, "propagate_memlets_sdfg", whole),
+        mock.patch.object(parallelize_loops, "propagate_memlets_sdfg", whole),
+    ):
+        assert VersionUnderColumnPremises().apply_pass(sdfg, results) == 2
+    assert whole.call_count == 1
+    sdfg.validate()
+
+
 if __name__ == "__main__":
+    test_the_column_pass_propagates_once_for_all_corner_nests_it_lifts()
     test_a_column_injective_fact_holds_of_a_two_dimensional_table_and_serializes()
     test_the_declared_fact_runs_the_corner_loop_outside_and_maps_each_corner()
     test_the_guard_checks_the_columns_once_and_falls_back_on_a_repeat()

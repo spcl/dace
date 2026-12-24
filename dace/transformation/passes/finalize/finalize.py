@@ -6,6 +6,7 @@ once, at codegen) and the storage of transients. ``canonicalize(s); finalize_for
 """
 
 import copy
+import warnings
 from collections.abc import Callable
 
 import sympy
@@ -23,13 +24,19 @@ from dace.libraries.blas.nodes.gemm import PLANNED_GEMM_TYPES, Gemm
 from dace.libraries.blas.nodes.matmul import MatMul, _get_matmul_operands, _matrix_operand
 from dace.libraries.fft.environments import fftw3
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
-from dace.libraries.standard.block_reduce import in_kernel_block_implementation, release_kernel_block_size
+from dace.libraries.standard.block_reduce import (
+    enclosing_maps,
+    in_kernel_block_implementation,
+    release_kernel_block_size,
+)
 from dace.libraries.standard.nodes.scan import Scan
+from dace.libraries.standard.nodes.scatter_reduce import ScatterReduce
 from dace.libraries.standard.nodes.symmetrize import Symmetrize
 from dace.sdfg import infer_types, nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, SDFGState
 from dace.sdfg.symbol_repo import bound_names
+from dace.sdfg.utils import get_last_view_node
 from dace.subsets import as_range
 from dace.transformation import helpers as xfh
 from dace.transformation.auto.auto_optimize import (
@@ -40,13 +47,14 @@ from dace.transformation.auto.auto_optimize import (
     set_fast_implementations,
 )
 from dace.transformation.dataflow import OTFMapFusion, RedundantArray, RedundantSecondArray
+from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.nested_map_fission import NestedMapFission
-from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate import InlineSDFG
 from dace.transformation.passes.analysis.kernel_access import HOST_HEAP, host_touched, is_kernel_scope
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.bound_data_dependent_extents import BoundDataDependentExtents
 from dace.transformation.passes.canonicalize.common_subexpressions import EliminateCommonSubexpressions
+from dace.transformation.passes.canonicalize.expand_fill_copy import expand_transfer_nodes
 from dace.transformation.passes.canonicalize.libnode_parallelism import (
     apply_cpu_library_parallelism,
     libnode_is_sequential,
@@ -66,13 +74,14 @@ from dace.transformation.passes.cpu_specialization.demote_level_maps import (
     rejoin_block_maps,
     small_maps,
 )
-from dace.transformation.passes.cpu_specialization.hoist_parallel_region import HoistParallelRegion
+from dace.transformation.passes.cpu_specialization.hoist_parallel_region import SHARED_LIFETIMES, HoistParallelRegion
 from dace.transformation.passes.cpu_specialization.if_convert_map_bodies import IfConvertParallelMapBodies
 from dace.transformation.passes.cpu_specialization.interchange_column_folds import InterchangeColumnFolds
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import InterchangeLoopsIntoLaneMaps
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import StripMineInterchange
+from dace.transformation.passes.decide_index_widths import DecideIndexWidths
 from dace.transformation.passes.equalize_symbol_dtypes import equalized
 from dace.transformation.passes.finalize.beta_fold import BetaFold
 from dace.transformation.passes.finalize.hoist_loop_range_calls import HoistLoopRangeCalls
@@ -88,8 +97,13 @@ from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline i
     GPUSpecializationOptions,
     gpu_specialize_offloaded,
 )
+from dace.transformation.passes.gpu_specialization.order_kernel_axes import OrderKernelAxes
 from dace.transformation.passes.gpu_specialization.owner_axes_to_threads import OwnerAxesToThreads
-from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import privatize_cpu_scatters
+from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import (
+    RANGE_PRIVATE,
+    THREAD_PRIVATE,
+    privatize_cpu_scatters,
+)
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 from dace.transformation.passes.minimize_transients import MinimizeTransients
 from dace.transformation.passes.offloading.batch_map_products import BatchMapProducts
@@ -729,6 +743,8 @@ def unroll_short_loops(sdfg: SDFG) -> None:
 def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = False, specialize: bool = True) -> None:
     """Move a canonicalized SDFG onto the GPU, in place."""
     Config.set("compiler", "cuda", "max_concurrent_streams", value=-1)
+    # A copy or fill is a map here, which the passes below and the offload place like any other
+    expand_transfer_nodes(sdfg)
     if specialize:
         unroll_short_loops(sdfg)
     # Inside the function: a caller's passes since canonicalize leave the pipeline's own cleanup stale.
@@ -765,11 +781,17 @@ def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = Fal
 
 def specialize_before_offload(sdfg: SDFG) -> None:
     """The GPU rewrites of :func:`offload_to_gpu` that run while the schedules are still ``Default``."""
+    # An int64 index array a loop sweeps is read through an int32 copy where a premise proves that it fits, first, on
+    # the canonical form
+    DecideIndexWidths().apply_pass(sdfg, {})
     # Before the offload reads a map around a device-wide scan as a host loop of launches, and before the fission below
     # splits that map: ``BatchRowScans`` fissions it itself, around the staged rows it expands.
     BatchRowScans().apply_pass(sdfg, {})
     # A map whose body nests a map and other work splits per statement, while the schedules are still Default.
-    PatternApplyOnceEverywhere([NestedMapFission()]).apply_pass(sdfg, {})
+    if PatternApplyOnceEverywhere([NestedMapFission()]).apply_pass(sdfg, {}):
+        # The perfect nests it leaves are one map each. Left nested, the recompute fusion below would put a producer
+        # over the outer axis alone back beside the inner map.
+        sdfg.apply_transformations_repeated(MapCollapse, validate=False)
     # Before the rewrites below split and fuse the maps that define the symbols an extent is read from
     BoundDataDependentExtents().apply_pass(sdfg, {})
     # Before the offload makes each copy of a chain its own transfer: independent copies are one kernel.
@@ -809,6 +831,8 @@ def specialize_after_offload(sdfg: SDFG, tile_programs: bool) -> None:
     owner_axes_to_threads = OwnerAxesToThreads()
     owner_axes_to_threads.tile_programs = tile_programs
     owner_axes_to_threads.apply_pass(sdfg, {})
+    # The rewrites above fused, split and collapsed maps after canonicalization had ordered their axes
+    OrderKernelAxes().apply_pass(sdfg, {})
     select_gpu_device_block_size(sdfg)
     DecideLaunchBounds().apply_pass(sdfg, {})
     # Sized by the block just chosen: a scatter kernel covers enough elements per block for its private copy
@@ -837,26 +861,86 @@ def assert_offloaded(sdfg: SDFG) -> None:
     )
 
 
+def opens_team(node: nodes.Node) -> bool:
+    """Whether the CPU code of ``node`` starts an OpenMP team where it stands: a parallel map or a thread team, a library
+    node on the parallel schedule, or a scatter with a copy per thread."""
+    if isinstance(node, nodes.MapEntry):
+        return node.map.schedule in (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent)
+    if isinstance(node, ScatterReduce):
+        return node.implementation in (THREAD_PRIVATE, RANGE_PRIVATE)
+    return isinstance(node, nodes.LibraryNode) and node.schedule == dtypes.ScheduleType.CPU_Multicore
+
+
+def launches_kernel(node: nodes.Node) -> bool:
+    """Whether ``node`` is a map or library node on the ``GPU_Device`` schedule."""
+    if isinstance(node, nodes.MapEntry):
+        return node.map.schedule == dtypes.ScheduleType.GPU_Device
+    return isinstance(node, nodes.LibraryNode) and node.schedule == dtypes.ScheduleType.GPU_Device
+
+
+def shared_writes(node: nodes.Node, state: SDFGState, team: nodes.MapEntry) -> list[str]:
+    """The containers ``node`` writes that all threads of the ``CPU_Persistent`` map ``team`` around it share: each write
+    is followed out of the nested SDFGs, until a transient of the thread's own ends it or it leaves the team."""
+    shared = []
+    for edge in state.out_edges(state.exit_node(node) if isinstance(node, nodes.MapEntry) else node):
+        if edge.data.is_empty():
+            continue
+        owner, written = state, state.memlet_path(edge)[-1].dst
+        while isinstance(written, nodes.AccessNode):
+            if team in owner.nodes() and written not in owner.scope_subgraph(team).nodes():
+                shared.append(written.data)
+                break
+            desc = written.desc(owner.sdfg)
+            if isinstance(desc, dt.View):
+                written = get_last_view_node(owner, written)
+                continue
+            if desc.transient:
+                if desc.lifetime in SHARED_LIFETIMES:
+                    shared.append(written.data)
+                break
+            holder, outer = owner.sdfg.parent_nsdfg_node, owner.sdfg.parent
+            leaving = next((e for e in outer.out_edges(holder) if e.src_conn == written.data), None)
+            if leaving is None:
+                break
+            owner, written = outer, outer.memlet_path(leaving)[-1].dst
+    return list(dict.fromkeys(shared))
+
+
 def assert_no_nested_parallel_maps(sdfg: SDFG, device: dtypes.DeviceType) -> None:
-    """Raise when a map or library node on the device's parallel schedule (``CPU_Multicore``, ``GPU_Device``) sits inside a map of the same schedule, across nested SDFGs: only top-level maps parallelize."""
-    parallel = dtypes.ScheduleType.GPU_Device if device == dtypes.DeviceType.GPU else dtypes.ScheduleType.CPU_Multicore
+    """Judge every node that starts the device's parallelism (:func:`opens_team`, :func:`launches_kernel`) inside a map
+    that does, across nested SDFGs. A kernel in a kernel raises. A team in a team has one thread:
+
+    * inside a ``CPU_Persistent`` map every thread runs all of the node. This raises if the node writes memory the
+      threads share (:func:`shared_writes`), and warns if each thread only repeats work on memory of its own;
+    * inside a ``CPU_Multicore`` map one thread runs it per iteration, which is right and slow. This warns.
+
+    A ``CPU_Multicore`` map right inside a ``CPU_Persistent`` one starts no team: it shares its iterations out among the
+    threads of that one."""
+    starts = launches_kernel if device == dtypes.DeviceType.GPU else opens_team
     for node, state in sdfg.all_nodes_recursive():
-        if isinstance(node, nodes.MapEntry):
-            label, node_sched = node.map.label, node.map.schedule
-        elif isinstance(node, nodes.LibraryNode):
-            label, node_sched = node.label, node.schedule
-        else:
+        if not starts(node):
             continue
-        if node_sched != parallel:
+        outer = next((scope for scope in enclosing_maps(node, state) if starts(scope)), None)
+        if outer is None:
             continue
-        for scope in get_parent_map_and_loop_scopes(sdfg, node, state):
-            if isinstance(scope, nodes.MapEntry) and scope.map.schedule == parallel:
-                kind = "map" if isinstance(node, nodes.MapEntry) else "library node"
-                raise ValueError(
-                    f"Nested {parallel.name}: {kind} '{label}' is nested inside {parallel.name} map "
-                    f"'{scope.map.label}'. Inner maps / library nodes must not carry the device parallel "
-                    f"schedule (only top-level maps parallelize) -- nesting emits stacked parallel regions."
-                )
+        in_team = outer.map.schedule == dtypes.ScheduleType.CPU_Persistent
+        inner = node.map if isinstance(node, nodes.MapEntry) else node
+        if in_team and isinstance(node, nodes.MapEntry) and inner.schedule == dtypes.ScheduleType.CPU_Multicore:
+            continue
+        kind = "map" if isinstance(node, nodes.MapEntry) else type(node).__name__
+        nest = (
+            f"Nested parallelism: {inner.schedule.name} {kind} '{inner.label}' is inside {outer.map.schedule.name} map "
+            f"'{outer.map.label}'."
+        )
+        if device == dtypes.DeviceType.GPU:
+            raise ValueError(f"{nest} Only the outermost of them may launch a kernel.")
+        if not in_team:
+            warnings.warn(f"{nest} One thread runs it, once per iteration of the outer map.", stacklevel=2)
+            continue
+        shared = shared_writes(node, state, outer)
+        if shared:
+            raise ValueError(f"{nest} Every thread of the team would run all of it and write {', '.join(shared)}.")
+        warnings.warn(f"{nest} Every thread of the team repeats all of it on memory of its own.", stacklevel=2)
 
 
 def codegen_aids(sdfg: SDFG, device: dtypes.DeviceType) -> None:
@@ -885,8 +969,10 @@ def finalize_for_target(
             finalize_stages(sdfg, device, specialize, gpu)
     finally:
         CANONICAL_TENSOR_LIBRARY.reset(token)
-    if validate:
+    # On the CPU always: a team inside a team can give wrong values, and no later stage sees it
+    if validate or device == dtypes.DeviceType.CPU:
         assert_no_nested_parallel_maps(sdfg, device)
+    if validate:
         sdfg.validate()
     return sdfg
 
@@ -951,6 +1037,8 @@ def specialize_schedules(
     # specialization, so small inner scatters take the unguarded lane-parallel loop with zero per-iteration syncs.
     GateInnerLoopScatterGuards().apply_pass(sdfg, {})
     if device == dtypes.DeviceType.CPU:
+        # On the CPU a copy or fill is a map, which the passes below place like any other
+        expand_transfer_nodes(sdfg)
         # While canonicalization's maps are still Default: a demoted level map's plane maps are decided top-level.
         demote_strided_level_maps(sdfg)
         # A sequential loop over maps of one lane axis becomes one parallel map over it, the loop inside

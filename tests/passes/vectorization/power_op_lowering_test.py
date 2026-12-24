@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Power-operator lowering in the multi-dim tile vectorizer.
 
 ``**`` is kept as ``**`` through the frontend / tasklet-prep; the tile emitter classifies
@@ -30,6 +31,7 @@ import dace
 from dace.transformation.passes.relax_integer_powers import exponent_relaxes_to_ipow
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, RemainderStrategy
+from tests.helpers.premises import nonnegative
 from tests.passes.vectorization.helpers.harness import run_vectorization_test
 
 S = dace.symbol("S")
@@ -102,14 +104,12 @@ def test_exponent_classifier_reuses_relax_proof():
     assert exponent_relaxes_to_ipow(dace.symbolic.pystr_to_symbolic("-2"), sdfg.facts()) is False
 
 
-def test_declare_nonnegative_symbols_records_the_fact():
-    """``declare_nonnegative_symbols`` registers a size symbol the caller declared nonnegative in the SDFG's
+def test_a_nonnegative_premise_of_a_symbol_is_a_fact():
+    """A ``NONNEGATIVE`` premise registers a size symbol the caller declared nonnegative in the SDFG's
     facts, so a size-power proof can conclude ``>= 0``."""
-    from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import declare_nonnegative_symbols
-
     sdfg = symbolic_power.to_sdfg(simplify=True)
     assert dace.symbolic.Predicate.NONNEGATIVE not in sdfg.symbol_repo.params.predicates.get("S", frozenset())
-    declare_nonnegative_symbols(sdfg, {"S"})
+    nonnegative(sdfg, ["S"])
     assert dace.symbolic.Predicate.NONNEGATIVE in sdfg.symbol_repo.params.predicates["S"]
 
 

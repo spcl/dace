@@ -357,7 +357,7 @@ def nested_memset_maps_with_dimension_change(kidia: dace.int64, kfdia: dace.int6
 @temporarily_disable_autoopt_and_serialization
 def test_nested_memcpy_maps_with_dimension_change(expansion_type, xp):
     sdfg = _prepare_sdfg(_sdfg_from_program(nested_memcpy_maps_with_dimension_change), expansion_type)
-    AssignmentAndCopyKernelToMemsetAndMemcpy(overapproximate_first_dimensions=True).apply_pass(sdfg, {})
+    AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
     assert _get_num_memcpy_library_nodes(sdfg) == 1
     assert _get_num_memset_library_nodes(sdfg) == 0
 
@@ -372,7 +372,7 @@ def test_nested_memcpy_maps_with_dimension_change(expansion_type, xp):
 @temporarily_disable_autoopt_and_serialization
 def test_nested_memset_maps_with_dimension_change(expansion_type, xp):
     sdfg = _prepare_sdfg(_sdfg_from_program(nested_memset_maps_with_dimension_change), expansion_type)
-    AssignmentAndCopyKernelToMemsetAndMemcpy(overapproximate_first_dimensions=True).apply_pass(sdfg, {})
+    AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
     assert _get_num_memset_library_nodes(sdfg) == 1
     assert _get_num_memcpy_library_nodes(sdfg) == 0
 
@@ -387,10 +387,8 @@ def test_nested_memset_maps_with_dimension_change(expansion_type, xp):
 def test_nested_memset_maps_with_dynamic_connectors(expansion_type, xp):
     sdfg = _prepare_sdfg(_sdfg_from_program(nested_memset_maps_with_dynamic_connectors), expansion_type)
 
-    AssignmentAndCopyKernelToMemsetAndMemcpy(overapproximate_first_dimensions=False).apply_pass(sdfg, {})
-    assert _get_num_memset_library_nodes(sdfg) == 1
-    AssignmentAndCopyKernelToMemsetAndMemcpy(overapproximate_first_dimensions=True).apply_pass(sdfg, {})
-    assert _get_num_memset_library_nodes(sdfg) == 2
+    AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
+    assert _get_num_memset_library_nodes(sdfg) == 1, "only the row of zsinksum is contiguous"
 
     A_IN = xp.random.rand(5, 5, DIM_SIZE)
     B_IN = xp.random.rand(5, DIM_SIZE)
@@ -406,10 +404,8 @@ def test_nested_memset_maps_with_dynamic_connectors(expansion_type, xp):
 def test_nested_memcpy_maps_with_dynamic_connectors(expansion_type, xp):
     sdfg = _prepare_sdfg(_sdfg_from_program(nested_memcpy_maps_with_dynamic_connectors), expansion_type)
 
-    AssignmentAndCopyKernelToMemsetAndMemcpy(overapproximate_first_dimensions=False).apply_pass(sdfg, {})
-    assert _get_num_memcpy_library_nodes(sdfg) == 1
-    AssignmentAndCopyKernelToMemsetAndMemcpy(overapproximate_first_dimensions=True).apply_pass(sdfg, {})
-    assert _get_num_memcpy_library_nodes(sdfg) == 2
+    AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
+    assert _get_num_memcpy_library_nodes(sdfg) == 1, "only the row of zsinksum is contiguous"
 
     A_IN = xp.random.rand(5, 5, DIM_SIZE)
     A_OUT = xp.random.rand(5, 5, DIM_SIZE)
@@ -430,7 +426,6 @@ def test_double_memset_with_dynamic_connectors(expansion_type, xp):
     B_IN = xp.ones(DIM_SIZE)
 
     p = AssignmentAndCopyKernelToMemsetAndMemcpy()
-    p.overapproximate_first_dimension = True
     p.apply_pass(sdfg, {})
     for n, g in sdfg.all_nodes_recursive():
         if isinstance(n, dace.nodes.NestedSDFG):
@@ -438,13 +433,13 @@ def test_double_memset_with_dynamic_connectors(expansion_type, xp):
     sdfg.validate()
 
     assert _get_num_memcpy_library_nodes(sdfg) == 0
-    assert _get_num_memset_library_nodes(sdfg) == 2
+    assert _get_num_memset_library_nodes(sdfg) == 1, "the block of llindex3 is not contiguous"
 
     # Two-stage expansion: first with default impl, then force the chosen impl.
     sdfg.expand_library_nodes(recursive=True)
     sdfg.validate()
     _expand_and_validate(sdfg, expansion_type)
-    sdfg(llindex3=A_IN, zsinksum=B_IN, D=DIM_SIZE, kfdia=1, kidia=DIM_SIZE)
+    sdfg(llindex3=A_IN, zsinksum=B_IN, D=DIM_SIZE, kfdia=DIM_SIZE, kidia=1)
 
     assert xp.all(B_IN == 0.0), f"zsinksum should be fully zeroed {B_IN}"
     assert xp.all(A_IN == 0.0), f"llindex3 should be fully zeroed {A_IN}"
@@ -460,14 +455,13 @@ def test_double_memcpy_with_dynamic_connectors(expansion_type, xp):
     A_OUT = xp.random.rand(DIM_SIZE, DIM_SIZE)
     B_OUT = xp.random.rand(DIM_SIZE)
 
-    p = AssignmentAndCopyKernelToMemsetAndMemcpy(overapproximate_first_dimensions=True)
-    p.overapproximate_first_dimension = True
+    p = AssignmentAndCopyKernelToMemsetAndMemcpy()
     p.apply_pass(sdfg, {})
     for n, g in sdfg.all_nodes_recursive():
         if isinstance(n, dace.nodes.NestedSDFG):
             p.apply_pass(n.sdfg, {})
     sdfg.validate()
-    assert _get_num_memcpy_library_nodes(sdfg) == 2
+    assert _get_num_memcpy_library_nodes(sdfg) == 1, "the block of llindex3 is not contiguous"
     assert _get_num_memset_library_nodes(sdfg) == 0
 
     # Two-stage expansion: first with default impl, then force the chosen impl.
@@ -475,7 +469,7 @@ def test_double_memcpy_with_dynamic_connectors(expansion_type, xp):
     sdfg.validate()
     _expand_and_validate(sdfg, expansion_type)
     sdfg(
-        llindex3_in=A_IN, zsinksum_in=B_IN, llindex3_out=A_OUT, zsinksum_out=B_OUT, D=DIM_SIZE, kfdia=1, kidia=DIM_SIZE
+        llindex3_in=A_IN, zsinksum_in=B_IN, llindex3_out=A_OUT, zsinksum_out=B_OUT, D=DIM_SIZE, kfdia=DIM_SIZE, kidia=1
     )
 
     assert xp.all(B_IN == B_OUT)
@@ -742,7 +736,7 @@ def test_nested_memcpy_with_dimension_change_and_strides(
     )
     _prepare_sdfg(sdfg, expansion_type, f"full_inner_range_{full_inner_range}_fortran_strides_{fortran_strides}")
 
-    AssignmentAndCopyKernelToMemsetAndMemcpy(overapproximate_first_dimensions=True).apply_pass(sdfg, {})
+    AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
     assert _get_num_memcpy_library_nodes(sdfg) == expected_memcpy
     assert _get_num_memset_library_nodes(sdfg) == 0
 
@@ -873,29 +867,28 @@ def test_lift_drops_dynamic_range_connector_with_arbitrary_name():
     # (not the auto-generated ``__map_*`` prefix). The libnode doesn't iterate
     # so the dynamic input must not be propagated; otherwise the libnode ends
     # up with a dangling connector that codegen later trips on.
-    Ub = dace.symbol("Ub")
     sdfg = dace.SDFG("arbitrary_dyn_conn")
-    sdfg.add_array("src", [DIM_SIZE, DIM_SIZE], dace.float64)
-    sdfg.add_array("dst", [DIM_SIZE, DIM_SIZE], dace.float64)
+    sdfg.add_array("src", [DIM_SIZE], dace.float64)
+    sdfg.add_array("dst", [DIM_SIZE], dace.float64)
     sdfg.add_scalar("upper_bound", dace.int32)
     state = sdfg.add_state("s")
     src = state.add_access("src")
     dst = state.add_access("dst")
     ub = state.add_access("upper_bound")
 
-    me, mx = state.add_map("cpy_map", {"i": "0:Ub", "j": "0:Ub"})
+    me, mx = state.add_map("cpy_map", {"i": "0:Ub"})
     me.add_in_connector("Ub_in")
     state.add_edge(ub, None, me, "Ub_in", dace.Memlet("upper_bound[0]"))
 
     t = state.add_tasklet("copy_t", {"_in"}, {"_out"}, "_out = _in")
-    state.add_memlet_path(src, me, t, dst_conn="_in", memlet=dace.Memlet("src[i, j]"))
-    state.add_memlet_path(t, mx, dst, src_conn="_out", memlet=dace.Memlet("dst[i, j]"))
+    state.add_memlet_path(src, me, t, dst_conn="_in", memlet=dace.Memlet("src[i]"))
+    state.add_memlet_path(t, mx, dst, src_conn="_out", memlet=dace.Memlet("dst[i]"))
 
-    AssignmentAndCopyKernelToMemsetAndMemcpy(overapproximate_first_dimensions=True).apply_pass(sdfg, {})
+    AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
     sdfg.validate()
-    for n, _ in sdfg.all_nodes_recursive():
-        if isinstance(n, CopyLibraryNode):
-            assert "Ub_in" not in n.in_connectors
+    copies = [n for n, state in sdfg.all_nodes_recursive() if isinstance(n, CopyLibraryNode)]
+    assert len(copies) == 1
+    assert "Ub_in" not in copies[0].in_connectors
 
 
 # A dynamic map-range bound (a scalar fed into the map entry) becomes a symbol
@@ -919,7 +912,7 @@ def test_dynamic_bound_param_uses_symbol_hoist(expansion_type, xp):
     """A read-only scalar bound is hoisted to a symbol on a preceding state; no nested SDFG is created."""
     sdfg = _prepare_sdfg(_sdfg_from_program(_memset_1d_dynamic_bound), expansion_type, "hoist")
 
-    AssignmentAndCopyKernelToMemsetAndMemcpy(overapproximate_first_dimensions=False).apply_pass(sdfg, {})
+    AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
     assert _get_num_memset_library_nodes(sdfg) == 1
     assert _get_num_nested_sdfgs(sdfg) == 0, "a read-only bound must be hoisted, not nested"
 
@@ -969,7 +962,7 @@ def test_dynamic_bound_written_in_state_uses_nesting(expansion_type, xp):
     """A bound scalar written in the map's own state forces the nested-SDFG fallback."""
     sdfg = _prepare_sdfg(_build_in_state_written_bound_sdfg(), expansion_type, "nest")
 
-    AssignmentAndCopyKernelToMemsetAndMemcpy(overapproximate_first_dimensions=False).apply_pass(sdfg, {})
+    AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
     assert _get_num_memset_library_nodes(sdfg) == 1
     assert _get_num_nested_sdfgs(sdfg) == 1, "an in-state-written bound must be isolated in a nested SDFG"
 
@@ -979,26 +972,6 @@ def test_dynamic_bound_written_in_state_uses_nesting(expansion_type, xp):
     expected = xp.ones(DIM_SIZE)
     expected[0:9] = 0.0
     assert xp.allclose(A_IN, expected)
-
-
-@pytest.mark.parametrize("expansion_type", EXPANSION_TYPES)
-@temporarily_disable_autoopt_and_serialization
-def test_dynamic_bound_contiguity_per_overapprox(expansion_type, xp):
-    """Without overapprox only the contiguous (1D) dynamic memset lifts; the 2D partial-inner one is
-    non-contiguous and is left alone until overapprox widens its stride-1 dim to the full extent."""
-    sdfg = _prepare_sdfg(_sdfg_from_program(double_memset_with_dynamic_connectors), expansion_type, "contig")
-
-    AssignmentAndCopyKernelToMemsetAndMemcpy(overapproximate_first_dimensions=False).apply_pass(sdfg, {})
-    assert _get_num_memset_library_nodes(sdfg) == 1
-    AssignmentAndCopyKernelToMemsetAndMemcpy(overapproximate_first_dimensions=True).apply_pass(sdfg, {})
-    assert _get_num_memset_library_nodes(sdfg) == 2
-
-    A_IN = xp.ones((DIM_SIZE, DIM_SIZE))
-    B_IN = xp.ones(DIM_SIZE)
-    _expand_and_validate(sdfg, expansion_type)
-    sdfg(llindex3=A_IN, zsinksum=B_IN, D=DIM_SIZE, kfdia=DIM_SIZE, kidia=1)
-    assert xp.all(A_IN == 0.0)
-    assert xp.all(B_IN == 0.0)
 
 
 def _sdfg_with_shared_input_connector() -> dace.SDFG:
@@ -1061,8 +1034,7 @@ def test_lifting_a_copy_keeps_a_connector_its_other_edge_still_uses():
     connector feeding both a copy and a compute tasklet counted as unshared. The lift then removed
     the shared outer read edge together with the ``IN_1`` / ``OUT_1`` pair, leaving the compute
     tasklet on a connector its map no longer had: ``InvalidSDFGNodeError: Memlet A_IN[i, j] coming
-    from nonexistent connector OUT_1``. Seen on CLOUDSC full_cpu (canon_cpu and canon_gpu) in the
-    parallelize phase's ``lift_copy`` stage, on two ``zqx`` edges sharing one MapEntry connector.
+    from nonexistent connector OUT_1``. Seen on CLOUDSC full_cpu (canon_cpu and canon_gpu), on two ``zqx`` edges sharing one MapEntry connector.
     """
     sdfg = _sdfg_with_shared_input_connector()
     entry = next(n for n in next(iter(sdfg.states())).nodes() if isinstance(n, dace.nodes.MapEntry))
@@ -1409,7 +1381,9 @@ def nested_transfer_sdfg(kind: str, depth: int = 2, siblings: int = 2, dynamic: 
             bound, scalar = f"bound_{axis}", f"extent_{axis}"
             sdfg.add_scalar(scalar, dace.int64)
             entry.add_in_connector(bound)
-            state.add_edge(state.add_read(scalar), None, entry, bound, dace.Memlet(f"{scalar}[0]"))
+            state.add_memlet_path(
+                state.add_read(scalar), *entries[:axis], entry, dst_conn=bound, memlet=dace.Memlet(f"{scalar}[0]")
+            )
 
     indices = ", ".join(params)
     shape = extents
@@ -1484,16 +1458,13 @@ def test_three_level_copies_lift_without_collapsing_a_partial_nest():
         numpy.testing.assert_array_equal(outputs[f"A{sibling}_OUT"], arrays[f"A{sibling}_IN"])
 
 
-def test_nested_dynamic_bounds_at_every_level_lift_to_symbols():
+def test_nested_dynamic_bounds_that_leave_gaps_between_the_rows_are_no_fill():
     sdfg = nested_transfer_sdfg("fill", dynamic=True)
-    AssignmentAndCopyKernelToMemsetAndMemcpy(overapproximate_first_dimensions=True).apply_pass(sdfg, {})
-    assert _get_num_memset_library_nodes(sdfg) == 2
-    assert map_entry_count(sdfg) == 0
-    assert "bound_0" in sdfg.symbols
-    assert "bound_1" not in sdfg.symbols
+    AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
+    assert _get_num_memset_library_nodes(sdfg) == 0
     arrays = {f"A{sibling}_OUT": numpy.full((4, 5), 0.75) for sibling in range(2)}
-    sdfg(**arrays, extent_0=4, extent_1=5)
-    assert all(numpy.all(array == 0.0) for array in arrays.values())
+    sdfg(**arrays, extent_0=4, extent_1=3)
+    assert all(numpy.all(array[:, :3] == 0.0) and numpy.all(array[:, 3:] == 0.75) for array in arrays.values())
 
 
 def test_an_intermediate_wcr_keeps_the_whole_nested_transfer():

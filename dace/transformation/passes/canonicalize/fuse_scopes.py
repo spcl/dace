@@ -11,7 +11,7 @@ from dace.frontend.operations import detect_reduction_type
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import forget_all_facts
-from dace.sdfg.state import ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ControlFlowRegion, LoopRegion, SymbolResolver
 from dace.transformation import dataflow as dftrans
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -114,6 +114,23 @@ def writes_only_for(state: SDFGState, producer: nodes.MapEntry, consumer: nodes.
         and not fusion.is_shared_data(e.dst, state, state.sdfg)
         for e in state.out_edges(state.exit_node(producer))
     )
+
+
+def waits_with_data(state: SDFGState, node: nodes.AccessNode, consumer: nodes.MapEntry) -> bool:
+    """Whether another access of ``node``'s data waits for ``consumer``: every path to it from ``node`` passes there."""
+
+    def reached(start: nodes.Node, skip: nodes.Node | None) -> OrderedSet[nodes.Node]:
+        seen: OrderedSet[nodes.Node] = OrderedSet()
+        todo = [start]
+        while todo:
+            for edge in state.out_edges(todo.pop()):
+                if edge.dst is not skip and edge.dst not in seen:
+                    seen.add(edge.dst)
+                    todo.append(edge.dst)
+        return seen
+
+    waiting = reached(consumer, None) - reached(node, consumer)
+    return any(isinstance(later, nodes.AccessNode) and later.data == node.data for later in waiting)
 
 
 def shared_axes_candidates(
@@ -285,15 +302,17 @@ class FuseScopes(ppl.Pass):
             changed = True
             while changed:
                 changed = False
+                symbols = SymbolResolver()  # until a fusion changes the SDFG
                 for cfg in list(sd.all_control_flow_regions()):
-                    if isinstance(cfg, ControlFlowRegion) and self.fuse_one_loop(sd, cfg):
+                    if isinstance(cfg, ControlFlowRegion) and self.fuse_one_loop(sd, cfg, symbols):
                         fused += 1
                         changed = True
                         break
         return fused
 
-    def fuse_one_loop(self, sdfg: SDFG, cfg: ControlFlowRegion) -> bool:
-        """Fuse one legal consecutive loop pair (or split-accumulator chain) in ``cfg`` via ``LoopFusion``."""
+    def fuse_one_loop(self, sdfg: SDFG, cfg: ControlFlowRegion, symbols: SymbolResolver) -> bool:
+        """Fuse one legal consecutive loop pair (or split-accumulator chain) in ``cfg`` via ``LoopFusion``. ``symbols``
+        holds the facts of the SDFG as it is."""
         for first in cfg.nodes():
             if not isinstance(first, LoopRegion):
                 continue
@@ -318,7 +337,7 @@ class FuseScopes(ppl.Pass):
                 continue
             if not isinstance(second, LoopRegion) or second is first:
                 continue
-            if self.adjacent_only and not adjacent_identical(first, second):
+            if self.adjacent_only and not adjacent_identical(first, second, symbols):
                 continue
             if LoopFusion.can_be_applied_to(sdfg, first=first, second=second):
                 LoopFusion.apply_to(sdfg, first=first, second=second, verify=False, annotate=False, save=False)
@@ -412,7 +431,9 @@ class FuseScopes(ppl.Pass):
         }
         fusion.setup_match(sdfg, state.parent_graph.cfg_id, state.block_id, match, 0, override=True)
         fusion._pipeline_results = pipeline_results
-        if fusion.can_be_applied(state, 0, sdfg):
+        # Data an access waiting for the consumer needs stays whole: a split producer would save no storage and walk it
+        # across its layout
+        if not waits_with_data(state, node, second) and fusion.can_be_applied(state, 0, sdfg):
             fusion.apply(state, sdfg)
             forget_all_facts(sdfg)
             return True

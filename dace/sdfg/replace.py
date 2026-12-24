@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains functionality to perform find-and-replace of symbols in SDFGs."""
 
 import ast
@@ -196,6 +197,12 @@ def replace_dict(
                             state.remove_edge(edge)
                         state.remove_node(node)
 
+    # A renamed scope parameter changes the names the SDFG binds
+    if sdfg is not None and any(
+        isinstance(node, nodes.MapEntry) and repl.keys() & set(node.map.params) for node in subgraph.nodes()
+    ):
+        sdfg.forget_bound_names()
+
     # Replace in node properties
     for node in subgraph.nodes():
         replace_properties_dict(node, repl, symrepl, sdfg)
@@ -308,8 +315,8 @@ def replace_in_codeblock(
                     continue
                 new_text = cppunparse.pyexpr2cpp(new_name)
                 if new_text == name:
-                    # A same-name rebind -- a symbol re-minted to carry new sympy assumptions
-                    # (``AssumeSymbolConstraints``) keeps its spelling. The C++ already names the
+                    # A same-name rebind -- a symbol re-minted to carry new sympy assumptions keeps
+                    # its spelling. The C++ already names the
                     # right thing, and shadowing it would emit ``int inc = inc;``: a local
                     # initialized from ITSELF, i.e. an uninitialized read.
                     continue

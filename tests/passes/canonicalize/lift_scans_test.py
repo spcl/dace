@@ -6,17 +6,20 @@ import dataclasses
 from unittest import mock
 
 import numpy as np
+import pytest
 
 import dace
 from dace import symbolic
 from dace.libraries.standard.nodes.scan import Scan, ScanOp
 from dace.sdfg.state import LoopRegion
+from dace.transformation.interstate.loop_to_map import LoopLift
 from dace.transformation.passes.canonicalize.idiom_recognition import lift_scans
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     ScanRow,
     carried_values,
     classify_scan,
 )
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 
 N = dace.symbol("N")
@@ -301,7 +304,113 @@ def test_lift_scans_gpu_skips_scan_inside_2d_parallel_loops():
     assert len([node for node, _ in sdfg_1d.all_nodes_recursive() if isinstance(node, Scan)]) == 1
 
 
+@dace.program
+def three_scans_in_2d_parallel_loops(inp: dace.float64[M, K, N], out: dace.float64[3, M, K, N + 1]):
+    for i in range(M):
+        for j in range(K):
+            for k in range(N):
+                out[0, i, j, k + 1] = max(out[0, i, j, k], inp[i, j, k])
+            for k in range(N):
+                out[1, i, j, k + 1] = min(out[1, i, j, k], inp[i, j, k])
+            for k in range(N):
+                out[2, i, j, k + 1] = out[2, i, j, k] + inp[i, j, k]
+
+
+def test_loops_around_several_scans_are_probed_once():
+    """The outer loops were probed again for every loop inside them, 87 % of bout_elm_pb's transform for the GPU."""
+    sdfg = three_scans_in_2d_parallel_loops.to_sdfg(simplify=True)
+    outer = [loop for loop in loops_of(sdfg) if loop.loop_variable in ("i", "j")]
+    probed = []
+    probe = LoopLift.probe
+
+    def recorded(self, *args):
+        probed.append(self.loop)
+        return probe(self, *args)
+
+    with mock.patch.object(LoopLift, "probe", recorded):
+        lifts = LiftScans(target="gpu").lift_general_scans(sdfg)
+    assert lifts == 0 and not [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Scan)]
+    assert len(outer) == 2 and [sum(loop is seen for seen in probed) for loop in outer] == [1, 1]
+
+
+def ascending_scan(size):
+    @dace.program
+    def ascending(b: dace.float64[size], c: dace.float64[size], out: dace.float64[size]):
+        for i in range(size - 1):
+            out[i + 1] = out[i] + b[i]
+
+    return ascending
+
+
+def carried_scalar_scan(size):
+    @dace.program
+    def carried_scalar(b: dace.float64[size], c: dace.float64[size], out: dace.float64[size]):
+        s = dace.float64(0)
+        for i in range(size):
+            s = s + b[i]
+            out[i] = s
+
+    return carried_scalar
+
+
+def reversed_sum(size):
+    @dace.program
+    def reversed_sums(b: dace.float64[size], c: dace.float64[size], out: dace.float64[size]):
+        for i in range(size - 1):
+            out[size - 2 - i] = out[size - 1 - i] + b[i]
+
+    return reversed_sums
+
+
+def descending_scan(size):
+    @dace.program
+    def descending(b: dace.float64[size], c: dace.float64[size], out: dace.float64[size]):
+        for i in range(size - 1):
+            out[size - 2 - i] = c[size - 2 - i] * out[size - 1 - i] + b[size - 2 - i]
+
+    return descending
+
+
+@pytest.mark.parametrize("name", ["_i", "_k", "__k", "L"])
+@pytest.mark.parametrize("program", [ascending_scan, carried_scalar_scan, reversed_sum, descending_scan])
+def test_a_scan_length_named_like_a_parameter_of_the_lift_keeps_its_value(program, name: str):
+    """The maps around a scan run over ``_i`` or ``_k``: a length of that name was hidden by the parameter."""
+    sdfg = program(dace.symbol(name)).to_sdfg(simplify=True)
+    sdfg.name = f"{sdfg.name}_{name}"
+    LiftPreprocess().apply_pass(sdfg, {})
+    assert LiftScans(lift_residual=True).apply_pass(sdfg, {})
+    assert [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Scan)]
+    sdfg.validate()
+    rng = np.random.default_rng(0)
+    b, c, out = rng.random(9), rng.random(9), rng.random(9)
+    expected = out.copy()
+    program(9).f(b, c, expected)
+    sdfg(b=b, c=c, out=out, **{name: 9})
+    assert np.allclose(out, expected, rtol=1e-14)
+
+
+@dace.program
+def scan_per_row(b: dace.float64[M, N], out: dace.float64[M, N]):
+    for _i in range(M):
+        for k in range(N - 1):
+            out[_i, k + 1] = out[_i, k] + b[_i, k]
+
+
+def test_a_scan_in_a_loop_named_like_a_parameter_of_the_lift_stays_in_its_row():
+    """The map that stores the scan ran over ``_i``, which hid the row: every row wrote along the diagonal."""
+    sdfg = scan_per_row.to_sdfg(simplify=True)
+    LiftPreprocess().apply_pass(sdfg, {})
+    assert LiftScans().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    rng = np.random.default_rng(0)
+    b, out = rng.random((4, 9)), rng.random((4, 9))
+    expected = np.cumsum(np.concatenate([out[:, :1], b[:, :-1]], axis=1), axis=1)
+    sdfg(b=b, out=out, M=4, N=9)
+    assert np.allclose(out, expected, rtol=1e-14)
+
+
 if __name__ == "__main__":
+    test_loops_around_several_scans_are_probed_once()
     test_classify_scan_affine_array()
     test_classify_scan_affine_scalar()
     test_classify_scan_doubled_carry_is_affine()

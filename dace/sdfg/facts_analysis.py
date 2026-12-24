@@ -21,6 +21,7 @@ from dace.sdfg.state import (
     SymbolResolver,
     is_written,
     numeric_expression,
+    range_relations,
     written_containers,
 )
 from dace.subsets import Range
@@ -105,6 +106,18 @@ class FactsAnalysis(SymbolResolver):
         if last is not None and last[1] is entry:
             del self._per_scope[state.sdfg]
 
+    def fuse_states(self, first: "SDFGState", second: "SDFGState") -> None:
+        super().fuse_states(first, second)
+        # Handed on, not derived again: ``first``'s in-edges gather the assignments of every fusion into it
+        assigned = self._assignment_facts.pop(second, None)
+        if assigned is None:
+            self._assignment_facts.pop(first, None)
+        else:
+            self._assignment_facts[first] = assigned
+        for table in (self._changes, self._written):
+            table.pop(first, None)
+            table.pop(second, None)
+
     def facts_at(self, block: "ControlFlowBlock", node: nd.Node | None = None) -> symbolic.Facts:
         """The facts that hold inside ``block`` (inside the body, for a loop), or at ``node`` of the state ``block``: the
         SDFG's own facts, the ranges of the enclosing loops and maps whose step has a known sign, and the facts of an
@@ -128,6 +141,20 @@ class FactsAnalysis(SymbolResolver):
             )
             self._facts[key] = self._interned.setdefault(content, facts)
         return self._facts[key]
+
+    @staticmethod
+    def constant_range_facts(entry: nd.MapEntry) -> symbolic.Facts:
+        """The facts about the parameters of ``entry``, whose range is constant: all that ``facts_in_scope`` relates to an
+        expression over these parameters alone. Read off the map, without a walk of the SDFG."""
+        relations = []
+        for param, (low, high, step, *unused) in zip(entry.map.params, entry.map.range.ranges):
+            low, high = (low, high) if step > 0 else (high, low)
+            if low <= high:
+                relations += [
+                    symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(low), symbolic.symbol(param)),
+                    symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol(param), sympy.sympify(high)),
+                ]
+        return symbolic.Facts(relations, frozenset(entry.map.params))
 
     def derive_facts(self, block: "ControlFlowBlock", entry: nd.EntryNode | None) -> symbolic.Facts:
         # Avoid cyclic imports
@@ -191,7 +218,7 @@ class FactsAnalysis(SymbolResolver):
         maps = []
         while entry is not None:
             maps.append(entry)
-            entry = block.scope_dict()[entry]
+            entry = block.entry_node(entry)
         for map_entry in reversed(maps):
             bound = map_entry.new_symbols(sdfg, block, self.defined_at(block, map_entry))
             # A bound with an approximation holds as its exact expression
@@ -224,10 +251,7 @@ class FactsAnalysis(SymbolResolver):
                 low, high = (low, high) if positive else (high, low) if negative else (None, None)
                 # The body of a provably empty range never runs, so its bounds, which contradict, are not facts
                 if low is not None and not (sympy.sympify(high) - sympy.sympify(low)).is_negative:
-                    bounds = [
-                        symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(low), symbolic.symbol(name)),
-                        symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol(name), sympy.sympify(high)),
-                    ]
+                    bounds = range_relations(name, low, high)
                     relations += bounds
                     contingent += bounds
             # What the scope declares for its names
@@ -248,6 +272,7 @@ class FactsAnalysis(SymbolResolver):
                 relations.append(fact.relation)
                 integers |= fact.integers
                 contingent.append(fact.relation)
+        unconfirmed = set(contingent)
         # Solved by the first proof that needs them: most scopes are never asked. A range the facts prove empty has a
         # body that never runs, as has a branch whose condition they contradict, so it is sound to know less there:
         # without its bounds and the assignments and conditions before it.
@@ -258,7 +283,7 @@ class FactsAnalysis(SymbolResolver):
             frozenset(parameters),
             own.assumed,
             check=False,
-            fallback=tuple(relation for relation in relations if relation not in contingent),
+            fallback=tuple(relation for relation in relations if relation not in unconfirmed),
         )
 
     def changes(self, block: "ControlFlowBlock") -> frozenset[str]:
@@ -521,8 +546,8 @@ class FactsAnalysis(SymbolResolver):
 
     @staticmethod
     def keep_stronger(found: list[symbolic.Premise], fact: symbolic.Premise) -> None:
-        """Adds ``fact`` to ``found``, keeping the stronger source when the same claim is already there (DECLARED over
-        INFERRED over CHECKED, by ``PremiseSource`` order)."""
+        """Adds ``fact`` to ``found``, keeping the stronger source when the same claim is already there (by ``PremiseSource``
+        order)."""
         for index, known in enumerate(found):
             if known == fact:
                 if fact.source.value < known.source.value:
@@ -531,22 +556,18 @@ class FactsAnalysis(SymbolResolver):
         found.append(fact)
 
     def derive_data_facts(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.Premise, ...]:
-        """:meth:`data_facts_at`, uncached. A premise the program itself establishes (``INFERRED``) holds at every
+        """:meth:`data_facts_at`, uncached. A premise the program itself establishes holds at every
         point its proof covers, so a write does not kill it; a declared one holds on entry only. A per-entry premise
         (a sign or bound) translates through any nested SDFG read of its container; any other premise only through a
         whole one."""
         from dace.transformation.passes.analysis.infer_premises import is_sign_premise
 
         sdfg = block.sdfg
-        inferred = tuple(
-            fact
-            for fact in sdfg.data_assumptions(name)
-            if fact.source is symbolic.PremiseSource.INFERRED and is_sign_premise(fact)
-        )
+        inferred = tuple(fact for fact in sdfg.premises(name) if fact.source.by_program and is_sign_premise(fact))
         if not self.unwritten_since(sdfg, block, name):
             found = list(inferred)
         else:
-            found = [fact for fact in sdfg.data_assumptions(name) if self.holds_since(sdfg, block, name, fact)]
+            found = [fact for fact in sdfg.premises(name) if self.holds_since(sdfg, block, name, fact)]
         for fact in self.scoped_data_facts(block, name):
             self.keep_stronger(found, fact)
         node, state = sdfg.parent_nsdfg_node, sdfg.parent
@@ -574,9 +595,9 @@ class FactsAnalysis(SymbolResolver):
             if not fact.names() <= inverse.keys() or fact.partners is not None:
                 continue
             if elementwise:
-                if fact.kind is not symbolic.PremiseKind.BOUND or fact.segments is not None:
+                if fact.kind is not symbolic.FactKind.BOUND or fact.segments is not None:
                     continue
-                if written and fact.source is not symbolic.PremiseSource.INFERRED:
+                if written and not fact.source.by_program:
                     continue
             segments = None
             if fact.segments is not None:

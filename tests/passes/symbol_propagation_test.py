@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 import numpy as np
@@ -922,6 +923,33 @@ def test_nested_sdfg_mapping_keeps_matching_the_connected_shape():
     sdfg.validate()
 
 
+def test_a_value_folded_into_a_shape_reaches_the_mapping_of_the_nested_sdfg():
+    """huffman_decode: the shape took the value of the block count, and the nested SDFG that is given the array kept the
+    symbol."""
+    inner = dace.SDFG("inner")
+    inner.add_symbol("m", dace.int64)
+    inner.add_array("a", ["m"], dace.float64)
+    body = inner.add_state()
+    body.add_mapped_tasklet("t", {"i": "0:m"}, {}, "y = i", {"y": dace.Memlet("a[i]")}, external_edges=True)
+
+    sdfg = dace.SDFG("value_in_shape_and_mapping")
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_symbol("m", dace.int64)
+    sdfg.add_array("A", ["m"], dace.float64, transient=True)
+    sdfg.add_array("B", ["n"], dace.float64)
+    call_state = sdfg.add_state_after(sdfg.add_state("init"), "call", assignments={"m": "(n if (n >= 4) else 1)"})
+    call = call_state.add_nested_sdfg(inner, {}, {"a"}, {"m": "m"})
+    whole = call_state.add_access("A")
+    call_state.add_edge(call, "a", whole, None, dace.Memlet("A[0:m]"))
+    call_state.add_edge(whole, None, call_state.add_write("B"), None, dace.Memlet("A[0:m] -> [0:m]"))
+    sdfg.validate()
+
+    SymbolPropagation().apply_pass(sdfg, {})
+
+    assert "m" not in {str(s) for s in sdfg.arrays["A"].free_symbols}
+    sdfg.validate()
+
+
 def test_a_value_naming_a_symbol_the_loop_rebinds_does_not_cross_the_loop():
     sdfg = dace.SDFG("value_across_rebinding_loop")
     sdfg.add_array("out", [2], dace.int64)
@@ -1098,6 +1126,85 @@ def test_a_nest_rewritten_onto_a_name_of_its_own_keeps_its_connector_memlets():
     assert nest_memlets(sdfg) == before
 
 
+def test_loop_variable_with_post_loop_assignment_keeps_descriptor_shape():
+    """A LoopRegion binds its loop variable over every iteration; a post-loop interstate edge recording the exit value
+    (``k = N``) does not make ``k`` single-valued, so ``SymbolPropagation`` must not rewrite a descriptor shaped
+    ``(M - k,)`` to ``(M - N,)`` (householder_qr heap overflow)."""
+    M, N, k = dace.symbol("M"), dace.symbol("N"), dace.symbol("k")
+    sdfg = dace.SDFG("loop_var_post_exit_symprop")
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [M, N], dace.float64)
+    sdfg.add_array("out", [M], dace.float64)
+    sdfg.add_transient("col", [M - k], dace.float64)
+
+    loop = LoopRegion("L", "k < N", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    body.add_mapped_tasklet(
+        "copy_col",
+        {"i": "0:M - k"},
+        {"inp": dace.Memlet("A[i + k, k]")},
+        "res = inp",
+        {"res": dace.Memlet("col[i]")},
+        external_edges=True,
+    )
+    body.add_mapped_tasklet(
+        "use_col",
+        {"i": "0:M - k"},
+        {"inp": dace.Memlet("col[i]")},
+        "res = inp",
+        {"res": dace.Memlet("out[i + k]")},
+        external_edges=True,
+    )
+    after = sdfg.add_state("after")
+    sdfg.add_edge(loop, after, dace.InterstateEdge(assignments={"k": "(N)"}))
+    sdfg.validate()
+
+    assert consistent_bindings(sdfg).get("k") is None
+    SymbolPropagation().apply_pass(sdfg, {})
+    assert sdfg.arrays["col"].shape == (M - k,)
+    sdfg.validate()
+
+
+def test_loop_variable_with_constant_post_loop_assignment_keeps_descriptor_shape():
+    """Companion check for ``ConstantPropagation``: a constant post-loop assignment ``k = 4`` after a ``LoopRegion``
+    with loop variable ``k`` must not rewrite a descriptor shaped ``(M - k,)`` to ``(M - 4,)``."""
+    M, k = dace.symbol("M"), dace.symbol("k")
+    sdfg = dace.SDFG("loop_var_post_exit_constprop")
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_array("A", [M, 4], dace.float64)
+    sdfg.add_array("out", [M], dace.float64)
+    sdfg.add_transient("col", [M - k], dace.float64)
+
+    loop = LoopRegion("L", "k < 4", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    body.add_mapped_tasklet(
+        "copy_col",
+        {"i": "0:M - k"},
+        {"inp": dace.Memlet("A[i + k, k]")},
+        "res = inp",
+        {"res": dace.Memlet("col[i]")},
+        external_edges=True,
+    )
+    body.add_mapped_tasklet(
+        "use_col",
+        {"i": "0:M - k"},
+        {"inp": dace.Memlet("col[i]")},
+        "res = inp",
+        {"res": dace.Memlet("out[i + k]")},
+        external_edges=True,
+    )
+    after = sdfg.add_state("after")
+    sdfg.add_edge(loop, after, dace.InterstateEdge(assignments={"k": "4"}))
+    sdfg.validate()
+
+    ConstantPropagation().apply_pass(sdfg, {})
+    assert sdfg.arrays["col"].shape == (M - k,)
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_loop_carried_symbol()
     test_nested_loop_carried_symbol()
@@ -1133,3 +1240,5 @@ if __name__ == "__main__":
     test_a_substitution_into_a_descriptor_is_reported()
     test_a_nest_rewritten_off_its_own_alias_narrows_its_connector_memlets()
     test_a_nest_rewritten_onto_a_name_of_its_own_keeps_its_connector_memlets()
+    test_loop_variable_with_post_loop_assignment_keeps_descriptor_shape()
+    test_loop_variable_with_constant_post_loop_assignment_keeps_descriptor_shape()

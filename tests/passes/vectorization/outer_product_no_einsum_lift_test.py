@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The vectorizer must not lift an outer product to a degenerate GEMM.
 
 An outer product ``A[i, j] = u[i] * v[j]`` (einsum ``i,j->ij``) has no contracted
@@ -63,7 +64,7 @@ def test_gemver_vectorizes_correctly_both_pipelines():
     base, checker = mp.CORPORA["poly"][1]("gemver")
     for config in ("canon+vec",):
         sd = copy.deepcopy(base)
-        mp.apply_config(sd, config, mp.cpu_params(4))
+        mp.apply_config(sd, config)
         fin = finalize_for_target(copy.deepcopy(sd), "cpu")
         fin.name = "gemver_" + config.replace("+", "_")
         assert bool(checker(fin)), f"gemver must be correct under {config}"

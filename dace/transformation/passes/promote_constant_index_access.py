@@ -33,7 +33,7 @@ Safety. The pass refuses unless ``arr[c]``:
   privatization premise and it is what makes the prologue load value-preserving: a read
   that is *not* must-defined observes the previous iteration's write in the original
   loop, and the pre-loop value in the promoted loop. See
-  :meth:`PromoteConstantIndexAccess.slot_reads_are_must_defined`,
+  :meth:`PromoteConstantIndexAccess.definition`,
 - (without ``last_write``, which copies the slot out instead) is **transient** -- the caller
   of the SDFG reads a non-transient after the last state, and no block of this SDFG shows that read,
 - (likewise) is **not live-out at that slot** -- the loop's writes to ``arr[c]`` are unobservable
@@ -105,6 +105,7 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
     SDFGState,
+    is_written,
 )
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_to_map import LoopLift, loop_varying_symbols
@@ -394,9 +395,9 @@ class PromoteConstantIndexAccess(ppl.Pass):
                     if self.is_constant_point_subset(sub):
                         per_arr.setdefault(name, []).append(sub)
                     elif moving is not None and self.is_constant_point_subset(sub, moving):
-                        picked = self.picked_read(state, edge, node)
+                        picked = self.picked_read(edge, node)
                         invariant.setdefault(name, []).append((sub, edge.dst is node, picked))
-                    elif self.last_write and self.picked_read(state, edge, node):
+                    elif self.last_write and self.picked_read(edge, node):
                         per_arr_picked.add(name)
                     else:
                         per_arr_mixed.add(name)
@@ -496,52 +497,19 @@ class PromoteConstantIndexAccess(ppl.Pass):
         return [block for block in loop.nodes() if isinstance(block, SDFGState)]
 
     @staticmethod
-    def picked_read(state: SDFGState, edge: Any, node: nodes.AccessNode) -> bool:
+    def picked_read(edge: Any, node: nodes.AccessNode) -> bool:
         """Whether ``edge`` reads one element of ``node`` into a tasklet (the read a select can redirect)."""
         return edge.src is node and isinstance(edge.dst, nodes.Tasklet) and edge.data.subset.num_elements() == 1
 
-    def slot_reads_are_must_defined(self, loop: LoopRegion, name: str, slot: subsets.Range) -> bool:
-        """Whether every read of ``name[slot]`` in ``loop``'s body sees a write from its OWN iteration.
-
-        This is the premise the whole rewrite stands on. The promoted body reads a scalar that
-        the prologue seeds from ``arr[slot]``, and once the loop is a map that seed is the
-        *pre-loop* value on every iteration -- the loop no longer writes ``arr`` at all. So a
-        read that is upward-exposed (reached at the top of an iteration with no preceding
-        write in that iteration) changes value: originally it observed the previous
-        iteration's write, after promotion it observes the pre-loop value. The reduction
-        subcase of that is caught by :meth:`_slot_has_in_body_rmw`, but only when the read
-        flows back into the write; a read that feeds anything else (``hist[t] = arr[1] * 2``
-        ahead of an inner loop that writes ``arr[1]``) is just as loop-carried and is not a
-        dataflow cycle, so it needs this check.
-
-        Two ways the premise holds:
-
-        * the body writes ``name[slot]`` nowhere -- every read observes the live-in value,
-          which is exactly what the prologue copies; or
-        * every read is must-defined: preceded, on *every* path through one iteration, by a
-          write of the same slot.
-
-        Must-def is the shared :class:`~dace.transformation.passes.scalar_fission.MustDefinition`
-        over one element (:class:`~dace.transformation.passes.scalar_fission.SlotAccesses`), entered
-        at the top of an iteration with nothing defined: a write outside ``loop`` happened in a
-        different iteration (or before the loop), and cannot cover this iteration's read.
-
-        Anything the analysis cannot place -- an interstate edge that merely mentions the
-        array, a loop condition that reads it -- is a refusal, not a permission.
-
-        :param loop: The loop whose body is analyzed.
-        :param name: The array name.
-        :param slot: The constant point being considered for promotion.
-        :returns: ``True`` only when the premise is established.
-        """
-        return self.definition(loop, name, slot) is not None
-
     def definition(self, loop: LoopRegion, name: str, slot: subsets.Range) -> MustDefinition | None:
-        """The must-definition of ``name[slot]`` under which no read of the slot in ``loop`` is upward-exposed
-        (:meth:`slot_reads_are_must_defined`), or ``None``. Under :attr:`last_write`, a body whose writes of the
-        slot all sit in one branch of conditional blocks with loop-invariant conditions is analyzed with those
-        branches taken: either every iteration takes them, or no iteration writes the slot and every read sees the
-        value from before the loop."""
+        """The must-definition of ``name[slot]`` under which no read of the slot in ``loop`` is upward-exposed, or
+        ``None``: the body writes the slot nowhere, or every read follows a write of the same iteration on every path.
+        The promoted body reads a scalar the prologue seeds from before the loop, so an exposed read
+        (``hist[t] = arr[1] * 2`` ahead of a write of ``arr[1]``) would see the value from before the loop instead of
+        the previous iteration's. What the analysis cannot place (an interstate edge or loop condition that names the
+        array) is a refusal. Under :attr:`last_write`, a body whose writes of the slot all sit in one branch of
+        conditional blocks with loop-invariant conditions is analyzed with those branches taken: either every
+        iteration takes them, or no iteration writes the slot and every read sees the value from before the loop."""
         accesses = OverlapSlotAccesses(name, slot, loop.sdfg)
         index = AccessIndex(loop.sdfg)
         plain = MustDefinition(accesses, index)
@@ -576,7 +544,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
         chain: list[tuple[ConditionalBlock, ControlFlowRegion]] | None = None
         written: set[str] = set()
         for state in loop.states():
-            written |= {n.data for n in state.data_nodes() if state.in_degree(n) > 0}
+            written |= {n.data for n in state.data_nodes() if is_written(state, n)}
             if not any(accesses.touches(state.in_edges(n)) for n in state.data_nodes() if n.data == name):
                 continue
             path: list[tuple[ConditionalBlock, ControlFlowRegion]] = []

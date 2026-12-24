@@ -1,6 +1,11 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+from unittest import mock
+
 import pytest
 
 import dace
+from dace import symbolic
 
 
 def _get_sdfg() -> tuple[dace.SDFG, dace.InterstateEdge]:
@@ -155,6 +160,7 @@ def test_region_check_does_not_reject_a_plain_symbol_assignment():
         ({"i": "i + 1"}, []),
         ({"a": "b", "b": "a"}, ["a"]),
         ({"x": "n * 2", "y": "x + 1", "n": "0"}, ["x", "y"]),
+        ({"n": "b", "nn": "n1 + 1", "b": "2"}, ["n", "nn"]),
     ],
 )
 def test_new_symbol_names_are_the_keys_new_symbols_types(assignments, names):
@@ -163,6 +169,16 @@ def test_new_symbol_names_are_the_keys_new_symbols_types(assignments, names):
     edge = dace.InterstateEdge(assignments=assignments)
     assert list(edge.new_symbol_names()) == names
     assert list(edge.new_symbols(None, {"n": dace.int64, "b": dace.int64})) == names
+
+
+def test_new_symbol_names_parses_only_an_expression_that_may_read_an_assigned_name() -> None:
+    """Inlining asks every edge of the SDFG for its names, and most assign a fresh symbol an expression over others."""
+    edge = dace.InterstateEdge(assignments={"start": "n * 2 + offset", "last": "start + n"})
+    with mock.patch.object(
+        symbolic, "free_symbols_and_functions", autospec=True, side_effect=symbolic.free_symbols_and_functions
+    ) as parsed:
+        assert list(edge.new_symbol_names()) == ["start", "last"]
+    assert [call.args for call in parsed.call_args_list] == [("start + n",)]
 
 
 if __name__ == "__main__":
@@ -175,3 +191,4 @@ if __name__ == "__main__":
     test_writing_to_scalar_on_iedge_is_invalid()
     test_writing_to_scalar_on_iedge_inside_a_region_is_invalid()
     test_region_check_does_not_reject_a_plain_symbol_assignment()
+    test_new_symbol_names_parses_only_an_expression_that_may_read_an_assigned_name()

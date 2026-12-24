@@ -3,13 +3,13 @@
 """The range-private lowering of a CPU :class:`~dace.libraries.standard.nodes.scatter_reduce.ScatterReduce` body.
 
 The thread-private lowering gives each thread a copy of the whole target. Here each thread first finds the rows its
-share of the map writes and counts its iterations, then folds into a copy of only those rows, if they are no more
-than its iterations, else straight into the target with atomics::
+share of the map writes and counts its updates, then folds into a copy of only those rows, if they hold no more
+elements than the share updates, else straight into the target with atomics::
 
     CPU_Persistent map (one team), nested:
         lo = rows; hi = -1; count = 0
-        CPU_Multicore map (``omp for``, static): lo = min(lo, row); hi = max(hi, row); count += 1   # no value written
-        -> private = rows of [lo, hi] <= count, lo_sym = lo, n_sym = hi - lo + 1 if private else 0
+        CPU_Multicore map (``omp for``, static): lo = min(lo, row); hi = max(hi, row); count += 1   # no value computed
+        -> private = elements of rows [lo, hi] <= count, lo_sym = lo, n_sym = hi - lo + 1 if private else 0
         Sequential map: copy[lo_sym:lo_sym + n_sym] = identity
         CPU_Multicore map (``omp for``, static):
             if private: copy[...] (op)= v        # the copy's offset keeps the row indices
@@ -23,6 +23,7 @@ nothing in the region reads it. The test is inside the loop body, as all threads
 
 import copy
 import itertools
+import math
 
 from ordered_set import OrderedSet
 
@@ -33,9 +34,12 @@ from dace.sdfg import nodes
 from dace.sdfg.construction_utils import copy_state_contents
 from dace.sdfg.state import SDFGState
 from dace.transformation import helpers
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.prune_connectors import PruneConnectors
 from dace.transformation.passes.analysis import scatter_privatization
 from dace.transformation.passes.cpu_specialization import thread_private_scatter as tps
-from dace.transformation.passes.loop_specialization import own_local_transients, version_block
+from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
+from dace.transformation.passes.loop_specialization import version_block
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 
 #: The type of the row bounds a thread finds.
@@ -43,6 +47,8 @@ ROW_TYPE = dtypes.int64
 MIN_WCR = "lambda a, b: min(a, b)"
 MAX_WCR = "lambda a, b: max(a, b)"
 SUM_WCR = "lambda a, b: a + b"
+#: What a thread finds of its writes to a target, in this order: the first row, the last row, the elements updated.
+BOUND_WCRS = {"lo": MIN_WCR, "hi": MAX_WCR, "count": SUM_WCR}
 
 
 def contiguous_rows(desc: data.Data) -> bool:
@@ -62,9 +68,11 @@ def range_unsupported(body: SDFG, targets: list[str]) -> str | None:
     state, entry = tps.find_parallel_map(body)
     exit_node = state.exit_node(entry)
     for edge in state.out_edges(exit_node):
-        if not edge.data.is_empty() and edge.data.data not in targets:
-            # The pre-pass reruns the body: a second write elsewhere would happen twice
-            return f"the map also writes {edge.data.data}"
+        if edge.data.is_empty() or edge.data.data in targets:
+            continue
+        # The pre-pass drops the other writes of the map, so the rows must not depend on them
+        if edge.data.wcr is not None or reads_in_scope(state, entry, edge.data.data):
+            return f"the map also folds into or reads {edge.data.data}, which it writes"
     for name in targets:
         desc = body.arrays[name]
         if not contiguous_rows(desc):
@@ -91,32 +99,45 @@ def range_unsupported(body: SDFG, targets: list[str]) -> str | None:
     return None
 
 
-def bound_writes(state: SDFGState, sink: nodes.AccessNode, lo: str, hi: str) -> None:
-    """Replace ``sink``, an access node of a target, and the writes into it by writes of the first and the last row each
-    would write into the scalars ``lo`` (min) and ``hi`` (max) of the state's SDFG. What ``sink`` was ordered against
-    by empty memlets is ordered against the write of ``lo``."""
+def reads_in_scope(state: SDFGState, entry: nodes.MapEntry, name: str) -> bool:
+    """Whether the map ``entry`` or a nested SDFG in its body reads the array ``name`` it writes."""
+    if any(edge.data.data == name for edge in state.in_edges(entry)):
+        return True
+    for edge in state.in_edges(state.exit_node(entry)):
+        if edge.data.data != name:
+            continue
+        for leaf in state.memlet_tree(edge).leaves():
+            if isinstance(leaf.src, nodes.NestedSDFG) and leaf.src_conn in leaf.src.sdfg.read_and_write_sets()[0]:
+                return True
+    scope = state.scope_subgraph(entry, include_entry=False, include_exit=False)
+    return any(node.data == name for node in scope.data_nodes())
+
+
+def bound_writes(state: SDFGState, sink: nodes.AccessNode, bounds: tuple[str, str, str]) -> None:
+    """Replace ``sink``, an access node of a target, and the writes into it by writes of the first row, the last row and
+    the number of elements each would write into the scalars ``bounds`` of the state's SDFG. What ``sink`` was ordered
+    against by empty memlets is ordered against the write of the first row."""
     roots = [edge for edge in state.in_edges(sink) if not edge.data.is_empty()]
     leaves = [leaf for root in roots for leaf in state.memlet_tree(root).leaves()]
-    lo_node, hi_node = state.add_access(lo), state.add_access(hi)
+    bound_nodes = [state.add_access(name) for name in bounds]
     for leaf in leaves:
         exits = [edge.dst for edge in state.memlet_path(leaf)[:-1]]
         if isinstance(leaf.src, TileScatter):
-            sources = scatter_bounds(state, leaf.src, lo_node, hi_node)
+            source, conns = scatter_bounds(state, leaf.src)
         elif isinstance(leaf.src, nodes.NestedSDFG) and tps.all_rows(leaf.data, state.sdfg.arrays[leaf.data.data]):
-            inner_lo, inner_hi = bound_nested(leaf.src, leaf.src_conn)
-            sources = [(leaf.src, inner_lo, lo_node, MIN_WCR), (leaf.src, inner_hi, hi_node, MAX_WCR)]
+            source, conns = leaf.src, bound_nested(leaf.src, leaf.src_conn)
         else:
-            first, last, unused_step = leaf.data.get_dst_subset(leaf, state)[0]
+            subset = leaf.data.get_dst_subset(leaf, state)
+            first, last, unused_step = subset[0]
+            values = {"__lo": first, "__hi": last, "__count": subset.num_elements()}
             # Python, so the symbols the rows read count as used (a C++ tasklet hides them from pruning)
-            rows = state.add_tasklet(
-                f"{lo}_rows", {}, {"__lo", "__hi"}, f"__lo = {symbolic.symstr(first)}\n__hi = {symbolic.symstr(last)}"
-            )
+            code = "\n".join(f"{conn} = {symbolic.symstr(value)}" for conn, value in values.items())
+            source, conns = state.add_tasklet(f"{bounds[0]}_rows", {}, set(values), code), tuple(values)
             scope = state.entry_node(leaf.src)
             if scope is not None:
-                state.add_nedge(scope, rows, Memlet())
-            sources = [(rows, "__lo", lo_node, MIN_WCR), (rows, "__hi", hi_node, MAX_WCR)]
-        for src, conn, dst, wcr in sources:
-            state.add_memlet_path(src, *exits, dst, src_conn=conn, memlet=Memlet(data=dst.data, subset="0", wcr=wcr))
+                state.add_nedge(scope, source, Memlet())
+        for conn, dst, wcr in zip(conns, bound_nodes, BOUND_WCRS.values(), strict=True):
+            state.add_memlet_path(source, *exits, dst, src_conn=conn, memlet=Memlet(data=dst.data, subset="0", wcr=wcr))
             # The bounds are the thread's own: no clause, no atomic
             for edge in state.in_edges(dst):
                 for path_edge in state.memlet_path(edge):
@@ -124,9 +145,9 @@ def bound_writes(state: SDFGState, sink: nodes.AccessNode, lo: str, hi: str) -> 
     parents = scope_parents(state)
     for edge in state.in_edges(sink):
         if edge.data.is_empty():
-            state.add_nedge(edge.src, lo_node, Memlet())
+            state.add_nedge(edge.src, bound_nodes[0], Memlet())
     for edge in state.out_edges(sink):
-        state.add_nedge(lo_node, edge.dst, Memlet())
+        state.add_nedge(bound_nodes[0], edge.dst, Memlet())
     for leaf in leaves:
         state.remove_memlet_path(leaf)
     if sink in state.nodes():
@@ -134,49 +155,94 @@ def bound_writes(state: SDFGState, sink: nodes.AccessNode, lo: str, hi: str) -> 
     prune(state, parents)
 
 
-def scatter_bounds(
-    state: SDFGState, scatter: TileScatter, lo_node: nodes.AccessNode, hi_node: nodes.AccessNode
-) -> list:
-    """The first and the last row the unmasked lanes of ``scatter`` name, as the sources of the writes of the bounds."""
+def scatter_bounds(state: SDFGState, scatter: TileScatter) -> tuple[nodes.Tasklet, tuple[str, ...]]:
+    """The tasklet that finds the first and the last row the unmasked lanes of ``scatter`` name and the elements they
+    update, and its connectors in that order."""
     lanes = range(scatter.widths[0])
     reads = {e.dst_conn: e for e in state.in_edges(scatter) if e.dst_conn in ("_idx_0", "_mask")}
+    per_lane = math.prod(scatter.widths[1:])
+    # (reduction of the lanes, value of a lane, value of a masked one)
     values = {
-        "__lo": ("min", dtypes.max_value(ROW_TYPE)),
-        "__hi": ("max", dtypes.min_value(ROW_TYPE)),
+        "__lo": ("min({})", "_idx_0[{0}]", dtypes.max_value(ROW_TYPE)),
+        "__hi": ("max({})", "_idx_0[{0}]", dtypes.min_value(ROW_TYPE)),
+        "__count": ("{}", str(per_lane), 0),
     }
     lines = []
-    for conn, (pick, none) in values.items():
-        lane = "_idx_0[{0}] if _mask[{0}] else " + str(none) if "_mask" in reads else "_idx_0[{0}]"
-        lines.append(f"{conn} = {pick}({', '.join(f'({lane.format(i)})' for i in lanes)})")
+    for conn, (pick, lane, none) in values.items():
+        if "_mask" in reads:
+            lane = f"{lane} if _mask[{{0}}] else {none}"
+        separator = " + " if conn == "__count" else ", "
+        lines.append(f"{conn} = {pick.format(separator.join(f'({lane.format(i)})' for i in lanes))}")
     rows = state.add_tasklet(f"{scatter.label}_rows", set(reads), set(values), "\n".join(lines))
     for conn, edge in reads.items():
         state.add_edge(edge.src, edge.src_conn, rows, conn, copy.deepcopy(edge.data))
-    return [(rows, "__lo", lo_node, MIN_WCR), (rows, "__hi", hi_node, MAX_WCR)]
+    return rows, tuple(values)
 
 
-def bound_nested(node: nodes.NestedSDFG, conn: str) -> tuple[str, str]:
-    """Replace the writes of ``node`` to its connector ``conn`` by writes of their row bounds to two new output
-    scalars, which it returns."""
+def bound_nested(node: nodes.NestedSDFG, conn: str) -> tuple[str, str, str]:
+    """Replace the writes of ``node`` to its connector ``conn`` by writes of their bounds to three new output scalars,
+    which it returns."""
     inner = node.sdfg
-    lo = inner.add_scalar(f"{conn}_lo", ROW_TYPE, find_new_name=True)[0]
-    hi = inner.add_scalar(f"{conn}_hi", ROW_TYPE, find_new_name=True)[0]
+    lo, hi, updates = (inner.add_scalar(f"{conn}_{b}", ROW_TYPE, find_new_name=True)[0] for b in BOUND_WCRS)
     for state in inner.states():
         for sink in [n for n in state.data_nodes() if n.data == conn]:
-            bound_writes(state, sink, lo, hi)
+            bound_writes(state, sink, (lo, hi, updates))
+    prune_sdfg(inner)
+    if conn in inner.arrays and conn not in used_data(inner):
+        inner.remove_data(conn, validate=False)
+    for bound in (lo, hi, updates):
+        node.add_out_connector(bound)
+    return lo, hi, updates
+
+
+def used_data(sdfg: SDFG) -> OrderedSet[str]:
+    """Data names referenced by any access node, interstate edge, or control-flow expression in ``sdfg``."""
+    return (
+        OrderedSet(n.data for st in sdfg.states() for n in st.data_nodes())
+        | OrderedSet(name for edge in sdfg.all_interstate_edges() for name in edge.data.read_symbols())
+        | OrderedSet(
+            str(name)
+            for block in sdfg.all_control_flow_blocks()
+            for code in block.get_meta_codeblocks()
+            for name in code.get_free_symbols()
+        )
+    )
+
+
+def prune_sdfg(sdfg: SDFG) -> None:
+    """Prune dead writes and code nodes across every state of ``sdfg`` until fixpoint, then drop unused symbols."""
     # A value another state computed for the removed writes is dead there too
     while True:
-        count = sum(len(state.nodes()) for state in inner.states())
-        for state in inner.states():
+        count = sum(len(state.nodes()) for state in sdfg.states())
+        for state in sdfg.states():
             prune(state, scope_parents(state))
-        if sum(len(state.nodes()) for state in inner.states()) == count:
+        if sum(len(state.nodes()) for state in sdfg.states()) == count:
             break
     # An index the removed writes read stays assigned on an interstate edge
-    RemoveUnusedSymbols().apply_pass(inner, {})
-    if not any(n.data == conn for state in inner.states() for n in state.data_nodes()):
-        inner.remove_data(conn, validate=False)
-    node.add_out_connector(lo)
-    node.add_out_connector(hi)
-    return lo, hi
+    RemoveUnusedSymbols().apply_pass(sdfg, {})
+
+
+def drop_disconnected_outputs(state: SDFGState) -> None:
+    """For every surviving nested SDFG in ``state`` whose pruning dropped an output connector, turn that array into a
+    local transient inside the nested SDFG and prune any writes to it that are now dead."""
+    for node in list(state.nodes()):
+        if not isinstance(node, nodes.NestedSDFG):
+            continue
+        inner = node.sdfg
+        disconnected = [
+            name
+            for name, desc in inner.arrays.items()
+            if not desc.transient and name not in node.in_connectors and name not in node.out_connectors
+        ]
+        if not disconnected:
+            continue
+        for name in disconnected:
+            inner.arrays[name].transient = True
+        prune_sdfg(inner)
+        used = used_data(inner)
+        for name in disconnected:
+            if name in inner.arrays and name not in used:
+                inner.remove_data(name, validate=False)
 
 
 def scope_parents(state: SDFGState) -> dict[nodes.EntryNode, nodes.EntryNode]:
@@ -192,6 +258,7 @@ def prune(state: SDFGState, parents: dict[nodes.EntryNode, nodes.EntryNode]) -> 
     ``parents`` (:func:`scope_parents`) names it, through an empty edge."""
     while prune_once(state):
         pass
+    drop_disconnected_outputs(state)
 
     def depth(entry: nodes.EntryNode) -> int:
         return 1 + depth(parents[entry]) if entry in parents else 0
@@ -251,35 +318,62 @@ def prune_once(state: SDFGState) -> bool:
     return bool(dead)
 
 
-def tile_lanes(state: SDFGState, entry: nodes.MapEntry) -> int:
-    """The elements one iteration of the map ``entry`` scatters: the lanes of a tile scatter in its body, else one."""
-    inside = list(state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes())
-    for node in list(inside):
-        if isinstance(node, nodes.NestedSDFG):
-            inside += [inner for inner, _ in node.sdfg.all_nodes_recursive()]
-    return max((node.widths[0] for node in inside if isinstance(node, TileScatter)), default=1)
+def sweep_dead_dataflow(sdfg: SDFG) -> None:
+    """Remove the dead dataflow of ``sdfg``, then of each nested SDFG that left."""
+    ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    for state in sdfg.states():
+        for node in state.nodes():
+            if isinstance(node, nodes.NestedSDFG):
+                sweep_dead_dataflow(node.sdfg)
+
+
+def drop_dead_dataflow(state: SDFGState, live: set[str]) -> None:
+    """Remove from ``state`` all that does not lead to the data ``live``: the values the removed writes folded and the
+    writes to other arrays."""
+    sdfg = state.sdfg
+    # Names of its own, so that no other state reads what this one computes
+    written = OrderedSet(n.data for n in state.data_nodes() if state.in_degree(n) > 0 and n.data not in live)
+    renamed = {}
+    for name in written:
+        desc = copy.deepcopy(sdfg.arrays[name])
+        desc.transient = True
+        renamed[name] = sdfg.add_datadesc(f"{name}_rows", desc, find_new_name=True)
+    state.replace_dict(renamed)
+    while True:
+        sweep_dead_dataflow(sdfg)
+        # A nested SDFG that lost a write may no longer read what the write took
+        if not sdfg.apply_transformations_repeated(PruneConnectors, validate=False):
+            break
+    # A value computed inside a scope for a write that is gone
+    prune(state, scope_parents(state))
+    used = OrderedSet(node.data for block in sdfg.states() for node in block.data_nodes())
+    for name in renamed.values():
+        if name not in used:
+            sdfg.remove_data(name, validate=False)
 
 
 def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) -> tuple[dict, str]:
     """Ahead of ``state``, a copy of the map ``entry`` that finds the rows of each of ``targets`` the thread's share
-    writes and counts its iterations; the edge into ``state`` sets per target the symbols ``(lo, n)`` and the returned
-    flag: whether no target takes more rows than the share has iterations. Where it does not hold, ``n`` is 0."""
+    writes and counts the elements it updates; the edge into ``state`` sets per target the symbols ``(lo, n)`` and the
+    returned flag: whether the share makes at least ``UPDATES_PER_COPIED_ELEMENT`` updates per element of the rows, for
+    every target. Where it does not hold, ``n`` is 0."""
     sdfg = state.sdfg
-    bounds, rows, assignments, spans = {}, {}, {}, {}
-    lanes = tile_lanes(state, entry)
+    bounds, rows, assignments, spans, checks = {}, {}, {}, {}, []
     for name in targets:
-        lo = sdfg.add_scalar(f"{name}_lo", ROW_TYPE, transient=True, find_new_name=True)[0]
-        hi = sdfg.add_scalar(f"{name}_hi", ROW_TYPE, transient=True, find_new_name=True)[0]
+        lo, hi, count = (
+            sdfg.add_scalar(f"{name}_{b}", ROW_TYPE, transient=True, find_new_name=True)[0] for b in BOUND_WCRS
+        )
         lo_sym = sdfg.find_new_symbol(f"{name}_first_row")
         sdfg.add_symbol(lo_sym, ROW_TYPE)
         n_sym = sdfg.find_new_symbol(f"{name}_rows")
         sdfg.add_symbol(n_sym, ROW_TYPE)
-        bounds[name], rows[name] = (lo, hi), (lo_sym, n_sym)
+        bounds[name], rows[name] = (lo, hi, count), (lo_sym, n_sym)
         spans[name] = f"max(0, {hi} - {lo} + 1)"
-    count = sdfg.add_scalar("share_iterations", ROW_TYPE, transient=True, find_new_name=True)[0]
+        elements = f"{spans[name]} * ({symbolic.symstr(sdfg.arrays[name].strides[0])})"
+        checks.append(f"({scatter_privatization.UPDATES_PER_COPIED_ELEMENT} * {elements} <= {count})")
     flag = sdfg.find_new_symbol("private_fold")
     sdfg.add_symbol(flag, dtypes.int32)
-    few = " and ".join(f"({span} <= {count})" for span in spans.values())
+    few = " and ".join(checks)
     assignments[flag] = few
     for name, (lo_sym, n_sym) in rows.items():
         assignments[lo_sym] = bounds[name][0]
@@ -289,28 +383,17 @@ def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) ->
         state, f"{entry.map.label}_rows", is_start_block=cfg.start_block is state, assignments=assignments
     )
     pre_entry = copy_state_contents(state, pre)[entry]
-    own_local_transients(state, [pre])
     pre_exit = pre.exit_node(pre_entry)
     for node in pre.nodes():
         if isinstance(node, nodes.NestedSDFG):
             tps.rename_nested(node, "_rows")
-    for name, (lo, hi) in bounds.items():
-        sinks = list(dict.fromkeys(e.dst for e in pre.out_edges(pre_exit) if e.data.data == name))
-        for sink in sinks:
-            bound_writes(pre, sink, lo, hi)
+    for name, found in bounds.items():
+        for sink in list(dict.fromkeys(e.dst for e in pre.out_edges(pre_exit) if e.data.data == name)):
+            bound_writes(pre, sink, found)
         # Start at an empty span: no row is written until a write says so
-        start_at(pre, pre_entry, f"{name}_no_rows", {lo: symbolic.symstr(sdfg.arrays[name].shape[0]), hi: "-1"})
-    # Rows are compared with elements scattered, not with iterations of a tiled map
-    start_at(pre, pre_entry, "no_iterations", {count: "0"})
-    one = pre.add_tasklet("one_iteration", {}, {"__one"}, f"__one = {lanes}")
-    pre.add_nedge(pre_entry, one, Memlet())
-    pre.add_memlet_path(
-        one,
-        pre_exit,
-        pre.add_access(count),
-        src_conn="__one",
-        memlet=Memlet(data=count, subset="0", wcr=SUM_WCR, wcr_nonatomic=True),
-    )
+        first = (symbolic.symstr(sdfg.arrays[name].shape[0]), "-1", "0")
+        start_at(pre, pre_entry, f"{name}_no_rows", dict(zip(found, first, strict=True)))
+    drop_dead_dataflow(pre, {bound for found in bounds.values() for bound in found})
     # A worksharing loop of the team: the team opens the region
     pre_entry.map.omp_parallel_if = None
     pre_entry.map.omp_num_threads = 0
@@ -375,8 +458,8 @@ def version_fold(
 
 def privatize_ranges(body: SDFG, targets: list[str], inputs: set[str], outputs: set[str]) -> SDFG:
     """``body`` with each of ``targets`` folded into a copy per thread of only the rows the thread writes, or with
-    atomics where those rows outnumber the thread's iterations, nested in a unit ``CPU_Persistent`` map; ``inputs`` and
-    ``outputs`` are the arrays of the node holding ``body``."""
+    atomics where the thread makes fewer than ``UPDATES_PER_COPIED_ELEMENT`` updates per element of those rows, nested
+    in a unit ``CPU_Persistent`` map; ``inputs`` and ``outputs`` are the arrays of the node holding ``body``."""
     reason = range_unsupported(body, targets)
     if reason is not None:
         raise NotImplementedError(f"ScatterReduce {body.name} cannot take range_private: {reason}")

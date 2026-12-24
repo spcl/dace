@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """State fusion transformation"""
 
 import warnings
@@ -177,7 +178,7 @@ class StateFusionExtended(StateFusion):
         self._matched_permissive = False
         self._side_effect_cache: dict[tuple[SDFGState, bool], bool] | None = None
         self._shape_cache: dict[SDFGState, bool] | None = None
-        self._region_facts: dict[ControlFlowRegion, symbolic.Facts] | None = None
+        self._resolver: SymbolResolver | None = None
 
     @property
     def connections_to_make(self):
@@ -205,22 +206,18 @@ class StateFusionExtended(StateFusion):
         self._shape_cache = cache
 
     @property
-    def region_facts(self) -> dict[ControlFlowRegion, symbolic.Facts] | None:
-        """Region facts shared by probes of one caller; ``None`` derives them per probe."""
-        return self._region_facts
+    def resolver(self) -> SymbolResolver | None:
+        """The resolver shared by the probes and fusions of one caller; ``None`` resolves each probe on its own.
+        :meth:`fuse` updates it, so it stays valid while the caller only fuses."""
+        return self._resolver
 
-    @region_facts.setter
-    def region_facts(self, cache: dict[ControlFlowRegion, symbolic.Facts] | None) -> None:
-        self._region_facts = cache
+    @resolver.setter
+    def resolver(self, resolver: SymbolResolver | None) -> None:
+        self._resolver = resolver
 
     def state_facts(self, state: SDFGState) -> symbolic.Facts:
-        """The facts that hold in ``state``: those of its region, as it has no scope of its own."""
-        if self._region_facts is None:
-            return SymbolResolver().facts_at(state)
-        region = state.parent_graph
-        if region not in self._region_facts:
-            self._region_facts[region] = SymbolResolver().facts_at(state)
-        return self._region_facts[region]
+        """The facts that hold in ``state``."""
+        return (SymbolResolver() if self._resolver is None else self._resolver).facts_at(state)
 
     def _check_all_paths(
         self,
@@ -239,7 +236,13 @@ class StateFusionExtended(StateFusion):
                     return True
         # No match path: overlap is a hazard.
         if StateFusionExtended.memlets_intersect(
-            first_state, nodes_first, first_read, second_state, nodes_second, second_read, self.state_facts(first_state)
+            first_state,
+            nodes_first,
+            first_read,
+            second_state,
+            nodes_second,
+            second_read,
+            self.state_facts(second_state),
         ):
             return False
         return True
@@ -267,7 +270,13 @@ class StateFusionExtended(StateFusion):
 
         # Not ordered by dataflow: only overlap is a hazard.
         return not StateFusionExtended.memlets_intersect(
-            first_state, nodes_first, first_read, second_state, nodes_second, second_read, self.state_facts(first_state)
+            first_state,
+            nodes_first,
+            first_read,
+            second_state,
+            nodes_second,
+            second_read,
+            self.state_facts(second_state),
         )
 
     def state_blocks_fusion(self, state: SDFGState, sdfg, permissive: bool) -> bool:
@@ -317,10 +326,10 @@ class StateFusionExtended(StateFusion):
         # Keep recorded connections alive for apply.
         self.connections_to_make.clear()
         self._matched_permissive = permissive
-        # Share region facts across probes when the caller does not.
-        owned = self._region_facts is None
+        # One resolver per probe when the caller shares none.
+        owned = self._resolver is None
         if owned:
-            self._region_facts = {}
+            self._resolver = SymbolResolver()
         try:
             if self.check_fusible(graph, sdfg, permissive):
                 return True
@@ -330,7 +339,7 @@ class StateFusionExtended(StateFusion):
             warnings.warn(f"{type(self).__name__}: refusing match, unexpected subgraph: {e!r}")
         finally:
             if owned:
-                self._region_facts = None
+                self._resolver = None
         # Never leave a partial recorder: apply would wire incomplete happens-before edges.
         self.connections_to_make.clear()
         return False
@@ -464,8 +473,8 @@ class StateFusionExtended(StateFusion):
 
             # Source/sink data nodes in state order; read-view bindings are not writes.
             top1, top2 = top_level_nodes(first_state), top_level_nodes(second_state)
-            # Consecutive states share the first state's facts.
-            facts = self.state_facts(first_state)
+            # The second state's facts hold for both: the edge assigns no name the first state uses.
+            facts = self.state_facts(second_state)
             first_input = in_state_order(
                 first_state, [n for n in first_state.source_nodes() if isinstance(n, nodes.AccessNode)], first_order
             )
@@ -915,6 +924,14 @@ class StateFusionExtended(StateFusion):
         first_state: SDFGState = self.first_state
         second_state: SDFGState = self.second_state
 
+        # Asked before the graph changes: after the fusion both states' accesses run where the second state did. An
+        # empty first state goes away and leaves the second state's facts as they are.
+        facts = None
+        if not first_state.is_empty():
+            facts = self.state_facts(second_state)
+            if self._resolver is not None:
+                self._resolver.fuse_states(first_state, second_state)
+
         self.fuse_edge(graph, first_state, second_state)
         if self.fuse_empty_state(graph, first_state, second_state):
             return
@@ -1006,7 +1023,6 @@ class StateFusionExtended(StateFusion):
         top = top_level_nodes(first_state)
 
         # Merge common data nodes.
-        facts = self.state_facts(first_state)
         merged_nodes = set()
         # Per container: nodes that took a first-state instance, ordered behind it later.
         absorbed: dict[str, list[nodes.AccessNode]] = {}

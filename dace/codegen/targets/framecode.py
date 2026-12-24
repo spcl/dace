@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import collections
 import pathlib
 import re
@@ -514,7 +515,7 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
         # Rejects values that violate declared symbol facts
         assumptions = program_assumptions(sdfg)
         if assumptions:
-            readable = {name for name in self.free_symbols(sdfg) if not name.startswith("__dace")}
+            readable = {name: stype for name, stype in sdfg.symbols.items() if name in self.free_symbols(sdfg)}
             callsite_stream.write(assumption_check(sdfg.name, initparams, assumptions, readable), sdfg)
 
         callsite_stream.write(
@@ -1224,8 +1225,10 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             # Check if Array/View is dependent on non-free SDFG symbols
             # NOTE: Tuple is (SDFG, State, Node, declare, allocate, deallocate)
             fsymbols = fsyms[sdfg.cfg_id]
-            if not isinstance(curscope, nodes.EntryNode) and utils.is_nonfree_sym_dependent(
-                first_node_instance, desc, first_state_instance, fsymbols
+            if (
+                not isinstance(curscope, nodes.EntryNode)
+                and not register_of_literal_size(desc)
+                and utils.is_nonfree_sym_dependent(first_node_instance, desc, first_state_instance, fsymbols)
             ):
                 # Allocate in first State, deallocate in last State
                 if first_state_instance != last_state_instance:
@@ -1730,6 +1733,17 @@ def straight_line(region: ControlFlowRegion) -> bool:
         not isinstance(region, UnstructuredControlFlow)
         and all(region.out_degree(block) <= 1 for block in region.nodes())
         and all(edge.data.is_unconditional() for edge in region.edges())
+    )
+
+
+def register_of_literal_size(desc: data.Data) -> bool:
+    """Whether ``desc`` is a register array whose allocation names no symbol, whatever its shape names. Its declaration
+    is its allocation: made later, in the block of a state, it would hide the pointer declared for the others."""
+    return (
+        isinstance(desc, data.Array)
+        and not isinstance(desc, (data.View, data.Reference))
+        and desc.storage == dtypes.StorageType.Register
+        and not symbolic.issymbolic(desc.total_size)
     )
 
 

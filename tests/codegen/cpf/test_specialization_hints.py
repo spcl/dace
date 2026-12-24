@@ -43,7 +43,6 @@ from dace.transformation.passes.canonicalize.annotate_loop_kinds import (
     EARLY_EXIT,
     MAP_DIMENSIONS,
     PARALLEL,
-    PINNED_BY_USER,
     PRIVATE,
     PROVEN_PREFIX,
     REDUCTION,
@@ -61,6 +60,9 @@ from dace.transformation.passes.canonicalize.annotate_loop_kinds import (
 )
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.parallelization.wavefront.skew import WavefrontSkew
+
+#: What an author who pins a loop of the input SDFG may write as the reason.
+PINNED_BY_USER = "the user's schedule (the input SDFG sets pinned_by on it)"
 
 N = dace.symbol("N")
 K = dace.symbol("K")
