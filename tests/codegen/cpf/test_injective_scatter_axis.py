@@ -198,6 +198,21 @@ def test_an_injective_scatter_after_a_producer_loop_takes_no_reduction_clause():
     assert np.allclose(rhoc, expected)
 
 
+# Reproducer: the phase loop fused with the species nest along the atoms, which put the G axis inside an atom loop:
+# one team per atom, each reading all of ``q`` again (QE addusxx_g, 1.75 times slower)
+def test_an_injective_scatter_after_a_producer_loop_keeps_the_index_axis_outermost():
+    sdfg, code = lowered(species_sums, "cpf_injective_scatter_index_axis_outermost")
+    owners = [
+        (node, state)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry) and str(node.map.range.size()[0]) == "NGMS"
+    ]
+    assert len(owners) == 1, code
+    entry, state = owners[0]
+    assert entry.map.schedule == dace.ScheduleType.CPU_Multicore
+    assert state.sdfg is sdfg and state.parent_graph is sdfg and state.entry_node(entry) is None, code
+
+
 # Reproducer: RangePrivatizeScatterReductions raised KeyError on a caller's map parameter bound into the nest
 # (``_loop_it_2 -> _loop_it_0``) when a species flag guards the atom loop
 def test_a_flag_guarded_species_scatter_renders_and_matches():
@@ -243,5 +258,6 @@ if __name__ == "__main__":
     test_an_injective_scatter_over_disjoint_blocks_shares_out_the_block_axis()
     test_a_guarded_injective_scatter_in_an_inner_map_is_shared_out_without_a_reduction()
     test_an_injective_scatter_after_a_producer_loop_takes_no_reduction_clause()
+    test_an_injective_scatter_after_a_producer_loop_keeps_the_index_axis_outermost()
     test_a_flag_guarded_species_scatter_renders_and_matches()
     test_an_index_that_moves_with_the_reduced_axis_stays_a_reduction()
