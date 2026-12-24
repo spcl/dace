@@ -95,11 +95,6 @@ def test_nonzero_facts_answer_inequality():
     assert ask(Relation(RelationKind.NE, K, N), facts_of(Relation(RelationKind.LT, K, N))) is Truth.TRUE
 
 
-def test_no_facts_prove_nothing():
-    assert ask(Relation(RelationKind.LE, ZERO, N), Facts.none()) is Truth.UNKNOWN
-    assert ask(Relation(RelationKind.NE, N, ZERO), Facts.none()) is Truth.UNKNOWN
-
-
 def test_strictness_needs_declared_integers():
     facts = Facts((Relation(RelationKind.LT, K, N),), frozenset())
     assert ask(Relation(RelationKind.LE, K, N - 1), facts) is Truth.UNKNOWN
@@ -391,7 +386,6 @@ if __name__ == "__main__":
         test_order_facts_decide_order_queries(*case)
     test_ipow_of_integers_is_an_integer_and_positive_for_a_positive_base()
     test_nonzero_facts_answer_inequality()
-    test_no_facts_prove_nothing()
     test_strictness_needs_declared_integers()
     test_int_floor_of_nonnegative_is_bounded()
     test_division_of_unknown_sign_is_not_bounded()

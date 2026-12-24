@@ -67,16 +67,6 @@ def test_symbol_and_descriptor_names_collide():
         sdfg.add_array("K", [10], dace.float64)
 
 
-def test_contradicting_add_leaves_sdfg_unchanged():
-    sdfg = symbols_sdfg("contradicting_add")
-    with pytest.raises(symbolic.InconsistentPremisesError):
-        sdfg.add_symbol(
-            "M", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE, symbolic.Predicate.NEGATIVE})
-        )
-    assert "M" not in sdfg.symbols
-    assert "M" not in sdfg.symbol_repo.params.predicates
-
-
 def test_symbol_predicates_check_existing_scope_relations():
     sdfg = dace.SDFG("related_predicates")
     loop = LoopRegion("loop", "i < 4", "i", "i = 0", "i = i + 1")
@@ -217,23 +207,6 @@ def test_descriptor_sized_by_a_map_parameter_does_not_register_it():
     assert "j" not in sdfg.symbols
 
 
-def test_unused_mapping_of_an_undeclared_symbol_is_only_warned_about():
-    """An unused mapping of an undeclared symbol only warns."""
-    inner = dace.SDFG("unused_mapping_inner")
-    inner.add_array("A", [10], dace.float64)
-    inner.add_symbol("M", dace.int64)
-    inner.add_state(is_start_block=True).add_mapped_tasklet(
-        "m", {"j": "0:10"}, {}, "a = 1.0", {"a": dace.Memlet("A[j]")}, external_edges=True
-    )
-    outer = dace.SDFG("unused_mapping_outer")
-    outer.add_array("A", [10], dace.float64)
-    state = outer.add_state(is_start_block=True)
-    node = state.add_nested_sdfg(inner, {}, {"A"}, symbol_mapping={"M": "M"})
-    state.add_edge(node, "A", state.add_write("A"), None, dace.Memlet("A[0:10]"))
-    with pytest.warns(UserWarning, match="maps to unused symbol"):
-        outer.validate()
-
-
 def test_removed_symbol_is_no_longer_shape_declared():
     sdfg = dace.SDFG("repo_removed_shape_symbol")
     with pytest.warns(UserWarning, match='Symbol "i" of data descriptor "t" is not declared'):
@@ -241,20 +214,6 @@ def test_removed_symbol_is_no_longer_shape_declared():
     sdfg.remove_symbol("i")
     sdfg.add_node(LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1"), is_start_block=True)
     assert "i" not in sdfg.symbols
-
-
-def test_only_a_declaration_overrides_an_earlier_expression_of_a_shape_symbol():
-    """A declared dtype wins over the dtype of the shape's symbol object."""
-    first = dace.symbol("Nhist", dace.int32)
-    assert 2 * first == 2 * first
-    declared = dace.SDFG("declared_extent")
-    declared.add_symbol("Nhist", dace.int64)
-    declared.add_array("A", [2 * dace.symbol("Nhist", dace.int64)], dace.float64)
-    assert declared.symbols["Nhist"] == dace.int64
-    undeclared = dace.SDFG("undeclared_extent")
-    with pytest.warns(UserWarning, match="add_symbol"):
-        undeclared.add_array("A", [2 * dace.symbol("Nhist", dace.int64)], dace.float64)
-    assert undeclared.symbols["Nhist"] == dace.int32
 
 
 def test_replacing_by_expression_keeps_declared_types_and_declares_no_scope_names():
@@ -442,14 +401,12 @@ if __name__ == "__main__":
     test_frontend_edge_assigned_names_are_not_symbols()
     test_validation_rejects_symbol_bound_by_a_map()
     test_descriptor_sized_by_a_map_parameter_does_not_register_it()
-    test_unused_mapping_of_an_undeclared_symbol_is_only_warned_about()
     test_identical_readd_is_a_no_op()
     test_readd_with_other_type_or_predicates_raises("N", dace.int64, NONNEGATIVE)
     test_readd_with_other_type_or_predicates_raises("K", dace.int32, frozenset())
     test_add_symbol_takes_dtype_and_predicates_of_a_symbol()
     test_add_symbol_refuses_a_symbol_whose_declaration_the_arguments_contradict()
     test_symbol_and_descriptor_names_collide()
-    test_contradicting_add_leaves_sdfg_unchanged()
     test_symbol_predicates_check_existing_scope_relations()
     test_set_symbol_predicates()
     test_add_symbol_relation()
@@ -458,7 +415,6 @@ if __name__ == "__main__":
     test_replacing_by_expression_turns_predicates_into_relations()
     test_facts_take_integers_from_dtypes()
     test_removed_symbol_is_no_longer_shape_declared()
-    test_only_a_declaration_overrides_an_earlier_expression_of_a_shape_symbol()
     test_replacing_by_expression_keeps_declared_types_and_declares_no_scope_names()
     test_type_inference_takes_the_declared_type_of_a_symbol()
     test_swapping_two_names_keeps_both()

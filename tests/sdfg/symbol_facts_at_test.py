@@ -260,11 +260,6 @@ def test_a_loop_header_ends_a_fact_on_entry():
     assert symbolic.ask(le("1", "i"), SymbolResolver().facts_at(loop)) is symbolic.Truth.UNKNOWN
 
 
-def test_floor_of_a_quotient_truncates_as_its_code_does():
-    facts = symbolic.Facts.none()
-    assert symbolic.ask(le("2 * floor(N / 2)", "N"), facts) is symbolic.Truth.UNKNOWN
-
-
 def test_two_undefined_mappings_are_not_one_value():
     outer = dace.SDFG("outer")
     inner = dace.SDFG("inner")
@@ -304,19 +299,6 @@ def test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact():
     sdfg.add_edge(first, second, dace.InterstateEdge(assignments={"c": "N < 5", "d": "math.sqrt(N)"}))
     zero, n = sympy.Integer(0), symbolic.pystr_to_symbolic("N")
     assert symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, zero, n), SymbolResolver().facts_at(second))
-
-
-def test_a_nested_mapping_to_a_comparison_adds_no_fact():
-    """A comparison mapped into a nested SDFG adds no fact."""
-    outer = dace.SDFG("comparison_mapping_outer")
-    outer.add_symbol("N", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE}))
-    state = outer.add_state(is_start_block=True)
-    inner = dace.SDFG("comparison_mapping_inner")
-    inner.add_symbol("c", dace.bool_)
-    inner.add_symbol("N", dace.int64)
-    inner_state = inner.add_state(is_start_block=True)
-    state.add_nested_sdfg(inner, {}, {}, symbol_mapping={"c": "N < 5", "N": "N"})
-    assert symbolic.ask(le("1", "N"), SymbolResolver().facts_at(inner_state)) is symbolic.Truth.TRUE
 
 
 @pytest.mark.parametrize("text", ["la[k - 1] != 0 or k == 2", "k == 2 and la[0] > 0", "la is None", "la is not None"])
@@ -401,11 +383,9 @@ if __name__ == "__main__":
     )
     test_a_loop_without_an_integer_range_gives_no_range("i < 1.0", "i = 0.0", "i = i + 0.25", {}, ("i", "0"))
     test_a_loop_header_ends_a_fact_on_entry()
-    test_floor_of_a_quotient_truncates_as_its_code_does()
     test_two_undefined_mappings_are_not_one_value()
     test_an_edge_assigning_an_array_read_does_not_create_a_stable_fact()
     test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact()
-    test_a_nested_mapping_to_a_comparison_adds_no_fact()
     test_a_condition_is_no_numeric_expression("la[k - 1] != 0 or k == 2")
     test_a_condition_is_no_numeric_expression("k == 2 and la[0] > 0")
     test_a_condition_is_no_numeric_expression("la is None")

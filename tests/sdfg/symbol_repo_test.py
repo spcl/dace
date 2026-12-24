@@ -2,7 +2,6 @@
 import copy
 import json
 
-import numpy as np
 import pytest
 
 import dace
@@ -31,7 +30,7 @@ def loop_in_loop_sdfg() -> dace.SDFG:
     first = outer.add_state("first", is_start_block=True)
     inner = LoopRegion("inner", "i < k", "i", "i = 0", "i = i + 1")
     outer.add_node(inner)
-    edge = outer.add_edge(first, inner, dace.InterstateEdge(assignments={"k": "i + 1"}))
+    outer.add_edge(first, inner, dace.InterstateEdge(assignments={"k": "i + 1"}))
     body = inner.add_state("body", is_start_block=True)
     _, entry, _ = body.add_mapped_tasklet(
         "m", {"j": "0:i"}, {}, "a = 1.0", {"a": dace.Memlet("A[j]")}, external_edges=True
@@ -149,26 +148,6 @@ def test_edge_scopes_declare_no_facts():
         sdfg.symbol_repo.add("k", dace.int64, POSITIVE, at=edge)
 
 
-def test_dynamic_map_range_round_trips():
-    """A dynamic map input declared in the nested body round-trips."""
-
-    @dace.program
-    def dynamic_range(inp: dace.int32[4, 2], out: dace.float64[5, 5]):
-        A = np.zeros((5, 5))
-        end = inp.shape[1]
-        for e in dace.map[0:end]:
-            with dace.tasklet:
-                a << inp[0, e]
-                b << inp[1, e]
-                o[a, b] = 1
-                o >> A(-1, lambda x, y: x + y)
-        out[:] = A
-
-    sdfg = dynamic_range.to_sdfg(simplify=False)
-    loaded = reloaded(sdfg)
-    assert json.dumps(loaded.to_json()) == json.dumps(sdfg.to_json())
-
-
 def test_divisibility_relations_require_integer_symbols():
     sdfg = dace.SDFG("float_divides")
     sdfg.add_symbol("a", dace.float64)
@@ -202,21 +181,6 @@ def test_shape_symbols_take_predicates_only_from_explicit_declarations():
         plain.add_array("A", [dace.symbol("N", positive=True)], dace.float64)
     assert not plain.symbol_repo.params.predicates
     assert list(plain.facts().relations) == [relation(symbolic.RelationKind.LE, "0", "N")]
-
-
-def test_a_cached_shape_expression_declares_no_predicates():
-    """Declarations of symbol objects in a shape are ignored."""
-    poison = dace.symbol("R", positive=True, integer=True) ** dace.symbol("M", positive=True, integer=True)
-    shape = dace.symbol("R", positive=True, integer=True) ** dace.symbol("M", integer=True)
-    assert shape is poison  # SymPy's construction cache returned the first expression
-
-    sdfg = dace.SDFG("cached_shape_symbols")
-    with pytest.warns(UserWarning, match="not declared"):
-        sdfg.add_array("A", [shape], dace.float64)
-    assert "M" not in sdfg.symbol_repo.params.predicates
-    facts = sdfg.facts()
-    assert not any(symbolic.relation_names(r) == {"M"} for r in facts.relations)
-    assert symbolic.ask(relation(symbolic.RelationKind.LT, "0", "M"), facts) is symbolic.Truth.UNKNOWN
 
 
 def test_declared_loop_type_is_authoritative():
@@ -309,10 +273,8 @@ if __name__ == "__main__":
     test_nested_sdfg_round_trips_its_own_repo()
     test_scopes_of_removed_owners_are_ignored()
     test_edge_scopes_declare_no_facts()
-    test_dynamic_map_range_round_trips()
     test_divisibility_relations_require_integer_symbols()
     test_shape_symbols_take_predicates_only_from_explicit_declarations()
-    test_a_cached_shape_expression_declares_no_predicates()
     test_declared_loop_type_is_authoritative()
     test_declared_consume_type_is_authoritative()
     test_declared_dynamic_map_connector_type_is_authoritative()

@@ -5,16 +5,13 @@ from internal memory accesses and scope ranges).
 """
 
 import copy
-import enum
 import functools
 import itertools
-import math
 import warnings
 from collections import deque
 from typing import TYPE_CHECKING, Optional, cast
 
 import sympy
-from ordered_set import OrderedSet
 from sympy.concrete.summations import Sum
 
 from dace import data, dtypes, registry, subsets, symbolic
@@ -260,9 +257,7 @@ class AffineSMemlet(SeparableMemletPattern):
         if self.param is None:  # and self.constant_min is None:
             return False
 
-        # Swaps the ends for a negative multiplier
-        self.negative = is_negative(self.multiplier, facts)
-        return self.negative is not symbolic.Truth.UNKNOWN
+        return True
 
     def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
         # Compute last index in map according to range definition
@@ -294,7 +289,7 @@ class AffineSMemlet(SeparableMemletPattern):
         result_end = re.subs(self.param, node_re).expand()
 
         # Special case: multiplier < 0
-        if self.negative is symbolic.Truth.TRUE:
+        if is_negative(self.multiplier, facts):
             result_begin = rb.subs(self.param, node_re).expand()
             result_end = re.subs(self.param, node_rb).expand()
 
@@ -372,38 +367,52 @@ class ModuloSMemlet(SeparableMemletPattern):
     def can_be_applied(
         self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims, facts: symbolic.Facts
     ):
-        # Pattern does not support unions of expressions or ranges
+        # Pattern does not support unions of expressions
         if len(dim_exprs) > 1:
             return False
         dexpr = dim_exprs[0]
-        if isinstance(dexpr, tuple) and dexpr[0] == dexpr[1]:
-            dexpr = dexpr[0]
-        if not isinstance(dexpr, sympy.Mod):
-            return False
-        params = variable_context[-1]
-        self.subexpr, self.modulo = cast(tuple[sympy.Expr, sympy.Expr], dexpr.args)
-        # Requires a parameter-dependent dividend and a parameter-free modulo
-        if self.modulo.has(*params) or not self.subexpr.has(*params):
-            return False
-        # Positive modulo: [0, modulo - 1]
-        if not symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, sympy.Integer(0), self.modulo), facts):
+        # Pattern does not support ranges
+        if not isinstance(dexpr, sympy.Basic):
             return False
 
-        for pattern_class in SeparableMemletPattern.extensions():
-            self.subpattern = pattern_class()
-            if self.subpattern.can_be_applied(
+        # Create wildcards
+        val = sympy.Wild("val")
+        mod = sympy.Wild("mod", exclude=variable_context[-1])
+
+        # Try to match an affine expression
+        matches = dexpr.match(val % mod)
+        if matches is None or len(matches) != 2:
+            return False
+
+        self.subexpr = matches[val]
+        self.modulo = matches[mod]
+
+        self.subpattern = None
+        for pattern_class in SeparableMemletPattern.s_smpatterns:
+            smpattern = pattern_class()
+            if smpattern.can_be_applied(
                 [self.subexpr], variable_context, node_range, orig_edges, dim_index, total_dims, facts
             ):
-                return True
-        return False
+                self.subpattern = smpattern
+
+        return self.subpattern is not None
 
     def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
         se_range = self.subpattern.propagate(array, [self.subexpr], node_range, facts)
-        last = self.modulo - 1
-        # Keeps the shape only if no index wraps
-        if all(symbolic.provably_nonnegative(e, facts) and symbolic.provably_le(e, last, facts) for e in se_range[:2]):
-            return se_range
-        return (sympy.Integer(0), last, 1)
+
+        # Apply modulo on start and end ranges
+        try:
+            if se_range[0] < 0:
+                se_range = (0, self.modulo, se_range[2])
+        except TypeError:  # cannot determine truth value of Relational
+            print("WARNING: Cannot evaluate relational %s, assuming true." % (se_range[0] < 0))
+        try:
+            if se_range[1] > self.modulo:
+                se_range = (0, self.modulo, se_range[2])
+        except TypeError:  # cannot determine truth value of Relational
+            print("WARNING: Cannot evaluate relational %s, assuming true." % (se_range[1] > self.modulo))
+
+        return se_range
 
 
 @registry.autoregister
@@ -483,15 +492,8 @@ class GenericSMemlet(SeparableMemletPattern):
             # (e.g., dynamic map ranges).
             return False
 
-        # Maps the range ends through a monotone expression
-        if any(is_negative(r[2], facts) is symbolic.Truth.UNKNOWN for r in node_range):
-            return False
-        dexpr = dim_exprs[0]
-        begin, end = (dexpr[0], dexpr[1]) if isinstance(dexpr, tuple) else (dexpr, dexpr)
-        begin, end = symbolic.pystr_to_symbolic(begin), symbolic.pystr_to_symbolic(end)
-        self.begin_trend = [trend_of(begin, param, facts) for param in self.params]
-        self.end_trend = [trend_of(end, param, facts) for param in self.params]
-        return Trend.UNKNOWN not in self.begin_trend + self.end_trend
+        # Always matches
+        return True
 
     def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
 
@@ -508,7 +510,7 @@ class GenericSMemlet(SeparableMemletPattern):
             else:
                 raise NotImplementedError
 
-            if is_negative(node_rs, facts) is symbolic.Truth.TRUE:
+            if is_negative(node_rs, facts):
                 node_rb, node_re, node_rs = ascending_range(node_rb, node_re, node_rs)
 
             # Get true range end
@@ -540,71 +542,52 @@ class GenericSMemlet(SeparableMemletPattern):
             else:
                 rb, re = (dim_exprs, dim_exprs)
 
-            # Swaps the ends for a decreasing expression
-            firstindex = neg_firstindex if self.begin_trend[idx] is Trend.DECREASING else pos_firstindex
-            lastindex = neg_lastindex if self.end_trend[idx] is Trend.DECREASING else pos_lastindex
-            result_begin = (rb if result_begin is None else result_begin).subs(self.params[idx], firstindex)
-            result_end = (re if result_end is None else result_end).subs(self.params[idx], lastindex)
+            # Support for affine expressions with a negative multiplier
+            firstindex = pos_firstindex
+            lastindex = pos_lastindex
+            if self._negative_affine_transform(rb if result_begin is None else result_begin, idx, facts):
+                firstindex = neg_firstindex
+            if self._negative_affine_transform(re if result_end is None else result_end, idx, facts):
+                lastindex = neg_lastindex
+
+            if result_begin is None:
+                result_begin = rb.subs(self.params[idx], firstindex)
+            else:
+                result_begin = result_begin.subs(self.params[idx], firstindex)
+            if result_end is None:
+                result_end = re.subs(self.params[idx], lastindex)
+            else:
+                result_end = result_end.subs(self.params[idx], lastindex)
 
         result_skip = 1
         result_tile = 1
 
         return (result_begin, result_end, result_skip, result_tile)
 
+    def _negative_affine_transform(self, expr: sympy.Basic, idx: int, facts: symbolic.Facts) -> bool:
+        """Returns true iff the expression matches an affine transformation with a negative multiplier."""
+        if not _maybe_affine_transform(expr):
+            return False
 
-class Trend(enum.Enum):
-    """How an expression changes as one parameter grows, the others fixed anywhere in their range."""
+        a = sympy.Wild("a", exclude=self.params)
+        b = sympy.Wild("b", exclude=self.params)
+        match = expr.match(a * self.params[idx] + b)
 
-    CONSTANT = enum.auto()
-    INCREASING = enum.auto()
-    DECREASING = enum.auto()
-    UNKNOWN = enum.auto()
-
-
-FLIPPED_TREND = {Trend.INCREASING: Trend.DECREASING, Trend.DECREASING: Trend.INCREASING}
-
-
-def trend_of(expr: sympy.Expr, param: sympy.Symbol, facts: symbolic.Facts) -> Trend:
-    """The monotonicity of ``expr`` in ``param``, where ``facts`` hold; ``UNKNOWN`` unless proven."""
-    if not expr.has(param):
-        return Trend.CONSTANT
-    if expr == param:
-        return Trend.INCREASING
-    if isinstance(expr, (sympy.Add, sympy.Min, sympy.Max)):
-        # A sum or extremum follows its varying terms if they agree
-        trends = list(OrderedSet(trend_of(arg, param, facts) for arg in expr.args) - OrderedSet([Trend.CONSTANT]))
-        if not trends:
-            return Trend.CONSTANT
-        return trends[0] if len(trends) == 1 else Trend.UNKNOWN
-    if isinstance(expr, (symbolic.int_floor, symbolic.int_ceil)):
-        numerator, denominator = cast(tuple[sympy.Expr, sympy.Expr], expr.args)
-        if denominator.has(param) or not symbolic.provably_le(sympy.Integer(1), denominator, facts):
-            return Trend.UNKNOWN
-        return trend_of(numerator, param, facts)
-    if isinstance(expr, (sympy.floor, sympy.ceiling)):
-        return trend_of(expr.args[0], param, facts)
-    if isinstance(expr, sympy.Mul):
-        varying = [arg for arg in expr.args if arg.has(param)]
-        if len(varying) != 1:
-            return Trend.UNKNOWN
-        trend = trend_of(varying[0], param, facts)
-        coefficient = sympy.Mul(*(arg for arg in expr.args if not arg.has(param)))
-        sign = is_negative(coefficient, facts)
-        if trend is Trend.UNKNOWN or sign is symbolic.Truth.UNKNOWN:
-            return Trend.UNKNOWN
-        return FLIPPED_TREND.get(trend, trend) if sign is symbolic.Truth.TRUE else trend
-    if isinstance(expr, sympy.Pow) and expr.exp.is_Integer and expr.exp > 0:
-        # Odd powers increase everywhere; even powers only over a nonnegative base
-        if expr.exp % 2 == 1 or symbolic.provably_nonnegative(expr.base, facts):
-            return trend_of(expr.base, param, facts)
-    return Trend.UNKNOWN
+        return match is not None and is_negative(match[a], facts)
 
 
-def is_negative(expr: symbolic.SymbolicType, facts: symbolic.Facts) -> symbolic.Truth:
-    """Whether ``expr`` is negative; ``FALSE`` when it is provably nonnegative."""
-    return symbolic.ask(
-        symbolic.Relation(symbolic.RelationKind.LT, cast(sympy.Expr, sympy.sympify(expr)), sympy.Integer(0)), facts
-    )
+def _maybe_affine_transform(expr: sympy.Basic) -> bool:
+    """Quickly judge whether the given expression might be an affine tranformation.
+
+    Used as a guard before actually trying to sympy.match() affine transformation
+    coefficients. Matching is kind of slow compared to checking a couple
+    properties."""
+    return expr.is_Add and expr.args[0].is_Mul
+
+
+def is_negative(expr: symbolic.SymbolicType, facts: symbolic.Facts) -> bool:
+    """Whether ``expr`` is provably negative."""
+    return symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, sympy.sympify(expr), sympy.Integer(0)), facts)
 
 
 def _subexpr(dexpr, repldict):
@@ -614,10 +597,6 @@ def _subexpr(dexpr, repldict):
         return dexpr.expr.subs(repldict)
     else:
         return dexpr.subs(repldict)
-
-
-#: Beyond this many iterations ConstantRangeMemlet leaves a map to the full-array fallback.
-CONSTANT_RANGE_POINTS = 4096
 
 
 @registry.autoregister
@@ -635,37 +614,26 @@ class ConstantRangeMemlet(MemletPattern):
             return False
 
         self.params = variable_context[-1]
-        self.points = [range(int(b), int(e) + (1 if s > 0 else -1), int(s)) for b, e, s in node_range]
-        if not 0 < math.prod(map(len, self.points)) <= CONSTANT_RANGE_POINTS:
-            return False
 
-        # Requires every expression to depend on the map parameters only and to evaluate to a number at the first point
-        names = {str(p) for p in self.params}
-        first = {p: dim[0] for p, dim in zip(self.params, node_range)}
-        bounds = [
-            sympy.sympify(bound.expr if isinstance(bound, symbolic.SymExpr) else bound)
-            for expr in expressions
-            for dexpr in expr
-            for bound in (dexpr if isinstance(dexpr, tuple) else (dexpr,))
-        ]
-        return all(
-            {str(s) for s in bound.free_symbols} <= names and _subexpr(bound, first).is_comparable for bound in bounds
-        )
+        return True
 
     # TODO: An integer set library should shine here (unify indices)
     def propagate(self, array, expressions, node_range, facts: symbolic.Facts):
         rng = [(None, None, 1)] * len(array.shape)
-        for ndind in itertools.product(*self.points):
+        node_range_gen = itertools.starmap(range, node_range)
+        for ndind in itertools.product(*tuple(node_range_gen)):
             repldict = {p: ndind[i] for i, p in enumerate(self.params)}
             for expr in expressions:
                 for dim, dexpr in enumerate(expr):
-                    values = [_subexpr(b, repldict) for b in (dexpr[:2] if isinstance(dexpr, tuple) else (dexpr,))]
-                    rb, re = rng[dim][:2]
-                    rng[dim] = (
-                        min(values if rb is None else (rb, *values)),
-                        max(values if re is None else (re, *values)),
-                        1,
-                    )
+                    evaldexpr = _subexpr(dexpr, repldict)
+                    rb, re, rs = rng[dim]
+                    if rb is None:
+                        rng[dim] = (evaldexpr, evaldexpr, 1)
+                    else:
+                        if evaldexpr < rb:
+                            rng[dim] = (evaldexpr, re, rs)
+                        if evaldexpr > re:  # The +1 is because ranges are exclusive
+                            rng[dim] = (rb, evaldexpr, rs)
 
         return subsets.Range(rng)
 
