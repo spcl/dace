@@ -19,7 +19,7 @@ from dace.sdfg.replace import replace_datadesc_names
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.sdfg.symbol_repo import declare_parent_symbols, interstate_bound_names, scope_bound_names
-from dace.transformation.helpers import unsqueeze_memlet
+from dace.transformation.helpers import unsqueeze_memlet, window_as_counted
 
 #: Restates what a node at an edge of a container addresses by the container's dims, when the container is restated:
 #: given the state, the edge, the old and new dimension counts and the dim mapping (``None`` when the container keeps
@@ -216,10 +216,13 @@ def dealias_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
             # below that is connected to the whole of one of them keeps its coordinates, so it has to
             # be told where the container now begins rather than where the memlet does.
             windows = {name: sdfg.arrays[name] for name in child_names}
+            counted = {
+                name: window_as_counted(parent_edges[name].data, windows[name], parent_arr) for name in child_names
+            }
             # The container's own extent in the parent's coordinates, which is what such a nested
             # SDFG's memlet has to name.
             whole_subsets = {
-                name: unsqueeze_memlet(Memlet.from_array(name, windows[name]), parent_edges[name].data).subset
+                name: unsqueeze_memlet(Memlet.from_array(name, windows[name]), counted[name]).subset
                 for name in child_names
             }
             for name in child_names:
@@ -241,7 +244,7 @@ def dealias_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
                     if isinstance(src, nd.AccessNode) and src.data in child_names:
                         src_data = src.data
                         try:
-                            new_src_memlet = unsqueeze_memlet(e.data, parent_edges[src.data].data, use_src_subset=True)
+                            new_src_memlet = unsqueeze_memlet(e.data, counted[src.data], use_src_subset=True)
                         except (ValueError, NotImplementedError):
                             # The access has no expression in the parent's coordinates -- a reshape,
                             # say. Leaving it names the same data through the container it already
@@ -255,7 +258,7 @@ def dealias_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
                     if isinstance(dst, nd.AccessNode) and dst.data in child_names:
                         dst_data = dst.data
                         try:
-                            new_dst_memlet = unsqueeze_memlet(e.data, parent_edges[dst.data].data, use_dst_subset=True)
+                            new_dst_memlet = unsqueeze_memlet(e.data, counted[dst.data], use_dst_subset=True)
                         except (ValueError, NotImplementedError):
                             dst_data = None
                             new_dst_memlet = None
@@ -295,7 +298,7 @@ def dealias_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
                 syms = e.data.read_symbols()
                 for memlet in e.data.get_read_memlets(sdfg.arrays):
                     if memlet.data in child_names:
-                        repl_dict[str(memlet)] = unsqueeze_memlet(memlet, parent_edges[memlet.data].data)
+                        repl_dict[str(memlet)] = unsqueeze_memlet(memlet, counted[memlet.data])
                         if memlet.data in syms:
                             syms.remove(memlet.data)
                 for s in syms:
@@ -1715,9 +1718,10 @@ def redirect_meta_accesses(sdfg: SDFG, integrated: dict[str, tuple[str, data.Dat
         entry = integrated.get(memlet.data)
         if entry is None:
             return None
-        parent_name, _, parent_memlet = entry
+        parent_name, parent_desc, parent_memlet = entry
+        window = window_as_counted(parent_memlet, sdfg.arrays[memlet.data], parent_desc)
         try:
-            new_memlet = unsqueeze_memlet(memlet, parent_memlet)
+            new_memlet = unsqueeze_memlet(memlet, window)
         except (ValueError, NotImplementedError):
             # The access cannot be expressed in the parent's coordinate system; leave it alone so
             # that the resulting SDFG fails loudly rather than silently addressing the wrong data.
