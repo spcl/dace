@@ -21,9 +21,10 @@ from dace.sdfg import SDFG, nodes, propagation
 from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.replace import replace_dict
-from dace.sdfg.state import LoopRegion, SymbolResolver, is_written
+from dace.sdfg.state import LoopRegion, SymbolResolver, is_read, is_written
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.canonicalize.guard_values import loop_guard_values
 from dace.transformation.passes.canonicalize.guards import attached
@@ -175,6 +176,8 @@ class BreakAntiDependence(ppl.Pass):
         self._facts_memo: dict = {}
         #: What z3 may assume in a loop's queries, per loop, for one pass run.
         self._solver_facts: dict = {}
+        #: Shared by the loops asked until one is rewritten; ``None`` while a loop is
+        self._symbols: SymbolResolver | None = None
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -385,11 +388,9 @@ class BreakAntiDependence(ppl.Pass):
                 if "[" in rhs_str:
                     tainted_syms.add(lhs)
                     continue
-                try:
-                    expr = symbolic.pystr_to_symbolic(rhs_str)
-                except Exception:
-                    continue
-                candidates[lhs] = expr
+                expr = parse_or_none.parse_or_none(rhs_str)
+                if expr is not None:
+                    candidates[lhs] = expr
         # Transitive taint propagation: if any candidate's RHS references a
         # tainted symbol, the candidate becomes tainted too.
         changed = True
@@ -447,7 +448,7 @@ class BreakAntiDependence(ppl.Pass):
         writer_tasklet = None
         for st in loop.states():
             for n in st.nodes():
-                if isinstance(n, nodes.AccessNode) and n.data == scalar_name and st.in_degree(n) > 0:
+                if isinstance(n, nodes.AccessNode) and n.data == scalar_name and is_written(st, n):
                     for e in st.in_edges(n):
                         if isinstance(e.src, nodes.Tasklet):
                             writer_tasklet = (e.src, st)
@@ -909,7 +910,8 @@ class BreakAntiDependence(ppl.Pass):
         key = loop if loop is not None else sdfg
         if key not in memo:
             if loop is not None:
-                memo[key] = SymbolResolver().facts_at(loop)
+                symbols = SymbolResolver() if self._symbols is None else self._symbols
+                memo[key] = symbols.facts_at(loop)
             else:
                 memo[key] = sdfg.facts() if sdfg is not None else symbolic.Facts.none()
         return memo[key]
@@ -918,6 +920,7 @@ class BreakAntiDependence(ppl.Pass):
         """Snapshot-rename or forward-break read-ahead dependent loops; returns array count or ``None``."""
         self._facts_memo = {}
         self._solver_facts = {}
+        self._symbols = None
         if self.forward_reads:
             applied = 0
             for loop in self._loops(sdfg):
@@ -933,6 +936,8 @@ class BreakAntiDependence(ppl.Pass):
             if not self._safe_stride(loop, sdfg):
                 continue
             self._unproven_offsets = []
+            if self._symbols is None:
+                self._symbols = SymbolResolver()
             renames = list(self._renamable_arrays(loop, sdfg))
             if not renames and not self._unproven_offsets:
                 continue
@@ -944,10 +949,12 @@ class BreakAntiDependence(ppl.Pass):
                 if not symbolic.provably_le(self.least_offset(loop, name), g, facts)
             ]
             unproven = list(dict.fromkeys(unproven + self._unproven_offsets))
+            self._symbols = None
             if not unproven:
                 renamed += self.rename_loop(loop, sdfg, renames) if renames else 0
                 continue
             renamed += self.version_on_offset_sign(loop, sdfg, unproven)
+        self._symbols = None
         return renamed or None
 
     @staticmethod
@@ -958,9 +965,9 @@ class BreakAntiDependence(ppl.Pass):
             nodes_of = [n for n in state.data_nodes() if n.data == name]
             if any(is_written(state, n) for n in nodes_of):
                 written.append(state)
-            if any(state.out_degree(n) > 0 for n in nodes_of):
+            if any(is_read(state, n) for n in nodes_of):
                 read.append(state)
-            both |= any(state.in_degree(n) > 0 and state.out_degree(n) > 0 for n in nodes_of)
+            both |= any(is_written(state, n) and is_read(state, n) for n in nodes_of)
         if both or len(written) > 1 or any(state not in written for state in read):
             return sympy.Integer(1)
         return sympy.Integer(0)

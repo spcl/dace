@@ -155,8 +155,8 @@ def canonicalize_recording(sdfg: dace.SDFG) -> list[str]:
 
     def wrap(entry_point, base):
 
-        def wrapper(parent, loop, inner_sdfg, sdfg_free_symbols):
-            out = base(parent, loop, inner_sdfg, sdfg_free_symbols)
+        def wrapper(*args):
+            out = base(*args)
             if out:
                 fired.append(entry_point)
             return out

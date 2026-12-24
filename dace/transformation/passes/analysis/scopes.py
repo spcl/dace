@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Analysis passes precomputing per-scope tables that code generation would otherwise rederive per node."""
 
 import collections
@@ -14,7 +15,7 @@ from dace.sdfg import graph as dgraph
 from dace.sdfg import nodes
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.sdfg import SDFG, InterstateEdge
-from dace.sdfg.state import LoopRegion, SDFGState, sdfg_scope_symbols
+from dace.sdfg.state import SDFGState, sdfg_scope_symbols
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis.analysis import StateReachability
@@ -238,20 +239,6 @@ class CodegenAnalysisPipeline(ppl.Pipeline):
 
     def __init__(self):
         super().__init__([StateReachability(), AllocationScopes(), AccessInstances()])
-
-
-def scoped_names(sdfg: SDFG) -> OrderedSet[str]:
-    """Every loop iterator and map parameter bound inside ``sdfg`` (not its nested SDFGs). No symbol table holds
-    them, so a fresh name must be checked against these too."""
-    names: OrderedSet[str] = OrderedSet()
-    for region in sdfg.all_control_flow_regions():
-        if isinstance(region, LoopRegion) and region.loop_variable:
-            names.add(region.loop_variable)
-    for state in sdfg.states():
-        for node in state.nodes():
-            if isinstance(node, nodes.MapEntry):
-                names.update(node.map.params)
-    return names
 
 
 class UndeterminedDType:

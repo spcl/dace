@@ -1,7 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loop lowering, fusion and lifting keep their program results: loops whose index assignment or nested accesses
 change are refused, fusion still runs the fused body correctly, and a lowered map over a SMALL symbol stays
 sequential."""
+
+import unittest.mock
 
 import numpy as np
 
@@ -10,6 +13,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.subsets import Range
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
+from dace.transformation.interstate import loop_fusion
 from dace.transformation.interstate.loop_fusion import LoopFusion
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.canonicalize.normalization.iteration_domains import NormalizeIterationDomains
@@ -87,8 +91,8 @@ def fuse(sdfg: dace.SDFG, first: LoopRegion, second: LoopRegion) -> None:
     instance.setup_match(
         sdfg, graph.cfg_id, -1, {LoopFusion.first: graph.node_id(first), LoopFusion.second: graph.node_id(second)}, 0
     )
-    instance.defer_doall = False
-    assert instance.can_be_applied(graph, 0, sdfg)
+    with unittest.mock.patch.object(loop_fusion, "loop_parallelizes", autospec=True, return_value=False):
+        assert instance.can_be_applied(graph, 0, sdfg)
     instance.apply(graph, sdfg)
 
 

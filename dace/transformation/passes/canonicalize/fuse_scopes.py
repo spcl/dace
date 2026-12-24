@@ -11,7 +11,7 @@ from dace.frontend.operations import detect_reduction_type
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import forget_all_facts
-from dace.sdfg.state import ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ControlFlowRegion, LoopRegion, SymbolResolver
 from dace.transformation import dataflow as dftrans
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -302,15 +302,17 @@ class FuseScopes(ppl.Pass):
             changed = True
             while changed:
                 changed = False
+                symbols = SymbolResolver()  # until a fusion changes the SDFG
                 for cfg in list(sd.all_control_flow_regions()):
-                    if isinstance(cfg, ControlFlowRegion) and self.fuse_one_loop(sd, cfg):
+                    if isinstance(cfg, ControlFlowRegion) and self.fuse_one_loop(sd, cfg, symbols):
                         fused += 1
                         changed = True
                         break
         return fused
 
-    def fuse_one_loop(self, sdfg: SDFG, cfg: ControlFlowRegion) -> bool:
-        """Fuse one legal consecutive loop pair (or split-accumulator chain) in ``cfg`` via ``LoopFusion``."""
+    def fuse_one_loop(self, sdfg: SDFG, cfg: ControlFlowRegion, symbols: SymbolResolver) -> bool:
+        """Fuse one legal consecutive loop pair (or split-accumulator chain) in ``cfg`` via ``LoopFusion``. ``symbols``
+        holds the facts of the SDFG as it is."""
         for first in cfg.nodes():
             if not isinstance(first, LoopRegion):
                 continue
@@ -335,7 +337,7 @@ class FuseScopes(ppl.Pass):
                 continue
             if not isinstance(second, LoopRegion) or second is first:
                 continue
-            if self.adjacent_only and not adjacent_identical(first, second):
+            if self.adjacent_only and not adjacent_identical(first, second, symbols):
                 continue
             if LoopFusion.can_be_applied_to(sdfg, first=first, second=second):
                 LoopFusion.apply_to(sdfg, first=first, second=second, verify=False, annotate=False, save=False)

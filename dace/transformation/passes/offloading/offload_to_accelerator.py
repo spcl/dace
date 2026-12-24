@@ -729,14 +729,16 @@ class OffloadToAccelerator(ppl.Pass):
     ) -> dict[str, list[tuple[SDFGState, MultiConnectorEdge]]]:
         """``{argument: outermost edges}`` of the host loads of single elements that can read a copy made at entry.
 
-        The argument is one no code writes, the element's index depends on arguments and constants only, and the
-        argument is read on every run: one that only a branch or a loop reads may be absent (an optional argument,
-        a pointer guarded by ``is_associated``) and is loaded where it is.
+        A kernel reads the argument itself, so a load inside one is not among them. The argument is one no code
+        writes, the element's index depends on arguments and constants only, and the argument is read on every run:
+        one that only a branch or a loop reads may be absent (an optional argument, a pointer guarded by
+        ``is_associated``) and is loaded where it is.
         """
         arguments = {str(symbol) for symbol in sdfg.free_symbols}
         found: dict[str, list[tuple[SDFGState, MultiConnectorEdge]]] = {}
         unconditional: OrderedSet[str] = OrderedSet()
         for state in sdfg.states():
+            scopes = state.scope_dict()
             for node in state.data_nodes():
                 name = node.data
                 desc = sdfg.arrays[name]
@@ -745,6 +747,8 @@ class OffloadToAccelerator(ppl.Pass):
                 for edge in state.out_edges(node):
                     # Every use the edge fans out to must be such a load, or it would move a kernel's read
                     leaves = state.memlet_tree(edge).leaves()
+                    if any(enclosing_kernel(scopes, leaf.dst) is not None for leaf in leaves):
+                        continue
                     loads = [self.loads_element(state, state.memlet_path(leaf), arguments) for leaf in leaves]
                     if None not in loads:
                         found.setdefault(name, []).append((state, edge))

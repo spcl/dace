@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Privatize a loop-local transient buffer by expanding it with an extra dimension.
 
 A transient array that is reused as a scratch buffer inside a loop -- fully (re)written
@@ -35,7 +36,7 @@ from typing import Any
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.state import LoopRegion, SDFGState, is_written
+from dace.sdfg.state import LoopRegion, SDFGState, is_read, is_written
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
@@ -436,7 +437,7 @@ class BufferExpansion(ppl.Pass):
                 if has_wcr_write(state, node):
                     return False  # reduction edge -> genuine accumulation, not a scratch buffer
                 saw_write = saw_write or bool(accesses.writes(state, node))
-                saw_read = saw_read or state.out_degree(node) > 0
+                saw_read = saw_read or is_read(state, node)
         if not (saw_read and saw_write):
             return False  # a reused buffer is both written and read inside the loop
         return not MustDefinition(accesses, index, shapes).exposed(loop)

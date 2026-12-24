@@ -32,6 +32,7 @@ from dace.sdfg.state import (
     SDFGState,
     SymbolResolver,
     block_writes,
+    is_written,
 )
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.subsets import Range, Subset, as_range
@@ -120,8 +121,6 @@ WHILE_LOOP = (
 SEQUENTIAL_PINNED = (
     LoopClass.SEQUENTIAL.prefix + Reason.PINNED.value + "{who}; the dependence test finds its iterations independent"
 )
-#: The ``pinned_by`` of a loop pinned by the input SDFG's author, when the pin names no more of its reason.
-PINNED_BY_USER = "the user's schedule (the input SDFG sets pinned_by on it)"
 
 #: The untiled skew: a sequential diagonal over a parallel front; ``alt`` names the other correct shape. ``{skew}`` is
 #: :func:`skew_label` on the diagonal and :func:`front_label` on the front, both in the loops' own names: the skew
@@ -180,11 +179,7 @@ def refusal_reason(loop: LoopRegion, session: ProbeSession | None = None) -> Loo
     # A short loop is analyzed too (``LoopLift`` keeps no small loop sequential): its trip count decides whether to
     # fork, never its class.
     probe = LoopLift()
-    try:
-        applicable = loop_parallelizes(loop, probe, session=session, ignore_pin=True)
-    except Exception as error:  # pylint: disable=broad-exception-caught
-        # A comment must not be able to fail the compilation that asked for it.
-        return f"{NEVER_EXAMINED}: the dependence test failed ({type(error).__name__}), a compiler bug to report"
+    applicable = loop_parallelizes(loop, probe, session=session, ignore_pin=True)
     if applicable:
         return None
     if probe.last_refusal is None:
@@ -950,9 +945,9 @@ def declared_conditions(loop: LoopRegion, traps: list[tuple[str, set[str]]]) -> 
     return tuple(declared)
 
 
-def witnessed_carrying_access(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = None) -> str | None:
+def witnessed_carrying_access(loop: LoopRegion) -> str | None:
     """``RAW on A[k, j] (witness: N=3, k=0 and k=1)`` when the solver finds two iterations of ``loop`` that touch one element of an argument array, choosing values for array sizes only; a parameter the caller fixes may appear when the conflict holds for every in-bounds value of it, and so may an array the program fills before the loop, when it holds for every content its range allows."""
-    return witness_search(loop, traps).label
+    return witness_search(loop).label
 
 
 def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = None) -> Search:
@@ -1115,7 +1110,7 @@ def input_guard(loop: LoopRegion, guard: smt_dependence.Guard | None) -> smt_dep
         for block in loop.all_control_flow_blocks()
         if isinstance(block, SDFGState)
         for node in block.data_nodes()
-        if block.in_degree(node) > 0
+        if is_written(block, node)
     }
     for name in guard_arrays(guard):
         desc = loop.sdfg.arrays.get(name)
@@ -1149,7 +1144,7 @@ def unseen_writes(region: ControlFlowRegion) -> set[str]:
                 for s in block.all_control_flow_blocks(recursive=True)
                 if isinstance(s, SDFGState)
                 for n in s.data_nodes()
-                if s.in_degree(n) > 0
+                if is_written(s, n)
             }
         if not isinstance(block, SDFGState):
             continue
@@ -1475,11 +1470,7 @@ def carriers(loop: LoopRegion) -> dict[str, str | None]:
         inside = [block] if isinstance(block, SDFGState) else list(block.all_control_flow_blocks())
         for state in (b for b in inside if isinstance(b, SDFGState)):
             first = {n.data for n in state.data_nodes()} - seen
-            exposed.update(
-                n.data
-                for n in state.data_nodes()
-                if n.data in first and state.in_degree(n) == 0 and state.out_degree(n) > 0
-            )
+            exposed.update(name for name in sorted(loop_analysis.upward_exposed_reads(state)) if name in first)
             seen |= first
             for node in state.data_nodes():
                 for edge in state.in_edges(node):

@@ -93,7 +93,7 @@ def tail_units():
 
 def ingested(program) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=False)
-    for stage, unit in ingest("cpu"):
+    for stage, unit in ingest():
         if not isinstance(unit, TAIL_UNITS):
             unit.apply_pass(sdfg, {})
     for unit in tail_units():

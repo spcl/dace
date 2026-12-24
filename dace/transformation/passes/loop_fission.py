@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loop fission (distribution): the LoopRegion equivalent of MapFission.
 
 Splits a ``LoopRegion`` whose body is a single ``SDFGState`` into one loop
@@ -19,69 +20,45 @@ from dace.graphlib import UnionFind
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, is_written
-from dace.symbolic import as_expr
+from dace.sdfg.state import (
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SDFGState,
+    is_read,
+    is_written,
+)
+from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.helpers import names_in
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.analysis.analysis import names_read_by_text
 
 
-def per_iter_axes(subset, loop_var: str | None, extra_index=None) -> frozenset[int]:
-    """The axes ``subset`` indexes at exactly ``loop_var``, empty unless it is :func:`_is_per_iter_subset`.
+def per_iter_axes(subset, loop_var: str | None) -> frozenset[int]:
+    """The axes ``subset`` indexes at exactly ``loop_var``, empty unless every dimension of it is one point,
+    ``loop_var`` itself or loop-invariant. A subset that never names ``loop_var`` is one slot for the whole loop, not
+    a per-iteration one: fissioned, a consumer would see only its last write (TSVC s257).
 
     Two per-iteration accesses meet in one iteration only when they share such an axis: ``A[i, j]`` and ``A[j, i]`` are
     both per-iteration, yet ``A[j, i]`` reads what later iterations of the first one write.
     """
     if loop_var is None or subset is None:
         return frozenset()
-    try:
-        loop_sym = symbolic.pystr_to_symbolic(loop_var)
-    except Exception:
-        return frozenset()
+    loop_sym = symbolic.pystr_to_symbolic(loop_var)
     axes: list[int] = []
-    extra = [] if extra_index is None else [(extra_index, extra_index, 1)]
-    for axis, (rb, re_, _) in enumerate([*subset.ndrange(), *extra]):
+    for axis, (rb, re_, _) in enumerate(subset.ndrange()):
         if rb != re_:
             return frozenset()
-        try:
-            expr = symbolic.pystr_to_symbolic(str(rb))
-        except Exception:
-            return frozenset()
+        expr = symbolic.pystr_to_symbolic(str(as_basic(rb)))
         if loop_sym in expr.free_symbols:
             offset = symbolic.simplify(as_expr(expr) - as_expr(loop_sym))
             if not (isinstance(offset, sympy.Basic) and offset.is_number and offset == 0):
                 return frozenset()
             axes.append(axis)
     return frozenset(axes)
-
-
-def _is_per_iter_subset(subset, loop_var: str | None, extra_index=None) -> bool:
-    """``True`` iff every dimension of ``subset`` is a single-point access at
-    the loop variable with offset zero (or loop-invariant).
-
-    ``extra_index`` is one more single-point dimension the access is judged with: the slot index a buffer
-    expansion would add (:func:`~dace.transformation.passes.buffer_expansion.iteration_private_buffers`).
-
-    A ``write-then-read`` chain through a non-transient AccessNode that obeys
-    this is *per-iteration* -- the produced and consumed values coincide on
-    the same loop index. Sequential loop fission preserves the value because
-    the producer loop finishes (every ``a[i]`` updated) before the consumer
-    loop starts (each ``a[i]`` read sees the just-updated value, exactly as
-    in the original interleaved order).
-
-    Cross-iteration subsets like ``a[i - 1]`` break this property and force
-    the producer / consumer to stay in the same fission group.
-    """
-    # A subset that NEVER references the loop variable is a constant slot in
-    # this loop's scope (e.g. ``a[i]`` inside an inner ``for j``). Constant
-    # slots are NOT per-iteration: a write-then-read in the body forms an
-    # intra-iteration dependence (stmt2 reads the value stmt1 wrote in the
-    # SAME iteration), and fissioning the loop would let the consumer see
-    # only the final write instead of the per-iter intermediates. TSVC s257
-    # ``a[i] = aa[j,i] - a[i-1]; aa[j,i] = a[i] + bb[j,i]`` inside the
-    # inner ``j`` loop is the canonical regression.
-    return bool(per_iter_axes(subset, loop_var, extra_index))
 
 
 def _subsets_at_node(node: nodes.AccessNode, state: SDFGState):
@@ -131,18 +108,11 @@ def _accesses_interfere_across_iterations(loop: LoopRegion, subset_a, subset_b, 
     start, end, step = _loop_bounds(loop) if bounds is None else bounds
     if start is None or end is None or step is None:
         return True
-    try:
-        # No ``str()`` round trip -- printing loses the typed-symbol metadata, and
-        # ``pystr_to_symbolic`` passes an existing expression straight through.
-        box_a = [(symbolic.pystr_to_symbolic(rb), symbolic.pystr_to_symbolic(re_)) for rb, re_, _ in nd_a]
-        box_b = [(symbolic.pystr_to_symbolic(rb), symbolic.pystr_to_symbolic(re_)) for rb, re_, _ in nd_b]
-    except Exception:
-        return True
-    try:
-        with canon_stats.timed("z3", loop):
-            disjoint = smt_dependence.prove_disjoint_access_boxes(box_a, box_b, loop.loop_variable, start, end, step)
-    except Exception:
-        return True
+    # No ``str()`` round trip: printing loses the typed-symbol metadata
+    box_a = [(as_basic(rb), as_basic(re_)) for rb, re_, _ in nd_a]
+    box_b = [(as_basic(rb), as_basic(re_)) for rb, re_, _ in nd_b]
+    with canon_stats.timed("z3", loop):
+        disjoint = smt_dependence.prove_disjoint_access_boxes(box_a, box_b, loop.loop_variable, start, end, step)
     return disjoint is not True
 
 
@@ -222,7 +192,7 @@ def _per_iter_bridges(state: SDFGState, loop_var: str | None, sdfg: SDFG) -> lis
         if not _container_per_iter_only(state, data, loop_var):
             continue
         for n in state.nodes():
-            if isinstance(n, nodes.AccessNode) and n.data == data and state.in_degree(n) > 0:
+            if isinstance(n, nodes.AccessNode) and n.data == data and is_written(state, n):
                 bridges.extend(state.out_edges(n))
     return bridges
 
@@ -234,7 +204,7 @@ def _has_self_path(state: SDFGState, data: str, severed: frozenset = frozenset()
     scalar accumulator update. ``severed`` edges are left out.
     """
     starts = [n for n in state.nodes() if isinstance(n, nodes.AccessNode) and n.data == data]
-    if len(starts) < 2 and not any(state.out_degree(n) > 0 and state.in_degree(n) > 0 for n in starts):
+    if len(starts) < 2 and not any(is_read(state, n) and is_written(state, n) for n in starts):
         return False
     for start in starts:
         seen = OrderedSet()
@@ -259,7 +229,7 @@ def _is_accumulator_group(
     because they have no self-path.
     """
     data_nodes = [n for n in group if isinstance(n, nodes.AccessNode)]
-    written_data = {n.data for n in data_nodes if state.in_degree(n) > 0}
+    written_data = {n.data for n in data_nodes if is_written(state, n)}
     for data in written_data:
         desc = sdfg.arrays.get(data)
         if desc is None or desc.transient is False:
@@ -271,7 +241,7 @@ def _is_accumulator_group(
 
 def _written_data(groups: list[list[nodes.Node]], state: SDFGState) -> set[str]:
     """Containers written by AccessNodes in ``groups``."""
-    return {n.data for g in groups for n in g if isinstance(n, nodes.AccessNode) and state.in_degree(n) > 0}
+    return {n.data for g in groups for n in g if isinstance(n, nodes.AccessNode) and is_written(state, n)}
 
 
 def _consumed_by_sibling_loop(state: SDFGState, data: set[str]) -> bool:
@@ -510,11 +480,7 @@ def has_stateful_assignment(loop: LoopRegion) -> bool:
     """Whether a body edge assigns a symbol from itself (``k := k + 1``): every clone would repeat the increment."""
     for e in loop.edges():
         for lhs, rhs in (e.data.assignments or {}).items():
-            try:
-                rhs_free = {str(s) for s in symbolic.pystr_to_symbolic(rhs).free_symbols}
-            except Exception:
-                rhs_free = {lhs}  # conservative: assume self-reference on parse failure
-            if lhs in rhs_free:
+            if lhs in names_in(rhs):
                 return True
     return False
 
@@ -550,7 +516,7 @@ def conditional_groups(loop: LoopRegion) -> list[list[OrderedSet[int]]] | None:
         index = {n: i for i, n in enumerate(state.nodes())}
         for group in independent_groups(state, loop, loop.sdfg, sibling_check=False):
             data = [n for n in group if isinstance(n, nodes.AccessNode)]
-            written = {n.data for n in data if state.in_degree(n) > 0}
+            written = {n.data for n in data if is_written(state, n)}
             if not written:
                 return None
             parts.append((bi, OrderedSet(index[n] for n in group), written, {n.data for n in data}))
@@ -611,7 +577,7 @@ def block_rw(block: ControlFlowBlock) -> tuple[set[str], set[str]]:
             if isinstance(n, nodes.AccessNode):
                 if is_written(st, n):
                     writes.add(n.data)
-                if st.out_degree(n) > 0 or st.in_degree(n) == 0:
+                if is_read(st, n) or not is_written(st, n):
                     reads.add(n.data)
     return reads, writes
 

@@ -283,13 +283,10 @@ def test_stripes_beside_a_second_indexing_axis_collapse_with_it():
     np.testing.assert_allclose(out, h.sum(axis=0))
 
 
-# Reproducer: the version test counted the stripes of i alone, so S[k, i] over many k and a short i took the copies:
-# OpenMP's array reduction over the few projectors j (qe_regterg CPU zero config, 17.8 ms to 42.6 ms on GH200)
-def test_the_stripe_count_includes_the_indexing_axes_collapsed_with_the_stripes():
-    """``S[k, i] += A[k, j] * B[j, i]``: ``k`` and ``i`` index the write, ``i`` is cut into stripes collapsed with
-    ``k``. With ``K = 64`` rows and one stripe of ``I = 8``, the stripes give 16 threads work."""
+def project_rows(name: str) -> dace.SDFG:
+    """``S[k, i] += A[k, j] * B[j, i]`` over ``(k, i, j)``."""
     K, I, J = (dace.symbol(name, dace.int64, positive=True) for name in ("K", "I", "J"))
-    sdfg = dace.SDFG("cpu_reduction_axes_rows_and_stripes")
+    sdfg = dace.SDFG(name)
     sdfg.add_symbol(symbolic.NUM_THREADS_SYMBOL, dace.int64)
     sdfg.add_array("A", [K, J], dace.float64)
     sdfg.add_array("B", [J, I], dace.float64)
@@ -303,6 +300,15 @@ def test_the_stripe_count_includes_the_indexing_axes_collapsed_with_the_stripes(
         schedule=dtypes.ScheduleType.CPU_Multicore,
         external_edges=True,
     )
+    return sdfg
+
+
+# Reproducer: the version test counted the stripes of i alone, so S[k, i] over many k and a short i took the copies:
+# OpenMP's array reduction over the few projectors j (qe_regterg CPU zero config, 17.8 ms to 42.6 ms on GH200)
+def test_the_stripe_count_includes_the_indexing_axes_collapsed_with_the_stripes():
+    """``k`` and ``i`` index the write, ``i`` is cut into stripes collapsed with ``k``. With ``K = 64`` rows and one
+    stripe of ``I = 8``, the stripes give 16 threads work."""
+    sdfg = project_rows("cpu_reduction_axes_rows_and_stripes")
     assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
     [versioned] = [
         block
@@ -319,6 +325,102 @@ def test_the_stripe_count_includes_the_indexing_axes_collapsed_with_the_stripes(
     s = np.zeros((64, 8))
     sdfg(A=a, B=b, S=s, K=64, I=8, J=64)
     np.testing.assert_allclose(s, a @ b, rtol=1e-12)
+
+
+# Reproducer: the stripes were cut for the whole team although the rows beside them fill it (stencil_4d, 8 threads:
+# 57 ms, 26 ms in 1.1.10)
+def test_an_axis_beside_enough_rows_is_not_cut_for_the_team():
+    """``i`` of 96 columns stays whole beside ``K = 64`` rows for 8 threads, and is cut into 8 beside one row."""
+    sdfg = project_rows("cpu_reduction_axes_rows_fill_the_team")
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
+    [width] = [
+        symbolic.pystr_to_symbolic(value)
+        for nested in sdfg.all_sdfgs_recursive()
+        for edge in nested.all_interstate_edges()
+        for name, value in edge.data.assignments.items()
+        if name == "i_stripe_width"
+    ]
+    # The maps name the width and do not spell it out: the innermost bound is evaluated on every iteration
+    ranges = [str(n.map.range) for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    assert any("i_stripe_width" in r for r in ranges) and not any("int_ceil" in r for r in ranges), ranges
+    at = {symbolic.symbol("I"): 96, symbolic.symbol(symbolic.NUM_THREADS_SYMBOL): 8}
+    widths = [int(width.subs(at | {symbolic.symbol("K"): rows})) for rows in (64, 1)]
+    assert widths == [96, 12], width
+
+
+# Reproducer: only b ran inside r, so every step of k opened the rows of all neighbours for one short row of b each
+# (vector_stencil_4d, rows of 8, 1 thread: 284 ms, 54 ms in 1.1.10)
+@pytest.mark.parametrize(
+    ("read", "inside"), [("x[Max(i - r, 0), k, b]", ["r", "k", "b"]), ("x[i, k, b]", ["k", "r", "b"])]
+)
+def test_a_second_axis_runs_inside_a_sum_whose_reads_move_between_rows(read: str, inside: list[str]):
+    """``out[i, k, b] += w[r, k] * x[...]``: ``k`` joins ``b`` inside ``r`` when ``r`` picks the row, else it is shared
+    out."""
+    sdfg = dace.SDFG(f"cpu_reduction_axes_rows_{'_'.join(inside)}")
+    sdfg.add_symbol(symbolic.NUM_THREADS_SYMBOL, dace.int64)
+    rows, columns, taps = N, 3 * N, 5
+    for name in ("x", "out"):
+        sdfg.add_array(name, [rows, columns, columns], dace.float64)
+    sdfg.add_array("w", [taps, columns], dace.float64)
+    sdfg.add_state().add_mapped_tasklet(
+        "stencil",
+        {"i": f"0:{rows}", "k": f"0:{columns}", "b": f"0:{columns}", "r": f"0:{taps}"},
+        {"a": dace.Memlet("w[r, k]"), "v": dace.Memlet(read)},
+        "o = a * v",
+        {"o": dace.Memlet("out[i, k, b]", wcr="lambda p, q: p + q")},
+        schedule=dtypes.ScheduleType.CPU_Multicore,
+        external_edges=True,
+    )
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
+    walked = [
+        node.map.params
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry) and "b" in node.map.params and "tile_b" not in node.map.params
+    ]
+    assert [p for p in walked[0] if p != "i"] == [p for p in inside if p in walked[0]], walked
+    assert ("k" in walked[0]) == (inside[0] == "r"), walked
+
+    rng = np.random.default_rng(20261223)
+    x, w = rng.random((rows, columns, columns)), rng.random((taps, columns))
+    out = np.zeros((rows, columns, columns))
+    sdfg(x=x, w=w, out=out)
+    source = [np.maximum(np.arange(rows) - r, 0) if inside[0] == "r" else np.arange(rows) for r in range(taps)]
+    np.testing.assert_allclose(out, sum(w[r, :, None] * x[source[r]] for r in range(taps)), rtol=1e-12)
+
+
+# Reproducer: conv_3d summed its window in a register and opened every row of the window for each element (24 threads:
+# 184 ms, 82 ms in 1.1.10)
+@pytest.mark.parametrize(("rows", "striped"), [(3, True), (1, False)])
+def test_a_tie_goes_to_the_output_axis_only_when_the_sum_moves_between_rows(rows: int, striped: bool):
+    """``out[i, b] += w[r, s] * x[i + r, b + s]``: ``b`` and ``s`` are both contiguous. ``b`` runs innermost, in stripes,
+    when ``r`` moves the read to another row. Without ``r`` the sum over ``s`` stays in a register."""
+    sdfg = dace.SDFG(f"cpu_reduction_axes_window_{rows}")
+    sdfg.add_symbol(symbolic.NUM_THREADS_SYMBOL, dace.int64)
+    lines, columns, taps = N, 3 * N, 3
+    sdfg.add_array("x", [lines + rows - 1, columns + taps - 1], dace.float64)
+    sdfg.add_array("out", [lines, columns], dace.float64)
+    window = {"r": f"0:{rows}", "s": f"0:{taps}"} if striped else {"s": f"0:{taps}"}
+    sdfg.add_array("w", [rows, taps], dace.float64)
+    row = "r" if striped else "0"
+    sdfg.add_state().add_mapped_tasklet(
+        "window",
+        {"i": f"0:{lines}", "b": f"0:{columns}", **window},
+        {"a": dace.Memlet(f"w[{row}, s]"), "v": dace.Memlet(f"x[i + {row}, b + s]")},
+        "o = a * v",
+        {"o": dace.Memlet("out[i, b]", wcr="lambda p, q: p + q")},
+        schedule=dtypes.ScheduleType.CPU_Multicore,
+        external_edges=True,
+    )
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
+    params = [p for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) for p in n.map.params]
+    assert ("tile_b" in params) == striped, params
+
+    rng = np.random.default_rng(20261223)
+    x, w = rng.random((lines + rows - 1, columns + taps - 1)), rng.random((rows, taps))
+    out = np.zeros((lines, columns))
+    sdfg(x=x, w=w, out=out)
+    expected = sum(w[r, s] * x[r : r + lines, s : s + columns] for r in range(rows) for s in range(taps))
+    np.testing.assert_allclose(out, expected, rtol=1e-12)
 
 
 npoints, dim, nclusters, niter = (
@@ -517,6 +619,46 @@ def test_a_flattened_index_is_owned_only_when_the_strides_nest():
     assert not owned_by_iteration(dace.subsets.Range.from_string("4 * i + j"), ["i", "j"]), "extents unknown"
 
 
+def test_a_map_of_few_iterations_hands_the_team_to_the_inner_map_that_owns_the_sums():
+    """contour_integral's ``Tz[i, j] += zz[n] * Ham[n, i, j]`` over three ``n``: each thread copied the whole matrix."""
+    sdfg = dace.SDFG("cpu_reduction_axes_few_trips")
+    for symbol in ("K", "M"):
+        sdfg.add_symbol(symbol, dace.int64)
+    sdfg.add_array("ham", ["K", "M", "M"], dace.float64)
+    sdfg.add_array("weight", ["K"], dace.float64)
+    sdfg.add_array("total", ["M", "M"], dace.float64)
+    sdfg.add_scalar("factor", dace.float64, transient=True)
+    state = sdfg.add_state()
+    outer, outer_exit = state.add_map("terms", {"n": "0:K"})
+    inner, inner_exit = state.add_map("matrix", {"i": "0:M", "j": "0:M"})
+    root = state.add_tasklet("root", {"w"}, {"f"}, "f = w * w")
+    scaled = state.add_tasklet("scaled", {"f", "h"}, {"out"}, "out = f * h")
+    factor = state.add_access("factor")
+    state.add_memlet_path(state.add_read("weight"), outer, root, dst_conn="w", memlet=dace.Memlet("weight[n]"))
+    state.add_edge(root, "f", factor, None, dace.Memlet("factor[0]"))
+    state.add_memlet_path(factor, inner, scaled, dst_conn="f", memlet=dace.Memlet("factor[0]"))
+    state.add_memlet_path(state.add_read("ham"), outer, inner, scaled, dst_conn="h", memlet=dace.Memlet("ham[n, i, j]"))
+    fold = dace.Memlet("total[i, j]", wcr="lambda x, y: x + y")
+    state.add_memlet_path(scaled, inner_exit, outer_exit, state.add_write("total"), src_conn="out", memlet=fold)
+    sdfg.validate()
+
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {})
+    shared = {
+        tuple(node.map.params)
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.CPU_Multicore
+    }
+    assert ("n",) in shared, "many iterations still share out"
+    assert any("i" in params for params in shared), shared
+    privatize_cpu_scatters(sdfg)
+    rng = np.random.default_rng(20261223)
+    for terms in (1, 3, 300):
+        ham, weight, total = rng.random((terms, 20, 20)), rng.random(terms), rng.random((20, 20))
+        expected = total + np.einsum("n,nij->ij", weight**2, ham)
+        sdfg(ham=ham, weight=weight, total=total, K=terms, M=20)
+        np.testing.assert_allclose(total, expected, rtol=1e-12)
+
+
 def test_a_tiled_bound_owns_its_element_by_its_exact_form():
     """CloudSC's finalization: a memlet bound that carries an overapproximation is a ``SymExpr``, which has no
     ``free_symbols``."""
@@ -539,7 +681,11 @@ if __name__ == "__main__":
     test_only_an_element_per_iteration_counts_as_owned()
     test_stripes_beside_a_second_indexing_axis_collapse_with_it()
     test_the_stripe_count_includes_the_indexing_axes_collapsed_with_the_stripes()
+    test_an_axis_beside_enough_rows_is_not_cut_for_the_team()
+    test_a_second_axis_runs_inside_a_sum_whose_reads_move_between_rows("x[Max(i - r, 0), k, b]", ["r", "k", "b"])
+    test_a_second_axis_runs_inside_a_sum_whose_reads_move_between_rows("x[i, k, b]", ["k", "r", "b"])
     for contiguous_axis in ("l", "k"):
         test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic(contiguous_axis)
     test_a_flattened_index_is_owned_only_when_the_strides_nest()
+    test_a_map_of_few_iterations_hands_the_team_to_the_inner_map_that_owns_the_sums()
     test_a_tiled_bound_owns_its_element_by_its_exact_form()

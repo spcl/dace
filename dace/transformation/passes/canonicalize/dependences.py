@@ -30,6 +30,7 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
 )
+from dace.symbolic import as_basic
 from dace.transformation.interstate.loop_to_map import smt_proves_disjoint_boxes
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.buffer_expansion import iteration_private_buffers
@@ -74,8 +75,8 @@ def empty_range() -> subsets.Range:
 
 @functools.lru_cache(maxsize=8192, typed=True)
 def parsed_bound(bound: object) -> sp.Basic:
-    """Bound re-parsed through DaCe parser for consistent division."""
-    return symbolic.pystr_to_symbolic(str(bound))
+    """Bound re-parsed through DaCe parser for consistent division, an approximated one by its exact form."""
+    return symbolic.pystr_to_symbolic(str(as_basic(bound)))
 
 
 def bound_names(expr: sp.Basic) -> set[str]:
@@ -444,11 +445,8 @@ def subsets_may_overlap(
         return True
     for (wrb, wre, _), (rrb, rre, _) in zip(write_dims, read_dims):
         if wrb == wre and rrb == rre:
-            try:
-                first = parsed_bound(wrb)
-                second = parsed_bound(rrb)
-            except Exception:
-                return True
+            first = parsed_bound(wrb)
+            second = parsed_bound(rrb)
             if indices_disjoint(first, second, axis_names, params):
                 return False
     points = all(wrb == wre and rrb == rre for (wrb, wre, _), (rrb, rre, _) in zip(write_dims, read_dims))
@@ -458,11 +456,8 @@ def subsets_may_overlap(
         return True
     if smt is not None:
         start, end, step, varying, itersym = smt
-        try:
-            if smt_proves_disjoint_boxes(write_sub, read_sub, itersym, start, end, step, varying):
-                return False
-        except Exception:
-            pass
+        if smt_proves_disjoint_boxes(write_sub, read_sub, itersym, start, end, step, varying):
+            return False
     return True
 
 
@@ -495,11 +490,8 @@ def pair_aliases(
     for (wrb, wre, _), (rrb, rre, _) in zip(write_sub.ndrange(), read_sub.ndrange()):
         if wrb != wre or rrb != rre:
             continue
-        try:
-            write_expr = parsed_bound(wrb)
-            read_expr = parsed_bound(rrb)
-        except Exception:
-            return None
+        write_expr = parsed_bound(wrb)
+        read_expr = parsed_bound(rrb)
         write_side = [name for name in bound_names(write_expr) if name in write_names]
         read_side = [name for name in bound_names(read_expr) if name in read_names]
         if not write_side and not read_side:
@@ -530,20 +522,6 @@ def pair_distance(
     params: set[str],
 ) -> tuple[sp.Basic, ...] | None:
     """Iteration distance per axis, or None when unknowable; anti reported negated by caller."""
-    try:
-        return pair_distance_inner(write_sub, read_sub, axes, aliases, params)
-    except Exception:
-        return None
-
-
-def pair_distance_inner(
-    write_sub: subsets.Range,
-    read_sub: subsets.Range,
-    axes: tuple[str, ...],
-    aliases: dict[str, str] | None,
-    params: set[str],
-) -> tuple[sp.Basic, ...] | None:
-    """Body of pair_distance, raising when unknowable."""
     write_dims = list(write_sub.ndrange())
     read_dims = list(read_sub.ndrange())
     if len(write_dims) != len(read_dims) or not write_dims:
@@ -756,9 +734,22 @@ def statement_dependences(
             frozenset(write_params | read_params | (bound & used)),
         )
 
+    readers: dict[str, list[int]] = {}
+    writers: dict[str, list[int]] = {}
+    for users, accesses_of in ((readers, reads_of), (writers, writes_of)):
+        for index, accesses in enumerate(accesses_of):
+            for name in accesses:
+                users.setdefault(name, []).append(index)
+
     found: list[Dependence] = []
     for src in range(len(statements)):
-        for dst in range(src, len(statements)):
+        # Only a statement that shares a container with ``src``, written by one of the two, can depend on it
+        related = {src}
+        for name in writes_of[src]:
+            related.update(readers.get(name, ()), writers[name])
+        for name in reads_of[src]:
+            related.update(writers.get(name, ()))
+        for dst in sorted(index for index in related if index >= src):
             if src == dst:
                 for name in sorted(set(reads_of[src]) & set(writes_of[src])):
                     distances = [
@@ -915,7 +906,6 @@ def output_merged_components(
     deps: list[Dependence],
     buffers: list[str],
     axes: tuple[str, ...],
-    params_of: list[set[str]],
     bound: set[str],
     smt: tuple[object, object, object, set[str], str] | None,
 ) -> list[list[int]]:
@@ -975,7 +965,7 @@ def expansion_groups(
     axes = (loop.loop_variable,)
     params_of, bound, smt = setup
     simulated_deps = statement_dependences(simulated, axes, params_of, bound, smt)
-    groups = output_merged_components(simulated, simulated_deps, buffers, axes, params_of, bound, smt)
+    groups = output_merged_components(simulated, simulated_deps, buffers, axes, bound, smt)
     if len(groups) < 2:
         return None
     if not any(

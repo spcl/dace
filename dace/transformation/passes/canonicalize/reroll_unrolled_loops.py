@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Re-roll a manually-unrolled lane chain back into a step-``g`` loop."""
 
+import ast
 import copy
 import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+import sympy
 from ordered_set import OrderedSet
 
 import dace
@@ -16,12 +18,13 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes, propagation, tasklet_utils
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import LoopRegion, SDFGState, is_written
+from dace.sdfg.state import LoopRegion, SDFGState, is_read, is_written
 from dace.sdfg.utils import value_edges
 from dace.subsets import Subset
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.state_fusion import StateFusion
+from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.guarded_fusion import ValueIds, value_keys
 from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_iterator
@@ -145,22 +148,16 @@ def unrolled_step(loop: LoopRegion) -> tuple[int | None, IteratorScaling | None]
 
 def _const_int(value: symbolic.SymbolicType | int) -> int | None:
     """Return ``value`` as a Python ``int`` if it is a constant integer, else ``None``."""
-    try:
-        sym = symbolic.pystr_to_symbolic(value) if isinstance(value, str) else symbolic.pystr_to_symbolic(str(value))
-        if sym.is_Integer:
-            return int(as_expr(sym))
-    except Exception:
-        return None
+    sym = symbolic.pystr_to_symbolic(value) if isinstance(value, str) else symbolic.pystr_to_symbolic(str(value))
+    if sym.is_Integer:
+        return int(as_expr(sym))
     return None
 
 
 def _offset_of_index(index_expr: str, loop_var: str) -> int | None:
     """Constant offset ``k`` of an index expression ``loop_var + k``."""
-    try:
-        expr = symbolic.pystr_to_symbolic(index_expr)
-    except Exception:
-        return None
-    if loop_var not in (str(s) for s in expr.free_symbols):
+    expr = parse_or_none.parse_or_none(index_expr)
+    if not isinstance(expr, sympy.Expr) or loop_var not in (str(s) for s in expr.free_symbols):
         return None
     return _const_int(as_expr(expr) - as_expr(symbolic.pystr_to_symbolic(loop_var)))
 
@@ -175,13 +172,12 @@ def _index_offset(subset: Subset, loop_var: str) -> int | None:
     return _offset_of_index(str(rb), loop_var)
 
 
-def _assignment_offset(rhs: str, loop_var: str) -> int | None:
+def assignment_offset(rhs: str, loop_var: str) -> int | None:
     """Offset ``k`` of an interstate-assignment RHS ``loop_var + k`` or ``arr[loop_var + k]``."""
-    rhs = rhs.strip()
-    index_expr = rhs
-    if "[" in rhs and rhs.endswith("]"):
-        index_expr = rhs[rhs.rindex("[") + 1 : -1]
-    return _offset_of_index(index_expr, loop_var)
+    value = ast.parse(rhs.strip(), mode="eval").body
+    if isinstance(value, ast.Subscript):
+        value = value.slice
+    return None if isinstance(value, ast.Tuple) else _offset_of_index(ast.unparse(value), loop_var)
 
 
 def lane_signature(
@@ -379,7 +375,7 @@ class RerollUnrolledLoops(ppl.Pass):
             for sym, rhs in edge.data.assignments.items():
                 if not word.search(str(rhs)):
                     continue
-                off = _assignment_offset(str(rhs), loop_var)
+                off = assignment_offset(str(rhs), loop_var)
                 if off is None:
                     return None
                 sym_offset[sym] = off
@@ -421,11 +417,8 @@ class RerollUnrolledLoops(ppl.Pass):
             lhs, rhs = code.split("=", 1)
             if lhs.strip() != "__out":
                 return False
-            try:
-                expr = symbolic.pystr_to_symbolic(rhs.strip())
-            except Exception:
-                return False
-            return {str(s) for s in expr.free_symbols} == {"__inp"}
+            expr = parse_or_none.parse_or_none(rhs.strip())
+            return expr is not None and {str(s) for s in expr.free_symbols} == {"__inp"}
         return False
 
     def _carried_accumulator_op(self, state: SDFGState, acc: str) -> str | None:
@@ -463,7 +456,7 @@ class RerollUnrolledLoops(ppl.Pass):
             if st in body:
                 continue
             for n in st.nodes():
-                if not (isinstance(n, nodes.AccessNode) and n.data in accs and st.out_degree(n) > 0):
+                if not (isinstance(n, nodes.AccessNode) and n.data in accs and is_read(st, n)):
                     continue
                 # An unroll REMAINDER loop accumulating into the same lane with the same op does
                 # not consume the folded value, it contributes one more term to it.
@@ -783,13 +776,13 @@ class RerollUnrolledLoops(ppl.Pass):
             for e in st.edges():
                 if e.data is None or e.data.is_empty():
                     continue
-                is_read, stores = e.src in cut[si], e.dst in cut[si]
-                if is_read and stores:
+                loads, stores = e.src in cut[si], e.dst in cut[si]
+                if loads and stores:
                     return None
-                if not is_read and not stores:
+                if not loads and not stores:
                     continue
-                inner = e.dst if is_read else e.src
-                bounds[owner[(si, st.node_id(inner))]].append((si, e, e.src if is_read else e.dst, is_read))
+                inner = e.dst if loads else e.src
+                bounds[owner[(si, st.node_id(inner))]].append((si, e, e.src if loads else e.dst, loads))
         return bounds
 
     def chain_lanes(
@@ -801,13 +794,13 @@ class RerollUnrolledLoops(ppl.Pass):
         order: dict[int, tuple[int, int]] = {}
         for ci, boundary in enumerate(bounds):
             offsets = []
-            for si, e, node, is_read in boundary:
+            for si, e, node, loads in boundary:
                 off, ok = self._edge_offset(self._cut_side_subset(e, node), loop_var, {})
                 # A loop-invariant READ (a scalar coefficient) is shared by every lane and stays
-                if not ok or (off is None and not is_read):
+                if not ok or (off is None and not loads):
                     return None
-                offsets.append((is_read, off, si, e))
-            stored_at = OrderedSet(off for is_read, off, unused_si, unused_edge in offsets if not is_read)
+                offsets.append((loads, off, si, e))
+            stored_at = OrderedSet(off for loads, off, unused_si, unused_edge in offsets if not loads)
             if len(stored_at) != 1:
                 return None
             d = next(iter(stored_at))
@@ -815,7 +808,7 @@ class RerollUnrolledLoops(ppl.Pass):
                 return None
             lanes[d] = ci
             order[d] = min(
-                (si, topo[si][states[si].node_id(e.dst)]) for is_read, unused_off, si, e in offsets if not is_read
+                (si, topo[si][states[si].node_id(e.dst)]) for loads, unused_off, si, e in offsets if not loads
             )
         return lanes, order
 

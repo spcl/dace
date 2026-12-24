@@ -9,7 +9,7 @@ import enum
 import functools
 from collections.abc import Callable, Iterable
 from collections.abc import Set as AbstractSet
-from typing import Generic, NamedTuple, TypeVar, cast
+from typing import NamedTuple, cast
 
 import sympy
 from ordered_set import OrderedSet
@@ -538,26 +538,147 @@ class Facts:
         return assumed
 
 
-Result = TypeVar("Result")
+@functools.lru_cache(maxsize=1 << 14, typed=True)
+def expression_shape(expr: sympy.Basic) -> tuple[tuple[object, ...], tuple[sympy.Symbol, ...]] | None:
+    """``expr`` in preorder without the names of its symbols, and those symbols in that order. None when a symbol is
+    not known by its name (a ``Dummy``, an undefined value)."""
+    tokens: list[object] = []
+    symbols: list[sympy.Symbol] = []
+    pending: list[object] = [expr]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, sympy.Symbol):
+            if type(node) not in (sympy.Symbol, symbolic.symbol):
+                return None
+            symbols.append(node)
+            tokens.append((type(node), frozenset(node.assumptions0.items())))
+        elif isinstance(node, sympy.Basic) and node.args:
+            tokens.append((node.func, len(node.args)))
+            pending.extend(reversed(node.args))
+        else:
+            tokens.append((type(node), node))
+    return tuple(tokens), tuple(symbols)
 
 
-class cached_proof(Generic[Result]):
-    """``lru_cache`` for ``function(expr, facts)`` that keeps what the proofs assumed with the result, and records it
-    into ``facts.assumed`` on every call, a cache hit included."""
+@functools.lru_cache(maxsize=1 << 14)
+def generator_order(names: tuple[str, ...]) -> tuple[int, ...]:
+    """The places in ``names`` in the order SymPy gives the generators of a polynomial over them (``i`` before ``N``):
+    the form ``sympy.simplify`` picks follows it."""
+    if len(names) < 2:
+        return tuple(range(len(names)))
+    generators = sympy.Poly(sympy.Add(*map(sympy.Symbol, names))).gens
+    return tuple(names.index(str(generator)) for generator in generators)
 
-    def __init__(self, function: Callable[[sympy.Expr, Facts], Result]) -> None:
+
+class Question:
+    """A question to the prover: an expression, or None for the solution of the relations alone, under facts. Questions
+    that differ only in the names of their symbols are equal (the bounds of two loops of one range), so a cache keyed
+    by them answers all by the first one asked. The prover reads of a name its place in the order of the names, whether
+    it is a renamed outer symbol (its ``:``) and, in ``sympy.simplify``, its place among generators; the key has
+    all three."""
+
+    __slots__ = ("expr", "facts", "names", "symbols", "key")
+
+    expr: sympy.Expr | None
+    facts: Facts
+    names: tuple[str, ...]
+    symbols: dict[str, sympy.Symbol]
+    key: tuple[object, ...]
+
+    def __init__(self, expr: sympy.Expr | None, facts: Facts) -> None:
+        self.expr, self.facts = expr, facts
+        self.names, self.symbols = (), {}
+        self.key = (type(expr), expr, facts)
+        asked = [] if expr is None else [sympy.sympify(expr)]
+        sides = [sympy.sympify(side) for relation in facts.relations for side in (relation.lhs, relation.rhs)]
+        shapes = [expression_shape(side) for side in (*asked, *sides)]
+        if None in shapes:
+            return
+        occurring = [symbol for shape in shapes if shape is not None for symbol in shape[1]]
+        self.names = tuple(sorted({symbol.name for symbol in occurring}))
+        # Those of ``expr`` first: an answer is written in them
+        for symbol in occurring:
+            self.symbols.setdefault(symbol.name, symbol)
+        places = {name: place for place, name in enumerate(self.names)}
+        self.key = (
+            type(expr),
+            tuple(shape[0] for shape in shapes if shape is not None),
+            tuple(places[symbol.name] for symbol in occurring),
+            tuple(":" in name for name in self.names),
+            () if expr is None else generator_order(self.names),
+            tuple(relation.kind for relation in facts.relations),
+            *(
+                frozenset(places.get(name, name) for name in names)
+                for names in (facts.integers, facts.small, facts.parameters)
+            ),
+            facts.assumed is not None,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Question) and self.key == other.key
+
+    def __hash__(self) -> int:
+        return hash(self.key)
+
+    def restated(self, answer: sympy.Expr, asker: "Question") -> sympy.Expr:
+        """``answer``, given to ``asker``, an equal question, in the names of this one."""
+        named = dict(zip(asker.names, self.names))
+        return answer.xreplace(
+            {
+                free: self.renamed(free, named[free.name])
+                for free in answer.free_symbols
+                if type(free) in (sympy.Symbol, symbolic.symbol) and free.name in named
+            }
+        )
+
+    def renamed(self, free: sympy.Symbol, name: str) -> sympy.Symbol:
+        """``free`` as ``name``: the symbol this question has of that name, if it is one of the same kind."""
+        own = self.symbols[name]
+        found = symbolic.symbol(name) if type(free) is symbolic.symbol else sympy.Symbol(name, **free.assumptions0)
+        return own if type(own) is type(found) and own == found else found
+
+
+class cached_proof:
+    """``lru_cache`` for ``function(expr, facts)``, an expression, that keeps what the proofs assumed with the result, and
+    records it into ``facts.assumed`` on every call, a cache hit included. A question that differs from an answered one
+    in the names of its symbols only (:class:`Question`) takes that answer."""
+
+    def __init__(self, function: Callable[[sympy.Expr, Facts], sympy.Expr]) -> None:
         functools.update_wrapper(self, function)
 
-        @functools.lru_cache(maxsize=2048, typed=True)
-        def cached(expr: sympy.Expr, facts: Facts) -> tuple[Result, tuple[Relation, ...]]:
+        def prove_now(expr: sympy.Expr, facts: Facts) -> tuple[sympy.Expr, tuple[Relation, ...]]:
             assumed: OrderedSet[Relation] | None = None if facts.assumed is None else OrderedSet()
             return function(expr, facts.recording(assumed)), tuple(assumed or ())
 
+        @functools.lru_cache(maxsize=2048)
+        def proved(question: Question) -> tuple[Question, sympy.Expr, tuple[Relation, ...]]:
+            return question, *prove_now(question.expr, question.facts)
+
+        @functools.lru_cache(maxsize=2048, typed=True)
+        def cached(expr: sympy.Expr, facts: Facts) -> tuple[sympy.Expr, tuple[Relation, ...]]:
+            question = Question(expr, facts)
+            asker, result, assumed = proved(question)
+            if asker.names == question.names:
+                return result, assumed
+            restated = question.restated(result, asker)
+            before, after = expression_shape(result), expression_shape(restated)
+            # An unevaluated answer (a ``Max`` left as built) may evaluate when it is rebuilt
+            if before is None or after is None or before[0] != after[0]:
+                return prove_now(expr, facts)
+            return restated, tuple(
+                Relation(kind, *(question.restated(sympy.sympify(side), asker) for side in sides))
+                for kind, *sides in assumed
+            )
+
+        def cache_clear() -> None:
+            cached.cache_clear()
+            proved.cache_clear()
+
         self.cached = cached
         self.cache_info = cached.cache_info
-        self.cache_clear = cached.cache_clear
+        self.cache_clear = cache_clear
 
-    def __call__(self, expr: sympy.Expr, facts: Facts) -> Result:
+    def __call__(self, expr: sympy.Expr, facts: Facts) -> sympy.Expr:
         # Only the relations connected to the symbols of ``expr`` decide it, so facts that differ elsewhere (the
         # iterators of other loops) share the cached result
         names = {str(free) for free in sympy.sympify(expr).free_symbols}
@@ -664,14 +785,34 @@ def consistent(relations: tuple[Relation, ...], integers: frozenset[str]) -> boo
     return True
 
 
-@functools.lru_cache(maxsize=1 << 14)
-def solve(
-    relations: tuple[Relation, ...], integers: frozenset[str]
-) -> tuple[
+Solution = tuple[
     dict[sympy.Symbol, sympy.Expr], dict[sympy.Dummy, sympy.Expr], tuple[sympy.Expr, ...], tuple[sympy.Expr, ...]
-]:
+]
+
+
+@functools.lru_cache(maxsize=1 << 14)
+def solve(relations: tuple[Relation, ...], integers: frozenset[str]) -> Solution:
     """What ``Facts`` solves its relations into, shared by equal facts and never modified: the substitution, slacks and
-    residuals ``eliminate`` gives, and the ``!=`` facts reduced through the substitution."""
+    residuals ``eliminate`` gives, and the ``!=`` facts reduced through the substitution. Relations that differ from
+    solved ones in the names of their symbols only (:class:`Question`) take their solution."""
+    facts = Facts((), integers, check=False)
+    facts.relations = relations  # In the order given, which decides what is solved for what
+    question = Question(None, facts)
+    asker, solution = solve_question(question)
+    if asker.names == question.names:
+        return solution
+    substitution, slacks, residuals, nonzero = solution
+    return (
+        {question.restated(target, asker): question.restated(value, asker) for target, value in substitution.items()},
+        {slack: question.restated(value, asker) for slack, value in slacks.items()},
+        tuple(question.restated(residual, asker) for residual in residuals),
+        tuple(question.restated(difference, asker) for difference in nonzero),
+    )
+
+
+@functools.lru_cache(maxsize=1 << 14)
+def solve_question(question: Question) -> tuple[Question, Solution]:
+    relations, integers = question.facts.relations, question.facts.integers
     substitution, slacks, residuals = eliminate(relations, integers)
     nonzero = tuple(
         reduced(relation, integers, substitution) for relation in relations if relation.kind is RelationKind.NE
@@ -680,7 +821,7 @@ def solve(
         raise InconsistentPremisesError(
             "relations", [f"{lhs} != {rhs}" for kind, lhs, rhs in relations if kind is RelationKind.NE]
         )
-    return substitution, slacks, residuals, nonzero
+    return question, (substitution, slacks, residuals, nonzero)
 
 
 def eliminate(

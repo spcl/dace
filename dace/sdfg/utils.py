@@ -4,6 +4,7 @@
 
 import collections
 import copy
+import functools
 import re
 import time
 import warnings
@@ -48,19 +49,21 @@ from dace.sdfg.state import (
 
 class UsedNamesAndConnectors:
     """Membership view over the names ``sdfg`` uses and every code-node connector of its own states: validation
-    rejects a data descriptor, constant or symbol named like a connector. Nested SDFGs have their own namespaces."""
-
-    __slots__ = ("sdfg", "connectors")
+    rejects a data descriptor, constant or symbol named like a connector. Nested SDFGs have their own namespaces.
+    The connectors are collected when the first name is looked up and must not change after that."""
 
     def __init__(self, sdfg: SDFG) -> None:
         self.sdfg = sdfg
-        self.connectors = OrderedSet(
+
+    @functools.cached_property
+    def connectors(self) -> set[str]:
+        return {
             conn
-            for state in sdfg.states()
+            for state in self.sdfg.states()
             for node in state.nodes()
             if isinstance(node, nd.CodeNode)
             for conn in (*node.in_connectors, *node.out_connectors)
-        )
+        }
 
     def __contains__(self, name: str) -> bool:
         return name in self.connectors or self.sdfg.is_name_used(name)

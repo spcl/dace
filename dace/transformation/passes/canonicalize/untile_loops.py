@@ -143,10 +143,7 @@ def tiles_visit_points_in_order(outer: LoopRegion, inner: LoopRegion) -> bool:
 
 def _is_constant_positive_int(expr: symbolic.SymbolicType) -> int | None:
     """If ``expr`` simplifies to a positive integer literal, return that value."""
-    try:
-        s = symbolic.simplify(expr)
-    except Exception:
-        return None
+    s = symbolic.simplify(expr)
     if not as_basic(s).is_number or not as_basic(s).is_Integer:
         return None
     v = int(as_expr(s))
@@ -154,19 +151,13 @@ def _is_constant_positive_int(expr: symbolic.SymbolicType) -> int | None:
 
 
 def _is_zero(expr: symbolic.SymbolicType) -> bool:
-    try:
-        s = symbolic.simplify(expr)
-    except Exception:
-        return False
+    s = symbolic.simplify(expr)
     return as_basic(s).is_number and s == 0
 
 
 def _tile_size(expr: symbolic.SymbolicType) -> tuple[symbolic.SymbolicType, int | None] | None:
     """Classify an outer-loop stride as a tile size: ``(K_expr, K_const)`` or ``None``."""
-    try:
-        s = symbolic.simplify(expr)
-    except Exception:
-        return None
+    s = symbolic.simplify(expr)
     if as_basic(s).is_number:
         if not as_basic(s).is_Integer:
             return None
@@ -337,13 +328,9 @@ def classify_inner_range(
 
 def diff_is_zero(a: symbolic.SymbolicType, b: symbolic.SymbolicType) -> bool:
     """``simplify(a - b) == 0`` if both sides reduce to the same value, else ``False``."""
-    try:
-        # Sides reach here from different sources
-        if isinstance(a, sympy.Basic) and isinstance(b, sympy.Basic):
-            a, b = symbolic.equalize_symbols_across(a, b)
-        diff = symbolic.simplify(a - b)
-    except Exception:
-        return False
+    # Sides reach here from different sources
+    a, b = symbolic.equalize_symbols_across(as_expr(a), as_expr(b))
+    diff = symbolic.simplify(a - b)
     if as_basic(diff).is_number:
         try:
             return int(as_expr(diff)) == 0

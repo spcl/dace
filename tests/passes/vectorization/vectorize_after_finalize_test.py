@@ -14,14 +14,15 @@ from dace.transformation.passes.vectorization.vectorize_multi_dim import (
 )
 from tests.corpus import corpus_suite
 
-#: Kernels that failed in this order, and whether they tile: huffman_decode scatters through an index of an index
+#: Kernels that failed in this order, and whether they tile: of huffman_decode, which scatters through an index of an
+#: index, only the pre-pass that finds the rows each thread writes
 KERNELS = [
     ("tsvc", "s116_d_single", True),
     ("tsvc", "s3111_d_single", True),
     ("tsvc", "vas_d_single", True),
     ("tsvc25", "vas_ssym", True),
     ("automata", "aho_corasick", True),
-    ("automata", "huffman_decode", False),
+    ("automata", "huffman_decode", True),
 ]
 
 

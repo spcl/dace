@@ -28,6 +28,9 @@ class MapUnroll(transformation.SingleStateTransformation):
         # Must be top-level map
         if graph.scope_dict()[map_entry] is not None:
             return False
+        # A thread team, whatever it iterates: each thread runs its body once
+        if map_entry.map.schedule == dtypes.ScheduleType.CPU_Persistent:
+            return False
         # Flattening a device map strands its body on the host, still touching GPU_Global memory.
         # Only permissive callers (that delete the writes afterwards) may do it.
         if not permissive and map_entry.map.schedule in dtypes.GPU_SCHEDULES:

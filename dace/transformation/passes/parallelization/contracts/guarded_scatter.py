@@ -45,10 +45,13 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import (
+    BreakBlock,
     ConditionalBlock,
+    ContinueBlock,
     ControlFlowBlock,
     ControlFlowRegion,
     LoopRegion,
+    ReturnBlock,
     is_read,
     is_written,
 )
@@ -74,6 +77,9 @@ from dace.transformation.passes.scalar_fission import edge_subset
 from dace.transformation.passes.scatter_conflict_guard import (
     ScatterIndexSlice,
     build_guard_states,
+    guard_region,
+    guard_window,
+    index_definitions,
     insert_row_injective_guard,
     insert_scatter_guard,
     split_definitions_from_readers,
@@ -187,18 +193,29 @@ class ScatterToGuardedMaps(ppl.Pass):
         # before that scatter, on the window it reads: a guard hoisted to the definition would run
         # once, after the enclosing loop, on a stale array (nfa_frontier). With the scatter inside a
         # map, the check runs once before the state holding the map (qe_cegterg's band map).
-        rebuilt_guards = []
-        hoisted_names = set()
+        # A loop with an index array that is written on every path to no such place stays sequential.
+        placed: list[tuple[LoopRegion, str, IndexSite | None]] = []
         for loop in scatter_loops:
             owner_sdfg = _owning_sdfg(sdfg, loop)
-            for idx_name, (_targets, window) in _scatter_idx_targets_for_loop(loop, owner_sdfg, window_1d=True).items():
-                if idx_name not in idx_arrays or (id(loop), idx_name) in row_guarded:
-                    continue
-                site = index_site(sdfg, loop, idx_name, window, _targets)
-                if site.anchor is not None:
-                    rebuilt_guards.append((loop, idx_name, site))
-                else:
-                    hoisted_names.add(idx_name)
+            for idx_name, (targets, window) in _scatter_idx_targets_for_loop(loop, owner_sdfg, window_1d=True).items():
+                if idx_name in idx_arrays and (id(loop), idx_name) not in row_guarded:
+                    placed.append((loop, idx_name, index_site(sdfg, loop, idx_name, window, targets)))
+        for loop, idx_name, index_slice in sliced_guards:
+            placed.append((loop, idx_name, index_site(sdfg, loop, idx_name, index_slice)))
+        uncheckable = {id(loop) for loop, idx_name, site in placed if site is None}
+        scatter_loops = [loop for loop in scatter_loops if id(loop) not in uncheckable]
+        sites = {(id(loop), idx_name): site for loop, idx_name, site in placed if id(loop) not in uncheckable}
+        rebuilt_guards = [
+            (loop, idx_name, site)
+            for loop, idx_name, site in placed
+            if site is not None and site.anchor is not None and id(loop) not in uncheckable
+        ]
+        sliced = {(id(loop), idx_name) for loop, idx_name, index_slice in sliced_guards}
+        hoisted_names = {
+            idx_name
+            for (loop, idx_name), site in sites.items()
+            if site.anchor is None and (loop, idx_name) not in sliced
+        }
 
         # Track each idx_array's duplicate-count symbol so the else-branch
         # dispatcher knows which symbol to gate on per scatter loop.
@@ -223,17 +240,12 @@ class ScatterToGuardedMaps(ppl.Pass):
         # map nest.
         sliced_dup_syms: dict = dict(row_guarded)
         for loop, idx_name, index_slice in sliced_guards:
-            owner_sdfg = _owning_sdfg(sdfg, loop)
-            site = index_site(sdfg, loop, idx_name, index_slice)
-            if site.anchor is not None:
-                rebuilt_guards.append((loop, idx_name, site))
+            site = sites.get((id(loop), idx_name))
+            if site is None or site.anchor is not None:
                 continue
-            host_region = _hoist_slice_region(sdfg, owner_sdfg, index_slice)
-            host_sdfg = host_region.sdfg
-            if idx_name not in host_sdfg.arrays:
-                host_region, host_sdfg = owner_sdfg, owner_sdfg
+            host_region = slice_region(sdfg, loop, idx_name, index_slice)
             trap_sym = insert_scatter_guard(
-                host_sdfg,
+                host_region.sdfg,
                 idx_name,
                 emit_trap=False,
                 index_slice=index_slice,
@@ -1419,20 +1431,79 @@ class IndexSite(NamedTuple):
 
 def index_site(
     root: SDFG, loop: LoopRegion, idx_name: str, window: ScatterIndexSlice | None, targets: Iterable[str] = ()
-) -> IndexSite:
+) -> IndexSite | None:
     """Where to check ``window`` of the index array ``idx_name`` of ``loop``'s SDFG. The array is followed outwards
     through the connectors that pass it in, under the name it has in each SDFG, to the innermost one where it is
     rebuilt around the scatter. Right before ``loop`` is always in time: the site of an array that no connector passes
     in, that an enclosing SDFG names differently, or whose window there each map iteration has for itself, and of a
-    transient that scatters into one of ``targets`` that is a transient too (:func:`scratch_scatter`)."""
+    transient that scatters into one of ``targets`` that is a transient too (:func:`scratch_scatter`). ``None`` when
+    neither place has every element to compare written on every path to it (:func:`holds_index`)."""
     here = IndexSite(loop, idx_name, window)
+    for site in (outermost_site(root, loop, here, targets), here):
+        if holds_index(root, loop, site):
+            return site
+    return None
+
+
+def holds_index(root: SDFG, loop: LoopRegion, site: IndexSite) -> bool:
+    """Whether every element the check at ``site`` compares is written on every path to it. A check anywhere else would
+    read what the heap held: wrong conflicts, or a tag buffer sized by a random value."""
+    if site.anchor is None:
+        desc = root.arrays[site.name]
+        sliced = site.window if len(desc.shape) > 1 else None
+        host = root if sliced is None else slice_region(root, loop, site.name, sliced)
+        return guard_region(host.sdfg, host, site.name, guard_window(host.sdfg.arrays[site.name], sliced)) is not None
+    if site.anchor is loop and site.window is not None and reads_every_iteration(loop, site.name):
+        return True  # the loop reads the same elements itself
+    anchor, name, window = site
+    while True:
+        sdfg = anchor.sdfg
+        definitions = index_definitions(sdfg, name)
+        if definitions is None:
+            return True
+        # The writes of a state that holds the scatter's map are split off in front of the check
+        split = isinstance(anchor, SDFGState)
+        written = definitions.through(anchor) if split else definitions.before(anchor)
+        if definitions.accesses.covered(list(written.values()), guard_window(sdfg.arrays[name], window)):
+            return True
+        # A connector may bring the elements in written
+        source = passed_array(sdfg, name) if sdfg is not root else None
+        if source is None:
+            return False
+        window = window_outside(sdfg, window)
+        if window is None and len(sdfg.arrays[name].shape) != 1:
+            return False
+        anchor, name = sdfg.parent, source
+
+
+def reads_every_iteration(loop: LoopRegion, name: str) -> bool:
+    """Whether every iteration of ``loop`` reads ``name``: outside every branch, and no jump leaves the body early."""
+    if any(isinstance(b, (BreakBlock, ContinueBlock, ReturnBlock)) for b in loop.all_control_flow_blocks()):
+        return False
+    if any(loop.out_degree(b) > 1 for b in loop.nodes()):
+        return False
+    if any(m.data == name for e in loop.edges() for m in e.data.get_read_memlets(loop.sdfg.arrays)):
+        return True
+    return any(
+        not e.data.is_empty() and not e.data.dynamic
+        for state in loop.nodes()
+        if isinstance(state, SDFGState)
+        for node in state.data_nodes()
+        if node.data == name
+        for e in state.out_edges(node)
+    )
+
+
+def outermost_site(root: SDFG, loop: LoopRegion, here: IndexSite, targets: Iterable[str]) -> IndexSite:
+    """The site :func:`index_site` finds outwards from ``here``, by where the array is rebuilt alone."""
+    idx_name, window = here.name, here.window
     site, anchor, name = here, loop, idx_name
     while not rebuilt_around(anchor, name):
         inner = anchor.sdfg
         if inner is root:
             # A hoisted guard and its dispatchers know the array by one name
             hoisted = name == idx_name and not scratch_scatter(loop.sdfg, idx_name, set(targets))
-            return IndexSite(None, name, window) if hoisted else here
+            return IndexSite(None, name, here.window) if hoisted else here
         source = passed_array(inner, name)
         if source is None:
             return here
@@ -1448,8 +1519,8 @@ def checked_in_a_map(root: SDFG, loop: LoopRegion) -> bool:
     """Whether an index array of ``loop`` can only be checked inside a map around it (:func:`index_site`)."""
     for name, (targets, window) in _scatter_idx_targets_for_loop(loop, loop.sdfg, window_1d=True).items():
         one_dimensional = len(loop.sdfg.arrays[name].shape) == 1
-        anchor = index_site(root, loop, name, window, targets if one_dimensional else ()).anchor
-        if anchor is not None and in_a_map(anchor.sdfg, root):
+        site = index_site(root, loop, name, window, targets if one_dimensional else ())
+        if site is not None and site.anchor is not None and in_a_map(site.anchor.sdfg, root):
             return True
     return False
 
@@ -1533,7 +1604,7 @@ def writes_own_index(loop: LoopRegion, owner_sdfg: SDFG) -> bool:
     """Whether ``loop`` writes an index array it scatters through: no check ahead of it sees the values it reads."""
     indices = _scatter_idx_arrays_for_loop(loop, owner_sdfg)
     return any(
-        isinstance(node, nodes.AccessNode) and node.data in indices and parent.in_degree(node) > 0
+        isinstance(node, nodes.AccessNode) and node.data in indices and is_written(parent, node)
         for node, parent in loop.all_nodes_recursive()
     )
 
@@ -1628,6 +1699,14 @@ def pass_symbol_down_to(inner: SDFG, name: str) -> None:
         if name not in current.symbols:
             current.add_symbol(name, outer.symbols[name])
         current.parent_nsdfg_node.symbol_mapping[name] = symbolic.pystr_to_symbolic(name)
+
+
+def slice_region(root: SDFG, loop: LoopRegion, idx_name: str, index_slice: ScatterIndexSlice) -> ControlFlowRegion:
+    """The region a hoisted guard of a window of ``idx_name`` goes into: the outermost one with its symbols, unless the
+    SDFG there does not have the array."""
+    owner = _owning_sdfg(root, loop)
+    region = _hoist_slice_region(root, owner, index_slice)
+    return region if idx_name in region.sdfg.arrays else owner
 
 
 def _hoist_slice_region(sdfg: SDFG, owner_sdfg: SDFG, index_slice: ScatterIndexSlice):

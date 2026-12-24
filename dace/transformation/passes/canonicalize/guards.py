@@ -33,6 +33,7 @@ from dace.sdfg.propagation import (
     reset_state_annotations,
 )
 from dace.sdfg.scope import is_devicelevel_gpu
+from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import (
     ConditionalBlock,
     ControlFlowBlock,
@@ -41,6 +42,7 @@ from dace.sdfg.state import (
     SDFGState,
     SymbolResolver,
     block_writes,
+    is_read,
     is_written,
     rehome_claimed_block,
 )
@@ -280,7 +282,7 @@ def single_store(sdfg: SDFG, state: SDFGState) -> tuple[nodes.AccessNode, Any] |
         if src_subset.num_elements() != 1:
             return None
     for node in state.data_nodes():
-        if node is stores[0] or state.in_degree(node) == 0:
+        if node is stores[0] or not is_written(state, node):
             continue
         desc = sdfg.arrays[node.data]
         if not desc.transient or desc.total_size != 1:
@@ -579,7 +581,7 @@ def convert_same_element_chain(sdfg: SDFG, block: ConditionalBlock) -> int:
     targets_by_name = dict(targets.keys())
     if len(set(names)) != len(names):
         return 0
-    reads = [{node.data for node in state.data_nodes() if state.out_degree(node) > 0} for cond, state in arms]
+    reads = [{node.data for node in state.data_nodes() if is_read(state, node)} for cond, state in arms]
     if len(targets) == 1:
         if any(names[0] in read for read in reads):
             return 0
@@ -706,7 +708,7 @@ def perfects_nest(block: ConditionalBlock, cond_names: set[str]) -> bool:
             continue
         if not isinstance(other, SDFGState):
             return False
-        if any(other.in_degree(node) > 0 and node.data not in cond_names for node in other.data_nodes()):
+        if any(is_written(other, node) and node.data not in cond_names for node in other.data_nodes()):
             return False
     parent_state = sdfg.parent
     return isinstance(parent_state, SDFGState) and isinstance(
@@ -796,7 +798,7 @@ def merge_match(sdfg: SDFG, block: ConditionalBlock, arrays: set[str]) -> Branch
     cond_data = sorted(cond_names & arrays)
     if any(sdfg.arrays[name].total_size != 1 for name in cond_data):
         return None
-    if any(node.data in cond_data and st.in_degree(node) > 0 for st in (state, other) for node in st.data_nodes()):
+    if any(node.data in cond_data and is_written(st, node) for st in (state, other) for node in st.data_nodes()):
         return None
     body_t = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
     body_f = other.scope_subgraph(entry_f, include_entry=False, include_exit=False).nodes()
@@ -1524,7 +1526,7 @@ def condition_invariant(
         # Body-written container (demoted guard from cond[i]) has a per-element value, not invariant data.
         for e in state.in_edges_by_connector(ns, conn):
             source = state.memlet_path(e)[0].src
-            if isinstance(source, nodes.AccessNode) and state.in_degree(source) > 0:
+            if isinstance(source, nodes.AccessNode) and is_written(state, source):
                 return True
         return False
 
@@ -1608,7 +1610,7 @@ def equal_guards_at(st: SDFGState, me: nodes.MapEntry) -> list[nodes.NestedSDFG]
         return None
     mx = st.exit_node(me)
     written = {e.data.data for e in st.in_edges(mx) if e.data.data is not None}
-    written |= {n.data for n in body if isinstance(n, nodes.AccessNode) and st.in_degree(n) > 0}
+    written |= {n.data for n in body if isinstance(n, nodes.AccessNode) and is_written(st, n)}
     for ns in guards:
         # Dropping guards also drops body reads of their guarded values; refuse such live edges.
         for e in st.out_edges(ns):
@@ -2128,7 +2130,7 @@ def condition_footprint(
     symbols |= descriptor_symbols(enclosing.arrays, reads)
     checked_reads, checked_symbols = (reads, symbols) if checked is None else names_read(checked, enclosing.arrays)
     checked_symbols |= descriptor_symbols(enclosing.arrays, checked_reads)
-    written = {n.data for s in region.states() for n in s.data_nodes() if s.in_degree(n) > 0}
+    written = {n.data for s in region.states() for n in s.data_nodes() if is_written(s, n)}
     if (checked_reads | checked_symbols) & written or not symbols <= enclosing.symbols.keys():
         return None
     return GuardMatch(enclosing, state, [], reads, set(), set(), symbols)
@@ -2157,8 +2159,11 @@ def guard_maps(match: GuardMatch, label: str, conditions: list[str], states: lis
             for out in state.out_edges(nsdfg):
                 for edge in state.memlet_path(out):
                     edge.data.dynamic = True
-        # Propagate per-element guarded bodies for downstream fusion.
-        propagate_guarded_bodies(state)
+    # Propagate per-element guarded bodies for downstream fusion. Propagation changes no symbol, descriptor or
+    # assignment, so every nest shares one derivation of the facts of the SDFGs around it.
+    with memoize_facts(match.enclosing):
+        for state in states:
+            propagate_guarded_bodies(state)
 
 
 def propagate_guarded_bodies(state: SDFGState) -> None:

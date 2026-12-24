@@ -21,6 +21,7 @@ from dace.sdfg.state import (
     SymbolResolver,
     is_written,
     numeric_expression,
+    range_relations,
     written_containers,
 )
 from dace.subsets import Range
@@ -141,6 +142,20 @@ class FactsAnalysis(SymbolResolver):
             self._facts[key] = self._interned.setdefault(content, facts)
         return self._facts[key]
 
+    @staticmethod
+    def constant_range_facts(entry: nd.MapEntry) -> symbolic.Facts:
+        """The facts about the parameters of ``entry``, whose range is constant: all that ``facts_in_scope`` relates to an
+        expression over these parameters alone. Read off the map, without a walk of the SDFG."""
+        relations = []
+        for param, (low, high, step, *unused) in zip(entry.map.params, entry.map.range.ranges):
+            low, high = (low, high) if step > 0 else (high, low)
+            if low <= high:
+                relations += [
+                    symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(low), symbolic.symbol(param)),
+                    symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol(param), sympy.sympify(high)),
+                ]
+        return symbolic.Facts(relations, frozenset(entry.map.params))
+
     def derive_facts(self, block: "ControlFlowBlock", entry: nd.EntryNode | None) -> symbolic.Facts:
         # Avoid cyclic imports
         from dace.sdfg.symbol_repo import scope_facts
@@ -236,10 +251,7 @@ class FactsAnalysis(SymbolResolver):
                 low, high = (low, high) if positive else (high, low) if negative else (None, None)
                 # The body of a provably empty range never runs, so its bounds, which contradict, are not facts
                 if low is not None and not (sympy.sympify(high) - sympy.sympify(low)).is_negative:
-                    bounds = [
-                        symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(low), symbolic.symbol(name)),
-                        symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol(name), sympy.sympify(high)),
-                    ]
+                    bounds = range_relations(name, low, high)
                     relations += bounds
                     contingent += bounds
             # What the scope declares for its names

@@ -25,6 +25,7 @@ from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes impo
     stripe_inside_reduced_axes,
 )
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import mark_tile_owned_folds
+from dace.transformation.passes.cpu_specialization.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.gpu_specialization.owner_axes_to_threads import owner_axes
 from dace.transformation.passes.loop_to_reduce import LoopToReduce
 from dace.transformation.passes.parallelization.contracts import guarded_scatter
@@ -443,7 +444,8 @@ def test_shared_folds_stay_atomic(names, marker):
     elif marker == "tile":
         mark_tile_owned_folds(SimpleNamespace(state=state), SimpleNamespace(nested=None, owner=entry, param="i"))
     else:
-        stripe_inside_reduced_axes(state, entry, {"i"}, "i")
+        SupplyNumThreads().apply_pass(sdfg, {})  # the stripe width divides by the thread count
+        stripe_inside_reduced_axes(state, entry, {"i"}, ["i"])
 
     assert not [edge for edge in state.edges() if edge.data.wcr_nonatomic]
     s = np.zeros(2, np.int64)

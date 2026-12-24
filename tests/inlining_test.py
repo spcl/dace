@@ -11,8 +11,9 @@ import dace
 from dace import nodes as dace_nodes
 from dace.libraries import blas
 from dace.library import change_default
-from dace.sdfg.state import FunctionCallRegion, NamedRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, FunctionCallRegion, NamedRegion
 from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG, StateFusion
+from dace.transformation.interstate.multistate_inline import outer_names
 
 W = dace.symbol("W")
 H = dace.symbol("H")
@@ -2360,6 +2361,18 @@ def test_inline_keeps_a_read_ordered_by_its_map_entry_in_the_map():
     v = np.arange(8.0)
     sdfg(v=v)
     assert np.array_equal(v, [0, 2, 2, 6, 4, 10, 6, 14])
+
+
+def test_branch_bodies_count_as_outer_labels():
+    """An inlined block must not take the label of a branch body, which a conditional block keeps beside its nodes."""
+    sdfg = dace.SDFG("branch_labels")
+    guard = ConditionalBlock("guard", sdfg=sdfg)
+    sdfg.add_node(guard, is_start_block=True)
+    body = ControlFlowRegion("guard_body", sdfg=sdfg)
+    body.add_state("work", is_start_block=True)
+    guard.add_branch(dace.properties.CodeBlock("1 > 0"), body)
+    _, _, labels = outer_names(sdfg)
+    assert labels == {"guard", "guard_body", "work"}
 
 
 if __name__ == "__main__":

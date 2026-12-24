@@ -30,7 +30,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow import MapCollapse
 from dace.transformation.passes.analysis.scatter_reductions import data_dependent_index
-from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import contiguous_indexing_axis
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import contiguous_indexing_axes
 from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels import split_imperfect_map
 
 
@@ -119,10 +119,10 @@ class SplitSeededFolds(ppl.Pass):
         if fold is None or reads_through_index(state, fold):
             return False
         outer = entry.map.params
-        axis = contiguous_indexing_axis(state, fold, [*outer, *fold.map.params], set(outer))
+        block = contiguous_indexing_axes(state, fold, [*outer, *fold.map.params], set(outer))
         # A small axis neither fills a team with stripes nor a vector loop
-        if axis is None or is_small_extent(
-            entry.map.range.size()[outer.index(axis)], SymbolResolver().facts_at(state, entry)
+        if not block or is_small_extent(
+            entry.map.range.size()[outer.index(block[-1])], SymbolResolver().facts_at(state, entry)
         ):
             return False
         if not split_imperfect_map(state, entry):
