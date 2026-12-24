@@ -2060,3 +2060,27 @@ def test_a_guard_the_kernel_does_not_vary_leaves_no_state_unknown_to_the_later_s
     OffloadToAccelerator().apply_pass(sdfg, {})
 
     sdfg.validate()
+
+
+@dace.program
+def bisect_rows(grid: dace.float64[LEN], x: dace.float64[LEN], out: dace.int64[LEN]):
+    for i in dace.map[0:LEN]:
+        lo = 0
+        hi = LEN - 1
+        for step in range(20):
+            mid = (lo + hi) // 2
+            if grid[mid] > x[i]:
+                hi = mid
+            else:
+                lo = mid
+        out[i] = lo
+
+
+def test_a_kernel_loading_single_elements_reads_the_argument_itself():
+    """The one element ``grid[mid]`` a kernel loads per step was taken for a host load that reads the copy made at
+    entry, and the whole kernel read ``grid_host`` (xsbench's bisection)."""
+    sdfg = canonicalized_with_gpu_inputs(bisect_rows.to_sdfg(simplify=True))
+    OffloadToAccelerator().apply_pass(sdfg, {})
+
+    assert "grid_host" not in sdfg.arrays
+    sdfg.validate()
