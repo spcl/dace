@@ -42,6 +42,7 @@ from dace.transformation.passes.cpu_specialization import range_private_scatter
 from dace.transformation.passes.cpu_specialization.thread_private_scatter import (
     CPU_PARALLEL,
     find_parallel_map,
+    one_thread_needs_no_copy,
     split_updates_by_team,
 )
 from dace.transformation.passes.gpu_specialization import scatter_reduce_lowering as lowering
@@ -353,7 +354,7 @@ class SpecializeScatterReduce(ppl.Pass):
                     and not symbolic.simplify(updates[target] - desc.total_size * trips).is_nonnegative
                 ]
                 condition = " and ".join(filter(None, [small, *checks]))
-                if condition and not entry.map.omp_num_threads:
+                if condition and one_thread_needs_no_copy(scatter, entry, list(descs)):
                     # One thread takes no copy: it updates the target itself, without atomics
                     condition = f"{threads} > 1 and {condition}"
                 if not condition:

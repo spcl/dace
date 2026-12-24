@@ -146,21 +146,60 @@ def retype_nested(node: nodes.NestedSDFG, conn: str, private, desc, rows: tuple[
                 retype_nested(edge.dst, edge.dst_conn, private, desc, rows)
 
 
-def split_updates_by_team(state: SDFGState, name: str) -> None:
-    """Give each fold into the array ``name`` that ``state`` makes, at any depth, two forms: a plain update where the
-    program has one thread, else the atomic. The test is around the update alone, inside its loop, so a team runs the loop
-    it ran before (pic_sort_migrate, one thread: 0.29 ms with row search, copy and atomics, 0.09 ms with this)."""
-    updates = OrderedSet()
-    for edge in [e for e in state.edges() if e.data.data == name]:
+def atomic_updates(state: SDFGState, name: str) -> list[tuple[SDFGState, MultiConnectorEdge[Memlet]]]:
+    """The edges that fold into the array ``name`` of ``state`` with an atomic, at any depth, each with its state."""
+    found = []
+    for edge in state.edges():
+        if edge.data.data != name or isinstance(edge.src, nodes.ExitNode):
+            continue
         if isinstance(edge.src, nodes.NestedSDFG):
-            for inner in list(edge.src.sdfg.states()):
-                split_updates_by_team(inner, edge.src_conn)
-        # A tile scatter reads a mask that has to stay in its state: it keeps its atomics
-        elif isinstance(edge.src, nodes.CodeNode) and not isinstance(edge.src, TileScatter):
-            if edge.data.wcr is not None and not edge.data.wcr_nonatomic:
-                updates.add(edge.src)
-    for update in updates:
-        version_update(state, update)
+            for inner in edge.src.sdfg.states():
+                found += atomic_updates(inner, edge.src_conn)
+        elif edge.data.wcr is not None and not edge.data.wcr_nonatomic:
+            found.append((state, edge))
+    return found
+
+
+def splits_by_team(edge: MultiConnectorEdge[Memlet]) -> bool:
+    """Whether :func:`split_updates_by_team` can give the update ``edge`` a plain form: one a code node makes, or a copy of
+    one element. A tile scatter reads a mask that has to stay in its state."""
+    if isinstance(edge.src, nodes.AccessNode):
+        return edge.data.subset.num_elements() == 1
+    return isinstance(edge.src, nodes.CodeNode) and not isinstance(edge.src, TileScatter)
+
+
+def split_updates_by_team(state: SDFGState, name: str) -> None:
+    """Give each atomic update of the array ``name`` in ``state``, at any depth, that can have one (:func:`splits_by_team`)
+    a plain form too, which runs where the program has one thread. The test is around the update alone, inside its loop,
+    so a team runs the loop it ran before (pic_sort_migrate, one thread: 0.29 ms with row search, copy and atomics,
+    0.09 ms with this)."""
+    updates = OrderedSet()
+    for owner, edge in atomic_updates(state, name):
+        if splits_by_team(edge):
+            updates.add((owner, name_update(owner, edge) if isinstance(edge.src, nodes.AccessNode) else edge.src))
+    for owner, update in updates:
+        version_update(owner, update)
+
+
+def one_thread_needs_no_copy(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) -> bool:
+    """Whether a program of one thread can fold into ``targets`` itself, without a copy or an atomic, in the map ``entry``
+    of ``state``: every update has a plain form (:func:`splits_by_team`). A team of a size the map fixes can have more
+    threads than the program."""
+    updates = [edge for target in targets for _, edge in atomic_updates(state, target)]
+    return not entry.map.omp_num_threads and all(splits_by_team(edge) for edge in updates)
+
+
+def name_update(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> nodes.Tasklet:
+    """Make the copy of one element that ``edge`` folds a tasklet of its own; returns it."""
+    source = edge.src.data
+    read = edge.data.get_src_subset(edge, state) or subsets.Range.from_array(state.sdfg.arrays[source])
+    write = copy.deepcopy(edge.data)
+    write.subset, write.other_subset = copy.deepcopy(edge.data.get_dst_subset(edge, state)), None
+    update = state.add_tasklet(f"{source}_update", {"__inp"}, {"__out"}, "__out = __inp")
+    state.add_edge(edge.src, edge.src_conn, update, "__inp", Memlet(data=source, subset=read))
+    state.add_edge(update, "__out", edge.dst, edge.dst_conn, write)
+    state.remove_edge(edge)
+    return update
 
 
 def version_update(state: SDFGState, update: nodes.CodeNode) -> None:
