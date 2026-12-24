@@ -32,13 +32,14 @@ def read_after_loop(loop: LoopRegion, name: str) -> bool:
         if isinstance(region, ConditionalBlock):
             block, region = region, region.parent_graph
             continue
-        if isinstance(region, LoopRegion):
-            # The enclosing loop's header and next iteration run after ``loop`` as well.
-            return region.loop_variable == name or name in region.free_symbols
         reached = list(region.bfs_nodes(block))
         if any(name in b.free_symbols for b in reached if b is not block):
             return True
         if any(name in e.data.free_symbols for b in reached for e in region.out_edges(b)):
+            return True
+        # The enclosing loop's header and next iteration run after ``loop`` as well. A body that redefines ``name``
+        # before its own reads hides it from them, not from what follows the enclosing loop.
+        if isinstance(region, LoopRegion) and (region.loop_variable == name or name in region.free_symbols):
             return True
         if isinstance(region, SDFG):
             return False

@@ -30,6 +30,7 @@ from dace.transformation.interstate.loop_peeling import LoopPeeling, peeled_size
 from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.recurrence import split_linear_in_carry
+from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import read_after_loop
 from dace.transformation.passes.loop_fission import linear_blocks
 from dace.transformation.passes.loop_to_reduce import (
     chase_forward_to_accum,
@@ -1300,7 +1301,10 @@ def _try_substitute_iedge_iv(
                 else:
                     element.replace_dict({sym_name: value})
 
-    # Materialize ``sym + trip_count * step`` on the edge into ``iv_post`` for later readers.
+    # Materialize ``sym + trip_count * step`` on the edge into ``iv_post`` for later readers. Without one, the
+    # assignment would only feed itself and keep the enclosing body looking like it still steps a counter.
+    if not read_after_loop(loop, sym_name):
+        return True
     post_loop_expr = symbolic.simplify(as_expr(sym_sym) + total)
     post_loop_value = symbolic.symstr(post_loop_expr)
 
