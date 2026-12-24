@@ -206,6 +206,31 @@ class ExpandCSRMVPure(ExpandTransformation):
         return nsdfg
 
 
+def mkl_sparse_operands(dtype, prefix: str) -> dict[str, str]:
+    """The pointer and scalar arguments of an MKL inspector-executor call, as ``mkl_spblas.h`` declares them.
+
+    ``create_csr`` takes non-const pointers, although it only reads through them, and MKL names its own complex
+    types. ``const_cast`` keeps a wrong index or value dtype a compile error.
+    """
+    mkl_complex = {dace.complex64: "MKL_Complex8", dace.complex128: "MKL_Complex16"}.get(dtype)
+    operands = {
+        "rows": f"const_cast<int*>({prefix}_a_rows)",
+        "cols": f"const_cast<int*>({prefix}_a_cols)",
+        "vals": f"const_cast<{dtype.ctype}*>({prefix}_a_vals)",
+        "x": f"{prefix}_b",
+        "y": f"{prefix}_c",
+        "alpha": "alpha",
+        "beta": "beta",
+    }
+    if mkl_complex is not None:
+        operands["vals"] = f"reinterpret_cast<{mkl_complex}*>({operands['vals']})"
+        operands["x"] = f"reinterpret_cast<const {mkl_complex}*>({operands['x']})"
+        operands["y"] = f"reinterpret_cast<{mkl_complex}*>({operands['y']})"
+        for name in ("alpha", "beta"):
+            operands[name] = f"*reinterpret_cast<{mkl_complex}*>(&{name})"
+    return operands
+
+
 @dace.library.expansion
 class ExpandCSRMVMKL(ExpandTransformation):
     environments = [environments.IntelMKLSparse]
@@ -235,37 +260,30 @@ class ExpandCSRMVMKL(ExpandTransformation):
 
         opt = {}
 
-        opt["arr_prefix"] = "_conn" if copy_cin else ""
         opt["func"] = func
 
         opt["opA"] = "SPARSE_OPERATION_NON_TRANSPOSE"
 
         opt["layout"] = "SPARSE_LAYOUT_ROW_MAJOR"
 
-        code = ""
-        if dtype in (dace.complex64, dace.complex128):
-            code = f"""
+        code = f"""
             {dtype.ctype} alpha = {alpha};
             {dtype.ctype} beta = {beta};
             """
-            opt["alpha"] = "&alpha"
-            opt["beta"] = "&beta"
-        else:
-            opt["alpha"] = alpha
-            opt["beta"] = beta
+        opt.update(mkl_sparse_operands(dtype, "_conn" if copy_cin else ""))
 
         opt["arows"] = opt["cdim"] = c.shape[0]
         opt["acols"] = opt["bdim"] = b.shape[0]
 
         code += """
             sparse_matrix_t __csrA;
-            {func}_create_csr(&__csrA, SPARSE_INDEX_BASE_ZERO, {arows}, {acols}, {arr_prefix}_a_rows, {arr_prefix}_a_rows + 1, {arr_prefix}_a_cols, {arr_prefix}_a_vals);
+            {func}_create_csr(&__csrA, SPARSE_INDEX_BASE_ZERO, {arows}, {acols}, {rows}, {rows} + 1, {cols}, {vals});
             struct matrix_descr __descrA;
             __descrA.type = SPARSE_MATRIX_TYPE_GENERAL;
             __descrA.mode = SPARSE_FILL_MODE_UPPER;
             __descrA.diag = SPARSE_DIAG_NON_UNIT;
 
-            {func}_mv({opA}, {alpha}, __csrA, __descrA, {arr_prefix}_b, {beta}, {arr_prefix}_c);
+            {func}_mv({opA}, {alpha}, __csrA, __descrA, {x}, {beta}, {y});
         """.format_map(opt)
 
         tasklet = dace.sdfg.nodes.Tasklet(
