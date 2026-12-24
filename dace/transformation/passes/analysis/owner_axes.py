@@ -15,11 +15,13 @@ import itertools
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
-from dace import subsets, symbolic
+from dace import Memlet, subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import LoopRegion, SDFGState
+from dace.sdfg.propagation import propagate_memlet
+from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
 from dace.transformation.dataflow.wcr_conversion import (
     injective_entries,
     loaded_from_injective_point,
@@ -29,11 +31,50 @@ from dace.transformation.passes.analysis.element_ranges import segment_owned_par
 from dace.transformation.passes.analysis.smt_dependence import prove_disjoint_write_ranges
 
 
+def writes_meet(state: SDFGState, entry: nodes.MapEntry, name: str, params: set[str]) -> bool:
+    """Whether two writes of ``name`` at the exit of ``entry`` may reach one element from different iterations of
+    ``params``, although each write alone is distinct in them: ``a[j] += x`` beside ``a[j + 1] += y``, or
+    ``c[i, j] += x`` beside ``c[j, i] += y``. They do not when every write names the same index in the dimensions that
+    name ``params``, or when the elements the whole map writes through them are disjoint."""
+    exit_node = state.exit_node(entry)
+    edges = [e for e in state.in_edges(exit_node) if not e.data.is_empty() and e.data.data == name]
+    if len(edges) < 2:
+        return False
+    written = [e.data.get_dst_subset(e, state) for e in edges]
+    if any(subset is None for subset in written):
+        return True
+    positions = [
+        [(dim, *rng) for dim, rng in enumerate(subset.ndrange()) if params & {str(s) for e in rng for s in names_of(e)}]
+        for subset in written
+    ]
+    if positions[0] and all(same_position(positions[0], other) for other in positions[1:]):
+        return False
+    facts = SymbolResolver().facts_at(state, entry)
+    windows = [propagate_memlet(state, Memlet(data=name, subset=w), entry, False).subset for w in written]
+    return any(
+        subsets.intersects(first, second, facts) is not symbolic.Truth.FALSE
+        for first, second in itertools.combinations(windows, 2)
+    )
+
+
+def names_of(expression: Any) -> set[sympy.Symbol]:
+    """The free symbols of a bound of a range, a number having none."""
+    return symbolic.pystr_to_symbolic(expression).free_symbols
+
+
+def same_position(first: list[tuple], second: list[tuple]) -> bool:
+    """Whether two lists of ``(dimension, begin, end, step)`` name the same dimensions at the same bounds."""
+    return len(first) == len(second) and all(
+        a[0] == b[0] and all(symbolic.provably_equal(x, y) for x, y in zip(a[1:], b[1:])) for a, b in zip(first, second)
+    )
+
+
 def reduction_output_params(state: SDFGState, entry: nodes.MapEntry) -> set[str] | None:
     """The parameters of ``entry`` that index its write-conflict-resolved outputs.
 
     ``None`` when there is nothing to split: no such output, outputs indexed by DIFFERENT parameters
-    (no one order serves them all), every parameter indexes them (no axis is reduced) or none does
+    (no one order serves them all), two writes of one container that meet across them (:func:`writes_meet`),
+    every parameter indexes them (no axis is reduced) or none does
     (a reduction to one element, which OpenMP's ``reduction`` clause already serves), or a data-dependent
     scatter of rows (a dynamic write whose first dimension no parameter indexes, cp2k_trs4's
     ``sink[x0[i0], t0, t1]``): its parallel axis is the one that scatters, which
@@ -60,6 +101,9 @@ def reduction_output_params(state: SDFGState, entry: nodes.MapEntry) -> set[str]
         indexing = used
     if not indexing or indexing == params:
         return None
+    outputs = OrderedSet(e.data.data for e in state.in_edges(state.exit_node(entry)) if e.data.wcr is not None)
+    if any(writes_meet(state, entry, name, indexing) for name in outputs):
+        return None
     return indexing
 
 
@@ -67,8 +111,8 @@ def injective_scatter_params(
     state: SDFGState, entry: nodes.MapEntry, edge: MultiConnectorEdge, chain: list[nodes.MapEntry] | None = None
 ) -> set[str]:
     """The parameters of ``entry`` along which every write a nested SDFG makes through ``edge`` lands on a distinct
-    element: the write's index is loaded from an array with pairwise distinct entries (an ``DISTINCT`` fact), at an
-    argument that moves with one axis ``p`` of ``entry`` alone, and whose range over the maps between ``entry`` and
+    element, the same one for all of them (two tables, or two entries of one, meet across iterations): the write's
+    index is loaded from an array with pairwise distinct entries (an ``DISTINCT`` fact), at an argument that moves with one axis ``p`` of ``entry`` alone, and whose range over the maps between ``entry`` and
     the nested SDFG is disjoint across ``p``. QE ``addusxx_g``'s ``rhoc[nl[ig]] += aux[na, ig]`` over ``(ig, na)`` is
     distinct in ``ig`` and reduced over ``na``; its blocked form over ``(iblock, na)`` with ``ig`` in
     ``[iblock * bs, min(NGMS, (iblock + 1) * bs))`` inside is distinct in ``iblock``. Empty when ``edge`` does not
@@ -102,10 +146,11 @@ def injective_scatter_params(
     loops = {r.loop_variable for r in inner.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)}
     bindings = [(e, k, v) for e in inner.all_interstate_edges(recursive=True) for k, v in e.data.assignments.items()]
     assigned = {k for key, k, value in bindings}
-    found: set[str] | None = None
+    # ``(axis, dimension, table, first and last entry)`` of the proofs that hold for every write so far
+    found: set[tuple] | None = None
     for write in writes:
-        axes: set[str] = set()
-        for begin, end, step in write.ndrange():
+        axes: set[tuple] = set()
+        for dim, (begin, end, step) in enumerate(write.ndrange()):
             name = str(begin)
             binding = [(e, v) for e, k, v in bindings if k == name]
             # One assignment and no outer binding: that assignment is the index's only definition, so every write
@@ -156,10 +201,10 @@ def injective_scatter_params(
                 lo, hi = lo + offset, hi + offset
             p_begin, p_end, p_step = own_ranges[p]
             if prove_disjoint_write_ranges(lo, hi, p, p_begin, p_end, p_step) is True:
-                axes.add(p)
+                axes.add((p, dim, array, lo, hi))
         found = axes if found is None else found & axes
     if found:
-        return found
+        return {proof[0] for proof in found}
     # Rows confined to segments of the iteration space own their updates as well (cp2k_trs4's block rows)
 
     return segment_owned_params(state, edge, {**inner_ranges, **own_ranges}) & set(own_ranges)
@@ -192,6 +237,7 @@ def injective_scatters(
         and edge.data.wcr is not None
         and edge.data.dynamic
         and indexing <= injective_scatter_params(state, entry, edge)
+        and not writes_meet(state, entry, edge.data.data, indexing)
     ]
 
 
@@ -264,4 +310,4 @@ def rows_owned(state: SDFGState, entry: nodes.MapEntry, name: str) -> bool:
         fixed = [dim for dim in edge.data.subset.ndrange() if symbolic.equal(dim[0], dim[1]) is True]
         if not fixed or not owned_by_iteration(subsets.Range(fixed), entry.map.params, ranges):
             return False
-    return True
+    return not writes_meet(state, entry, name, set(entry.map.params))
