@@ -626,7 +626,8 @@ class Question:
         return answer.xreplace(
             {
                 free: self.renamed(free, named[free.name])
-                for free in answer.free_symbols
+                # The container of ``a[i]`` is no free symbol, but part of the question
+                for free in answer.atoms(sympy.Symbol)
                 if type(free) in (sympy.Symbol, symbolic.symbol) and free.name in named
             }
         )
