@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """GPU specialization of a root SDFG: :class:`GPUCodegenPreprocessPipeline` prepares it for the experimental CUDA
 codegen; :func:`gpu_specialize_offloaded` resolves the device schedules of an offloaded graph
 (``finalize_for_target('gpu')`` calls it)."""
@@ -38,6 +39,7 @@ from dace.transformation.passes.gpu_specialization.sequentialize_nested_device_s
     SequentializeNestedDeviceScopes,
 )
 from dace.transformation.passes.gpu_specialization.tile_kernels_coalesced import TileKernelsCoalesced
+from dace.transformation.passes.gpu_specialization.tile_unsized_thread_block_maps import TileUnsizedThreadBlockMaps
 from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.minimize_transients import MinimizeTransients
@@ -117,6 +119,8 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         #     InsertExplicitCopies; ExpandLibraryNodes after them carries each library node's stream onto its expansion
         #   * SequentialMegakernelBodies after ExpandLibraryNodes and before AddThreadBlockMaps: an expansion or the
         #     default schedule can put a thread-block map in a megakernel, which would then go untiled
+        #   * TileUnsizedThreadBlockMaps after SequentialMegakernelBodies, which leaves fewer thread-block maps, and
+        #     before AddThreadBlockMaps, which infers the block sizes
         #   * SynchronizeStreamUnawareGPUCallbacks after GPUStreamWiring
         #   * MoveArrayOutOfKernel before AddThreadBlockMaps: host-side allocation sizes take no thread-block symbols
         #   * GridStrideKernels right after AddThreadBlockMaps, whose (GPU_Device, GPU_ThreadBlock) pair it folds
@@ -141,6 +145,7 @@ class GPUCodegenPreprocessPipeline(Pipeline):
                 GPUStreamWiring(strategy),
                 ExpandLibraryNodes(),
                 SequentialMegakernelBodies(),
+                TileUnsizedThreadBlockMaps(),
                 SynchronizeStreamUnawareGPUCallbacks(),
                 AddThreadBlockMaps(),
                 GridStrideKernels(),
