@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import unittest
 from unittest import mock
@@ -423,7 +424,14 @@ def test_typing_a_bound_does_not_reevaluate_its_integer_division():
     assert bound_type == dtypes.int32
 
 
+# Reproducer: a tasklet of a CUDA Tile C++ kernel that binds a cast raised "Unexpected call expression type Subscript"
+def test_a_call_of_a_subscripted_name_has_no_known_type():
+    assert type_inference.infer_expr_type("static_cast[double](x)", {"x": dtypes.float32}) is None
+    assert type_inference.infer_types("o = lib.cast[double](x) + y", {"y": dtypes.float64})["o"] == dtypes.float64
+
+
 if __name__ == "__main__":
     test_ipow_bound_keeps_the_base_width()
     test_typing_a_bound_does_not_reevaluate_its_integer_division()
+    test_a_call_of_a_subscripted_name_has_no_known_type()
     unittest.main()

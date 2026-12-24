@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Type inference: traverses code and returns types for all undefined symbols according to C semantics
 infer() has a lenient implementation: if something it not inferred (for example an unsupported construct) it will not
@@ -604,6 +605,10 @@ def _Call(t, symbols, inferred_symbols):
     # If the function symbol is known, always return the defined type
     if inf_type:
         return inf_type
+
+    # A subscripted callee, e.g. a C++ template (``static_cast[double](x)``), has no name to look a type up by
+    if isinstance(t.func, ast.Subscript):
+        return None
 
     # In case of a typeless math function, determine the return type based on the arguments
     name = dace.frontend.python.astutils.rname(t)
