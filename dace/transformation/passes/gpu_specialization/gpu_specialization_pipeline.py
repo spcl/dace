@@ -30,6 +30,7 @@ from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUS
 from dace.transformation.passes.gpu_specialization.grid_stride_kernels import GridStrideKernels
 from dace.transformation.passes.gpu_specialization.kernel_loops_to_threads import KernelLoopsToThreads
 from dace.transformation.passes.gpu_specialization.promote_host_maps_to_kernels import PromoteHostMapsToKernels
+from dace.transformation.passes.gpu_specialization.read_range_elements_on_host import ReadRangeElementsOnHost
 from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import (
     ExpandScatterReduce,
     LiftScatterToScatterReduce,
@@ -111,6 +112,9 @@ class GPUCodegenPreprocessPipeline(Pipeline):
 
     def __init__(self):
         # Order requirements:
+        #   * ReadRangeElementsOnHost after the scalar promotion, which turns device scalars into arrays, and after
+        #     MinimizeTransients, which would fold the host scalar back into its array; before InsertExplicitCopies and
+        #     InsertAsyncWaits, which place the copy of an element from the device and its wait
         #   * MakeTransientsPersistent and MinimizeTransients right after MoveArrayOutOfKernel, so the arrays hoisted
         #     out of kernels are among the device buffers they decide
         #   * InsertAsyncWaits after InsertExplicitCopies, which creates the copy nodes, and before ExpandLibraryNodes and
@@ -139,6 +143,7 @@ class GPUCodegenPreprocessPipeline(Pipeline):
                 MoveArrayOutOfKernel(),
                 MakeTransientsPersistent(),
                 MinimizeTransients(),
+                ReadRangeElementsOnHost(),
                 InsertExplicitCopies(),
                 InsertAsyncWaits(),
                 strategy,
