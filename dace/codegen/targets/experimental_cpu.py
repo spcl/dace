@@ -2000,8 +2000,13 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 )
                 define_var(name, DefinedType.Pointer, ctypedef)
                 return
+            raw = None
+            if top_lifetime in cpu.BLOCK_LIFETIMES and not cpf_lowering.standalone_c():
+                raw = cpu.uninitialized_stack_array(
+                    nodedesc.dtype, name, bound, f"alignof({nodedesc.dtype.ctype})" if variable_length_array else "64"
+                )
             declaration_stream.write(
-                "%s%s %s[%s]%s;\n" % (prefix, nodedesc.dtype.ctype, name, bound, alignment),
+                raw or "%s%s %s[%s]%s;\n" % (prefix, nodedesc.dtype.ctype, name, bound, alignment),
                 cfg,
                 state_id,
                 node,

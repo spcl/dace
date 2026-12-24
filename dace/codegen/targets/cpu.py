@@ -7,6 +7,8 @@ from collections.abc import Collection
 from copy import deepcopy
 from typing import TYPE_CHECKING, Optional
 
+import numpy
+
 from dace import Config, data, dtypes, registry, subsets, symbolic
 from dace import memlet as mmlt
 from dace.codegen import compiler_family, cppunparse
@@ -36,6 +38,10 @@ if TYPE_CHECKING:
     from dace.codegen.targets.framecode import DaCeCodeGenerator
 
 
+#: Lifetimes whose stack arrays are locals of a generated function, not members of the state struct or globals.
+BLOCK_LIFETIMES = (dtypes.AllocationLifetime.Scope, dtypes.AllocationLifetime.State, dtypes.AllocationLifetime.SDFG)
+
+
 def register_array_on_stack(sdfg: SDFG, nodedesc: data.Data, arrsize, lifetime, declared: bool) -> bool:
     """Whether a register array is declared on the stack rather than allocated on the heap. Under
     ``StorageType.Register(force=True)`` every size is, a symbolic one as a variable-length array; otherwise a
@@ -60,6 +66,20 @@ def register_array_on_stack(sdfg: SDFG, nodedesc: data.Data, arrsize, lifetime, 
         # By name: the constant's symbol may have another dtype than the one in the shape.
         arrsize = arrsize.subs({sym: sdfg.constants[sym.name] for sym in arrsize.free_symbols})
     return int(arrsize) * nodedesc.dtype.bytes <= Config.get("compiler", "max_stack_array_size")
+
+
+def uninitialized_stack_array(dtype: dtypes.typeclass, name: str, bound: str, alignment: str) -> str | None:
+    """Declaration of a local array whose element type would be zeroed by its default constructor, as raw bytes, or
+    None for a type a plain array declaration leaves uninitialized. ``std::complex`` is such a type, and the bytes
+    implicitly create its objects.
+    """
+    if dtype.type not in (numpy.complex64, numpy.complex128):
+        return None
+    ctype = dtype.ctype
+    return (
+        f"alignas({alignment}) unsigned char {name}_storage[sizeof({ctype}) * ({bound})];\n"
+        f"{ctype} *{name} = reinterpret_cast<{ctype} *>({name}_storage);\n"
+    )
 
 
 def _use_aligned_operator_new(desc: data.Data) -> bool:
@@ -674,8 +694,13 @@ class CPUCodeGen(TargetCodeGenerator):
                 )
                 define_var(name, DefinedType.Pointer, ctypedef)
                 return
+            raw = None
+            if top_lifetime in BLOCK_LIFETIMES:
+                raw = uninitialized_stack_array(
+                    nodedesc.dtype, name, bound, f"alignof({nodedesc.dtype.ctype})" if variable_length_array else "64"
+                )
             declaration_stream.write(
-                f"{nodedesc.dtype.ctype} {name}[{bound}]{alignment};\n",
+                raw or f"{nodedesc.dtype.ctype} {name}[{bound}]{alignment};\n",
                 cfg,
                 state_id,
                 node,
