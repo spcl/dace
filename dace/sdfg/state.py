@@ -590,6 +590,13 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
         self._scope_dict_tochildren_cached = None
         self._scope_tree_cached = None
         self._scope_leaves_cached = None
+        self._scope_entries_cached: list[nd.EntryNode] | None = None
+
+    def scope_entries(self) -> list[nd.EntryNode]:
+        """The scope entry nodes of this graph, cached until it changes."""
+        if self._scope_entries_cached is None:
+            self._scope_entries_cached = [node for node in self.nodes() if isinstance(node, nd.EntryNode)]
+        return self._scope_entries_cached
 
     def scope_tree(self) -> dict[None | nd.Node, "dace.sdfg.scope.ScopeTree"]:
         """Get the scope trees.
@@ -1562,9 +1569,10 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         if self.sdfg is not None and isinstance(node, nd.EntryNode):
             from dace.sdfg.symbol_repo import bound_names  # Avoid import loop
 
-            self.sdfg.release_scope_bound_symbols(bound_names(node))
+            bound = bound_names(node)
+            self.sdfg.release_scope_bound_symbols(bound)
+            self.sdfg.extend_bound_names(scoped=bound)
         self._clear_scopedict_cache()
-        self.forget_bound_names()
         return super().add_node(node)
 
     def remove_node(self, node):
@@ -1590,10 +1598,10 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             v.add_in_connector(v_connector, force=True)
 
         self._clear_scopedict_cache()
-        self.forget_bound_names()
         if self.sdfg is not None and isinstance(v, nd.EntryNode):
             if v_connector and not v_connector.startswith("IN_"):
                 self.sdfg.release_scope_bound_symbols([v_connector])
+                self.sdfg.extend_bound_names(scoped=[v_connector])
         result = super().add_edge(u, u_connector, v, v_connector, memlet)
         memlet.try_initialize(self.sdfg, self, result)
         return result
@@ -3349,7 +3357,8 @@ class AbstractControlFlowRegion(
             raise TypeError("Expected InterstateEdge, got " + str(type(data)))
         if dst is self._cached_start_block:
             self._cached_start_block = None
-        self.forget_bound_names()
+        if self.sdfg is not None:
+            self.sdfg.extend_bound_names(assigned=data.assignments)
         return super().add_edge(src, dst, data)
 
     def remove_edge(self, edge):
@@ -3395,20 +3404,21 @@ class AbstractControlFlowRegion(
         else:
             sdfg = self.sdfg
         node.sdfg = sdfg
-        self.forget_bound_names()
         if isinstance(node, SDFGState) and sdfg is not None:
             from dace.sdfg.symbol_repo import bound_names  # Avoid import loop
 
-            sdfg.release_scope_bound_symbols(
-                name for entry in node.nodes() if isinstance(entry, nd.EntryNode) for name in bound_names(entry)
-            )
+            bound = {name for entry in node.scope_entries() for name in bound_names(entry)}
+            sdfg.release_scope_bound_symbols(bound)
+            sdfg.extend_bound_names(scoped=bound)
         if isinstance(node, AbstractControlFlowRegion):
             for n in node.all_control_flow_blocks():
                 n.sdfg = sdfg
             if sdfg is not None:
-                from dace.sdfg.symbol_repo import scope_bound_names  # Avoid import loop
+                from dace.sdfg.symbol_repo import interstate_bound_names, scope_bound_names  # Avoid import loop
 
-                sdfg.release_scope_bound_symbols(scope_bound_names(node))
+                bound = scope_bound_names(node)
+                sdfg.release_scope_bound_symbols(bound)
+                sdfg.extend_bound_names(bound, interstate_bound_names(node))
             # ``cfg_id`` is a position in ``cfg_list``, so a region that is not in the list
             # reports 0 -- the same id as the root and as every other unregistered region.
             # Appending instead would assign positions in insertion order while this assigns

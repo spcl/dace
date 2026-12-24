@@ -55,7 +55,7 @@ from dace.sdfg.state import (
     NamedRegion,
     SymbolResolver,
 )
-from dace.sdfg.symbol_repo import interstate_bound_names, scope_bound_names
+from dace.sdfg.symbol_repo import scope_bound_names
 from dace.sdfg.type_inference import infer_iteration_symbol_type
 from dace.symbolic import inequal_symbols, pystr_to_symbolic
 from dace.utils import until
@@ -724,7 +724,7 @@ def add_indirection_subgraph(
 
 def declare_program_symbol(sdfg: SDFG, declared: symbolic.symbol) -> None:
     """Declares a global symbol of the program with its declaration. Skips declared and scope-bound names."""
-    if declared.name not in sdfg.symbols and declared.name not in scope_bound_names(sdfg):
+    if declared.name not in sdfg.symbols and declared.name not in sdfg.cached_bound_names()[0]:
         sdfg.add_symbol(declared)
 
 
@@ -741,7 +741,7 @@ def defined_type(defined: Any) -> dtypes.typeclass:
 
 def declare_read_symbol(sdfg: SDFG, name: str, dtype: dtypes.typeclass) -> None:
     """Declares a read symbol on the SDFG. Skips declared, scope-bound and edge-assigned names."""
-    if name not in sdfg.symbols and name not in scope_bound_names(sdfg) and name not in interstate_bound_names(sdfg):
+    if name not in sdfg.symbols and not any(name in bound for bound in sdfg.cached_bound_names()):
         sdfg.add_symbol(name, dtype)
 
 
@@ -1334,7 +1334,11 @@ class ProgramVisitor(ExtNodeVisitor):
 
     def symbol_types(self) -> dict[str, dtypes.typeclass]:
         """Types of the readable symbols: SDFG symbols, then undeclared program symbol objects."""
-        types = {k: v.declaration.dtype for k, v in self.defined_dict().items() if isinstance(v, symbolic.symbol)}
+        named = {
+            k for k, v in self.globals.items() if isinstance(v, symbolic.symbol)
+        } | self.edge_bound_symbols().keys()
+        resolved = {name: self.defined.get(name) for name in named}
+        types = {name: v.declaration.dtype for name, v in resolved.items() if isinstance(v, symbolic.symbol)}
         types.update(self.sdfg.symbols)
         return types
 
@@ -2860,6 +2864,7 @@ class ProgramVisitor(ExtNodeVisitor):
         did_break_symbol = "__dace_did_break_" + loop_region.label
         for iedge in self.cfg_target.in_edges(loop_region):
             iedge.data.assignments[did_break_symbol] = "0"
+        self.sdfg.extend_bound_names(assigned=[did_break_symbol])
         oedges = self.cfg_target.out_edges(loop_region)
         if len(oedges) > 1:
             raise DaceSyntaxError("Multiple exits to a loop with for-else syntax")
@@ -4524,6 +4529,7 @@ class ProgramVisitor(ExtNodeVisitor):
                     isedge.data.assignments[newsym] = f"{local}[0]"
                 else:
                     isedge.data.assignments[newsym] = local
+                self.sdfg.extend_bound_names(assigned=[newsym])
 
                 # Replace mapping with symbol
                 mapping[sym] = newsym
@@ -5838,6 +5844,7 @@ class ProgramVisitor(ExtNodeVisitor):
                     state = self._add_state(f"promote_{scalar}_to_{str(sym)}")
                     edge = state.parent_graph.in_edges(state)[0]
                     edge.data.assignments = {str(sym): scalar}
+                    self.sdfg.extend_bound_names(assigned=[str(sym)])
                     return sym
             return scalar
 

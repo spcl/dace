@@ -609,8 +609,8 @@ class SDFG(ControlFlowRegion):
     the `Memlet` class documentation.
     """
 
-    #: The names the scopes and interstate edges of this SDFG bind, for ``is_name_used``. See ``forget_bound_names``.
-    bound_names_cache: frozenset[str] | None = None
+    #: The names the scopes and the interstate edges of this SDFG bind. See ``forget_bound_names``.
+    bound_names_cache: tuple[frozenset[str], frozenset[str]] | None = None
 
     name = Property(dtype=str, category="General", desc="Name of the SDFG")
     arg_names = ListProperty(
@@ -1182,9 +1182,8 @@ class SDFG(ControlFlowRegion):
         extents = sorted(
             {
                 base.name
-                for desc in self._arrays.values()
-                for dim in desc.shape
-                if symbolic.issymbolic(dim)
+                for dim in {dim for desc in self._arrays.values() for dim in desc.shape}
+                if isinstance(dim, sympy.Expr)
                 for coefficient, base in [dim.as_coeff_Mul()]
                 if coefficient.is_positive
                 and isinstance(base, symbolic.symbol)
@@ -2139,12 +2138,23 @@ class SDFG(ControlFlowRegion):
         if name in self.constants_prop:
             return True
         # Scopes and interstate edges bind names the symbol table does not declare
+        scoped, assigned = self.cached_bound_names()
+        return name in scoped or name in assigned
+
+    def cached_bound_names(self) -> tuple[frozenset[str], frozenset[str]]:
+        """The names the scopes and the interstate edges of this SDFG bind; see ``forget_bound_names``."""
         if self.bound_names_cache is None:
-            self.bound_names_cache = frozenset(scope_bound_names(self) | interstate_bound_names(self))
-        return name in self.bound_names_cache
+            self.bound_names_cache = (frozenset(scope_bound_names(self)), frozenset(interstate_bound_names(self)))
+        return self.bound_names_cache
+
+    def extend_bound_names(self, scoped: Iterable[str] = (), assigned: Iterable[str] = ()) -> None:
+        """Adds the names bound by a new scope or interstate edge to the cached ones."""
+        if self.bound_names_cache is not None:
+            old_scoped, old_assigned = self.bound_names_cache
+            self.bound_names_cache = (old_scoped.union(scoped), old_assigned.union(assigned))
 
     def forget_bound_names(self) -> None:
-        """Drops the names cached for ``is_name_used``. Call it after editing map parameters, loop variables or interstate
+        """Drops the cached bound names. Call it after editing map parameters, loop variables or interstate
         assignments in place."""
         self.bound_names_cache = None
 

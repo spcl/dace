@@ -492,7 +492,7 @@ class RedundantArray(pm.SingleStateTransformation):
                 warnings.warn(f"validate_subsets failed: {ex}")
                 return False
             # 2-b. Check whether a2_subset covers a1_subset
-            if not a2_subset.covers(a1_subset, resolver.facts_at(graph, in_array)):
+            if a2_subset != a1_subset and not a2_subset.covers(a1_subset, resolver.facts_at(graph, in_array)):
                 return False
             # 2-c. Validate subsets in memlet tree
             # (should not be needed for valid SDGs)
@@ -1052,7 +1052,7 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                 warnings.warn(f"validate_subsets failed: {ex}")
                 return False
             # 2-b. Check where b1_subset covers b2_subset
-            if not b1_subset.covers(b2_subset, resolver.facts_at(graph, out_array)):
+            if b1_subset != b2_subset and not b1_subset.covers(b2_subset, resolver.facts_at(graph, out_array)):
                 return False
             # 2-c. Validate subsets in memlet tree
             # (should not be needed for valid SDGs)

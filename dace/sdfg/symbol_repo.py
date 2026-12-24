@@ -81,27 +81,33 @@ def bound_names(owner: ScopeOwner) -> set[str]:
 
 def scope_bound_names(region: AbstractControlFlowRegion) -> set[str]:
     """Names that ``region`` and the loops, maps and consume scopes in it bind, excluding nested SDFGs."""
-    owners = list(scope_owners(region))
-    if isinstance(region, LoopRegion):
-        owners.append(region)
-    return {
-        name
-        for owner in owners
-        if isinstance(owner, nodes.EntryNode) or (isinstance(owner, LoopRegion) and owner.init_statement is not None)
-        for name in bound_names(owner)
-    }
+    names: set[str] = set()
+    regions = [region]
+    while regions:
+        inner = regions.pop()
+        if isinstance(inner, LoopRegion) and inner.init_statement is not None:
+            names |= bound_names(inner)
+        for block in inner.nodes():
+            if isinstance(block, SDFGState):
+                for entry in block.scope_entries():
+                    names |= bound_names(entry)
+            elif isinstance(block, AbstractControlFlowRegion):
+                regions.append(block)
+    return names
 
 
 def interstate_bound_names(region: AbstractControlFlowRegion, own_loop: LoopRegion | None = None) -> set[str]:
     """Names assigned by the interstate edges and loop statements of ``region``, excluding nested SDFGs. Excludes the
     iterator of ``own_loop``."""
-    from dace.transformation.passes.analysis.loop_analysis import get_assignments  # Avoid import loop
+    from dace.transformation.passes.analysis.loop_analysis import assigned_names  # Avoid import loop
 
-    names = {name for edge in region.all_interstate_edges() for name in edge.data.assignments}
-    for loop in region.all_control_flow_regions():
-        if isinstance(loop, LoopRegion):
-            header = get_assignments(loop.init_statement).keys() | get_assignments(loop.update_statement).keys()
-            names |= header - {loop.loop_variable} if loop is own_loop else header
+    names: set[str] = set()
+    for inner in region.all_control_flow_regions():
+        for edge in inner.edges():
+            names.update(edge.data.assignments)
+        if isinstance(inner, LoopRegion):
+            header = assigned_names(inner.init_statement) | assigned_names(inner.update_statement)
+            names |= header - {inner.loop_variable} if inner is own_loop else header
     return names
 
 

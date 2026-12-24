@@ -3,6 +3,7 @@
 Various analyses concerning LopoRegions, and utility functions to get information about LoopRegions for other passes.
 """
 
+import ast
 from typing import TYPE_CHECKING
 
 import sympy
@@ -76,6 +77,21 @@ def get_assignments(statement) -> dict[str, str]:
         visitor.visit(code)
         assignments.update(visitor.assignments)
     return assignments
+
+
+def assigned_names(statement) -> set[str]:
+    """The names ``get_assignments`` maps, without their expressions."""
+    if statement is None:
+        return set()
+    codes = statement.code if isinstance(statement.code, list) else [statement.code]
+    return {
+        target.id
+        for code in codes
+        for node in ast.walk(code)
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
 
 
 def get_init_assignment(loop: LoopRegion) -> symbolic.SymbolicType | None:
