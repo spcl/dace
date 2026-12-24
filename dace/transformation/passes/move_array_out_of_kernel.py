@@ -10,6 +10,7 @@ kernel, with one disjoint slice per GPU thread, and an array small enough for re
 
 import ast
 import copy
+import itertools
 import logging
 import numbers
 import re
@@ -503,6 +504,23 @@ def kernel_assigned_read(hierarchy: list[SDFG], name: str) -> tuple[SDFG, str, s
     return hierarchy[depth], expr.value.id, ast.unparse(expr.slice)
 
 
+def bounded_in(hierarchy: list[SDFG], name: str) -> bool:
+    """Whether the symbol ``name`` of ``hierarchy[0]`` takes its bound there: a nest of the kernel gives it its value
+    and every nest in between hands it down under that name. Any other symbol is bounded where the array passes out of
+    the nest that renames it or that a loop over it encloses, in the names used there (:func:`plan_hops`)."""
+    for sdfg, outer in itertools.pairwise(hierarchy):
+        if assigns_symbol(sdfg, name):
+            return True
+        node, state = sdfg.parent_nsdfg_node, sdfg.parent
+        if str(node.symbol_mapping.get(name)) != name:
+            return False
+        if outer is not hierarchy[-1] and any(
+            loop.loop_variable == name for loop in loop_analysis.enclosing_loops(state)
+        ):
+            return False
+    return False
+
+
 def spans_whole(node: nodes.NestedSDFG, inner: dt.Data, outer: dt.Data) -> bool:
     """Whether the nest ``node`` describes ``outer`` whole by its connector ``inner``: it then addresses the container
     as the parent does, whatever window its edge names."""
@@ -589,10 +607,8 @@ def extent_bounds(
     result = []
     taken = OrderedSet((*kernel_sdfg.arrays, *kernel_sdfg.symbols, *(b.bound for b in planned or [])))
     facts = hierarchy[0].facts()
-    # A loop around a nest is bounded where the array passes out of that nest (:func:`plan_hops`)
-    around = {loop.loop_variable for nest in hierarchy[:-2] for loop in loop_analysis.enclosing_loops(nest.parent)}
-    for sym in sorted({str(s) for d in desc.shape for s in symbolic.pystr_to_symbolic(d).free_symbols} - around):
-        if not any(assigns_symbol(sdfg, sym) for sdfg in hierarchy[:-1]):
+    for sym in sorted({str(s) for d in desc.shape for s in symbolic.pystr_to_symbolic(d).free_symbols}):
+        if not bounded_in(hierarchy, sym):
             continue
         # The maximum of ``sym`` bounds an extent that grows with it, the minimum one that shrinks
         signs = {
@@ -905,6 +921,32 @@ def pass_out_through_nests(plan: LiftPlan) -> None:
         inner_name = outer_name
 
 
+def scaled_stride(
+    stride: symbolic.SymbolicType,
+    old: list[symbolic.SymbolicType],
+    new: list[symbolic.SymbolicType],
+    bound: dict[sympy.Symbol, sympy.Symbol],
+) -> symbolic.SymbolicType:
+    """``stride`` of a view of an array whose strides the lift took from ``old`` to ``new``: a multiple of one of them
+    stays that multiple of it (``n + 1`` of ``[n + 1, 1]`` takes the lifted row's stride, whatever bounds ``n``).
+    Any other takes the bounds of the extent symbols and the factor of the innermost axis.
+
+    :raises NotImplementedError: The result would still step by an extent of one thread or iteration.
+    """
+    stride, *old = [symbolic.pystr_to_symbolic(value) for value in (stride, *old)]
+    new = [symbolic.pystr_to_symbolic(value) for value in new]
+    extents = {str(sym) for value in old for sym in value.free_symbols}
+    for before, after in zip(old, new, strict=True):
+        ratio = symbolic.simplify(stride / before)
+        if extents.isdisjoint(str(sym) for sym in ratio.free_symbols):
+            return ratio * after
+    result = stride.subs(bound) * symbolic.simplify(new[-1] / old[-1].subs(bound))
+    left = (extents - {str(sym) for value in new for sym in value.free_symbols}) & {str(s) for s in result.free_symbols}
+    if left:
+        raise NotImplementedError(f"A view steps by {stride}, whose {sorted(left)} the lifted array has no bound for")
+    return result
+
+
 def restride_views(
     sdfg: SDFG,
     name: str,
@@ -912,15 +954,12 @@ def restride_views(
     new: list[symbolic.SymbolicType],
     bound: dict[sympy.Symbol, sympy.Symbol],
 ) -> list[tuple[str, list[symbolic.SymbolicType], list[symbolic.SymbolicType]]]:
-    """Views of ``name`` in ``sdfg`` scale their strides as the lift scaled ``old`` to ``new``: one factor for every
-    axis, the packed extent of the map dimensions placed inside them (1 when they are outside), after the extent
-    symbols the lift bounded (``bound``) take their bounds, as the strides of ``new`` do.
+    """Views of ``name`` in ``sdfg`` scale their strides as the lift scaled ``old`` to ``new`` (:func:`scaled_stride`).
 
     :returns: Each view that changed, with its strides before and after.
     """
-    factor = symbolic.simplify(symbolic.pystr_to_symbolic(new[-1]) / symbolic.pystr_to_symbolic(old[-1]).subs(bound))
     restrided = []
-    if factor == 1 and not bound:
+    if old == new:
         return restrided
     scaled, pending = {name}, [name]
     while pending:
@@ -940,8 +979,8 @@ def restride_views(
                         before = list(view.strides)
                         view.set_shape(
                             view.shape,
-                            strides=[symbolic.pystr_to_symbolic(st).subs(bound) * factor for st in before],
-                            total_size=symbolic.pystr_to_symbolic(view.total_size).subs(bound) * factor,
+                            strides=[scaled_stride(st, old, new, bound) for st in before],
+                            total_size=scaled_stride(view.total_size, old, new, bound),
                         )
                         restrided.append((other.data, before, list(view.strides)))
                         scaled.add(other.data)
