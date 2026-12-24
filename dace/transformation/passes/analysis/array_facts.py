@@ -2063,6 +2063,21 @@ def write_bounds(
     # index over the iterator's range: the box spans both ends
     if guard != UNGUARDED and inner_iterators(state, loop) & {str(x) for x in guard.free_symbols}:
         return None
+    # A map enclosing the access node varies its parameters within an iteration; treat them as unresolved rather than
+    # loop-invariant constants
+    anchor = edge.dst if isinstance(edge.dst, nodes.AccessNode) else edge.src
+    scope_entry = state.entry_node(anchor)
+    map_params: set[str] = set()
+    while scope_entry is not None:
+        if isinstance(scope_entry, nodes.MapEntry):
+            map_params.update(scope_entry.map.params)
+        scope_entry = state.entry_node(scope_entry)
+    if map_params:
+        used = {str(x) for lo, hi in box for e in (lo, hi) for x in e.free_symbols}
+        if guard != UNGUARDED:
+            used |= {str(x) for x in guard.free_symbols}
+        if used & map_params:
+            return None
     region = state.parent_graph
     while region is not None and region is not loop:
         if isinstance(region, LoopRegion):

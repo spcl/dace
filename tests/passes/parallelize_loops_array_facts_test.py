@@ -858,6 +858,85 @@ def test_a_scalar_that_may_hold_another_value_at_its_use_is_not_read_through(def
     assert array_facts.conflict_free_under_facts(sdfg, loop, "out") is None
 
 
+def overlapping_inner_loop_scatter() -> tuple[dace.SDFG, LoopRegion]:
+    """``for ky in 0:K: map b in 0:B: for i in 0:H: out[b, i + ky] += val[b, i]`` (convt2d shape).
+
+    Iterations of ``ky`` update overlapping rows of ``out`` as the inner loop ``i`` sweeps ``0:H``.
+    """
+    b_sym, h_sym, k_sym = dace.symbol("B"), dace.symbol("H"), dace.symbol("K")
+    sdfg = dace.SDFG("overlapping_inner_loop_scatter")
+    sdfg.add_symbol("B", dace.int64)
+    sdfg.add_symbol("H", dace.int64)
+    sdfg.add_symbol("K", dace.int64)
+    sdfg.add_array("val", [b_sym, h_sym], dace.float64)
+    sdfg.add_array("out", [b_sym, h_sym + k_sym - 1], dace.float64)
+
+    loop = LoopRegion("outer_ky", "ky < K", "ky", "ky = 0", "ky = ky + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+
+    inner_sdfg = dace.SDFG("inner_body")
+    inner_sdfg.add_symbol("B", dace.int64)
+    inner_sdfg.add_symbol("H", dace.int64)
+    inner_sdfg.add_symbol("K", dace.int64)
+    inner_sdfg.add_symbol("b", dace.int64)
+    inner_sdfg.add_symbol("ky", dace.int64)
+    inner_sdfg.add_array("val", [b_sym, h_sym], dace.float64)
+    inner_sdfg.add_array("out", [b_sym, h_sym + k_sym - 1], dace.float64)
+    inner_loop = LoopRegion("inner_i", "i < H", "i", "i = 0", "i = i + 1")
+    inner_sdfg.add_node(inner_loop, is_start_block=True)
+    inner_state = inner_loop.add_state("add", is_start_block=True)
+    tasklet = inner_state.add_tasklet("add", {"a", "v"}, {"o"}, "o = a + v")
+    inner_state.add_edge(inner_state.add_read("out"), None, tasklet, "a", dace.Memlet("out[b, i + ky]"))
+    inner_state.add_edge(inner_state.add_read("val"), None, tasklet, "v", dace.Memlet("val[b, i]"))
+    inner_state.add_edge(tasklet, "o", inner_state.add_write("out"), None, dace.Memlet("out[b, i + ky]"))
+
+    entry, exit_node = state.add_map("batches", {"b": "0:B"})
+    ns = state.add_nested_sdfg(
+        inner_sdfg,
+        {"val", "out"},
+        {"out"},
+        symbol_mapping={"B": "B", "H": "H", "K": "K", "b": "b", "ky": "ky"},
+    )
+    state.add_memlet_path(state.add_read("val"), entry, ns, dst_conn="val", memlet=dace.Memlet("val[b, 0:H]"))
+    state.add_memlet_path(state.add_read("out"), entry, ns, dst_conn="out", memlet=dace.Memlet("out[b, ky:ky + H]"))
+    state.add_memlet_path(
+        ns, exit_node, state.add_write("out"), src_conn="out", memlet=dace.Memlet("out[b, ky:ky + H]")
+    )
+    return sdfg, loop
+
+
+def test_an_inner_loop_index_added_to_the_outer_iterator_is_not_proven_conflict_free():
+    # Reproducer (convt2d_maxpool_htanh_mean_tanh): exact_accesses left inner loop variables unresolved,
+    # so conflict_free_under_facts treated them as loop-invariant constants and lifted ``ky`` without a WCR.
+    sdfg, loop = overlapping_inner_loop_scatter()
+    sdfg.validate()
+    assert array_facts.conflict_free_under_facts(sdfg, loop, "out") is None
+
+    ParallelizeLoops().apply_pass(sdfg, {})
+    sdfg.validate()
+    if "ky" not in loop_variables(sdfg):
+        # If lifted by reduce_accumulations, every map exit writing ``out`` must carry a WCR.
+        wcr_writes = [
+            edge.data.wcr
+            for sd in sdfg.all_sdfgs_recursive()
+            for st in sd.states()
+            for edge in st.edges()
+            if isinstance(edge.src, dace.nodes.MapExit) and edge.data.data == "out"
+        ]
+        assert wcr_writes and all(wcr is not None for wcr in wcr_writes)
+
+    rng = np.random.default_rng(11)
+    b_val, h_val, k_val = 4, 12, 3
+    val = rng.standard_normal((b_val, h_val))
+    out = np.zeros((b_val, h_val + k_val - 1))
+    sdfg(val=val, out=out, B=b_val, H=h_val, K=k_val)
+    expected = np.zeros_like(out)
+    for ky in range(k_val):
+        expected[:, ky : ky + h_val] += val
+    assert np.allclose(out, expected, rtol=1e-12, atol=1e-12)
+
+
 if __name__ == "__main__":
     import sys
 
