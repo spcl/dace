@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import ast
 import itertools
@@ -179,6 +180,14 @@ def assign_targets(code) -> set[str]:
     return names
 
 
+def loop_header_targets(loop: LoopRegion) -> set[str]:
+    """Symbols assigned by ``loop``'s header: its loop variable, init statement, and update statement."""
+    targets = assign_targets(loop.init_statement) | assign_targets(loop.update_statement)
+    if loop.loop_variable:
+        targets.add(loop.loop_variable)
+    return targets
+
+
 def loop_bound_symbols(loop: LoopRegion) -> set[str]:
     """Symbols a loop rebinds per iteration: its interstate-edge assignments plus what the meta
     code of it and of any loop nested in it binds. ``replace_meta_accesses`` rewrites the init and
@@ -186,19 +195,17 @@ def loop_bound_symbols(loop: LoopRegion) -> set[str]:
     ``(- 1) = ((- 1) + 1)``."""
     bound = {s for e in loop.all_interstate_edges() for s in e.data.assignments.keys()}
     for blk in itertools.chain((loop,), loop.all_control_flow_blocks()):
-        if not isinstance(blk, LoopRegion):
-            continue
-        if blk.loop_variable:
-            bound.add(blk.loop_variable)
-        bound |= assign_targets(blk.init_statement)
-        bound |= assign_targets(blk.update_statement)
+        if isinstance(blk, LoopRegion):
+            bound |= loop_header_targets(blk)
     return bound
 
 
 def rebound_names(sd: SDFG) -> set[str]:
-    """The names ``sd``'s control flow assigns, on an interstate edge or as a loop variable."""
+    """The names ``sd``'s control flow assigns, on an interstate edge or by a loop header."""
     rebound = {lhs for e in sd.all_interstate_edges() for lhs in e.data.assignments}
-    rebound |= {blk.loop_variable for blk in sd.all_control_flow_blocks() if isinstance(blk, LoopRegion)}
+    for blk in sd.all_control_flow_blocks():
+        if isinstance(blk, LoopRegion):
+            rebound |= loop_header_targets(blk)
     return rebound
 
 
@@ -292,7 +299,8 @@ def reads_data(value, owner: SDFG, data_bound: set[str] = frozenset()) -> bool:
 
 def consistent_bindings(sd: SDFG | ControlFlowRegion) -> dict[str, str | None]:
     """Every symbol ``sd``'s interstate edges bind, mapped to the RHS all its binding edges agree
-    on -- or ``None`` where they disagree or the binding is self-referential (``i = i + 1``).
+    on -- or ``None`` where they disagree, the binding is self-referential (``i = i + 1``), or a
+    loop header or entry scope also binds the symbol.
 
     Collection only; it says what a symbol IS, not whether substituting it is safe. The
     elimination round below adds its own scope guard on top, and
@@ -307,6 +315,15 @@ def consistent_bindings(sd: SDFG | ControlFlowRegion) -> dict[str, str | None]:
             if lhs not in bindings:
                 bindings[lhs] = rhs
             elif bindings[lhs] is not None and bindings[lhs] != rhs:
+                bindings[lhs] = None
+    if not bindings:
+        return bindings
+    for blk in itertools.chain((sd,), sd.all_control_flow_blocks()):
+        if isinstance(blk, LoopRegion):
+            for lhs in loop_header_targets(blk) & bindings.keys():
+                bindings[lhs] = None
+        elif isinstance(blk, SDFGState):
+            for lhs in scope_bound_names(blk) & bindings.keys():
                 bindings[lhs] = None
     return bindings
 
