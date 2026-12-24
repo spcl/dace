@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import warnings
 from copy import deepcopy
+from unittest import mock
 
 import pytest
 
@@ -431,6 +432,90 @@ def test_a_local_transient_scalar_a_tasklet_names_is_no_argument() -> None:
     state.add_edge(reader, "b", state.add_write("B"), None, dace.Memlet("B[0]"))
 
     assert list(state.arglist()) == ["B"]
+
+
+def test_move_contents_to_empty_state_moves_in_bulk_and_reparents_nested_sdfgs() -> None:
+    """Moving a state into an empty sibling state transfers the graph in bulk and updates nested SDFG parents."""
+    sdfg = dace.SDFG("move_bulk")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    src = sdfg.add_state("src", is_start_block=True)
+    dst = sdfg.add_state("dst")
+    sdfg.add_edge(src, dst, dace.InterstateEdge())
+
+    inner = dace.SDFG("inner")
+    inner.add_array("a", [4], dace.float64)
+    inner.add_array("b", [4], dace.float64)
+    istate = inner.add_state("is0", is_start_block=True)
+    istate.add_mapped_tasklet(
+        "copy",
+        {"i": "0:4"},
+        {"x": dace.Memlet("a[i]")},
+        "y = x + 1.0",
+        {"y": dace.Memlet("b[i]")},
+        external_edges=True,
+    )
+    nsdfg_node = src.add_nested_sdfg(inner, {"a"}, {"b"})
+    src.add_edge(src.add_read("A"), None, nsdfg_node, "a", dace.Memlet("A[0:4]"))
+    src.add_edge(nsdfg_node, "b", src.add_write("B"), None, dace.Memlet("B[0:4]"))
+    before_nodes = src.number_of_nodes()
+    before_edges = src.number_of_edges()
+
+    with (
+        mock.patch.object(SDFGState, "release_node", wraps=src.release_node) as released,
+        mock.patch.object(SDFGState, "add_edge", wraps=dst.add_edge) as added_edge,
+    ):
+        src.move_contents_to(dst)
+
+    assert released.call_count == 0
+    assert added_edge.call_count == 0
+    assert src.is_empty()
+    assert dst.number_of_nodes() == before_nodes
+    assert dst.number_of_edges() == before_edges
+    assert inner.parent is dst
+    assert inner.parent_sdfg is sdfg
+    assert inner.parent_nsdfg_node is nsdfg_node
+    sdfg.validate()
+
+
+def test_scope_children_populates_toparent_cache_and_schedule_avoids_copy() -> None:
+    """scope_children() populates the parent cache and scope schedule queries read it without copying scope_dict()."""
+    from dace.sdfg.scope import get_node_schedule, is_in_scope
+
+    sdfg = dace.SDFG("scope_cache")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    state = sdfg.add_state("main", is_start_block=True)
+    tasklet, entry, exit_node = state.add_mapped_tasklet(
+        "work",
+        {"i": "0:4"},
+        {"x": dace.Memlet("A[i]")},
+        "y = x + 1.0",
+        {"y": dace.Memlet("B[i]")},
+        external_edges=True,
+    )
+    entry.map.schedule = dace.ScheduleType.GPU_Device
+    assert state._scope_dict_toparent_cached is None
+    state.scope_children()
+    assert state._scope_dict_toparent_cached is not None
+
+    with mock.patch.object(state, "scope_dict", wraps=state.scope_dict) as copied:
+        assert get_node_schedule(sdfg, state, tasklet) == dace.ScheduleType.GPU_Device
+        assert is_in_scope(sdfg, state, tasklet, [dace.ScheduleType.GPU_Device])
+    assert copied.call_count == 0
+    assert exit_node is not None
+
+
+def test_unordered_arglist_with_empty_shared_transients_skips_recomputation() -> None:
+    """Passing an explicit empty shared_transients list does not recompute sdfg.shared_transients()."""
+    sdfg = dace.SDFG("empty_shared")
+    sdfg.add_array("A", [4], dace.float64)
+    state = sdfg.add_state("s0", is_start_block=True)
+    state.add_read("A")
+
+    with mock.patch.object(sdfg, "shared_transients", wraps=sdfg.shared_transients) as scanned:
+        state.unordered_arglist(shared_transients=[])
+    assert scanned.call_count == 0
 
 
 if __name__ == "__main__":

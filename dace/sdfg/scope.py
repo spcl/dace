@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import collections
 import copy
 
@@ -198,12 +199,11 @@ def get_node_schedule(sdfg: "dace.sdfg.SDFG", state: "dace.sdfg.SDFGState", node
     """
     while sdfg is not None:
         if state is not None and node is not None:
-            sdict = state.scope_dict()
-            scope = sdict[node]
+            scope = state.entry_node(node)
             while scope is not None:
                 if scope.schedule != dtypes.ScheduleType.Default:
                     return scope.schedule
-                scope = sdict[scope]
+                scope = state.entry_node(scope)
         # Traverse up nested SDFGs
         if sdfg.parent is not None:
             parent = sdfg.parent_sdfg
@@ -228,12 +228,11 @@ def is_in_scope(
     """
     while sdfg is not None:
         if state is not None and node is not None:
-            sdict = state.scope_dict()
-            scope = sdict[node]
+            scope = state.entry_node(node)
             while scope is not None:
                 if scope.schedule in schedules:
                     return True
-                scope = sdict[scope]
+                scope = state.entry_node(scope)
         # Traverse up nested SDFGs
         if sdfg.parent is not None:
             parent = sdfg.parent_sdfg
@@ -291,8 +290,7 @@ def devicelevel_block_size(
     """
 
     while sdfg is not None:
-        sdict = state.scope_dict()
-        scope = sdict[node]
+        scope = state.entry_node(node)
         while scope is not None:
             if scope.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
                 return tuple(scope.map.range.size())
@@ -305,7 +303,7 @@ def devicelevel_block_size(
 
                 return gpu_helpers.dynamic_map_block_dims()
 
-            scope = sdict[scope]
+            scope = state.entry_node(scope)
         # Traverse up nested SDFGs, through the node that holds this one (wherever its state sits in the region tree)
         if sdfg.parent is None:
             return None

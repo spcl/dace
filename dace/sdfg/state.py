@@ -738,6 +738,10 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
 
             # Cache result
             self._scope_dict_tochildren_cached = result
+            if self._scope_dict_toparent_cached is None:
+                toparent = {node: scope for scope, children in result.items() for node in children}
+                if len(toparent) == self.number_of_nodes():
+                    self._scope_dict_toparent_cached = toparent
             result = copy.copy(result)
 
         if return_ids:
@@ -978,7 +982,8 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
         self, defined_syms=None, shared_transients=None
     ) -> tuple[dict[str, dt.Data], dict[str, dt.Data]]:
         sdfg: SDFG = self.sdfg
-        shared_transients = shared_transients or sdfg.shared_transients()
+        if shared_transients is None:
+            shared_transients = sdfg.shared_transients()
         sdict = self.scope_dict()
 
         data_args = {}
@@ -1286,9 +1291,10 @@ class ControlGraphView(BlockGraphView, abc.ABC):
     def read_and_write_sets(self) -> tuple[set[AnyStr], set[AnyStr]]:
         read_set = set()
         write_set = set()
+        array_names = self.sdfg.arrays.keys()
         for block in self.nodes():
             for edge in self.in_edges(block):
-                read_set |= edge.data.free_symbols & self.sdfg.arrays.keys()
+                read_set |= edge.data.free_symbols & array_names
             rs, ws = block.read_and_write_sets()
             read_set.update(rs)
             write_set.update(ws)
@@ -1876,6 +1882,31 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
     def move_contents_to(self, target: "SDFGState") -> None:
         """Moves every node and edge of this state into ``target`` of the same SDFG. A move removes nothing: no
         ordering is added (as :meth:`remove_node` adds for a removed node)."""
+        if target.is_empty() and target.sdfg is self.sdfg:
+            nested_nodes = [
+                (node, subtree_regions(node) if node.sdfg.parent is self else [])
+                for node in self._nodes
+                if isinstance(node, nd.NestedSDFG) and node.sdfg is not None
+            ]
+            for node, released in nested_nodes:
+                unregister_regions(self, node, released)
+            target._nx, self._nx = self._nx, target._nx
+            target._nodes, self._nodes = self._nodes, target._nodes
+            target._edges, self._edges = self._edges, target._edges
+            target._node_indices, self._node_indices = self._node_indices, target._node_indices
+            target._node_list, self._node_list = self._node_list, target._node_list
+            target._scope_dict_toparent_cached = self._scope_dict_toparent_cached
+            target._scope_dict_tochildren_cached = self._scope_dict_tochildren_cached
+            target._scope_tree_cached = self._scope_tree_cached
+            target._scope_leaves_cached = self._scope_leaves_cached
+            target._entry_nodes_cached = self._entry_nodes_cached
+            self._clear_scopedict_cache()
+            for node, regions in nested_nodes:
+                node.sdfg.parent = target
+                node.sdfg.parent_sdfg = target.sdfg
+                node.sdfg.parent_nsdfg_node = node
+                register_regions(target, node, regions)
+            return
         edges = [(e.src, e.src_conn, e.dst, e.dst_conn, e.data) for e in self.edges()]
         moved = list(self.nodes())
         for node in moved:

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A constant-stride residue-class scan is a CPU lift, not a GPU one.
 
 The decomposition of ``b[i] = b[i - S] + a[i]`` into ``S`` independent prefix scans exposes exactly
@@ -9,6 +10,8 @@ against the same graph without it: ``s1221`` 1.30e4 vs 1.02e3 ms, ``fission_dep_
 ``target='gpu'`` and must leave the CPU pipeline alone.
 """
 
+from unittest import mock
+
 import numpy as np
 import pytest
 
@@ -16,7 +19,11 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize import pipeline as canon
-from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import residue_classes_too_narrow_for_gpu
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import (
+    LiftScans,
+    residue_classes_too_narrow_for_gpu,
+)
+from dace.transformation.passes.parallelization import parallelize_loops
 
 LEN_1D = dace.symbol("LEN_1D", dtype=dace.int64)
 
@@ -96,6 +103,45 @@ def test_the_gated_graph_still_computes():
     got = b.copy()
     sdfg(a=a, b=got, LEN_1D=n)
     assert np.allclose(got, want), f"{got} != {want}"
+
+
+@dace.program
+def five_inner_loops_under_2d_parallel(a: dace.float64[8, 8, 8], b: dace.float64[8, 8, 8]):
+    for i in range(8):
+        for j in range(8):
+            for k0 in range(1, 8):
+                a[i, j, k0] = a[i, j, k0 - 1] + b[i, j, k0]
+            for k1 in range(1, 8):
+                a[i, j, k1] = a[i, j, k1 - 1] + b[i, j, k1]
+            for k2 in range(1, 8):
+                a[i, j, k2] = a[i, j, k2 - 1] + b[i, j, k2]
+            for k3 in range(1, 8):
+                a[i, j, k3] = a[i, j, k3 - 1] + b[i, j, k3]
+            for k4 in range(1, 8):
+                a[i, j, k4] = a[i, j, k4 - 1] + b[i, j, k4]
+
+
+def test_gpu_2d_enclosing_check_probes_each_outer_loop_once():
+    """Checking whether inner loops sit under 2D parallel loops probes each enclosing loop once, not once per child."""
+    sdfg = five_inner_loops_under_2d_parallel.to_sdfg(simplify=True)
+    original = parallelize_loops.loop_parallelizes
+    probed: list[LoopRegion] = []
+
+    def record(loop, *args, **kwargs):
+        probed.append(loop)
+        return original(loop, *args, **kwargs)
+
+    with (
+        mock.patch.object(parallelize_loops, "loop_parallelizes", side_effect=record),
+        mock.patch(
+            "dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.loop_parallelizes",
+            side_effect=record,
+        ),
+    ):
+        LiftScans(target="gpu").lift_general_scans(sdfg)
+
+    assert len(probed) == 2, f"expected each of the 2 enclosing loops probed once, got {len(probed)}"
+    assert not scans_of(sdfg)
 
 
 if __name__ == "__main__":

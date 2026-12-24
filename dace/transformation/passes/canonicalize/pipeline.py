@@ -10,7 +10,7 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, nodes, properties, symbolic
 from dace.libraries.fft.hermitian import MarkHermitianInputs
-from dace.sdfg.state import ControlFlowRegion
+from dace.sdfg.state import ControlFlowRegion, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_collapse import MapCollapse
@@ -237,14 +237,27 @@ class ExpandLoweredMaps(ppl.Pass):
     def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
         return []
 
-    def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        del pipeline_results
         expanded = 0
+        symbols = SymbolResolver()
         for sd in sdfg.all_sdfgs_recursive():
             for state in sd.states():
-                for entry in [n for n in state.nodes() if isinstance(n, nodes.MapEntry) and len(n.map.params) > 1]:
-                    if not proven_beyond_loops(state, entry):
-                        MapExpansion.apply_to(sd, map_entry=entry, verify=False)
-                        expanded += 1
+                entries = [
+                    node
+                    for node in state.nodes()
+                    if isinstance(node, nodes.MapEntry)
+                    and len(node.map.params) > 1
+                    and not proven_beyond_loops(state, node)
+                ]
+                for entry in entries:
+                    xform = MapExpansion()
+                    xform.symbols = symbols
+                    xform.setup_match(
+                        sd, state.parent_graph.cfg_id, state.block_id, {MapExpansion.map_entry: state.node_id(entry)}, 0
+                    )
+                    xform.apply(state, sd)
+                    expanded += 1
         return expanded or None
 
 
@@ -620,7 +633,7 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             FuseStates(aggressive_merges=True, order_array_seeds=True),
             # A guard operand loaded between the two maps of a nest rides into the inner one so the nest collapses.
             PatternApplyOnceEverywhere([SinkLoadIntoMap()]),
-            PatternApplyOnceEverywhere([MapCollapse()]),
+            PatternApplyOnceEverywhere([MapCollapse()], state_local=True),
             DetachDisjointReads(),
             # Free tasklets blocking fusion distribute first.
             ppl.Pipeline([FuseScopes(partial_reduce_fusion=True)]),
@@ -663,7 +676,7 @@ def after_fusion_units(target: str) -> list[ppl.Pass]:
         RematerializeDerivedTemporaries(),
         # Zero-seeded scalar sum into one element collapses the outer map.
         ForwardToElement(),
-        PatternApplyOnceEverywhere([MapCollapse()]),
+        PatternApplyOnceEverywhere([MapCollapse()], state_local=True),
     ]
     return units
 
@@ -683,7 +696,7 @@ def recompose(target: str) -> Stages:
         (label, EmptyLoopElimination()),
         # Lifted maps are one-dimensional nests: collapse them so arms merge into one selecting map before the guards
         # sink into each.
-        (label, PatternApplyOnceEverywhere([MapCollapse()])),
+        (label, PatternApplyOnceEverywhere([MapCollapse()], state_local=True)),
         (label, NormalizeGuards(rows=(1, 4, 5))),
         (label, NormalizeGuards(final_distribute=True)),
     ]
@@ -725,7 +738,7 @@ def finish() -> Stages:
         # Forwarding leaves one-element copies as tasklets; lowering earlier blocks perfect-nest collapse.
         (FINISH, OneElementCopiesToTasklets()),
         # Terminal inlining leaves nests perfect that fusion saw imperfect.
-        (FINISH, PatternApplyOnceEverywhere([MapCollapse()])),
+        (FINISH, PatternApplyOnceEverywhere([MapCollapse()], state_local=True)),
         # Collapsed row-write-only nests shrink their row axis.
         (FINISH, EliminateDeadStores()),
         # Cut rows leave one-iteration maps; drop the trivial parameter.

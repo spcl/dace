@@ -50,7 +50,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.replace import replace_in_codeblock
-from dace.sdfg.sdfg import InterstateEdge
+from dace.sdfg.sdfg import InterstateEdge, forget_facts, memoize_facts
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -103,6 +103,7 @@ from dace.transformation.passes.canonicalize.normalization.demote_non_structural
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.passes.loop_to_reduce import only_read_modify_written
 from dace.transformation.passes.parallelization.parallelize_loops import (
+    ProbeSession,
     all_convertible,
     convert_updates,
     loop_parallelizes,
@@ -1393,21 +1394,28 @@ def residue_classes_too_narrow_for_gpu(infos: list["_Scan"]) -> bool:
     return bool(infos) and all(isinstance(i.scan_stride, int) and i.scan_stride > 1 for i in infos)
 
 
-def enclosed_by_2d_parallel_loops(loop: LoopRegion) -> bool:
+def enclosed_by_2d_parallel_loops(loop: LoopRegion, session: ProbeSession | None = None) -> bool:
     """Whether ``loop`` sits inside at least two parallelizable enclosing loops.
 
     On GPU, two or more parallel outer axes already form a 2D+ thread grid; neither ``BatchRowScans``
     (1D outer maps) nor a block-collective scan can parallelize an inner ``Scan`` there, so lifting
     lowers back to a serial ``pure`` loop with per-thread staging buffers promoted to global memory.
     """
-    parallel_ancestors = 0
+    ancestors: list[LoopRegion] = []
     parent = loop.parent_graph
     while parent is not None:
-        if isinstance(parent, LoopRegion) and loop_parallelizes(parent):
+        if isinstance(parent, LoopRegion):
+            ancestors.append(parent)
+        parent = parent.parent_graph
+    if len(ancestors) < 2:
+        return False
+    parallel_ancestors = 0
+    for ancestor in ancestors:
+        is_parallel = session.verdict(ancestor).accepted if session is not None else loop_parallelizes(ancestor)
+        if is_parallel:
             parallel_ancestors += 1
             if parallel_ancestors >= 2:
                 return True
-        parent = parent.parent_graph
     return False
 
 
@@ -3221,76 +3229,96 @@ class LiftScans(ppl.Pass):
         # The general SCAN row: array-carried and affine shapes, matcher-decided. The carried plan
         # misses computed deltas and conditional bodies that ``_match_all`` handles, so it cannot gate this walk.
         if self.lift_scan:
-            # Use owner, not sdfg: loops in nested SDFGs name their own arrays.
-            for loop, parent, owner in selected_loop_candidates(index_loops(sdfg), self._only):
-                if loop.pinned_by:
-                    # Deliberate sequential fallback from stride specialization; do not re-match.
-                    continue
-                if self.target == "gpu" and enclosed_by_2d_parallel_loops(loop):
-                    # 2D+ parallel outer loops already saturate the GPU grid; lifting an inner scan
-                    # falls back to a serial pure loop with per-thread staging buffers in global memory.
-                    continue
-                infos = _match_all(loop, owner, allow_multi_slot=True)
-                if not infos and fission_blocked_scan_tasklets(loop, owner):
+            session = ProbeSession()
+            with memoize_facts(sdfg):
+                # Use owner, not sdfg: loops in nested SDFGs name their own arrays.
+                for loop, parent, owner in selected_loop_candidates(index_loops(sdfg), self._only):
+                    if loop.pinned_by:
+                        # Deliberate sequential fallback from stride specialization; do not re-match.
+                        continue
+                    if self.target == "gpu" and enclosed_by_2d_parallel_loops(loop, session):
+                        # 2D+ parallel outer loops already saturate the GPU grid; lifting an inner scan
+                        # falls back to a serial pure loop with per-thread staging buffers in global memory.
+                        continue
                     infos = _match_all(loop, owner, allow_multi_slot=True)
-                infos = [info for info in infos if _masked_scan_has_known_identity(info, owner)]
-                if self.target == "gpu" and residue_classes_too_narrow_for_gpu(infos):
-                    # Deliberately not taken: leave for LoopToMap or the sequential fallback.
-                    continue
-                # Multi-slot scans route to the dedicated rewrite; otherwise stay sequential.
-                if infos and _is_multi_slot(infos):
-                    if _multi_slot_liftable(infos):
-                        _lift_nonempty(
-                            parent, loop, owner, lambda region: _rewrite_multi_slot(region, loop, infos, owner)
-                        )
-                        lifted += 1
+                    if not infos and fission_blocked_scan_tasklets(loop, owner):
+                        session.forget(owner)
+                        forget_facts(owner)
+                        infos = _match_all(loop, owner, allow_multi_slot=True)
+                    infos = [info for info in infos if _masked_scan_has_known_identity(info, owner)]
+                    if self.target == "gpu" and residue_classes_too_narrow_for_gpu(infos):
+                        # Deliberately not taken: leave for LoopToMap or the sequential fallback.
                         continue
-                    # Not a clean forward-flat slot set: drop the match.
-                    infos = []
-                # Nested vector scan: keep the inner map, avoiding a strided Scan
-                # apply; a non-parallel inner loop has no map to keep and is lifted.
-                if infos:
-                    infos = [
-                        info
-                        for info in infos
-                        if not (info.inner_loop is not None and self.inner_loop_parallelizable(info.inner_loop, owner))
-                    ]
-                if infos:
-                    guard = _symbolic_stride_guard(infos, owner.facts())
-                    if guard is not None and _stride_disproven(infos, SymbolResolver().facts_at(loop)):
-                        continue
-                    if guard is not None:
-                        # Symbolic unproven stride: specialize as if stride >= 1 else sequential,
-                        # since the scan is valid only for stride >= 1.
-                        _lift_nonempty(
-                            parent,
-                            loop,
-                            owner,
-                            lambda region: self.specialize_scan_under_stride_guard(region, loop, guard, owner, infos),
-                        )
-                        lifted += 1
-                        continue
+                    # Multi-slot scans route to the dedicated rewrite; otherwise stay sequential.
+                    if infos and _is_multi_slot(infos):
+                        if _multi_slot_liftable(infos):
+                            _lift_nonempty(
+                                parent, loop, owner, lambda region: _rewrite_multi_slot(region, loop, infos, owner)
+                            )
+                            session.forget(owner)
+                            forget_facts(owner)
+                            lifted += 1
+                            continue
+                        # Not a clean forward-flat slot set: drop the match.
+                        infos = []
+                    # Nested vector scan: keep the inner map, avoiding a strided Scan
+                    # apply; a non-parallel inner loop has no map to keep and is lifted.
+                    if infos:
+                        infos = [
+                            info
+                            for info in infos
+                            if not (
+                                info.inner_loop is not None and self.inner_loop_parallelizable(info.inner_loop, owner)
+                            )
+                        ]
+                    if infos:
+                        guard = _symbolic_stride_guard(infos, owner.facts())
+                        if guard is not None and _stride_disproven(infos, session.resolver.facts_at(loop)):
+                            continue
+                        if guard is not None:
+                            # Symbolic unproven stride: specialize as if stride >= 1 else sequential,
+                            # since the scan is valid only for stride >= 1.
+                            _lift_nonempty(
+                                parent,
+                                loop,
+                                owner,
+                                lambda region: self.specialize_scan_under_stride_guard(
+                                    region, loop, guard, owner, infos
+                                ),
+                            )
+                            session.forget(owner)
+                            forget_facts(owner)
+                            lifted += 1
+                            continue
 
-                    def rewrite_all(region: ControlFlowRegion) -> None:
-                        for info in infos:
-                            rewrite_scan_loop(region, loop, info, owner, self.target == "cpu")
+                        def rewrite_all(region: ControlFlowRegion) -> None:
+                            for info in infos:
+                                rewrite_scan_loop(region, loop, info, owner, self.target == "cpu")
 
-                    _lift_nonempty(parent, loop, owner, rewrite_all)
-                    lifted += len(infos)
-                    continue
-                # The AFFINE shape, the first-order LINEAR recurrence the matcher above
-                # refuses on purpose. Tried only after it declines, so a loop the scalar ops
-                # can lift keeps its existing lowering unchanged.
-                aff = match_affine_scan(loop, owner)
-                # Several carried arrays: the affine match needs exactly one, so at most one of the two applies
-                lifted += lift_split_carriers(parent, loop, owner)
-                if aff is not None:
-                    if carry_distance_kind(aff.stride, SymbolResolver().facts_at(loop)) == "guard":
-                        rewrite = lambda region: self.specialize_affine_by_distance(region, loop, aff, owner)
-                    else:
-                        rewrite = lambda region: rewrite_affine_scan(region, loop, aff, owner)
-                    _lift_nonempty(parent, loop, owner, rewrite)
-                    lifted += 1
+                        _lift_nonempty(parent, loop, owner, rewrite_all)
+                        session.forget(owner)
+                        forget_facts(owner)
+                        lifted += len(infos)
+                        continue
+                    # The AFFINE shape, the first-order LINEAR recurrence the matcher above
+                    # refuses on purpose. Tried only after it declines, so a loop the scalar ops
+                    # can lift keeps its existing lowering unchanged.
+                    aff = match_affine_scan(loop, owner)
+                    # Several carried arrays: the affine match needs exactly one, so at most one of the two applies
+                    split_lifted = lift_split_carriers(parent, loop, owner)
+                    if split_lifted:
+                        session.forget(owner)
+                        forget_facts(owner)
+                        lifted += split_lifted
+                    if aff is not None:
+                        if carry_distance_kind(aff.stride, session.resolver.facts_at(loop)) == "guard":
+                            rewrite = lambda region: self.specialize_affine_by_distance(region, loop, aff, owner)
+                        else:
+                            rewrite = lambda region: rewrite_affine_scan(region, loop, aff, owner)
+                        _lift_nonempty(parent, loop, owner, rewrite)
+                        session.forget(owner)
+                        forget_facts(owner)
+                        lifted += 1
             if lifted > 0:
                 # Propagate memlets to narrow array-extent buffer wires to real scan subsets for downstream passes.
 

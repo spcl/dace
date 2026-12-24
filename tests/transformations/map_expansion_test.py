@@ -1,9 +1,13 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+from unittest import mock
+
 import numpy as np
 import pytest
 
 import dace
 from dace.transformation.dataflow import MapExpansion
+from dace.transformation.passes.canonicalize.pipeline import ExpandLoweredMaps
 
 
 def test_expand_with_inputs():
@@ -282,6 +286,31 @@ def test_a_split_leaving_no_dimension_on_one_side_is_refused(split_at):
     )
     assert sdfg.apply_transformations(MapExpansion, options=dict(split_at=split_at)) == 0
     assert [n.map.params for n in state.nodes() if isinstance(n, dace.nodes.MapEntry)] == [["i", "j", "k"]]
+
+
+def test_expand_lowered_maps_reuses_one_resolver_across_maps():
+    """Expanding many multi-dimensional maps in one state derives the SDFG's facts once, not once per map."""
+    sdfg = dace.SDFG("many_maps")
+    n = dace.symbol("N", dace.int64)
+    sdfg.add_symbol("N", dace.int64)
+    state = sdfg.add_state("main", is_start_block=True)
+    for idx in range(6):
+        sdfg.add_array(f"a{idx}", (n, n), dace.float64)
+        sdfg.add_array(f"b{idx}", (n, n), dace.float64)
+        state.add_mapped_tasklet(
+            f"m{idx}",
+            {"i": "0:N", "j": "0:N"},
+            {"inp": dace.Memlet(f"a{idx}[i, j]")},
+            "out = inp + 1.0",
+            {"out": dace.Memlet(f"b{idx}[i, j]")},
+            external_edges=True,
+        )
+
+    original = dace.SDFG.facts
+    with mock.patch.object(dace.SDFG, "facts", autospec=True, side_effect=original) as derived:
+        assert ExpandLoweredMaps().apply_pass(sdfg, {}) == 6
+    assert derived.call_count == 1
+    sdfg.validate()
 
 
 if __name__ == "__main__":
