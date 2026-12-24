@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains functionality to load, use, and invoke compiled SDFG libraries."""
 
 import builtins
@@ -317,6 +317,7 @@ class CompiledSDFG:
         self._typedict = self._sdfg.arglist()
         self._sig = self._sdfg.signature_arglist(with_types=False, arglist=self._typedict)
         self._free_symbols = self._sdfg.free_symbols
+        self._symbol_arguments = self._free_symbols.intersection(self._sig)
         self._constants = self._sdfg.constants
         self.argnames = argnames
 
@@ -723,6 +724,10 @@ with open(r"{temp_path}", "wb") as f:
                 )
             kwargs.update(positional_arguments)
 
+        missing_symbols = self._symbol_arguments - kwargs.keys()
+        if missing_symbols:
+            kwargs.update(self._infer_symbols(missing_symbols, kwargs))
+
         # NOTE: This might invalidate the elements associated to the return values of
         #   all argument vectors that were created before.
         self._initialize_return_values(kwargs)
@@ -788,6 +793,23 @@ with open(r"{temp_path}", "wb") as f:
         initargs = tuple(carg for carg, aname in callparams if aname in symbols)
 
         return (newargs, initargs)
+
+    def _infer_symbols(self, names: set[str], arguments: dict[str, Any]) -> dict[str, int]:
+        """
+        Infers symbols that the caller did not supply from the shapes and strides of the given arrays.
+
+        :param names: The names of the symbols.
+        :param arguments: The given arguments.
+        :return: The values of the symbols that can be inferred.
+        """
+        # Avoid import loop
+        from dace.frontend.python.parser import infer_symbols_from_datadescriptor
+
+        try:
+            inferred = infer_symbols_from_datadescriptor(self._sdfg, arguments)
+        except ValueError:  # Unknown or ambiguous. The symbol is reported as missing if the program uses it
+            return {}
+        return {name: int(value) for name, value in inferred.items() if name in names and value.is_Integer}
 
     def _missing_argument_message(self, name: str) -> str:
         """The error text for an argument the caller did not supply, naming the
