@@ -531,3 +531,61 @@ def test_a_fold_nested_deeper_adds_to_the_copy_without_atomics():
     np.add.at(expected, ip, src)
     sdfg(ptr=ptr, ip=ip, src=src, bins=bins, N=512, K=4096, M=16)
     np.testing.assert_array_equal(bins, expected)
+
+
+@dace.program
+def repeated_forces_on_atoms(ip: dace.int64[3, N, 16], src: dace.float64[3, N, 16], force: dace.float64[M, 3]):
+    for step in range(3):
+        for i in dace.map[0:N]:
+            for j in range(16):
+                atom = ip[step, i, j]
+                force[atom, 0] += src[step, i, j]
+                force[atom, 1] += 2 * src[step, i, j]
+                force[atom, 2] += 3 * src[step, i, j]
+
+
+# Reproducer: gromacs_nbnxm on 64 cores paid per-call heap allocation/trim (~550 us init + delete),
+# scalar div/mod zeroing, and 4 barriers + malloc/free per commit-by-rows (18 us even when empty)
+def test_range_private_copy_is_on_stack_zeroes_without_dividing_and_commits_without_heap():
+    """The range-private copy lives on the thread stack, zeroes over its axes without div/mod,
+    and commits through a team-shared table with an empty-commit fast path and no malloc/free."""
+    with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+        sdfg = lowered(forces_on_atoms, "range_private_stack_and_commit")
+    code = sdfg.generate_code()[0].clean_code
+    assert "force_range_private[" in code, code
+    assert "aligned_new_array" not in code, code
+    assert "copyprivate" not in code and "malloc(" not in code and "free(" not in code, code
+    assert "if (__shared[0] != 0)" in code, code
+    init_lines = [line for line in code.splitlines() if "force_range_private_init" in line]
+    assert init_lines and not any("/ 3" in line or "% 3" in line for line in init_lines), init_lines
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_hoisted_repeated_scatters_reset_empty_mixed_and_full_commits(threads: int):
+    """A hoisted team alternating all-empty (atomics), mixed (some threads private, some atomic),
+    and all-private steps resets its shared commit flag between steps and matches numpy."""
+    sdfg = compiled(repeated_forces_on_atoms, f"range_private_hoisted_mixed_{threads}")
+    program = sdfg.compile()
+    ctypes.CDLL("libgomp.so.1").omp_set_num_threads(threads)
+
+    atoms, length = 4096, 64
+    ip = np.zeros((3, length, 16), dtype=np.int64)
+    # Step 0: every thread spans the whole array -> all empty copies (atomics only, commit skipped)
+    ip[0, :, ::2] = 0
+    ip[0, :, 1::2] = atoms - 1
+    # Step 1: first half dense (private copy), second half wide (atomics) -> mixed commit
+    ip[1, : length // 2, :] = np.arange(16) % 4
+    ip[1, length // 2 :, ::2] = 0
+    ip[1, length // 2 :, 1::2] = atoms - 1
+    # Step 2: every thread dense -> all private copies
+    rng = np.random.default_rng(20261224)
+    ip[2] = rng.integers(0, 8, (length, 16), dtype=np.int64)
+    src = rng.integers(1, 10, (3, length, 16)).astype(np.float64)
+
+    force = np.zeros((atoms, 3), dtype=np.float64)
+    expected = np.zeros_like(force)
+    for step in range(3):
+        np.add.at(expected, ip[step], src[step, ..., np.newaxis] * [1.0, 2.0, 3.0])
+
+    program(ip=ip, src=src, force=force, N=length, M=atoms)
+    np.testing.assert_array_equal(force, expected)

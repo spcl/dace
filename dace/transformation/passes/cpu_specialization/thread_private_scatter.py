@@ -151,12 +151,15 @@ def add_copy(
     redtype = operations.detect_reduction_type(commit_wcr)
     if rows is None:
         lo, shape, offset, total = 0, desc.shape, None, desc.total_size
+        storage = dtypes.StorageType.CPU_Heap
     else:
         lo, count = (symbolic.pystr_to_symbolic(r) for r in rows)
         # The copy keeps the array's row indices: its offset moves row lo to its start
         shape = [count, *desc.shape[1:]]
         offset = [-lo, *[0] * (len(desc.shape) - 1)]
         total = count * desc.strides[0]
+        # Stack VLA per thread: avoids per-call heap arena trim/mmap_lock/page-fault storms across the team
+        storage = dtypes.StorageType.Register(force=True)
     private = sdfg.add_array(
         f"{name}_{'thread' if rows is None else 'range'}_private",
         shape,
@@ -164,20 +167,22 @@ def add_copy(
         strides=desc.strides,
         offset=offset,
         total_size=total,
-        storage=dtypes.StorageType.CPU_Heap,
+        storage=storage,
         transient=True,
         find_new_name=True,
     )[0]
 
-    # The thread fills its copy with the identity before its share of the map
-    init, init_exit, k = sequential_walk(state, f"{private}_init", total)
+    # The thread fills its copy with the identity before its share of the map, walking its axes directly (no div/mod)
+    ranges = {f"{private}_init_i{dim}": f"0:{extent}" for dim, extent in enumerate(shape)}
+    init, init_exit = state.add_map(f"{private}_init", ranges, schedule=dtypes.ScheduleType.Sequential)
+    indices = [symbolic.pystr_to_symbolic(param) for param in ranges]
+    indices[0] = indices[0] + lo
+    subset = subsets.Range([(idx, idx, 1) for idx in indices])
     identity = bps.identity_literal(desc.dtype, redtype)
     fill = state.add_tasklet(f"{private}_identity", {}, {"__out"}, f"__out = {identity};", language=dtypes.Language.CPP)
     initialized = state.add_access(private)
     state.add_nedge(init, fill, Memlet())
-    state.add_memlet_path(
-        fill, init_exit, initialized, src_conn="__out", memlet=Memlet(data=private, subset=span_element(k, desc, lo))
-    )
+    state.add_memlet_path(fill, init_exit, initialized, src_conn="__out", memlet=Memlet(data=private, subset=subset))
     state.add_nedge(initialized, entry, Memlet())
     return private
 
@@ -271,9 +276,17 @@ def privatize_threads(body: SDFG, targets: list[str], inputs: set[str], outputs:
     return in_team(body.name, inner, entry, inputs, outputs)
 
 
-def in_team(label: str, inner: SDFG, entry: nodes.MapEntry, inputs: set[str], outputs: set[str]) -> SDFG:
+def in_team(
+    label: str,
+    inner: SDFG,
+    entry: nodes.MapEntry,
+    inputs: set[str],
+    outputs: set[str],
+    team_shared: list[str] | None = None,
+) -> SDFG:
     """``inner``, whose parallel map is ``entry``, nested in a unit ``CPU_Persistent`` map that opens one OpenMP team
-    where the map's own region did; ``inputs`` and ``outputs`` are the arrays of the node holding it."""
+    where the map's own region did; ``inputs`` and ``outputs`` are the arrays of the node holding it. Arrays named in
+    ``team_shared`` are allocated once in the outer SDFG before the team opens so every thread shares one instance."""
     outer = SDFG(f"{label}_team")
     # The team declares what the body assumes of the symbols it maps, so the nesting proves those facts
     repo = inner.symbol_repo
@@ -286,18 +299,25 @@ def in_team(label: str, inner: SDFG, entry: nodes.MapEntry, inputs: set[str], ou
     for relation in repo.params.relations:
         if symbolic.relation_names(relation) <= set(outer.symbols):
             outer.symbol_repo.add_relation(relation, source=repo.params.source(relation))
+    shared = list(team_shared or ())
     for name in sorted(set(inputs) | set(outputs)):
         outer.add_datadesc(name, copy.deepcopy(inner.arrays[name]))
+    for name in shared:
+        shared_desc = copy.deepcopy(inner.arrays[name])
+        shared_desc.transient = True
+        shared_desc.storage = dtypes.StorageType.Register(force=True)
+        outer.add_datadesc(name, shared_desc)
     team_state = outer.add_state(f"{label}_team", is_start_block=True)
+    nested_outputs = sorted(set(outputs) | set(shared))
     nested = team_state.add_nested_sdfg(
         inner,
         dict.fromkeys(sorted(inputs)),
-        dict.fromkeys(sorted(outputs)),
+        dict.fromkeys(nested_outputs),
         symbol_mapping={symbol: symbol for symbol in mapped},
     )
     for name in sorted(inputs):
         team_state.add_edge(team_state.add_read(name), None, nested, name, Memlet.from_array(name, outer.arrays[name]))
-    for name in sorted(outputs):
+    for name in nested_outputs:
         team_state.add_edge(nested, name, team_state.add_write(name), None, Memlet.from_array(name, outer.arrays[name]))
     team = wrap_code_node_in_unit_map(team_state, nested, dtypes.ScheduleType.CPU_Persistent, "_team")[0]
     # The team opens where the map's own region did, on as many threads

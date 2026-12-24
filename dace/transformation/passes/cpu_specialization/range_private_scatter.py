@@ -504,60 +504,160 @@ def version_fold(
 COMMIT_BLOCK = 256
 
 
+def add_commit_setup(pre: SDFGState, pre_entry: nodes.MapEntry, pre_edge: Any, shared_names: list[str]) -> str:
+    """Ahead of the pre-pass worksharing loop ``pre_entry`` (whose implicit barrier synchronizes every thread), clear
+    each team-shared ``any_nonempty`` flag on thread 0 and record the stack table size ``3 * team`` on thread 0 (1 on
+    other threads) into a new symbol assigned on ``pre_edge``."""
+    sdfg = pre.sdfg
+    slots_scalar = sdfg.add_scalar("commit_table_slots_val", ROW_TYPE, transient=True, find_new_name=True)[0]
+    slots_sym = sdfg.find_new_symbol("commit_table_slots")
+    sdfg.add_symbol(slots_sym, ROW_TYPE)
+    pre_edge.data.assignments[slots_sym] = slots_scalar
+    outputs: dict[str, Any] = {"__slots": ROW_TYPE}
+    resets = []
+    for idx, shared_name in enumerate(shared_names):
+        conn = f"__shared_{idx}"
+        outputs[conn] = dtypes.pointer(ROW_TYPE)
+        resets.append(f"    {conn}[0] = 0;")
+    code = (
+        "if (omp_get_thread_num() == 0) {\n"
+        + "\n".join(resets)
+        + "\n    __slots = (int64_t)3 * (int64_t)omp_get_num_threads();\n"
+        "} else {\n"
+        "    __slots = 1;\n"
+        "}\n"
+    )
+    setup = pre.add_tasklet("commit_table_setup", {}, outputs, code, language=dtypes.Language.CPP)
+    slots_node = pre.add_access(slots_scalar)
+    pre.add_edge(setup, "__slots", slots_node, None, Memlet(data=slots_scalar, subset="0"))
+    pre.add_nedge(slots_node, pre_entry, Memlet())
+    for idx, shared_name in enumerate(shared_names):
+        shared_node = pre.add_access(shared_name)
+        whole = Memlet.from_array(shared_name, sdfg.arrays[shared_name])
+        whole.dynamic = True
+        pre.add_edge(setup, f"__shared_{idx}", shared_node, None, whole)
+        pre.add_nedge(shared_node, pre_entry, Memlet())
+    return slots_sym
+
+
+def add_commit_publish(
+    state: SDFGState,
+    entry: nodes.MapEntry,
+    target_name: str,
+    rows: tuple[str, str],
+    shared_name: str,
+    slots_sym: str,
+) -> tuple[nodes.AccessNode, nodes.AccessNode]:
+    """Ahead of the fold worksharing loop ``entry`` (whose implicit barrier synchronizes every thread), allocate thread
+    0's stack commit table, publish its pointer in ``shared_name[1]``, and set ``shared_name[0] = 1`` if this thread
+    has a non-empty copy."""
+    sdfg = state.sdfg
+    desc = sdfg.arrays[target_name]
+    lo, count = (symbolic.pystr_to_symbolic(r) for r in rows)
+    row = desc.strides[0]
+    first_expr = symbolic.symstr(lo * row, cpp_mode=True)
+    last_expr = symbolic.symstr((lo + count) * row, cpp_mode=True)
+    slots_name = sdfg.add_array(
+        f"{target_name}_commit_slots",
+        [symbolic.pystr_to_symbolic(slots_sym)],
+        ROW_TYPE,
+        storage=dtypes.StorageType.Register(force=True),
+        transient=True,
+        find_new_name=True,
+    )[0]
+    code = f"""
+if (omp_get_thread_num() == 0) {{
+    __shared[1] = (int64_t)(size_t)__slots;
+}}
+if (({first_expr}) < ({last_expr})) {{
+    #pragma omp atomic write
+    __shared[0] = 1;
+}}
+"""
+    ptr = dtypes.pointer(ROW_TYPE)
+    publish = state.add_tasklet(
+        f"{target_name}_commit_publish", {}, {"__shared": ptr, "__slots": ptr}, code, language=dtypes.Language.CPP
+    )
+    shared_pub = state.add_access(shared_name)
+    slots_pub = state.add_access(slots_name)
+    shared_mem = Memlet.from_array(shared_name, sdfg.arrays[shared_name])
+    shared_mem.dynamic = True
+    slots_mem = Memlet.from_array(slots_name, sdfg.arrays[slots_name])
+    slots_mem.dynamic = True
+    state.add_edge(publish, "__shared", shared_pub, None, shared_mem)
+    state.add_edge(publish, "__slots", slots_pub, None, slots_mem)
+    state.add_nedge(shared_pub, entry, Memlet())
+    state.add_nedge(slots_pub, entry, Memlet())
+    return shared_pub, slots_pub
+
+
 def add_commit_by_rows(
-    state: SDFGState, folded: nodes.AccessNode, target: nodes.AccessNode, rows: tuple[str, str]
+    state: SDFGState,
+    folded: nodes.AccessNode,
+    target: nodes.AccessNode,
+    rows: tuple[str, str],
+    shared_pub: nodes.AccessNode,
+    slots_pub: nodes.AccessNode,
 ) -> None:
     """Add the copies ``folded`` of all threads to ``target``, its blocks dealt out over the team: every element has one
     writer, so none needs an atomic. A thread visits its blocks inside each copy's rows alone, so the size of the target
-    costs nothing, and the elements read are at most half the updates of the threads. With one atomic per element, threads
-    whose rows overlap waited for each other's cache lines (gromacs_nbnxm, 64 cores: 1.0 ms, 0.57 ms by rows). Rows ``[lo, hi)`` are the elements ``lo * strides[0]`` to ``hi * strides[0]``:
-    :func:`contiguous_rows` holds for ``target`` (:func:`range_unsupported`), and its rows count from 0."""
+    costs nothing, and the elements read are at most half the updates of the threads. When no thread took a copy
+    (``__shared[0] == 0``), the commit returns immediately with zero extra barriers. Rows ``[lo, hi)`` are the elements
+    ``lo * strides[0]`` to ``hi * strides[0]``: :func:`contiguous_rows` holds for ``target`` (:func:`range_unsupported`),
+    and its rows count from 0."""
     desc = state.sdfg.arrays[target.data]
     ctype = desc.dtype.ctype
     lo, count = (symbolic.pystr_to_symbolic(r) for r in rows)
     row = desc.strides[0]
+    first_expr = symbolic.symstr(lo * row, cpp_mode=True)
+    last_expr = symbolic.symstr((lo + count) * row, cpp_mode=True)
     code = f"""
-const {ctype} **copies;
-long long *spans;
-#pragma omp single copyprivate(copies, spans)
-{{
-    copies = (const {ctype} **)malloc(sizeof(const {ctype} *) * omp_get_num_threads());
-    spans = (long long *)malloc(sizeof(long long) * 2 * omp_get_num_threads());
-}}
-const int team = omp_get_num_threads();
-const int me = omp_get_thread_num();
-copies[me] = __copy;
-spans[2 * me] = {symbolic.symstr(lo * row, cpp_mode=True)};
-spans[2 * me + 1] = {symbolic.symstr((lo + count) * row, cpp_mode=True)};
-#pragma omp barrier
-for (int t = 0; t < team; ++t) {{
-    const {ctype} *copy = copies[t];
-    const long long first = spans[2 * t];
-    const long long last = spans[2 * t + 1];
-    long long block = first / {COMMIT_BLOCK};
-    block += (me - block % team + team) % team;
-    for (; block * {COMMIT_BLOCK} < last; block += team) {{
-        const long long begin = block * {COMMIT_BLOCK} > first ? block * {COMMIT_BLOCK} : first;
-        const long long next = (block + 1) * {COMMIT_BLOCK};
-        const long long end = next < last ? next : last;
-        #pragma omp simd
-        for (long long k = begin; k < end; ++k)
-            __target[k] += copy[k - first];
+(void)__slots;
+if (__shared[0] != 0) {{
+    const int team = omp_get_num_threads();
+    const int me = omp_get_thread_num();
+    int64_t *table = (int64_t *)(size_t)__shared[1];
+    table[3 * me] = (int64_t)(size_t)__copy;
+    table[3 * me + 1] = {first_expr};
+    table[3 * me + 2] = {last_expr};
+    #pragma omp barrier
+    for (int t = 0; t < team; ++t) {{
+        const long long first = table[3 * t + 1];
+        const long long last = table[3 * t + 2];
+        if (first >= last)
+            continue;
+        const {ctype} *copy = (const {ctype} *)(size_t)table[3 * t];
+        long long block = first / {COMMIT_BLOCK};
+        block += (me - block % team + team) % team;
+        for (; block * {COMMIT_BLOCK} < last; block += team) {{
+            const long long begin = block * {COMMIT_BLOCK} > first ? block * {COMMIT_BLOCK} : first;
+            const long long next = (block + 1) * {COMMIT_BLOCK};
+            const long long end = next < last ? next : last;
+            #pragma omp simd
+            for (long long k = begin; k < end; ++k)
+                __target[k] += copy[k - first];
+        }}
     }}
-}}
-#pragma omp barrier
-#pragma omp single nowait
-{{
-    free((void *)copies);
-    free(spans);
+    #pragma omp barrier
 }}
 """
     pointer = dtypes.pointer(desc.dtype)
+    ptr_i64 = dtypes.pointer(ROW_TYPE)
     commit = state.add_tasklet(
-        f"{folded.data}_commit", {"__copy": pointer}, {"__target": pointer}, code, language=dtypes.Language.CPP
+        f"{folded.data}_commit",
+        {"__copy": pointer, "__shared": ptr_i64, "__slots": ptr_i64},
+        {"__target": pointer},
+        code,
+        language=dtypes.Language.CPP,
     )
     span = subsets.Range([(lo, lo + count - 1, 1), *[(0, size - 1, 1) for size in desc.shape[1:]]])
     state.add_edge(folded, None, commit, "__copy", Memlet(data=folded.data, subset=span))
+    shared_mem = Memlet.from_array(shared_pub.data, state.sdfg.arrays[shared_pub.data])
+    shared_mem.dynamic = True
+    slots_mem = Memlet.from_array(slots_pub.data, state.sdfg.arrays[slots_pub.data])
+    slots_mem.dynamic = True
+    state.add_edge(shared_pub, None, commit, "__shared", shared_mem)
+    state.add_edge(slots_pub, None, commit, "__slots", slots_mem)
     whole = Memlet.from_array(target.data, desc)
     whole.dynamic = True
     state.add_edge(commit, "__target", target, None, whole)
@@ -584,12 +684,36 @@ def privatize_ranges(body: SDFG, targets: list[str], inputs: set[str], outputs: 
     fold = nest_body(state, entry)
     privates = {name: tps.add_copy(state, entry, name, commits[name][0], rows[name]) for name in targets}
     version_fold(state, fold, privates, rows, flag)
+    by_rows = [
+        name
+        for name in targets
+        if not any(shift != 0 for shift in inner.arrays[name].offset)
+        and operations.detect_reduction_type(commits[name][0]) is dtypes.ReductionType.Sum
+    ]
+    shared_by_target: dict[str, str] = {}
+    slots_sym: str | None = None
+    if by_rows:
+        for name in by_rows:
+            shared_by_target[name] = inner.add_array(
+                f"{name}_commit_shared", [2], ROW_TYPE, transient=False, find_new_name=True
+            )[0]
+        pre_edge = state.parent_graph.in_edges(state)[0]
+        pre = pre_edge.src
+        pre_entry = next(
+            n
+            for n in pre.nodes()
+            if isinstance(n, nodes.MapEntry) and pre.entry_node(n) is None and n.map.schedule in tps.CPU_PARALLEL
+        )
+        slots_sym = add_commit_setup(pre, pre_entry, pre_edge, [shared_by_target[n] for n in by_rows])
     for name, private in privates.items():
         folded = next(n for n in state.data_nodes() if n.data == private and state.out_degree(n) == 0)
         commit_wcr, target = commits[name]
-        from_zero = not any(shift != 0 for shift in inner.arrays[name].offset)
-        if from_zero and operations.detect_reduction_type(commit_wcr) is dtypes.ReductionType.Sum:
-            add_commit_by_rows(state, folded, target, rows[name])
+        if name in shared_by_target:
+            assert slots_sym is not None
+            shared_pub, slots_pub = add_commit_publish(
+                state, entry, name, rows[name], shared_by_target[name], slots_sym
+            )
+            add_commit_by_rows(state, folded, target, rows[name], shared_pub, slots_pub)
         else:
             tps.add_commit(state, folded, target, commit_wcr, rows[name])
-    return tps.in_team(body.name, inner, entry, inputs, outputs)
+    return tps.in_team(body.name, inner, entry, inputs, outputs, team_shared=list(shared_by_target.values()))

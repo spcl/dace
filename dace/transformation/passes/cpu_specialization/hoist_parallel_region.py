@@ -527,6 +527,33 @@ def join_team(entry: nodes.MapEntry, state: SDFGState) -> None:
     state.add_nedge(state.exit_node(entry), barrier, Memlet())
 
 
+def lift_team_shared(node: nodes.NestedSDFG, block: SDFGState, nsdfg: nodes.NestedSDFG, state: SDFGState) -> None:
+    """Move any team-shared transient declared in ``node`` outside the hoisted team ``nsdfg`` in ``state``: after
+    :func:`join_team`, every thread enters ``node``, so a transient left there would become thread-private."""
+    team_sdfg = node.sdfg
+    transients = [(name, desc) for name, desc in list(team_sdfg.arrays.items()) if desc.transient]
+    for name, desc in transients:
+        outer_desc = copy.deepcopy(desc)
+        outer_desc.transient = True
+        outer_name = state.sdfg.add_datadesc(name, outer_desc, find_new_name=True)
+        mid_desc = copy.deepcopy(desc)
+        mid_desc.transient = False
+        nsdfg.sdfg.add_datadesc(outer_name, mid_desc)
+        desc.transient = False
+        node.add_out_connector(name)
+        nsdfg.add_out_connector(outer_name)
+        block.add_edge(
+            node, name, block.add_write(outer_name), None, Memlet.from_array(outer_name, nsdfg.sdfg.arrays[outer_name])
+        )
+        state.add_edge(
+            nsdfg,
+            outer_name,
+            state.add_write(outer_name),
+            None,
+            Memlet.from_array(outer_name, state.sdfg.arrays[outer_name]),
+        )
+
+
 def replication_free(loop: LoopRegion, resolver: SymbolResolver, memo: dict[nodes.MapEntry, bool]) -> bool:
     """Condition (H): every statement at the top level of ``loop``'s states is a worksharing map or one
     :func:`share_out_bulk_statements` repairs, and at least one worksharing map is there already.
@@ -1083,6 +1110,7 @@ def outline(loop: LoopRegion, sdfg: SDFG, keep_outside: set[str]) -> None:
             entry = nested_team(node)
             if entry is not None:
                 join_team(entry, node.sdfg.nodes()[0])
+                lift_team_shared(node, block, nsdfg, state)
     team, _ = wrap_code_node_in_unit_map(state, nsdfg, dtypes.ScheduleType.CPU_Persistent, "_team")
     if work is not None:
         team.map.omp_team_work = work / sympy.Integer(PARALLEL_MIN_WORK_PER_THREAD)

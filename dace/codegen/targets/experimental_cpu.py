@@ -1985,6 +1985,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             # must be positive, while a symbolic extent may evaluate to zero.
             variable_length_array = symbolic.issymbolic(arrsize, sdfg.constants)
             bound = cpp.sym2cpp(symbolic.sympy.Max(1, arrsize) if variable_length_array else arrsize)
+            if variable_length_array and cpf_lowering.standalone():
+                bound = f"(size_t)({bound})"
             alignment = "" if variable_length_array else "  DACE_ALIGN(64)"
             # ``alignas`` says the same thing without a DaCe macro, and is a keyword in both C++11
             # and C23, so a standalone unit that includes no DaCe header can still be aligned.
