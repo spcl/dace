@@ -9,9 +9,10 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
+from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.interstate.multistate_inline import OuterNames
-from dace.transformation.passes.canonicalize.pipeline import LowerMaps
+from dace.transformation.passes.canonicalize.pipeline import ExpandLoweredMaps, LowerMaps, after_fusion_units
 from dace.transformation.passes.pattern_matching import PatternApplyOnceEverywhere
 
 N = dace.symbol("N")
@@ -187,3 +188,39 @@ def test_a_change_while_the_names_are_counted_is_an_error():
     state.label = "renamed"
     with pytest.raises(RuntimeError, match="renamed"):
         names.discard(state)
+
+
+def test_the_pipeline_collapses_nests_without_walking_the_program_again(monkeypatch):
+    """A nest that cannot collapse was probed again after every nest that did."""
+    sdfg = dace.SDFG("nests")
+    last = sdfg.add_state("start")
+    for name, inner in [("refused", "0:i + 1"), ("a", "0:N"), ("b", "0:N"), ("c", "0:N")]:
+        sdfg.add_array(name, [N, N], dace.float64)
+        last = sdfg.add_state_after(last, f"in_{name}")
+        last.add_mapped_tasklet(
+            name,
+            {"i": "0:N", "j": inner},
+            {},
+            "o = 1.0",
+            {"o": dace.Memlet(f"{name}[i, j]")},
+            external_edges=True,
+        )
+    ExpandLoweredMaps().apply_pass(sdfg, {})
+    reference = copy.deepcopy(sdfg)
+    PatternApplyOnceEverywhere([MapCollapse()]).apply_pass(reference, {})
+    probes = []
+    original = MapCollapse.can_be_applied
+
+    def counted(self, *args, **kwargs):
+        probes.append(self.outer_map_entry.map.label)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(MapCollapse, "can_be_applied", counted)
+    (collapse,) = [
+        unit
+        for unit in after_fusion_units("cpu")
+        if isinstance(unit, PatternApplyOnceEverywhere) and isinstance(unit.transformations[0], MapCollapse)
+    ]
+    assert len(collapse.apply_pass(sdfg, {})["MapCollapse"]) == 3
+    assert len(probes) == len(set(probes)) == 4, probes
+    assert layout(sdfg) == layout(reference)

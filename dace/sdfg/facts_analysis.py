@@ -205,7 +205,7 @@ class FactsAnalysis(SymbolResolver):
         maps = []
         while entry is not None:
             maps.append(entry)
-            entry = block.scope_dict()[entry]
+            entry = block.entry_node(entry)
         for map_entry in reversed(maps):
             bound = map_entry.new_symbols(sdfg, block, self.defined_at(block, map_entry))
             # A bound with an approximation holds as its exact expression
