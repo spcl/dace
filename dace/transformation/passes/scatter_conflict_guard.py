@@ -496,10 +496,18 @@ def build_guard_states(
     trap_sym = f"__scatter_guard_check_{count_name}"
     sdfg.add_symbol(trap_sym, dtypes.int64)
 
-    # check: opaque ScatterConflictCheck libnode (tag each written slot, verify the tags) -> host
-    # count. A library node, so the tile vectorizer never looks through it -> the guard leaves
-    # the scatter Map fully vectorizable.
-    check_state = region.add_state(f"_scatter_guard_check_{idx_name}")
+    # Resolve the domain before adding detached guard states to ``region``: deriving the domain
+    # walks the enclosing CFG (via ``guard_values`` / dominators), which queries ``region.start_block``.
+    resolved_domain = scatter_index_domain(sdfg, idx_name) if (domain is None and derive_domain) else domain
+
+    # Preserve ``region.start_block`` while the new guard states are detached: adding an unconnected
+    # state creates a second zero-in-degree block, making ``region.start_block`` ambiguous unless pinned.
+    if region.number_of_nodes() > 0:
+        if region._start_block is None:
+            region.start_block = region.node_id(region.start_block)
+        check_state = region.add_state(f"_scatter_guard_check_{idx_name}")
+    else:
+        check_state = region.add_state(f"_scatter_guard_check_{idx_name}", is_start_block=True)
     idx_read = check_state.add_read(idx_name)
     count_write = check_state.add_write(count_name)
     check_node = ScatterConflictCheck(f"conflict_check_{idx_name}", rows=rows, exact=emit_trap)
@@ -518,8 +526,8 @@ def build_guard_states(
         None,
         mm.Memlet(data=count_name, subset="0"),
     )
-    if domain is not None or derive_domain:
-        _wire_owner_scratch(sdfg, idx_name, check_state, check_node, domain=domain)
+    if resolved_domain is not None:
+        _wire_owner_scratch(sdfg, idx_name, check_state, check_node, domain=resolved_domain)
 
     # trap: top-level tasklet reading only ``trap_sym`` (bound to the count on the incoming
     # edge), so no connectors. ``side_effects`` keeps DeadDataflowElimination from pruning it --

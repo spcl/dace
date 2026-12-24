@@ -39,7 +39,11 @@ from dace.transformation.passes.analysis.scatter_reductions import (
     scatter_reductions,
 )
 from dace.transformation.passes.cpu_specialization import range_private_scatter
-from dace.transformation.passes.cpu_specialization.thread_private_scatter import CPU_PARALLEL, find_parallel_map
+from dace.transformation.passes.cpu_specialization.thread_private_scatter import (
+    CPU_PARALLEL,
+    find_parallel_map,
+    split_updates_by_team,
+)
 from dace.transformation.passes.gpu_specialization import scatter_reduce_lowering as lowering
 from dace.transformation.passes.gpu_specialization.coarsen_scatter_kernels import COVERAGE
 from dace.transformation.passes.gpu_specialization.grid_stride_kernels import as_int
@@ -330,6 +334,8 @@ class SpecializeScatterReduce(ppl.Pass):
         last = RANGE_PRIVATE if supported else ATOMICS
         # A team the map fixes has as many threads; else the thread count is known at run time
         threads = entry.map.omp_num_threads or symbolic.NUM_THREADS_SYMBOL
+        if not entry.map.omp_num_threads:
+            declare_thread_count(state.sdfg)
         versions = []
         if not any(scatter_privatization.accumulator_scales_with_map(desc, entry) for desc in descs.values()):
             sizes = [desc.total_size * desc.dtype.bytes for desc in descs.values()]
@@ -347,12 +353,13 @@ class SpecializeScatterReduce(ppl.Pass):
                     and not symbolic.simplify(updates[target] - desc.total_size * trips).is_nonnegative
                 ]
                 condition = " and ".join(filter(None, [small, *checks]))
+                if condition and not entry.map.omp_num_threads:
+                    # One thread takes no copy: it updates the target itself, without atomics
+                    condition = f"{threads} > 1 and {condition}"
                 if not condition:
                     node.implementation = implementation
                     return
                 versions.append((implementation, condition))
-                if checks and not entry.map.omp_num_threads:
-                    declare_thread_count(state.sdfg)
         self.branch(node, state, versions, last)
 
     def by_size(self, shape: lowering.KernelShape, size: int, global_possible: bool, shared_possible: bool) -> str:
@@ -447,11 +454,18 @@ class ExpandScatterReduce(ppl.Pass):
 
     def inline(self, node: ScatterReduce, state: SDFGState) -> None:
         """Replace ``node`` by the kernel it holds, in ``state``."""
+        body = copy.deepcopy(node.body)
+        scatter, entry = find_parallel_map(body) if on_cpu(body) else (None, None)
+        # A team of a size the map fixes can have more threads than the program
+        if entry is not None and not entry.map.omp_num_threads:
+            for target in node.targets:
+                split_updates_by_team(scatter, target)
+        symbols = node.free_symbols | (body.free_symbols & {symbolic.NUM_THREADS_SYMBOL})
         nested = state.add_nested_sdfg(
-            copy.deepcopy(node.body),
+            body,
             dict(node.in_connectors),
             dict(node.out_connectors),
-            symbol_mapping={symbol: symbol for symbol in sorted(node.free_symbols)},
+            symbol_mapping={symbol: symbol for symbol in sorted(symbols)},
             name=node.label,
         )
         for edge in state.in_edges(node):

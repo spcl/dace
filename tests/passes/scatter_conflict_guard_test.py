@@ -625,6 +625,56 @@ def test_duplicate_idx_aborts_the_process():
     )
 
 
+def test_build_guard_states_preserves_start_block_during_domain_derivation():
+    """``build_guard_states`` must not make the enclosing region's ``start_block`` ambiguous while
+    deriving the scatter domain (reproduces ``top_k_top_p_sampling``'s loop-scoped indirect scatter
+    with a guarded transient scalar in the same outer loop)."""
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    batch_size = dace.symbol("batch_size", dtype=dace.int64, positive=True)
+    vocab_size = dace.symbol("vocab_size", dtype=dace.int64, positive=True)
+
+    @dace.program
+    def outer_loop_guarded_scatter(
+        logits: dace.float64[batch_size, vocab_size],
+        perm: dace.int64[batch_size, vocab_size],
+        out: dace.float64[batch_size, vocab_size],
+    ):
+        keys = np.empty((vocab_size,), dtype=np.float64)
+        order = np.empty((vocab_size,), dtype=np.int64)
+        filtered = np.empty((vocab_size,), dtype=np.float64)
+        for b in range(batch_size):
+            for v in range(vocab_size):
+                keys[v] = logits[b, v]
+                order[v] = perm[b, v]
+            threshold = keys[0]
+            for v in range(vocab_size):
+                if keys[v] < threshold:
+                    keys[v] = -1.0
+            for v in range(vocab_size):
+                filtered[order[v]] = keys[v]
+            for v in range(vocab_size):
+                out[b, v] = filtered[v]
+
+    sdfg = outer_loop_guarded_scatter.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True)
+
+    rng = np.random.default_rng(0)
+    b_n, v_n = 3, 16
+    logits = rng.standard_normal((b_n, v_n))
+    perm = np.stack([rng.permutation(v_n).astype(np.int64) for _ in range(b_n)])
+    out = np.zeros_like(logits)
+    sdfg(logits=logits, perm=perm, out=out, batch_size=b_n, vocab_size=v_n)
+
+    ref = np.zeros_like(logits)
+    for b in range(b_n):
+        row = logits[b].copy()
+        row[row < row[0]] = -1.0
+        for v in range(v_n):
+            ref[b, perm[b, v]] = row[v]
+    np.testing.assert_allclose(out, ref, rtol=1e-12, atol=1e-12)
+
+
 if __name__ == "__main__":
     test_s4113_permutation_runs_cleanly()
     test_s491_permutation_runs_cleanly()

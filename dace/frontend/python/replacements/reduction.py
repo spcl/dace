@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Contains replacements of reduction operations, which cover both NumPy's Mathematical Functions (e.g., ``numpy.sum``)
 and Sorting, Searching, and Counting Functions (e.g., ``numpy.argmax``).
@@ -95,7 +96,13 @@ def reduce(
     out_array=None,
     axis=None,
     identity=None,
+    dtype: dtypes.typeclass | None = None,
 ):
+    """Reduce ``in_array`` over ``axis`` with ``redfunction``.
+
+    :param dtype: Type of the accumulator and result this call creates when ``out_array`` is None;
+                  the operand's type when not given.
+    """
     redfunction = _reduction_expression(pv, redfunction)
     if out_array is None:
         inarr = in_array
@@ -109,6 +116,7 @@ def reduce(
         input_subset = subsets.Range.from_array(sdfg.arrays[inarr])
         input_memlet = Memlet.simple(inarr, input_subset)
         output_shape = None
+        result_dtype = sdfg.arrays[inarr].dtype if dtype is None else dtype
 
         # check if we are reducing along all axes
         if axis is not None and len(axis) == len(input_subset.size()):
@@ -125,10 +133,10 @@ def reduce(
         if len(output_shape) == 1 and output_shape[0] == 1:
             outarr = pv.get_target_name()
             outarr, arr = sdfg.add_scalar(
-                outarr, sdfg.arrays[inarr].dtype, sdfg.arrays[inarr].storage, transient=True, find_new_name=True
+                outarr, result_dtype, sdfg.arrays[inarr].storage, transient=True, find_new_name=True
             )
         else:
-            outarr, arr = pv.add_temp_transient(output_shape, sdfg.arrays[inarr].dtype, sdfg.arrays[inarr].storage)
+            outarr, arr = pv.add_temp_transient(output_shape, result_dtype, sdfg.arrays[inarr].storage)
         output_memlet = Memlet.from_array(outarr, arr)
     else:
         inarr = in_array
@@ -162,13 +170,16 @@ def reduce(
 
 @oprepo.replaces("numpy.sum")
 def _sum(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
-    return reduce(pv, sdfg, state, "lambda x, y: x + y", a, axis=axis, identity=0)
+    dtype = cumulative_dtype(sdfg.arrays[a].dtype)
+    return reduce(pv, sdfg, state, "lambda x, y: x + y", a, axis=axis, identity=0, dtype=dtype)
 
 
 @oprepo.replaces("sum")
 def _sum_array(pv: "ProgramVisitor", sdfg: SDFG, state: SDFGState, a: str):
     # sum(numpy_array) is equivalent to np.sum(numpy_array, axis=0)
-    return reduce(pv, sdfg, state, "lambda x, y: x + y", a, axis=0, identity=0)
+    # Python's sum adds to the int 0: bools count as integers, numpy integers keep their width
+    dtype = dtypes.int64 if sdfg.arrays[a].dtype == dtypes.bool_ else None
+    return reduce(pv, sdfg, state, "lambda x, y: x + y", a, axis=0, identity=0, dtype=dtype)
 
 
 def as_bool(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str) -> str:
@@ -220,7 +231,8 @@ def _mean(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
 
 @oprepo.replaces("numpy.prod")
 def _prod(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
-    return reduce(pv, sdfg, state, "lambda x, y: x * y", a, axis=axis, identity=1)
+    dtype = cumulative_dtype(sdfg.arrays[a].dtype)
+    return reduce(pv, sdfg, state, "lambda x, y: x * y", a, axis=axis, identity=1, dtype=dtype)
 
 
 def reduced_axes(shape, axis) -> list:
@@ -589,12 +601,12 @@ def _ndarray_argmin(
     return newarr
 
 
-#: numpy's dtype rule for the cumulative functions: an integer input accumulates in the widest
+#: numpy's dtype rule for sum, prod and the cumulative functions: an integer input accumulates in the widest
 #: integer of its OWN signedness -- bool and every signed width in int64, every unsigned width in
 #: uint64 -- and every other dtype keeps itself. Not the elementwise promotion rule, which is why
 #: it is spelled out here rather than deferred to ``result_type``.
 def cumulative_dtype(dtype: dtypes.typeclass) -> dtypes.typeclass:
-    """Result dtype of ``numpy.cumsum``/``numpy.cumprod`` over ``dtype``."""
+    """Result dtype of ``numpy.sum``/``prod``/``cumsum``/``cumprod`` over ``dtype``."""
     kind = dtype.as_numpy_dtype().kind
     if kind == "u":
         return dtypes.uint64

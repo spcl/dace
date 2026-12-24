@@ -1407,7 +1407,7 @@ def splice_guard_before(
     trap_sym: str,
 ) -> None:
     """Route every edge into ``anchor`` through ``check -> [trap]``, binding the count to ``trap_sym``."""
-    was_start = parent.in_degree(anchor) == 0
+    was_start = parent.start_block is anchor
     for e in list(parent.in_edges(anchor)):
         parent.remove_edge(e)
         parent.add_edge(e.src, check_state, e.data)

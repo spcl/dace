@@ -44,7 +44,7 @@ def assert_one_global_slab(host: str, device: str) -> None:
 
 def test_a_cpu_buffer_sized_by_the_iteration_is_a_stack_array():
     code = bench_c(triangular_rows, "cpf_private_rows_c")
-    assert "double tmp[cpf_max_int64(1, (i + 1))];" in code, code
+    assert "double tmp[(size_t)(cpf_max_int64(1, (i + 1)))];" in code, code
     assert not re.search(r"\b(malloc|free|aligned_alloc)\(", code), code
 
 

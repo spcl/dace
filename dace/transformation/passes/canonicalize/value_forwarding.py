@@ -1134,6 +1134,22 @@ def scalar_counts(sdfg: SDFG) -> dict[str, int]:
     return counts
 
 
+def range_read(state: SDFGState, read: MultiConnectorEdge[Memlet]) -> subsets.Range | None:
+    """The range ``read`` takes from the container of its access node, or ``None`` if its memlet does not say: a memlet
+    named after the container it writes has that one's range as its ``subset``."""
+    if read.data.data == read.src.data:
+        taken = read.data.subset
+    elif isinstance(read.dst, nodes.AccessNode):
+        taken = read.data.get_src_subset(read, state)
+        written = read.data.subset
+        if taken is None and written is not None and written.dims() == len(state.sdfg.arrays[read.src.data].shape):
+            # Code generation starts a range that is not stated at the container's first element
+            taken = written.offset_new(written, True)
+    else:
+        return None
+    return taken if isinstance(taken, subsets.Range) else None
+
+
 def reaching_writes(
     sdfg: SDFG, scopes: bool = True, fill_only: bool = False
 ) -> dict[MultiConnectorEdge[Memlet], Source]:
@@ -1166,8 +1182,8 @@ def reaching_writes(
                         for out in reader_state.out_edges(reader_node):
                             if out.data.is_empty() or nested_symbol_mapping_differs(reader_state, out):
                                 continue
-                            base = out.data.subset
-                            if not isinstance(base, subsets.Range):
+                            base = range_read(reader_state, out)
+                            if base is None:
                                 continue
                             shifted = copy_module.deepcopy(base)
                             shifted.offset(offset, False)
@@ -1176,8 +1192,8 @@ def reaching_writes(
                     for out in state.out_edges(edge.dst):
                         if out.data.is_empty() or nested_symbol_mapping_differs(state, out):
                             continue
-                        base = out.data.subset
-                        if not isinstance(base, subsets.Range):
+                        base = range_read(state, out)
+                        if base is None:
                             continue
                         shifted = copy_module.deepcopy(base)
                         shifted.offset(offset, False)
@@ -1739,6 +1755,16 @@ def forward_copy(
             and fills[0].src.data != source.src
         ):
             return False
+        if read.data.data != copy_node.data and isinstance(read.dst, nodes.AccessNode):
+            # Named after the container it writes: the renamed memlet keeps that range as its other one
+            written = read.data.get_dst_subset(read, state)
+            read.data = Memlet(
+                data=copy_node.data,
+                subset=range_read(state, read),
+                other_subset=written,
+                wcr=read.data.wcr,
+                dynamic=read.data.dynamic,
+            )
         old_subset = copy_module.deepcopy(read.data.subset)
         read.data.data = source.src
         read.data.subset = new_subset

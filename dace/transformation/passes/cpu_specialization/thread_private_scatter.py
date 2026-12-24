@@ -16,17 +16,23 @@ map keeps its iteration distribution.
 
 import copy
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
 from dace.frontend import operations
+from dace.libraries.standard.nodes.state_scan import declare_thread_count
 from dace.libraries.tileops.nodes.tile_scatter import TileScatter
 from dace.sdfg import nodes
-from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.construction_utils import copy_state_contents
+from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.state import SDFGState
+from dace.transformation.helpers import nest_state_subgraph
 from dace.transformation.interstate.move_loop_into_map import wrap_code_node_in_unit_map
 from dace.transformation.passes.analysis import block_private_scatter as bps
 from dace.transformation.passes.analysis.scatter_privatization import same_layout
 from dace.transformation.passes.analysis.scatter_reductions import data_dependent_scatter_wcr_edge
 from dace.transformation.passes.gpu_specialization.scatter_reduce_lowering import element_subset, written_tree
+from dace.transformation.passes.loop_specialization import version_block
 
 #: The schedules of the parallel CPU map of a scatter body.
 CPU_PARALLEL = (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.Default)
@@ -138,6 +144,38 @@ def retype_nested(node: nodes.NestedSDFG, conn: str, private, desc, rows: tuple[
                 retype_nested(edge.src, edge.src_conn, private, desc, rows)
             if isinstance(edge.dst, nodes.NestedSDFG) and edge.dst_conn is not None:
                 retype_nested(edge.dst, edge.dst_conn, private, desc, rows)
+
+
+def split_updates_by_team(state: SDFGState, name: str) -> None:
+    """Give each fold into the array ``name`` that ``state`` makes, at any depth, two forms: a plain update where the
+    program has one thread, else the atomic. The test is around the update alone, inside its loop, so a team runs the loop
+    it ran before (pic_sort_migrate, one thread: 0.29 ms with row search, copy and atomics, 0.09 ms with this)."""
+    updates = OrderedSet()
+    for edge in [e for e in state.edges() if e.data.data == name]:
+        if isinstance(edge.src, nodes.NestedSDFG):
+            for inner in list(edge.src.sdfg.states()):
+                split_updates_by_team(inner, edge.src_conn)
+        # A tile scatter reads a mask that has to stay in its state: it keeps its atomics
+        elif isinstance(edge.src, nodes.CodeNode) and not isinstance(edge.src, TileScatter):
+            if edge.data.wcr is not None and not edge.data.wcr_nonatomic:
+                updates.add(edge.src)
+    for update in updates:
+        version_update(state, update)
+
+
+def version_update(state: SDFGState, update: nodes.CodeNode) -> None:
+    """Nest the node ``update``, which folds into its outputs, as ``if (one thread) update else update with atomics``."""
+    nested = nest_state_subgraph(state.sdfg, state, SubgraphView(state, [update]), name=f"{update.label}_update")
+    inner = nested.sdfg
+    declare_thread_count(inner)
+    atomic = inner.start_block
+    alone = SDFGState(f"{atomic.label}_alone", inner)
+    copy_state_contents(atomic, alone)
+    for edge in alone.edges():
+        mark_alone(edge)
+    version_block(
+        atomic, "team", (f"{symbolic.NUM_THREADS_SYMBOL} == 1", alone, "one_thread"), (None, atomic, "atomic_update")
+    )
 
 
 def add_copy(

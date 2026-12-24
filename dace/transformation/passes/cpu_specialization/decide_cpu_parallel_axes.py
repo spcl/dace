@@ -83,6 +83,7 @@ from dace.transformation.passes.analysis.owner_axes import (
     owned_by_iteration,
     reduction_output_params,
     rows_owned,
+    writes_meet,
 )
 from dace.transformation.passes.canonicalize import libnode_parallelism
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
@@ -644,6 +645,7 @@ def mark_owned_folds_nonatomic(state: SDFGState, entry: nodes.MapEntry) -> None:
             entry.map.params,
             dict(zip(entry.map.params, entry.map.range.ndrange())),
         )
+        and not writes_meet(state, entry, edge.data.data, set(entry.map.params))
     ]
     names = {edge.data.data for edge in owned}
     if not names:
