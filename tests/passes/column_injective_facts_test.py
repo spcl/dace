@@ -5,16 +5,21 @@
 += v[e, c]`` then runs its corner loop outside and maps each corner's element loop without atomics: declared, or
 behind a hoisted check that every column increases."""
 
+from unittest import mock
+
 import numpy as np
 import pytest
 
 import dace
 from dace import PremiseKind as P
+from dace.sdfg import propagation
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.symbolic import DistinctGroup, FactKind, Premise, PremiseSource
 from dace.transformation.interstate.move_loop_into_map import MoveLoopIntoMap
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
+from dace.transformation.passes.parallelization import parallelize_loops
+from dace.transformation.passes.parallelization.contracts import versioning
 from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderColumnPremises
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, ProbeSession, probes_of
 from tests.helpers.premises import stored_facts
@@ -200,7 +205,24 @@ def test_the_shared_probes_after_a_declared_lift_answer_as_fresh_ones():
         ), loop.label
 
 
+def test_the_column_pass_propagates_once_for_all_corner_nests_it_lifts():
+    """A propagation walks the whole program, and ran after every lifted corner nest: most of lulesh's lift time."""
+    sdfg = dace.program(premises={"nodelist": [P.INJECTIVE_FIRST_AXIS]})(two_scatters).to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True, validate_all=False, stages=STAGES[:-1])
+    results: dict = {}
+    ParallelizeLoops().lift_all(sdfg, results)
+    whole = mock.Mock(wraps=propagation.propagate_memlets_sdfg)
+    with (
+        mock.patch.object(versioning, "propagate_memlets_sdfg", whole),
+        mock.patch.object(parallelize_loops, "propagate_memlets_sdfg", whole),
+    ):
+        assert VersionUnderColumnPremises().apply_pass(sdfg, results) == 2
+    assert whole.call_count == 1
+    sdfg.validate()
+
+
 if __name__ == "__main__":
+    test_the_column_pass_propagates_once_for_all_corner_nests_it_lifts()
     test_a_column_injective_fact_holds_of_a_two_dimensional_table_and_serializes()
     test_the_declared_fact_runs_the_corner_loop_outside_and_maps_each_corner()
     test_the_guard_checks_the_columns_once_and_falls_back_on_a_repeat()

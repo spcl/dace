@@ -485,7 +485,7 @@ def column_declared(loop: LoopRegion) -> bool:
     # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
     from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
 
-    if not parallelize_loop(loop.sdfg, inner):
+    if not parallelize_loop(loop.sdfg, inner, propagate=False):
         interchange(loop, inner)
         return False
     pin_corner_loop(loop, ", ".join(column_tables(loop.sdfg, loop)))
@@ -565,7 +565,7 @@ def column_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
     if idx is None:
         interchange(par_loop, inner)
         return False
-    if not parallelize_loop(owner, inner, contract_arrays=frozenset({name})):
+    if not parallelize_loop(owner, inner, contract_arrays=frozenset({name}), propagate=False):
         return False
     pin_corner_loop(par_loop, idx)
     # The element body runs only on this arm, where the check held: there it assumes the columns distinct
@@ -3334,6 +3334,14 @@ class VersionUnderColumnPremises(PremisePass):
     """Interchange corner nests whose scatter is injective per column, on a column check (declared ones in place)."""
 
     contract = COLUMN_INJECTIVE_ROW
+
+    def version(self, sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], bool] | None = None) -> int:
+        versioned = super().version(sdfg, session, among)
+        if versioned:
+            # Once for all lifts: a propagation walks the whole program
+            propagate_memlets_sdfg(sdfg)
+            session.forget(sdfg)
+        return versioned
 
 
 @properties.make_properties
