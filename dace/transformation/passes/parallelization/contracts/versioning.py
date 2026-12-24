@@ -31,7 +31,7 @@ from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.propagation import propagate_memlets_sdfg
+from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -3400,6 +3400,8 @@ class VersionUnderConstraintPremises(PremisePass):
         # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
         from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
 
+        owner = constraint_owner(sdfg)
+        known = OrderedSet(node for node, unused in owner.all_nodes_recursive())
         lifted = 0
         for loop in prepare(sdfg, session, among or (lambda loop: True)):
             # The exact form can be all the proof missed
@@ -3408,7 +3410,14 @@ class VersionUnderConstraintPremises(PremisePass):
                 session.forget(sdfg)
         versioned = lifted + super().version(sdfg, session, among)
         if versioned:
-            # Once for all lifts: a propagation walks the whole program
-            propagate_memlets_sdfg(constraint_owner(sdfg))
+            # Once for all lifts, and only the states that hold something new, with all that is nested in them
+            for state in owner.states():
+                if any(node not in known for node in state.nodes()) or any(
+                    node not in known
+                    for outer in state.nodes()
+                    if isinstance(outer, nodes.NestedSDFG)
+                    for node, unused in outer.sdfg.all_nodes_recursive()
+                ):
+                    propagate_memlets_state(owner, state)
             session.forget(sdfg)
         return versioned
