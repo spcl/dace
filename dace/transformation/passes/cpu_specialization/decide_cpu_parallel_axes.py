@@ -50,7 +50,7 @@ implementation selection does (:func:`~dace.libraries.standard.helper.transfer_r
 """
 
 import copy
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 import sympy
