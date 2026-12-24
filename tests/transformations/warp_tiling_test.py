@@ -292,7 +292,7 @@ def test_warp_reduction_over_fewer_terms_than_lanes_counts_each_once():
     import cupy as cp
 
     sdfg, rows = warp_two_connectors("lambda a, b: a + b")
-    [cols] = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry) and n.label == "cols"]
+    [cols] = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry) and n.label == "cols"]
     cols.map.range = dace.subsets.Range([(0, 7, 1)])
     cols.map.schedule = dace.ScheduleType.Default
     WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
