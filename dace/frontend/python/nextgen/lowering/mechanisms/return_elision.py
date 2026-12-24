@@ -119,11 +119,13 @@ def _copies_whole(memlet: Memlet, source: data.Data, target: data.Data) -> bool:
 
 
 def _same_size(a, b) -> bool:
-    """Whether two sizes are always the same. Simplifies the difference if ``symbolic.equal`` cannot decide."""
-    if symbolic.equal(a, b) is True:
-        return True
+    """
+    Whether two sizes are always the same. Most differences cancel out when they are expanded, which is much faster than
+    the methods that are tried afterwards.
+    """
     try:
-        return sympy.simplify(sympy.sympify(a) - sympy.sympify(b)) == 0
+        difference = sympy.sympify(a) - sympy.sympify(b)
+        return sympy.expand(difference) == 0 or symbolic.equal(a, b) is True or sympy.simplify(difference) == 0
     except Exception:
         return False
 

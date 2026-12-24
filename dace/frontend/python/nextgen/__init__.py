@@ -43,6 +43,7 @@ from dace.frontend.python.nextgen.semantics.context import (
     python_number_names,
 )
 from dace.frontend.python.nextgen.verify import verify_tree
+from dace.sdfg.sdfg import NestedDict
 
 # Registers the lowering rules
 from dace.frontend.python.nextgen.lowering import rules  # noqa: F401
@@ -166,6 +167,13 @@ def build_schedule_tree(
         connect_reachable_arrays(root)
 
     insert_allocations(root, state.emitter.created_in)
+
+    # The tree does not need to record changes anymore
+    root.containers, root.symbols, root.constants = (
+        NestedDict(root.containers),
+        dict(root.symbols),
+        dict(root.constants),
+    )
 
     # Verification
     verify_tree(root, context.tasklet_names)

@@ -11,7 +11,7 @@ import numbers
 from collections.abc import Collection, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any
 
 import numpy
@@ -27,8 +27,9 @@ from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.callback_graphs import parse_function_argument
 from dace.frontend.python.nextgen.semantics.replacement_results import ReplacementResults
+from dace.frontend.python.nextgen.semantics.revisions import ObservedDict, ObservedNestedDict, Revision
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
-from dace.sdfg.analysis.intervals import Ranges, SignFacts, proven_nonnegative
+from dace.sdfg.analysis.intervals import Bounds, Ranges, SignFacts, proven_nonnegative
 from dace.sdfg.sdfg import NestedDict
 
 
@@ -226,6 +227,32 @@ def foldable_scalar_names(body: list[ast.stmt]) -> set[str]:
     }
 
 
+@lru_cache(maxsize=16384)
+def _names_in(expression: symbolic.SymbolicType) -> frozenset[str]:
+    return frozenset(symbolic.symlist(expression))
+
+
+@lru_cache(maxsize=16384)
+def index_sign(
+    index: sympy.Expr, ranges: tuple[tuple[str, Bounds], ...], known: tuple[sympy.Expr, ...], facts: SignFacts
+) -> bool | None:
+    """
+    Finds out the sign of an index. Programs read the same elements in many statements, so the results are cached.
+
+    :param index: The index.
+    :param ranges: The ranges of the loops and maps around the access, from the outermost to the innermost.
+    :param known: Expressions that are never negative at the access.
+    :param facts: What is known about the signs of symbols.
+    :return: True if the index is never negative, False if it is always negative, or None if this is not known.
+    """
+    # An expression is not negative if it is at least the sum of others that are not
+    sums = [sympy.Integer(0), *known, *(first + second for first, second in itertools.combinations(known, 2))]
+    for expression, result in ((index, True), (-index - 1, False)):
+        if any(proven_nonnegative(expression - each, dict(ranges), facts) for each in sums):
+            return result
+    return None
+
+
 class ProgramContext:
     """
     State that all lowering rules share. The schedule tree receives the containers, symbols and constants of this
@@ -241,6 +268,8 @@ class ProgramContext:
         constants: dict[str, tuple[data.Data, Any]],
         symbolic_arguments: Collection[str] = (),
     ):
+        #: Increases when an attribute is set or one of the dictionaries changes. Results of analyses are valid until then
+        self.revision = Revision()
         self.name = name
         self.filename = filename
         self.globals = global_vars
@@ -723,6 +752,15 @@ class ProgramContext:
             raise FrontendError(f'Name "{source_name}" is not bound to a data container', self.filename, node)
         return binding.container
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name != "revision":
+            self.revision.number += 1
+            if type(value) is dict and name != "globals":  # Functions share their globals
+                value = ObservedDict(self.revision, value)
+            elif type(value) is NestedDict:
+                value = ObservedNestedDict(self.revision, value)
+        super().__setattr__(name, value)
+
     def is_nonnegative(self, index: symbolic.SymbolicType, extent: symbolic.SymbolicType) -> bool | None:
         """
         Finds out the sign of an index into a dimension of an array at the current point of the program, from the ranges
@@ -761,33 +799,35 @@ class ProgramContext:
             nonnegative=frozenset(self.size_symbols | unsigned),
         )
         # The loops around the access and the dimension have at least one element, e.g., N >= 3 in range(1, N - 1)
-        known = [high - low for low, high in self.active_symbols.values() if low is not None and high is not None]
+        nonempty = [high - low for low, high in self.active_symbols.values() if low is not None and high is not None]
         # TODO: Use the assumptions of the symbol repository once it exists (``N > 7`` means that ``N - 8`` is known to be
         # nonnegative). Symbols in expressions are not a reliable source, since SymPy caches ``N + 1`` across programs.
         # The index also depends on the names in the ranges of its iterators, which refer to the iterators around them
-        names = set(symbolic.symlist(index))
+        names = set(_names_in(index))
         for name, bounds in reversed(self.active_symbols.items()):
             if name in names:
-                names |= {each for bound in bounds if bound is not None for each in symbolic.symlist(bound)}
-        known = [
-            each
-            for each in (extent - 1, *known, *self.nonnegative_expressions)
-            if names & symbolic.symlist(each).keys()
-        ]
-        # An expression is not negative if it is at least the sum of others that are not
-        sums = [sympy.Integer(0), *known, *(first + second for first, second in itertools.combinations(known, 2))]
-        for expression, result in ((index, True), (-index - 1, False)):
-            if any(proven_nonnegative(expression - each, self.active_symbols, facts) for each in sums):
-                return result
-        return None
+                names.update(*(_names_in(bound) for bound in bounds if bound is not None))
+        # Nested conditions can contain the same expression
+        known = dict.fromkeys(
+            each for each in (extent - 1, *nonempty, *self.nonnegative_expressions) if names & _names_in(each)
+        )
+        return index_sign(index, tuple(self.active_symbols.items()), tuple(known), facts)
 
-    def defined_view(self) -> dict[str, Any]:
+    def defined_view(self, names: Collection[str] | None = None) -> dict[str, Any]:
         """
-        Returns the meaning of all names for the memlet parser: descriptors, symbols, and symbolic values. Members of
+        Returns the meaning of names for the memlet parser: descriptors, symbols, and symbolic values. Members of
         structures have dotted names (``structure.member``).
+
+        :param names: The names that the parsed expression contains, or None for all names of the program.
         """
+
+        def selected(definitions: dict[str, Any]) -> Iterable[tuple[str, Any]]:
+            if names is None:
+                return definitions.items()
+            return [(name, definitions[name]) for name in names if name in definitions]
+
         result: dict[str, Any] = {}
-        for source_name, binding in self.bindings.items():
+        for source_name, binding in selected(self.bindings):
             if binding.kind == "container" and binding.container in self.containers:
                 descriptor = self.containers[binding.container]
                 result[source_name] = descriptor
@@ -802,10 +842,10 @@ class ProgramContext:
         result.update(
             {
                 source_name: value
-                for source_name, value in self.constant_values.items()
+                for source_name, value in selected(self.constant_values)
                 if symbolic.issymbolic(value) or isinstance(value, numbers.Integral)
             }
         )
-        result.update({name: value for name, value in self.symbols.items() if name not in self.bindings})
-        result.update({name: self.symbol_of(name) for name, each in self.bindings.items() if each.kind == "symbol"})
+        result.update({name: value for name, value in selected(self.symbols) if name not in self.bindings})
+        result.update({name: self.symbol_of(name) for name, each in selected(self.bindings) if each.kind == "symbol"})
         return result

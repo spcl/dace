@@ -361,6 +361,7 @@ class InferenceService:
             operands = [self.infer(node.left)] + [self.infer(c) for c in node.comparators]
         else:  # BoolOp
             operands = [self.infer(v) for v in node.values]
+        inferred_operands = operands
 
         # Operators of tuples and lists are evaluated at compile time, unless they are arrays in an operation with data
         if isinstance(node, ast.BinOp) and any(op.kind == "static" for op in operands):
@@ -385,7 +386,7 @@ class InferenceService:
                 f"Only Python can compute {astutils.unparse(node)}, which contains a string", node, "string"
             )
 
-        result_dtype = self._operation_dtype(node, operands)
+        result_dtype = self._operation_dtype(node, operands, inferred_operands)
         data_operands = [op for op in operands if op.is_data]
         if not data_operands:
             if isinstance(node, ast.BoolOp):
@@ -398,7 +399,7 @@ class InferenceService:
             return Inferred(kind="data", descriptor=data.Scalar(result_dtype))
 
         # Operators that do not apply to each element, such as ``@``
-        replacement = self.calls.resolve_replacement(node)
+        replacement = self.calls.resolve_replacement(node, inferred_operands)
         if replacement is not None:
             result = self.calls.replacement_type(replacement)
             if result is None or not result.is_data:
@@ -443,16 +444,20 @@ class InferenceService:
                 return index
         return len(operands) - 1
 
-    def binary_operation_dtype(self, node: ast.BinOp) -> dtypes.typeclass | None:
+    def binary_operation_dtype(
+        self, node: ast.BinOp, operands: list[Inferred] | None = None
+    ) -> dtypes.typeclass | None:
         """
         The type in which a binary operation is computed, which is also the type of its result.
 
+        :param node: The operation.
+        :param operands: The result of :meth:`infer` for each operand, if it is already known.
         :return: The type, or None if the operands have no such type.
         :raises InvalidProgram: If the operator does not support the types, such as ``float & float``.
         """
         from dace.frontend.python.replacements.operators import result_type
 
-        arguments = self.binary_operand_values(node)
+        arguments = self.binary_operand_values(node, operands)
         if arguments is None:
             return None
         try:
@@ -467,15 +472,20 @@ class InferenceService:
         """Whether an expression is the name of a Python number, which adopts the type of other operands."""
         return isinstance(expression, ast.Name) and expression.id in self.context.python_number_names
 
-    def binary_operand_values(self, node: ast.BinOp | ast.Compare) -> list[Any] | None:
+    def binary_operand_values(
+        self, node: ast.BinOp | ast.Compare, operands: list[Inferred] | None = None
+    ) -> list[Any] | None:
         """
         The operands of a binary operator in the form that ``replacements.operators.result_type`` expects: descriptors
         for data, and values otherwise, since literals do not determine the type of the result. Returns None if there is
         another operand.
+
+        :param node: The operation.
+        :param operands: The result of :meth:`infer` for each operand, if it is already known.
         """
         values: list[Any] = []
-        right = node.right if isinstance(node, ast.BinOp) else node.comparators[0]
-        for expression, operand in ((node.left, self.infer(node.left)), (right, self.infer(right))):
+        expressions = (node.left, node.right if isinstance(node, ast.BinOp) else node.comparators[0])
+        for expression, operand in zip(expressions, operands or [self.infer(each) for each in expressions]):
             if operand.is_data and self.is_python_number(expression):
                 values.append(operand.descriptor.dtype.type(1).item())
             elif operand.is_data:
@@ -488,16 +498,22 @@ class InferenceService:
                 return None
         return values
 
-    def _operation_dtype(self, node: ast.expr, operands: list[Inferred]) -> dtypes.typeclass:
+    def _operation_dtype(
+        self, node: ast.expr, operands: list[Inferred], inferred_operands: list[Inferred]
+    ) -> dtypes.typeclass:
         """
         The type of the result of an operator.
 
         As in NumPy 2 (NEP 50), literals adopt the type of the other operands, unless their kind is higher.
+
+        :param node: The operator.
+        :param operands: The operands, with arrays in place of static sequences.
+        :param inferred_operands: The results of :meth:`infer` for the operands.
         """
         if isinstance(node, ast.Compare):
             return dtypes.bool_
         if isinstance(node, ast.BinOp):
-            result = self.binary_operation_dtype(node)
+            result = self.binary_operation_dtype(node, inferred_operands)
             if result is not None:
                 return result
         elif any(any(size != 1 for size in operand.descriptor.shape) for operand in operands if operand.is_data):

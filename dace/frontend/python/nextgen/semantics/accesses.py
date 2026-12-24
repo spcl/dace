@@ -9,6 +9,7 @@ steps and indices that are expressions with array values, are rewritten first.
 import ast
 import copy
 import dataclasses
+from collections.abc import Hashable
 from typing import TYPE_CHECKING, Any
 
 from dace import data, dtypes, subsets, symbolic
@@ -39,12 +40,55 @@ class LocationShim:
         self.filename = filename
 
 
+#: Expressions that only depend on the names in them. The meaning of others can also depend on additional attributes
+_SIMPLE_NODES = (
+    ast.Name,
+    ast.Subscript,
+    ast.Tuple,
+    ast.Slice,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.operator,
+    ast.unaryop,
+    ast.expr_context,
+)
+
+
+def _structure(node: Any) -> Hashable | None:
+    """A value that is the same for equal expressions, or None if the expression contains a node of another type."""
+    if isinstance(node, ast.Constant):
+        value = node.value
+        return (type(value), value) if type(value) in (int, float, bool, str, type(None)) else ("object", id(value))
+    if isinstance(node, _SIMPLE_NODES):
+        fields = [vars(node).get(field) for field in node._fields]
+    elif isinstance(node, list):
+        fields = node
+    else:
+        return ("none",) if node is None else node if isinstance(node, str) else None
+    parts = tuple(_structure(field) for field in fields)
+    return None if None in parts else (type(node), *parts)
+
+
+def _copy_access(access: MemletExpr) -> MemletExpr:
+    return dataclasses.replace(
+        access,
+        subset=copy.deepcopy(access.subset),
+        new_axes=list(access.new_axes),
+        arrdims=dict(access.arrdims),
+        slice_dims=list(access.slice_dims),
+    )
+
+
 class AccessInference:
     """Parses data accesses and infers their types, as a part of :class:`.inference.InferenceService`."""
 
     def __init__(self, inference: "InferenceService"):
         self.inference = inference
         self.context = inference.context
+        #: The accesses that were parsed since the last change of the context, which is ``_parsed_revision``. The nodes
+        #: are included to keep the objects in them alive.
+        self._parsed: dict[Hashable, tuple[ast.expr, MemletExpr, dict[str, data.Data]]] = {}
+        self._parsed_revision = -1
 
     def parse_access(self, node: ast.Name | ast.Subscript) -> MemletExpr:
         """
@@ -59,10 +103,26 @@ class AccessInference:
         Parses an access as :func:`parse_access` does, and also returns the descriptors of the names that the result
         uses for indices that are expressions with array values. These names have no container.
         """
+        # Lowering a statement asks for the type of each operand several times
+        key = _structure(node)
+        revision = self.context.revision.number
+        if revision != self._parsed_revision:
+            self._parsed.clear()
+            self._parsed_revision = revision
+        if key in self._parsed:
+            _, access, index_types = self._parsed[key]
+            return _copy_access(access), dict(index_types)
+        access, index_types = self._parse_access(node)
+        if key is not None and self.context.revision.number == revision:
+            self._parsed[key] = (node, _copy_access(access), dict(index_types))
+        return access, index_types
+
+    def _parse_access(self, node: ast.Name | ast.Subscript) -> tuple[MemletExpr, dict[str, data.Data]]:
         try:
-            defined = self.context.defined_view()
-            node = self._forward_reversed_slices(node)
-            node, index_types = self._name_array_index_expressions(self._restore_index_sequences(node), defined)
+            node = self._restore_index_sequences(self._forward_reversed_slices(node))
+            names = {each.id for each in ast.walk(node) if isinstance(each, ast.Name) and isinstance(each.id, str)}
+            defined = self.context.defined_view(names | {name.split(".")[0] for name in names})
+            node, index_types = self._name_array_index_expressions(node, defined)
             node = ModuloConverter().visit(astutils.copy_tree(node))
             defined = {**defined, **symbolic.MODULO_FUNCTIONS, "pyindex": symbolic.pyindex}
             shim = LocationShim(self.context.filename)

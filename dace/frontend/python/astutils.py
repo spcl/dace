@@ -662,63 +662,6 @@ def copy_tree(node: ast.AST) -> ast.AST:
     :param node: The tree to copy.
     :return: The copied tree.
     """
-
-    class Copier(ast.NodeTransformer):
-        def visit_Constant(self, node):
-            # A shallow copy shares ``value`` (the point of this function: it
-            # may be an arbitrary, possibly uncopyable Python object embedded
-            # by preprocessing) while keeping the attributes the frontends
-            # attach to the node itself -- ``qualname`` on a resolved global
-            # among them, which callee resolution reads back.
-            return copy.copy(node)
-
-        def visit(self, node):
-            if node.__class__.__name__ in {"Num", "Constant"}:
-                method = "visit_" + node.__class__.__name__
-                visitor = getattr(self, method, self.generic_visit)
-                return visitor(node)
-            newnode = copy.copy(node)
-            return self.generic_visit(newnode)
-
-        def generic_visit(self, node):
-            for field, old_value in ast.iter_fields(node):
-                if isinstance(old_value, list):
-                    new_values = []
-                    for value in old_value:
-                        if isinstance(value, ast.AST):
-                            value = self.visit(value)
-                            if value is None:
-                                continue
-                            elif not isinstance(value, ast.AST):
-                                new_values.extend(value)
-                                continue
-                        new_values.append(value)
-                    # Copy list instead of modifying it in-place
-                    setattr(node, field, new_values)
-                elif isinstance(old_value, ast.AST):
-                    new_node = self.visit(old_value)
-                    if new_node is None:
-                        delattr(node, field)
-                    else:
-                        setattr(node, field, new_node)
-            self._visit_extra_attributes(node)
-            return node
-
-        def _visit_extra_attributes(self, node):
-            """Copy AST held in attributes outside ``_fields``: the frontends
-            attach some themselves (``oldnode``), and node types that
-            deliberately hide their contents from ``ast.walk`` (``_fields =
-            ()``, as the canonical markers of the next-generation frontend do)
-            keep their entire payload there. Sharing those would make the
-            "copy" an alias, and rewriting it would corrupt the original."""
-            for name, value in list(vars(node).items()):
-                if name in node._fields or name in node._attributes:
-                    continue
-                if isinstance(value, ast.AST):
-                    setattr(node, name, self.visit(value))
-                elif isinstance(value, list) and any(isinstance(item, ast.AST) for item in value):
-                    setattr(node, name, [self.visit(item) if isinstance(item, ast.AST) else item for item in value])
-
     if isinstance(node, list):
         return [copy_tree(n) for n in node]
     if not isinstance(node, ast.AST):
@@ -726,8 +669,25 @@ def copy_tree(node: ast.AST) -> ast.AST:
 
         warnings.warn(f"copy_tree expected an AST node or list of AST nodes, got {type(node).__name__}", stacklevel=2)
         return copy.deepcopy(node)
+    return _copy_node(node)
 
-    return Copier().visit(node)
+
+def _copy_node(node: ast.AST) -> ast.AST:
+    """
+    Copies a node and all nodes in its attributes. This includes attributes that are not fields: the frontends add some
+    themselves (``oldnode``), and the canonical statements of the new frontend hide their contents from ``ast.walk``.
+    """
+    result = type(node).__new__(type(node))
+    if isinstance(node, ast.Constant):  # The value can be any Python object
+        result.__dict__.update(node.__dict__)
+        return result
+    for name, value in node.__dict__.items():
+        if isinstance(value, ast.AST):
+            value = _copy_node(value)
+        elif isinstance(value, list) and (name in node._fields or any(isinstance(item, ast.AST) for item in value)):
+            value = [_copy_node(item) if isinstance(item, ast.AST) else item for item in value]
+        result.__dict__[name] = value
+    return result
 
 
 class ExtNodeTransformer(ast.NodeTransformer):

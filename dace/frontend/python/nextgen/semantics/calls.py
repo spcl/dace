@@ -182,7 +182,7 @@ class CallInference:
                 return base, node.func.attr
         return None
 
-    def resolve_replacement(self, node: ast.expr) -> ResolvedCall | None:
+    def resolve_replacement(self, node: ast.expr, operands: list[Inferred] | None = None) -> ResolvedCall | None:
         """
         Resolves a call, operator, or attribute to a function in the replacement registry.
 
@@ -191,6 +191,7 @@ class CallInference:
         lowered.
 
         :param node: A canonical call, unary or binary operator, or attribute.
+        :param operands: The inferred operands of an operator, if they are already known.
         :return: The call, or None if no replacement is registered for it or an argument cannot be passed to one.
         """
         call = ResolvedCall(tn.ReplacementCallNode(), {})
@@ -199,7 +200,7 @@ class CallInference:
         elif isinstance(node, ast.Attribute):
             resolved = self._resolve_replacement_attribute(node, call)
         else:
-            resolved = self._resolve_replacement_operator(node, call)
+            resolved = self._resolve_replacement_operator(node, call, operands)
         return call if resolved else None
 
     def _resolve_replacement_call(self, node: ast.Call, call: ResolvedCall) -> bool:
@@ -258,7 +259,9 @@ class CallInference:
         call.node.arguments = [self._replacement_argument(node.value, call)]
         return True
 
-    def _resolve_replacement_operator(self, node: ast.expr, call: ResolvedCall) -> bool:
+    def _resolve_replacement_operator(
+        self, node: ast.expr, call: ResolvedCall, inferred: list[Inferred] | None
+    ) -> bool:
         """
         Resolves an operator that has a meaning of its own for its operand types, such as ``@``. Operators that apply to
         each element are not replacements. See :meth:`resolve_replacement`.
@@ -268,7 +271,7 @@ class CallInference:
         operator = type(node.op).__name__
         operands = [node.left, node.right] if isinstance(node, ast.BinOp) else [node.operand]
         try:
-            inferred = [self.inference.infer(operand) for operand in operands]
+            inferred = inferred or [self.inference.infer(operand) for operand in operands]
         except UnsupportedFeatureError:
             return False
         if any(operand.kind not in ("data", "constant", "symbolic") for operand in inferred):
