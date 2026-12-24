@@ -101,7 +101,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
 )
 from dace.transformation.passes.canonicalize.idiom_recognition.find_first import linear_chain, names_in, written_data
 from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import demote_symbol_to_scalar
-from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
+from dace.transformation.passes.loop_specialization import own_local_transients, specialize_loop_under_condition
 from dace.transformation.passes.loop_to_reduce import only_read_modify_written
 from dace.transformation.passes.parallelization.parallelize_loops import (
     ProbeSession,
@@ -4021,6 +4021,8 @@ class LiftScans(ppl.Pass):
             parent.remove_edge(edge)
 
         increments_loop = self.increments_loop(sdfg, match, increments, step, position)
+        # A guard scalar both phases compute would look shared to the lift of phase 3
+        own_local_transients(loop, [increments_loop])
         scan = parent.add_state(f"{loop.label}_counter_scan")
         self.emit_scan_and_count(scan, increments, rank, total, shape)
         parent.add_edge(entry, increments_loop, InterstateEdge(assignments={base: counter}))
@@ -4096,6 +4098,8 @@ class LiftScans(ppl.Pass):
         exit_state.add_edge(finalize, "_out", counter_write, None, mm.Memlet(data=counter, subset=copy.deepcopy(zero)))
 
         increments_loop = self.scalar_increments_loop(match, increments, position)
+        # A guard scalar both phases compute would look shared to the lift of phase 3
+        own_local_transients(loop, [increments_loop])
         scan = parent.add_state(f"{loop.label}_counter_scan")
         self.emit_scan_and_count(scan, increments, rank, total, shape)
         parent.add_edge(entry, increments_loop, InterstateEdge())

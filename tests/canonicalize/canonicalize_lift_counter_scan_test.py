@@ -20,6 +20,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import
     RANK_PREFIX,
     LiftScans,
 )
+from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import demote_symbol_to_scalar
 from dace.transformation.passes.canonicalize.pipeline import INGEST, NORMALIZE_STATEMENTS, canonicalize
 from tests.corpus import corpus_suite as suite
 from tests.corpus.gpu_offload_corpus_test import canon_gpu
@@ -566,6 +567,26 @@ def test_the_checked_species_segments_prove_the_atom_loop_conflict_free():
     assert all(proofs) and all(name.startswith(RANK_PREFIX) for proof in proofs for name, fact in proof)
 
 
+# Reproducer: QE qvan_init_nt and init_us_2_acc_na. Fortran's guard ``ityp(na) == nt`` is a scalar, which both the
+# increments loop and the segment loop fill: the segment loop saw it as shared and stayed in order, and the premise on
+# its segments named the scalar as a symbol
+def test_a_segment_counter_under_a_scalar_guard_lifts_and_states_its_segments_over_the_array():
+    sdfg = projector_segments_per_species.to_sdfg(simplify=True)
+    demote_symbol_to_scalar(sdfg, "ityp_index")
+    assert LiftScans(lift_compaction=False).apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert maps(sdfg) == 1
+    facts = [
+        fact
+        for scope in sdfg.premise_repo.scopes.values()
+        for name, found in scope.items()
+        if name.startswith(RANK_PREFIX)
+        for fact in found
+    ]
+    assert len(facts) == 1
+    assert {str(load.args[0]) for load in facts[0].width.atoms(dace.symbolic.Subscript)} == {"ityp", "nh"}
+
+
 @dace.program
 def projector_segments_through_scratch(
     ityp: dace.int64[NAT], nh: dace.int64[NSP], sk: dace.float64[NAT, P], vkb: dace.float64[NAT * NH, P]
@@ -641,3 +662,4 @@ if __name__ == "__main__":
     for seed in (1, 2):
         test_a_segment_counter_through_a_shared_scratch_runs_the_atom_loop_in_parallel(seed)
     test_the_checked_species_segments_prove_the_atom_loop_conflict_free()
+    test_a_segment_counter_under_a_scalar_guard_lifts_and_states_its_segments_over_the_array()
