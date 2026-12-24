@@ -4652,9 +4652,11 @@ class LiftScans(ppl.Pass):
                 # access nodes is the other subset (``Z[i] -> Z[c]`` writes ``Z[c]``); its source is read at the other.
                 accesses = []
                 if isinstance(edge.dst, nodes.AccessNode):
-                    accesses.append((edge.dst.data, edge.data.get_dst_subset(edge, state), True))
+                    written = copied_side(edge.data.get_dst_subset(edge, state), edge.dst, state)
+                    accesses.append((edge.dst.data, written, True))
                     if isinstance(edge.src, nodes.AccessNode):
-                        accesses.append((edge.src.data, edge.data.get_src_subset(edge, state), False))
+                        copied = copied_side(edge.data.get_src_subset(edge, state), edge.src, state)
+                        accesses.append((edge.src.data, copied, False))
                 else:
                     accesses.append((edge.data.data, edge.data.subset, False))
                 for name, sub, writes in accesses:
