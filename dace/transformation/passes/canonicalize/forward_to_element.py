@@ -805,6 +805,109 @@ def hoist_constant_seeds(sdfg: SDFG) -> int:
     return hoisted
 
 
+#: How two terms of a reduction are combined in a tasklet, per built-in operator.
+TERM_JOINS = {
+    dtypes.ReductionType.Sum: "({} + {})",
+    dtypes.ReductionType.Product: "({} * {})",
+    dtypes.ReductionType.Min: "min({}, {})",
+    dtypes.ReductionType.Max: "max({}, {})",
+}
+
+
+def reduction_terms(state: SDFGState, entry: nodes.MapEntry) -> list[list[MultiConnectorEdge]]:
+    """Groups of edges by which one iteration of ``entry`` reduces several terms into the same elements with one
+    operator, while nothing else in the scope accesses their container."""
+    sdfg = state.sdfg
+    exit_node = state.exit_node(entry)
+    groups: dict[tuple[str, str, str, dtypes.ReductionType, bool], list[MultiConnectorEdge]] = {}
+    for edge in state.in_edges(exit_node):
+        memlet = edge.data
+        if memlet.is_empty() or memlet.wcr is None or memlet.dynamic or memlet.data is None:
+            continue
+        kind = detect_reduction_type(memlet.wcr)
+        term_is_scalar = isinstance(edge.src, nodes.Tasklet) or (
+            isinstance(edge.src, nodes.AccessNode)
+            and is_scalar_transient(sdfg, edge.src.data)
+            and sdfg.arrays[edge.src.data].dtype == sdfg.arrays[memlet.data].dtype
+        )
+        if kind in TERM_JOINS and term_is_scalar and memlet.subset.num_elements() == 1:
+            key = (edge.dst_conn, memlet.data, str(memlet.subset), kind, memlet.wcr_nonatomic)
+            groups.setdefault(key, []).append(edge)
+    scope = state.scope_subgraph(entry, include_entry=False, include_exit=False)
+    inside = [*scope.edges(), *state.out_edges(entry), *state.in_edges(exit_node)]
+    joinable = []
+    for (unused_conn, name, unused_subset, kind, unused_atomic), edges in groups.items():
+        reads = any(
+            e.data.data == name and (e.data.wcr is None or detect_reduction_type(e.data.wcr) != kind) for e in inside
+        )
+        if len(edges) > 1 and not reads:
+            joinable.append(edges)
+    return joinable
+
+
+def join_reduction_terms(state: SDFGState, entry: nodes.MapEntry, edges: list[MultiConnectorEdge]) -> None:
+    """Combine the terms ``edges`` carry in one tasklet, which reduces the result through one edge."""
+    sdfg, exit_node = state.sdfg, state.exit_node(entry)
+    name = edges[0].data.data
+    dtype = sdfg.arrays[name].dtype
+    kind = detect_reduction_type(edges[0].data.wcr)
+    into_exit, conn = copy.deepcopy(edges[0].data), edges[0].dst_conn
+    inputs = [f"__term{k}" for k in range(len(edges))]
+    expression = inputs[0]
+    for term in inputs[1:]:
+        expression = TERM_JOINS[kind].format(expression, term)
+    join = state.add_tasklet("join_terms", set(inputs), {"__out"}, f"__out = {expression}")
+    for edge, term in zip(edges, inputs):
+        if isinstance(edge.src, nodes.AccessNode):
+            source = edge.src
+        else:
+            scalar, unused_desc = sdfg.add_scalar("term", dtype, transient=True, find_new_name=True)
+            source = state.add_access(scalar)
+            state.add_edge(edge.src, edge.src_conn, source, None, Memlet(scalar))
+        state.add_edge(source, None, join, term, Memlet(source.data, subset="0"))
+        state.remove_edge(edge)
+    total, unused_desc = sdfg.add_scalar("terms", dtype, transient=True, find_new_name=True)
+    held = state.add_access(total)
+    state.add_edge(join, "__out", held, None, Memlet(total))
+    state.add_edge(held, None, exit_node, conn, into_exit)
+
+
+def join_all_reduction_terms(sdfg: SDFG) -> int:
+    """Join the terms of every map of ``sdfg`` and its nested SDFGs, see :func:`reduction_terms`."""
+    joined = 0
+    for node, state in list(sdfg.all_nodes_recursive()):
+        if isinstance(node, nodes.MapEntry):
+            for edges in reduction_terms(state, node):
+                join_reduction_terms(state, node, edges)
+                joined += 1
+    return joined
+
+
+@properties.make_properties
+@explicit_cf_compatible
+class JoinReductionTerms(ppl.Pass):
+    """Add the terms one map iteration reduces into one element before reducing: one update of memory per iteration
+    instead of one per term. A reduction promises no order, so the terms may be combined first. Fused stencil
+    directions reach this shape; GCC does not merge the updates itself inside an OpenMP region."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return (
+            ppl.Modifies.Nodes
+            | ppl.Modifies.AccessNodes
+            | ppl.Modifies.Edges
+            | ppl.Modifies.Descriptors
+            | ppl.Modifies.Memlets
+        )
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return bool(modified & ppl.Modifies.Nodes)
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        return join_all_reduction_terms(sdfg) or None
+
+
 @properties.make_properties
 @explicit_cf_compatible
 class ForwardToElement(ppl.Pass):
