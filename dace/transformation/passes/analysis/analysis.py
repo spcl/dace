@@ -1568,8 +1568,9 @@ def covers_full_extent(subset: Range | None, desc: dt.Data) -> bool:
 
 def nested_sdfg_writes_exactly(edge: Edge[Memlet]) -> bool:
     """Whether the ``NestedSDFG`` at the source of ``edge`` writes all of ``edge``'s subset on every run: its body is
-    one chain of states, and one of them stores that subset, under the symbol mapping, from a tasklet, with no WCR and
-    not dynamically (QE init_us_2's ``sk(ig) = ...`` per map iteration)."""
+    one chain of states, and one of them stores that subset, under the symbol mapping, from a tasklet or as a copy of an
+    array, with no WCR and not dynamically (QE init_us_2's ``sk(ig) = ...`` per map iteration, cegterg's
+    ``gmap(ig) = nlk(ig, ik)``)."""
     node: nd.NestedSDFG = edge.src
     inner = node.sdfg
     outer = edge.data.subset
@@ -1597,8 +1598,13 @@ def nested_sdfg_writes_exactly(edge: Edge[Memlet]) -> bool:
             for write in state.in_edges(access):
                 memlet = write.data
                 subset = memlet.get_dst_subset(write, state)
+                copies = isinstance(write.src, nd.AccessNode) and type(inner.arrays[write.src.data]) in (
+                    dt.Array,
+                    dt.Scalar,
+                )
                 if (
-                    not isinstance(write.src, nd.Tasklet)
+                    not (copies or isinstance(write.src, nd.Tasklet))
+                    or memlet.is_empty()
                     or not stores_whole_subset(write)
                     or not isinstance(subset, Range)
                     or len(subset) != len(outer)

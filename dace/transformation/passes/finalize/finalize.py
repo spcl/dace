@@ -97,6 +97,7 @@ from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline i
     GPUSpecializationOptions,
     gpu_specialize_offloaded,
 )
+from dace.transformation.passes.gpu_specialization.order_kernel_axes import OrderKernelAxes
 from dace.transformation.passes.gpu_specialization.owner_axes_to_threads import OwnerAxesToThreads
 from dace.transformation.passes.gpu_specialization.scatter_reduce_passes import (
     RANGE_PRIVATE,
@@ -830,6 +831,8 @@ def specialize_after_offload(sdfg: SDFG, tile_programs: bool) -> None:
     owner_axes_to_threads = OwnerAxesToThreads()
     owner_axes_to_threads.tile_programs = tile_programs
     owner_axes_to_threads.apply_pass(sdfg, {})
+    # The rewrites above fused, split and collapsed maps after canonicalization had ordered their axes
+    OrderKernelAxes().apply_pass(sdfg, {})
     select_gpu_device_block_size(sdfg)
     DecideLaunchBounds().apply_pass(sdfg, {})
     # Sized by the block just chosen: a scatter kernel covers enough elements per block for its private copy

@@ -441,6 +441,32 @@ if __name__ == "__main__":
     test_nesting_a_map_body_drops_a_node_whose_edges_all_cross_the_boundary()
 
 
+@pytest.mark.parametrize("copies_out", [False, True])
+def test_nesting_a_map_body_keeps_a_copy_between_rows_of_one_array(copies_out: bool):
+    """conv_2d pads with ``padded[k, :] = padded[R, :]``, a map whose body is the access node of ``padded`` alone. Both
+    ends of the copy name the connector, so nesting the body dropped it and the border rows were never written."""
+    sdfg = dace.SDFG("nest_copy_inside_one_array")
+    sdfg.add_array("A", [6, 4], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("rows", {"k": "0:2"})
+    row = state.add_access("A")
+    into, out_of = (
+        ("A[k, 0:4]", "A[k, 0:4] -> [k + 3, 0:4]") if copies_out else ("A[k, 0:4] -> [k + 3, 0:4]", "A[k + 3, 0:4]")
+    )
+    state.add_memlet_path(state.add_read("A"), entry, row, memlet=dace.Memlet(into))
+    state.add_memlet_path(row, exit_node, state.add_write("A"), memlet=dace.Memlet(out_of))
+    sdfg.validate()
+
+    nest_state_subgraph(sdfg, state, state.scope_subgraph(entry, False, False))
+
+    sdfg.validate()
+    A = np.arange(24, dtype=np.float64).reshape(6, 4)
+    expected = A.copy()
+    expected[3:5] = A[0:2]
+    sdfg(A=A)
+    assert np.array_equal(A, expected)
+
+
 # Reproducer: finalizing canon_fix loop_writing_the_source failed validation with 'Data facts name
 # "_wcr_priv__Add____out_0", which is not a container the SDFG takes': nest_state_subgraph moved the transient into the
 # nest with ``del sdfg.arrays[...]`` and left its inferred facts on the outer SDFG.

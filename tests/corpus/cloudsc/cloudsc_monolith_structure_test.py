@@ -79,8 +79,10 @@ SWEEP_COLUMN_MAPS = 53
 #: and the size-one kernel of the hoisted constants).
 KERNELS = 6
 #: Column maps the block kernel's lanes stride over, ``__tid : klon : BLOCK_LANES``: the canonical
-#: ones inside the block map, with those of a short loop counted once per unrolled trip.
-LANE_COLUMN_MAPS = 85
+#: ones inside the block map, with those of a short loop counted once per unrolled trip. The zero fills of zlneg
+#: and zsinksum_0 are maps of their own: later maps read both arrays again, so fusing a fill over the shared axes
+#: would save no storage and walk the array across its layout.
+LANE_COLUMN_MAPS = 87
 #: Copies between host and device, all in the start state: ncldtop, a device argument the host reads because it bounds
 #: the level sweep. The physics constants are length-1 device arguments only the kernels read.
 COPIES = 1
