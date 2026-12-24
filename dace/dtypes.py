@@ -714,6 +714,9 @@ class opaque(typeclass):
 
         return opaque(typeclass)
 
+    def to_string(self) -> str:
+        return self.ctype
+
     def as_ctypes(self):
         """Returns the ctypes version of the typeclass."""
         return self
@@ -793,6 +796,9 @@ class vector(typeclass):
     @property
     def ctype_unaligned(self):
         return self.ctype
+
+    def to_string(self) -> str:
+        return f"vector({self.vtype.to_string()}, {self.veclen})"
 
     def as_ctypes(self):
         """Returns the ctypes version of the typeclass."""
@@ -912,6 +918,9 @@ class struct(typeclass):
                     raise TypeError("Pointer types must have a length.")
                 self._data[k] = v
                 self.bytes += v.bytes
+
+    def to_string(self) -> str:
+        return self.name
 
     def as_ctypes(self):
         """Returns the ctypes version of the typeclass."""
@@ -1040,6 +1049,9 @@ class callback(typeclass):
         self.bytes = int64.bytes
         self.type = self
         self.ctype = self
+
+    def to_string(self) -> str:
+        return "callback"
 
     def as_ctypes(self):
         """Returns the ctypes version of the typeclass."""

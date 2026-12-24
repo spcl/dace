@@ -479,6 +479,25 @@ def test_allocation_around_map(kind):
     assert not _is_local_to_map(result, "shared")
 
 
+@pytest.mark.parametrize(
+    "dtype, name",
+    (
+        (dace.float64, "float64"),
+        (dace.dtypes.opaque("MPI_Request"), "MPI_Request"),
+        (dace.dtypes.pyobject(), "pyobject"),
+        (dace.dtypes.vector(dace.float32, 4), "vector(float32, 4)"),
+        (dace.dtypes.struct("Point", x=dace.float32), "Point"),
+    ),
+    ids=lambda value: value if isinstance(value, str) else "",
+)
+def test_allocation_as_string(dtype, name):
+    allocation = tn.AllocNode(target="local")
+    tree = tn.ScheduleTreeRoot(
+        name="tree", children=[allocation], containers={"local": dace.data.Array(dtype, [2, 3], transient=True)}
+    )
+    assert tree.as_string().strip() == f"local = alloc {name}[2, 3]"
+
+
 if __name__ == "__main__":
     for control_flow in CONTROL_FLOW:
         for simplified in (False, True):
@@ -497,3 +516,4 @@ if __name__ == "__main__":
     test_other_lifetimes_are_kept()
     test_allocation_around_map("loop")
     test_allocation_around_map("cycle")
+    test_allocation_as_string(dace.dtypes.vector(dace.float32, 4), "vector(float32, 4)")
