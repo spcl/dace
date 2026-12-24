@@ -387,33 +387,34 @@ def wider(count: Any, outer: Any, facts_of: Callable[[], symbolic.Facts]) -> boo
 
 def release_few_trips(
     state: SDFGState, wrapper: nodes.MapEntry, children: dict[Any, list[nodes.Node]], resolver: SymbolResolver
-) -> bool:
-    """Make the unscheduled top-level map ``wrapper`` ``Sequential``, and the maps directly in its body (or at the
-    top of a nested SDFG there) ``CPU_Multicore``, when it runs at most one iteration, or fewer than a team has
+) -> list[tuple[SDFGState, nodes.MapEntry]] | None:
+    """Make the unscheduled top-level map ``wrapper`` ``Sequential``, and hand the team to the maps directly in its body
+    (or at the top of a nested SDFG there), when it runs at most one iteration, or fewer than a team has
     threads (:func:`few_trips`) or indexes ``SMALL`` dimensions only (:func:`~dace.transformation.helpers.small_map_axes`),
-    and one of those maps shares out more (:func:`wider`): the team goes to the inner maps. A body map whose scope reads a shared transient before writing it stays unscheduled, and so sequential
-    (:func:`privatize_interior_transients`).
+    and one of those maps shares out more (:func:`wider`). A body map whose scope reads a shared transient before
+    writing it stays unscheduled, and so sequential (:func:`privatize_interior_transients`).
 
-    :returns: whether ``wrapper`` was released.
+    :returns: the body maps to schedule, each with its state, or ``None`` when ``wrapper`` keeps the team.
     """
     count = wrapper.map.range.num_elements()
     facts_of = lambda: resolver.facts_at(state)
     one_trip = at_most_one_trip(count, facts_of)
     # A block map over ``start_blk:end_blk``, read from data, is as small as the block dimension it indexes
     if not one_trip and not few_trips(count, facts_of) and not all(small_map_axes(state, wrapper, resolver)):
-        return False
+        return None
     # Only unscheduled maps can take the team: one already ``Sequential`` (a split-off reduced axis) cannot
     body = [(state.sdfg, state, n) for n in children[wrapper] if unscheduled_map(n)]
     for nested in [n for n in children[wrapper] if isinstance(n, nodes.NestedSDFG) and n.sdfg is not None]:
         for inner_state in nested.sdfg.states():
             body += [(nested.sdfg, inner_state, n) for n in inner_state.scope_children()[None] if unscheduled_map(n)]
     if not one_trip and not any(wider(e.map.range.num_elements(), count, facts_of) for _, _, e in body):
-        return False
+        return None
     note_sequential(state, wrapper, ONE_TRIP_REASON if one_trip else FEW_TRIPS_REASON.format(count=count))
-    for owner, body_state, entry in body:
-        if privatize_interior_transients(owner, body_state, entry):
-            entry.map.schedule = dtypes.ScheduleType.CPU_Multicore
-    return True
+    return [
+        (body_state, entry)
+        for owner, body_state, entry in body
+        if privatize_interior_transients(owner, body_state, entry)
+    ]
 
 
 def owning_body_maps(
@@ -999,20 +1000,30 @@ class DecideCpuParallelAxes(ppl.Pass):
                 top = share(version, top, indexing)
             self.visit_scope(version, version.scope_children(), top, True, dtypes.ScheduleType.CPU_Multicore)
 
-    def version_few_trips(self, state: SDFGState, entry: nodes.MapEntry) -> None:
-        """Version ``entry``, a map around the maps of :func:`owning_body_maps`: on fewer iterations than threads it
-        runs sequentially and those maps share out, else it shares its own iterations out as any other map."""
+    def version_few_trips(self, state: SDFGState, entry: nodes.MapEntry) -> SDFG | None:
+        """Version ``entry`` when it is a map around the maps of :func:`owning_body_maps`: on fewer iterations than
+        threads it runs sequentially and those maps share out, else it shares its own iterations out as any other map.
+
+        :returns: the nested SDFG of the two versions, not yet visited, or ``None`` when ``entry`` is no such map.
+        """
+        maps = owning_body_maps(state, entry, state.scope_children(), self.resolver)
+        if not maps or not all(privatize_interior_transients(state.sdfg, state, inner) for inner in maps):
+            return None
+        SupplyNumThreads().apply_pass(state.sdfg, {})
         condition = f"{symbolic.symstr(entry.map.range.num_elements())} < {symbolic.NUM_THREADS_SYMBOL}"
         few, many = version_map(state, entry, condition, "few_or_many_trips", "few_trips", "many_trips")
-        version = few.start_block
-        children = version.scope_children()
-        [top] = [n for n in children[None] if isinstance(n, nodes.MapEntry)]
-        note_sequential(version, top, FEW_TRIPS_REASON.format(count=top.map.range.num_elements()))
-        for inner in children[top]:
-            if unscheduled_map(inner):
-                inner.map.schedule = dtypes.ScheduleType.CPU_Multicore
-        self.visit_scope(version, children, top, False, dtypes.ScheduleType.Sequential)
-        self.visit_region(many, False, None)
+        for region in (few, many):
+            version = region.start_block
+            children = version.scope_children()
+            [top] = [n for n in children[None] if isinstance(n, nodes.MapEntry)]
+            if region is many:
+                top.map.schedule = dtypes.ScheduleType.CPU_Multicore
+                continue
+            note_sequential(version, top, FEW_TRIPS_REASON.format(count=top.map.range.num_elements()))
+            for inner in children[top]:
+                if unscheduled_map(inner):
+                    inner.map.schedule = dtypes.ScheduleType.CPU_Multicore
+        return few.sdfg
 
     def loop_serializes(self, state: SDFGState, node: nodes.LibraryNode) -> bool:
         """Whether the sequential loops around ``node`` make its own region unprofitable. A transfer counts a long
@@ -1052,20 +1063,20 @@ class DecideCpuParallelAxes(ppl.Pass):
             note_sequential(state, node, NESTED_REASON)
             self.pinned += 1
             return True, False, node
-        # Only the root SDFG's own top-level maps: a released one hands the team to its body
-        if (
-            schedule == dtypes.ScheduleType.Default
-            and state.sdfg.parent_nsdfg_node is None
-            and release_few_trips(state, node, children, self.resolver)
-        ):
-            self.pinned += 1
-            return False, False, node
+        # Only the root SDFG's own top-level maps: a released one hands the team to its body, whose maps may again have
+        # few iterations (contour_integral's three slabs inside its 32 points)
         if schedule == dtypes.ScheduleType.Default and state.sdfg.parent_nsdfg_node is None:
-            maps = owning_body_maps(state, node, children, self.resolver)
-            if maps and all(privatize_interior_transients(state.sdfg, state, inner) for inner in maps):
-                SupplyNumThreads().apply_pass(state.sdfg, {})
-                self.version_few_trips(state, node)
+            released = release_few_trips(state, node, children, self.resolver)
+            if released is not None:
                 self.pinned += 1
+                whole = [body_map for body_map in released if self.version_few_trips(*body_map) is None]
+                for body_map in whole:
+                    body_map[1].map.schedule = dtypes.ScheduleType.CPU_Multicore
+                return False, len(whole) < len(released), node
+            versions = self.version_few_trips(state, node)
+            if versions is not None:
+                self.pinned += 1
+                self.visit_region(versions, False, None)
                 return False, True, None
         reshaped = False
         # Counted before a split, which moves trips into the inner maps and not out of the region (a stripe count is
