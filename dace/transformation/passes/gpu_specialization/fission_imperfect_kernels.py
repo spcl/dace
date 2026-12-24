@@ -29,9 +29,8 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, dtypes, properties, symbolic
-from dace.properties import CodeBlock
 from dace.sdfg import nodes, propagation
-from dace.sdfg.state import ConditionalBlock, SDFGState
+from dace.sdfg.state import SDFGState
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -42,7 +41,7 @@ from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads im
     sink_node,
     sink_plan,
 )
-from dace.transformation.passes.loop_specialization import own_local_transients, version_block
+from dace.transformation.passes.loop_specialization import own_local_transients, proven_by_a_branch, version_block
 from dace.transformation.passes.minimize_access_strides import (
     UndecidableStride,
     score_indexed_strides,
@@ -152,20 +151,6 @@ def stays_by_coalescing(state: SDFGState, entry: nodes.MapEntry) -> bool:
     if found is None or imperfect_after_offload(state, entry):
         return False
     return any(not reads_unit_stride(state, inner) for inner in found[0])
-
-
-def proven_by_a_branch(state: SDFGState, condition: str) -> bool:
-    """Whether ``state`` sits in an arm of a conditional that tests ``condition``."""
-    spelled = CodeBlock(condition).as_string  # as a branch stores it
-    region = state.parent_graph
-    while not isinstance(region, SDFG):
-        parent = region.parent_graph
-        if isinstance(parent, ConditionalBlock) and any(
-            branch is region and test is not None and test.as_string == spelled for test, branch in parent.branches
-        ):
-            return True
-        region = parent
-    return False
 
 
 def reaches(state: SDFGState, start: nodes.Node, target: nodes.Node, members: set[nodes.Node]) -> bool:

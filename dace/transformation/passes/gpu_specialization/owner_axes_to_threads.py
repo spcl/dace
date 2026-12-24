@@ -31,11 +31,7 @@ import sympy
 
 from dace import SDFG, dtypes, properties, symbolic
 from dace.frontend.operations import detect_reduction_type
-from dace.libraries.standard.block_reduce import (
-    BLOCK_COLLECTIVE_THREADS,
-    add_block_lane_map,
-    stride_over_lanes,
-)
+from dace.libraries.standard.block_reduce import add_block_lane_map, stride_over_lanes
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState, SymbolResolver
@@ -47,17 +43,15 @@ from dace.transformation.passes.analysis.owner_axes import (
     owned_by_iteration,
     reduction_output_params,
 )
+from dace.transformation.passes.gpu_specialization.block_per_sum import block_per_sum, version_by_owners
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import (
     BLOCK_TILE_HINT,
     is_kernel,
     lane_strided_hint,
 )
-from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels import (
-    FissionImperfectKernels,
-    proven_by_a_branch,
-)
+from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels import FissionImperfectKernels
 from dace.transformation.passes.gpu_specialization.resident_blocks import DeviceLimits, device_limits
-from dace.transformation.passes.loop_specialization import own_local_transients, version_block
+from dace.transformation.passes.loop_specialization import proven_by_a_branch
 from dace.transformation.passes.split_reduced_axes import split_off_reduced_axes
 
 
@@ -163,14 +157,7 @@ class OwnerAxesToThreads(ppl.Pass):
             arms = [(state, True)]
         elif condition:
             threads = copy.deepcopy(state)
-            version_block(
-                state,
-                f"{state.label}_by_owners",
-                (condition, state, f"{state.label}_block_per_owner"),
-                (None, threads, f"{state.label}_thread_per_owner"),
-            )
-            own_local_transients(state, [threads])
-            sdfg.root_sdfg.reset_cfg_list()
+            version_by_owners(state, threads, condition)
             arms = [(state, True), (threads, False)]
         for version, undecided in arms:
             kernels = [(version.node(node_id), *split) for node_id, split in found.items()]
@@ -210,19 +197,8 @@ class OwnerAxesToThreads(ppl.Pass):
         fills a block. A condition for the run where the sizes do not decide it."""
         if self.tile_programs or scatters or not single_elements(state, kernel):
             return False
-        facts = SymbolResolver().facts_at(state, kernel)
         count, summed = owner_counts(kernel, owners)
-        wide = at_least(summed, BLOCK_COLLECTIVE_THREADS, facts)
-        if wide is False:
-            return False
-        limits[:] = limits or [device_limits()]
-        resident = limits[0].resident_threads
-        full = at_least(count, resident, facts)
-        if full is True:
-            return False
-        tests = [f"({symbolic.symstr(count)}) < {resident}"] if full is None else []
-        tests += [f"({symbolic.symstr(summed)}) >= {BLOCK_COLLECTIVE_THREADS}"] if wide is None else []
-        return " and ".join(tests) or True
+        return block_per_sum(count, summed, SymbolResolver().facts_at(state, kernel), limits)
 
     def split(
         self,
@@ -265,18 +241,6 @@ def owner_counts(kernel: nodes.MapEntry, owners: set[str]) -> tuple[Any, Any]:
     sizes = dict(zip(kernel.map.params, (sympy.sympify(size) for size in kernel.map.range.size()), strict=True))
     count = sympy.Mul(*(size for param, size in sizes.items() if param in owners))
     return count, sympy.Mul(*(size for param, size in sizes.items() if param not in owners))
-
-
-def at_least(size: Any, limit: int, facts: symbolic.Facts) -> bool | None:
-    """Whether ``size``, a product of extents, reaches ``limit``; ``None`` where only the run knows."""
-    if not symbolic.issymbolic(size):
-        return bool(size >= limit)
-    if all(factor.is_number or symbolic.is_small_extent(factor, facts) for factor in sympy.Mul.make_args(size)):
-        return False
-    lower, upper = symbolic.numeric_bounds(size)
-    if lower is not None and lower >= limit:
-        return True
-    return False if upper is not None and upper < limit else None
 
 
 def single_elements(state: SDFGState, kernel: nodes.MapEntry) -> bool:
