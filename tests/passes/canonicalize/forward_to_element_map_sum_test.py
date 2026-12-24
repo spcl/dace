@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``ForwardToElement``: a map sum staged in a zero-seeded scalar and added to one element sums into it, so the
 outer map collapses into one map with a reduction axis."""
 
@@ -36,6 +37,19 @@ def row_dot_scaled_update(a: dace.float64[N, M], b: dace.float64[M], idx: dace.i
         for j in range(M):
             acc = acc + a[idx[i], j] * b[j]
         out[i] = 2.0 * out[i] + acc
+
+
+@dace.program
+def window_sums(a: dace.float64[N, M], first: dace.int64, last: dace.int64, out: dace.float64[2]):
+    total = 0.0
+    squares = 0.0
+    for i in range(first, last + 1):
+        for j in range(M):
+            value = a[i, j]
+            total = total + value
+            squares = squares + value * value
+    out[0] = total
+    out[1] = squares
 
 
 def privatized_sum_in_two_maps() -> dace.SDFG:
@@ -154,7 +168,23 @@ def test_dropping_the_seed_read_drops_its_source_node_kept_in_scope_by_an_empty_
     assert source not in state.nodes()
 
 
+def test_a_row_sum_folded_by_the_outer_map_is_one_map_over_both_axes():
+    """Reproducer (Rodinia srad's sums over its region): NormalizeWCR's private kept the sum of a row in a nested map, so
+    a GPU thread took a whole row and only the rows were shared out."""
+    sdfg = window_sums.to_sdfg()
+    canonicalize(sdfg, target="gpu")
+    nests = [n.map for n in maps(sdfg) if n.map.get_param_num() == 1 and n.map.range.num_elements() != 1]
+    assert not nests, nests
+    assert any(n.map.get_param_num() == 2 for n in maps(sdfg)), maps(sdfg)
+    for rows, columns, first, last in ((1, 1, 0, 0), (9, 13, 2, 7), (4, 3, 2, 1)):
+        a, out = np.random.default_rng(1).random((rows, columns)), np.zeros(2)
+        sdfg(a=a, first=first, last=last, out=out, N=rows, M=columns)
+        window = a[first : last + 1]
+        np.testing.assert_allclose(out, [window.sum(), (window * window).sum()], rtol=1e-12)
+
+
 if __name__ == "__main__":
+    test_a_row_sum_folded_by_the_outer_map_is_one_map_over_both_axes()
     test_a_privatized_element_read_through_two_map_entries_leaves_no_dangling_connector()
     test_a_row_sum_added_to_its_element_is_one_map_with_a_reduction_axis()
     test_a_nonzero_seed_keeps_its_value()

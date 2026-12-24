@@ -4,7 +4,8 @@
 
 Three cases: loop accumulator into its copy-out element (contractions only, so the
 lifts see one update spelling); staged scalar a state copies into one element;
-zero-seeded scalar a map sums into the element it is added to. The finish slot also
+zero-seeded scalar a map sums into the element it is added to, by a tasklet or by the
+enclosing map's own sum. The finish slot also
 hoists the constant a map's nested body seeds its output element with into a fill
 before the map. Refuses when the scalar is read elsewhere, the loop touches the
 target, dtypes differ, or the accumulation is not a contraction/product sum."""
@@ -556,20 +557,25 @@ class MapSum:
         seeded = [n for n in state.data_nodes() if n.data == name and n is not summed and scope[n] is outer_entry]
         if len(seeded) != 1 or any(not e.data.is_empty() for e in state.out_edges(seeded[0])):
             return False
-        merge = self.zero_seed_update(state, summed, seeded[0]) or self.element_seed_writeback(state, summed, seeded[0])
+        merge = (
+            self.zero_seed_fold(sdfg, state, summed, seeded[0])
+            or self.zero_seed_update(state, summed, seeded[0])
+            or self.element_seed_writeback(state, summed, seeded[0])
+        )
         if merge is None:
             return False
         read, write, doomed = merge
         target = write.data.data
-        if read.data.is_empty() or write.data.is_empty() or read.data.data != target or target == name:
+        if write.data.is_empty() or target == name or write.data.subset.num_elements() != 1:
             return False
-        if read.data.subset != write.data.subset or write.data.subset.num_elements() != 1:
-            return False
-        if write.data.wcr is not None or read.data.wcr is not None:
-            return False
-        # The outer scope reads ``target`` only for the merge and writes it only by it.
-        if read.src is not outer_entry:
-            return False
+        if read is not None:
+            if read.data.is_empty() or read.data.data != target or read.data.subset != write.data.subset:
+                return False
+            if write.data.wcr is not None or read.data.wcr is not None:
+                return False
+            # The outer scope reads ``target`` only for the merge and writes it only by it.
+            if read.src is not outer_entry:
+                return False
         if not isinstance(write.dst, nodes.MapExit) or state.entry_node(write.dst) is not outer_entry:
             return False
         inside = state.scope_subgraph(outer_entry, include_entry=False, include_exit=False)
@@ -601,12 +607,33 @@ class MapSum:
         )
         for tree in state.memlet_tree(new).root().traverse_children(include_self=True):
             tree.edge.data.wcr = reduction.data.wcr
-        self.drop_read(state, read)
+        if read is not None:
+            self.drop_read(state, read)
         for node in doomed:
             state.remove_node(node)
+        if state.in_degree(inner_entry) == 0:  # only the seed's ordering edge held it in the outer scope
+            state.add_nedge(outer_entry, inner_entry, Memlet())
         if not any(n.data == name for s in sdfg.states() for n in s.data_nodes()):
             sdfg.remove_data(name, validate=False)
         return True
+
+    @staticmethod
+    def zero_seed_fold(
+        sdfg: SDFG, state: SDFGState, summed: nodes.AccessNode, seeded: nodes.AccessNode
+    ) -> tuple[None, MultiConnectorEdge, list[nodes.Node]] | None:
+        """``acc = 0; map: acc += t; x (+)= acc`` through the exit of the enclosing map, into one element for all of its
+        iterations (the private NormalizeWCR gives a nested sum): the fold and the nodes that go, else None."""
+        fold = state.out_edges(summed)[0]
+        if not isinstance(fold.dst, nodes.MapExit) or fold.data.wcr is None or fold.data.data == summed.data:
+            return None
+        if detect_reduction_type(fold.data.wcr) != dtypes.ReductionType.Sum:
+            return None
+        if sdfg.arrays[fold.data.data].dtype != sdfg.arrays[summed.data].dtype:
+            return None
+        if {str(s) for s in fold.data.subset.free_symbols} & set(fold.dst.map.params):
+            return None
+        seed = zero_seed(state, seeded)
+        return None if seed is None else (None, fold, [summed, seed, seeded])
 
     @staticmethod
     def zero_seed_update(
