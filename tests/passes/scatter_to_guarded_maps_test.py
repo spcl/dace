@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.codegen.common import sym2cpp
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
@@ -36,6 +37,7 @@ N = dace.symbol("N")
 K = dace.symbol("K")
 
 C = dace.symbol("C")
+M = dace.symbol("M")
 
 # TSVC scatter kernels
 
@@ -851,6 +853,100 @@ def test_lifting_one_scatter_of_a_map_keeps_the_count_the_next_one_reads(repeate
             expected[jk] += one - 2 * two
     sdfg(first=first, second=second, src=src, dst=dst, NB=nb, NLEV=nlev, NP=n)
     np.testing.assert_allclose(dst, expected, rtol=1e-14)
+
+
+@dace.program
+def index_filled_on_a_condition(a: dace.float64[K, N], b: dace.float64[K, M], c: dace.int64[M], kind: dace.int64):
+    ip = np.empty(M, dtype=np.int64)
+    if kind < 3:
+        for i in range(M):
+            ip[i] = c[i] + 1
+    for k in dace.map[0:K]:
+        if kind < 3:
+            for i in range(M):
+                a[k, ip[i]] = b[k, i]
+
+
+@dace.program
+def index_filled_in_part(a: dace.float64[K, N], b: dace.float64[K, M], c: dace.int64[M], kind: dace.int64):
+    ip = np.empty(N, dtype=np.int64)
+    for i in range(M):
+        ip[i] = c[i] + 1
+    for k in dace.map[0:K]:
+        for i in range(M):
+            a[k, ip[i]] = b[k, i]
+
+
+def leave_large_values_in_the_heap(sdfg: dace.SDFG, name: str) -> None:
+    """Before the program runs, fill and free blocks of the size of ``name``: the program gets one of them for it."""
+    size = sym2cpp(sdfg.arrays[name].total_size)
+    sdfg.append_init_code(
+        f"""{{
+        int64_t *blocks[8];
+        for (auto &block : blocks) {{
+            block = dace::aligned_new_array<int64_t>({size}, 64);
+            for (int64_t i = 0; i < {size}; ++i) block[i] = int64_t(1) << 58;
+        }}
+        for (auto &block : blocks) dace::aligned_delete_array(block, 64);
+        }}"""
+    )
+
+
+@pytest.mark.parametrize("full", [False, True], ids=["pass", "canonicalize"])
+@pytest.mark.parametrize("program", [index_filled_on_a_condition, index_filled_in_part])
+def test_a_guard_reads_only_what_is_written_on_every_path_to_it(program, full: bool):
+    """fv3_dycore: the index array is filled under a condition and the scatter runs under the same one, but the guard
+    ran outside. It took the largest value the heap held as the size of its buffer."""
+    sdfg = program.to_sdfg(simplify=True)
+    if full:
+        canonicalize(sdfg, validate=True)
+    else:
+        ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert any(isinstance(n, ScatterConflictCheck) for n, unused in sdfg.all_nodes_recursive())
+    (index,) = (name for name, desc in sdfg.arrays.items() if name.startswith("ip") and desc.transient)
+    leave_large_values_in_the_heap(sdfg, index)
+
+    levels, n, m = 3, 64, 40
+    program_under_test = sdfg.compile()
+    b = np.random.default_rng(3).random((levels, m))
+    for repeated in (False, True):
+        c = np.random.default_rng(4).permutation(m).astype(np.int64)
+        c[1] = c[0] if repeated else c[1]
+        for kind in (3, 0):
+            a, expected = np.zeros((levels, n)), np.zeros((levels, n))
+            if kind < 3 or program is index_filled_in_part:
+                for i in range(m):
+                    expected[:, c[i] + 1] = b[:, i]
+            program_under_test(a=a, b=b, c=c, kind=kind, K=levels, N=n, M=m)
+            np.testing.assert_array_equal(a, expected)
+
+
+def test_a_scatter_whose_index_may_be_unwritten_stays_sequential():
+    """The loop reads the index only where ``on`` holds, and it is filled on a condition: no check can read it."""
+
+    @dace.program
+    def maybe_unwritten(a: dace.float64[N], b: dace.float64[M], c: dace.int64[M], on: dace.int64[M], kind: dace.int64):
+        ip = np.empty(M, dtype=np.int64)
+        if kind < 3:
+            for i in range(M):
+                ip[i] = c[i] + 1
+        else:
+            ip[0] = 7
+        for i in range(M):
+            if on[i] > 0:
+                a[ip[i]] = b[i]
+
+    sdfg = maybe_unwritten.to_sdfg(simplify=True)
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert not any(isinstance(n, ScatterConflictCheck) for n, unused in sdfg.all_nodes_recursive())
+    scatters = [
+        r
+        for r in sdfg.all_control_flow_regions()
+        if isinstance(r, LoopRegion) and any(n.data == "a" for st in r.states() for n in st.data_nodes())
+    ]
+    assert len(scatters) == 1
 
 
 NW = dace.symbol("NW")
