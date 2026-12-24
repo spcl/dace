@@ -403,7 +403,37 @@ def test_a_loop_with_no_buffer_to_expand_is_not_probed():
     assert not session.verdict.called
 
 
+def test_loops_that_differ_in_names_ask_the_solver_once():
+    """A map lowers to loops with iterators of their own, so the solver met the same boxes again for each of them."""
+
+    def overlap(itersym: str, first: str, second: str, end: str) -> bool:
+        domain = ("0", end, "1", set(), itersym)
+        boxes = (subsets.Range.from_string(first), subsets.Range.from_string(second))
+        return subsets_may_overlap(*boxes, {itersym}, set(), domain)
+
+    dependence_analysis.boxes_apart.cache_clear()
+    solver = dependence_analysis.smt_proves_disjoint_boxes
+    with mock.patch.object(dependence_analysis, "smt_proves_disjoint_boxes", side_effect=solver) as solved:
+        assert not overlap("i", "i, i:M", "i:M, i", "M - 1")
+        assert not overlap("a", "a, a:P", "a:P, a", "P - 1")
+        assert solved.call_count == 1
+        # The same expressions with the iterator elsewhere, or over another domain, are other questions
+        assert overlap("M", "i, i:M", "i:M, i", "i - 1")
+        assert overlap("i", "i, 0:M", "0:M, i", "M - 1")
+        assert solved.call_count == 3
+
+
+def test_a_box_with_a_varying_name_is_not_asked_about():
+    """``k`` holds one value per iteration, so nothing the solver shares between two iterations describes it."""
+    boxes = (subsets.Range.from_string("i, i:k"), subsets.Range.from_string("i:k, i"))
+    with mock.patch.object(dependence_analysis, "smt_proves_disjoint_boxes") as solved:
+        assert subsets_may_overlap(*boxes, {"i"}, {"k"}, ("0", "M - 1", "1", {"k"}, "i"))
+    assert not solved.called
+
+
 if __name__ == "__main__":
+    test_loops_that_differ_in_names_ask_the_solver_once()
+    test_a_box_with_a_varying_name_is_not_asked_about()
     test_descending_consumer_of_ascending_producer_is_a_zero_flow()
     test_doall_pair_has_no_cross_or_carried_dependences()
     test_different_ranges_still_share_a_zero_flow()
