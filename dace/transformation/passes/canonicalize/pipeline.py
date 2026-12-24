@@ -644,7 +644,8 @@ def derive_parallelism(target: str, validate: bool = False, wavefront: bool = Tr
     s += [(label, EliminateCommonSubexpressions(reads=False))]
     s += [(label, Parallelize(target=target, wavefront=wavefront))]
     # The last loops are lifted: ``np.empty`` in a loop body has nothing more to say, and its store would hold up fusion.
-    s += [(label, DropUndefinedStores())]
+    # A guard around such a store alone is left without an arm.
+    s += [(label, DropUndefinedStores()), (label, PruneEmptyConditionalBranches())]
     return s
 
 

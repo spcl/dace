@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Broadcast batch dimensions in ``np.matmul``.
 
 NumPy aligns batch dimensions to the RIGHT and stretches any of extent 1. The pure expansion of
@@ -91,34 +92,30 @@ def test_incompatible_batches_refused():
         kernel_incompatible_batches_refused.to_sdfg(simplify=True)
 
 
-def _batch_check(prog):
-    """The fixed-stride lowerings' broadcast check, bound to the program's matmul node.
+def batch_refusal(prog) -> str | None:
+    """Why the fixed-stride lowerings cannot take the program's matmul node, or None.
 
-    The frontend emits the generic ``MatMul``; it is ``BatchedMatMul``'s MKL / cuBLAS expansions
-    that run this check, and it reads the operands off the node either way."""
-    from dace.libraries.blas.nodes.batched_matmul import refuse_broadcast_batches
+    The frontend emits the generic ``MatMul``; it is ``BatchedMatMul``'s vendor expansions that ask, and
+    the operands are read off the node either way."""
+    from dace.libraries.blas.nodes.batched_matmul import unwalkable_batch
     from dace.libraries.blas.nodes.matmul import MatMul
 
     sdfg = prog.to_sdfg(simplify=True)
-    for state in sdfg.states():
-        for node in state.nodes():
-            if isinstance(node, MatMul):
-                return lambda: refuse_broadcast_batches(node, state, sdfg)
-    raise AssertionError("the parsed SDFG carries no matmul node to check")
+    [(node, state)] = [(n, state) for state in sdfg.states() for n in state.nodes() if isinstance(n, MatMul)]
+    return unwalkable_batch(node, state, sdfg)
 
 
 # Reproducer: fix: two batch dimensions that are merely unprovably equal are not a broadcast, explanatio... (02372a4922)
 def test_strided_lowering_refuses_a_stretched_batch():
-    """Extent 1 against extent 3 is a real broadcast: one fixed stride cannot express it."""
+    """``(2,1)`` against ``(2,3)`` steps every third element only: one fixed stride cannot express it."""
 
     @dace.program
     def kernel_strided_lowering_refuses_a_stretched_batch(
-        a: dace.float64[1, 8, 5], b: dace.float64[3, 5, 4], res: dace.float64[3, 8, 4]
+        a: dace.float64[2, 1, 8, 5], b: dace.float64[2, 3, 5, 4], res: dace.float64[2, 3, 8, 4]
     ):
         res[:] = np.matmul(a, b)
 
-    with pytest.raises(ValueError, match="broadcast"):
-        _batch_check(kernel_strided_lowering_refuses_a_stretched_batch)()
+    assert "broadcast" in batch_refusal(kernel_strided_lowering_refuses_a_stretched_batch)
 
 
 # Reproducer: fix: two batch dimensions that are merely unprovably equal are not a broadcast, explanatio... (02372a4922)
@@ -135,7 +132,7 @@ def test_strided_lowering_accepts_distinct_batch_symbols():
     ):
         res[:] = np.matmul(a, b)
 
-    _batch_check(kernel_strided_lowering_accepts_distinct_batch_symbols)()  # must not raise
+    assert batch_refusal(kernel_strided_lowering_accepts_distinct_batch_symbols) is None
 
     a = rng.random((3, 8, 5))
     b = rng.random((3, 5, 4))

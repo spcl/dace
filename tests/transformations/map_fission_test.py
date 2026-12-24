@@ -1840,6 +1840,31 @@ def test_a_register_value_handed_from_kernel_to_kernel_keeps_its_values():
     np.testing.assert_allclose(cp.asnumpy(y), (x + 1.0) * 2.0)
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("size", ["i + 1", "4"])
+def test_fission_declines_a_buffer_sized_by_the_map_parameter(size, nested):
+    """Between the two new maps ``buf[4, i + 1]`` would have no size: ``i`` has a value only inside them."""
+    sdfg = dace.SDFG("fission_growing_buffer")
+    sdfg.add_array("a", [4], dace.float64)
+    sdfg.add_array("out", [4], dace.float64)
+    sdfg.add_array("buf", [size], dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("rows", {"i": "0:4"})
+    first = state.add_tasklet("first", {"x"}, {"y"}, "y = 2 * x")
+    second = state.add_tasklet("second", {"x"}, {"y"}, "y = x + 1")
+    buf = state.add_access("buf")
+    state.add_memlet_path(state.add_read("a"), entry, first, dst_conn="x", memlet=dace.Memlet("a[i]"))
+    state.add_edge(first, "y", buf, None, dace.Memlet("buf[0]"))
+    state.add_edge(buf, None, second, "x", dace.Memlet("buf[0]"))
+    state.add_memlet_path(second, exit_node, state.add_write("out"), src_conn="y", memlet=dace.Memlet("out[i]"))
+    if nested:
+        body = SubgraphView(state, [first, buf, second])
+        nest_state_subgraph(sdfg, state, body)
+    sdfg.validate()
+
+    assert sdfg.apply_transformations(MapFission) == (0 if size == "i + 1" else 1)
+
+
 if __name__ == "__main__":
     test_subgraph()
     test_nested_sdfg()

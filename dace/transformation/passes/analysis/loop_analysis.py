@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Optional
 import sympy
 from ordered_set import OrderedSet
 
-from dace import dtypes, subsets, symbolic
+from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import SDFG, interstate_bound_names
@@ -757,6 +757,13 @@ def assigned_symbols(region: AbstractControlFlowRegion) -> OrderedSet[str]:
         r.loop_variable for r in region.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable
     )
     return names
+
+
+def sized_by(desc: data.Data, names: Iterable[str]) -> bool:
+    """Whether the size, strides or offset of ``desc`` name one of ``names``, which have a value only inside a loop or a
+    map. Such an array stays inside: ahead of the loop or map it has no size, and each iteration would index it with
+    strides of its own."""
+    return not {str(s) for s in desc.free_symbols}.isdisjoint(names)
 
 
 def read_outside(sdfg: "SDFG", region: ControlFlowRegion, symbols: set[str], containers: set[str]) -> bool:

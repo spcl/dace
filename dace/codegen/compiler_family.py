@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Per-compiler-family defaults for ``compiler.*.args``.
 
 The shipped flags are GCC/Clang spellings, several of which nvc++ rejects outright. Family names
@@ -22,6 +23,11 @@ FAMILY_MACROS: tuple[tuple[str, str], ...] = (
 
 #: Used when the compiler cannot be probed; the shipped defaults are the GNU ones.
 FALLBACK_FAMILY: str = "gnu"
+
+#: GCC's predictive commoning keeps elements it will store later in registers and writes them back behind the loop,
+#: also elements of the next thread's share: a parallel ``A[i] = 1; A[n + i] = 2`` loses writes (GCC 12 to 14 on ARM at
+#: -O2, 2% of the runs; GCC 15 and 16 on x86 at -O3 -march=native, rarely). Off for every host build with GCC.
+GNU_NO_STORE_RACES: str = "-fno-predictive-commoning"
 
 
 def host_compiler() -> str:
@@ -90,14 +96,16 @@ def cpu_args() -> str:
 
     Substitutes the default as a prefix rather than the whole string: DaCe appends to these args
     itself, so an appended flag must not drag the GCC defaults back in. A value that does not start
-    with the shipped default was hand-written and is returned untouched.
+    with the shipped default was hand-written and is returned as it is. GCC gets
+    :data:`GNU_NO_STORE_RACES` in both cases, since results depend on it.
     """
     configured = Config.get("compiler", "cpu", "args")
     shipped = Config.get_default("compiler", "cpu", "args")
-    family = Config.get_metadata("compiler", "cpu", "args").get("default_" + detect(host_compiler()))
-    if family is None or not configured.startswith(shipped):
-        return configured
-    return family + configured[len(shipped) :]
+    host = detect(host_compiler())
+    family = Config.get_metadata("compiler", "cpu", "args").get("default_" + host)
+    if family is not None and configured.startswith(shipped):
+        configured = family + configured[len(shipped) :]
+    return f"{configured} {GNU_NO_STORE_RACES}".strip() if host == "gnu" else configured
 
 
 def cpp_standard() -> str:

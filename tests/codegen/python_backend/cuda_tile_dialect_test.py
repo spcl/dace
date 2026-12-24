@@ -14,7 +14,7 @@ import pytest
 import dace
 from dace.codegen import cppunparse
 from dace.codegen.exceptions import CodegenError
-from dace.codegen.targets.cuda_tile import CudaTileCpp, TileScopeQualifier, cpp
+from dace.codegen.targets.cuda_tile import CppKernelEmitter, CudaTileCpp, TileScopeQualifier, cpp
 from dace.codegen.tile_kernels import check_tile_toolchain
 from dace.libraries.tileops import TileBinop, TileReduce, TileScan, TileUnop
 from dace.libraries.tileops.ops import BINARY_OPS, REDUCE_OPS, UNARY_OPS
@@ -343,6 +343,24 @@ def test_cutile_and_cuda_tile_cpp_accept_the_same_tile_ops(build: str, op: str) 
             node.op = op
     sdfg.validate()
     assert accepts_tiling(sdfg, cutile_python_backend) and accepts_tiling(sdfg, cuda_tile_cpp_backend)
+
+
+# Reproducer: the template forms after the first failed in a tasklet body, whose new locals the unparser types
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("x * x", "(x * x)"),
+        (CudaTileCpp().cast("x", dace.float64), "dace_tile::cast<double>(x)"),
+        (CudaTileCpp().reduce("+", "x", 0, 1), "ct::sum<0>(x)"),
+        (CudaTileCpp().scan("+", "x"), "ct::partial_sum<0>(x)"),
+        (CudaTileCpp().program_id(0), "static_cast<std::int64_t>(ct::bid().x)"),
+        (CudaTileCpp().full([4], "x", dace.float32), "ct::full<ct::tile<float, ct::shape<4>>>(static_cast<float>(x))"),
+    ],
+)
+def test_a_tasklet_body_binds_a_local_to_a_template_call(value: str, expected: str):
+    emitter = CppKernelEmitter(dace.SDFG("template_call_in_a_tasklet"), CudaTileCpp())
+    emitter.statements(f"o = {value}")
+    assert [line.strip() for line in emitter.lines] == [f"auto o = {expected};"]
 
 
 if __name__ == "__main__":

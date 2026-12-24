@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The uniqueness check's tag pass stores ``owner[idx[i]] = i`` from many threads at once, and two positions naming one
 slot race on it by design: the last writer wins, and pass 2 reads back which one did. Racing plain stores are a data
 race, so every copy of the pass (the CPF C and C++ renderings, the device rendering, the dace runtime headers) stores
@@ -53,19 +54,25 @@ def test_every_parallel_tag_store_is_a_relaxed_atomic():
 
 def test_the_atomic_tag_pass_still_finds_a_collision_past_the_serial_prefix():
     """``n`` well past the serial prefix and the 16384 threshold, so the parallel passes decide; a repeat at the
-    tail is found and a permutation is not."""
+    tail is found and a permutation is not. A team of one thread gets "collision" without a check, so the test sets its
+    own team size, whatever the environment or an earlier test left."""
     n = 100_000
     sdfg = duplicate_check_sdfg()
     sdfg.name = "uniqueness_tag_atomic_run"
     rendering = render_sdfg(sdfg, language="c")
     library = build_standalone(rendering.code, sdfg.name, language="c")
-    for repeat in (False, True):
-        ip = np.random.default_rng(11).permutation(n).astype(np.int32)
-        if repeat:
-            ip[n - 3] = ip[n // 2]
-        count = np.zeros(1, dtype=np.int64)
-        call_standalone(library, rendering.sdfg, {"ip": ip, "count": count, "N": n})
-        assert count[0] == int(repeat), (repeat, count)
+    threads = library.omp_get_max_threads()
+    library.omp_set_num_threads(4)
+    try:
+        for repeat in (False, True):
+            ip = np.random.default_rng(11).permutation(n).astype(np.int32)
+            if repeat:
+                ip[n - 3] = ip[n // 2]
+            count = np.zeros(1, dtype=np.int64)
+            call_standalone(library, rendering.sdfg, {"ip": ip, "count": count, "N": n})
+            assert count[0] == int(repeat), (repeat, count)
+    finally:
+        library.omp_set_num_threads(threads)
 
 
 if __name__ == "__main__":

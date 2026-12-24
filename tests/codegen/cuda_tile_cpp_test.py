@@ -14,6 +14,7 @@ import pytest
 import dace
 from dace.codegen.exceptions import CodegenError
 from dace.libraries.tileops.dispatch import TileGroup
+from dace.libraries.tileops.nodes import MaskedCopyLibraryNode, TileReduce
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -370,6 +371,61 @@ def test_a_map_inside_a_tile_kernel_loops_over_block_tiles():
 
     assert np.array_equal(a.get(), np.triu(np.ones((5, 700)), 1))
     assert "__tile_global__ void" in device_source(sdfg)
+
+
+def running_sum_sdfg() -> dace.SDFG:
+    """Per row, a register seeded with a literal, then bound to a loaded element and to a tile's sum of its double."""
+    sdfg = dace.SDFG("cuda_tile_running_sum")
+    sdfg.add_array("x", [4, 8], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("y", [4], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("rows", {"i": "0:4"}, schedule=dace.ScheduleType.GPU_Device)
+    body = dace.SDFG("body")
+    body.add_array("x", [4, 8], dace.float64, storage=dace.StorageType.GPU_Global)
+    body.add_array("total", [1], dace.float64, storage=dace.StorageType.Register)
+    body.add_transient("row", [8], dace.float64, storage=dace.StorageType.Register)
+    body.add_symbol("i", dace.int64)
+    seed = body.add_state("seed", is_start_block=True)
+    seed.add_edge(
+        seed.add_tasklet("zero", {}, {"o"}, "o = 0"), "o", seed.add_write("total"), None, dace.Memlet("total[0]")
+    )
+    load = body.add_state_after(seed, "load")
+    copy_in = MaskedCopyLibraryNode("copy_in", widths=(8,), has_mask=False)
+    reduce = TileReduce("sum", op="+", widths=(8,))
+    for node in (copy_in, reduce):
+        node.group = TileGroup.BLOCK
+        load.add_node(node)
+    row = load.add_access("row")
+    load.add_edge(load.add_read("x"), None, copy_in, "_cpy_in", dace.Memlet("x[i, 0:8]"))
+    load.add_edge(copy_in, "_cpy_out", row, None, dace.Memlet("row[0:8]"))
+    load.add_edge(row, None, reduce, "_src", dace.Memlet("row[0:8]"))
+    load.add_edge(reduce, "_dst", load.add_write("total"), None, dace.Memlet("total[0]"))
+    last = body.add_state_after(load, "last")
+    add = last.add_tasklet("add", {"t", "e"}, {"o"}, "o = t + e")
+    last.add_edge(last.add_read("total"), None, add, "t", dace.Memlet("total[0]"))
+    last.add_edge(last.add_read("x"), None, add, "e", dace.Memlet("x[i, 0]"))
+    last.add_edge(add, "o", last.add_write("total"), None, dace.Memlet("total[0]"))
+    nested = state.add_nested_sdfg(body, {"x"}, {"total"}, {"i": "i"})
+    state.add_memlet_path(state.add_read("x"), entry, nested, dst_conn="x", memlet=dace.Memlet("x[0:4, 0:8]"))
+    sdfg.add_transient("held", [1], dace.float64, storage=dace.StorageType.Register)
+    held = state.add_access("held")
+    state.add_edge(nested, "total", held, None, dace.Memlet("held[0]"))
+    state.add_memlet_path(held, exit_node, state.add_write("y"), memlet=dace.Memlet("y[i]"))
+    return sdfg
+
+
+# Reproducer: ``auto`` typed the register by its seed, a C++ scalar no tile converts to
+@pytest.mark.cuda_tile
+def test_a_register_bound_to_a_literal_a_sum_and_a_loaded_element_is_one_tile():
+    import cupy
+
+    x, y = np.random.default_rng(9).random((4, 8)), cupy.zeros(4)
+    sdfg = running_sum_sdfg()
+
+    with cuda_tile_backend():
+        sdfg(x=cupy.asarray(x), y=y)
+
+    np.testing.assert_allclose(y.get(), x.sum(axis=1) + x[:, 0], rtol=1e-12)
 
 
 @dace.program
