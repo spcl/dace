@@ -22,13 +22,13 @@ import ast
 from collections import defaultdict
 from typing import Any
 
-import networkx as nx
 import sympy
 from ordered_set import OrderedSet
 
 from dace import SDFG, InterstateEdge, SDFGState, dtypes, properties, symbolic
 from dace.frontend.python import astutils
 from dace.sdfg import state as cf
+from dace.sdfg import utils as sdutil
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes import parse_or_none
@@ -267,38 +267,6 @@ def is_empty_tail(region: cf.ControlFlowRegion, block: cf.ControlFlowBlock) -> b
     return True
 
 
-def writes(block: cf.ControlFlowBlock, name: str) -> bool:
-    """Whether running ``block`` writes ``name``; a loop counts as its body."""
-    if isinstance(block, SDFGState):
-        return name in block.read_and_write_sets()[1]
-    if isinstance(block, cf.ConditionalBlock):
-        return block.branches[-1][0] is None and all(writes(region, name) for _, region in block.branches)
-    exits = [b for b in block.nodes() if block.out_degree(b) == 0]
-    return bool(exits) and all(written_up_to(block, b, name) for b in exits)
-
-
-def written_up_to(region: cf.ControlFlowRegion, block: cf.ControlFlowBlock, name: str) -> bool:
-    """Whether a block of ``region`` that every path to the end of ``block`` runs writes ``name``."""
-    dominator = nx.immediate_dominators(region.nx, region.start_block)
-    while not writes(block, name):
-        if block is region.start_block:
-            return False
-        block = dominator[block]
-    return True
-
-
-def written_before(block: cf.ControlFlowBlock, name: str) -> bool:
-    """Whether every path from the start of the SDFG to ``block`` writes ``name``."""
-    while not isinstance(block, SDFG):
-        region = block.parent_graph
-        if not isinstance(region, cf.ConditionalBlock) and block is not region.start_block:
-            dominator = nx.immediate_dominators(region.nx, region.start_block)
-            if written_up_to(region, dominator[block], name):
-                return True
-        block = region
-    return False
-
-
 def within(block: cf.ControlFlowBlock, region: cf.ControlFlowBlock) -> bool:
     while block is not None and block is not region:
         block = block.parent_graph
@@ -327,7 +295,7 @@ class Hoister:
     """The moves of one SDFG (not its nested SDFGs). A move only adds read sites and only drops changes from the block
     it leaves, so the analyses stay valid but for that block's effects."""
 
-    __slots__ = ("sdfg", "single", "sites", "memo")
+    __slots__ = ("sdfg", "single", "sites", "memo", "idoms")
 
     def __init__(self, sdfg: SDFG) -> None:
         self.sdfg = sdfg
@@ -342,6 +310,8 @@ class Hoister:
         self.single = OrderedSet(name for name, rhs in values.items() if len(rhs) == 1 and name not in loop_variables)
         self.sites: dict[str, list[cf.ControlFlowBlock]] | None = None
         self.memo: dict[cf.ControlFlowBlock, Effects] = {}
+        #: Immediate dominators per region, dropped where a move adds a state
+        self.idoms: dict[cf.ControlFlowRegion, dict[cf.ControlFlowBlock, cf.ControlFlowBlock]] = {}
 
     def effects(self, block: cf.ControlFlowBlock) -> Effects:
         if block not in self.memo:
@@ -352,6 +322,34 @@ class Hoister:
         if self.sites is None:
             self.sites = read_sites(self.sdfg)
         return any(not within(site, region) for site in self.sites[name])
+
+    def dominators(self, region: cf.ControlFlowRegion) -> dict[cf.ControlFlowBlock, cf.ControlFlowBlock]:
+        if region not in self.idoms:
+            self.idoms[region] = sdutil.immediate_dominators(region.nx, region.start_block)
+        return self.idoms[region]
+
+    def writes(self, block: cf.ControlFlowBlock, name: str) -> bool:
+        """Whether running ``block`` writes ``name``; a loop counts as its body."""
+        if isinstance(block, SDFGState):
+            return name in block.read_and_write_sets()[1]
+        if isinstance(block, cf.ConditionalBlock):
+            return block.branches[-1][0] is None and all(self.writes(region, name) for _, region in block.branches)
+        exits = [b for b in block.nodes() if block.out_degree(b) == 0]
+        return bool(exits) and all(self.written_up_to(block, b, name) for b in exits)
+
+    def written_up_to(self, region: cf.ControlFlowRegion, block: cf.ControlFlowBlock, name: str) -> bool:
+        """Whether a block of ``region`` that every path to the end of ``block`` runs writes ``name``."""
+        return any(self.writes(b, name) for b in analysis.dominator_chain(self.dominators(region), block))
+
+    def written_before(self, block: cf.ControlFlowBlock, name: str) -> bool:
+        """Whether every path from the start of the SDFG to ``block`` writes ``name``."""
+        while not isinstance(block, SDFG):
+            region = block.parent_graph
+            if not isinstance(region, cf.ConditionalBlock) and block is not region.start_block:
+                if self.written_up_to(region, self.dominators(region)[block], name):
+                    return True
+            block = region
+        return False
 
     def movable(
         self,
@@ -389,7 +387,7 @@ class Hoister:
         outer = region.parent_graph if isinstance(region.parent_graph, cf.ConditionalBlock) else region
         arrays = region.sdfg.arrays
         return all(
-            written_before(outer, read)
+            self.written_before(outer, read)
             for read in analysis.names_read_by_text(rhs)
             if read in arrays and arrays[read].transient
         )
@@ -406,8 +404,10 @@ class Hoister:
         # One suffix: a hoist state fused into ``block`` comes back as its label
         label = f"{block.label.split('_hoist')[0]}_hoist"
         if not in_edges:
+            self.idoms.pop(region, None)
             region.add_edge(region.add_state(label, is_start_block=True), block, InterstateEdge(assignments=moved))
         elif any(reads & e.data.assignments.keys() for e in in_edges):
+            self.idoms.pop(region, None)
             region.add_state_before(block, label, assignments=moved)
         else:
             for e in in_edges:
