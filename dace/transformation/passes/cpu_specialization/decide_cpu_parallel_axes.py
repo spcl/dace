@@ -64,8 +64,9 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT, prove
+from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.dataflow import MapCollapse, MapDimShuffle, MapExpansion, MapToForLoop, StripMining
+from dace.transformation.dataflow import MapCollapse, MapDimShuffle, MapExpansion, StripMining
 from dace.transformation.dataflow.wcr_conversion import enclosing_map_ranges, outer_maps_vary_index
 from dace.transformation.helpers import (
     get_parent_map_and_loop_scopes,
@@ -434,14 +435,6 @@ def holds_library_nodes(state: SDFGState, wrapper: nodes.MapEntry) -> bool:
     """Whether the body of ``wrapper`` holds a library node, at any depth."""
     body = [node for child in state.scope_children()[wrapper] for node in nested_nodes(child)]
     return any(isinstance(node, nodes.LibraryNode) for node in body)
-
-
-def map_to_loops(sdfg: SDFG, entry: nodes.MapEntry) -> None:
-    """Turn the map at ``entry``, at the top of a state of ``sdfg``, into one loop per dimension."""
-    # MapToForLoop takes one dimension. The innermost goes first: the wrapper it leaves under a map goes with that map
-    entries = MapExpansion.apply_to(sdfg, map_entry=entry) if len(entry.map.params) > 1 else [entry]
-    for level in reversed(entries):
-        MapToForLoop.apply_to(sdfg, map_entry=level)
 
 
 def body_maps(
@@ -999,7 +992,7 @@ class DecideCpuParallelAxes(ppl.Pass):
         # A library node expands to sequential maps under any map, to a team's under a loop. The inner ones first: a
         # loop around them moves them to another SDFG. After the walk, which holds the states a loop splits.
         for owner, entry in reversed(self.in_order):
-            map_to_loops(owner, entry)
+            helpers.map_to_loops(owner, entry)
         candidates = [
             (node, state)
             for node, state in sdfg.all_nodes_recursive()
