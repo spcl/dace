@@ -193,7 +193,9 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
         for e in graph.out_edges(map_exit):
             if e.data.is_empty():
                 pairs += [(tail, e.dst) for tail in tails]
-                pairs += [(dst, e.dst) for dst in written if dst is not e.dst and dst not in closure(graph, [e.dst], True)]
+                pairs += [
+                    (dst, e.dst) for dst in written if dst is not e.dst and dst not in closure(graph, [e.dst], True)
+                ]
         for e in graph.in_edges(map_exit):
             if e.data.is_empty() and e.src is not map_entry:
                 pairs += [(e.src, succ) for succ in succs]
