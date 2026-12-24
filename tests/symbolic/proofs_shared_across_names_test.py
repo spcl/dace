@@ -96,13 +96,42 @@ def test_assumed_orders_are_recorded_in_the_names_asked() -> None:
 
 
 def test_a_contradiction_is_reported_in_the_names_given() -> None:
-    length = symbolic.symbol("length")
-    contradiction = (
-        Relation(RelationKind.LE, length, sympy.Integer(3)),
-        Relation(RelationKind.LT, sympy.Integer(5), length),
-    )
-    with pytest.raises(symbolic.InconsistentPremisesError, match="length"):
-        Facts(contradiction, frozenset({"length"}))
+    for name in ("length", "width"):
+        size = symbolic.symbol(name)
+        contradiction = (
+            Relation(RelationKind.LE, size, sympy.Integer(3)),
+            Relation(RelationKind.LT, sympy.Integer(5), size),
+        )
+        with pytest.raises(symbolic.InconsistentPremisesError, match=name):
+            Facts(contradiction, frozenset({name}))
+
+
+def reads_under(kind: RelationKind, container: str, index: str, name: str) -> Facts:
+    """``container[index]`` against ``name``, alone."""
+    relation = Relation(kind, symbolic.pystr_to_symbolic(f"{container}[{index}]"), symbolic.symbol(name))
+    return Facts([relation], frozenset({index, name}), check=False)
+
+
+@pytest.mark.parametrize("kind", [RelationKind.EQ, RelationKind.LE, RelationKind.LT, RelationKind.NE])
+def test_solved_relations_read_the_container_of_their_own_facts(kind: RelationKind) -> None:
+    symbolic_facts.solve.cache_clear()
+    symbolic_facts.solve_question.cache_clear()
+    for container, index, name in (("values", "a", "m"), ("offs", "i", "n")):
+        substitution, slacks, residuals, nonzero = reads_under(kind, container, index, name).solved()
+        parts = (*substitution, *substitution.values(), *slacks.values(), *residuals, *nonzero)
+        assert set().union(*map(symbolic.arrays, parts)) == {container}
+    assert symbolic_facts.solve_question.cache_info().hits == 1, "the second is answered by the first"
+
+
+def test_a_proof_uses_the_container_of_its_own_facts() -> None:
+    """``n == offs[i]`` proves ``n <= offs[i]`` and says nothing of ``values[i]``, which an equal question read."""
+    symbolic_facts.solve.cache_clear()
+    symbolic_facts.solve_question.cache_clear()
+    for container, index, name in (("values", "a", "m"), ("offs", "i", "n")):
+        facts = reads_under(RelationKind.EQ, container, index, name)
+        for read in ("values", "offs"):
+            bound = symbolic.pystr_to_symbolic(f"{read}[{index}]")
+            assert symbolic.provably_le(symbolic.symbol(name), bound, facts) is (read == container)
 
 
 if __name__ == "__main__":
