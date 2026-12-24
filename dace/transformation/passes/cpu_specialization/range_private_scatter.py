@@ -731,8 +731,7 @@ def privatize_ranges(body: SDFG, targets: list[str], inputs: set[str], outputs: 
     entry.map.omp_simd = False
     # The pre-pass hands each thread the share it scans
     entry.map.omp_schedule = dtypes.OMPScheduleType.Static
-    # A team of a size the map fixes can have more threads than the program
-    one_thread_alone = not entry.map.omp_num_threads
+    one_thread_alone = tps.one_thread_needs_no_copy(state, entry, targets)
     rows, flag = add_pre_pass(state, entry, targets)
     pre_edge = state.parent_graph.in_edges(state)[0]
     pre = pre_edge.src

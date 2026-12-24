@@ -551,6 +551,64 @@ def test_one_thread_updates_the_target_itself(supported: bool):
             np.testing.assert_array_equal(force, expected, err_msg=f"{threads} threads, {atoms} atoms")
 
 
+def test_one_thread_updates_the_target_itself_from_a_scalar():
+    """Reproducer (tsvc_2_s141): the update is a copy out of a scalar, no code node makes it."""
+    sdfg = dace.SDFG("range_private_from_a_scalar")
+    for name in ("N", "M"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("ip", [N], dace.int64)
+    sdfg.add_array("src", [N], dace.float64)
+    sdfg.add_array("bins", [M], dace.float64)
+    body = dace.SDFG("body")
+    body.add_array("ip", [N], dace.int64)
+    body.add_array("src", [N], dace.float64)
+    body.add_scalar("value", dace.float64, transient=True)
+    body.add_array("bins", [M], dace.float64)
+    body.add_symbol("i", dace.int64)
+    body.add_symbol("row", dace.int64)
+    update = body.add_state_after(body.add_state("find", is_start_block=True), "update")
+    body.edges()[0].data.assignments["row"] = "ip[i]"
+    fold = dace.Memlet("bins[row]", wcr="lambda x, y: x + y")
+    value = update.add_access("value")
+    update.add_nedge(update.add_read("src"), value, dace.Memlet("src[i]"))
+    update.add_nedge(value, update.add_write("bins"), fold)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("scatter", {"i": "0:N"}, schedule=dace.ScheduleType.CPU_Multicore)
+    nested = state.add_nested_sdfg(body, {"ip", "src"}, {"bins"}, {"N": "N", "M": "M", "i": "i"})
+    for name in ("ip", "src"):
+        whole = dace.Memlet(f"{name}[0:N]")
+        state.add_memlet_path(state.add_read(name), entry, nested, dst_conn=name, memlet=whole)
+    whole = dace.Memlet("bins[0:M]", wcr="lambda x, y: x + y")
+    state.add_memlet_path(nested, exit_, state.add_write("bins"), src_conn="bins", memlet=whole)
+    sdfg.validate()
+    with mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0):
+        assert privatize_cpu_scatters(sdfg)
+    assert len(one_thread_arms(sdfg)) == 1
+    program = sdfg.compile()
+    rng = np.random.default_rng(20261224)
+    for threads in (1, 8):
+        ctypes.CDLL("libgomp.so.1").omp_set_num_threads(threads)
+        ip, src = rng.integers(0, 50, 5000).astype(np.int64), rng.integers(1, 100, 5000).astype(np.float64)
+        bins, expected = np.zeros(50), np.zeros(50)
+        np.add.at(expected, ip, src)
+        program(ip=ip, src=src, bins=bins, N=5000, M=50)
+        np.testing.assert_array_equal(bins, expected)
+
+
+def test_one_thread_keeps_its_copy_where_an_update_has_no_plain_form():
+    """A tile scatter keeps its atomics, so without its copy one thread would pay one per lane."""
+    sdfg = compiled(indirect_sum, "range_private_tiles_one_thread", vectorized=True)
+    assert any("_range_private" in name for _, name, _ in sdfg.arrays_recursive())
+    conditions = [
+        test.as_string
+        for block in sdfg.all_control_flow_blocks(recursive=True)
+        if isinstance(block, ConditionalBlock)
+        for test, _ in block.branches
+        if test is not None
+    ]
+    assert not any("__dace_num_threads > 1" in condition for condition in conditions), conditions
+
+
 @pytest.mark.parametrize("supported", [True, False], ids=["each_thread_chooses", "atomics"])
 def test_a_team_of_a_size_the_map_fixes_keeps_its_atomics(supported: bool):
     """Such a team can have more threads than the program, whose thread count then says nothing about it."""
