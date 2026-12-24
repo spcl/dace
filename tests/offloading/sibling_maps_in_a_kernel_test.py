@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A kernel whose body holds maps side by side becomes one kernel per map, each over both axes.
 
 ICON VT fuses ``z_ekinh`` (levels ``1:nlev``) and ``z_w_concorr_mc`` (levels ``nflatlev:nlev``) into one map over
@@ -305,6 +306,48 @@ def test_guarded_block_max_split_into_kernels_computes_what_the_kernel_did(level
         assert np.all(V == 7.0) and np.all(M == 7.0)
 
 
+def reversed_row_then_scan_sdfg() -> dace.SDFG:
+    """max_filter's row pass: a map over the window reverses a row into ``window``, then one tasklet scans it."""
+    sdfg = dace.SDFG("reversed_row_then_scan")
+    sdfg.add_array("A", [N, L], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    sdfg.add_transient("window", [L], dace.float64)
+    sdfg.add_scalar("head", dace.float64, transient=True)
+    state = sdfg.add_state("compute")
+    rows, rows_exit = state.add_map("rows", {"i": "0:N"})
+    entry, exit_ = state.add_map("reverse", {"k": "0:L"})
+    reverse = state.add_tasklet("reverse", {"x"}, {"y"}, "y = x")
+    seed = state.add_tasklet("seed", {"x"}, {"y"}, "y = x")
+    scan = state.add_tasklet("scan", {"x", "s"}, {"y"}, "y = x[0] + s")
+    state.add_memlet_path(state.add_read("A"), rows, seed, dst_conn="x", memlet=dace.Memlet("A[i, 0]"))
+    head = state.add_access("head")
+    state.add_edge(seed, "y", head, None, dace.Memlet("head[0]"))
+    state.add_edge(head, None, scan, "s", dace.Memlet("head[0]"))
+    window = state.add_access("window")
+    state.add_memlet_path(
+        state.add_read("A"), rows, entry, reverse, dst_conn="x", memlet=dace.Memlet("A[i, L - 1 - k]")
+    )
+    state.add_memlet_path(reverse, exit_, window, src_conn="y", memlet=dace.Memlet("window[k]"))
+    state.add_edge(window, None, scan, "x", dace.Memlet("window[0:L]"))
+    state.add_memlet_path(scan, rows_exit, state.add_write("B"), src_conn="y", memlet=dace.Memlet("B[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_map_that_fills_an_array_for_the_rest_of_its_kernel_becomes_a_kernel():
+    """The window buffer is global memory per row either way; one kernel over rows walked the window on each thread.
+    What reads it stays together: one kernel over rows."""
+    sdfg = reversed_row_then_scan_sdfg()
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    kernels = [
+        node.map
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Device
+    ]
+    assert sorted(len(m.params) for m in kernels) == [1, 2], [m.params for m in kernels]
+
+
 if __name__ == "__main__":
     test_sibling_maps_in_a_kernel_become_kernels_over_both_axes()
     test_sibling_maps_split_into_kernels_compute_what_the_fused_map_did()
@@ -317,3 +360,4 @@ if __name__ == "__main__":
     test_guarded_block_max_becomes_an_init_kernel_and_a_kernel_over_all_axes()
     test_guarded_block_max_split_into_kernels_computes_what_the_kernel_did(4)
     test_guarded_block_max_split_into_kernels_computes_what_the_kernel_did(2)
+    test_a_map_that_fills_an_array_for_the_rest_of_its_kernel_becomes_a_kernel()
