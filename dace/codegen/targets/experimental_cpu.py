@@ -44,7 +44,6 @@ from dace.cpf_lowering import LoopClass, Reason
 from dace.frontend import operations
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import rname
-from dace.libraries.standard.environments.mimalloc import MiMalloc
 from dace.libraries.standard.nodes.sync import omp_nowait, validate_explicit_barriers
 from dace.optionals import required
 from dace.properties import CodeBlock
@@ -1297,8 +1296,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 count = "%s(%s)" % (fnname, ", ".join(call_args))
         if not cpf_lowering.standalone():
             if nodedesc is not None and cpu._use_aligned_operator_new(nodedesc):
-                if MiMalloc.enabled():
-                    self._dispatcher.used_environments.add(MiMalloc.full_class_path())
                 return f"{alloc_name} = dace::aligned_new_array<{ctype}>({count}, {aligned_new_value(nodedesc)});\n"
             return f"{alloc_name} = new {ctype}[{count}];\n"
         # A persistent transient without a workspace lives in a file-scope ``static`` pointer: allocated by the first
