@@ -357,6 +357,37 @@ def test_a_slice_whose_length_moves_with_the_loop_leaves_the_team_at_its_default
     assert team_of(sdfg).map.omp_team_work == 0
 
 
+# Reproducer: vexx_k's loop over 33 bands holds FFTs over the whole grid in a nested SDFG. The team took one thread per
+# 1024 BANDS, so one thread ran them all
+@pytest.mark.parametrize("trips, sized", [("K", False), ("3", True)])
+def test_a_loop_inside_the_shared_map_that_the_count_misses_leaves_the_team_at_its_default_size(
+    trips: str, sized: bool
+):
+    """``for it in 0:N { map i in 0:M { for k in 0:trips: b[i, k] = i } }``, the inner loop in a nested SDFG. A loop of three
+    trips is no such work: the team stays sized to the M iterations."""
+    sdfg = dace.SDFG(f"sized_team_nested_loop_{trips}")
+    for symbol in ("N", "M", "K"):
+        sdfg.add_symbol(symbol, dace.int64)
+    sdfg.add_array("a", ["M", "K"], dace.float64)
+    state = loop_region(sdfg, "outer", "N").add_state("body", is_start_block=True)
+    entry, exit_ = state.add_map("shared", {"i": "0:M"}, schedule=dtypes.ScheduleType.CPU_Multicore)
+    body = dace.SDFG("body")
+    for symbol in ("M", "K", "i"):
+        body.add_symbol(symbol, dace.int64)
+    body.add_array("b", ["M", "K"], dace.float64)
+    loop = LoopRegion("inner", f"k < {trips}", "k", "k = 0", "k = k + 1")
+    body.add_node(loop, is_start_block=True)
+    store = loop.add_state("store", is_start_block=True)
+    tasklet = store.add_tasklet("one", {}, {"out"}, "out = i")
+    store.add_edge(tasklet, "out", store.add_write("b"), None, dace.Memlet("b[i, k]"))
+    nest = state.add_nested_sdfg(body, {}, {"b"}, {"M": "M", "K": "K", "i": "i"})
+    state.add_nedge(entry, nest, dace.Memlet())
+    state.add_memlet_path(nest, exit_, state.add_write("a"), src_conn="b", memlet=dace.Memlet("a[i, 0:K]"))
+    sdfg.validate()
+    assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
+    assert (team_of(sdfg).map.omp_team_work != 0) == sized
+
+
 def test_a_row_whose_length_moves_with_the_loop_leaves_the_team_at_its_default_size():
     """``for it in 0:N { map i in it:N }``: no symbol ahead of the region bounds the row (a wavefront's rows are
     longest in the middle of the range), and a team sized too small costs more than the barriers of a large one."""
@@ -2164,3 +2195,5 @@ def test_a_row_sized_by_a_name_that_is_no_symbol_of_the_region_leaves_the_team_a
         if isinstance(n, nd.MapEntry) and n.map.schedule == dtypes.ScheduleType.CPU_Persistent
     ]
     assert team.map.omp_team_work == 0
+    test_a_loop_inside_the_shared_map_that_the_count_misses_leaves_the_team_at_its_default_size("K", False)
+    test_a_loop_inside_the_shared_map_that_the_count_misses_leaves_the_team_at_its_default_size("3", True)
