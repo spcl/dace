@@ -78,6 +78,7 @@ from dace.transformation.passes.cpu_specialization.hoist_parallel_region import 
 from dace.transformation.passes.cpu_specialization.if_convert_map_bodies import IfConvertParallelMapBodies
 from dace.transformation.passes.cpu_specialization.interchange_column_folds import InterchangeColumnFolds
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import InterchangeLoopsIntoLaneMaps
+from dace.transformation.passes.cpu_specialization.move_few_trips_inside import MoveFewTripsInside
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import StripMineInterchange
@@ -1040,6 +1041,8 @@ def specialize_schedules(
         # On the CPU a copy or fill is a map, which the passes below place like any other
         expand_transfer_nodes(sdfg)
         # While canonicalization's maps are still Default: a demoted level map's plane maps are decided top-level.
+        # A short map that only repeats a long fold goes inside it, before it is taken for a level loop
+        MoveFewTripsInside().apply_pass(sdfg, {})
         demote_strided_level_maps(sdfg)
         # A sequential loop over maps of one lane axis becomes one parallel map over it, the loop inside
         InterchangeLoopsIntoLaneMaps().apply_pass(sdfg, {})
