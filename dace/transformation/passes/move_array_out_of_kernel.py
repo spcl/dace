@@ -161,16 +161,6 @@ def bound_by_levels(desc: dt.Array, levels: list[Level]) -> None:
     desc.set_shape(shape)
 
 
-def enclosing_loops(state: SDFGState) -> list[LoopRegion]:
-    """The loops around ``state`` in its SDFG, innermost first."""
-    loops, region = [], state.parent_graph
-    while region is not None and region is not state.sdfg:
-        if isinstance(region, LoopRegion):
-            loops.append(region)
-        region = region.parent_graph
-    return loops
-
-
 def bound_by_loops(desc: dt.Array, states: list[SDFGState]) -> dict[sympy.Symbol, symbolic.SymbolicType]:
     """Size the extents of ``desc`` that name the variable of a loop around all of ``states``, in one SDFG inside the
     kernel, for the loop's largest one: its iterations reuse one slice, as those of a sequential map do
@@ -179,11 +169,11 @@ def bound_by_loops(desc: dt.Array, states: list[SDFGState]) -> dict[sympy.Symbol
     :returns: The value each bounded loop variable took.
     """
     facts = states[0].sdfg.facts()
-    others = [enclosing_loops(state) for state in states[1:]]
+    others = [loop_analysis.enclosing_loops(state) for state in states[1:]]
     shape = [symbolic.pystr_to_symbolic(extent) for extent in desc.shape]
     bound: dict[sympy.Symbol, symbolic.SymbolicType] = {}
     # Innermost first: an inner range that names an outer variable is bounded in turn by the outer loop
-    for loop in enclosing_loops(states[0]):
+    for loop in loop_analysis.enclosing_loops(states[0]):
         variable = next((s for extent in shape for s in extent.free_symbols if str(s) == loop.loop_variable), None)
         rng = loop_analysis.loop_range(loop)
         if variable is None or rng is None or any(loop not in loops for loops in others):
