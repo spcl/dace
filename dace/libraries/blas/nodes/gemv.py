@@ -239,14 +239,15 @@ class ExpandGemvCUDABlock(ExpandTransformation):
         node.validate(parent_sdfg, parent_state)
         ExpandGemvCUDABlock.require_supported(node, parent_state, parent_sdfg)
         sdfg = ExpandGemvCUDABlock.lane_sdfg(node, parent_state, parent_sdfg)
+        i, j = free_parameters(["__i", "__j"], [*sdfg.arrays.values(), node])
         dtype = sdfg.arrays["_y"].dtype.base_type
-        a = block.at(sdfg, "_A", *(("__j", "__i") if node.transA else ("__i", "__j")))
-        result, values = block.scaled_sum(sdfg, "_y", node.alpha, node.beta, "__i")
+        a = block.at(sdfg, "_A", *((j, i) if node.transA else (i, j)))
+        result, values = block.scaled_sum(sdfg, "_y", node.alpha, node.beta, i)
         code = block.coefficients(dtype, **values) + block.block_contraction_code(
-            [("__i", sdfg.arrays["_y"].shape[0])],
-            [("__j", sdfg.arrays["_x"].shape[0])],
-            f"{a} * {block.at(sdfg, '_x', '__j')}",
-            f"{block.at(sdfg, '_y', '__i')} = {result};",
+            [(i, sdfg.arrays["_y"].shape[0])],
+            [(j, sdfg.arrays["_x"].shape[0])],
+            f"{a} * {block.at(sdfg, '_x', j)}",
+            f"{block.at(sdfg, '_y', i)} = {result};",
             dtype.ctype,
         )
         reads = {"__A": "_A", "__x": "_x"}

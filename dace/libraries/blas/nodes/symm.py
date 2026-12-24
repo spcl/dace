@@ -9,6 +9,7 @@ from dace.libraries.blas import blas_helpers, block, vendor
 from dace.libraries.blas.blas_helpers import operand
 from dace.libraries.blas.nodes.symv import stored_and_mirrored
 from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.helper import free_parameters
 from dace.sdfg import nodes
 from dace.transformation.transformation import ExpandTransformation
 
@@ -21,6 +22,7 @@ class ExpandSymmPure(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
+        i, j, k = free_parameters(["__i", "__j", "__k"], [*sdfg.arrays.values(), node])
         m, n = sdfg.arrays["_Cin"].shape
         init = sdfg.add_state(f"{node.label}_init")
         # As in BLAS, beta == 0 does not read C, so NaN there does not reach the result
@@ -31,28 +33,28 @@ class ExpandSymmPure(ExpandTransformation):
         else:
             init.add_mapped_tasklet(
                 "scale_c",
-                {"__i": f"0:{m}", "__j": f"0:{n}"},
-                {"__c": dace.Memlet("_Cin[__i, __j]"), **beta_inputs},
+                {i: f"0:{m}", j: f"0:{n}"},
+                {"__c": dace.Memlet(f"_Cin[{i}, {j}]"), **beta_inputs},
                 f"__out = {beta} * __c",
-                {"__out": dace.Memlet("_Cout[__i, __j]")},
+                {"__out": dace.Memlet(f"_Cout[{i}, {j}]")},
                 external_edges=True,
             )
         # Left: C += alpha * A[i, k] * B[k, j], k a column of A; right: C += alpha * B[i, k] * A[k, j], k a row of A.
         # The stored triangle's elements are read in place, the others at their mirror.
-        row, col = ("__k", "__j") if node.side else ("__i", "__k")
-        b = "_B[__i, __k]" if node.side else "_B[__k, __j]"
-        ranges = stored_and_mirrored(node.uplo, node.side, "__j" if node.side else "__i", n if node.side else m)
+        row, col = (k, j) if node.side else (i, k)
+        b = f"_B[{i}, {k}]" if node.side else f"_B[{k}, {j}]"
+        ranges = stored_and_mirrored(node.uplo, node.side, j if node.side else i, n if node.side else m)
         after = init
         for ranged, a in zip(ranges, (f"_A[{row}, {col}]", f"_A[{col}, {row}]")):
             after = sdfg.add_state_after(after, f"{node.label}_product")
             blas_helpers.add_nested_mapped_tasklet(
                 after,
                 "symm",
-                {"__i": subsets.Range([(0, m - 1, 1)]), "__j": subsets.Range([(0, n - 1, 1)])},
-                {"__k": ranged},
+                {i: subsets.Range([(0, m - 1, 1)]), j: subsets.Range([(0, n - 1, 1)])},
+                {k: ranged},
                 {"__a": dace.Memlet(a), "__b": dace.Memlet(b), **alpha_inputs},
                 f"__out = {alpha} * __a * __b",
-                {"__out": dace.Memlet("_Cout[__i, __j]", wcr="lambda a, b: a + b")},
+                {"__out": dace.Memlet(f"_Cout[{i}, {j}]", wcr="lambda a, b: a + b")},
             )
         return sdfg
 
@@ -114,19 +116,20 @@ class ExpandSymmCUDABlock(ExpandTransformation):
         node.validate(parent_sdfg, parent_state)
         ExpandSymmCUDABlock.require_supported(node, parent_state, parent_sdfg)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
+        i, j, k = free_parameters(["__i", "__j", "__k"], [*sdfg.arrays.values(), node])
         dtype = sdfg.arrays["_Cout"].dtype
         m, n = sdfg.arrays["_Cout"].shape
         # Left: C += A[i, k] * B[k, j]; right: C += B[i, k] * A[k, j]
         if node.side:
-            term = f"{block.at(sdfg, '_B', '__i', '__k')} * {block.symmetric_at(sdfg, '_A', node.uplo, '__k', '__j')}"
+            term = f"{block.at(sdfg, '_B', i, k)} * {block.symmetric_at(sdfg, '_A', node.uplo, k, j)}"
         else:
-            term = f"{block.symmetric_at(sdfg, '_A', node.uplo, '__i', '__k')} * {block.at(sdfg, '_B', '__k', '__j')}"
-        result, values = block.scaled_sum(sdfg, "_Cin", node.alpha, node.beta, "__i", "__j")
+            term = f"{block.symmetric_at(sdfg, '_A', node.uplo, i, k)} * {block.at(sdfg, '_B', k, j)}"
+        result, values = block.scaled_sum(sdfg, "_Cin", node.alpha, node.beta, i, j)
         code = block.coefficients(dtype, **values) + block.block_contraction_code(
-            [("__i", m), ("__j", n)],
-            [("__k", n if node.side else m)],
+            [(i, m), (j, n)],
+            [(k, n if node.side else m)],
             term,
-            f"{block.at(sdfg, '_Cout', '__i', '__j')} = {result};",
+            f"{block.at(sdfg, '_Cout', i, j)} = {result};",
             dtype.ctype,
         )
         return block.block_sdfg(node, parent_state, sdfg, code, tuple(values.values()))

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``Scan`` library node: in-place / out-of-place prefix scan over a 1-D array.
 
 A *scan* (also "prefix-reduction") computes per-position partial reductions of an
@@ -59,7 +60,7 @@ from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import schedule_dispatch
 from dace.libraries.standard.environments.cpu import CPU as CPUEnv
 from dace.libraries.standard.environments.cub import BlockCollectives, ScanScratch
-from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, single_core_expansion
+from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, free_parameters, single_core_expansion
 from dace.libraries.standard.pure_components import chain as chain_blocks
 from dace.libraries.standard.pure_components import counted_loop, element, operand_array, tasklet_state
 from dace.memlet import Memlet
@@ -366,16 +367,17 @@ def moebius_pure_sdfg(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> d
     )
     acc = accumulator(nsdfg, 0)
     seed = seed_state(nsdfg, 0, acc, "init", "0")
+    (k,) = free_parameters([SCAN_INDEX], [*nsdfg.arrays.values(), node])
     reads = {
-        X: Memlet(element(nsdfg, INPUT_CONNECTOR_NAME, SCAN_INDEX)),
-        COEF: Memlet(element(nsdfg, COEF_CONNECTOR_NAME, SCAN_INDEX)),
-        COEF2: Memlet(element(nsdfg, COEF2_CONNECTOR_NAME, SCAN_INDEX)),
-        DEN: Memlet(element(nsdfg, DEN_CONNECTOR_NAME, SCAN_INDEX)),
+        X: Memlet(element(nsdfg, INPUT_CONNECTOR_NAME, k)),
+        COEF: Memlet(element(nsdfg, COEF_CONNECTOR_NAME, k)),
+        COEF2: Memlet(element(nsdfg, COEF2_CONNECTOR_NAME, k)),
+        DEN: Memlet(element(nsdfg, DEN_CONNECTOR_NAME, k)),
         ACC: Memlet(f"{acc}[0]"),
     }
-    writes = {NEXT: Memlet(f"{acc}[0]"), Y: Memlet(element(nsdfg, OUTPUT_CONNECTOR_NAME, SCAN_INDEX))}
+    writes = {NEXT: Memlet(f"{acc}[0]"), Y: Memlet(element(nsdfg, OUTPUT_CONNECTOR_NAME, k))}
     code = f"{Y} = ({COEF} * {ACC} + {X}) / ({COEF2} * {ACC} + {DEN})\n{NEXT} = {Y}"
-    loop = counted_loop("scan_0", SCAN_INDEX, "0", n, "1")
+    loop = counted_loop("scan_0", k, "0", n, "1")
     chain_blocks(loop, [tasklet_state(nsdfg, "step_0", code, reads, writes)])
     chain_blocks(nsdfg, [seed, loop])
     return nsdfg
@@ -399,20 +401,21 @@ def linear2_pure_sdfg(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> d
         {X: Memlet(f"{INIT_CONNECTOR_NAME}[0:2]")},
         {NEXT: Memlet(f"{prev}[0]"), NEXT2: Memlet(f"{prev2}[0]")},
     )
+    (k,) = free_parameters([SCAN_INDEX], [*nsdfg.arrays.values(), node])
     reads = {
-        X: Memlet(element(nsdfg, INPUT_CONNECTOR_NAME, SCAN_INDEX)),
-        COEF: Memlet(element(nsdfg, COEF_CONNECTOR_NAME, SCAN_INDEX)),
-        COEF2: Memlet(element(nsdfg, COEF2_CONNECTOR_NAME, SCAN_INDEX)),
+        X: Memlet(element(nsdfg, INPUT_CONNECTOR_NAME, k)),
+        COEF: Memlet(element(nsdfg, COEF_CONNECTOR_NAME, k)),
+        COEF2: Memlet(element(nsdfg, COEF2_CONNECTOR_NAME, k)),
         ACC: Memlet(f"{prev}[0]"),
         ACC2: Memlet(f"{prev2}[0]"),
     }
     writes = {
         NEXT: Memlet(f"{prev}[0]"),
         NEXT2: Memlet(f"{prev2}[0]"),
-        Y: Memlet(element(nsdfg, OUTPUT_CONNECTOR_NAME, SCAN_INDEX)),
+        Y: Memlet(element(nsdfg, OUTPUT_CONNECTOR_NAME, k)),
     }
     code = f"{Y} = {COEF} * {ACC} + {COEF2} * {ACC2} + {X}\n{NEXT2} = {ACC}\n{NEXT} = {Y}"
-    loop = counted_loop("scan_0", SCAN_INDEX, "0", n, "1")
+    loop = counted_loop("scan_0", k, "0", n, "1")
     chain_blocks(loop, [tasklet_state(nsdfg, "step_0", code, reads, writes)])
     chain_blocks(nsdfg, [seed, loop])
     return nsdfg
@@ -621,8 +624,10 @@ def device_one_element_scan(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG
     kernel = nsdfg.add_state_after(seeds, f"{node.label}_kernel")
     tasklet = degenerate_affine_tasklet(node) if node.op is ScanOp.AFFINE else degenerate_scan_tasklet(node, state)
     kernel.add_node(tasklet)
-    entry, exit_node = kernel.add_map(f"{node.label}_one", {"scan_one": "0:1"}, schedule=dtypes.ScheduleType.GPU_Device)
-    for edge in state.in_edges(node) + state.out_edges(node):
+    edges = state.in_edges(node) + state.out_edges(node)
+    (one,) = free_parameters(["scan_one"], [sdfg.arrays[required(e.data.data)] for e in edges])
+    entry, exit_node = kernel.add_map(f"{node.label}_one", {one: "0:1"}, schedule=dtypes.ScheduleType.GPU_Device)
+    for edge in edges:
         conn = edge.dst_conn if edge.dst is node else edge.src_conn
         desc = operand_array(nsdfg, conn, edge, sdfg)
         name = conn
@@ -755,8 +760,8 @@ def _multi_chain_parallel_code(
         ]
         + ([udr] if udr else [])
         + [
-            f"const long __n = static_cast<long>({n_expr});",
-            "if (__n > 0) {",
+            f"const long __scan_n = static_cast<long>({n_expr});",
+            "if (__scan_n > 0) {",
             "auto __scan_block = [&](long __lo, long __hi, " + ", ".join(f"{ctype} {a}" for a in accs) + ") {",
             f"    #pragma omp simd reduction(inscan, {op}:{acc_list})",
             "    for (long __i = __lo; __i < __hi; ++__i) {",
@@ -775,13 +780,13 @@ def _multi_chain_parallel_code(
             "    {",
             f"        const long __team = {d}::team_count();",
             f"        const long __me = {d}::team_rank();",
-            f"        const long __per = {d}::block_span(__n, __team, static_cast<long>({k} * sizeof({ctype})));",
+            f"        const long __per = {d}::block_span(__scan_n, __team, static_cast<long>({k} * sizeof({ctype})));",
             "        const long __tile = __per * __team;",
         ]
         + [f"        {ctype} {carries[c]} = {seeds[c]};" for c in range(k)]
         + [
-            "        for (long __base = 0; __base < __n; __base += __tile) {",
-            "            const long __end = (__base + __tile < __n) ? __base + __tile : __n;",
+            "        for (long __base = 0; __base < __scan_n; __base += __tile) {",
+            "            const long __end = (__base + __tile < __scan_n) ? __base + __tile : __scan_n;",
             "            const long __lo = (__base + __me * __per < __end) ? __base + __me * __per : __end;",
             "            const long __hi = (__lo + __per < __end) ? __lo + __per : __end;",
             "            if (__team > 1) {",
@@ -824,7 +829,7 @@ def _multi_chain_parallel_code(
             "        }",
             "    }",
             "} else {",
-            f"    __scan_block(0, __n, {call_seeds});",
+            f"    __scan_block(0, __scan_n, {call_seeds});",
             "}",
             "}",
             "}",
@@ -890,10 +895,10 @@ def _multi_chain_tasklet(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG, p
         decls = "\n".join(f"    {ctype} {accs[c]} = {seeds[c]};" for c in range(k))
         code = (
             f"{{\n"
-            f"    const long __n = static_cast<long>({n_expr});\n"
-            f"    if (__n > 0) {{\n"
+            f"    const long __scan_n = static_cast<long>({n_expr});\n"
+            f"    if (__scan_n > 0) {{\n"
             f"{decls}\n"
-            f"    for (long __i = 0; __i < __n; ++__i) {{\n"
+            f"    for (long __i = 0; __i < __scan_n; ++__i) {{\n"
             f"{first}\n"
             f"{second}\n"
             f"    }}\n"
@@ -1257,13 +1262,14 @@ def seed_state(nsdfg: dace.SDFG, chain: int, acc: str, seed: str, at: str) -> da
 
 def position_loop(nsdfg: dace.SDFG, node: "Scan", chain: int, acc: str, bounds: tuple[str, str, str]) -> LoopRegion:
     """One pass of the recurrence over positions ``range(*bounds)``, writing every prefix to the output."""
+    (k,) = free_parameters([SCAN_INDEX], [*nsdfg.arrays.values(), node])
     combined = COMBINE_PY[node.op].format(a=ACC, x=X, c=COEF)
     code = f"{Y} = {ACC}\n{NEXT} = {combined}" if node.exclusive else f"{NEXT} = {combined}\n{Y} = {NEXT}"
-    reads = {X: Memlet(element(nsdfg, in_connector(chain), SCAN_INDEX)), ACC: Memlet(f"{acc}[0]")}
+    reads = {X: Memlet(element(nsdfg, in_connector(chain), k)), ACC: Memlet(f"{acc}[0]")}
     if node.op is ScanOp.AFFINE:
-        reads[COEF] = Memlet(element(nsdfg, coef_connector(chain), SCAN_INDEX))
-    writes = {NEXT: Memlet(f"{acc}[0]"), Y: Memlet(element(nsdfg, out_connector(chain), SCAN_INDEX))}
-    loop = counted_loop(f"scan_{chain}", SCAN_INDEX, *bounds)
+        reads[COEF] = Memlet(element(nsdfg, coef_connector(chain), k))
+    writes = {NEXT: Memlet(f"{acc}[0]"), Y: Memlet(element(nsdfg, out_connector(chain), k))}
+    loop = counted_loop(f"scan_{chain}", k, *bounds)
     chain_blocks(loop, [tasklet_state(nsdfg, f"step_{chain}", code, reads, writes)])
     return loop
 
@@ -1290,27 +1296,28 @@ def residue_classes(nsdfg: dace.SDFG, node: "Scan", acc: str, n: str) -> LoopReg
     """The strided scan: one independent chain per residue class of the position modulo the stride. Each class
     enters at its ``_scan_init`` entry when one is wired; otherwise a scalar op seeds it from its first element
     and the affine one from zero."""
+    (r,) = free_parameters([CLASS_INDEX], [*nsdfg.arrays.values(), node])
     stride = symbolic.symstr(node.stride)
     classes = LoopRegion(
         "classes",
-        f"{CLASS_INDEX} < {stride} and {CLASS_INDEX} < {n}",
-        CLASS_INDEX,
-        f"{CLASS_INDEX} = 0",
-        f"{CLASS_INDEX} = {CLASS_INDEX} + 1",
+        f"{r} < {stride} and {r} < {n}",
+        r,
+        f"{r} = 0",
+        f"{r} = {r} + 1",
     )
     if node.op is ScanOp.AFFINE or _has_init(node):
-        seed = seed_state(nsdfg, 0, acc, "init" if _has_init(node) else "0", CLASS_INDEX)
-        chain_blocks(classes, [seed, position_loop(nsdfg, node, 0, acc, (CLASS_INDEX, n, stride))])
+        seed = seed_state(nsdfg, 0, acc, "init" if _has_init(node) else "0", r)
+        chain_blocks(classes, [seed, position_loop(nsdfg, node, 0, acc, (r, n, stride))])
         return classes
-    seed = seed_state(nsdfg, 0, acc, "first", CLASS_INDEX)
+    seed = seed_state(nsdfg, 0, acc, "first", r)
     first = tasklet_state(
         nsdfg,
         "first",
         f"{Y} = {ACC}",
         {ACC: Memlet(f"{acc}[0]")},
-        {Y: Memlet(element(nsdfg, OUTPUT_CONNECTOR_NAME, CLASS_INDEX))},
+        {Y: Memlet(element(nsdfg, OUTPUT_CONNECTOR_NAME, r))},
     )
-    rest = position_loop(nsdfg, node, 0, acc, (f"{CLASS_INDEX} + {stride}", n, stride))
+    rest = position_loop(nsdfg, node, 0, acc, (f"{r} + {stride}", n, stride))
     chain_blocks(classes, [seed, first, rest])
     return classes
 
@@ -1932,13 +1939,9 @@ class ExpandCUDABlock(ExpandTransformation):
             code=code,
             language=dace.Language.CPP,
         )
-        entry, exit_node = nstate.add_map(
-            node.label + "_block_lanes",
-            {"__lane": f"0:{BLOCK_COLLECTIVE_THREADS}"},
-            schedule=dtypes.ScheduleType.GPU_ThreadBlock,
-        )
+        entry, exit_node = block_reduce.add_block_lane_map(nstate, node.label + "_block_lanes")
         # EVERY lane sees the WHOLE range -- the map does not partition the data, it only supplies
-        # the threads. Slicing by ``__lane`` here would hand each thread its own scan.
+        # the threads. Slicing by the lane here would hand each thread its own scan.
         for conn in spacing:
             whole = dace.Memlet.from_array(conn, nsdfg.arrays[conn])
             if conn in outputs:

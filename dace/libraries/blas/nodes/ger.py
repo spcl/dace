@@ -108,12 +108,13 @@ class ExpandGerCUDABlock(ExpandTransformation):
         node.validate(parent_sdfg, parent_state)
         ExpandGerCUDABlock.require_supported(node, parent_state, parent_sdfg)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
+        i, j = free_parameters(["__i", "__j"], [*sdfg.arrays.values(), node])
         dtype = sdfg.arrays["_res"].dtype
         m, n = sdfg.arrays["_res"].shape
-        product = f"__alpha * {block.at(sdfg, '_x', '__i')} * {block.at(sdfg, '_y', '__j')}"
-        store = f"{block.at(sdfg, '_res', '__i', '__j')} = {product} + {block.at(sdfg, '_A', '__i', '__j')};"
+        product = f"__alpha * {block.at(sdfg, '_x', i)} * {block.at(sdfg, '_y', j)}"
+        store = f"{block.at(sdfg, '_res', i, j)} = {product} + {block.at(sdfg, '_A', i, j)};"
         code = block.coefficients(dtype, alpha=node.alpha) + block.block_contraction_code(
-            [("__i", m), ("__j", n)], [], "", store, dtype.ctype
+            [(i, m), (j, n)], [], "", store, dtype.ctype
         )
         return block.block_sdfg(node, parent_state, sdfg, code, (node.alpha,))
 
