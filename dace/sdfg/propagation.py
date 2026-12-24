@@ -1221,6 +1221,8 @@ def _merge_meta_read_candidates(region, border_memlets, arrays, symbols: "Symbol
     """
     candidates = _make_border_memlets(border_memlets, as_lists=True)
     _collect_region_meta_read_candidates(region, candidates)
+    if not any(candidates["in"].values()):
+        return  # Deriving the facts walks the enclosing SDFGs, once per nest and region
     facts = symbols.facts_at(region)
     for connector in border_memlets["in"]:
         propagated = _propagate_border_memlet_candidates(candidates, arrays, "in", connector, facts)
