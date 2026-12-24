@@ -1108,7 +1108,7 @@ class ScalarToSymbolPromotion(passes.Pass):
                 if desc.transient:
                     new_local_symbols.add(scalar)
                 if declared:
-                    sdfg.set_symbol_assumptions(scalar, frozenset({symbolic.Predicate.NONNEGATIVE}))
+                    sdfg.set_symbol_predicates(scalar, frozenset({symbolic.Predicate.NONNEGATIVE}))
 
         # Step 6: Inter-state edge cleanup
         cleanup_re = {s: re.compile(rf"\b{re.escape(s)}\[.*?\]") for s in to_promote}

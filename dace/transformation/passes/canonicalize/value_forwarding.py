@@ -1046,7 +1046,7 @@ def foldable_call_result(
     if target is None:
         return None
     name = target.dst.data
-    if call.operand_dims(produce.src_conn, scalar_write_subset(target), sdfg.arrays[name], desc) is None:
+    if call.operand_dims(produce.src_conn, scalar_write_subset(target), sdfg.arrays[name], desc, state=state) is None:
         return None
     after = reachable_nodes(following, target.dst)
     if any(node.data == name for node in state.data_nodes()):

@@ -82,9 +82,9 @@ def test_a_symmetric_adjacency_fact_needs_a_table_shaped_like_its_blocks():
     sdfg.add_premise("nbr_idx", P.SYMMETRIC_ADJACENCY(block="nbr_blk"))
     assert sdfg.premises("nbr_idx") == (SYMMETRIC,)
     sdfg.add_array("flat", [NB], dace.int64)
-    with pytest.raises(symbolic.InconsistentAssumptionsError):
+    with pytest.raises(symbolic.InconsistentPremisesError):
         sdfg.add_premise("flat", P.SYMMETRIC_ADJACENCY)
-    with pytest.raises(symbolic.InconsistentAssumptionsError):
+    with pytest.raises(symbolic.InconsistentPremisesError):
         sdfg.add_premise("nbr_idx", P.SYMMETRIC_ADJACENCY(block="val"))
 
 

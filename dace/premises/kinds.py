@@ -247,7 +247,7 @@ def sign_of_symbol(predicate: Predicate) -> Callable[["SDFG", str, Args], None]:
         # A positive symbol is nonnegative
         if predicate is Predicate.NONNEGATIVE and Predicate.POSITIVE in held:
             return
-        sdfg.set_symbol_assumptions(name, held - {Predicate.NONNEGATIVE} | {predicate})
+        sdfg.set_symbol_predicates(name, held - {Predicate.NONNEGATIVE} | {predicate})
 
     return record
 

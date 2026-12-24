@@ -441,7 +441,7 @@ def test_premises_follow_the_symbol_registry_api():
     nonneg = dace.symbolic.Premise(dace.symbolic.FactKind.BOUND, sympy.Integer(0))
     sdfg.set_premises("perm", [P.NONNEGATIVE])
     assert sdfg.premises("perm") == (nonneg,)
-    with pytest.raises(dace.symbolic.InconsistentAssumptionsError):
+    with pytest.raises(dace.symbolic.InconsistentPremisesError):
         sdfg.add_premise("perm", P.INJECTIVE(low=0, high="M - 2"))
     with pytest.raises(KeyError):
         sdfg.add_premise("missing", P.NONNEGATIVE)

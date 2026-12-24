@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Contains linear algebra function and operator replacements.
 """
@@ -157,10 +158,10 @@ def _matmult(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, op1: str, op
 
     tasklet = MatMul("_MatMult_")
     state.add_node(tasklet)
+    state.add_edge(tasklet, "_c", acc3, None, Memlet.from_array(op3, arr3))
     for op, conn in ((op1, "_a"), (op2, "_b")):
         acc, memlet = operand_read(visitor, sdfg, state, op, tasklet, conn)
         state.add_edge(acc, None, tasklet, conn, memlet)
-    state.add_edge(tasklet, "_c", acc3, None, Memlet.from_array(op3, arr3))
 
     return op3
 

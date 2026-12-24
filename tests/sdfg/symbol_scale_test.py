@@ -158,7 +158,7 @@ def declared_program(name: str) -> dace.SDFG:
     sdfg = dace.SDFG(name)
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_symbol("M", dace.int64)
-    sdfg.set_symbol_assumptions("N", frozenset({symbolic.Predicate.POSITIVE}))
+    sdfg.set_symbol_predicates("N", frozenset({symbolic.Predicate.POSITIVE}))
     sdfg.add_symbol_relation(Relation(RelationKind.LE, symbolic.symbol("M"), symbolic.symbol("N")))
     sdfg.add_array("A", ["N"], dace.float64)
     sdfg.add_array("B", ["N"], dace.float64)
@@ -227,9 +227,9 @@ def test_adding_a_symbol_again_with_another_scale_raises():
     sdfg = scaled_sdfg("scale_readd")
     sdfg.add_symbol("n1", dace.int64)
     sdfg.add_symbol("n1", dace.int64, scale=Scale.SMALL)
-    with pytest.raises(symbolic.InconsistentAssumptionsError):
+    with pytest.raises(symbolic.InconsistentPremisesError):
         sdfg.add_symbol("n1", dace.int64, scale=Scale.DEFAULT)
-    with pytest.raises(symbolic.InconsistentAssumptionsError):
+    with pytest.raises(symbolic.InconsistentPremisesError):
         sdfg.add_symbol("N", dace.int64, scale=Scale.SMALL)
     with pytest.raises(ValueError, match="scale"):
         sdfg.add_symbol(symbolic.symbol("k", dace.int64), scale=Scale.SMALL)

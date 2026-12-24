@@ -152,7 +152,7 @@ def test_a_premise_of_a_symbol_is_a_fact_of_the_symbol_repository():
         Relation(RelationKind.NE, M, K),
     ):
         assert symbolic.ask(relation, facts) is symbolic.Truth.TRUE, relation
-    with pytest.raises(symbolic.InconsistentAssumptionsError):
+    with pytest.raises(symbolic.InconsistentPremisesError):
         sdfg.add_premise("N", P.EQUAL_TO(0))
 
 

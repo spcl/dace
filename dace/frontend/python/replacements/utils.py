@@ -151,7 +151,7 @@ def operand_read(
     array, memlet = views.get(source, (None, None))
     parent = sdfg.arrays.get(array)
     if isinstance(parent, data.Array) and not isinstance(parent, data.View) and memlet.wcr is None:
-        dims = node.operand_dims(connector, memlet.subset, parent, desc)
+        dims = node.operand_dims(connector, memlet.subset, parent, desc, state=state)
         if dims is not None:
             node.rebind_operand(connector, dims)
             return state.add_read(array), Memlet(data=array, subset=copy.deepcopy(memlet.subset))
