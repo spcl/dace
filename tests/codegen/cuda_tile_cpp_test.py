@@ -396,8 +396,10 @@ def running_sum_sdfg() -> dace.SDFG:
         node.group = TileGroup.BLOCK
         load.add_node(node)
     row = load.add_access("row")
-    load.add_edge(load.add_read("x"), None, copy_in, "_cpy_in", dace.Memlet("x[i, 0:8]"))
-    load.add_edge(copy_in, "_cpy_out", row, None, dace.Memlet("row[0:8]"))
+    load.add_edge(
+        load.add_read("x"), None, copy_in, MaskedCopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("x[i, 0:8]")
+    )
+    load.add_edge(copy_in, MaskedCopyLibraryNode.OUTPUT_CONNECTOR_NAME, row, None, dace.Memlet("row[0:8]"))
     load.add_edge(row, None, reduce, "_src", dace.Memlet("row[0:8]"))
     load.add_edge(reduce, "_dst", load.add_write("total"), None, dace.Memlet("total[0]"))
     last = body.add_state_after(load, "last")

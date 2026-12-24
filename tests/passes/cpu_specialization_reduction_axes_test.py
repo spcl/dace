@@ -785,7 +785,7 @@ def test_a_library_node_in_a_short_axis_keeps_its_team():
     fill = FillLibraryNode("clear_scaled")
     clear.add_node(fill)
     whole = dace.Memlet("scaled[0:bands, 0:waves]")
-    clear.add_edge(fill, "_fill_out", clear.add_write("scaled"), None, whole)
+    clear.add_edge(fill, FillLibraryNode.OUTPUT_CONNECTOR_NAME, clear.add_write("scaled"), None, whole)
     sdfg.validate()
 
     assert DecideCpuParallelAxes().apply_pass(sdfg, {})
@@ -818,7 +818,7 @@ def test_a_library_node_in_a_map_of_two_dimensions_keeps_its_team():
     add = state.add_tasklet("add", {"w", "x"}, {"out"}, "out = w + x")
     product = state.add_access("product")
     state.add_nedge(taps, clear, dace.Memlet())
-    state.add_edge(clear, "_fill_out", product, None, dace.Memlet("product[0:M, 0:M]"))
+    state.add_edge(clear, FillLibraryNode.OUTPUT_CONNECTOR_NAME, product, None, dace.Memlet("product[0:M, 0:M]"))
     state.add_memlet_path(state.add_read("weight"), taps, fold, add, dst_conn="w", memlet=dace.Memlet("weight[ky, kx]"))
     state.add_memlet_path(product, fold, add, dst_conn="x", memlet=dace.Memlet("product[i, j]"))
     owned = dace.Memlet("total[i, j]", wcr="lambda x, y: x + y")

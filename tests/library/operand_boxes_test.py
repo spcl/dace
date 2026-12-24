@@ -57,7 +57,7 @@ NODES = {
     "cholesky": (lambda: Cholesky("cholesky"), {"_a": POSITIVE}, "_b", np.linalg.cholesky),
     "triangular_solve": (lambda: TriangularSolve("trsm", lower=True), {"_a": np.tril(POSITIVE), "_b": RNG.random((N, M))},
                          "_x", np.linalg.solve),
-    "copy": (lambda: CopyLibraryNode("copy"), {"_cpy_in": RNG.random((L, M, K))}, "_cpy_out", lambda a: a),
+    "copy": (lambda: CopyLibraryNode("copy"), {CopyLibraryNode.INPUT_CONNECTOR_NAME: RNG.random((L, M, K))}, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, lambda a: a),
 }  # fmt: skip
 
 
@@ -150,8 +150,8 @@ def copy_between_orders(implementation: str, a_strides: tuple[int, ...], b_strid
     for data, strides in (("a", a_strides), ("b", b_strides)):
         sdfg.add_array(data, (L, M, K), dace.float64, strides=strides, total_size=L * M * K)
     whole = f"0:{L}, 0:{M}, 0:{K}"
-    state.add_edge(state.add_read("a"), None, node, "_cpy_in", dace.Memlet(f"a[{whole}]"))
-    state.add_edge(node, "_cpy_out", state.add_write("b"), None, dace.Memlet(f"b[{whole}]"))
+    state.add_edge(state.add_read("a"), None, node, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet(f"a[{whole}]"))
+    state.add_edge(node, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("b"), None, dace.Memlet(f"b[{whole}]"))
     return sdfg
 
 
