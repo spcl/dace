@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A transient sized by a symbol read from data takes the extent that bounds it."""
 
 import numpy as np
@@ -354,6 +355,32 @@ def test_bounds_set_then_overwritten_before_any_read_bound_a_trip_count_extent()
     sdfg.reset_cfg_list()
     assert BoundDataDependentExtents().apply_pass(sdfg, {}) == 1
     assert [str(extent) for extent in sdfg.arrays["vals"].shape] == ["Max(0, m)"]
+
+
+# Reproducer (never remove): ls3df_scf stopped with ``'NoneType' object is not subscriptable``
+def test_an_order_edge_into_an_index_array_stores_nothing():
+    """``offsets[i] = starts[i]`` where ``starts`` is only ordered behind another map: the edge carries no value."""
+    sdfg = dace.SDFG("ordered_index_array")
+    sdfg.add_symbol("n", dace.int64)
+    for name in ("starts", "other"):
+        sdfg.add_array(name, ["n"], dace.int64)
+    sdfg.add_transient("offsets", ["n"], dace.int64)
+    state = sdfg.add_state()
+    starts = state.add_access("starts")
+    _, _, exit_node = state.add_mapped_tasklet(
+        "before", {"i": "0:n"}, {}, "o = 1", {"o": dace.Memlet("other[i]")}, external_edges=True
+    )
+    state.add_nedge(exit_node, starts, dace.Memlet())
+    state.add_mapped_tasklet(
+        "copied",
+        {"i": "0:n"},
+        {"v": dace.Memlet("starts[i]")},
+        "o = v",
+        {"o": dace.Memlet("offsets[i]")},
+        external_edges=True,
+        input_nodes={"starts": starts},
+    )
+    assert element_range(sdfg, "offsets") is None
 
 
 if __name__ == "__main__":

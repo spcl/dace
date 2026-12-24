@@ -1,4 +1,5 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 from dace import properties
 from dace.frontend.python import astutils
@@ -31,33 +32,26 @@ class PruneEmptyConditionalBranches(ppl.ControlFlowRegionPass):
         if not isinstance(region, ConditionalBlock):
             return None
         removed_branches = 0
-        all_branches = region.branches
-        has_else = all_branches[-1][0] is None
-        new_else_cond = None
-        for cond, branch in all_branches:
-            branch_nodes = branch.nodes()
-            if len(branch_nodes) == 0 or (
-                len(branch_nodes) == 1 and isinstance(branch_nodes[0], SDFGState) and len(branch_nodes[0].nodes()) == 0
-            ):
-                # Found a branch we can eliminate.
-                if has_else and branch is not all_branches[-1][1]:
-                    # If this conditional has an else branch and that is not the branch being eliminated, we need to
-                    # change that else branch to a conditional else-if branch that negates the current branch's
-                    # condition.
-                    negated_condition = astutils.negate_expr(cond.code[0])
-                    if new_else_cond is None:
-                        new_else_cond = properties.CodeBlock([negated_condition])
-                    else:
-                        combined_cond = astutils.and_expr(negated_condition, new_else_cond.code[0])
-                        new_else_cond = properties.CodeBlock([combined_cond])
-                    region.remove_branch(branch)
-                else:
-                    # Simple case, eliminate the branch.
-                    region.remove_branch(branch)
-                removed_branches += 1
-        # If the else branch remains, make sure it now has the new negate-all condition.
-        if region.branches and new_else_cond is not None and region.branches[-1][0] is None:
-            region._branches[-1] = (new_else_cond, region._branches[-1][1])
+        behind = 0  # How many of the branches that stay follow
+        for index in range(len(region.branches) - 1, -1, -1):
+            cond, branch = region.branches[index]
+            blocks = branch.nodes()
+            empty = len(blocks) == 0 or (
+                len(blocks) == 1 and isinstance(blocks[0], SDFGState) and len(blocks[0].nodes()) == 0
+            )
+            # The branches behind run only if this condition fails. One of them can say so itself, for several an empty
+            # branch is shorter than the condition once more in each.
+            if not empty or behind > 1:
+                behind += 1
+                continue
+            if behind == 1:
+                next_cond, next_branch = region.branches[index + 1]
+                fails = astutils.negate_expr(cond.code[0])
+                if next_cond is not None:
+                    fails = astutils.and_expr(fails, next_cond.code[0])
+                region._branches[index + 1] = (properties.CodeBlock([fails]), next_branch)
+            region.remove_branch(branch)
+            removed_branches += 1
 
         if len(region.branches) == 0:
             # The conditional has become entirely empty, remove it.

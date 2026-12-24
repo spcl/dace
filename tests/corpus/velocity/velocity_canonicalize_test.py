@@ -6,7 +6,8 @@ compiled or run.
 dace-fortran parses the Fortran and ``specialize_variant`` bakes one namelist configuration (the full predictor
 step, ``lvn_only = 0``, ``istep = 1``). The block counts are declared ``SMALL``: every extent of a dimension a block
 loop indexes, so ``canonicalize`` keeps the block maps around the column work and ``offload_to_gpu`` keeps them on
-the host, launching the kernels inside them. The canonical form holds no loop; the offloaded one moves data between
+the host, launching the kernels inside them. The canonical form holds one loop, the
+in-order version of a block map behind a run-time check; the offloaded one moves data between
 host and device only at entry.
 
 Needs a dace-fortran checkout in ``DACE_FORTRAN_ROOT`` with dace-fortran installed over this DaCe; the
@@ -31,7 +32,8 @@ from dace.transformation.passes.config_propagation import specialize_variant
 from dace.transformation.passes.cpu_specialization.demote_level_maps import SMALL_DIMENSION_HINT
 from dace.transformation.passes.finalize.finalize import offload_to_gpu
 from dace.transformation.passes.offloading.taskloop import is_computation, sdfg_only_launches
-from tests.corpus.velocity.velocity_pipeline_test import config, velocity_sdfg
+from tests.corpus.velocity.velocity_hook import without_fallbacks
+from tests.corpus.velocity.velocity_pipeline_test import FALLBACK, config, velocity_sdfg
 
 pytestmark = [pytest.mark.long, pytest.mark.llvm22]
 
@@ -185,7 +187,8 @@ def host_device_copies(sdfg: dace.SDFG) -> list[tuple[dace.SDFGState, nodes.Node
 
 
 def test_canonicalize_maps_every_loop_of_velocity_tendencies():
-    sdfg = canonical_velocity()
+    sdfg, fallbacks = without_fallbacks(canonical_velocity())
+    assert fallbacks == [FALLBACK]
     loops = [region.label for region in sdfg.all_control_flow_regions(recursive=True) if isinstance(region, LoopRegion)]
     assert not loops, loops
     reductions = [node for node, parent in sdfg.all_nodes_recursive() if isinstance(node, library.Reduce)]
@@ -199,6 +202,8 @@ def test_canonicalize_maps_every_loop_of_velocity_tendencies():
 def test_offload_keeps_the_small_block_maps_on_the_host_and_copies_only_at_entry():
     sdfg = copy.deepcopy(canonical_velocity())
     offload_to_gpu(sdfg, validate=True)
+    sdfg, fallbacks = without_fallbacks(sdfg)
+    assert fallbacks == [FALLBACK]
 
     maps = all_maps(sdfg)
     hosts = [(entry, state) for entry, state in maps if entry.map.schedule != dtypes.ScheduleType.GPU_Device]

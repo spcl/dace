@@ -14,6 +14,7 @@ from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.analysis.finite_state import finite_state, transition_table
 from dace.transformation.passes.canonicalize import pipeline
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
+from dace.transformation.passes.empty_loop_elimination import EmptyLoopElimination
 from dace.transformation.passes.finalize import finalize
 from tests.passes.loop_to_state_scan_test import (
     NS,
@@ -274,6 +275,34 @@ def test_a_loop_inside_a_parallel_map_stays_the_loop():
     sdfg(trans=trans, symbols=rows, final=actual, R=30, N=700)
 
     np.testing.assert_array_equal(actual, expected)
+
+
+@dace.program
+def crc16_and_last_byte(data: dace.uint8[N], crc: dace.int64[1], last: dace.int64[1], polynomial: dace.int64):
+    c = 0xFFFF
+    seen = 0
+    for b in range(N):
+        seen = 0xFF & data[b]
+        cur_byte = seen
+        for bit in range(0, 8):
+            if (c & 0x0001) ^ (cur_byte & 0x0001):
+                c = (c >> 1) ^ polynomial
+            else:
+                c = c >> 1
+            cur_byte = cur_byte >> 1
+    crc[0] = (c ^ 0xFFFF) & 0xFFFF
+    last[0] = seen
+
+
+# Reproducer: the scan of crc16's register was followed by the loop itself, whose results nothing read
+@pytest.mark.parametrize(("program", "loops"), [(crc16, 0), (crc16_and_last_byte, 1)])
+def test_a_loop_that_only_computes_its_state_does_not_run_after_the_scan(program, loops):
+    choice, sdfg = versioned(program)
+    EmptyLoopElimination().apply_pass(sdfg, {})
+    scan, fallback = [branch for _, branch in choice.branches]
+
+    assert len([block for block in scan.nodes() if isinstance(block, LoopRegion)]) == loops
+    assert len([block for block in fallback.nodes() if isinstance(block, LoopRegion)]) == 1
 
 
 if __name__ == "__main__":

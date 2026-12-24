@@ -672,7 +672,7 @@ class ExpandReduceAuto(pm.ExpandTransformation):
       (``codegen.py`` infers schedules *before* it expands), it is a caller running
       ``expand_library_nodes()`` on a graph it still intends to transform, and the OpenMP
       expansion returns an opaque C++ tasklet that no dataflow transformation can see into
-      (``LiftEinsum`` stops recognising the reduction, fusion stops fusing it).
+      (``LiftContractions`` stops recognising the reduction, fusion stops fusing it).
     * any other concrete schedule -> OpenMP (the pure expansion for a node it refuses), which emits a real ``reduction()`` clause instead
       of a per-element atomic. It reassociates, so it is not reproducible across thread counts;
       that is the accepted cost of a parallel reduction.
@@ -1463,7 +1463,7 @@ class ExpandReduceCUDABlock(pm.ExpandTransformation):
 
 
 def nan_propagating_type(wcr: str) -> dtypes.ReductionType | None:
-    """``Max`` / ``Min`` when ``wcr`` is ArgMaxLift's NaN-propagating fold of that reduction, else ``None``."""
+    """``Max`` / ``Min`` when ``wcr`` is ``LiftReductions``' NaN-propagating fold of that reduction, else ``None``."""
     # Avoid import loop
     from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import NAN_PROPAGATING_WCR
 

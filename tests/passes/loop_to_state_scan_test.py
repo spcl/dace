@@ -826,6 +826,25 @@ def test_a_run_from_a_guess_on_the_gpu_does_not_branch_on_its_state():
     assert not [label for label, names in runs.items() if state in names]
 
 
+def test_the_chunks_of_a_gpu_scan_count_the_moved_ones_together():
+    """huffman_decode: one GPU thread added up 126000 chunks in every round, a fifth of the scan's time."""
+    sdfg = before_lifting(last_state)
+    LiftScans().apply_pass(sdfg, {})
+    (node,) = state_scans(sdfg)
+    node.schedule = dace.ScheduleType.GPU_Device
+    node.implementation = "CUDA"
+
+    sdfg.expand_library_nodes(recursive=False)
+
+    chunks = {
+        n.map.label.removesuffix("_map"): n.map.range.num_elements()
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, dace.nodes.MapEntry)
+    }
+    assert dace.symbolic.simplify(chunks["any_moved"] - chunks["fixup"]) == 0
+    assert not [r for r in sdfg.all_control_flow_regions(recursive=True) if r.label == "any_chunk"]
+
+
 @pytest.mark.parametrize("implementation", ["CPU", "pure"])
 @pytest.mark.parametrize("length", [0, 5, 3000])
 def test_the_state_after_the_last_iteration_may_leave_the_range(implementation, length):

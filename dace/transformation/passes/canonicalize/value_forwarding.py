@@ -1044,6 +1044,40 @@ def foldable_scalar_write(
     return target
 
 
+def reads_in_a_later_state(
+    sdfg: SDFG, state: SDFGState, copy_edge: MultiConnectorEdge[Memlet], accesses: dict[str, list[Any]]
+) -> tuple[Copy, list[MultiConnectorEdge[Memlet]]] | None:
+    """``s = a[c]`` in ``state`` and the reads of ``s``, all by tasklets of one other state outside of loops, if that
+    state alone writes ``a``, behind all of them: they read ``a[c]`` itself. ``c`` is constant."""
+    root, scalar = copy_edge.src, copy_edge.dst
+    if not isinstance(root, nodes.AccessNode) or state.in_degree(root) != 0 or state.degree(scalar) != 1:
+        return None
+    source, desc = sdfg.arrays[root.data], sdfg.arrays[scalar.data]
+    subset = copy_edge.data.get_src_subset(copy_edge, state)
+    if type(source) is not data.Array or source.dtype != desc.dtype or not desc.transient:
+        return None
+    if wcr_writer(copy_edge) or not isinstance(subset, subsets.Range) or subset.free_symbols:
+        return None
+    others = [(later, node) for later, node in accesses[scalar.data] if node is not scalar]
+    if len(others) != 1 or subset.num_elements() != 1:
+        return None
+    later, node = others[0]
+    if later is state or later.in_degree(node) != 0 or loop_analysis.enclosing_loops(later):
+        return None
+    reads = later.out_edges(node)
+    if any(edge.data.is_empty() or not isinstance(edge.dst, nodes.Tasklet) for edge in reads):
+        return None
+    if not all(reads_in_place(sdfg, later, edge.dst, source.storage) for edge in reads):
+        return None
+    behind = OrderedSet(reachable_nodes(later, reads[0].dst))
+    for edge in reads[1:]:
+        behind.intersection_update(reachable_nodes(later, edge.dst))
+    for writer_state, writer in accesses[root.data]:
+        if is_written(writer_state, writer) and (writer_state is not later or writer not in behind):
+            return None
+    return Copy(src=root.data, subset=subset), reads
+
+
 def next_state(state: SDFGState) -> SDFGState | None:
     """The state ``state`` always passes to, with nothing assigned between, when it is that state's only entry."""
     graph = state.parent_graph
@@ -1297,6 +1331,11 @@ def reaching_writes(
                                 continue
                             found[consumer] = Copy(src=read.data, subset=copy_module.deepcopy(read.subset))
                     continue
+                if copy_edge.dst.data not in named:
+                    across = reads_in_a_later_state(owner, state, copy_edge, accesses)
+                    if across is not None:
+                        found |= dict.fromkeys(across[1], across[0])
+                        continue
                 target = foldable_scalar_write(owner, state, copy_edge, counts, resolver)
                 if target is not None and isinstance(copy_edge.src, nodes.Tasklet):
                     found[target] = Store(tasklet=copy_edge.src, connector=copy_edge.src_conn)

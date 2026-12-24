@@ -416,7 +416,10 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
         # is prepended afterwards by :func:`~dace.codegen.cpf.render`, which is the only place that
         # can see the finished text and therefore which helpers it uses.
         if not cpf_lowering.standalone():
-            global_stream.write("/* DaCe AUTO-GENERATED FILE. DO NOT MODIFY */\n" + "#include <dace/dace.h>\n", sdfg)
+            global_stream.write(
+                "/* DaCe AUTO-GENERATED FILE. DO NOT MODIFY */\n" + "#include <dace/dace.h>\n#include <dace/stack.h>\n",
+                sdfg,
+            )
         elif not cpf_lowering.no_boilerplate():  # a unit without boilerplate is the agent's to edit
             global_stream.write("/* DaCe AUTO-GENERATED FILE. DO NOT MODIFY */\n", sdfg)
 
@@ -528,6 +531,13 @@ DACE_EXPORTED {mangle_dace_state_struct_name(sdfg)} *__dace_init_{sdfg.name}({in
             callsite_stream.write(
                 f"    if (__dace_check_assumptions_{sdfg.name}({initparamnames}) != 0) return nullptr;\n", sdfg
             )
+
+        # Before anything here can start a team: threads keep the stack they start with
+        large_arrays = any(
+            desc.transient and desc.storage == dtypes.StorageType.Register and desc.storage.force
+            for nested, name, desc in sdfg.arrays_recursive()
+        )
+        callsite_stream.write(f"    dace::stack::make_room({str(large_arrays).lower()});\n", sdfg)
 
         # Invoke all instrumentation providers
         for instr in self._dispatcher.instrumentation.values():

@@ -1,10 +1,11 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 #include <algorithm>
 
 // Horizontal reduction of a ``vector_width``-wide array to one scalar, as a balanced pairwise tree: pairs (0,1)(2,3)...
-// with an odd last element forwarded, which is the order of ``emit_tree_reduction``.
+// with an odd last element forwarded.
 template <typename T, int vector_width, typename Op>
 static inline T horizontal_tree(const T *__restrict__ a, Op op) {
     T buf[vector_width];

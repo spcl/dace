@@ -135,6 +135,25 @@ def test_double_buffering_of_a_nested_sdfg_input():
     assert np.allclose(B, expected)
 
 
+# Reproducer: the tile got a buffer dimension ahead of the loop, where ``k`` has no value
+def test_double_buffering_declines_a_tile_sized_by_the_map_parameter():
+    sdfg = dace.SDFG("double_buffering_growing_tile")
+    sdfg.add_array("A", [ROWS, ROWS], dace.float64)
+    sdfg.add_array("B", [ROWS], dace.float64)
+    sdfg.add_transient("tile", ["k + 1"], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", dict(k=f"0:{ROWS}"))
+    tile = state.add_access("tile")
+    last = state.add_tasklet("last", {"x"}, {"y"}, "y = x")
+    state.add_memlet_path(state.add_read("A"), entry, tile, memlet=dace.Memlet("A[k, 0:k + 1]"))
+    state.add_edge(tile, None, last, "x", dace.Memlet("tile[k]"))
+    state.add_memlet_path(last, exit_, state.add_write("B"), src_conn="y", memlet=dace.Memlet("B[k]"))
+
+    assert not DoubleBuffering.can_be_applied_to(sdfg, map_entry=entry, transient=tile)
+    sdfg.arrays["tile"].set_shape([ROWS])
+    assert DoubleBuffering.can_be_applied_to(sdfg, map_entry=entry, transient=tile)
+
+
 # Reproducer: the first read and the last computation stand outside of the loop and ran for an empty range too
 def test_double_buffering_of_an_empty_range():
     """Only the rows ``low:high`` are summed, and none where the range is empty."""

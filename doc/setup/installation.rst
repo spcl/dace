@@ -1,3 +1,6 @@
+.. Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+.. SPDX-License-Identifier: GPL-3.0-or-later
+
 .. _installation:
 
 Installation
@@ -52,6 +55,8 @@ The easiest way to get started with DaCe is to install the latest release versio
 
   pip install dace
 
+DaCe extended, the version this documentation describes, is the package ``dace-extended``. Both packages provide the
+module ``dace``, so install only one of them. Optional dependencies follow the package, as in ``dace-extended[ml]``.
 
 Installing the latest *development* version can be done by using the main branch directly (be warned that it may be unstable):
 
@@ -83,7 +88,8 @@ the framework in ``editable`` mode, which makes the package available in your Py
   pip install --editable .
 
 
-**Testing**: To be able to run all the unit tests, some more packages are required. Install them by replacing ``.`` with ``.[testing]``.
+**Testing**: To be able to run all the unit tests, some more packages are required. Install them with
+``pip install --group testing`` (pip 25.1 or newer) or ``uv sync --group testing``.
 Running all the tests can be done by calling ``pytest tests/`` on the DaCe folder. If you want to disable/enable some
 tests, see the markers available with ``pytest --markers`` on the main folder.
 

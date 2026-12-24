@@ -35,7 +35,8 @@ Notebooks or SDFGs can be interactively modified using our [Visual Studio Code e
 Quick Start
 -----------
 
-Install DaCe with pip: `pip install dace`
+Install DaCe with pip: `pip install dace`, or DaCe extended (this branch): `pip install dace-extended`. Both provide the
+module `dace`, so install only one of them.
 
 Having issues? See our full [Installation and Troubleshooting Guide](https://spcldace.readthedocs.io/en/latest/setup/installation.html).
 

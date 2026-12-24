@@ -1,25 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""What the host CPU actually is, and the thresholds that follow from it.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""What the host CPU is, and the thresholds of the CPU specialization that depend on it.
 
-The CPU specialization band decides what stays sequential. Canonical form is parallel -- that is not
-in question here -- but a parallel region has to be paid for, and whether it pays depends on the
-machine the code will run on, not on the machine the pass was written on. Two thresholds govern it,
-and both were hardcoded constants measured on ONE development box:
-
-* ``compiler.cpu.parallel_min_work_per_region`` -- iterations a top-level map needs to earn its own
-  fork/join.
-* ``compiler.cpu.parallel_transfer_min_elements`` -- elements a bulk copy or fill needs before an
-  OpenMP element map beats a single ``memcpy``/``memset``.
-
-Both are the SAME question: when does the work amortize a fork/join? Sequential time is
-``N * t``; parallel is ``fork(P) + N * t / P``; they cross at ``N = fork(P) / (t * (1 - 1/P))``,
-and ``fork(P)`` grows roughly linearly in the team size. So the break-even count grows with the
-core count -- a 72-core machine needs MORE work per region than an 8-core one, not less, even
-though it finishes that work faster.
-
-That is the whole model. The absolute scale comes from one measurement (see
-:data:`REFERENCE_CORES`), and the topology comes from the machine through sysfs and ``sysconf``, so
-moving to another CPU rescales the thresholds instead of inheriting the development box's numbers.
+A parallel region has to pay for its fork and join, and a map has to give every thread work. The topology these
+decisions need comes from the machine that generates the code, through sysfs and ``sysconf``. Two thresholds live
+elsewhere: ``libnode_parallelism.PARALLEL_MIN_WORK_PER_REGION``, the iterations that pay for a region, and
+``compiler.cpu.parallel_transfer_min_elements``, the elements from which a copy or fill is a parallel loop.
 """
 
 import os
@@ -27,10 +13,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-#: Physical cores of the machine the reference numbers below were measured on (AMD Ryzen 7 8845HS,
-#: 8 cores / 16 threads). An empty ``omp parallel if(0)`` region measured 691 ns there at 8 threads,
-#: against the 90 ns a 137-element scan takes -- the fork/join that these thresholds exist to
-#: amortize.
+#: Cores assumed where the operating system does not tell.
 REFERENCE_CORES = 8
 
 #: Iterations per core the collapsed leading axes of a parallel map must provably reach before they stop collapsing

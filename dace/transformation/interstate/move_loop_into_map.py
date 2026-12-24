@@ -671,6 +671,28 @@ def tiled_spans(lane_syms: list, ref: sbs.Range, tile: int) -> tuple[list[tuple]
     return spans, ref
 
 
+def with_viewed(loop: LoopRegion, names: OrderedSet[str]) -> OrderedSet[str]:
+    """``names`` and every container that one of them views, directly or through another view, in ``loop``."""
+    viewed: dict[str, OrderedSet[str]] = {}
+    for state in loop.states():
+        for e in state.edges():
+            if (
+                isinstance(e.src, nodes.AccessNode)
+                and isinstance(e.dst, nodes.AccessNode)
+                and is_view_binding(state, e)
+            ):
+                for view, container in ((e.src, e.dst), (e.dst, e.src)):
+                    if isinstance(view.desc(state.sdfg), dt.View):
+                        viewed.setdefault(view.data, OrderedSet()).add(container.data)
+    found, pending = OrderedSet(names), list(names)
+    while pending:
+        for container in viewed.get(pending.pop(), ()):
+            if container not in found:
+                found.add(container)
+                pending.append(container)
+    return found
+
+
 def lane_refusal(loop: LoopRegion, sdfg: sd.SDFG, facts: LaneFacts, axis: bool = False) -> str | None:
     """Why ``loop`` cannot become one parallel map over its maps' common range with the loop inside, or ``None``.
 
@@ -772,6 +794,8 @@ def lane_refusal(loop: LoopRegion, sdfg: sd.SDFG, facts: LaneFacts, axis: bool =
                         if e.src is node and e.data.wcr is not None:
                             uniform[0].update(edge_containers(state, e))
     uniform[0].update(name for name in loop_analysis.control_reads(loop) if name in sdfg.arrays)
+    # A library node over a view of a container touches the container, all of its lanes
+    uniform = (with_viewed(loop, uniform[0]), with_viewed(loop, uniform[1]))
 
     lane_written = OrderedSet(d for d, found in accesses.items() if any(w for w, _ in found))
     outside = names_outside_loop(loop, sdfg)
