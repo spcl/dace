@@ -1072,7 +1072,7 @@ class LoopPeelingPass(ppl.Pass):
         return None
 
     @staticmethod
-    def _modulo_nodes(expr) -> set:
+    def modulo_nodes(expr) -> set:
         """Every modulo subexpression of ``expr`` in either spelling."""
         if not expr.args:
             return set()  # a bare symbol / number has no subexpression to search
@@ -1082,7 +1082,7 @@ class LoopPeelingPass(ppl.Pass):
             if isinstance(n, sympy.Mod) or n.func.__name__ in _MODULO_FUNC_NAMES
         }
 
-    def _modulo_to_affine(self, mod, ranges: dict[Any, Any]):
+    def modulo_to_affine(self, mod, ranges: dict[Any, Any]):
         """Rewrite ``arg % m`` to affine ``(arg - t*m, relations)`` when one band covers ``arg`` over ``ranges``.
 
         ``relations`` holds relied-on ``offset < m`` facts; avoiding C's truncated ``%`` keeps negative or
@@ -1163,7 +1163,7 @@ class LoopPeelingPass(ppl.Pass):
                         for expr in rng:
                             if not isinstance(expr, sympy.Basic):
                                 continue
-                            for mod in self._modulo_nodes(expr):
+                            for mod in self.modulo_nodes(expr):
                                 operands = self._modulo_operands(mod)
                                 if operands is None:
                                     continue
@@ -1190,7 +1190,7 @@ class LoopPeelingPass(ppl.Pass):
         """Whether a body modulo spans multiple bands over ``loop``."""
         ranges = self._loop_own_ranges(loop)
         for mod, _arg, _m, _a, _b in self._affine_body_modulos(loop, ranges):
-            if self._modulo_to_affine(mod, ranges) is None:
+            if self.modulo_to_affine(mod, ranges) is None:
                 return True  # affine but genuinely wrapping
         return False
 
@@ -1220,7 +1220,7 @@ class LoopPeelingPass(ppl.Pass):
         """Whether ``loop`` has a wrapping truncating modulo whose argument may be negative."""
         ranges = self._loop_own_ranges(loop)
         for mod, arg, _m, _a, _b in self._affine_body_modulos(loop, ranges):
-            if not self.is_truncating_modulo(mod) or self._modulo_to_affine(mod, ranges) is not None:
+            if not self.is_truncating_modulo(mod) or self.modulo_to_affine(mod, ranges) is not None:
                 continue
             if self.arg_may_be_negative(arg, ranges):
                 return True
@@ -1363,10 +1363,10 @@ class LoopPeelingPass(ppl.Pass):
                         for expr in rng:
                             if not isinstance(expr, sympy.Basic):
                                 continue
-                            for mod in self._modulo_nodes(expr):
+                            for mod in self.modulo_nodes(expr):
                                 if mod in repl:
                                     continue
-                                result = self._modulo_to_affine(mod, ranges)
+                                result = self.modulo_to_affine(mod, ranges)
                                 if result is not None:
                                     affine, relations = result
                                     repl[mod] = affine
