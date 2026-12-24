@@ -1515,7 +1515,7 @@ def test_shared_memory_copy_global_to_shared_is_collective():
         for n, _ in sdfg.all_nodes_recursive()
         if isinstance(n, dace.sdfg.nodes.Tasklet) and n.language == dace.Language.CPP
     ]
-    assert any("dace::GlobalToShared1D<" in b and ", false>" in b for b in bodies), bodies
+    assert any("dace::BlockCollective3D<" in b and ", false>::Load(" in b for b in bodies), bodies
 
     # No GPU_ThreadBlock map: the collective tasklet is itself the block-level op.
     for n, _ in sdfg.all_nodes_recursive():
@@ -1667,7 +1667,7 @@ def test_shared_memory_collective_single_element_still_synchronizes():
         if isinstance(n, dace.sdfg.nodes.Tasklet) and n.language == dace.Language.CPP
     ]
     assert any(
-        "dace::BlockCollective3D<" in b and ", false>::Copy" in b and b.rstrip().endswith("1, 1, 1);") for b in bodies
+        "dace::BlockCollective3D<" in b and ", false>::Load" in b and b.rstrip().endswith("1, 1, 1);") for b in bodies
     ), bodies
 
 
@@ -2536,7 +2536,7 @@ def test_shared_to_global_uses_the_block_collective_helper():
     libnode.implementation = "SharedMemoryCollective"
     sdfg.expand_library_nodes()
     bodies = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
-    assert any("dace::SharedToGlobal1D<" in b for b in bodies), bodies
+    assert any("dace::BlockCollective3D<" in b and ">::Store(" in b for b in bodies), bodies
 
 
 def test_symbolic_extent_expansions_keep_their_ranges_symbolic():
@@ -2751,8 +2751,8 @@ def test_shared_collective_sync_property_controls_the_barrier():
     off, _, _ = _shared_stage_sdfg([64, 64], [32, 32], [0, 0], sync=False)
     on_bodies = [b for b in _collective_bodies(on) if "BlockCollective3D" in b]
     off_bodies = [b for b in _collective_bodies(off) if "BlockCollective3D" in b]
-    assert on_bodies and all(b.split(">::Copy")[0].endswith("false") for b in on_bodies), on_bodies
-    assert off_bodies and all(b.split(">::Copy")[0].endswith("true") for b in off_bodies), off_bodies
+    assert on_bodies and all(b.split(">::")[0].endswith("false") for b in on_bodies), on_bodies
+    assert off_bodies and all(b.split(">::")[0].endswith("true") for b in off_bodies), off_bodies
 
 
 def test_shared_collective_rank4_loops_over_rank3_collectives():
@@ -2763,15 +2763,15 @@ def test_shared_collective_rank4_loops_over_rank3_collectives():
     assert len(bodies) == 2, bodies
     for body in bodies:
         assert body.startswith("for (int64_t __cpy_o0 = 0; __cpy_o0 < 4; ++__cpy_o0)"), body
-        assert ", true>::Copy(" in body and body.rstrip().endswith("__syncthreads();"), body
+        assert (", true>::Load(" in body or ", true>::Store(" in body) and body.rstrip().endswith("__syncthreads();"), (
+            body
+        )
 
 
-def test_shared_collective_aligned_words_moves_contiguous_rows_in_words():
-    """``aligned_words`` on rows contiguous on both sides lowers to the word-moving collective: Load into
-    shared memory, Store out of it."""
-    sdfg, load, store = _shared_stage_sdfg([64, 320], [37, 53], [3, 5], dtype=dace.float16)
-    load.aligned_words = store.aligned_words = True
-    bodies = [b for b in _collective_bodies(sdfg) if "BlockCollective3DVec" in b]
+def test_shared_collective_names_the_direction_of_each_copy():
+    """A staging load is ``Load`` and a write-back ``Store``: the runtime vectorizes on the global side only."""
+    sdfg, _, _ = _shared_stage_sdfg([64, 320], [37, 53], [3, 5], dtype=dace.float16)
+    bodies = [b for b in _collective_bodies(sdfg) if "BlockCollective3D" in b]
     assert sorted(b.split(">::")[1].split("(")[0] for b in bodies) == ["Load", "Store"], bodies
 
 
@@ -2847,22 +2847,23 @@ def test_shared_collective_moves_exactly_the_right_elements(g_shape, tile, offse
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [dace.float16, dace.float32, dace.float64])
 @pytest.mark.parametrize(
-    "g_shape,tile,offset,aligned_words",
+    "g_shape,tile,offset",
     [
-        ([64, 320], [37, 53], [3, 5], True),
-        ([64, 320], [8, 256], [1, 0], True),
-        ([16, 24, 40], [8, 16, 3], [2, 3, 1], True),
-        ([6, 8, 8, 40], [3, 4, 4, 29], [1, 2, 1, 3], True),
-        ([6, 8, 8, 40], [3, 4, 4, 29], [1, 2, 1, 3], False),
+        ([64, 320], [32, 64], [3, 16]),
+        ([64, 320], [37, 53], [3, 5]),
+        ([64, 320], [8, 256], [1, 0]),
+        ([64, 320], [3, 6], [1, 2]),
+        ([600, 8], [590, 8], [7, 0]),
+        ([16, 24, 40], [8, 16, 3], [2, 3, 1]),
+        ([6, 8, 8, 40], [3, 4, 4, 29], [1, 2, 1, 3]),
     ],
 )
-def test_shared_collective_words_and_rank4_move_exactly_the_right_elements(g_shape, tile, offset, aligned_words, dtype):
-    """Aligned 16-byte words (any element type, rows starting off a word boundary) and the rank-4 loop nest
-    stage exactly the source slice and write nothing outside the tile."""
+def test_shared_collective_vectors_elements_and_rank4_move_exactly_the_right_elements(g_shape, tile, offset, dtype):
+    """Rows of whole 16-byte vectors, rows off a vector boundary or of odd length, fewer and more items than the
+    block has lanes, and the rank-4 loop nest stage exactly the source slice and write nothing outside the tile."""
     o_shape = [t + 1 for t in tile]
-    sdfg, load, store = _shared_stage_sdfg(g_shape, tile, offset, o_shape=o_shape, dtype=dtype)
-    sdfg.name = f"{sdfg.name}_{dtype.to_string()}_{int(aligned_words)}_{len(g_shape)}"
-    load.aligned_words = store.aligned_words = aligned_words
+    sdfg, _, _ = _shared_stage_sdfg(g_shape, tile, offset, o_shape=o_shape, dtype=dtype)
+    sdfg.name = f"{sdfg.name}_{dtype.to_string()}_{'x'.join(map(str, tile))}"
     npdtype = dtype.as_numpy_dtype()
     g = (np.arange(int(np.prod(g_shape))) % 2003).astype(npdtype).reshape(g_shape)
     o = np.full(o_shape, -7, dtype=npdtype)
@@ -2876,14 +2877,12 @@ def test_shared_collective_words_and_rank4_move_exactly_the_right_elements(g_sha
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("aligned_words", [True, False])
-def test_shared_collective_row_offsets_past_int32(aligned_words):
+def test_shared_collective_row_offsets_past_int32():
     """Rows more than 2**31 elements apart (a tile of a 144-level x 16M-column field): the collectives' strides and
     offsets are 64-bit, so the second row is read from where it is, not from a wrapped-around address."""
     row = 2**31 + 64
-    sdfg, load, store = _shared_stage_sdfg([2, row], [2, 64], [0, 0], dtype=dace.uint8)
-    sdfg.name = f"shared_stage_past_int32_{int(aligned_words)}"
-    load.aligned_words = store.aligned_words = aligned_words
+    sdfg, _, _ = _shared_stage_sdfg([2, row], [2, 64], [0, 0], dtype=dace.uint8)
+    sdfg.name = "shared_stage_past_int32"
     g = np.zeros((2, row), dtype=np.uint8)
     g[:, :64] = np.arange(128, dtype=np.uint8).reshape(2, 64)
     o = np.zeros((2, 64), dtype=np.uint8)
@@ -3034,7 +3033,7 @@ def test_shared_collective_lane_axis_follows_the_global_side_both_directions():
     source position instead of from the global operand costs a measured 6.3x (64x64 fp64) to 8.1x
     (64x64 fp32) on a transposed store on MI300A.
 
-    The emitted signature is ``Copy(src, sz, sy, sx, dst, dz, dy, dx, zlen, ylen, xlen)``, so the
+    The emitted signature is ``Load(src, sz, sy, sx, dst, dz, dy, dx, zlen, ylen, xlen)``, so the
     global side's ``x`` stride being 1 is the property under test.
     """
     gpu, shared = dace.dtypes.StorageType.GPU_Global, dace.dtypes.StorageType.GPU_Shared
@@ -3046,13 +3045,13 @@ def test_shared_collective_lane_axis_follows_the_global_side_both_directions():
         _ArraySpec(storage=gpu, **global_f), _ArraySpec(storage=shared, **shared_c), "lane_axis_load"
     )
     # src is the global side: its x stride (4th argument) must be 1.
-    assert "Copy(_cpy_in, 0, 64, 1, _cpy_out, 0, 1, 32, 1, 32, 32)" in load, load
+    assert "Load(_cpy_in, 0, 64, 1, _cpy_out, 0, 1, 32, 1, 32, 32)" in load, load
 
     store = _kernel_collective_body(
         _ArraySpec(storage=shared, **shared_c), _ArraySpec(storage=gpu, **global_f), "lane_axis_store"
     )
     # dst is the global side now: its x stride (8th argument) must be 1, and the shared side follows.
-    assert "Copy(_cpy_in, 0, 1, 32, _cpy_out, 0, 64, 1, 1, 32, 32)" in store, store
+    assert "Store(_cpy_in, 0, 1, 32, _cpy_out, 0, 64, 1, 1, 32, 32)" in store, store
 
 
 _TMA_STORAGE_PAIRS = [
@@ -4000,7 +3999,7 @@ if __name__ == "__main__":
     test_shared_collective_3d_uses_block_collective()
     test_shared_collective_sync_property_controls_the_barrier()
     test_shared_collective_rank4_loops_over_rank3_collectives()
-    test_shared_collective_aligned_words_moves_contiguous_rows_in_words()
+    test_shared_collective_names_the_direction_of_each_copy()
     test_shared_collective_refuses_reshape()
     test_shared_collective_refuses_dtype_conversion()
     for g_shape, tile, offset in (
@@ -4057,8 +4056,8 @@ if __name__ == "__main__":
     test_a_copy_into_shared_data_inside_a_kernel_runs_on_the_block()
     # GPU: test_a_device_copy_between_c_and_fortran_layouts_keeps_the_values()
     # GPU: test_host_device_cast_round_trip(strided)
-    # GPU: test_shared_collective_words_and_rank4_move_exactly_the_right_elements(...)
-    # GPU: test_shared_collective_row_offsets_past_int32(aligned_words)
+    # GPU: test_shared_collective_vectors_elements_and_rank4_move_exactly_the_right_elements(...)
+    # GPU: test_shared_collective_row_offsets_past_int32()
     # GPU: test_memory_engine_copy_extents(kernel, dtype, extents)
     # GPU: test_memory_engine_copy(kernel, dtype)
     # GPU: test_memory_engine_copy_at_shared_offset(kernel, dtype, extents)

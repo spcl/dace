@@ -576,16 +576,10 @@ def _build_shmem_collective_copy_code(
 ) -> str:
     """Build the C++ code for ``ExpandSharedMemoryCollective``.
 
-    A static 1-D transfer inside a kernel uses DaCe's block-collective runtime helpers
-    (``dace::GlobalToShared1D`` / ``dace::SharedToGlobal1D``), which split the elements across the
-    thread block -- the same call plain copy-edge codegen emits. Every other shape up to rank 3
-    (after collapsing singleton dimensions) uses ``dace::BlockCollective3D``, which hands each
-    wavefront one contiguous run of the fastest-varying axis; a higher rank loops over its outer axes
-    around rank-3 collectives, and a node with ``aligned_words`` whose rows are contiguous on both
-    sides uses ``dace::BlockCollective3DVec`` (aligned 16-byte words on the global side). Nothing here
-    emits ``dace::CopyND``:
-    a per-thread loop nest makes every thread of the block copy the whole region, measured at
-    50-142 GB/s against 780-3010 GB/s for the collective on MI300A.
+    One ``dace::BlockCollective3D`` call splits a region of rank up to 3 (after singleton dimensions collapse) across
+    the thread block, in either direction; a higher rank loops over its outer axes around rank-3 collectives. Nothing
+    here emits ``dace::CopyND``: a per-thread loop nest makes every thread of the block copy the whole region, measured
+    at 50-142 GB/s against 780-3010 GB/s for the collective on MI300A.
 
     :param node: the :class:`CopyLibraryNode` being expanded.
     :param parent_state: state containing ``node`` (supplies the enclosing thread-block size).
@@ -604,25 +598,8 @@ def _build_shmem_collective_copy_code(
     in_conn = INPUT_CONNECTOR_NAME
     out_conn = OUTPUT_CONNECTOR_NAME
     block_dims = _collective_block_dims(parent_state, node)
-    if (
-        not node.aligned_words
-        and ndims == 1
-        and block_dims is not None
-        and not any(symbolic.issymbolic(s) for s in (copy_shape[0], src_strides[0], dst_strides[0]))
-    ):
-        bdims = ", ".join(sym2cpp(b) for b in block_dims)
-        args = f"{inp.dtype.ctype}, {bdims}, {sym2cpp(copy_shape[0])}"
-        if out.storage == dtypes.StorageType.GPU_Shared:
-            return (
-                f"dace::GlobalToShared1D<{args}, {sym2cpp(dst_strides[0])}, false>"
-                f"({in_conn}, {sym2cpp(src_strides[0])}, {out_conn});"
-            )
-        return (
-            f"dace::SharedToGlobal1D<{args}, false>::Copy"
-            f"({in_conn}, {sym2cpp(src_strides[0])}, {out_conn}, {sym2cpp(dst_strides[0])});"
-        )
 
-    # Everything below linearizes the thread index, so the block geometry has to be known.
+    # The copy linearizes the thread index, so the block geometry has to be known.
     if block_dims is None:
         raise ValueError(
             f"SharedMemoryCollective for '{node.label}' in state '{parent_state.label}' needs an "
@@ -674,27 +651,15 @@ def _build_shmem_collective_copy_code(
     bdims = ", ".join(sym2cpp(b) for b in block_dims)
     # ``sync`` is per node: a staging pass chains several copies and leaves the barrier to the last.
     is_async = "false" if node.sync and outer == 0 else "true"
-    if node.aligned_words and symbolic.equal(src_ord[-1], 1) is True and symbolic.equal(dst_ord[-1], 1) is True:
-        direction = "Store" if inp.storage == dtypes.StorageType.GPU_Shared else "Load"
-        call_args = (
-            [src_off]
-            + [sym2cpp(v) for v in src_ord[:2]]
-            + [dst_off]
-            + [sym2cpp(v) for v in dst_ord[:2]]
-            + [sym2cpp(v) for v in shape]
-        )
-        call = (
-            f"dace::BlockCollective3DVec<{inp.dtype.ctype}, {bdims}, {is_async}>::{direction}({', '.join(call_args)});"
-        )
-    else:
-        call_args = (
-            [src_off]
-            + [sym2cpp(v) for v in src_ord]
-            + [dst_off]
-            + [sym2cpp(v) for v in dst_ord]
-            + [sym2cpp(v) for v in shape]
-        )
-        call = f"dace::BlockCollective3D<{inp.dtype.ctype}, {bdims}, {is_async}>::Copy({', '.join(call_args)});"
+    direction = "Store" if inp.storage == dtypes.StorageType.GPU_Shared else "Load"
+    call_args = (
+        [src_off]
+        + [sym2cpp(v) for v in src_ord]
+        + [dst_off]
+        + [sym2cpp(v) for v in dst_ord]
+        + [sym2cpp(v) for v in shape]
+    )
+    call = f"dace::BlockCollective3D<{inp.dtype.ctype}, {bdims}, {is_async}>::{direction}({', '.join(call_args)});"
     if outer == 0:
         return call
     loops = "".join(
